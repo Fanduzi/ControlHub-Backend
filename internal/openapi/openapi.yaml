@@ -7345,6 +7345,15 @@ components:
         createdAt:
           type: string
           format: date-time
+    MachineCredentialTimestampOrNull:
+      oneOf:
+        - type: string
+          format: date-time
+        - $ref: "#/components/schemas/MachineCredentialNull"
+    MachineCredentialNull:
+      enum: [null]
+      # Our OpenAPI 3.0 reader also needs this annotation to accept JSON null.
+      nullable: true
     MachineCredential:
       type: object
       additionalProperties: false
@@ -7367,17 +7376,14 @@ components:
           type: string
           format: date-time
         lastUsedAt:
-          type: string
-          format: date-time
-          nullable: true
+          $ref: "#/components/schemas/MachineCredentialTimestampOrNull"
         revokedAt:
-          type: string
-          format: date-time
-          nullable: true
+          $ref: "#/components/schemas/MachineCredentialTimestampOrNull"
         rotatedFromCredentialId:
-          type: integer
-          format: int64
-          nullable: true
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/MachineCredentialNull"
         createdAt:
           type: string
           format: date-time
@@ -7512,13 +7518,9 @@ components:
           type: string
           format: date-time
         lastUsedAt:
-          type: string
-          format: date-time
-          nullable: true
+          $ref: "#/components/schemas/MachineCredentialTimestampOrNull"
         revokedAt:
-          type: string
-          format: date-time
-          nullable: true
+          $ref: "#/components/schemas/MachineCredentialTimestampOrNull"
     ErrorResponse:
       type: object
       required: [error, message]

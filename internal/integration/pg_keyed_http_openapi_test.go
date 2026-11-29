@@ -22,9 +22,8 @@ import (
 	"github.com/fan/controlhub/internal/openapi"
 )
 
-// pgOpenAPIRouter resolves real requests to their OpenAPI operations — the
-// same contract the fuzz gate serves.
-func pgOpenAPIRouter(t *testing.T) routers.Router {
+// responseContractRouter resolves real requests to the published OpenAPI operations.
+func responseContractRouter(t *testing.T) routers.Router {
 	t.Helper()
 	doc, err := openapi3.NewLoader().LoadFromData(openapi.YAML)
 	if err != nil {
@@ -104,7 +103,7 @@ func mutateJSON(t *testing.T, src []byte, fn func(map[string]any)) []byte {
 
 func TestPGKeyedHTTP_OpenAPIResponseContract(t *testing.T) {
 	fx := setupPGHTTPFixture(t)
-	rtr := pgOpenAPIRouter(t)
+	rtr := responseContractRouter(t)
 
 	saved := createSavedPG(t, fx.db, fx.userID, fx.targetID, model.QuerySavedStatementCreateRequest{
 		Name: "openapi-saved", Statement: `SELECT id FROM app.orders WHERE id = 1`,
