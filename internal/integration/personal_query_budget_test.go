@@ -224,6 +224,18 @@ func TestPersonalBudgetPostgreSQL(t *testing.T) {
 			}
 		}
 	}
+	// Both PostgreSQL attempts were admitted, so both charges must point at the
+	// execution they paid for — including the disclosure refusal, which delivers
+	// no rows and still owns its rejected execution row.
+	var pgLinked, pgMismatched int
+	if err := db.QueryRow(`SELECT COUNT(*),
+			COALESCE(SUM(CASE WHEN e.id IS NULL OR p.owner_user_id<>r.owner_user_id OR e.row_count<r.charged_rows THEN 1 ELSE 0 END),0)
+		FROM personal_query_reservations r
+		LEFT JOIN query_executions e ON e.id=r.execution_id
+		LEFT JOIN machine_principals p ON p.id=e.actor_machine_principal_id
+		WHERE r.owner_user_id=? AND r.settled AND r.execution_id IS NOT NULL`, user).Scan(&pgLinked, &pgMismatched); err != nil || pgLinked != 2 || pgMismatched != 0 {
+		t.Fatalf("PG charge reconciliation linked=%d mismatched=%d err=%v", pgLinked, pgMismatched, err)
+	}
 }
 
 func TestPersonalBudgetConcurrentReservationsAndWindowBoundary(t *testing.T) {
