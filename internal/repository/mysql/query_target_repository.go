@@ -56,7 +56,7 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		args = append(args, q.EnvironmentID)
 	}
 	if q.Q != "" && q.PersonalSQLOnly {
-		where += ` and r.display_name like ? ESCAPE '\\\\'`
+		where += ` and r.display_name like ? ESCAPE '\\'`
 		args = append(args, "%"+escapeLike(q.Q)+"%")
 	} else if q.Q != "" {
 		pattern := "%" + escapeLike(q.Q) + "%"

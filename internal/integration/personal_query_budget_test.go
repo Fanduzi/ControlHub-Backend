@@ -70,7 +70,7 @@ func TestPersonalBudgetHTTP(t *testing.T) {
 	a1, a2, b := issue(aliceSession), issue(aliceSession), issue(bobSession)
 	list := func(token string) model.PersonalTargetPage {
 		t.Helper()
-		r := doBearer(t, router, "GET", fmt.Sprintf("/query-targets?targetId=%d", target), token)
+		r := doBearer(t, router, "GET", fmt.Sprintf("/query-targets?targetId=%d&q=Sandbox", target), token)
 		var page model.PersonalTargetPage
 		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &page) != nil {
 			t.Fatalf("discovery returned HTTP %d", r.Code)
