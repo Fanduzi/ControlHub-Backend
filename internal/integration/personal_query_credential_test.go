@@ -121,4 +121,27 @@ func TestPersonalQueryCredentialOwnershipHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	call(http.MethodPost, queryPath, b.Secret, body, 401)
+	bobSession = mustLogin(t, router, "personal-bob@example.invalid", "secret123")
+	replacement := issue(bob, bobSession)
+	call(http.MethodPost, queryPath, replacement.Secret, body, 200)
+	var after struct {
+		Items []struct {
+			ID               uint64                             `json:"id"`
+			OwnerInvalidated bool                               `json:"ownerInvalidated"`
+			Credentials      []model.MachineCredentialLifecycle `json:"credentials"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(call(http.MethodGet, "/me/machine-principals", bobSession, "", 200), &after); err != nil || len(after.Items) != 2 {
+		t.Fatal("could not list both personal principals after reactivation")
+	}
+	for _, item := range after.Items {
+		old := item.ID == b.Principal.ID
+		wantID := replacement.Credential.ID
+		if old {
+			wantID = b.Credential.ID
+		}
+		if (!old && item.ID != replacement.Principal.ID) || item.OwnerInvalidated != old || len(item.Credentials) != 1 || item.Credentials[0].ID != wantID || item.Credentials[0].RevokedAt != nil {
+			t.Fatalf("reactivated owner's list disagrees with authentication for principal %d", item.ID)
+		}
+	}
 }

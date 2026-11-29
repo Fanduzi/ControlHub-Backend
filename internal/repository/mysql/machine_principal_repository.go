@@ -29,7 +29,11 @@ func (r *MachinePrincipalRepository) ListOwned(ctx context.Context, ownerUserID 
 
 func (r *MachinePrincipalRepository) list(ctx context.Context, ownerUserID *uint64) ([]model.MachinePrincipalListItem, error) {
 	query := `SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.created_at,
-		c.id, c.created_at, c.expires_at, c.last_used_at, c.revoked_at
+		c.id, c.created_at, c.expires_at, c.last_used_at, c.revoked_at,
+		p.owner_user_id IS NOT NULL AND NOT EXISTS (
+			SELECT 1 FROM users u WHERE u.id=p.owner_user_id AND u.is_active=1
+			AND u.authorization_version=p.owner_authorization_version
+		) AS owner_invalidated
 		FROM machine_principals p
 		LEFT JOIN machine_principal_credentials c ON c.machine_principal_id = p.id`
 	args := []any{}
@@ -51,7 +55,7 @@ func (r *MachinePrincipalRepository) list(ctx context.Context, ownerUserID *uint
 		var credentialID sql.Null[uint64]
 		var credentialCreatedAt, expiresAt, lastUsedAt, revokedAt sql.NullTime
 		if err := rows.Scan(&item.ID, &item.Name, &item.CreatedByUserID, &owner, &item.CreatedAt,
-			&credentialID, &credentialCreatedAt, &expiresAt, &lastUsedAt, &revokedAt); err != nil {
+			&credentialID, &credentialCreatedAt, &expiresAt, &lastUsedAt, &revokedAt, &item.OwnerInvalidated); err != nil {
 			return nil, err
 		}
 		if owner.Valid {
