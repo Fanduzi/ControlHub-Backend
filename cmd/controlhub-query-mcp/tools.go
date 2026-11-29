@@ -60,6 +60,17 @@ func controlledHTTPError(status int, reader io.Reader) error {
 	return fmt.Errorf("ControlHub request refused (HTTP %d)", status)
 }
 
+// isRecordedOutcome reports whether err is a code that names a terminal outcome
+// ControlHub recorded, which is the only kind of 5xx that settles an Execute's
+// fate for the client. A gateway or intermediary code is not evidence that the
+// server ever saw the request.
+func isRecordedOutcome(err error) bool {
+	var code controlledCode
+	return errors.As(err, &code) && code == recordedOutcomeCode
+}
+
+const recordedOutcomeCode controlledCode = "query_backend_error"
+
 func (u *upstream) request(ctx context.Context, method, path string, body any, out any, strict bool) error {
 	var r io.Reader
 	if body != nil {
@@ -89,12 +100,13 @@ func (u *upstream) request(ctx context.Context, method, path string, body any, o
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		err := controlledHTTPError(resp.StatusCode, resp.Body)
-		var known controlledCode
 		// A 4xx is a refusal the server itself stated, so it stays a refusal
-		// even under a code this client does not document yet. A 5xx without a
-		// documented code may have been produced after ControlHub accepted the
-		// Execute, so its outcome is genuinely unknown.
-		if method == http.MethodPost && resp.StatusCode >= 500 && !errors.As(err, &known) {
+		// even under a code this client does not document yet. On a 5xx only a
+		// code that names a recorded terminal outcome proves the Execute's fate:
+		// any other 5xx body — including a shaped gateway code such as
+		// gateway_timeout — may have been produced after ControlHub accepted the
+		// Execute, so its outcome stays unknown.
+		if method == http.MethodPost && resp.StatusCode >= 500 && !isRecordedOutcome(err) {
 			return errOutcomeUnconfirmed
 		}
 		return err
