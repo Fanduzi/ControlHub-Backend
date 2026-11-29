@@ -154,6 +154,85 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /me/machine-principals:
+    get:
+      summary: List the caller's own personal AI query tokens
+      operationId: listOwnMachinePrincipals
+      responses:
+        "200":
+          description: Only principals owned by the caller, without secrets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MachinePrincipalListResponse"
+        "401":
+          description: Missing or invalid user Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Issue a personal AI query token owned by the caller
+      description: The owner is the caller. The only grantable scope is governed-select, and the ordinary governed execute route remains the only executable route for it.
+      operationId: createOwnMachinePrincipal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PersonalMachinePrincipalCreateRequest"
+      responses:
+        "201":
+          description: Personal principal and one-time credential secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MachineCredentialIssue"
+        "400":
+          description: Invalid name, non-personal scope, or expiry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid user Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /me/machine-credentials/{credentialId}/revoke:
+    post:
+      summary: Revoke one credential owned by the caller
+      operationId: revokeOwnMachineCredential
+      parameters:
+        - in: path
+          name: credentialId
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "204":
+          description: Credential revoked
+        "400":
+          description: Invalid credential ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid user Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Credential not found or not owned by the caller
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /auth/login:
     post:
       summary: Login with local credentials
@@ -7206,7 +7285,7 @@ components:
     MachinePrincipal:
       type: object
       additionalProperties: false
-      required: [id, name, createdByUserId, createdAt]
+      required: [id, name, createdByUserId, ownerUserId, createdAt]
       properties:
         id:
           type: integer
@@ -7216,6 +7295,11 @@ components:
         createdByUserId:
           type: integer
           format: int64
+        ownerUserId:
+          description: Person who issued and owns a personal token; null for administrator service principals.
+          type: integer
+          format: int64
+          nullable: true
         createdAt:
           type: string
           format: date-time
@@ -7289,6 +7373,21 @@ components:
         expiresAt:
           type: string
           format: date-time
+    PersonalMachinePrincipalCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+        scopes:
+          description: Optional. Omit to default to governed-select; any other scope is refused.
+          type: array
+          minItems: 1
+          maxItems: 1
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/MachineScope"
     MachineCredentialIssue:
       type: object
       additionalProperties: false

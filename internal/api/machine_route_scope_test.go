@@ -19,6 +19,18 @@ type scopeMatrixMachineService struct {
 	calls   int
 }
 
+func (s *scopeMatrixMachineService) ListOwn(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
+	return nil, nil
+}
+
+func (s *scopeMatrixMachineService) CreateOwn(context.Context, service.AuthenticatedUser, model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
+	return model.MachineCredentialIssue{}, nil
+}
+
+func (s *scopeMatrixMachineService) RevokeOwn(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
 func (s *scopeMatrixMachineService) Authenticate(_ context.Context, _ string, required model.MachineScope) (model.MachinePrincipalIdentity, error) {
 	s.calls++
 	if s.err != nil {

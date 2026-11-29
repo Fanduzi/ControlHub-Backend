@@ -42,9 +42,12 @@ type MachineCredentialAuthentication struct {
 
 type MachinePrincipalRepository interface {
 	List(context.Context) ([]model.MachinePrincipalListItem, error)
+	ListOwned(context.Context, uint64) ([]model.MachinePrincipalListItem, error)
 	Create(context.Context, uint64, string, MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error)
+	CreateOwned(context.Context, uint64, string, MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error)
 	Rotate(context.Context, uint64, uint64, MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error)
 	Revoke(context.Context, uint64, uint64, time.Time) error
+	RevokeOwned(context.Context, uint64, uint64, time.Time) error
 	FindCredential(context.Context, string) (MachineCredentialAuthentication, error)
 	MarkUsed(context.Context, uint64, time.Time) error
 }
@@ -54,6 +57,67 @@ func (s *MachinePrincipalService) List(ctx context.Context, actor AuthenticatedU
 		return nil, err
 	}
 	return s.repo.List(ctx)
+}
+
+// ListOwn returns only the personal tokens this user issued.
+func (s *MachinePrincipalService) ListOwn(ctx context.Context, actor AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
+	if actor.ID == 0 {
+		return nil, ErrMachinePrincipalForbidden
+	}
+	return s.repo.ListOwned(ctx, actor.ID)
+}
+
+// CreateOwn issues a token owned by the calling person. It can only carry the
+// governed-select scope: a personal AI client may read through the same
+// governed path a human uses, never administrate.
+func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor AuthenticatedUser, req model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
+	if actor.ID == 0 {
+		return model.MachineCredentialIssue{}, ErrMachinePrincipalForbidden
+	}
+	scopes := req.Scopes
+	if len(scopes) == 0 {
+		scopes = []model.MachineScope{model.MachineScopeGovernedSelect}
+	}
+	if len(scopes) != 1 || scopes[0] != model.MachineScopeGovernedSelect {
+		return model.MachineCredentialIssue{}, fmt.Errorf("%w: a personal token can only carry the %s scope", ErrMachinePrincipalValidation, model.MachineScopeGovernedSelect)
+	}
+	name, err := normalizeMachinePrincipalName(req.Name)
+	if err != nil {
+		return model.MachineCredentialIssue{}, err
+	}
+	now := s.now().UTC()
+	expiresAt, err := model.ResolveMachineCredentialExpiry(now, req.ExpiresAt)
+	if err != nil {
+		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
+	}
+	material, err := generateMachineCredential()
+	if err != nil {
+		return model.MachineCredentialIssue{}, err
+	}
+	principal, credential, err := s.repo.CreateOwned(ctx, actor.ID, name, MachineCredentialInsert{
+		LookupID: material.LookupID, SecretHash: material.Hash, Scopes: scopes,
+		ExpiresAt: expiresAt, CreatedAt: now,
+	})
+	if err != nil {
+		return model.MachineCredentialIssue{}, err
+	}
+	return model.MachineCredentialIssue{Principal: principal, Credential: credential, Secret: material.Token}, nil
+}
+
+// RevokeOwn revokes a credential only when the caller owns its principal.
+// A foreign credential resolves to not-found so the caller cannot probe ids.
+func (s *MachinePrincipalService) RevokeOwn(ctx context.Context, actor AuthenticatedUser, credentialID uint64) error {
+	if actor.ID == 0 {
+		return ErrMachinePrincipalForbidden
+	}
+	if credentialID == 0 {
+		return fmt.Errorf("%w: credential id must be positive", ErrMachinePrincipalValidation)
+	}
+	if err := s.repo.RevokeOwned(ctx, actor.ID, credentialID, s.now().UTC()); errors.Is(err, sql.ErrNoRows) {
+		return ErrMachineCredentialNotFound
+	} else {
+		return err
+	}
 }
 
 func (s *MachinePrincipalService) Rotate(ctx context.Context, actor AuthenticatedUser, oldCredentialID uint64, req model.MachineCredentialRotateRequest) (model.MachineCredentialIssue, error) {

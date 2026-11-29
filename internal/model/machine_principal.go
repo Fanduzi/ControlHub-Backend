@@ -32,10 +32,13 @@ var machineScopes = []MachineScope{
 }
 
 type MachinePrincipal struct {
-	ID              uint64    `json:"id"`
-	Name            string    `json:"name"`
-	CreatedByUserID uint64    `json:"createdByUserId"`
-	CreatedAt       time.Time `json:"createdAt"`
+	ID              uint64 `json:"id"`
+	Name            string `json:"name"`
+	CreatedByUserID uint64 `json:"createdByUserId"`
+	// OwnerUserID marks a token issued by a person for their own AI client.
+	// Administrator service principals leave it nil.
+	OwnerUserID *uint64   `json:"ownerUserId,omitempty"`
+	CreatedAt   time.Time `json:"createdAt"`
 }
 
 // MachinePrincipalListItem is the administrator list projection. It exposes
@@ -44,6 +47,7 @@ type MachinePrincipalListItem struct {
 	ID              uint64                       `json:"id"`
 	Name            string                       `json:"name"`
 	CreatedByUserID uint64                       `json:"createdByUserId"`
+	OwnerUserID     *uint64                      `json:"ownerUserId,omitempty"`
 	CreatedAt       time.Time                    `json:"createdAt"`
 	Credentials     []MachineCredentialLifecycle `json:"credentials"`
 }

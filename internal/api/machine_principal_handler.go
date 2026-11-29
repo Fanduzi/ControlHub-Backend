@@ -13,9 +13,12 @@ import (
 
 type machinePrincipalAPI interface {
 	List(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error)
+	ListOwn(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error)
 	Create(context.Context, service.AuthenticatedUser, model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error)
+	CreateOwn(context.Context, service.AuthenticatedUser, model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error)
 	Rotate(context.Context, service.AuthenticatedUser, uint64, model.MachineCredentialRotateRequest) (model.MachineCredentialIssue, error)
 	Revoke(context.Context, service.AuthenticatedUser, uint64) error
+	RevokeOwn(context.Context, service.AuthenticatedUser, uint64) error
 }
 
 func handleListMachinePrincipals(svc machinePrincipalAPI) http.HandlerFunc {
@@ -80,6 +83,65 @@ func handleRotateMachineCredential(svc machinePrincipalAPI) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusCreated, issue)
+	}
+}
+
+func handleListOwnMachinePrincipals(svc machinePrincipalAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		items, err := svc.ListOwn(r.Context(), actor)
+		if err != nil {
+			writeMachinePrincipalError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Items []model.MachinePrincipalListItem `json:"items"`
+		}{items})
+	}
+}
+
+func handleCreateOwnMachinePrincipal(svc machinePrincipalAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		var req model.MachinePrincipalCreateRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "invalid request payload")
+			return
+		}
+		issue, err := svc.CreateOwn(r.Context(), actor, req)
+		if err != nil {
+			writeMachinePrincipalError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, issue)
+	}
+}
+
+func handleRevokeOwnMachineCredential(svc machinePrincipalAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		id, err := parseUint64IDParam(chi.URLParam(r, "credentialId"), "credential id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		if err := svc.RevokeOwn(r.Context(), actor, id); err != nil {
+			writeMachinePrincipalError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
