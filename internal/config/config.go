@@ -17,10 +17,11 @@ type Config struct {
 	JWTSecret   string
 	// PGHTTPEntries is the production PostgreSQL HTTP release gate: true only
 	// when CONTROLHUB_PG_HTTP_ENTRIES is exactly "on" at process start.
-	PGHTTPEntries      bool
-	CHPreviewDir       string
-	RedisWorksheetPath string
-	MongoWorksheetPath string
+	PersonalQueryTokens bool
+	PGHTTPEntries       bool
+	CHPreviewDir        string
+	RedisWorksheetPath  string
+	MongoWorksheetPath  string
 }
 
 func LoadDotEnv(filenames ...string) error {
@@ -60,6 +61,13 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	personal := os.Getenv("CONTROLHUB_PERSONAL_QUERY_TOKENS")
+	if personal != "" && personal != "off" && personal != "on" {
+		return Config{}, errors.New("CONTROLHUB_PERSONAL_QUERY_TOKENS must be on or off")
+	}
+	if personal == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
+		return Config{}, errors.New("personal queries require CONTROLHUB_ENVIRONMENT=nonproduction")
+	}
 	previewDir := os.Getenv("CONTROLHUB_CH_PREVIEW_DIR")
 	if previewDir != "" && !filepath.IsAbs(previewDir) {
 		return Config{}, errors.New("CONTROLHUB_CH_PREVIEW_DIR must be absolute")
@@ -86,13 +94,14 @@ func Load() (Config, error) {
 		}
 	}
 	return Config{
-		RedisWorksheetPath: redisPath,
-		MongoWorksheetPath: mongoPath,
-		CHPreviewDir:       previewDir,
-		Port:               port,
-		DatabaseDSN:        os.Getenv("DATABASE_DSN"),
-		JWTSecret:          os.Getenv("JWT_SECRET"),
-		PGHTTPEntries:      pgHTTPEntries,
+		RedisWorksheetPath:  redisPath,
+		MongoWorksheetPath:  mongoPath,
+		CHPreviewDir:        previewDir,
+		Port:                port,
+		DatabaseDSN:         os.Getenv("DATABASE_DSN"),
+		JWTSecret:           os.Getenv("JWT_SECRET"),
+		PersonalQueryTokens: personal == "on",
+		PGHTTPEntries:       pgHTTPEntries,
 	}, nil
 }
 

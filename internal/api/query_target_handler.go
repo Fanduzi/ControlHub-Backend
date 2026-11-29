@@ -18,6 +18,15 @@ func handleListQueryTargets(queryTargetService *service.QueryTargetService, prev
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
+		if machine, ok := machinePrincipalFromContext(r.Context()); ok && machine.PersonalOwnerID != 0 {
+			page, err := queryTargetService.ListPersonal(r.Context(), query)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "internal_error", "query target discovery unavailable")
+				return
+			}
+			writeJSON(w, http.StatusOK, page)
+			return
+		}
 		items, pageInfo, err := queryTargetService.List(r.Context(), query)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")

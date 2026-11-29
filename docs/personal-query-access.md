@@ -1,0 +1,11 @@
+# Personal governed SQL access
+
+In a non-production installation apply migrations through 00034, then start ControlHub with `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_PERSONAL_QUERY_TOKENS=on`. The default is off. Operators can still list and revoke credentials while personal issuance and authentication are disabled. The existing PostgreSQL HTTP gate is independent. Personal clients can discover resolver-verified MySQL, TiDB and enabled PostgreSQL connections in `dev` and `staging`. The backend validates the target again at execution. Personal discovery returns resource ID, display name, engine, eligible PostgreSQL database/schema choices and an optional next page.
+
+## Budget and delivery
+
+The initial server policy is 30 admitted calls and 1,000 rows per UTC epoch minute per **owner**, shared across credentials and HTTP/MCP clients. These are versioned server defaults wired in `internal/serverboot/serverboot.go`. Change them in a reviewed release and rerun the concurrency and boundary tests. Engine-specific timeouts and row caps still apply. The owner identity comes from credential authentication.
+
+Before a query reaches the target, the metadata database reserves the effective `maxRows`. A reservation larger than the remaining budget is rejected with `429 query_rate_limited`, even if the statement might return fewer rows. An admitted call consumes one request, including a subsequent SQL or disclosure refusal. On settlement only rows authorized for delivery remain charged. The server refuses pages with non-copyable, truncated or incomplete cell disclosure. Across a minute boundary the server checks the delivery minute's row budget again. A failed settlement never releases data; abandoned reservations conservatively consume their window. Restarting an application does not reset database accounting. Only recent reservations per active owner are kept, separate from durable execution history and audit.
+
+Quiesce personal issuance, rotation and traffic before rolling back migration 00034. Down revokes personal credentials before removing accounting. Administrator service principals retain their existing contract. No production enablement is part of this release.

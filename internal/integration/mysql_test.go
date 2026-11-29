@@ -145,8 +145,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 33 {
-		t.Fatalf("migration version = %d, want 33", maxVersion)
+	if maxVersion != 34 {
+		t.Fatalf("migration version = %d, want 34", maxVersion)
 	}
 
 	expectedTables := []string{

@@ -368,7 +368,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/QueryTargetListResponse"
+                oneOf:
+                  - $ref: "#/components/schemas/QueryTargetListResponse"
+                  - $ref: "#/components/schemas/PersonalTargetPage"
               example:
                 items:
                   - resourceId: 22
@@ -5270,6 +5272,32 @@ components:
           properties:
             preview:
               $ref: "#/components/schemas/IngestionPreview"
+    PersonalTargetPage:
+      type: object
+      additionalProperties: false
+      description: Personal query credentials receive a bounded page of eligible non-production SQL targets. Follow nextPage explicitly; unavailable targets and connections are omitted.
+      required: [items]
+      properties:
+        nextPage: { type: integer, minimum: 2 }
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [resourceId, displayName, engine]
+            properties:
+              resourceId: { type: integer, format: int64 }
+              displayName: { type: string }
+              engine: { type: string, enum: [mysql, tidb, postgresql] }
+              connections:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [database, defaultSchema]
+                  properties:
+                    database: { type: string }
+                    defaultSchema: { type: string }
     QueryTargetListResponse:
       type: object
       required: [items, pageInfo]

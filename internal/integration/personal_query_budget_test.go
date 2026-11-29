@@ -1,0 +1,233 @@
+//go:build integration
+
+package integration
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"testing"
+
+	"github.com/fan/controlhub/internal/api"
+	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/repository/mysql"
+	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
+	driver "github.com/go-sql-driver/mysql"
+)
+
+// Use a DB-session clock only on the isolated metadata pool so tests exercise
+// real window boundaries without timing assumptions on a busy CI runner.
+func personalBudgetPool(t *testing.T, epoch int64) *sql.DB {
+	t.Helper()
+	cfg, err := driver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatal("fixture DSN unavailable")
+	}
+	if cfg.Params == nil {
+		cfg.Params = make(map[string]string)
+	}
+	cfg.Params["timestamp"] = fmt.Sprint(epoch)
+	connector, err := driver.NewConnector(cfg)
+	if err != nil {
+		t.Fatal("fixture connector unavailable")
+	}
+	pool := sql.OpenDB(connector)
+	t.Cleanup(func() { pool.Close() })
+	return pool
+}
+
+func TestPersonalBudgetHTTP(t *testing.T) {
+	_, target, db := setupQuerySandboxTarget(t)
+	const epoch int64 = 1800000010
+	build := func() http.Handler {
+		deps, parts := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, PersonalQueryTokens: true})
+		parts.QueryExecutionService.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(personalBudgetPool(t, epoch), 4, 6))
+		return api.NewRouter(deps)
+	}
+	router := build()
+	actor := func(email string) (uint64, string) {
+		t.Helper()
+		id := insertAuthzTestUser(t, db, email, "editor")
+		t.Cleanup(func() { deleteAuthzTestUser(t, db, id) })
+		return id, mustLogin(t, router, email, "secret123")
+	}
+	alice, aliceSession := actor("quota-alice@example.invalid")
+	_, bobSession := actor("quota-bob@example.invalid")
+	issue := func(session string) model.MachineCredentialIssue {
+		t.Helper()
+		r := doBearerWithBody(t, router, "POST", "/me/machine-principals", session, `{"name":"budget fixture client"}`)
+		var issued model.MachineCredentialIssue
+		if r.Code != 201 || json.Unmarshal(r.Body.Bytes(), &issued) != nil || issued.Secret == "" {
+			t.Fatalf("issue returned HTTP %d", r.Code)
+		}
+		return issued
+	}
+	a1, a2, b := issue(aliceSession), issue(aliceSession), issue(bobSession)
+	list := func(token string) model.PersonalTargetPage {
+		t.Helper()
+		r := doBearer(t, router, "GET", fmt.Sprintf("/query-targets?targetId=%d", target), token)
+		var page model.PersonalTargetPage
+		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &page) != nil {
+			t.Fatalf("discovery returned HTTP %d", r.Code)
+		}
+		return page
+	}
+	if page := list(a1.Secret); len(page.Items) != 1 || page.Items[0].ResourceID != target || page.Items[0].Engine != "mysql" {
+		t.Fatal("eligible target not discoverable")
+	}
+	exec := func(token, stmt string, cap int, want int) int {
+		t.Helper()
+		data, err := json.Marshal(model.QueryExecuteRequest{Statement: stmt, MaxRows: cap})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := doBearerWithBody(t, router, "POST", fmt.Sprintf("/query-targets/%d/execute", target), token, string(data))
+		if r.Code != want {
+			t.Fatalf("query status %d, want %d", r.Code, want)
+		}
+		if want != 200 {
+			var refused map[string]json.RawMessage
+			if json.Unmarshal(r.Body.Bytes(), &refused) != nil || refused["rows"] != nil {
+				t.Fatal("invalid refusal")
+			}
+			return 0
+		}
+		var out model.QueryExecuteResponse
+		if json.Unmarshal(r.Body.Bytes(), &out) != nil || out.RowCount != len(out.Rows) {
+			t.Fatal("invalid result")
+		}
+		return out.RowCount
+	}
+	const one = `select id from qe_sandbox_fixtures where id=1`
+	const two = `select id from qe_sandbox_fixtures where id<=2 order by id`
+	if exec(a1.Secret, one, 5, 200) != 1 || exec(a2.Secret, two, 5, 200) != 2 {
+		t.Fatal("wrong returned row counts")
+	}
+	// Three rows remain. An over-large reservation is denied before execution.
+	exec(a1.Secret, one, 4, 429)
+	if exec(a2.Secret, one, 3, 200) != 1 {
+		t.Fatal("exact available row reservation should settle to one row")
+	}
+	exec(a1.Secret, "update qe_sandbox_fixtures set id=id", 1, 400)
+	// Four admitted calls, including the rejected SQL. A fresh application
+	// instance and a newly issued third token still see the same owner charge.
+	router = build()
+	a3 := issue(aliceSession)
+	exec(a3.Secret, one, 1, 429)
+	if exec(b.Secret, two, 5, 200) != 2 {
+		t.Fatal("another owner lost their own budget")
+	}
+	var used, rows int
+	if err := db.QueryRow(`SELECT COUNT(*),SUM(charged_rows) FROM personal_query_reservations WHERE owner_user_id=? AND settled`, alice).Scan(&used, &rows); err != nil || used != 4 || rows != 4 {
+		t.Fatalf("owner accounting calls=%d rows=%d err=%v", used, rows, err)
+	}
+	var refused int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM query_executions WHERE target_resource_id=? AND status='rejected' AND error_code='query_rate_limited' AND actor_machine_principal_id IN (?,?,?)`, target, a1.Principal.ID, a2.Principal.ID, a3.Principal.ID).Scan(&refused); err != nil || refused != 2 {
+		t.Fatalf("budget refusal evidence count=%d err=%v", refused, err)
+	}
+	// A production target stays closed even when ordinary credential policy
+	// would allow every environment. Moving the disposable target back restores it.
+	mustExec(t, db, `UPDATE query_target_credentials SET environment_policy='all_environments' WHERE resource_id=?`, target)
+	mustExec(t, db, `UPDATE resources SET environment_id=(SELECT id FROM environments WHERE slug='prod') WHERE id=?`, target)
+	if len(list(b.Secret).Items) != 0 {
+		t.Fatal("ineligible target in discovery")
+	}
+	exec(b.Secret, one, 1, 403)
+	mustExec(t, db, `UPDATE resources SET environment_id=(SELECT id FROM environments WHERE slug='staging') WHERE id=?`, target)
+	if len(list(b.Secret).Items) != 1 {
+		t.Fatal("eligible target missing")
+	}
+	var successes int
+	countSuccess := func() int {
+		t.Helper()
+		if err := db.QueryRow(`SELECT COUNT(*) FROM query_executions WHERE target_resource_id=? AND actor_machine_principal_id=? AND status='success'`, target, b.Principal.ID).Scan(&successes); err != nil {
+			t.Fatal(err)
+		}
+		return successes
+	}
+	// A failed admission never reaches execution. If settlement fails after a
+	// real execution, its history stays truthful but no rows leave the API.
+	before := countSuccess()
+	mustExec(t, db, `CREATE TRIGGER quota_deny_reservation BEFORE INSERT ON personal_query_reservations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture admission unavailable'`)
+	t.Cleanup(func() { db.Exec(`DROP TRIGGER IF EXISTS quota_deny_reservation`) })
+	exec(b.Secret, one, 1, 502)
+	if countSuccess() != before {
+		t.Fatal("target executed despite failed admission")
+	}
+	mustExec(t, db, `DROP TRIGGER quota_deny_reservation`)
+	mustExec(t, db, `CREATE TRIGGER quota_deny_settlement BEFORE UPDATE ON personal_query_reservations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture settlement unavailable'`)
+	t.Cleanup(func() { db.Exec(`DROP TRIGGER IF EXISTS quota_deny_settlement`) })
+	exec(b.Secret, one, 1, 502)
+	if countSuccess() != before+1 {
+		t.Fatal("missing actual execution evidence after failed settlement")
+	}
+}
+
+func TestPersonalBudgetConcurrentReservationsAndWindowBoundary(t *testing.T) {
+	db := setupTestDB(t)
+	owner := insertAuthzTestUser(t, db, "quota-concurrent@example.invalid", "editor")
+	t.Cleanup(func() { deleteAuthzTestUser(t, db, owner) })
+	const epoch int64 = 1800000010
+	current := mysql.NewPersonalQueryBudget(personalBudgetPool(t, epoch), 6, 6)
+	next := mysql.NewPersonalQueryBudget(personalBudgetPool(t, epoch+60), 6, 6)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	grants := make(chan uint64, 12)
+	rejected := make(chan error, 12)
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			id, err := current.Reserve(t.Context(), owner, 1)
+			if err != nil {
+				rejected <- err
+			} else {
+				grants <- id
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(grants)
+	close(rejected)
+	if len(grants) != 6 || len(rejected) != 6 {
+		t.Fatalf("grants=%d denials=%d", len(grants), len(rejected))
+	}
+	for err := range rejected {
+		if !errors.Is(err, service.ErrQueryRateLimited) {
+			t.Fatalf("unexpected denial: %v", err)
+		}
+	}
+	// One slot is occupied in the new delivery window. Only five old
+	// reservations may release rows there, regardless of application restart.
+	id, err := next.Reserve(t.Context(), owner, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = next.Settle(t.Context(), owner, id, 1); err != nil {
+		t.Fatal(err)
+	}
+	delivered, blocked := 0, 0
+	for id := range grants {
+		switch err := next.Settle(t.Context(), owner, id, 1); {
+		case err == nil:
+			delivered++
+		case errors.Is(err, service.ErrQueryRateLimited):
+			blocked++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if delivered != 5 || blocked != 1 {
+		t.Fatalf("late delivery=%d blocked=%d", delivered, blocked)
+	}
+	if err = next.Settle(t.Context(), owner, id, 0); err == nil {
+		t.Fatal("duplicate settlement accepted")
+	}
+}
