@@ -47,7 +47,7 @@ func controlledHTTPError(status int, reader io.Reader) error {
 	}
 	if json.NewDecoder(io.LimitReader(reader, 4096)).Decode(&e) == nil {
 		switch e.Code {
-		case "query_rate_limited", "query_not_allowed", "query_result_disclosure_blocked", "query_target_not_found", "machine_scope_denied", "machine_credential_invalid", "machine_credential_expired", "machine_credential_revoked", "validation_failed", "query_timeout", "query_page_out_of_range", "result_contract_upgrade_required", "query_backend_error", "execution_already_exists", "client_execution_id_conflict", "query_index_required", "query_workspace_conflict":
+		case "query_rate_limited", "query_not_allowed", "query_result_disclosure_blocked", "query_target_not_found", "machine_scope_denied", "machine_credential_invalid", "machine_credential_expired", "machine_credential_revoked", "validation_failed", "query_timeout", "page_out_of_range", "result_contract_upgrade_required", "query_backend_error", "execution_already_exists", "client_execution_id_conflict", "query_index_required", "query_workspace_conflict", "query_connection_not_found", "query_connection_disabled", "dsn_binding_mismatch", "schema_not_found", "query_schema_not_usable", "query_schema_connection_not_found", "query_reference_not_witnessable", "query_dependency_not_approved", "query_binding_mismatch", "query_object_not_found", "unsupported_limit_offset_form":
 			return controlledCode(e.Code)
 		}
 	}
