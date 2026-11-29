@@ -1,0 +1,110 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// TestMCPPostgresPageAndGatewayTimeout pins the two signals a client needs to
+// tell "this is the whole answer" from "there is more" and from "the Execute
+// may or may not have run". A page that reports hasNextPage but not truncated
+// would look complete, and a 504 reported as a refusal would invite a retry
+// that duplicates a query that already ran.
+func TestMCPPostgresPageAndGatewayTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		gateway, next, limit bool
+	}{
+		{name: "more pages", next: true},
+		{name: "complete page"},
+		{name: "row budget reached", limit: true},
+		{name: "gateway timeout", gateway: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"postgresql","connections":[{"database":"orders","defaultSchema":"app"}]}]}`))
+					return
+				}
+				posts.Add(1)
+				if tc.gateway {
+					w.WriteHeader(http.StatusGatewayTimeout)
+					w.Write([]byte("gateway timeout"))
+					return
+				}
+				rows, flags := make([][]int, 50), make([][]bool, 50)
+				for i := range rows {
+					rows[i], flags[i] = []int{i + 1}, []bool{false}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"executionId": 91, "targetResourceId": 7, "engine": "postgresql", "status": "success",
+					"columns": []map[string]any{{"name": "id", "displayMode": "raw_copy_allowed", "copyAllowed": true}},
+					"rows":    rows, "rowCount": 50, "truncated": tc.limit, "cellTruncated": flags,
+					"context":    map[string]string{"database": "orders", "schema": "app"},
+					"pagination": map[string]any{"page": 1, "pageSize": 50, "hasNextPage": tc.next, "hasPreviousPage": false},
+				})
+			}))
+			defer fixture.Close()
+			up, err := newUpstream(fixture.URL, "chmp_protocol_fixture", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverPipe, clientPipe := mcp.NewInMemoryTransports()
+			server, err := newServer(up).Connect(t.Context(), serverPipe, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			client, err := mcp.NewClient(&mcp.Implementation{Name: "acceptance", Version: "1"}, nil).Connect(t.Context(), clientPipe, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			result, err := client.CallTool(t.Context(), &mcp.CallToolParams{
+				Name:      "run_readonly_query",
+				Arguments: map[string]any{"targetId": 7, "database": "orders", "statement": "SELECT id FROM app.orders", "maxRows": 100},
+			})
+			if err != nil || result == nil {
+				t.Fatalf("tool call failed: %v", err)
+			}
+			var text strings.Builder
+			for _, c := range result.Content {
+				if body, ok := c.(*mcp.TextContent); ok {
+					text.WriteString(body.Text)
+				}
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("Execute submitted %d times, want exactly once", posts.Load())
+			}
+			if tc.gateway {
+				if !result.IsError || !strings.Contains(text.String(), "outcome unconfirmed") || strings.Contains(text.String(), "refused") {
+					t.Fatalf("gateway timeout must report an unknown outcome, got %q", text.String())
+				}
+				return
+			}
+			var page struct {
+				Rows       [][]int `json:"rows"`
+				Truncated  *bool   `json:"truncated"`
+				Pagination *struct {
+					HasNextPage *bool `json:"hasNextPage"`
+				} `json:"pagination"`
+			}
+			if result.IsError || json.Unmarshal([]byte(text.String()), &page) != nil {
+				t.Fatalf("unexpected answer %q", text.String())
+			}
+			if len(page.Rows) != 50 || page.Truncated == nil || page.Pagination == nil || page.Pagination.HasNextPage == nil {
+				t.Fatalf("completeness signals missing from %q", text.String())
+			}
+			if *page.Pagination.HasNextPage != tc.next || *page.Truncated != (tc.next || tc.limit) {
+				t.Fatalf("truncated=%v hasNextPage=%v for next=%v limit=%v", *page.Truncated, *page.Pagination.HasNextPage, tc.next, tc.limit)
+			}
+		})
+	}
+}
