@@ -46,6 +46,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	// Fresh-actor query surfaces use handler-level stubs: the boundary under
 	// test is authorization, not SQL execution. The stubs return 2xx whenever
 	// the actor passes the freshness gate.
+	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
 	router := NewRouter(deps)
@@ -242,6 +243,9 @@ func assertBoundary2xx(t *testing.T, op operatoraccess.Operation, got int, body 
 // Anonymous requests are rejected by the middleware before body handling, so
 // the same body is used there for realistic request shapes.
 func boundaryBody(op operatoraccess.Operation) string {
+	if op.Method == "POST" && op.Path == "/me/machine-principals" {
+		return `{"name":"boundary client"}`
+	}
 	switch op.Method + " " + op.Path {
 	case "POST /resources":
 		return `{"resourceType":"database_instance","resourceSubtype":"mysql","name":"operator-boundary-resource","displayName":"Operator Boundary Resource","environmentId":1,"ownerId":2,"lifecycleStatus":"running","healthStatus":"healthy","source":"manual","labels":{},"profile":{"engine":"mysql","host":"boundary.internal","port":3306}}`

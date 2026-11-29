@@ -67,6 +67,11 @@ func All() []Operation {
 		{AuthenticatedRead, "GET", "/lifecycle-statuses", "/lifecycle-statuses"},
 		{AuthenticatedRead, "GET", "/health-statuses", "/health-statuses"},
 		{AuthenticatedRead, "GET", "/resource-subtypes", "/resource-subtypes?resourceType=host"},
+		// Personal query credentials require a current human session. Issuance
+		// additionally requires the construction-time capability.
+		{AuthenticatedRead, "GET", "/me/machine-principals", "/me/machine-principals"},
+		{FreshAnyRole, "POST", "/me/machine-principals", "/me/machine-principals"},
+		{FreshAnyRole, "POST", "/me/machine-credentials/{credentialId}/revoke", "/me/machine-credentials/1/revoke"},
 		// Query-targets list.
 		{AuthenticatedRead, "GET", "/query-targets", "/query-targets"},
 		// Router-admin inventory mutations.

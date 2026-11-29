@@ -32,10 +32,16 @@ var machineScopes = []MachineScope{
 }
 
 type MachinePrincipal struct {
-	ID              uint64    `json:"id"`
-	Name            string    `json:"name"`
-	CreatedByUserID uint64    `json:"createdByUserId"`
-	CreatedAt       time.Time `json:"createdAt"`
+	ID              uint64 `json:"id"`
+	Name            string `json:"name"`
+	CreatedByUserID uint64 `json:"createdByUserId"`
+	// OwnerUserID marks a token issued by a person for their own AI client.
+	// Administrator service principals leave it nil.
+	OwnerUserID *uint64 `json:"ownerUserId,omitempty"`
+	// OwnerAuthorizationVersion is internal lifecycle evidence: a personal
+	// token dies when its owner's authorization_version moves on.
+	OwnerAuthorizationVersion *uint64   `json:"-"`
+	CreatedAt                 time.Time `json:"createdAt"`
 }
 
 // MachinePrincipalListItem is the administrator list projection. It exposes
@@ -44,6 +50,7 @@ type MachinePrincipalListItem struct {
 	ID              uint64                       `json:"id"`
 	Name            string                       `json:"name"`
 	CreatedByUserID uint64                       `json:"createdByUserId"`
+	OwnerUserID     *uint64                      `json:"ownerUserId,omitempty"`
 	CreatedAt       time.Time                    `json:"createdAt"`
 	Credentials     []MachineCredentialLifecycle `json:"credentials"`
 }
@@ -72,6 +79,23 @@ type MachinePrincipalCreateRequest struct {
 	Name      string         `json:"name"`
 	Scopes    []MachineScope `json:"scopes"`
 	ExpiresAt *time.Time     `json:"expiresAt,omitempty"`
+}
+
+type PersonalMachinePrincipalCreateRequest struct {
+	Name         string         `json:"name"`
+	Scopes       []MachineScope `json:"scopes,omitempty"`
+	ExpiresAt    *time.Time     `json:"expiresAt,omitempty"`
+	LifetimeDays *int           `json:"lifetimeDays,omitempty"`
+}
+
+func (r PersonalMachinePrincipalCreateRequest) Expiry(now time.Time) (time.Time, error) {
+	if r.LifetimeDays == nil {
+		return ResolveMachineCredentialExpiry(now, r.ExpiresAt)
+	}
+	if r.ExpiresAt != nil || *r.LifetimeDays < 1 || *r.LifetimeDays > int(MaxMachineCredentialLifetime/(24*time.Hour)) {
+		return time.Time{}, fmt.Errorf("specify either expiresAt or a lifetime of 1–90 days")
+	}
+	return now.UTC().Add(time.Duration(*r.LifetimeDays) * 24 * time.Hour), nil
 }
 
 type MachineCredentialRotateRequest struct {
