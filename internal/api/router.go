@@ -127,6 +127,15 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		router.With(requireUser).Put("/inventory/views/{viewId}", handleUpdateNamedInventoryView(deps.NamedInventoryViewService))
 		router.With(requireUser).Delete("/inventory/views/{viewId}", handleDeleteNamedInventoryView(deps.NamedInventoryViewService))
 	}
+
+	// Personal AI tokens: any authenticated person may issue or revoke their
+	// own governed-select credential. Administration of shared principals
+	// stays under /admin.
+	if deps.MachinePrincipalService != nil {
+		router.With(requireUser).Get("/me/machine-principals", handleListOwnMachinePrincipals(deps.MachinePrincipalService))
+		router.With(requireUser).Post("/me/machine-principals", handleCreateOwnMachinePrincipal(deps.MachinePrincipalService))
+		router.With(requireUser).Post("/me/machine-credentials/{credentialId}/revoke", handleRevokeOwnMachineCredential(deps.MachinePrincipalService))
+	}
 	router.Group(func(r chi.Router) {
 		r.Use(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeAuditRead, requireAdmin))
 		r.Get("/resources/{id}/audit-events", handleListResourceAuditEvents(deps.AuditService))

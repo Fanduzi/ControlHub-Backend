@@ -237,12 +237,34 @@ type fakeMachinePrincipalRepository struct {
 	rotated     MachineCredentialInsert
 	rotateErr   error
 	revokeCalls int
+	ownCreates  []uint64
+	ownRevokes  []uint64
 	credentials map[string]MachineCredentialAuthentication
 	used        []uint64
 }
 
 func (f *fakeMachinePrincipalRepository) List(context.Context) ([]model.MachinePrincipalListItem, error) {
 	return f.list, nil
+}
+
+func (f *fakeMachinePrincipalRepository) ListOwned(_ context.Context, ownerUserID uint64) ([]model.MachinePrincipalListItem, error) {
+	return f.list, nil
+}
+
+func (f *fakeMachinePrincipalRepository) CreateOwned(_ context.Context, ownerUserID uint64, name string, credential MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	f.ownCreates = append(f.ownCreates, ownerUserID)
+	f.created = credential
+	principal := model.MachinePrincipal{ID: 11, Name: name, CreatedByUserID: ownerUserID, OwnerUserID: &ownerUserID, CreatedAt: credential.CreatedAt}
+	stored := model.MachineCredential{ID: 21, MachinePrincipalID: 11, LookupID: credential.LookupID, Scopes: credential.Scopes, ExpiresAt: credential.ExpiresAt, CreatedAt: credential.CreatedAt}
+	return principal, stored, nil
+}
+
+func (f *fakeMachinePrincipalRepository) RevokeOwned(_ context.Context, ownerUserID, credentialID uint64, _ time.Time) error {
+	f.ownRevokes = append(f.ownRevokes, credentialID)
+	if credentialID != 21 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (f *fakeMachinePrincipalRepository) Create(_ context.Context, actorID uint64, name string, credential MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
@@ -302,4 +324,59 @@ func (f *fakeMachinePrincipalRepository) store(principal model.MachinePrincipal,
 		f.credentials = make(map[string]MachineCredentialAuthentication)
 	}
 	f.credentials[credential.LookupID] = MachineCredentialAuthentication{Principal: principal, Credential: credential, SecretHash: hash}
+}
+
+func TestPersonalTokenIsOwnedByItsIssuerAndLimitedToGovernedSelect(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMachinePrincipalRepository{}
+	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
+	editor := AuthenticatedUser{ID: 41, Role: "editor"}
+
+	issue, err := svc.CreateOwn(t.Context(), editor, model.MachinePrincipalCreateRequest{Name: "my laptop agent"})
+	if err != nil {
+		t.Fatalf("CreateOwn: %v", err)
+	}
+	if issue.Principal.OwnerUserID == nil || *issue.Principal.OwnerUserID != 41 || issue.Principal.CreatedByUserID != 41 {
+		t.Fatalf("owner attribution = %#v", issue.Principal)
+	}
+	if len(repo.created.Scopes) != 1 || repo.created.Scopes[0] != model.MachineScopeGovernedSelect {
+		t.Fatalf("personal scopes = %v", repo.created.Scopes)
+	}
+	if got := repo.created.ExpiresAt; got.Sub(now) != model.DefaultMachineCredentialLifetime {
+		t.Fatalf("default lifetime = %v", got.Sub(now))
+	}
+
+	for _, scopes := range [][]model.MachineScope{
+		{model.MachineScopeAuditRead},
+		{model.MachineScopeGovernedSelect, model.MachineScopeInventoryRead},
+	} {
+		if _, err := svc.CreateOwn(t.Context(), editor, model.MachinePrincipalCreateRequest{Name: "sneaky", Scopes: scopes}); !errors.Is(err, ErrMachinePrincipalValidation) {
+			t.Fatalf("CreateOwn(%v) err = %v, want validation", scopes, err)
+		}
+	}
+	if len(repo.ownCreates) != 1 {
+		t.Fatalf("rejected scopes still created principals: %v", repo.ownCreates)
+	}
+	if _, err := svc.CreateOwn(t.Context(), AuthenticatedUser{}, model.MachinePrincipalCreateRequest{Name: "anon"}); !errors.Is(err, ErrMachinePrincipalForbidden) {
+		t.Fatalf("anonymous CreateOwn err = %v", err)
+	}
+}
+
+func TestPersonalTokenOnlyRevokesOwnCredentials(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMachinePrincipalRepository{}
+	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
+	owner := AuthenticatedUser{ID: 41, Role: "editor"}
+	if err := svc.RevokeOwn(t.Context(), owner, 21); err != nil {
+		t.Fatalf("RevokeOwn own credential: %v", err)
+	}
+	if err := svc.RevokeOwn(t.Context(), owner, 99); !errors.Is(err, ErrMachineCredentialNotFound) {
+		t.Fatalf("RevokeOwn foreign err = %v, want not found", err)
+	}
+	if _, err := svc.ListOwn(t.Context(), owner); err != nil {
+		t.Fatalf("ListOwn: %v", err)
+	}
+	if _, err := svc.ListOwn(t.Context(), AuthenticatedUser{}); !errors.Is(err, ErrMachinePrincipalForbidden) {
+		t.Fatalf("anonymous ListOwn err = %v", err)
+	}
 }

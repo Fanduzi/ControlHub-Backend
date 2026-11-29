@@ -20,11 +20,25 @@ func NewMachinePrincipalRepository(db *sql.DB) *MachinePrincipalRepository {
 }
 
 func (r *MachinePrincipalRepository) List(ctx context.Context) ([]model.MachinePrincipalListItem, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.created_at,
+	return r.list(ctx, nil)
+}
+
+func (r *MachinePrincipalRepository) ListOwned(ctx context.Context, ownerUserID uint64) ([]model.MachinePrincipalListItem, error) {
+	return r.list(ctx, &ownerUserID)
+}
+
+func (r *MachinePrincipalRepository) list(ctx context.Context, ownerUserID *uint64) ([]model.MachinePrincipalListItem, error) {
+	query := `SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.created_at,
 		c.id, c.created_at, c.expires_at, c.last_used_at, c.revoked_at
 		FROM machine_principals p
-		LEFT JOIN machine_principal_credentials c ON c.machine_principal_id = p.id
-		ORDER BY p.id, c.id`)
+		LEFT JOIN machine_principal_credentials c ON c.machine_principal_id = p.id`
+	args := []any{}
+	if ownerUserID != nil {
+		query += ` WHERE p.owner_user_id = ?`
+		args = append(args, *ownerUserID)
+	}
+	query += ` ORDER BY p.id, c.id`
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -33,11 +47,16 @@ func (r *MachinePrincipalRepository) List(ctx context.Context) ([]model.MachineP
 	var current *model.MachinePrincipalListItem
 	for rows.Next() {
 		var item model.MachinePrincipalListItem
+		var owner sql.Null[uint64]
 		var credentialID sql.Null[uint64]
 		var credentialCreatedAt, expiresAt, lastUsedAt, revokedAt sql.NullTime
-		if err := rows.Scan(&item.ID, &item.Name, &item.CreatedByUserID, &item.CreatedAt,
+		if err := rows.Scan(&item.ID, &item.Name, &item.CreatedByUserID, &owner, &item.CreatedAt,
 			&credentialID, &credentialCreatedAt, &expiresAt, &lastUsedAt, &revokedAt); err != nil {
 			return nil, err
+		}
+		if owner.Valid {
+			ownerID := owner.V
+			item.OwnerUserID = &ownerID
 		}
 		if current == nil || current.ID != item.ID {
 			item.Credentials = make([]model.MachineCredentialLifecycle, 0)
@@ -61,13 +80,26 @@ func (r *MachinePrincipalRepository) List(ctx context.Context) ([]model.MachineP
 }
 
 func (r *MachinePrincipalRepository) Create(ctx context.Context, actorID uint64, name string, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	return r.create(ctx, actorID, nil, name, credential)
+}
+
+// CreateOwned records a credential whose principal belongs to one person.
+func (r *MachinePrincipalRepository) CreateOwned(ctx context.Context, ownerUserID uint64, name string, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	return r.create(ctx, ownerUserID, &ownerUserID, name, credential)
+}
+
+func (r *MachinePrincipalRepository) create(ctx context.Context, actorID uint64, ownerUserID *uint64, name string, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("begin machine principal create: %w", err)
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `INSERT INTO machine_principals (name, created_by_user_id, created_at) VALUES (?, ?, ?)`, name, actorID, credential.CreatedAt)
+	var ownerArg any
+	if ownerUserID != nil {
+		ownerArg = *ownerUserID
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO machine_principals (name, created_by_user_id, owner_user_id, created_at) VALUES (?, ?, ?, ?)`, name, actorID, ownerArg, credential.CreatedAt)
 	if err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("insert machine principal: %w", err)
 	}
@@ -90,7 +122,7 @@ func (r *MachinePrincipalRepository) Create(ctx context.Context, actorID uint64,
 	if err := tx.Commit(); err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("commit machine principal create: %w", err)
 	}
-	return model.MachinePrincipal{ID: uint64(principalID), Name: name, CreatedByUserID: actorID, CreatedAt: credential.CreatedAt}, stored, nil
+	return model.MachinePrincipal{ID: uint64(principalID), Name: name, CreatedByUserID: actorID, OwnerUserID: ownerUserID, CreatedAt: credential.CreatedAt}, stored, nil
 }
 
 func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCredentialID uint64, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
@@ -129,12 +161,38 @@ func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCre
 }
 
 func (r *MachinePrincipalRepository) Revoke(ctx context.Context, actorID, credentialID uint64, revokedAt time.Time) error {
+	return r.revoke(ctx, actorID, credentialID, revokedAt)
+}
+
+// RevokeOwned revokes only a credential whose principal is owned by ownerUserID.
+func (r *MachinePrincipalRepository) RevokeOwned(ctx context.Context, ownerUserID, credentialID uint64, revokedAt time.Time) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin machine credential revoke: %w", err)
 	}
 	defer tx.Rollback()
+	var owned uint64
+	if err := tx.QueryRowContext(ctx, `SELECT p.id FROM machine_principal_credentials c
+		JOIN machine_principals p ON p.id = c.machine_principal_id
+		WHERE c.id = ? AND p.owner_user_id = ? FOR UPDATE`, credentialID, ownerUserID).Scan(&owned); err != nil {
+		return err
+	}
+	return r.applyRevoke(ctx, tx, ownerUserID, credentialID, revokedAt)
+}
 
+func (r *MachinePrincipalRepository) revoke(ctx context.Context, actorID, credentialID uint64, revokedAt time.Time) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin machine credential revoke: %w", err)
+	}
+	defer tx.Rollback()
+	return r.applyRevoke(ctx, tx, actorID, credentialID, revokedAt)
+}
+
+// applyRevoke flips the credential, writes the audit row and commits. Both the
+// administrator path and the ownership-checked path share it so their evidence
+// cannot drift.
+func (r *MachinePrincipalRepository) applyRevoke(ctx context.Context, tx *sql.Tx, actorID, credentialID uint64, revokedAt time.Time) error {
 	result, err := tx.ExecContext(ctx, `UPDATE machine_principal_credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, revokedAt, credentialID)
 	if err := requireMachineCredentialRow(result, err); err != nil {
 		return err

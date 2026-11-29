@@ -29,7 +29,7 @@ func TestMachinePrincipalRepositoryCreateCommitsHashAndSafeAudit(t *testing.T) {
 
 	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO machine_principals").
-		WithArgs("inventory agent", uint64(7), now).
+		WithArgs("inventory agent", uint64(7), nil, now).
 		WillReturnResult(sqlmock.NewResult(10, 1))
 	mock.ExpectExec("INSERT INTO machine_principal_credentials").
 		WithArgs(uint64(10), "abcdefghijklmnop", hash[:], `["inventory:read"]`, expiresAt, nil, uint64(7), now).
@@ -64,12 +64,12 @@ func TestMachinePrincipalRepositoryListAggregatesSafeLifecycleMetadata(t *testin
 	lastUsedAt := createdAt.Add(time.Hour)
 	revokedAt := createdAt.Add(2 * time.Hour)
 	maxCredentialID := ^uint64(0)
-	mock.ExpectQuery("SELECT p.id, p.name, p.created_by_user_id, p.created_at").WillReturnRows(sqlmock.NewRows([]string{
-		"principal_id", "principal_name", "created_by_user_id", "principal_created_at", "credential_id", "credential_created_at", "expires_at", "last_used_at", "revoked_at",
+	mock.ExpectQuery("SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.created_at").WillReturnRows(sqlmock.NewRows([]string{
+		"principal_id", "principal_name", "created_by_user_id", "owner_user_id", "principal_created_at", "credential_id", "credential_created_at", "expires_at", "last_used_at", "revoked_at",
 	}).
-		AddRow(10, "inventory agent", 7, createdAt, 20, createdAt, createdAt.Add(30*24*time.Hour), lastUsedAt, nil).
-		AddRow(10, "inventory agent", 7, createdAt, 21, createdAt.Add(time.Minute), createdAt.Add(30*24*time.Hour), nil, revokedAt).
-		AddRow(11, "max-id agent", 7, createdAt, "18446744073709551615", createdAt, createdAt.Add(30*24*time.Hour), nil, nil))
+		AddRow(10, "inventory agent", 7, nil, createdAt, 20, createdAt, createdAt.Add(30*24*time.Hour), lastUsedAt, nil).
+		AddRow(10, "inventory agent", 7, nil, createdAt, 21, createdAt.Add(time.Minute), createdAt.Add(30*24*time.Hour), nil, revokedAt).
+		AddRow(11, "max-id agent", 7, nil, createdAt, "18446744073709551615", createdAt, createdAt.Add(30*24*time.Hour), nil, nil))
 
 	items, err := NewMachinePrincipalRepository(db).List(t.Context())
 	if err != nil {
@@ -257,4 +257,66 @@ func (forbidden auditJSONWithout) Match(value driver.Value) bool {
 		return false
 	}
 	return json.Valid(raw) && !strings.Contains(string(raw), string(forbidden))
+}
+
+func TestMachinePrincipalRepositoryCreateOwnedPersistsOwnerAndRevokeOwnedGuardsIt(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+	repo := NewMachinePrincipalRepository(db)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	hash := sha256.Sum256([]byte("chmp_abcdefghijklmnop.personal-secret"))
+
+	mock.ExpectBegin()
+	// The owner rides as a plain value, never as a *uint64 the driver cannot encode.
+	mock.ExpectExec("INSERT INTO machine_principals").
+		WithArgs("my laptop agent", uint64(41), uint64(41), now).
+		WillReturnResult(sqlmock.NewResult(30, 1))
+	mock.ExpectExec("INSERT INTO machine_principal_credentials").
+		WithArgs(uint64(30), "abcdefghijklmnop", hash[:], `["governed-select"]`, now.Add(30*24*time.Hour), nil, uint64(41), now).
+		WillReturnResult(sqlmock.NewResult(40, 1))
+	mock.ExpectExec("INSERT INTO audit_events").
+		WithArgs(uint64(41), "machine_principal.created", "success", auditJSONWithout("personal-secret")).
+		WillReturnResult(sqlmock.NewResult(50, 1))
+	mock.ExpectCommit()
+
+	principal, credential, err := repo.CreateOwned(t.Context(), 41, "my laptop agent", service.MachineCredentialInsert{
+		LookupID: "abcdefghijklmnop", SecretHash: hash,
+		Scopes: []model.MachineScope{model.MachineScopeGovernedSelect}, ExpiresAt: now.Add(30 * 24 * time.Hour), CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("CreateOwned: %v", err)
+	}
+	if principal.OwnerUserID == nil || *principal.OwnerUserID != 41 || credential.ID != 40 {
+		t.Fatalf("owned principal/credential = %+v / %+v", principal, credential)
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT p.id FROM machine_principal_credentials").
+		WithArgs(uint64(40), uint64(41)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(30))
+	mock.ExpectExec("UPDATE machine_principal_credentials SET revoked_at").
+		WithArgs(now, uint64(40)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO audit_events").
+		WithArgs(uint64(41), "machine_credential.revoked", "success", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(51, 1))
+	mock.ExpectCommit()
+	if err := repo.RevokeOwned(t.Context(), 41, 40, now); err != nil {
+		t.Fatalf("RevokeOwned: %v", err)
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT p.id FROM machine_principal_credentials").
+		WithArgs(uint64(40), uint64(99)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectRollback()
+	if err := repo.RevokeOwned(t.Context(), 99, 40, now); err != sql.ErrNoRows {
+		t.Fatalf("foreign RevokeOwned err = %v, want sql.ErrNoRows", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
 }
