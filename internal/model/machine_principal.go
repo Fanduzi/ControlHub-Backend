@@ -47,12 +47,13 @@ type MachinePrincipal struct {
 // MachinePrincipalListItem is the administrator list projection. It exposes
 // only the credential lifecycle fields needed to rotate or revoke after reload.
 type MachinePrincipalListItem struct {
-	ID              uint64                       `json:"id"`
-	Name            string                       `json:"name"`
-	CreatedByUserID uint64                       `json:"createdByUserId"`
-	OwnerUserID     *uint64                      `json:"ownerUserId,omitempty"`
-	CreatedAt       time.Time                    `json:"createdAt"`
-	Credentials     []MachineCredentialLifecycle `json:"credentials"`
+	ID               uint64                       `json:"id"`
+	Name             string                       `json:"name"`
+	CreatedByUserID  uint64                       `json:"createdByUserId"`
+	OwnerUserID      *uint64                      `json:"ownerUserId,omitempty"`
+	CreatedAt        time.Time                    `json:"createdAt"`
+	OwnerInvalidated bool                         `json:"ownerInvalidated,omitempty"`
+	Credentials      []MachineCredentialLifecycle `json:"credentials"`
 }
 
 type MachineCredentialLifecycle struct {

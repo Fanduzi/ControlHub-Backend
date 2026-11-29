@@ -84,6 +84,9 @@ func (u *upstream) request(ctx context.Context, method, path string, body any, o
 		return controlledHTTPError(resp.StatusCode, resp.Body)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil && method == http.MethodPost {
+		return errOutcomeUnconfirmed
+	}
 	if err != nil || len(data) > maxResponseBytes {
 		return errors.New("incomplete or oversized ControlHub response")
 	}

@@ -750,10 +750,16 @@ paths:
                     message: result contract upgrade required
         "429":
           description: >
-            Run load protection refused the attempt before contacting the
-            backend (Redis worksheet per-target and per-user concurrency and
-            rate limits). The attempt is recorded as rejected with code
-            query_rate_limited; retry after Retry-After seconds.
+            Run load protection may reject admission before the target database is
+            contacted (including Redis and MongoDB worksheet limits and personal
+            query budgets). In that case execution history records a rejection.
+            A personal query can also reach its delivery window after the SQL has
+            executed successfully, when the new window has insufficient row budget.
+            In that case history and audit retain the successful execution and its
+            row count, the admitted request counts once, and settlement charges zero
+            delivered rows. Both cases return query_rate_limited without result rows.
+            Retry-After gives a suggested delay for a new request. This response
+            alone does not establish whether SQL ran.
           headers:
             Retry-After:
               schema:
@@ -769,7 +775,9 @@ paths:
                     error: query_rate_limited
                     message: query rate limited
         "502":
-          description: Target database rejected or connection failed
+          description: >
+            The target connection, query, or evidence persistence failed. The error
+            response does not establish whether SQL ran or a terminal record committed.
           content:
             application/json:
               schema:
@@ -7476,6 +7484,15 @@ components:
         createdAt:
           type: string
           format: date-time
+        ownerInvalidated:
+          type: boolean
+          default: false
+          readOnly: true
+          description: >
+            True when the personal principal's owner is inactive, missing, or no
+            longer at the authorization version captured at issuance. All credentials
+            of that principal are unusable, even if unexpired and never explicitly
+            revoked. Re-enabling the owner does not restore older credentials.
         credentials:
           type: array
           items:
