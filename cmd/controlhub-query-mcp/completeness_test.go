@@ -108,3 +108,69 @@ func TestMCPPostgresPageAndGatewayTimeout(t *testing.T) {
 		})
 	}
 }
+
+// TestDocumentedErrorCodesStayRefusals pins the boundary between a refusal the
+// server stated and an outcome this client cannot know. A documented code — even
+// on a 5xx — must reach the caller verbatim, because replacing it with
+// "unconfirmed" would hide a real refusal; only a 5xx with no documented code
+// may be reported as unknown.
+func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   string
+		want   string
+	}{
+		{name: "conflict code on 409", status: http.StatusConflict, code: "execution_already_exists", want: "execution_already_exists"},
+		{name: "claim conflict on 409", status: http.StatusConflict, code: "client_execution_id_conflict", want: "client_execution_id_conflict"},
+		{name: "index refused on 422", status: http.StatusUnprocessableEntity, code: "query_index_required", want: "query_index_required"},
+		{name: "documented code on 502", status: http.StatusBadGateway, code: "query_backend_error", want: "query_backend_error"},
+		{name: "undocumented 4xx stays a refusal", status: http.StatusForbidden, code: "something_new", want: "ControlHub request refused (HTTP 403)"},
+		{name: "undocumented 5xx is unknown", status: http.StatusGatewayTimeout, code: "", want: "query outcome unconfirmed; no retry was submitted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
+					return
+				}
+				w.WriteHeader(tc.status)
+				if tc.code != "" {
+					w.Write([]byte(`{"error":"` + tc.code + `"}`))
+				}
+			}))
+			defer fixture.Close()
+			up, err := newUpstream(fixture.URL, "chmp_error_fixture", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverPipe, clientPipe := mcp.NewInMemoryTransports()
+			server, err := newServer(up).Connect(t.Context(), serverPipe, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			client, err := mcp.NewClient(&mcp.Implementation{Name: "refusal-client", Version: "1"}, nil).Connect(t.Context(), clientPipe, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			result, err := client.CallTool(t.Context(), &mcp.CallToolParams{
+				Name:      "run_readonly_query",
+				Arguments: map[string]any{"targetId": 7, "statement": "SELECT id FROM orders"},
+			})
+			if err != nil || result == nil || !result.IsError {
+				t.Fatalf("expected a tool error, got %v", err)
+			}
+			var text strings.Builder
+			for _, c := range result.Content {
+				if body, ok := c.(*mcp.TextContent); ok {
+					text.WriteString(body.Text)
+				}
+			}
+			if !strings.Contains(text.String(), tc.want) {
+				t.Fatalf("got %q, want it to contain %q", text.String(), tc.want)
+			}
+		})
+	}
+}
