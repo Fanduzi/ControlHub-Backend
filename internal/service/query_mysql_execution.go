@@ -241,13 +241,16 @@ func (a *mysqlExecutionAttempt) navTerminalOutcome(ctx context.Context, err erro
 }
 
 // reject persists one terminal rejected pair through the attempt's
-// keyless/keyed dispatch and returns retErr.
+// keyless/keyed dispatch and returns retErr together with the persisted
+// execution id, so a caller that charged the attempt can reconcile that charge
+// against the rejection it paid for.
 func (a *mysqlExecutionAttempt) reject(ctx context.Context, guarded *GuardedQuery, code, msg string, retErr error) (model.QueryExecuteResponse, error) {
 	rec := a.buildAttemptRecord(guarded, model.QueryExecutionRejected, 0, code, msg)
-	if _, perr := a.persistRecord(ctx, rec); perr != nil {
+	id, perr := a.persistRecord(ctx, rec)
+	if perr != nil {
 		return model.QueryExecuteResponse{}, errPersistAttempt
 	}
-	return model.QueryExecuteResponse{}, retErr
+	return model.QueryExecuteResponse{ExecutionID: id}, retErr
 }
 
 // recordTerminalOutcome is the attempt-aware terminal write for the guarded
@@ -256,10 +259,11 @@ func (a *mysqlExecutionAttempt) reject(ctx context.Context, guarded *GuardedQuer
 func (a *mysqlExecutionAttempt) recordTerminalOutcome(ctx context.Context, guarded *GuardedQuery, err error) (model.QueryExecuteResponse, error) {
 	status, sentinel, code, safeMsg := classifyExecutorError(err)
 	rec := a.buildAttemptRecord(guarded, status, 0, code, safeMsg)
-	if _, perr := a.persistRecord(ctx, rec); perr != nil {
+	id, perr := a.persistRecord(ctx, rec)
+	if perr != nil {
 		return model.QueryExecuteResponse{}, errPersistAttempt
 	}
-	return model.QueryExecuteResponse{}, fmt.Errorf("%w: %s", sentinel, safeMsg)
+	return model.QueryExecuteResponse{ExecutionID: id}, fmt.Errorf("%w: %s", sentinel, safeMsg)
 }
 
 // finalizeSuccess is the single post-Apply success path all three entries

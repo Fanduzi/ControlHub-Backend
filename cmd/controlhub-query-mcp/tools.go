@@ -30,6 +30,17 @@ type queryInput struct {
 	MaxRows   int    `json:"maxRows,omitempty" jsonschema:"Overall row cap, default 20, maximum 500; upstream limits still apply"`
 }
 
+// errOutcomeUnconfirmed marks an Execute whose fate the gateway never stated.
+// The request may have run, so the client must not read the failure as a
+// refusal and must not retry blindly.
+var errOutcomeUnconfirmed = errors.New("query outcome unconfirmed; no retry was submitted")
+
+// controlledCode is a documented ControlHub error code, which means the
+// server stated a definite outcome and the code is safe to surface verbatim.
+type controlledCode string
+
+func (c controlledCode) Error() string { return string(c) }
+
 func controlledHTTPError(status int, reader io.Reader) error {
 	var e struct {
 		Code string `json:"error"`
@@ -37,7 +48,7 @@ func controlledHTTPError(status int, reader io.Reader) error {
 	if json.NewDecoder(io.LimitReader(reader, 4096)).Decode(&e) == nil {
 		switch e.Code {
 		case "query_rate_limited", "query_not_allowed", "query_result_disclosure_blocked", "query_target_not_found", "machine_scope_denied", "machine_credential_invalid", "machine_credential_expired", "machine_credential_revoked", "validation_failed", "query_timeout", "query_page_out_of_range", "result_contract_upgrade_required", "query_backend_error":
-			return errors.New(e.Code)
+			return controlledCode(e.Code)
 		}
 	}
 	return fmt.Errorf("ControlHub request refused (HTTP %d)", status)
@@ -65,13 +76,20 @@ func (u *upstream) request(ctx context.Context, method, path string, body any, o
 	resp, err := u.http.Do(req)
 	if err != nil {
 		if method == http.MethodPost {
-			return errors.New("query outcome unconfirmed; no retry was submitted")
+			return errOutcomeUnconfirmed
 		}
 		return errors.New("ControlHub discovery unavailable")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return controlledHTTPError(resp.StatusCode, resp.Body)
+		err := controlledHTTPError(resp.StatusCode, resp.Body)
+		var known controlledCode
+		// A gateway status carries no documented code, so it may have been
+		// produced after ControlHub accepted the Execute.
+		if method == http.MethodPost && !errors.As(err, &known) {
+			return errOutcomeUnconfirmed
+		}
+		return err
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil || len(data) > maxResponseBytes {
@@ -132,10 +150,11 @@ func (u *upstream) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in l
 }
 
 type queryPage struct {
-	ExecutionID uint64              `json:"executionId"`
-	Columns     []string            `json:"columns"`
-	Rows        [][]json.RawMessage `json:"rows"`
-	Truncated   bool                `json:"truncated"`
+	ExecutionID uint64                                `json:"executionId"`
+	Columns     []string                              `json:"columns"`
+	Rows        [][]json.RawMessage                   `json:"rows"`
+	Truncated   bool                                  `json:"truncated"`
+	Pagination  *model.QueryExecutePaginationResponse `json:"pagination,omitempty"`
 }
 
 type wireResult struct {
@@ -152,6 +171,7 @@ type wireResult struct {
 		Database string `json:"database"`
 		Schema   string `json:"schema"`
 	} `json:"context"`
+	Pagination *model.QueryExecutePaginationResponse `json:"pagination"`
 }
 
 func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in queryInput) (*mcp.CallToolResult, any, error) {
@@ -219,8 +239,19 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 			}
 		}
 	}
+	// A page with another page behind it is not the whole answer even when the
+	// row budget did not truncate it, so truncated never understates.
+	truncated := *res.Truncated
+	pagination := res.Pagination
+	if pagination != nil {
+		copy := *pagination
+		pagination = &copy
+		if pagination.HasNextPage {
+			truncated = true
+		}
+	}
 	// Keep JSON number lexemes intact, including UInt64 values larger than 2^53.
-	data, err := json.Marshal(queryPage{res.ExecutionID, names, res.Rows, *res.Truncated})
+	data, err := json.Marshal(queryPage{res.ExecutionID, names, res.Rows, truncated, pagination})
 	if err != nil {
 		return nil, nil, errors.New("query result unavailable")
 	}

@@ -538,12 +538,15 @@ func (s *QueryExecutionService) executeGuardedChain(
 
 // reject records a rejected attempt and returns the provided error. If the
 // attempt cannot be recorded, it returns a controlled errPersistAttempt instead
-// — Phase 37 never silently drops an unaudited rejection.
+// — Phase 37 never silently drops an unaudited rejection. The persisted
+// execution id rides along with the error so a caller that charged the attempt
+// can reconcile that charge against the rejection it paid for.
 func (s *QueryExecutionService) reject(ctx context.Context, target model.QueryTarget, identity model.QueryExecutionIdentity, guarded *GuardedQuery, code, msg string, retErr error, start time.Time) (model.QueryExecuteResponse, error) {
-	if _, perr := s.persistAttempt(ctx, target, identity, guarded, model.QueryExecutionRejected, 0, code, msg, start); perr != nil {
+	id, perr := s.persistAttempt(ctx, target, identity, guarded, model.QueryExecutionRejected, 0, code, msg, start)
+	if perr != nil {
 		return model.QueryExecuteResponse{}, errPersistAttempt
 	}
-	return model.QueryExecuteResponse{}, retErr
+	return model.QueryExecuteResponse{ExecutionID: id}, retErr
 }
 
 // ListHistory returns the mixed execution history for a target — terminal
@@ -1123,10 +1126,11 @@ func (s *QueryExecutionService) buildRecord(target model.QueryTarget, identity m
 // atomic evidence path (Issue #35).
 func (s *QueryExecutionService) recordTerminalOutcome(ctx context.Context, target model.QueryTarget, identity model.QueryExecutionIdentity, guarded *GuardedQuery, err error, start time.Time) (model.QueryExecuteResponse, error) {
 	status, sentinel, code, safeMsg := classifyExecutorError(err)
-	if _, perr := s.persistAttempt(ctx, target, identity, guarded, status, 0, code, safeMsg, start); perr != nil {
+	id, perr := s.persistAttempt(ctx, target, identity, guarded, status, 0, code, safeMsg, start)
+	if perr != nil {
 		return model.QueryExecuteResponse{}, errPersistAttempt
 	}
-	return model.QueryExecuteResponse{}, fmt.Errorf("%w: %s", sentinel, safeMsg)
+	return model.QueryExecuteResponse{ExecutionID: id}, fmt.Errorf("%w: %s", sentinel, safeMsg)
 }
 
 // persistAttempt records one attempt's Execution Evidence Pair (history row +
