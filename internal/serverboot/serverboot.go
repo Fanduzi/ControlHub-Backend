@@ -129,6 +129,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	).WithPGContext(queryExecutionRepo, accessResolver)
 	namedInventoryViewSvc := service.NewNamedInventoryViewService(mysql.NewNamedInventoryViewRepository(db))
 	machinePrincipalSvc := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
+	queryExecutionSvc.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(db, 30, 1000))
+	if cfg.PersonalQueryTokens {
+		machinePrincipalSvc.WithPersonalQueries()
+	}
 
 	// Query explain service (Phase 38N) — a distinct governed operation that
 	// never executes the bare SELECT and never creates a query_executions

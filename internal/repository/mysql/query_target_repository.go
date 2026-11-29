@@ -34,6 +34,15 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	where := "where r.resource_type = 'database_instance' and r.archived_at is null"
 	args := []any{}
 
+	if q.PersonalSQLOnly {
+		where += ` and e.slug in ('dev','staging') and lower(trim(e.name)) not like 'prod%'`
+		if q.PersonalPGEnabled {
+			where += " and lower(" + resolvedEngine + ") in ('mysql','tidb','postgresql')"
+		} else {
+			where += " and lower(" + resolvedEngine + ") in ('mysql','tidb')"
+		}
+		where += ` and exists (select 1 from query_target_credentials qc where qc.resource_id=r.id and qc.enabled=1 and qc.engine=` + resolvedEngine + ` and qc.environment_policy in ('non_prod_only','all_environments'))`
+	}
 	if q.TargetID != 0 {
 		where += " and r.id = ?"
 		args = append(args, q.TargetID)
@@ -46,7 +55,10 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		where += " and r.environment_id = ?"
 		args = append(args, q.EnvironmentID)
 	}
-	if q.Q != "" {
+	if q.Q != "" && q.PersonalSQLOnly {
+		where += ` and r.display_name like ? ESCAPE '\\'`
+		args = append(args, "%"+escapeLike(q.Q)+"%")
+	} else if q.Q != "" {
 		pattern := "%" + escapeLike(q.Q) + "%"
 		where += ` and (
 			r.name like ? ESCAPE '\\' or r.display_name like ? ESCAPE '\\'
@@ -74,7 +86,7 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 
 	dataQuery := `select
 		r.id, r.name, r.display_name,
-		e.name, o.name,
+		e.name, e.slug, o.name,
 		` + resolvedEngine + `, p.host, p.port,
 		(select rr.to_resource_id from resource_relations rr
 		 where rr.from_resource_id = r.id and rr.relation_type = 'member_of' limit 1) as cluster_id,
@@ -103,20 +115,20 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	items := make([]model.QueryTarget, 0)
 	for rows.Next() {
 		var (
-			id              uint64
-			name            string
-			displayName     string
-			environmentName sql.NullString
-			ownerName       sql.NullString
-			engine          sql.NullString
-			host            sql.NullString
-			port            sql.NullInt64
-			clusterID       sql.NullInt64
-			clusterName     sql.NullString
+			id                               uint64
+			name                             string
+			displayName                      string
+			environmentName, environmentSlug sql.NullString
+			ownerName                        sql.NullString
+			engine                           sql.NullString
+			host                             sql.NullString
+			port                             sql.NullInt64
+			clusterID                        sql.NullInt64
+			clusterName                      sql.NullString
 		)
 		if err := rows.Scan(
 			&id, &name, &displayName,
-			&environmentName, &ownerName,
+			&environmentName, &environmentSlug, &ownerName,
 			&engine, &host, &port,
 			&clusterID, &clusterName,
 		); err != nil {
@@ -124,10 +136,11 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		}
 
 		target := model.QueryTarget{
-			ResourceID:   id,
-			ResourceName: name,
-			DisplayName:  displayName,
-			ResourceType: model.ResourceTypeDatabaseInstance,
+			EnvironmentSlug: environmentSlug.String,
+			ResourceID:      id,
+			ResourceName:    name,
+			DisplayName:     displayName,
+			ResourceType:    model.ResourceTypeDatabaseInstance,
 			ConnectionContext: model.QueryTargetConnectionContext{
 				Environment: environmentName.String,
 				Owner:       ownerName.String,

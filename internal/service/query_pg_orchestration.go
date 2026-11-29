@@ -301,6 +301,9 @@ func (s *QueryExecutionService) ExecutePGClaimed(ctx context.Context, identity m
 		return s.rejectPGClaimedAccess(ctx, access.Target, identity, pgClaimedEntryOrdinary,
 			req.Database, req.Schema, pgClaimedOrdinaryRawDigest(req), err, start)
 	}
+	if identity.PersonalOwnerID != 0 && !eligiblePersonalTarget(access.Target, s.pgHTTPEntries) {
+		return s.rejectPGClaimedAccess(ctx, access.Target, identity, pgClaimedEntryOrdinary, req.Database, req.Schema, pgClaimedOrdinaryRawDigest(req), ErrQueryNotAllowed, start)
+	}
 	cred := access.Credential
 
 	// 3. Default resolution — an empty schema falls back to the connection's

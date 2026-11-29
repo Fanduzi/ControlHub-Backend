@@ -21,6 +21,7 @@ import (
 // diagnostics deliberately omit response bodies that can carry a one-time secret.
 func TestPersonalQueryCredentialOwnershipHTTP(t *testing.T) {
 	executor, target, db := setupQuerySandboxTarget(t)
+	executor.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(db, 30, 1000))
 	users := mysql.NewUserRepository(db)
 	ownerOnly := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
 	machines := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).WithPersonalQueries()
