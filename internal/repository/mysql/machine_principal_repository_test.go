@@ -65,11 +65,11 @@ func TestMachinePrincipalRepositoryListAggregatesSafeLifecycleMetadata(t *testin
 	revokedAt := createdAt.Add(2 * time.Hour)
 	maxCredentialID := ^uint64(0)
 	mock.ExpectQuery("SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.created_at").WillReturnRows(sqlmock.NewRows([]string{
-		"principal_id", "principal_name", "created_by_user_id", "owner_user_id", "principal_created_at", "credential_id", "credential_created_at", "expires_at", "last_used_at", "revoked_at",
+		"principal_id", "principal_name", "created_by_user_id", "owner_user_id", "principal_created_at", "credential_id", "credential_created_at", "expires_at", "last_used_at", "revoked_at", "owner_invalidated",
 	}).
-		AddRow(10, "inventory agent", 7, nil, createdAt, 20, createdAt, createdAt.Add(30*24*time.Hour), lastUsedAt, nil).
-		AddRow(10, "inventory agent", 7, nil, createdAt, 21, createdAt.Add(time.Minute), createdAt.Add(30*24*time.Hour), nil, revokedAt).
-		AddRow(11, "max-id agent", 7, nil, createdAt, "18446744073709551615", createdAt, createdAt.Add(30*24*time.Hour), nil, nil))
+		AddRow(10, "inventory agent", 7, nil, createdAt, 20, createdAt, createdAt.Add(30*24*time.Hour), lastUsedAt, nil, false).
+		AddRow(10, "inventory agent", 7, nil, createdAt, 21, createdAt.Add(time.Minute), createdAt.Add(30*24*time.Hour), nil, revokedAt, false).
+		AddRow(11, "max-id agent", 7, nil, createdAt, "18446744073709551615", createdAt, createdAt.Add(30*24*time.Hour), nil, nil, false))
 
 	items, err := NewMachinePrincipalRepository(db).List(t.Context())
 	if err != nil {
