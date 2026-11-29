@@ -125,7 +125,11 @@ func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 		{name: "claim conflict on 409", status: http.StatusConflict, code: "client_execution_id_conflict", want: "client_execution_id_conflict"},
 		{name: "index refused on 422", status: http.StatusUnprocessableEntity, code: "query_index_required", want: "query_index_required"},
 		{name: "documented code on 502", status: http.StatusBadGateway, code: "query_backend_error", want: "query_backend_error"},
-		{name: "undocumented 4xx stays a refusal", status: http.StatusForbidden, code: "something_new", want: "ControlHub request refused (HTTP 403)"},
+		{name: "version refused on 400", status: http.StatusBadRequest, code: "pg_version_unsupported", want: "pg_version_unsupported"},
+		{name: "page refused on 400", status: http.StatusBadRequest, code: "page_out_of_range", want: "page_out_of_range"},
+		{name: "connection disabled on 403", status: http.StatusForbidden, code: "query_connection_disabled", want: "query_connection_disabled"},
+		{name: "malformed code is not echoed", status: http.StatusBadRequest, code: "Not A Code!", want: "ControlHub request refused (HTTP 400)"},
+		{name: "well-formed 4xx code is surfaced", status: http.StatusForbidden, code: "something_new", want: "something_new"},
 		{name: "undocumented 5xx is unknown", status: http.StatusGatewayTimeout, code: "", want: "query outcome unconfirmed; no retry was submitted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,5 +176,41 @@ func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 				t.Fatalf("got %q, want it to contain %q", text.String(), tc.want)
 			}
 		})
+	}
+}
+
+// TestPostgresPageWithoutPaginationIsRefused pins the fail-closed rule: an
+// envelope that omits page metadata cannot show whether more rows exist, so it
+// must never be presented as a complete answer.
+func TestPostgresPageWithoutPaginationIsRefused(t *testing.T) {
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"postgresql","connections":[{"database":"orders","defaultSchema":"app"}]}]}`))
+			return
+		}
+		w.Write([]byte(`{"executionId":91,"targetResourceId":7,"engine":"postgresql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"context":{"database":"orders","schema":"app"}}`))
+	}))
+	defer fixture.Close()
+	up, err := newUpstream(fixture.URL, "chmp_no_pagination", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPipe, clientPipe := mcp.NewInMemoryTransports()
+	server, err := newServer(up).Connect(t.Context(), serverPipe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "no-pagination", Version: "1"}, nil).Connect(t.Context(), clientPipe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	result, err := client.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "run_readonly_query",
+		Arguments: map[string]any{"targetId": 7, "database": "orders", "statement": "SELECT id FROM app.orders"},
+	})
+	if err != nil || result == nil || !result.IsError {
+		t.Fatalf("a page without pagination must fail closed, got %v", err)
 	}
 }
