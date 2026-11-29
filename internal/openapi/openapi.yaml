@@ -7377,7 +7377,14 @@ components:
       type: object
       additionalProperties: false
       required: [name]
+      not:
+        required: [expiresAt, lifetimeDays]
       properties:
+        lifetimeDays:
+          type: integer
+          minimum: 1
+          maximum: 90
+          description: Days from the server issue time. Mutually exclusive with expiresAt.
         name:
           type: string
           minLength: 1

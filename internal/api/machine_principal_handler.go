@@ -15,7 +15,7 @@ type machinePrincipalAPI interface {
 	List(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error)
 	ListOwn(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error)
 	Create(context.Context, service.AuthenticatedUser, model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error)
-	CreateOwn(context.Context, service.AuthenticatedUser, model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error)
+	CreateOwn(context.Context, service.AuthenticatedUser, model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error)
 	Rotate(context.Context, service.AuthenticatedUser, uint64, model.MachineCredentialRotateRequest) (model.MachineCredentialIssue, error)
 	Revoke(context.Context, service.AuthenticatedUser, uint64) error
 	RevokeOwn(context.Context, service.AuthenticatedUser, uint64) error
@@ -111,7 +111,7 @@ func handleCreateOwnMachinePrincipal(svc machinePrincipalAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
 			return
 		}
-		var req model.MachinePrincipalCreateRequest
+		var req model.PersonalMachinePrincipalCreateRequest
 		if err := decodeJSONBody(r, &req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "invalid request payload")
 			return
@@ -121,6 +121,7 @@ func handleCreateOwnMachinePrincipal(svc machinePrincipalAPI) http.HandlerFunc {
 			writeMachinePrincipalError(w, err)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, issue)
 	}
 }

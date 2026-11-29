@@ -46,6 +46,22 @@ func TestNormalizeMachineScopesAcceptsOnlyClosedSet(t *testing.T) {
 	}
 }
 
+func TestPersonalCredentialLifetimeUsesServerClock(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 12, 13, 0, time.UTC)
+	for _, days := range []int{1, 30, 90} {
+		expiry, err := (PersonalMachinePrincipalCreateRequest{LifetimeDays: &days}).Expiry(now)
+		if err != nil || !expiry.Equal(now.Add(time.Duration(days)*24*time.Hour)) {
+			t.Fatalf("lifetime %d: got %v, %v", days, expiry, err)
+		}
+	}
+	one, over := 1, 91
+	for _, req := range []PersonalMachinePrincipalCreateRequest{{LifetimeDays: new(int)}, {LifetimeDays: &one, ExpiresAt: &now}, {LifetimeDays: &over}} {
+		if _, err := req.Expiry(now); err == nil {
+			t.Fatal("invalid personal expiry was accepted")
+		}
+	}
+}
+
 func TestResolveMachineCredentialExpiryDefaultsAndCapsLifetime(t *testing.T) {
 	now := time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC)
 
