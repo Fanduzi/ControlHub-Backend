@@ -41,6 +41,10 @@ func TestMain(m *testing.M) {
 	if ready := os.Getenv("CH_T12_ORPHAN_CHILD"); ready != "" {
 		os.Exit(pgOrphanChildMain(ready))
 	}
+	// Same idea for the per-owner budget across server processes.
+	if ready := os.Getenv("CH_PERSONAL_BUDGET_CHILD"); ready != "" {
+		os.Exit(personalBudgetChildMain(ready))
+	}
 	ctx := context.Background()
 
 	// The wazero-backed pg_query compiler loads lazily on the first GuardPG

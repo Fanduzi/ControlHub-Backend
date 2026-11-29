@@ -36,11 +36,20 @@ func lockPersonalBudget(ctx context.Context, tx *sql.Tx, owner uint64) (int64, e
 	return window, err
 }
 
+// personalBudgetTx opens one budget transaction at READ COMMITTED. The
+// per-owner serialization this package relies on is the users row lock, not
+// gap locking: under the default REPEATABLE READ the retention DELETE locks
+// index gaps that neighbouring owners' admissions also insert into, so two
+// people querying at once could deadlock and surface a backend error.
+func (b *PersonalQueryBudget) personalBudgetTx(ctx context.Context) (*sql.Tx, error) {
+	return b.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+}
+
 func (b *PersonalQueryBudget) Reserve(ctx context.Context, owner uint64, limit int) (uint64, error) {
 	if owner == 0 || limit <= 0 || b.requests <= 0 || b.rows <= 0 {
 		return 0, service.ErrQueryBackendFailure
 	}
-	tx, err := b.db.BeginTx(ctx, nil)
+	tx, err := b.personalBudgetTx(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -75,10 +84,13 @@ func (b *PersonalQueryBudget) Reserve(ctx context.Context, owner uint64, limit i
 	return uint64(id), nil
 }
 
-// Settle records the actual delivery once. At a window boundary, reserve the
-// delivery against the new minute before releasing any rows to the caller.
-func (b *PersonalQueryBudget) Settle(ctx context.Context, owner, id uint64, delivered int) error {
-	tx, err := b.db.BeginTx(ctx, nil)
+// Settle records the actual delivery once, together with the terminal execution
+// it paid for so the charge is reconcilable against a real execution row
+// (executionID 0 means no execution was persisted). At a window boundary,
+// reserve the delivery against the new minute before releasing any rows to the
+// caller.
+func (b *PersonalQueryBudget) Settle(ctx context.Context, owner, id, executionID uint64, delivered int) error {
+	tx, err := b.personalBudgetTx(ctx)
 	if err != nil {
 		return err
 	}
@@ -106,7 +118,7 @@ func (b *PersonalQueryBudget) Settle(ctx context.Context, owner, id uint64, deli
 			delivered = 0
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE personal_query_reservations SET charged_rows=?,charged_window=?,settled=TRUE WHERE id=? AND owner_user_id=?`, delivered, window, id, owner); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE personal_query_reservations SET charged_rows=?,charged_window=?,settled=TRUE,execution_id=NULLIF(?,0) WHERE id=? AND owner_user_id=?`, delivered, window, executionID, id, owner); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

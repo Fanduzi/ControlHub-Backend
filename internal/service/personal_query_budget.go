@@ -10,9 +10,10 @@ import (
 
 // PersonalQueryBudget commits admission before execution. The owner is from
 // verified machine authentication and cannot be supplied in a query request.
+// Settle links the charge to the terminal execution it paid for.
 type PersonalQueryBudget interface {
 	Reserve(context.Context, uint64, int) (uint64, error)
-	Settle(context.Context, uint64, uint64, int) error
+	Settle(context.Context, uint64, uint64, uint64, int) error
 }
 
 func (s *QueryExecutionService) WithPersonalQueryBudget(b PersonalQueryBudget) *QueryExecutionService {
@@ -69,7 +70,7 @@ func (s *QueryExecutionService) executePersonal(ctx context.Context, identity mo
 	// outcome conservatively leaves the reservation charged and returns no data.
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
 	defer cancel()
-	if err = s.personalBudget.Settle(settleCtx, identity.PersonalOwnerID, reservation, rows); err != nil {
+	if err = s.personalBudget.Settle(settleCtx, identity.PersonalOwnerID, reservation, result.ExecutionID, rows); err != nil {
 		if errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryNotAllowed) {
 			return empty, err
 		}

@@ -27,7 +27,10 @@ func (s *QueryExecutionService) executePGHTTP(ctx context.Context, identity mode
 	}
 	out, err := s.ExecutePGClaimed(ctx, identity, target.ResourceID, pgReq)
 	if err != nil {
-		return model.QueryExecuteResponse{}, err
+		// A post-claim failure already persisted its terminal row and reports
+		// that id; projecting it lets a charging caller link the charge to the
+		// refusal or failure it paid for instead of losing the link.
+		return model.QueryExecuteResponse{ExecutionID: out.ExecutionID}, err
 	}
 	if out.Result == nil {
 		// A nil-result success is a contract violation the runner already
