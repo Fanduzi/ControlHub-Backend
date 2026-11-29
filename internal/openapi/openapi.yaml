@@ -7285,7 +7285,7 @@ components:
     MachinePrincipal:
       type: object
       additionalProperties: false
-      required: [id, name, createdByUserId, ownerUserId, createdAt]
+      required: [id, name, createdByUserId, createdAt]
       properties:
         id:
           type: integer
@@ -7296,7 +7296,7 @@ components:
           type: integer
           format: int64
         ownerUserId:
-          description: Person who issued and owns a personal token; null for administrator service principals.
+          description: Person who owns a personal token. Omitted for an administrator service principal.
           type: integer
           format: int64
           nullable: true
@@ -7380,14 +7380,19 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
+          maxLength: 120
         scopes:
-          description: Optional. Omit to default to governed-select; any other scope is refused.
+          description: Defaults to governed-select when omitted.
           type: array
           minItems: 1
           maxItems: 1
-          uniqueItems: true
           items:
-            $ref: "#/components/schemas/MachineScope"
+            type: string
+            enum: [governed-select]
+        expiresAt:
+          type: string
+          format: date-time
     MachineCredentialIssue:
       type: object
       additionalProperties: false
@@ -7421,6 +7426,10 @@ components:
         name:
           type: string
         createdByUserId:
+          type: integer
+          format: int64
+        ownerUserId:
+          description: Present for a personal principal.
           type: integer
           format: int64
         createdAt:

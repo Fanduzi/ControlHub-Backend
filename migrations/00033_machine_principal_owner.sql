@@ -12,8 +12,8 @@ ALTER TABLE machine_principals
 -- them first so a rollback can only make tokens fail closed.
 UPDATE machine_principal_credentials c
   JOIN machine_principals p ON p.id = c.machine_principal_id
-   SET c.revoked_at = COALESCE(c.revoked_at, UTC_TIMESTAMP(6))
- WHERE p.owner_user_id IS NOT NULL;
+   SET c.revoked_at = GREATEST(c.created_at, UTC_TIMESTAMP(6))
+ WHERE p.owner_user_id IS NOT NULL AND c.revoked_at IS NULL;
 
 ALTER TABLE machine_principals
   DROP KEY idx_machine_principals_owner,
