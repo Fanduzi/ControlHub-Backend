@@ -117,6 +117,7 @@ func main() {
 	//   2. WithConnectionLister wires the composite-connection read model so
 	//      GET /query-targets enumerates (target, database) connections with
 	//      per-connection resolver-verified runtime status.
+	parts.MachinePrincipals.WithPersonalQueries()
 	parts.QueryExecutionService.WithPGHTTPEntries()
 	deps.QueryTargetService = parts.QueryTargetService.WithConnectionLister(parts.QueryExecutions)
 

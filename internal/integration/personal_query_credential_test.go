@@ -5,6 +5,7 @@ package integration
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -21,7 +22,8 @@ import (
 func TestPersonalQueryCredentialOwnershipHTTP(t *testing.T) {
 	executor, target, db := setupQuerySandboxTarget(t)
 	users := mysql.NewUserRepository(db)
-	machines := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
+	ownerOnly := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
+	machines := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).WithPersonalQueries()
 	router := api.NewRouter(api.Dependencies{
 		AuthService:             service.NewAuthService(users, authzIntegrationSecret),
 		AuditService:            service.NewAuditService(mysql.NewAuditRepository(db)),
@@ -55,6 +57,12 @@ func TestPersonalQueryCredentialOwnershipHTTP(t *testing.T) {
 		return result
 	}
 	a, b := issue(alice, aliceSession), issue(bob, bobSession)
+	if _, err := ownerOnly.Authenticate(t.Context(), a.Secret, model.MachineScopeGovernedSelect); !errors.Is(err, service.ErrMachineScopeDenied) {
+		t.Fatal("default assembly accepted a personal credential")
+	}
+	if _, err := ownerOnly.CreateOwn(t.Context(), service.AuthenticatedUser{ID: alice, Role: "editor"}, model.PersonalMachinePrincipalCreateRequest{Name: "closed"}); !errors.Is(err, service.ErrPersonalQueryDisabled) {
+		t.Fatal("default assembly allowed personal issuance")
+	}
 	if a.Principal.ID == b.Principal.ID {
 		t.Fatal("test users must have independent machine identities")
 	}
@@ -97,6 +105,9 @@ func TestPersonalQueryCredentialOwnershipHTTP(t *testing.T) {
 		}
 	}
 	revokeA := fmt.Sprintf("/me/machine-credentials/%d/revoke", a.Credential.ID)
+	call(http.MethodGet, "/me/machine-principals", a.Secret, "", 403)
+	call(http.MethodPost, "/me/machine-principals", a.Secret, `{"name":"invalid actor"}`, 403)
+	call(http.MethodPost, revokeA, a.Secret, "", 403)
 	call(http.MethodPost, revokeA, bobSession, "", 404)
 	call(http.MethodPost, revokeA, aliceSession, "", 204)
 	call(http.MethodPost, queryPath, a.Secret, body, 401)

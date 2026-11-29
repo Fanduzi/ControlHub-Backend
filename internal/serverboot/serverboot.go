@@ -21,6 +21,7 @@ import (
 // production binary can open the PostgreSQL HTTP gate only through the
 // cfg.PGHTTPEntries deployment flag, never through Parts.
 type Parts struct {
+	MachinePrincipals *service.MachinePrincipalService
 	// QueryExecutionService is the concrete execution service; its
 	// WithPGHTTPEntries capability is enabled by Build only when
 	// cfg.PGHTTPEntries is on.
@@ -208,6 +209,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 				Clock: time.Now,
 			},
 		}, Parts{
+			MachinePrincipals:     machinePrincipalSvc,
 			QueryExecutionService: queryExecutionSvc,
 			QueryTargetService:    queryTargetSvc,
 			QueryExecutions:       queryExecutionRepo,

@@ -35,27 +35,30 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	dictRepo := mysql.NewDictionaryRepository(db)
 	authService := service.NewAuthService(mysql.NewUserRepository(db), authzIntegrationSecret)
 	qtRepo := mysql.NewQueryTargetRepository(db)
+	machines := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).WithPersonalQueries()
 	router := api.NewRouter(api.Dependencies{
-		ResourceService:        service.NewResourceService(resourceRepo, relationRepo),
-		ProfileService:         profileService,
-		RelationService:        service.NewRelationService(relationRepo),
-		TopologyService:        service.NewTopologyService(relationRepo),
-		AuditService:           service.NewAuditService(mysql.NewAuditRepository(db)),
-		AuthService:            authService,
-		EnvironmentService:     service.NewEnvironmentService(dictRepo),
-		OwnerService:           service.NewOwnerService(dictRepo),
-		RoleService:            service.NewRoleService(dictRepo),
-		ResourceTypeService:    service.NewResourceTypeService(dictRepo),
-		RelationTypeService:    service.NewRelationTypeService(dictRepo),
-		LifecycleStatusService: service.NewLifecycleStatusService(dictRepo),
-		HealthStatusService:    service.NewHealthStatusService(dictRepo),
-		ResourceSubtypeService: service.NewResourceSubtypeService(),
-		QueryTargetService:     service.NewQueryTargetService(qtRepo),
-		QueryExecutionService:  &boundaryExecStub{},
-		QueryExplainService:    &boundaryExplainStub{},
-		QuerySchemaService:     &boundarySchemaStub{},
-		QueryCredentialService: &authzCredStub{},
-		QueryDisclosureService: &boundaryDisclosureStub{},
+		ResourceService:          service.NewResourceService(resourceRepo, relationRepo),
+		ProfileService:           profileService,
+		RelationService:          service.NewRelationService(relationRepo),
+		TopologyService:          service.NewTopologyService(relationRepo),
+		AuditService:             service.NewAuditService(mysql.NewAuditRepository(db)),
+		MachinePrincipalService:  machines,
+		MachineCredentialService: machines,
+		AuthService:              authService,
+		EnvironmentService:       service.NewEnvironmentService(dictRepo),
+		OwnerService:             service.NewOwnerService(dictRepo),
+		RoleService:              service.NewRoleService(dictRepo),
+		ResourceTypeService:      service.NewResourceTypeService(dictRepo),
+		RelationTypeService:      service.NewRelationTypeService(dictRepo),
+		LifecycleStatusService:   service.NewLifecycleStatusService(dictRepo),
+		HealthStatusService:      service.NewHealthStatusService(dictRepo),
+		ResourceSubtypeService:   service.NewResourceSubtypeService(),
+		QueryTargetService:       service.NewQueryTargetService(qtRepo),
+		QueryExecutionService:    &boundaryExecStub{},
+		QueryExplainService:      &boundaryExplainStub{},
+		QuerySchemaService:       &boundarySchemaStub{},
+		QueryCredentialService:   &authzCredStub{},
+		QueryDisclosureService:   &boundaryDisclosureStub{},
 		QuerySavedStatementService: service.NewQuerySavedStatementService(
 			mysql.NewQuerySavedStatementRepository(db),
 			mysql.NewQuerySavedStatementRepository(db),
@@ -85,6 +88,18 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	t.Cleanup(func() { deleteAuthzTestUser(t, db, editor2ID) })
 	editor2Token := mustLogin(t, router, "authz-boundary-editor2@example.com", "secret123")
 
+	// The sample personal-revoke path must name a real credential of the caller.
+	pathForActor := func(op operatoraccess.Operation, userID uint64) string {
+		if op.Path == "/me/machine-credentials/{credentialId}/revoke" {
+			issued, err := machines.CreateOwn(t.Context(), service.AuthenticatedUser{ID: userID}, model.PersonalMachinePrincipalCreateRequest{Name: "boundary revoke"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return fmt.Sprintf("/me/machine-credentials/%d/revoke", issued.Credential.ID)
+		}
+		return boundaryRequestPath(op, targetID)
+	}
+
 	// Anonymous: every protected operation rejects with 401.
 	for _, op := range operatoraccess.All() {
 		op := op
@@ -105,7 +120,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		op := op
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, boundaryRequestPath(op, targetID), boundaryBody(op), editorToken)
+			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, editorID), boundaryBody(op), editorToken)
 			switch op.Class {
 			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin:
 				if got != http.StatusForbidden {
@@ -126,7 +141,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		op := op
 		t.Run("admin "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, boundaryRequestPath(op, targetID), boundaryBody(op), adminToken)
+			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, adminID), boundaryBody(op), adminToken)
 			if got < 200 || got >= 300 {
 				t.Fatalf("status = %d, want 2xx for %s %s; body=%s", got, op.Method, op.Path, body)
 			}
@@ -255,6 +270,9 @@ func boundaryRequestPath(op operatoraccess.Operation, targetID uint64) string {
 
 // boundaryBody returns a valid request body for operations that decode one.
 func boundaryBody(op operatoraccess.Operation) string {
+	if op.Method == "POST" && op.Path == "/me/machine-principals" {
+		return `{"name":"boundary client"}`
+	}
 	switch op.Method + " " + op.Path {
 	case "POST /resources":
 		return fmt.Sprintf(`{"resourceType":"host","resourceSubtype":"vm","name":"operator-boundary-%d","displayName":"Operator Boundary","environmentId":1,"ownerId":1,"lifecycleStatus":"running","healthStatus":"healthy","source":"manual","labels":{},"profile":{"hostname":"boundary.internal","ipAddress":"10.0.0.8"}}`, time.Now().UnixNano())

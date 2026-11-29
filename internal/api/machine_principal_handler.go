@@ -56,6 +56,7 @@ func handleCreateMachinePrincipal(svc machinePrincipalAPI) http.HandlerFunc {
 			writeMachinePrincipalError(w, err)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, issue)
 	}
 }
@@ -82,6 +83,7 @@ func handleRotateMachineCredential(svc machinePrincipalAPI) http.HandlerFunc {
 			writeMachinePrincipalError(w, err)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, issue)
 	}
 }
@@ -168,6 +170,8 @@ func handleRevokeMachineCredential(svc machinePrincipalAPI) http.HandlerFunc {
 
 func writeMachinePrincipalError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, service.ErrPersonalQueryDisabled):
+		writeJSONError(w, http.StatusForbidden, "forbidden", "personal query tokens are not enabled")
 	case errors.Is(err, service.ErrMachinePrincipalForbidden):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "admin role is required")
 	case errors.Is(err, service.ErrMachinePrincipalValidation):

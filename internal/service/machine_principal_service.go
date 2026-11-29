@@ -17,6 +17,7 @@ import (
 
 var (
 	ErrMachinePrincipalForbidden  = errors.New("machine principal administration forbidden")
+	ErrPersonalQueryDisabled      = errors.New("personal query tokens are not enabled")
 	ErrMachinePrincipalValidation = errors.New("machine principal validation failed")
 	ErrMachineCredentialNotFound  = errors.New("machine credential not found")
 	ErrMachineCredentialInvalid   = errors.New("invalid machine credential")
@@ -78,6 +79,9 @@ func (s *MachinePrincipalService) ListOwn(ctx context.Context, actor Authenticat
 func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor AuthenticatedUser, req model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
 	if actor.ID == 0 {
 		return model.MachineCredentialIssue{}, ErrMachinePrincipalForbidden
+	}
+	if !s.personalQueries {
+		return model.MachineCredentialIssue{}, ErrPersonalQueryDisabled
 	}
 	scopes := req.Scopes
 	if len(scopes) == 0 {
@@ -215,6 +219,9 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 	// Deactivation and role changes bump authorization_version, so re-enabling
 	// the account never resurrects credentials issued before it.
 	if auth.Principal.OwnerUserID != nil {
+		if !s.personalQueries {
+			return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
+		}
 		if !auth.OwnerActive || auth.Principal.OwnerAuthorizationVersion == nil ||
 			*auth.Principal.OwnerAuthorizationVersion != auth.OwnerCurrentAuthorizationVersion {
 			return model.MachinePrincipalIdentity{}, ErrMachineCredentialRevoked
@@ -241,8 +248,16 @@ func machineCredentialHasScope(scopes []model.MachineScope, required model.Machi
 }
 
 type MachinePrincipalService struct {
-	repo MachinePrincipalRepository
-	now  func() time.Time
+	repo            MachinePrincipalRepository
+	now             func() time.Time
+	personalQueries bool
+}
+
+// WithPersonalQueries is a construction-time capability. Issuance and use
+// are both closed by default; listing and revoking remain available.
+func (s *MachinePrincipalService) WithPersonalQueries() *MachinePrincipalService {
+	s.personalQueries = true
+	return s
 }
 
 func NewMachinePrincipalService(repo MachinePrincipalRepository) *MachinePrincipalService {

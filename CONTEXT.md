@@ -170,7 +170,12 @@ duration.
 ### Machine Principal
 
 A non-human ControlHub actor with explicitly scoped access. A Machine Principal
-is distinct from a User and never obtains an Operator Session.
+is distinct from a User and never obtains an Operator Session. A personal query
+principal has one immutable owning User and the `governed-select` scope. Its
+machine ID remains the audit actor. Credentials of this principal require the
+owner to remain active at the authorization version captured at issuance;
+re-enabling the owner requires fresh issuance. Administrator service principals
+have no personal owner.
 
 ### Machine Credential
 
