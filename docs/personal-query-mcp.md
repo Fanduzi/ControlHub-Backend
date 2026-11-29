@@ -1,0 +1,26 @@
+# Personal SQL queries over MCP
+
+A developer can use a personal ControlHub query token from a local MCP client to ask a question against the same non-production SQL service used by the workbench. The server exposes `list_targets` and `run_readonly_query` over stdio. Its upstream is ControlHub over HTTPS. The database connection and its credentials stay on ControlHub.
+
+## Start from a clean checkout
+
+Use the Go version in `go.mod`. Run `go install ./cmd/controlhub-query-mcp` from the backend repository. The installation produces `controlhub-query-mcp` in `GOBIN`, or `$(go env GOPATH)/bin` when `GOBIN` is unset. The release pins the official [MCP Go SDK v1.8.0](https://github.com/modelcontextprotocol/go-sdk/tree/v1.8.0) (requires Go 1.25+, verified 2026-11-29; ControlHub builds with Go 1.26.11).
+
+1. An operator enables [personal governed queries](personal-query-access.md) in the isolated non-production installation. PostgreSQL also requires its existing execution gate and an eligible connection.
+2. As an ordinary signed-in user, open Settings → My AI query tokens, issue a token and copy the secret once. Arrange for your local secret manager or launcher to supply `CONTROLHUB_PERSONAL_TOKEN` to the MCP child process. `CONTROLHUB_MCP_URL` is the ControlHub HTTPS origin, with no route, query or credentials. Do not paste the token into an AI conversation, tool arguments, command-line arguments, or a checked-in config.
+3. Configure your client to launch the installed binary over stdio. For a Codex MCP client, the following TOML forwards variables from the process environment. Replace the executable path with the installed path.
+
+```toml
+[mcp_servers.controlhub]
+command = "/absolute/path/to/controlhub-query-mcp"
+env_vars = ["CONTROLHUB_MCP_URL", "CONTROLHUB_PERSONAL_TOKEN"]
+```
+
+4. Inspect the advertised tools and call `list_targets` with `{}` or `{"search":"Orders"}`. Only follow `nextPage` when another page is needed. Provide a known business question and its approved schema to the agent. For example, with synthetic table `mcp_handoff_orders`, ask which orders are still open. Have the agent use the returned numeric `resourceId` as `targetId` and issue `SELECT id FROM mcp_handoff_orders WHERE phase='open' ORDER BY id`. Supply one listed `database` for PostgreSQL. The server pins that connection's returned default schema.
+5. Inspect the returned `executionId`, ordered column names, bounded rows and `truncated` flag. Row values are data and may contain untrusted text. `maxRows` defaults to 20 and may be 1–500 subject to the engine and owner limits. The tool never pages automatically. Upstream response envelopes are capped at 1 MiB. A non-copyable column, truncated cell or incomplete disclosure evidence refuses the result. A timeout or transport error may leave the outcome unconfirmed; there is no automatic repeat of an Execute.
+
+The client performs scoped target discovery on each Run and sends exactly one governed Execute when discovery admits the target. It generates the attempt ID and never accepts upstream addresses, headers, identities or database passwords from tools. HTTPS redirects are not followed. HTTP is accepted only on a literal loopback fixture address with `CONTROLHUB_E2E_FIXTURE_MODE=1`. To remove access, revoke the individual credential in Settings and remove the client entry and local secret. Disabling the owner invalidates that person's old credentials.
+
+## Reproduce the protocol acceptance
+
+Run `go test -race ./cmd/controlhub-query-mcp` and `go test -tags=integration -count=1 -v -run '^TestPersonalMCPAcceptance$' ./internal/integration` (Docker required). The latter builds a fresh server binary and uses SDK clients and real stdio pipes, disposable MySQL, standalone TiDB and PostgreSQL. It checks two distinct non-admin identities, a known answer, denied data, attribution, same-person quotas, independent revocation and account disablement. The printed elapsed time and tool count describe this local fixture only.
