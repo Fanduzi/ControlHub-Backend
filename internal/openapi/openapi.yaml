@@ -200,6 +200,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Personal query credential issuance is disabled in this assembly
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /me/machine-credentials/{credentialId}/revoke:
     post:
       summary: Revoke one credential owned by the caller

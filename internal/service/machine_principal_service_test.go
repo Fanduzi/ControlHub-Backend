@@ -343,7 +343,7 @@ func (f *fakeMachinePrincipalRepository) store(principal model.MachinePrincipal,
 func TestPersonalTokenIsOwnedByItsIssuerAndLimitedToGovernedSelect(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	repo := &fakeMachinePrincipalRepository{}
-	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
+	svc := NewMachinePrincipalService(repo).WithPersonalQueries().WithClock(func() time.Time { return now })
 	editor := AuthenticatedUser{ID: 41, Role: "editor"}
 
 	issue, err := svc.CreateOwn(t.Context(), editor, model.PersonalMachinePrincipalCreateRequest{Name: "my laptop agent"})
@@ -398,7 +398,7 @@ func TestPersonalTokenOnlyRevokesOwnCredentials(t *testing.T) {
 func TestPersonalTokenDiesWhenItsOwnerIsNotTheSameActivePerson(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	repo := &fakeMachinePrincipalRepository{}
-	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
+	svc := NewMachinePrincipalService(repo).WithPersonalQueries().WithClock(func() time.Time { return now })
 	issued, err := svc.CreateOwn(t.Context(), AuthenticatedUser{ID: 41, Role: "editor"}, model.PersonalMachinePrincipalCreateRequest{Name: "my laptop agent"})
 	if err != nil {
 		t.Fatalf("CreateOwn: %v", err)
