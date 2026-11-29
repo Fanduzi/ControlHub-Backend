@@ -84,11 +84,8 @@ func (b *PersonalQueryBudget) Reserve(ctx context.Context, owner uint64, limit i
 	return uint64(id), nil
 }
 
-// Settle records the actual delivery once, together with the terminal execution
-// it paid for so the charge is reconcilable against a real execution row
-// (executionID 0 means no execution was persisted). At a window boundary,
-// reserve the delivery against the new minute before releasing any rows to the
-// caller.
+// Settle checks any execution ID the caller received against the committed link.
+// At a window boundary, charge delivery against the new minute before release.
 func (b *PersonalQueryBudget) Settle(ctx context.Context, owner, id, executionID uint64, delivered int) error {
 	tx, err := b.personalBudgetTx(ctx)
 	if err != nil {
@@ -101,7 +98,7 @@ func (b *PersonalQueryBudget) Settle(ctx context.Context, owner, id, executionID
 	}
 	var previous int64
 	var reserved int
-	if err = tx.QueryRowContext(ctx, `SELECT charged_window,charged_rows FROM personal_query_reservations WHERE id=? AND owner_user_id=? AND settled=FALSE FOR UPDATE`, id, owner).Scan(&previous, &reserved); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT charged_window,charged_rows FROM personal_query_reservations WHERE id=? AND owner_user_id=? AND settled=FALSE AND (?=0 OR execution_id=?) FOR UPDATE`, id, owner, executionID, executionID).Scan(&previous, &reserved); err != nil {
 		return err
 	}
 	if delivered < 0 || delivered > reserved {
@@ -118,7 +115,7 @@ func (b *PersonalQueryBudget) Settle(ctx context.Context, owner, id, executionID
 			delivered = 0
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE personal_query_reservations SET charged_rows=?,charged_window=?,settled=TRUE,execution_id=NULLIF(?,0) WHERE id=? AND owner_user_id=?`, delivered, window, executionID, id, owner); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE personal_query_reservations SET charged_rows=?,charged_window=?,settled=TRUE WHERE id=? AND owner_user_id=?`, delivered, window, id, owner); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

@@ -36,18 +36,7 @@ type queryInput struct {
 // refusal and must not retry blindly.
 var errOutcomeUnconfirmed = errors.New("query outcome unconfirmed; no retry was submitted")
 
-// controlledCode is a documented ControlHub error code, which means the
-// server stated a definite outcome and the code is safe to surface verbatim.
-type controlledCode string
-
-func (c controlledCode) Error() string { return string(c) }
-
-// controlledCodePattern matches the fixed error vocabulary this server
-// publishes: a lowercase snake_case token. Enumerating the codes by hand kept
-// drifting from what the API actually emits (page_out_of_range,
-// pg_version_unsupported, the connection sentinels), so the shape is validated
-// instead of the values — a well-formed code is one the server stated, and it
-// carries no free text the client could reflect.
+// Only bounded error identifiers are displayed to clients.
 var controlledCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,63}$`)
 
 func controlledHTTPError(status int, reader io.Reader) error {
@@ -55,21 +44,10 @@ func controlledHTTPError(status int, reader io.Reader) error {
 		Code string `json:"error"`
 	}
 	if json.NewDecoder(io.LimitReader(reader, 4096)).Decode(&e) == nil && controlledCodePattern.MatchString(e.Code) {
-		return controlledCode(e.Code)
+		return errors.New(e.Code)
 	}
 	return fmt.Errorf("ControlHub request refused (HTTP %d)", status)
 }
-
-// isRecordedOutcome reports whether err is a code that names a terminal outcome
-// ControlHub recorded, which is the only kind of 5xx that settles an Execute's
-// fate for the client. A gateway or intermediary code is not evidence that the
-// server ever saw the request.
-func isRecordedOutcome(err error) bool {
-	var code controlledCode
-	return errors.As(err, &code) && code == recordedOutcomeCode
-}
-
-const recordedOutcomeCode controlledCode = "query_backend_error"
 
 func (u *upstream) request(ctx context.Context, method, path string, body any, out any, strict bool) error {
 	var r io.Reader
@@ -99,17 +77,11 @@ func (u *upstream) request(ctx context.Context, method, path string, body any, o
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		err := controlledHTTPError(resp.StatusCode, resp.Body)
-		// A 4xx is a refusal the server itself stated, so it stays a refusal
-		// even under a code this client does not document yet. On a 5xx only a
-		// code that names a recorded terminal outcome proves the Execute's fate:
-		// any other 5xx body — including a shaped gateway code such as
-		// gateway_timeout — may have been produced after ControlHub accepted the
-		// Execute, so its outcome stays unknown.
-		if method == http.MethodPost && resp.StatusCode >= 500 && !isRecordedOutcome(err) {
+		// A backend error can follow SQL execution and a rolled-back audit write.
+		if method == http.MethodPost && resp.StatusCode >= 500 {
 			return errOutcomeUnconfirmed
 		}
-		return err
+		return controlledHTTPError(resp.StatusCode, resp.Body)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil || len(data) > maxResponseBytes {
@@ -169,12 +141,19 @@ func (u *upstream) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in l
 	return nil, out, err
 }
 
+type wirePagination struct {
+	Page            int   `json:"page"`
+	PageSize        int   `json:"pageSize"`
+	HasPreviousPage *bool `json:"hasPreviousPage"`
+	HasNextPage     *bool `json:"hasNextPage"`
+}
+
 type queryPage struct {
-	ExecutionID uint64                                `json:"executionId"`
-	Columns     []string                              `json:"columns"`
-	Rows        [][]json.RawMessage                   `json:"rows"`
-	Truncated   bool                                  `json:"truncated"`
-	Pagination  *model.QueryExecutePaginationResponse `json:"pagination,omitempty"`
+	ExecutionID uint64              `json:"executionId"`
+	Columns     []string            `json:"columns"`
+	Rows        [][]json.RawMessage `json:"rows"`
+	Truncated   bool                `json:"truncated"`
+	Pagination  *wirePagination     `json:"pagination,omitempty"`
 }
 
 type wireResult struct {
@@ -191,7 +170,7 @@ type wireResult struct {
 		Database string `json:"database"`
 		Schema   string `json:"schema"`
 	} `json:"context"`
-	Pagination *model.QueryExecutePaginationResponse `json:"pagination"`
+	Pagination *wirePagination `json:"pagination"`
 }
 
 func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in queryInput) (*mcp.CallToolResult, any, error) {
@@ -242,10 +221,11 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 	if target.Engine == "postgresql" && (res.Context == nil || res.Context.Database != req.Database || res.Context.Schema != req.Schema) {
 		return nil, nil, errors.New("query connection mismatch")
 	}
-	// A PostgreSQL page always carries its page metadata; without it the client
-	// cannot tell whether more rows exist, so an envelope that omits it fails
-	// closed instead of reading as complete.
-	if target.Engine == "postgresql" && res.Pagination == nil {
+	pagination := res.Pagination
+	if target.Engine == "postgresql" && pagination == nil {
+		return nil, nil, errors.New("incomplete query result")
+	}
+	if pagination != nil && (pagination.Page != 1 || pagination.PageSize < 1 || pagination.HasPreviousPage == nil || *pagination.HasPreviousPage || pagination.HasNextPage == nil) {
 		return nil, nil, errors.New("incomplete query result")
 	}
 	names := make([]string, 0, len(res.Columns))
@@ -267,15 +247,7 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 	}
 	// A page with another page behind it is not the whole answer even when the
 	// row budget did not truncate it, so truncated never understates.
-	truncated := *res.Truncated
-	pagination := res.Pagination
-	if pagination != nil {
-		copy := *pagination
-		pagination = &copy
-		if pagination.HasNextPage {
-			truncated = true
-		}
-	}
+	truncated := *res.Truncated || (pagination != nil && *pagination.HasNextPage)
 	// Keep JSON number lexemes intact, including UInt64 values larger than 2^53.
 	data, err := json.Marshal(queryPage{res.ExecutionID, names, res.Rows, truncated, pagination})
 	if err != nil {

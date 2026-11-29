@@ -1092,6 +1092,7 @@ func classifyExecutorError(err error) (model.QueryExecutionStatus, error, string
 // result rows — only the digest, short preview, and outcome metadata.
 func (s *QueryExecutionService) buildRecord(target model.QueryTarget, identity model.QueryExecutionIdentity, guarded *GuardedQuery, status model.QueryExecutionStatus, rowCount int, code, msg string, start time.Time) model.QueryExecutionRecord {
 	rec := model.QueryExecutionRecord{
+		ReservationID:    identity.ReservationID,
 		TargetResourceID: target.ResourceID,
 		Actor:            model.QueryExecutionActor{Kind: identity.Kind},
 		Engine:           target.ConnectionContext.Engine,
