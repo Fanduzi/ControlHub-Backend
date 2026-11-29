@@ -176,15 +176,16 @@ type QueryDisclosurePlanner interface {
 // credential, executes under a bounded timeout, and records history + audit for
 // every attempt. The DSN/password never leaves the resolve→execute path.
 type QueryExecutionService struct {
-	targets     QueryTargetRepository
-	executions  QueryExecutionRepository
-	credentials QueryCredentialResolver
-	executor    QueryDatabaseExecutor
-	guard       *QueryGuard
-	clock       Clock
-	access      *TargetAccessResolver
-	inspector   QuerySchemaInspector
-	disclosure  QueryDisclosurePlanner
+	personalBudget PersonalQueryBudget
+	targets        QueryTargetRepository
+	executions     QueryExecutionRepository
+	credentials    QueryCredentialResolver
+	executor       QueryDatabaseExecutor
+	guard          *QueryGuard
+	clock          Clock
+	access         *TargetAccessResolver
+	inspector      QuerySchemaInspector
+	disclosure     QueryDisclosurePlanner
 	// statements and compiler are wired via WithTemplateExecution for the
 	// saved-statement (template) execution route; nil until then.
 	statements QuerySavedStatementReader
@@ -297,11 +298,21 @@ func (s *QueryExecutionService) Execute(ctx context.Context, identity model.Quer
 	if err := req.ValidateShape(); err != nil {
 		return model.QueryExecuteResponse{}, fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}
+	if identity.PersonalOwnerID != 0 {
+		return s.executePersonal(ctx, identity, targetID, req)
+	}
+	return s.executeGoverned(ctx, identity, targetID, req)
+}
+
+func (s *QueryExecutionService) executeGoverned(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, req model.QueryExecuteRequest) (model.QueryExecuteResponse, error) {
 	// Dispatch only after resolving the trusted target engine.
 	if s.pgHTTPEntries || s.clickHouse != nil || s.redisWorksheet != nil || s.mongoWorksheet != nil {
 		target, terr := s.pgDispatchTarget(ctx, targetID)
 		if terr != nil {
 			return model.QueryExecuteResponse{}, terr
+		}
+		if identity.PersonalOwnerID != 0 && !eligiblePersonalTarget(target, s.pgHTTPEntries) {
+			return s.reject(ctx, target, identity, nil, "query_not_allowed", "personal query target unavailable", ErrQueryNotAllowed, s.clock.Now())
 		}
 		if target.ConnectionContext.Engine == "clickhouse" && s.clickHouse != nil {
 			return s.clickHouse.executeWorksheet(ctx, identity, target, req)
@@ -356,6 +367,9 @@ func (s *QueryExecutionService) Execute(ctx context.Context, identity model.Quer
 	}
 
 	target := access.Target
+	if identity.PersonalOwnerID != 0 && !eligiblePersonalTarget(target, false) {
+		return s.reject(ctx, target, identity, nil, "query_not_allowed", "personal query target unavailable", ErrQueryNotAllowed, start)
+	}
 
 	// maxRows is always the overall release cap; the guard owns the 0-default
 	// and hard-cap clamping for both paged and non-paged execution. Resolve it

@@ -29,6 +29,10 @@ The MongoDB worksheet requires an absolute approval file path and `CONTROLHUB_EN
 
 An absolute controller state directory enables the local preview only alongside `CONTROLHUB_ENVIRONMENT=nonproduction`. Omitting the directory closes the capability. [Configuration and isolation requirements](../../docs/clickhouse-preview.md)
 
+## Personal query access
+
+`CONTROLHUB_PERSONAL_QUERY_TOKENS` accepts `on`, `off`, or an empty value. It defaults to off. Enabling it also requires `CONTROLHUB_ENVIRONMENT=nonproduction`. See the [owner budget and eligibility contract](../../docs/personal-query-access.md).
+
 ## CONTROLHUB_PG_HTTP_ENTRIES
 
 Deployment-time release gate for PostgreSQL HTTP execution. Exact-match

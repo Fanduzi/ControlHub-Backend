@@ -132,6 +132,43 @@ func (s *QueryTargetService) List(ctx context.Context, q model.QueryTargetListQu
 	return targets, pageInfo, nil
 }
 
+// ListPersonal returns one bounded page of verified targets. Pages of candidate
+// metadata may be sparse; a caller chooses whether to follow NextPage.
+func (s *QueryTargetService) ListPersonal(ctx context.Context, q model.QueryTargetListQuery) (model.PersonalTargetPage, error) {
+	q.PersonalSQLOnly = true
+	q.PersonalPGEnabled = s.connections != nil
+	result := model.PersonalTargetPage{Items: []model.PersonalQueryTarget{}}
+	if s.resolver == nil {
+		return result, nil
+	}
+	items, page, err := s.List(ctx, q)
+	if err != nil {
+		return result, err
+	}
+	for _, t := range items {
+		if !eligiblePersonalTarget(t, q.PersonalPGEnabled) || !t.AvailableActions.Run || t.Readiness != model.ReadinessReady {
+			continue
+		}
+		item := model.PersonalQueryTarget{ResourceID: t.ResourceID, DisplayName: t.DisplayName, Engine: t.ConnectionContext.Engine}
+		if isPGEngine(item.Engine) {
+			for _, c := range t.Connections {
+				if c.Enabled && c.Runtime == model.QueryCredentialRuntimeSecretResolved && c.Database != "" {
+					item.Connections = append(item.Connections, model.PersonalQueryConnection{Database: c.Database, DefaultSchema: c.DefaultSchema})
+				}
+			}
+			if len(item.Connections) == 0 {
+				continue
+			}
+		}
+		result.Items = append(result.Items, item)
+	}
+	if page != nil && page.HasNextPage {
+		next := page.Page + 1
+		result.NextPage = &next
+	}
+	return result, nil
+}
+
 // populateConnections fills target.Connections with one verbatim entry per
 // credential row and, when the resolver is wired, the per-connection runtime
 // status inspected against that row alone. A lister read error fails the whole

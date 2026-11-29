@@ -36,13 +36,17 @@ const (
 // QueryExecutionIdentity is the internal evidence identity for one governed
 // execution. ID names either a User or a Machine Principal, never a credential.
 type QueryExecutionIdentity struct {
-	Kind QueryExecutionActorKind
-	ID   uint64
+	Kind            QueryExecutionActorKind
+	ID              uint64
+	PersonalOwnerID uint64 `json:"-"`
 }
 
 func (i QueryExecutionIdentity) Validate() error {
 	if i.ID == 0 {
 		return fmt.Errorf("query execution identity id must be positive")
+	}
+	if i.PersonalOwnerID != 0 && i.Kind != QueryExecutionActorMachine {
+		return fmt.Errorf("personal query requires a machine identity")
 	}
 	switch i.Kind {
 	case QueryExecutionActorUser, QueryExecutionActorMachine:

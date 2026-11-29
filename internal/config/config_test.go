@@ -134,6 +134,22 @@ func TestLoadAcceptsMissingQueryExecutionTokenMaxAgeEnvVar(t *testing.T) {
 	}
 }
 
+func TestPersonalQueryGateRequiresNonproduction(t *testing.T) {
+	for _, tc := range []struct {
+		mode, environment string
+		enabled, valid    bool
+	}{
+		{"", "", false, true}, {"off", "production", false, true}, {"on", "nonproduction", true, true}, {"on", "production", false, false}, {"on", "", false, false}, {"yes", "nonproduction", false, false},
+	} {
+		t.Setenv("CONTROLHUB_PERSONAL_QUERY_TOKENS", tc.mode)
+		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
+		cfg, err := Load()
+		if (err == nil) != tc.valid || cfg.PersonalQueryTokens != tc.enabled {
+			t.Fatalf("personal opt-in %q/%q: enabled=%t err=%v", tc.mode, tc.environment, cfg.PersonalQueryTokens, err)
+		}
+	}
+}
+
 func TestLoadPGHTTPEntriesGate(t *testing.T) {
 	// WHY: the production PG HTTP release gate must be exact — only an
 	// explicit, correctly spelled "on" opens construction-time assembly.

@@ -342,7 +342,7 @@ func queryExecutionIdentityFromContext(ctx context.Context) (model.QueryExecutio
 	}
 	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: actorUserID}
 	if machineOK {
-		identity = model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: machine.ID}
+		identity = model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: machine.ID, PersonalOwnerID: machine.PersonalOwnerID}
 	}
 	return identity, identity.Validate() == nil
 }
