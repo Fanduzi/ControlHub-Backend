@@ -39,6 +39,8 @@ type QueryExecutionIdentity struct {
 	Kind            QueryExecutionActorKind
 	ID              uint64
 	PersonalOwnerID uint64 `json:"-"`
+	// ReservationID is assigned by the service after personal budget admission.
+	ReservationID uint64 `json:"-"`
 }
 
 func (i QueryExecutionIdentity) Validate() error {
@@ -353,6 +355,7 @@ func ValidateClientExecutionID(id string) error {
 // BackendPID, RemoteState, and ClientExecutionID are internal evidence fields —
 // they never serialize to the API.
 type QueryExecutionRecord struct {
+	ReservationID           uint64                    `json:"-"`
 	ID                      uint64                    `json:"id"`
 	TargetResourceID        uint64                    `json:"targetResourceId"`
 	ActorUserID             uint64                    `json:"-"`

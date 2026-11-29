@@ -8,13 +8,14 @@ import (
 
 func TestPersonalResultDeliveryBoundary(t *testing.T) {
 	page := func() model.QueryExecuteResponse {
-		return model.QueryExecuteResponse{Status: model.QueryExecutionSuccess, Columns: []model.QueryResultColumn{{Name: "v", DisplayMode: model.ResultDisclosureRawCopyAllowed, CopyAllowed: true}}, Rows: [][]any{{"value"}}, RowCount: 1, CellTruncated: [][]bool{{false}}}
+		return model.QueryExecuteResponse{ExecutionID: 17, Status: model.QueryExecutionSuccess, Columns: []model.QueryResultColumn{{Name: "v", DisplayMode: model.ResultDisclosureRawCopyAllowed, CopyAllowed: true}}, Rows: [][]any{{"value"}}, RowCount: 1, CellTruncated: [][]bool{{false}}}
 	}
 	if !personalResultMayLeave(page(), 1) {
 		t.Fatal("complete disclosed result must pass")
 	}
 	for name, mutate := range map[string]func(*model.QueryExecuteResponse){
-		"masked": func(r *model.QueryExecuteResponse) { r.Columns[0].DisplayMode = model.ResultDisclosureMaskedNoCopy }, "no copy": func(r *model.QueryExecuteResponse) { r.Columns[0].CopyAllowed = false }, "truncated": func(r *model.QueryExecuteResponse) { r.CellTruncated[0][0] = true }, "missing flag": func(r *model.QueryExecuteResponse) { r.CellTruncated[0] = nil }, "mismatched count": func(r *model.QueryExecuteResponse) { r.RowCount = 0 }, "incomplete row": func(r *model.QueryExecuteResponse) { r.Rows[0] = nil }, "missing columns": func(r *model.QueryExecuteResponse) { r.Columns = nil }, "unsuccessful": func(r *model.QueryExecuteResponse) { r.Status = model.QueryExecutionFailed },
+		"missing execution": func(r *model.QueryExecuteResponse) { r.ExecutionID = 0 },
+		"masked":            func(r *model.QueryExecuteResponse) { r.Columns[0].DisplayMode = model.ResultDisclosureMaskedNoCopy }, "no copy": func(r *model.QueryExecuteResponse) { r.Columns[0].CopyAllowed = false }, "truncated": func(r *model.QueryExecuteResponse) { r.CellTruncated[0][0] = true }, "missing flag": func(r *model.QueryExecuteResponse) { r.CellTruncated[0] = nil }, "mismatched count": func(r *model.QueryExecuteResponse) { r.RowCount = 0 }, "incomplete row": func(r *model.QueryExecuteResponse) { r.Rows[0] = nil }, "missing columns": func(r *model.QueryExecuteResponse) { r.Columns = nil }, "unsuccessful": func(r *model.QueryExecuteResponse) { r.Status = model.QueryExecutionFailed },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := page()

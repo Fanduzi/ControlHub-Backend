@@ -503,6 +503,7 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 	}
 	finished := s.clock.Now()
 	rec := model.QueryExecutionRecord{
+		ReservationID:     p.identity.ReservationID,
 		TargetResourceID:  p.targetID,
 		Engine:            target.ConnectionContext.Engine,
 		DatabaseName:      p.database,
@@ -807,6 +808,7 @@ func (s *QueryExecutionService) failPGClaimedAccess(ctx context.Context, target 
 // pretend the client key occupied anything.
 func (s *QueryExecutionService) buildPGClaimEvidenceRecord(target model.QueryTarget, identity model.QueryExecutionIdentity, kind pgClaimedEntryKind, database, schema, digest string, status model.QueryExecutionStatus, code, msg string, start time.Time) model.QueryExecutionRecord {
 	rec := model.QueryExecutionRecord{
+		ReservationID:    identity.ReservationID,
 		TargetResourceID: target.ResourceID,
 		Engine:           target.ConnectionContext.Engine,
 		DatabaseName:     database,

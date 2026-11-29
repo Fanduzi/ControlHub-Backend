@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -57,7 +58,7 @@ func TestPersonalBudgetHTTP(t *testing.T) {
 		return id, mustLogin(t, router, email, "secret123")
 	}
 	alice, aliceSession := actor("quota-alice@example.invalid")
-	_, bobSession := actor("quota-bob@example.invalid")
+	bob, bobSession := actor("quota-bob@example.invalid")
 	issue := func(session string) model.MachineCredentialIssue {
 		t.Helper()
 		r := doBearerWithBody(t, router, "POST", "/me/machine-principals", session, `{"name":"budget fixture client"}`)
@@ -154,6 +155,23 @@ func TestPersonalBudgetHTTP(t *testing.T) {
 	if len(list(b.Secret).Items) != 1 {
 		t.Fatal("eligible target missing")
 	}
+	// A keyed legacy client cannot consume a truncated cell. Execution and audit
+	// have already committed when the HTTP capability gate refuses delivery.
+	mustExec(t, db, `ALTER TABLE qe_sandbox_fixtures MODIFY name TEXT NOT NULL`)
+	mustExec(t, db, `UPDATE qe_sandbox_fixtures SET name=REPEAT('x',8193) WHERE id=1`)
+	legacy := doBearerWithBody(t, router, "POST", fmt.Sprintf("/query-targets/%d/execute", target), b.Secret,
+		`{"statement":"select name from qe_sandbox_fixtures where id=1","maxRows":1,"clientExecutionId":"budget-legacy-row"}`)
+	if legacy.Code != http.StatusConflict || kmErrorCode(t, legacy) != "result_contract_upgrade_required" || strings.Contains(legacy.Body.String(), `"rows"`) {
+		t.Fatal("expected a 409 capability refusal without rows")
+	}
+	var legacyLinks int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM personal_query_reservations r
+		JOIN query_executions e ON e.id=r.execution_id
+		JOIN query_execution_claims c ON c.execution_id=e.id AND c.target_resource_id=e.target_resource_id
+		WHERE r.owner_user_id=? AND r.settled AND r.charged_rows=0 AND e.target_resource_id=? AND e.actor_machine_principal_id=?
+		AND e.status='success' AND e.row_count=1 AND c.client_execution_id='budget-legacy-row'`, bob, target, b.Principal.ID).Scan(&legacyLinks); err != nil || legacyLinks != 1 {
+		t.Errorf("legacy delivery refusal links=%d err=%v", legacyLinks, err)
+	}
 	var successes int
 	countSuccess := func() int {
 		t.Helper()
@@ -172,11 +190,26 @@ func TestPersonalBudgetHTTP(t *testing.T) {
 		t.Fatal("target executed despite failed admission")
 	}
 	mustExec(t, db, `DROP TRIGGER quota_deny_reservation`)
-	mustExec(t, db, `CREATE TRIGGER quota_deny_settlement BEFORE UPDATE ON personal_query_reservations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture settlement unavailable'`)
+	mustExec(t, db, `CREATE TRIGGER quota_deny_settlement BEFORE UPDATE ON personal_query_reservations FOR EACH ROW
+		BEGIN IF NEW.settled THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture settlement unavailable'; END IF; END`)
 	t.Cleanup(func() { db.Exec(`DROP TRIGGER IF EXISTS quota_deny_settlement`) })
 	exec(b.Secret, one, 1, 502)
 	if countSuccess() != before+1 {
 		t.Fatal("missing actual execution evidence after failed settlement")
+	}
+	var pending int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM personal_query_reservations r JOIN query_executions e ON r.execution_id=e.id
+		WHERE r.owner_user_id=? AND NOT r.settled AND r.charged_rows=1 AND e.target_resource_id=? AND e.actor_machine_principal_id=? AND e.status='success'`, bob, target, b.Principal.ID).Scan(&pending); err != nil || pending != 1 {
+		t.Errorf("unsettled reservations linked to execution=%d err=%v", pending, err)
+	}
+	mustExec(t, db, `DROP TRIGGER quota_deny_settlement`)
+	// A failed audit INSERT rolls back the link together with execution history.
+	mustExec(t, db, `CREATE TRIGGER quota_deny_audit BEFORE INSERT ON audit_events FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture audit unavailable'`)
+	t.Cleanup(func() { db.Exec(`DROP TRIGGER IF EXISTS quota_deny_audit`) })
+	exec(b.Secret, one, 1, 502)
+	var rolledBack int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM personal_query_reservations WHERE owner_user_id=? AND settled AND charged_rows=0 AND execution_id IS NULL`, bob).Scan(&rolledBack); err != nil || rolledBack != 1 || countSuccess() != before+1 {
+		t.Errorf("rolled-back evidence left inconsistent accounting, unlinked=%d err=%v", rolledBack, err)
 	}
 }
 
@@ -235,6 +268,18 @@ func TestPersonalBudgetPostgreSQL(t *testing.T) {
 		LEFT JOIN machine_principals p ON p.id=e.actor_machine_principal_id
 		WHERE r.owner_user_id=? AND r.settled AND r.execution_id IS NOT NULL`, user).Scan(&pgLinked, &pgMismatched); err != nil || pgLinked != 2 || pgMismatched != 0 {
 		t.Fatalf("PG charge reconciliation linked=%d mismatched=%d err=%v", pgLinked, pgMismatched, err)
+	}
+	mustExec(t, db, `UPDATE query_target_credentials SET enabled=0 WHERE resource_id=? AND database_name=?`, target, pg.db)
+	body, _ := json.Marshal(model.QueryExecuteRequest{Statement: "select id from app.orders", Database: pg.db, ClientExecutionID: "budget-disabled-connection", MaxRows: 1})
+	denied := doBearerWithBody(t, router, "POST", fmt.Sprintf("/query-targets/%d/execute", target), issue.Secret, string(body))
+	if denied.Code != http.StatusForbidden || kmErrorCode(t, denied) != "query_connection_disabled" || strings.Contains(denied.Body.String(), `"rows"`) {
+		t.Fatal("disabled PG connection did not return the expected access refusal")
+	}
+	var deniedLinks int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM personal_query_reservations r JOIN query_executions e ON e.id=r.execution_id
+		WHERE r.owner_user_id=? AND r.settled AND r.charged_rows=0 AND e.target_resource_id=? AND e.actor_machine_principal_id=?
+		AND e.database_name=? AND e.client_execution_id IS NULL AND e.status='rejected' AND e.error_code='query_not_allowed'`, user, target, issue.Principal.ID, pg.db).Scan(&deniedLinks); err != nil || deniedLinks != 1 {
+		t.Fatalf("PG pre-claim refusal links=%d err=%v", deniedLinks, err)
 	}
 }
 
