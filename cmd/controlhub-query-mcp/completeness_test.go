@@ -131,6 +131,8 @@ func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 		{name: "malformed code is not echoed", status: http.StatusBadRequest, code: "Not A Code!", want: "ControlHub request refused (HTTP 400)"},
 		{name: "well-formed 4xx code is surfaced", status: http.StatusForbidden, code: "something_new", want: "something_new"},
 		{name: "undocumented 5xx is unknown", status: http.StatusGatewayTimeout, code: "", want: "query outcome unconfirmed; no retry was submitted"},
+		{name: "shaped gateway code on 504 is unknown", status: http.StatusGatewayTimeout, code: "gateway_timeout", want: "query outcome unconfirmed; no retry was submitted"},
+		{name: "upstream unavailable is unknown", status: http.StatusServiceUnavailable, code: "upstream_unavailable", want: "query outcome unconfirmed; no retry was submitted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
