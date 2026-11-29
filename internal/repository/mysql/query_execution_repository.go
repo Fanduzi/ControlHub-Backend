@@ -296,6 +296,26 @@ func executionRecordArgs(rec model.QueryExecutionRecord) ([]any, error) {
 	}, nil
 }
 
+// Both keyed and keyless evidence commit the reservation link with the execution
+// and audit. A delivery error may intentionally discard the response's execution ID.
+func linkPersonalReservation(ctx context.Context, tx *sql.Tx, rec model.QueryExecutionRecord, executionID int64) error {
+	if rec.ReservationID == 0 {
+		return nil
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE personal_query_reservations r
+		JOIN machine_principals p ON p.owner_user_id=r.owner_user_id AND p.id=?
+		SET r.execution_id=? WHERE r.id=? AND r.execution_id IS NULL AND r.settled=FALSE`,
+		rec.ActorMachinePrincipalID, executionID, rec.ReservationID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return errQueryEvidencePairFailed
+	}
+	return nil
+}
+
 func executionActorArgs(rec model.QueryExecutionRecord) (any, any, error) {
 	if (rec.ActorUserID == 0) == (rec.ActorMachinePrincipalID == 0) {
 		return nil, nil, errors.New("query execution evidence requires exactly one actor identity")
@@ -343,6 +363,10 @@ func (r *QueryExecutionRepository) InsertExecutionWithAudit(ctx context.Context,
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
+		recordQueryEvidencePersistenceFailure()
+		return 0, errQueryEvidencePairFailed
+	}
+	if err := linkPersonalReservation(ctx, tx, rec, id); err != nil {
 		recordQueryEvidencePersistenceFailure()
 		return 0, errQueryEvidencePairFailed
 	}

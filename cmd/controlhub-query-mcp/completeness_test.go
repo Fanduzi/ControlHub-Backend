@@ -109,11 +109,8 @@ func TestMCPPostgresPageAndGatewayTimeout(t *testing.T) {
 	}
 }
 
-// TestDocumentedErrorCodesStayRefusals pins the boundary between a refusal the
-// server stated and an outcome this client cannot know. A documented code — even
-// on a 5xx — must reach the caller verbatim, because replacing it with
-// "unconfirmed" would hide a real refusal; only a 5xx with no documented code
-// may be reported as unknown.
+// Execute 5xx responses can follow a failed evidence commit; the response code
+// alone cannot establish whether SQL ran or a terminal record exists.
 func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -124,7 +121,7 @@ func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 		{name: "conflict code on 409", status: http.StatusConflict, code: "execution_already_exists", want: "execution_already_exists"},
 		{name: "claim conflict on 409", status: http.StatusConflict, code: "client_execution_id_conflict", want: "client_execution_id_conflict"},
 		{name: "index refused on 422", status: http.StatusUnprocessableEntity, code: "query_index_required", want: "query_index_required"},
-		{name: "documented code on 502", status: http.StatusBadGateway, code: "query_backend_error", want: "query_backend_error"},
+		{name: "evidence failure on 502", status: http.StatusBadGateway, code: "query_backend_error", want: "query outcome unconfirmed; no retry was submitted"},
 		{name: "version refused on 400", status: http.StatusBadRequest, code: "pg_version_unsupported", want: "pg_version_unsupported"},
 		{name: "page refused on 400", status: http.StatusBadRequest, code: "page_out_of_range", want: "page_out_of_range"},
 		{name: "connection disabled on 403", status: http.StatusForbidden, code: "query_connection_disabled", want: "query_connection_disabled"},
@@ -135,11 +132,13 @@ func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 		{name: "upstream unavailable is unknown", status: http.StatusServiceUnavailable, code: "upstream_unavailable", want: "query outcome unconfirmed; no retry was submitted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
 			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
 					w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
 					return
 				}
+				posts.Add(1)
 				w.WriteHeader(tc.status)
 				if tc.code != "" {
 					w.Write([]byte(`{"error":"` + tc.code + `"}`))
@@ -174,6 +173,9 @@ func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 					text.WriteString(body.Text)
 				}
 			}
+			if posts.Load() != 1 {
+				t.Fatalf("Execute submitted %d times", posts.Load())
+			}
 			if !strings.Contains(text.String(), tc.want) {
 				t.Fatalf("got %q, want it to contain %q", text.String(), tc.want)
 			}
@@ -185,12 +187,19 @@ func TestDocumentedErrorCodesStayRefusals(t *testing.T) {
 // envelope that omits page metadata cannot show whether more rows exist, so it
 // must never be presented as a complete answer.
 func TestPostgresPageWithoutPaginationIsRefused(t *testing.T) {
+	for _, pagination := range []string{"", `,"pagination":{"page":1,"pageSize":50,"hasPreviousPage":false}`, `,"pagination":{"page":1,"pageSize":50,"hasPreviousPage":false,"hasNextPage":null}`} {
+		checkIncompletePGPage(t, pagination)
+	}
+}
+
+func checkIncompletePGPage(t *testing.T, pagination string) {
+	t.Helper()
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"postgresql","connections":[{"database":"orders","defaultSchema":"app"}]}]}`))
 			return
 		}
-		w.Write([]byte(`{"executionId":91,"targetResourceId":7,"engine":"postgresql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"context":{"database":"orders","schema":"app"}}`))
+		w.Write([]byte(`{"executionId":91,"targetResourceId":7,"engine":"postgresql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"context":{"database":"orders","schema":"app"}` + pagination + `}`))
 	}))
 	defer fixture.Close()
 	up, err := newUpstream(fixture.URL, "chmp_no_pagination", true)
