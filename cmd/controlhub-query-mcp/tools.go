@@ -47,7 +47,7 @@ func controlledHTTPError(status int, reader io.Reader) error {
 	}
 	if json.NewDecoder(io.LimitReader(reader, 4096)).Decode(&e) == nil {
 		switch e.Code {
-		case "query_rate_limited", "query_not_allowed", "query_result_disclosure_blocked", "query_target_not_found", "machine_scope_denied", "machine_credential_invalid", "machine_credential_expired", "machine_credential_revoked", "validation_failed", "query_timeout", "query_page_out_of_range", "result_contract_upgrade_required", "query_backend_error":
+		case "query_rate_limited", "query_not_allowed", "query_result_disclosure_blocked", "query_target_not_found", "machine_scope_denied", "machine_credential_invalid", "machine_credential_expired", "machine_credential_revoked", "validation_failed", "query_timeout", "query_page_out_of_range", "result_contract_upgrade_required", "query_backend_error", "execution_already_exists", "client_execution_id_conflict", "query_index_required", "query_workspace_conflict":
 			return controlledCode(e.Code)
 		}
 	}
@@ -84,9 +84,11 @@ func (u *upstream) request(ctx context.Context, method, path string, body any, o
 	if resp.StatusCode != http.StatusOK {
 		err := controlledHTTPError(resp.StatusCode, resp.Body)
 		var known controlledCode
-		// A gateway status carries no documented code, so it may have been
-		// produced after ControlHub accepted the Execute.
-		if method == http.MethodPost && !errors.As(err, &known) {
+		// A 4xx is a refusal the server itself stated, so it stays a refusal
+		// even under a code this client does not document yet. A 5xx without a
+		// documented code may have been produced after ControlHub accepted the
+		// Execute, so its outcome is genuinely unknown.
+		if method == http.MethodPost && resp.StatusCode >= 500 && !errors.As(err, &known) {
 			return errOutcomeUnconfirmed
 		}
 		return err
