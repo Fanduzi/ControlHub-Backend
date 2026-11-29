@@ -10,7 +10,7 @@ import (
 
 // PersonalQueryBudget commits admission before execution. The owner is from
 // verified machine authentication and cannot be supplied in a query request.
-// Settle links the charge to the terminal execution it paid for.
+// The evidence transaction links the reservation before settlement.
 type PersonalQueryBudget interface {
 	Reserve(context.Context, uint64, int) (uint64, error)
 	Settle(context.Context, uint64, uint64, uint64, int) error
@@ -56,6 +56,7 @@ func (s *QueryExecutionService) executePersonal(ctx context.Context, identity mo
 		}
 		return s.reject(ctx, target, identity, nil, "query_backend_error", "personal query budget unavailable", ErrQueryBackendFailure, start)
 	}
+	identity.ReservationID = reservation
 	req.MaxRows = limit
 	result, runErr := s.executeGoverned(ctx, identity, targetID, req)
 	rows := 0
@@ -83,7 +84,7 @@ func (s *QueryExecutionService) executePersonal(ctx context.Context, identity mo
 }
 
 func personalResultMayLeave(result model.QueryExecuteResponse, limit int) bool {
-	if result.Status != model.QueryExecutionSuccess || len(result.Columns) == 0 || result.RowCount != len(result.Rows) || result.RowCount > limit || len(result.CellTruncated) != result.RowCount {
+	if result.ExecutionID == 0 || result.Status != model.QueryExecutionSuccess || len(result.Columns) == 0 || result.RowCount != len(result.Rows) || result.RowCount > limit || len(result.CellTruncated) != result.RowCount {
 		return false
 	}
 	for _, col := range result.Columns {
