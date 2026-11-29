@@ -137,6 +137,7 @@ type QueryTargetConnection struct {
 // QueryTarget is the read-only query capability context for one database
 // resource, ready to drive a locked Query Workbench shell.
 type QueryTarget struct {
+	EnvironmentSlug      string                         `json:"-"`
 	ClickHouseGeneration string                         `json:"clickHouseGeneration,omitempty"`
 	ResourceID           uint64                         `json:"resourceId"`
 	ResourceName         string                         `json:"resourceName"`
@@ -171,10 +172,12 @@ type QueryTargetListResponse struct {
 // Readiness and query kind are derived client-side, so they are intentionally
 // not part of the server-side query.
 type QueryTargetListQuery struct {
-	Engine        string
-	EnvironmentID uint64
-	Q             string
-	TargetID      uint64
-	Page          int
-	PageSize      int
+	PersonalSQLOnly   bool
+	PersonalPGEnabled bool
+	Engine            string
+	EnvironmentID     uint64
+	Q                 string
+	TargetID          uint64
+	Page              int
+	PageSize          int
 }

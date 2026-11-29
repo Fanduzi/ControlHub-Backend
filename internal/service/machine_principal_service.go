@@ -232,8 +232,13 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 	} else if err != nil {
 		return model.MachinePrincipalIdentity{}, err
 	}
+	var ownerID uint64
+	if auth.Principal.OwnerUserID != nil {
+		ownerID = *auth.Principal.OwnerUserID
+	}
 	return model.MachinePrincipalIdentity{
-		ID: auth.Principal.ID, Name: auth.Principal.Name,
+		PersonalOwnerID: ownerID,
+		ID:              auth.Principal.ID, Name: auth.Principal.Name,
 		CredentialID: auth.Credential.ID, Scopes: append([]model.MachineScope(nil), auth.Credential.Scopes...),
 	}, nil
 }

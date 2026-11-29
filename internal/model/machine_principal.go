@@ -110,10 +110,11 @@ type MachineCredentialIssue struct {
 }
 
 type MachinePrincipalIdentity struct {
-	ID           uint64         `json:"id"`
-	Name         string         `json:"name"`
-	CredentialID uint64         `json:"credentialId"`
-	Scopes       []MachineScope `json:"scopes"`
+	PersonalOwnerID uint64         `json:"-"`
+	ID              uint64         `json:"id"`
+	Name            string         `json:"name"`
+	CredentialID    uint64         `json:"credentialId"`
+	Scopes          []MachineScope `json:"scopes"`
 }
 
 func NormalizeMachineScopes(scopes []MachineScope) ([]MachineScope, error) {
