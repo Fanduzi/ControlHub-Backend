@@ -75,7 +75,7 @@ func (s *MachinePrincipalService) ListOwn(ctx context.Context, actor Authenticat
 // CreateOwn issues a token owned by the calling person. It can only carry the
 // governed-select scope: a personal AI client may read through the same
 // governed path a human uses, never administrate.
-func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor AuthenticatedUser, req model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
+func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor AuthenticatedUser, req model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
 	if actor.ID == 0 {
 		return model.MachineCredentialIssue{}, ErrMachinePrincipalForbidden
 	}
@@ -91,7 +91,7 @@ func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor Authentic
 		return model.MachineCredentialIssue{}, err
 	}
 	now := s.now().UTC()
-	expiresAt, err := model.ResolveMachineCredentialExpiry(now, req.ExpiresAt)
+	expiresAt, err := req.Expiry(now)
 	if err != nil {
 		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
 	}

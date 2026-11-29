@@ -346,7 +346,7 @@ func TestPersonalTokenIsOwnedByItsIssuerAndLimitedToGovernedSelect(t *testing.T)
 	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
 	editor := AuthenticatedUser{ID: 41, Role: "editor"}
 
-	issue, err := svc.CreateOwn(t.Context(), editor, model.MachinePrincipalCreateRequest{Name: "my laptop agent"})
+	issue, err := svc.CreateOwn(t.Context(), editor, model.PersonalMachinePrincipalCreateRequest{Name: "my laptop agent"})
 	if err != nil {
 		t.Fatalf("CreateOwn: %v", err)
 	}
@@ -364,14 +364,14 @@ func TestPersonalTokenIsOwnedByItsIssuerAndLimitedToGovernedSelect(t *testing.T)
 		{model.MachineScopeAuditRead},
 		{model.MachineScopeGovernedSelect, model.MachineScopeInventoryRead},
 	} {
-		if _, err := svc.CreateOwn(t.Context(), editor, model.MachinePrincipalCreateRequest{Name: "sneaky", Scopes: scopes}); !errors.Is(err, ErrMachinePrincipalValidation) {
+		if _, err := svc.CreateOwn(t.Context(), editor, model.PersonalMachinePrincipalCreateRequest{Name: "sneaky", Scopes: scopes}); !errors.Is(err, ErrMachinePrincipalValidation) {
 			t.Fatalf("CreateOwn(%v) err = %v, want validation", scopes, err)
 		}
 	}
 	if len(repo.ownCreates) != 1 {
 		t.Fatalf("rejected scopes still created principals: %v", repo.ownCreates)
 	}
-	if _, err := svc.CreateOwn(t.Context(), AuthenticatedUser{}, model.MachinePrincipalCreateRequest{Name: "anon"}); !errors.Is(err, ErrMachinePrincipalForbidden) {
+	if _, err := svc.CreateOwn(t.Context(), AuthenticatedUser{}, model.PersonalMachinePrincipalCreateRequest{Name: "anon"}); !errors.Is(err, ErrMachinePrincipalForbidden) {
 		t.Fatalf("anonymous CreateOwn err = %v", err)
 	}
 }
@@ -399,7 +399,7 @@ func TestPersonalTokenDiesWhenItsOwnerIsNotTheSameActivePerson(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	repo := &fakeMachinePrincipalRepository{}
 	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
-	issued, err := svc.CreateOwn(t.Context(), AuthenticatedUser{ID: 41, Role: "editor"}, model.MachinePrincipalCreateRequest{Name: "my laptop agent"})
+	issued, err := svc.CreateOwn(t.Context(), AuthenticatedUser{ID: 41, Role: "editor"}, model.PersonalMachinePrincipalCreateRequest{Name: "my laptop agent"})
 	if err != nil {
 		t.Fatalf("CreateOwn: %v", err)
 	}

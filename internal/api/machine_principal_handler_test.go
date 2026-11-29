@@ -37,8 +37,8 @@ func (f *fakeMachinePrincipalAPI) ListOwn(context.Context, service.Authenticated
 	return f.items, nil
 }
 
-func (f *fakeMachinePrincipalAPI) CreateOwn(_ context.Context, actor service.AuthenticatedUser, req model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
-	f.createdWith = req
+func (f *fakeMachinePrincipalAPI) CreateOwn(_ context.Context, actor service.AuthenticatedUser, req model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
+	f.createdWith = model.MachinePrincipalCreateRequest{Name: req.Name, Scopes: req.Scopes, ExpiresAt: req.ExpiresAt}
 	f.ownActor = actor.ID
 	return f.create, f.createErr
 }

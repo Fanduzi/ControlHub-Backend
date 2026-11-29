@@ -23,7 +23,7 @@ func (s *scopeMatrixMachineService) ListOwn(context.Context, service.Authenticat
 	return nil, nil
 }
 
-func (s *scopeMatrixMachineService) CreateOwn(context.Context, service.AuthenticatedUser, model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
+func (s *scopeMatrixMachineService) CreateOwn(context.Context, service.AuthenticatedUser, model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
 	return model.MachineCredentialIssue{}, nil
 }
 

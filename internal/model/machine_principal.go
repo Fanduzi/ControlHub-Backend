@@ -81,6 +81,23 @@ type MachinePrincipalCreateRequest struct {
 	ExpiresAt *time.Time     `json:"expiresAt,omitempty"`
 }
 
+type PersonalMachinePrincipalCreateRequest struct {
+	Name         string         `json:"name"`
+	Scopes       []MachineScope `json:"scopes,omitempty"`
+	ExpiresAt    *time.Time     `json:"expiresAt,omitempty"`
+	LifetimeDays *int           `json:"lifetimeDays,omitempty"`
+}
+
+func (r PersonalMachinePrincipalCreateRequest) Expiry(now time.Time) (time.Time, error) {
+	if r.LifetimeDays == nil {
+		return ResolveMachineCredentialExpiry(now, r.ExpiresAt)
+	}
+	if r.ExpiresAt != nil || *r.LifetimeDays < 1 || *r.LifetimeDays > int(MaxMachineCredentialLifetime/(24*time.Hour)) {
+		return time.Time{}, fmt.Errorf("specify either expiresAt or a lifetime of 1–90 days")
+	}
+	return now.UTC().Add(time.Duration(*r.LifetimeDays) * 24 * time.Hour), nil
+}
+
 type MachineCredentialRotateRequest struct {
 	Scopes    []MachineScope `json:"scopes"`
 	ExpiresAt *time.Time     `json:"expiresAt,omitempty"`
