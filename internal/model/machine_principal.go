@@ -37,8 +37,11 @@ type MachinePrincipal struct {
 	CreatedByUserID uint64 `json:"createdByUserId"`
 	// OwnerUserID marks a token issued by a person for their own AI client.
 	// Administrator service principals leave it nil.
-	OwnerUserID *uint64   `json:"ownerUserId,omitempty"`
-	CreatedAt   time.Time `json:"createdAt"`
+	OwnerUserID *uint64 `json:"ownerUserId,omitempty"`
+	// OwnerAuthorizationVersion is internal lifecycle evidence: a personal
+	// token dies when its owner's authorization_version moves on.
+	OwnerAuthorizationVersion *uint64   `json:"-"`
+	CreatedAt                 time.Time `json:"createdAt"`
 }
 
 // MachinePrincipalListItem is the administrator list projection. It exposes

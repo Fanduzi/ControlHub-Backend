@@ -38,11 +38,16 @@ type MachineCredentialAuthentication struct {
 	Principal  model.MachinePrincipal
 	Credential model.MachineCredential
 	SecretHash [sha256.Size]byte
+	// Owner lifecycle facts for a personal token (OwnerUserID != nil). They
+	// are read at authentication time, never trusted from the credential.
+	OwnerActive                      bool
+	OwnerCurrentAuthorizationVersion uint64
 }
 
 type MachinePrincipalRepository interface {
 	List(context.Context) ([]model.MachinePrincipalListItem, error)
 	ListOwned(context.Context, uint64) ([]model.MachinePrincipalListItem, error)
+	OwnerOfCredential(context.Context, uint64) (*uint64, error)
 	Create(context.Context, uint64, string, MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error)
 	CreateOwned(context.Context, uint64, string, MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error)
 	Rotate(context.Context, uint64, uint64, MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error)
@@ -132,6 +137,17 @@ func (s *MachinePrincipalService) Rotate(ctx context.Context, actor Authenticate
 	if err != nil {
 		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
 	}
+	// Rotation must not widen a personal token beyond its personal scope.
+	owner, err := s.repo.OwnerOfCredential(ctx, oldCredentialID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.MachineCredentialIssue{}, ErrMachineCredentialNotFound
+	}
+	if err != nil {
+		return model.MachineCredentialIssue{}, err
+	}
+	if owner != nil && (len(scopes) != 1 || scopes[0] != model.MachineScopeGovernedSelect) {
+		return model.MachineCredentialIssue{}, fmt.Errorf("%w: a personal token can only carry the %s scope", ErrMachinePrincipalValidation, model.MachineScopeGovernedSelect)
+	}
 	expiresAt, err := model.ResolveMachineCredentialExpiry(now, req.ExpiresAt)
 	if err != nil {
 		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
@@ -194,6 +210,15 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 	}
 	if !machineCredentialHasScope(auth.Credential.Scopes, requiredScope) {
 		return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
+	}
+	// A personal token lives only while its owner stays the same active person.
+	// Deactivation and role changes bump authorization_version, so re-enabling
+	// the account never resurrects credentials issued before it.
+	if auth.Principal.OwnerUserID != nil {
+		if !auth.OwnerActive || auth.Principal.OwnerAuthorizationVersion == nil ||
+			*auth.Principal.OwnerAuthorizationVersion != auth.OwnerCurrentAuthorizationVersion {
+			return model.MachinePrincipalIdentity{}, ErrMachineCredentialRevoked
+		}
 	}
 	if err := s.repo.MarkUsed(ctx, auth.Credential.ID, now); errors.Is(err, sql.ErrNoRows) {
 		return model.MachinePrincipalIdentity{}, ErrMachineCredentialInvalid

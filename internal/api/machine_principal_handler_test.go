@@ -3,6 +3,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -202,6 +203,10 @@ type fakeMachineCredentialRepo struct {
 func (f *fakeMachineCredentialRepo) List(context.Context) ([]model.MachinePrincipalListItem, error) {
 	return nil, nil
 }
+func (f *fakeMachineCredentialRepo) OwnerOfCredential(context.Context, uint64) (*uint64, error) {
+	return nil, sql.ErrNoRows
+}
+
 func (f *fakeMachineCredentialRepo) ListOwned(context.Context, uint64) ([]model.MachinePrincipalListItem, error) {
 	return nil, nil
 }
@@ -291,6 +296,10 @@ type recordingMachineCredentialRepo struct {
 func (r *recordingMachineCredentialRepo) List(context.Context) ([]model.MachinePrincipalListItem, error) {
 	return nil, nil
 }
+func (r *recordingMachineCredentialRepo) OwnerOfCredential(context.Context, uint64) (*uint64, error) {
+	return nil, sql.ErrNoRows
+}
+
 func (r *recordingMachineCredentialRepo) ListOwned(context.Context, uint64) ([]model.MachinePrincipalListItem, error) {
 	return nil, nil
 }
