@@ -3,6 +3,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -25,10 +26,27 @@ type fakeMachinePrincipalAPI struct {
 	createdWith model.MachinePrincipalCreateRequest
 	rotatedID   uint64
 	revokedID   uint64
+	ownActor    uint64
 }
 
 func (f *fakeMachinePrincipalAPI) List(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
 	return f.items, nil
+}
+
+func (f *fakeMachinePrincipalAPI) ListOwn(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
+	return f.items, nil
+}
+
+func (f *fakeMachinePrincipalAPI) CreateOwn(_ context.Context, actor service.AuthenticatedUser, req model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
+	f.createdWith = model.MachinePrincipalCreateRequest{Name: req.Name, Scopes: req.Scopes, ExpiresAt: req.ExpiresAt}
+	f.ownActor = actor.ID
+	return f.create, f.createErr
+}
+
+func (f *fakeMachinePrincipalAPI) RevokeOwn(_ context.Context, actor service.AuthenticatedUser, credentialID uint64) error {
+	f.revokedID = credentialID
+	f.ownActor = actor.ID
+	return f.revokeErr
 }
 
 func (f *fakeMachinePrincipalAPI) Create(_ context.Context, _ service.AuthenticatedUser, req model.MachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
@@ -185,6 +203,22 @@ type fakeMachineCredentialRepo struct {
 func (f *fakeMachineCredentialRepo) List(context.Context) ([]model.MachinePrincipalListItem, error) {
 	return nil, nil
 }
+func (f *fakeMachineCredentialRepo) OwnerOfCredential(context.Context, uint64) (*uint64, error) {
+	return nil, sql.ErrNoRows
+}
+
+func (f *fakeMachineCredentialRepo) ListOwned(context.Context, uint64) ([]model.MachinePrincipalListItem, error) {
+	return nil, nil
+}
+
+func (f *fakeMachineCredentialRepo) CreateOwned(context.Context, uint64, string, service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	return model.MachinePrincipal{}, model.MachineCredential{}, nil
+}
+
+func (f *fakeMachineCredentialRepo) RevokeOwned(context.Context, uint64, uint64, time.Time) error {
+	return nil
+}
+
 func (f *fakeMachineCredentialRepo) Create(context.Context, uint64, string, service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
 	return model.MachinePrincipal{}, model.MachineCredential{}, errors.New("unused")
 }
@@ -262,6 +296,22 @@ type recordingMachineCredentialRepo struct {
 func (r *recordingMachineCredentialRepo) List(context.Context) ([]model.MachinePrincipalListItem, error) {
 	return nil, nil
 }
+func (r *recordingMachineCredentialRepo) OwnerOfCredential(context.Context, uint64) (*uint64, error) {
+	return nil, sql.ErrNoRows
+}
+
+func (r *recordingMachineCredentialRepo) ListOwned(context.Context, uint64) ([]model.MachinePrincipalListItem, error) {
+	return nil, nil
+}
+
+func (r *recordingMachineCredentialRepo) CreateOwned(context.Context, uint64, string, service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	return model.MachinePrincipal{}, model.MachineCredential{}, nil
+}
+
+func (r *recordingMachineCredentialRepo) RevokeOwned(context.Context, uint64, uint64, time.Time) error {
+	return nil
+}
+
 func (r *recordingMachineCredentialRepo) Create(_ context.Context, _ uint64, name string, c service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
 	r.auth = service.MachineCredentialAuthentication{Principal: model.MachinePrincipal{ID: 9, Name: name}, Credential: model.MachineCredential{ID: 10, Scopes: c.Scopes, ExpiresAt: c.ExpiresAt}, SecretHash: c.SecretHash}
 	return r.auth.Principal, r.auth.Credential, nil
@@ -283,5 +333,45 @@ func TestMachinePrincipalIssueJSONSecretOnly(t *testing.T) {
 	raw, err := json.Marshal(model.MachineCredentialIssue{Principal: model.MachinePrincipal{ID: 1}, Credential: model.MachineCredential{ID: 2}, Secret: "one-time"})
 	if err != nil || !strings.Contains(string(raw), "one-time") {
 		t.Fatalf("issue JSON = %q, err=%v", raw, err)
+	}
+}
+
+// A personal token belongs to the calling person; the admin surface stays
+// admin-only, so an editor must get 403 there and 200 here.
+func TestMachinePrincipalPersonalRoutesUseCallerIdentity(t *testing.T) {
+	secret := "chmp_personal-plaintext"
+	svc := &fakeMachinePrincipalAPI{
+		items:  []model.MachinePrincipalListItem{{ID: 5, Name: "my laptop agent"}},
+		create: model.MachineCredentialIssue{Principal: model.MachinePrincipal{ID: 5, Name: "mine"}, Credential: model.MachineCredential{ID: 6}, Secret: secret},
+	}
+	router := machinePrincipalRouter(svc)
+
+	for _, tc := range []struct {
+		name, method, path, body, token string
+		want                            int
+	}{
+		{"personal list", http.MethodGet, "/me/machine-principals", "", mintToken(t, "test-secret", 7, "editor", time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)), http.StatusOK},
+		{"personal create", http.MethodPost, "/me/machine-principals", `{"name":"my laptop agent"}`, mintToken(t, "test-secret", 7, "editor", time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)), http.StatusCreated},
+		{"personal revoke", http.MethodPost, "/me/machine-credentials/6/revoke", "", mintToken(t, "test-secret", 7, "editor", time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)), http.StatusNoContent},
+		{"admin list stays admin-only", http.MethodGet, "/admin/machine-principals", "", mintToken(t, "test-secret", 7, "editor", time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)), http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("%s: %d %s", tc.name, rec.Code, rec.Body.String())
+			}
+			if tc.want == http.StatusCreated && strings.Count(rec.Body.String(), secret) != 1 {
+				t.Fatalf("secret must appear exactly once: %s", rec.Body.String())
+			}
+		})
+	}
+	if svc.ownActor == 0 {
+		t.Fatal("personal routes did not pass an authenticated actor")
 	}
 }

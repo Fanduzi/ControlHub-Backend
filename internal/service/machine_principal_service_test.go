@@ -237,12 +237,48 @@ type fakeMachinePrincipalRepository struct {
 	rotated     MachineCredentialInsert
 	rotateErr   error
 	revokeCalls int
+	ownCreates  []uint64
+	ownRevokes  []uint64
 	credentials map[string]MachineCredentialAuthentication
 	used        []uint64
 }
 
 func (f *fakeMachinePrincipalRepository) List(context.Context) ([]model.MachinePrincipalListItem, error) {
 	return f.list, nil
+}
+
+func (f *fakeMachinePrincipalRepository) OwnerOfCredential(_ context.Context, credentialID uint64) (*uint64, error) {
+	if credentialID == 21 {
+		owner := uint64(41)
+		return &owner, nil
+	}
+	if credentialID == 20 {
+		return nil, nil
+	}
+	return nil, sql.ErrNoRows
+}
+
+func (f *fakeMachinePrincipalRepository) ListOwned(_ context.Context, ownerUserID uint64) ([]model.MachinePrincipalListItem, error) {
+	return f.list, nil
+}
+
+func (f *fakeMachinePrincipalRepository) CreateOwned(_ context.Context, ownerUserID uint64, name string, credential MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	f.ownCreates = append(f.ownCreates, ownerUserID)
+	f.created = credential
+	version := uint64(1)
+	principal := model.MachinePrincipal{ID: 11, Name: name, CreatedByUserID: ownerUserID, OwnerUserID: &ownerUserID,
+		OwnerAuthorizationVersion: &version, CreatedAt: credential.CreatedAt}
+	stored := model.MachineCredential{ID: 21, MachinePrincipalID: 11, LookupID: credential.LookupID, Scopes: credential.Scopes, ExpiresAt: credential.ExpiresAt, CreatedAt: credential.CreatedAt}
+	f.store(principal, stored, credential.SecretHash)
+	return principal, stored, nil
+}
+
+func (f *fakeMachinePrincipalRepository) RevokeOwned(_ context.Context, ownerUserID, credentialID uint64, _ time.Time) error {
+	f.ownRevokes = append(f.ownRevokes, credentialID)
+	if credentialID != 21 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (f *fakeMachinePrincipalRepository) Create(_ context.Context, actorID uint64, name string, credential MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
@@ -302,4 +338,138 @@ func (f *fakeMachinePrincipalRepository) store(principal model.MachinePrincipal,
 		f.credentials = make(map[string]MachineCredentialAuthentication)
 	}
 	f.credentials[credential.LookupID] = MachineCredentialAuthentication{Principal: principal, Credential: credential, SecretHash: hash}
+}
+
+func TestPersonalTokenIsOwnedByItsIssuerAndLimitedToGovernedSelect(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMachinePrincipalRepository{}
+	svc := NewMachinePrincipalService(repo).WithPersonalQueries().WithClock(func() time.Time { return now })
+	editor := AuthenticatedUser{ID: 41, Role: "editor"}
+
+	issue, err := svc.CreateOwn(t.Context(), editor, model.PersonalMachinePrincipalCreateRequest{Name: "my laptop agent"})
+	if err != nil {
+		t.Fatalf("CreateOwn: %v", err)
+	}
+	if issue.Principal.OwnerUserID == nil || *issue.Principal.OwnerUserID != 41 || issue.Principal.CreatedByUserID != 41 {
+		t.Fatalf("owner attribution = %#v", issue.Principal)
+	}
+	if len(repo.created.Scopes) != 1 || repo.created.Scopes[0] != model.MachineScopeGovernedSelect {
+		t.Fatalf("personal scopes = %v", repo.created.Scopes)
+	}
+	if got := repo.created.ExpiresAt; got.Sub(now) != model.DefaultMachineCredentialLifetime {
+		t.Fatalf("default lifetime = %v", got.Sub(now))
+	}
+
+	for _, scopes := range [][]model.MachineScope{
+		{model.MachineScopeAuditRead},
+		{model.MachineScopeGovernedSelect, model.MachineScopeInventoryRead},
+	} {
+		if _, err := svc.CreateOwn(t.Context(), editor, model.PersonalMachinePrincipalCreateRequest{Name: "sneaky", Scopes: scopes}); !errors.Is(err, ErrMachinePrincipalValidation) {
+			t.Fatalf("CreateOwn(%v) err = %v, want validation", scopes, err)
+		}
+	}
+	if len(repo.ownCreates) != 1 {
+		t.Fatalf("rejected scopes still created principals: %v", repo.ownCreates)
+	}
+	if _, err := svc.CreateOwn(t.Context(), AuthenticatedUser{}, model.PersonalMachinePrincipalCreateRequest{Name: "anon"}); !errors.Is(err, ErrMachinePrincipalForbidden) {
+		t.Fatalf("anonymous CreateOwn err = %v", err)
+	}
+}
+
+func TestPersonalTokenOnlyRevokesOwnCredentials(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMachinePrincipalRepository{}
+	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
+	owner := AuthenticatedUser{ID: 41, Role: "editor"}
+	if err := svc.RevokeOwn(t.Context(), owner, 21); err != nil {
+		t.Fatalf("RevokeOwn own credential: %v", err)
+	}
+	if err := svc.RevokeOwn(t.Context(), owner, 99); !errors.Is(err, ErrMachineCredentialNotFound) {
+		t.Fatalf("RevokeOwn foreign err = %v, want not found", err)
+	}
+	if _, err := svc.ListOwn(t.Context(), owner); err != nil {
+		t.Fatalf("ListOwn: %v", err)
+	}
+	if _, err := svc.ListOwn(t.Context(), AuthenticatedUser{}); !errors.Is(err, ErrMachinePrincipalForbidden) {
+		t.Fatalf("anonymous ListOwn err = %v", err)
+	}
+}
+
+func TestPersonalTokenDiesWhenItsOwnerIsNotTheSameActivePerson(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMachinePrincipalRepository{}
+	svc := NewMachinePrincipalService(repo).WithPersonalQueries().WithClock(func() time.Time { return now })
+	issued, err := svc.CreateOwn(t.Context(), AuthenticatedUser{ID: 41, Role: "editor"}, model.PersonalMachinePrincipalCreateRequest{Name: "my laptop agent"})
+	if err != nil {
+		t.Fatalf("CreateOwn: %v", err)
+	}
+	lookupID, _, err := parseMachineCredential(issued.Secret)
+	if err != nil {
+		t.Fatalf("parse issued secret: %v", err)
+	}
+	auth, ok := repo.credentials[lookupID]
+	if !ok {
+		t.Fatal("issued personal credential was not persisted")
+	}
+
+	// Healthy: the owner is still active at the captured version.
+	auth.OwnerActive, auth.OwnerCurrentAuthorizationVersion = true, 1
+	repo.credentials[lookupID] = auth
+	if _, err := svc.Authenticate(t.Context(), issued.Secret, model.MachineScopeGovernedSelect); err != nil {
+		t.Fatalf("authenticate healthy personal token: %v", err)
+	}
+
+	// Deactivated owner: refuse with the revoked class, never a fresh execution.
+	auth.OwnerActive = false
+	repo.credentials[lookupID] = auth
+	if _, err := svc.Authenticate(t.Context(), issued.Secret, model.MachineScopeGovernedSelect); !errors.Is(err, ErrMachineCredentialRevoked) {
+		t.Fatalf("inactive owner error = %v, want revoked", err)
+	}
+
+	// Re-enabled owner: SetActive bumps authorization_version, so the old token
+	// must not come back to life.
+	auth.OwnerActive, auth.OwnerCurrentAuthorizationVersion = true, 2
+	repo.credentials[lookupID] = auth
+	if _, err := svc.Authenticate(t.Context(), issued.Secret, model.MachineScopeGovernedSelect); !errors.Is(err, ErrMachineCredentialRevoked) {
+		t.Fatalf("re-enabled owner error = %v, want revoked", err)
+	}
+
+	// A service principal has no owner and is unaffected by this rule.
+	admin := AuthenticatedUser{ID: 7, Role: "admin"}
+	serviceIssued, err := svc.Create(t.Context(), admin, model.MachinePrincipalCreateRequest{Name: "inventory agent", Scopes: []model.MachineScope{model.MachineScopeInventoryRead}})
+	if err != nil {
+		t.Fatalf("Create service principal: %v", err)
+	}
+	serviceLookup, _, err := parseMachineCredential(serviceIssued.Secret)
+	if err != nil {
+		t.Fatalf("parse service secret: %v", err)
+	}
+	serviceAuth := repo.credentials[serviceLookup]
+	serviceAuth.OwnerActive, serviceAuth.OwnerCurrentAuthorizationVersion = false, 99
+	repo.credentials[serviceLookup] = serviceAuth
+	if _, err := svc.Authenticate(t.Context(), serviceIssued.Secret, model.MachineScopeInventoryRead); err != nil {
+		t.Fatalf("service token must ignore owner lifecycle: %v", err)
+	}
+}
+
+func TestRotationCannotWidenAPersonalTokenScope(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMachinePrincipalRepository{}
+	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
+	admin := AuthenticatedUser{ID: 7, Role: "admin"}
+
+	if _, err := svc.Rotate(t.Context(), admin, 21, model.MachineCredentialRotateRequest{Scopes: []model.MachineScope{model.MachineScopeInventoryRead}}); !errors.Is(err, ErrMachinePrincipalValidation) {
+		t.Fatalf("widened personal rotation error = %v, want validation", err)
+	}
+	if repo.rotateCalls != 0 {
+		t.Fatalf("widened personal rotation reached the repository %d times", repo.rotateCalls)
+	}
+	issue, err := svc.Rotate(t.Context(), admin, 21, model.MachineCredentialRotateRequest{Scopes: []model.MachineScope{model.MachineScopeGovernedSelect}})
+	if err != nil || len(issue.Credential.Scopes) != 1 {
+		t.Fatalf("personal rotation = %#v, %v", issue.Credential.Scopes, err)
+	}
+	// Credential 20 belongs to an administrator service principal: any valid scope stays allowed.
+	if _, err := svc.Rotate(t.Context(), admin, 20, model.MachineCredentialRotateRequest{Scopes: []model.MachineScope{model.MachineScopeInventoryRead}}); err != nil {
+		t.Fatalf("service rotation: %v", err)
+	}
 }

@@ -20,11 +20,25 @@ func NewMachinePrincipalRepository(db *sql.DB) *MachinePrincipalRepository {
 }
 
 func (r *MachinePrincipalRepository) List(ctx context.Context) ([]model.MachinePrincipalListItem, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.created_at,
+	return r.list(ctx, nil)
+}
+
+func (r *MachinePrincipalRepository) ListOwned(ctx context.Context, ownerUserID uint64) ([]model.MachinePrincipalListItem, error) {
+	return r.list(ctx, &ownerUserID)
+}
+
+func (r *MachinePrincipalRepository) list(ctx context.Context, ownerUserID *uint64) ([]model.MachinePrincipalListItem, error) {
+	query := `SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.created_at,
 		c.id, c.created_at, c.expires_at, c.last_used_at, c.revoked_at
 		FROM machine_principals p
-		LEFT JOIN machine_principal_credentials c ON c.machine_principal_id = p.id
-		ORDER BY p.id, c.id`)
+		LEFT JOIN machine_principal_credentials c ON c.machine_principal_id = p.id`
+	args := []any{}
+	if ownerUserID != nil {
+		query += ` WHERE p.owner_user_id = ?`
+		args = append(args, *ownerUserID)
+	}
+	query += ` ORDER BY p.id, c.id`
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -33,11 +47,16 @@ func (r *MachinePrincipalRepository) List(ctx context.Context) ([]model.MachineP
 	var current *model.MachinePrincipalListItem
 	for rows.Next() {
 		var item model.MachinePrincipalListItem
+		var owner sql.Null[uint64]
 		var credentialID sql.Null[uint64]
 		var credentialCreatedAt, expiresAt, lastUsedAt, revokedAt sql.NullTime
-		if err := rows.Scan(&item.ID, &item.Name, &item.CreatedByUserID, &item.CreatedAt,
+		if err := rows.Scan(&item.ID, &item.Name, &item.CreatedByUserID, &owner, &item.CreatedAt,
 			&credentialID, &credentialCreatedAt, &expiresAt, &lastUsedAt, &revokedAt); err != nil {
 			return nil, err
+		}
+		if owner.Valid {
+			ownerID := owner.V
+			item.OwnerUserID = &ownerID
 		}
 		if current == nil || current.ID != item.ID {
 			item.Credentials = make([]model.MachineCredentialLifecycle, 0)
@@ -61,13 +80,32 @@ func (r *MachinePrincipalRepository) List(ctx context.Context) ([]model.MachineP
 }
 
 func (r *MachinePrincipalRepository) Create(ctx context.Context, actorID uint64, name string, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	return r.create(ctx, actorID, nil, name, credential)
+}
+
+// CreateOwned records a credential whose principal belongs to one person.
+func (r *MachinePrincipalRepository) CreateOwned(ctx context.Context, ownerUserID uint64, name string, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
+	return r.create(ctx, ownerUserID, &ownerUserID, name, credential)
+}
+
+func (r *MachinePrincipalRepository) create(ctx context.Context, actorID uint64, ownerUserID *uint64, name string, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("begin machine principal create: %w", err)
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `INSERT INTO machine_principals (name, created_by_user_id, created_at) VALUES (?, ?, ?)`, name, actorID, credential.CreatedAt)
+	var ownerArg, ownerVersionArg any
+	if ownerUserID != nil {
+		// A personal token is issued only for a currently active owner; the
+		// captured version is what kills it after deactivation or role change.
+		var version uint64
+		if err := tx.QueryRowContext(ctx, `SELECT authorization_version FROM users WHERE id = ? AND is_active = 1`, *ownerUserID).Scan(&version); err != nil {
+			return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("personal token owner is not active: %w", err)
+		}
+		ownerArg, ownerVersionArg = *ownerUserID, version
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO machine_principals (name, created_by_user_id, owner_user_id, owner_authorization_version, created_at) VALUES (?, ?, ?, ?, ?)`, name, actorID, ownerArg, ownerVersionArg, credential.CreatedAt)
 	if err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("insert machine principal: %w", err)
 	}
@@ -90,7 +128,12 @@ func (r *MachinePrincipalRepository) Create(ctx context.Context, actorID uint64,
 	if err := tx.Commit(); err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("commit machine principal create: %w", err)
 	}
-	return model.MachinePrincipal{ID: uint64(principalID), Name: name, CreatedByUserID: actorID, CreatedAt: credential.CreatedAt}, stored, nil
+	principal := model.MachinePrincipal{ID: uint64(principalID), Name: name, CreatedByUserID: actorID, OwnerUserID: ownerUserID, CreatedAt: credential.CreatedAt}
+	if ownerVersionArg != nil {
+		version := ownerVersionArg.(uint64)
+		principal.OwnerAuthorizationVersion = &version
+	}
+	return principal, stored, nil
 }
 
 func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCredentialID uint64, credential service.MachineCredentialInsert) (model.MachinePrincipal, model.MachineCredential, error) {
@@ -101,13 +144,23 @@ func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCre
 	defer tx.Rollback()
 
 	var principal model.MachinePrincipal
-	err = tx.QueryRowContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.created_at
+	var ownerID sql.Null[uint64]
+	var ownerVersion sql.Null[uint64]
+	err = tx.QueryRowContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.owner_authorization_version, p.created_at
 		FROM machine_principal_credentials c
 		JOIN machine_principals p ON p.id = c.machine_principal_id
 		WHERE c.id = ? FOR UPDATE`, oldCredentialID).
-		Scan(&principal.ID, &principal.Name, &principal.CreatedByUserID, &principal.CreatedAt)
+		Scan(&principal.ID, &principal.Name, &principal.CreatedByUserID, &ownerID, &ownerVersion, &principal.CreatedAt)
 	if err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("find machine credential for rotation: %w", err)
+	}
+	if ownerID.Valid {
+		owner := ownerID.V
+		principal.OwnerUserID = &owner
+	}
+	if ownerVersion.Valid {
+		version := ownerVersion.V
+		principal.OwnerAuthorizationVersion = &version
 	}
 	stored, err := insertMachineCredential(ctx, tx, principal.ID, actorID, credential)
 	if err != nil {
@@ -129,12 +182,38 @@ func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCre
 }
 
 func (r *MachinePrincipalRepository) Revoke(ctx context.Context, actorID, credentialID uint64, revokedAt time.Time) error {
+	return r.revoke(ctx, actorID, credentialID, revokedAt)
+}
+
+// RevokeOwned revokes only a credential whose principal is owned by ownerUserID.
+func (r *MachinePrincipalRepository) RevokeOwned(ctx context.Context, ownerUserID, credentialID uint64, revokedAt time.Time) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin machine credential revoke: %w", err)
 	}
 	defer tx.Rollback()
+	var owned uint64
+	if err := tx.QueryRowContext(ctx, `SELECT p.id FROM machine_principal_credentials c
+		JOIN machine_principals p ON p.id = c.machine_principal_id
+		WHERE c.id = ? AND p.owner_user_id = ? FOR UPDATE`, credentialID, ownerUserID).Scan(&owned); err != nil {
+		return err
+	}
+	return r.applyRevoke(ctx, tx, ownerUserID, credentialID, revokedAt)
+}
 
+func (r *MachinePrincipalRepository) revoke(ctx context.Context, actorID, credentialID uint64, revokedAt time.Time) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin machine credential revoke: %w", err)
+	}
+	defer tx.Rollback()
+	return r.applyRevoke(ctx, tx, actorID, credentialID, revokedAt)
+}
+
+// applyRevoke flips the credential, writes the audit row and commits. Both the
+// administrator path and the ownership-checked path share it so their evidence
+// cannot drift.
+func (r *MachinePrincipalRepository) applyRevoke(ctx context.Context, tx *sql.Tx, actorID, credentialID uint64, revokedAt time.Time) error {
 	result, err := tx.ExecContext(ctx, `UPDATE machine_principal_credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, revokedAt, credentialID)
 	if err := requireMachineCredentialRow(result, err); err != nil {
 		return err
@@ -154,18 +233,36 @@ func (r *MachinePrincipalRepository) Revoke(ctx context.Context, actorID, creden
 func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupID string) (service.MachineCredentialAuthentication, error) {
 	var auth service.MachineCredentialAuthentication
 	var scopes, hash []byte
+	var ownerID, ownerVersion, ownerCurrentVersion sql.Null[uint64]
+	var ownerActive sql.NullBool
 	err := r.db.QueryRowContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.created_at,
+		p.owner_user_id, p.owner_authorization_version, u.is_active, u.authorization_version,
 		c.id, c.machine_principal_id, c.lookup_id, c.scopes, c.expires_at,
 		c.last_used_at, c.revoked_at, c.rotated_from_credential_id, c.created_at, c.secret_hash
 		FROM machine_principal_credentials c
 		JOIN machine_principals p ON p.id = c.machine_principal_id
+		LEFT JOIN users u ON u.id = p.owner_user_id
 		WHERE c.lookup_id = ?`, lookupID).Scan(
 		&auth.Principal.ID, &auth.Principal.Name, &auth.Principal.CreatedByUserID, &auth.Principal.CreatedAt,
+		&ownerID, &ownerVersion, &ownerActive, &ownerCurrentVersion,
 		&auth.Credential.ID, &auth.Credential.MachinePrincipalID, &auth.Credential.LookupID, &scopes, &auth.Credential.ExpiresAt,
 		&auth.Credential.LastUsedAt, &auth.Credential.RevokedAt, &auth.Credential.RotatedFromCredentialID, &auth.Credential.CreatedAt, &hash,
 	)
 	if err != nil {
 		return service.MachineCredentialAuthentication{}, err
+	}
+	if ownerID.Valid {
+		owner := ownerID.V
+		auth.Principal.OwnerUserID = &owner
+		if ownerVersion.Valid {
+			version := ownerVersion.V
+			auth.Principal.OwnerAuthorizationVersion = &version
+		}
+		// A missing user row (deleted owner) is inactive by construction.
+		auth.OwnerActive = ownerActive.Valid && ownerActive.Bool
+		if ownerCurrentVersion.Valid {
+			auth.OwnerCurrentAuthorizationVersion = ownerCurrentVersion.V
+		}
 	}
 	if len(hash) != sha256.Size {
 		return service.MachineCredentialAuthentication{}, fmt.Errorf("invalid stored machine credential hash")
@@ -179,6 +276,23 @@ func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupI
 		return service.MachineCredentialAuthentication{}, fmt.Errorf("validate stored machine credential scopes: %w", err)
 	}
 	return auth, nil
+}
+
+// OwnerOfCredential reports the personal owner of a credential, or nil for an
+// administrator service principal. A missing credential returns sql.ErrNoRows.
+func (r *MachinePrincipalRepository) OwnerOfCredential(ctx context.Context, credentialID uint64) (*uint64, error) {
+	var owner sql.Null[uint64]
+	if err := r.db.QueryRowContext(ctx, `SELECT p.owner_user_id
+		FROM machine_principal_credentials c
+		JOIN machine_principals p ON p.id = c.machine_principal_id
+		WHERE c.id = ?`, credentialID).Scan(&owner); err != nil {
+		return nil, err
+	}
+	if !owner.Valid {
+		return nil, nil
+	}
+	value := owner.V
+	return &value, nil
 }
 
 func (r *MachinePrincipalRepository) MarkUsed(ctx context.Context, credentialID uint64, usedAt time.Time) error {
