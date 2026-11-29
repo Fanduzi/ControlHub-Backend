@@ -103,6 +103,10 @@ JWT_SECRET="$(openssl rand -hex 32)" \
 make run
 ```
 
+### Personal query access with MCP
+
+To connect a local MCP client using a personal read-only query credential, see [installation, client configuration and a reproducible query](docs/personal-query-mcp.md). Operators can find the non-production enablement and accounting rules in [personal query access](docs/personal-query-access.md).
+
 ### Local Query Workbench acceptance (cross-repo)
 
 Start the backend ready for local Query Workbench acceptance — Query E2E fixture
