@@ -168,6 +168,52 @@ func TestPersonalBudgetHTTP(t *testing.T) {
 	}
 }
 
+func TestPersonalBudgetPostgreSQL(t *testing.T) {
+	db := setupTestDB(t)
+	pg := newPGDiscFixtureOn(t, "postgres:16-alpine")
+	setupPGClaimEnv(t, pg)
+	target := setupPGClaimTarget(t, db, pg, "pg-personal-budget")
+	disclosure := mysql.NewQueryDisclosureRepository(db)
+	insertPolicy(t, disclosure, target, pg.db, "app", "orders", "id", model.ResultDisclosureRawCopyAllowed)
+	insertPolicy(t, disclosure, target, pg.db, "app", "orders", "qty", model.ResultDisclosureMaskedNoCopy)
+	user := insertAuthzTestUser(t, db, "pg-personal-budget@example.invalid", "editor")
+	t.Cleanup(func() { deleteAuthzTestUser(t, db, user) })
+	deps, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, PersonalQueryTokens: true, PGHTTPEntries: true})
+	router := api.NewRouter(deps)
+	session := mustLogin(t, router, "pg-personal-budget@example.invalid", "secret123")
+	r := doBearerWithBody(t, router, "POST", "/me/machine-principals", session, `{"name":"PG budget test"}`)
+	var issue model.MachineCredentialIssue
+	if r.Code != 201 || json.Unmarshal(r.Body.Bytes(), &issue) != nil || issue.Secret == "" {
+		t.Fatal("failed to issue test credential")
+	}
+	list := doBearer(t, router, "GET", fmt.Sprintf("/query-targets?targetId=%d", target), issue.Secret)
+	var targets model.PersonalTargetPage
+	if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &targets) != nil || len(targets.Items) != 1 || len(targets.Items[0].Connections) != 1 || targets.Items[0].Connections[0].Database != pg.db {
+		t.Fatal("PG discovery did not match the resolved connection")
+	}
+	for _, tc := range []struct {
+		column string
+		want   int
+	}{{"id", 200}, {"qty", 403}} {
+		body, _ := json.Marshal(model.QueryExecuteRequest{Statement: "select " + tc.column + " from app.orders order by id", Database: pg.db, ClientExecutionID: "budget-pg-" + tc.column, MaxRows: 5, Capabilities: []string{"cellTruncated"}})
+		got := doBearerWithBody(t, router, "POST", fmt.Sprintf("/query-targets/%d/execute", target), issue.Secret, string(body))
+		if got.Code != tc.want {
+			t.Fatalf("PG %s status=%d want %d", tc.column, got.Code, tc.want)
+		}
+		if got.Code == 200 {
+			var result model.QueryExecuteResponse
+			if json.Unmarshal(got.Body.Bytes(), &result) != nil || result.RowCount != 2 || result.Context == nil || result.Context.Database != pg.db {
+				t.Fatal("incorrect governed PG result")
+			}
+		} else {
+			var fault map[string]json.RawMessage
+			if json.Unmarshal(got.Body.Bytes(), &fault) != nil || fault["rows"] != nil {
+				t.Fatal("restricted PG result was released")
+			}
+		}
+	}
+}
+
 func TestPersonalBudgetConcurrentReservationsAndWindowBoundary(t *testing.T) {
 	db := setupTestDB(t)
 	owner := insertAuthzTestUser(t, db, "quota-concurrent@example.invalid", "editor")

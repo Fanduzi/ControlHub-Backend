@@ -6,6 +6,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 | File | Responsibility |
 |------|---------------|
+| 00034_personal_query_budget.sql | Durable per-owner admission and delivered-row reservations. Quiesce personal query traffic before downgrade; rollback revokes personal credentials before removing their accounting. |
 | 00033_machine_principal_owner.sql | Adds optional personal ownership and the owner's captured authorization version. Existing service principals remain ownerless. Quiesce issuance/rotation before rollback. Down revokes personal credentials before dropping ownership. Re-upgrade does not revive old credentials. |
 | 00032_claim_attempt_timeout.sql | Adds nullable attempt_timeout_ms (the per-claim resolved statement-timeout budget the running/unknown derivation thresholds against); NULL stays NULL on pre-T10-C claims — the missing budget is an evidence gap and reads derive `unknown`, never an invented expiry; rollback refuses while any claim records a budget |
 | 00031_claim_identity_collation.sql | Re-collates claim key/scope/digest and executions.client_execution_id to utf8mb4_0900_bin so opaque claim keys compare byte-exact; rollback refuses while ANY claim row or keyed execution row exists (no stored identity can be proven safe under ai_ci) |
@@ -46,7 +47,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00033.
+- Upstream: MySQL 8.0 schema state through migration 00034.
 - Downstream: `internal/repository/mysql` queries and integration tests.
 
 ## Update Rule
