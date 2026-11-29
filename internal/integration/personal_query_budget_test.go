@@ -130,6 +130,18 @@ func TestPersonalBudgetHTTP(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM query_executions WHERE target_resource_id=? AND status='rejected' AND error_code='query_rate_limited' AND actor_machine_principal_id IN (?,?,?)`, target, a1.Principal.ID, a2.Principal.ID, a3.Principal.ID).Scan(&refused); err != nil || refused != 2 {
 		t.Fatalf("budget refusal evidence count=%d err=%v", refused, err)
 	}
+	// Every admitted call's charge links to the execution it paid for, including
+	// the SQL rejection that consumed a request but delivered no rows: the link,
+	// the execution's own row count, its status and its owner must all agree.
+	var linked, mismatched int
+	if err := db.QueryRow(`SELECT COUNT(*),
+			COALESCE(SUM(CASE WHEN e.id IS NULL OR e.row_count<>r.charged_rows OR p.owner_user_id<>r.owner_user_id OR (e.status='success')<>(r.charged_rows>0) THEN 1 ELSE 0 END),0)
+		FROM personal_query_reservations r
+		LEFT JOIN query_executions e ON e.id=r.execution_id
+		LEFT JOIN machine_principals p ON p.id=e.actor_machine_principal_id
+		WHERE r.owner_user_id=? AND r.settled AND r.execution_id IS NOT NULL`, alice).Scan(&linked, &mismatched); err != nil || linked != 4 || mismatched != 0 {
+		t.Fatalf("charge reconciliation linked=%d mismatched=%d err=%v", linked, mismatched, err)
+	}
 	// A production target stays closed even when ordinary credential policy
 	// would allow every environment. Moving the disposable target back restores it.
 	mustExec(t, db, `UPDATE query_target_credentials SET environment_policy='all_environments' WHERE resource_id=?`, target)
@@ -212,6 +224,18 @@ func TestPersonalBudgetPostgreSQL(t *testing.T) {
 			}
 		}
 	}
+	// Both PostgreSQL attempts were admitted, so both charges must point at the
+	// execution they paid for — including the disclosure refusal, which delivers
+	// no rows and still owns its rejected execution row.
+	var pgLinked, pgMismatched int
+	if err := db.QueryRow(`SELECT COUNT(*),
+			COALESCE(SUM(CASE WHEN e.id IS NULL OR p.owner_user_id<>r.owner_user_id OR e.row_count<r.charged_rows THEN 1 ELSE 0 END),0)
+		FROM personal_query_reservations r
+		LEFT JOIN query_executions e ON e.id=r.execution_id
+		LEFT JOIN machine_principals p ON p.id=e.actor_machine_principal_id
+		WHERE r.owner_user_id=? AND r.settled AND r.execution_id IS NOT NULL`, user).Scan(&pgLinked, &pgMismatched); err != nil || pgLinked != 2 || pgMismatched != 0 {
+		t.Fatalf("PG charge reconciliation linked=%d mismatched=%d err=%v", pgLinked, pgMismatched, err)
+	}
 }
 
 func TestPersonalBudgetConcurrentReservationsAndWindowBoundary(t *testing.T) {
@@ -256,12 +280,12 @@ func TestPersonalBudgetConcurrentReservationsAndWindowBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = next.Settle(t.Context(), owner, id, 1); err != nil {
+	if err = next.Settle(t.Context(), owner, id, 0, 1); err != nil {
 		t.Fatal(err)
 	}
 	delivered, blocked := 0, 0
 	for id := range grants {
-		switch err := next.Settle(t.Context(), owner, id, 1); {
+		switch err := next.Settle(t.Context(), owner, id, 0, 1); {
 		case err == nil:
 			delivered++
 		case errors.Is(err, service.ErrQueryRateLimited):
@@ -273,7 +297,7 @@ func TestPersonalBudgetConcurrentReservationsAndWindowBoundary(t *testing.T) {
 	if delivered != 5 || blocked != 1 {
 		t.Fatalf("late delivery=%d blocked=%d", delivered, blocked)
 	}
-	if err = next.Settle(t.Context(), owner, id, 0); err == nil {
+	if err = next.Settle(t.Context(), owner, id, 0, 0); err == nil {
 		t.Fatal("duplicate settlement accepted")
 	}
 }
