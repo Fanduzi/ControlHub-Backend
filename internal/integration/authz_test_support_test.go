@@ -157,6 +157,10 @@ func (boundaryExplainStub) Explain(_ context.Context, _, _ uint64, _ model.Expla
 
 type boundarySchemaStub struct{}
 
+func (boundarySchemaStub) SearchCatalog(_ context.Context, _ uint64, _ *service.QueryTargetService, _ uint64, _ string) (model.SchemaCatalogSearchResponse, error) {
+	return model.SchemaCatalogSearchResponse{}, nil
+}
+
 func (boundarySchemaStub) ListDatabases(_ context.Context, _, targetID uint64, _, _ string, _, _ int, _, _ bool) (model.DatabaseListResponse, error) {
 	return model.DatabaseListResponse{TargetResourceID: int64(targetID), Items: []model.DatabaseSummary{}, PageInfo: model.NewPageInfo(1, 50, 0)}, nil
 }
