@@ -95,7 +95,12 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		if i == 6 {
 			code = "carrier_timeout"
 		}
-		shipmentDocs = append(shipmentDocs, bson.D{{Key: "_id", Value: i}, {Key: "orderNo", Value: 101}, {Key: "error", Value: bson.D{{Key: "code", Value: code}, {Key: "protected", Value: "fixture-private"}}}})
+		shipmentDocs = append(shipmentDocs, bson.D{{Key: "_id", Value: i}, {Key: "orderNo", Value: 101}, {Key: "error", Value: bson.D{
+			{Key: "code", Value: code}, {Key: "protected", Value: "fixture-private"},
+			{Key: "stamp", Value: bson.Timestamp{T: 22, I: 3}},
+			{Key: "raw", Value: bson.Binary{Data: []byte{0x01, 0x02}}},
+			{Key: "large", Value: strings.Repeat("x", 1500)},
+		}}})
 	}
 	if _, err := events.InsertMany(ctx, shipmentDocs); err != nil {
 		t.Fatal(err)
@@ -162,7 +167,7 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 
 	raw := model.ResultDisclosureRawCopyAllowed
 	collections := map[string]map[string]model.ResultDisclosureMode{
-		"shipment_events": {"_id": raw, "orderNo": raw, "error.code": raw},
+		"shipment_events": {"_id": raw, "orderNo": raw, "error.code": raw, "error.stamp": raw, "error.raw": raw, "error.large": raw},
 		"orders":          {"_id": raw, "orderNo": raw, "status": raw, "region": raw, "note": raw, "amount": raw, "customer": model.ResultDisclosureMaskedNoCopy},
 	}
 	manifestPath := filepath.Join(t.TempDir(), "active.json")
@@ -211,7 +216,7 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 	put(strings.Replace(cred, "non_prod_only", "all_environments", 1), 400)
 	put(cred, 200)
 	t.Run("second page keeps the original snapshot", func(t *testing.T) {
-		const statement = `db.shipment_events.find({"orderNo":101},{"_id":1,"error.code":1}).sort({"_id":1})`
+		const statement = `db.shipment_events.find({"orderNo":101},{"_id":1,"error.code":1}).sort({"orderNo":1,"_id":1})`
 		post := func(tok, query, snapshot string, page, size int) *httptest.ResponseRecorder {
 			t.Helper()
 			body, err := json.Marshal(model.QueryExecuteRequest{Statement: query, Pagination: &model.QueryExecutePaginationRequest{Page: page, PageSize: size}, MongoSnapshot: snapshot})
@@ -240,6 +245,12 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		mustPGBody(t, response, 200, &second)
 		if len(second.Rows) != 2 || second.Rows[0][0] != float64(6) || second.Rows[0][1] != "carrier_timeout" || second.Rows[1][0] != float64(7) || second.Pagination.HasNextPage || !second.Pagination.HasPreviousPage || strings.Contains(response.Body.String(), "fixture-private") {
 			t.Fatalf("second page did not retain original rows and disclosure: %+v", second)
+		}
+		var leaf model.QueryExecuteResponse
+		const leafQuery = `{"statement":"db.shipment_events.find({\"_id\":6},{\"error.stamp\":1,\"error.raw\":1,\"error.large\":1})"}`
+		mustPGBody(t, doBearerWithBody(t, h, "POST", path+"/execute", bearer, leafQuery), 200, &leaf)
+		if len(leaf.Rows) != 1 || leaf.Rows[0][0] != `{"$timestamp":{"t":22,"i":3}}` || leaf.Rows[0][1] != `{"$binary":{"base64":"AQI=","subType":"00"}}` || leaf.Rows[0][2] != nil || !leaf.CellTruncated[0][2] {
+			t.Fatalf("approved nested scalar or byte cap failed: %+v", leaf)
 		}
 		mustPGError(t, post(otherBearer, statement, first.MongoSnapshot, 2, 5), 403, "query_not_allowed")
 		mustPGError(t, post(bearer, statement, "", 2, 5), 400, "validation_failed")

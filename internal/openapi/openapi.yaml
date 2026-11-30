@@ -7863,10 +7863,10 @@ components:
           $ref: "#/components/schemas/QueryExecutePaginationRequest"
           description: >
             Optional governed result paging boundary. When present, page and
-            pageSize are validated strictly. When absent on MySQL/TiDB or ClickHouse,
+            pageSize are validated strictly. When absent on MySQL/TiDB, ClickHouse or MongoDB,
             execution keeps its single-response behavior and returns all rows
-            up to the row cap; PostgreSQL executions always resolve a bounded
-            window (absent defaults to page 1 at the server default size) and
+            up to the row cap. MongoDB paged requests require an indexed sort ending in _id.
+            PostgreSQL executions always resolve a bounded window (absent defaults to page 1 at the server default size) and
             always report pagination.
     QueryExecutePaginationRequest:
       type: object
@@ -7998,10 +7998,9 @@ components:
         pagination:
           $ref: "#/components/schemas/QueryExecutePaginationResponse"
           description: >
-            Present only when the request included a pagination object and the
-            statement is a bare SELECT on MySQL/TiDB — absent for metadata
-            statements (SHOW, DESCRIBE) and when pagination was not requested
-            there. PostgreSQL executions always report their resolved window.
+            MySQL/TiDB bare SELECT, approved ClickHouse and approved MongoDB
+            snapshot responses carry pagination metadata when requested.
+            PostgreSQL executions always report their resolved window.
         context:
           type: object
           description: >

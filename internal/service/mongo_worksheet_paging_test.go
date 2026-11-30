@@ -6,7 +6,19 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/fan/controlhub/internal/model"
 )
+
+func TestMongoSnapshotLossIsControlled(t *testing.T) {
+	for _, code := range []int32{246, 286} {
+		state := model.QueryExecutionRemoteUnknown
+		if err := mongoReplyError(mongo.CommandError{Code: code}, &state); !errors.Is(err, ErrQueryPageOutOfRange) || state != model.QueryExecutionRemoteCompleted {
+			t.Fatalf("snapshot outcome %d: %v, %v", code, err, state)
+		}
+	}
+}
 
 func TestMongoSnapshotBinding(t *testing.T) {
 	now := time.Unix(1000, 0)
