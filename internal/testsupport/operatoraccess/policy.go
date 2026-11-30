@@ -99,6 +99,7 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/query-targets/{id}/explain", "/query-targets/22/explain"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/related-records", "/query-targets/22/related-records"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/executions", "/query-targets/22/executions"},
+		{FreshAnyRole, "GET", "/query-schema-search", "/query-schema-search?q=order_id"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/databases", "/query-targets/22/schema/databases"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/schemas", "/query-targets/22/schema/schemas?database=orders"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/objects", "/query-targets/22/schema/objects?database=orders"},

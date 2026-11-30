@@ -55,6 +55,10 @@ type stubQuerySchema struct {
 	schemasCalled       bool
 }
 
+func (s *stubQuerySchema) SearchCatalog(_ context.Context, _ uint64, _ *service.QueryTargetService, _ uint64, _ string) (model.SchemaCatalogSearchResponse, error) {
+	return model.SchemaCatalogSearchResponse{}, nil
+}
+
 func (s *stubQuerySchema) ListDatabases(_ context.Context, actorID, targetID uint64, database, q string, page, pageSize int, includeSystem, refresh bool) (model.DatabaseListResponse, error) {
 	s.databasesCalled = true
 	s.gotActor = actorID

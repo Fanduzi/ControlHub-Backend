@@ -22,6 +22,10 @@ func (s *QueryExecutionService) WithPersonalQueryBudget(b PersonalQueryBudget) *
 }
 
 func eligiblePersonalTarget(t model.QueryTarget, allowPG bool) bool {
+	return isNonProductionSQLTarget(t) && (allowPG || !isPGEngine(t.ConnectionContext.Engine))
+}
+
+func isNonProductionSQLTarget(t model.QueryTarget) bool {
 	if t.EnvironmentSlug != "dev" && t.EnvironmentSlug != "staging" {
 		return false
 	}
@@ -29,7 +33,7 @@ func eligiblePersonalTarget(t model.QueryTarget, allowPG bool) bool {
 		return false
 	}
 	engine := t.ConnectionContext.Engine
-	return engine == "mysql" || engine == "tidb" || (allowPG && isPGEngine(engine))
+	return engine == "mysql" || engine == "tidb" || isPGEngine(engine)
 }
 
 func (s *QueryExecutionService) executePersonal(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, req model.QueryExecuteRequest) (model.QueryExecuteResponse, error) {
