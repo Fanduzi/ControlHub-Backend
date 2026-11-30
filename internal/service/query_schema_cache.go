@@ -190,6 +190,8 @@ func (c *QuerySchemaCache) isEmptyResult(value any) bool {
 		return true
 	}
 	switch v := value.(type) {
+	case []model.SchemaCatalogMatch:
+		return len(v) == 0
 	case model.DatabaseListResponse:
 		return len(v.Items) == 0
 	case model.ObjectListResponse:

@@ -1179,6 +1179,10 @@ func (f *fakeCredentialMetadataStore) DeleteCredentialMetadataWithAudit(_ contex
 
 type fakeQuerySchema struct{}
 
+func (f *fakeQuerySchema) SearchCatalog(_ context.Context, _ uint64, _ *service.QueryTargetService, _ uint64, _ string) (model.SchemaCatalogSearchResponse, error) {
+	return model.SchemaCatalogSearchResponse{}, nil
+}
+
 func (f *fakeQuerySchema) ListDatabases(_ context.Context, _, targetID uint64, _, _ string, _, _ int, _, _ bool) (model.DatabaseListResponse, error) {
 	return model.DatabaseListResponse{
 		TargetResourceID: int64(targetID),
