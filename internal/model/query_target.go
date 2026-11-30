@@ -173,12 +173,13 @@ type QueryTargetListResponse struct {
 // Readiness and query kind are derived client-side, so they are intentionally
 // not part of the server-side query.
 type QueryTargetListQuery struct {
-	PersonalSQLOnly   bool
-	PersonalPGEnabled bool
-	Engine            string
-	EnvironmentID     uint64
-	Q                 string
-	TargetID          uint64
-	Page              int
-	PageSize          int
+	PersonalSQLOnly      bool
+	PersonalPGEnabled    bool
+	NonProductionCatalog bool
+	Engine               string
+	EnvironmentID        uint64
+	Q                    string
+	TargetID             uint64
+	Page                 int
+	PageSize             int
 }
