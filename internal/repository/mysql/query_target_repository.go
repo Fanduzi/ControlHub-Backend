@@ -43,6 +43,10 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		}
 		where += ` and exists (select 1 from query_target_credentials qc where qc.resource_id=r.id and qc.enabled=1 and qc.engine=` + resolvedEngine + ` and qc.environment_policy in ('non_prod_only','all_environments'))`
 	}
+	if q.NonProductionCatalog {
+		where += ` and e.slug in ('dev','staging') and lower(trim(e.name)) not like 'prod%'`
+		where += " and lower(" + resolvedEngine + ") in ('mysql','tidb','postgresql')"
+	}
 	if q.TargetID != 0 {
 		where += " and r.id = ?"
 		args = append(args, q.TargetID)
@@ -98,7 +102,12 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	left join environments e on e.id = r.environment_id
 	left join owners o on o.id = r.owner_id
 	` + where + `
-	order by r.name`
+	order by `
+	if q.NonProductionCatalog {
+		dataQuery += `exists (select 1 from query_target_credentials qc where qc.resource_id = r.id and qc.enabled = 1) desc, r.name, r.id`
+	} else {
+		dataQuery += "r.name"
+	}
 
 	if q.Page > 0 && q.PageSize > 0 {
 		offset := (q.Page - 1) * q.PageSize
