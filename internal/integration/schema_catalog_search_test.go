@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -19,7 +20,14 @@ func TestSchemaCatalogSearchHTTP(t *testing.T) {
 	userID := insertAuthzTestUser(t, db, "catalog-editor@example.com", "editor")
 	t.Cleanup(func() { deleteAuthzTestUser(t, db, userID) })
 	pg := newPGDiscFixtureOn(t, "postgres:16-alpine")
-	pgID := createPGInstance(t, db, "catalog-pg", envStaging, pg.host, pg.port)
+	// The shared integration database accumulates other suites' staging
+	// targets. Search the disposable development scope for this scenario.
+	var environmentID uint64
+	if err := db.QueryRow("SELECT id FROM environments WHERE slug = 'dev'").Scan(&environmentID); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, "UPDATE resources SET environment_id = ?, name = '00-catalog-mysql' WHERE id = ?", environmentID, mysqlID)
+	pgID := createPGInstance(t, db, "00-catalog-pg", environmentID, pg.host, pg.port)
 	insertPGCredential(t, db, pgID, pg.db, "app", "CATALOG_PG", true, string(model.QueryEnvPolicyNonProdOnly))
 	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_CATALOG_PG", pgKeywordDSN(pg.host, pg.port, pg.db, pgDiscRole, pgStmtPassword, 5))
 	admin := connectPG(t, pg.host, pg.port, pg.db, pgMetaAdminUser, pgMetaAdminPassword)
@@ -34,6 +42,7 @@ func TestSchemaCatalogSearchHTTP(t *testing.T) {
 	search := func(path string) model.SchemaCatalogSearchResponse {
 		t.Helper()
 		var result model.SchemaCatalogSearchResponse
+		path += fmt.Sprintf("&environmentId=%d", environmentID)
 		mustPGBody(t, doBearer(t, router, http.MethodGet, path, token), 200, &result)
 		return result
 	}
