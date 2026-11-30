@@ -23,6 +23,30 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
+func TestRedisKeySearchWire(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		want        []string
+		truncated   bool
+		wantErr     error
+	}{
+		{name: "prefix and deduplicate", reply: "*2\r\n$1\r\n0\r\n*3\r\n$7\r\norder:a\r\n$7\r\norder:a\r\n$5\r\nother\r\n", want: []string{"order:a"}},
+		{name: "bounded rounds", reply: "*2\r\n$1\r\n1\r\n*0\r\n", truncated: true},
+		{name: "oversize header stops before payload", reply: "*2\r\n$1\r\n0\r\n*1\r\n$9999999\r\n", truncated: true},
+		{name: "invalid cursor", reply: "*2\r\n$2\r\n01\r\n*0\r\n", wantErr: ErrQueryBackendFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startFakeRedisServer(t, map[string]string{"AUTH": "+OK\r\n", "SCAN": tc.reply})
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			result, err := searchRedisKeyNames(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "order:")
+			if !errors.Is(err, tc.wantErr) || !slices.Equal(result.Keys, tc.want) || result.Truncated != tc.truncated {
+				t.Fatalf("result=%+v error=%v", result, err)
+			}
+		})
+	}
+}
+
 func TestRedisWorksheetReplyBounds(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string

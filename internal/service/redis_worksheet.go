@@ -50,17 +50,18 @@ func NewRedisWorksheet(path string, execution *QueryExecutionService) *RedisWork
 }
 
 type redisApproval struct {
-	TargetID      uint64                                           `json:"targetId"`
-	Environment   string                                           `json:"environment"`
-	Address       string                                           `json:"address"`
-	User          string                                           `json:"user"`
-	CredentialRef string                                           `json:"credentialRef"`
-	CAPEM         string                                           `json:"caPem"`
-	Users         []uint64                                         `json:"users"`
-	Keys          map[string]model.ResultDisclosureMode            `json:"keys"`
-	HashFields    map[string]map[string]model.ResultDisclosureMode `json:"hashFields"`
-	MetadataKeys  []string                                         `json:"metadataKeys"`
-	Limits        *worksheetRunLimitsWire                          `json:"limits"`
+	TargetID       uint64                                           `json:"targetId"`
+	Environment    string                                           `json:"environment"`
+	Address        string                                           `json:"address"`
+	User           string                                           `json:"user"`
+	CredentialRef  string                                           `json:"credentialRef"`
+	CAPEM          string                                           `json:"caPem"`
+	Users          []uint64                                         `json:"users"`
+	Keys           map[string]model.ResultDisclosureMode            `json:"keys"`
+	HashFields     map[string]map[string]model.ResultDisclosureMode `json:"hashFields"`
+	SearchPrefixes []string                                         `json:"searchPrefixes"`
+	MetadataKeys   []string                                         `json:"metadataKeys"`
+	Limits         *worksheetRunLimitsWire                          `json:"limits"`
 
 	limits worksheetRunLimits
 }
@@ -93,7 +94,7 @@ func (s *RedisWorksheet) approval(target model.QueryTarget, user uint64) (redisA
 		return redisApproval{}, ErrQueryNotAllowed
 	}
 	if a.TargetID != target.ResourceID || a.Environment != t.Environment || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(a.Users, user) ||
-		!redisUsername.MatchString(a.User) || a.User == "default" || model.ValidateCredentialRef(a.CredentialRef) != nil || (len(a.Keys) == 0 && len(a.HashFields) == 0 && len(a.MetadataKeys) == 0) {
+		!redisUsername.MatchString(a.User) || a.User == "default" || model.ValidateCredentialRef(a.CredentialRef) != nil || (len(a.Keys) == 0 && len(a.HashFields) == 0 && len(a.MetadataKeys) == 0 && len(a.SearchPrefixes) == 0) {
 		return redisApproval{}, ErrQueryNotAllowed
 	}
 	for key, mode := range a.Keys {
@@ -109,6 +110,11 @@ func (s *RedisWorksheet) approval(target model.QueryTarget, user uint64) (redisA
 			if !redisKey.MatchString(field) || mode.Validate() != nil {
 				return redisApproval{}, ErrQueryNotAllowed
 			}
+		}
+	}
+	for _, prefix := range a.SearchPrefixes {
+		if !redisKey.MatchString(prefix) {
+			return redisApproval{}, ErrQueryNotAllowed
 		}
 	}
 	for _, key := range a.MetadataKeys {
@@ -205,6 +211,7 @@ func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 		}
 		target.SchemaPreview = append(target.SchemaPreview, node)
 	}
+	target.AvailableActions.RedisKeySearch = len(a.SearchPrefixes) != 0
 	target.AvailableActions.Run = true
 	target.Readiness = model.ReadinessReady
 	target.MissingFields = []string{}

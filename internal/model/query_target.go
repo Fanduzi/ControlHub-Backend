@@ -101,6 +101,7 @@ type QueryTargetGovernance struct {
 // workbench action bar. All are false in Phase 36.
 type QueryTargetAvailableActions struct {
 	MongoPaging       bool `json:"mongoPaging,omitempty"`
+	RedisKeySearch    bool `json:"redisKeySearch,omitempty"`
 	ClickHousePaging  bool `json:"clickHousePaging,omitempty"`
 	ClickHousePreview bool `json:"clickHousePreview,omitempty"`
 	Run               bool `json:"run"`
