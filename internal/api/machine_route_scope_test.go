@@ -106,6 +106,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"execution history stays user only", http.MethodGet, "/query-targets/22/executions", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"related records stay user only", http.MethodPost, "/query-targets/22/related-records", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"explain stays user only", http.MethodPost, "/query-targets/22/explain", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"Redis key discovery stays User only", http.MethodGet, "/query-targets/22/redis/keys?pattern=order%3A%2A", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"schema stays user only", http.MethodGet, "/query-targets/22/schema/databases", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"schema namespaces stay user only", http.MethodGet, "/query-targets/22/schema/schemas?database=orders", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"credential stays user only", http.MethodGet, "/query-targets/22/credential", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},

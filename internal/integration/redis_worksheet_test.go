@@ -176,6 +176,46 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		if got := countWhere(t, db, "SELECT COUNT(*) FROM audit_events WHERE target_resource_id=? AND actor_user_id=? AND event_type='query.schema.redis_keys.searched' AND result='success'", target.ID, user); got != 2 {
 			t.Fatalf("expected two attributed discovery events, got %d", got)
 		}
+		if got := countWhere(t, db, "SELECT COUNT(*) FROM audit_events WHERE target_resource_id=? AND event_type='query.schema.redis_keys.searched' AND result='rejected'", target.ID); got != 3 {
+			t.Fatalf("expected three audited search refusals, got %d", got)
+		}
+		t.Run("revocation and audit failure withhold names", func(t *testing.T) {
+			prefixes := manifest["searchPrefixes"]
+			delete(manifest, "searchPrefixes")
+			if err := publish(); err != nil {
+				t.Fatal(err)
+			}
+			mustPGError(t, search(bearer, "demo:order:note:*"), 403, "query_not_allowed")
+			manifest["searchPrefixes"] = prefixes
+			if err := publish(); err != nil {
+				t.Fatal(err)
+			}
+			mustExec(t, db, fmt.Sprintf(`CREATE TRIGGER redis_search_audit_failure BEFORE INSERT ON audit_events FOR EACH ROW BEGIN IF NEW.target_resource_id = %d AND NEW.event_type = 'query.schema.redis_keys.searched' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture search audit failure'; END IF; END`, target.ID))
+			t.Cleanup(func() { mustExec(t, db, "DROP TRIGGER IF EXISTS redis_search_audit_failure") })
+			reply := search(bearer, "demo:order:note:*")
+			mustPGError(t, reply, 502, "query_backend_error")
+			if strings.Contains(reply.Body.String(), "demo:order:") {
+				t.Fatal("audit failure leaked key names")
+			}
+		})
+		t.Run("discovery and Run share admission", func(t *testing.T) {
+			limits := manifest["limits"]
+			t.Cleanup(func() {
+				manifest["limits"] = limits
+				if err := publish(); err != nil {
+					t.Error(err)
+				}
+			})
+			manifest["limits"] = map[string]any{"runsPerMinutePerUser": 1}
+			if err := publish(); err != nil {
+				t.Fatal(err)
+			}
+			limited, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, RedisWorksheetPath: cfg.RedisWorksheetPath})
+			router := api.NewRouter(limited)
+			mustPGError(t, doBearer(t, router, "GET", path+"/redis/keys?pattern=demo%3Aprivate%3A%2A", bearer), 403, "query_not_allowed")
+			mustPGBody(t, doBearer(t, router, "GET", path+"/redis/keys?pattern=demo%3Aorder%3Anote%3A%2A", bearer), 200, nil)
+			mustPGError(t, doBearerWithBody(t, router, "POST", path+"/execute", bearer, `{"statement":"GET demo:order:note:101"}`), 429, "query_rate_limited")
+		})
 		mustPGError(t, doBearerWithBody(t, h, "POST", path+"/execute", bearer, `{"statement":"GET demo:order:discovered:101"}`), 403, "query_result_disclosure_blocked")
 	})
 	assertTarget := func(handler http.Handler, token string, run bool) {

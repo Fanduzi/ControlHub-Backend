@@ -15,6 +15,10 @@ const (
 	// FreshAnyRole: anonymous 401; any authenticated role with a fresh token 2xx.
 	// No role-only 403 (policy 403s like guard/disclosure blocks are not role 403s).
 	FreshAnyRole Class = "fresh-any-role"
+	// FreshTargetApproval: anonymous 401, fresh User without target approval 403.
+	// Access control tests use the disabled assembly. The feature's own
+	// integration test covers success with a real target approval.
+	FreshTargetApproval Class = "fresh-target-approval"
 	// ConditionalSavedStatementMutation: anonymous 401; editor 2xx only for own
 	// personal statements, 403 for shared templates, 404 for others' personal
 	// statements; admin 2xx for shared templates and own personal statements,
@@ -36,7 +40,7 @@ type Operation struct {
 // saved-statement mutations. The result is a fresh slice.
 func (c Class) RequiredOpenAPIResponses() []string {
 	switch c {
-	case RouterAdmin, HandlerAdmin:
+	case RouterAdmin, HandlerAdmin, FreshTargetApproval:
 		return []string{"401", "403"}
 	case ConditionalSavedStatementMutation:
 		return []string{"401", "403", "404"}
@@ -99,6 +103,7 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/query-targets/{id}/explain", "/query-targets/22/explain"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/related-records", "/query-targets/22/related-records"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/executions", "/query-targets/22/executions"},
+		{FreshTargetApproval, "GET", "/query-targets/{id}/redis/keys", "/query-targets/22/redis/keys?pattern=order%3A%2A"},
 		{FreshAnyRole, "GET", "/query-schema-search", "/query-schema-search?q=order_id"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/databases", "/query-targets/22/schema/databases"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/schemas", "/query-targets/22/schema/schemas?database=orders"},
