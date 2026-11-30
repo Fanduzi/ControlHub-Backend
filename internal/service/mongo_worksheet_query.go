@@ -53,17 +53,19 @@ func (q mongoFindQuery) cappedProjection() bson.D {
 		included[field] = true
 		var value any = "$" + field
 		alias := q.projectionAlias(field)
+		var omitted any = false
 		if alias != field {
-			scalarTypes := bson.A{"string", "bool", "int", "long", "double", "decimal", "date", "objectId", "null"}
-			value = bson.D{{Key: "$cond", Value: bson.A{
-				bson.D{{Key: "$in", Value: bson.A{bson.D{{Key: "$type", Value: value}}, scalarTypes}}}, value, "$$REMOVE",
+			omitted = bson.D{{Key: "$in", Value: bson.A{
+				bson.D{{Key: "$type", Value: value}}, bson.A{"object", "array", "javascriptWithScope"},
 			}}}
+			value = bson.D{{Key: "$cond", Value: bson.A{omitted, "$$REMOVE", value}}}
 		}
 		size := bson.D{{Key: "$bsonSize", Value: bson.D{{Key: "v", Value: value}}}}
+		tooLarge := bson.D{{Key: "$gt", Value: bson.A{size, mongoFieldValueLimit}}}
 		projection = append(projection,
 			bson.E{Key: alias, Value: bson.D{{Key: "$cond", Value: bson.A{
 				bson.D{{Key: "$lte", Value: bson.A{size, mongoFieldValueLimit}}}, value, "$$REMOVE"}}}},
-			bson.E{Key: q.overFlag(field), Value: bson.D{{Key: "$gt", Value: bson.A{size, mongoFieldValueLimit}}}},
+			bson.E{Key: q.overFlag(field), Value: bson.D{{Key: "$or", Value: bson.A{omitted, tooLarge}}}},
 		)
 	}
 	if !included["_id"] {

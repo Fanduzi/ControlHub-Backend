@@ -531,7 +531,7 @@ func mongoReplyError(err error, remote *model.QueryExecutionRemoteState) error {
 			return context.DeadlineExceeded
 		case 13:
 			return ErrQueryNotAllowed
-		case 239, 246:
+		case 246, 286:
 			return ErrQueryPageOutOfRange
 		}
 		return ErrQueryBackendFailure
