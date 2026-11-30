@@ -239,6 +239,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	if deps.QuerySchemaService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Get("/query-schema-search", handleSearchSchemaCatalog(deps.QuerySchemaService, deps.QueryTargetService))
 			r.Get("/query-targets/{id}/schema/databases", handleListSchemaDatabases(deps.QuerySchemaService))
 			r.Get("/query-targets/{id}/schema/schemas", handleListSchemaSchemas(deps.QuerySchemaService))
 			r.Get("/query-targets/{id}/schema/objects", handleListSchemaObjects(deps.QuerySchemaService))

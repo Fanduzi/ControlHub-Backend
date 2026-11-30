@@ -19,6 +19,7 @@ import (
 // and lets handler tests substitute a stub. The actor is never accepted from
 // query params — it is read from the auth middleware context.
 type querySchemaAPI interface {
+	SearchCatalog(ctx context.Context, actorID uint64, targets *service.QueryTargetService, environmentID uint64, term string) (model.SchemaCatalogSearchResponse, error)
 	ListDatabases(ctx context.Context, actorID, targetID uint64, database, q string, page, pageSize int, includeSystem, refresh bool) (model.DatabaseListResponse, error)
 	ListSchemas(ctx context.Context, actorID, targetID uint64, database, q string, page, pageSize int, refresh bool) (model.SchemaListResponse, error)
 	ListObjects(ctx context.Context, actorID, targetID uint64, database, schema, kind, q string, page, pageSize int, refresh bool) (model.ObjectListResponse, error)
@@ -36,6 +37,40 @@ const (
 	schemaPageSizeDef = 50
 	schemaPageDef     = 1
 )
+
+func handleSearchSchemaCatalog(svc querySchemaAPI, targets *service.QueryTargetService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		if !ok || targets == nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "schema search unavailable")
+			return
+		}
+		terms := r.URL.Query()["q"]
+		if len(terms) != 1 {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "exactly one search term is required")
+			return
+		}
+		var environmentID uint64
+		if scopes, present := r.URL.Query()["environmentId"]; present {
+			if len(scopes) != 1 {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", "environmentId must have one value")
+				return
+			}
+			id, err := parseUint64IDParam(scopes[0], "environment id")
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+				return
+			}
+			environmentID = id
+		}
+		result, err := svc.SearchCatalog(r.Context(), actor, targets, environmentID, terms[0])
+		if err != nil {
+			writeQuerySchemaError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}
+}
 
 // handleListSchemaDatabases handles GET /query-targets/{id}/schema/databases.
 // It parses query params (q, page, pageSize, includeSystem, refresh), extracts
