@@ -86,6 +86,7 @@ type QueryExecutePaginationResponse struct {
 // QueryExecuteRequest is the body of POST /query-targets/{id}/execute. The
 // actor is never taken from here — it is derived from the verified token.
 type QueryExecuteRequest struct {
+	MongoSnapshot        string                         `json:"mongoSnapshot,omitempty"`
 	ClickHouseGeneration string                         `json:"clickHouseGeneration,omitempty"`
 	Statement            string                         `json:"statement"`
 	MaxRows              int                            `json:"maxRows,omitempty"`
@@ -144,6 +145,9 @@ func (r QueryExecuteRequest) ValidateShape() error {
 	if strings.IndexByte(r.Statement, 0) >= 0 {
 		return errors.New("statement must not contain NUL bytes")
 	}
+	if len(r.MongoSnapshot) > 256 || (r.MongoSnapshot != "" && r.Pagination == nil) {
+		return errors.New("invalid MongoDB snapshot context")
+	}
 	if r.MaxRows < 0 {
 		return errors.New("maxRows must not be negative")
 	}
@@ -200,6 +204,7 @@ type QueryExecuteResponse struct {
 	DurationMs       int64                           `json:"durationMs"`
 	LimitApplied     int                             `json:"limitApplied"`
 	ExecutedAt       time.Time                       `json:"executedAt"`
+	MongoSnapshot    string                          `json:"mongoSnapshot,omitempty"`
 	Pagination       *QueryExecutePaginationResponse `json:"pagination,omitempty"`
 	// CellTruncated aligns with Rows cell-for-cell; absent means no
 	// per-cell truncation information for this page.

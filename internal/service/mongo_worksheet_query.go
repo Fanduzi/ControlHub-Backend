@@ -31,8 +31,15 @@ type mongoFindQuery struct {
 	columns    []string // output column order, approved fields only
 }
 
+func (q mongoFindQuery) projectionAlias(field string) string {
+	if !strings.Contains(field, ".") {
+		return field
+	}
+	return "__controlhub_leaf_" + strconv.Itoa(slices.Index(q.columns, field))
+}
+
 func (q mongoFindQuery) overFlag(field string) string {
-	return "__controlhub_over_" + field
+	return "__controlhub_over_" + q.projectionAlias(field)
 }
 
 // cappedProjection emits a server-side projection that bounds every approved
@@ -44,11 +51,21 @@ func (q mongoFindQuery) cappedProjection() bson.D {
 	projection := bson.D{}
 	for _, field := range q.columns {
 		included[field] = true
-		size := bson.D{{Key: "$bsonSize", Value: bson.D{{Key: "v", Value: "$" + field}}}}
+		var value any = "$" + field
+		alias := q.projectionAlias(field)
+		var omitted any = false
+		if alias != field {
+			omitted = bson.D{{Key: "$in", Value: bson.A{
+				bson.D{{Key: "$type", Value: value}}, bson.A{"object", "array", "javascriptWithScope"},
+			}}}
+			value = bson.D{{Key: "$cond", Value: bson.A{omitted, "$$REMOVE", value}}}
+		}
+		size := bson.D{{Key: "$bsonSize", Value: bson.D{{Key: "v", Value: value}}}}
+		tooLarge := bson.D{{Key: "$gt", Value: bson.A{size, mongoFieldValueLimit}}}
 		projection = append(projection,
-			bson.E{Key: field, Value: bson.D{{Key: "$cond", Value: bson.A{
-				bson.D{{Key: "$lte", Value: bson.A{size, mongoFieldValueLimit}}}, "$" + field, "$$REMOVE"}}}},
-			bson.E{Key: q.overFlag(field), Value: bson.D{{Key: "$gt", Value: bson.A{size, mongoFieldValueLimit}}}},
+			bson.E{Key: alias, Value: bson.D{{Key: "$cond", Value: bson.A{
+				bson.D{{Key: "$lte", Value: bson.A{size, mongoFieldValueLimit}}}, value, "$$REMOVE"}}}},
+			bson.E{Key: q.overFlag(field), Value: bson.D{{Key: "$or", Value: bson.A{omitted, tooLarge}}}},
 		)
 	}
 	if !included["_id"] {
@@ -398,7 +415,7 @@ func mongoColumns(projection *mongoJSONValue, fields map[string]model.ResultDisc
 	}
 	columns := make([]string, 0, len(projection.obj))
 	for _, entry := range projection.obj {
-		if !mongoFieldNameValid(entry.key) {
+		if !mongoProjectionPathValid(entry.key) {
 			return nil, ErrQueryValidationFailed
 		}
 		include := entry.value.kind == mongoJSONBool && entry.value.b ||
@@ -433,7 +450,7 @@ var mongoIndexStages = map[string]bool{
 
 // mongoPlanWrappers are stages allowed to sit on top of the index access.
 var mongoPlanWrappers = map[string]bool{
-	"FETCH": true, "LIMIT": true, "SHARDING_FILTER": true,
+	"FETCH": true, "LIMIT": true, "SKIP": true, "SHARDING_FILTER": true,
 	"PROJECTION_SIMPLE": true, "PROJECTION_DEFAULT": true, "PROJECTION_COVERED": true,
 }
 

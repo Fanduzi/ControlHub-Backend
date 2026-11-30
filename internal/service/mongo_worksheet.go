@@ -49,13 +49,14 @@ var (
 // approved database. Each discovery or Run reads one snapshot of the
 // operator-owned approval; every Run is an index-gated find.
 type MongoWorksheet struct {
-	path      string
-	execution *QueryExecutionService
-	limiter   *worksheetRunLimiter
+	path        string
+	execution   *QueryExecutionService
+	limiter     *worksheetRunLimiter
+	snapshotKey []byte
 }
 
-func NewMongoWorksheet(path string, execution *QueryExecutionService) *MongoWorksheet {
-	worksheet := &MongoWorksheet{path: path, execution: execution, limiter: newWorksheetRunLimiter(time.Now)}
+func NewMongoWorksheet(path string, execution *QueryExecutionService, snapshotKey string) *MongoWorksheet {
+	worksheet := &MongoWorksheet{path: path, execution: execution, limiter: newWorksheetRunLimiter(time.Now), snapshotKey: []byte(snapshotKey)}
 	execution.mongoWorksheet = worksheet
 	return worksheet
 }
@@ -79,6 +80,14 @@ type mongoApproval struct {
 
 func mongoFieldNameValid(name string) bool {
 	return name == "_id" || (mongoField.MatchString(name) && !strings.HasPrefix(name, "__"))
+}
+
+func mongoProjectionPathValid(path string) bool {
+	parts := strings.Split(path, ".")
+	if len(parts) > 4 || len(path) > 128 {
+		return false
+	}
+	return !slices.ContainsFunc(parts, func(part string) bool { return !mongoFieldNameValid(part) })
 }
 
 func (s *MongoWorksheet) approval(target model.QueryTarget, user uint64) (mongoApproval, error) {
@@ -117,8 +126,13 @@ func (s *MongoWorksheet) approval(target model.QueryTarget, user uint64) (mongoA
 			return mongoApproval{}, ErrQueryNotAllowed
 		}
 		for field, mode := range fields {
-			if !mongoFieldNameValid(field) || mode.Validate() != nil {
+			if !mongoProjectionPathValid(field) || mode.Validate() != nil {
 				return mongoApproval{}, ErrQueryNotAllowed
+			}
+			for end := strings.LastIndexByte(field, '.'); end >= 0; end = strings.LastIndexByte(field[:end], '.') {
+				if _, exists := fields[field[:end]]; exists {
+					return mongoApproval{}, ErrQueryNotAllowed
+				}
 			}
 		}
 	}
@@ -223,6 +237,7 @@ func (s *MongoWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 		}
 		target.SchemaPreview = append(target.SchemaPreview, node)
 	}
+	target.AvailableActions.MongoPaging = len(s.snapshotKey) != 0
 	target.AvailableActions.Run = true
 	target.Readiness = model.ReadinessReady
 	target.MissingFields = []string{}
@@ -243,7 +258,8 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	} else {
 		rec.ActorMachinePrincipalID = identity.ID
 	}
-	columns, rows, truncated, cellTruncated, limitApplied, err := s.read(attempt, identity, target, req, &rec)
+	var page mongoResultPage
+	columns, rows, truncated, cellTruncated, limitApplied, err := s.read(attempt, identity, target, req, &rec, &page)
 	if attempt.Err() != nil {
 		err = attempt.Err()
 	}
@@ -253,8 +269,11 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 		switch {
 		case errors.Is(err, ErrQueryNotAllowed):
 			rec.Status, rec.ErrorCode = model.QueryExecutionRejected, "query_not_allowed"
-		case errors.Is(err, ErrQueryValidationFailed):
+		case errors.Is(err, ErrQueryValidationFailed), errors.Is(err, ErrQueryPageOutOfRange):
 			rec.Status, rec.ErrorCode = model.QueryExecutionRejected, "validation_failed"
+			if errors.Is(err, ErrQueryPageOutOfRange) {
+				rec.ErrorCode = "page_out_of_range"
+			}
 		default:
 			rec.Status, err, rec.ErrorCode, rec.ErrorMessage = classifyExecutorError(err)
 		}
@@ -270,12 +289,12 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	return model.QueryExecuteResponse{
 		ExecutionID: id, TargetResourceID: target.ResourceID, Engine: rec.Engine, Status: rec.Status,
 		Columns: columns, Rows: rows, RowCount: rec.RowCount, Truncated: truncated, LimitApplied: limitApplied,
-		CellTruncated: cellTruncated,
-		ExecutedAt:    started.UTC(), DurationMs: rec.DurationMs,
+		CellTruncated: cellTruncated, Pagination: page.Response, MongoSnapshot: page.Token,
+		ExecutedAt: started.UTC(), DurationMs: rec.DurationMs,
 	}, nil
 }
 
-func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, bool, [][]bool, int, error) {
+func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord, page *mongoResultPage) ([]model.QueryResultColumn, [][]any, bool, [][]bool, int, error) {
 	if identity.Kind != model.QueryExecutionActorUser {
 		return nil, nil, false, nil, 0, ErrQueryNotAllowed
 	}
@@ -283,7 +302,7 @@ func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecution
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}
-	if (req.Database != "" && req.Database != a.Database) || req.Schema != "" || req.ClientExecutionID != "" || req.ClickHouseGeneration != "" || req.Pagination != nil || len(req.Statement) > mongoStatementMaxLen {
+	if (req.Database != "" && req.Database != a.Database) || req.Schema != "" || req.ClientExecutionID != "" || req.ClickHouseGeneration != "" || len(req.Statement) > mongoStatementMaxLen {
 		return nil, nil, false, nil, 0, ErrQueryValidationFailed
 	}
 	query, err := parseMongoFind(strings.Trim(req.Statement, " \t\r\n"), a)
@@ -297,6 +316,10 @@ func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecution
 	if maxRows > mongoRowLimitMax {
 		maxRows = mongoRowLimitMax
 	}
+	*page, err = s.preparePage(identity, target, req, a, query, maxRows)
+	if err != nil {
+		return nil, nil, false, nil, 0, err
+	}
 	cred, tlsConfig, err := s.binding(ctx, target, a)
 	if err != nil {
 		return nil, nil, false, nil, 0, err
@@ -306,9 +329,25 @@ func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecution
 		return nil, nil, false, nil, 0, ErrQueryRateLimited
 	}
 	defer release()
-	fields, truncated, err := s.runFind(ctx, a, cred, tlsConfig, query, maxRows, &rec.RemoteState)
+	limit := maxRows
+	if page.Request != nil {
+		limit = min(page.Request.PageSize, maxRows-page.Offset)
+	}
+	fields, truncated, err := s.runFind(ctx, a, cred, tlsConfig, query, limit, page, &rec.RemoteState)
 	if err != nil {
 		return nil, nil, false, nil, 0, err
+	}
+	if page.Request != nil {
+		if page.Offset > 0 && len(fields) == 0 {
+			return nil, nil, false, nil, 0, ErrQueryPageOutOfRange
+		}
+		page.Response = &model.QueryExecutePaginationResponse{
+			Page: page.Request.Page, PageSize: page.Request.PageSize,
+			HasPreviousPage: page.Offset > 0,
+			HasNextPage:     truncated && page.Offset+limit < maxRows,
+		}
+		page.Token = s.signSnapshot(page.Snapshot, page.Binding)
+		truncated = truncated && !page.Response.HasNextPage
 	}
 	columns := make([]model.QueryResultColumn, 0, len(query.columns))
 	plan := DisclosurePlan{Columns: make([]ColumnDisclosure, 0, len(query.columns))}
@@ -339,7 +378,7 @@ func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecution
 
 // runFind connects, proves the plan is index-backed, then runs the capped find.
 // The connection lives for exactly one attempt: no pooling, no reuse.
-func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mongoCredential, tlsConfig *tls.Config, query mongoFindQuery, maxRows int, remote *model.QueryExecutionRemoteState) ([]map[string]mongoCell, bool, error) {
+func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mongoCredential, tlsConfig *tls.Config, query mongoFindQuery, maxRows int, page *mongoResultPage, remote *model.QueryExecutionRemoteState) ([]map[string]mongoCell, bool, error) {
 	opts := options.Client().
 		SetHosts([]string{a.Address}).
 		SetDirect(true).
@@ -376,6 +415,9 @@ func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mong
 	if len(query.sort) > 0 {
 		explainFind = append(explainFind, bson.E{Key: "sort", Value: query.sort})
 	}
+	if page.Request != nil {
+		explainFind = append(explainFind, bson.E{Key: "skip", Value: page.Offset}, bson.E{Key: "collation", Value: bson.D{{Key: "locale", Value: "simple"}}})
+	}
 	findSort := len(query.sort) > 0
 	explain := bson.D{
 		{Key: "explain", Value: explainFind},
@@ -399,6 +441,13 @@ func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mong
 	}
 	if findSort {
 		find = append(find, bson.E{Key: "sort", Value: query.sort})
+	}
+	if page.Request != nil {
+		concern := bson.D{{Key: "level", Value: "snapshot"}}
+		if page.Snapshot.Timestamp.T != 0 {
+			concern = append(concern, bson.E{Key: "atClusterTime", Value: page.Snapshot.Timestamp})
+		}
+		find = append(find, bson.E{Key: "skip", Value: page.Offset}, bson.E{Key: "readConcern", Value: concern}, bson.E{Key: "collation", Value: bson.D{{Key: "locale", Value: "simple"}}})
 	}
 	find = append(find,
 		bson.E{Key: "singleBatch", Value: true},
@@ -425,7 +474,17 @@ func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mong
 	if cursorID != 0 {
 		return nil, false, ErrQueryBackendFailure
 	}
-	batch, _ := cursor["firstBatch"].(bson.A)
+	if page.Request != nil && page.Snapshot.Timestamp.T == 0 {
+		stamp, ok := cursor["atClusterTime"].(bson.Timestamp)
+		if !ok || stamp.T == 0 {
+			return nil, false, ErrQueryBackendFailure
+		}
+		page.Snapshot = mongoSnapshot{Timestamp: stamp, Expires: time.Now().Add(mongoSnapshotLifetime).Unix()}
+	}
+	batch, ok := cursor["firstBatch"].(bson.A)
+	if !ok || len(batch) > maxRows+1 {
+		return nil, false, ErrQueryBackendFailure
+	}
 	docs := make([]map[string]mongoCell, 0, len(batch))
 	for _, item := range batch {
 		raw := mongoDocM(item)
@@ -437,7 +496,7 @@ func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mong
 			var cell mongoCell
 			if over, _ := raw[query.overFlag(name)].(bool); over {
 				cell.truncated = true
-			} else if value, bad := mongoCellValue(raw[name]); bad {
+			} else if value, bad := mongoCellValue(raw[query.projectionAlias(name)]); bad {
 				cell.truncated = true
 			} else {
 				cell.value = value
@@ -472,6 +531,8 @@ func mongoReplyError(err error, remote *model.QueryExecutionRemoteState) error {
 			return context.DeadlineExceeded
 		case 13:
 			return ErrQueryNotAllowed
+		case 246, 286:
+			return ErrQueryPageOutOfRange
 		}
 		return ErrQueryBackendFailure
 	}

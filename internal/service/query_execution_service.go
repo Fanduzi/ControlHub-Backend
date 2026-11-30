@@ -314,6 +314,9 @@ func (s *QueryExecutionService) executeGoverned(ctx context.Context, identity mo
 		if identity.PersonalOwnerID != 0 && !eligiblePersonalTarget(target, s.pgHTTPEntries) {
 			return s.reject(ctx, target, identity, nil, "query_not_allowed", "personal query target unavailable", ErrQueryNotAllowed, s.clock.Now())
 		}
+		if req.MongoSnapshot != "" && target.ConnectionContext.Engine != "mongodb" {
+			return model.QueryExecuteResponse{}, ErrQueryValidationFailed
+		}
 		if target.ConnectionContext.Engine == "clickhouse" && s.clickHouse != nil {
 			return s.clickHouse.executeWorksheet(ctx, identity, target, req)
 		}
@@ -323,13 +326,13 @@ func (s *QueryExecutionService) executeGoverned(ctx context.Context, identity mo
 		if target.ConnectionContext.Engine == "mongodb" && s.mongoWorksheet != nil {
 			return s.mongoWorksheet.execute(ctx, identity, target, req)
 		}
-		if req.ClickHouseGeneration != "" {
+		if req.ClickHouseGeneration != "" || req.MongoSnapshot != "" {
 			return model.QueryExecuteResponse{}, ErrQueryValidationFailed
 		}
 		if s.pgHTTPEntries && isPGEngine(target.ConnectionContext.Engine) {
 			return s.executePGHTTP(ctx, identity, target, req)
 		}
-	} else if req.ClickHouseGeneration != "" {
+	} else if req.ClickHouseGeneration != "" || req.MongoSnapshot != "" {
 		return model.QueryExecuteResponse{}, ErrQueryValidationFailed
 	}
 	if err := req.Validate(); err != nil {
