@@ -1725,7 +1725,7 @@ paths:
         - name: q
           in: query
           required: true
-          description: One nonblank table-name or column-name fragment of at most 128 UTF-8 bytes.
+          description: One nonblank table-name or column-name fragment of at most 128 Unicode characters.
           schema: {type: string, minLength: 1, maxLength: 128}
         - name: environmentId
           in: query
