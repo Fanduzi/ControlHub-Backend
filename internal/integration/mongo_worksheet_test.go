@@ -632,10 +632,10 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("MongoDB Chromium worksheet: %v", err)
 		}
-		// The snapshot flow runs page one, changes page size, and reads page two.
-		// Each revalidates access and persists the same evidence as an ordinary find.
-		if got := countPair() - beforeBrowser; got != 16 {
-			t.Fatalf("browser Run outcomes did not match MongoDB evidence: got %d, want 16", got)
+		// In addition to the existing workflow, the browser runs page one,
+		// changes page size and checks Next then Previous on its new snapshot.
+		if got := countPair() - beforeBrowser; got != 17 {
+			t.Fatalf("browser Run outcomes did not match MongoDB evidence: got %d, want 17", got)
 		}
 	}
 
