@@ -5655,6 +5655,9 @@ components:
           description: Offers CSV export of the current disclosed worksheet page; column permissions and cell completeness still govern each export.
         saveSheet:
           type: boolean
+        mongoPaging:
+          type: boolean
+          description: The approved MongoDB worksheet accepts optional bounded snapshot pagination.
         redisKeySearch:
           type: boolean
           description: This User and target have a Redis key-name search approval.
@@ -7793,6 +7796,10 @@ components:
         expiry and -2 for a missing key. Redis omits
         pagination, database/schema selectors, clientExecutionId and ClickHouse generation.
       properties:
+        mongoSnapshot:
+          type: string
+          maxLength: 256
+          description: Optional MongoDB snapshot token issued on the preceding page. Page one without a token opens a new snapshot. Other pages require the token, the same query and page size, and current approval.
         clickHouseGeneration: {type: string, pattern: '^[a-f0-9]{64}$', description: Required for ClickHouse Run and omitted for other engines.}
         statement:
           type: string
@@ -7856,10 +7863,10 @@ components:
           $ref: "#/components/schemas/QueryExecutePaginationRequest"
           description: >
             Optional governed result paging boundary. When present, page and
-            pageSize are validated strictly. When absent on MySQL/TiDB or ClickHouse,
+            pageSize are validated strictly. When absent on MySQL/TiDB, ClickHouse or MongoDB,
             execution keeps its single-response behavior and returns all rows
-            up to the row cap; PostgreSQL executions always resolve a bounded
-            window (absent defaults to page 1 at the server default size) and
+            up to the row cap. MongoDB paged requests require an indexed sort ending in _id.
+            PostgreSQL executions always resolve a bounded window (absent defaults to page 1 at the server default size) and
             always report pagination.
     QueryExecutePaginationRequest:
       type: object
@@ -7935,6 +7942,10 @@ components:
       type: object
       required: [executionId, status, targetResourceId, engine, columns, rows, rowCount, truncated, durationMs, limitApplied, executedAt]
       properties:
+        mongoSnapshot:
+          type: string
+          maxLength: 256
+          description: Opaque continuation for a bounded MongoDB snapshot page, bound to the User, approved target, statement and page size.
         executionId:
           type: integer
           format: int64
@@ -7987,10 +7998,9 @@ components:
         pagination:
           $ref: "#/components/schemas/QueryExecutePaginationResponse"
           description: >
-            Present only when the request included a pagination object and the
-            statement is a bare SELECT on MySQL/TiDB — absent for metadata
-            statements (SHOW, DESCRIBE) and when pagination was not requested
-            there. PostgreSQL executions always report their resolved window.
+            MySQL/TiDB bare SELECT, approved ClickHouse and approved MongoDB
+            snapshot responses carry pagination metadata when requested.
+            PostgreSQL executions always report their resolved window.
         context:
           type: object
           description: >

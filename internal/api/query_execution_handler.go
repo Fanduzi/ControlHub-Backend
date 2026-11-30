@@ -256,6 +256,7 @@ func rejectNestedNullScalars(members map[string]json.RawMessage, field string, s
 // executeAllowedFields is the exact case-sensitive field set for the ordinary
 // execute route; pagination carries the nested exact set.
 var executeAllowedFields = map[string][]string{
+	"mongoSnapshot":        nil,
 	"clickHouseGeneration": nil,
 	"statement":            nil,
 	"database":             nil,
@@ -285,6 +286,7 @@ func decodeExecuteJSONBody(r *http.Request, target *model.QueryExecuteRequest) e
 	}
 	if err := rejectNullScalars(fields, "",
 		nullScalarField{"statement", "string"},
+		nullScalarField{"mongoSnapshot", "string"},
 		nullScalarField{"clickHouseGeneration", "string"},
 		nullScalarField{"database", "string"},
 		nullScalarField{"schema", "string"},
