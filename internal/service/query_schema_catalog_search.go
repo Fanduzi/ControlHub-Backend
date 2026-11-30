@@ -27,7 +27,7 @@ const (
 // connection discovery behind the normal assembly gate.
 func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, targets *QueryTargetService, environmentID uint64, term string) (model.SchemaCatalogSearchResponse, error) {
 	term = strings.TrimSpace(term)
-	if !utf8.ValidString(term) || len(term) == 0 || len(term) > 128 || strings.ContainsRune(term, 0) {
+	if !utf8.ValidString(term) || len(term) == 0 || utf8.RuneCountInString(term) > 128 || strings.ContainsRune(term, 0) {
 		return model.SchemaCatalogSearchResponse{}, ErrSchemaValidationFailed
 	}
 

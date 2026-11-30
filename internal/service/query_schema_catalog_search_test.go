@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -48,5 +50,35 @@ func TestSchemaCatalogSearchCapsAndAudits(t *testing.T) {
 	}
 	if _, err := svc.SearchCatalog(context.Background(), 44, NewQueryTargetService(repo), 0, " \x00 "); !errors.Is(err, ErrSchemaValidationFailed) {
 		t.Fatalf("invalid identifier fragment accepted: %v", err)
+	}
+}
+
+func TestSchemaCatalogSearchReusesCacheAndStillAudits(t *testing.T) {
+	target := mysqlTarget("Staging")
+	target.EnvironmentSlug = "staging"
+	repo := fakeTargetRepo{targets: []model.QueryTarget{target}}
+	credential := enabledCred(model.QueryEnvPolicyNonProdOnly)
+	audit := &fakeExecRepo{credentials: map[uint64]model.QueryCredentialMetadata{target.ResourceID: credential}}
+	clock := &fakeClock{t: time.Now()}
+	cache := NewQuerySchemaCache(256, clock)
+	term := strings.Repeat("订", 128)
+	key := cacheKey("catalog-search", target.ResourceID, credential.CredentialRef, "", "", "", term, 1, catalogRowLimit+1, false)
+	cache.Set(key, []model.SchemaCatalogMatch{{Database: "orders", Object: "handoff_orders", Kind: "table", Column: term}})
+	resolver := &fakeResolver{dsn: testResolverDSN}
+	svc := NewQuerySchemaService(NewTargetAccessResolver(repo, audit, resolver), nil, cache, audit, clock)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// No live catalog has the synthetic cached match. Credentials are still
+	// resolved and the caller owns the audit even when the database is skipped.
+	result, err := svc.SearchCatalog(ctx, 44, NewQueryTargetService(repo), 0, term)
+	if err != nil || len(result.Items) != 1 || result.Items[0].Column != term {
+		t.Fatalf("expected cached result for a valid Unicode term: %+v, %v", result, err)
+	}
+	if len(audit.auditEvents) != 1 || audit.auditEvents[0].actor != 44 || audit.auditEvents[0].result != "success" {
+		t.Fatalf("cache hit was not audited as the current actor: %+v", audit.auditEvents)
+	}
+	if _, err := svc.SearchCatalog(ctx, 44, NewQueryTargetService(repo), 0, term+"单"); !errors.Is(err, ErrSchemaValidationFailed) {
+		t.Fatalf("overlong Unicode term accepted: %v", err)
 	}
 }
