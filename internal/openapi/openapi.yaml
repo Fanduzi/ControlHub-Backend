@@ -427,6 +427,78 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /query-targets/{id}/redis/keys:
+    get:
+      summary: Search approved Redis key names
+      operationId: searchRedisWorksheetKeys
+      description: >
+        Uses bounded Redis SCAN for an approved literal prefix on a non-production
+        Redis worksheet target. Results are deduplicated and limited to 50 key names.
+        A truncated result means search stopped at a scan or result bound.
+        Search writes an attributed schema audit and has no execution-history row.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: pattern
+          in: query
+          required: true
+          schema: {type: string, minLength: 2, maxLength: 129, pattern: '^[A-Za-z0-9:_-]{1,128}\*$'}
+      responses:
+        "200":
+          description: Approved key names and completion status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys, truncated]
+                properties:
+                  keys:
+                    type: array
+                    maxItems: 50
+                    items: {type: string}
+                  truncated: {type: boolean}
+        "400":
+          description: Invalid pattern or target identity
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "401":
+          description: Fresh User credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "403":
+          description: The target or prefix is outside the approved search scope
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "404":
+          description: Target not found
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "408":
+          description: Redis search deadline expired
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "429":
+          description: Redis worksheet rate limit reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "502":
+          description: Redis or audit storage failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /query-targets/{id}/clickhouse-preview:
     parameters:
       - { name: id, in: path, required: true, schema: { type: integer, format: int64, minimum: 1 } }
@@ -5497,6 +5569,9 @@ components:
           description: Offers CSV export of the current disclosed worksheet page; column permissions and cell completeness still govern each export.
         saveSheet:
           type: boolean
+        redisKeySearch:
+          type: boolean
+          description: This User and target have a Redis key-name search approval.
         clickHousePaging:
           type: boolean
           description: The approved ClickHouse worksheet accepts optional governed pagination.
