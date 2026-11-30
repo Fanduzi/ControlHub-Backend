@@ -1709,6 +1709,92 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /query-schema-search:
+    get:
+      summary: Search table and column names across non-production SQL targets
+      operationId: searchQuerySchemaCatalog
+      description: >
+        Searches literal, case-insensitive name fragments using each target's
+        existing schema credential. Covers MySQL, TiDB and enabled PostgreSQL
+        connections in development and staging. Limits apply to targets,
+        connections, time and returned matches. Skips and incomplete coverage
+        are reported separately from matches. Returns metadata only.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: One nonblank table-name or column-name fragment of at most 128 Unicode characters.
+          schema: {type: string, minLength: 1, maxLength: 128}
+        - name: environmentId
+          in: query
+          description: Optional environment scope for the search.
+          schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        "200":
+          description: Catalog matches and any skipped scopes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, skipped, targetsChecked, targetLimit, truncated]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      required: [targetId, displayName, engine, environment, readiness, database, object, kind]
+                      properties:
+                        targetId: {type: integer, format: int64, minimum: 1}
+                        displayName: {type: string}
+                        engine: {type: string, enum: [mysql, tidb, postgresql]}
+                        environment: {type: string}
+                        readiness: {type: string}
+                        database: {type: string}
+                        schema: {type: string}
+                        object: {type: string}
+                        kind: {type: string, enum: [table, view]}
+                        column: {type: string}
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      required: [targetId, displayName, reason]
+                      properties:
+                        targetId: {type: integer, format: int64, minimum: 1}
+                        displayName: {type: string}
+                        database: {type: string}
+                        reason: {type: string, enum: [credential_unavailable, unavailable, timeout]}
+                  targetsChecked: {type: integer, minimum: 0}
+                  targetLimit: {type: integer, minimum: 1}
+                  truncated: {type: boolean}
+        "400":
+          description: Invalid search term
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "401":
+          description: Missing, invalid or stale User credential
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "403":
+          description: Machine credential scope denied
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "502":
+          description: Catalog or evidence backend unavailable
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "408":
+          description: Catalog deadline exceeded
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
   /query-targets/{id}/schema/databases:
     get:
       summary: List databases for a query target
