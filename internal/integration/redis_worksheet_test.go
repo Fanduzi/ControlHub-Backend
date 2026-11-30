@@ -24,6 +24,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
 )
 
 func TestRedisWorksheetHTTP(t *testing.T) {
@@ -62,6 +63,17 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		}
 	}
 	reader.Close()
+	if err := redis.expect("+OK", "ACL", "SETUSER", "reader", "+scan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := redis.expect("+OK", "SET", "demo:order:discovered:101", "fixture-discovery-only"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 64; i++ {
+		if err := redis.expect("+OK", "SET", fmt.Sprintf("demo:order:scan-limit:%03d", i), "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	host, portText, _ := net.SplitHostPort(address)
 	port, _ := strconv.Atoi(portText)
@@ -100,7 +112,7 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 	manifestPath := filepath.Join(t.TempDir(), "active.json")
 	// Generous Run limits keep this test about disclosure and evidence; the
 	// limiting behavior itself is covered by TestRedisWorksheetLimitsHTTP.
-	manifest := map[string]any{"targetId": target.ID, "address": address, "environment": "Staging", "user": "reader", "credentialRef": "REDIS_WORKSHEET_FIXTURE", "caPem": ca, "users": []uint64{user}, "keys": keys, "hashFields": hashFields, "metadataKeys": metadataKeys,
+	manifest := map[string]any{"targetId": target.ID, "address": address, "environment": "Staging", "user": "reader", "credentialRef": "REDIS_WORKSHEET_FIXTURE", "caPem": ca, "users": []uint64{user}, "searchPrefixes": []string{"demo:order:"}, "keys": keys, "hashFields": hashFields, "metadataKeys": metadataKeys,
 		"limits": map[string]any{"maxConcurrentRuns": 16, "maxConcurrentRunsPerUser": 4, "runsPerSecond": 50, "runsPerMinutePerUser": 600}}
 	publish := func() error {
 		contents, err := json.Marshal(manifest)
@@ -141,6 +153,71 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 	}
 	put(strings.Replace(cred, "non_prod_only", "all_environments", 1), 400)
 	put(cred, 200)
+	t.Run("bounded key search has separate authority and audit", func(t *testing.T) {
+		search := func(tok, pattern string) *httptest.ResponseRecorder {
+			return doBearer(t, h, "GET", path+"/redis/keys?"+url.Values{"pattern": {pattern}}.Encode(), tok)
+		}
+		before := countWhere(t, db, "SELECT COUNT(*) FROM query_executions WHERE target_resource_id=?", target.ID)
+		var result service.RedisKeySearchResult
+		mustPGBody(t, search(bearer, "demo:order:note:*"), 200, &result)
+		if result.Truncated || !slices.Equal(result.Keys, []string{key1, key2}) {
+			t.Fatalf("unexpected matches %+v", result)
+		}
+		mustPGBody(t, search(bearer, "demo:order:scan-limit:*"), 200, &result)
+		if !result.Truncated || len(result.Keys) != 50 {
+			t.Fatalf("missing explicit result bound %+v", result)
+		}
+		mustPGError(t, search(bearer, "demo:private:*"), 403, "query_not_allowed")
+		mustPGError(t, search(otherBearer, "demo:order:*"), 403, "query_not_allowed")
+		mustPGError(t, search(bearer, "demo:order:[0-9]*"), 400, "validation_failed")
+		if got := countWhere(t, db, "SELECT COUNT(*) FROM query_executions WHERE target_resource_id=?", target.ID); got != before {
+			t.Fatalf("schema search wrote an execution: %d -> %d", before, got)
+		}
+		if got := countWhere(t, db, "SELECT COUNT(*) FROM audit_events WHERE target_resource_id=? AND actor_user_id=? AND event_type='query.schema.redis_keys.searched' AND result='success'", target.ID, user); got != 2 {
+			t.Fatalf("expected two attributed discovery events, got %d", got)
+		}
+		if got := countWhere(t, db, "SELECT COUNT(*) FROM audit_events WHERE target_resource_id=? AND event_type='query.schema.redis_keys.searched' AND result='rejected'", target.ID); got != 3 {
+			t.Fatalf("expected three audited search refusals, got %d", got)
+		}
+		t.Run("revocation and audit failure withhold names", func(t *testing.T) {
+			prefixes := manifest["searchPrefixes"]
+			delete(manifest, "searchPrefixes")
+			if err := publish(); err != nil {
+				t.Fatal(err)
+			}
+			mustPGError(t, search(bearer, "demo:order:note:*"), 403, "query_not_allowed")
+			manifest["searchPrefixes"] = prefixes
+			if err := publish(); err != nil {
+				t.Fatal(err)
+			}
+			mustExec(t, db, fmt.Sprintf(`CREATE TRIGGER redis_search_audit_failure BEFORE INSERT ON audit_events FOR EACH ROW BEGIN IF NEW.target_resource_id = %d AND NEW.event_type = 'query.schema.redis_keys.searched' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture search audit failure'; END IF; END`, target.ID))
+			t.Cleanup(func() { mustExec(t, db, "DROP TRIGGER IF EXISTS redis_search_audit_failure") })
+			reply := search(bearer, "demo:order:note:*")
+			mustPGError(t, reply, 502, "query_backend_error")
+			if strings.Contains(reply.Body.String(), "demo:order:") {
+				t.Fatal("audit failure leaked key names")
+			}
+		})
+		t.Run("discovery and Run share admission", func(t *testing.T) {
+			limits := manifest["limits"]
+			t.Cleanup(func() {
+				manifest["limits"] = limits
+				if err := publish(); err != nil {
+					t.Error(err)
+				}
+			})
+			manifest["limits"] = map[string]any{"runsPerMinutePerUser": 1}
+			if err := publish(); err != nil {
+				t.Fatal(err)
+			}
+			limited, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, RedisWorksheetPath: cfg.RedisWorksheetPath})
+			router := api.NewRouter(limited)
+			mustPGError(t, doBearer(t, router, "GET", path+"/redis/keys?pattern=demo%3Aprivate%3A%2A", bearer), 403, "query_not_allowed")
+			mustPGBody(t, doBearer(t, router, "GET", path+"/redis/keys?pattern=demo%3Aorder%3Anote%3A%2A", bearer), 200, nil)
+			mustPGError(t, doBearerWithBody(t, router, "POST", path+"/execute", bearer, `{"statement":"GET demo:order:note:101"}`), 429, "query_rate_limited")
+		})
+		mustPGError(t, doBearerWithBody(t, h, "POST", path+"/execute", bearer, `{"statement":"GET demo:order:discovered:101"}`), 403, "query_result_disclosure_blocked")
+	})
 	assertTarget := func(handler http.Handler, token string, run bool) {
 		t.Helper()
 		r := doBearer(t, handler, "GET", fmt.Sprintf("/query-targets?targetId=%d", target.ID), token)
@@ -434,7 +511,7 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		defer server.Close()
 		browserCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(browserCtx, "node", "scripts/e2e/redis-worksheet.mjs", server.URL, strconv.FormatUint(target.ID, 10), email, "type-ttl")
+		cmd := exec.CommandContext(browserCtx, "node", "scripts/e2e/redis-worksheet.mjs", server.URL, strconv.FormatUint(target.ID, 10), email, "type-ttl", "key-search")
 		cmd.Dir = front
 		cmd.Env = append(os.Environ(), "CONTROLHUB_REDIS_FIXTURE_SECRET="+controlSecret)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr

@@ -80,7 +80,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
 			got, body := doBoundaryRequest(t, router, op.Method, op.RequestPath, boundaryBody(op), editorToken)
 			switch op.Class {
-			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin:
+			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval:
 				if got != http.StatusForbidden {
 					t.Fatalf("status = %d, want 403; body=%s", got, body)
 				}
@@ -99,6 +99,12 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		op := op
 		t.Run("admin "+op.Method+" "+op.Path, func(t *testing.T) {
 			got, body := doBoundaryRequest(t, router, op.Method, op.RequestPath, boundaryBody(op), adminToken)
+			if op.Class == operatoraccess.FreshTargetApproval {
+				if got != http.StatusForbidden {
+					t.Fatalf("status = %d, want 403 without target approval; body=%s", got, body)
+				}
+				return
+			}
 			assertBoundary2xx(t, op, got, body)
 		})
 	}

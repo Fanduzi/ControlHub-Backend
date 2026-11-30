@@ -64,6 +64,12 @@ Complete UTF-8 strings within the bound pass through the existing disclosure ser
 
 Each attempt uses a two-second query deadline. Successful, rejected, failed, canceled and timed-out attempts on a resolved target record a history/audit pair before delivery. The backend persists a fixed preview and controlled outcome, with no key, field, value, credential or full command in the evidence. A persistence failure returns `502 query_backend_error` with no rows. A disconnect before a complete Redis reply does not prove the server stopped the transaction.
 
+## Find approved key names
+
+An operator can add a `searchPrefixes` array, for example `["demo:order:"]`, and grant `+scan` to the dedicated Redis role. The worksheet then offers **Find Redis keys**. Enter a literal prefix followed by `*`, such as `demo:order:note:*`, and select a match to open a GET draft. Search returns key names. Run checks the existing value approval before reading the draft's key.
+
+A search uses Redis `SCAN` with the requested approved prefix and checks each returned key against that prefix. Redis key ACLs apply to commands that address a key. The worksheet enforces search scope separately. Each search has the existing two-second attempt deadline, at most 8 scan calls with `COUNT 64`, at most 512 decoded keys per reply, a 128-byte key-name bound and 50 returned names. Results indicate when a bound stops the search. Search shares the worksheet rate budget, and it records a schema audit before delivery with no pattern, key names or values in the evidence. Search itself has no execution-history row.
+
 ## Load protection
 
 Every admitted Redis Run opens a fresh TLS connection and `AUTH` exchange, so Runs are bounded per ControlHub process by an optional `limits` object in the approval file. Omitted fields take the defaults; a present field outside its range invalidates the whole approval and closes the target.
