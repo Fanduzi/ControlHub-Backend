@@ -175,7 +175,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	}
 	var mongoWorksheet *service.MongoWorksheet
 	if cfg.MongoWorksheetPath != "" {
-		mongoWorksheet = service.NewMongoWorksheet(cfg.MongoWorksheetPath, queryExecutionSvc)
+		mongoWorksheet = service.NewMongoWorksheet(cfg.MongoWorksheetPath, queryExecutionSvc, cfg.JWTSecret)
 		queryCredentialSvc.EnableMongoWorksheetCredentials()
 	}
 	return api.Dependencies{

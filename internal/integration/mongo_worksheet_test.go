@@ -38,15 +38,19 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 	admin := root.Database("admin")
 	demo := root.Database("demo")
 	orders := demo.Collection("orders")
+	events := demo.Collection("shipment_events")
+	findPrivilege := func(collection string) bson.D {
+		return bson.D{
+			{Key: "resource", Value: bson.D{{Key: "db", Value: "demo"}, {Key: "collection", Value: collection}}},
+			{Key: "actions", Value: bson.A{"find"}},
+		}
+	}
 
 	// Custom role: find on demo.orders only, mirroring the product docs.
 	var roleOut bson.M
 	if err := demo.RunCommand(ctx, bson.D{
 		{Key: "createRole", Value: "worksheetReader"},
-		{Key: "privileges", Value: bson.A{bson.D{
-			{Key: "resource", Value: bson.D{{Key: "db", Value: "demo"}, {Key: "collection", Value: "orders"}}},
-			{Key: "actions", Value: bson.A{"find"}},
-		}}},
+		{Key: "privileges", Value: bson.A{findPrivilege("orders"), findPrivilege("shipment_events")}},
 		{Key: "roles", Value: bson.A{}},
 	}).Decode(&roleOut); err != nil {
 		t.Fatalf("create worksheetReader role: %v", err)
@@ -81,6 +85,20 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		if _, err := orders.Indexes().CreateOne(ctx, idx); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "orderNo", Value: 1}, {Key: "_id", Value: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	var shipmentDocs []any
+	for i := 1; i <= 7; i++ {
+		code := "retrying"
+		if i == 6 {
+			code = "carrier_timeout"
+		}
+		shipmentDocs = append(shipmentDocs, bson.D{{Key: "_id", Value: i}, {Key: "orderNo", Value: 101}, {Key: "error", Value: bson.D{{Key: "code", Value: code}, {Key: "protected", Value: "fixture-private"}}}})
+	}
+	if _, err := events.InsertMany(ctx, shipmentDocs); err != nil {
+		t.Fatal(err)
 	}
 	statuses := []string{"open", "shipped", "cancelled"}
 	const total, batch = 300_000, 20_000
@@ -144,7 +162,8 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 
 	raw := model.ResultDisclosureRawCopyAllowed
 	collections := map[string]map[string]model.ResultDisclosureMode{
-		"orders": {"_id": raw, "orderNo": raw, "status": raw, "region": raw, "note": raw, "amount": raw, "customer": model.ResultDisclosureMaskedNoCopy},
+		"shipment_events": {"_id": raw, "orderNo": raw, "error.code": raw},
+		"orders":          {"_id": raw, "orderNo": raw, "status": raw, "region": raw, "note": raw, "amount": raw, "customer": model.ResultDisclosureMaskedNoCopy},
 	}
 	manifestPath := filepath.Join(t.TempDir(), "active.json")
 	manifest := map[string]any{
@@ -191,6 +210,42 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 	}
 	put(strings.Replace(cred, "non_prod_only", "all_environments", 1), 400)
 	put(cred, 200)
+	t.Run("second page keeps the original snapshot", func(t *testing.T) {
+		const statement = `db.shipment_events.find({"orderNo":101},{"_id":1,"error.code":1}).sort({"_id":1})`
+		post := func(tok, query, snapshot string, page, size int) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(model.QueryExecuteRequest{Statement: query, Pagination: &model.QueryExecutePaginationRequest{Page: page, PageSize: size}, MongoSnapshot: snapshot})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return doBearerWithBody(t, h, "POST", path+"/execute", tok, string(body))
+		}
+		var first, second model.QueryExecuteResponse
+		mustPGBody(t, post(bearer, statement, "", 1, 5), 200, &first)
+		if first.MongoSnapshot == "" || len(first.Rows) != 5 || first.Pagination == nil || !first.Pagination.HasNextPage {
+			t.Fatalf("incomplete first page %+v", first)
+		}
+		if _, err := events.DeleteOne(ctx, bson.D{{Key: "_id", Value: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := events.UpdateOne(ctx, bson.D{{Key: "_id", Value: 6}}, bson.D{{Key: "$set", Value: bson.D{{Key: "error.code", Value: "updated_concurrently"}}}}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			ctx := context.WithoutCancel(ctx)
+			_, _ = events.InsertOne(ctx, shipmentDocs[0])
+			_, _ = events.UpdateOne(ctx, bson.D{{Key: "_id", Value: 6}}, bson.D{{Key: "$set", Value: bson.D{{Key: "error.code", Value: "carrier_timeout"}}}})
+		})
+		response := post(bearer, statement, first.MongoSnapshot, 2, 5)
+		mustPGBody(t, response, 200, &second)
+		if len(second.Rows) != 2 || second.Rows[0][0] != float64(6) || second.Rows[0][1] != "carrier_timeout" || second.Rows[1][0] != float64(7) || second.Pagination.HasNextPage || !second.Pagination.HasPreviousPage || strings.Contains(response.Body.String(), "fixture-private") {
+			t.Fatalf("second page did not retain original rows and disclosure: %+v", second)
+		}
+		mustPGError(t, post(otherBearer, statement, first.MongoSnapshot, 2, 5), 403, "query_not_allowed")
+		mustPGError(t, post(bearer, statement, "", 2, 5), 400, "validation_failed")
+		mustPGError(t, post(bearer, statement, first.MongoSnapshot, 2, 10), 400, "validation_failed")
+		mustPGError(t, post(bearer, strings.Replace(statement, "error.code", "error.protected", 1), "", 1, 5), 403, "query_result_disclosure_blocked")
+	})
 
 	assertTarget := func(handler http.Handler, token string, run bool) {
 		t.Helper()
@@ -210,7 +265,7 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 			}
 			return
 		}
-		if len(item.SchemaPreview) != 1 || item.SchemaPreview[0].Kind != "mongo_collection" || item.SchemaPreview[0].Name != "orders" {
+		if len(item.SchemaPreview) != 2 || item.SchemaPreview[0].Kind != "mongo_collection" || item.SchemaPreview[0].Name != "orders" {
 			t.Fatalf("unexpected MongoDB object list: %+v", item.SchemaPreview)
 		}
 		var fields []string
@@ -559,15 +614,17 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		defer server.Close()
 		browserCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(browserCtx, "node", "scripts/e2e/mongo-worksheet.mjs", server.URL, strconv.FormatUint(target.ID, 10), email)
+		cmd := exec.CommandContext(browserCtx, "node", "scripts/e2e/mongo-worksheet.mjs", server.URL, strconv.FormatUint(target.ID, 10), email, "snapshot-pages")
 		cmd.Dir = front
 		cmd.Env = append(os.Environ(), "CONTROLHUB_MONGO_FIXTURE_SECRET="+controlSecret)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("MongoDB Chromium worksheet: %v", err)
 		}
-		if countPair() != beforeBrowser+13 {
-			t.Fatal("browser Run outcomes did not match MongoDB evidence")
+		// The snapshot flow runs page one, changes page size, and reads page two.
+		// Each revalidates access and persists the same evidence as an ordinary find.
+		if got := countPair() - beforeBrowser; got != 16 {
+			t.Fatalf("browser Run outcomes did not match MongoDB evidence: got %d, want 16", got)
 		}
 	}
 
