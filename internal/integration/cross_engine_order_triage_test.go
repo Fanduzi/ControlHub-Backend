@@ -152,12 +152,27 @@ func TestCrossEngineOrderTriageHTTP(t *testing.T) {
 
 	deps, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, PGHTTPEntries: true, RedisWorksheetPath: redisManifest, MongoWorksheetPath: mongoManifest})
 	handler := api.NewRouter(deps)
-	server := httptest.NewServer(handler)
+	controlSecret := mongoRandomSecret(t, 24)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /order-triage-fixture/disable-sql", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Fixture-Control") != controlSecret {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if _, err := db.ExecContext(r.Context(), "UPDATE query_target_credentials SET enabled=0 WHERE resource_id=?", pgID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.Handle("/", handler)
+	server := httptest.NewServer(mux)
 	defer server.Close()
 	browserCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(browserCtx, "node", "scripts/e2e/cross-engine-order-triage.mjs", server.URL, strconv.FormatUint(envID, 10), strconv.FormatUint(pgID, 10), strconv.FormatUint(redisID, 10), strconv.FormatUint(mongoID, 10), pg.db)
 	cmd.Dir = front
+	cmd.Env = append(os.Environ(), "CONTROLHUB_ORDER_TRIAGE_FIXTURE_CONTROL="+controlSecret)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("order triage Chromium: %v", err)
@@ -188,7 +203,6 @@ func TestCrossEngineOrderTriageHTTP(t *testing.T) {
 
 	// SQL query eligibility is shared for open targets under the accepted role
 	// decision. A disabled connection is how this fixture denies its metadata.
-	mustExec(t, db, "UPDATE query_target_credentials SET enabled=0 WHERE resource_id=?", pgID)
 	otherToken := mustLogin(t, handler, "order-triage-other@example.com", "secret123")
 	var denied model.SchemaCatalogSearchResponse
 	mustPGBody(t, doBearer(t, handler, http.MethodGet, fmt.Sprintf("/query-schema-search?q=order_id&environmentId=%d", envID), otherToken), 200, &denied)
