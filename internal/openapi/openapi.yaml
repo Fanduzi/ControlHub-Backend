@@ -5497,6 +5497,9 @@ components:
           description: Offers CSV export of the current disclosed worksheet page; column permissions and cell completeness still govern each export.
         saveSheet:
           type: boolean
+        mongoPaging:
+          type: boolean
+          description: The approved MongoDB worksheet accepts optional bounded snapshot pagination.
         clickHousePaging:
           type: boolean
           description: The approved ClickHouse worksheet accepts optional governed pagination.
@@ -7632,6 +7635,10 @@ components:
         expiry and -2 for a missing key. Redis omits
         pagination, database/schema selectors, clientExecutionId and ClickHouse generation.
       properties:
+        mongoSnapshot:
+          type: string
+          maxLength: 256
+          description: Optional MongoDB snapshot token issued on the preceding page. Page one without a token opens a new snapshot. Other pages require the token, the same query and page size, and current approval.
         clickHouseGeneration: {type: string, pattern: '^[a-f0-9]{64}$', description: Required for ClickHouse Run and omitted for other engines.}
         statement:
           type: string
@@ -7774,6 +7781,10 @@ components:
       type: object
       required: [executionId, status, targetResourceId, engine, columns, rows, rowCount, truncated, durationMs, limitApplied, executedAt]
       properties:
+        mongoSnapshot:
+          type: string
+          maxLength: 256
+          description: Opaque continuation for a bounded MongoDB snapshot page, bound to the User, approved target, statement and page size.
         executionId:
           type: integer
           format: int64
