@@ -1155,6 +1155,11 @@ func credentialKey(resourceID uint64, databaseName string) [2]interface{} {
 	return [2]interface{}{resourceID, databaseName}
 }
 
+func (f *fakeCredentialMetadataStore) InsertAuditEvent(_ context.Context, _, _ uint64, _, _ string) error {
+	f.audits++
+	return nil
+}
+
 func (f *fakeCredentialMetadataStore) GetCredential(_ context.Context, rid uint64, databaseName string) (model.QueryCredentialMetadata, error) {
 	if m, ok := f.metadata[credentialKey(rid, databaseName)]; ok {
 		return m, nil
