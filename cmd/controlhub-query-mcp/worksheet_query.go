@@ -23,7 +23,7 @@ func bindToolQuery(req *model.QueryExecuteRequest, in queryInput, target model.P
 		}
 		req.Pagination = &model.QueryExecutePaginationRequest{Page: in.Page, PageSize: in.PageSize}
 	}
-	if in.MongoSnapshot != "" && (target.Engine != "mongodb" || len(in.MongoSnapshot) > 256 || !mongoSnapshotPattern.MatchString(in.MongoSnapshot)) {
+	if in.MongoSnapshot != "" && (target.Engine != "mongodb" || req.Pagination == nil || len(in.MongoSnapshot) > 256 || !mongoSnapshotPattern.MatchString(in.MongoSnapshot)) {
 		return errors.New("invalid MongoDB snapshot")
 	}
 	if in.ClickHouseGeneration != "" && target.Engine != "clickhouse" {

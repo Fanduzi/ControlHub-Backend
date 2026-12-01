@@ -23,6 +23,7 @@ Integration tests run against disposable Testcontainers databases (MySQL for the
 | cross_engine_order_triage_test.go | Composes disposable SQL, Redis and MongoDB targets for the browser order-triage path. Uses `CONTROLHUB_M3_BROWSER_CHECKOUT` for the paired fixture and reconciles execution IDs and audits for the editor |
 | first_query_onboarding_test.go | Starts without credentials for disposable MySQL and PostgreSQL targets and verifies admin setup, connection diagnosis, editor queries and attributed evidence with the paired browser checkout |
 | query_connection_probe_test.go | Tests saved MySQL and PostgreSQL connections over real HTTP, including denied actors, failed authentication, database and schema outcomes, timeout and attributed evidence |
+| personal_cross_engine_mcp_test.go | Two-user stdio MCP acceptance with real Redis, MongoDB and ClickHouse fixtures, snapshot isolation, approval and revocation, and reservation and audit readback |
 | personal_mcp_acceptance_test.go | Personal stdio MCP discovery, metadata, governed SQL and access denials on MySQL, TiDB and PostgreSQL |
 | personal_token_redis_test.go | Proves a personally owned token reaches an approved Redis worksheet: owner-only discovery names, an owner-budget key search with machine-attributed audit, a governed GET linked to its reservation, and denial for an unapproved owner |
 | personal_table_schema_test.go | Live column grants, catalog pagination, wide-table completeness and audit failure coverage |

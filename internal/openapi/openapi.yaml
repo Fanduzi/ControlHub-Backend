@@ -490,7 +490,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         "429":
-          description: Redis worksheet rate limit reached
+          description: Redis worksheet rate limit or personal owner budget reached
           headers:
             Retry-After:
               schema: {type: integer}
@@ -514,7 +514,7 @@ paths:
       x-machine-scope: governed-select
       responses:
         '200':
-          description: Tables and columns available to this user
+          description: Tables and columns available under the approval
           content:
             application/json:
               schema:
@@ -533,10 +533,18 @@ paths:
                         dailyCountColumns: {type: array, description: Raw-disclosable time columns explicitly approved for daily counts., items: {type: string}}
                         worksheet: {type: boolean, description: Table approved for developer-authored queries under the worksheet grammar.}
         '400': &chInvalid {description: Invalid request, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
-        '401': &chAuth {description: A fresh user session or an active personal token is required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '401': {description: A fresh user session or an active personal token is required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '403': &chDenied {description: Target or disclosure policy denied access, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '404': &chMissing {description: Preview disabled or target missing, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '408': &chTimeout {description: Query timed out, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '429':
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '502': &chFailure {description: Backend failure, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
     post:
       operationId: previewClickHouseTable
@@ -572,7 +580,7 @@ paths:
                   columns: {type: array, items: {$ref: '#/components/schemas/QueryResultColumn'}}
                   rows: {type: array, maxItems: 20, items: {type: array, maxItems: 8, items: {nullable: true}}}
         '400': *chInvalid
-        '401': *chAuth
+        '401': {description: A fresh user session is required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '403': *chDenied
         '404': *chMissing
         '408': *chTimeout

@@ -72,7 +72,7 @@ func TestPersonalTokenRedisOwnerApproval(t *testing.T) {
 		"credentialRef": "REDIS_WORKSHEET_FIXTURE", "caPem": ca, "users": []uint64{approved},
 		"searchPrefixes": []string{"demo:order:"},
 		"keys":           map[string]any{key: "raw_copy_allowed"},
-		"limits":         map[string]any{"maxConcurrentRuns": 8, "maxConcurrentRunsPerUser": 2, "runsPerSecond": 20, "runsPerMinutePerUser": 60},
+		"limits":         map[string]any{"maxConcurrentRuns": 8, "maxConcurrentRunsPerUser": 2, "runsPerSecond": 20, "runsPerMinutePerUser": 2},
 	}
 	contents, err := json.Marshal(manifest)
 	if err != nil {
@@ -88,7 +88,7 @@ func TestPersonalTokenRedisOwnerApproval(t *testing.T) {
 	t.Setenv("CONTROLHUB_ENVIRONMENT", "nonproduction")
 
 	deps, parts := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, RedisWorksheetPath: manifestPath, PersonalQueryTokens: true})
-	parts.QueryExecutionService.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(personalBudgetPool(t, 1800000021), 30, 100))
+	parts.QueryExecutionService.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(personalBudgetPool(t, 1800000021), 3, 100))
 	router := api.NewRouter(deps)
 
 	issue := func(email string) model.MachineCredentialIssue {
@@ -102,6 +102,7 @@ func TestPersonalTokenRedisOwnerApproval(t *testing.T) {
 		return token
 	}
 	ownerToken := issue("m5-redis-owner@example.invalid")
+	alternateToken := issue("m5-redis-owner@example.invalid")
 	otherToken := issue("m5-redis-other@example.invalid")
 
 	discover := func(token string) (model.PersonalQueryTarget, bool) {
@@ -167,4 +168,9 @@ func TestPersonalTokenRedisOwnerApproval(t *testing.T) {
 	if !machineID.Valid || machineID.Int64 != int64(ownerToken.Principal.ID) || userID.Valid {
 		t.Fatalf("evidence attribution = machine %v / user %v, want the token with no user column", machineID, userID)
 	}
+	mustPGError(t, doBearer(t, router, http.MethodGet, searchPath, alternateToken.Secret), 429, "query_rate_limited")
+	if countWhere(t, db, `SELECT COUNT(*) FROM audit_events WHERE actor_machine_principal_id=? AND event_type='query.schema.redis_keys.searched' AND result='failed'`, alternateToken.Principal.ID) != 1 {
+		t.Fatal("a second credential did not share the same per-user Redis limit")
+	}
+	mustPGError(t, doBearer(t, router, http.MethodGet, searchPath, ownerToken.Secret), 429, "query_rate_limited")
 }

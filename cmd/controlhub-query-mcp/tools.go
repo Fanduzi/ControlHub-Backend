@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -134,7 +135,7 @@ func (u *upstream) targets(ctx context.Context, page int, id uint64, search stri
 		return model.PersonalTargetPage{}, errors.New("invalid personal target page")
 	}
 	for _, item := range out.Items {
-		if item.ResourceID == 0 || strings.TrimSpace(item.DisplayName) == "" || !personalEngine(item.Engine) {
+		if !validPersonalTarget(item) {
 			return model.PersonalTargetPage{}, errors.New("invalid personal target")
 		}
 		for _, name := range item.SchemaPreview {
@@ -149,12 +150,24 @@ func (u *upstream) targets(ctx context.Context, page int, id uint64, search stri
 	return out, nil
 }
 
-// personalEngine covers the engines a personal token may discover. Execution
-// support for the non-SQL engines is added with their workbook grammar.
-func personalEngine(engine string) bool {
-	switch engine {
-	case "mysql", "tidb", "postgresql", "redis", "mongodb", "clickhouse":
-		return true
+// validPersonalTarget checks the per-engine fields before forwarding discovery.
+func validPersonalTarget(target model.PersonalQueryTarget) bool {
+	if target.ResourceID == 0 || strings.TrimSpace(target.DisplayName) == "" {
+		return false
+	}
+	if (target.ClickHouseGeneration != "") != (target.Engine == "clickhouse") || (target.MongoPaging && target.Engine != "mongodb") || (len(target.RedisSearchPrefixes) != 0 && target.Engine != "redis") {
+		return false
+	}
+	if target.Engine != "postgresql" && len(target.Connections) != 0 {
+		return false
+	}
+	switch target.Engine {
+	case "mysql", "tidb", "postgresql":
+		return len(target.SchemaPreview) == 0
+	case "redis":
+		return len(target.SchemaPreview) > 0 || len(target.RedisSearchPrefixes) > 0
+	case "mongodb", "clickhouse":
+		return len(target.SchemaPreview) > 0
 	}
 	return false
 }
@@ -197,6 +210,9 @@ type wireResult struct {
 		Database string `json:"database"`
 		Schema   string `json:"schema"`
 	} `json:"context"`
+	DurationMS    int64           `json:"durationMs"`
+	LimitApplied  int             `json:"limitApplied"`
+	ExecutedAt    time.Time       `json:"executedAt"`
 	Pagination    *wirePagination `json:"pagination"`
 	MongoSnapshot string          `json:"mongoSnapshot"`
 }
@@ -224,16 +240,17 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 		return nil, nil, err
 	}
 	var res wireResult
-	if err := u.request(ctx, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", in.TargetID), req, &res, false); err != nil {
+	strict := target.Engine == "redis" || target.Engine == "mongodb" || target.Engine == "clickhouse"
+	if err := u.request(ctx, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", in.TargetID), req, &res, strict); err != nil {
 		return nil, nil, err
 	}
-	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > in.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
+	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > req.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
 		return nil, nil, errors.New("query result unavailable")
 	}
 	if target.Engine == "postgresql" && (res.Context == nil || res.Context.Database != req.Database || res.Context.Schema != req.Schema) {
 		return nil, nil, errors.New("query connection mismatch")
 	}
-	if !validToolPage(req, target.Engine, res) {
+	if (target.Engine == "redis" && (len(res.Rows) != 1 || len(res.Columns) != 1 || *res.Truncated)) || !validToolPage(req, target.Engine, res) {
 		return nil, nil, errors.New("incomplete query result")
 	}
 	pagination := res.Pagination

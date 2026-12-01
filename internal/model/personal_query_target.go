@@ -1,7 +1,7 @@
 package model
 
 // PersonalTargetPage is the discovery projection for a personally owned
-// machine identity. It contains only choices needed by ordinary SQL Execute.
+// machine identity, including approved worksheet names and connection choices.
 type PersonalTargetPage struct {
 	Items    []PersonalQueryTarget `json:"items"`
 	NextPage *int                  `json:"nextPage,omitempty"`
