@@ -289,6 +289,8 @@ func pgExplicitFields(dsn string) (map[string]string, error) {
 	return parsePGConnInfo(dsn)
 }
 
+var errPGDatabaseBindingMismatch = fmt.Errorf("PostgreSQL DSN dbname does not match the credential connection identity")
+
 // validatePGDSNBindingForTarget binds a DSN to a target's connection context —
 // the seam credential inspection and dev seeding share.
 func validatePGDSNBindingForTarget(dsn string, target model.QueryTarget, databaseName string) (*pgx.ConnConfig, error) {
@@ -370,7 +372,7 @@ func validatePGDSNBinding(dsn, host string, port int, databaseName string) (*pgx
 		return nil, fmt.Errorf("PostgreSQL DSN port does not match the target connection endpoint")
 	}
 	if cfg.Database != databaseName {
-		return nil, fmt.Errorf("PostgreSQL DSN dbname does not match the credential connection identity")
+		return nil, errPGDatabaseBindingMismatch
 	}
 	return cfg, nil
 }

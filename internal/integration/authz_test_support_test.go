@@ -108,6 +108,10 @@ func assertAuthorized(t *testing.T, h http.Handler, token string) {
 
 type authzCredStub struct{}
 
+func (authzCredStub) TestConnection(_ context.Context, _ service.AuthenticatedUser, _ uint64, _ string) (model.QueryConnectionTestResult, error) {
+	return model.QueryConnectionTestResult{Status: "missing_metadata"}, nil
+}
+
 func (authzCredStub) GetStatus(_ context.Context, _ uint64, _ string) (model.QueryCredentialStatusResponse, error) {
 	return model.QueryCredentialStatusResponse{
 		ResourceID:        1,
