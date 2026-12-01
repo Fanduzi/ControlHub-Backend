@@ -39,6 +39,8 @@ var errOutcomeUnconfirmed = errors.New("query outcome unconfirmed; no retry was 
 // Only bounded error identifiers are displayed to clients.
 var controlledCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,63}$`)
 
+var generationPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 func controlledHTTPError(status int, reader io.Reader) error {
 	var e struct {
 		Code string `json:"error"`
@@ -129,11 +131,29 @@ func (u *upstream) targets(ctx context.Context, page int, id uint64, search stri
 		return model.PersonalTargetPage{}, errors.New("invalid personal target page")
 	}
 	for _, item := range out.Items {
-		if item.ResourceID == 0 || strings.TrimSpace(item.DisplayName) == "" || (item.Engine != "mysql" && item.Engine != "tidb" && item.Engine != "postgresql") {
+		if item.ResourceID == 0 || strings.TrimSpace(item.DisplayName) == "" || !personalEngine(item.Engine) {
 			return model.PersonalTargetPage{}, errors.New("invalid personal target")
+		}
+		for _, name := range item.SchemaPreview {
+			if name.Name == "" || name.Kind == "" || strings.Contains(name.Name, u.token) || strings.Contains(name.Parent, u.token) {
+				return model.PersonalTargetPage{}, errors.New("invalid personal schema preview")
+			}
+		}
+		if item.ClickHouseGeneration != "" && !generationPattern.MatchString(item.ClickHouseGeneration) {
+			return model.PersonalTargetPage{}, errors.New("invalid generation")
 		}
 	}
 	return out, nil
+}
+
+// personalEngine covers the engines a personal token may discover. Execution
+// support for the non-SQL engines is added with their workbook grammar.
+func personalEngine(engine string) bool {
+	switch engine {
+	case "mysql", "tidb", "postgresql", "redis", "mongodb", "clickhouse":
+		return true
+	}
+	return false
 }
 
 func (u *upstream) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, model.PersonalTargetPage, error) {

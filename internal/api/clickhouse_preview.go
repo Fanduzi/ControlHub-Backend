@@ -10,9 +10,9 @@ import (
 func handleCHPreview(s *service.CHPreview) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		user, ok := actorUserIDFromContext(r.Context())
-		if !ok {
-			writeJSONError(w, 401, "unauthorized", "user required")
+		user, ok, err := queryApprovalUser(r.Context())
+		if err != nil || !ok {
+			writeQueryExecutionError(w, service.ErrQueryNotAllowed)
 			return
 		}
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "target id")

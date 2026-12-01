@@ -19,7 +19,7 @@ func handleListQueryTargets(queryTargetService *service.QueryTargetService, prev
 			return
 		}
 		if machine, ok := machinePrincipalFromContext(r.Context()); ok && machine.PersonalOwnerID != 0 {
-			page, err := queryTargetService.ListPersonal(r.Context(), query)
+			page, err := queryTargetService.ListPersonal(r.Context(), query, machine.PersonalOwnerID)
 			if err != nil {
 				writeJSONError(w, http.StatusInternalServerError, "internal_error", "query target discovery unavailable")
 				return

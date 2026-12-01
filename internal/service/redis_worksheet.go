@@ -168,6 +168,16 @@ func (s *RedisWorksheet) binding(ctx context.Context, target model.QueryTarget, 
 
 // ApplyWorksheetActions projects the caller's approved keys and hash fields
 // into the existing object list.
+// ApprovedSearchPrefixes returns the operator-approved name-search prefixes for
+// one acting user. An unapproved or unavailable approval yields no prefixes.
+func (s *RedisWorksheet) ApprovedSearchPrefixes(target model.QueryTarget, user uint64) []string {
+	a, err := s.approval(target, user)
+	if err != nil || len(a.SearchPrefixes) == 0 {
+		return nil
+	}
+	return append([]string(nil), a.SearchPrefixes...)
+}
+
 func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) {
 	a, err := s.approval(*target, user)
 	if err != nil {
@@ -281,10 +291,11 @@ func redisStatementPreview(statement string) string {
 }
 
 func (s *RedisWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, error) {
-	if identity.Kind != model.QueryExecutionActorUser {
-		return nil, nil, ErrQueryNotAllowed
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return nil, nil, err
 	}
-	a, err := s.approval(target, identity.ID)
+	a, err := s.approval(target, user)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -33,6 +33,7 @@ Business logic layer with interface-based repository dependencies. Each service 
 | lifecycle_status_service.go | Lifecycle status dictionary listing |
 | health_status_service.go | Health status dictionary listing |
 | query_connection_probe.go | Explicit administrator-only MySQL and PostgreSQL connection probes for saved non-production credentials, with sanitized outcomes and attributed audit |
+| personal_engine_identity.go | Maps a human or personally owned token onto the approval user that governs Redis, MongoDB and ClickHouse reads |
 | personal_table_schema.go | Reads live selectable names, checks raw-copy policy in batches, then retrieves comments for matched tables and columns in declaration order |
 | query_schema_catalog_search.go | Bounded non-production MySQL, TiDB and PostgreSQL table and column search. Revalidates access before using the schema cache and records an audit for every checked target |
 | query_schema_service.go | QuerySchemaService metadata for MySQL/TiDB and PostgreSQL. PostgreSQL uses (resource, database) and ListSchemas; an omitted schema is resolved before the cache key. Table definition stays unsupported. ObjectDetails remains actor+target Schema Inspection without a caller DSN. User SQL execution is unaffected by this service — the T12 HTTP capability is a QueryExecutionService construction-time gate |

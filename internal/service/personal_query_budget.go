@@ -22,7 +22,7 @@ func (s *QueryExecutionService) WithPersonalQueryBudget(b PersonalQueryBudget) *
 }
 
 func eligiblePersonalTarget(t model.QueryTarget, allowPG bool) bool {
-	return isNonProductionSQLTarget(t) && (allowPG || !isPGEngine(t.ConnectionContext.Engine))
+	return isNonProductionWorkbookTarget(t) && (allowPG || !isPGEngine(t.ConnectionContext.Engine))
 }
 
 func isNonProductionSQLTarget(t model.QueryTarget) bool {
@@ -34,6 +34,23 @@ func isNonProductionSQLTarget(t model.QueryTarget) bool {
 	}
 	engine := t.ConnectionContext.Engine
 	return engine == "mysql" || engine == "tidb" || isPGEngine(engine)
+}
+
+// isNonProductionWorkbookTarget widens the SQL engines to the other approved
+// workbook engines. Each engine still re-checks the operator-owned approval for
+// the acting user or personal token owner before reading anything.
+func isNonProductionWorkbookTarget(t model.QueryTarget) bool {
+	if isNonProductionSQLTarget(t) {
+		return true
+	}
+	if t.EnvironmentSlug != "dev" && t.EnvironmentSlug != "staging" {
+		return false
+	}
+	if strings.TrimSpace(t.ConnectionContext.Environment) == "" || isProductionEnvironment(t.ConnectionContext.Environment) {
+		return false
+	}
+	engine := t.ConnectionContext.Engine
+	return engine == "redis" || engine == "mongodb" || engine == "clickhouse"
 }
 
 func (s *QueryExecutionService) executePersonal(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, req model.QueryExecuteRequest) (model.QueryExecuteResponse, error) {

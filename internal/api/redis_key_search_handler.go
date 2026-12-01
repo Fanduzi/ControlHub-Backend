@@ -10,8 +10,8 @@ import (
 
 func handleSearchRedisKeys(svc *service.RedisWorksheet) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actorID, ok := actorUserIDFromContext(r.Context())
-		if !ok || svc == nil {
+		actorID, ok, err := queryApprovalUser(r.Context())
+		if err != nil || !ok || svc == nil {
 			writeQueryExecutionError(w, service.ErrQueryNotAllowed)
 			return
 		}

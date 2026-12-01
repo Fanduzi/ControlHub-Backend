@@ -295,10 +295,11 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 }
 
 func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord, page *mongoResultPage) ([]model.QueryResultColumn, [][]any, bool, [][]bool, int, error) {
-	if identity.Kind != model.QueryExecutionActorUser {
-		return nil, nil, false, nil, 0, ErrQueryNotAllowed
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return nil, nil, false, nil, 0, err
 	}
-	a, err := s.approval(target, identity.ID)
+	a, err := s.approval(target, user)
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}

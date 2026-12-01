@@ -24,6 +24,7 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 | taxonomy.go | All enum constants (8 resource types, 7 relation types, 5 lifecycle statuses, 4 health statuses), dictionary slices including service worker subtype, Validate() methods; Domain Name `dns` and Virtual IP `floating` subtypes |
 | taxonomy.go | All enum constants (8 resource types, 7 relation types, 5 lifecycle statuses, 4 health statuses), dictionary slices, Validate() methods. Database Proxy technology subtypes and Control Plane ha_monitor; ambiguous ha is rejected. |
 | query_target.go | QueryTarget read-model types incl. per-connection (resourceId, database) QueryTargetConnection entries with per-connection `runtime` status, query capability/readiness/safety enums, QueryTargetSafetyStateDictionary + Validate |
+| personal_query_target.go | Personal discovery projection, including the approved non-SQL capability snapshot |
 | personal_table_schema.go | Personal MCP directory, column metadata, selector limits and exact table/column identities for policy checks |
 | schema_catalog_search.go | Cross-target schema search hits, skips and coverage bounds |
 | query_schema.go | Query schema response types, including SchemaListResponse and TableDefinitionResponse |
