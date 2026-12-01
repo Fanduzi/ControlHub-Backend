@@ -157,11 +157,13 @@ func (s *QueryTargetService) ListPersonal(ctx context.Context, q model.QueryTarg
 		return result, err
 	}
 	for _, t := range items {
+		item := model.PersonalQueryTarget{ResourceID: t.ResourceID, DisplayName: t.DisplayName, Engine: t.ConnectionContext.Engine}
+		// A workbook engine proves its own readiness from the owner's approval,
+		// so its projection must be applied before the shared eligibility gate.
+		s.applyPersonalWorkbook(ctx, &t, &item, owner)
 		if !eligiblePersonalTarget(t, q.PersonalPGEnabled) || !t.AvailableActions.Run || t.Readiness != model.ReadinessReady {
 			continue
 		}
-		item := model.PersonalQueryTarget{ResourceID: t.ResourceID, DisplayName: t.DisplayName, Engine: t.ConnectionContext.Engine}
-		s.applyPersonalWorkbook(ctx, &t, &item, owner)
 		if isPGEngine(item.Engine) {
 			for _, c := range t.Connections {
 				if c.Enabled && c.Runtime == model.QueryCredentialRuntimeSecretResolved && c.Database != "" {

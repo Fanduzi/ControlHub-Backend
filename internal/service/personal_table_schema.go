@@ -17,7 +17,7 @@ import (
 type PersonalSchemaRepository interface {
 	ListPersonalSchemaTables(ctx context.Context, targetID uint64, database, schema, table string, offset int) ([]string, error)
 	ApprovedPersonalSchemaFields(ctx context.Context, targetID uint64, database, schema string, fields []model.PersonalSchemaField) (map[model.PersonalSchemaField]bool, error)
-	InsertPersonalSchemaAudit(ctx context.Context, machineID, targetID uint64, result string) error
+	InsertPersonalMetadataAudit(ctx context.Context, machineID, targetID uint64, event, result string) error
 }
 
 func (s *QueryExecutionService) WithPersonalTableSchema(repository PersonalSchemaRepository) *QueryExecutionService {
@@ -39,43 +39,19 @@ func (s *QueryExecutionService) DescribePersonalTable(ctx context.Context, ident
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	target, err := s.access.ResolveTarget(attempt, targetID)
-	if err != nil || !eligiblePersonalTarget(target, s.pgHTTPEntries) {
+	if err != nil || !isNonProductionSQLTarget(target) || !eligiblePersonalTarget(target, s.pgHTTPEntries) {
 		return empty, ErrQueryNotAllowed
 	}
 	if isPGEngine(target.ConnectionContext.Engine) != (q.Database != "") {
 		return empty, ErrQueryValidationFailed
 	}
 	bound, err := s.access.ResolveMetadata(attempt, identity.ID, targetID, q.Database)
-	if err != nil || !eligiblePersonalTarget(bound.Target, s.pgHTTPEntries) || bound.Target.ConnectionContext.Engine != target.ConnectionContext.Engine {
+	if err != nil || !isNonProductionSQLTarget(bound.Target) || !eligiblePersonalTarget(bound.Target, s.pgHTTPEntries) || bound.Target.ConnectionContext.Engine != target.ConnectionContext.Engine {
 		return empty, ErrQueryNotAllowed
 	}
-	// Reserve one call in the shared budget. Metadata delivers zero business rows.
-	reservation, err := s.personalBudget.Reserve(attempt, identity.PersonalOwnerID, 1)
-	if err != nil {
-		if errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryNotAllowed) {
-			return empty, err
-		}
-		return empty, ErrQueryBackendFailure
-	}
-	result, readErr := s.readPersonalSchema(attempt, bound, q)
-	if attempt.Err() != nil {
-		readErr = ErrQueryTimeout
-	}
-	evidence, finish := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
-	defer finish()
-	settleErr := s.personalBudget.Settle(evidence, identity.PersonalOwnerID, reservation, 0, 0)
-	outcome := "success"
-	if readErr != nil || settleErr != nil {
-		outcome = "failed"
-	}
-	auditErr := s.personalSchema.InsertPersonalSchemaAudit(evidence, identity.ID, targetID, outcome)
-	if auditErr != nil || settleErr != nil {
-		return empty, ErrQueryBackendFailure
-	}
-	if readErr != nil {
-		return empty, readErr
-	}
-	return result, nil
+	return readPersonalMetadata(attempt, s, identity, bound.Target, "query.schema.personal.read", func(ctx context.Context) (model.PersonalTableSchemaResponse, error) {
+		return s.readPersonalSchema(ctx, bound, q)
+	})
 }
 
 func (s *QueryExecutionService) readPersonalSchema(ctx context.Context, bound BoundTargetAccess, q model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {

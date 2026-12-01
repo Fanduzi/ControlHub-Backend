@@ -36,12 +36,14 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 
 	if q.PersonalSQLOnly {
 		where += ` and e.slug in ('dev','staging') and lower(trim(e.name)) not like 'prod%'`
+		engines := "('mysql','tidb')"
 		if q.PersonalPGEnabled {
-			where += " and lower(" + resolvedEngine + ") in ('mysql','tidb','postgresql')"
-		} else {
-			where += " and lower(" + resolvedEngine + ") in ('mysql','tidb')"
+			engines = "('mysql','tidb','postgresql')"
 		}
-		where += ` and exists (select 1 from query_target_credentials qc where qc.resource_id=r.id and qc.enabled=1 and qc.engine=` + resolvedEngine + ` and qc.environment_policy in ('non_prod_only','all_environments'))`
+		// SQL engines need an enabled credential row. The workbook engines are
+		// authorized by their operator approval file instead, which the service
+		// evaluates for the token owner before listing them.
+		where += ` and ((lower(` + resolvedEngine + `) in ` + engines + ` and exists (select 1 from query_target_credentials qc where qc.resource_id=r.id and qc.enabled=1 and qc.engine=` + resolvedEngine + ` and qc.environment_policy in ('non_prod_only','all_environments'))) or lower(` + resolvedEngine + `) in ('redis','mongodb','clickhouse'))`
 	}
 	if q.NonProductionCatalog {
 		where += ` and e.slug in ('dev','staging') and lower(trim(e.name)) not like 'prod%'`

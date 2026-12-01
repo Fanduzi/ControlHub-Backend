@@ -26,7 +26,7 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 	started := time.Now()
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "clickhouse", StatementPreview: "ClickHouse worksheet"}
+	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "clickhouse", StatementPreview: "ClickHouse worksheet", ReservationID: identity.ReservationID}
 	var out model.QueryExecuteResponse
 	run := func() error {
 		user, err := personalApprovalUser(identity)

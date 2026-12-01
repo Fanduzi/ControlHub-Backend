@@ -71,7 +71,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | GET | /resources and inventory dictionaries | `inventory:read` machine scope or authenticated user |
 | GET | /resources/{id}/relations, relation-rules, members, topology | `relations:read` machine scope or authenticated user |
 | GET | /query-targets | `governed-select` machine scope or authenticated user |
-| GET | /query-targets/{id}/redis/keys, /query-targets/{id}/clickhouse-preview | `governed-select` machine scope acts for its owner's approval; service principals are refused |
+| GET | /query-targets/{id}/redis/keys, /query-targets/{id}/clickhouse-preview | `governed-select` machine scope acts for its owner's approval and writes machine-attributed metadata evidence; the ClickHouse preview POST stays user-only |
 | GET | /query-targets/{id}/personal-table-schema | Personally owned `governed-select` token, exact column privileges and disclosure policy |
 | POST | /query-targets/{id}/execute | `governed-select` machine scope or fresh authenticated user; records principal identity, never credential identity/material |
 | GET | /audit-events and /resources/{id}/audit-events | `audit:read` machine scope or admin user |

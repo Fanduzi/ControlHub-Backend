@@ -10,11 +10,12 @@ import (
 func handleCHPreview(s *service.CHPreview) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		user, ok, err := queryApprovalUser(r.Context())
-		if err != nil || !ok {
+		identity, ok := queryExecutionIdentityFromContext(r.Context())
+		if !ok {
 			writeQueryExecutionError(w, service.ErrQueryNotAllowed)
 			return
 		}
+		user := identity.ID
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "target id")
 		if err != nil {
 			writeJSONError(w, 400, "validation_failed", "invalid target")
@@ -25,7 +26,7 @@ func handleCHPreview(s *service.CHPreview) http.HandlerFunc {
 			return
 		}
 		if r.Method == http.MethodGet {
-			catalog, err := s.Catalog(r.Context(), user, id)
+			catalog, err := s.Catalog(r.Context(), identity, id)
 			if err != nil {
 				writeQueryExecutionError(w, err)
 				return

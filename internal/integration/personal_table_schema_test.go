@@ -50,7 +50,7 @@ type unavailablePersonalSchemaAudit struct {
 	*mysql.MySQLQueryDisclosureRepository
 }
 
-func (unavailablePersonalSchemaAudit) InsertPersonalSchemaAudit(context.Context, uint64, uint64, string) error {
+func (unavailablePersonalSchemaAudit) InsertPersonalMetadataAudit(context.Context, uint64, uint64, string, string) error {
 	return errors.New("fixture audit unavailable")
 }
 

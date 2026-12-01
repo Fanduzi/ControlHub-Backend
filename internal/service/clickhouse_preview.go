@@ -26,6 +26,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// auditCHCatalog attributes a personal token's catalog read; the human path
+// keeps its existing behavior and writes no catalog audit.
+const auditCHCatalog = "query.schema.clickhouse_catalog.read"
+
 // CHPreview uses only the single local target sealed by the maintenance controller.
 type CHPreview struct {
 	dir       string
@@ -328,13 +332,29 @@ func (s *CHPreview) catalog(ctx context.Context, conn ch.Conn, a chApproval) (ch
 	return cat, nil
 }
 
-func (s *CHPreview) Catalog(ctx context.Context, user, targetID uint64) (*CHPreviewCatalog, error) {
+func (s *CHPreview) Catalog(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64) (*CHPreviewCatalog, error) {
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	target, err := s.execution.access.findTarget(ctx, targetID)
 	if err != nil {
 		return nil, ErrQueryTargetNotFound
 	}
+	if identity.PersonalOwnerID != 0 {
+		if !eligiblePersonalTarget(target, false) {
+			return nil, ErrQueryNotAllowed
+		}
+		return readPersonalMetadata(ctx, s.execution, identity, target, auditCHCatalog, func(ctx context.Context) (*CHPreviewCatalog, error) {
+			return s.readCatalog(ctx, target, user)
+		})
+	}
+	return s.readCatalog(ctx, target, user)
+}
+
+func (s *CHPreview) readCatalog(ctx context.Context, target model.QueryTarget, user uint64) (*CHPreviewCatalog, error) {
 	var catalog *CHPreviewCatalog
 	lock, err := s.acquire()
 	if err != nil {
