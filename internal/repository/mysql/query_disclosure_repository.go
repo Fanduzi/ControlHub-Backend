@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -66,6 +67,67 @@ func (r *MySQLQueryDisclosureRepository) ListByTarget(ctx context.Context, targe
 		return nil, fmt.Errorf("iterate disclosure policies: %w", err)
 	}
 	return items, nil
+}
+
+const personalSchemaPolicyScope = ` FROM query_result_disclosure_policies
+WHERE target_resource_id=? AND database_name=? AND schema_name=? AND mode='raw_copy_allowed'`
+
+func (r *MySQLQueryDisclosureRepository) ListPersonalSchemaTables(ctx context.Context, targetID uint64, database, schema, table string, offset int) ([]string, error) {
+	query := "SELECT DISTINCT object_name" + personalSchemaPolicyScope
+	args := []any{targetID, database, schema}
+	if table != "" {
+		query += " AND object_name=?"
+		args = append(args, table)
+	}
+	query += " ORDER BY object_name LIMIT ? OFFSET ?"
+	args = append(args, model.PersonalSchemaTablesPerPage+1, offset)
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
+// ApprovedPersonalSchemaFields intersects a bounded batch of selectable catalog
+// columns with the canonical raw-copy policy for the exact table/column pair.
+func (r *MySQLQueryDisclosureRepository) ApprovedPersonalSchemaFields(ctx context.Context, targetID uint64, database, schema string, fields []model.PersonalSchemaField) (map[model.PersonalSchemaField]bool, error) {
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	args := []any{targetID, database, schema}
+	for _, field := range fields {
+		args = append(args, field.Table, field.Column)
+	}
+	pairs := strings.TrimSuffix(strings.Repeat("(?,?),", len(fields)), ",")
+	rows, err := r.db.QueryContext(ctx, "SELECT object_name,column_name"+personalSchemaPolicyScope+" AND (object_name,column_name) IN ("+pairs+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	approved := make(map[model.PersonalSchemaField]bool)
+	for rows.Next() {
+		var field model.PersonalSchemaField
+		if err := rows.Scan(&field.Table, &field.Column); err != nil {
+			return nil, err
+		}
+		approved[field] = true
+	}
+	return approved, rows.Err()
+}
+
+// InsertPersonalSchemaAudit attributes a metadata read independently from SQL execution history.
+func (r *MySQLQueryDisclosureRepository) InsertPersonalSchemaAudit(ctx context.Context, machineID, targetID uint64, result string) error {
+	_, err := r.db.ExecContext(ctx, insertExecutionAuditSQL, nil, machineID, targetID, "query.schema.personal.read", result)
+	return err
 }
 
 // GetByScope returns the disclosure policy for the exact canonical scope

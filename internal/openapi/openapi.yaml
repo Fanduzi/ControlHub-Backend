@@ -1924,6 +1924,112 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/ErrorResponse"}
+  /query-targets/{id}/personal-table-schema:
+    get:
+      summary: Browse or describe approved tables with a personal query token
+      operationId: describePersonalTable
+      description: >
+        Requires an active, personally owned governed-select credential on an
+        eligible non-production target. Returns raw-copy-approved catalog
+        metadata. MySQL and TiDB use the credential's default database.
+        PostgreSQL uses the selected connection and its default schema.
+        Directory pages consider up to 50 policy-listed tables. A table is
+        returned only when a policy-approved column is selectable by the
+        saved database account. Follow nextPage even for an empty page.
+        Named reads return the first 100 matching columns in declaration order
+        and set truncated when there are more.
+        Each admitted read counts against the owner's existing call budget.
+        Results contain no row samples, default expressions, or executable DDL.
+      security:
+        - machineCredential: []
+      x-machine-scope: governed-select
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: database
+          in: query
+          description: Required for PostgreSQL. Omit for MySQL or TiDB.
+          schema: {type: string, minLength: 1, maxLength: 128}
+        - name: table
+          in: query
+          description: Exact object name. Omit for the table directory.
+          schema: {type: string, minLength: 1, maxLength: 128}
+        - name: page
+          in: query
+          description: Directory page. Omit when describing a named table.
+          schema: {type: integer, minimum: 1, maximum: 1000, default: 1}
+      responses:
+        "200":
+          description: A bounded table directory or one table's approved columns
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [targetId, engine, database, tables, truncated]
+                properties:
+                  targetId: {type: integer, minimum: 1}
+                  engine: {type: string, enum: [mysql, tidb, postgresql]}
+                  database: {type: string}
+                  schema: {type: string}
+                  nextPage: {type: integer, minimum: 2}
+                  truncated: {type: boolean}
+                  tables:
+                    type: array
+                    maxItems: 50
+                    items:
+                      type: object
+                      required: [name]
+                      properties:
+                        name: {type: string}
+                        comment: {type: string, maxLength: 1024}
+                        columns:
+                          type: array
+                          maxItems: 100
+                          items:
+                            type: object
+                            required: [name, dataType, nullable]
+                            properties:
+                              name: {type: string}
+                              dataType: {type: string}
+                              nullable: {type: boolean}
+                              comment: {type: string, maxLength: 1024}
+        "400":
+          description: Invalid scope or page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "401":
+          description: Missing or inactive machine credential
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "403":
+          description: Credential or target policy refused access
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "404":
+          description: No approved matching table or visible columns
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "408":
+          description: Catalog read reached its deadline
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "429":
+          description: The owner's query budget is exhausted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "502":
+          description: Metadata or audit storage unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /query-targets/{id}/schema/databases:
     get:
       summary: List databases for a query target

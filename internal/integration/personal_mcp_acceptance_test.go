@@ -22,6 +22,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -89,15 +90,30 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 	setupPGClaimEnv(t, pg)
 	const ddl = `CREATE TABLE mcp_handoff_orders (id BIGINT PRIMARY KEY, phase VARCHAR(16), private_note VARCHAR(64))`
 	const seed = `INSERT INTO mcp_handoff_orders VALUES (101,'open','internal'),(102,'done','internal'),(103,'open','internal')`
-	mustExec(t, db, ddl)
+	const tableComment = "Synthetic order shipping ledger"
+	const idComment = "Order identifier"
+	const phaseComment = "Shipping phase: open means awaiting dispatch"
+	mysqlDDL := strings.NewReplacer("id BIGINT PRIMARY KEY", "id BIGINT PRIMARY KEY COMMENT '"+idComment+"'", "phase VARCHAR(16)", "phase VARCHAR(16) COMMENT '"+phaseComment+"'").Replace(ddl) + " COMMENT='" + tableComment + "'"
+	mustExec(t, db, mysqlDDL)
 	t.Cleanup(func() { db.Exec(`DROP TABLE IF EXISTS mcp_handoff_orders`) })
 	mustExec(t, db, seed)
-	mustTiDBExec(t, td.rt.admin, strings.Replace(ddl, "mcp_handoff_orders", td.schema+".mcp_handoff_orders", 1))
+	mustTiDBExec(t, td.rt.admin, strings.Replace(mysqlDDL, "mcp_handoff_orders", td.schema+".mcp_handoff_orders", 1))
 	mustTiDBExec(t, td.rt.admin, strings.Replace(seed, "mcp_handoff_orders", td.schema+".mcp_handoff_orders", 1))
+	setPersonalMCPColumnGrants(t, db, td)
 	pgAdmin := connectPG(t, pg.host, pg.port, pg.db, pgMetaAdminUser, pgMetaAdminPassword)
 	execPG(t, pgAdmin, strings.Replace(ddl, "mcp_handoff_orders", "app.mcp_handoff_orders", 1))
 	execPG(t, pgAdmin, strings.Replace(seed, "mcp_handoff_orders", "app.mcp_handoff_orders", 1))
 	execPG(t, pgAdmin, `GRANT SELECT ON app.mcp_handoff_orders TO `+pgDiscRole)
+	execPG(t, pgAdmin, `COMMENT ON TABLE app.mcp_handoff_orders IS '`+tableComment+`'`)
+	execPG(t, pgAdmin, `COMMENT ON COLUMN app.mcp_handoff_orders.id IS '`+idComment+`'`)
+	execPG(t, pgAdmin, `COMMENT ON COLUMN app.mcp_handoff_orders.phase IS '`+phaseComment+`'`)
+	execPG(t, pgAdmin, `CREATE DOMAIN app.mcp_required_id AS bigint NOT NULL`)
+	execPG(t, pgAdmin, `CREATE TABLE app.mcp_open_orders (id app.mcp_required_id)`)
+	execPG(t, pgAdmin, `COMMENT ON TABLE app.mcp_open_orders IS 'Archived snapshots only'`)
+	execPG(t, pgAdmin, `GRANT SELECT ON app.mcp_open_orders TO `+pgDiscRole)
+	execPG(t, pgAdmin, `COMMENT ON COLUMN app.mcp_handoff_orders.private_note IS 'fixture-protected-comment'`)
+	execPG(t, pgAdmin, `CREATE TABLE app.mcp_disjoint_ledger (approved_hidden text, visible_unapproved text)`)
+	execPG(t, pgAdmin, `GRANT SELECT (visible_unapproved) ON app.mcp_disjoint_ledger TO `+pgDiscRole)
 	pgAdmin.Close(t.Context())
 	type targetCase struct {
 		id                       uint64
@@ -114,9 +130,11 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 			}
 			insertPolicy(t, policies, target.id, target.database, target.schema, "mcp_handoff_orders", column, mode)
 		}
+		insertPolicy(t, policies, target.id, target.database, target.schema, "mcp_disjoint_ledger", "approved_hidden", model.ResultDisclosureRawCopyAllowed)
 	}
+	insertPolicy(t, policies, pgTarget, pg.db, "app", "mcp_open_orders", "id", model.ResultDisclosureRawCopyAllowed)
 	deps, parts := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, PersonalQueryTokens: true, PGHTTPEntries: true})
-	parts.QueryExecutionService.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(personalBudgetPool(t, 1800000010), 7, 100))
+	parts.QueryExecutionService.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(personalBudgetPool(t, 1800000010), 15, 100))
 	router := api.NewRouter(deps)
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
@@ -160,7 +178,7 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 			names = append(names, tool.Name)
 		}
 		sort.Strings(names)
-		if fmt.Sprint(names) != "[list_targets run_readonly_query]" {
+		if fmt.Sprint(names) != "[describe_table list_targets run_readonly_query]" {
 			t.Fatal("unexpected tool set")
 		}
 		var page model.PersonalTargetPage
@@ -182,6 +200,85 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 	}
 	discover(alice)
 	discover(bob)
+	schemaPath := fmt.Sprintf("/query-targets/%d/personal-table-schema", mysqlTarget)
+	mustPGError(t, doBearer(t, router, http.MethodGet, schemaPath, alice.login), 401, "machine_credential_invalid")
+	fixtureAdmin := insertAuthzTestUser(t, db, "mcp-admin-schema@example.invalid", "admin")
+	t.Cleanup(func() { deleteAuthzTestUser(t, db, fixtureAdmin) })
+	serviceToken, err := parts.MachinePrincipals.Create(t.Context(), service.AuthenticatedUser{ID: fixtureAdmin, Role: "admin"}, model.MachinePrincipalCreateRequest{
+		Name: "Schema scope denial fixture", Scopes: []model.MachineScope{model.MachineScopeGovernedSelect},
+	})
+	if err != nil {
+		t.Fatal("fixture service credential issuance failed")
+	}
+	mustPGError(t, doBearer(t, router, http.MethodGet, schemaPath, serviceToken.Secret), 403, "machine_scope_denied")
+	mustPGError(t, doBearer(t, router, http.MethodGet, schemaPath+"?table=&table=orders", alice.issue.Secret), 400, "validation_failed")
+	questions := make(map[uint64]string, len(cases))
+	for _, target := range cases {
+		args := map[string]any{"targetId": target.id}
+		if target.engine == "postgresql" {
+			args["database"] = target.database
+		}
+		var meta model.PersonalTableSchemaResponse
+		read := func() string {
+			return personalMCPCall(t, alice.client, "describe_table", args, "")
+		}
+		if err := json.Unmarshal([]byte(read()), &meta); err != nil {
+			t.Fatal(err)
+		}
+		var source string
+		var hasArchive bool
+		for _, table := range meta.Tables {
+			if len(table.Columns) != 0 || table.Name == "mcp_disjoint_ledger" {
+				t.Fatalf("%s returned out-of-scope directory metadata", target.engine)
+			}
+			switch table.Comment {
+			case tableComment:
+				source = table.Name
+			case "Archived snapshots only":
+				hasArchive = true
+			}
+		}
+		if source == "" || (target.engine == "postgresql" && !hasArchive) || meta.TargetID != target.id || meta.Database != target.database || meta.Schema != target.schema {
+			t.Fatalf("%s could not identify the current ledger from table comments", target.engine)
+		}
+		args["table"] = source
+		raw := read()
+		if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+			t.Fatal(err)
+		}
+		wantType := "varchar(16)"
+		if target.engine == "postgresql" {
+			wantType = "character varying(16)"
+		}
+		if len(meta.Tables) != 1 || meta.Tables[0].Name != source || len(meta.Tables[0].Columns) != 2 || meta.Truncated || strings.Contains(raw, "private_note") || strings.Contains(raw, "fixture-protected-comment") {
+			t.Fatalf("%s invalid approved schema projection", target.engine)
+		}
+		id, phase := meta.Tables[0].Columns[0], meta.Tables[0].Columns[1]
+		if id.Comment != idComment || id.Nullable || phase.Comment != phaseComment || phase.DataType != wantType || !phase.Nullable {
+			t.Fatalf("%s incorrect business fields or native types", target.engine)
+		}
+		// These fixture identifiers are known to be simple SQL names. Discover
+		// them from the returned schema before constructing the business query.
+		for _, identifier := range []string{source, id.Name, phase.Name} {
+			if err := model.ValidateLegacyScopeIdentifier("fixture", identifier); err != nil {
+				t.Fatal("unexpected fixture identifier")
+			}
+		}
+		questions[target.id] = fmt.Sprintf("SELECT %s FROM %s WHERE %s='open' ORDER BY %s", id.Name, source, phase.Name, id.Name)
+		if countWhere(t, db, `SELECT COUNT(*) FROM audit_events WHERE actor_machine_principal_id=? AND actor_user_id IS NULL AND target_resource_id=? AND event_type='query.schema.personal.read' AND result='success'`, alice.issue.Principal.ID, target.id) != 2 {
+			t.Fatal("schema evidence is not attributed to the personal machine")
+		}
+		if countWhere(t, db, `SELECT COUNT(*) FROM query_executions WHERE actor_machine_principal_id=? AND target_resource_id=?`, alice.issue.Principal.ID, target.id) != 0 {
+			t.Fatal("catalog read created a query execution")
+		}
+	}
+	domainRaw := personalMCPCall(t, bob.client, "describe_table", map[string]any{"targetId": pgTarget, "database": pg.db, "table": "mcp_open_orders"}, "")
+	var archive model.PersonalTableSchemaResponse
+	if json.Unmarshal([]byte(domainRaw), &archive) != nil || len(archive.Tables) != 1 || len(archive.Tables[0].Columns) != 1 || archive.Tables[0].Columns[0].Nullable {
+		t.Fatal("archived ledger lost the PostgreSQL domain's NOT NULL constraint")
+	}
+	personalMCPCall(t, alice.client, "describe_table", map[string]any{"targetId": mysqlTarget, "table": "no_approved_metadata"}, "query_object_not_found")
+	personalMCPCall(t, alice.client, "describe_table", map[string]any{"targetId": pgTarget, "database": pg.db, "table": "mcp_disjoint_ledger"}, "query_object_not_found")
 	query := func(p person, target targetCase, stmt, deny string) uint64 {
 		t.Helper()
 		args := map[string]any{"targetId": target.id, "statement": stmt, "maxRows": 3}
@@ -209,12 +306,12 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 		}
 		return result.ExecutionID
 	}
-	const question = `SELECT id FROM mcp_handoff_orders WHERE phase='open' ORDER BY id`
+	question := questions[mysqlTarget]
 	const restricted = `SELECT private_note FROM mcp_handoff_orders ORDER BY id`
 	for i, target := range cases {
-		query(alice, target, question, "")
+		query(alice, target, questions[target.id], "")
 		if i == 0 {
-			t.Logf("first business answer: two tools (discovery + query), elapsed since onboarding %s", time.Since(start).Round(time.Millisecond))
+			t.Logf("business answer from discovered table and field comments, elapsed since onboarding %s", time.Since(start).Round(time.Millisecond))
 		}
 		query(alice, target, restricted, "query_result_disclosure_blocked")
 		t.Logf("%s: open orders 101 and 103; protected projection refused", target.engine)
@@ -222,6 +319,7 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 	query(alice, cases[0], `UPDATE mcp_handoff_orders SET phase='done'`, "validation_failed")
 	another := issue(alice.login)
 	anotherClient := connectPersonalMCP(t, bin, server.URL, another.Secret)
+	personalMCPCall(t, anotherClient, "describe_table", map[string]any{"targetId": mysqlTarget}, "query_rate_limited")
 	personalMCPCall(t, anotherClient, "run_readonly_query", map[string]any{"targetId": mysqlTarget, "statement": question, "maxRows": 3}, "query_rate_limited")
 	query(bob, cases[0], question, "")
 	rr := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", mysqlTarget), alice.login, `{"statement":"SELECT id FROM mcp_handoff_orders ORDER BY id","maxRows":3}`)
@@ -231,10 +329,12 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 	// Unavailable target: known fixture resource is now in production. No tool execution is submitted.
 	mustExec(t, db, `UPDATE resources SET environment_id=(SELECT id FROM environments WHERE slug='prod') WHERE id=?`, td.targetID)
 	query(bob, cases[1], question, "target unavailable")
+	personalMCPCall(t, bob.client, "describe_table", map[string]any{"targetId": td.targetID}, "query_not_allowed")
 	if doBearerWithBody(t, router, "POST", fmt.Sprintf("/me/machine-credentials/%d/revoke", alice.issue.Credential.ID), alice.login, "").Code != 204 {
 		t.Fatal("owner revocation failed")
 	}
 	personalMCPCall(t, alice.client, "list_targets", map[string]any{}, "machine_credential_revoked")
+	personalMCPCall(t, alice.client, "describe_table", map[string]any{"targetId": mysqlTarget}, "machine_credential_revoked")
 	query(bob, cases[0], question, "")
 	users := mysql.NewUserRepository(db)
 	if err := users.SetActive(bob.id, false); err != nil {
