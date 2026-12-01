@@ -129,6 +129,12 @@ func TestPersonalCrossEngineMCP(t *testing.T) {
 	const count = `SELECT count() AS requests FROM http_log WHERE request_date BETWEEN '2026-11-13' AND '2026-11-19' AND service='api'`
 	chRun := map[string]any{"targetId": chID, "statement": count, "clickHouseGeneration": ch.ClickHouseGeneration}
 	chAnswer := mcpEngineRun(t, client, chRun, "[[2]]")
+	for _, r := range []crossEngineMCPResult{retry, first, second, chAnswer} {
+		checkOwnerExecution(t, router, ownerLogin, r.TargetID, r.ExecutionID, r.Engine, len(r.Rows))
+	}
+	if chAnswer.SQLHandoff == nil || chAnswer.SQLHandoff.Statement != count || retry.SQLHandoff != nil || first.SQLHandoff != nil || second.SQLHandoff != nil {
+		t.Fatal("MCP handoff did not follow the engine's language")
+	}
 	assertCrossEngineEvidence(t, db, ownerToken, chID, chAnswer.ExecutionID, 1)
 	for _, args := range []map[string]any{redisRun, mongoRun, chRun} {
 		personalMCPCall(t, denied, "run_readonly_query", args, "target unavailable")
@@ -254,8 +260,7 @@ func issueCrossEngineToken(t *testing.T, router http.Handler, login string) mode
 }
 
 type crossEngineMCPResult struct {
-	ExecutionID   uint64                                `json:"executionId"`
-	Rows          [][]any                               `json:"rows"`
+	mcpReviewAnswer
 	Pagination    *model.QueryExecutePaginationResponse `json:"pagination"`
 	MongoSnapshot string                                `json:"mongoSnapshot"`
 }

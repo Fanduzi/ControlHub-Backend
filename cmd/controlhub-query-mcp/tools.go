@@ -187,7 +187,18 @@ type wirePagination struct {
 	HasNextPage     *bool `json:"hasNextPage"`
 }
 
+type sqlHandoff struct {
+	Filename  string `json:"filename"`
+	Statement string `json:"statement"`
+	Database  string `json:"database,omitempty"`
+	Schema    string `json:"schema,omitempty"`
+}
+
 type queryPage struct {
+	TargetID      uint64              `json:"targetId"`
+	Engine        string              `json:"engine"`
+	ReviewPath    string              `json:"reviewPath"`
+	SQLHandoff    *sqlHandoff         `json:"sqlHandoff,omitempty"`
 	ExecutionID   uint64              `json:"executionId"`
 	Columns       []string            `json:"columns"`
 	Rows          [][]json.RawMessage `json:"rows"`
@@ -275,7 +286,16 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 	// row budget did not truncate it, so truncated never understates.
 	truncated := *res.Truncated || (pagination != nil && *pagination.HasNextPage)
 	// Keep JSON number lexemes intact, including UInt64 values larger than 2^53.
-	data, err := json.Marshal(queryPage{res.ExecutionID, names, res.Rows, truncated, pagination, res.MongoSnapshot})
+	out := queryPage{
+		TargetID: target.ResourceID, Engine: target.Engine, ExecutionID: res.ExecutionID,
+		ReviewPath: fmt.Sprintf("/query?targetId=%d&aiExecutionId=%d", target.ResourceID, res.ExecutionID),
+		Columns:    names, Rows: res.Rows, Truncated: truncated, Pagination: pagination, MongoSnapshot: res.MongoSnapshot,
+	}
+	switch target.Engine {
+	case "mysql", "tidb", "postgresql", "clickhouse":
+		out.SQLHandoff = &sqlHandoff{Filename: fmt.Sprintf("query-%d.sql", res.ExecutionID), Statement: req.Statement, Database: req.Database, Schema: req.Schema}
+	}
+	data, err := json.Marshal(out)
 	if err != nil {
 		return nil, nil, errors.New("query result unavailable")
 	}

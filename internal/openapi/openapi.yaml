@@ -154,6 +154,76 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /me/ai-query-executions:
+    get:
+      operationId: listOwnAIQueryExecutions
+      summary: Review executions from personally owned query principals
+      description: >
+        Any fresh human session can review its own terminal AI query executions across targets.
+        Credential revocation preserves historical ownership. The result contains execution
+        metadata. The recorded row count is the executor's count. List at most 20 rows in
+        descending execution-ID order, or supply an exact ID. An inaccessible or unknown ID
+        yields an empty list. executionId and beforeId are mutually exclusive.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: executionId
+          in: query
+          schema: {type: string, pattern: '^[0-9]+$', maxLength: 20}
+          description: Positive unsigned 64-bit execution ID in decimal.
+        - name: beforeId
+          in: query
+          schema: {type: string, pattern: '^[0-9]+$', maxLength: 20}
+          description: Exclusive upper bound supplied by the preceding page.
+      responses:
+        '200':
+          description: Owner-scoped execution metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  nextBeforeId: {type: string, pattern: '^[1-9][0-9]*$', maxLength: 20}
+                  items:
+                    type: array
+                    maxItems: 20
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [executionId, targetId, targetName, engine, principal, status, rowCount, createdAt]
+                      properties:
+                        executionId: {type: string, pattern: '^[1-9][0-9]*$', maxLength: 20}
+                        targetId: {type: integer, minimum: 1}
+                        targetName: {type: string}
+                        engine: {type: string}
+                        principal: {type: string}
+                        database: {type: string}
+                        schema: {type: string}
+                        status: {type: string, enum: [success, rejected, failed, cancelled, timeout]}
+                        rowCount: {type: integer, minimum: 0}
+                        createdAt: {type: string, format: date-time}
+        '400':
+          description: Invalid or combined search selectors
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: A fresh user session is required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: A machine credential cannot access this user history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: History storage unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /me/machine-principals:
     get:
       summary: List the caller's own personal AI query tokens
