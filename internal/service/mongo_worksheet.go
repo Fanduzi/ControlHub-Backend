@@ -252,7 +252,7 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	started := time.Now()
 	attempt, cancel := context.WithTimeout(ctx, mongoWorksheetTimeout)
 	defer cancel()
-	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "mongodb", StatementPreview: "MongoDB find", Status: model.QueryExecutionSuccess}
+	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "mongodb", StatementPreview: "MongoDB find", Status: model.QueryExecutionSuccess, ReservationID: identity.ReservationID}
 	if identity.Kind == model.QueryExecutionActorUser {
 		rec.ActorUserID = identity.ID
 	} else {

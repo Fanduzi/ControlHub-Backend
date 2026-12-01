@@ -124,9 +124,9 @@ func (r *MySQLQueryDisclosureRepository) ApprovedPersonalSchemaFields(ctx contex
 	return approved, rows.Err()
 }
 
-// InsertPersonalSchemaAudit attributes a metadata read independently from SQL execution history.
-func (r *MySQLQueryDisclosureRepository) InsertPersonalSchemaAudit(ctx context.Context, machineID, targetID uint64, result string) error {
-	_, err := r.db.ExecContext(ctx, insertExecutionAuditSQL, nil, machineID, targetID, "query.schema.personal.read", result)
+// InsertPersonalMetadataAudit attributes a metadata read independently from SQL execution history.
+func (r *MySQLQueryDisclosureRepository) InsertPersonalMetadataAudit(ctx context.Context, machineID, targetID uint64, event, result string) error {
+	_, err := r.db.ExecContext(ctx, insertExecutionAuditSQL, nil, machineID, targetID, event, result)
 	return err
 }
 

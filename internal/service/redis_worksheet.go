@@ -236,7 +236,7 @@ func (s *RedisWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	started := time.Now()
 	attempt, cancel := context.WithTimeout(ctx, redisWorksheetTimeout)
 	defer cancel()
-	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "redis", StatementPreview: redisStatementPreview(req.Statement), Status: model.QueryExecutionSuccess}
+	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "redis", StatementPreview: redisStatementPreview(req.Statement), Status: model.QueryExecutionSuccess, ReservationID: identity.ReservationID}
 	if identity.Kind == model.QueryExecutionActorUser {
 		rec.ActorUserID = identity.ID
 	} else {
