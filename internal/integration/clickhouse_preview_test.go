@@ -29,30 +29,7 @@ import (
 func TestClickHousePreviewHTTP(t *testing.T) {
 	db := setupTestDB(t)
 	ctx := context.Background()
-	dir := t.TempDir()
-	fixture := exec.Command("python3", "testdata/clickhouse/fixture.py", dir)
-	fixture.Stderr = os.Stderr
-	stdin, err := fixture.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := fixture.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		stdin.Close()
-		if err := fixture.Wait(); err != nil {
-			t.Error(err)
-		}
-	})
-	var remote struct{ Addr, Password string }
-	if err := json.NewDecoder(stdout).Decode(&remote); err != nil {
-		t.Fatal(err)
-	}
+	dir, remote := startCHPreviewFixture(t)
 	host, portText, _ := net.SplitHostPort(remote.Addr)
 	port, _ := strconv.Atoi(portText)
 	repo := mysql.NewResourceRepository(db)
@@ -385,4 +362,35 @@ func TestClickHousePreviewHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+type chPreviewFixtureAddress struct{ Addr, Password string }
+
+func startCHPreviewFixture(t *testing.T) (string, chPreviewFixtureAddress) {
+	t.Helper()
+	dir := t.TempDir()
+	fixture := exec.Command("python3", "testdata/clickhouse/fixture.py", dir)
+	fixture.Stderr = os.Stderr
+	stdin, err := fixture.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := fixture.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		if err := fixture.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	var remote chPreviewFixtureAddress
+	if err := json.NewDecoder(stdout).Decode(&remote); err != nil {
+		t.Fatal(err)
+	}
+	return dir, remote
 }

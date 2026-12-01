@@ -186,8 +186,13 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	})
 
 	preview := router.With(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
-	preview.Get("/query-targets/{id}/redis/keys", handleSearchRedisKeys(deps.RedisWorksheet))
-	preview.Get("/query-targets/{id}/clickhouse-preview", handleCHPreview(deps.CHPreview))
+	catalog := router.With(requireUserOrMachineCredential(
+		deps.MachineCredentialService,
+		model.MachineScopeGovernedSelect,
+		requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter),
+	))
+	catalog.Get("/query-targets/{id}/redis/keys", handleSearchRedisKeys(deps.RedisWorksheet))
+	catalog.Get("/query-targets/{id}/clickhouse-preview", handleCHPreview(deps.CHPreview))
 	preview.Post("/query-targets/{id}/clickhouse-preview", handleCHPreview(deps.CHPreview))
 
 	// Ordinary governed SELECT accepts either a scoped Machine Credential or a

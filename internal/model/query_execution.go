@@ -39,6 +39,8 @@ type QueryExecutionIdentity struct {
 	Kind            QueryExecutionActorKind
 	ID              uint64
 	PersonalOwnerID uint64 `json:"-"`
+	// CredentialID binds personal continuations to the credential verified by auth.
+	CredentialID uint64 `json:"-"`
 	// ReservationID is assigned by the service after personal budget admission.
 	ReservationID uint64 `json:"-"`
 }
