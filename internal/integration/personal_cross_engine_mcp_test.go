@@ -64,7 +64,7 @@ func TestPersonalCrossEngineMCP(t *testing.T) {
 	discover := func(c *mcp.ClientSession) map[uint64]model.PersonalQueryTarget {
 		t.Helper()
 		items := make(map[uint64]model.PersonalQueryTarget)
-		for page := 1; ; page++ {
+		for page := 1; page <= 100; page++ {
 			var result model.PersonalTargetPage
 			args := map[string]any{"page": page}
 			if err := json.Unmarshal([]byte(personalMCPCall(t, c, "list_targets", args, "")), &result); err != nil {
@@ -77,6 +77,8 @@ func TestPersonalCrossEngineMCP(t *testing.T) {
 				return items
 			}
 		}
+		t.Fatal("fixture target discovery exceeded 100 pages")
+		return nil
 	}
 	items := discover(client)
 	unapproved := discover(denied)
@@ -146,8 +148,6 @@ func TestPersonalCrossEngineMCP(t *testing.T) {
 			t.Fatalf("missing %s machine audit", event)
 		}
 	}
-	mcpEngineRun(t, alternate, redisRun, "[[retrying]]")
-	personalMCPCall(t, client, "search_redis_keys", search, "query_rate_limited")
 	if r := doBearerWithBody(t, router, "POST", fmt.Sprintf("/me/machine-credentials/%d/revoke", ownerToken.Credential.ID), ownerLogin, ""); r.Code != 204 {
 		t.Fatal("revoke fixture token")
 	}
@@ -155,6 +155,11 @@ func TestPersonalCrossEngineMCP(t *testing.T) {
 	if discover(alternate)[redisID].Engine != "redis" {
 		t.Fatal("revocation invalidated the other active token")
 	}
+	replacementToken := issueCrossEngineToken(t, router, ownerLogin)
+	replacement := connect(replacementToken.Secret)
+	replacementRun := mcpEngineRun(t, replacement, redisRun, "[[retrying]]")
+	assertCrossEngineEvidence(t, db, replacementToken, redisID, replacementRun.ExecutionID, 1)
+	personalMCPCall(t, alternate, "search_redis_keys", search, "query_rate_limited")
 	// Replace the approval atomically. Discovery sees the update before any Run.
 	contents, err := os.ReadFile(redisManifest)
 	if err != nil {
