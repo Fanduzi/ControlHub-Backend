@@ -1,0 +1,5 @@
+# Personal query MCP server
+
+`main.go` starts the stdio server and registers `list_targets`, `describe_table` and `run_readonly_query`. `tools.go` handles authenticated ControlHub requests, target discovery and governed query results. `describe_table.go` implements the table directory and column details in the selected connection.
+
+[Installation, usage and protocol acceptance](../../docs/personal-query-mcp.md)

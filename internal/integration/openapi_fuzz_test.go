@@ -109,6 +109,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ResourceSubtypeService:         service.NewResourceSubtypeService(),
 		QueryTargetService:             service.NewQueryTargetService(queryTargetRepo).WithCredentialReader(queryExecutionRepo).WithCredentialResolver(credentialResolver),
 		QueryCredentialService:         queryCredentialSvc,
+		PersonalTableSchemaService:     queryExecutionSvc,
 		QueryExecutionService:          queryExecutionSvc,
 		QueryExecutionStatementService: queryExecutionSvc,
 		QueryWorkspaceService:          queryWorkspaceSvc,
@@ -146,6 +147,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		}
 	}
 	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/query-targets/1/personal-table-schema"},
 		{http.MethodGet, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-credentials/1/rotate"},

@@ -15,6 +15,8 @@ The single dependency-injection seam that builds the production
 
 `Build` wires the MongoDB worksheet and its admin credential setup when `MongoWorksheetPath` is configured. MongoDB uses the ordinary Run and target discovery routes. [Configuration](../../docs/mongo-worksheet.md#enable-a-target)
 
+`Build` connects the personal table metadata reader to the shared disclosure repository and owner query budget. Personal-token authentication and the PostgreSQL connection gate govern its use.
+
 The ClickHouse gate also wires personal saved-query validation to the same controller used by Run.
 
 `Build` wires Native ClickHouse worksheet Explain alongside the preview and its credential provisioning only when the explicit non-production configuration is present. [Controller and binding contract](../../docs/clickhouse-preview.md)
