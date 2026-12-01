@@ -143,6 +143,10 @@ func (boundaryExecStub) ExecuteSavedStatement(_ context.Context, _, _, _ uint64,
 	return model.QueryExecuteResponse{Status: model.QueryExecutionSuccess}, nil
 }
 
+func (boundaryExecStub) ListOwnAIExecutions(context.Context, model.QueryExecutionIdentity, uint64, uint64) (model.PersonalExecutionPage, error) {
+	return model.PersonalExecutionPage{Items: []model.PersonalExecutionSummary{}}, nil
+}
+
 func (boundaryExecStub) ListHistory(_ context.Context, _ model.QueryExecutionIdentity, _ string, _ uint64, _ model.QueryExecutionListQuery) (*model.QueryExecutionCursorPage, error) {
 	return &model.QueryExecutionCursorPage{}, nil
 }

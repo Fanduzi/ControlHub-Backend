@@ -598,6 +598,28 @@ func (s *QueryExecutionService) ListHistory(ctx context.Context, identity model.
 	return s.listHistoryCursor(ctx, identity, actorRole, target, q, queryHash)
 }
 
+type personalExecutionHistoryReader interface {
+	ListOwnAIExecutions(ctx context.Context, owner, executionID, beforeID uint64) (model.PersonalExecutionPage, error)
+}
+
+func (s *QueryExecutionService) ListOwnAIExecutions(ctx context.Context, identity model.QueryExecutionIdentity, executionID, beforeID uint64) (model.PersonalExecutionPage, error) {
+	if identity.Validate() != nil || identity.Kind != model.QueryExecutionActorUser {
+		return model.PersonalExecutionPage{}, ErrQueryNotAllowed
+	}
+	if executionID != 0 && beforeID != 0 {
+		return model.PersonalExecutionPage{}, ErrQueryValidationFailed
+	}
+	reader, ok := s.executions.(personalExecutionHistoryReader)
+	if !ok {
+		return model.PersonalExecutionPage{}, ErrQueryBackendFailure
+	}
+	page, err := reader.ListOwnAIExecutions(ctx, identity.ID, executionID, beforeID)
+	if err != nil {
+		return model.PersonalExecutionPage{}, ErrQueryBackendFailure
+	}
+	return page, nil
+}
+
 func (s *QueryExecutionService) GetExecutionStatement(ctx context.Context, actorUserID, targetID, executionID uint64) (model.QueryExecutionStatementResponse, error) {
 	reader, ok := s.executions.(queryExecutionStatementReader)
 	if !ok {
