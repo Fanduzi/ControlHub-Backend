@@ -289,13 +289,14 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 		if deny != "" {
 			return 0
 		}
-		var result struct {
-			ExecutionID uint64  `json:"executionId"`
-			Rows        [][]any `json:"rows"`
-		}
+		var result mcpReviewAnswer
 		if json.Unmarshal([]byte(raw), &result) != nil || result.ExecutionID == 0 || fmt.Sprint(result.Rows) != "[[101] [103]]" || strings.Contains(raw, p.issue.Secret) {
 			t.Fatalf("%s returned the wrong business answer", target.engine)
 		}
+		if result.SQLHandoff == nil || result.SQLHandoff.Statement != stmt || (target.engine == "postgresql" && (result.SQLHandoff.Database != target.database || result.SQLHandoff.Schema != target.schema)) {
+			t.Fatalf("%s SQL handoff does not match the submitted request", target.engine)
+		}
+		checkOwnerExecution(t, router, p.login, target.id, result.ExecutionID, target.engine, len(result.Rows))
 		var actor, owner uint64
 		var human sql.NullInt64
 		if err := db.QueryRow(`SELECT e.actor_user_id,e.actor_machine_principal_id,p.owner_user_id FROM query_executions e JOIN machine_principals p ON p.id=e.actor_machine_principal_id WHERE e.id=? AND e.target_resource_id=?`, result.ExecutionID, target.id).Scan(&human, &actor, &owner); err != nil || human.Valid || actor != p.issue.Principal.ID || owner != p.id {

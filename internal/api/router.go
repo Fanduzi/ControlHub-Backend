@@ -218,6 +218,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			if deps.QueryExecutionService != nil {
+				r.Get("/me/ai-query-executions", handleOwnAIExecutions(deps.QueryExecutionService))
 				r.Get("/query-targets/{id}/executions", handleListQueryExecutions(deps.QueryExecutionService))
 				r.Post("/query-targets/{id}/related-records", handleNavigateRelatedRecords(deps.QueryExecutionService))
 			}

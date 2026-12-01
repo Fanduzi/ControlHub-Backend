@@ -96,6 +96,10 @@ func (s *stubQueryExec) ExecuteSavedStatement(_ context.Context, actorUserID, ta
 	return s.templateResp, s.templateErr
 }
 
+func (s *stubQueryExec) ListOwnAIExecutions(context.Context, model.QueryExecutionIdentity, uint64, uint64) (model.PersonalExecutionPage, error) {
+	return model.PersonalExecutionPage{Items: []model.PersonalExecutionSummary{}}, nil
+}
+
 func (s *stubQueryExec) ListHistory(_ context.Context, identity model.QueryExecutionIdentity, actorRole string, targetID uint64, q model.QueryExecutionListQuery) (*model.QueryExecutionCursorPage, error) {
 	s.listCalled = true
 	s.gotIdentity = identity
