@@ -41,7 +41,7 @@ func TestPersonalTargetUsesKnownEnvironmentAndEngine(t *testing.T) {
 	for _, tc := range []struct {
 		slug, name, engine string
 		pg, want           bool
-	}{{"dev", "Development", "mysql", false, true}, {"staging", "Staging", "tidb", false, true}, {"staging", "Staging", "postgresql", true, true}, {"staging", "Staging", "postgresql", false, false}, {"prod", "Staging", "mysql", true, false}, {"dev", "Production", "mysql", true, false}, {"staging", "Staging", "redis", true, false}, {"", "Staging", "mysql", true, false}} {
+	}{{"dev", "Development", "mysql", false, true}, {"staging", "Staging", "tidb", false, true}, {"staging", "Staging", "postgresql", true, true}, {"staging", "Staging", "postgresql", false, false}, {"prod", "Staging", "mysql", true, false}, {"dev", "Production", "mysql", true, false}, {"staging", "Staging", "redis", true, true}, {"dev", "Development", "mongodb", false, true}, {"staging", "Staging", "clickhouse", false, true}, {"prod", "Staging", "redis", true, false}, {"", "Staging", "mysql", true, false}} {
 		target := model.QueryTarget{EnvironmentSlug: tc.slug, ConnectionContext: model.QueryTargetConnectionContext{Environment: tc.name, Engine: tc.engine}}
 		if eligiblePersonalTarget(target, tc.pg) != tc.want {
 			t.Errorf("unexpected eligibility for %s/%s/%s pg=%t", tc.slug, tc.name, tc.engine, tc.pg)

@@ -166,15 +166,18 @@ func (s *RedisWorksheet) binding(ctx context.Context, target model.QueryTarget, 
 	return password, &tls.Config{RootCAs: roots, ServerName: target.ConnectionContext.Host, MinVersion: tls.VersionTLS12}, nil
 }
 
-// ApplyWorksheetActions projects the caller's approved keys and hash fields
-// into the existing object list.
+// ApplyWorksheetActions projects the caller's approved keys and hash fields.
 func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) {
+	s.applyWorksheetActions(ctx, target, user)
+}
+
+func (s *RedisWorksheet) applyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) []string {
 	a, err := s.approval(*target, user)
 	if err != nil {
-		return
+		return nil
 	}
 	if _, _, err := s.binding(ctx, *target, a); err != nil {
-		return
+		return nil
 	}
 	keys := make([]string, 0, len(a.Keys)+len(a.HashFields))
 	seen := make(map[string]bool, len(a.Keys)+len(a.HashFields))
@@ -220,13 +223,14 @@ func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 	target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 	target.Governance.SafetyNote = "Approved read-only Redis worksheet"
 	target.Governance.PolicyNotes = []string{"Non-production, GET, HGET, TYPE and TTL within approved DB 0 scope"}
+	return a.SearchPrefixes
 }
 
 func (s *RedisWorksheet) execute(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest) (model.QueryExecuteResponse, error) {
 	started := time.Now()
 	attempt, cancel := context.WithTimeout(ctx, redisWorksheetTimeout)
 	defer cancel()
-	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "redis", StatementPreview: redisStatementPreview(req.Statement), Status: model.QueryExecutionSuccess}
+	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "redis", StatementPreview: redisStatementPreview(req.Statement), Status: model.QueryExecutionSuccess, ReservationID: identity.ReservationID}
 	if identity.Kind == model.QueryExecutionActorUser {
 		rec.ActorUserID = identity.ID
 	} else {
@@ -281,10 +285,11 @@ func redisStatementPreview(statement string) string {
 }
 
 func (s *RedisWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, error) {
-	if identity.Kind != model.QueryExecutionActorUser {
-		return nil, nil, ErrQueryNotAllowed
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return nil, nil, err
 	}
-	a, err := s.approval(target, identity.ID)
+	a, err := s.approval(target, user)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -327,7 +332,7 @@ func (s *RedisWorksheet) read(ctx context.Context, identity model.QueryExecution
 	if err != nil {
 		return nil, nil, err
 	}
-	release, ok := s.limiter.acquire(target.ResourceID, identity.ID, a.limits)
+	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
 	if !ok {
 		return nil, nil, ErrQueryRateLimited
 	}

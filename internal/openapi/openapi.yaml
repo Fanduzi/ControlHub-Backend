@@ -436,8 +436,11 @@ paths:
         Redis worksheet target. Results are deduplicated and limited to 50 key names.
         A truncated result means search stopped at a scan or result bound.
         Search writes an attributed schema audit and has no execution-history row.
+        A personally owned governed-select token searches under its owner's approval.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
       parameters:
         - name: id
           in: path
@@ -467,7 +470,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         "401":
-          description: Fresh User credential required
+          description: A fresh user session or an active personal token is required
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -487,7 +490,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         "429":
-          description: Redis worksheet rate limit reached
+          description: Redis worksheet rate limit or personal owner budget reached
           headers:
             Retry-After:
               schema: {type: integer}
@@ -504,10 +507,14 @@ paths:
       - { name: id, in: path, required: true, schema: { type: integer, format: int64, minimum: 1 } }
     get:
       operationId: getClickHousePreviewCatalog
-      summary: List approved ClickHouse preview tables for a fresh user
+      summary: List approved ClickHouse preview tables for a fresh user or a personally owned token
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
       responses:
         '200':
-          description: Tables and columns available to this user
+          description: Tables and columns available under the approval
           content:
             application/json:
               schema:
@@ -526,10 +533,18 @@ paths:
                         dailyCountColumns: {type: array, description: Raw-disclosable time columns explicitly approved for daily counts., items: {type: string}}
                         worksheet: {type: boolean, description: Table approved for developer-authored queries under the worksheet grammar.}
         '400': &chInvalid {description: Invalid request, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
-        '401': &chAuth {description: Fresh user login required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '401': {description: A fresh user session or an active personal token is required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '403': &chDenied {description: Target or disclosure policy denied access, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '404': &chMissing {description: Preview disabled or target missing, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '408': &chTimeout {description: Query timed out, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '429':
+          description: Personal owner budget reached
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '502': &chFailure {description: Backend failure, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
     post:
       operationId: previewClickHouseTable
@@ -565,7 +580,7 @@ paths:
                   columns: {type: array, items: {$ref: '#/components/schemas/QueryResultColumn'}}
                   rows: {type: array, maxItems: 20, items: {type: array, maxItems: 8, items: {nullable: true}}}
         '400': *chInvalid
-        '401': *chAuth
+        '401': {description: A fresh user session is required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '403': *chDenied
         '404': *chMissing
         '408': *chTimeout
@@ -590,8 +605,10 @@ paths:
         the verified User or Machine Principal identity, never the Machine
         Credential ID or secret. The actor is never accepted in the request
         body. The resolved DSN is never returned. An approved non-production
-        Redis worksheet accepts a fresh User and a single bounded GET, HGET,
-        TYPE or TTL command on an approved key in DB 0.
+        Redis worksheet accepts a fresh User or an active personal token and a single
+        bounded GET, HGET, TYPE or TTL command on an approved key in DB 0.
+        MongoDB, Redis and ClickHouse apply the personal token owner’s approval
+        and budget, with machine-principal evidence on each execution.
       security:
         - bearerAuth: []
         - machineCredential: []
@@ -5604,7 +5621,7 @@ components:
     PersonalTargetPage:
       type: object
       additionalProperties: false
-      description: Personal query credentials receive a bounded page of eligible non-production SQL targets. Follow nextPage explicitly; unavailable targets and connections are omitted.
+      description: Personal query credentials receive a bounded page of eligible non-production query targets. Follow nextPage explicitly; unavailable targets and connections are omitted.
       required: [items]
       properties:
         nextPage: { type: integer, minimum: 2 }
@@ -5617,7 +5634,24 @@ components:
             properties:
               resourceId: { type: integer, format: int64 }
               displayName: { type: string }
-              engine: { type: string, enum: [mysql, tidb, postgresql] }
+              engine: { type: string, enum: [mysql, tidb, postgresql, redis, mongodb, clickhouse] }
+              schemaPreview:
+                type: array
+                description: Only names the token owner's approval already grants, flattened; a child names its parent.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [kind, name]
+                  properties:
+                    kind: { type: string, enum: [redis_key, redis_hash_field, mongo_collection, mongo_field, clickhouse_table, clickhouse_column] }
+                    name: { type: string }
+                    parent: { type: string }
+              clickHouseGeneration: { type: string, pattern: '^[a-f0-9]{64}$' }
+              mongoPaging: { type: boolean }
+              redisSearchPrefixes:
+                type: array
+                description: Literal prefixes the owner may search, never a wildcard expression.
+                items: { type: string, maxLength: 128 }
               connections:
                 type: array
                 items:
@@ -7945,13 +7979,13 @@ components:
         Body of POST /query-targets/{id}/execute. The actor is never taken from
         here — it is derived from the verified User or Machine credential.
         Unknown fields are rejected by strict decoding. For an explicitly worksheet-enabled
-        local ClickHouse target, the ordinary Run route accepts a fresh user and a bounded
+        local ClickHouse target, an approved fresh user or personal token can run a bounded
         single-table SELECT with projection, typed comparisons and ranges, parenthesized AND/OR predicates,
         grouping/count, ordering and LIMIT. Optional paging reruns the statement within the smaller of
         its LIMIT, maxRows and 20 rows. Each page revalidates the caller's approval generation and policies.
         The server rechecks source-column policies and commits history/audit before delivery.
-        Approved non-production Redis targets accept a fresh User and one GET or
-        HGET of an approved key or hash field in DB 0, or one TYPE or TTL on a
+        Approved non-production Redis targets accept a fresh User or a personal token
+        and one GET or HGET of an approved key or hash field in DB 0, or one TYPE or TTL on a
         separately approved metadata key. Redis returns one bounded UTF-8 string
         or null through the same result envelope after history/audit commit;
         TYPE returns the type name in a `type` column and TTL returns canonical
@@ -7962,7 +7996,7 @@ components:
         mongoSnapshot:
           type: string
           maxLength: 256
-          description: Optional MongoDB snapshot token issued on the preceding page. Page one without a token opens a new snapshot. Other pages require the token, the same query and page size, and current approval.
+          description: Optional MongoDB snapshot token issued on the preceding page. Page one without a token opens a new snapshot. Other pages require the token, the same actor and personal credential, the same query and page size, and current approval.
         clickHouseGeneration: {type: string, pattern: '^[a-f0-9]{64}$', description: Required for ClickHouse Run and omitted for other engines.}
         statement:
           type: string

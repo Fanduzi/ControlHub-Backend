@@ -26,6 +26,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// auditCHCatalog attributes a personal token's catalog read; the human path
+// keeps its existing behavior and writes no catalog audit.
+const auditCHCatalog = "query.schema.clickhouse_catalog.read"
+
 // CHPreview uses only the single local target sealed by the maintenance controller.
 type CHPreview struct {
 	dir       string
@@ -156,17 +160,21 @@ func isApprovedNonProduction(env string) bool {
 // ApplyWorksheetActions advertises Run only for a separately approved worksheet table
 // and a bound credential. Execute always repeats these checks under its own lease.
 func (s *CHPreview) ApplyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) {
+	s.applyWorksheetActions(ctx, target, user)
+}
+
+func (s *CHPreview) applyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) chApproval {
 	if target.ConnectionContext.Engine != "clickhouse" {
-		return
+		return chApproval{}
 	}
 	lock, err := s.acquire()
 	if err != nil {
-		return
+		return chApproval{}
 	}
 	defer lock.Close()
 	a, err := s.approval(*target, user)
 	if err != nil {
-		return
+		return chApproval{}
 	}
 	target.AvailableActions.ClickHousePreview = true
 	for _, table := range a.Tables {
@@ -174,11 +182,11 @@ func (s *CHPreview) ApplyWorksheetActions(ctx context.Context, target *model.Que
 			continue
 		}
 		if _, err := s.password(ctx, *target, a); err != nil {
-			return
+			return chApproval{}
 		}
 		ca, err := os.ReadFile(filepath.Join(s.dir, "ca.pem"))
 		if err != nil {
-			return
+			return chApproval{}
 		}
 		target.ClickHouseGeneration = chGeneration(a, ca)
 		target.AvailableActions.Run = true
@@ -194,8 +202,9 @@ func (s *CHPreview) ApplyWorksheetActions(ctx context.Context, target *model.Que
 		target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 		target.Governance.SafetyNote = "Approved read-only ClickHouse worksheet"
 		target.Governance.PolicyNotes = []string{"Non-production, single-table queries only"}
-		return
+		return a
 	}
+	return chApproval{}
 }
 func chGeneration(a chApproval, ca []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(append([]byte(a.generation), ca...)))
@@ -328,13 +337,29 @@ func (s *CHPreview) catalog(ctx context.Context, conn ch.Conn, a chApproval) (ch
 	return cat, nil
 }
 
-func (s *CHPreview) Catalog(ctx context.Context, user, targetID uint64) (*CHPreviewCatalog, error) {
+func (s *CHPreview) Catalog(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64) (*CHPreviewCatalog, error) {
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	target, err := s.execution.access.findTarget(ctx, targetID)
 	if err != nil {
 		return nil, ErrQueryTargetNotFound
 	}
+	if identity.PersonalOwnerID != 0 {
+		if !eligiblePersonalTarget(target, false) {
+			return nil, ErrQueryNotAllowed
+		}
+		return readPersonalMetadata(ctx, s.execution, identity, target, auditCHCatalog, func(ctx context.Context) (*CHPreviewCatalog, error) {
+			return s.readCatalog(ctx, target, user)
+		})
+	}
+	return s.readCatalog(ctx, target, user)
+}
+
+func (s *CHPreview) readCatalog(ctx context.Context, target model.QueryTarget, user uint64) (*CHPreviewCatalog, error) {
 	var catalog *CHPreviewCatalog
 	lock, err := s.acquire()
 	if err != nil {

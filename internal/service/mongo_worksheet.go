@@ -252,7 +252,7 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	started := time.Now()
 	attempt, cancel := context.WithTimeout(ctx, mongoWorksheetTimeout)
 	defer cancel()
-	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "mongodb", StatementPreview: "MongoDB find", Status: model.QueryExecutionSuccess}
+	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "mongodb", StatementPreview: "MongoDB find", Status: model.QueryExecutionSuccess, ReservationID: identity.ReservationID}
 	if identity.Kind == model.QueryExecutionActorUser {
 		rec.ActorUserID = identity.ID
 	} else {
@@ -295,10 +295,11 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 }
 
 func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord, page *mongoResultPage) ([]model.QueryResultColumn, [][]any, bool, [][]bool, int, error) {
-	if identity.Kind != model.QueryExecutionActorUser {
-		return nil, nil, false, nil, 0, ErrQueryNotAllowed
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return nil, nil, false, nil, 0, err
 	}
-	a, err := s.approval(target, identity.ID)
+	a, err := s.approval(target, user)
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}
@@ -324,7 +325,7 @@ func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecution
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}
-	release, ok := s.limiter.acquire(target.ResourceID, identity.ID, a.limits)
+	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
 	if !ok {
 		return nil, nil, false, nil, 0, ErrQueryRateLimited
 	}

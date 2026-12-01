@@ -54,7 +54,7 @@ The projection is inclusion-only: approved fields with value `1` or `true`, plus
 
 A collection approval can list leaf paths such as `error.code`. The server projects the scalar leaf under a private alias and applies the existing byte cap and disclosure mode before returning the dotted column label. Approvals require distinct parent and leaf paths. Nested filter and sort keys still use the existing flat grammar.
 
-Enable **Read MongoDB results in snapshot pages** before Run. Use an index-provided sort ending in the approved `_id` field, for example `db.shipment_events.find({"orderNo":101},{"error.code":1}).sort({"_id":1})` with an index on `(orderNo, _id)`. The first request fixes a snapshot, and the console sends its signed continuation on subsequent pages. The token binds the actor, target, current approval, statement, row cap and page size. The server rechecks all of them before reading, and applies the same index, time, rate and total row limits to each page. The snapshot expires within 60 seconds. An expired or unavailable snapshot produces `page_out_of_range` and the operator can Run again for a new snapshot. Changing the page size starts a fresh snapshot. Each page comes from a bounded new Find and receives its own execution and audit evidence.
+Enable **Read MongoDB results in snapshot pages** before Run. Use an index-provided sort ending in the approved `_id` field, for example `db.shipment_events.find({"orderNo":101},{"error.code":1}).sort({"_id":1})` with an index on `(orderNo, _id)`. The first request fixes a snapshot, and the console sends its signed continuation on subsequent pages. The token binds the actor kind and ID, authenticated personal credential when applicable, target, current approval, statement, row cap and page size. The server rechecks all of them before reading, and applies the same index, time, rate and total row limits to each page. The snapshot expires within 60 seconds. An expired or unavailable snapshot produces `page_out_of_range` and the operator can Run again for a new snapshot. Changing the page size starts a fresh snapshot. Each page comes from a bounded new Find and receives its own execution and audit evidence.
 
 ## Index gate
 
@@ -79,7 +79,7 @@ Every admitted Run opens a fresh TLS connection and authentication exchange, so 
 | Field | Bound | Default | Range |
 | --- | --- | --- | --- |
 | `maxConcurrentRuns` | in-flight Runs on the target | 4 | 1–16 |
-| `maxConcurrentRunsPerUser` | in-flight Runs per (target, user) | 1 | 1–4 |
+| `maxConcurrentRunsPerUser` | in-flight Runs per (target, user); a personal token counts as its owner | 1 | 1–4 |
 | `runsPerSecond` | token-bucket Runs per second on the target | 10 | 1–50 |
 | `runsPerMinutePerUser` | token-bucket Runs per minute per (target, user) | 30 | 1–600 |
 

@@ -77,7 +77,7 @@ Every admitted Redis Run opens a fresh TLS connection and `AUTH` exchange, so Ru
 | Field | Bound | Default | Range |
 | --- | --- | --- | --- |
 | `maxConcurrentRuns` | in-flight Runs on the target | 4 | 1–16 |
-| `maxConcurrentRunsPerUser` | in-flight Runs per (target, user) | 1 | 1–4 |
+| `maxConcurrentRunsPerUser` | in-flight Runs per (target, user); a personal token counts as its owner | 1 | 1–4 |
 | `runsPerSecond` | token-bucket Runs per second on the target | 10 | 1–50 |
 | `runsPerMinutePerUser` | token-bucket Runs per minute per (target, user) | 30 | 1–600 |
 

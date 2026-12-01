@@ -30,15 +30,24 @@ type RedisKeySearchResult struct {
 
 // SearchKeys is an audited metadata read. Value reads still use the ordinary
 // execution path, with independent key and field approval.
-func (s *RedisWorksheet) SearchKeys(ctx context.Context, actorID, targetID uint64, pattern string) (RedisKeySearchResult, error) {
+func (s *RedisWorksheet) SearchKeys(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, pattern string) (RedisKeySearchResult, error) {
 	var empty RedisKeySearchResult
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return empty, err
+	}
 	attempt, cancel := context.WithTimeout(ctx, redisWorksheetTimeout)
 	defer cancel()
 	target, err := s.execution.findTarget(attempt, targetID)
 	if err != nil {
 		return empty, err
 	}
-	result, err := s.searchKeys(attempt, actorID, target, pattern)
+	if identity.PersonalOwnerID != 0 {
+		return readPersonalMetadata(attempt, s.execution, identity, target, auditRedisKeySearch, func(ctx context.Context) (RedisKeySearchResult, error) {
+			return s.searchKeys(ctx, user, target, pattern)
+		})
+	}
+	result, err := s.searchKeys(attempt, user, target, pattern)
 	if attempt.Err() != nil {
 		err = attempt.Err()
 	}
@@ -51,7 +60,7 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, actorID, targetID uint6
 	}
 	evidenceCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
 	defer finish()
-	if auditErr := s.execution.executions.InsertAuditEvent(evidenceCtx, actorID, targetID, auditRedisKeySearch, outcome); auditErr != nil {
+	if err := s.execution.executions.InsertAuditEvent(evidenceCtx, identity.ID, targetID, auditRedisKeySearch, outcome); err != nil {
 		return empty, ErrQueryBackendFailure
 	}
 	if err != nil {
@@ -60,9 +69,9 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, actorID, targetID uint6
 	return result, nil
 }
 
-func (s *RedisWorksheet) searchKeys(ctx context.Context, actorID uint64, target model.QueryTarget, pattern string) (RedisKeySearchResult, error) {
+func (s *RedisWorksheet) searchKeys(ctx context.Context, user uint64, target model.QueryTarget, pattern string) (RedisKeySearchResult, error) {
 	var empty RedisKeySearchResult
-	a, err := s.approval(target, actorID)
+	a, err := s.approval(target, user)
 	if err != nil {
 		return empty, err
 	}
@@ -77,7 +86,7 @@ func (s *RedisWorksheet) searchKeys(ctx context.Context, actorID uint64, target 
 	if err != nil {
 		return empty, err
 	}
-	release, ok := s.limiter.acquire(target.ResourceID, actorID, a.limits)
+	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
 	if !ok {
 		return empty, ErrQueryRateLimited
 	}

@@ -12,9 +12,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
-	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -25,10 +25,14 @@ type listInput struct {
 	Page   int    `json:"page,omitempty" jsonschema:"One-based page number; defaults to 1"`
 }
 type queryInput struct {
-	TargetID  uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
-	Statement string `json:"statement" jsonschema:"One read-only SQL statement"`
-	Database  string `json:"database,omitempty" jsonschema:"For PostgreSQL, select a database from list_targets"`
-	MaxRows   int    `json:"maxRows,omitempty" jsonschema:"Overall row cap, default 20, maximum 500; upstream limits still apply"`
+	TargetID             uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
+	Statement            string `json:"statement" jsonschema:"One governed read in the target engine's query language"`
+	Database             string `json:"database,omitempty" jsonschema:"For PostgreSQL, select a database from list_targets"`
+	MaxRows              int    `json:"maxRows,omitempty" jsonschema:"Overall row cap, default 20, maximum 500; upstream limits still apply"`
+	Page                 int    `json:"page,omitempty" jsonschema:"MongoDB or ClickHouse page, starting at 1; specify pageSize"`
+	PageSize             int    `json:"pageSize,omitempty" jsonschema:"MongoDB or ClickHouse rows per page"`
+	MongoSnapshot        string `json:"mongoSnapshot,omitempty" jsonschema:"MongoDB snapshot from the preceding page of the same query"`
+	ClickHouseGeneration string `json:"clickHouseGeneration,omitempty" jsonschema:"ClickHouse generation returned by list_targets"`
 }
 
 // errOutcomeUnconfirmed marks an Execute whose fate the gateway never stated.
@@ -38,6 +42,8 @@ var errOutcomeUnconfirmed = errors.New("query outcome unconfirmed; no retry was 
 
 // Only bounded error identifiers are displayed to clients.
 var controlledCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,63}$`)
+
+var generationPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 func controlledHTTPError(status int, reader io.Reader) error {
 	var e struct {
@@ -129,11 +135,41 @@ func (u *upstream) targets(ctx context.Context, page int, id uint64, search stri
 		return model.PersonalTargetPage{}, errors.New("invalid personal target page")
 	}
 	for _, item := range out.Items {
-		if item.ResourceID == 0 || strings.TrimSpace(item.DisplayName) == "" || (item.Engine != "mysql" && item.Engine != "tidb" && item.Engine != "postgresql") {
+		if !validPersonalTarget(item) {
 			return model.PersonalTargetPage{}, errors.New("invalid personal target")
+		}
+		for _, name := range item.SchemaPreview {
+			if name.Name == "" || name.Kind == "" || strings.Contains(name.Name, u.token) || strings.Contains(name.Parent, u.token) {
+				return model.PersonalTargetPage{}, errors.New("invalid personal schema preview")
+			}
+		}
+		if item.ClickHouseGeneration != "" && !generationPattern.MatchString(item.ClickHouseGeneration) {
+			return model.PersonalTargetPage{}, errors.New("invalid generation")
 		}
 	}
 	return out, nil
+}
+
+// validPersonalTarget checks the per-engine fields before forwarding discovery.
+func validPersonalTarget(target model.PersonalQueryTarget) bool {
+	if target.ResourceID == 0 || strings.TrimSpace(target.DisplayName) == "" {
+		return false
+	}
+	if (target.ClickHouseGeneration != "") != (target.Engine == "clickhouse") || (target.MongoPaging && target.Engine != "mongodb") || (len(target.RedisSearchPrefixes) != 0 && target.Engine != "redis") {
+		return false
+	}
+	if target.Engine != "postgresql" && len(target.Connections) != 0 {
+		return false
+	}
+	switch target.Engine {
+	case "mysql", "tidb", "postgresql":
+		return len(target.SchemaPreview) == 0
+	case "redis":
+		return len(target.SchemaPreview) > 0 || len(target.RedisSearchPrefixes) > 0
+	case "mongodb", "clickhouse":
+		return len(target.SchemaPreview) > 0
+	}
+	return false
 }
 
 func (u *upstream) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, model.PersonalTargetPage, error) {
@@ -152,11 +188,12 @@ type wirePagination struct {
 }
 
 type queryPage struct {
-	ExecutionID uint64              `json:"executionId"`
-	Columns     []string            `json:"columns"`
-	Rows        [][]json.RawMessage `json:"rows"`
-	Truncated   bool                `json:"truncated"`
-	Pagination  *wirePagination     `json:"pagination,omitempty"`
+	ExecutionID   uint64              `json:"executionId"`
+	Columns       []string            `json:"columns"`
+	Rows          [][]json.RawMessage `json:"rows"`
+	Truncated     bool                `json:"truncated"`
+	Pagination    *wirePagination     `json:"pagination,omitempty"`
+	MongoSnapshot string              `json:"mongoSnapshot,omitempty"`
 }
 
 type wireResult struct {
@@ -173,7 +210,11 @@ type wireResult struct {
 		Database string `json:"database"`
 		Schema   string `json:"schema"`
 	} `json:"context"`
-	Pagination *wirePagination `json:"pagination"`
+	DurationMS    int64           `json:"durationMs"`
+	LimitApplied  int             `json:"limitApplied"`
+	ExecutedAt    time.Time       `json:"executedAt"`
+	Pagination    *wirePagination `json:"pagination"`
+	MongoSnapshot string          `json:"mongoSnapshot"`
 }
 
 func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in queryInput) (*mcp.CallToolResult, any, error) {
@@ -184,8 +225,8 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 		return nil, nil, errors.New("choose a listed target and a row cap between 1 and 500")
 	}
 	req := model.QueryExecuteRequest{Statement: in.Statement, MaxRows: in.MaxRows, Capabilities: []string{"cellTruncated"}}
-	if req.ValidateShape() != nil || strings.Contains(in.Statement, u.token) {
-		return nil, nil, errors.New("invalid SQL request")
+	if req.ValidateShape() != nil || strings.Contains(in.Statement, u.token) || strings.Contains(in.MongoSnapshot, u.token) || strings.Contains(in.Database, u.token) || strings.Contains(in.ClickHouseGeneration, u.token) {
+		return nil, nil, errors.New("invalid query request")
 	}
 	page, err := u.targets(ctx, 1, in.TargetID, "")
 	if err != nil {
@@ -195,42 +236,24 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 		return nil, nil, errors.New("target unavailable")
 	}
 	target := page.Items[0]
-	if target.Engine == "postgresql" {
-		for _, c := range target.Connections {
-			if in.Database != "" && c.Database == in.Database && c.DefaultSchema != "" {
-				req.Database, req.Schema = c.Database, c.DefaultSchema
-				break
-			}
-		}
-		if req.Database == "" {
-			return nil, nil, errors.New("select an available PostgreSQL database")
-		}
-	} else if in.Database != "" {
-		return nil, nil, errors.New("database selection is for PostgreSQL only")
-	}
-	// Each invocation is one attempt. Never retry a POST after an uncertain outcome.
-	key, err := uuid.NewRandom()
-	if err != nil {
-		return nil, nil, errors.New("could not identify the query attempt")
-	}
-	req.ClientExecutionID = key.String()
-	var res wireResult
-	if err := u.request(ctx, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", in.TargetID), req, &res, false); err != nil {
+	if err := bindToolQuery(&req, in, target); err != nil {
 		return nil, nil, err
 	}
-	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > in.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
+	var res wireResult
+	strict := target.Engine == "redis" || target.Engine == "mongodb" || target.Engine == "clickhouse"
+	if err := u.request(ctx, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", in.TargetID), req, &res, strict); err != nil {
+		return nil, nil, err
+	}
+	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > req.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
 		return nil, nil, errors.New("query result unavailable")
 	}
 	if target.Engine == "postgresql" && (res.Context == nil || res.Context.Database != req.Database || res.Context.Schema != req.Schema) {
 		return nil, nil, errors.New("query connection mismatch")
 	}
+	if (target.Engine == "redis" && (len(res.Rows) != 1 || len(res.Columns) != 1 || *res.Truncated)) || !validToolPage(req, target.Engine, res) {
+		return nil, nil, errors.New("incomplete query result")
+	}
 	pagination := res.Pagination
-	if target.Engine == "postgresql" && pagination == nil {
-		return nil, nil, errors.New("incomplete query result")
-	}
-	if pagination != nil && (pagination.Page != 1 || pagination.PageSize < 1 || pagination.HasPreviousPage == nil || *pagination.HasPreviousPage || pagination.HasNextPage == nil) {
-		return nil, nil, errors.New("incomplete query result")
-	}
 	names := make([]string, 0, len(res.Columns))
 	for _, c := range res.Columns {
 		if c.Name == "" || !c.CopyAllowed || c.DisplayMode != model.ResultDisclosureRawCopyAllowed {
@@ -252,7 +275,7 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 	// row budget did not truncate it, so truncated never understates.
 	truncated := *res.Truncated || (pagination != nil && *pagination.HasNextPage)
 	// Keep JSON number lexemes intact, including UInt64 values larger than 2^53.
-	data, err := json.Marshal(queryPage{res.ExecutionID, names, res.Rows, truncated, pagination})
+	data, err := json.Marshal(queryPage{res.ExecutionID, names, res.Rows, truncated, pagination, res.MongoSnapshot})
 	if err != nil {
 		return nil, nil, errors.New("query result unavailable")
 	}

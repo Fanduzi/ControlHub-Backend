@@ -178,7 +178,7 @@ func TestPersonalMCPAcceptance(t *testing.T) {
 			names = append(names, tool.Name)
 		}
 		sort.Strings(names)
-		if fmt.Sprint(names) != "[describe_table list_targets run_readonly_query]" {
+		if fmt.Sprint(names) != "[describe_table list_targets run_readonly_query search_redis_keys]" {
 			t.Fatal("unexpected tool set")
 		}
 		var page model.PersonalTargetPage

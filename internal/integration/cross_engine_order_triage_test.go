@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -61,94 +62,7 @@ func TestCrossEngineOrderTriageHTTP(t *testing.T) {
 	mustExec(t, db, "CREATE TABLE IF NOT EXISTS query_e2e.triage_archive (order_id BIGINT PRIMARY KEY)")
 	mustExec(t, db, "INSERT IGNORE INTO query_e2e.triage_archive VALUES (102)")
 
-	resources := mysql.NewResourceRepository(db)
-	createTarget := func(engine, name, address string) uint64 {
-		t.Helper()
-		target, err := resources.CreateResource(ctx, model.ResourceCreateInput{ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: engine, Name: name, DisplayName: name, EnvironmentID: envID, OwnerID: ownerDBA, LifecycleStatus: model.LifecycleStatusRunning, HealthStatus: model.HealthStatusHealthy, Origin: model.ResourceOriginManual, Labels: map[string]string{}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		host, portString, err := net.SplitHostPort(address)
-		if err != nil {
-			t.Fatal(err)
-		}
-		port, err := strconv.Atoi(portString)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := resources.UpsertDatabaseInstanceProfile(ctx, target.ID, engine, "fixture", host, port, "primary"); err != nil {
-			t.Fatal(err)
-		}
-		return target.ID
-	}
-	manifest := func(kind string, id uint64, address, ref, ca string, options map[string]any) string {
-		t.Helper()
-		payload := map[string]any{"targetId": id, "environment": "Development", "address": address, "user": "reader", "credentialRef": ref, "caPem": ca, "users": []uint64{editor}}
-		for k, v := range options {
-			payload[k] = v
-		}
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(t.TempDir(), kind+".json")
-		if err := os.WriteFile(path, encoded, 0600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-
-	redisAddr, redisAdminSecret, redisReaderSecret, redisCA, redisTLS := startRedisFixture(t)
-	seedCtx, stopSeed := context.WithTimeout(ctx, 10*time.Second)
-	defer stopSeed()
-	redis, err := dialRedisFixture(seedCtx, redisAddr, "fixture", redisAdminSecret, redisTLS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer redis.Close()
-	for _, args := range [][]string{{"ACL", "SETUSER", "reader", "+scan"}, {"SET", "demo:order:retry:101", "retrying"}, {"SET", "demo:private:101", "protected"}} {
-		if err := redis.expect("+OK", args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	redisID := createTarget("redis", "Fixture Order Retry", redisAddr)
-	seedCredentialRow(t, db, redisID, "redis", "M3_ORDER_REDIS", true, string(model.QueryEnvPolicyNonProdOnly))
-	redisDSN := url.URL{Scheme: "rediss", Host: redisAddr, User: url.UserPassword("reader", redisReaderSecret), Path: "/0"}
-	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_M3_ORDER_REDIS", redisDSN.String())
-	redisManifest := manifest("redis", redisID, redisAddr, "M3_ORDER_REDIS", redisCA, map[string]any{"keys": map[string]string{"demo:order:retry:101": "raw_copy_allowed"}, "searchPrefixes": []string{"demo:order:retry:"}})
-
-	mongoAddr, mongoRootSecret, mongoCA, mongoTLS := startMongoWorksheetFixture(t)
-	mongoClient := mongoFixtureClient(t, mongoAddr, "root", mongoRootSecret, "admin", mongoTLS)
-	eventsDB := mongoClient.Database("order_triage")
-	events := eventsDB.Collection("shipment_events")
-	mongoSecret := mongoRandomSecret(t, 12)
-	role := bson.D{{Key: "role", Value: "shipmentReader"}, {Key: "db", Value: "order_triage"}}
-	privilege := bson.D{{Key: "resource", Value: bson.D{{Key: "db", Value: "order_triage"}, {Key: "collection", Value: "shipment_events"}}}, {Key: "actions", Value: bson.A{"find"}}}
-	if err := eventsDB.RunCommand(ctx, bson.D{{Key: "createRole", Value: "shipmentReader"}, {Key: "privileges", Value: bson.A{privilege}}, {Key: "roles", Value: bson.A{}}}).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := eventsDB.RunCommand(ctx, bson.D{{Key: "createUser", Value: "reader"}, {Key: "pwd", Value: mongoSecret}, {Key: "roles", Value: bson.A{role}}}).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "orderNo", Value: 1}, {Key: "_id", Value: 1}}}); err != nil {
-		t.Fatal(err)
-	}
-	var docs []any
-	for i := 1; i <= 12; i++ {
-		code := "retrying"
-		if i == 11 {
-			code = "carrier_timeout"
-		}
-		docs = append(docs, bson.M{"_id": i, "orderNo": 101, "error": bson.M{"code": code, "private": "protected"}})
-	}
-	if _, err := events.InsertMany(ctx, docs); err != nil {
-		t.Fatal(err)
-	}
-	mongoID := createTarget("mongodb", "Fixture Shipment Events", mongoAddr)
-	seedCredentialRow(t, db, mongoID, "mongodb", "M3_ORDER_MONGO", true, string(model.QueryEnvPolicyNonProdOnly))
-	mongoDSN := url.URL{Scheme: "mongodb", Host: mongoAddr, User: url.UserPassword("reader", mongoSecret), Path: "/order_triage"}
-	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_M3_ORDER_MONGO", mongoDSN.String())
-	mongoManifest := manifest("mongo", mongoID, mongoAddr, "M3_ORDER_MONGO", mongoCA, map[string]any{"database": "order_triage", "collections": map[string]map[string]string{"shipment_events": {"_id": "raw_copy_allowed", "orderNo": "raw_copy_allowed", "error.code": "raw_copy_allowed"}}})
+	redisID, mongoID, redisManifest, mongoManifest := setupOrderTriageStores(t, db, envID, editor)
 
 	deps, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, PGHTTPEntries: true, RedisWorksheetPath: redisManifest, MongoWorksheetPath: mongoManifest})
 	handler := api.NewRouter(deps)
@@ -214,4 +128,99 @@ func TestCrossEngineOrderTriageHTTP(t *testing.T) {
 	mustPGError(t, doBearer(t, handler, http.MethodGet, fmt.Sprintf("/query-targets/%d/redis/keys?pattern=demo%%3Aorder%%3Aretry%%3A%%2A", redisID), otherToken), 403, "query_not_allowed")
 	mustPGError(t, doBearerWithBody(t, handler, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", mongoID), otherToken, `{"statement":"db.shipment_events.find({\"orderNo\":101})"}`), 403, "query_not_allowed")
 	t.Log("PASS order 101 triage: SQL → Redis → MongoDB, associated audits and controlled access refusals")
+}
+
+func setupOrderTriageStores(t *testing.T, db *sql.DB, envID, editor uint64) (redisID, mongoID uint64, redisManifest, mongoManifest string) {
+	t.Helper()
+	ctx := t.Context()
+	resources := mysql.NewResourceRepository(db)
+	createTarget := func(engine, name, address string) uint64 {
+		t.Helper()
+		target, err := resources.CreateResource(ctx, model.ResourceCreateInput{ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: engine, Name: strings.ToLower(t.Name()) + "-" + engine, DisplayName: name, EnvironmentID: envID, OwnerID: ownerDBA, LifecycleStatus: model.LifecycleStatusRunning, HealthStatus: model.HealthStatusHealthy, Origin: model.ResourceOriginManual, Labels: map[string]string{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, portString, err := net.SplitHostPort(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, err := strconv.Atoi(portString)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resources.UpsertDatabaseInstanceProfile(ctx, target.ID, engine, "fixture", host, port, "primary"); err != nil {
+			t.Fatal(err)
+		}
+		return target.ID
+	}
+	manifest := func(kind string, id uint64, address, ref, ca string, options map[string]any) string {
+		t.Helper()
+		payload := map[string]any{"targetId": id, "environment": "Development", "address": address, "user": "reader", "credentialRef": ref, "caPem": ca, "users": []uint64{editor}}
+		for k, v := range options {
+			payload[k] = v
+		}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), kind+".json")
+		if err := os.WriteFile(path, encoded, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	redisAddr, redisAdminSecret, redisReaderSecret, redisCA, redisTLS := startRedisFixture(t)
+	seedCtx, stopSeed := context.WithTimeout(ctx, 10*time.Second)
+	defer stopSeed()
+	redis, err := dialRedisFixture(seedCtx, redisAddr, "fixture", redisAdminSecret, redisTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer redis.Close()
+	for _, args := range [][]string{{"ACL", "SETUSER", "reader", "+scan"}, {"SET", "demo:order:retry:101", "retrying"}, {"SET", "demo:private:101", "protected"}} {
+		if err := redis.expect("+OK", args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	redisID = createTarget("redis", "Fixture Order Retry", redisAddr)
+	seedCredentialRow(t, db, redisID, "redis", "M3_ORDER_REDIS", true, string(model.QueryEnvPolicyNonProdOnly))
+	redisDSN := url.URL{Scheme: "rediss", Host: redisAddr, User: url.UserPassword("reader", redisReaderSecret), Path: "/0"}
+	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_M3_ORDER_REDIS", redisDSN.String())
+	redisManifest = manifest("redis", redisID, redisAddr, "M3_ORDER_REDIS", redisCA, map[string]any{"keys": map[string]string{"demo:order:retry:101": "raw_copy_allowed"}, "searchPrefixes": []string{"demo:order:retry:"}})
+
+	mongoAddr, mongoRootSecret, mongoCA, mongoTLS := startMongoWorksheetFixture(t)
+	mongoClient := mongoFixtureClient(t, mongoAddr, "root", mongoRootSecret, "admin", mongoTLS)
+	eventsDB := mongoClient.Database("order_triage")
+	events := eventsDB.Collection("shipment_events")
+	mongoSecret := mongoRandomSecret(t, 12)
+	role := bson.D{{Key: "role", Value: "shipmentReader"}, {Key: "db", Value: "order_triage"}}
+	privilege := bson.D{{Key: "resource", Value: bson.D{{Key: "db", Value: "order_triage"}, {Key: "collection", Value: "shipment_events"}}}, {Key: "actions", Value: bson.A{"find"}}}
+	if err := eventsDB.RunCommand(ctx, bson.D{{Key: "createRole", Value: "shipmentReader"}, {Key: "privileges", Value: bson.A{privilege}}, {Key: "roles", Value: bson.A{}}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := eventsDB.RunCommand(ctx, bson.D{{Key: "createUser", Value: "reader"}, {Key: "pwd", Value: mongoSecret}, {Key: "roles", Value: bson.A{role}}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := events.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "orderNo", Value: 1}, {Key: "_id", Value: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	var docs []any
+	for i := 1; i <= 12; i++ {
+		code := "retrying"
+		if i == 11 {
+			code = "carrier_timeout"
+		}
+		docs = append(docs, bson.M{"_id": i, "orderNo": 101, "error": bson.M{"code": code, "private": "protected"}})
+	}
+	if _, err := events.InsertMany(ctx, docs); err != nil {
+		t.Fatal(err)
+	}
+	mongoID = createTarget("mongodb", "Fixture Shipment Events", mongoAddr)
+	seedCredentialRow(t, db, mongoID, "mongodb", "M3_ORDER_MONGO", true, string(model.QueryEnvPolicyNonProdOnly))
+	mongoDSN := url.URL{Scheme: "mongodb", Host: mongoAddr, User: url.UserPassword("reader", mongoSecret), Path: "/order_triage"}
+	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_M3_ORDER_MONGO", mongoDSN.String())
+	mongoManifest = manifest("mongo", mongoID, mongoAddr, "M3_ORDER_MONGO", mongoCA, map[string]any{"database": "order_triage", "collections": map[string]map[string]string{"shipment_events": {"_id": "raw_copy_allowed", "orderNo": "raw_copy_allowed", "error.code": "raw_copy_allowed"}}})
+
+	return redisID, mongoID, redisManifest, mongoManifest
 }

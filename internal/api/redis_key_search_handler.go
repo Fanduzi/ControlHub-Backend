@@ -10,7 +10,7 @@ import (
 
 func handleSearchRedisKeys(svc *service.RedisWorksheet) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actorID, ok := actorUserIDFromContext(r.Context())
+		identity, ok := queryExecutionIdentityFromContext(r.Context())
 		if !ok || svc == nil {
 			writeQueryExecutionError(w, service.ErrQueryNotAllowed)
 			return
@@ -25,7 +25,7 @@ func handleSearchRedisKeys(svc *service.RedisWorksheet) http.HandlerFunc {
 			writeQueryExecutionError(w, service.ErrQueryValidationFailed)
 			return
 		}
-		result, err := svc.SearchKeys(r.Context(), actorID, targetID, patterns[0])
+		result, err := svc.SearchKeys(r.Context(), identity, targetID, patterns[0])
 		if err != nil {
 			writeQueryExecutionError(w, err)
 			return
