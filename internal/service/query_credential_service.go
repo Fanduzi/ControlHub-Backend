@@ -9,6 +9,8 @@ import (
 	"net"
 	"strconv"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/fan/controlhub/internal/model"
 )
 
@@ -43,6 +45,7 @@ type QueryCredentialMetadataStore interface {
 	GetCredential(ctx context.Context, resourceID uint64, databaseName string) (model.QueryCredentialMetadata, error)
 	UpsertCredentialMetadataWithAudit(ctx context.Context, meta model.QueryCredentialMetadata, actorUserID uint64, eventType, result string) error
 	DeleteCredentialMetadataWithAudit(ctx context.Context, resourceID uint64, databaseName string, actorUserID uint64, eventType, result string) error
+	InsertAuditEvent(ctx context.Context, actorUserID, targetID uint64, eventType, result string) error
 }
 
 // query credential audit event types and the success result vocabulary.
@@ -68,61 +71,62 @@ func InspectCredentialRuntime(ctx context.Context, resolver QueryCredentialResol
 }
 
 func inspectCredentialRuntime(ctx context.Context, resolver QueryCredentialResolver, target model.QueryTarget, cred *model.QueryCredentialMetadata, managedNonProduction bool) model.QueryCredentialRuntimeStatus {
+	return resolveCredentialBinding(ctx, resolver, target, cred, managedNonProduction).status
+}
+
+// Bound connection material is internal to the service. The status projection
+// deliberately discards it, and only an explicit Test Connection may dial it.
+type credentialBinding struct {
+	status model.QueryCredentialRuntimeStatus
+	dsn    string
+	pg     *pgx.ConnConfig
+	err    error
+}
+
+func resolveCredentialBinding(ctx context.Context, resolver QueryCredentialResolver, target model.QueryTarget, cred *model.QueryCredentialMetadata, managedNonProduction bool) credentialBinding {
 	engine := target.ConnectionContext.Engine
 	if !isCredentialManagedEngine(engine) && !managedNonProduction {
-		return model.QueryCredentialRuntimeUnsupportedTarget
+		return credentialBinding{status: model.QueryCredentialRuntimeUnsupportedTarget}
 	}
 	if target.ConnectionContext.Host == "" || target.ConnectionContext.Port == 0 {
-		return model.QueryCredentialRuntimeIncompleteConnection
+		return credentialBinding{status: model.QueryCredentialRuntimeIncompleteConnection}
 	}
 	if cred == nil {
-		return model.QueryCredentialRuntimeMissingMetadata
+		return credentialBinding{status: model.QueryCredentialRuntimeMissingMetadata}
 	}
-	if err := model.ValidateCredentialRef(cred.CredentialRef); err != nil {
-		return model.QueryCredentialRuntimeInvalidRef
-	}
-	// Row-shape contract (G1): a PostgreSQL connection row must carry a
-	// non-empty database_name/default_schema; any other engine's row must
-	// carry neither. A malformed row is treated as corrupt — fail closed.
-	if err := cred.ValidateConnectionIdentity(); err != nil {
-		return model.QueryCredentialRuntimeInvalidRef
+	if model.ValidateCredentialRef(cred.CredentialRef) != nil || cred.ValidateConnectionIdentity() != nil {
+		return credentialBinding{status: model.QueryCredentialRuntimeInvalidRef}
 	}
 	if !cred.Enabled {
-		return model.QueryCredentialRuntimeDisabled
+		return credentialBinding{status: model.QueryCredentialRuntimeDisabled}
 	}
 	if managedNonProduction && (!isApprovedNonProduction(target.ConnectionContext.Environment) || cred.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly) {
-		return model.QueryCredentialRuntimePolicyBlocked
+		return credentialBinding{status: model.QueryCredentialRuntimePolicyBlocked}
 	}
 	if !credentialAllowsExecution(*cred, engine, target.ConnectionContext.Environment) {
-		return model.QueryCredentialRuntimePolicyBlocked
+		return credentialBinding{status: model.QueryCredentialRuntimePolicyBlocked}
 	}
 	dsn, err := resolver.Resolve(ctx, cred.CredentialRef)
 	if err != nil || dsn == "" {
-		return model.QueryCredentialRuntimeSecretMissing
+		return credentialBinding{status: model.QueryCredentialRuntimeSecretMissing}
 	}
+	var pg *pgx.ConnConfig
 	switch {
 	case engine == "clickhouse":
-		if _, err := chCredentialURL(dsn, net.JoinHostPort(target.ConnectionContext.Host, strconv.Itoa(target.ConnectionContext.Port))); err != nil {
-			return model.QueryCredentialRuntimeBindingMismatch
-		}
+		_, err = chCredentialURL(dsn, net.JoinHostPort(target.ConnectionContext.Host, strconv.Itoa(target.ConnectionContext.Port)))
 	case engine == "redis":
-		if _, err := redisCredentialURL(dsn, net.JoinHostPort(target.ConnectionContext.Host, strconv.Itoa(target.ConnectionContext.Port))); err != nil {
-			return model.QueryCredentialRuntimeBindingMismatch
-		}
+		_, err = redisCredentialURL(dsn, net.JoinHostPort(target.ConnectionContext.Host, strconv.Itoa(target.ConnectionContext.Port)))
 	case engine == "mongodb":
-		if _, err := mongoCredentialURL(dsn, net.JoinHostPort(target.ConnectionContext.Host, strconv.Itoa(target.ConnectionContext.Port)), cred.DatabaseName); err != nil {
-			return model.QueryCredentialRuntimeBindingMismatch
-		}
+		_, err = mongoCredentialURL(dsn, net.JoinHostPort(target.ConnectionContext.Host, strconv.Itoa(target.ConnectionContext.Port)), cred.DatabaseName)
 	case isPGEngine(engine):
-		if _, err := validatePGDSNBindingForTarget(dsn, target, cred.DatabaseName); err != nil {
-			return model.QueryCredentialRuntimeBindingMismatch
-		}
+		pg, err = validatePGDSNBindingForTarget(dsn, target, cred.DatabaseName)
 	default:
-		if err := validateDSNBinding(dsn, target); err != nil {
-			return model.QueryCredentialRuntimeBindingMismatch
-		}
+		err = validateDSNBinding(dsn, target)
 	}
-	return model.QueryCredentialRuntimeSecretResolved
+	if err != nil {
+		return credentialBinding{status: model.QueryCredentialRuntimeBindingMismatch, err: err}
+	}
+	return credentialBinding{status: model.QueryCredentialRuntimeSecretResolved, dsn: dsn, pg: pg}
 }
 
 // QueryCredentialService manages credential metadata for query target

@@ -229,6 +229,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Get("/query-targets/{id}/credential", handleGetQueryCredential(deps.QueryCredentialService))
 			r.Group(func(r chi.Router) {
 				r.Use(requireAdminActor(emitter))
+				r.Post("/query-targets/{id}/credential/test", handleTestQueryConnection(deps.QueryCredentialService))
 				r.Put("/query-targets/{id}/credential", handlePutQueryCredential(deps.QueryCredentialService))
 				r.Delete("/query-targets/{id}/credential", handleDeleteQueryCredential(deps.QueryCredentialService))
 			})

@@ -50,6 +50,14 @@ func newFakeCredentialStore() *fakeCredentialStore {
 	return &fakeCredentialStore{metadata: map[credentialStoreKey]model.QueryCredentialMetadata{}}
 }
 
+func (f *fakeCredentialStore) InsertAuditEvent(_ context.Context, actor, target uint64, event, result string) error {
+	if f.auditErr != nil {
+		return f.auditErr
+	}
+	f.audits = append(f.audits, credentialAuditCall{actor, target, event, result})
+	return nil
+}
+
 func (f *fakeCredentialStore) GetCredential(_ context.Context, rid uint64, databaseName string) (model.QueryCredentialMetadata, error) {
 	m, ok := f.metadata[credentialStoreKey{rid, databaseName}]
 	if f.getErr != nil {

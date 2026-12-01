@@ -33,6 +33,10 @@ type stubQueryCredential struct {
 	getCalled    bool
 }
 
+func (s *stubQueryCredential) TestConnection(_ context.Context, _ service.AuthenticatedUser, _ uint64, _ string) (model.QueryConnectionTestResult, error) {
+	return model.QueryConnectionTestResult{Status: "missing_metadata"}, nil
+}
+
 func (s *stubQueryCredential) GetStatus(_ context.Context, _ uint64, databaseName string) (model.QueryCredentialStatusResponse, error) {
 	s.getCalled = true
 	s.gotDatabase = databaseName
