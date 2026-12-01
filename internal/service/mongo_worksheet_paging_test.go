@@ -57,7 +57,32 @@ func TestMongoSnapshotActorKind(t *testing.T) {
 	if _, err := s.preparePage(machine, target, req, changed, query, 20); !errors.Is(err, ErrQueryValidationFailed) {
 		t.Fatalf("changed approval resumed an old snapshot: %v", err)
 	}
-	req.MongoSnapshot = s.signSnapshot(snap, first.Binding)
+	for _, change := range []struct {
+		name  string
+		apply func(*model.QueryExecutionIdentity, *model.QueryExecuteRequest, *int)
+	}{
+		{"actor kind", func(id *model.QueryExecutionIdentity, _ *model.QueryExecuteRequest, _ *int) {
+			id.Kind = model.QueryExecutionActorUser
+		}},
+		{"actor ID", func(id *model.QueryExecutionIdentity, _ *model.QueryExecuteRequest, _ *int) { id.ID++ }},
+		{"statement", func(_ *model.QueryExecutionIdentity, request *model.QueryExecuteRequest, _ *int) {
+			request.Statement += " "
+		}},
+		{"page size", func(_ *model.QueryExecutionIdentity, request *model.QueryExecuteRequest, _ *int) {
+			request.Pagination.PageSize = 10
+		}},
+		{"row cap", func(_ *model.QueryExecutionIdentity, _ *model.QueryExecuteRequest, cap *int) { *cap = 21 }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			actor, request, cap := machine, req, 20
+			pageCopy := *page
+			request.Pagination = &pageCopy
+			change.apply(&actor, &request, &cap)
+			if _, err := s.preparePage(actor, target, request, approval, query, cap); !errors.Is(err, ErrQueryValidationFailed) {
+				t.Fatalf("changed %s accepted the snapshot: %v", change.name, err)
+			}
+		})
+	}
 	page.Page = 5
 	if _, err := s.preparePage(machine, target, req, approval, query, 20); !errors.Is(err, ErrQueryPageOutOfRange) {
 		t.Fatalf("out-of-window page resumed a snapshot: %v", err)
