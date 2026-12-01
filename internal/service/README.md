@@ -34,7 +34,7 @@ Business logic layer with interface-based repository dependencies. Each service 
 | health_status_service.go | Health status dictionary listing |
 | query_connection_probe.go | Explicit administrator-only MySQL and PostgreSQL connection probes for saved non-production credentials, with sanitized outcomes and attributed audit |
 | personal_engine_identity.go | Maps a human or personally owned token onto the approval user that governs Redis, MongoDB and ClickHouse reads, including the per-user run-limit bucket |
-| mongo_worksheet_paging.go | Binds MongoDB snapshot continuations to the typed actor, credential, statement, approval and page window |
+| mongo_worksheet_paging.go | Binds MongoDB snapshot continuations to the typed actor kind and ID, authenticated credential, target, statement, approval and page window |
 | personal_engine_metadata.go | Shared personal metadata admission: one owner call, zero business rows, a machine-attributed audit before delivery |
 | personal_table_schema.go | Reads live selectable names, checks raw-copy policy in batches, then retrieves comments for matched tables and columns in declaration order |
 | query_schema_catalog_search.go | Bounded non-production MySQL, TiDB and PostgreSQL table and column search. Revalidates access before using the schema cache and records an audit for every checked target |
