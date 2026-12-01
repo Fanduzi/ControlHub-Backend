@@ -157,7 +157,7 @@ func TestMCPToolContract(t *testing.T) {
 	}
 	defer session.Close()
 	tools, err := session.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 2 || tools.Tools[0].Name != "list_targets" || tools.Tools[1].Name != "run_readonly_query" {
+	if err != nil || len(tools.Tools) != 3 || tools.Tools[0].Name != "describe_table" || tools.Tools[1].Name != "list_targets" || tools.Tools[2].Name != "run_readonly_query" {
 		t.Fatal("unexpected tool set")
 	}
 	call := func() (*mcp.CallToolResult, error) {

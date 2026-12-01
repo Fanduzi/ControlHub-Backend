@@ -192,7 +192,8 @@ type QueryExecutionService struct {
 	compiler   *TemplateStatementCompiler
 	// pgPolicies is the five-part disclosure reader for the keyed PG entry;
 	// wired via WithPGClaimOrchestration, nil until then.
-	pgPolicies QueryDisclosureReader
+	pgPolicies     QueryDisclosureReader
+	personalSchema PersonalSchemaRepository
 	// pgOutcomeFn runs one governed PG disclosure outcome for the keyed
 	// entry — production ExecutePGGovernedDisclosedOutcome by default. Tests
 	// inject inconsistent (result, evidence, error) triples to prove the

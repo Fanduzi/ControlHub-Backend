@@ -33,6 +33,7 @@ type Dependencies struct {
 	// Query execution (Phase 37). QueryExecutionService is the thin interface
 	// the handlers depend on; the concrete *service.QueryExecutionService
 	// satisfies it. QueryExecutionAuth carries the bounded token-freshness TTL.
+	PersonalTableSchemaService     personalTableSchemaAPI
 	QueryExecutionService          queryExecutionAPI
 	QueryExecutionStatementService queryExecutionStatementAPI
 	QueryExecutionAuth             QueryExecutionAuthConfig
@@ -120,6 +121,10 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		r.Use(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect, requireUser))
 		r.Get("/query-targets", handleListQueryTargets(deps.QueryTargetService, deps.CHPreview, deps.RedisWorksheet, deps.MongoWorksheet))
 	})
+	if deps.PersonalTableSchemaService != nil && deps.MachineCredentialService != nil {
+		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect)).
+			Get("/query-targets/{id}/personal-table-schema", handlePersonalTableSchema(deps.PersonalTableSchemaService))
+	}
 	if deps.NamedInventoryViewService != nil {
 		router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeNamedViewsRead, requireUser)).
 			Get("/inventory/views", handleListNamedInventoryViews(deps.NamedInventoryViewService))

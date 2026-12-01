@@ -68,6 +68,38 @@ func (r *MySQLQueryDisclosureRepository) ListByTarget(ctx context.Context, targe
 	return items, nil
 }
 
+// ListPersonalSchemaNames lists a bounded page of raw-copy-approved objects,
+// or approved column names for one exact object, using the policy's canonical key.
+func (r *MySQLQueryDisclosureRepository) ListPersonalSchemaNames(ctx context.Context, targetID uint64, database, schema, table string, offset int) ([]string, error) {
+	const scope = " FROM query_result_disclosure_policies WHERE target_resource_id=? AND database_name=? AND schema_name=? AND mode='raw_copy_allowed'"
+	statement := "SELECT DISTINCT object_name" + scope + " ORDER BY object_name LIMIT ? OFFSET ?"
+	args := []any{targetID, database, schema, model.PersonalSchemaTablesPerPage + 1, offset}
+	if table != "" {
+		statement = "SELECT column_name" + scope + " AND object_name=? ORDER BY column_name LIMIT ?"
+		args = []any{targetID, database, schema, table, model.PersonalSchemaColumnLimit + 1}
+	}
+	rows, err := r.db.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
+// InsertPersonalSchemaAudit attributes a metadata read independently from SQL execution history.
+func (r *MySQLQueryDisclosureRepository) InsertPersonalSchemaAudit(ctx context.Context, machineID, targetID uint64, result string) error {
+	_, err := r.db.ExecContext(ctx, insertExecutionAuditSQL, nil, machineID, targetID, "query.schema.personal.read", result)
+	return err
+}
+
 // GetByScope returns the disclosure policy for the exact canonical scope
 // (target_resource_id, database_name, schema_name, object_name, column_name).
 // All five segments are bound parameters: a missing-schema lookup can never

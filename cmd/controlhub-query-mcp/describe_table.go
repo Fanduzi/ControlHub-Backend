@@ -1,0 +1,80 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/fan/controlhub/internal/model"
+)
+
+type describeTableInput struct {
+	TargetID uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
+	model.PersonalTableSchemaQuery
+}
+
+func (u *upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in describeTableInput) (*mcp.CallToolResult, model.PersonalTableSchemaResponse, error) {
+	var empty model.PersonalTableSchemaResponse
+	if in.TargetID == 0 || in.Validate() != nil || strings.Contains(in.Table, u.token) || strings.Contains(in.Database, u.token) {
+		return nil, empty, errors.New("invalid table schema selector")
+	}
+	q := make(url.Values)
+	if in.Database != "" {
+		q.Set("database", in.Database)
+	}
+	if in.Table != "" {
+		q.Set("table", in.Table)
+	}
+	if in.Page != 0 {
+		q.Set("page", strconv.Itoa(in.Page))
+	}
+	path := fmt.Sprintf("/query-targets/%d/personal-table-schema", in.TargetID)
+	if len(q) != 0 {
+		path += "?" + q.Encode()
+	}
+	var out model.PersonalTableSchemaResponse
+	if err := u.request(ctx, http.MethodGet, path, nil, &out, true); err != nil {
+		return nil, empty, err
+	}
+	if !matchesTableSchema(in, out) {
+		return nil, empty, errors.New("unexpected table schema response")
+	}
+	return nil, out, nil
+}
+
+func matchesTableSchema(in describeTableInput, out model.PersonalTableSchemaResponse) bool {
+	if out.TargetID != in.TargetID || out.Database == "" || out.Tables == nil || len(out.Tables) > model.PersonalSchemaTablesPerPage {
+		return false
+	}
+	switch out.Engine {
+	case "postgresql":
+		if in.Database == "" || out.Database != in.Database || out.Schema == "" {
+			return false
+		}
+	case "mysql", "tidb":
+		if in.Database != "" || out.Schema != "" {
+			return false
+		}
+	default:
+		return false
+	}
+	if in.Table != "" {
+		return out.NextPage == nil && len(out.Tables) == 1 && out.Tables[0].Name == in.Table &&
+			len(out.Tables[0].Columns) > 0 && len(out.Tables[0].Columns) <= model.PersonalSchemaColumnLimit
+	}
+	if out.NextPage != nil && (*out.NextPage != max(in.Page, 1)+1 || *out.NextPage > model.PersonalSchemaMaxPage || !out.Truncated) {
+		return false
+	}
+	for _, table := range out.Tables {
+		if table.Name == "" || len(table.Columns) != 0 {
+			return false
+		}
+	}
+	return true
+}
