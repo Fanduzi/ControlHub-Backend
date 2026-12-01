@@ -30,7 +30,8 @@ The widening is bounded:
   administrative commands, or unapproved names.
 - Only personally owned credentials. A service principal has no owner and is
   refused, so an approval file cannot be borrowed by a shared integration.
-- Page and snapshot tokens stay bound to the principal that requested them, so
-  one token cannot resume another token's page.
+- MongoDB continuations bind the actor kind, principal and credential, including
+  after credential rotation. ClickHouse generation identifies approved configuration
+  and each call rechecks the current owner's approval.
 - Quota accounting is unchanged: each admitted read charges the owner's call
   budget and settles the delivered rows.

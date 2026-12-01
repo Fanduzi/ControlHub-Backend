@@ -8,16 +8,13 @@ import "github.com/fan/controlhub/internal/model"
 // users list stay the single authorization source for both. A service principal
 // has no owner and therefore no approval user.
 func personalApprovalUser(identity model.QueryExecutionIdentity) (uint64, error) {
-	switch identity.Kind {
-	case model.QueryExecutionActorUser:
-		if identity.ID == 0 {
-			return 0, ErrQueryNotAllowed
-		}
+	if identity.Validate() != nil {
+		return 0, ErrQueryNotAllowed
+	}
+	if identity.Kind == model.QueryExecutionActorUser {
 		return identity.ID, nil
-	case model.QueryExecutionActorMachine:
-		if identity.PersonalOwnerID == 0 {
-			return 0, ErrQueryNotAllowed
-		}
+	}
+	if identity.PersonalOwnerID != 0 {
 		return identity.PersonalOwnerID, nil
 	}
 	return 0, ErrQueryNotAllowed

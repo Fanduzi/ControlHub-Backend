@@ -345,6 +345,9 @@ func queryExecutionIdentityFromContext(ctx context.Context) (model.QueryExecutio
 	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: actorUserID}
 	if machineOK {
 		identity = model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: machine.ID, PersonalOwnerID: machine.PersonalOwnerID}
+		if machine.PersonalOwnerID != 0 {
+			identity.CredentialID = machine.CredentialID
+		}
 	}
 	return identity, identity.Validate() == nil
 }

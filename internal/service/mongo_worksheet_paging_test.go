@@ -20,6 +20,35 @@ func TestMongoSnapshotLossIsControlled(t *testing.T) {
 	}
 }
 
+func TestMongoSnapshotActorKind(t *testing.T) {
+	s := MongoWorksheet{snapshotKey: []byte("synthetic-test-signing-material")}
+	target := model.QueryTarget{ResourceID: 12}
+	page := &model.QueryExecutePaginationRequest{Page: 1, PageSize: 5}
+	req := model.QueryExecuteRequest{Statement: `db.orders.find({}).sort({"_id":1})`, Pagination: page}
+	query := mongoFindQuery{sort: bson.D{{Key: "_id", Value: 1}}}
+	approval := mongoApproval{Users: []uint64{7}}
+	machine := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 7, PersonalOwnerID: 7, CredentialID: 31}
+	first, err := s.preparePage(machine, target, req, approval, query, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := mongoSnapshot{Timestamp: bson.Timestamp{T: 123, I: 4}, Expires: time.Now().Add(mongoSnapshotLifetime).Unix()}
+	req.MongoSnapshot = s.signSnapshot(snap, first.Binding)
+	page.Page = 2
+	if _, err := s.preparePage(machine, target, req, approval, query, 20); err != nil {
+		t.Fatalf("machine continuation: %v", err)
+	}
+	rotated := machine
+	rotated.CredentialID++
+	if _, err := s.preparePage(rotated, target, req, approval, query, 20); !errors.Is(err, ErrQueryValidationFailed) {
+		t.Fatalf("another credential on the same principal continued the snapshot: %v", err)
+	}
+	human := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: 7}
+	if _, err := s.preparePage(human, target, req, approval, query, 20); !errors.Is(err, ErrQueryValidationFailed) {
+		t.Fatalf("same-number human continuation: %v", err)
+	}
+}
+
 func TestMongoSnapshotBinding(t *testing.T) {
 	now := time.Unix(1000, 0)
 	service := MongoWorksheet{snapshotKey: []byte("synthetic-test-signing-material")}
