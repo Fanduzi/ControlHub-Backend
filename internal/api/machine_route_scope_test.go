@@ -103,6 +103,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"collector health observation", http.MethodPost, "/resources/not-an-id/health-observations", model.MachineScopeHealthWrite, http.StatusBadRequest, "validation_failed", false},
 		{"ingestion scope cannot write health", http.MethodPost, "/resources/not-an-id/health-observations", model.MachineScopeInventoryIngest, http.StatusForbidden, "machine_scope_denied", false},
 		{"health scope cannot ingest", http.MethodPost, "/admin/ingestions/preview", model.MachineScopeHealthWrite, http.StatusForbidden, "machine_scope_denied", false},
+		{"personal AI history requires human session", http.MethodGet, "/me/ai-query-executions", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"execution history stays user only", http.MethodGet, "/query-targets/22/executions", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"related records stay user only", http.MethodPost, "/query-targets/22/related-records", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"explain stays user only", http.MethodPost, "/query-targets/22/explain", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},

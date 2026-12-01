@@ -8,6 +8,8 @@ authorization class.
 |------|---------------|
 | policy.go | Protected-operation table, including schema metadata, admin ingestion preview/confirmation, health-observation ingestion, and authenticated relationship-rule discovery, with authorization classes and canonical/concrete paths |
 
+`/me/ai-query-executions` is a fresh-user read. The backend checks personal principal ownership on every lookup.
+
 ## Exports
 - `operatoraccess.All()` — returns a fresh protected-operation slice, including admin-only ingestion preview and confirmation
 - `operatoraccess.Operation`, `operatoraccess.Class` — operation and authorization-class types

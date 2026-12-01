@@ -27,6 +27,12 @@ The directory considers up to 50 policy-listed tables per page. It returns a tab
 
 `list_targets` can return a sparse page after filtering candidates by approval, so follow `nextPage` when you need additional targets. The client checks target eligibility before each Run and sends at most one governed Execute. MySQL, TiDB and PostgreSQL requests receive a generated attempt ID. The client rejects upstream addresses, headers, identities and database passwords supplied as tool arguments. HTTPS redirects are not followed. HTTP is accepted only on a literal loopback fixture address with `CONTROLHUB_E2E_FIXTURE_MODE=1`. To remove access, revoke the individual credential in Settings and remove the client entry and local secret. Disabling the owner invalidates that person's old credentials.
 
+## Review an AI execution in the workbench
+
+Open the returned `reviewPath` on your ControlHub console or enter the execution ID under **My AI queries**. The list uses your signed-in account and includes terminal executions from your own personal query principals, including revoked credentials. The row count describes execution at the database.
+
+For SQL, save the exact `sqlHandoff.statement` as the suggested `.sql` filename. The handoff includes the selected PostgreSQL database and schema when applicable. Open the file in the matching worksheet, inspect or edit the imported draft, then choose **Run**. The new execution belongs to your user session.
+
 ## Reproduce the protocol acceptance
 
 Run `go test -race ./cmd/controlhub-query-mcp` and `go test -tags=integration -count=1 -v -run '^TestPersonalMCPAcceptance$' ./internal/integration` (Docker required). The former pins the wire contract, including a page that reports `hasNextPage` and a gateway 504 that must surface an unconfirmed outcome. The latter builds a fresh server binary and uses SDK clients and real stdio pipes, disposable MySQL, standalone TiDB and PostgreSQL. The acceptance fixture selects the current dispatch ledger from table comments, reads the business fields from their column comments and queries open orders. It also checks per-column grants, attribution, two non-admin identities, same-person quotas and independent revocation.

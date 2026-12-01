@@ -105,6 +105,8 @@ make run
 
 ### Personal query access with MCP
 
+The query workbench can review personally owned AI executions by ID. SQL results from the MCP client include the submitted statement for explicit worksheet import.
+
 To connect a local MCP client using a personal read-only query credential, see [installation, schema discovery and a reproducible query](docs/personal-query-mcp.md). Operators can find the non-production enablement and accounting rules in [personal query access](docs/personal-query-access.md).
 
 ### Local Query Workbench acceptance (cross-repo)
