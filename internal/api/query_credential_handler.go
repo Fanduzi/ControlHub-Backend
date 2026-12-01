@@ -4,7 +4,9 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 
 	"github.com/go-chi/chi/v5"
 
@@ -17,6 +19,7 @@ import (
 // handlers thin and lets tests substitute a stub. The actor is taken from the
 // verified token (context), never from the request body.
 type queryCredentialAPI interface {
+	TestConnection(ctx context.Context, actor service.AuthenticatedUser, targetID uint64, databaseName string) (model.QueryConnectionTestResult, error)
 	GetStatus(ctx context.Context, targetID uint64, databaseName string) (model.QueryCredentialStatusResponse, error)
 	Upsert(ctx context.Context, actor service.AuthenticatedUser, targetID uint64, databaseName string, req model.QueryCredentialUpsertRequest) (model.QueryCredentialStatusResponse, error)
 	Delete(ctx context.Context, actor service.AuthenticatedUser, targetID uint64, databaseName string) error
@@ -110,6 +113,39 @@ func handleDeleteQueryCredential(svc queryCredentialAPI) http.HandlerFunc {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func handleTestQueryConnection(svc queryCredentialAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorFromContext(r.Context())
+		if !ok || actor.Role != adminRoleName {
+			writeQueryCredentialError(w, service.ErrQueryCredentialForbidden)
+			return
+		}
+		targetID, err := parseUint64IDParam(chi.URLParam(r, "id"), "target id")
+		if err != nil {
+			writeQueryCredentialError(w, service.ErrQueryCredentialValidation)
+			return
+		}
+		params, err := url.ParseQuery(r.URL.RawQuery)
+		databases := params["database"]
+		if err != nil || len(params) > 1 || (len(params) == 1 && (len(databases) != 1 || databases[0] == "")) {
+			writeQueryCredentialError(w, service.ErrQueryCredentialValidation)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1))
+		if err != nil || len(body) != 0 {
+			writeQueryCredentialError(w, service.ErrQueryCredentialValidation)
+			return
+		}
+		result, err := svc.TestConnection(r.Context(), actor, targetID, params.Get("database"))
+		if err != nil {
+			writeQueryCredentialError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, result)
 	}
 }
 

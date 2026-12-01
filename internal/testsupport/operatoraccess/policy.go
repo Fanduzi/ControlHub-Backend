@@ -115,6 +115,7 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/saved-statements/{statementId}/execute", "/query-targets/22/saved-statements/1/execute"},
 		// Handler-admin credential writes (router also requires admin).
+		{RouterAdmin, "POST", "/query-targets/{id}/credential/test", "/query-targets/22/credential/test"},
 		{HandlerAdmin, "PUT", "/query-targets/{id}/credential", "/query-targets/22/credential"},
 		{HandlerAdmin, "DELETE", "/query-targets/{id}/credential", "/query-targets/22/credential"},
 		// Handler-admin disclosure operations, including GET.

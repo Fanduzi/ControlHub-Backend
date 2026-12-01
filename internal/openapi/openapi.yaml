@@ -1144,6 +1144,63 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /query-targets/{id}/credential/test:
+    post:
+      summary: Test an enabled saved non-production SQL connection
+      operationId: testQueryConnection
+      description: >
+        A fresh administrator credential is required. The server tests only
+        the saved MySQL or PostgreSQL connection in development or staging.
+        It uses a bounded probe and records the operator and fixed outcome.
+        The request has no body. The response contains neither a secret nor a driver error.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: database
+          in: query
+          description: One PostgreSQL connection selector. Omit for MySQL.
+          schema: {type: string, minLength: 1, maxLength: 128}
+      responses:
+        "200":
+          description: Classified test outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [connected, missing_metadata, invalid_ref, disabled, policy_blocked, secret_missing, binding_mismatch, database_mismatch, database_unavailable, schema_unavailable, authentication_failed, unsupported_target, incomplete_connection, version_unsupported, timeout, connection_failed]
+        "400":
+          description: Invalid selector or unexpected request body
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "401":
+          description: A fresh User credential is required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "403":
+          description: Administrator role required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "404":
+          description: Query target not found
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "500":
+          description: Test or audit storage unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /query-targets/{id}/credential:
     get:
       summary: Get query credential metadata status for a query target
