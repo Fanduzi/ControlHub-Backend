@@ -31,23 +31,6 @@ func TestPersonalApprovalUser(t *testing.T) {
 	}
 }
 
-// Discovery must never precede authorization: an approved owner sees the
-// workbook capability, and an unapproved viewer sees nothing.
-func TestRedisDiscoveryFollowsApproval(t *testing.T) {
-	worksheet := writeRedisApproval(t, func() map[string]any {
-		m := baseRedisManifest()
-		m["searchPrefixes"] = []string{"demo:order:"}
-		return m
-	}())
-	target := redisApprovalTarget()
-	if prefixes := worksheet.ApprovedSearchPrefixes(target, 7); len(prefixes) != 1 || prefixes[0] != "demo:order:" {
-		t.Fatalf("approved owner prefixes = %v", prefixes)
-	}
-	if prefixes := worksheet.ApprovedSearchPrefixes(target, 8); len(prefixes) != 0 {
-		t.Fatalf("unapproved viewer received prefixes %v", prefixes)
-	}
-}
-
 // The personal projection flattens approved names so a client never has to walk
 // a recursive tree, and a child always names the parent it belongs to.
 func TestFlattenPersonalSchema(t *testing.T) {

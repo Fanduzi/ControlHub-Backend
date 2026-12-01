@@ -166,25 +166,18 @@ func (s *RedisWorksheet) binding(ctx context.Context, target model.QueryTarget, 
 	return password, &tls.Config{RootCAs: roots, ServerName: target.ConnectionContext.Host, MinVersion: tls.VersionTLS12}, nil
 }
 
-// ApplyWorksheetActions projects the caller's approved keys and hash fields
-// into the existing object list.
-// ApprovedSearchPrefixes returns the operator-approved name-search prefixes for
-// one acting user. An unapproved or unavailable approval yields no prefixes.
-func (s *RedisWorksheet) ApprovedSearchPrefixes(target model.QueryTarget, user uint64) []string {
-	a, err := s.approval(target, user)
-	if err != nil || len(a.SearchPrefixes) == 0 {
-		return nil
-	}
-	return append([]string(nil), a.SearchPrefixes...)
+// ApplyWorksheetActions projects the caller's approved keys and hash fields.
+func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) {
+	s.applyWorksheetActions(ctx, target, user)
 }
 
-func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) {
+func (s *RedisWorksheet) applyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) []string {
 	a, err := s.approval(*target, user)
 	if err != nil {
-		return
+		return nil
 	}
 	if _, _, err := s.binding(ctx, *target, a); err != nil {
-		return
+		return nil
 	}
 	keys := make([]string, 0, len(a.Keys)+len(a.HashFields))
 	seen := make(map[string]bool, len(a.Keys)+len(a.HashFields))
@@ -230,6 +223,7 @@ func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 	target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 	target.Governance.SafetyNote = "Approved read-only Redis worksheet"
 	target.Governance.PolicyNotes = []string{"Non-production, GET, HGET, TYPE and TTL within approved DB 0 scope"}
+	return a.SearchPrefixes
 }
 
 func (s *RedisWorksheet) execute(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest) (model.QueryExecuteResponse, error) {
@@ -338,7 +332,7 @@ func (s *RedisWorksheet) read(ctx context.Context, identity model.QueryExecution
 	if err != nil {
 		return nil, nil, err
 	}
-	release, ok := s.limiter.acquire(target.ResourceID, identity.ID, a.limits)
+	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
 	if !ok {
 		return nil, nil, ErrQueryRateLimited
 	}

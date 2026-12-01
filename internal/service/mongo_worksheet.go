@@ -325,7 +325,7 @@ func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecution
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}
-	release, ok := s.limiter.acquire(target.ResourceID, identity.ID, a.limits)
+	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
 	if !ok {
 		return nil, nil, false, nil, 0, ErrQueryRateLimited
 	}
