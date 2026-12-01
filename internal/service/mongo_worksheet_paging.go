@@ -47,11 +47,12 @@ func (s *MongoWorksheet) preparePage(identity model.QueryExecutionIdentity, targ
 	// Include the current approval, requested statement and actor in the
 	// authenticated binding. A changed approval cannot continue an old read.
 	scope, err := json.Marshal(struct {
+		ActorKind         model.QueryExecutionActorKind
 		ActorID, TargetID uint64
 		Statement         string
 		RowCap, PageSize  int
 		Approval          mongoApproval
-	}{identity.ID, target.ResourceID, req.Statement, rowCap, page.PageSize, a})
+	}{identity.Kind, identity.ID, target.ResourceID, req.Statement, rowCap, page.PageSize, a})
 	if err != nil {
 		return mongoResultPage{}, ErrQueryBackendFailure
 	}

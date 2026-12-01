@@ -42,7 +42,12 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, identity model.QueryExe
 	if err != nil {
 		return empty, err
 	}
-	result, err := s.searchKeys(attempt, identity, user, target, pattern)
+	if identity.PersonalOwnerID != 0 {
+		return readPersonalMetadata(attempt, s.execution, identity, target, auditRedisKeySearch, func(ctx context.Context) (RedisKeySearchResult, error) {
+			return s.searchKeys(ctx, user, target, pattern)
+		})
+	}
+	result, err := s.searchKeys(attempt, user, target, pattern)
 	if attempt.Err() != nil {
 		err = attempt.Err()
 	}
@@ -55,7 +60,7 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, identity model.QueryExe
 	}
 	evidenceCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
 	defer finish()
-	if err := s.auditKeySearch(evidenceCtx, identity, targetID, outcome); err != nil {
+	if err := s.execution.executions.InsertAuditEvent(evidenceCtx, identity.ID, targetID, auditRedisKeySearch, outcome); err != nil {
 		return empty, ErrQueryBackendFailure
 	}
 	if err != nil {
@@ -64,20 +69,8 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, identity model.QueryExe
 	return result, nil
 }
 
-// auditKeySearch keeps the token in the record: a human read writes the user
-// column, and a personal token writes the machine column with no user column.
-func (s *RedisWorksheet) auditKeySearch(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, outcome string) error {
-	if identity.Kind == model.QueryExecutionActorUser {
-		return s.execution.executions.InsertAuditEvent(ctx, identity.ID, targetID, auditRedisKeySearch, outcome)
-	}
-	return s.execution.personalSchema.InsertPersonalMetadataAudit(ctx, identity.ID, targetID, auditRedisKeySearch, outcome)
-}
-
-func (s *RedisWorksheet) searchKeys(ctx context.Context, identity model.QueryExecutionIdentity, user uint64, target model.QueryTarget, pattern string) (RedisKeySearchResult, error) {
+func (s *RedisWorksheet) searchKeys(ctx context.Context, user uint64, target model.QueryTarget, pattern string) (RedisKeySearchResult, error) {
 	var empty RedisKeySearchResult
-	if identity.PersonalOwnerID != 0 && !eligiblePersonalTarget(target, false) {
-		return empty, ErrQueryNotAllowed
-	}
 	a, err := s.approval(target, user)
 	if err != nil {
 		return empty, err
@@ -93,7 +86,7 @@ func (s *RedisWorksheet) searchKeys(ctx context.Context, identity model.QueryExe
 	if err != nil {
 		return empty, err
 	}
-	release, ok := s.limiter.acquire(target.ResourceID, identity.ID, a.limits)
+	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
 	if !ok {
 		return empty, ErrQueryRateLimited
 	}

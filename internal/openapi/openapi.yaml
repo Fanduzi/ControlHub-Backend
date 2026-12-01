@@ -470,7 +470,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         "401":
-          description: Fresh User credential required
+          description: A fresh user session or an active personal token is required
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -533,7 +533,7 @@ paths:
                         dailyCountColumns: {type: array, description: Raw-disclosable time columns explicitly approved for daily counts., items: {type: string}}
                         worksheet: {type: boolean, description: Table approved for developer-authored queries under the worksheet grammar.}
         '400': &chInvalid {description: Invalid request, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
-        '401': &chAuth {description: Fresh user login required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '401': &chAuth {description: A fresh user session or an active personal token is required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '403': &chDenied {description: Target or disclosure policy denied access, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '404': &chMissing {description: Preview disabled or target missing, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
         '408': &chTimeout {description: Query timed out, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
@@ -5611,7 +5611,7 @@ components:
     PersonalTargetPage:
       type: object
       additionalProperties: false
-      description: Personal query credentials receive a bounded page of eligible non-production SQL targets. Follow nextPage explicitly; unavailable targets and connections are omitted.
+      description: Personal query credentials receive a bounded page of eligible non-production query targets. Follow nextPage explicitly; unavailable targets and connections are omitted.
       required: [items]
       properties:
         nextPage: { type: integer, minimum: 2 }
@@ -5633,7 +5633,7 @@ components:
                   additionalProperties: false
                   required: [kind, name]
                   properties:
-                    kind: { type: string, enum: [redis_key, mongo_collection, mongo_field, clickhouse_table, clickhouse_column] }
+                    kind: { type: string, enum: [redis_key, redis_hash_field, mongo_collection, mongo_field, clickhouse_table, clickhouse_column] }
                     name: { type: string }
                     parent: { type: string }
               clickHouseGeneration: { type: string, pattern: '^[a-f0-9]{64}$' }

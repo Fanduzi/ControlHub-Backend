@@ -34,7 +34,7 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	where := "where r.resource_type = 'database_instance' and r.archived_at is null"
 	args := []any{}
 
-	if q.PersonalSQLOnly {
+	if q.PersonalOnly {
 		where += ` and e.slug in ('dev','staging') and lower(trim(e.name)) not like 'prod%'`
 		engines := "('mysql','tidb')"
 		if q.PersonalPGEnabled {
@@ -61,7 +61,7 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		where += " and r.environment_id = ?"
 		args = append(args, q.EnvironmentID)
 	}
-	if q.Q != "" && q.PersonalSQLOnly {
+	if q.Q != "" && q.PersonalOnly {
 		where += ` and r.display_name like ? ESCAPE '\\'`
 		args = append(args, "%"+escapeLike(q.Q)+"%")
 	} else if q.Q != "" {

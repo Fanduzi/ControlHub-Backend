@@ -134,6 +134,12 @@ func TestPersonalTokenRedisOwnerApproval(t *testing.T) {
 	if r := doBearer(t, router, http.MethodGet, searchPath, ownerToken.Secret); r.Code != 200 {
 		t.Fatalf("approved owner key search = %d; body=%s", r.Code, r.Body.String())
 	}
+	if countWhere(t, db, `SELECT COUNT(*) FROM audit_events WHERE actor_machine_principal_id=? AND actor_user_id IS NULL AND target_resource_id=? AND event_type='query.schema.redis_keys.searched' AND result='success'`, ownerToken.Principal.ID, target.ID) != 1 {
+		t.Fatal("key search did not write a machine audit")
+	}
+	if countWhere(t, db, `SELECT COUNT(*) FROM personal_query_reservations WHERE owner_user_id=? AND settled=TRUE AND charged_rows=0`, approved) != 1 {
+		t.Fatal("key search did not settle an owner call at zero rows")
+	}
 	if r := doBearer(t, router, http.MethodGet, searchPath, otherToken.Secret); r.Code != http.StatusForbidden {
 		t.Fatalf("unapproved key search = %d, want 403", r.Code)
 	}

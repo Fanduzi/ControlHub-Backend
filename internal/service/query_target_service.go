@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
@@ -146,10 +148,10 @@ func (s *QueryTargetService) List(ctx context.Context, q model.QueryTargetListQu
 // ListPersonal returns one bounded page of verified targets. Pages of candidate
 // metadata may be sparse; a caller chooses whether to follow NextPage.
 func (s *QueryTargetService) ListPersonal(ctx context.Context, q model.QueryTargetListQuery, owner uint64) (model.PersonalTargetPage, error) {
-	q.PersonalSQLOnly = true
+	q.PersonalOnly = true
 	q.PersonalPGEnabled = s.connections != nil
 	result := model.PersonalTargetPage{Items: []model.PersonalQueryTarget{}}
-	if s.resolver == nil {
+	if s.resolver == nil || owner == 0 {
 		return result, nil
 	}
 	items, page, err := s.List(ctx, q)
@@ -157,11 +159,12 @@ func (s *QueryTargetService) ListPersonal(ctx context.Context, q model.QueryTarg
 		return result, err
 	}
 	for _, t := range items {
+		if !eligiblePersonalTarget(t, q.PersonalPGEnabled) {
+			continue
+		}
 		item := model.PersonalQueryTarget{ResourceID: t.ResourceID, DisplayName: t.DisplayName, Engine: t.ConnectionContext.Engine}
-		// A workbook engine proves its own readiness from the owner's approval,
-		// so its projection must be applied before the shared eligibility gate.
 		s.applyPersonalWorkbook(ctx, &t, &item, owner)
-		if !eligiblePersonalTarget(t, q.PersonalPGEnabled) || !t.AvailableActions.Run || t.Readiness != model.ReadinessReady {
+		if !t.AvailableActions.Run || t.Readiness != model.ReadinessReady {
 			continue
 		}
 		if isPGEngine(item.Engine) {
@@ -195,14 +198,24 @@ func (s *QueryTargetService) applyPersonalWorkbook(ctx context.Context, t *model
 		if s.preview == nil {
 			return
 		}
-		s.preview.ApplyWorksheetActions(ctx, t, owner)
+		a := s.preview.applyWorksheetActions(ctx, t, owner)
 		item.ClickHouseGeneration = t.ClickHouseGeneration
+		for _, name := range slices.Sorted(maps.Keys(a.Tables)) {
+			table := a.Tables[name]
+			if !table.Worksheet {
+				continue
+			}
+			item.SchemaPreview = append(item.SchemaPreview, model.PersonalSchemaName{Kind: "clickhouse_table", Name: name})
+			for _, column := range table.Columns {
+				item.SchemaPreview = append(item.SchemaPreview, model.PersonalSchemaName{Kind: "clickhouse_column", Name: column, Parent: name})
+			}
+		}
+		return
 	case "redis":
 		if s.redis == nil {
 			return
 		}
-		s.redis.ApplyWorksheetActions(ctx, t, owner)
-		item.RedisSearchPrefixes = s.redis.ApprovedSearchPrefixes(*t, owner)
+		item.RedisSearchPrefixes = s.redis.applyWorksheetActions(ctx, t, owner)
 	case "mongodb":
 		if s.mongo == nil {
 			return
