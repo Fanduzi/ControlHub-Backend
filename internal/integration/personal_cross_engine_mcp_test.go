@@ -63,15 +63,20 @@ func TestPersonalCrossEngineMCP(t *testing.T) {
 	client, alternate, denied := connect(ownerToken.Secret), connect(alternateToken.Secret), connect(otherToken.Secret)
 	discover := func(c *mcp.ClientSession) map[uint64]model.PersonalQueryTarget {
 		t.Helper()
-		var result model.PersonalTargetPage
-		if err := json.Unmarshal([]byte(personalMCPCall(t, c, "list_targets", map[string]any{}, "")), &result); err != nil {
-			t.Fatal("malformed personal target page")
-		}
 		items := make(map[uint64]model.PersonalQueryTarget)
-		for _, item := range result.Items {
-			items[item.ResourceID] = item
+		for page := 1; ; page++ {
+			var result model.PersonalTargetPage
+			args := map[string]any{"page": page}
+			if err := json.Unmarshal([]byte(personalMCPCall(t, c, "list_targets", args, "")), &result); err != nil {
+				t.Fatal("malformed personal target page")
+			}
+			for _, item := range result.Items {
+				items[item.ResourceID] = item
+			}
+			if result.NextPage == nil {
+				return items
+			}
 		}
-		return items
 	}
 	items := discover(client)
 	unapproved := discover(denied)
