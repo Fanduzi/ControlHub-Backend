@@ -29,13 +29,14 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "clickhouse", StatementPreview: "ClickHouse worksheet"}
 	var out model.QueryExecuteResponse
 	run := func() error {
-		if identity.Kind != model.QueryExecutionActorUser {
-			return ErrQueryNotAllowed
+		user, err := personalApprovalUser(identity)
+		if err != nil {
+			return err
 		}
 		if req.Database != "" || req.Schema != "" || req.ClientExecutionID != "" {
 			return ErrQueryValidationFailed
 		}
-		return s.session(attempt, target, identity.ID, func(conn ch.Conn, a chApproval, c chCatalog) error {
+		return s.session(attempt, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
 			if a.generation != req.ClickHouseGeneration {
 				return ErrQueryNotAllowed
 			}

@@ -2,6 +2,8 @@
 
 In a non-production installation apply migrations through 00035, then start ControlHub with `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_PERSONAL_QUERY_TOKENS=on`. The default is off. Operators can still list and revoke credentials while personal issuance and authentication are disabled. The existing PostgreSQL HTTP gate is independent. Personal clients can discover resolver-verified MySQL, TiDB and enabled PostgreSQL connections in `dev` and `staging`. The backend validates the target again at execution. Personal discovery returns resource ID, display name, engine, eligible PostgreSQL database/schema choices and an optional next page.
 
+A personal token also reaches the approved Redis, MongoDB and ClickHouse worksheets, acting for its owner. The operator approval file remains the authorization source, the evidence still names the token, and page tokens stay bound to the requesting principal. [Decision](decisions/2026-12-01-personal-tokens-act-for-their-owner.md)
+
 `describe_table` reads table names, columns and comments in the saved default scope. It uses a personally owned token, the same non-production and credential checks, and `raw_copy_allowed` disclosure scope. A metadata read consumes one owner call, settles at zero rows, and writes a standalone machine-attributed audit.
 
 ## Budget and delivery

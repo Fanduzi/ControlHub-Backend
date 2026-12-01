@@ -436,8 +436,11 @@ paths:
         Redis worksheet target. Results are deduplicated and limited to 50 key names.
         A truncated result means search stopped at a scan or result bound.
         Search writes an attributed schema audit and has no execution-history row.
+        A personally owned governed-select token searches under its owner's approval.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
       parameters:
         - name: id
           in: path
@@ -504,7 +507,11 @@ paths:
       - { name: id, in: path, required: true, schema: { type: integer, format: int64, minimum: 1 } }
     get:
       operationId: getClickHousePreviewCatalog
-      summary: List approved ClickHouse preview tables for a fresh user
+      summary: List approved ClickHouse preview tables for a fresh user or a personally owned token
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
       responses:
         '200':
           description: Tables and columns available to this user
@@ -5617,7 +5624,24 @@ components:
             properties:
               resourceId: { type: integer, format: int64 }
               displayName: { type: string }
-              engine: { type: string, enum: [mysql, tidb, postgresql] }
+              engine: { type: string, enum: [mysql, tidb, postgresql, redis, mongodb, clickhouse] }
+              schemaPreview:
+                type: array
+                description: Only names the token owner's approval already grants, flattened; a child names its parent.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [kind, name]
+                  properties:
+                    kind: { type: string, enum: [redis_key, mongo_collection, mongo_field, clickhouse_table, clickhouse_column] }
+                    name: { type: string }
+                    parent: { type: string }
+              clickHouseGeneration: { type: string, pattern: '^[a-f0-9]{64}$' }
+              mongoPaging: { type: boolean }
+              redisSearchPrefixes:
+                type: array
+                description: Literal prefixes the owner may search, never a wildcard expression.
+                items: { type: string, maxLength: 128 }
               connections:
                 type: array
                 items:

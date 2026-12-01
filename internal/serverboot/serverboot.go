@@ -179,6 +179,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		mongoWorksheet = service.NewMongoWorksheet(cfg.MongoWorksheetPath, queryExecutionSvc, cfg.JWTSecret)
 		queryCredentialSvc.EnableMongoWorksheetCredentials()
 	}
+	// Personal tokens discover only the names their owner's approval already
+	// grants, so the three workbook engines feed the same personal projection.
+	queryTargetSvc = queryTargetSvc.WithWorkbookDiscovery(preview, redisWorksheet, mongoWorksheet)
 	return api.Dependencies{
 			RedisWorksheet:                 redisWorksheet,
 			MongoWorksheet:                 mongoWorksheet,
