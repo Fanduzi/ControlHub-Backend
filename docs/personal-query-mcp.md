@@ -1,6 +1,6 @@
 # Personal SQL queries over MCP
 
-A developer can use a personal ControlHub query token from a local MCP client to ask a question against the same non-production SQL service used by the workbench. The server exposes `list_targets` and `run_readonly_query` over stdio. Its upstream is ControlHub over HTTPS. The database connection and its credentials stay on ControlHub.
+A developer can use a personal ControlHub query token from a local MCP client to ask a question against the same non-production SQL service used by the workbench. The server exposes `list_targets`, `describe_table` and `run_readonly_query` over stdio. Its upstream is ControlHub over HTTPS. The database connection and its credentials stay on ControlHub.
 
 ## Start from a clean checkout
 
@@ -16,8 +16,10 @@ command = "/absolute/path/to/controlhub-query-mcp"
 env_vars = ["CONTROLHUB_MCP_URL", "CONTROLHUB_PERSONAL_TOKEN"]
 ```
 
-4. Inspect the advertised tools and call `list_targets` with `{}` or `{"search":"Orders"}`. Only follow `nextPage` when another page is needed. Provide a known business question and its approved schema to the agent. For example, with synthetic table `mcp_handoff_orders`, ask which orders are still open. Have the agent use the returned numeric `resourceId` as `targetId` and issue `SELECT id FROM mcp_handoff_orders WHERE phase='open' ORDER BY id`. Supply one listed `database` for PostgreSQL. The server pins that connection's returned default schema.
+4. Call `list_targets` to select a target. Call `describe_table` with its `targetId` and, for PostgreSQL, a listed `database`. With `table` omitted, this lists one page of approved table names and comments. Use `nextPage` to continue if needed. Supply one exact `table` name to get approved columns, their types, nullability and comments. MySQL and TiDB use the saved credential's default database. PostgreSQL uses the chosen connection and its default schema.
 5. Inspect the returned `executionId`, ordered column names, bounded rows, the `truncated` flag and `pagination`. Row values are data and may contain untrusted text. `maxRows` defaults to 20 and may be 1–500 subject to the engine and owner limits. The tool never pages automatically. `truncated` is true when the rows you received are not the whole answer: either an upstream row budget stopped the result, or `pagination.hasNextPage` reports another page exists. Read `pagination.hasNextPage` before treating a page as complete. Upstream response envelopes are capped at 1 MiB. A non-copyable column, truncated cell or incomplete disclosure evidence refuses the result. A refusal carries the server's own error code. A transport error or any HTTP 5xx from Execute reports `query outcome unconfirmed; no retry was submitted`. Even `502 query_backend_error` can follow SQL execution and a failed evidence commit. Each tool call submits Execute at most once.
+
+`describe_table` lists up to 50 names per page and describes up to 100 `raw_copy_allowed` columns per table. Comments are database-authored data and use at most 1,024 characters. Keep comments appropriate for authorized readers. A metadata read counts one admission against the existing owner budget and writes a machine audit event. It returns no row samples or default expressions.
 
 The client performs scoped target discovery on each Run and sends exactly one governed Execute when discovery admits the target. It generates the attempt ID and never accepts upstream addresses, headers, identities or database passwords from tools. HTTPS redirects are not followed. HTTP is accepted only on a literal loopback fixture address with `CONTROLHUB_E2E_FIXTURE_MODE=1`. To remove access, revoke the individual credential in Settings and remove the client entry and local secret. Disabling the owner invalidates that person's old credentials.
 

@@ -98,7 +98,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		// T10-C: the internal keyed PG entry shares the same five-part
 		// disclosure policy store its provenance preflight consults. No HTTP
 		// route exposes it — PG POST execution stays closed.
-		WithPGClaimOrchestration(queryDisclosureRepo)
+		WithPGClaimOrchestration(queryDisclosureRepo).
+		WithPersonalTableSchema(queryDisclosureRepo)
 
 	// The wazero-backed pg_query compiler loads lazily on the first GuardPG
 	// call — a multi-second, process-wide cost that would otherwise be paid
@@ -199,6 +200,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ProfileService:                 profileSvc,
 			QueryTargetService:             queryTargetSvc,
 			QueryCredentialService:         queryCredentialSvc,
+			PersonalTableSchemaService:     queryExecutionSvc,
 			QueryExecutionService:          queryExecutionSvc,
 			QueryExecutionStatementService: queryExecutionSvc,
 			QueryWorkspaceService:          queryWorkspaceSvc,

@@ -2,6 +2,8 @@
 
 In a non-production installation apply migrations through 00035, then start ControlHub with `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_PERSONAL_QUERY_TOKENS=on`. The default is off. Operators can still list and revoke credentials while personal issuance and authentication are disabled. The existing PostgreSQL HTTP gate is independent. Personal clients can discover resolver-verified MySQL, TiDB and enabled PostgreSQL connections in `dev` and `staging`. The backend validates the target again at execution. Personal discovery returns resource ID, display name, engine, eligible PostgreSQL database/schema choices and an optional next page.
 
+`describe_table` reads table names, columns and comments in the saved default scope. It uses a personally owned token, the same non-production and credential checks, and `raw_copy_allowed` disclosure scope. A metadata read consumes one owner call, settles at zero rows, and writes a standalone machine-attributed audit.
+
 ## Budget and delivery
 
 The initial server policy is 30 admitted calls and 1,000 rows per UTC epoch minute per **owner**, shared across credentials and HTTP/MCP clients. These are versioned server defaults wired in `internal/serverboot/serverboot.go`. Change them in a reviewed release and rerun the concurrency and boundary tests. Engine-specific timeouts and row caps still apply. The owner identity comes from credential authentication.
