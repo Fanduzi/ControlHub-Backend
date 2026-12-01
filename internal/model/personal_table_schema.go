@@ -54,3 +54,9 @@ type PersonalSchemaColumn struct {
 	Nullable bool   `json:"nullable"`
 	Comment  string `json:"comment,omitempty"`
 }
+
+// PersonalSchemaField identifies a live catalog column within the selected connection.
+type PersonalSchemaField struct {
+	Table  string
+	Column string
+}

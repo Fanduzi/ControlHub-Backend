@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -68,17 +69,19 @@ func (r *MySQLQueryDisclosureRepository) ListByTarget(ctx context.Context, targe
 	return items, nil
 }
 
-// ListPersonalSchemaNames lists a bounded page of raw-copy-approved objects,
-// or approved column names for one exact object, using the policy's canonical key.
-func (r *MySQLQueryDisclosureRepository) ListPersonalSchemaNames(ctx context.Context, targetID uint64, database, schema, table string, offset int) ([]string, error) {
-	const scope = " FROM query_result_disclosure_policies WHERE target_resource_id=? AND database_name=? AND schema_name=? AND mode='raw_copy_allowed'"
-	statement := "SELECT DISTINCT object_name" + scope + " ORDER BY object_name LIMIT ? OFFSET ?"
-	args := []any{targetID, database, schema, model.PersonalSchemaTablesPerPage + 1, offset}
+const personalSchemaPolicyScope = ` FROM query_result_disclosure_policies
+WHERE target_resource_id=? AND database_name=? AND schema_name=? AND mode='raw_copy_allowed'`
+
+func (r *MySQLQueryDisclosureRepository) ListPersonalSchemaTables(ctx context.Context, targetID uint64, database, schema, table string, offset int) ([]string, error) {
+	query := "SELECT DISTINCT object_name" + personalSchemaPolicyScope
+	args := []any{targetID, database, schema}
 	if table != "" {
-		statement = "SELECT column_name" + scope + " AND object_name=? ORDER BY column_name LIMIT ?"
-		args = []any{targetID, database, schema, table, model.PersonalSchemaColumnLimit + 1}
+		query += " AND object_name=?"
+		args = append(args, table)
 	}
-	rows, err := r.db.QueryContext(ctx, statement, args...)
+	query += " ORDER BY object_name LIMIT ? OFFSET ?"
+	args = append(args, model.PersonalSchemaTablesPerPage+1, offset)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +95,33 @@ func (r *MySQLQueryDisclosureRepository) ListPersonalSchemaNames(ctx context.Con
 		names = append(names, name)
 	}
 	return names, rows.Err()
+}
+
+// ApprovedPersonalSchemaFields intersects a bounded batch of selectable catalog
+// columns with the canonical raw-copy policy for the exact table/column pair.
+func (r *MySQLQueryDisclosureRepository) ApprovedPersonalSchemaFields(ctx context.Context, targetID uint64, database, schema string, fields []model.PersonalSchemaField) (map[model.PersonalSchemaField]bool, error) {
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	args := []any{targetID, database, schema}
+	for _, field := range fields {
+		args = append(args, field.Table, field.Column)
+	}
+	pairs := strings.TrimSuffix(strings.Repeat("(?,?),", len(fields)), ",")
+	rows, err := r.db.QueryContext(ctx, "SELECT object_name,column_name"+personalSchemaPolicyScope+" AND (object_name,column_name) IN ("+pairs+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	approved := make(map[model.PersonalSchemaField]bool)
+	for rows.Next() {
+		var field model.PersonalSchemaField
+		if err := rows.Scan(&field.Table, &field.Column); err != nil {
+			return nil, err
+		}
+		approved[field] = true
+	}
+	return approved, rows.Err()
 }
 
 // InsertPersonalSchemaAudit attributes a metadata read independently from SQL execution history.
