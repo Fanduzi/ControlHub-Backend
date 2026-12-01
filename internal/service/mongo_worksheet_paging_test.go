@@ -47,6 +47,21 @@ func TestMongoSnapshotActorKind(t *testing.T) {
 	if _, err := s.preparePage(human, target, req, approval, query, 20); !errors.Is(err, ErrQueryValidationFailed) {
 		t.Fatalf("same-number human continuation: %v", err)
 	}
+	otherTarget := target
+	otherTarget.ResourceID++
+	if _, err := s.preparePage(machine, otherTarget, req, approval, query, 20); !errors.Is(err, ErrQueryValidationFailed) {
+		t.Fatalf("cross-target continuation: %v", err)
+	}
+	changed := approval
+	changed.Users = []uint64{7, 8}
+	if _, err := s.preparePage(machine, target, req, changed, query, 20); !errors.Is(err, ErrQueryValidationFailed) {
+		t.Fatalf("changed approval resumed an old snapshot: %v", err)
+	}
+	req.MongoSnapshot = s.signSnapshot(snap, first.Binding)
+	page.Page = 5
+	if _, err := s.preparePage(machine, target, req, approval, query, 20); !errors.Is(err, ErrQueryPageOutOfRange) {
+		t.Fatalf("out-of-window page resumed a snapshot: %v", err)
+	}
 }
 
 func TestMongoSnapshotBinding(t *testing.T) {
