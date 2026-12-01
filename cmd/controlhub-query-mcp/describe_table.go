@@ -65,8 +65,19 @@ func matchesTableSchema(in describeTableInput, out model.PersonalTableSchemaResp
 		return false
 	}
 	if in.Table != "" {
-		return out.NextPage == nil && len(out.Tables) == 1 && out.Tables[0].Name == in.Table &&
-			len(out.Tables[0].Columns) > 0 && len(out.Tables[0].Columns) <= model.PersonalSchemaColumnLimit
+		if out.NextPage != nil || len(out.Tables) != 1 || out.Tables[0].Name != in.Table {
+			return false
+		}
+		columns := out.Tables[0].Columns
+		if len(columns) == 0 || len(columns) > model.PersonalSchemaColumnLimit || (out.Truncated && len(columns) != model.PersonalSchemaColumnLimit) {
+			return false
+		}
+		for _, column := range columns {
+			if column.Name == "" || column.DataType == "" {
+				return false
+			}
+		}
+		return true
 	}
 	if out.NextPage != nil && (*out.NextPage != max(in.Page, 1)+1 || *out.NextPage > model.PersonalSchemaMaxPage || !out.Truncated) {
 		return false

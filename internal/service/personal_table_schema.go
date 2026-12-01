@@ -15,7 +15,8 @@ import (
 )
 
 type PersonalSchemaRepository interface {
-	ListPersonalSchemaNames(ctx context.Context, targetID uint64, database, schema, table string, offset int) ([]string, error)
+	ListPersonalSchemaTables(ctx context.Context, targetID uint64, database, schema, table string, offset int) ([]string, error)
+	ApprovedPersonalSchemaFields(ctx context.Context, targetID uint64, database, schema string, fields []model.PersonalSchemaField) (map[model.PersonalSchemaField]bool, error)
 	InsertPersonalSchemaAudit(ctx context.Context, machineID, targetID uint64, result string) error
 }
 
@@ -24,8 +25,6 @@ func (s *QueryExecutionService) WithPersonalTableSchema(repository PersonalSchem
 	return s
 }
 
-// DescribePersonalTable uses the same target and per-owner admission boundary
-// as personal SQL. It reads catalog metadata and never enters SQL execution.
 func (s *QueryExecutionService) DescribePersonalTable(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, q model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
 	var empty model.PersonalTableSchemaResponse
 	if identity.Kind != model.QueryExecutionActorMachine || identity.PersonalOwnerID == 0 || identity.Validate() != nil {
@@ -50,8 +49,7 @@ func (s *QueryExecutionService) DescribePersonalTable(ctx context.Context, ident
 	if err != nil || !eligiblePersonalTarget(bound.Target, s.pgHTTPEntries) || bound.Target.ConnectionContext.Engine != target.ConnectionContext.Engine {
 		return empty, ErrQueryNotAllowed
 	}
-	// A metadata read costs one call in the shared owner budget. Its one-row
-	// reservation is settled at zero because it never returns business rows.
+	// Reserve one call in the shared budget. Metadata delivers zero business rows.
 	reservation, err := s.personalBudget.Reserve(attempt, identity.PersonalOwnerID, 1)
 	if err != nil {
 		if errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryNotAllowed) {
@@ -65,12 +63,12 @@ func (s *QueryExecutionService) DescribePersonalTable(ctx context.Context, ident
 	}
 	evidence, finish := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
 	defer finish()
+	settleErr := s.personalBudget.Settle(evidence, identity.PersonalOwnerID, reservation, 0, 0)
 	outcome := "success"
-	if readErr != nil {
+	if readErr != nil || settleErr != nil {
 		outcome = "failed"
 	}
 	auditErr := s.personalSchema.InsertPersonalSchemaAudit(evidence, identity.ID, targetID, outcome)
-	settleErr := s.personalBudget.Settle(evidence, identity.PersonalOwnerID, reservation, 0, 0)
 	if auditErr != nil || settleErr != nil {
 		return empty, ErrQueryBackendFailure
 	}
@@ -98,35 +96,30 @@ func (s *QueryExecutionService) readPersonalSchema(ctx context.Context, bound Bo
 		}
 	}
 	page := max(q.Page, 1)
-	names, err := s.personalSchema.ListPersonalSchemaNames(ctx, out.TargetID, out.Database, out.Schema, q.Table, (page-1)*model.PersonalSchemaTablesPerPage)
+	names, err := s.personalSchema.ListPersonalSchemaTables(ctx, out.TargetID, out.Database, out.Schema, q.Table, (page-1)*model.PersonalSchemaTablesPerPage)
 	if err != nil {
 		return out, ErrQueryBackendFailure
 	}
-	if len(names) == 0 {
-		if q.Table != "" {
-			return out, ErrQueryObjectNotFound
-		}
-		return out, nil
-	}
-	limit := model.PersonalSchemaTablesPerPage
-	if q.Table != "" {
-		limit = model.PersonalSchemaColumnLimit
-	}
-	if len(names) > limit {
+	if len(names) > model.PersonalSchemaTablesPerPage {
+		names = names[:model.PersonalSchemaTablesPerPage]
 		out.Truncated = true
-		names = names[:limit]
-		if q.Table == "" && page < model.PersonalSchemaMaxPage {
+		if page < model.PersonalSchemaMaxPage {
 			next := page + 1
 			out.NextPage = &next
 		}
 	}
-	if bound.pgConfig == nil {
-		err = readMySQLPersonalSchema(ctx, bound.dsn, q.Table, names, &out)
-	} else {
-		err = readPGPersonalSchema(ctx, bound, q.Table, names, &out)
-	}
-	if err != nil {
-		return out, ErrQueryBackendFailure
+	if len(names) > 0 {
+		if bound.pgConfig == nil {
+			err = s.readMySQLPersonalSchema(ctx, bound.dsn, q.Table, names, &out)
+		} else {
+			err = s.readPGPersonalSchema(ctx, bound, q.Table, names, &out)
+		}
+		if errors.Is(err, ErrSchemaTimeout) {
+			return out, ErrQueryTimeout
+		}
+		if err != nil {
+			return out, ErrQueryBackendFailure
+		}
 	}
 	if q.Table != "" && len(out.Tables) == 0 {
 		return out, ErrQueryObjectNotFound
@@ -134,22 +127,12 @@ func (s *QueryExecutionService) readPersonalSchema(ctx context.Context, bound Bo
 	return out, nil
 }
 
-const mysqlPersonalSchemaTables = `SELECT t.TABLE_NAME, LEFT(t.TABLE_COMMENT,1024)
-FROM information_schema.TABLES t
-WHERE BINARY t.TABLE_SCHEMA = BINARY ? AND t.TABLE_TYPE IN ('BASE TABLE','VIEW')
-  AND EXISTS (SELECT 1 FROM information_schema.COLUMNS c
-    WHERE BINARY c.TABLE_SCHEMA = BINARY t.TABLE_SCHEMA AND BINARY c.TABLE_NAME = BINARY t.TABLE_NAME
-      AND FIND_IN_SET('select',c.PRIVILEGES) > 0)
-  AND BINARY t.TABLE_NAME IN (`
+const mysqlPersonalCatalog = ` FROM information_schema.COLUMNS c JOIN information_schema.TABLES t
+ ON BINARY t.TABLE_SCHEMA=BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME=BINARY c.TABLE_NAME
+ WHERE BINARY c.TABLE_SCHEMA=BINARY ? AND t.TABLE_TYPE IN ('BASE TABLE','VIEW')
+ AND FIND_IN_SET('select',c.PRIVILEGES)>0 AND `
 
-const mysqlPersonalSchemaColumns = `SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE='YES', LEFT(c.COLUMN_COMMENT,1024), LEFT(t.TABLE_COMMENT,1024)
-FROM information_schema.COLUMNS c JOIN information_schema.TABLES t
-  ON BINARY t.TABLE_SCHEMA = BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME = BINARY c.TABLE_NAME
-WHERE BINARY c.TABLE_SCHEMA = BINARY ? AND BINARY c.TABLE_NAME = BINARY ?
-  AND t.TABLE_TYPE IN ('BASE TABLE','VIEW') AND FIND_IN_SET('select', c.PRIVILEGES) > 0
-  AND BINARY c.COLUMN_NAME IN (`
-
-func readMySQLPersonalSchema(ctx context.Context, dsn, table string, names []string, out *model.PersonalTableSchemaResponse) error {
+func (s *QueryExecutionService) readMySQLPersonalSchema(ctx context.Context, dsn, table string, names []string, out *model.PersonalTableSchemaResponse) error {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return err
@@ -161,16 +144,31 @@ func readMySQLPersonalSchema(ctx context.Context, dsn, table string, names []str
 	}
 	defer tx.Rollback()
 	args := []any{out.Database}
-	query, order := mysqlPersonalSchemaTables, "TABLE_NAME"
-	if table != "" {
-		args = append(args, table)
-		query, order = mysqlPersonalSchemaColumns, "c.ORDINAL_POSITION"
-	}
 	for _, name := range names {
 		args = append(args, name)
 	}
-	query += strings.TrimSuffix(strings.Repeat("?,", len(names)), ",") + ") ORDER BY " + order
+	list := strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")
+	query := "SELECT c.TABLE_NAME,c.COLUMN_NAME" + mysqlPersonalCatalog + "BINARY c.TABLE_NAME IN (" + list + ") ORDER BY BINARY c.TABLE_NAME,c.ORDINAL_POSITION"
 	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	fields, err := s.approvedCatalogFields(ctx, rows, table, len(names), out)
+	closeErr := rows.Close()
+	if err != nil || closeErr != nil || len(fields) == 0 {
+		return errors.Join(err, closeErr)
+	}
+	projection := "c.TABLE_NAME,LEFT(t.TABLE_COMMENT,1024)"
+	if table != "" {
+		projection += ",c.COLUMN_NAME,c.COLUMN_TYPE,c.IS_NULLABLE='YES',LEFT(c.COLUMN_COMMENT,1024)"
+	}
+	args = []any{out.Database}
+	for _, f := range fields {
+		args = append(args, f.Table, f.Column)
+	}
+	pairs := strings.TrimSuffix(strings.Repeat("(?,?),", len(fields)), ",")
+	query = "SELECT " + projection + mysqlPersonalCatalog + "(BINARY c.TABLE_NAME,BINARY c.COLUMN_NAME) IN (" + pairs + ") ORDER BY BINARY c.TABLE_NAME,c.ORDINAL_POSITION"
+	rows, err = tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -178,27 +176,36 @@ func readMySQLPersonalSchema(ctx context.Context, dsn, table string, names []str
 	return scanPersonalSchema(rows, table, out)
 }
 
-const pgPersonalSchemaTables = `SELECT c.relname, LEFT(COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'),''),1024)
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-WHERE n.nspname=$1 AND c.relname=ANY($2::text[]) AND c.relkind IN ('r','p','v','m')
-  AND pg_catalog.has_schema_privilege(n.oid,'USAGE') AND pg_catalog.has_any_column_privilege(c.oid,'SELECT')
-ORDER BY c.relname`
+const pgPersonalCatalog = ` FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+ JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+ WHERE n.nspname::text COLLATE "C"=$1 AND c.relkind IN ('r','p','v','m')
+ AND pg_catalog.has_schema_privilege(n.oid,'USAGE') AND pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT') AND `
 
-const pgPersonalSchemaColumns = `SELECT a.attname, pg_catalog.format_type(a.atttypid,a.atttypmod), NOT a.attnotnull,
-  LEFT(COALESCE(pg_catalog.col_description(c.oid,a.attnum),''),1024), LEFT(COALESCE(pg_catalog.obj_description(c.oid,'pg_class'),''),1024)
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-WHERE n.nspname=$1 AND c.relname=$2 AND a.attname=ANY($3::text[]) AND c.relkind IN ('r','p','v','m')
-  AND pg_catalog.has_schema_privilege(n.oid,'USAGE') AND pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT')
-ORDER BY a.attnum`
-
-func readPGPersonalSchema(ctx context.Context, bound BoundTargetAccess, table string, names []string, out *model.PersonalTableSchemaResponse) error {
+func (s *QueryExecutionService) readPGPersonalSchema(ctx context.Context, bound BoundTargetAccess, table string, names []string, out *model.PersonalTableSchemaResponse) error {
 	return withPGSchema(ctx, bound.pgConfig, out.Database, func(ctx context.Context, tx pgx.Tx) error {
-		query, args := pgPersonalSchemaTables, []any{out.Schema, names}
-		if table != "" {
-			query, args = pgPersonalSchemaColumns, []any{out.Schema, table, names}
+		const order = ` ORDER BY c.relname COLLATE "C",a.attnum`
+		query := `SELECT c.relname,a.attname` + pgPersonalCatalog + `c.relname::text COLLATE "C"=ANY($2::text[])` + order
+		rows, err := tx.Query(ctx, query, out.Schema, names)
+		if err != nil {
+			return err
 		}
-		rows, err := tx.Query(ctx, query, args...)
+		fields, err := s.approvedCatalogFields(ctx, rows, table, len(names), out)
+		rows.Close()
+		if err != nil || len(fields) == 0 {
+			return err
+		}
+		objects, columns := make([]string, 0, len(fields)), make([]string, 0, len(fields))
+		for _, f := range fields {
+			objects = append(objects, f.Table)
+			columns = append(columns, f.Column)
+		}
+		projection := `c.relname,LEFT(COALESCE(pg_catalog.obj_description(c.oid,'pg_class'),''),1024)`
+		if table != "" {
+			projection += `,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),NOT (a.attnotnull OR (t.typtype='d' AND t.typnotnull)),LEFT(COALESCE(pg_catalog.col_description(c.oid,a.attnum),''),1024)`
+		}
+		query = `SELECT ` + projection + pgPersonalCatalog + `(c.relname::text COLLATE "C",a.attname::text COLLATE "C") IN (SELECT * FROM unnest($2::text[], $3::text[]))` + order
+		rows, err = tx.Query(ctx, query, out.Schema, objects, columns)
 		if err != nil {
 			return err
 		}
@@ -213,27 +220,67 @@ type personalSchemaRows interface {
 	Err() error
 }
 
+// Read selectable names in declaration order. Fetch comments only for a column
+// with an exact policy match, keeping one such column per directory entry.
+func (s *QueryExecutionService) approvedCatalogFields(ctx context.Context, rows personalSchemaRows, table string, tableCount int, out *model.PersonalTableSchemaResponse) ([]model.PersonalSchemaField, error) {
+	const batchSize = 128
+	seen := make(map[string]bool, tableCount)
+	var selected []model.PersonalSchemaField
+	for {
+		batch := make([]model.PersonalSchemaField, 0, batchSize)
+		for len(batch) < batchSize && rows.Next() {
+			var f model.PersonalSchemaField
+			if err := rows.Scan(&f.Table, &f.Column); err != nil {
+				return nil, err
+			}
+			if !seen[f.Table] {
+				batch = append(batch, f)
+			}
+		}
+		if err := rows.Err(); err != nil || len(batch) == 0 {
+			return selected, err
+		}
+		approved, err := s.personalSchema.ApprovedPersonalSchemaFields(ctx, out.TargetID, out.Database, out.Schema, batch)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range batch {
+			if !approved[f] || seen[f.Table] {
+				continue
+			}
+			if table == "" {
+				seen[f.Table] = true
+			} else if len(selected) == model.PersonalSchemaColumnLimit {
+				out.Truncated = true
+				return selected, nil
+			}
+			selected = append(selected, f)
+		}
+		if len(batch) < batchSize || len(seen) == tableCount {
+			return selected, nil
+		}
+	}
+}
+
 func scanPersonalSchema(rows personalSchemaRows, table string, out *model.PersonalTableSchemaResponse) error {
-	if table == "" {
-		for rows.Next() {
+	var detail model.PersonalSchemaTable
+	for rows.Next() {
+		if table == "" {
 			var summary model.PersonalSchemaTable
 			if err := rows.Scan(&summary.Name, &summary.Comment); err != nil {
 				return err
 			}
 			out.Tables = append(out.Tables, summary)
+		} else {
+			var col model.PersonalSchemaColumn
+			if err := rows.Scan(&detail.Name, &detail.Comment, &col.Name, &col.DataType, &col.Nullable, &col.Comment); err != nil {
+				return err
+			}
+			detail.Columns = append(detail.Columns, col)
 		}
-		return rows.Err()
 	}
-	result := model.PersonalSchemaTable{Name: table}
-	for rows.Next() {
-		var col model.PersonalSchemaColumn
-		if err := rows.Scan(&col.Name, &col.DataType, &col.Nullable, &col.Comment, &result.Comment); err != nil {
-			return err
-		}
-		result.Columns = append(result.Columns, col)
-	}
-	if len(result.Columns) != 0 {
-		out.Tables = append(out.Tables, result)
+	if len(detail.Columns) > 0 {
+		out.Tables = append(out.Tables, detail)
 	}
 	return rows.Err()
 }

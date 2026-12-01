@@ -1933,7 +1933,11 @@ paths:
         eligible non-production target. Returns raw-copy-approved catalog
         metadata. MySQL and TiDB use the credential's default database.
         PostgreSQL uses the selected connection and its default schema.
-        With table absent, returns one page of table names and comments.
+        Directory pages consider up to 50 policy-listed tables. A table is
+        returned only when a policy-approved column is selectable by the
+        saved database account. Follow nextPage even for an empty page.
+        Named reads return the first 100 matching columns in declaration order
+        and set truncated when there are more.
         Each admitted read counts against the owner's existing call budget.
         Results contain no row samples, default expressions, or executable DDL.
       security:
