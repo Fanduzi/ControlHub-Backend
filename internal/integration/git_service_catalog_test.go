@@ -5,8 +5,10 @@ package integration
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -120,7 +122,17 @@ func TestGitServiceCatalogSync(t *testing.T) {
 	firstResource := read()
 	firstView := firstResource.GitServiceCatalog
 	if firstResource.ResourceSubtype != "api" || firstView.Revision != first.Revision || firstView.DatabaseResourceID != initialDB || firstView.DeclaredTeam != first.Service.DeclaredTeam {
-		t.Fatalf("first service evidence = %+v", firstView)
+		t.Fatalf("first service evidence = %+v / %+v", firstResource, firstView)
+	}
+	firstAudit := catalogAuditChanges(t, db, collector.Principal.ID, serviceID)
+	for _, field := range []string{"identity.resourceType", "identity.resourceSubtype", "identity.name", "identity.displayName", "environmentId", "identity.externalIdentifiers", "profile.systemName", "profile.repositoryUrl", "profile.runtimeEnv"} {
+		change, ok := firstAudit[field]
+		if !ok || change.Operation != model.AuditChangeAdd || change.After == nil {
+			t.Fatalf("first discovery lacks add evidence for %s: %+v", field, firstAudit)
+		}
+	}
+	if firstAudit["identity.resourceSubtype"].After != "api" || firstAudit["identity.name"].After != "controlhub-backend-staging" {
+		t.Fatalf("creation evidence does not match the persisted service: %+v", firstAudit)
 	}
 	auditCount := func() uint64 {
 		return catalogCount(t, db, `select count(*) from audit_events where actor_machine_principal_id=? and target_resource_id=?`, collector.Principal.ID, serviceID)
@@ -202,6 +214,23 @@ func TestGitServiceCatalogSync(t *testing.T) {
 	t.Logf("service %d retained owner %d and manual edge %d through replay, two changes, failed/incomplete scans, three omissions and rediscovery", serviceID, manualOwner, manualEdge)
 }
 
+func catalogAuditChanges(t *testing.T, db *sql.DB, principalID, resourceID uint64) map[string]model.AuditChange {
+	t.Helper()
+	var raw string
+	if err := db.QueryRowContext(t.Context(), `select changes from audit_events where actor_machine_principal_id=? and target_resource_id=? order by id limit 1`, principalID, resourceID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var changes []model.AuditChange
+	if err := json.Unmarshal([]byte(raw), &changes); err != nil {
+		t.Fatal(err)
+	}
+	byField := make(map[string]model.AuditChange, len(changes))
+	for _, change := range changes {
+		byField[change.Field] = change
+	}
+	return byField
+}
+
 func catalogCount(t *testing.T, db *sql.DB, query string, args ...any) uint64 {
 	t.Helper()
 	var value uint64
@@ -209,4 +238,102 @@ func catalogCount(t *testing.T, db *sql.DB, query string, args ...any) uint64 {
 		t.Fatal(err)
 	}
 	return value
+}
+
+func TestGitServiceCatalogScopeStaysOnOnePrincipal(t *testing.T) {
+	adminDB := setupTestDB(t)
+	dbName := uniqueImportDBName("git_catalog_scope")
+	createDatabase(t, adminDB, dbName)
+	t.Cleanup(func() { dropDatabase(t, adminDB, dbName) })
+	db := openNamedTestDB(t, dbName)
+	applyMigrations(t, db)
+	const adminEmail = "catalog-scope@example.invalid"
+	adminID := insertAuthzTestUser(t, db, adminEmail, "admin")
+	principals := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
+	admin := service.AuthenticatedUser{ID: adminID, Role: "admin"}
+	issue := func(scope model.MachineScope) model.MachineCredentialIssue {
+		t.Helper()
+		credential, err := principals.Create(t.Context(), admin, model.MachinePrincipalCreateRequest{Name: "catalog-scope-test", Scopes: []model.MachineScope{scope}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return credential
+	}
+	catalog := issue(model.MachineScopeCatalogSync)
+	generic := issue(model.MachineScopeInventoryIngest)
+	if _, err := principals.Rotate(t.Context(), admin, catalog.Credential.ID, model.MachineCredentialRotateRequest{Scopes: []model.MachineScope{model.MachineScopeInventoryIngest}}); !errors.Is(err, service.ErrMachinePrincipalValidation) {
+		t.Fatalf("catalog credential rotated into generic ingestion: %v", err)
+	}
+	if _, err := principals.Rotate(t.Context(), admin, generic.Credential.ID, model.MachineCredentialRotateRequest{Scopes: []model.MachineScope{model.MachineScopeCatalogSync}}); !errors.Is(err, service.ErrMachinePrincipalValidation) {
+		t.Fatalf("generic credential rotated into catalog sync: %v", err)
+	}
+	rotated, err := principals.Rotate(t.Context(), admin, catalog.Credential.ID, model.MachineCredentialRotateRequest{Scopes: []model.MachineScope{model.MachineScopeCatalogSync}})
+	if err != nil || rotated.Principal.ID != catalog.Principal.ID || !slices.Contains(rotated.Credential.Scopes, model.MachineScopeCatalogSync) {
+		t.Fatalf("catalog credential rotation within its scope class = %+v %v", rotated, err)
+	}
+	if count := catalogCount(t, db, `select count(*) from machine_principal_credentials`); count != 3 {
+		t.Fatalf("credential count = %d, want 3 (only the preserved rotation was issued)", count)
+	}
+}
+
+func TestGitServiceCatalogAuditFailureRollsBack(t *testing.T) {
+	adminDB := setupTestDB(t)
+	dbName := uniqueImportDBName("git_catalog_audit")
+	createDatabase(t, adminDB, dbName)
+	t.Cleanup(func() { dropDatabase(t, adminDB, dbName) })
+	db := openNamedTestDB(t, dbName)
+	applyMigrations(t, db)
+	adminID := insertAuthzTestUser(t, db, "catalog-audit@example.invalid", "admin")
+	issue, err := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).Create(t.Context(),
+		service.AuthenticatedUser{ID: adminID, Role: "admin"},
+		model.MachinePrincipalCreateRequest{Name: "catalog-audit", Scopes: []model.MachineScope{model.MachineScopeCatalogSync}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagingID := catalogCount(t, db, `select id from environments where slug='staging'`)
+	ownerID := catalogCount(t, db, `select id from owners where name='DBA Team'`)
+	repo := mysql.NewResourceRepository(db)
+	external := model.ResourceExternalIdentifier{System: "catalog-audit", Value: "mysql"}
+	if _, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "catalog-audit-db",
+		EnvironmentID: stagingID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{external},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scan := model.GitServiceScan{ScanID: "created", Revision: strings.Repeat("a", 40), Result: model.CollectorScanResultComplete,
+		Service: &model.GitServiceDeclaration{DeclaredTeam: "Catalog team", Database: external}}
+	if _, err := repo.SyncGitServiceCatalog(t.Context(), issue.Principal.ID, scan); err != nil {
+		t.Fatal(err)
+	}
+	serviceID := catalogCount(t, db, `select resource_id from resource_external_identifiers where external_value=?`, model.GitServiceCatalogIdentity)
+	// MySQL cannot prepare trigger DDL, so the two numeric identities are
+	// inlined; both come from this test's own rows.
+	ddl := fmt.Sprintf(`create trigger catalog_audit_failure before insert on audit_events for each row begin
+		if new.target_resource_id = %d and new.actor_machine_principal_id = %d then
+			signal sqlstate '45000' set message_text = 'audit failure';
+		end if;
+	end`, serviceID, issue.Principal.ID)
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec(`drop trigger if exists catalog_audit_failure`) })
+	before := catalogCount(t, db, `select count(*) from resource_relations where from_resource_id=?`, serviceID)
+	scan.ScanID, scan.Service.DeclaredTeam = "rejected", "Rejected team"
+	if _, err := repo.SyncGitServiceCatalog(t.Context(), issue.Principal.ID, scan); err == nil {
+		t.Fatal("audit failure did not fail the scan")
+	}
+	view, err := repo.GetResource(serviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.GitServiceCatalog.DeclaredTeam != "Catalog team" || view.GitServiceCatalog.LastAttemptResult != model.CollectorScanResultComplete {
+		t.Fatalf("failed audit left a partial declaration: %+v", view.GitServiceCatalog)
+	}
+	if after := catalogCount(t, db, `select count(*) from resource_relations where from_resource_id=?`, serviceID); after != before {
+		t.Fatalf("failed audit changed relationships: %d -> %d", before, after)
+	}
+	if ledger := catalogCount(t, db, `select count(*) from collector_scan_ledger where machine_principal_id=? and collector_scan_id=?`, issue.Principal.ID, "git-catalog:rejected"); ledger != 0 {
+		t.Fatal("failed audit left a committed ledger entry")
+	}
 }

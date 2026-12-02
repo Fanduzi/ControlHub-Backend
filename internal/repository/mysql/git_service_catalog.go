@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"time"
@@ -25,12 +26,18 @@ var gitServiceIdentity = model.ResourceExternalIdentifier{System: "controlhub-gi
 // SyncGitServiceCatalog updates only the catalog declaration and the edge it
 // created. The existing collector ledger and observations carry presence.
 func (r *ResourceRepository) SyncGitServiceCatalog(ctx context.Context, principalID uint64, scan model.GitServiceScan) (model.CollectorScanResult, error) {
-	if principalID == 0 || scan.Validate() != nil {
+	if principalID == 0 {
 		return "", service.ErrValidationFailed
 	}
+	// The scan ID is part of the ledger payload, so a retry is compared before
+	// the store can be adopted or imported as the dedicated collector.
 	payload, err := json.Marshal(scan)
 	if err != nil {
 		return "", err
+	}
+	entry := model.CollectorScanLedgerEntry{
+		MachinePrincipalID: principalID, CollectorScanID: "git-catalog:" + scan.ScanID,
+		PayloadHash: sha256.Sum256(payload), Result: scan.Result, CompletedAt: time.Now().UTC(),
 	}
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -44,10 +51,6 @@ func (r *ResourceRepository) SyncGitServiceCatalog(ctx context.Context, principa
 	if owner.Valid {
 		return "", service.ErrMachineScopeDenied
 	}
-	entry := model.CollectorScanLedgerEntry{
-		MachinePrincipalID: principalID, CollectorScanID: "git-catalog:" + scan.ScanID,
-		PayloadHash: sha256.Sum256(payload), Result: scan.Result, CompletedAt: time.Now().UTC(),
-	}
 	var priorResult model.CollectorScanResult
 	var priorHash []byte
 	err = tx.QueryRowContext(ctx, `select result, payload_hash from collector_scan_ledger where machine_principal_id=? and collector_scan_id=?`, principalID, entry.CollectorScanID).Scan(&priorResult, &priorHash)
@@ -60,6 +63,10 @@ func (r *ResourceRepository) SyncGitServiceCatalog(ctx context.Context, principa
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
+	if err := scan.Validate(); err != nil {
+		return "", fmt.Errorf("%w: %v", service.ErrValidationFailed, err)
+	}
+	entry.Result = scan.Result
 	var state gitCatalogState
 	err = tx.QueryRowContext(ctx, `select coalesce(resource_id,0), declared_team, revision, coalesce(database_resource_id,0), coalesce(managed_relation_id,0), last_attempt_id
 		from git_service_catalog where machine_principal_id=?`, principalID).Scan(&state.resourceID, &state.team, &state.revision, &state.dependencyID, &state.managedRelationID, &state.lastAttemptID)
@@ -131,15 +138,16 @@ func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uin
 		return service.ErrIngestionConflict
 	}
 	changes := make(map[uint64][]model.AuditChange)
+	var created *service.IngestionRow
 	if serviceID == 0 {
-		row := service.IngestionRow{EnvironmentID: stagingID, CIType: model.ResourceTypeService, Name: "controlhub-backend-staging", DisplayName: "ControlHub Backend (Staging)", ExternalIdentifiers: []model.ResourceExternalIdentifier{gitServiceIdentity}}
+		row := service.IngestionRow{EnvironmentID: stagingID, CIType: model.ResourceTypeService, Name: "controlhub-backend-staging", DisplayName: "ControlHub Backend (Staging)", ExternalIdentifiers: []model.ResourceExternalIdentifier{gitServiceIdentity}, Profile: map[string]any{"systemName": "ControlHub", "repositoryUrl": model.GitServiceCatalogRepository, "runtimeEnv": "staging"}}
 		input := collectorIngestionCreateInput(row)
 		input.ResourceSubtype = "api"
-		serviceID, err = createResourceTx(ctx, tx, input, map[string]any{"systemName": "ControlHub", "repositoryUrl": model.GitServiceCatalogRepository, "runtimeEnv": "staging"})
+		serviceID, err = createResourceTx(ctx, tx, input, row.Profile)
 		if err != nil {
 			return err
 		}
-		changes[serviceID] = []model.AuditChange{{Field: "name", Operation: model.AuditChangeAdd, After: row.Name}}
+		created = &row
 	} else {
 		ci, err := getResourceForUpdate(ctx, tx, serviceID)
 		if err != nil {
@@ -165,6 +173,19 @@ func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uin
 		changes[serviceID] = append(changes[serviceID], model.AuditChange{Field: "gitCatalog.databaseResourceId", Operation: model.AuditChangeUpdate, Before: strconv.FormatUint(state.dependencyID, 10), After: strconv.FormatUint(databaseID, 10)})
 	}
 	state.team, state.revision, state.dependencyID = scan.Service.DeclaredTeam, scan.Revision, databaseID
+	if created != nil {
+		// Record every identity value this creation wrote, so first discovery
+		// carries the same field evidence as any later source change.
+		creation := []model.AuditChange{
+			{Field: "identity.resourceType", Operation: model.AuditChangeAdd, After: created.CIType},
+			{Field: "identity.resourceSubtype", Operation: model.AuditChangeAdd, After: "api"},
+			{Field: "identity.name", Operation: model.AuditChangeAdd, After: created.Name},
+			{Field: "identity.displayName", Operation: model.AuditChangeAdd, After: created.DisplayName},
+			{Field: "environmentId", Operation: model.AuditChangeAdd, After: created.EnvironmentID},
+			{Field: "identity.externalIdentifiers", Operation: model.AuditChangeAdd, After: created.ExternalIdentifiers},
+		}
+		changes[serviceID] = append(creation, auditMapChanges("profile.", nil, created.Profile)...)
+	}
 	return insertCollectorIngestionAudits(ctx, tx, principalID, changes)
 }
 

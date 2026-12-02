@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -150,13 +151,19 @@ func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCre
 	var principal model.MachinePrincipal
 	var ownerID sql.Null[uint64]
 	var ownerVersion sql.Null[uint64]
-	err = tx.QueryRowContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.owner_authorization_version, p.created_at
+	var catalogCredential bool
+	err = tx.QueryRowContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.owner_authorization_version, p.created_at,
+		JSON_CONTAINS(c.scopes, JSON_QUOTE(?))
 		FROM machine_principal_credentials c
 		JOIN machine_principals p ON p.id = c.machine_principal_id
-		WHERE c.id = ? FOR UPDATE`, oldCredentialID).
-		Scan(&principal.ID, &principal.Name, &principal.CreatedByUserID, &ownerID, &ownerVersion, &principal.CreatedAt)
+		WHERE c.id = ? FOR UPDATE`, model.MachineScopeCatalogSync, oldCredentialID).
+		Scan(&principal.ID, &principal.Name, &principal.CreatedByUserID, &ownerID, &ownerVersion, &principal.CreatedAt, &catalogCredential)
 	if err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("find machine credential for rotation: %w", err)
+	}
+	// An overlapping credential must preserve the source that owns this principal's scan state.
+	if catalogCredential != slices.Contains(credential.Scopes, model.MachineScopeCatalogSync) {
+		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("%w: rotation must preserve catalog sync scope", service.ErrMachinePrincipalValidation)
 	}
 	if ownerID.Valid {
 		owner := ownerID.V

@@ -93,7 +93,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/MachineCredentialIssue"
         "400":
-          description: Invalid credential ID, scope, or expiry
+          description: Invalid credential ID, scope, or expiry; rotation may not change whether the principal carries inventory:catalog-sync
           content:
             application/json:
               schema:

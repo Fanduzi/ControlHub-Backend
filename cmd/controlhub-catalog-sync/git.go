@@ -21,7 +21,7 @@ func readGitScan(ctx context.Context, checkout, ref, scanID string) model.GitSer
 		return scan
 	}
 	scan.Revision = strings.TrimSpace(string(revision))
-	if scan.Validate() != nil {
+	if err := scan.Validate(); err != nil {
 		scan.Revision = ""
 		return scan
 	}
@@ -89,6 +89,7 @@ func readGit(ctx context.Context, checkout string, args ...string) ([]byte, erro
 	var out gitOutput
 	cmd.Stdout = &out
 	err := cmd.Run()
+	// Bound every read, including fetch announcements, at the catalog size cap.
 	if out.buf.Len() > model.MaxGitServiceCatalogBytes {
 		return nil, errGitOutputLimit
 	}
