@@ -16,7 +16,7 @@ After a staging or development service is ready, the release operator submits it
 }
 ```
 
-An identical replay returns the earlier receipt. A changed receipt with the same event ID returns `409`. Service, environment and audit checks occur in the receipt transaction. Source links accept the GitHub commit form with a full 40-character lowercase hash and no extra URL components.
+An identical replay returns the earlier receipt even after the service moves or is archived. A changed receipt with the same event ID returns `409`. New receipts validate the service and environment and write the receipt and audit in one transaction. Source links accept the GitHub commit form with a full 40-character lowercase hash and no extra URL components.
 
 ## Investigate a database symptom
 
@@ -24,7 +24,7 @@ Open the database resource detail. An observed PostgreSQL lock wait also links t
 
 Read the results as potential impact. The audit of a deployment receipt establishes its actor and completion evidence. The time window and topology establish relevance and leave causality unconfirmed. The view retains both the declared team and the curated Inventory owner.
 
-Dependency freshness uses the relationship's recorded time or a matching Git declaration's last successful observation. Evidence older than the window, or a Git declaration with a failed, incomplete or missing observation, is stale. Evidence recorded later than the symptom has unknown freshness for that symptom. The view describes recorded coverage and flags a truncated graph or result. It shows up to 20 services and 50 matching receipts.
+Dependency freshness uses the relationship's recorded time or a matching Git declaration's last successful observation. For the queried symptom, recorded evidence older than the window and failed, incomplete or missing Git observations are stale. Evidence recorded later than the symptom has unknown freshness for that symptom. The view describes recorded coverage and flags a truncated graph or result. It shows up to 20 services and 50 matching receipts.
 
 ## Reproduce acceptance
 

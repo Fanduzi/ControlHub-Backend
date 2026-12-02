@@ -2,6 +2,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ type fakeTopologyRepo struct {
 	getResourcesByIDsLen []int
 }
 
-func (f *fakeTopologyRepo) GetResource(id uint64) (*model.Resource, error) {
+func (f *fakeTopologyRepo) GetResourceContext(_ context.Context, id uint64) (*model.Resource, error) {
 	f.getResourceCalls++
 	if f.hidden[id] {
 		return nil, ErrResourceNotFound
@@ -44,7 +45,7 @@ func (f *fakeTopologyRepo) GetResource(id uint64) (*model.Resource, error) {
 	return &copied, nil
 }
 
-func (f *fakeTopologyRepo) GetResourcesByIDs(ids []uint64) (map[uint64]*model.Resource, error) {
+func (f *fakeTopologyRepo) GetResourcesByIDsContext(_ context.Context, ids []uint64) (map[uint64]*model.Resource, error) {
 	f.getResourcesByIDsLen = append(f.getResourcesByIDsLen, len(ids))
 	out := make(map[uint64]*model.Resource, len(ids))
 	for _, id := range ids {
@@ -75,7 +76,7 @@ func (f *fakeTopologyRepo) ListRelationsByResourceIDs(ids []uint64) ([]model.Res
 	return result, nil
 }
 
-func (f *fakeTopologyRepo) ListTopologyRelationsByResourceIDs(ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error) {
+func (f *fakeTopologyRepo) ListTopologyRelationsByResourceIDs(_ context.Context, ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error) {
 	f.topologyReadLimits = append(f.topologyReadLimits, limit)
 	items, err := f.ListRelationsByResourceIDs(ids)
 	if err != nil {
@@ -106,7 +107,7 @@ func (f *fakeTopologyRepo) ListTopologyRelationsByResourceIDs(ids []uint64, dire
 	return items, nil
 }
 
-func (f *fakeTopologyRepo) ListTopologyCandidates(environmentID uint64, limit int) ([]model.Resource, error) {
+func (f *fakeTopologyRepo) ListTopologyCandidates(_ context.Context, environmentID uint64, limit int) ([]model.Resource, error) {
 	f.candidateLimits = append(f.candidateLimits, limit)
 	var result []model.Resource
 	seen := map[uint64]bool{}

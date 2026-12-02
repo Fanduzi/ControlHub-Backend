@@ -24,17 +24,35 @@ func (r *DeploymentRepository) IsDeploymentEnvironment(ctx context.Context, id u
 }
 
 func (r *DeploymentRepository) RecordDeployment(ctx context.Context, actor uint64, receipt model.DeploymentReceipt, recordedAt time.Time) (model.DeploymentReceipt, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+	// A concurrent insert may commit between the initial replay check and the insert.
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return model.DeploymentReceipt{}, err
 	}
 	defer tx.Rollback()
 
-	// Lock the service and its Environment while validating and writing the receipt.
+	replay := func() (model.DeploymentReceipt, error) {
+		stored, err := scanDeployment(tx.QueryRowContext(ctx, `select `+deploymentColumns+` from service_deployments where event_id=?`, receipt.EventID))
+		if err != nil {
+			return model.DeploymentReceipt{}, err
+		}
+		if stored.ServiceID != receipt.ServiceID || stored.EnvironmentID != receipt.EnvironmentID || !stored.DeployedAt.Equal(receipt.DeployedAt) || stored.SourceURL != receipt.SourceURL {
+			return model.DeploymentReceipt{}, service.ErrDeploymentReceiptConflict
+		}
+		return stored, nil
+	}
+	if stored, err := replay(); !errors.Is(err, sql.ErrNoRows) {
+		return stored, err
+	}
+
+	// Lock the service and its Environment while validating and writing a new receipt.
 	var serviceID uint64
 	err = tx.QueryRowContext(ctx, `select r.id from resources r join environments e on e.id=r.environment_id
 		where r.id=? and r.environment_id=? and r.resource_type='service' and r.archived_at is null and `+nonProductionDeploymentEnvironment+` for update`, receipt.ServiceID, receipt.EnvironmentID).Scan(&serviceID)
 	if errors.Is(err, sql.ErrNoRows) {
+		if stored, err := replay(); !errors.Is(err, sql.ErrNoRows) {
+			return stored, err
+		}
 		return model.DeploymentReceipt{}, service.ErrResourceNotFound
 	}
 	if err != nil {
@@ -43,14 +61,7 @@ func (r *DeploymentRepository) RecordDeployment(ctx context.Context, actor uint6
 	_, err = tx.ExecContext(ctx, `insert into service_deployments (`+deploymentColumns+`,actor_user_id,recorded_at) values (?,?,?,?,?,?,?)`,
 		receipt.EventID, serviceID, receipt.EnvironmentID, receipt.DeployedAt, receipt.SourceURL, actor, recordedAt)
 	if isDuplicateKey(err) {
-		stored, err := scanDeployment(tx.QueryRowContext(ctx, `select `+deploymentColumns+` from service_deployments where event_id=? for update`, receipt.EventID))
-		if err != nil {
-			return model.DeploymentReceipt{}, err
-		}
-		if stored.ServiceID != serviceID || stored.EnvironmentID != receipt.EnvironmentID || !stored.DeployedAt.Equal(receipt.DeployedAt) || stored.SourceURL != receipt.SourceURL {
-			return model.DeploymentReceipt{}, service.ErrDeploymentReceiptConflict
-		}
-		return stored, nil
+		return replay()
 	}
 	if err != nil {
 		return model.DeploymentReceipt{}, err
@@ -113,7 +124,7 @@ func (r *DeploymentRepository) DeploymentServiceEvidence(ctx context.Context, id
 		args[i] = id
 	}
 	rows, err := r.db.QueryContext(ctx, `select r.id,coalesce(o.name,''),catalog.declared_team,catalog.database_resource_id,
-		attempt.result,success.completed_at,presence.missing_since
+		attempt.result,attempt.completed_at,success.completed_at,presence.missing_since
 		from resources r left join owners o on o.id=r.owner_id
 		left join git_service_catalog catalog on catalog.resource_id=r.id
 		left join collector_scan_ledger attempt on attempt.id=catalog.last_attempt_id
@@ -130,14 +141,14 @@ func (r *DeploymentRepository) DeploymentServiceEvidence(ctx context.Context, id
 		var item model.DeploymentServiceEvidence
 		var team, result sql.NullString
 		var database nullableUint64
-		var lastSuccess, missing sql.NullTime
-		if err := rows.Scan(&id, &item.Owner, &team, &database, &result, &lastSuccess, &missing); err != nil {
+		var lastAttempt, lastSuccess, missing sql.NullTime
+		if err := rows.Scan(&id, &item.Owner, &team, &database, &result, &lastAttempt, &lastSuccess, &missing); err != nil {
 			return nil, err
 		}
 		if database.Valid && lastSuccess.Valid {
 			item.Catalog = &model.GitServiceCatalog{
 				DeclaredTeam: team.String, DatabaseResourceID: database.Uint64,
-				LastAttemptResult: model.CollectorScanResult(result.String), LastSuccessAt: lastSuccess.Time.UTC(),
+				LastAttemptResult: model.CollectorScanResult(result.String), LastAttemptAt: lastAttempt.Time.UTC(), LastSuccessAt: lastSuccess.Time.UTC(),
 			}
 			if missing.Valid {
 				stamp := missing.Time.UTC()

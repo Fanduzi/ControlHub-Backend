@@ -186,6 +186,14 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 		}
 	})
 
+	failedScan := `{"scanId":"m10-post-symptom-scan","result":"failed","service":null}`
+	if rec := doBearerWithBody(t, router, http.MethodPost, model.GitServiceCatalogScanPath, collector.Secret, failedScan); rec.Code != http.StatusOK {
+		t.Fatalf("post-symptom catalog scan returned %d", rec.Code)
+	}
+	if later := read(); len(later.Services) != 2 || later.Services[0].Freshness != "unknown" {
+		t.Fatal("a catalog failure after the symptom must leave historical freshness unknown")
+	}
+
 	for i := 0; i < 20; i++ {
 		link(create("Coverage fixture "+strconv.Itoa(i), envStaging), f.targetID, time.Now().UTC())
 	}
