@@ -27,6 +27,10 @@ The directory considers up to 50 policy-listed tables per page. It returns a tab
 
 `list_targets` can return a sparse page after filtering candidates by approval, so follow `nextPage` when you need additional targets. The client checks target eligibility before each Run and sends at most one governed Execute. MySQL, TiDB and PostgreSQL requests receive a generated attempt ID. The client rejects upstream addresses, headers, identities and database passwords supplied as tool arguments. HTTPS redirects are not followed. HTTP is accepted only on a literal loopback fixture address with `CONTROLHUB_E2E_FIXTURE_MODE=1`. To remove access, revoke the individual credential in Settings and remove the client entry and local secret. Disabling the owner invalidates that person's old credentials.
 
+## Prepare an approved SQL scope
+
+After a successful connection test, an administrator can open **Configure data disclosure**, browse the saved database or PostgreSQL default schema, and explicitly set a policy for each selected column. PostgreSQL needs a saved account with relation-level SELECT so the governed engine can bind the relation. The setup catalog is an administrator view of live metadata. The personal MCP catalog continues to show fields that meet its disclosure and database privilege checks.
+
 ## Review an AI execution in the workbench
 
 Open the returned `reviewPath` on your ControlHub console or enter the execution ID under **My AI queries**. The list uses your signed-in account and includes terminal executions from your own personal query principals, including revoked credentials. The row count describes execution at the database.

@@ -2009,3 +2009,11 @@ func TestExecutionRoutes_RejectUnpairedSurrogateEscapes(t *testing.T) {
 		})
 	}
 }
+
+func (s *stubQueryExec) DescribePersonalTable(context.Context, model.QueryExecutionIdentity, uint64, model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
+	return model.PersonalTableSchemaResponse{Tables: []model.PersonalSchemaTable{}}, nil
+}
+
+func (s *stubQueryExec) BrowseDisclosureCatalog(context.Context, service.AuthenticatedUser, uint64, model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
+	return model.PersonalTableSchemaResponse{Tables: []model.PersonalSchemaTable{}}, nil
+}

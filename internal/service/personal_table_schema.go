@@ -38,38 +38,34 @@ func (s *QueryExecutionService) DescribePersonalTable(ctx context.Context, ident
 	}
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	target, err := s.access.ResolveTarget(attempt, targetID)
-	if err != nil || !isNonProductionSQLTarget(target) || !eligiblePersonalTarget(target, s.pgHTTPEntries) {
-		return empty, ErrQueryNotAllowed
-	}
-	if isPGEngine(target.ConnectionContext.Engine) != (q.Database != "") {
-		return empty, ErrQueryValidationFailed
-	}
-	bound, err := s.access.ResolveMetadata(attempt, identity.ID, targetID, q.Database)
-	if err != nil || !isNonProductionSQLTarget(bound.Target) || !eligiblePersonalTarget(bound.Target, s.pgHTTPEntries) || bound.Target.ConnectionContext.Engine != target.ConnectionContext.Engine {
-		return empty, ErrQueryNotAllowed
+	bound, err := s.resolvePersonalSchemaScope(attempt, identity.ID, targetID, q.Database)
+	if err != nil {
+		return empty, err
 	}
 	return readPersonalMetadata(attempt, s, identity, bound.Target, "query.schema.personal.read", func(ctx context.Context) (model.PersonalTableSchemaResponse, error) {
 		return s.readPersonalSchema(ctx, bound, q)
 	})
 }
 
-func (s *QueryExecutionService) readPersonalSchema(ctx context.Context, bound BoundTargetAccess, q model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
-	out := model.PersonalTableSchemaResponse{
-		TargetID: bound.Target.ResourceID, Engine: bound.Target.ConnectionContext.Engine,
-		Tables: []model.PersonalSchemaTable{},
+func (s *QueryExecutionService) resolvePersonalSchemaScope(ctx context.Context, actorID, targetID uint64, database string) (BoundTargetAccess, error) {
+	target, err := s.access.ResolveTarget(ctx, targetID)
+	if err != nil || !isNonProductionSQLTarget(target) || !eligiblePersonalTarget(target, s.pgHTTPEntries) {
+		return BoundTargetAccess{}, ErrQueryNotAllowed
 	}
-	if bound.pgConfig == nil {
-		cfg, err := mysql.ParseDSN(bound.dsn)
-		if err != nil || cfg.DBName == "" || slices.Contains(systemDatabases, strings.ToLower(cfg.DBName)) {
-			return out, ErrQueryNotAllowed
-		}
-		out.Database = cfg.DBName
-	} else {
-		out.Database, out.Schema = bound.Credential.DatabaseName, bound.Credential.DefaultSchema
-		if out.Schema == "" || slices.Contains(pgExcludedSchemas(), out.Schema) || strings.HasPrefix(out.Schema, "pg_") {
-			return out, ErrQueryNotAllowed
-		}
+	if isPGEngine(target.ConnectionContext.Engine) != (database != "") {
+		return BoundTargetAccess{}, ErrQueryValidationFailed
+	}
+	bound, err := s.access.ResolveMetadata(ctx, actorID, targetID, database)
+	if err != nil || !isNonProductionSQLTarget(bound.Target) || !eligiblePersonalTarget(bound.Target, s.pgHTTPEntries) || bound.Target.ConnectionContext.Engine != target.ConnectionContext.Engine {
+		return BoundTargetAccess{}, ErrQueryNotAllowed
+	}
+	return bound, nil
+}
+
+func (s *QueryExecutionService) readPersonalSchema(ctx context.Context, bound BoundTargetAccess, q model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
+	out, err := personalSchemaScope(bound)
+	if err != nil {
+		return out, err
 	}
 	page := max(q.Page, 1)
 	names, err := s.personalSchema.ListPersonalSchemaTables(ctx, out.TargetID, out.Database, out.Schema, q.Table, (page-1)*model.PersonalSchemaTablesPerPage)
@@ -103,6 +99,31 @@ func (s *QueryExecutionService) readPersonalSchema(ctx context.Context, bound Bo
 	return out, nil
 }
 
+func personalSchemaScope(bound BoundTargetAccess) (model.PersonalTableSchemaResponse, error) {
+	out := model.PersonalTableSchemaResponse{
+		TargetID: bound.Target.ResourceID, Engine: bound.Target.ConnectionContext.Engine,
+		Tables: []model.PersonalSchemaTable{},
+	}
+	if bound.pgConfig == nil {
+		cfg, err := mysql.ParseDSN(bound.dsn)
+		if err != nil || cfg.DBName == "" || slices.Contains(systemDatabases, strings.ToLower(cfg.DBName)) {
+			return out, ErrQueryNotAllowed
+		}
+		out.Database = cfg.DBName
+	} else {
+		out.Database, out.Schema = bound.Credential.DatabaseName, bound.Credential.DefaultSchema
+		if out.Schema == "" || slices.Contains(pgExcludedSchemas(), out.Schema) || strings.HasPrefix(out.Schema, "pg_") {
+			return out, ErrQueryNotAllowed
+		}
+	}
+	return out, nil
+}
+
+const mysqlCatalogTableProjection = "c.TABLE_NAME,LEFT(t.TABLE_COMMENT,1024)"
+const mysqlCatalogColumnProjection = ",c.COLUMN_NAME,c.COLUMN_TYPE,c.IS_NULLABLE='YES',LEFT(c.COLUMN_COMMENT,1024)"
+const pgCatalogTableProjection = `c.relname,LEFT(COALESCE(pg_catalog.obj_description(c.oid,'pg_class'),''),1024)`
+const pgCatalogColumnProjection = `,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),NOT (a.attnotnull OR (t.typtype='d' AND t.typnotnull)),LEFT(COALESCE(pg_catalog.col_description(c.oid,a.attnum),''),1024)`
+
 const mysqlPersonalCatalog = ` FROM information_schema.COLUMNS c JOIN information_schema.TABLES t
  ON BINARY t.TABLE_SCHEMA=BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME=BINARY c.TABLE_NAME
  WHERE BINARY c.TABLE_SCHEMA=BINARY ? AND t.TABLE_TYPE IN ('BASE TABLE','VIEW')
@@ -134,9 +155,9 @@ func (s *QueryExecutionService) readMySQLPersonalSchema(ctx context.Context, dsn
 	if err != nil || closeErr != nil || len(fields) == 0 {
 		return errors.Join(err, closeErr)
 	}
-	projection := "c.TABLE_NAME,LEFT(t.TABLE_COMMENT,1024)"
+	projection := mysqlCatalogTableProjection
 	if table != "" {
-		projection += ",c.COLUMN_NAME,c.COLUMN_TYPE,c.IS_NULLABLE='YES',LEFT(c.COLUMN_COMMENT,1024)"
+		projection += mysqlCatalogColumnProjection
 	}
 	args = []any{out.Database}
 	for _, f := range fields {
@@ -176,9 +197,9 @@ func (s *QueryExecutionService) readPGPersonalSchema(ctx context.Context, bound 
 			objects = append(objects, f.Table)
 			columns = append(columns, f.Column)
 		}
-		projection := `c.relname,LEFT(COALESCE(pg_catalog.obj_description(c.oid,'pg_class'),''),1024)`
+		projection := pgCatalogTableProjection
 		if table != "" {
-			projection += `,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),NOT (a.attnotnull OR (t.typtype='d' AND t.typnotnull)),LEFT(COALESCE(pg_catalog.col_description(c.oid,a.attnum),''),1024)`
+			projection += pgCatalogColumnProjection
 		}
 		query = `SELECT ` + projection + pgPersonalCatalog + `(c.relname::text COLLATE "C",a.attname::text COLLATE "C") IN (SELECT * FROM unnest($2::text[], $3::text[]))` + order
 		rows, err = tx.Query(ctx, query, out.Schema, objects, columns)

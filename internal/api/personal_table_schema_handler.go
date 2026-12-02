@@ -15,6 +15,7 @@ import (
 
 type personalTableSchemaAPI interface {
 	DescribePersonalTable(context.Context, model.QueryExecutionIdentity, uint64, model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error)
+	BrowseDisclosureCatalog(context.Context, service.AuthenticatedUser, uint64, model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error)
 }
 
 func handlePersonalTableSchema(svc personalTableSchemaAPI) http.HandlerFunc {
@@ -41,6 +42,37 @@ func handlePersonalTableSchema(svc personalTableSchemaAPI) http.HandlerFunc {
 			} else {
 				writeQueryExecutionError(w, err)
 			}
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, data)
+	}
+}
+
+func handleDisclosureCatalog(svc personalTableSchemaAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeQueryExecutionError(w, service.ErrQueryNotAllowed)
+			return
+		}
+		target, err := parseUint64IDParam(chi.URLParam(r, "id"), "target id")
+		if err != nil {
+			writeQueryExecutionError(w, service.ErrQueryValidationFailed)
+			return
+		}
+		q, err := parsePersonalSchemaParams(r.URL.RawQuery)
+		if err != nil {
+			writeQueryExecutionError(w, service.ErrQueryValidationFailed)
+			return
+		}
+		data, err := svc.BrowseDisclosureCatalog(r.Context(), actor, target, q)
+		if errors.Is(err, service.ErrQueryObjectNotFound) {
+			writeQuerySchemaError(w, err)
+			return
+		}
+		if err != nil {
+			writeQueryExecutionError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")

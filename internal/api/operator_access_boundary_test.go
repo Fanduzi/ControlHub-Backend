@@ -48,6 +48,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	// the actor passes the freshness gate.
 	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
+	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
 	router := NewRouter(deps)
 
