@@ -28,7 +28,7 @@ func TestPGLockEvidenceHTTP(t *testing.T) {
 	deps, _ := serverboot.Build(f.db, cfg)
 	router := api.NewRouter(deps)
 	const otherEmail = "pg-lock-other@example.invalid"
-	otherID := insertAuthzTestUser(t, f.db, otherEmail, "editor")
+	otherID := insertAuthzTestUser(t, f.db, otherEmail, "admin")
 	t.Cleanup(func() { deleteAuthzTestUser(t, f.db, otherID) })
 	otherLogin := mustLogin(t, router, otherEmail, "secret123")
 	owner := issueCrossEngineToken(t, router, f.token)
@@ -95,8 +95,31 @@ func TestPGLockEvidenceHTTP(t *testing.T) {
 	}
 	cfg.PGLockEvidence = false
 	closed, _ := serverboot.Build(f.db, cfg)
-	if denied := doBearer(t, api.NewRouter(closed), http.MethodGet, path(blockedID), f.token); denied.Code != 404 {
+	closedRouter := api.NewRouter(closed)
+	if denied := doBearer(t, closedRouter, http.MethodGet, path(blockedID), f.token); denied.Code != 404 {
 		t.Fatalf("disabled lock read = %d", denied.Code)
+	}
+
+	historyPath := fmt.Sprintf("/query-targets/%d/executions?clientExecutionId=m9-human", f.targetID)
+	for _, tc := range []struct {
+		server http.Handler
+		token  string
+		want   *model.PGLockEvidence
+	}{
+		{router, f.token, &expected[2]},
+		{router, otherLogin, nil}, // admin can see history, evidence belongs to its execution owner
+		{closedRouter, f.token, nil},
+	} {
+		var history model.QueryExecutionCursorPage
+		mustPGBody(t, doBearer(t, tc.server, http.MethodGet, historyPath, tc.token), http.StatusOK, &history)
+		if len(history.Items) != 1 || !reflect.DeepEqual(history.Items[0].LockEvidence, tc.want) {
+			t.Fatal("history did not project owner-scoped evidence correctly")
+		}
+	}
+	var personalHistory model.PersonalExecutionPage
+	mustPGBody(t, doBearer(t, router, http.MethodGet, "/me/ai-query-executions?executionId="+blockedID, f.token), http.StatusOK, &personalHistory)
+	if len(personalHistory.Items) != 1 || !reflect.DeepEqual(personalHistory.Items[0].LockEvidence, &expected[0]) {
+		t.Fatal("exact personal history did not project the persisted evidence")
 	}
 
 	connect := crossEngineMCPClient(t, router)
