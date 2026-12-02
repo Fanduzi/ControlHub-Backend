@@ -31,6 +31,7 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | named_inventory_view_repository.go | Personal/shared named inventory view CRUD, owner-visible listing, and an actor-free shared-only read seam for future machine principals |
 | machine_principal_repository.go | Atomic credential lifecycle and audit, owner-filtered personal list/revoke, hash lookup with current owner eligibility, and bounded last-used updates. |
 | machine_principal_repository_test.go | SQL lifecycle, hash-only arguments, safe audit payload, and rollback coverage with sqlmock |
+| git_service_catalog.go | Commits source-owned Git declaration changes, dependency edges, audit, scan ledger and presence together, and projects the latest catalog evidence into resource detail |
 | collector_scan_repository.go | Locked exact/conflicting retry lookup plus caller-transaction completed-scan ledger and deterministic state application capped at the 500-entry complete-scan contract |
 | collector_scan_repository_test.go | SQL ledger, state ceiling, bounded presence, rediscovery, third-omission, non-complete no-op, deterministic-order, and caller-owned rollback coverage with sqlmock |
 | auth_audit_emitter.go | MySQL-backed AuthAuditEmitter — fail-open INSERT for auth/authz audit events; AuthAuditPersistenceFailures fixed-category counter |

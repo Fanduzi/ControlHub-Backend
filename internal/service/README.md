@@ -17,6 +17,7 @@ Business logic layer with interface-based repository dependencies. Each service 
 | topology_service.go | Environment-scoped topology workspace and rooted graph traversal with default depth 2, hop-count safety cap 32, deterministic node/edge caps, remaining-edge-bounded relation reads, batched neighbor GetResourcesByIDs, and node-cap-plus-sentinel candidate starts |
 | topology_service_test.go | Topology traversal tests for depth, direction, cycles, caps, bounded high-fan-out/remaining-budget/candidate reads, environment scope, and sentinel propagation |
 | topology_semantics_test.go | Topology semantic classification tests for roles, layers, replication metadata, and problem summaries |
+| git_service_catalog.go | Validates the configured non-production Git collector identity and delegates one scan to the inventory transaction |
 | ingestion_preview.go | Strict bounded CSV/JSON parsing, ordinary non-empty and collector empty-capable preview seams, format-independent fingerprints, exact-identity classification, additive observed diffs, scan conflicts, and repository-backed confirmation delegation |
 | ingestion_preview_test.go | Parser equivalence/guard, collector-only empty preview/fingerprint, ordinary-preview rejection, pure preview precedence, immutable-type conflict, additive observed diff, and collector metadata delegation tests |
 | audit_service.go | Audit event listing (global and per-resource), preserving optional target-resource environment filtering |
