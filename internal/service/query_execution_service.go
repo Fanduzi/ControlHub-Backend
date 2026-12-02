@@ -599,10 +599,16 @@ func (s *QueryExecutionService) ListHistory(ctx context.Context, identity model.
 	_, pageSize := model.NormalizePagination(0, q.PageSize)
 	queryHash := model.ComputeQueryHash(targetID, q.Status, q.From, q.To, q.Database, q.ClientExecutionID, pageSize, scope)
 
+	var page *model.QueryExecutionCursorPage
 	if q.Page > 0 {
-		return s.listHistoryOffset(ctx, identity, actorRole, target, q)
+		page, err = s.listHistoryOffset(ctx, identity, actorRole, target, q)
+	} else {
+		page, err = s.listHistoryCursor(ctx, identity, actorRole, target, q, queryHash)
 	}
-	return s.listHistoryCursor(ctx, identity, actorRole, target, q, queryHash)
+	if err == nil && identity.Kind == model.QueryExecutionActorUser {
+		s.attachHistoryPGLockEvidence(ctx, identity.ID, target, page.Items)
+	}
+	return page, err
 }
 
 type personalExecutionHistoryReader interface {
@@ -623,6 +629,13 @@ func (s *QueryExecutionService) ListOwnAIExecutions(ctx context.Context, identit
 	page, err := reader.ListOwnAIExecutions(ctx, identity.ID, executionID, beforeID)
 	if err != nil {
 		return model.PersonalExecutionPage{}, ErrQueryBackendFailure
+	}
+	if executionID != 0 && len(page.Items) == 1 && isPGEngine(page.Items[0].Engine) {
+		readCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if evidence, err := s.ReadPGLockEvidence(readCtx, identity, executionID); err == nil {
+			page.Items[0].LockEvidence = &evidence
+		}
 	}
 	return page, nil
 }

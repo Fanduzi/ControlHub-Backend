@@ -8,7 +8,7 @@ A lock sample carries the PostgreSQL observation time and the count of distinct 
 
 Fast executions finish before the observer starts. After 150 ms, an eligible attempt can make one bounded read using the same approved connection identity. Each process allows up to four concurrent observers, and each read has at most 750 ms within the original attempt deadline. The observer matches the execution's process ID, session start and database, and preserves only the time and the blocking session count. A sampling failure leaves the normal query and cancellation outcomes in place. Terminal evidence, audit and the sample commit together in the ControlHub inventory database.
 
-Review uses the immutable execution owner. A personal token must still authenticate, resolve the permitted non-production target and spend one owner metadata call. It delivers zero business rows and records a machine audit before returning the sample. Review reads the persisted evidence in ControlHub's inventory database.
+Review uses the immutable execution owner. The workbench renders owner-visible evidence carried by its history response, including exact-ID personal history. A personal token must still authenticate, resolve the permitted non-production target and spend one owner metadata call. It delivers zero business rows and records a machine audit before returning the sample. Review reads the persisted evidence in ControlHub's inventory database.
 
 Run the disposable PostgreSQL, MySQL and stdio acceptance from the Backend checkout. Supply the paired Frontend checkout to include real Chromium.
 
