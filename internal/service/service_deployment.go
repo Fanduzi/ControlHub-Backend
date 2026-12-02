@@ -64,7 +64,7 @@ func (s *DeploymentService) Investigate(ctx context.Context, databaseID uint64, 
 	if at.Year() < 1001 || at.Year() > 9999 || at.After(now) {
 		return model.DeploymentInvestigation{}, fmt.Errorf("%w: invalid symptom time", ErrValidationFailed)
 	}
-	root, err := s.topology.repo.GetResource(databaseID)
+	root, err := s.topology.repo.GetResourceContext(ctx, databaseID)
 	if err != nil {
 		return model.DeploymentInvestigation{}, err
 	}
@@ -78,7 +78,7 @@ func (s *DeploymentService) Investigate(ctx context.Context, databaseID uint64, 
 	if !allowed {
 		return model.DeploymentInvestigation{}, ErrResourceNotFound
 	}
-	graph, err := s.topology.BuildTopology(model.TopologyQuery{
+	graph, err := s.topology.BuildTopologyContext(ctx, model.TopologyQuery{
 		RootID: databaseID, EnvironmentID: root.EnvironmentID, Depth: dependencyDepth,
 		Direction: model.TopologyDirectionUpstream, RelationType: model.RelationTypeDependsOn,
 	})
@@ -162,13 +162,19 @@ func (s *DeploymentService) Investigate(ctx context.Context, databaseID uint64, 
 
 func dependencyAge(edge model.TopologyEdge, catalog *model.GitServiceCatalog, from, at time.Time) int {
 	stamp := edge.RecordedAt
+	if stamp.After(at) {
+		return dependencyUnknown
+	}
 	if catalog != nil && catalog.DatabaseResourceID == edge.ToResourceID {
+		if catalog.LastSuccessAt.After(at) || catalog.LastAttemptAt.After(at) || (catalog.MissingSince != nil && catalog.MissingSince.After(at)) {
+			return dependencyUnknown
+		}
 		if catalog.MissingSince != nil || catalog.LastAttemptResult != model.CollectorScanResultComplete {
 			return dependencyStale
 		}
 		stamp = catalog.LastSuccessAt
 	}
-	if stamp.IsZero() || stamp.After(at) {
+	if stamp.IsZero() {
 		return dependencyUnknown
 	}
 	if stamp.Before(from) {

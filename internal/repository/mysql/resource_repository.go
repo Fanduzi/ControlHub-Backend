@@ -552,7 +552,10 @@ func uint64Args(ids []uint64) []any {
 }
 
 func (r *ResourceRepository) GetResource(id uint64) (*model.Resource, error) {
-	ctx := context.Background()
+	return r.GetResourceContext(context.Background(), id)
+}
+
+func (r *ResourceRepository) GetResourceContext(ctx context.Context, id uint64) (*model.Resource, error) {
 	resource, err := r.getResource(ctx, id)
 	if err != nil {
 		return nil, err
@@ -571,10 +574,13 @@ func (r *ResourceRepository) GetResource(id uint64) (*model.Resource, error) {
 }
 
 func (r *ResourceRepository) GetResourcesByIDs(ids []uint64) (map[uint64]*model.Resource, error) {
+	return r.GetResourcesByIDsContext(context.Background(), ids)
+}
+
+func (r *ResourceRepository) GetResourcesByIDsContext(ctx context.Context, ids []uint64) (map[uint64]*model.Resource, error) {
 	if len(ids) == 0 {
 		return map[uint64]*model.Resource{}, nil
 	}
-	ctx := context.Background()
 	args := uint64Args(ids)
 	query := `select r.id, r.resource_type, r.resource_subtype, r.name, r.display_name,
        r.environment_id, r.owner_id, r.lifecycle_status, r.health_status,
@@ -688,9 +694,9 @@ func (r *ResourceRepository) getResource(ctx context.Context, id uint64) (*model
 		return nil, err
 	}
 
-	item.ProfileSummary = r.buildProfileSummary(context.Background(), item.ID, item.ResourceType)
+	item.ProfileSummary = r.buildProfileSummary(ctx, item.ID, item.ResourceType)
 	items := []model.Resource{item}
-	if err := r.attachHealthObservations(context.Background(), items); err != nil {
+	if err := r.attachHealthObservations(ctx, items); err != nil {
 		return nil, err
 	}
 	item = items[0]

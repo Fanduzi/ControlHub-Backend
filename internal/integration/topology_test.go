@@ -121,7 +121,7 @@ func TestRelationRepositoryListTopologyCandidates(t *testing.T) {
 	healthyHost := createTopologyCandidateResource(t, resRepo, ctx, "topo-candidate-healthy-host", model.ResourceTypeHost, "vm", envProd, model.HealthStatusHealthy)
 	otherEnvService := createTopologyCandidateResource(t, resRepo, ctx, "topo-candidate-other-env-service", model.ResourceTypeService, "api", 2, model.HealthStatusHealthy)
 
-	items, err := relRepo.ListTopologyCandidates(envProd, service.TopologyNodeCap+1)
+	items, err := relRepo.ListTopologyCandidates(t.Context(), envProd, service.TopologyNodeCap+1)
 	if err != nil {
 		t.Fatalf("list topology candidates: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestTopologyCandidatesHighCardinalityUsesSentinel(t *testing.T) {
 		createTopologyCandidateResource(t, resRepo, ctx, fmt.Sprintf("topo-bounded-%03d", i), model.ResourceTypeService, "api", envProd, model.HealthStatusHealthy)
 	}
 
-	items, err := relRepo.ListTopologyCandidates(envProd, service.TopologyNodeCap+1)
+	items, err := relRepo.ListTopologyCandidates(t.Context(), envProd, service.TopologyNodeCap+1)
 	if err != nil {
 		t.Fatalf("list bounded topology candidates: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestTopologyCandidateHealthProjection(t *testing.T) {
 		t.Fatalf("observe manual override candidate: %v", err)
 	}
 
-	items, err := relRepo.ListTopologyCandidates(envProd, service.TopologyNodeCap+1)
+	items, err := relRepo.ListTopologyCandidates(t.Context(), envProd, service.TopologyNodeCap+1)
 	if err != nil {
 		t.Fatalf("list topology candidates: %v", err)
 	}

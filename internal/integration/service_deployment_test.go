@@ -53,7 +53,7 @@ func TestServiceDeploymentHTTP(t *testing.T) {
 		DeployedAt: time.Now().UTC().Truncate(time.Second).Add(-time.Minute),
 		SourceURL:  "https://github.com/Fanduzi/ControlHub-Backend/commit/624ea1311add8731189baa61ec72fce747e39aea",
 	}
-	post := func(server http.Handler, token string, receipt model.DeploymentReceipt, status int) model.DeploymentReceipt {
+	post := func(t *testing.T, server http.Handler, token string, receipt model.DeploymentReceipt, status int) model.DeploymentReceipt {
 		t.Helper()
 		body, err := json.Marshal(receipt)
 		if err != nil {
@@ -69,27 +69,43 @@ func TestServiceDeploymentHTTP(t *testing.T) {
 		}
 		return result
 	}
-	post(api.NewRouter(disabled), admin, input, http.StatusNotFound)
-	post(router, "", input, http.StatusUnauthorized)
-	post(router, editor, input, http.StatusForbidden)
+	post(t, api.NewRouter(disabled), admin, input, http.StatusNotFound)
+	post(t, router, "", input, http.StatusUnauthorized)
+	post(t, router, editor, input, http.StatusForbidden)
 	wrongEnvironment := input
 	wrongEnvironment.EnvironmentID = envProd
-	post(router, admin, wrongEnvironment, http.StatusNotFound)
+	post(t, router, admin, wrongEnvironment, http.StatusNotFound)
 	wrongEnvironment.ServiceID = production
-	post(router, admin, wrongEnvironment, http.StatusNotFound)
+	post(t, router, admin, wrongEnvironment, http.StatusNotFound)
 	invalid := input
 	invalid.SourceURL += "?query=fixture"
-	post(router, admin, invalid, http.StatusBadRequest)
+	post(t, router, admin, invalid, http.StatusBadRequest)
 	invalid.SourceURL = "https://github.com/Fanduzi/../commit/624ea1311add8731189baa61ec72fce747e39aea"
-	post(router, admin, invalid, http.StatusBadRequest)
-	first := post(router, admin, input, http.StatusOK)
-	replay := post(router, admin, input, http.StatusOK)
-	if !reflect.DeepEqual(first, input) || !reflect.DeepEqual(first, replay) {
-		t.Fatal("replay changed the deployed evidence")
-	}
+	post(t, router, admin, invalid, http.StatusBadRequest)
+	t.Run("concurrent first delivery", func(t *testing.T) {
+		for range 3 {
+			t.Run("same receipt", func(t *testing.T) {
+				t.Parallel()
+				if got := post(t, router, admin, input, http.StatusOK); !reflect.DeepEqual(got, input) {
+					t.Fatal("concurrent delivery changed the receipt")
+				}
+			})
+		}
+	})
 	conflict := input
 	conflict.DeployedAt = conflict.DeployedAt.Add(-time.Minute)
-	post(router, admin, conflict, http.StatusConflict)
+	post(t, router, admin, conflict, http.StatusConflict)
+	dev := catalogCount(t, db, `select id from environments where slug='dev'`)
+	mustExec(t, db, "update resources set environment_id=? where id=?", dev, staging)
+	if got := post(t, router, admin, input, http.StatusOK); !reflect.DeepEqual(got, input) {
+		t.Fatal("moving the service changed the stored receipt")
+	}
+	mustExec(t, db, "update resources set environment_id=?, archived_at=now(6) where id=?", envStaging, staging)
+	if got := post(t, router, admin, input, http.StatusOK); !reflect.DeepEqual(got, input) {
+		t.Fatal("archiving the service changed the stored receipt")
+	}
+	conflict.ServiceID, conflict.EnvironmentID = production, envProd
+	post(t, router, admin, conflict, http.StatusConflict)
 	if got := countWhere(t, db, `select count(*) from service_deployments where service_resource_id=? and actor_user_id=?`, staging, adminID); got != 1 {
 		t.Fatalf("expected one persisted receipt, got %d", got)
 	}

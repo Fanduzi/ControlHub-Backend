@@ -2,6 +2,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -21,10 +22,10 @@ const (
 )
 
 type TopologyRepository interface {
-	GetResource(id uint64) (*model.Resource, error)
-	GetResourcesByIDs(ids []uint64) (map[uint64]*model.Resource, error)
-	ListTopologyRelationsByResourceIDs(ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error)
-	ListTopologyCandidates(environmentID uint64, limit int) ([]model.Resource, error)
+	GetResourceContext(ctx context.Context, id uint64) (*model.Resource, error)
+	GetResourcesByIDsContext(ctx context.Context, ids []uint64) (map[uint64]*model.Resource, error)
+	ListTopologyRelationsByResourceIDs(ctx context.Context, ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error)
+	ListTopologyCandidates(ctx context.Context, environmentID uint64, limit int) ([]model.Resource, error)
 }
 
 type TopologyService struct {
@@ -36,6 +37,10 @@ func NewTopologyService(repo TopologyRepository) *TopologyService {
 }
 
 func (s *TopologyService) BuildTopology(query model.TopologyQuery) (*model.TopologyResponse, error) {
+	return s.BuildTopologyContext(context.Background(), query)
+}
+
+func (s *TopologyService) BuildTopologyContext(ctx context.Context, query model.TopologyQuery) (*model.TopologyResponse, error) {
 	if query.Depth == 0 {
 		query.Depth = 2
 	}
@@ -46,10 +51,10 @@ func (s *TopologyService) BuildTopology(query model.TopologyQuery) (*model.Topol
 		return nil, err
 	}
 	if query.RootID == 0 {
-		return s.buildTopologyCandidates(query)
+		return s.buildTopologyCandidates(ctx, query)
 	}
 
-	root, err := s.repo.GetResource(query.RootID)
+	root, err := s.repo.GetResourceContext(ctx, query.RootID)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +75,7 @@ func (s *TopologyService) BuildTopology(query model.TopologyQuery) (*model.Topol
 		}
 
 		remainingEdges := TopologyEdgeCap - len(edgeSet)
-		relations, err := s.repo.ListTopologyRelationsByResourceIDs(frontier, query.Direction, query.RelationType, remainingEdges+1)
+		relations, err := s.repo.ListTopologyRelationsByResourceIDs(ctx, frontier, query.Direction, query.RelationType, remainingEdges+1)
 		if err != nil {
 			return nil, err
 		}
@@ -102,7 +107,7 @@ func (s *TopologyService) BuildTopology(query model.TopologyQuery) (*model.Topol
 		fetched := map[uint64]*model.Resource{}
 		if len(pendingIDs) > 0 {
 			var fetchErr error
-			fetched, fetchErr = s.repo.GetResourcesByIDs(pendingIDs)
+			fetched, fetchErr = s.repo.GetResourcesByIDsContext(ctx, pendingIDs)
 			if fetchErr != nil {
 				return nil, fetchErr
 			}
@@ -169,8 +174,8 @@ func (s *TopologyService) BuildTopology(query model.TopologyQuery) (*model.Topol
 	}, nil
 }
 
-func (s *TopologyService) buildTopologyCandidates(query model.TopologyQuery) (*model.TopologyResponse, error) {
-	candidates, err := s.repo.ListTopologyCandidates(query.EnvironmentID, TopologyNodeCap+1)
+func (s *TopologyService) buildTopologyCandidates(ctx context.Context, query model.TopologyQuery) (*model.TopologyResponse, error) {
+	candidates, err := s.repo.ListTopologyCandidates(ctx, query.EnvironmentID, TopologyNodeCap+1)
 	if err != nil {
 		return nil, err
 	}
