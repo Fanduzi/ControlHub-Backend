@@ -351,18 +351,15 @@ inside the existing single MySQL transaction, so conflicts, drift, or any write
 failure leave no partial batch committed.
 
 Opaque `chmp_` Machine Credentials use a separate, closed scope matrix for
-Inventory, relation/topology, query-target discovery, audit, shared Named View
-reads, ordinary governed query execution, and the reserved collector-only
-`inventory:ingest` and `health:write` routes. Collector actor/observer binding
-and ingestion wiring remain deferred. Migration 00027 now provides a
-per-principal completed-scan ledger and capped per-principal/per-CI omission
-state; only successful complete scans can make a CI Missing after three
-consecutive omissions, and rediscovery resets that state. Only
-`POST /query-targets/{id}/execute` accepts the `governed-select` machine scope;
-all sibling query routes remain user-only. Machine execution evidence records
-the machine principal identity, never a synthetic User or credential material.
-All ordinary mutations and unlisted routes fail with controlled machine
-authorization errors.
+Inventory, relation and topology reads, query discovery and governed execution,
+audit, shared Named Views, and collector writes. A verified collector's
+principal supplies the actor for `inventory:ingest` and the observer identity
+for `health:write`. The dedicated `inventory:catalog-sync` scope serves one
+configured [non-production Git collector](docs/git-service-catalog.md).
+The per-principal scan ledger counts only complete omissions toward Missing,
+which begins at the third omission and clears on rediscovery. Machine query
+evidence records the principal identity. See the [personal MCP access guide](docs/personal-query-access.md)
+for governed query and discovery scope.
 
 Resource list and detail responses include effective `healthStatus`,
 `healthFreshness` (`fresh`, `stale`, or `never`), `healthObservedAt`,
