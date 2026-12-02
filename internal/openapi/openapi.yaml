@@ -2052,7 +2052,7 @@ paths:
           description: A bounded table directory or one table's approved columns
           content:
             application/json:
-              schema:
+              schema: &tableCatalogProjection
                 type: object
                 required: [targetId, engine, database, tables, truncated]
                 properties:
@@ -2109,6 +2109,72 @@ paths:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         "429":
           description: The owner's query budget is exhausted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "502":
+          description: Metadata or audit storage unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /query-targets/{id}/disclosure-catalog:
+    get:
+      summary: Browse selectable tables and columns for disclosure setup
+      operationId: browseDisclosureCatalog
+      description: >
+        Fresh administrators can browse live SELECT-privileged metadata in the
+        saved non-production MySQL database or an enabled PostgreSQL connection's
+        default schema. PostgreSQL candidates require relation-level SELECT for
+        governed binding. Existing disclosure policies do not suppress candidates.
+        A page includes up to 50 objects; a named object includes up to 100
+        columns in declaration order. Reads write an administrator audit.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: database
+          in: query
+          description: Required for PostgreSQL. Omit for MySQL.
+          schema: {type: string, minLength: 1, maxLength: 128}
+        - name: table
+          in: query
+          description: Exact object name. Omit for the table directory.
+          schema: {type: string, minLength: 1, maxLength: 128}
+        - name: page
+          in: query
+          description: Directory page. Omit when describing a named table.
+          schema: {type: integer, minimum: 1, maximum: 1000, default: 1}
+      responses:
+        "200":
+          description: Candidate names, types and comments for disclosure setup
+          content:
+            application/json:
+              schema: *tableCatalogProjection
+        "400":
+          description: Invalid selector
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "401":
+          description: A fresh user session is required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "403":
+          description: Admin or eligible bound connection required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "404":
+          description: No matching selectable table
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        "408":
+          description: Metadata deadline reached
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
