@@ -1715,6 +1715,10 @@ paths:
       security:
         - bearerAuth: []
       parameters:
+        - name: X-ControlHub-Execution-Id-Format
+          in: header
+          schema: {type: string, enum: [lossless]}
+          description: Request decimal-string IDs when a terminal ID exceeds JavaScript's safe integer range. Other IDs retain their normal representation.
         - name: id
           in: path
           required: true
@@ -8999,12 +9003,13 @@ components:
             claim = view-only entry derived from an unlinked claim occupancy
             row (never fabricated terminal evidence).
         id:
-          type: integer
-          format: int64
-          nullable: true
+          oneOf:
+            - {type: integer, minimum: 1}
+            - {type: string, pattern: '^[1-9][0-9]{15,19}$'}
+            - {type: integer, nullable: true, enum: [null]}
           description: >
-            Persisted execution id. Always null on kind=claim entries — no
-            synthetic id is ever invented for a derived row.
+            Terminal execution ID. With X-ControlHub-Execution-Id-Format set to lossless,
+            values above the JavaScript exact integer range use a decimal string. Claim rows carry null.
         targetResourceId:
           type: integer
           format: int64

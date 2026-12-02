@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -518,6 +519,15 @@ func handleListQueryExecutions(svc queryExecutionAPI) http.HandlerFunc {
 		if err != nil {
 			writeQueryExecutionError(w, err)
 			return
+		}
+		w.Header().Add("Vary", "X-ControlHub-Execution-Id-Format")
+		if r.Header.Get("X-ControlHub-Execution-Id-Format") == "lossless" {
+			page := *result
+			page.Items = slices.Clone(page.Items)
+			for i := range page.Items {
+				page.Items[i].LosslessID = true
+			}
+			result = &page
 		}
 		writeJSON(w, http.StatusOK, result)
 	}
