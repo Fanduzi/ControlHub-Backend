@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -11,6 +12,40 @@ import (
 
 type pgLockEvidenceReader interface {
 	OwnPGLockEvidence(context.Context, uint64, uint64) (model.PGLockEvidence, string, error)
+}
+
+type pgLockEvidencePageReader interface {
+	OwnPGLockEvidencePage(context.Context, uint64, uint64, []uint64) (map[string]*model.PGLockEvidence, error)
+}
+
+func (s *QueryExecutionService) attachHistoryPGLockEvidence(ctx context.Context, owner uint64, target model.QueryTarget, items []model.QueryExecutionListItem) {
+	if !s.pgLockEvidence || !s.pgHTTPEntries || !isPGEngine(target.ConnectionContext.Engine) || !isNonProductionSQLTarget(target) {
+		return
+	}
+	reader, ok := s.executions.(pgLockEvidencePageReader)
+	if !ok {
+		return
+	}
+	var ids []uint64
+	for _, item := range items {
+		if item.ID != nil {
+			ids = append(ids, *item.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	page, err := reader.OwnPGLockEvidencePage(readCtx, owner, target.ResourceID, ids)
+	if err != nil {
+		return
+	}
+	for i := range items {
+		if id := items[i].ID; id != nil {
+			items[i].LockEvidence = page[strconv.FormatUint(*id, 10)]
+		}
+	}
 }
 
 func (s *QueryExecutionService) ReadPGLockEvidence(ctx context.Context, identity model.QueryExecutionIdentity, executionID uint64) (model.PGLockEvidence, error) {
