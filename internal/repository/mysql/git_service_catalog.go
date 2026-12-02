@@ -133,7 +133,9 @@ func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uin
 	changes := make(map[uint64][]model.AuditChange)
 	if serviceID == 0 {
 		row := service.IngestionRow{EnvironmentID: stagingID, CIType: model.ResourceTypeService, Name: "controlhub-backend-staging", DisplayName: "ControlHub Backend (Staging)", ExternalIdentifiers: []model.ResourceExternalIdentifier{gitServiceIdentity}}
-		serviceID, err = createResourceTx(ctx, tx, collectorIngestionCreateInput(row), map[string]any{"systemName": "ControlHub", "repositoryUrl": model.GitServiceCatalogRepository, "runtimeEnv": "staging"})
+		input := collectorIngestionCreateInput(row)
+		input.ResourceSubtype = "api"
+		serviceID, err = createResourceTx(ctx, tx, input, map[string]any{"systemName": "ControlHub", "repositoryUrl": model.GitServiceCatalogRepository, "runtimeEnv": "staging"})
 		if err != nil {
 			return err
 		}
