@@ -2,7 +2,9 @@
 package mysql
 
 import (
+	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -25,7 +27,7 @@ func TestRelationRepositoryListTopologyRelationsByResourceIDsUsesDeterministicLi
 		WithArgs(uint64(7), uint64(8), uint64(7), uint64(8), 5).
 		WillReturnRows(rows)
 
-	items, err := NewRelationRepository(db).ListTopologyRelationsByResourceIDs([]uint64{7, 8}, model.TopologyDirectionBoth, "", 5)
+	items, err := NewRelationRepository(db).ListTopologyRelationsByResourceIDs(t.Context(), []uint64{7, 8}, model.TopologyDirectionBoth, "", 5)
 	if err != nil {
 		t.Fatalf("list topology relations: %v", err)
 	}
@@ -34,6 +36,21 @@ func TestRelationRepositoryListTopologyRelationsByResourceIDsUsesDeterministicLi
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTopologyRelationsRespectCanceledContext(t *testing.T) {
+	db, _, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = NewRelationRepository(db).ListTopologyRelationsByResourceIDs(ctx, []uint64{7}, model.TopologyDirectionUpstream, model.RelationTypeDependsOn, 5)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("topology relation lookup returned %v, want context cancellation", err)
 	}
 }
 
@@ -48,7 +65,7 @@ func TestRelationRepositoryListTopologyCandidatesUsesDeterministicLimit(t *testi
 		WithArgs(uint64(9), sqlmock.AnyArg(), 201).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
-	items, err := NewRelationRepository(db).ListTopologyCandidates(9, 201)
+	items, err := NewRelationRepository(db).ListTopologyCandidates(t.Context(), 9, 201)
 	if err != nil {
 		t.Fatalf("list topology candidates: %v", err)
 	}
@@ -88,7 +105,7 @@ func TestRelationRepositoryListTopologyCandidatesReadsOneObservationPerCandidate
 		WithArgs(healthArgs...).
 		WillReturnRows(selectedHealth)
 
-	items, err := NewRelationRepository(db).ListTopologyCandidates(9, 201)
+	items, err := NewRelationRepository(db).ListTopologyCandidates(t.Context(), 9, 201)
 	if err != nil {
 		t.Fatalf("list topology candidates: %v", err)
 	}

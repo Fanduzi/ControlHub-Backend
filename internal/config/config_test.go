@@ -172,6 +172,26 @@ func TestCatalogCollectorRequiresNonproduction(t *testing.T) {
 	}
 }
 
+func TestDeploymentInvestigationGate(t *testing.T) {
+	for _, tc := range []struct {
+		value, environment string
+		enabled, valid     bool
+	}{
+		{"", "production", false, true},
+		{"off", "nonproduction", false, true},
+		{"on", "nonproduction", true, true},
+		{"on", "production", false, false},
+		{"ON", "nonproduction", false, false},
+	} {
+		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
+		t.Setenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION", tc.value)
+		cfg, err := Load()
+		if (err == nil) != tc.valid || cfg.DeploymentInvestigation != tc.enabled {
+			t.Fatalf("deployment gate %q/%q: enabled=%t err=%v", tc.value, tc.environment, cfg.DeploymentInvestigation, err)
+		}
+	}
+}
+
 func TestPGLockEvidenceRequiresNonproductionAndHTTPEntries(t *testing.T) {
 	for _, tc := range []struct {
 		value, environment, pgEntries string

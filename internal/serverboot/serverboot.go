@@ -185,6 +185,11 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	// Personal tokens discover only the names their owner's approval already
 	// grants, so the three workbook engines feed the same personal projection.
 	queryTargetSvc = queryTargetSvc.WithWorkbookDiscovery(preview, redisWorksheet, mongoWorksheet)
+	topology := service.NewTopologyService(relationRepo)
+	var deployments *service.DeploymentService
+	if cfg.DeploymentInvestigation {
+		deployments = service.NewDeploymentService(mysql.NewDeploymentRepository(db), topology, RealClock{})
+	}
 	var gitServiceCatalog *service.GitServiceCatalogService
 	if cfg.CatalogCollectorID != 0 {
 		gitServiceCatalog = service.NewGitServiceCatalogService(resourceRepo, cfg.CatalogCollectorID)
@@ -195,7 +200,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			CHPreview:                      preview,
 			ResourceService:                service.NewResourceService(resourceRepo, relationRepo),
 			RelationService:                service.NewRelationService(relationRepo),
-			TopologyService:                service.NewTopologyService(relationRepo),
+			TopologyService:                topology,
+			DeploymentService:              deployments,
 			AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 			AuthService:                    service.NewAuthService(mysql.NewUserRepository(db), cfg.JWTSecret),
 			AuthAuditEmitter:               mysql.NewAuthAuditEmitter(db),

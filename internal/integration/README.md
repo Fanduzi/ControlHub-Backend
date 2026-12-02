@@ -24,6 +24,8 @@ Integration tests run against disposable Testcontainers databases (MySQL for the
 | cross_engine_order_triage_test.go | Composes disposable SQL, Redis and MongoDB targets for the browser order-triage path. Uses `CONTROLHUB_M3_BROWSER_CHECKOUT` for the paired fixture and reconciles execution IDs and audits for the editor |
 | first_query_onboarding_test.go | Starts without credentials for disposable MySQL and PostgreSQL targets and verifies admin setup, connection diagnosis, editor queries and attributed evidence with the paired browser checkout |
 | query_connection_probe_test.go | Tests saved MySQL and PostgreSQL connections over real HTTP, including denied actors, failed authentication, database and schema outcomes, timeout and attributed evidence |
+| service_deployment_test.go | Non-production receipt role, environment, replay, and audit contract |
+| deployment_investigation_test.go | Real PostgreSQL symptom with same-environment dependency traversal, time filtering and coverage; paired Chromium uses the started Backend and Next Console |
 | pg_lock_evidence_test.go | Real PostgreSQL, MySQL, HTTP and stdio verify one blocked execution, insufficient samples, terminal readback, owner and foreign credentials, and machine audit. The paired frontend CI step also checks Chromium execution details. |
 | personal_query_onboarding_test.go | Fresh MySQL and PG connection setup, admin catalog, real personal stdio discovery and query, revocation of one result-column policy, and optional paired Chromium |
 | personal_query_review_test.go | MCP SQL handoff, owner history, pagination, post-revocation review and optional paired browser verification |

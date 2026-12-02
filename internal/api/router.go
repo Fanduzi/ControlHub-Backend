@@ -69,6 +69,7 @@ type Dependencies struct {
 	MachinePrincipalService    machinePrincipalAPI
 	MachineCredentialService   machineCredentialAPI
 	GitServiceCatalogService   *service.GitServiceCatalogService
+	DeploymentService          *service.DeploymentService
 	// AuthAuditEmitter records authentication and authorization outcomes.
 	// Nil is treated as NoopEmitter; fail-open semantics apply.
 	AuthAuditEmitter service.AuthAuditEmitter
@@ -157,6 +158,11 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		r.Get("/resources/{id}/audit-events", handleListResourceAuditEvents(deps.AuditService))
 		r.Get("/audit-events", handleListAuditEvents(deps.AuditService))
 	})
+	if deps.DeploymentService != nil {
+		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+		router.With(fresh, requireAdminActor(emitter)).Post("/admin/service-deployments", handleRecordDeployment(deps.DeploymentService))
+		router.With(fresh).Get("/resources/{id}/deployment-investigation", handleDeploymentInvestigation(deps.DeploymentService))
+	}
 	if deps.GitServiceCatalogService != nil && deps.MachineCredentialService != nil {
 		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeCatalogSync)).
 			Post(model.GitServiceCatalogScanPath, handleGitServiceCatalogScan(deps.GitServiceCatalogService))

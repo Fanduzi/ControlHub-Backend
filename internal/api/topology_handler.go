@@ -41,7 +41,7 @@ func handleGetTopology(topologyService *service.TopologyService) http.HandlerFun
 			}
 		}
 
-		resp, err := topologyService.BuildTopology(model.TopologyQuery{
+		resp, err := topologyService.BuildTopologyContext(r.Context(), model.TopologyQuery{
 			RootID:       rootID,
 			Depth:        depth,
 			Direction:    direction,
@@ -95,7 +95,7 @@ func handleGetEnvironmentTopology(topologyService *service.TopologyService) http
 			}
 		}
 
-		resp, err := topologyService.BuildTopology(model.TopologyQuery{
+		resp, err := topologyService.BuildTopologyContext(r.Context(), model.TopologyQuery{
 			EnvironmentID: environmentID,
 			RootID:        rootID,
 			Depth:         depth,
