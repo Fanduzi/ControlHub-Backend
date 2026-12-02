@@ -125,6 +125,10 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect)).
 			Get("/query-targets/{id}/personal-table-schema", handlePersonalTableSchema(deps.PersonalTableSchemaService))
 	}
+	if deps.PersonalTableSchemaService != nil {
+		router.With(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter), requireAdminActor(emitter)).
+			Get("/query-targets/{id}/disclosure-catalog", handleDisclosureCatalog(deps.PersonalTableSchemaService))
+	}
 	if deps.NamedInventoryViewService != nil {
 		router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeNamedViewsRead, requireUser)).
 			Get("/inventory/views", handleListNamedInventoryViews(deps.NamedInventoryViewService))
