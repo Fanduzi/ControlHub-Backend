@@ -277,6 +277,7 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 | Module | Description | Doc |
 |--------|-------------|-----|
 | cmd/server | Application entry point, dependency wiring, graceful shutdown drain (Issue #37) | [README](cmd/server/README.md) |
+| cmd/controlhub-catalog-sync | One-shot committed Git declaration collector for the Staging service | [README](cmd/controlhub-catalog-sync/README.md) |
 | cmd/e2e-fixture-bootstrap | TEST/CI-ONLY admin+editor fixture provisioning for isolated E2E runs; refuses the retired 0002 seed identities | [README](cmd/e2e-fixture-bootstrap/README.md) |
 | cmd/e2e-pg-server | TEST/CI-ONLY long-lived E2E listener: the shared production assembly plus the explicit PostgreSQL HTTP + connections[] gates; refuses non-disposable metadata DSNs | [README](cmd/e2e-pg-server/README.md) |
 | internal/api | HTTP handlers, routing, CORS, test server | [README](internal/api/README.md) |
