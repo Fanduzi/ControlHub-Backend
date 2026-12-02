@@ -187,6 +187,12 @@ API documentation:
 - **Docs UI**: http://localhost:8080/docs (Scalar API Reference)
 - **Raw spec**: http://localhost:8080/openapi.yaml
 
+## Deployment investigation
+
+Review potentially affected services and recent same-environment deployments
+from an existing database CI or a sampled PostgreSQL lock wait.
+[Deployment investigation](docs/deployment-investigation.md)
+
 ## PostgreSQL lock waits
 
 Review sampled lock evidence for governed non-production PostgreSQL executions

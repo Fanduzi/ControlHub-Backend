@@ -501,6 +501,7 @@ func buildTopologyNodes(
 
 		node := model.TopologyNode{
 			ID:                 id,
+			Archived:           res.IsArchived(),
 			ResourceType:       res.ResourceType,
 			ResourceSubtype:    res.ResourceSubtype,
 			Name:               res.Name,
@@ -560,6 +561,7 @@ func buildTopologyEdges(edgeSet map[uint64]model.ResourceRelation, nodeSet map[u
 			ToResourceID:   rel.ToResourceID,
 			RelationType:   rel.RelationType,
 			SemanticType:   classifyEdgeSemanticType(rel, nodeSet),
+			RecordedAt:     rel.CreatedAt,
 		})
 	}
 	sort.Slice(edges, func(i, j int) bool {

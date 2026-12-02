@@ -184,6 +184,23 @@ Potential capabilities:
 Governance is intentionally later because it depends on the actual query
 execution model and audit surface.
 
+## Non-production troubleshooting workflow
+
+Start with a service CI whose source and dependencies can be verified. Use a
+recorded PostgreSQL lock observation to anchor an investigation in the existing
+workbench and database details. Review the same-environment dependent services,
+their responsibility teams and deployment receipts within the symptom window.
+
+| Milestone | Evidence |
+| --- | --- |
+| M8 · Git-backed service inventory | [Source, replay and manual-data acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/225#issuecomment-7356253479) |
+| M9 · PostgreSQL lock evidence | [Owner-scoped UI and personal MCP acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/229#issuecomment-7359332346) |
+| M10 · Deployment investigation | [Two-service drill and release receipts](https://github.com/Fanduzi/ControlHub-Backend/issues/234) |
+
+The first slice uses one Git inventory source and one completed deployment
+receipt type. It preserves scope, freshness and coverage evidence and leaves
+causality unconfirmed.
+
 ## Permanent Boundaries
 
 These boundaries apply to every phase:
