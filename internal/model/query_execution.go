@@ -288,6 +288,7 @@ type QueryExecutionListItem struct {
 	StatementDigest   string                     `json:"statementDigest"`
 	StatementPreview  string                     `json:"statementPreview"`
 	CanRestore        bool                       `json:"canRestore"`
+	LockEvidence      *PGLockEvidence            `json:"lockEvidence,omitempty"`
 	Status            QueryExecutionViewStatus   `json:"status"`
 	// RemoteState is the T10-B backend-state observation on terminal rows;
 	// omitted when the attempt never probed or on claim entries.

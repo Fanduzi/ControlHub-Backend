@@ -179,23 +179,7 @@ paths:
           description: Persisted execution evidence. A recorded attempt without a sample returns not_observed.
           content:
             application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required: [executionId, targetId, recordedAt, status]
-                properties:
-                  executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
-                  targetId: {type: integer, format: int64, minimum: 1}
-                  recordedAt: {type: string, format: date-time}
-                  status: {type: string, enum: [lock_wait_observed, not_observed]}
-                  wait:
-                    type: object
-                    additionalProperties: false
-                    required: [observedAt, blockingSessions]
-                    description: Present only for an observed Lock wait. Zero blocking sessions means the sample did not establish a count.
-                    properties:
-                      observedAt: {type: string, format: date-time}
-                      blockingSessions: {type: integer, minimum: 0}
+              schema: {$ref: '#/components/schemas/PGLockEvidence'}
         '400':
           description: Invalid execution ID or unexpected query parameters
           content:
@@ -281,6 +265,8 @@ paths:
                         status: {type: string, enum: [success, rejected, failed, cancelled, timeout]}
                         rowCount: {type: integer, minimum: 0}
                         createdAt: {type: string, format: date-time}
+                        lockEvidence:
+                          $ref: '#/components/schemas/PGLockEvidence'
         '400':
           description: Invalid or combined search selectors
           content:
@@ -8984,6 +8970,23 @@ components:
             events may use the verified User email when the display name is blank;
             raw numeric IDs and credentials are never labels. Missing actors use
             a fixed unknown label for their kind.
+    PGLockEvidence:
+      type: object
+      additionalProperties: false
+      required: [executionId, targetId, recordedAt, status]
+      properties:
+        executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+        targetId: {type: integer, format: int64, minimum: 1}
+        recordedAt: {type: string, format: date-time}
+        status: {type: string, enum: [lock_wait_observed, not_observed]}
+        wait:
+          type: object
+          additionalProperties: false
+          required: [observedAt, blockingSessions]
+          description: Present for an observed Lock wait. Zero blocking sessions means the sample did not establish a count.
+          properties:
+            observedAt: {type: string, format: date-time}
+            blockingSessions: {type: integer, minimum: 0}
     QueryExecutionRecord:
       type: object
       required: [kind, id, targetResourceId, clientExecutionId, actor, engine, database, schema, statementDigest, statementPreview, canRestore, status, rowCount, durationMs, errorCode, errorMessage]
@@ -9038,6 +9041,8 @@ components:
           description: Literal-masked statement shape (never raw parameter values).
         statementPreview:
           type: string
+        lockEvidence:
+          $ref: '#/components/schemas/PGLockEvidence'
         canRestore:
           type: boolean
           description: >
