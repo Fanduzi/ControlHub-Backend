@@ -18,13 +18,14 @@ type Config struct {
 	JWTSecret   string
 	// PGHTTPEntries is the production PostgreSQL HTTP release gate: true only
 	// when CONTROLHUB_PG_HTTP_ENTRIES is exactly "on" at process start.
-	PersonalQueryTokens bool
-	CatalogCollectorID  uint64
-	PGHTTPEntries       bool
-	PGLockEvidence      bool
-	CHPreviewDir        string
-	RedisWorksheetPath  string
-	MongoWorksheetPath  string
+	PersonalQueryTokens     bool
+	CatalogCollectorID      uint64
+	PGHTTPEntries           bool
+	PGLockEvidence          bool
+	DeploymentInvestigation bool
+	CHPreviewDir            string
+	RedisWorksheetPath      string
+	MongoWorksheetPath      string
 }
 
 func LoadDotEnv(filenames ...string) error {
@@ -71,6 +72,13 @@ func Load() (Config, error) {
 	if lockEvidence == "on" && (!pgHTTPEntries || os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction") {
 		return Config{}, errors.New("PostgreSQL lock evidence requires nonproduction and enabled PostgreSQL HTTP entries")
 	}
+	deployment := os.Getenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION")
+	if deployment != "" && deployment != "off" && deployment != "on" {
+		return Config{}, errors.New("CONTROLHUB_DEPLOYMENT_INVESTIGATION must be on or off")
+	}
+	if deployment == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
+		return Config{}, errors.New("deployment investigation requires CONTROLHUB_ENVIRONMENT=nonproduction")
+	}
 	personal := os.Getenv("CONTROLHUB_PERSONAL_QUERY_TOKENS")
 	if personal != "" && personal != "off" && personal != "on" {
 		return Config{}, errors.New("CONTROLHUB_PERSONAL_QUERY_TOKENS must be on or off")
@@ -114,16 +122,17 @@ func Load() (Config, error) {
 		}
 	}
 	return Config{
-		CatalogCollectorID:  catalogCollectorID,
-		RedisWorksheetPath:  redisPath,
-		MongoWorksheetPath:  mongoPath,
-		CHPreviewDir:        previewDir,
-		Port:                port,
-		DatabaseDSN:         os.Getenv("DATABASE_DSN"),
-		JWTSecret:           os.Getenv("JWT_SECRET"),
-		PersonalQueryTokens: personal == "on",
-		PGHTTPEntries:       pgHTTPEntries,
-		PGLockEvidence:      lockEvidence == "on",
+		CatalogCollectorID:      catalogCollectorID,
+		RedisWorksheetPath:      redisPath,
+		MongoWorksheetPath:      mongoPath,
+		CHPreviewDir:            previewDir,
+		Port:                    port,
+		DatabaseDSN:             os.Getenv("DATABASE_DSN"),
+		JWTSecret:               os.Getenv("JWT_SECRET"),
+		PersonalQueryTokens:     personal == "on",
+		PGHTTPEntries:           pgHTTPEntries,
+		PGLockEvidence:          lockEvidence == "on",
+		DeploymentInvestigation: deployment == "on",
 	}, nil
 }
 

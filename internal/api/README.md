@@ -6,6 +6,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | File | Responsibility |
 |------|---------------|
 | router.go | Route registration, including user-or-machine scoped inventory/dictionary/named-view/topology reads, reserved collector-scoped ingestion/health routes with an admin User alternative, user-only ordinary mutations, Operator Access Boundary middleware, Dependencies, and bounded auth-audit wiring; `chmp_` credentials never fall back to User auth. Same-origin BFF needs no CORS middleware |
+| service_deployment_handler.go | Bounded receipt input for fresh administrators and deployment investigation for fresh users |
 | pg_lock_evidence_handler.go | Owner-scoped read of one terminal PostgreSQL lock sample through a fresh User or personal Machine Credential |
 | git_service_catalog_handler.go | Bounded Git scan JSON, explicit omission validation, and controlled terminal receipts for the configured machine collector |
 | ingestion_handler.go | Bounded strict multipart CSV/JSON ingestion: non-empty admin User preview, verified collector preview including canonical empty fingerprints, and terminal confirmation with required scan metadata and controlled retry/state-capacity conflict mapping |

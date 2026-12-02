@@ -1,0 +1,38 @@
+# Deployment investigation in non-production
+
+Enable `CONTROLHUB_DEPLOYMENT_INVESTIGATION=on` on an instance with `CONTROLHUB_ENVIRONMENT=nonproduction`, and apply migration 00038. This enables deployment receipts and the database investigation view.
+
+## Record a deployment receipt
+
+After a staging or development service is ready, the release operator submits its completed receipt to `POST /admin/service-deployments` with a fresh administrator session. Use the service's existing CI ID and exact environment ID. Use a stable event ID from the release workflow and the UTC completion timestamp. The source link is the GitHub commit for the deployed revision.
+
+```json
+{
+  "eventId": "staging-backend-release-1",
+  "serviceId": 101,
+  "environmentId": 2,
+  "deployedAt": "2026-12-02T21:45:00Z",
+  "sourceUrl": "https://github.com/Fanduzi/ControlHub-Backend/commit/624ea1311add8731189baa61ec72fce747e39aea"
+}
+```
+
+An identical replay returns the earlier receipt. A changed receipt with the same event ID returns `409`. Service, environment and audit checks occur in the receipt transaction. Source links accept the GitHub commit form with a full 40-character lowercase hash and no extra URL components.
+
+## Investigate a database symptom
+
+Open the database resource detail. An observed PostgreSQL lock wait also links to that database with its sampled time. The view follows the current Inventory's incoming `depends_on` relationships for up to two hops in the same environment. The deployment window ends at the symptom time and spans the preceding 24 hours. Opening database details directly uses the current time as the window end.
+
+Read the results as potential impact. The audit of a deployment receipt establishes its actor and completion evidence. The time window and topology establish relevance and leave causality unconfirmed. The view retains both the declared team and the curated Inventory owner.
+
+Dependency freshness uses the relationship's recorded time or a matching Git declaration's last successful observation. Evidence older than the window, or a Git declaration with a failed, incomplete or missing observation, is stale. Evidence recorded later than the symptom has unknown freshness for that symptom. The view describes recorded coverage and flags a truncated graph or result. It shows up to 20 services and 50 matching receipts.
+
+## Reproduce acceptance
+
+From Backend with the paired Frontend dependencies installed, run:
+
+```bash
+CONTROLHUB_DEPLOYMENT_BROWSER_CHECKOUT=/path/to/frontend \
+  go test -tags=integration -count=1 -v -run '^(TestServiceDeploymentHTTP|TestDeploymentInvestigationHTTP)$' ./internal/integration
+```
+
+The paired fixture starts a real Backend and Next Console, records the two readiness receipts and triggers a governed PostgreSQL lock wait. The browser follows the recorded symptom time into the existing database detail. The test checks role boundaries, replay, dependency direction, stale evidence, topology limits, and exclusion of unrelated, cross-environment, and out-of-window receipts.

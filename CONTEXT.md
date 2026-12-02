@@ -114,6 +114,14 @@ inventory owner is maintained independently. A source-created dependency edge
 can be withdrawn by that source. An existing manual relationship retains its
 provenance when the declaration references the same dependency.
 
+### Deployment Receipt
+
+A completed deployment attributed to a Service CI in an explicitly identified
+Environment at a recorded time, with a link to its source revision. A receipt
+records operational evidence. A Deployment Investigation relates receipts in a
+symptom window to the service dependencies recorded in current Inventory.
+The association identifies potential impact and leaves causality unconfirmed.
+
 ### Effective CI Value
 
 The value ControlHub presents and uses for a Configuration Item after applying
