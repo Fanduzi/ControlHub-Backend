@@ -222,8 +222,12 @@ func (r *RelationRepository) GetResource(id uint64) (*model.Resource, error) {
 	return NewResourceRepository(r.db).GetResource(id)
 }
 
-func (r *RelationRepository) GetResourcesByIDs(ids []uint64) (map[uint64]*model.Resource, error) {
-	return NewResourceRepository(r.db).GetResourcesByIDs(ids)
+func (r *RelationRepository) GetResourceContext(ctx context.Context, id uint64) (*model.Resource, error) {
+	return NewResourceRepository(r.db).GetResourceContext(ctx, id)
+}
+
+func (r *RelationRepository) GetResourcesByIDsContext(ctx context.Context, ids []uint64) (map[uint64]*model.Resource, error) {
+	return NewResourceRepository(r.db).GetResourcesByIDsContext(ctx, ids)
 }
 
 func (r *RelationRepository) CreateRelation(ctx context.Context, input model.RelationCreateInput) (*model.ResourceRelation, error) {
@@ -431,7 +435,7 @@ func (r *RelationRepository) ListRelationsByResourceIDs(ids []uint64) ([]model.R
 	return items, rows.Err()
 }
 
-func (r *RelationRepository) ListTopologyRelationsByResourceIDs(ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error) {
+func (r *RelationRepository) ListTopologyRelationsByResourceIDs(ctx context.Context, ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error) {
 	if len(ids) == 0 || limit <= 0 {
 		return []model.ResourceRelation{}, nil
 	}
@@ -479,7 +483,7 @@ func (r *RelationRepository) ListTopologyRelationsByResourceIDs(ids []uint64, di
 		predicate,
 	)
 
-	rows, err := r.db.QueryContext(context.Background(), query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -503,14 +507,14 @@ func (r *RelationRepository) ListTopologyRelationsByResourceIDs(ids []uint64, di
 	return items, rows.Err()
 }
 
-func (r *RelationRepository) ListTopologyCandidates(environmentID uint64, limit int) ([]model.Resource, error) {
+func (r *RelationRepository) ListTopologyCandidates(ctx context.Context, environmentID uint64, limit int) ([]model.Resource, error) {
 	if limit <= 0 {
 		return []model.Resource{}, nil
 	}
 
 	now := time.Now().UTC()
 	resourceRepo := NewResourceRepository(r.db)
-	rows, err := r.db.QueryContext(context.Background(), `
+	rows, err := r.db.QueryContext(ctx, `
 		select r.id, r.resource_type, r.resource_subtype, r.name, r.display_name,
 			r.environment_id, r.owner_id, r.lifecycle_status, r.health_status, r.labels
 		from resources r
@@ -563,17 +567,17 @@ func (r *RelationRepository) ListTopologyCandidates(environmentID uint64, limit 
 		return nil, err
 	}
 	rows.Close()
-	if err := resourceRepo.attachProfileSummaries(context.Background(), items); err != nil {
+	if err := resourceRepo.attachProfileSummaries(ctx, items); err != nil {
 		return nil, err
 	}
 
-	if err := r.attachTopologyCandidateHealth(items, now); err != nil {
+	if err := r.attachTopologyCandidateHealth(ctx, items, now); err != nil {
 		return nil, err
 	}
 	return items, nil
 }
 
-func (r *RelationRepository) attachTopologyCandidateHealth(items []model.Resource, now time.Time) error {
+func (r *RelationRepository) attachTopologyCandidateHealth(ctx context.Context, items []model.Resource, now time.Time) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -583,7 +587,7 @@ func (r *RelationRepository) attachTopologyCandidateHealth(items []model.Resourc
 	for i := range items {
 		args = append(args, items[i].ID)
 	}
-	rows, err := r.db.QueryContext(context.Background(), `
+	rows, err := r.db.QueryContext(ctx, `
 		select resource_id, health_status, observed_at, observer
 		from (
 			select resource_id, health_status, observed_at, observer,

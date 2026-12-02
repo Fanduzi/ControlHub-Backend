@@ -1,6 +1,8 @@
 // Package model provides domain types for the resource topology read model.
 package model
 
+import "time"
+
 type TopologyDirection string
 
 const (
@@ -67,6 +69,7 @@ type TopologyQuery struct {
 
 type TopologyNode struct {
 	ID                  uint64            `json:"id"`
+	Archived            bool              `json:"-"`
 	ResourceType        ResourceType      `json:"resourceType"`
 	ResourceSubtype     string            `json:"resourceSubtype"`
 	Name                string            `json:"name"`
@@ -97,6 +100,7 @@ type TopologyEdge struct {
 	ToResourceID   uint64           `json:"toResourceId"`
 	RelationType   RelationType     `json:"relationType"`
 	SemanticType   EdgeSemanticType `json:"semanticType"`
+	RecordedAt     time.Time        `json:"-"`
 }
 
 type TopologyGroup struct {

@@ -50,7 +50,11 @@ func setupPGHTTPFixture(t *testing.T) pgHTTPFixture {
 
 func setupPGHTTPFixtureOn(t *testing.T, image string) pgHTTPFixture {
 	t.Helper()
-	db := setupTestDB(t)
+	return setupPGHTTPFixtureInDB(t, setupTestDB(t), image)
+}
+
+func setupPGHTTPFixtureInDB(t *testing.T, db *sql.DB, image string) pgHTTPFixture {
+	t.Helper()
 	pg := newPGNavFixtureOn(t, image)
 
 	userID := insertAuthzTestUser(t, db, "pghttp-admin@example.com", "admin")

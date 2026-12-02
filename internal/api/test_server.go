@@ -894,14 +894,14 @@ type fakeTopologyRepo struct {
 	relations *fakeRelationRepo
 }
 
-func (f *fakeTopologyRepo) GetResource(id uint64) (*model.Resource, error) {
+func (f *fakeTopologyRepo) GetResourceContext(_ context.Context, id uint64) (*model.Resource, error) {
 	return f.resources.GetResource(id)
 }
 
-func (f *fakeTopologyRepo) GetResourcesByIDs(ids []uint64) (map[uint64]*model.Resource, error) {
+func (f *fakeTopologyRepo) GetResourcesByIDsContext(ctx context.Context, ids []uint64) (map[uint64]*model.Resource, error) {
 	out := make(map[uint64]*model.Resource, len(ids))
 	for _, id := range ids {
-		res, err := f.GetResource(id)
+		res, err := f.GetResourceContext(ctx, id)
 		if err != nil {
 			continue
 		}
@@ -928,7 +928,7 @@ func (f *fakeTopologyRepo) ListRelationsByResourceIDs(ids []uint64) ([]model.Res
 	return result, nil
 }
 
-func (f *fakeTopologyRepo) ListTopologyRelationsByResourceIDs(ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error) {
+func (f *fakeTopologyRepo) ListTopologyRelationsByResourceIDs(_ context.Context, ids []uint64, direction model.TopologyDirection, relationType model.RelationType, limit int) ([]model.ResourceRelation, error) {
 	items, err := f.ListRelationsByResourceIDs(ids)
 	if err != nil {
 		return nil, err
@@ -953,7 +953,7 @@ func (f *fakeTopologyRepo) ListTopologyRelationsByResourceIDs(ids []uint64, dire
 	return items, nil
 }
 
-func (f *fakeTopologyRepo) ListTopologyCandidates(environmentID uint64, limit int) ([]model.Resource, error) {
+func (f *fakeTopologyRepo) ListTopologyCandidates(_ context.Context, environmentID uint64, limit int) ([]model.Resource, error) {
 	result := make([]model.Resource, 0)
 	for _, resource := range f.resources.resources {
 		if resource.EnvironmentID != environmentID {

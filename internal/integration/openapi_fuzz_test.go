@@ -93,10 +93,12 @@ func TestOpenAPIFuzz(t *testing.T) {
 	)
 
 	authService := service.NewAuthService(mysql.NewUserRepository(db), "fuzz-test-jwt-secret")
+	fuzzTopology := service.NewTopologyService(relationRepo)
 	deps := api.Dependencies{
 		ResourceService:                service.NewResourceService(resourceRepo, relationRepo),
 		RelationService:                service.NewRelationService(relationRepo),
-		TopologyService:                service.NewTopologyService(relationRepo),
+		TopologyService:                fuzzTopology,
+		DeploymentService:              service.NewDeploymentService(mysql.NewDeploymentRepository(db), fuzzTopology, wallClock{}),
 		AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 		AuthService:                    authService,
 		ProfileService:                 profileSvc,
@@ -151,6 +153,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 	}
 	for _, route := range []struct{ method, path string }{
 		{http.MethodPost, model.GitServiceCatalogScanPath},
+		{http.MethodPost, "/admin/service-deployments"},
+		{http.MethodGet, "/resources/1/deployment-investigation"},
 		{http.MethodGet, "/query-targets/1/personal-table-schema"},
 		{http.MethodGet, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-principals"},

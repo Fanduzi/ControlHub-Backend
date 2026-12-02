@@ -4038,6 +4038,89 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/service-deployments:
+    post:
+      operationId: recordServiceDeployment
+      summary: Record a completed non-production service deployment
+      description: A fresh administrator session records one immutable receipt for a service in its current non-production environment. Replaying matching evidence returns the original receipt.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeploymentReceipt'}
+      responses:
+        '200':
+          description: Persisted deployment receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeploymentReceipt'}
+        '400':
+          description: Invalid deployment receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Administrator role required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Eligible service CI is unavailable in the stated environment
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '409':
+          description: Event ID already identifies different evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /resources/{id}/deployment-investigation:
+    get:
+      operationId: getDeploymentInvestigation
+      summary: Review recent deployments for a database's recorded dependent services
+      description: >-
+        Traverses up to two incoming depends_on hops in the database's environment and filters completed
+        deployments to the preceding 24 hours. The response describes potential impact using current inventory.
+        Dependency age and topology or event truncation describe evidence coverage.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: at
+          in: query
+          description: Known symptom time. Defaults to the current time when omitted.
+          schema: {type: string, format: date-time}
+      responses:
+        '200':
+          description: Bounded deployment evidence for the database's recorded dependents
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeploymentInvestigation'}
+        '400':
+          description: Invalid resource ID or symptom time
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Eligible database CI or investigation feature is unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /resources:
     get:
       summary: List resources
@@ -8970,6 +9053,40 @@ components:
             events may use the verified User email when the display name is blank;
             raw numeric IDs and credentials are never labels. Missing actors use
             a fixed unknown label for their kind.
+    DeploymentReceipt:
+      type: object
+      additionalProperties: false
+      required: [eventId, serviceId, environmentId, deployedAt, sourceUrl]
+      properties:
+        eventId: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$'}
+        serviceId: {type: integer, format: int64, minimum: 1}
+        environmentId: {type: integer, format: int64, minimum: 1}
+        deployedAt: {type: string, format: date-time}
+        sourceUrl: {type: string, pattern: '^https://github\.com/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}/commit/[a-f0-9]{40}$'}
+    DeploymentInvestigation:
+      type: object
+      required: [symptomAt, windowStart, environmentId, topologyTruncated, deploymentTruncated, services]
+      properties:
+        symptomAt: {type: string, format: date-time}
+        windowStart: {type: string, format: date-time}
+        environmentId: {type: integer, format: int64, minimum: 1}
+        topologyTruncated: {type: boolean}
+        deploymentTruncated: {type: boolean}
+        services:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            required: [serviceId, name, freshness, deployments]
+            properties:
+              serviceId: {type: integer, format: int64, minimum: 1}
+              name: {type: string}
+              owner: {type: string}
+              declaredTeam: {type: string}
+              freshness: {type: string, enum: [current, unknown, stale]}
+              deployments:
+                type: array
+                items: {$ref: '#/components/schemas/DeploymentReceipt'}
     PGLockEvidence:
       type: object
       additionalProperties: false

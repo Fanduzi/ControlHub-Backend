@@ -21,6 +21,8 @@ The single dependency-injection seam that builds the production
 
 `Build` wires the staging Git service catalog route when `CatalogCollectorID` is configured. The non-production configuration and the dedicated machine credential govern admission. [Setup](../../docs/git-service-catalog.md)
 
+`Build` wires deployment intake and investigation when `DeploymentInvestigation` is enabled by the non-production configuration. [Setup](../../docs/deployment-investigation.md)
+
 `Build` enables PostgreSQL lock-wait sampling and owner-scoped review when `PGLockEvidence` and `PGHTTPEntries` are set by the non-production configuration. [Setup](../../docs/pg-lock-evidence.md)
 
 The ClickHouse gate also wires personal saved-query validation to the same controller used by Run.
