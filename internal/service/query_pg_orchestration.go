@@ -409,13 +409,16 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 
 	// 6. Governed attempt — the T9-B disclosure-decorated chain arms its own
 	//    statement budget inside the remaining request context.
+	observeLock := s.pgLockEvidence && isNonProductionSQLTarget(target) &&
+		(p.identity.Kind == model.QueryExecutionActorUser || p.identity.PersonalOwnerID != 0)
 	res, ev, execErr := s.pgOutcomeFn(ctx, PGDisclosureInput{
 		Execute: PGExecuteInput{
-			ConnConfig:   p.access.pgConfig,
-			Database:     p.database,
-			PinnedSchema: p.schema,
-			Statement:    p.statement,
-			Page:         pgsql.PageOptions{Page: p.page, PageSize: p.pageSize, MaxRows: p.maxRows},
+			observeLockWait: observeLock,
+			ConnConfig:      p.access.pgConfig,
+			Database:        p.database,
+			PinnedSchema:    p.schema,
+			Statement:       p.statement,
+			Page:            pgsql.PageOptions{Page: p.page, PageSize: p.pageSize, MaxRows: p.maxRows},
 
 			Timeout:             p.timeout,
 			parameters:          p.parameters,
@@ -526,6 +529,12 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 		}
 	} else {
 		rec.ActorMachinePrincipalID = p.identity.ID
+	}
+	if observeLock {
+		rec.PGLockCheck = ev.LockWait
+		if rec.PGLockCheck == nil {
+			rec.PGLockCheck = &model.PGLockWait{}
+		}
 	}
 	if ev.BackendPID != 0 {
 		pid := int64(ev.BackendPID)

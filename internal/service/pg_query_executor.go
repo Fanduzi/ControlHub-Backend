@@ -71,6 +71,7 @@ type PGExecuteInput struct {
 	// saved statement pins its execution context by contract, not by
 	// incidental reference. The ordinary entry leaves this unset.
 	requirePinnedSchema bool
+	observeLockWait     bool
 }
 
 // PGResultColumn is one delivered public column: G7 type identity plus the
@@ -350,6 +351,10 @@ func runPGGovernedAttempt(ctx context.Context, in PGExecuteInput, disc *pgDisclo
 	a.stage = PGStageIdentity
 	if err := a.readTransactionIdentity(); err != nil {
 		return nil, nil, a.fail(err)
+	}
+	if in.observeLockWait {
+		stop := startPGLockSample(attemptCtx, a.cfg, a.backendPID, a.backendStart)
+		defer func() { a.evidence.LockWait = stop() }()
 	}
 	a.stage = PGStageBind
 	bind, err := PGBind(attemptCtx, PGBindInput{

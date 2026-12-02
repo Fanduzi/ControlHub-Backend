@@ -504,6 +504,24 @@ func TestQueryExecution_ListHistory(t *testing.T) {
 	}
 }
 
+func TestQueryExecution_ListHistory_OptInLosslessID(t *testing.T) {
+	items := execItems(model.QueryExecutionRecord{ID: ^uint64(0), TargetResourceID: 22, Status: model.QueryExecutionSuccess, CreatedAt: qeTestNow})
+	router := newQueryExecRouter(&stubQueryExec{listItems: items})
+	token := mintToken(t, "qe-test-secret", 42, "editor", qeTestNow)
+	for _, tc := range []struct{ header, wire string }{
+		{"lossless", `"id":"18446744073709551615"`},
+		{"", `"id":18446744073709551615`},
+	} {
+		req := qeRequest(http.MethodGet, "/query-targets/22/executions", "", token)
+		req.Header.Set("X-ControlHub-Execution-Id-Format", tc.header)
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), tc.wire) {
+			t.Fatalf("format %q returned %d %s", tc.header, res.Code, res.Body.String())
+		}
+	}
+}
+
 func TestQueryExecution_ListHistory_UnknownTarget(t *testing.T) {
 	router := newQueryExecRouter(&stubQueryExec{listErr: service.ErrQueryTargetNotFound})
 	token := mintToken(t, "qe-test-secret", 42, "editor", qeTestNow)

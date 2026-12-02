@@ -1,6 +1,6 @@
 # Personal SQL queries over MCP
 
-A developer can connect a local MCP client to ControlHub using a personal query token. `list_targets` discovers eligible non-production SQL targets and approved Redis, MongoDB and ClickHouse worksheets. `describe_table` supports MySQL, TiDB and PostgreSQL. `run_readonly_query` also supports Redis, MongoDB and ClickHouse. The server exposes `list_targets`, `describe_table`, `search_redis_keys` and `run_readonly_query` over stdio. Its upstream is ControlHub over HTTPS. The database connection and its credentials stay on ControlHub.
+A developer can connect a local MCP client to ControlHub using a personal query token. `list_targets` discovers eligible non-production SQL targets and approved Redis, MongoDB and ClickHouse worksheets. `describe_table` supports MySQL, TiDB and PostgreSQL. `run_readonly_query` also supports Redis, MongoDB and ClickHouse. The server exposes `list_targets`, `describe_table`, `search_redis_keys`, `run_readonly_query` and `get_pg_lock_evidence` over stdio. Its upstream is ControlHub over HTTPS. The database connection and its credentials stay on ControlHub.
 
 ## Start from a clean checkout
 
@@ -34,6 +34,8 @@ After a successful connection test, an administrator can open **Configure data d
 ## Review an AI execution in the workbench
 
 Open the returned `reviewPath` on your ControlHub console or enter the execution ID under **My AI queries**. The list uses your signed-in account and includes terminal executions from your own personal query principals, including revoked credentials. The row count describes execution at the database.
+
+For a completed PostgreSQL execution, pass its exact decimal `executionId` to `get_pg_lock_evidence`. The tool returns the same timestamped evidence you can open in the console. A `not_observed` result signals insufficient evidence. [PostgreSQL lock waits](pg-lock-evidence.md)
 
 For SQL, save the exact `sqlHandoff.statement` as the suggested `.sql` filename. The handoff includes the selected PostgreSQL database and schema when applicable. Open the file in the matching worksheet, inspect or edit the imported draft, then choose **Run**. The new execution belongs to your user session.
 

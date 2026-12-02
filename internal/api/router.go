@@ -34,6 +34,7 @@ type Dependencies struct {
 	// the handlers depend on; the concrete *service.QueryExecutionService
 	// satisfies it. QueryExecutionAuth carries the bounded token-freshness TTL.
 	PersonalTableSchemaService     personalTableSchemaAPI
+	PGLockEvidenceService          pgLockEvidenceAPI
 	QueryExecutionService          queryExecutionAPI
 	QueryExecutionStatementService queryExecutionStatementAPI
 	QueryExecutionAuth             QueryExecutionAuthConfig
@@ -122,6 +123,11 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		r.Use(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect, requireUser))
 		r.Get("/query-targets", handleListQueryTargets(deps.QueryTargetService, deps.CHPreview, deps.RedisWorksheet, deps.MongoWorksheet))
 	})
+	if deps.PGLockEvidenceService != nil && deps.MachineCredentialService != nil {
+		router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect,
+			requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))).
+			Get("/me/query-executions/{executionId}/lock-evidence", handlePGLockEvidence(deps.PGLockEvidenceService))
+	}
 	if deps.PersonalTableSchemaService != nil && deps.MachineCredentialService != nil {
 		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect)).
 			Get("/query-targets/{id}/personal-table-schema", handlePersonalTableSchema(deps.PersonalTableSchemaService))

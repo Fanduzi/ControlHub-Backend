@@ -26,6 +26,7 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 | taxonomy.go | All enum constants (8 resource types, 7 relation types, 5 lifecycle statuses, 4 health statuses), dictionary slices, Validate() methods. Database Proxy technology subtypes and Control Plane ha_monitor; ambiguous ha is rejected. |
 | query_target.go | QueryTarget read-model types incl. per-connection (resourceId, database) QueryTargetConnection entries with per-connection `runtime` status, query capability/readiness/safety enums, QueryTargetSafetyStateDictionary + Validate |
 | query_execution.go | Personal workbook requests reuse the governed execute shape (`mongoSnapshot`, `clickHouseGeneration`, pagination); the Mongo snapshot binding includes the actor kind and authenticated credential ID. |
+| pg_lock_evidence.go | Typed persisted observation time, blocker count and owner-visible lock evidence response |
 | personal_execution_history.go | Owner-scoped terminal execution summaries with exact decimal execution IDs |
 | personal_query_target.go | Personal discovery projection, including the approved non-SQL capability snapshot |
 | personal_table_schema.go | Personal MCP directory, column metadata, selector limits and exact table/column identities for policy checks |

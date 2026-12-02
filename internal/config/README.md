@@ -37,6 +37,10 @@ An absolute controller state directory enables the local preview only alongside 
 
 A positive dedicated Machine Principal ID activates the staging service catalog route in a process with `CONTROLHUB_ENVIRONMENT=nonproduction`. Leaving it unset keeps the route disabled. [Setup](../../docs/git-service-catalog.md)
 
+## CONTROLHUB_PG_LOCK_EVIDENCE
+
+Enabling `on` requires `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_PG_HTTP_ENTRIES=on`. Unset and `off` disable collection and review. [PostgreSQL lock waits](../../docs/pg-lock-evidence.md)
+
 ## CONTROLHUB_PG_HTTP_ENTRIES
 
 Deployment-time release gate for PostgreSQL HTTP execution. Exact-match
