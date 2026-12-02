@@ -11,6 +11,31 @@ import (
 	"time"
 )
 
+func TestHistoryIDsRoundTripBeyondBrowserPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		id   uint64
+		wire string
+	}{
+		{1<<53 - 1, `9007199254740991`},
+		{1 << 53, `"9007199254740992"`},
+		{math.MaxUint64, `"18446744073709551615"`},
+	} {
+		row := QueryExecutionListItem{Kind: QueryExecutionListItemExecution, ID: &tc.id, LosslessID: true}
+		data, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil || string(wire["id"]) != tc.wire || string(wire["kind"]) != `"execution"` {
+			t.Fatalf("history wire ID %d = %s, want %s", tc.id, wire["id"], tc.wire)
+		}
+		var decoded QueryExecutionListItem
+		if err := json.Unmarshal(data, &decoded); err != nil || decoded.ID == nil || *decoded.ID != tc.id {
+			t.Fatalf("lost exact history ID %d: %v", tc.id, err)
+		}
+	}
+}
+
 func TestQueryEnvironmentPolicy_ValidValuesPass(t *testing.T) {
 	t.Parallel()
 	for _, p := range []QueryEnvironmentPolicy{

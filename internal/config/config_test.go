@@ -172,6 +172,27 @@ func TestCatalogCollectorRequiresNonproduction(t *testing.T) {
 	}
 }
 
+func TestPGLockEvidenceRequiresNonproductionAndHTTPEntries(t *testing.T) {
+	for _, tc := range []struct {
+		value, environment, pgEntries string
+		enabled, valid                bool
+	}{
+		{"", "production", "on", false, true},
+		{"on", "nonproduction", "on", true, true},
+		{"on", "production", "on", false, false},
+		{"on", "nonproduction", "off", false, false},
+		{"ON", "nonproduction", "on", false, false},
+	} {
+		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
+		t.Setenv("CONTROLHUB_PG_HTTP_ENTRIES", tc.pgEntries)
+		t.Setenv("CONTROLHUB_PG_LOCK_EVIDENCE", tc.value)
+		cfg, err := Load()
+		if (err == nil) != tc.valid || cfg.PGLockEvidence != tc.enabled {
+			t.Fatalf("lock evidence config %q/%q/%q: enabled=%t err=%v", tc.value, tc.environment, tc.pgEntries, cfg.PGLockEvidence, err)
+		}
+	}
+}
+
 func TestLoadPGHTTPEntriesGate(t *testing.T) {
 	// WHY: the production PG HTTP release gate must be exact — only an
 	// explicit, correctly spelled "on" opens construction-time assembly.

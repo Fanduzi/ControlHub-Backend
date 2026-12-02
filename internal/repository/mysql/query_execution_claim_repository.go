@@ -178,6 +178,16 @@ func (r *QueryExecutionRepository) FinalizeClaimWithAudit(ctx context.Context, r
 		recordQueryEvidencePersistenceFailure()
 		return 0, errQueryEvidencePairFailed
 	}
+	if rec.PGLockCheck != nil {
+		var observedAt, blockers any
+		if !rec.PGLockCheck.ObservedAt.IsZero() {
+			observedAt, blockers = rec.PGLockCheck.ObservedAt.UTC(), rec.PGLockCheck.BlockingSessions
+		}
+		if _, err := tx.ExecContext(ctx, `insert into pg_execution_lock_checks (execution_id,observed_at,blocking_sessions) values (?,?,?)`, id, observedAt, blockers); err != nil {
+			recordQueryEvidencePersistenceFailure()
+			return 0, errQueryEvidencePairFailed
+		}
+	}
 	if err := linkPersonalReservation(ctx, tx, rec, id); err != nil {
 		recordQueryEvidencePersistenceFailure()
 		return 0, errQueryEvidencePairFailed

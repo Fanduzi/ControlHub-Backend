@@ -111,6 +111,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		QueryTargetService:             service.NewQueryTargetService(queryTargetRepo).WithCredentialReader(queryExecutionRepo).WithCredentialResolver(credentialResolver),
 		QueryCredentialService:         queryCredentialSvc,
 		PersonalTableSchemaService:     queryExecutionSvc,
+		PGLockEvidenceService:          queryExecutionSvc,
 		QueryExecutionService:          queryExecutionSvc,
 		QueryExecutionStatementService: queryExecutionSvc,
 		QueryWorkspaceService:          queryWorkspaceSvc,

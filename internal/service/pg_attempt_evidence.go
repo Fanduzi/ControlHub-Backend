@@ -66,6 +66,7 @@ type PGAttemptEvidence struct {
 	BackendStart time.Time
 	RemoteState  model.QueryExecutionRemoteState
 	UserSQLSent  bool
+	LockWait     *model.PGLockWait
 }
 
 // pgAttemptStatus folds the attempt's final classified error onto the shared

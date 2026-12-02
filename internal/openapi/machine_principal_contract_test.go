@@ -44,6 +44,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/environments/{id}/topology", "GET", "relations:read"},
 		{"/query-targets", "GET", "governed-select"},
 		{"/query-targets/{id}/personal-table-schema", "GET", "governed-select"},
+		{"/me/query-executions/{executionId}/lock-evidence", "GET", "governed-select"},
 		{"/query-targets/{id}/redis/keys", "GET", "governed-select"},
 		{"/query-targets/{id}/clickhouse-preview", "GET", "governed-select"},
 		{"/query-targets/{id}/execute", "POST", "governed-select"},
