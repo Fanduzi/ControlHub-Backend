@@ -158,6 +158,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	// every request.
 	if cfg.PGHTTPEntries {
 		queryExecutionSvc.WithPGHTTPEntries()
+		if cfg.PGLockEvidence {
+			queryExecutionSvc.WithPGLockEvidence()
+		}
 		queryTargetSvc = queryTargetSvc.WithConnectionLister(queryExecutionRepo)
 		queryExplainSvc.WithPGExplain(service.NewPGExplainRunner(), service.NewPGExplainNormalizer())
 	}
@@ -208,6 +211,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			QueryTargetService:             queryTargetSvc,
 			QueryCredentialService:         queryCredentialSvc,
 			PersonalTableSchemaService:     queryExecutionSvc,
+			PGLockEvidenceService:          queryExecutionSvc,
 			QueryExecutionService:          queryExecutionSvc,
 			QueryExecutionStatementService: queryExecutionSvc,
 			QueryWorkspaceService:          queryWorkspaceSvc,

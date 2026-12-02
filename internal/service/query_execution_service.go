@@ -211,6 +211,7 @@ type QueryExecutionService struct {
 	// fields stay rejected. It is set only by WithPGHTTPEntries and can
 	// never be opened by request fields, roles, or target labels.
 	pgHTTPEntries  bool
+	pgLockEvidence bool
 	clickHouse     *CHPreview
 	redisWorksheet *RedisWorksheet
 	mongoWorksheet *MongoWorksheet
@@ -263,6 +264,12 @@ func NewQueryExecutionService(
 // one service instance is exactly one capability verdict.
 func (s *QueryExecutionService) WithPGHTTPEntries() *QueryExecutionService {
 	s.pgHTTPEntries = true
+	return s
+}
+
+// WithPGLockEvidence enables bounded observations and review in the non-production assembly.
+func (s *QueryExecutionService) WithPGLockEvidence() *QueryExecutionService {
+	s.pgLockEvidence = true
 	return s
 }
 

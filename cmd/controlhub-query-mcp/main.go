@@ -49,6 +49,7 @@ func newServer(up *upstream) *mcp.Server {
 		Capabilities: &mcp.ServerCapabilities{}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	hints := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	mcp.AddTool(s, &mcp.Tool{Name: "get_pg_lock_evidence", Description: "Read the recorded timestamp and lock-wait evidence for your completed non-production PostgreSQL execution by exact decimal execution ID. Not observed means evidence was insufficient.", Annotations: hints}, up.getPGLockEvidence)
 	mcp.AddTool(s, &mcp.Tool{Name: "list_targets", Description: "List one page of governed targets with the approved identifiers they expose: SQL connection choices, Redis prefixes and keys, MongoDB collections, or a ClickHouse generation.", Annotations: hints}, up.listTargets)
 	mcp.AddTool(s, &mcp.Tool{Name: "describe_table", Description: "Describe one approved table's columns, types and comments. Omit table to browse approved table names and comments in the selected connection's default scope.", Annotations: hints}, up.describeTable)
 	mcp.AddTool(s, &mcp.Tool{Name: "run_readonly_query", Description: "Run one governed read on a listed target: SELECT for SQL, GET/HGET/TYPE/TTL for Redis, db.<collection>.find for MongoDB, or a bounded ClickHouse SELECT with the listed generation. Returns a bounded page of shareable cells. A timeout does not confirm a remote stop.", Annotations: hints}, up.runQuery)
