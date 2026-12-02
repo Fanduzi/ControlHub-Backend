@@ -71,13 +71,14 @@ func TestGitServiceCatalogSync(t *testing.T) {
 	}
 
 	stagingID := catalogCount(t, db, `select id from environments where slug='staging'`)
+	databaseOwner := catalogCount(t, db, `select id from owners where name='DBA Team'`)
 	resourceRepo := mysql.NewResourceRepository(db)
 	createDB := func(name string) (uint64, model.ResourceExternalIdentifier) {
 		t.Helper()
 		external := model.ResourceExternalIdentifier{System: "catalog-test", Value: name}
 		ci, err := resourceRepo.CreateResource(t.Context(), model.ResourceCreateInput{
 			ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: name,
-			EnvironmentID: stagingID, OwnerID: adminID, LifecycleStatus: model.LifecycleStatusRunning,
+			EnvironmentID: stagingID, OwnerID: databaseOwner, LifecycleStatus: model.LifecycleStatusRunning,
 			Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{external},
 		})
 		if err != nil {
@@ -149,7 +150,7 @@ func TestGitServiceCatalogSync(t *testing.T) {
 		t.Fatal("same revision duplicated edge or audit")
 	}
 
-	manualOwner := insertAuthzTestUser(t, db, "catalog-owner@example.invalid", "editor")
+	manualOwner := catalogCount(t, db, `select id from owners where name='Platform Team'`)
 	if rec := doBearerWithBody(t, router, http.MethodPatch, resourcePath, admin, fmt.Sprintf(`{"ownerId":%d}`, manualOwner)); rec.Code != 200 {
 		t.Fatalf("assign manual owner: %d %s", rec.Code, rec.Body.String())
 	}
