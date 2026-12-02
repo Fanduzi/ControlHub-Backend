@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -551,12 +552,19 @@ func uint64Args(ids []uint64) []any {
 }
 
 func (r *ResourceRepository) GetResource(id uint64) (*model.Resource, error) {
-	resource, err := r.getResource(context.Background(), id)
+	ctx := context.Background()
+	resource, err := r.getResource(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	if resource.ResourceType == model.ResourceTypeService && slices.Contains(resource.ExternalIdentifiers, gitServiceIdentity) {
+		resource.GitServiceCatalog, err = r.getGitServiceCatalog(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+	}
 	items := []model.Resource{*resource}
-	if err := r.attachCollectorPresence(context.Background(), items); err != nil {
+	if err := r.attachCollectorPresence(ctx, items); err != nil {
 		return nil, err
 	}
 	return &items[0], nil

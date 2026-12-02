@@ -93,7 +93,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/MachineCredentialIssue"
         "400":
-          description: Invalid credential ID, scope, or expiry
+          description: Invalid credential ID, scope, or expiry; rotation may not change whether the principal carries inventory:catalog-sync
           content:
             application/json:
               schema:
@@ -3922,6 +3922,55 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IngestionConfirmError"
+  /admin/service-catalog/git-scans:
+    post:
+      summary: Record a completed scan of the ControlHub Backend staging catalog
+      operationId: syncGitServiceCatalog
+      description: Available when the deployment enables the staging catalog collector. The configured machine principal is required. An unresolved declaration is recorded as incomplete. Exact retries return the recorded result without applying the scan again.
+      security:
+        - machineCredential: []
+      x-machine-scope: inventory:catalog-sync
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitServiceCatalogScan"
+      responses:
+        "200":
+          description: Terminal scan result recorded or replayed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result:
+                    $ref: "#/components/schemas/GitServiceCatalogScanResult"
+        "400":
+          description: Malformed or invalid bounded scan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Machine Credential missing or inactive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine Credential lacks the scope or is not the configured collector
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Conflicting scan retry or inventory identity conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /resources:
     get:
       summary: List resources
@@ -6985,6 +7034,74 @@ components:
           format: date-time
           nullable: true
           description: Stable time this collector first marked the CI missing; null while present.
+    GitServiceCatalogScanResult:
+      type: string
+      enum: [complete, incomplete, failed]
+    GitServiceCatalogRevision:
+      type: string
+      pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+    GitServiceCatalogScan:
+      type: object
+      additionalProperties: false
+      required: [scanId, result, service]
+      properties:
+        scanId:
+          type: string
+          pattern: '^[a-zA-Z0-9._-]{1,128}$'
+        revision:
+          $ref: "#/components/schemas/GitServiceCatalogRevision"
+        result:
+          $ref: "#/components/schemas/GitServiceCatalogScanResult"
+        service:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [declaredTeam, database]
+          description: An explicit null in a complete scan is an authoritative omission. Incomplete and failed scans require null. Complete scans require a revision.
+          properties:
+            declaredTeam:
+              type: string
+              pattern: '^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$'
+            database:
+              type: object
+              additionalProperties: false
+              required: [system, value]
+              properties:
+                system:
+                  type: string
+                  pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+                value:
+                  type: string
+                  pattern: '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$'
+    GitServiceCatalog:
+      type: object
+      required: [repository, revision, declaredTeam, databaseResourceId, lastAttemptAt, lastAttemptResult, lastSuccessAt]
+      properties:
+        repository:
+          type: string
+          format: uri
+        revision:
+          $ref: "#/components/schemas/GitServiceCatalogRevision"
+        declaredTeam:
+          type: string
+          description: Team from the last applied declaration. The inventory owner is maintained separately.
+        databaseResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        lastAttemptAt:
+          type: string
+          format: date-time
+        lastAttemptResult:
+          $ref: "#/components/schemas/GitServiceCatalogScanResult"
+        lastSuccessAt:
+          type: string
+          format: date-time
+          description: Last complete scan that observed and applied a present service declaration.
+        missingSince:
+          type: string
+          format: date-time
+          description: Omitted until the third consecutive complete omission. Cleared on rediscovery.
     Resource:
       type: object
       required:
@@ -7028,7 +7145,8 @@ components:
         ownerId:
           type: integer
           format: int64
-          minimum: 1
+          minimum: 0
+          description: Zero when the resource has no manually assigned inventory owner.
         lifecycleStatus:
           $ref: "#/components/schemas/LifecycleStatus"
         healthStatus:
@@ -7051,6 +7169,11 @@ components:
           description: First 500 per-machine-principal collector attributions in stable principal-ID order; omitted when none.
           items:
             $ref: "#/components/schemas/CollectorPresence"
+        gitServiceCatalog:
+          readOnly: true
+          allOf:
+            - $ref: "#/components/schemas/GitServiceCatalog"
+          description: Git provenance returned in resource detail after this service is first observed.
         collectorPresenceTruncated:
           type: boolean
           readOnly: true
@@ -7820,7 +7943,7 @@ components:
           description: Optional human-readable reason for archiving. If provided, must be non-blank.
     MachineScope:
       type: string
-      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write]
+      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync]
     MachinePrincipal:
       type: object
       additionalProperties: false

@@ -182,6 +182,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	// Personal tokens discover only the names their owner's approval already
 	// grants, so the three workbook engines feed the same personal projection.
 	queryTargetSvc = queryTargetSvc.WithWorkbookDiscovery(preview, redisWorksheet, mongoWorksheet)
+	var gitServiceCatalog *service.GitServiceCatalogService
+	if cfg.CatalogCollectorID != 0 {
+		gitServiceCatalog = service.NewGitServiceCatalogService(resourceRepo, cfg.CatalogCollectorID)
+	}
 	return api.Dependencies{
 			RedisWorksheet:                 redisWorksheet,
 			MongoWorksheet:                 mongoWorksheet,
@@ -214,6 +218,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			NamedInventoryViewService:      namedInventoryViewSvc,
 			MachinePrincipalService:        machinePrincipalSvc,
 			MachineCredentialService:       machinePrincipalSvc,
+			GitServiceCatalogService:       gitServiceCatalog,
 			QueryExecutionAuth: api.QueryExecutionAuthConfig{
 				Clock: time.Now,
 			},

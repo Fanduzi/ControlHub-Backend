@@ -150,6 +150,28 @@ func TestPersonalQueryGateRequiresNonproduction(t *testing.T) {
 	}
 }
 
+func TestCatalogCollectorRequiresNonproduction(t *testing.T) {
+	for _, tc := range []struct {
+		value, environment string
+		want               uint64
+		valid              bool
+	}{
+		{"", "production", 0, true},
+		{"19", "nonproduction", 19, true},
+		{"19", "production", 0, false},
+		{"19", "", 0, false},
+		{"0", "nonproduction", 0, false},
+		{"invalid", "nonproduction", 0, false},
+	} {
+		t.Setenv("CONTROLHUB_CATALOG_COLLECTOR_ID", tc.value)
+		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
+		cfg, err := Load()
+		if (err == nil) != tc.valid || cfg.CatalogCollectorID != tc.want {
+			t.Fatalf("catalog config %q/%q: collector=%d err=%v", tc.value, tc.environment, cfg.CatalogCollectorID, err)
+		}
+	}
+}
+
 func TestLoadPGHTTPEntriesGate(t *testing.T) {
 	// WHY: the production PG HTTP release gate must be exact — only an
 	// explicit, correctly spelled "on" opens construction-time assembly.

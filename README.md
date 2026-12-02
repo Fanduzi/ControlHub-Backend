@@ -187,6 +187,12 @@ API documentation:
 - **Docs UI**: http://localhost:8080/docs (Scalar API Reference)
 - **Raw spec**: http://localhost:8080/openapi.yaml
 
+## Staging service catalog
+
+Synchronize ControlHub Backend's committed service declaration with a dedicated
+non-production collector and inspect the result in resource detail.
+[Setup and verification](docs/git-service-catalog.md)
+
 ## Test
 
 Unit tests (no Docker required):
@@ -271,6 +277,7 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 | Module | Description | Doc |
 |--------|-------------|-----|
 | cmd/server | Application entry point, dependency wiring, graceful shutdown drain (Issue #37) | [README](cmd/server/README.md) |
+| cmd/controlhub-catalog-sync | One-shot committed Git declaration collector for the Staging service | [README](cmd/controlhub-catalog-sync/README.md) |
 | cmd/e2e-fixture-bootstrap | TEST/CI-ONLY admin+editor fixture provisioning for isolated E2E runs; refuses the retired 0002 seed identities | [README](cmd/e2e-fixture-bootstrap/README.md) |
 | cmd/e2e-pg-server | TEST/CI-ONLY long-lived E2E listener: the shared production assembly plus the explicit PostgreSQL HTTP + connections[] gates; refuses non-disposable metadata DSNs | [README](cmd/e2e-pg-server/README.md) |
 | internal/api | HTTP handlers, routing, CORS, test server | [README](internal/api/README.md) |
@@ -345,18 +352,15 @@ inside the existing single MySQL transaction, so conflicts, drift, or any write
 failure leave no partial batch committed.
 
 Opaque `chmp_` Machine Credentials use a separate, closed scope matrix for
-Inventory, relation/topology, query-target discovery, audit, shared Named View
-reads, ordinary governed query execution, and the reserved collector-only
-`inventory:ingest` and `health:write` routes. Collector actor/observer binding
-and ingestion wiring remain deferred. Migration 00027 now provides a
-per-principal completed-scan ledger and capped per-principal/per-CI omission
-state; only successful complete scans can make a CI Missing after three
-consecutive omissions, and rediscovery resets that state. Only
-`POST /query-targets/{id}/execute` accepts the `governed-select` machine scope;
-all sibling query routes remain user-only. Machine execution evidence records
-the machine principal identity, never a synthetic User or credential material.
-All ordinary mutations and unlisted routes fail with controlled machine
-authorization errors.
+Inventory, relation and topology reads, query discovery and governed execution,
+audit, shared Named Views, and collector writes. A verified collector's
+principal supplies the actor for `inventory:ingest` and the observer identity
+for `health:write`. The dedicated `inventory:catalog-sync` scope serves one
+configured [non-production Git collector](docs/git-service-catalog.md).
+The per-principal scan ledger counts only complete omissions toward Missing,
+which begins at the third omission and clears on rediscovery. Machine query
+evidence records the principal identity. See the [personal MCP access guide](docs/personal-query-access.md)
+for governed query and discovery scope.
 
 Resource list and detail responses include effective `healthStatus`,
 `healthFreshness` (`fresh`, `stale`, or `never`), `healthObservedAt`,

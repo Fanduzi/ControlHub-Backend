@@ -6,6 +6,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | File | Responsibility |
 |------|---------------|
 | router.go | Route registration, including user-or-machine scoped inventory/dictionary/named-view/topology reads, reserved collector-scoped ingestion/health routes with an admin User alternative, user-only ordinary mutations, Operator Access Boundary middleware, Dependencies, and bounded auth-audit wiring; `chmp_` credentials never fall back to User auth. Same-origin BFF needs no CORS middleware |
+| git_service_catalog_handler.go | Bounded Git scan JSON, explicit omission validation, and controlled terminal receipts for the configured machine collector |
 | ingestion_handler.go | Bounded strict multipart CSV/JSON ingestion: non-empty admin User preview, verified collector preview including canonical empty fingerprints, and terminal confirmation with required scan metadata and controlled retry/state-capacity conflict mapping |
 | health_handler.go | GET /health endpoint |
 | resource_handler.go | Resource list/detail identity, bounded key/key:value label filtering, health, and server-derived completeness fields; explicit identity conflicts, machine observations attributed to the verified stable principal name, non-audited observation ingestion, and PATCH changes through atomic inventory audit |
@@ -80,6 +81,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | GET/POST | /admin/machine-principals | Admin machine-principal administration; GET includes only credential IDs and lifecycle timestamps for reload-safe rotate/revoke |
 | POST | /admin/machine-credentials/{credentialId}/rotate or /revoke | Admin user credential lifecycle administration |
 | POST | /resources/{id}/health-observations | `health:write` machine scope or admin User; machine observations replace the request observer with `machine:<verified principal name>`, while User observations retain their submitted observer |
+| POST | /admin/service-catalog/git-scans | Configured `inventory:catalog-sync` principal only. Records a staging Git scan and applies a complete declaration atomically. |
 | POST | /admin/ingestions/preview | `inventory:ingest` machine scope or admin User; bounded CSV/JSON upload preview with no writes and exact-match fingerprint; only a verified machine may preview an empty JSON array or header-only CSV for terminal scan confirmation |
 | POST | /admin/ingestions/confirm | `inventory:ingest` machine scope or admin User; User keeps `format`, non-empty `file`, and `fingerprint`, while verified collectors additionally require bounded `collectorScanId` and terminal `collectorScanResult` (`complete`, `incomplete`, or `failed`) and may confirm an empty discovered-CI set; changed reuse returns 409 `collector_scan_conflict`, and a 501st retained state returns 409 `collector_state_limit` |
 
