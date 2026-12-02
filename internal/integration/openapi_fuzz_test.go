@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/api"
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
 )
@@ -130,6 +131,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		NamedInventoryViewService: service.NewNamedInventoryViewService(mysql.NewNamedInventoryViewRepository(db)),
 		MachinePrincipalService:   machinePrincipalSvc,
 		MachineCredentialService:  machinePrincipalSvc,
+		GitServiceCatalogService:  service.NewGitServiceCatalogService(resourceRepo, 1),
 		QueryExecutionAuth: api.QueryExecutionAuthConfig{
 			Clock: time.Now,
 		},
@@ -147,6 +149,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		}
 	}
 	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, model.GitServiceCatalogScanPath},
 		{http.MethodGet, "/query-targets/1/personal-table-schema"},
 		{http.MethodGet, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-principals"},

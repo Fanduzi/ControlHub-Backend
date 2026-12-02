@@ -1,0 +1,9 @@
+{
+  "service": {
+    "declaredTeam": "ControlHub maintainers",
+    "database": {
+      "system": "controlhub-staging",
+      "value": "metadata-mysql"
+    }
+  }
+}

@@ -80,6 +80,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | GET/POST | /admin/machine-principals | Admin machine-principal administration; GET includes only credential IDs and lifecycle timestamps for reload-safe rotate/revoke |
 | POST | /admin/machine-credentials/{credentialId}/rotate or /revoke | Admin user credential lifecycle administration |
 | POST | /resources/{id}/health-observations | `health:write` machine scope or admin User; machine observations replace the request observer with `machine:<verified principal name>`, while User observations retain their submitted observer |
+| POST | /admin/service-catalog/git-scans | Configured `inventory:catalog-sync` principal only. Records a staging Git scan and applies a complete declaration atomically. |
 | POST | /admin/ingestions/preview | `inventory:ingest` machine scope or admin User; bounded CSV/JSON upload preview with no writes and exact-match fingerprint; only a verified machine may preview an empty JSON array or header-only CSV for terminal scan confirmation |
 | POST | /admin/ingestions/confirm | `inventory:ingest` machine scope or admin User; User keeps `format`, non-empty `file`, and `fingerprint`, while verified collectors additionally require bounded `collectorScanId` and terminal `collectorScanResult` (`complete`, `incomplete`, or `failed`) and may confirm an empty discovered-CI set; changed reuse returns 409 `collector_scan_conflict`, and a 501st retained state returns 409 `collector_state_limit` |
 
