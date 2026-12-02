@@ -80,7 +80,9 @@ func parseServiceDeclaration(data []byte) (*model.GitServiceDeclaration, bool) {
 func readGit(ctx context.Context, checkout string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-C", checkout}, args...)...)
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "CONTROLHUB_CATALOG_TOKEN=") {
+		key, _, _ := strings.Cut(entry, "=")
+		// Git's ambient repository and configuration variables can override -C.
+		if !strings.HasPrefix(key, "GIT_") && key != "CONTROLHUB_CATALOG_TOKEN" {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}

@@ -44,6 +44,16 @@ func TestGitCatalogUsesCommittedDeclaration(t *testing.T) {
 	if first.Result != model.CollectorScanResultComplete || first.Service == nil || first.Service.DeclaredTeam != "Catalog team" || first.Validate() != nil {
 		t.Fatalf("dirty working tree changed the committed declaration: %+v", first)
 	}
+	t.Run("checkout wins over ambient Git directory", func(t *testing.T) {
+		other := t.TempDir()
+		git("init", "-q", other)
+		t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+		t.Setenv("GIT_WORK_TREE", other)
+		got := readGitScan(t.Context(), repo, "HEAD", "fixture")
+		if got.Result != model.CollectorScanResultComplete || got.Revision != first.Revision || got.Service == nil {
+			t.Fatalf("ambient repository displaced the configured checkout: %+v", got)
+		}
+	})
 	commit()
 	absent := read("HEAD")
 	if absent.Result != model.CollectorScanResultComplete || absent.Service != nil || absent.Revision == first.Revision {
