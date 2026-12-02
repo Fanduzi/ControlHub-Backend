@@ -277,6 +277,7 @@ const (
 // never serialize to the API.
 type QueryExecutionListItem struct {
 	Kind              QueryExecutionListItemKind `json:"kind"`
+	LosslessID        bool                       `json:"-"`
 	ID                *uint64                    `json:"id"` // null for claim-derived entries
 	TargetResourceID  uint64                     `json:"targetResourceId"`
 	ClientExecutionID *string                    `json:"clientExecutionId"` // null = row carries no claim identity
@@ -309,6 +310,44 @@ type QueryExecutionListItem struct {
 	// gap, not a proven expiry) and the link verdict.
 	ClaimAttemptTimeoutMs int64 `json:"-"`
 	ClaimLinkBroken       bool  `json:"-"`
+}
+
+// MarshalJSON retains legacy numeric IDs unless the history client requests
+// the lossless wire representation for IDs beyond JavaScript's exact range.
+func (i QueryExecutionListItem) MarshalJSON() ([]byte, error) {
+	type wire QueryExecutionListItem
+	if !i.LosslessID || i.ID == nil || *i.ID <= 1<<53-1 {
+		return json.Marshal(wire(i))
+	}
+	return json.Marshal(struct {
+		wire
+		ID string `json:"id"`
+	}{wire(i), strconv.FormatUint(*i.ID, 10)})
+}
+
+func (i *QueryExecutionListItem) UnmarshalJSON(data []byte) error {
+	type wire QueryExecutionListItem
+	decoded := struct {
+		*wire
+		ID json.RawMessage `json:"id"`
+	}{wire: (*wire)(i)}
+	if err := json.Unmarshal(data, &decoded); err != nil || len(decoded.ID) == 0 {
+		return err
+	}
+	i.LosslessID = decoded.ID[0] == '"'
+	if !i.LosslessID {
+		return json.Unmarshal(decoded.ID, &i.ID)
+	}
+	var exact string
+	if err := json.Unmarshal(decoded.ID, &exact); err != nil {
+		return err
+	}
+	id, err := strconv.ParseUint(exact, 10, 64)
+	if err != nil || id == 0 || strconv.FormatUint(id, 10) != exact {
+		return errors.New("invalid decimal execution ID")
+	}
+	i.ID = &id
+	return nil
 }
 
 // QueryExecutionRemoteState is the backend-side state probed for cancel and
