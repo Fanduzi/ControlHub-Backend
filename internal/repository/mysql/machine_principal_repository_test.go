@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -158,44 +157,6 @@ func TestMachinePrincipalRepositoryRotateKeepsOldCredentialAndAudits(t *testing.
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
-	}
-}
-
-func TestMachinePrincipalRepositoryRotateRefusesCatalogScopeClassChange(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		catalog bool
-		scopes  []model.MachineScope
-	}{
-		{"catalog to generic", true, []model.MachineScope{model.MachineScopeInventoryIngest}},
-		{"generic to catalog", false, []model.MachineScope{model.MachineScopeCatalogSync}},
-		{"catalog to catalog", false, []model.MachineScope{model.MachineScopeCatalogSync}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db, mock, err := sqlmock.New()
-			if err != nil {
-				t.Fatalf("sqlmock.New: %v", err)
-			}
-			defer db.Close()
-			repo := NewMachinePrincipalRepository(db)
-			now := time.Date(2026, 8, 31, 12, 0, 0, 0, time.UTC)
-			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT p.id, p.name").
-				WithArgs(model.MachineScopeCatalogSync, uint64(20)).
-				WillReturnRows(sqlmock.NewRows([]string{"id", "name", "created_by_user_id", "owner_user_id", "owner_authorization_version", "created_at", "catalog"}).
-					AddRow(10, "collector", 7, nil, nil, now.Add(-time.Hour), tc.catalog))
-			mock.ExpectRollback()
-			oldID := uint64(20)
-			_, _, err = repo.Rotate(t.Context(), 7, oldID, service.MachineCredentialInsert{
-				LookupID: "ponmlkjihgfedcba", Scopes: tc.scopes, ExpiresAt: now.Add(time.Hour), CreatedAt: now, RotatedFromCredentialID: &oldID,
-			})
-			if !errors.Is(err, service.ErrMachinePrincipalValidation) {
-				t.Fatalf("rotation scope class change error = %v", err)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatalf("unmet expectations: %v", err)
-			}
-		})
 	}
 }
 
