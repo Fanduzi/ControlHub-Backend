@@ -154,6 +154,83 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /me/query-executions/{executionId}/lock-evidence:
+    get:
+      operationId: readOwnPGLockEvidence
+      summary: Read a completed PostgreSQL execution's lock-wait evidence
+      description: >-
+        Available when non-production PostgreSQL lock evidence is enabled. The caller
+        owns the human execution or personal principal that executed it. The personal
+        credential uses one owner metadata call, delivers zero business rows and
+        records a machine audit. Missing evidence rows and foreign execution IDs
+        return the same 404. No target SQL is executed during review.
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
+      parameters:
+        - name: executionId
+          in: path
+          required: true
+          schema: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+          description: Exact positive unsigned 64-bit decimal execution ID.
+      responses:
+        '200':
+          description: Persisted execution evidence. A recorded attempt without a sample returns not_observed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [executionId, targetId, recordedAt, status]
+                properties:
+                  executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+                  targetId: {type: integer, format: int64, minimum: 1}
+                  recordedAt: {type: string, format: date-time}
+                  status: {type: string, enum: [lock_wait_observed, not_observed]}
+                  wait:
+                    type: object
+                    additionalProperties: false
+                    required: [observedAt, blockingSessions]
+                    description: Present only for an observed Lock wait. Zero blocking sessions means the sample did not establish a count.
+                    properties:
+                      observedAt: {type: string, format: date-time}
+                      blockingSessions: {type: integer, minimum: 0}
+        '400':
+          description: Invalid execution ID or unexpected query parameters
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh authenticated User or valid Machine Credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Personal query scope or current bound target required for Machine Credentials
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: No owner-visible recorded lock evidence for the execution
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '408':
+          description: Personal evidence review timed out
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal owner metadata budget exhausted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Evidence or metadata audit storage unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /me/ai-query-executions:
     get:
       operationId: listOwnAIQueryExecutions

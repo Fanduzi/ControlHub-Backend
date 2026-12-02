@@ -21,6 +21,7 @@ type Config struct {
 	PersonalQueryTokens bool
 	CatalogCollectorID  uint64
 	PGHTTPEntries       bool
+	PGLockEvidence      bool
 	CHPreviewDir        string
 	RedisWorksheetPath  string
 	MongoWorksheetPath  string
@@ -63,6 +64,13 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	lockEvidence := os.Getenv("CONTROLHUB_PG_LOCK_EVIDENCE")
+	if lockEvidence != "" && lockEvidence != "off" && lockEvidence != "on" {
+		return Config{}, errors.New("CONTROLHUB_PG_LOCK_EVIDENCE must be on or off")
+	}
+	if lockEvidence == "on" && (!pgHTTPEntries || os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction") {
+		return Config{}, errors.New("PostgreSQL lock evidence requires nonproduction and enabled PostgreSQL HTTP entries")
+	}
 	personal := os.Getenv("CONTROLHUB_PERSONAL_QUERY_TOKENS")
 	if personal != "" && personal != "off" && personal != "on" {
 		return Config{}, errors.New("CONTROLHUB_PERSONAL_QUERY_TOKENS must be on or off")
@@ -115,6 +123,7 @@ func Load() (Config, error) {
 		JWTSecret:           os.Getenv("JWT_SECRET"),
 		PersonalQueryTokens: personal == "on",
 		PGHTTPEntries:       pgHTTPEntries,
+		PGLockEvidence:      lockEvidence == "on",
 	}, nil
 }
 

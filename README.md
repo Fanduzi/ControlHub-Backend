@@ -187,6 +187,11 @@ API documentation:
 - **Docs UI**: http://localhost:8080/docs (Scalar API Reference)
 - **Raw spec**: http://localhost:8080/openapi.yaml
 
+## PostgreSQL lock waits
+
+Review sampled lock evidence for governed non-production PostgreSQL executions
+in query history and personal MCP. [Setup and verification](docs/pg-lock-evidence.md)
+
 ## Staging service catalog
 
 Synchronize ControlHub Backend's committed service declaration with a dedicated

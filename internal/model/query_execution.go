@@ -362,6 +362,8 @@ func ValidateClientExecutionID(id string) error {
 // BackendPID, RemoteState, and ClientExecutionID are internal evidence fields —
 // they never serialize to the API.
 type QueryExecutionRecord struct {
+	// A non-nil check with a zero ObservedAt records an eligible attempt without an observed wait.
+	PGLockCheck             *PGLockWait               `json:"-"`
 	ReservationID           uint64                    `json:"-"`
 	ID                      uint64                    `json:"id"`
 	TargetResourceID        uint64                    `json:"targetResourceId"`
