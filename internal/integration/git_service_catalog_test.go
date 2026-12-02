@@ -117,8 +117,9 @@ func TestGitServiceCatalogSync(t *testing.T) {
 		}
 		return detail.Resource
 	}
-	firstView := read().GitServiceCatalog
-	if firstView.Revision != first.Revision || firstView.DatabaseResourceID != initialDB || firstView.DeclaredTeam != first.Service.DeclaredTeam {
+	firstResource := read()
+	firstView := firstResource.GitServiceCatalog
+	if firstResource.ResourceSubtype != "api" || firstView.Revision != first.Revision || firstView.DatabaseResourceID != initialDB || firstView.DeclaredTeam != first.Service.DeclaredTeam {
 		t.Fatalf("first service evidence = %+v", firstView)
 	}
 	auditCount := func() uint64 {
