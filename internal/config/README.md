@@ -33,6 +33,10 @@ An absolute controller state directory enables the local preview only alongside 
 
 `CONTROLHUB_PERSONAL_QUERY_TOKENS` accepts `on`, `off`, or an empty value. It defaults to off. Enabling it also requires `CONTROLHUB_ENVIRONMENT=nonproduction`. See the [owner budget and eligibility contract](../../docs/personal-query-access.md).
 
+## CONTROLHUB_CATALOG_COLLECTOR_ID
+
+A positive dedicated Machine Principal ID activates the staging service catalog route in a process with `CONTROLHUB_ENVIRONMENT=nonproduction`. Leaving it unset keeps the route disabled. [Setup](../../docs/git-service-catalog.md)
+
 ## CONTROLHUB_PG_HTTP_ENTRIES
 
 Deployment-time release gate for PostgreSQL HTTP execution. Exact-match

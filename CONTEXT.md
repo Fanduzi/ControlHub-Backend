@@ -106,6 +106,14 @@ A value reported for a Configuration Item by an import or discovery source. An
 Observed CI Value remains source evidence and does not overwrite a Manual
 Override.
 
+### Git Service Declaration
+
+The responsibility team and database dependency declared for a service by one
+trusted Git source at a committed revision. The team is source evidence. The
+inventory owner is maintained independently. A source-created dependency edge
+can be withdrawn by that source. An existing manual relationship retains its
+provenance when the declaration references the same dependency.
+
 ### Effective CI Value
 
 The value ControlHub presents and uses for a Configuration Item after applying

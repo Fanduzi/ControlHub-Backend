@@ -187,6 +187,12 @@ API documentation:
 - **Docs UI**: http://localhost:8080/docs (Scalar API Reference)
 - **Raw spec**: http://localhost:8080/openapi.yaml
 
+## Staging service catalog
+
+Synchronize ControlHub Backend's committed service declaration with a dedicated
+non-production collector and inspect the result in resource detail.
+[Setup and verification](docs/git-service-catalog.md)
+
 ## Test
 
 Unit tests (no Docker required):

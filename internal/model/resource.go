@@ -82,6 +82,7 @@ type Resource struct {
 	ExternalIdentifiers        []ResourceExternalIdentifier `json:"externalIdentifiers"`
 	CollectorPresence          []CollectorPresence          `json:"collectorPresence,omitempty"`
 	CollectorPresenceTruncated bool                         `json:"collectorPresenceTruncated"`
+	GitServiceCatalog          *GitServiceCatalog           `json:"gitServiceCatalog,omitempty"`
 	// Source and ExternalID keep internal callers compiling during the API
 	// transition; new clients use Origin and ExternalIdentifiers.
 	Source                     string                      `json:"source,omitempty"`
