@@ -132,9 +132,9 @@ func TestMachinePrincipalRepositoryRotateKeepsOldCredentialAndAudits(t *testing.
 
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.owner_authorization_version, p.created_at").
-		WithArgs(uint64(20)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "created_by_user_id", "owner_user_id", "owner_authorization_version", "created_at"}).
-			AddRow(10, "inventory agent", 7, nil, nil, now.Add(-24*time.Hour)))
+		WithArgs(model.MachineScopeCatalogSync, uint64(20)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "created_by_user_id", "owner_user_id", "owner_authorization_version", "created_at", "catalog"}).
+			AddRow(10, "inventory agent", 7, nil, nil, now.Add(-24*time.Hour), false))
 	mock.ExpectExec("INSERT INTO machine_principal_credentials").
 		WithArgs(uint64(10), "ponmlkjihgfedcba", hash[:], `["inventory:read"]`, now.Add(30*24*time.Hour), uint64(20), uint64(7), now).
 		WillReturnResult(sqlmock.NewResult(21, 1))

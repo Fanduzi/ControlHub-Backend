@@ -16,6 +16,7 @@ const (
 	MachineScopeNamedViewsRead  MachineScope = "named-views:read"
 	MachineScopeInventoryIngest MachineScope = "inventory:ingest"
 	MachineScopeHealthWrite     MachineScope = "health:write"
+	MachineScopeCatalogSync     MachineScope = "inventory:catalog-sync"
 
 	DefaultMachineCredentialLifetime = 30 * 24 * time.Hour
 	MaxMachineCredentialLifetime     = 90 * 24 * time.Hour
@@ -29,6 +30,7 @@ var machineScopes = []MachineScope{
 	MachineScopeNamedViewsRead,
 	MachineScopeInventoryIngest,
 	MachineScopeHealthWrite,
+	MachineScopeCatalogSync,
 }
 
 type MachinePrincipal struct {
@@ -121,6 +123,13 @@ type MachinePrincipalIdentity struct {
 func NormalizeMachineScopes(scopes []MachineScope) ([]MachineScope, error) {
 	if len(scopes) == 0 {
 		return nil, fmt.Errorf("at least one scope is required")
+	}
+	if len(scopes) > 1 {
+		for _, scope := range scopes {
+			if scope == MachineScopeCatalogSync {
+				return nil, fmt.Errorf("catalog sync must be the only scope on its credential")
+			}
+		}
 	}
 	requested := make(map[MachineScope]struct{}, len(scopes))
 	for _, scope := range scopes {

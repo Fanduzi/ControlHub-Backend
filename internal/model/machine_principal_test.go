@@ -89,3 +89,17 @@ func TestResolveMachineCredentialExpiryDefaultsAndCapsLifetime(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeMachineScopesKeepsCatalogSyncDedicated(t *testing.T) {
+	for _, scopes := range [][]MachineScope{
+		{MachineScopeCatalogSync, MachineScopeInventoryIngest},
+		{MachineScopeInventoryRead, MachineScopeCatalogSync},
+	} {
+		if _, err := NormalizeMachineScopes(scopes); err == nil {
+			t.Fatalf("catalog sync accepted alongside %v; its scan state must stay on one source", scopes[0])
+		}
+	}
+	if got, err := NormalizeMachineScopes([]MachineScope{MachineScopeCatalogSync}); err != nil || len(got) != 1 || got[0] != MachineScopeCatalogSync {
+		t.Fatalf("dedicated catalog scope = %v %v", got, err)
+	}
+}

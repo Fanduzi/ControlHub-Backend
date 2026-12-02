@@ -67,6 +67,7 @@ type Dependencies struct {
 	NamedInventoryViewService  namedInventoryViewAPI
 	MachinePrincipalService    machinePrincipalAPI
 	MachineCredentialService   machineCredentialAPI
+	GitServiceCatalogService   *service.GitServiceCatalogService
 	// AuthAuditEmitter records authentication and authorization outcomes.
 	// Nil is treated as NoopEmitter; fail-open semantics apply.
 	AuthAuditEmitter service.AuthAuditEmitter
@@ -150,6 +151,10 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		r.Get("/resources/{id}/audit-events", handleListResourceAuditEvents(deps.AuditService))
 		r.Get("/audit-events", handleListAuditEvents(deps.AuditService))
 	})
+	if deps.GitServiceCatalogService != nil && deps.MachineCredentialService != nil {
+		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeCatalogSync)).
+			Post(model.GitServiceCatalogScanPath, handleGitServiceCatalogScan(deps.GitServiceCatalogService))
+	}
 	router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeInventoryIngest, requireAdmin)).
 		Post("/admin/ingestions/preview", handlePreviewIngestion(deps.ResourceService))
 	router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeInventoryIngest, requireAdmin)).

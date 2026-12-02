@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -18,6 +19,7 @@ type Config struct {
 	// PGHTTPEntries is the production PostgreSQL HTTP release gate: true only
 	// when CONTROLHUB_PG_HTTP_ENTRIES is exactly "on" at process start.
 	PersonalQueryTokens bool
+	CatalogCollectorID  uint64
 	PGHTTPEntries       bool
 	CHPreviewDir        string
 	RedisWorksheetPath  string
@@ -93,7 +95,18 @@ func Load() (Config, error) {
 			return Config{}, errors.New("MongoDB worksheet requires CONTROLHUB_ENVIRONMENT=nonproduction")
 		}
 	}
+	var catalogCollectorID uint64
+	if raw := os.Getenv("CONTROLHUB_CATALOG_COLLECTOR_ID"); raw != "" {
+		catalogCollectorID, err = strconv.ParseUint(raw, 10, 64)
+		if err != nil || catalogCollectorID == 0 {
+			return Config{}, errors.New("CONTROLHUB_CATALOG_COLLECTOR_ID must be a positive principal ID")
+		}
+		if os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
+			return Config{}, errors.New("catalog sync requires CONTROLHUB_ENVIRONMENT=nonproduction")
+		}
+	}
 	return Config{
+		CatalogCollectorID:  catalogCollectorID,
 		RedisWorksheetPath:  redisPath,
 		MongoWorksheetPath:  mongoPath,
 		CHPreviewDir:        previewDir,

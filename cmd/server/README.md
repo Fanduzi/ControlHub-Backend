@@ -16,6 +16,7 @@ Application bootstrap and manual dependency injection.
 | Profile | ProfileService | ResourceRepository | — |
 | Relation | RelationService | RelationRepository | — |
 | Machine principal | MachinePrincipalService | MachinePrincipalRepository | Issue #86 |
+| Staging Git service catalog | GitServiceCatalogService | ResourceRepository | M8 |
 | Topology | TopologyService | RelationRepository | — |
 | Audit | AuditService | AuditRepository | — |
 | Auth | AuthService | UserRepository | — |
