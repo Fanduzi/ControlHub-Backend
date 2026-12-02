@@ -210,3 +210,11 @@ func (boundaryDisclosureStub) UpdatePolicy(_ context.Context, _ model.ResultDisc
 func (boundaryDisclosureStub) DeletePolicy(_ context.Context, _ uint64, _, _, _, _ string) error {
 	return nil
 }
+
+func (boundaryExecStub) DescribePersonalTable(context.Context, model.QueryExecutionIdentity, uint64, model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
+	return model.PersonalTableSchemaResponse{Tables: []model.PersonalSchemaTable{}}, nil
+}
+
+func (boundaryExecStub) BrowseDisclosureCatalog(context.Context, service.AuthenticatedUser, uint64, model.PersonalTableSchemaQuery) (model.PersonalTableSchemaResponse, error) {
+	return model.PersonalTableSchemaResponse{Tables: []model.PersonalSchemaTable{}}, nil
+}

@@ -120,6 +120,7 @@ func All() []Operation {
 		{HandlerAdmin, "PUT", "/query-targets/{id}/credential", "/query-targets/22/credential"},
 		{HandlerAdmin, "DELETE", "/query-targets/{id}/credential", "/query-targets/22/credential"},
 		// Handler-admin disclosure operations, including GET.
+		{RouterAdmin, "GET", "/query-targets/{id}/disclosure-catalog", "/query-targets/22/disclosure-catalog"},
 		{HandlerAdmin, "GET", "/query-disclosure-policies", "/query-disclosure-policies?targetResourceId=22"},
 		{HandlerAdmin, "POST", "/query-disclosure-policies", "/query-disclosure-policies"},
 		{HandlerAdmin, "PUT", "/query-disclosure-policies", "/query-disclosure-policies"},

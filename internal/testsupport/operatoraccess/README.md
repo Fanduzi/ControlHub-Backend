@@ -10,6 +10,8 @@ authorization class.
 
 `/me/ai-query-executions` is a fresh-user read. The backend checks personal principal ownership on every lookup.
 
+The disclosure setup catalog is a fresh administrator read.
+
 ## Exports
 - `operatoraccess.All()` — returns a fresh protected-operation slice, including admin-only ingestion preview and confirmation
 - `operatoraccess.Operation`, `operatoraccess.Class` — operation and authorization-class types
