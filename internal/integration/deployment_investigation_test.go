@@ -174,7 +174,8 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	}
 	t.Logf("catalog %s service %d declares PostgreSQL target %d; lock execution %s at %s; deployments %s and %s", catalog.Revision, backendID, sample.TargetID, sample.ExecutionID, at, backendRevision, frontendRevision)
 
-	t.Run("chromium", func(t *testing.T) {
+	runBrowser := func(t *testing.T, investigation model.DeploymentInvestigation) {
+		t.Helper()
 		if frontend == "" {
 			t.Skip("requires the paired Chromium checkout and a running Console deployment")
 		}
@@ -185,7 +186,7 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 			CatalogService  uint64                        `json:"catalogServiceId"`
 			CatalogRevision string                        `json:"catalogRevision"`
 			Evidence        model.DeploymentInvestigation `json:"investigation"`
-		}{sample.TargetID, f.pg.db, statement, backendID, catalog.Revision, result})
+		}{sample.TargetID, f.pg.db, statement, backendID, catalog.Revision, investigation})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,20 +198,36 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("deployment investigation Chromium: %v", err)
 		}
-	})
+	}
+	t.Run("chromium", func(t *testing.T) { runBrowser(t, result) })
+
+	// Add second-hop services so both real deployments remain within the response limit.
+	for i := 0; i < 20; i++ {
+		link(create("Coverage fixture "+strconv.Itoa(i), envStaging), backendID, time.Now().UTC())
+	}
+	bounded := read()
+	if !bounded.TopologyTruncated || len(bounded.Services) != 20 || !bounded.SymptomAt.Equal(result.SymptomAt) || bounded.EnvironmentID != result.EnvironmentID {
+		t.Fatal("bounded investigation hid truncated topology coverage or changed the symptom scope")
+	}
+	for i, want := range []model.DeploymentReceipt{backendReceipt, consoleReceipt} {
+		s := bounded.Services[i]
+		if s.ServiceID != want.ServiceID || len(s.Deployments) != 1 || s.Deployments[0] != want || s.Freshness != result.Services[i].Freshness {
+			t.Fatal("bounded investigation changed the original deployment evidence")
+		}
+	}
+	for _, s := range bounded.Services[2:] {
+		if len(s.Deployments) != 0 {
+			t.Fatal("coverage fixtures must have no matching deployment receipts")
+		}
+	}
+	t.Logf("truncated topology for lock execution %s at %s: %d services with both original deployment receipts", sample.ExecutionID, at, len(bounded.Services))
+	t.Run("chromium_truncated", func(t *testing.T) { runBrowser(t, bounded) })
 
 	if output, err := runScan(strings.Repeat("0", 40), "m10-post-symptom-scan"); err == nil || output != "catalog scan m10-post-symptom-scan recorded as failed" {
 		t.Fatal("the collector must record a failed attempt for the unavailable revision")
 	}
-	if later := read(); len(later.Services) != 2 || later.Services[0].Freshness != "unknown" {
+	if later := read(); len(later.Services) != 20 || later.Services[0].Freshness != "unknown" {
 		t.Fatal("a catalog failure after the symptom must leave historical freshness unknown")
-	}
-
-	for i := 0; i < 20; i++ {
-		link(create("Coverage fixture "+strconv.Itoa(i), envStaging), f.targetID, time.Now().UTC())
-	}
-	if bounded := read(); !bounded.TopologyTruncated || len(bounded.Services) != 20 {
-		t.Fatal("bounded investigation hid truncated topology coverage")
 	}
 }
 
