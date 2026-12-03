@@ -192,6 +192,9 @@ func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	if second.Evidence.Selected == nil || *second.Evidence.Selected != *first.Evidence.Selected {
 		t.Fatal("the new capture must retain the exact pinned deployment")
 	}
+	if second.Evidence.CaptureToken != "" || runs.runs[1].Evidence.CaptureToken != "" {
+		t.Fatal("a stored run must never keep the short-lived capture token")
+	}
 	if second.Conclusion != "first read" {
 		t.Fatal("an omitted conclusion must inherit the earlier wording")
 	}

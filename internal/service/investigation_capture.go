@@ -60,19 +60,20 @@ func (s *DeploymentService) verifyCapture(token string, serviceID uint64, eviden
 	if !hmac.Equal(mac, check.Sum(nil)) {
 		return invalid
 	}
-	fields := strings.Split(string(payload), ".")
-	if len(fields) != 5 || fields[0] != "v1" {
+	// A deployment event can contain periods. Compare its signed suffix verbatim.
+	fields := strings.SplitN(string(payload), ".", 3)
+	if len(fields) != 3 || fields[0] != "v1" {
 		return invalid
 	}
 	issued, err := strconv.ParseInt(fields[1], 10, 64)
 	if err != nil || now.Sub(time.Unix(issued, 0)) > captureTokenLifetime || now.Before(time.Unix(issued, 0).Add(-time.Minute)) {
 		return invalid
 	}
-	if fields[2] != strconv.FormatUint(serviceID, 10) || evidence.Selected == nil || fields[3] != evidence.Selected.EventID {
+	if evidence.Selected == nil {
 		return invalid
 	}
 	digest, err := captureDigest(evidence)
-	if err != nil || digest != fields[4] {
+	if err != nil || fields[2] != fmt.Sprintf("%d.%s.%s", serviceID, evidence.Selected.EventID, digest) {
 		return invalid
 	}
 	return nil
