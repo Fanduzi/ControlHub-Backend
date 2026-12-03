@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	containertypes "github.com/moby/moby/api/types/container"
+	mobynet "github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
@@ -51,7 +54,7 @@ func TestInvestigationLatencyFromLivePrometheus(t *testing.T) {
 		}
 		return resource.ID
 	}
-	service := create("m11-metrics-api", "api", envStaging)
+	service := create("m11-metrics-prometheus", "api", envStaging)
 	unscraped := create("m11-unscraped-api", "api", envStaging)
 
 	prometheusURL := startInvestigationPrometheus(t, service, envStaging)
@@ -70,7 +73,7 @@ func TestInvestigationLatencyFromLivePrometheus(t *testing.T) {
 	admin := mustLogin(t, router, adminEmail, "secret123")
 	editor := mustLogin(t, router, editorEmail, "secret123")
 	deployedAt := time.Now().UTC().Truncate(time.Microsecond)
-	source := "https://github.com/Fanduzi/ControlHub-Backend/commit/428483b8c875bae9b0e7275943969331ce4c709a"
+	source := prometheusFixtureSource(t, prometheusURL)
 	body, err := json.Marshal(model.DeploymentReceipt{EventID: "m11-metrics-1", ServiceID: service, EnvironmentID: envStaging, DeployedAt: deployedAt, SourceURL: source})
 	if err != nil {
 		t.Fatal(err)
@@ -166,9 +169,14 @@ scrape_configs:
 			Image:        investigationPrometheusImage,
 			Cmd:          []string{"--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=10m"},
 			ExposedPorts: []string{"9090/tcp"},
-			Files:        []testcontainers.ContainerFile{{HostFilePath: configPath, ContainerFilePath: "/etc/prometheus/prometheus.yml", FileMode: 0o644}},
-			Labels:       map[string]string{"controlhub.test-scope": "m11-investigation-metrics"},
-			WaitingFor:   wait.ForHTTP("/-/ready").WithPort("9090/tcp").WithStartupTimeout(2 * time.Minute),
+			HostConfigModifier: func(hc *containertypes.HostConfig) {
+				hc.PortBindings = mobynet.PortMap{
+					mobynet.MustParsePort("9090/tcp"): {{HostIP: netip.MustParseAddr("127.0.0.1")}},
+				}
+			},
+			Files:      []testcontainers.ContainerFile{{HostFilePath: configPath, ContainerFilePath: "/etc/prometheus/prometheus.yml", FileMode: 0o644}},
+			Labels:     map[string]string{"controlhub.test-scope": "m11-investigation-metrics"},
+			WaitingFor: wait.ForHTTP("/-/ready").WithPort("9090/tcp").WithStartupTimeout(2 * time.Minute),
 		},
 		Started: true,
 	})
@@ -187,6 +195,24 @@ scrape_configs:
 		t.Fatal(err)
 	}
 	return "http://127.0.0.1:" + strconv.Itoa(int(port.Num()))
+}
+
+// prometheusFixtureSource ties the receipt to the commit reported by the sampled service.
+func prometheusFixtureSource(t *testing.T, base string) string {
+	t.Helper()
+	client := &http.Client{Timeout: 3 * time.Second}
+	response, err := client.Get(base + "/api/v1/status/buildinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var info struct {
+		Data struct{ Version, Revision string }
+	}
+	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&info) != nil || info.Data.Version != "3.5.0" || len(info.Data.Revision) != 40 {
+		t.Fatal("the sampled Prometheus must report the pinned version and source revision")
+	}
+	return "https://github.com/prometheus/prometheus/commit/" + info.Data.Revision
 }
 
 // driveTraffic keeps the target busy long enough for the 1m rate to see it.

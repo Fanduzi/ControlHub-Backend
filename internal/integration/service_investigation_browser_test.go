@@ -25,7 +25,7 @@ import (
 // deployment, read live latency, save it, reopen it, re-run it, and have a
 // second operator refused. Skips without the paired Console checkout.
 func TestServiceInvestigationBrowser(t *testing.T) {
-	frontend := os.Getenv("CONTROLHUB_DEPLOYMENT_BROWSER_CHECKOUT")
+	frontend := os.Getenv("CONTROLHUB_SERVICE_INVESTIGATION_BROWSER_CHECKOUT")
 	if frontend == "" {
 		t.Skip("requires the paired Chromium checkout and a running Console deployment")
 	}
@@ -52,7 +52,7 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 		}
 		return resource.ID
 	}
-	service := create("m11-browser-api", model.ResourceTypeService, "api")
+	service := create("m11-browser-prometheus", model.ResourceTypeService, "api")
 	database := create("m11-browser-database", model.ResourceTypeDatabaseCluster, "mysql")
 	mustExec(t, db, `insert into resource_relations (from_resource_id,to_resource_id,relation_type,created_at) values (?,?,'depends_on',?)`,
 		service, database, time.Now().UTC().Add(-time.Hour))
@@ -73,9 +73,10 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 	admin := mustLogin(t, router, adminEmail, "secret123")
 	editor := mustLogin(t, router, editorEmail, "secret123")
 	const eventID = "m11-browser-1"
+	source := prometheusFixtureSource(t, prometheusURL)
+	deployedAt := time.Now().UTC().Truncate(time.Microsecond)
 	receipt, err := json.Marshal(model.DeploymentReceipt{EventID: eventID, ServiceID: service, EnvironmentID: envStaging,
-		DeployedAt: time.Now().UTC().Truncate(time.Microsecond),
-		SourceURL:  "https://github.com/Fanduzi/ControlHub-Backend/commit/428483b8c875bae9b0e7275943969331ce4c709a"})
+		DeployedAt: deployedAt, SourceURL: source})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +89,7 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 	awaitDeploymentReady(t, consoleURL+"/login")
 
 	payload, err := json.Marshal(map[string]any{
-		"serviceId": service, "eventId": eventID,
+		"serviceId": service, "eventId": eventID, "source": source, "dependencyId": database,
 		"email": editorEmail, "password": "secret123",
 		"otherEmail": otherEmail, "otherPassword": "secret123",
 	})
@@ -120,5 +121,16 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 	if got := listRuns(t, router, mustLogin(t, router, otherEmail, "secret123")); len(got) != 0 {
 		t.Fatal("another operator must have no runs")
 	}
-	t.Logf("browser saved %s then appended run %d", stored[1].Evidence.Selected.EventID, stored[0].ID)
+	var before, after int
+	for _, point := range stored[1].Evidence.Latency.Points {
+		if point.At.Before(deployedAt.Truncate(time.Second)) {
+			before++
+		} else {
+			after++
+		}
+	}
+	if before == 0 || after == 0 || stored[1].Evidence.Selected.SourceURL != source {
+		t.Fatalf("capture must cite the sampled build and include samples before and after: %d/%d", before, after)
+	}
+	t.Logf("browser saved run %d and appended %d; source %s, samples before/after %d/%d", stored[1].ID, stored[0].ID, source, before, after)
 }

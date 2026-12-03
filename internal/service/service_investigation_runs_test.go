@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -12,14 +11,13 @@ import (
 )
 
 type fakeRunRepo struct {
-	runs     []model.SavedInvestigationRun
-	evidence [][]byte
-	owners   map[uint64]uint64
-	nextID   uint64
-	getErr   error
+	runs   []model.SavedInvestigationRun
+	owners map[uint64]uint64
+	nextID uint64
+	getErr error
 }
 
-func (f *fakeRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, run model.SavedInvestigationRun, evidence []byte, now time.Time) (model.SavedInvestigationRun, error) {
+func (f *fakeRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
 	f.nextID++
 	run.ID, run.CapturedAt = f.nextID, now
 	if f.owners == nil {
@@ -27,7 +25,6 @@ func (f *fakeRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, ru
 	}
 	f.owners[run.ID] = owner
 	f.runs = append(f.runs, run)
-	f.evidence = append(f.evidence, evidence)
 	return run, nil
 }
 
@@ -129,16 +126,13 @@ func TestSaveInvestigationLinksOnlyReadableExecutions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.Execution == nil || saved.Execution.ExecutionID != 42 || saved.Execution.LockEvidence == nil || saved.Execution.LockEvidence.Status != "lock_wait_observed" {
+	if saved.Execution == nil || saved.Execution.ExecutionID != "42" || saved.Execution.LockEvidence == nil || saved.Execution.LockEvidence.Status != "lock_wait_observed" {
 		t.Fatalf("the run must keep the readable lock evidence: %+v", saved.Execution)
 	}
 	if saved.Conclusion != "p95 rose after deploy" {
 		t.Fatalf("conclusion = %q", saved.Conclusion)
 	}
-	var stored model.ServiceInvestigation
-	if err := json.Unmarshal(runs.evidence[0], &stored); err != nil {
-		t.Fatal(err)
-	}
+	stored := runs.runs[0].Evidence
 	if stored.Selected == nil || stored.Selected.EventID != "orders-1" || len(stored.Dependencies) != 1 || stored.Dependencies[0].ResourceID != 102 {
 		t.Fatalf("persisted evidence lost the anchor: %+v", stored)
 	}
@@ -176,12 +170,17 @@ func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A saved receipt stays usable after it passes outside the recent-deployments list.
+	deployments.clock = fixedClock{now: first.CapturedAt.Add(48 * time.Hour)}
 	second, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.ID == first.ID || second.ParentRunID == nil || *second.ParentRunID != first.ID {
 		t.Fatalf("rerun = %+v", second)
+	}
+	if second.Evidence.Selected == nil || *second.Evidence.Selected != *first.Evidence.Selected {
+		t.Fatal("the new capture must retain the exact pinned deployment")
 	}
 	if second.Conclusion != "first read" {
 		t.Fatal("an omitted conclusion must inherit the earlier wording")

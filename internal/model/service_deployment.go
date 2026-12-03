@@ -129,7 +129,7 @@ type SavedInvestigationRun struct {
 
 // InvestigationExecution is the owned PostgreSQL lock evidence a run cites.
 type InvestigationExecution struct {
-	ExecutionID  uint64          `json:"executionId"`
+	ExecutionID  string          `json:"executionId"`
 	LockEvidence *PGLockEvidence `json:"lockEvidence,omitempty"`
 }
 
