@@ -9369,7 +9369,9 @@ components:
           format: date-time
           nullable: true
         stepSeconds: {type: integer, minimum: 1}
-        hasGaps: {type: boolean}
+        hasGaps:
+          type: boolean
+          description: For an available series, true when an evaluation step through the earlier of sampledAt and end lacks a valid value.
         points:
           type: array
           maxItems: 121

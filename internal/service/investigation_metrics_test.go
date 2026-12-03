@@ -88,6 +88,40 @@ func TestInvestigationMetricsBoundsTheEvidenceItAdmits(t *testing.T) {
 			}
 		})
 	}
+	for _, window := range []struct {
+		name string
+		age  time.Duration
+		omit int64
+	}{
+		{"all elapsed points in a recent deployment", 23 * time.Second, -1},
+		{"a missing elapsed point", 23 * time.Second, 17},
+		{"all points in a completed window", 16 * time.Minute, -1},
+	} {
+		t.Run(window.name, func(t *testing.T) {
+			now := receipt.DeployedAt.Add(window.age)
+			start := receipt.DeployedAt.Add(-latencyRadius).Unix()
+			end := min(now.Unix(), receipt.DeployedAt.Add(latencyRadius).Unix())
+			step := int64(latencyStep / time.Second)
+			samples := make([]string, 0)
+			for i := int64(0); start+i*step <= end; i++ {
+				if i != window.omit {
+					samples = append(samples, fmt.Sprintf(`[%d,"0.1"]`, start+i*step))
+				}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.URL.Query().Get("end"); got != fmt.Sprint(end) {
+					t.Errorf("query end = %s, want %d", got, end)
+				}
+				_, _ = fmt.Fprint(w, matrix("["+strings.Join(samples, ",")+"]"))
+			}))
+			defer server.Close()
+			endpoint, _ := url.Parse(server.URL)
+			got := NewInvestigationMetrics(*endpoint, "", "http_request_duration_seconds_bucket").read(t.Context(), receipt, now)
+			if got.State != "available" || len(got.Points) != len(samples) || got.HasGaps != (window.omit >= 0) {
+				t.Fatalf("state %s, points %d, hasGaps %v", got.State, len(got.Points), got.HasGaps)
+			}
+		})
+	}
 	t.Run("oversized response is refused", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(strings.Repeat("x", 65<<10)))
