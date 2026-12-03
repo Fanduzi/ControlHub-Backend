@@ -47,18 +47,33 @@ func (s *DeploymentService) SaveInvestigation(ctx context.Context, owner, servic
 	if owner == 0 || serviceID == 0 || s.runs == nil || req.Validate() != nil {
 		return model.SavedInvestigationRun{}, ErrValidationFailed
 	}
-	evidence, err := s.InvestigateService(ctx, serviceID, req.Deployment)
+	evidence, err := s.reviewedEvidence(ctx, serviceID, req)
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
-	}
-	if evidence.Selected == nil {
-		return model.SavedInvestigationRun{}, fmt.Errorf("%w: the deployment must be selected before saving", ErrValidationFailed)
 	}
 	execution, err := s.investigationExecution(ctx, owner, req.ExecutionID, evidence.Dependencies)
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
 	return s.persistInvestigation(ctx, owner, evidence, execution, nil, req.Conclusion)
+}
+
+// reviewedEvidence is the evidence the operator saw. The signed capture proves
+// it was issued by this service for this service CI; nothing is re-read here.
+func (s *DeploymentService) reviewedEvidence(ctx context.Context, serviceID uint64, req model.SaveInvestigationRequest) (model.ServiceInvestigation, error) {
+	if len(s.captureKey) == 0 {
+		return model.ServiceInvestigation{}, fmt.Errorf("%w: investigation capture is not configured", ErrValidationFailed)
+	}
+	evidence := *req.Evidence
+	now := s.clock.Now().UTC()
+	if evidence.Service.ServiceID != serviceID || evidence.Selected == nil || evidence.Selected.ServiceID != serviceID {
+		return model.ServiceInvestigation{}, ErrResourceNotFound
+	}
+	if err := s.verifyCapture(req.CaptureToken, serviceID, evidence, now); err != nil {
+		return model.ServiceInvestigation{}, fmt.Errorf("%w: %s", ErrValidationFailed, err)
+	}
+	evidence.CaptureToken = ""
+	return evidence, nil
 }
 
 // RerunInvestigation samples the same anchored deployment again and stores the
