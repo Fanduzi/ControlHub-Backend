@@ -19,6 +19,15 @@ type DeploymentReceipt struct {
 	SourceURL     string    `json:"sourceUrl"`
 }
 
+// Validate bounds the conclusion a run may carry. Free text is stored but never
+// copied into the audit trail.
+func (r SaveInvestigationRequest) Validate() error {
+	if r.Deployment == "" || len(r.Deployment) > 128 || strings.TrimSpace(r.Conclusion) == "" || len(strings.TrimSpace(r.Conclusion)) > 2000 {
+		return errors.New("a deployment event and a bounded conclusion are required")
+	}
+	return nil
+}
+
 func (r DeploymentReceipt) Validate(now time.Time) error {
 	if !deploymentEventID.MatchString(r.EventID) || r.ServiceID == 0 || r.EnvironmentID == 0 {
 		return errors.New("valid deployment, service and environment identities are required")
@@ -50,7 +59,90 @@ type DeploymentInvestigation struct {
 	Services            []DeploymentDependency `json:"services"`
 }
 
+// ServiceInvestigation seeds an investigation from one service deployment.
+// The receipts are the service's own completed deployments in the window, so a
+// selected receipt is always attributable to this service and environment.
+type ServiceInvestigation struct {
+	Service             InvestigationService      `json:"service"`
+	EnvironmentID       uint64                    `json:"environmentId"`
+	WindowStart         time.Time                 `json:"windowStart"`
+	WindowEnd           time.Time                 `json:"windowEnd"`
+	Deployments         []DeploymentReceipt       `json:"deployments"`
+	Selected            *DeploymentReceipt        `json:"selected"`
+	Dependencies        []InvestigationDependency `json:"dependencies"`
+	TopologyTruncated   bool                      `json:"topologyTruncated"`
+	DeploymentTruncated bool                      `json:"deploymentTruncated"`
+	Latency             *InvestigationLatency     `json:"latency,omitempty"`
+}
+
+// InvestigationLatency is the bounded latency evidence captured for a receipt.
+type InvestigationLatency struct {
+	State       string                      `json:"state"`
+	Source      string                      `json:"source"`
+	Metric      string                      `json:"metric"`
+	Start       time.Time                   `json:"start"`
+	End         time.Time                   `json:"end"`
+	SampledAt   *time.Time                  `json:"sampledAt,omitempty"`
+	StepSeconds int                         `json:"stepSeconds"`
+	HasGaps     bool                        `json:"hasGaps"`
+	Points      []InvestigationLatencyPoint `json:"points"`
+}
+
+type InvestigationLatencyPoint struct {
+	At      time.Time `json:"at"`
+	Seconds float64   `json:"seconds"`
+}
+
+type InvestigationService struct {
+	ServiceID    uint64 `json:"serviceId"`
+	Name         string `json:"name"`
+	Owner        string `json:"owner,omitempty"`
+	DeclaredTeam string `json:"declaredTeam,omitempty"`
+}
+
+// InvestigationDependency is one direct depends_on target of the service.
+// Freshness describes the recorded evidence, never a causal judgement.
+type InvestigationDependency struct {
+	ResourceID uint64 `json:"resourceId"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Freshness  string `json:"freshness"`
+}
+
 type DeploymentServiceEvidence struct {
 	Owner   string
 	Catalog *GitServiceCatalog
+}
+
+// SavedInvestigationRun is one immutable capture of an investigation. A rerun
+// always writes a new run and keeps the earlier evidence untouched.
+type SavedInvestigationRun struct {
+	ID            uint64                  `json:"id"`
+	ServiceID     uint64                  `json:"serviceId"`
+	EnvironmentID uint64                  `json:"environmentId"`
+	ParentRunID   *uint64                 `json:"parentRunId"`
+	Conclusion    string                  `json:"conclusion"`
+	Evidence      ServiceInvestigation    `json:"evidence"`
+	Execution     *InvestigationExecution `json:"execution,omitempty"`
+	CapturedAt    time.Time               `json:"capturedAt"`
+}
+
+// InvestigationExecution is the owned PostgreSQL lock evidence a run cites.
+type InvestigationExecution struct {
+	ExecutionID  string          `json:"executionId"`
+	LockEvidence *PGLockEvidence `json:"lockEvidence,omitempty"`
+}
+
+type SaveInvestigationRequest struct {
+	Deployment  string `json:"deployment"`
+	Conclusion  string `json:"conclusion"`
+	ExecutionID string `json:"executionId,omitempty"`
+}
+
+type RerunInvestigationRequest struct {
+	Conclusion string `json:"conclusion,omitempty"`
+}
+
+type SavedInvestigationRunPage struct {
+	Items []SavedInvestigationRun `json:"items"`
 }

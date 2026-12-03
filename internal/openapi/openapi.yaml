@@ -4121,6 +4121,176 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /resources/{id}/investigations:
+    post:
+      operationId: saveServiceInvestigation
+      summary: Save the current evidence of one service deployment as an immutable run
+      description: >-
+        Captures the selected deployment, its recorded dependencies and the bounded latency rollup as
+        one owner-scoped run. An optional execution reference must already be readable by the caller;
+        every unreadable or foreign reference is refused identically.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SaveInvestigationRequest'}
+      responses:
+        '200':
+          description: Saved investigation run
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRun'}
+        '400':
+          description: Invalid resource ID, body, deployment event, conclusion or execution reference
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Service CI, deployment or investigation feature is unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /me/investigations:
+    get:
+      operationId: listMyInvestigations
+      summary: List the caller's saved investigation runs
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Up to 20 owner-scoped runs, newest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRunPage'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /me/investigations/{runId}:
+    get:
+      operationId: getMyInvestigation
+      summary: Read one saved investigation run owned by the caller
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        '200':
+          description: The stored run and its captured evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRun'}
+        '400':
+          description: Invalid investigation ID
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Run not found for this owner
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /me/investigations/{runId}/rerun:
+    post:
+      operationId: rerunMyInvestigation
+      summary: Sample the same anchored deployment again as a new run
+      description: >-
+        Writes a new run that cites the earlier one as its parent. The earlier run, its evidence and
+        its conclusion are never modified.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RerunInvestigationRequest'}
+      responses:
+        '200':
+          description: The new run
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRun'}
+        '400':
+          description: Invalid investigation ID or body
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Run not found for this owner or its deployment is no longer recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /resources/{id}/service-investigation:
+    get:
+      operationId: getServiceInvestigation
+      summary: Open an investigation from one service deployment receipt
+      description: >-
+        Lists the service's completed deployments in the preceding 24 hours and, when one is selected
+        by event ID, returns it with the service's declared team, inventory owner and direct same-directory
+        depends_on targets. Freshness describes recorded evidence and leaves causality unconfirmed.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: deployment
+          in: query
+          description: Deployment event ID recorded for this service.
+          schema: {type: string, maxLength: 128}
+      responses:
+        '200':
+          description: Service deployment receipts and recorded dependencies
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceInvestigation'}
+        '400':
+          description: Invalid resource ID, unexpected query, or unknown deployment event
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Eligible service CI or investigation feature is unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /resources:
     get:
       summary: List resources
@@ -9087,6 +9257,120 @@ components:
               deployments:
                 type: array
                 items: {$ref: '#/components/schemas/DeploymentReceipt'}
+    ServiceInvestigation:
+      type: object
+      additionalProperties: false
+      required: [service, environmentId, windowStart, windowEnd, deployments, selected, dependencies, topologyTruncated, deploymentTruncated]
+      properties:
+        service:
+          type: object
+          additionalProperties: false
+          required: [serviceId, name]
+          properties:
+            serviceId: {type: integer, format: int64, minimum: 1}
+            name: {type: string}
+            owner: {type: string}
+            declaredTeam: {type: string}
+        environmentId: {type: integer, format: int64, minimum: 1}
+        windowStart: {type: string, format: date-time}
+        windowEnd: {type: string, format: date-time}
+        deployments:
+          type: array
+          maxItems: 50
+          items: {$ref: '#/components/schemas/DeploymentReceipt'}
+        selected:
+          allOf:
+            - $ref: '#/components/schemas/DeploymentReceipt'
+          nullable: true
+        dependencies:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [resourceId, name, type, freshness]
+            properties:
+              resourceId: {type: integer, format: int64, minimum: 1}
+              name: {type: string}
+              type: {type: string}
+              freshness: {type: string, enum: [current, unknown, stale]}
+        topologyTruncated: {type: boolean}
+        deploymentTruncated: {type: boolean}
+        latency: {$ref: '#/components/schemas/InvestigationLatency'}
+    SaveInvestigationRequest:
+      type: object
+      additionalProperties: false
+      required: [deployment, conclusion]
+      properties:
+        deployment: {type: string, minLength: 1, maxLength: 128}
+        conclusion: {type: string, minLength: 1, maxLength: 2000}
+        executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+    RerunInvestigationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        conclusion: {type: string, maxLength: 2000}
+    SavedInvestigationRun:
+      type: object
+      additionalProperties: false
+      required: [id, serviceId, environmentId, conclusion, evidence, capturedAt]
+      properties:
+        id: {type: integer, format: int64, minimum: 1}
+        serviceId: {type: integer, format: int64, minimum: 1}
+        environmentId: {type: integer, format: int64, minimum: 1}
+        parentRunId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        conclusion: {type: string, maxLength: 2000}
+        evidence: {$ref: '#/components/schemas/ServiceInvestigation'}
+        execution:
+          type: object
+          additionalProperties: false
+          required: [executionId]
+          properties:
+            executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+            lockEvidence: {$ref: '#/components/schemas/PGLockEvidence'}
+        capturedAt: {type: string, format: date-time}
+    SavedInvestigationRunPage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items: {$ref: '#/components/schemas/SavedInvestigationRun'}
+    InvestigationLatency:
+      type: object
+      additionalProperties: false
+      description: >-
+        One bounded rollup read from the operator-configured Prometheus for the selected receipt.
+        The state reports whether the source answered, returned samples, or was unavailable.
+      required: [state, source, metric, start, end, stepSeconds, hasGaps, points]
+      properties:
+        state: {type: string, enum: [available, no_data, source_unavailable, disabled]}
+        source: {type: string}
+        metric: {type: string}
+        start: {type: string, format: date-time}
+        end: {type: string, format: date-time}
+        sampledAt:
+          type: string
+          format: date-time
+          nullable: true
+        stepSeconds: {type: integer, minimum: 1}
+        hasGaps: {type: boolean}
+        points:
+          type: array
+          maxItems: 121
+          items:
+            type: object
+            additionalProperties: false
+            required: [at, seconds]
+            properties:
+              at: {type: string, format: date-time}
+              seconds: {type: number, minimum: 0}
     PGLockEvidence:
       type: object
       additionalProperties: false

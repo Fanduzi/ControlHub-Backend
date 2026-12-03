@@ -196,6 +196,10 @@ their responsibility teams and deployment receipts within the symptom window.
 | M8 · Git-backed service inventory | [Source, replay and manual-data acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/225#issuecomment-7356253479) · [Staging timer and ledger](https://github.com/Fanduzi/ControlHub-Backend/issues/225#issuecomment-7363011743) |
 | M9 · PostgreSQL lock evidence | [Owner-scoped UI and personal MCP acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/229#issuecomment-7359332346) · [Replay after the M8 timer acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/229#issuecomment-7364792567) |
 | M10 · Deployment investigation | [Two-service drill and release receipts](https://github.com/Fanduzi/ControlHub-Backend/issues/234) |
+| M11 · Service investigation workspace | [Deployment-anchored run, live Prometheus latency and saved evidence](https://github.com/Fanduzi/ControlHub-Backend/issues/239) |
+
+M11 keeps one service, one Prometheus latency metric and one deployment receipt
+per acceptance, and stores each capture as an immutable run.
 
 The first slice uses one Git inventory source and one completed deployment
 receipt type. It preserves scope, freshness and coverage evidence and leaves

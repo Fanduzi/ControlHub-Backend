@@ -36,6 +36,35 @@ func handleRecordDeployment(deployments *service.DeploymentService) http.Handler
 	}
 }
 
+func handleServiceInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, idErr := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
+		params, err := url.ParseQuery(r.URL.RawQuery)
+		valid := err == nil && len(params) <= 1
+		eventID := ""
+		if valid && len(params) == 1 {
+			values, ok := params["deployment"]
+			valid = ok && len(values) == 1 && values[0] != "" && len(values[0]) <= 128
+			if valid {
+				eventID = values[0]
+			}
+		}
+		if idErr != nil || !valid {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected a resource ID and optional deployment event")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		result, err := deployments.InvestigateService(ctx, id, eventID)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, result)
+	}
+}
+
 func handleDeploymentInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, idErr := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
@@ -61,5 +90,94 @@ func handleDeploymentInvestigation(deployments *service.DeploymentService) http.
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, result)
+	}
+}
+
+func handleSaveInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		id, idErr := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
+		if !ok || idErr != nil || r.URL.RawQuery != "" {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and a resource ID")
+			return
+		}
+		var request model.SaveInvestigationRequest
+		if err := decodeJSON(http.MaxBytesReader(w, r.Body, 8192), &request); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected a bounded save request")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		run, err := deployments.SaveInvestigation(ctx, actor, id, request)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, run)
+	}
+}
+
+func handleRerunInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		runID, idErr := parseUint64IDParam(chi.URLParam(r, "runId"), "investigation id")
+		if !ok || idErr != nil || r.URL.RawQuery != "" {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and an investigation ID")
+			return
+		}
+		var request model.RerunInvestigationRequest
+		if err := decodeJSON(http.MaxBytesReader(w, r.Body, 8192), &request); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected a bounded rerun request")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		run, err := deployments.RerunInvestigation(ctx, actor, runID, request.Conclusion)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, run)
+	}
+}
+
+func handleListInvestigations(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		if !ok || r.URL.RawQuery != "" {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		runs, err := deployments.ListInvestigations(ctx, actor)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, model.SavedInvestigationRunPage{Items: runs})
+	}
+}
+
+func handleGetInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		runID, idErr := parseUint64IDParam(chi.URLParam(r, "runId"), "investigation id")
+		if !ok || idErr != nil || r.URL.RawQuery != "" {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and an investigation ID")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		run, err := deployments.GetInvestigation(ctx, actor, runID)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, run)
 	}
 }

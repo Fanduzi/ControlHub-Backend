@@ -193,6 +193,17 @@ Review potentially affected services and recent same-environment deployments
 from an existing database CI or a sampled PostgreSQL lock wait.
 [Deployment investigation](docs/deployment-investigation.md)
 
+## Service investigation
+
+A service detail lists its completed deployment receipts. Selecting one opens an
+investigation with the pinned deployment, its recorded dependencies and one
+bounded latency rollup from the instance's Prometheus source. The operator can
+save the run with a conclusion, reopen it later, and re-run the same pinned
+deployment as a new run.
+
+[Service investigation](docs/service-investigation.md)
+
+
 ## PostgreSQL lock waits
 
 Review sampled lock evidence for governed non-production PostgreSQL executions
