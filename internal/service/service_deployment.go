@@ -12,10 +12,11 @@ import (
 var ErrDeploymentReceiptConflict = fmt.Errorf("%w: deployment event ID was recorded with different evidence", ErrResourceConflict)
 
 const (
-	deploymentWindow   = 24 * time.Hour
-	dependencyDepth    = 2
-	investigationLimit = 20
-	deploymentLimit    = 50
+	deploymentWindow       = 24 * time.Hour
+	dependencyDepth        = 2
+	investigationLimit     = 20
+	deploymentLimit        = 50
+	serviceDependencyDepth = 1
 )
 
 const (
@@ -34,13 +35,20 @@ type DeploymentRepository interface {
 }
 
 type DeploymentService struct {
-	repo     DeploymentRepository
-	topology *TopologyService
-	clock    Clock
+	repo       DeploymentRepository
+	topology   *TopologyService
+	clock      Clock
+	metrics    *InvestigationMetrics
+	runs       InvestigationRunRepository
+	executions ExecutionEvidenceReader
 }
 
 func NewDeploymentService(repo DeploymentRepository, topology *TopologyService, clock Clock) *DeploymentService {
 	return &DeploymentService{repo: repo, topology: topology, clock: clock}
+}
+
+func (s *DeploymentService) SetInvestigationMetrics(metrics *InvestigationMetrics) {
+	s.metrics = metrics
 }
 
 func (s *DeploymentService) Record(ctx context.Context, actor uint64, receipt model.DeploymentReceipt) (model.DeploymentReceipt, error) {
@@ -156,6 +164,93 @@ func (s *DeploymentService) Investigate(ctx context.Context, databaseID uint64, 
 	for _, deployment := range deployments {
 		index := byService[deployment.ServiceID]
 		out.Services[index].Deployments = append(out.Services[index].Deployments, deployment)
+	}
+	return out, nil
+}
+
+// InvestigateService opens an investigation from one service's own deployment
+// receipts. The window is fixed to the preceding 24 hours, so a selected
+// receipt must be inside it and no other service's receipt can be selected.
+func (s *DeploymentService) InvestigateService(ctx context.Context, serviceID uint64, eventID string) (model.ServiceInvestigation, error) {
+	now := s.clock.Now().UTC().Truncate(time.Microsecond)
+	from := now.Add(-deploymentWindow)
+	root, err := s.topology.repo.GetResourceContext(ctx, serviceID)
+	if err != nil {
+		return model.ServiceInvestigation{}, err
+	}
+	if root.ArchivedAt != nil || root.ResourceType != model.ResourceTypeService {
+		return model.ServiceInvestigation{}, ErrResourceNotFound
+	}
+	allowed, err := s.repo.IsDeploymentEnvironment(ctx, root.EnvironmentID)
+	if err != nil {
+		return model.ServiceInvestigation{}, err
+	}
+	if !allowed {
+		return model.ServiceInvestigation{}, ErrResourceNotFound
+	}
+	receipts, err := s.repo.ListDeployments(ctx, root.EnvironmentID, []uint64{serviceID}, from, now, deploymentLimit+1)
+	if err != nil {
+		return model.ServiceInvestigation{}, err
+	}
+	evidence, err := s.repo.DeploymentServiceEvidence(ctx, []uint64{serviceID})
+	if err != nil {
+		return model.ServiceInvestigation{}, err
+	}
+	out := model.ServiceInvestigation{
+		Service:       model.InvestigationService{ServiceID: root.ID, Name: root.DisplayName, Owner: evidence[serviceID].Owner},
+		EnvironmentID: root.EnvironmentID, WindowStart: from, WindowEnd: now,
+		Deployments: []model.DeploymentReceipt{}, Dependencies: []model.InvestigationDependency{},
+	}
+	if catalog := evidence[serviceID].Catalog; catalog != nil {
+		out.Service.DeclaredTeam = catalog.DeclaredTeam
+	}
+	if len(receipts) > deploymentLimit {
+		out.DeploymentTruncated = true
+		receipts = receipts[:deploymentLimit]
+	}
+	for _, receipt := range receipts {
+		if receipt.ServiceID != serviceID || receipt.EnvironmentID != root.EnvironmentID {
+			continue
+		}
+		out.Deployments = append(out.Deployments, receipt)
+		if eventID != "" && receipt.EventID == eventID {
+			selected := receipt
+			out.Selected = &selected
+		}
+	}
+	if eventID != "" && out.Selected == nil {
+		return model.ServiceInvestigation{}, fmt.Errorf("%w: deployment receipt is not recorded for this service in the window", ErrValidationFailed)
+	}
+	graph, err := s.topology.BuildTopologyContext(ctx, model.TopologyQuery{
+		RootID: serviceID, EnvironmentID: root.EnvironmentID, Depth: serviceDependencyDepth,
+		Direction: model.TopologyDirectionDownstream, RelationType: model.RelationTypeDependsOn,
+	})
+	if err != nil {
+		return model.ServiceInvestigation{}, err
+	}
+	out.TopologyTruncated = graph.Truncated
+	for _, node := range graph.Nodes {
+		if node.ID == serviceID || node.Archived {
+			continue
+		}
+		if len(out.Dependencies) == investigationLimit {
+			out.TopologyTruncated = true
+			break
+		}
+		freshness := dependencyUnknown
+		for _, edge := range graph.Edges {
+			if edge.FromResourceID == serviceID && edge.ToResourceID == node.ID {
+				freshness = dependencyAge(edge, nil, from, now)
+			}
+		}
+		out.Dependencies = append(out.Dependencies, model.InvestigationDependency{
+			ResourceID: node.ID, Name: node.DisplayName, Type: string(node.ResourceType),
+			Freshness: dependencyFreshness[freshness],
+		})
+	}
+	if out.Selected != nil {
+		latency := s.metrics.read(ctx, *out.Selected, now)
+		out.Latency = &latency
 	}
 	return out, nil
 }

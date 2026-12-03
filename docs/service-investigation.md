@@ -1,0 +1,77 @@
+# Service investigation in non-production
+
+Enable `CONTROLHUB_DEPLOYMENT_INVESTIGATION=on` on a non-production instance with
+migration 00038 and 00039 applied. Optionally point the instance at one Prometheus
+so a saved investigation can carry latency evidence:
+
+```bash
+CONTROLHUB_INVESTIGATION_PROMETHEUS_URL=https://prometheus.invalid
+CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC=prometheus_http_request_duration_seconds_bucket
+CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN=<bearer token, HTTPS only>
+```
+
+The URL must be an absolute `http`/`https` origin without credentials, query or
+fragment. The token is optional; when present the URL must use HTTPS.
+
+## Open the investigation
+
+A service detail lists its completed deployment receipts from the preceding 24
+hours. Selecting one loads `GET /resources/{id}/service-investigation?deployment=<eventID>`,
+which pins the service, environment, declared team, inventory owner, deployment
+time and source link, and lists the service's direct same-environment
+`depends_on` targets with recorded-evidence freshness.
+
+Selecting a receipt also requests one bounded latency rollup:
+
+- `histogram_quantile(0.95, sum by (le) (rate(<metric>{controlhub_service_id="<id>",controlhub_environment_id="<id>"}[1m])))`
+- 15-minute step, ±15 minutes around the deployment, at most 121 points
+- 3-second client timeout, 64 KiB response cap, at most two concurrent reads
+- the configured origin is the only destination; redirects are never followed
+- the state is `available`, `no_data`, `source_unavailable` or `disabled`
+
+The response reports the source, the metric, the sampled window, the capture
+time, whether steps are missing, and the samples. Prometheus must label the
+series with `controlhub_service_id` and `controlhub_environment_id`; the identity
+comes from the deployment receipt, never from a request parameter.
+
+Read the result as observed association. The deployment marker, the window and
+the samples establish relevance; they do not confirm that the deployment caused
+the change.
+
+## Save, reopen and re-run
+
+| Operation | Route | Meaning |
+|---|---|---|
+| Save | `POST /resources/{id}/investigations` | Writes one immutable run with the current evidence and a conclusion |
+| List | `GET /me/investigations` | Up to 20 owner-scoped runs, newest first |
+| Read | `GET /me/investigations/{runId}` | One owner-scoped run; a foreign ID resolves as 404 |
+| Re-run | `POST /me/investigations/{runId}/rerun` | Samples the same pinned deployment again as a new run citing its parent |
+
+A stored run keeps the captured service, deployment, dependencies and latency
+samples. Later inventory or source changes do not rewrite it, so reopening shows
+what the operator actually saw. A re-run never modifies its parent.
+
+`executionId` optionally cites one PostgreSQL execution whose persisted lock
+evidence you can already read. Ownership is checked before the save; an
+unreadable or foreign reference is refused with `400` and no run is written. The
+lock evidence is stored with the run so reopening does not depend on the query
+history still being readable.
+
+The conclusion (1–2000 characters) is stored with the run but never copied into
+the audit trail; the audit records the run ID, service, deployment event,
+execution ID and parent run ID.
+
+## Reproduce acceptance
+
+```bash
+# Unit and contract
+make release-local-gates
+
+# Real MySQL, real Prometheus sampling, real Chromium (paired Frontend checkout)
+CONTROLHUB_DEPLOYMENT_BROWSER_CHECKOUT=/path/to/frontend \
+  go test -tags=integration -count=1 -v -run '^(TestServiceInvestigationHTTP|TestInvestigationLatencyFromLivePrometheus|TestServiceInvestigationRunsHTTP|TestServiceInvestigationBrowser)$' ./internal/integration
+```
+
+The Prometheus fixture is `prom/prometheus:v3.5.0` scraping itself and relabelling
+its own histogram with the fixture service and environment identities, so the
+samples in the acceptance are produced by a live Prometheus rather than replayed.

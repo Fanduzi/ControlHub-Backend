@@ -188,7 +188,14 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	topology := service.NewTopologyService(relationRepo)
 	var deployments *service.DeploymentService
 	if cfg.DeploymentInvestigation {
-		deployments = service.NewDeploymentService(mysql.NewDeploymentRepository(db), topology, RealClock{})
+		deployments = service.NewDeploymentService(mysql.NewDeploymentRepository(db), topology, RealClock{}).
+			WithInvestigationRuns(mysql.NewInvestigationRunRepository(db))
+		if queryExecutionSvc != nil {
+			deployments = deployments.WithExecutionEvidence(queryExecutionSvc)
+		}
+		if cfg.InvestigationMetricsURL != nil {
+			deployments.SetInvestigationMetrics(service.NewInvestigationMetrics(*cfg.InvestigationMetricsURL, cfg.InvestigationMetricsToken, cfg.InvestigationMetricsMetric))
+		}
 	}
 	var gitServiceCatalog *service.GitServiceCatalogService
 	if cfg.CatalogCollectorID != 0 {
