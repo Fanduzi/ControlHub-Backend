@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	containertypes "github.com/moby/moby/api/types/container"
+
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/model"
@@ -56,8 +58,8 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 	mustExec(t, db, `insert into resource_relations (from_resource_id,to_resource_id,relation_type,created_at) values (?,?,'depends_on',?)`,
 		service.ID, f.targetID, time.Now().UTC().Add(-time.Hour))
 
-	prometheusURL := startInvestigationPrometheus(t, service.ID, envStaging)
-	driveTraffic(t.Context(), t, prometheusURL, 35*time.Second)
+	prometheusURL, receipt, oldStoppedAt := deployInvestigationPrometheus(t, service.ID, envStaging)
+	eventID, source, deployedAt := receipt.EventID, receipt.SourceURL, receipt.DeployedAt
 	t.Setenv("JWT_SECRET", authzIntegrationSecret)
 	t.Setenv("CONTROLHUB_ENVIRONMENT", "nonproduction")
 	t.Setenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION", "on")
@@ -100,24 +102,24 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 		t.Fatalf("the browser drill needs a sampled wait, got %+v", sample)
 	}
 
-	// A legal event ID containing the payload separator must still save.
-	const eventID = "release-1.2.3"
-	source := prometheusFixtureSource(t, prometheusURL)
-	deployedAt := time.Now().UTC().Truncate(time.Microsecond)
-	receipt, err := json.Marshal(model.DeploymentReceipt{EventID: eventID, ServiceID: service.ID, EnvironmentID: envStaging,
-		DeployedAt: deployedAt, SourceURL: source})
+	body, err := json.Marshal(receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec := doBearerWithBody(t, router, http.MethodPost, "/admin/service-deployments", admin, string(receipt)); rec.Code != http.StatusOK {
-		t.Fatalf("recording the receipt returned %d", rec.Code)
+	var recorded model.DeploymentReceipt
+	mustPGBody(t, doBearerWithBody(t, router, http.MethodPost, "/admin/service-deployments", admin, string(body)), http.StatusOK, &recorded)
+	if recorded.EventID != eventID || recorded.SourceURL != source || !recorded.DeployedAt.Equal(deployedAt) {
+		t.Fatal("recorded deployment receipt disagrees with the rollout")
 	}
-	driveTraffic(t.Context(), t, prometheusURL, 20*time.Second)
+	t.Logf("Deployment receipt %s posted for service %d in environment %d at %s from %s", eventID, service.ID, envStaging, deployedAt.Format(time.RFC3339Nano), source)
+	// Wait for evaluation steps whose one-minute lookback lies entirely after readiness.
+	driveTraffic(t.Context(), t, prometheusURL, 76*time.Second)
 
 	consoleURL := startDeploymentConsole(t, frontend, server.URL)
 	awaitDeploymentReady(t, consoleURL+"/login")
 	payload, err := json.Marshal(map[string]any{
 		"serviceId": service.ID, "eventId": eventID, "source": source, "dependencyId": f.targetID,
+		"deployedAt":     deployedAt.Format(time.RFC3339Nano),
 		"executionId":    strconv.FormatUint(executionID, 10),
 		"waitObservedAt": sample.Wait.ObservedAt.Format(time.RFC3339Nano), "waitSessions": sample.Wait.BlockingSessions,
 		"email": editorEmail, "password": "secret123",
@@ -144,7 +146,7 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 	var detail model.SavedInvestigationRun
 	mustPGBody(t, doBearer(t, router, http.MethodGet, fmt.Sprintf("/me/investigations/%d", saved.ID), editor), http.StatusOK, &detail)
 	saved = detail
-	if saved.Evidence.Selected == nil || saved.Evidence.Selected.EventID != eventID || saved.Evidence.Selected.SourceURL != source {
+	if saved.Evidence.Selected == nil || saved.Evidence.Selected.EventID != eventID || saved.Evidence.Selected.SourceURL != source || !saved.Evidence.Selected.DeployedAt.Equal(deployedAt) {
 		t.Fatal("the saved run must pin the browser's receipt and its sampled source")
 	}
 	if saved.Evidence.Latency == nil || saved.Evidence.Latency.State != "available" || len(saved.Evidence.Latency.Points) == 0 {
@@ -152,14 +154,14 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 	}
 	var before, after int
 	for _, point := range saved.Evidence.Latency.Points {
-		if point.At.Before(deployedAt.Truncate(time.Second)) {
+		if point.At.Before(oldStoppedAt) {
 			before++
-		} else {
+		} else if point.At.After(deployedAt.Add(time.Minute)) {
 			after++
 		}
 	}
 	if before == 0 || after == 0 {
-		t.Fatalf("samples must span the deployment: before=%d after=%d", before, after)
+		t.Fatalf("samples must cover the old revision and a full new-revision lookback: before=%d after=%d", before, after)
 	}
 	if saved.Execution == nil || saved.Execution.ExecutionID != sample.ExecutionID || !reflect.DeepEqual(saved.Execution.LockEvidence, &sample) {
 		t.Fatal("saved investigation lost the PostgreSQL execution or its observed wait")
@@ -171,6 +173,62 @@ func TestServiceInvestigationBrowser(t *testing.T) {
 	if got := listRuns(t, router, mustLogin(t, router, otherEmail, "secret123")); len(got) != 0 {
 		t.Fatal("another operator must have no runs")
 	}
-	t.Logf("saved run %d and appended %d for %s; execution %d with %d blocking session(s); samples before/after %d/%d",
+	t.Logf("saved run %d and appended %d for %s; execution %d with %d blocking session(s); samples before shutdown/after a full new-revision lookback %d/%d",
 		saved.ID, rerun.ID, eventID, executionID, sample.Wait.BlockingSessions, before, after)
+}
+
+// Replace the scraped service while keeping its TSDB so both revisions' samples
+// remain queryable. The receipt uses the new container's successful HTTP probe.
+func deployInvestigationPrometheus(t *testing.T, serviceID, environmentID uint64) (string, model.DeploymentReceipt, time.Time) {
+	t.Helper()
+	old, oldURL := startInvestigationPrometheusVersion(t, serviceID, environmentID, investigationPrometheusImage, "")
+	oldSource := prometheusFixtureSource(t, oldURL, "3.5.0")
+	driveTraffic(t.Context(), t, oldURL, 35*time.Second)
+	stopTimeout := 10 * time.Second
+	if err := old.Stop(t.Context(), &stopTimeout); err != nil {
+		t.Fatal(err)
+	}
+	stopped, err := old.Inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stoppedAt, err := time.Parse(time.RFC3339Nano, stopped.State.FinishedAt)
+	if err != nil || stopped.State.Running || stopped.State.ExitCode != 0 {
+		t.Fatalf("previous revision did not finish cleanly: %v", err)
+	}
+	next, nextURL := startInvestigationPrometheusVersion(t, serviceID, environmentID, "prom/prometheus:v3.5.1", old.GetContainerID())
+	deployed, err := next.Inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := prometheusFixtureSource(t, nextURL, "3.5.1")
+	startedAt, err := time.Parse(time.RFC3339Nano, deployed.State.StartedAt)
+	if err != nil || startedAt.Before(stoppedAt) || source == oldSource || deployed.Image == stopped.Image || !deployed.State.Running ||
+		deployed.State.Health == nil || deployed.State.Health.Status != "healthy" || investigationTSDB(t, stopped) != investigationTSDB(t, deployed) {
+		t.Fatalf("replacement must be a new healthy revision using the same TSDB: %v", err)
+	}
+	for _, probe := range deployed.State.Health.Log {
+		if probe.ExitCode == 0 && !probe.End.Before(startedAt) {
+			deployedAt := probe.End.UTC().Truncate(time.Microsecond)
+			receipt := model.DeploymentReceipt{EventID: "release-1.2.3." + next.GetContainerID()[:12], ServiceID: serviceID,
+				EnvironmentID: environmentID, DeployedAt: deployedAt, SourceURL: source}
+			t.Logf("Local rollout %s: stopped %s (%s) at %s; started %s (%s) at %s; Docker HTTP readiness succeeded at %s; shared TSDB %s",
+				receipt.EventID, old.GetContainerID(), oldSource, stoppedAt.Format(time.RFC3339Nano), next.GetContainerID(), source,
+				startedAt.Format(time.RFC3339Nano), probe.End.UTC().Format(time.RFC3339Nano), investigationTSDB(t, deployed))
+			return nextURL, receipt, stoppedAt
+		}
+	}
+	t.Fatal("replacement has no successful HTTP readiness event")
+	return "", model.DeploymentReceipt{}, time.Time{}
+}
+
+func investigationTSDB(t *testing.T, instance *containertypes.InspectResponse) string {
+	t.Helper()
+	for _, mount := range instance.Mounts {
+		if mount.Destination == "/prometheus" && mount.Name != "" {
+			return mount.Name
+		}
+	}
+	t.Fatal("Prometheus fixture has no TSDB volume")
+	return ""
 }

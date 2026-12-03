@@ -73,7 +73,7 @@ func TestInvestigationLatencyFromLivePrometheus(t *testing.T) {
 	admin := mustLogin(t, router, adminEmail, "secret123")
 	editor := mustLogin(t, router, editorEmail, "secret123")
 	deployedAt := time.Now().UTC().Truncate(time.Microsecond)
-	source := prometheusFixtureSource(t, prometheusURL)
+	source := prometheusFixtureSource(t, prometheusURL, "3.5.0")
 	body, err := json.Marshal(model.DeploymentReceipt{EventID: "m11-metrics-1", ServiceID: service, EnvironmentID: envStaging, DeployedAt: deployedAt, SourceURL: source})
 	if err != nil {
 		t.Fatal(err)
@@ -144,6 +144,12 @@ func TestInvestigationLatencyFromLivePrometheus(t *testing.T) {
 // service identity the investigation binds to.
 func startInvestigationPrometheus(t *testing.T, serviceID, environmentID uint64) string {
 	t.Helper()
+	_, address := startInvestigationPrometheusVersion(t, serviceID, environmentID, investigationPrometheusImage, "")
+	return address
+}
+
+func startInvestigationPrometheusVersion(t *testing.T, serviceID, environmentID uint64, image, volumeFrom string) (testcontainers.Container, string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	configPath := filepath.Join(t.TempDir(), "prometheus.yml")
@@ -166,39 +172,50 @@ scrape_configs:
 	}
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        investigationPrometheusImage,
+			Image:        image,
 			Cmd:          []string{"--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=10m"},
 			ExposedPorts: []string{"9090/tcp"},
+			ConfigModifier: func(c *containertypes.Config) {
+				c.Healthcheck = &containertypes.HealthConfig{
+					Test:     []string{"CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"},
+					Interval: time.Second, Timeout: time.Second, Retries: 3,
+				}
+			},
 			HostConfigModifier: func(hc *containertypes.HostConfig) {
+				if volumeFrom != "" {
+					hc.VolumesFrom = []string{volumeFrom}
+				}
 				hc.PortBindings = mobynet.PortMap{
 					mobynet.MustParsePort("9090/tcp"): {{HostIP: netip.MustParseAddr("127.0.0.1")}},
 				}
 			},
 			Files:      []testcontainers.ContainerFile{{HostFilePath: configPath, ContainerFilePath: "/etc/prometheus/prometheus.yml", FileMode: 0o644}},
 			Labels:     map[string]string{"controlhub.test-scope": "m11-investigation-metrics"},
-			WaitingFor: wait.ForHTTP("/-/ready").WithPort("9090/tcp").WithStartupTimeout(2 * time.Minute),
+			WaitingFor: wait.ForHealthCheck().WithStartupTimeout(2 * time.Minute),
 		},
 		Started: true,
 	})
+	if container != nil {
+		t.Cleanup(func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer stopCancel()
+			if err := container.Terminate(stopCtx); err != nil {
+				t.Errorf("terminating the Prometheus fixture: %v", err)
+			}
+		})
+	}
 	if err != nil {
 		t.Fatalf("starting the Prometheus fixture: %v", err)
 	}
-	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer stopCancel()
-		if err := container.Terminate(stopCtx); err != nil {
-			t.Logf("terminating the Prometheus fixture: %v", err)
-		}
-	})
 	port, err := container.MappedPort(ctx, "9090/tcp")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return "http://127.0.0.1:" + strconv.Itoa(int(port.Num()))
+	return container, "http://127.0.0.1:" + strconv.Itoa(int(port.Num()))
 }
 
 // prometheusFixtureSource ties the receipt to the commit reported by the sampled service.
-func prometheusFixtureSource(t *testing.T, base string) string {
+func prometheusFixtureSource(t *testing.T, base, version string) string {
 	t.Helper()
 	client := &http.Client{Timeout: 3 * time.Second}
 	response, err := client.Get(base + "/api/v1/status/buildinfo")
@@ -209,7 +226,7 @@ func prometheusFixtureSource(t *testing.T, base string) string {
 	var info struct {
 		Data struct{ Version, Revision string }
 	}
-	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&info) != nil || info.Data.Version != "3.5.0" || len(info.Data.Revision) != 40 {
+	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&info) != nil || info.Data.Version != version || len(info.Data.Revision) != 40 {
 		t.Fatal("the sampled Prometheus must report the pinned version and source revision")
 	}
 	return "https://github.com/prometheus/prometheus/commit/" + info.Data.Revision
