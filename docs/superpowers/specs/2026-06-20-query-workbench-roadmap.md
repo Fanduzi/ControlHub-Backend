@@ -194,7 +194,7 @@ their responsibility teams and deployment receipts within the symptom window.
 | Milestone | Evidence |
 | --- | --- |
 | M8 · Git-backed service inventory | [Source, replay and manual-data acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/225#issuecomment-7356253479) · [Staging timer and ledger](https://github.com/Fanduzi/ControlHub-Backend/issues/225#issuecomment-7363011743) |
-| M9 · PostgreSQL lock evidence | [Owner-scoped UI and personal MCP acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/229#issuecomment-7359332346) |
+| M9 · PostgreSQL lock evidence | [Owner-scoped UI and personal MCP acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/229#issuecomment-7359332346) · [Replay after the M8 timer acceptance](https://github.com/Fanduzi/ControlHub-Backend/issues/229#issuecomment-7364792567) |
 | M10 · Deployment investigation | [Two-service drill and release receipts](https://github.com/Fanduzi/ControlHub-Backend/issues/234) |
 
 The first slice uses one Git inventory source and one completed deployment
