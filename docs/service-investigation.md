@@ -10,7 +10,7 @@ CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC=prometheus_http_request_duration_seco
 CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN=<bearer token, HTTPS only>
 ```
 
-The URL must be an absolute `http`/`https` origin without credentials, query or
+The URL must be an absolute `http`/`https` base URL without credentials, query or
 fragment. The token is optional; when present the URL must use HTTPS.
 
 ## Open the investigation
@@ -24,7 +24,7 @@ time and source link, and lists the service's direct same-environment
 Selecting a receipt also requests one bounded latency rollup:
 
 - `histogram_quantile(0.95, sum by (le) (rate(<metric>{controlhub_service_id="<id>",controlhub_environment_id="<id>"}[1m])))`
-- 15-minute step, ±15 minutes around the deployment, at most 121 points
+- 15-second step, ±15 minutes around the deployment, at most 121 points
 - 3-second client timeout, 64 KiB response cap, at most two concurrent reads
 - the configured origin is the only destination; redirects are never followed
 - the state is `available`, `no_data`, `source_unavailable` or `disabled`
@@ -49,15 +49,15 @@ the change.
 
 A stored run keeps the captured service, deployment, dependencies and latency
 samples. Later inventory or source changes do not rewrite it, so reopening shows
-what the operator actually saw. A re-run never modifies its parent.
+what the operator actually saw. A re-run keeps the same deployment even after the receipt ages out of the 24-hour picker. If the source has expired those samples, the new run records that there is no data. It leaves the previous run unchanged.
 
 `executionId` optionally cites one PostgreSQL execution whose persisted lock
-evidence you can already read. Ownership is checked before the save; an
-unreadable or foreign reference is refused with `400` and no run is written. The
-lock evidence is stored with the run so reopening does not depend on the query
-history still being readable.
+evidence you can already read. The execution target must be a recorded dependency
+of the selected service in the same environment. An unreadable, unrelated or
+foreign reference returns `400` and saves nothing. Reopening returns the captured
+lock evidence only while you can still read that execution's evidence.
 
-The conclusion (1–2000 characters) is stored with the run but never copied into
+The conclusion (1–2000 UTF-8 bytes) is stored with the run but never copied into
 the audit trail; the audit records the run ID, service, deployment event,
 execution ID and parent run ID.
 
@@ -68,10 +68,10 @@ execution ID and parent run ID.
 make release-local-gates
 
 # Real MySQL, real Prometheus sampling, real Chromium (paired Frontend checkout)
-CONTROLHUB_DEPLOYMENT_BROWSER_CHECKOUT=/path/to/frontend \
+CONTROLHUB_SERVICE_INVESTIGATION_BROWSER_CHECKOUT=/path/to/frontend \
   go test -tags=integration -count=1 -v -run '^(TestServiceInvestigationHTTP|TestInvestigationLatencyFromLivePrometheus|TestServiceInvestigationRunsHTTP|TestServiceInvestigationBrowser)$' ./internal/integration
 ```
 
 The Prometheus fixture is `prom/prometheus:v3.5.0` scraping itself and relabelling
 its own histogram with the fixture service and environment identities, so the
-samples in the acceptance are produced by a live Prometheus rather than replayed.
+samples in the acceptance are produced by a live Prometheus. The receipt cites the running build's source revision.

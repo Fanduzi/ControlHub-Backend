@@ -124,7 +124,7 @@ func (m *InvestigationMetrics) read(ctx context.Context, receipt model.Deploymen
 			stamp <= previous || stamp < start.Unix() || stamp > min(now.Unix(), end.Unix()) || (stamp-start.Unix())%int64(result.StepSeconds) != 0 {
 			result.State = "source_unavailable"
 			result.SampledAt = nil
-			result.Points = nil
+			result.Points = result.Points[:0]
 			return result
 		}
 		previous = stamp

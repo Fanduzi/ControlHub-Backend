@@ -172,6 +172,10 @@ func (s *DeploymentService) Investigate(ctx context.Context, databaseID uint64, 
 // receipts. The window is fixed to the preceding 24 hours, so a selected
 // receipt must be inside it and no other service's receipt can be selected.
 func (s *DeploymentService) InvestigateService(ctx context.Context, serviceID uint64, eventID string) (model.ServiceInvestigation, error) {
+	return s.investigateService(ctx, serviceID, eventID, nil)
+}
+
+func (s *DeploymentService) investigateService(ctx context.Context, serviceID uint64, eventID string, pinned *model.DeploymentReceipt) (model.ServiceInvestigation, error) {
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
 	from := now.Add(-deploymentWindow)
 	root, err := s.topology.repo.GetResourceContext(ctx, serviceID)
@@ -188,9 +192,17 @@ func (s *DeploymentService) InvestigateService(ctx context.Context, serviceID ui
 	if !allowed {
 		return model.ServiceInvestigation{}, ErrResourceNotFound
 	}
-	receipts, err := s.repo.ListDeployments(ctx, root.EnvironmentID, []uint64{serviceID}, from, now, deploymentLimit+1)
-	if err != nil {
-		return model.ServiceInvestigation{}, err
+	var receipts []model.DeploymentReceipt
+	if pinned != nil {
+		if pinned.ServiceID != serviceID || pinned.EnvironmentID != root.EnvironmentID {
+			return model.ServiceInvestigation{}, ErrResourceNotFound
+		}
+		receipts = []model.DeploymentReceipt{*pinned}
+	} else {
+		receipts, err = s.repo.ListDeployments(ctx, root.EnvironmentID, []uint64{serviceID}, from, now, deploymentLimit+1)
+		if err != nil {
+			return model.ServiceInvestigation{}, err
+		}
 	}
 	evidence, err := s.repo.DeploymentServiceEvidence(ctx, []uint64{serviceID})
 	if err != nil {

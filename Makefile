@@ -17,7 +17,8 @@ test:
 	go test ./...
 
 test-integration: ## Run integration tests except the dedicated OpenAPI fuzz test (requires Docker): disposable MySQL, plus the PostgreSQL connection-factory gate, the T7-S2 binding-gate acceptance, the T7-S3/S4 governed-execution acceptance, the T9-B disclosure-preflight acceptance, and the T10-B cancel/remote-state evidence acceptance
-	go test -tags=integration -count=1 -v -run '^Test' -skip '^TestOpenAPIFuzz$$' ./internal/integration
+	go test -tags=integration -count=1 -v -run '^Test' -skip '^(TestOpenAPIFuzz|TestInvestigationLatencyFromLivePrometheus)$$' ./internal/integration
+	go test -tags=integration -count=1 -v -run '^TestInvestigationLatencyFromLivePrometheus$$' ./internal/integration
 	go test -tags=integration -count=1 -v -run '^TestPostgresPool' ./internal/service
 	go test -tags=integration -count=1 -v -run '^TestPGBind' ./internal/service
 	go test -tags=integration -count=1 -v -run '^TestPGExecute' ./internal/service
