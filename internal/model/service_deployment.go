@@ -25,6 +25,9 @@ func (r SaveInvestigationRequest) Validate() error {
 	if r.Deployment == "" || len(r.Deployment) > 128 || strings.TrimSpace(r.Conclusion) == "" || len(strings.TrimSpace(r.Conclusion)) > 2000 {
 		return errors.New("a deployment event and a bounded conclusion are required")
 	}
+	if r.Evidence == nil || r.CaptureToken == "" || r.Evidence.Selected == nil || r.Evidence.Selected.EventID != r.Deployment {
+		return errors.New("the reviewed evidence and its capture token are required")
+	}
 	return nil
 }
 
@@ -73,6 +76,8 @@ type ServiceInvestigation struct {
 	TopologyTruncated   bool                      `json:"topologyTruncated"`
 	DeploymentTruncated bool                      `json:"deploymentTruncated"`
 	Latency             *InvestigationLatency     `json:"latency,omitempty"`
+	// CaptureToken binds a save to exactly the evidence this response returned.
+	CaptureToken string `json:"captureToken,omitempty"`
 }
 
 // InvestigationLatency is the bounded latency evidence captured for a receipt.
@@ -134,9 +139,11 @@ type InvestigationExecution struct {
 }
 
 type SaveInvestigationRequest struct {
-	Deployment  string `json:"deployment"`
-	Conclusion  string `json:"conclusion"`
-	ExecutionID string `json:"executionId,omitempty"`
+	Deployment   string                `json:"deployment"`
+	Conclusion   string                `json:"conclusion"`
+	ExecutionID  string                `json:"executionId,omitempty"`
+	Evidence     *ServiceInvestigation `json:"evidence"`
+	CaptureToken string                `json:"captureToken"`
 }
 
 type RerunInvestigationRequest struct {

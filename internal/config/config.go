@@ -148,19 +148,20 @@ func Load() (Config, error) {
 		}
 	}
 	return Config{
-		CatalogCollectorID:        catalogCollectorID,
-		RedisWorksheetPath:        redisPath,
-		MongoWorksheetPath:        mongoPath,
-		CHPreviewDir:              previewDir,
-		Port:                      port,
-		DatabaseDSN:               os.Getenv("DATABASE_DSN"),
-		JWTSecret:                 os.Getenv("JWT_SECRET"),
-		PersonalQueryTokens:       personal == "on",
-		PGHTTPEntries:             pgHTTPEntries,
-		PGLockEvidence:            lockEvidence == "on",
-		DeploymentInvestigation:   deployment == "on",
-		InvestigationMetricsURL:   metricsURL,
-		InvestigationMetricsToken: metricsToken,
+		CatalogCollectorID:         catalogCollectorID,
+		RedisWorksheetPath:         redisPath,
+		MongoWorksheetPath:         mongoPath,
+		CHPreviewDir:               previewDir,
+		Port:                       port,
+		DatabaseDSN:                os.Getenv("DATABASE_DSN"),
+		JWTSecret:                  os.Getenv("JWT_SECRET"),
+		PersonalQueryTokens:        personal == "on",
+		PGHTTPEntries:              pgHTTPEntries,
+		PGLockEvidence:             lockEvidence == "on",
+		DeploymentInvestigation:    deployment == "on",
+		InvestigationMetricsURL:    metricsURL,
+		InvestigationMetricsToken:  metricsToken,
+		InvestigationMetricsMetric: metricsMetric,
 	}, nil
 }
 

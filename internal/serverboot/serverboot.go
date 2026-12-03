@@ -189,7 +189,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	var deployments *service.DeploymentService
 	if cfg.DeploymentInvestigation {
 		deployments = service.NewDeploymentService(mysql.NewDeploymentRepository(db), topology, RealClock{}).
-			WithInvestigationRuns(mysql.NewInvestigationRunRepository(db))
+			WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)).
+			WithCaptureKey([]byte(cfg.JWTSecret))
 		if queryExecutionSvc != nil {
 			deployments = deployments.WithExecutionEvidence(queryExecutionSvc)
 		}

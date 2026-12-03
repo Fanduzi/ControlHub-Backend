@@ -102,7 +102,7 @@ func handleSaveInvestigation(deployments *service.DeploymentService) http.Handle
 			return
 		}
 		var request model.SaveInvestigationRequest
-		if err := decodeJSON(http.MaxBytesReader(w, r.Body, 8192), &request); err != nil {
+		if err := decodeJSON(http.MaxBytesReader(w, r.Body, 64<<10), &request); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected a bounded save request")
 			return
 		}
@@ -127,7 +127,7 @@ func handleRerunInvestigation(deployments *service.DeploymentService) http.Handl
 			return
 		}
 		var request model.RerunInvestigationRequest
-		if err := decodeJSON(http.MaxBytesReader(w, r.Body, 8192), &request); err != nil {
+		if err := decodeJSON(http.MaxBytesReader(w, r.Body, 64<<10), &request); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected a bounded rerun request")
 			return
 		}
