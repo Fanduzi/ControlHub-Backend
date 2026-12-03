@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -177,9 +178,34 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 		}
 		foreign := doBearerWithBody(t, router, http.MethodPost, path, f.token, string(request))
 		mustPGError(t, foreign, http.StatusBadRequest, "validation_failed")
-		unrelated := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/resources/%d/investigations", consoleID), editor,
-			strings.Replace(string(request), backendReceipt.EventID, consoleReceipt.EventID, 1))
-		mustPGError(t, unrelated, http.StatusBadRequest, "validation_failed")
+		// Valid evidence for the console service, but an execution whose target is
+		// the backend's dependency: only the dependency check can refuse this.
+		var consoleReview model.ServiceInvestigation
+		mustPGBody(t, doBearer(t, router, http.MethodGet, fmt.Sprintf("/resources/%d/service-investigation?deployment=%s", consoleID, consoleReceipt.EventID), editor), http.StatusOK, &consoleReview)
+		if consoleReview.Selected == nil || consoleReview.Selected.EventID != consoleReceipt.EventID || consoleReview.CaptureToken == "" ||
+			slices.ContainsFunc(consoleReview.Dependencies, func(dep model.InvestigationDependency) bool { return dep.ResourceID == sample.TargetID }) {
+			t.Fatal("the signed console review must select its own deployment and exclude the PostgreSQL target")
+		}
+		consoleSave := model.SaveInvestigationRequest{
+			Deployment: consoleReceipt.EventID, Conclusion: "Console deployment review", Evidence: &consoleReview, CaptureToken: consoleReview.CaptureToken,
+		}
+		consolePath := fmt.Sprintf("/resources/%d/investigations", consoleID)
+		postConsole := func() *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(consoleSave)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return doBearerWithBody(t, router, http.MethodPost, consolePath, editor, string(body))
+		}
+		var control model.SavedInvestigationRun
+		mustPGBody(t, postConsole(), http.StatusOK, &control)
+		before := countWhere(t, db, `select count(*) from service_investigation_runs where service_resource_id=?`, consoleID)
+		consoleSave.ExecutionID = sample.ExecutionID
+		mustPGError(t, postConsole(), http.StatusBadRequest, "validation_failed")
+		if got := countWhere(t, db, `select count(*) from service_investigation_runs where service_resource_id=?`, consoleID); got != before {
+			t.Fatal("adding an unrelated execution to the valid review wrote another run")
+		}
 	})
 	record("m10-after-symptom", consoleID, envStaging, time.Now().UTC(), consoleSource)
 	at := sample.Wait.ObservedAt.Format(time.RFC3339Nano)

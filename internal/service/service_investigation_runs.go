@@ -170,6 +170,8 @@ func (s *DeploymentService) persistInvestigation(ctx context.Context, owner uint
 	}
 	run.Evidence.Deployments = []model.DeploymentReceipt{*evidence.Selected}
 	run.Evidence.DeploymentTruncated = false
+	// The capture token is short-lived review state, never part of the record.
+	run.Evidence.CaptureToken = ""
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
 	return s.runs.InsertInvestigationRun(ctx, owner, run, now)
 }
