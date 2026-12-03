@@ -18,7 +18,6 @@ const (
 	latencySource = "Prometheus"
 	latencyRadius = 15 * time.Minute
 	latencyStep   = 15 * time.Second
-	latencyLimit  = 1 + int(2*latencyRadius/latencyStep)
 )
 
 // InvestigationMetrics reads one rollup from an operator-configured Prometheus.
@@ -64,11 +63,13 @@ func (m *InvestigationMetrics) read(ctx context.Context, receipt model.Deploymen
 	}
 
 	endpoint := m.endpoint
+	queryEnd := min(end.Unix(), now.Unix())
+	expectedPoints := 1 + int((queryEnd-start.Unix())/int64(result.StepSeconds))
 	params := url.Values{
 		"query": {fmt.Sprintf(`histogram_quantile(0.95, sum by (le) (rate(%s{controlhub_service_id="%d",controlhub_environment_id="%d"}[1m])))`,
 			m.metric, receipt.ServiceID, receipt.EnvironmentID)},
 		"start":   {strconv.FormatInt(start.Unix(), 10)},
-		"end":     {strconv.FormatInt(min(end.Unix(), now.Unix()), 10)},
+		"end":     {strconv.FormatInt(queryEnd, 10)},
 		"step":    {strconv.Itoa(result.StepSeconds)},
 		"timeout": {"2s"},
 		"limit":   {"2"},
@@ -111,7 +112,7 @@ func (m *InvestigationMetrics) read(ctx context.Context, receipt model.Deploymen
 		return result
 	}
 	values := data.Data.Result[0].Values
-	if len(values) > latencyLimit {
+	if len(values) > expectedPoints {
 		result.State = "source_unavailable"
 		result.SampledAt = nil
 		return result
@@ -121,7 +122,7 @@ func (m *InvestigationMetrics) read(ctx context.Context, receipt model.Deploymen
 		var stamp int64
 		var raw string
 		if len(value) != 2 || json.Unmarshal(value[0], &stamp) != nil || json.Unmarshal(value[1], &raw) != nil ||
-			stamp <= previous || stamp < start.Unix() || stamp > min(now.Unix(), end.Unix()) || (stamp-start.Unix())%int64(result.StepSeconds) != 0 {
+			stamp <= previous || stamp < start.Unix() || stamp > queryEnd || (stamp-start.Unix())%int64(result.StepSeconds) != 0 {
 			result.State = "source_unavailable"
 			result.SampledAt = nil
 			result.Points = result.Points[:0]
@@ -136,7 +137,7 @@ func (m *InvestigationMetrics) read(ctx context.Context, receipt model.Deploymen
 	}
 	if len(result.Points) > 0 {
 		result.State = "available"
-		result.HasGaps = len(result.Points) < latencyLimit
+		result.HasGaps = len(result.Points) < expectedPoints
 	}
 	return result
 }
