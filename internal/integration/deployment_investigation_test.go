@@ -154,14 +154,23 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	}
 	t.Run("owned_lock_evidence_in_saved_service_investigation", func(t *testing.T) {
 		path := fmt.Sprintf("/resources/%d/investigations", backendID)
+		var reviewed model.ServiceInvestigation
+		mustPGBody(t, doBearer(t, router, http.MethodGet, fmt.Sprintf("/resources/%d/service-investigation?deployment=%s", backendID, backendReceipt.EventID), editor), http.StatusOK, &reviewed)
+		if reviewed.CaptureToken == "" {
+			t.Fatal("the review must carry its capture token")
+		}
 		request, err := json.Marshal(model.SaveInvestigationRequest{
 			Deployment: backendReceipt.EventID, Conclusion: "PostgreSQL reported a wait; causality is unconfirmed.", ExecutionID: sample.ExecutionID,
+			Evidence: &reviewed, CaptureToken: reviewed.CaptureToken,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		var saved, reopened model.SavedInvestigationRun
 		mustPGBody(t, doBearerWithBody(t, router, http.MethodPost, path, editor, string(request)), http.StatusOK, &saved)
+		if saved.Evidence.CaptureToken != "" || !reflect.DeepEqual(saved.Evidence.Latency, reviewed.Latency) {
+			t.Fatal("the stored run must keep the reviewed latency evidence and drop the token")
+		}
 		mustPGBody(t, doBearer(t, router, http.MethodGet, fmt.Sprintf("/me/investigations/%d", saved.ID), editor), http.StatusOK, &reopened)
 		if reopened.Execution == nil || reopened.Execution.ExecutionID != sample.ExecutionID || !reflect.DeepEqual(reopened.Execution.LockEvidence, &sample) {
 			t.Fatal("reopening must preserve the owned, captured lock evidence")
@@ -200,6 +209,9 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 		if frontend == "" {
 			t.Skip("requires the paired Chromium checkout and a running Console deployment")
 		}
+		if sample.Wait == nil || sample.ExecutionID == "" {
+			t.Fatal("the paired browser drill needs the sampled lock evidence")
+		}
 		payload, err := json.Marshal(struct {
 			TargetID        uint64                        `json:"targetId"`
 			Database        string                        `json:"database"`
@@ -207,7 +219,15 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 			CatalogService  uint64                        `json:"catalogServiceId"`
 			CatalogRevision string                        `json:"catalogRevision"`
 			Evidence        model.DeploymentInvestigation `json:"investigation"`
-		}{sample.TargetID, f.pg.db, statement, backendID, catalog.Revision, investigation})
+			BackendService  uint64                        `json:"backendServiceId"`
+			BackendEvent    string                        `json:"backendEventId"`
+			BackendSource   string                        `json:"backendSource"`
+			ExecutionID     string                        `json:"executionId"`
+			WaitObservedAt  string                        `json:"waitObservedAt"`
+			WaitSessions    uint32                        `json:"waitSessions"`
+		}{sample.TargetID, f.pg.db, statement, backendID, catalog.Revision, investigation,
+			backendID, backendReceipt.EventID, backendReceipt.SourceURL, sample.ExecutionID,
+			sample.Wait.ObservedAt.Format(time.RFC3339Nano), sample.Wait.BlockingSessions})
 		if err != nil {
 			t.Fatal(err)
 		}

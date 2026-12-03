@@ -4126,9 +4126,9 @@ paths:
       operationId: saveServiceInvestigation
       summary: Save the current evidence of one service deployment as an immutable run
       description: >-
-        Captures the selected deployment, its recorded dependencies and the bounded latency rollup as
-        one owner-scoped run. An optional execution reference must already be readable by the caller;
-        every unreadable or foreign reference is refused identically.
+        Stores one owner-scoped run from the evidence the caller reviewed and its signed capture. An
+        optional execution reference must already be readable by the caller and belong to a recorded
+        dependency of that service; every unreadable, unrelated or foreign reference is refused identically.
       security:
         - bearerAuth: []
       parameters:
@@ -9297,14 +9297,23 @@ components:
         topologyTruncated: {type: boolean}
         deploymentTruncated: {type: boolean}
         latency: {$ref: '#/components/schemas/InvestigationLatency'}
+        captureToken:
+          type: string
+          description: Signed binding between this exact response and a later save.
+          maxLength: 512
     SaveInvestigationRequest:
       type: object
       additionalProperties: false
-      required: [deployment, conclusion]
+      description: >-
+        Stores the evidence this operator reviewed. The capture token binds the submitted evidence to a
+        recent review of the same service CI, so a save never substitutes a later re-read.
+      required: [deployment, conclusion, evidence, captureToken]
       properties:
         deployment: {type: string, minLength: 1, maxLength: 128}
         conclusion: {type: string, minLength: 1, maxLength: 2000}
         executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+        evidence: {$ref: '#/components/schemas/ServiceInvestigation'}
+        captureToken: {type: string, minLength: 1, maxLength: 512}
     RerunInvestigationRequest:
       type: object
       additionalProperties: false
