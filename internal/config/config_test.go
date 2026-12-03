@@ -287,3 +287,31 @@ func unsetEnv(t *testing.T, key string) {
 		}
 	})
 }
+
+// The loaded metric name must reach the returned Config, or a normal start
+// would build PromQL with an empty metric while validation still passed.
+func TestLoadCarriesTheInvestigationMetricName(t *testing.T) {
+	t.Setenv("CONTROLHUB_ENVIRONMENT", "nonproduction")
+	t.Setenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION", "on")
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL", "https://prometheus.invalid")
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.InvestigationMetricsMetric != "http_request_duration_seconds_bucket" {
+		t.Fatalf("default metric = %q", cfg.InvestigationMetricsMetric)
+	}
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC", "prometheus_http_request_duration_seconds_bucket")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.InvestigationMetricsMetric != "prometheus_http_request_duration_seconds_bucket" || cfg.InvestigationMetricsURL == nil {
+		t.Fatalf("loaded metric = %q url = %v", cfg.InvestigationMetricsMetric, cfg.InvestigationMetricsURL)
+	}
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC", "bad metric")
+	if _, err := Load(); err == nil {
+		t.Fatal("an unplain metric name must be refused")
+	}
+}

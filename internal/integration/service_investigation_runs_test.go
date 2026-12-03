@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,11 +90,28 @@ func TestServiceInvestigationRunsHTTP(t *testing.T) {
 		}
 		return run
 	}
-	request := model.SaveInvestigationRequest{Deployment: "m11-runs-1", Conclusion: "p95 rose after the staging deploy; causality unconfirmed"}
+	review := func(t *testing.T, token string, id uint64) model.ServiceInvestigation {
+		t.Helper()
+		var reviewed model.ServiceInvestigation
+		rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/resources/%d/service-investigation?deployment=m11-runs-1", id), token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("review returned %d: %s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &reviewed); err != nil || reviewed.CaptureToken == "" {
+			t.Fatal("a review must return its capture token")
+		}
+		return reviewed
+	}
+	reviewedRequest := func(t *testing.T, token string, id uint64) model.SaveInvestigationRequest {
+		t.Helper()
+		reviewed := review(t, token, id)
+		return model.SaveInvestigationRequest{Deployment: "m11-runs-1", Conclusion: "p95 rose after the staging deploy; causality unconfirmed",
+			Evidence: &reviewed, CaptureToken: reviewed.CaptureToken}
+	}
 
 	t.Run("saves the evidence the operator saw", func(t *testing.T) {
-		saved := save(t, editor, service, request, http.StatusOK)
-		if saved.ID == 0 || saved.ParentRunID != nil || saved.Conclusion != request.Conclusion {
+		saved := save(t, editor, service, reviewedRequest(t, editor, service), http.StatusOK)
+		if saved.ID == 0 || saved.ParentRunID != nil || saved.Conclusion != "p95 rose after the staging deploy; causality unconfirmed" {
 			t.Fatalf("unexpected saved run: %+v", saved)
 		}
 		if saved.Evidence.Selected == nil || saved.Evidence.Selected.EventID != "m11-runs-1" || !saved.Evidence.Selected.DeployedAt.Equal(deployedAt) {
@@ -102,25 +120,42 @@ func TestServiceInvestigationRunsHTTP(t *testing.T) {
 		if len(saved.Evidence.Dependencies) != 1 || saved.Evidence.Dependencies[0].ResourceID != database {
 			t.Fatal("the saved run must pin the recorded dependency")
 		}
-		if saved.Evidence.Latency == nil || saved.Evidence.Latency.State != "disabled" {
+		if saved.Evidence.Latency == nil || saved.Evidence.Latency.State != "disabled" || saved.Evidence.CaptureToken != "" {
 			t.Fatal("an unconfigured source must still be captured as evidence state")
 		}
 		reopened := get(t, editor, saved.ID, http.StatusOK)
 		if reopened.CapturedAt != saved.CapturedAt || reopened.Conclusion != saved.Conclusion {
 			t.Fatal("reopening must return the same capture, not a fresh one")
 		}
-		save(t, editor, service, model.SaveInvestigationRequest{Deployment: "m11-runs-1"}, http.StatusBadRequest)
-		save(t, editor, service, model.SaveInvestigationRequest{Deployment: "m11-runs-1", Conclusion: string(make([]byte, 2001))}, http.StatusBadRequest)
-		save(t, editor, service, model.SaveInvestigationRequest{Deployment: "not-recorded", Conclusion: "x"}, http.StatusBadRequest)
-		save(t, editor, service, model.SaveInvestigationRequest{Deployment: "m11-runs-1", Conclusion: "x", ExecutionID: "999"}, http.StatusBadRequest)
-		save(t, editor, service, model.SaveInvestigationRequest{Deployment: "m11-runs-1", Conclusion: "x", ExecutionID: "0"}, http.StatusBadRequest)
+		base := reviewedRequest(t, editor, service)
+		noConclusion := base
+		noConclusion.Conclusion = "  "
+		save(t, editor, service, noConclusion, http.StatusBadRequest)
+		tooLong := base
+		tooLong.Conclusion = strings.Repeat("x", 2001)
+		save(t, editor, service, tooLong, http.StatusBadRequest)
+		noEvidence := base
+		noEvidence.Evidence = nil
+		save(t, editor, service, noEvidence, http.StatusBadRequest)
+		tampered := base
+		tampered.CaptureToken = base.CaptureToken[:len(base.CaptureToken)-2] + "AA"
+		save(t, editor, service, tampered, http.StatusBadRequest)
+		otherService := review(t, editor, service)
+		otherService.Selected.EventID = "not-recorded"
+		save(t, editor, service, model.SaveInvestigationRequest{Deployment: "not-recorded", Conclusion: "x", Evidence: &otherService, CaptureToken: otherService.CaptureToken}, http.StatusBadRequest)
+		unavailable := base
+		unavailable.ExecutionID = "999"
+		save(t, editor, service, unavailable, http.StatusBadRequest)
+		zero := base
+		zero.ExecutionID = "0"
+		save(t, editor, service, zero, http.StatusBadRequest)
 		rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/resources/%d/investigations", service), "", "{}")
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("anonymous save returned %d", rec.Code)
 		}
 	})
 	t.Run("keeps runs private and reruns append", func(t *testing.T) {
-		saved := save(t, editor, service, request, http.StatusOK)
+		saved := save(t, editor, service, reviewedRequest(t, editor, service), http.StatusOK)
 		before := listRuns(t, router, editor)
 		if got := get(t, other, saved.ID, http.StatusNotFound); got.ID != 0 {
 			t.Fatal("another operator must not read the run")

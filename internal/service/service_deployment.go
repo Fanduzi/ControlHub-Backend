@@ -39,6 +39,7 @@ type DeploymentService struct {
 	topology   *TopologyService
 	clock      Clock
 	metrics    *InvestigationMetrics
+	captureKey []byte
 	runs       InvestigationRunRepository
 	executions ExecutionEvidenceReader
 }
@@ -49,6 +50,13 @@ func NewDeploymentService(repo DeploymentRepository, topology *TopologyService, 
 
 func (s *DeploymentService) SetInvestigationMetrics(metrics *InvestigationMetrics) {
 	s.metrics = metrics
+}
+
+// WithCaptureKey signs the evidence returned to an operator so a save stores
+// exactly what was reviewed.
+func (s *DeploymentService) WithCaptureKey(key []byte) *DeploymentService {
+	s.captureKey = append([]byte(nil), key...)
+	return s
 }
 
 func (s *DeploymentService) Record(ctx context.Context, actor uint64, receipt model.DeploymentReceipt) (model.DeploymentReceipt, error) {
@@ -263,6 +271,17 @@ func (s *DeploymentService) investigateService(ctx context.Context, serviceID ui
 	if out.Selected != nil {
 		latency := s.metrics.read(ctx, *out.Selected, now)
 		out.Latency = &latency
+	}
+	if len(s.captureKey) > 0 && out.Selected != nil {
+		digest, err := captureDigest(out)
+		if err != nil {
+			return model.ServiceInvestigation{}, err
+		}
+		token, err := s.signCapture(root.ID, out.Selected.EventID, digest, now)
+		if err != nil {
+			return model.ServiceInvestigation{}, err
+		}
+		out.CaptureToken = token
 	}
 	return out, nil
 }

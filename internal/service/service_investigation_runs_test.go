@@ -108,7 +108,8 @@ func newRunTestService(t *testing.T, executions ExecutionEvidenceReader) (*Deplo
 	}, relations: []model.ResourceRelation{{FromResourceID: 101, ToResourceID: 102, RelationType: model.RelationTypeDependsOn, CreatedAt: now.Add(-time.Hour)}}}
 	runs := &fakeRunRepo{}
 	deployments := NewDeploymentService(&fakeDeploymentRepo{receipt: receipt, owner: "Platform Team"}, NewTopologyService(topologyRepo), fixedClock{now: now}).
-		WithInvestigationRuns(runs)
+		WithInvestigationRuns(runs).
+		WithCaptureKey([]byte("capture-test-key"))
 	if executions != nil {
 		deployments.WithExecutionEvidence(executions)
 	}
@@ -121,8 +122,8 @@ func TestSaveInvestigationLinksOnlyReadableExecutions(t *testing.T) {
 	executions := &fakeExecutionReader{evidence: model.PGLockEvidence{TargetID: 102, Status: "lock_wait_observed",
 		RecordedAt: time.Date(2026, 12, 3, 11, 58, 0, 0, time.UTC)}}
 	deployments, runs := newRunTestService(t, executions)
-	saved, err := deployments.SaveInvestigation(t.Context(), 7, 101, model.SaveInvestigationRequest{
-		Deployment: "orders-1", Conclusion: "  p95 rose after deploy  ", ExecutionID: "42"})
+	reviewed := mustReview(t, deployments, 101, "orders-1")
+	saved, err := deployments.SaveInvestigation(t.Context(), 7, 101, saveRequest(reviewed, "  p95 rose after deploy  ", "42"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,31 +143,40 @@ func TestSaveInvestigationLinksOnlyReadableExecutions(t *testing.T) {
 
 	unreadable := &fakeExecutionReader{err: ErrQueryExecutionNotFound}
 	blocked, blockedRuns := newRunTestService(t, unreadable)
-	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, model.SaveInvestigationRequest{
-		Deployment: "orders-1", Conclusion: "x", ExecutionID: "42"}); !errors.Is(err, ErrValidationFailed) {
+	blockedReview := mustReview(t, blocked, 101, "orders-1")
+	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, saveRequest(blockedReview, "x", "42")); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("an unreadable execution must be refused, got %v", err)
 	}
 	if len(blockedRuns.runs) != 0 {
 		t.Fatal("a refused reference must not write a run")
 	}
-	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, model.SaveInvestigationRequest{
-		Deployment: "orders-1", Conclusion: "x", ExecutionID: "042"}); !errors.Is(err, ErrValidationFailed) {
+	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, saveRequest(blockedReview, "x", "042")); !errors.Is(err, ErrValidationFailed) {
 		t.Fatal("a non-canonical execution ID must be refused")
 	}
-	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, model.SaveInvestigationRequest{
-		Deployment: "orders-1", Conclusion: "   "}); !errors.Is(err, ErrValidationFailed) {
+	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, saveRequest(blockedReview, "   ", "")); !errors.Is(err, ErrValidationFailed) {
 		t.Fatal("an empty conclusion must be refused")
 	}
-	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, model.SaveInvestigationRequest{
-		Deployment: "orders-1", Conclusion: "x", ExecutionID: "0"}); !errors.Is(err, ErrValidationFailed) || unreadable.calls != 1 {
+	if _, err := blocked.SaveInvestigation(t.Context(), 7, 101, saveRequest(blockedReview, "x", "0")); !errors.Is(err, ErrValidationFailed) || unreadable.calls != 1 {
 		t.Fatalf("an unparseable reference must be refused before the reader, calls=%d", unreadable.calls)
+	}
+}
+
+// Listing receipts without selecting one must not panic or mint a capture.
+func TestInvestigationListWithoutSelectionHasNoCapture(t *testing.T) {
+	deployments, _ := newRunTestService(t, nil)
+	listed, err := deployments.InvestigateService(t.Context(), 101, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed.Selected != nil || listed.CaptureToken != "" || len(listed.Deployments) != 1 {
+		t.Fatalf("unselected review = %+v", listed)
 	}
 }
 
 // A rerun appends a new capture and never rewrites the earlier run.
 func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	deployments, runs := newRunTestService(t, nil)
-	first, err := deployments.SaveInvestigation(t.Context(), 7, 101, model.SaveInvestigationRequest{Deployment: "orders-1", Conclusion: "first read"})
+	first, err := deployments.SaveInvestigation(t.Context(), 7, 101, saveRequest(mustReview(t, deployments, 101, "orders-1"), "first read", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,5 +203,25 @@ func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	}
 	if len(runs.runs) != 2 {
 		t.Fatal("a refused rerun must not write a run")
+	}
+}
+
+// mustReview is the exact evidence an operator would see before saving.
+func mustReview(t *testing.T, deployments *DeploymentService, serviceID uint64, eventID string) model.ServiceInvestigation {
+	t.Helper()
+	reviewed, err := deployments.InvestigateService(t.Context(), serviceID, eventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reviewed.CaptureToken == "" {
+		t.Fatal("a review must carry its capture token")
+	}
+	return reviewed
+}
+
+func saveRequest(reviewed model.ServiceInvestigation, conclusion, executionID string) model.SaveInvestigationRequest {
+	return model.SaveInvestigationRequest{
+		Deployment: reviewed.Selected.EventID, Conclusion: conclusion, ExecutionID: executionID,
+		Evidence: &reviewed, CaptureToken: reviewed.CaptureToken,
 	}
 }
