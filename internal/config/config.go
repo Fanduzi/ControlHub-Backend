@@ -4,28 +4,36 @@ package config
 import (
 	"errors"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
 )
 
+var metricNamePattern = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
+
+// Config carries the process environment. Optional integrations stay zero.
 type Config struct {
 	Port        string
 	DatabaseDSN string
 	JWTSecret   string
 	// PGHTTPEntries is the production PostgreSQL HTTP release gate: true only
 	// when CONTROLHUB_PG_HTTP_ENTRIES is exactly "on" at process start.
-	PersonalQueryTokens     bool
-	CatalogCollectorID      uint64
-	PGHTTPEntries           bool
-	PGLockEvidence          bool
-	DeploymentInvestigation bool
-	CHPreviewDir            string
-	RedisWorksheetPath      string
-	MongoWorksheetPath      string
+	PersonalQueryTokens        bool
+	CatalogCollectorID         uint64
+	PGHTTPEntries              bool
+	PGLockEvidence             bool
+	DeploymentInvestigation    bool
+	InvestigationMetricsURL    *url.URL
+	InvestigationMetricsToken  string
+	InvestigationMetricsMetric string
+	CHPreviewDir               string
+	RedisWorksheetPath         string
+	MongoWorksheetPath         string
 }
 
 func LoadDotEnv(filenames ...string) error {
@@ -79,6 +87,24 @@ func Load() (Config, error) {
 	if deployment == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
 		return Config{}, errors.New("deployment investigation requires CONTROLHUB_ENVIRONMENT=nonproduction")
 	}
+	var metricsURL *url.URL
+	metricsToken := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN")
+	if raw := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL"); raw != "" {
+		parsed, err := url.Parse(raw)
+		if deployment != "on" || err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || (metricsToken != "" && parsed.Scheme != "https") {
+			return Config{}, errors.New("investigation metrics require enabled deployment investigation and a Prometheus URL without credentials, query or fragment; bearer credentials require HTTPS")
+		}
+		metricsURL = parsed
+	} else if metricsToken != "" {
+		return Config{}, errors.New("investigation metrics credentials require a Prometheus URL")
+	}
+	metricsMetric := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC")
+	if metricsMetric == "" {
+		metricsMetric = "http_request_duration_seconds_bucket"
+	}
+	if !metricNamePattern.MatchString(metricsMetric) {
+		return Config{}, errors.New("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC must be a plain Prometheus metric name")
+	}
 	personal := os.Getenv("CONTROLHUB_PERSONAL_QUERY_TOKENS")
 	if personal != "" && personal != "off" && personal != "on" {
 		return Config{}, errors.New("CONTROLHUB_PERSONAL_QUERY_TOKENS must be on or off")
@@ -122,17 +148,19 @@ func Load() (Config, error) {
 		}
 	}
 	return Config{
-		CatalogCollectorID:      catalogCollectorID,
-		RedisWorksheetPath:      redisPath,
-		MongoWorksheetPath:      mongoPath,
-		CHPreviewDir:            previewDir,
-		Port:                    port,
-		DatabaseDSN:             os.Getenv("DATABASE_DSN"),
-		JWTSecret:               os.Getenv("JWT_SECRET"),
-		PersonalQueryTokens:     personal == "on",
-		PGHTTPEntries:           pgHTTPEntries,
-		PGLockEvidence:          lockEvidence == "on",
-		DeploymentInvestigation: deployment == "on",
+		CatalogCollectorID:        catalogCollectorID,
+		RedisWorksheetPath:        redisPath,
+		MongoWorksheetPath:        mongoPath,
+		CHPreviewDir:              previewDir,
+		Port:                      port,
+		DatabaseDSN:               os.Getenv("DATABASE_DSN"),
+		JWTSecret:                 os.Getenv("JWT_SECRET"),
+		PersonalQueryTokens:       personal == "on",
+		PGHTTPEntries:             pgHTTPEntries,
+		PGLockEvidence:            lockEvidence == "on",
+		DeploymentInvestigation:   deployment == "on",
+		InvestigationMetricsURL:   metricsURL,
+		InvestigationMetricsToken: metricsToken,
 	}, nil
 }
 

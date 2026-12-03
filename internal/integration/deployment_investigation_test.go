@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -151,6 +152,26 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	if sample.TargetID != catalog.DatabaseResourceID || sample.Status != model.PGLockWaitObserved || sample.Wait == nil || sample.Wait.BlockingSessions != 1 {
 		t.Fatal("the catalog dependency must be the target of the observed PostgreSQL lock")
 	}
+	t.Run("owned_lock_evidence_in_saved_service_investigation", func(t *testing.T) {
+		path := fmt.Sprintf("/resources/%d/investigations", backendID)
+		request, err := json.Marshal(model.SaveInvestigationRequest{
+			Deployment: backendReceipt.EventID, Conclusion: "PostgreSQL reported a wait; causality is unconfirmed.", ExecutionID: sample.ExecutionID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved, reopened model.SavedInvestigationRun
+		mustPGBody(t, doBearerWithBody(t, router, http.MethodPost, path, editor, string(request)), http.StatusOK, &saved)
+		mustPGBody(t, doBearer(t, router, http.MethodGet, fmt.Sprintf("/me/investigations/%d", saved.ID), editor), http.StatusOK, &reopened)
+		if reopened.Execution == nil || reopened.Execution.ExecutionID != sample.ExecutionID || !reflect.DeepEqual(reopened.Execution.LockEvidence, &sample) {
+			t.Fatal("reopening must preserve the owned, captured lock evidence")
+		}
+		foreign := doBearerWithBody(t, router, http.MethodPost, path, f.token, string(request))
+		mustPGError(t, foreign, http.StatusBadRequest, "validation_failed")
+		unrelated := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/resources/%d/investigations", consoleID), editor,
+			strings.Replace(string(request), backendReceipt.EventID, consoleReceipt.EventID, 1))
+		mustPGError(t, unrelated, http.StatusBadRequest, "validation_failed")
+	})
 	record("m10-after-symptom", consoleID, envStaging, time.Now().UTC(), consoleSource)
 	at := sample.Wait.ObservedAt.Format(time.RFC3339Nano)
 	path := fmt.Sprintf("/resources/%d/deployment-investigation?%s", f.targetID, url.Values{"at": {at}}.Encode())

@@ -162,6 +162,11 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
 		router.With(fresh, requireAdminActor(emitter)).Post("/admin/service-deployments", handleRecordDeployment(deps.DeploymentService))
 		router.With(fresh).Get("/resources/{id}/deployment-investigation", handleDeploymentInvestigation(deps.DeploymentService))
+		router.With(fresh).Get("/resources/{id}/service-investigation", handleServiceInvestigation(deps.DeploymentService))
+		router.With(fresh).Post("/resources/{id}/investigations", handleSaveInvestigation(deps.DeploymentService))
+		router.With(fresh).Get("/me/investigations", handleListInvestigations(deps.DeploymentService))
+		router.With(fresh).Get("/me/investigations/{runId}", handleGetInvestigation(deps.DeploymentService))
+		router.With(fresh).Post("/me/investigations/{runId}/rerun", handleRerunInvestigation(deps.DeploymentService))
 	}
 	if deps.GitServiceCatalogService != nil && deps.MachineCredentialService != nil {
 		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeCatalogSync)).

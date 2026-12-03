@@ -6,6 +6,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 | File | Responsibility |
 |------|---------------|
+| 00039_service_investigation_runs.sql | Stores immutable owner-scoped service investigations and links a rerun to its prior capture. Downgrade guards saved evidence. |
 | 00038_service_deployments.sql | Stores immutable non-production service deployment receipts keyed by release event ID and indexed by environment, service and completion time. Downgrade guards recorded receipts. |
 | 00037_pg_execution_lock_checks.sql | Stores one optional PostgreSQL wait sample per eligible terminal execution. A NULL pair records insufficient evidence. Downgrade guards stored evidence. |
 | 00036_git_service_catalog.sql | Stores the last applied Git service declaration, owned edge, and references to the latest attempt and successful scan. Downgrade refuses when source evidence exists. |
@@ -51,7 +52,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00038.
+- Upstream: MySQL 8.0 schema state through migration 00039.
 - Downstream: `internal/repository/mysql` queries and integration tests.
 
 ## Update Rule
