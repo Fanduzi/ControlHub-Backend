@@ -1,7 +1,7 @@
 # Service investigation in non-production
 
 Enable `CONTROLHUB_DEPLOYMENT_INVESTIGATION=on` on a non-production instance with
-migration 00038 and 00039 applied. Optionally point the instance at one Prometheus
+migrations through 00040 applied. Optionally point the instance at one Prometheus
 so a saved investigation can carry latency evidence:
 
 ```bash
@@ -47,9 +47,11 @@ the change.
 | Read | `GET /me/investigations/{runId}` | One owner-scoped run; a foreign ID resolves as 404 |
 | Re-run | `POST /me/investigations/{runId}/rerun` | Samples the same pinned deployment again as a new run citing its parent |
 
-A stored run keeps the captured service, deployment, dependencies and latency
-samples. Later inventory or source changes do not rewrite it, so reopening shows
-what the operator actually saw. A re-run keeps the same deployment even after the receipt ages out of the 24-hour picker. If the source has expired those samples, the new run records that there is no data. It leaves the previous run unchanged.
+A stored run keeps the service, deployment, dependencies and exact latency samples
+from the signed review. The review token expires after 15 minutes. Saving and rerunning
+omit it from the record. Migration 00040 removes tokens from earlier captures and
+preserves the precision available in those records. It cannot recover digits that
+MySQL had already rounded. A re-run keeps the same deployment even after the receipt ages out of the 24-hour picker. If the source has expired those samples, the new run records that there is no data. It leaves the previous run unchanged.
 
 `executionId` optionally cites one PostgreSQL execution whose persisted lock
 evidence you can already read. The execution target must be a recorded dependency
@@ -72,6 +74,9 @@ CONTROLHUB_SERVICE_INVESTIGATION_BROWSER_CHECKOUT=/path/to/frontend \
   go test -tags=integration -count=1 -v -run '^(TestServiceInvestigationHTTP|TestInvestigationLatencyFromLivePrometheus|TestServiceInvestigationRunsHTTP|TestServiceInvestigationBrowser)$' ./internal/integration
 ```
 
-The Prometheus fixture is `prom/prometheus:v3.5.0` scraping itself and relabelling
-its own histogram with the fixture service and environment identities, so the
-samples in the acceptance are produced by a live Prometheus. The receipt cites the running build's source revision.
+The Chromium drill selects the `release-1.2.3` receipt. Its source revision comes from
+the live `prom/prometheus:v3.5.0` build. The fixture labels the service's HTTP latency
+samples with its inventory IDs and records the operator's real PostgreSQL lock wait on
+a declared staging dependency. The drill compares the plotted points, sample time,
+execution and conclusion after saving, reopening and returning to the original run
+from a rerun. A second operator receives a 404 for the first operator's run.
