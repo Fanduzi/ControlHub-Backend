@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -63,12 +64,22 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	backendDeployedAt := time.Now().UTC().Truncate(time.Microsecond)
 	editor := mustLogin(t, router, editorEmail, "secret123")
 	owner := catalogCount(t, db, `select id from owners where name='Platform Team'`)
-	mustExec(t, db, `insert into resource_external_identifiers (resource_id,external_system,external_value) values (?,'m10-fixture','database')`, f.targetID)
-	scan := fmt.Sprintf(`{"scanId":"m10-staging-inventory","revision":%q,"result":"complete","service":{"declaredTeam":"ControlHub maintainers","database":{"system":"m10-fixture","value":"database"}}}`, backendRevision)
-	if rec := doBearerWithBody(t, router, http.MethodPost, model.GitServiceCatalogScanPath, collector.Secret, scan); rec.Code != http.StatusOK {
-		t.Fatalf("staging catalog intake returned %d", rec.Code)
+	// This committed staging declaration identifies the disposable PostgreSQL query target.
+	const catalogRevision = "26f4d5bf2c92d3d8b53afadf107002fe7c99288e"
+	mustExec(t, db, `insert into resource_external_identifiers (resource_id,external_system,external_value) values (?,'controlhub-staging','orders-postgresql')`, f.targetID)
+	runScan := deploymentCatalogCollector(t, server.URL, collector.Secret)
+	if output, err := runScan(catalogRevision, "m10-staging-inventory"); err != nil || output != "catalog scan m10-staging-inventory recorded as complete" {
+		t.Fatal("the collector did not record the committed PostgreSQL declaration")
 	}
-	backendID := catalogCount(t, db, `select resource_id from git_service_catalog where database_resource_id=?`, f.targetID)
+	backendID := catalogCount(t, db, `select resource_id from resource_external_identifiers where external_system='controlhub-git' and external_value=?`, model.GitServiceCatalogIdentity)
+	var detail struct {
+		Resource model.Resource `json:"resource"`
+	}
+	mustPGBody(t, doBearer(t, router, http.MethodGet, fmt.Sprintf("/resources/%d", backendID), editor), http.StatusOK, &detail)
+	catalog := detail.Resource.GitServiceCatalog
+	if catalog == nil || catalog.Revision != catalogRevision || catalog.Repository != model.GitServiceCatalogRepository || catalog.DatabaseResourceID != f.targetID || catalog.DeclaredTeam != "ControlHub maintainers" {
+		t.Fatal("service detail must identify the committed catalog revision, declared team and actual PostgreSQL target")
+	}
 	mustExec(t, db, `update resources set owner_id=? where id=?`, owner, backendID)
 	dev := catalogCount(t, db, `select id from environments where slug='dev'`)
 	create := func(name string, environment uint64) uint64 {
@@ -137,8 +148,8 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	id := catalogCount(t, db, `select id from query_executions where target_resource_id=? and client_execution_id='m10-lock-symptom'`, f.targetID)
 	var sample model.PGLockEvidence
 	mustPGBody(t, doBearer(t, router, http.MethodGet, fmt.Sprintf("/me/query-executions/%d/lock-evidence", id), editor), http.StatusOK, &sample)
-	if sample.Status != model.PGLockWaitObserved || sample.Wait == nil || sample.Wait.BlockingSessions != 1 {
-		t.Fatal("a real PostgreSQL lock symptom is required")
+	if sample.TargetID != catalog.DatabaseResourceID || sample.Status != model.PGLockWaitObserved || sample.Wait == nil || sample.Wait.BlockingSessions != 1 {
+		t.Fatal("the catalog dependency must be the target of the observed PostgreSQL lock")
 	}
 	record("m10-after-symptom", consoleID, envStaging, time.Now().UTC(), consoleSource)
 	at := sample.Wait.ObservedAt.Format(time.RFC3339Nano)
@@ -161,18 +172,20 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	if result.Services[0].DeclaredTeam != "ControlHub maintainers" || result.Services[0].Freshness != "current" || result.Services[1].Freshness != "stale" {
 		t.Fatal("responsibility and dependency freshness did not follow the recorded paths")
 	}
-	t.Logf("PG lock %d at %s filters deployment receipts to %d same-environment services", id, at, len(result.Services))
+	t.Logf("catalog %s service %d declares PostgreSQL target %d; lock execution %s at %s; deployments %s and %s", catalog.Revision, backendID, sample.TargetID, sample.ExecutionID, at, backendRevision, frontendRevision)
 
 	t.Run("chromium", func(t *testing.T) {
 		if frontend == "" {
 			t.Skip("requires the paired Chromium checkout and a running Console deployment")
 		}
 		payload, err := json.Marshal(struct {
-			TargetID  uint64                        `json:"targetId"`
-			Database  string                        `json:"database"`
-			Statement string                        `json:"statement"`
-			Evidence  model.DeploymentInvestigation `json:"investigation"`
-		}{f.targetID, f.pg.db, statement, result})
+			TargetID        uint64                        `json:"targetId"`
+			Database        string                        `json:"database"`
+			Statement       string                        `json:"statement"`
+			CatalogService  uint64                        `json:"catalogServiceId"`
+			CatalogRevision string                        `json:"catalogRevision"`
+			Evidence        model.DeploymentInvestigation `json:"investigation"`
+		}{sample.TargetID, f.pg.db, statement, backendID, catalog.Revision, result})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,9 +199,8 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 		}
 	})
 
-	failedScan := `{"scanId":"m10-post-symptom-scan","result":"failed","service":null}`
-	if rec := doBearerWithBody(t, router, http.MethodPost, model.GitServiceCatalogScanPath, collector.Secret, failedScan); rec.Code != http.StatusOK {
-		t.Fatalf("post-symptom catalog scan returned %d", rec.Code)
+	if output, err := runScan(strings.Repeat("0", 40), "m10-post-symptom-scan"); err == nil || output != "catalog scan m10-post-symptom-scan recorded as failed" {
+		t.Fatal("the collector must record a failed attempt for the unavailable revision")
 	}
 	if later := read(); len(later.Services) != 2 || later.Services[0].Freshness != "unknown" {
 		t.Fatal("a catalog failure after the symptom must leave historical freshness unknown")
@@ -199,6 +211,23 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	}
 	if bounded := read(); !bounded.TopologyTruncated || len(bounded.Services) != 20 {
 		t.Fatal("bounded investigation hid truncated topology coverage")
+	}
+}
+
+func deploymentCatalogCollector(t *testing.T, origin, token string) func(revision, scanID string) (string, error) {
+	t.Helper()
+	checkout := filepath.Dir(resolveMigrationsDir())
+	bin := filepath.Join(t.TempDir(), "controlhub-catalog-sync")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./cmd/controlhub-catalog-sync")
+	build.Dir = checkout
+	if err := build.Run(); err != nil {
+		t.Fatalf("build catalog collector: %v", err)
+	}
+	return func(revision, scanID string) (string, error) {
+		cmd := exec.CommandContext(t.Context(), bin, "--repo", checkout, "--ref", revision, "--scan-id", scanID)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "CONTROLHUB_CATALOG_URL=" + origin, "CONTROLHUB_CATALOG_TOKEN=" + token, "CONTROLHUB_E2E_FIXTURE_MODE=1"}
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
 	}
 }
 
