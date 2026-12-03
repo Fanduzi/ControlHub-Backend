@@ -3,7 +3,7 @@
     "declaredTeam": "ControlHub maintainers",
     "database": {
       "system": "controlhub-staging",
-      "value": "orders-postgresql"
+      "value": "metadata-mysql"
     }
   }
 }
