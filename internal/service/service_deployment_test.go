@@ -32,6 +32,13 @@ func TestDependencyFreshnessUsesOnlyEvidenceBySymptomTime(t *testing.T) {
 			if got := dependencyAge(edge, catalog, from, at); got != tc.want {
 				t.Fatalf("freshness = %s, want %s", dependencyFreshness[got], dependencyFreshness[tc.want])
 			}
+			// Secondary dependency declared in DependencyResourceIDs follows the same freshness rules.
+			multiEdge := model.TopologyEdge{ToResourceID: 92, RecordedAt: before}
+			multiCatalog := &model.GitServiceCatalog{DatabaseResourceID: 91, DependencyResourceIDs: []uint64{91, 92}, LastAttemptResult: tc.result,
+				LastAttemptAt: tc.attempt, LastSuccessAt: tc.seen, MissingSince: tc.missing}
+			if got := dependencyAge(multiEdge, multiCatalog, from, at); got != tc.want {
+				t.Fatalf("multi-dependency freshness = %s, want %s", dependencyFreshness[got], dependencyFreshness[tc.want])
+			}
 		})
 	}
 }

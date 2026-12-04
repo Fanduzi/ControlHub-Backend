@@ -75,7 +75,7 @@ type fakeDeploymentRepo struct {
 	owner   string
 }
 
-func (f *fakeDeploymentRepo) RecordDeployment(context.Context, uint64, model.DeploymentReceipt, time.Time) (model.DeploymentReceipt, error) {
+func (f *fakeDeploymentRepo) RecordDeployment(context.Context, DeploymentActor, model.DeploymentReceipt, time.Time) (model.DeploymentReceipt, error) {
 	return f.receipt, nil
 }
 func (f *fakeDeploymentRepo) IsDeploymentEnvironment(context.Context, uint64) (bool, error) {

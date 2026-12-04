@@ -4042,9 +4042,11 @@ paths:
     post:
       operationId: recordServiceDeployment
       summary: Record a completed non-production service deployment
-      description: A fresh administrator session records one immutable receipt for a service in its current non-production environment. Replaying matching evidence returns the original receipt.
+      description: A fresh administrator session or a deployments:write service machine credential records one immutable receipt for a service in its current non-production environment. Replaying matching evidence returns the original receipt.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: deployments:write
       requestBody:
         required: true
         content:
@@ -7376,8 +7378,8 @@ components:
           type: object
           nullable: true
           additionalProperties: false
-          required: [declaredTeam, database]
-          description: An explicit null in a complete scan is an authoritative omission. Incomplete and failed scans require null. Complete scans require a revision.
+          required: [declaredTeam]
+          description: An explicit null in a complete scan is an authoritative omission. Incomplete and failed scans require null. Complete scans require a revision. Present declarations require database, dependencies (1–16 unique external identifiers), or both.
           properties:
             declaredTeam:
               type: string
@@ -7393,6 +7395,21 @@ components:
                 value:
                   type: string
                   pattern: '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$'
+            dependencies:
+              type: array
+              minItems: 1
+              maxItems: 16
+              items:
+                type: object
+                additionalProperties: false
+                required: [system, value]
+                properties:
+                  system:
+                    type: string
+                    pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+                  value:
+                    type: string
+                    pattern: '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$'
     GitServiceCatalog:
       type: object
       required: [repository, revision, declaredTeam, databaseResourceId, lastAttemptAt, lastAttemptResult, lastSuccessAt]
@@ -7409,6 +7426,14 @@ components:
           type: integer
           format: int64
           minimum: 1
+        dependencyResourceIds:
+          type: array
+          maxItems: 16
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+          description: All declared same-environment dependency CI IDs from the last applied Git service catalog scan.
         lastAttemptAt:
           type: string
           format: date-time
@@ -8263,7 +8288,7 @@ components:
           description: Optional human-readable reason for archiving. If provided, must be non-blank.
     MachineScope:
       type: string
-      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync]
+      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write]
     MachinePrincipal:
       type: object
       additionalProperties: false

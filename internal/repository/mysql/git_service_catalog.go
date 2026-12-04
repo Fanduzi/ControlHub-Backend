@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"time"
@@ -16,8 +17,18 @@ import (
 
 type gitCatalogState struct {
 	resourceID, dependencyID, managedRelationID uint64
+	managedDeps                                 map[uint64]uint64
 	team, revision                              string
 	lastAttemptID                               uint64
+}
+
+func isAllowedGitCatalogDependencyType(t model.ResourceType) bool {
+	switch t {
+	case model.ResourceTypeDatabaseInstance, model.ResourceTypeDatabaseCluster, model.ResourceTypeDatabaseProxy, model.ResourceTypeService:
+		return true
+	default:
+		return false
+	}
 }
 
 var gitServiceIdentity = model.ResourceExternalIdentifier{System: "controlhub-git", Value: model.GitServiceCatalogIdentity}
@@ -66,6 +77,26 @@ func (r *ResourceRepository) SyncGitServiceCatalog(ctx context.Context, principa
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
+	state.managedDeps = make(map[uint64]uint64)
+	depRows, err := tx.QueryContext(ctx, `select dependency_resource_id, coalesce(managed_relation_id,0) from git_service_catalog_dependencies where machine_principal_id=?`, principalID)
+	if err != nil {
+		return "", err
+	}
+	for depRows.Next() {
+		var depID, relID uint64
+		if err := depRows.Scan(&depID, &relID); err != nil {
+			depRows.Close()
+			return "", err
+		}
+		state.managedDeps[depID] = relID
+	}
+	depRows.Close()
+	if err := depRows.Err(); err != nil {
+		return "", err
+	}
+	if len(state.managedDeps) == 0 && state.dependencyID != 0 {
+		state.managedDeps[state.dependencyID] = state.managedRelationID
+	}
 	var seen []uint64
 	if scan.Service != nil {
 		err := applyGitServiceDeclaration(ctx, tx, principalID, &state, scan)
@@ -96,6 +127,20 @@ func (r *ResourceRepository) SyncGitServiceCatalog(ctx context.Context, principa
 		where machine_principal_id=?`, state.resourceID, state.team, state.revision, state.dependencyID, state.managedRelationID, ledgerID, successID, principalID); err != nil {
 		return "", err
 	}
+	if len(seen) != 0 {
+		if _, err := tx.ExecContext(ctx, `delete from git_service_catalog_dependencies where machine_principal_id=?`, principalID); err != nil {
+			return "", err
+		}
+		sortedDepIDs := slices.Sorted(maps.Keys(state.managedDeps))
+		for _, depID := range sortedDepIDs {
+			relID := state.managedDeps[depID]
+			if _, err := tx.ExecContext(ctx, `insert into git_service_catalog_dependencies
+				(machine_principal_id, resource_id, dependency_resource_id, managed_relation_id)
+				values (?, ?, ?, nullif(?,0))`, principalID, state.resourceID, depID, relID); err != nil {
+				return "", err
+			}
+		}
+	}
 	return entry.Result, tx.Commit()
 }
 
@@ -106,12 +151,22 @@ func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uin
 	} else if err != nil {
 		return err
 	}
-	databaseID, err := gitCatalogResourceID(ctx, tx, scan.Service.Database)
-	if err != nil {
-		return err
-	}
-	if databaseID == 0 {
-		return service.ErrIngestionConflict
+	declaredDeps := scan.Service.EffectiveDependencies()
+	depIDs := make([]uint64, 0, len(declaredDeps))
+	seenDepIDs := make(map[uint64]struct{}, len(declaredDeps))
+	for _, ext := range declaredDeps {
+		depID, err := gitCatalogResourceID(ctx, tx, ext)
+		if err != nil {
+			return err
+		}
+		if depID == 0 {
+			return service.ErrIngestionConflict
+		}
+		if _, dup := seenDepIDs[depID]; dup {
+			return service.ErrIngestionConflict
+		}
+		seenDepIDs[depID] = struct{}{}
+		depIDs = append(depIDs, depID)
 	}
 	serviceID, err := gitCatalogResourceID(ctx, tx, gitServiceIdentity)
 	if err != nil {
@@ -120,15 +175,27 @@ func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uin
 	if state.resourceID != 0 && state.resourceID != serviceID {
 		return service.ErrIngestionConflict
 	}
-	if err := lockResourceRows(ctx, tx, serviceID, databaseID, state.dependencyID); err != nil {
+	lockIDs := make([]uint64, 0, 1+len(depIDs)+len(state.managedDeps)+1)
+	lockIDs = append(lockIDs, serviceID)
+	lockIDs = append(lockIDs, depIDs...)
+	lockIDs = append(lockIDs, state.dependencyID)
+	for oldDepID := range state.managedDeps {
+		lockIDs = append(lockIDs, oldDepID)
+	}
+	if err := lockResourceRows(ctx, tx, lockIDs...); err != nil {
 		return err
 	}
-	target, err := getResourceForUpdate(ctx, tx, databaseID)
-	if err != nil {
-		return err
-	}
-	if target.ResourceType != model.ResourceTypeDatabaseInstance || target.EnvironmentID != stagingID || target.IsArchived() || !slices.Contains(target.ExternalIdentifiers, scan.Service.Database) {
-		return service.ErrIngestionConflict
+	for i, depID := range depIDs {
+		if serviceID != 0 && depID == serviceID {
+			return service.ErrIngestionConflict
+		}
+		target, err := getResourceForUpdate(ctx, tx, depID)
+		if err != nil {
+			return err
+		}
+		if !isAllowedGitCatalogDependencyType(target.ResourceType) || target.EnvironmentID != stagingID || target.IsArchived() || !slices.Contains(target.ExternalIdentifiers, declaredDeps[i]) {
+			return service.ErrIngestionConflict
+		}
 	}
 	changes := make(map[uint64][]model.AuditChange)
 	if serviceID == 0 {
@@ -158,8 +225,9 @@ func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uin
 			return service.ErrIngestionConflict
 		}
 	}
+	oldSortedDeps := slices.Sorted(maps.Keys(state.managedDeps))
 	state.resourceID = serviceID
-	if err := syncGitCatalogRelation(ctx, tx, state, databaseID, changes); err != nil {
+	if err := syncGitCatalogRelations(ctx, tx, state, depIDs, changes); err != nil {
 		return err
 	}
 	for _, field := range []struct{ name, before, after string }{
@@ -170,10 +238,16 @@ func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uin
 			changes[serviceID] = append(changes[serviceID], model.AuditChange{Field: field.name, Operation: model.AuditChangeUpdate, Before: field.before, After: field.after})
 		}
 	}
-	if state.dependencyID != databaseID {
-		changes[serviceID] = append(changes[serviceID], model.AuditChange{Field: "gitCatalog.databaseResourceId", Operation: model.AuditChangeUpdate, Before: strconv.FormatUint(state.dependencyID, 10), After: strconv.FormatUint(databaseID, 10)})
+	primaryDepID := depIDs[0]
+	if state.dependencyID != primaryDepID {
+		changes[serviceID] = append(changes[serviceID], model.AuditChange{Field: "gitCatalog.databaseResourceId", Operation: model.AuditChangeUpdate, Before: strconv.FormatUint(state.dependencyID, 10), After: strconv.FormatUint(primaryDepID, 10)})
 	}
-	state.team, state.revision, state.dependencyID = scan.Service.DeclaredTeam, scan.Revision, databaseID
+	newSortedDeps := slices.Sorted(maps.Keys(state.managedDeps))
+	if (len(oldSortedDeps) > 1 || len(newSortedDeps) > 1) && !slices.Equal(oldSortedDeps, newSortedDeps) {
+		changes[serviceID] = append(changes[serviceID], model.AuditChange{Field: "gitCatalog.dependencyResourceIds", Operation: model.AuditChangeUpdate, Before: oldSortedDeps, After: newSortedDeps})
+	}
+	state.team, state.revision, state.dependencyID = scan.Service.DeclaredTeam, scan.Revision, primaryDepID
+	state.managedRelationID = state.managedDeps[primaryDepID]
 	return insertCollectorIngestionAudits(ctx, tx, principalID, changes)
 }
 
@@ -186,40 +260,52 @@ func gitCatalogResourceID(ctx context.Context, tx *sql.Tx, external model.Resour
 	return id, err
 }
 
-func syncGitCatalogRelation(ctx context.Context, tx *sql.Tx, state *gitCatalogState, target uint64, changes map[uint64][]model.AuditChange) error {
+func syncGitCatalogRelations(ctx context.Context, tx *sql.Tx, state *gitCatalogState, targets []uint64, changes map[uint64][]model.AuditChange) error {
 	relation := model.RelationTypeDependsOn
 	from := state.resourceID
-	if state.managedRelationID != 0 && state.dependencyID != target {
-		result, err := tx.ExecContext(ctx, `delete from resource_relations where id=? and from_resource_id=? and to_resource_id=? and relation_type=?`, state.managedRelationID, from, state.dependencyID, relation)
+	targetSet := make(map[uint64]struct{}, len(targets))
+	for _, target := range targets {
+		targetSet[target] = struct{}{}
+	}
+	oldDepIDs := slices.Sorted(maps.Keys(state.managedDeps))
+	for _, oldDep := range oldDepIDs {
+		if _, keep := targetSet[oldDep]; keep {
+			continue
+		}
+		if managedRelID := state.managedDeps[oldDep]; managedRelID != 0 {
+			result, err := tx.ExecContext(ctx, `delete from resource_relations where id=? and from_resource_id=? and to_resource_id=? and relation_type=?`, managedRelID, from, oldDep, relation)
+			if err != nil {
+				return err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 0 {
+				addRelationAuditChanges(changes, from, oldDep, relation, model.AuditChangeRemove)
+			}
+		}
+		delete(state.managedDeps, oldDep)
+	}
+	for _, target := range targets {
+		var existing uint64
+		err := tx.QueryRowContext(ctx, `select id from resource_relations where from_resource_id=? and to_resource_id=? and relation_type=?`, from, target, relation).Scan(&existing)
+		if err == nil {
+			if existing != state.managedDeps[target] {
+				state.managedDeps[target] = 0
+			}
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		edge, err := insertRelation(ctx, tx, model.RelationCreateInput{FromResourceID: from, ToResourceID: target, RelationType: relation})
 		if err != nil {
 			return err
 		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if affected != 0 {
-			addRelationAuditChanges(changes, from, state.dependencyID, relation, model.AuditChangeRemove)
-		}
-		state.managedRelationID = 0
+		state.managedDeps[target] = edge.ID
+		addRelationAuditChanges(changes, from, target, relation, model.AuditChangeAdd)
 	}
-	var existing uint64
-	err := tx.QueryRowContext(ctx, `select id from resource_relations where from_resource_id=? and to_resource_id=? and relation_type=?`, from, target, relation).Scan(&existing)
-	if err == nil {
-		if existing != state.managedRelationID {
-			state.managedRelationID = 0
-		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	edge, err := insertRelation(ctx, tx, model.RelationCreateInput{FromResourceID: from, ToResourceID: target, RelationType: relation})
-	if err != nil {
-		return err
-	}
-	state.managedRelationID = edge.ID
-	addRelationAuditChanges(changes, from, target, relation, model.AuditChangeAdd)
 	return nil
 }
 
@@ -236,6 +322,21 @@ func (r *ResourceRepository) getGitServiceCatalog(ctx context.Context, resourceI
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	rows, err := r.db.QueryContext(ctx, `select dependency_resource_id from git_service_catalog_dependencies where resource_id=? order by dependency_resource_id`, resourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var depID uint64
+		if err := rows.Scan(&depID); err != nil {
+			return nil, err
+		}
+		view.DependencyResourceIDs = append(view.DependencyResourceIDs, depID)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return &view, nil

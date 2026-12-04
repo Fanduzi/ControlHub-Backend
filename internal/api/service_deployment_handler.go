@@ -14,8 +14,16 @@ import (
 
 func handleRecordDeployment(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := actorUserIDFromContext(r.Context())
-		if !ok {
+		var actor service.DeploymentActor
+		if machine, ok := machinePrincipalFromContext(r.Context()); ok {
+			if machine.PersonalOwnerID != 0 {
+				writeJSONError(w, http.StatusForbidden, "machine_scope_denied", "machine credential scope is not permitted")
+				return
+			}
+			actor.MachinePrincipalID = machine.ID
+		} else if userID, ok := actorUserIDFromContext(r.Context()); ok {
+			actor.UserID = userID
+		} else {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "missing authenticated deployment actor")
 			return
 		}

@@ -216,7 +216,42 @@ func TestGitServiceCatalogSync(t *testing.T) {
 	if count := catalogCount(t, db, `select count(*) from resources where resource_type='service' and name='controlhub-backend-staging'`); count != 1 {
 		t.Fatalf("service resource count = %d", count)
 	}
-	t.Logf("service %d retained owner %d and manual edge %d through replay, two changes, failed/incomplete scans, three omissions and rediscovery", serviceID, manualOwner, manualEdge)
+
+	// M12 multi-dependency sync: declare multiple dependencies (PostgreSQL + Redis/MySQL),
+	// retract only collector-managed edges when dropped, and preserve manual edges.
+	multiScan := model.GitServiceScan{
+		ScanID:   "multi-dep-1",
+		Revision: strings.Repeat("1", 40),
+		Result:   model.CollectorScanResultComplete,
+		Service: &model.GitServiceDeclaration{
+			DeclaredTeam: "Backend team",
+			Dependencies: []model.ResourceExternalIdentifier{nextExternal, initialExternal, manualExternal},
+		},
+	}
+	send(multiScan, model.CollectorScanResultComplete)
+	multiView := read().GitServiceCatalog
+	if len(multiView.DependencyResourceIDs) != 3 || !slices.Contains(multiView.DependencyResourceIDs, initialDB) || !slices.Contains(multiView.DependencyResourceIDs, manualDB) || !slices.Contains(multiView.DependencyResourceIDs, nextDB) {
+		t.Fatalf("multi-dependency view = %+v", multiView)
+	}
+	if edge(initialDB) == 0 || edge(manualDB) != manualEdge || edge(nextDB) == 0 {
+		t.Fatal("multi-dependency sync did not create missing edges while preserving manual edge")
+	}
+	// Dropping initialDB and manualDB from manifest retracts collector-managed initialDB edge
+	// but preserves pre-existing manualDB edge.
+	shrinkScan := model.GitServiceScan{
+		ScanID:   "multi-dep-shrink",
+		Revision: strings.Repeat("2", 40),
+		Result:   model.CollectorScanResultComplete,
+		Service: &model.GitServiceDeclaration{
+			DeclaredTeam: "Backend team",
+			Dependencies: []model.ResourceExternalIdentifier{nextExternal},
+		},
+	}
+	send(shrinkScan, model.CollectorScanResultComplete)
+	if edge(initialDB) != 0 || edge(manualDB) != manualEdge || edge(nextDB) == 0 {
+		t.Fatal("shrinking dependencies must retract only collector-managed edges and preserve manual edges")
+	}
+	t.Logf("service %d retained owner %d and manual edge %d through replay, two changes, failed/incomplete scans, three omissions, rediscovery, and multi-dependency reconciliation", serviceID, manualOwner, manualEdge)
 }
 
 func catalogAuditChanges(t *testing.T, db *sql.DB, principalID, resourceID uint64) map[string]model.AuditChange {

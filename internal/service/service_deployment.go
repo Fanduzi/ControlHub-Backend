@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -27,8 +28,20 @@ const (
 
 var dependencyFreshness = [...]string{"current", "unknown", "stale"}
 
+// DeploymentActor identifies the authenticated human administrator or
+// administrator-issued release machine principal that recorded a receipt.
+// Exactly one field must be non-zero.
+type DeploymentActor struct {
+	UserID             uint64
+	MachinePrincipalID uint64
+}
+
+func (a DeploymentActor) Valid() bool {
+	return (a.UserID != 0) != (a.MachinePrincipalID != 0)
+}
+
 type DeploymentRepository interface {
-	RecordDeployment(context.Context, uint64, model.DeploymentReceipt, time.Time) (model.DeploymentReceipt, error)
+	RecordDeployment(context.Context, DeploymentActor, model.DeploymentReceipt, time.Time) (model.DeploymentReceipt, error)
 	IsDeploymentEnvironment(context.Context, uint64) (bool, error)
 	DeploymentServiceEvidence(context.Context, []uint64) (map[uint64]model.DeploymentServiceEvidence, error)
 	ListDeployments(context.Context, uint64, []uint64, time.Time, time.Time, int) ([]model.DeploymentReceipt, error)
@@ -59,8 +72,8 @@ func (s *DeploymentService) WithCaptureKey(key []byte) *DeploymentService {
 	return s
 }
 
-func (s *DeploymentService) Record(ctx context.Context, actor uint64, receipt model.DeploymentReceipt) (model.DeploymentReceipt, error) {
-	if actor == 0 {
+func (s *DeploymentService) Record(ctx context.Context, actor DeploymentActor, receipt model.DeploymentReceipt) (model.DeploymentReceipt, error) {
+	if !actor.Valid() {
 		return model.DeploymentReceipt{}, ErrValidationFailed
 	}
 	now := s.clock.Now().UTC()
@@ -260,7 +273,7 @@ func (s *DeploymentService) investigateService(ctx context.Context, serviceID ui
 		freshness := dependencyUnknown
 		for _, edge := range graph.Edges {
 			if edge.FromResourceID == serviceID && edge.ToResourceID == node.ID {
-				freshness = dependencyAge(edge, nil, from, now)
+				freshness = dependencyAge(edge, evidence[serviceID].Catalog, from, now)
 			}
 		}
 		out.Dependencies = append(out.Dependencies, model.InvestigationDependency{
@@ -291,7 +304,7 @@ func dependencyAge(edge model.TopologyEdge, catalog *model.GitServiceCatalog, fr
 	if stamp.After(at) {
 		return dependencyUnknown
 	}
-	if catalog != nil && catalog.DatabaseResourceID == edge.ToResourceID {
+	if catalog != nil && (catalog.DatabaseResourceID == edge.ToResourceID || slices.Contains(catalog.DependencyResourceIDs, edge.ToResourceID)) {
 		if catalog.LastSuccessAt.After(at) || catalog.LastAttemptAt.After(at) || (catalog.MissingSince != nil && catalog.MissingSince.After(at)) {
 			return dependencyUnknown
 		}

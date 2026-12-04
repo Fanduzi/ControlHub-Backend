@@ -54,6 +54,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/admin/ingestions/preview", "POST", "inventory:ingest"},
 		{"/admin/ingestions/confirm", "POST", "inventory:ingest"},
 		{"/admin/service-catalog/git-scans", "POST", "inventory:catalog-sync"},
+		{"/admin/service-deployments", "POST", "deployments:write"},
 		{"/resources/{id}/health-observations", "POST", "health:write"},
 	}
 	for _, route := range routes {

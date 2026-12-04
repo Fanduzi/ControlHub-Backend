@@ -77,4 +77,16 @@ func TestGitCatalogUsesCommittedDeclaration(t *testing.T) {
 	if got := read("not-a-commit"); got.Result != model.CollectorScanResultFailed || got.Revision != "" {
 		t.Fatalf("failed Git lookup was not classified: %+v", got)
 	}
+	t.Run("multi-dependency manifest parsing and validation", func(t *testing.T) {
+		decl, ok := parseServiceDeclaration([]byte(`{"service":{"declaredTeam":"Platform","dependencies":[{"system":"catalog-dev","value":"pg"},{"system":"catalog-dev","value":"redis"}]}}`))
+		if !ok || decl == nil || len(decl.EffectiveDependencies()) != 2 {
+			t.Fatalf("multi-dependency manifest failed to parse: ok=%t decl=%+v", ok, decl)
+		}
+		if _, ok := parseServiceDeclaration([]byte(`{"service":{"declaredTeam":"Platform","dependencies":[{"system":"catalog-dev","value":"dup"},{"system":"catalog-dev","value":"dup"}]}}`)); ok {
+			t.Fatal("duplicate dependency manifest must be rejected")
+		}
+		if _, ok := parseServiceDeclaration([]byte(`{"service":{"declaredTeam":"Platform"}}`)); ok {
+			t.Fatal("manifest without dependencies must be rejected")
+		}
+	})
 }

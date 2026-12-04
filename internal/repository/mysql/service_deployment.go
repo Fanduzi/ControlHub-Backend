@@ -3,7 +3,9 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -23,7 +25,10 @@ func (r *DeploymentRepository) IsDeploymentEnvironment(ctx context.Context, id u
 	return allowed, err
 }
 
-func (r *DeploymentRepository) RecordDeployment(ctx context.Context, actor uint64, receipt model.DeploymentReceipt, recordedAt time.Time) (model.DeploymentReceipt, error) {
+func (r *DeploymentRepository) RecordDeployment(ctx context.Context, actor service.DeploymentActor, receipt model.DeploymentReceipt, recordedAt time.Time) (model.DeploymentReceipt, error) {
+	if !actor.Valid() {
+		return model.DeploymentReceipt{}, service.ErrValidationFailed
+	}
 	// A concurrent insert may commit between the initial replay check and the insert.
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -58,26 +63,51 @@ func (r *DeploymentRepository) RecordDeployment(ctx context.Context, actor uint6
 	if err != nil {
 		return model.DeploymentReceipt{}, err
 	}
-	_, err = tx.ExecContext(ctx, `insert into service_deployments (`+deploymentColumns+`,actor_user_id,recorded_at) values (?,?,?,?,?,?,?)`,
-		receipt.EventID, serviceID, receipt.EnvironmentID, receipt.DeployedAt, receipt.SourceURL, actor, recordedAt)
+	var actorUser, actorMachine any
+	if actor.UserID != 0 {
+		actorUser = actor.UserID
+	} else {
+		actorMachine = actor.MachinePrincipalID
+	}
+	_, err = tx.ExecContext(ctx, `insert into service_deployments (`+deploymentColumns+`,actor_user_id,actor_machine_principal_id,recorded_at) values (?,?,?,?,?,?,?,?)`,
+		receipt.EventID, serviceID, receipt.EnvironmentID, receipt.DeployedAt, receipt.SourceURL, actorUser, actorMachine, recordedAt)
 	if isDuplicateKey(err) {
 		return replay()
 	}
 	if err != nil {
 		return model.DeploymentReceipt{}, err
 	}
-	if err = insertInventoryAuditTx(ctx, tx, actor, serviceID, "service.deployment.completed", []model.AuditChange{
+	changes := []model.AuditChange{
 		{Field: "deployment.eventId", Operation: model.AuditChangeAdd, After: receipt.EventID},
 		{Field: "deployment.environmentId", Operation: model.AuditChangeAdd, After: receipt.EnvironmentID},
 		{Field: "deployment.deployedAt", Operation: model.AuditChangeAdd, After: receipt.DeployedAt},
 		{Field: "deployment.sourceUrl", Operation: model.AuditChangeAdd, After: receipt.SourceURL},
-	}); err != nil {
+	}
+	if actor.UserID != 0 {
+		err = insertInventoryAuditTx(ctx, tx, actor.UserID, serviceID, "service.deployment.completed", changes)
+	} else {
+		err = insertMachineInventoryAuditTx(ctx, tx, actor.MachinePrincipalID, serviceID, "service.deployment.completed", changes)
+	}
+	if err != nil {
 		return model.DeploymentReceipt{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return model.DeploymentReceipt{}, err
 	}
 	return receipt, nil
+}
+
+func insertMachineInventoryAuditTx(ctx context.Context, tx *sql.Tx, machinePrincipalID, targetResourceID uint64, eventType string, changes []model.AuditChange) error {
+	changesJSON, err := json.Marshal(changes)
+	if err != nil {
+		return fmt.Errorf("marshal inventory audit changes: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `insert into audit_events
+		(actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result, changes)
+		values (NULL, ?, ?, ?, 'success', ?)`, machinePrincipalID, targetResourceID, eventType, changesJSON); err != nil {
+		return fmt.Errorf("insert inventory audit event: %w", err)
+	}
+	return nil
 }
 
 func scanDeployment(row interface{ Scan(...any) error }) (model.DeploymentReceipt, error) {
@@ -157,5 +187,26 @@ func (r *DeploymentRepository) DeploymentServiceEvidence(ctx context.Context, id
 		}
 		evidence[id] = item
 	}
-	return evidence, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	depRows, err := r.db.QueryContext(ctx, `select resource_id, dependency_resource_id
+		from git_service_catalog_dependencies
+		where resource_id in (`+buildInClause(len(ids))+`)
+		order by resource_id, dependency_resource_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer depRows.Close()
+	for depRows.Next() {
+		var serviceID, depID uint64
+		if err := depRows.Scan(&serviceID, &depID); err != nil {
+			return nil, err
+		}
+		if item, ok := evidence[serviceID]; ok && item.Catalog != nil {
+			item.Catalog.DependencyResourceIDs = append(item.Catalog.DependencyResourceIDs, depID)
+			evidence[serviceID] = item
+		}
+	}
+	return evidence, depRows.Err()
 }
