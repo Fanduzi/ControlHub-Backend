@@ -282,8 +282,9 @@ func (s *DeploymentService) investigateService(ctx context.Context, serviceID ui
 		})
 	}
 	if out.Selected != nil {
-		latency := s.metrics.read(ctx, *out.Selected, now)
+		latency, errorRate := s.metrics.readAll(ctx, *out.Selected, now)
 		out.Latency = &latency
+		out.ErrorRate = &errorRate
 	}
 	if len(s.captureKey) > 0 && out.Selected != nil {
 		digest, err := captureDigest(out)

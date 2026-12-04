@@ -9322,6 +9322,7 @@ components:
         topologyTruncated: {type: boolean}
         deploymentTruncated: {type: boolean}
         latency: {$ref: '#/components/schemas/InvestigationLatency'}
+        errorRate: {$ref: '#/components/schemas/InvestigationErrorRate'}
         captureToken:
           type: string
           description: Signed binding between this exact response and a later save.
@@ -9407,6 +9408,37 @@ components:
             properties:
               at: {type: string, format: date-time}
               seconds: {type: number, minimum: 0}
+    InvestigationErrorRate:
+      type: object
+      additionalProperties: false
+      description: >-
+        One bounded 5xx error-rate ratio (0..1) rollup read from the operator-configured Prometheus
+        for the selected receipt.
+      required: [state, source, metric, start, end, stepSeconds, hasGaps, points]
+      properties:
+        state: {type: string, enum: [available, no_data, source_unavailable, disabled]}
+        source: {type: string}
+        metric: {type: string}
+        start: {type: string, format: date-time}
+        end: {type: string, format: date-time}
+        sampledAt:
+          type: string
+          format: date-time
+          nullable: true
+        stepSeconds: {type: integer, minimum: 1}
+        hasGaps:
+          type: boolean
+          description: For an available series, true when an evaluation step through the earlier of sampledAt and end lacks a valid value.
+        points:
+          type: array
+          maxItems: 121
+          items:
+            type: object
+            additionalProperties: false
+            required: [at, ratio]
+            properties:
+              at: {type: string, format: date-time}
+              ratio: {type: number, minimum: 0, maximum: 1}
     PGLockEvidence:
       type: object
       additionalProperties: false

@@ -314,4 +314,19 @@ func TestLoadCarriesTheInvestigationMetricName(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Fatal("an unplain metric name must be refused")
 	}
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC", "prometheus_http_request_duration_seconds_bucket")
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC", "prometheus_http_requests_total")
+	cfg, err = Load()
+	if err != nil || cfg.InvestigationMetricsErrorMetric != "prometheus_http_requests_total" {
+		t.Fatalf("error metric = %q err = %v", cfg.InvestigationMetricsErrorMetric, err)
+	}
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC", "bad metric")
+	if _, err := Load(); err == nil {
+		t.Fatal("an unplain error metric name must be refused")
+	}
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL", "")
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC", "prometheus_http_requests_total")
+	if _, err := Load(); err == nil {
+		t.Fatal("an error metric without Prometheus URL must be refused")
+	}
 }

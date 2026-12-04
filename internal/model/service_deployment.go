@@ -76,6 +76,7 @@ type ServiceInvestigation struct {
 	TopologyTruncated   bool                      `json:"topologyTruncated"`
 	DeploymentTruncated bool                      `json:"deploymentTruncated"`
 	Latency             *InvestigationLatency     `json:"latency,omitempty"`
+	ErrorRate           *InvestigationErrorRate   `json:"errorRate,omitempty"`
 	// CaptureToken binds a save to exactly the evidence this response returned.
 	CaptureToken string `json:"captureToken,omitempty"`
 }
@@ -96,6 +97,25 @@ type InvestigationLatency struct {
 type InvestigationLatencyPoint struct {
 	At      time.Time `json:"at"`
 	Seconds float64   `json:"seconds"`
+}
+
+// InvestigationErrorRate is the bounded 5xx error-rate evidence (0..1 ratio)
+// captured for a receipt from the operator-configured Prometheus.
+type InvestigationErrorRate struct {
+	State       string                        `json:"state"`
+	Source      string                        `json:"source"`
+	Metric      string                        `json:"metric"`
+	Start       time.Time                     `json:"start"`
+	End         time.Time                     `json:"end"`
+	SampledAt   *time.Time                    `json:"sampledAt,omitempty"`
+	StepSeconds int                           `json:"stepSeconds"`
+	HasGaps     bool                          `json:"hasGaps"`
+	Points      []InvestigationErrorRatePoint `json:"points"`
+}
+
+type InvestigationErrorRatePoint struct {
+	At    time.Time `json:"at"`
+	Ratio float64   `json:"ratio"`
 }
 
 type InvestigationService struct {

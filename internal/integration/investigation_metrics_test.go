@@ -62,7 +62,12 @@ func TestInvestigationLatencyFromLivePrometheus(t *testing.T) {
 	defer cancel()
 	driveTraffic(ctx, t, prometheusURL, 35*time.Second)
 
-	cfg := config.Config{JWTSecret: authzIntegrationSecret, DeploymentInvestigation: true, InvestigationMetricsMetric: "prometheus_http_request_duration_seconds_bucket"}
+	cfg := config.Config{
+		JWTSecret:                       authzIntegrationSecret,
+		DeploymentInvestigation:         true,
+		InvestigationMetricsMetric:      "prometheus_http_request_duration_seconds_bucket",
+		InvestigationMetricsErrorMetric: "prometheus_http_requests_total",
+	}
 	parsed, err := url.Parse(prometheusURL)
 	if err != nil {
 		t.Fatal(err)
@@ -133,9 +138,30 @@ func TestInvestigationLatencyFromLivePrometheus(t *testing.T) {
 	if before == 0 || after == 0 {
 		t.Fatalf("expected real samples on both sides of the deployment, before=%d after=%d of %d", before, after, len(latency.Points))
 	}
+	errorRate := result.ErrorRate
+	if errorRate == nil || errorRate.State != "available" || errorRate.SampledAt == nil || errorRate.Metric != "prometheus_http_requests_total" || len(errorRate.Points) == 0 {
+		t.Fatalf("expected live error-rate samples alongside latency, got %+v", errorRate)
+	}
+	var errBefore, errAfter int
+	for _, point := range errorRate.Points {
+		if point.At.Before(errorRate.Start) || point.At.After(time.Now().UTC()) || point.Ratio < 0 || point.Ratio > 1 {
+			t.Fatalf("invalid error-rate point: %+v", point)
+		}
+		if point.At.Before(deploySecond) {
+			errBefore++
+		} else {
+			errAfter++
+		}
+	}
+	if errBefore == 0 || errAfter == 0 {
+		t.Fatalf("expected error-rate samples on both sides of deployment, before=%d after=%d", errBefore, errAfter)
+	}
 	other := read(unscraped, "m11-metrics-2")
 	if other.Latency == nil || other.Latency.State != "no_data" || len(other.Latency.Points) != 0 {
 		t.Fatalf("a service Prometheus never scraped must report no data, got %+v", other.Latency)
+	}
+	if other.ErrorRate == nil || other.ErrorRate.State != "no_data" || len(other.ErrorRate.Points) != 0 {
+		t.Fatalf("an unscraped service must report no_data for error rate, got %+v", other.ErrorRate)
 	}
 }
 
