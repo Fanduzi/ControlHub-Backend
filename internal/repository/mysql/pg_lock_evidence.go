@@ -18,6 +18,25 @@ func (r *QueryExecutionRepository) OwnPGLockEvidence(ctx context.Context, owner,
 	return scanPGLockEvidence(r.db.QueryRowContext(ctx, ownedPGLockEvidence+` AND e.id=?`, owner, owner, executionID))
 }
 
+// OwnExecutionSummary returns non-sensitive execution metadata for an execution
+// owned directly by the user or by one of their personal machine principals.
+func (r *QueryExecutionRepository) OwnExecutionSummary(ctx context.Context, owner, executionID uint64) (model.InvestigationExecutionSummary, error) {
+	var summary model.InvestigationExecutionSummary
+	err := r.db.QueryRowContext(ctx, `SELECT e.target_resource_id, COALESCE(r.display_name, ''), e.engine, e.status, e.row_count, e.created_at
+		FROM query_executions e
+		LEFT JOIN machine_principals p ON p.id = e.actor_machine_principal_id
+		LEFT JOIN resources r ON r.id = e.target_resource_id
+		WHERE e.id = ?
+		  AND ((e.actor_user_id = ? AND e.actor_machine_principal_id IS NULL)
+		    OR (e.actor_user_id IS NULL AND p.owner_user_id = ?))`, executionID, owner, owner).
+		Scan(&summary.TargetID, &summary.TargetName, &summary.Engine, &summary.Status, &summary.RowCount, &summary.RecordedAt)
+	if err != nil {
+		return model.InvestigationExecutionSummary{}, err
+	}
+	summary.RecordedAt = summary.RecordedAt.UTC()
+	return summary, nil
+}
+
 // History reads the samples for its bounded page in one owner-scoped query.
 func (r *QueryExecutionRepository) OwnPGLockEvidencePage(ctx context.Context, owner, target uint64, ids []uint64) (map[string]*model.PGLockEvidence, error) {
 	if len(ids) == 0 {

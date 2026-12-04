@@ -149,5 +149,45 @@ func TestInvestigationMetricsBoundsTheEvidenceItAdmits(t *testing.T) {
 		if got := missing.read(context.Background(), receipt, now); got.State != "disabled" || len(got.Points) != 0 {
 			t.Fatalf("state = %s", got.State)
 		}
+		if got := missing.readErrorRate(context.Background(), receipt, now); got.State != "disabled" || len(got.Points) != 0 {
+			t.Fatalf("error rate state = %s", got.State)
+		}
+	})
+	t.Run("error rate rollup bounds ratios and stays disabled when unset", func(t *testing.T) {
+		var queries []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query().Get("query")
+			queries = append(queries, q)
+			if strings.Contains(q, `code=~"5.."`) {
+				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"0"],[%d,"0.125"],[%d,"1.5"],[%d,"-0.1"]]}]}}`,
+					anchor-900, anchor-885, anchor-870, anchor-855)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[%d,"0.05"]]}]}}`, anchor-900)
+		}))
+		defer server.Close()
+		endpoint, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Unset error metric makes zero error-rate queries and reports disabled.
+		latOnly, errDisabled := NewInvestigationMetrics(*endpoint, "", "http_request_duration_seconds_bucket").readAll(t.Context(), receipt, now)
+		if latOnly.State != "available" || errDisabled.State != "disabled" || len(queries) != 1 {
+			t.Fatalf("unset error metric: lat=%s err=%s queries=%d", latOnly.State, errDisabled.State, len(queries))
+		}
+		// Configured error metric queries bounded 5xx ratio and filters out-of-range ratios.
+		queries = nil
+		lat, errRate := NewInvestigationMetrics(*endpoint, "", "http_request_duration_seconds_bucket").
+			WithErrorMetric("http_requests_total").
+			readAll(t.Context(), receipt, now)
+		if lat.State != "available" || errRate.State != "available" || len(errRate.Points) != 2 {
+			t.Fatalf("dual signal: lat=%s err=%+v", lat.State, errRate)
+		}
+		if errRate.Points[0].Ratio != 0 || errRate.Points[1].Ratio != 0.125 || errRate.Metric != "http_requests_total" {
+			t.Fatalf("unexpected error-rate points: %+v", errRate)
+		}
+		if len(queries) != 2 || !strings.Contains(queries[1], `controlhub_service_id="101",controlhub_environment_id="2",code=~"5.."`) {
+			t.Fatalf("error-rate PromQL must bind service, environment, and 5xx code: %v", queries)
+		}
 	})
 }

@@ -216,7 +216,42 @@ func TestGitServiceCatalogSync(t *testing.T) {
 	if count := catalogCount(t, db, `select count(*) from resources where resource_type='service' and name='controlhub-backend-staging'`); count != 1 {
 		t.Fatalf("service resource count = %d", count)
 	}
-	t.Logf("service %d retained owner %d and manual edge %d through replay, two changes, failed/incomplete scans, three omissions and rediscovery", serviceID, manualOwner, manualEdge)
+
+	// M12 multi-dependency sync: declare multiple dependencies (PostgreSQL + Redis/MySQL),
+	// retract only collector-managed edges when dropped, and preserve manual edges.
+	multiScan := model.GitServiceScan{
+		ScanID:   "multi-dep-1",
+		Revision: strings.Repeat("1", 40),
+		Result:   model.CollectorScanResultComplete,
+		Service: &model.GitServiceDeclaration{
+			DeclaredTeam: "Backend team",
+			Dependencies: []model.ResourceExternalIdentifier{nextExternal, initialExternal, manualExternal},
+		},
+	}
+	send(multiScan, model.CollectorScanResultComplete)
+	multiView := read().GitServiceCatalog
+	if len(multiView.DependencyResourceIDs) != 3 || !slices.Contains(multiView.DependencyResourceIDs, initialDB) || !slices.Contains(multiView.DependencyResourceIDs, manualDB) || !slices.Contains(multiView.DependencyResourceIDs, nextDB) {
+		t.Fatalf("multi-dependency view = %+v", multiView)
+	}
+	if edge(initialDB) == 0 || edge(manualDB) != manualEdge || edge(nextDB) == 0 {
+		t.Fatal("multi-dependency sync did not create missing edges while preserving manual edge")
+	}
+	// Dropping initialDB and manualDB from manifest retracts collector-managed initialDB edge
+	// but preserves pre-existing manualDB edge.
+	shrinkScan := model.GitServiceScan{
+		ScanID:   "multi-dep-shrink",
+		Revision: strings.Repeat("2", 40),
+		Result:   model.CollectorScanResultComplete,
+		Service: &model.GitServiceDeclaration{
+			DeclaredTeam: "Backend team",
+			Dependencies: []model.ResourceExternalIdentifier{nextExternal},
+		},
+	}
+	send(shrinkScan, model.CollectorScanResultComplete)
+	if edge(initialDB) != 0 || edge(manualDB) != manualEdge || edge(nextDB) == 0 {
+		t.Fatal("shrinking dependencies must retract only collector-managed edges and preserve manual edges")
+	}
+	t.Logf("service %d retained owner %d and manual edge %d through replay, two changes, failed/incomplete scans, three omissions, rediscovery, and multi-dependency reconciliation", serviceID, manualOwner, manualEdge)
 }
 
 func catalogAuditChanges(t *testing.T, db *sql.DB, principalID, resourceID uint64) map[string]model.AuditChange {
@@ -354,5 +389,107 @@ func TestGitServiceCatalogAuditFailureRollsBack(t *testing.T) {
 	}
 	if ledger := catalogCount(t, db, `select count(*) from collector_scan_ledger where machine_principal_id=? and collector_scan_id=?`, issue.Principal.ID, "git-catalog:rejected"); ledger != 0 {
 		t.Fatal("failed audit left a committed ledger entry")
+	}
+}
+
+func TestGitServiceCatalogMultiDependencyRejections(t *testing.T) {
+	adminDB := setupTestDB(t)
+	dbName := uniqueImportDBName("git_catalog_multi_reject")
+	createDatabase(t, adminDB, dbName)
+	t.Cleanup(func() { dropDatabase(t, adminDB, dbName) })
+	db := openNamedTestDB(t, dbName)
+	applyMigrations(t, db)
+	adminID := insertAuthzTestUser(t, db, "catalog-reject@example.invalid", "admin")
+	issue, err := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).Create(t.Context(),
+		service.AuthenticatedUser{ID: adminID, Role: "admin"},
+		model.MachinePrincipalCreateRequest{Name: "catalog-reject", Scopes: []model.MachineScope{model.MachineScopeCatalogSync}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagingID := catalogCount(t, db, `select id from environments where slug='staging'`)
+	devID := catalogCount(t, db, `select id from environments where slug='dev'`)
+	ownerID := catalogCount(t, db, `select id from owners where name='DBA Team'`)
+	repo := mysql.NewResourceRepository(db)
+
+	validExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "valid-db"}
+	aliasExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "valid-db-alias"}
+	if _, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "neg-valid-db",
+		EnvironmentID: stagingID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{validExt, aliasExt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	archivedExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "archived-db"}
+	archivedRes, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "neg-archived-db",
+		EnvironmentID: stagingID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{archivedExt},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `update resources set archived_at=UTC_TIMESTAMP(6) where id=?`, archivedRes.ID)
+
+	wrongEnvExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "dev-db"}
+	if _, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "neg-dev-db",
+		EnvironmentID: devID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{wrongEnvExt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hostExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "staging-host"}
+	if _, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeHost, ResourceSubtype: "vm", Name: "neg-staging-host",
+		EnvironmentID: stagingID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{hostExt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First create the service so we can also test self-dependency & negative updates.
+	seedScan := model.GitServiceScan{
+		ScanID: "seed-valid", Revision: strings.Repeat("a", 40), Result: model.CollectorScanResultComplete,
+		Service: &model.GitServiceDeclaration{DeclaredTeam: "Platform", Dependencies: []model.ResourceExternalIdentifier{validExt}},
+	}
+	if res, err := repo.SyncGitServiceCatalog(t.Context(), issue.Principal.ID, seedScan); err != nil || res != model.CollectorScanResultComplete {
+		t.Fatalf("seed scan = %s, err=%v", res, err)
+	}
+
+	selfExt := model.ResourceExternalIdentifier{System: "controlhub-git", Value: model.GitServiceCatalogIdentity}
+	cases := []struct {
+		name string
+		deps []model.ResourceExternalIdentifier
+	}{
+		{"archived", []model.ResourceExternalIdentifier{validExt, archivedExt}},
+		{"wrong-env", []model.ResourceExternalIdentifier{validExt, wrongEnvExt}},
+		{"disallowed-host", []model.ResourceExternalIdentifier{validExt, hostExt}},
+		{"self-dependency", []model.ResourceExternalIdentifier{validExt, selfExt}},
+		{"aliased-same-resource", []model.ResourceExternalIdentifier{validExt, aliasExt}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scan := model.GitServiceScan{
+				ScanID: fmt.Sprintf("neg-%d-%s", i, tc.name), Revision: strings.Repeat("b", 40),
+				Result:  model.CollectorScanResultComplete,
+				Service: &model.GitServiceDeclaration{DeclaredTeam: "Platform", Dependencies: tc.deps},
+			}
+			got, err := repo.SyncGitServiceCatalog(t.Context(), issue.Principal.ID, scan)
+			if err != nil {
+				t.Fatalf("unexpected repo error: %v", err)
+			}
+			if got != model.CollectorScanResultIncomplete {
+				t.Fatalf("scan %s returned %s, want incomplete", tc.name, got)
+			}
+		})
+	}
+	// >16 dependencies is rejected at model validation before reaching the repo.
+	tooMany := make([]model.ResourceExternalIdentifier, model.MaxGitServiceCatalogDependencies+1)
+	for i := range tooMany {
+		tooMany[i] = model.ResourceExternalIdentifier{System: "m12-neg", Value: fmt.Sprintf("dep-%d", i)}
+	}
+	if err := (model.GitServiceDeclaration{DeclaredTeam: "Platform", Dependencies: tooMany}).Validate(); err == nil {
+		t.Fatal("more than 16 dependencies must fail validation")
 	}
 }

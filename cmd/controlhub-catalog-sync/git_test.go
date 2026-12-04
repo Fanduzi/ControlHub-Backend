@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,4 +78,26 @@ func TestGitCatalogUsesCommittedDeclaration(t *testing.T) {
 	if got := read("not-a-commit"); got.Result != model.CollectorScanResultFailed || got.Revision != "" {
 		t.Fatalf("failed Git lookup was not classified: %+v", got)
 	}
+	t.Run("multi-dependency manifest parsing and validation", func(t *testing.T) {
+		decl, ok := parseServiceDeclaration([]byte(`{"service":{"declaredTeam":"Platform","dependencies":[{"system":"catalog-dev","value":"pg"},{"system":"catalog-dev","value":"redis"}]}}`))
+		if !ok || decl == nil || len(decl.EffectiveDependencies()) != 2 {
+			t.Fatalf("multi-dependency manifest failed to parse: ok=%t decl=%+v", ok, decl)
+		}
+		raw, err := json.Marshal(decl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"database"`) {
+			t.Fatalf("dependencies-only declaration must omit empty database object: %s", raw)
+		}
+		if _, ok := parseServiceDeclaration([]byte(`{"service":{"declaredTeam":"Platform","dependencies":[]}}`)); ok {
+			t.Fatal("explicit empty dependencies array must be rejected")
+		}
+		if _, ok := parseServiceDeclaration([]byte(`{"service":{"declaredTeam":"Platform","dependencies":[{"system":"catalog-dev","value":"dup"},{"system":"catalog-dev","value":"dup"}]}}`)); ok {
+			t.Fatal("duplicate dependency manifest must be rejected")
+		}
+		if _, ok := parseServiceDeclaration([]byte(`{"service":{"declaredTeam":"Platform"}}`)); ok {
+			t.Fatal("manifest without dependencies must be rejected")
+		}
+	})
 }

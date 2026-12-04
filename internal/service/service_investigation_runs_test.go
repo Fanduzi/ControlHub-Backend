@@ -41,10 +41,71 @@ func (f *fakeRunRepo) GetInvestigationRun(_ context.Context, owner, id uint64) (
 	}
 	for _, run := range f.runs {
 		if run.ID == id {
+			run.OwnedByCaller = true
 			return run, nil
 		}
 	}
 	return model.SavedInvestigationRun{}, sql.ErrNoRows
+}
+
+func (f *fakeRunRepo) ListVisibleInvestigationRuns(_ context.Context, caller uint64, scope string, _ int) ([]model.SavedInvestigationRun, error) {
+	var out []model.SavedInvestigationRun
+	for i := len(f.runs) - 1; i >= 0; i-- {
+		run := f.runs[i]
+		owned := f.owners[run.ID] == caller
+		switch scope {
+		case model.InvestigationScopePersonal:
+			if !owned {
+				continue
+			}
+		case model.InvestigationScopeShared:
+			if run.Visibility != model.InvestigationVisibilityShared {
+				continue
+			}
+		default:
+			if !owned && run.Visibility != model.InvestigationVisibilityShared {
+				continue
+			}
+		}
+		run.OwnedByCaller = owned
+		out = append(out, run)
+	}
+	return out, nil
+}
+
+func (f *fakeRunRepo) GetVisibleInvestigationRun(_ context.Context, caller, id uint64) (model.SavedInvestigationRun, error) {
+	if f.getErr != nil {
+		return model.SavedInvestigationRun{}, f.getErr
+	}
+	for _, run := range f.runs {
+		if run.ID != id {
+			continue
+		}
+		owned := f.owners[run.ID] == caller
+		if !owned && run.Visibility != model.InvestigationVisibilityShared {
+			return model.SavedInvestigationRun{}, sql.ErrNoRows
+		}
+		run.OwnedByCaller = owned
+		return run, nil
+	}
+	return model.SavedInvestigationRun{}, sql.ErrNoRows
+}
+
+type fakeSummaryExecutionReader struct {
+	fakeExecutionReader
+	summary      model.InvestigationExecutionSummary
+	summaryErr   error
+	summaryOwner uint64
+}
+
+func (f *fakeSummaryExecutionReader) ReadOwnedExecutionSummary(_ context.Context, owner, _ uint64) (model.InvestigationExecutionSummary, error) {
+	if f.summaryErr != nil {
+		return model.InvestigationExecutionSummary{}, f.summaryErr
+	}
+	if f.summaryOwner != 0 && owner != f.summaryOwner {
+		return model.InvestigationExecutionSummary{}, ErrQueryExecutionNotFound
+	}
+	return f.summary, nil
 }
 
 type fakeExecutionReader struct {
@@ -75,7 +136,7 @@ type fakeDeploymentRepo struct {
 	owner   string
 }
 
-func (f *fakeDeploymentRepo) RecordDeployment(context.Context, uint64, model.DeploymentReceipt, time.Time) (model.DeploymentReceipt, error) {
+func (f *fakeDeploymentRepo) RecordDeployment(context.Context, DeploymentActor, model.DeploymentReceipt, time.Time) (model.DeploymentReceipt, error) {
 	return f.receipt, nil
 }
 func (f *fakeDeploymentRepo) IsDeploymentEnvironment(context.Context, uint64) (bool, error) {
@@ -182,7 +243,7 @@ func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	}
 	// A saved receipt stays usable after it passes outside the recent-deployments list.
 	deployments.clock = fixedClock{now: first.CapturedAt.Add(48 * time.Hour)}
-	second, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "")
+	second, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,11 +262,22 @@ func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	if runs.runs[0].Conclusion != "first read" || runs.runs[0].ParentRunID != nil {
 		t.Fatal("the earlier run must stay untouched")
 	}
-	if _, err := deployments.RerunInvestigation(t.Context(), 8, first.ID, ""); !errors.Is(err, ErrInvestigationRunNotFound) {
+	if _, err := deployments.RerunInvestigation(t.Context(), 8, first.ID, "", ""); !errors.Is(err, ErrInvestigationRunNotFound) {
 		t.Fatalf("a foreign run must resolve as not found, got %v", err)
 	}
 	if len(runs.runs) != 2 {
 		t.Fatal("a refused rerun must not write a run")
+	}
+	if _, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "", "bogus"); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("invalid visibility on /me rerun must fail validation, got %v", err)
+	}
+	sharedRun, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "share note", model.InvestigationVisibilityShared)
+	if err != nil || sharedRun.Visibility != model.InvestigationVisibilityShared {
+		t.Fatalf("owner /me rerun should honor shared visibility, got run=%+v err=%v", sharedRun, err)
+	}
+	downgraded, err := deployments.RerunInvestigation(t.Context(), 7, sharedRun.ID, "private note", model.InvestigationVisibilityPersonal)
+	if err != nil || downgraded.Visibility != model.InvestigationVisibilityPersonal {
+		t.Fatalf("owner /me rerun must honor visibility=personal downgrade, got run=%+v err=%v", downgraded, err)
 	}
 }
 
@@ -226,5 +298,103 @@ func saveRequest(reviewed model.ServiceInvestigation, conclusion, executionID st
 	return model.SaveInvestigationRequest{
 		Deployment: reviewed.Selected.EventID, Conclusion: conclusion, ExecutionID: executionID,
 		Evidence: &reviewed, CaptureToken: reviewed.CaptureToken,
+	}
+}
+
+func TestSharedInvestigationRedactsPrivateExecutionAndAllowsTeammateRerun(t *testing.T) {
+	executions := &fakeSummaryExecutionReader{
+		fakeExecutionReader: fakeExecutionReader{
+			evidence: model.PGLockEvidence{
+				TargetID: 102, Status: model.PGLockWaitObserved,
+				RecordedAt: time.Date(2026, 12, 3, 11, 58, 0, 0, time.UTC),
+				Wait:       &model.PGLockWait{ObservedAt: time.Date(2026, 12, 3, 11, 58, 1, 0, time.UTC), BlockingSessions: 2},
+			},
+		},
+		summary: model.InvestigationExecutionSummary{
+			TargetID: 102, TargetName: "orders-db", Engine: "postgresql", Status: "success", RowCount: 14,
+			RecordedAt: time.Date(2026, 12, 3, 11, 58, 0, 0, time.UTC),
+		},
+		summaryOwner: 7,
+	}
+	deployments, _ := newRunTestService(t, executions)
+
+	// Invalid visibility is rejected.
+	badVis := saveRequest(mustReview(t, deployments, 101, "orders-1"), "bad vis", "")
+	badVis.Visibility = "public"
+	if _, err := deployments.SaveInvestigation(t.Context(), 7, 101, badVis); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("invalid visibility err = %v", err)
+	}
+
+	// Owner 7 saves one personal run and one shared run citing execution 42.
+	personal, err := deployments.SaveInvestigation(t.Context(), 7, 101, saveRequest(mustReview(t, deployments, 101, "orders-1"), "private draft", ""))
+	if err != nil || personal.Visibility != model.InvestigationVisibilityPersonal {
+		t.Fatalf("personal save = %+v, err=%v", personal, err)
+	}
+	sharedReq := saveRequest(mustReview(t, deployments, 101, "orders-1"), "shared finding", "42")
+	sharedReq.Visibility = model.InvestigationVisibilityShared
+	shared, err := deployments.SaveInvestigation(t.Context(), 7, 101, sharedReq)
+	if err != nil || shared.Visibility != model.InvestigationVisibilityShared || shared.Execution == nil || shared.Execution.Summary == nil || shared.Execution.LockEvidence == nil {
+		t.Fatalf("shared save = %+v, err=%v", shared, err)
+	}
+
+	// Teammate 8 cannot see personal run, sees shared run with private executionId & lockEvidence redacted.
+	if _, err := deployments.GetVisibleInvestigation(t.Context(), 8, personal.ID); !errors.Is(err, ErrInvestigationRunNotFound) {
+		t.Fatalf("teammate read private run err = %v", err)
+	}
+	teammateView, err := deployments.GetVisibleInvestigation(t.Context(), 8, shared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if teammateView.OwnedByCaller || teammateView.Execution == nil || !teammateView.Execution.OwnerOnlyRedacted || teammateView.Execution.ExecutionID != "" || teammateView.Execution.LockEvidence != nil {
+		t.Fatalf("teammate view leaked private execution details: %+v", teammateView.Execution)
+	}
+	if teammateView.Execution.Summary == nil || teammateView.Execution.Summary.RowCount != 14 || teammateView.Execution.Summary.Engine != "postgresql" {
+		t.Fatalf("teammate view lost safe execution summary: %+v", teammateView.Execution)
+	}
+
+	// Teammate 8 reruns shared run: creates new run owned by 8 citing parent, without inheriting owner 7's execution.
+	rerun, err := deployments.RerunVisibleInvestigation(t.Context(), 8, shared.ID, "verified recovery after rollback", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rerun.ParentRunID == nil || *rerun.ParentRunID != shared.ID || !rerun.OwnedByCaller || rerun.Visibility != model.InvestigationVisibilityShared || rerun.Execution != nil {
+		t.Fatalf("teammate rerun = %+v", rerun)
+	}
+
+	// List scope filtering works accurately for both operators.
+	sharedOnly, err := deployments.ListVisibleInvestigations(t.Context(), 8, model.InvestigationScopeShared)
+	if err != nil || len(sharedOnly) != 2 {
+		t.Fatalf("shared scope list = %d, err=%v", len(sharedOnly), err)
+	}
+	personalOnly, err := deployments.ListVisibleInvestigations(t.Context(), 8, model.InvestigationScopePersonal)
+	if err != nil || len(personalOnly) != 1 || personalOnly[0].ID != rerun.ID {
+		t.Fatalf("personal scope list for teammate = %+v, err=%v", personalOnly, err)
+	}
+
+	// Tampering with errorRate against the signed captureToken is refused.
+	tampered := mustReview(t, deployments, 101, "orders-1")
+	tampered.ErrorRate = &model.InvestigationErrorRate{
+		State: "available", Source: "Prometheus", Metric: "tampered_metric",
+		Points: []model.InvestigationErrorRatePoint{{At: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC), Ratio: 0.9}},
+	}
+	if _, err := deployments.SaveInvestigation(t.Context(), 7, 101, saveRequest(tampered, "tampered error rate", "")); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("tampered errorRate must fail captureToken verification, got %v", err)
+	}
+
+	// Disabling PG lock evidence hides LockEvidence on reopen while retaining safe summary.
+	executions.fakeExecutionReader.err = ErrQueryExecutionNotFound
+	reopenedOwner, err := deployments.GetVisibleInvestigation(t.Context(), 7, shared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopenedOwner.Execution == nil || reopenedOwner.Execution.Summary == nil || reopenedOwner.Execution.LockEvidence != nil {
+		t.Fatalf("reopening with lock evidence disabled must clear LockEvidence while keeping Summary: %+v", reopenedOwner.Execution)
+	}
+	reopenedLegacy, err := deployments.GetInvestigation(t.Context(), 7, shared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopenedLegacy.Execution == nil || reopenedLegacy.Execution.Summary == nil || reopenedLegacy.Execution.LockEvidence != nil {
+		t.Fatalf("legacy reopen with lock evidence disabled must clear LockEvidence while keeping Summary: %+v", reopenedLegacy.Execution)
 	}
 }

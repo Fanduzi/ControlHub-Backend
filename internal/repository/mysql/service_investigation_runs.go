@@ -5,16 +5,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
 
-const investigationRunColumns = `i.id,i.service_resource_id,i.environment_id,i.parent_run_id,i.conclusion,i.evidence,i.captured_at`
+const investigationRunColumns = `i.id,i.service_resource_id,i.environment_id,i.owner_user_id,i.visibility,coalesce(u.display_name,''),coalesce(u.email,''),i.parent_run_id,i.conclusion,i.evidence,i.captured_at`
 const investigationRunScope = ` from service_investigation_runs i
 	join resources r on r.id=i.service_resource_id and r.environment_id=i.environment_id
 	join environments e on e.id=i.environment_id
+	left join users u on u.id=i.owner_user_id
 	where r.archived_at is null and r.resource_type='service' and ` + nonProductionDeploymentEnvironment
 
 type investigationCapture struct {
@@ -53,17 +55,21 @@ func (r *InvestigationRunRepository) InsertInvestigationRun(ctx context.Context,
 		return model.SavedInvestigationRun{}, err
 	}
 	var executionID any
-	if run.Execution != nil {
+	if run.Execution != nil && run.Execution.ExecutionID != "" {
 		executionID = run.Execution.ExecutionID
 	}
 	var parentID any
 	if run.ParentRunID != nil {
 		parentID = *run.ParentRunID
 	}
+	visibility := run.Visibility
+	if visibility == "" {
+		visibility = model.InvestigationVisibilityPersonal
+	}
 	result, err := tx.ExecContext(ctx, `insert into service_investigation_runs
-		(service_resource_id,environment_id,owner_user_id,parent_run_id,execution_id,conclusion,evidence,captured_at)
-		values (?,?,?,?,?,?,?,?)`,
-		run.ServiceID, run.EnvironmentID, owner, parentID, executionID, run.Conclusion, evidence, now)
+		(service_resource_id,environment_id,owner_user_id,visibility,parent_run_id,execution_id,conclusion,evidence,captured_at)
+		values (?,?,?,?,?,?,?,?,?)`,
+		run.ServiceID, run.EnvironmentID, owner, visibility, parentID, executionID, run.Conclusion, evidence, now)
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
@@ -74,11 +80,12 @@ func (r *InvestigationRunRepository) InsertInvestigationRun(ctx context.Context,
 	changes := []model.AuditChange{
 		{Field: "investigation.runId", Operation: model.AuditChangeAdd, After: id},
 		{Field: "investigation.serviceId", Operation: model.AuditChangeAdd, After: run.ServiceID},
+		{Field: "investigation.visibility", Operation: model.AuditChangeAdd, After: visibility},
 	}
 	if run.Evidence.Selected != nil {
 		changes = append(changes, model.AuditChange{Field: "investigation.deploymentEventId", Operation: model.AuditChangeAdd, After: run.Evidence.Selected.EventID})
 	}
-	if run.Execution != nil {
+	if run.Execution != nil && run.Execution.ExecutionID != "" {
 		changes = append(changes, model.AuditChange{Field: "investigation.executionId", Operation: model.AuditChangeAdd, After: run.Execution.ExecutionID})
 	}
 	if run.ParentRunID != nil {
@@ -87,10 +94,12 @@ func (r *InvestigationRunRepository) InsertInvestigationRun(ctx context.Context,
 	if err := insertInventoryAuditTx(ctx, tx, owner, run.ServiceID, "service.investigation.saved", changes); err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
+	var displayName, email string
+	_ = tx.QueryRowContext(ctx, `select coalesce(display_name,''), coalesce(email,'') from users where id=?`, owner).Scan(&displayName, &email)
 	if err := tx.Commit(); err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
-	run.ID, run.CapturedAt = uint64(id), now
+	run.ID, run.Visibility, run.OwnedByCaller, run.AuthorLabel, run.CapturedAt = uint64(id), visibility, true, investigationAuthorLabel(displayName, email), now
 	return run, nil
 }
 
@@ -101,9 +110,52 @@ func (r *InvestigationRunRepository) ListInvestigationRuns(ctx context.Context, 
 		return nil, err
 	}
 	defer rows.Close()
+	return scanInvestigationRunRows(rows, owner, limit)
+}
+
+// GetInvestigationRun reads exactly one owner's run; a foreign ID is no rows.
+func (r *InvestigationRunRepository) GetInvestigationRun(ctx context.Context, owner, id uint64) (model.SavedInvestigationRun, error) {
+	return scanInvestigationRun(r.db.QueryRowContext(ctx,
+		`select `+investigationRunColumns+investigationRunScope+` and i.id=? and i.owner_user_id=?`, id, owner), owner)
+}
+
+// ListVisibleInvestigationRuns lists runs visible to caller under the requested
+// scope: all (owned or shared), personal (owned), or shared (all shared runs).
+func (r *InvestigationRunRepository) ListVisibleInvestigationRuns(ctx context.Context, caller uint64, scope string, limit int) ([]model.SavedInvestigationRun, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch scope {
+	case model.InvestigationScopePersonal:
+		query = `select ` + investigationRunColumns + investigationRunScope + ` and i.owner_user_id=? order by i.id desc limit ?`
+		args = []any{caller, limit}
+	case model.InvestigationScopeShared:
+		query = `select ` + investigationRunColumns + investigationRunScope + ` and i.visibility='shared' order by i.id desc limit ?`
+		args = []any{limit}
+	default:
+		query = `select ` + investigationRunColumns + investigationRunScope + ` and (i.owner_user_id=? or i.visibility='shared') order by i.id desc limit ?`
+		args = []any{caller, limit}
+	}
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanInvestigationRunRows(rows, caller, limit)
+}
+
+// GetVisibleInvestigationRun reads one run owned by caller or marked shared.
+// Another operator's personal run resolves as sql.ErrNoRows.
+func (r *InvestigationRunRepository) GetVisibleInvestigationRun(ctx context.Context, caller, id uint64) (model.SavedInvestigationRun, error) {
+	return scanInvestigationRun(r.db.QueryRowContext(ctx,
+		`select `+investigationRunColumns+investigationRunScope+` and i.id=? and (i.owner_user_id=? or i.visibility='shared')`, id, caller), caller)
+}
+
+func scanInvestigationRunRows(rows *sql.Rows, caller uint64, limit int) ([]model.SavedInvestigationRun, error) {
 	runs := make([]model.SavedInvestigationRun, 0, limit)
 	for rows.Next() {
-		run, err := scanInvestigationRun(rows)
+		run, err := scanInvestigationRun(rows, caller)
 		if err != nil {
 			return nil, err
 		}
@@ -112,22 +164,31 @@ func (r *InvestigationRunRepository) ListInvestigationRuns(ctx context.Context, 
 	return runs, rows.Err()
 }
 
-// GetInvestigationRun reads exactly one owner's run; a foreign ID is no rows.
-func (r *InvestigationRunRepository) GetInvestigationRun(ctx context.Context, owner, id uint64) (model.SavedInvestigationRun, error) {
-	return scanInvestigationRun(r.db.QueryRowContext(ctx,
-		`select `+investigationRunColumns+investigationRunScope+` and i.id=? and i.owner_user_id=?`, id, owner))
+func investigationAuthorLabel(displayName, email string) string {
+	if trimmed := strings.TrimSpace(displayName); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(email)
 }
 
-func scanInvestigationRun(row interface{ Scan(...any) error }) (model.SavedInvestigationRun, error) {
+func scanInvestigationRun(row interface{ Scan(...any) error }, caller uint64) (model.SavedInvestigationRun, error) {
 	var (
-		run        model.SavedInvestigationRun
-		parent     sql.Null[uint64]
-		evidence   []byte
-		capturedAt time.Time
+		run         model.SavedInvestigationRun
+		ownerID     uint64
+		displayName string
+		email       string
+		parent      sql.Null[uint64]
+		evidence    []byte
+		capturedAt  time.Time
 	)
-	if err := row.Scan(&run.ID, &run.ServiceID, &run.EnvironmentID, &parent, &run.Conclusion, &evidence, &capturedAt); err != nil {
+	if err := row.Scan(&run.ID, &run.ServiceID, &run.EnvironmentID, &ownerID, &run.Visibility, &displayName, &email, &parent, &run.Conclusion, &evidence, &capturedAt); err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
+	if run.Visibility == "" {
+		run.Visibility = model.InvestigationVisibilityPersonal
+	}
+	run.OwnedByCaller = ownerID == caller
+	run.AuthorLabel = investigationAuthorLabel(displayName, email)
 	if parent.Valid {
 		run.ParentRunID = &parent.V
 	}

@@ -199,6 +199,105 @@ func TestServiceInvestigationRunsHTTP(t *testing.T) {
 			t.Fatal("the newest run must lead the owner list")
 		}
 	})
+	t.Run("shared runs allow teammate review and rerun while redacting private execution evidence", func(t *testing.T) {
+		// Create a non-PG (MySQL) query target dependency and record an execution owned by editor.
+		mysqlDep := create("m12-mysql-dep", model.ResourceTypeDatabaseInstance, "mysql")
+		mustExec(t, db, `insert into resource_relations (from_resource_id,to_resource_id,relation_type,created_at) values (?,?,'depends_on',?)`,
+			service, mysqlDep, time.Now().UTC().Add(-time.Hour))
+		editorID := catalogCount(t, db, `select id from users where email=?`, editorEmail)
+		otherID := catalogCount(t, db, `select id from users where email=?`, otherEmail)
+		mustExec(t, db, `insert into query_executions (target_resource_id,actor_user_id,engine,statement_digest,statement_preview,status,row_count,duration_ms,created_at)
+			values (?,?,'mysql','sha256:test','SELECT ...','success',7,42,?)`, mysqlDep, editorID, time.Now().UTC().Add(-30*time.Second))
+		execID := catalogCount(t, db, `select max(id) from query_executions where target_resource_id=? and actor_user_id=?`, mysqlDep, editorID)
+		mustExec(t, db, `insert into query_executions (target_resource_id,actor_user_id,engine,statement_digest,statement_preview,status,row_count,duration_ms,created_at)
+			values (?,?,'mysql','sha256:other','SELECT ...','success',3,15,?)`, mysqlDep, otherID, time.Now().UTC().Add(-20*time.Second))
+		otherExecID := catalogCount(t, db, `select max(id) from query_executions where target_resource_id=? and actor_user_id=?`, mysqlDep, otherID)
+
+		// Editor cannot cite another user's execution ID.
+		foreignExecReq := reviewedRequest(t, editor, service)
+		foreignExecReq.ExecutionID = fmt.Sprintf("%d", otherExecID)
+		save(t, editor, service, foreignExecReq, http.StatusBadRequest)
+
+		// Editor saves one personal run and one shared run citing their MySQL execution.
+		personal := save(t, editor, service, reviewedRequest(t, editor, service), http.StatusOK)
+		sharedReq := reviewedRequest(t, editor, service)
+		sharedReq.Visibility = model.InvestigationVisibilityShared
+		sharedReq.Conclusion = "MySQL query confirmed 7 stuck orders after staging deploy"
+		sharedReq.ExecutionID = fmt.Sprintf("%d", execID)
+		shared := save(t, editor, service, sharedReq, http.StatusOK)
+		if shared.Visibility != model.InvestigationVisibilityShared || !shared.OwnedByCaller || shared.Execution == nil || shared.Execution.Summary == nil {
+			t.Fatalf("saved shared run missing expected metadata: %+v", shared)
+		}
+		if shared.Execution.ExecutionID != fmt.Sprintf("%d", execID) || shared.Execution.Summary.Engine != "mysql" || shared.Execution.Summary.RowCount != 7 {
+			t.Fatalf("unexpected owner execution payload: %+v", shared.Execution)
+		}
+
+		// Teammate lists visible investigations: sees shared, never sees editor's personal run.
+		rec := doBearer(t, router, http.MethodGet, "/investigations?scope=all", other)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list visible returned %d: %s", rec.Code, rec.Body.String())
+		}
+		var page model.SavedInvestigationRunPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		var sawShared bool
+		for _, item := range page.Items {
+			if item.ID == personal.ID {
+				t.Fatal("teammate list exposed another operator's personal run")
+			}
+			if item.ID == shared.ID {
+				sawShared = true
+			}
+		}
+		if !sawShared {
+			t.Fatalf("teammate list did not include shared run %d", shared.ID)
+		}
+		// Invalid scope is 400.
+		if bad := doBearer(t, router, http.MethodGet, "/investigations?scope=bogus", other); bad.Code != http.StatusBadRequest {
+			t.Fatalf("invalid scope returned %d, want 400", bad.Code)
+		}
+		// Private run returns 404 on /investigations/{id}; shared run returns 404 on owner-only /me/investigations/{id}.
+		if priv := doBearer(t, router, http.MethodGet, fmt.Sprintf("/investigations/%d", personal.ID), other); priv.Code != http.StatusNotFound {
+			t.Fatalf("teammate reading personal run returned %d, want 404", priv.Code)
+		}
+		if meOnly := doBearer(t, router, http.MethodGet, fmt.Sprintf("/me/investigations/%d", shared.ID), other); meOnly.Code != http.StatusNotFound {
+			t.Fatalf("owner-only route returned %d for foreign shared run, want 404", meOnly.Code)
+		}
+
+		// Teammate reads shared run via /investigations/{id}: summary visible, private executionId & lockEvidence redacted.
+		sharedRec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/investigations/%d", shared.ID), other)
+		if sharedRec.Code != http.StatusOK {
+			t.Fatalf("teammate reading shared run returned %d: %s", sharedRec.Code, sharedRec.Body.String())
+		}
+		var teammateView model.SavedInvestigationRun
+		if err := json.Unmarshal(sharedRec.Body.Bytes(), &teammateView); err != nil {
+			t.Fatal(err)
+		}
+		if teammateView.OwnedByCaller || teammateView.AuthorLabel == "" || teammateView.Execution == nil || !teammateView.Execution.OwnerOnlyRedacted || teammateView.Execution.ExecutionID != "" || teammateView.Execution.LockEvidence != nil {
+			t.Fatalf("teammate view violated redaction boundary: %+v", teammateView)
+		}
+		if teammateView.Execution.Summary == nil || teammateView.Execution.Summary.TargetID != mysqlDep || teammateView.Execution.Summary.RowCount != 7 {
+			t.Fatalf("teammate view lost safe execution summary: %+v", teammateView.Execution)
+		}
+
+		// Teammate reruns shared run via /investigations/{id}/rerun: creates owned child run without inheriting executionId.
+		rerunRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/investigations/%d/rerun", shared.ID), other, `{"conclusion":"Confirmed recovery after rollback"}`)
+		if rerunRec.Code != http.StatusOK {
+			t.Fatalf("teammate rerun returned %d: %s", rerunRec.Code, rerunRec.Body.String())
+		}
+		var teammateRerun model.SavedInvestigationRun
+		if err := json.Unmarshal(rerunRec.Body.Bytes(), &teammateRerun); err != nil {
+			t.Fatal(err)
+		}
+		if !teammateRerun.OwnedByCaller || teammateRerun.ParentRunID == nil || *teammateRerun.ParentRunID != shared.ID || teammateRerun.Visibility != model.InvestigationVisibilityShared || teammateRerun.Execution != nil {
+			t.Fatalf("unexpected teammate rerun: %+v", teammateRerun)
+		}
+		// Audit recorded investigation.visibility on saved runs.
+		if got := countWhere(t, db, `select count(*) from audit_events where target_resource_id=? and event_type='service.investigation.saved' and changes like '%investigation.visibility%'`, service); got < 2 {
+			t.Fatalf("expected visibility audit evidence, got %d", got)
+		}
+	})
 }
 
 func listRuns(t *testing.T, router http.Handler, token string) []model.SavedInvestigationRun {

@@ -4042,9 +4042,11 @@ paths:
     post:
       operationId: recordServiceDeployment
       summary: Record a completed non-production service deployment
-      description: A fresh administrator session records one immutable receipt for a service in its current non-production environment. Replaying matching evidence returns the original receipt.
+      description: A fresh administrator session or a deployments:write service machine credential records one immutable receipt for a service in its current non-production environment. Replaying matching evidence returns the original receipt.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: deployments:write
       requestBody:
         required: true
         content:
@@ -4067,7 +4069,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         '403':
-          description: Administrator role required
+          description: Administrator role or service deployments:write machine scope required
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -4248,6 +4250,111 @@ paths:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Run not found for this owner or its deployment is no longer recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /investigations:
+    get:
+      operationId: listVisibleInvestigations
+      summary: List caller-owned and team-shared saved investigation runs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: scope
+          in: query
+          description: Filter visible runs by ownership and visibility (all = owned or shared; personal = all runs owned by caller including authored shared runs; shared = all shared runs). Defaults to all.
+          schema:
+            type: string
+            enum: [all, personal, shared]
+      responses:
+        '200':
+          description: Up to 20 visible investigation runs, newest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRunPage'}
+        '400':
+          description: Invalid scope filter
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /investigations/{runId}:
+    get:
+      operationId: getVisibleInvestigation
+      summary: Read one caller-owned or team-shared saved investigation run
+      description: >-
+        Returns the stored run and its captured evidence when owned by the caller or explicitly
+        saved as shared. Non-owner readers never receive the author's private executionId or
+        PostgreSQL lock evidence; only non-sensitive execution summary metadata is retained.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        '200':
+          description: The stored run and its captured evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRun'}
+        '400':
+          description: Invalid investigation ID
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Run not found or private to another operator
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /investigations/{runId}/rerun:
+    post:
+      operationId: rerunVisibleInvestigation
+      summary: Re-sample a caller-owned or team-shared investigation's anchored deployment as a new run
+      description: >-
+        Writes a new immutable run owned by the caller citing the earlier run as its parent.
+        When a teammate reruns a shared run, the original author's private executionId is never inherited.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RerunInvestigationRequest'}
+      responses:
+        '200':
+          description: The new run
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRun'}
+        '400':
+          description: Invalid investigation ID or body
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Run not found, private to another operator, or its deployment is no longer recorded
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -7376,8 +7483,8 @@ components:
           type: object
           nullable: true
           additionalProperties: false
-          required: [declaredTeam, database]
-          description: An explicit null in a complete scan is an authoritative omission. Incomplete and failed scans require null. Complete scans require a revision.
+          required: [declaredTeam]
+          description: An explicit null in a complete scan is an authoritative omission. Incomplete and failed scans require null. Complete scans require a revision. Present declarations require database, dependencies (1–16 unique external identifiers), or both.
           properties:
             declaredTeam:
               type: string
@@ -7393,6 +7500,21 @@ components:
                 value:
                   type: string
                   pattern: '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$'
+            dependencies:
+              type: array
+              minItems: 1
+              maxItems: 16
+              items:
+                type: object
+                additionalProperties: false
+                required: [system, value]
+                properties:
+                  system:
+                    type: string
+                    pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+                  value:
+                    type: string
+                    pattern: '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$'
     GitServiceCatalog:
       type: object
       required: [repository, revision, declaredTeam, databaseResourceId, lastAttemptAt, lastAttemptResult, lastSuccessAt]
@@ -7409,6 +7531,14 @@ components:
           type: integer
           format: int64
           minimum: 1
+        dependencyResourceIds:
+          type: array
+          maxItems: 16
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+          description: All declared same-environment dependency CI IDs from the last applied Git service catalog scan.
         lastAttemptAt:
           type: string
           format: date-time
@@ -8263,7 +8393,7 @@ components:
           description: Optional human-readable reason for archiving. If provided, must be non-blank.
     MachineScope:
       type: string
-      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync]
+      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write]
     MachinePrincipal:
       type: object
       additionalProperties: false
@@ -8308,7 +8438,7 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 5
+          maxItems: 8
           uniqueItems: true
           items:
             $ref: "#/components/schemas/MachineScope"
@@ -8339,7 +8469,7 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 5
+          maxItems: 8
           uniqueItems: true
           items:
             $ref: "#/components/schemas/MachineScope"
@@ -8354,7 +8484,7 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 5
+          maxItems: 8
           uniqueItems: true
           items:
             $ref: "#/components/schemas/MachineScope"
@@ -9297,6 +9427,7 @@ components:
         topologyTruncated: {type: boolean}
         deploymentTruncated: {type: boolean}
         latency: {$ref: '#/components/schemas/InvestigationLatency'}
+        errorRate: {$ref: '#/components/schemas/InvestigationErrorRate'}
         captureToken:
           type: string
           description: Signed binding between this exact response and a later save.
@@ -9311,6 +9442,7 @@ components:
       properties:
         deployment: {type: string, minLength: 1, maxLength: 128}
         conclusion: {type: string, minLength: 1, maxLength: 2000}
+        visibility: {type: string, enum: [personal, shared]}
         executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
         evidence: {$ref: '#/components/schemas/ServiceInvestigation'}
         captureToken: {type: string, minLength: 1, maxLength: 512}
@@ -9319,14 +9451,18 @@ components:
       additionalProperties: false
       properties:
         conclusion: {type: string, maxLength: 2000}
+        visibility: {type: string, enum: [personal, shared]}
     SavedInvestigationRun:
       type: object
       additionalProperties: false
-      required: [id, serviceId, environmentId, conclusion, evidence, capturedAt]
+      required: [id, serviceId, environmentId, visibility, ownedByCaller, conclusion, evidence, capturedAt]
       properties:
         id: {type: integer, format: int64, minimum: 1}
         serviceId: {type: integer, format: int64, minimum: 1}
         environmentId: {type: integer, format: int64, minimum: 1}
+        visibility: {type: string, enum: [personal, shared]}
+        ownedByCaller: {type: boolean}
+        authorLabel: {type: string}
         parentRunId:
           type: integer
           format: int64
@@ -9337,10 +9473,21 @@ components:
         execution:
           type: object
           additionalProperties: false
-          required: [executionId]
           properties:
             executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+            summary:
+              type: object
+              additionalProperties: false
+              required: [targetId, engine, status, rowCount, recordedAt]
+              properties:
+                targetId: {type: integer, format: int64, minimum: 1}
+                targetName: {type: string}
+                engine: {type: string}
+                status: {type: string}
+                rowCount: {type: integer, minimum: 0}
+                recordedAt: {type: string, format: date-time}
             lockEvidence: {$ref: '#/components/schemas/PGLockEvidence'}
+            ownerOnlyRedacted: {type: boolean}
         capturedAt: {type: string, format: date-time}
     SavedInvestigationRunPage:
       type: object
@@ -9382,6 +9529,37 @@ components:
             properties:
               at: {type: string, format: date-time}
               seconds: {type: number, minimum: 0}
+    InvestigationErrorRate:
+      type: object
+      additionalProperties: false
+      description: >-
+        One bounded 5xx error-rate ratio (0..1) rollup read from the operator-configured Prometheus
+        for the selected receipt.
+      required: [state, source, metric, start, end, stepSeconds, hasGaps, points]
+      properties:
+        state: {type: string, enum: [available, no_data, source_unavailable, disabled]}
+        source: {type: string}
+        metric: {type: string}
+        start: {type: string, format: date-time}
+        end: {type: string, format: date-time}
+        sampledAt:
+          type: string
+          format: date-time
+          nullable: true
+        stepSeconds: {type: integer, minimum: 1}
+        hasGaps:
+          type: boolean
+          description: For an available series, true when an evaluation step through the earlier of sampledAt and end lacks a valid value.
+        points:
+          type: array
+          maxItems: 121
+          items:
+            type: object
+            additionalProperties: false
+            required: [at, ratio]
+            properties:
+              at: {type: string, format: date-time}
+              ratio: {type: number, minimum: 0, maximum: 1}
     PGLockEvidence:
       type: object
       additionalProperties: false

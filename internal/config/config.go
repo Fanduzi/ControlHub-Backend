@@ -23,17 +23,18 @@ type Config struct {
 	JWTSecret   string
 	// PGHTTPEntries is the production PostgreSQL HTTP release gate: true only
 	// when CONTROLHUB_PG_HTTP_ENTRIES is exactly "on" at process start.
-	PersonalQueryTokens        bool
-	CatalogCollectorID         uint64
-	PGHTTPEntries              bool
-	PGLockEvidence             bool
-	DeploymentInvestigation    bool
-	InvestigationMetricsURL    *url.URL
-	InvestigationMetricsToken  string
-	InvestigationMetricsMetric string
-	CHPreviewDir               string
-	RedisWorksheetPath         string
-	MongoWorksheetPath         string
+	PersonalQueryTokens             bool
+	CatalogCollectorID              uint64
+	PGHTTPEntries                   bool
+	PGLockEvidence                  bool
+	DeploymentInvestigation         bool
+	InvestigationMetricsURL         *url.URL
+	InvestigationMetricsToken       string
+	InvestigationMetricsMetric      string
+	InvestigationMetricsErrorMetric string
+	CHPreviewDir                    string
+	RedisWorksheetPath              string
+	MongoWorksheetPath              string
 }
 
 func LoadDotEnv(filenames ...string) error {
@@ -105,6 +106,15 @@ func Load() (Config, error) {
 	if !metricNamePattern.MatchString(metricsMetric) {
 		return Config{}, errors.New("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC must be a plain Prometheus metric name")
 	}
+	metricsErrorMetric := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC")
+	if metricsErrorMetric != "" {
+		if metricsURL == nil {
+			return Config{}, errors.New("investigation error metric requires a Prometheus URL")
+		}
+		if !metricNamePattern.MatchString(metricsErrorMetric) {
+			return Config{}, errors.New("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC must be a plain Prometheus metric name")
+		}
+	}
 	personal := os.Getenv("CONTROLHUB_PERSONAL_QUERY_TOKENS")
 	if personal != "" && personal != "off" && personal != "on" {
 		return Config{}, errors.New("CONTROLHUB_PERSONAL_QUERY_TOKENS must be on or off")
@@ -148,20 +158,21 @@ func Load() (Config, error) {
 		}
 	}
 	return Config{
-		CatalogCollectorID:         catalogCollectorID,
-		RedisWorksheetPath:         redisPath,
-		MongoWorksheetPath:         mongoPath,
-		CHPreviewDir:               previewDir,
-		Port:                       port,
-		DatabaseDSN:                os.Getenv("DATABASE_DSN"),
-		JWTSecret:                  os.Getenv("JWT_SECRET"),
-		PersonalQueryTokens:        personal == "on",
-		PGHTTPEntries:              pgHTTPEntries,
-		PGLockEvidence:             lockEvidence == "on",
-		DeploymentInvestigation:    deployment == "on",
-		InvestigationMetricsURL:    metricsURL,
-		InvestigationMetricsToken:  metricsToken,
-		InvestigationMetricsMetric: metricsMetric,
+		CatalogCollectorID:              catalogCollectorID,
+		RedisWorksheetPath:              redisPath,
+		MongoWorksheetPath:              mongoPath,
+		CHPreviewDir:                    previewDir,
+		Port:                            port,
+		DatabaseDSN:                     os.Getenv("DATABASE_DSN"),
+		JWTSecret:                       os.Getenv("JWT_SECRET"),
+		PersonalQueryTokens:             personal == "on",
+		PGHTTPEntries:                   pgHTTPEntries,
+		PGLockEvidence:                  lockEvidence == "on",
+		DeploymentInvestigation:         deployment == "on",
+		InvestigationMetricsURL:         metricsURL,
+		InvestigationMetricsToken:       metricsToken,
+		InvestigationMetricsMetric:      metricsMetric,
+		InvestigationMetricsErrorMetric: metricsErrorMetric,
 	}, nil
 }
 

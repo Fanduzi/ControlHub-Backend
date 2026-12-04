@@ -1,10 +1,10 @@
 # Synchronize the staging service catalog
 
-ControlHub Backend's committed [service declaration](../.controlhub/service-catalog.json) describes its Staging service and the MySQL instance that stores its inventory. The declaration contains a responsibility-team label and an exact external CI identifier for the database. Keep both values suitable for inventory readers.
+ControlHub Backend's committed [service declaration](../.controlhub/service-catalog.json) describes its Staging service and one or more Staging dependencies (either the single `database` field or a `dependencies` list of 1–16 unique external CI identifiers pointing to Staging databases, clusters, proxies, or services). The declaration contains a responsibility-team label and exact external CI identifiers. Keep all values suitable for inventory readers.
 
 ## Configure the non-production instance
 
-1. Apply migration `00036` with `make migrate-up`. Register the MySQL instance in Staging with external identifier `controlhub-staging` / `metadata-mysql`.
+1. Apply migrations through `00041` with `make migrate-up`. Register each declared dependency in Staging with its matching external identifier (for example `controlhub-staging` / `metadata-mysql`).
 2. As an administrator, create a dedicated Machine Principal with `POST /admin/machine-principals` and `{"name":"controlhub-staging-catalog","scopes":["inventory:catalog-sync"]}`. Save the one-time secret in the scheduler's credential store. Keep this principal dedicated to the Git source. Rotate its credential under the same principal ID.
 3. Start the service with `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_CATALOG_COLLECTOR_ID` set to that principal ID. The scan route is disabled when the ID is unset. Configure the collector process with `CONTROLHUB_CATALOG_URL` set to the instance's HTTPS origin and `CONTROLHUB_CATALOG_TOKEN` set from the credential store.
 

@@ -19,6 +19,22 @@ type DeploymentReceipt struct {
 	SourceURL     string    `json:"sourceUrl"`
 }
 
+const (
+	InvestigationVisibilityPersonal = "personal"
+	InvestigationVisibilityShared   = "shared"
+	InvestigationScopeAll           = "all"
+	InvestigationScopePersonal      = "personal"
+	InvestigationScopeShared        = "shared"
+)
+
+func ValidInvestigationVisibility(value string) bool {
+	return value == InvestigationVisibilityPersonal || value == InvestigationVisibilityShared
+}
+
+func ValidInvestigationScope(value string) bool {
+	return value == InvestigationScopeAll || value == InvestigationScopePersonal || value == InvestigationScopeShared
+}
+
 // Validate bounds the conclusion a run may carry. Free text is stored but never
 // copied into the audit trail.
 func (r SaveInvestigationRequest) Validate() error {
@@ -27,6 +43,9 @@ func (r SaveInvestigationRequest) Validate() error {
 	}
 	if r.Evidence == nil || r.CaptureToken == "" || r.Evidence.Selected == nil || r.Evidence.Selected.EventID != r.Deployment {
 		return errors.New("the reviewed evidence and its capture token are required")
+	}
+	if r.Visibility != "" && !ValidInvestigationVisibility(r.Visibility) {
+		return errors.New("visibility must be personal or shared")
 	}
 	return nil
 }
@@ -76,6 +95,7 @@ type ServiceInvestigation struct {
 	TopologyTruncated   bool                      `json:"topologyTruncated"`
 	DeploymentTruncated bool                      `json:"deploymentTruncated"`
 	Latency             *InvestigationLatency     `json:"latency,omitempty"`
+	ErrorRate           *InvestigationErrorRate   `json:"errorRate,omitempty"`
 	// CaptureToken binds a save to exactly the evidence this response returned.
 	CaptureToken string `json:"captureToken,omitempty"`
 }
@@ -96,6 +116,25 @@ type InvestigationLatency struct {
 type InvestigationLatencyPoint struct {
 	At      time.Time `json:"at"`
 	Seconds float64   `json:"seconds"`
+}
+
+// InvestigationErrorRate is the bounded 5xx error-rate evidence (0..1 ratio)
+// captured for a receipt from the operator-configured Prometheus.
+type InvestigationErrorRate struct {
+	State       string                        `json:"state"`
+	Source      string                        `json:"source"`
+	Metric      string                        `json:"metric"`
+	Start       time.Time                     `json:"start"`
+	End         time.Time                     `json:"end"`
+	SampledAt   *time.Time                    `json:"sampledAt,omitempty"`
+	StepSeconds int                           `json:"stepSeconds"`
+	HasGaps     bool                          `json:"hasGaps"`
+	Points      []InvestigationErrorRatePoint `json:"points"`
+}
+
+type InvestigationErrorRatePoint struct {
+	At    time.Time `json:"at"`
+	Ratio float64   `json:"ratio"`
 }
 
 type InvestigationService struct {
@@ -125,6 +164,9 @@ type SavedInvestigationRun struct {
 	ID            uint64                  `json:"id"`
 	ServiceID     uint64                  `json:"serviceId"`
 	EnvironmentID uint64                  `json:"environmentId"`
+	Visibility    string                  `json:"visibility"`
+	OwnedByCaller bool                    `json:"ownedByCaller"`
+	AuthorLabel   string                  `json:"authorLabel,omitempty"`
 	ParentRunID   *uint64                 `json:"parentRunId"`
 	Conclusion    string                  `json:"conclusion"`
 	Evidence      ServiceInvestigation    `json:"evidence"`
@@ -132,15 +174,32 @@ type SavedInvestigationRun struct {
 	CapturedAt    time.Time               `json:"capturedAt"`
 }
 
-// InvestigationExecution is the owned PostgreSQL lock evidence a run cites.
+// InvestigationExecutionSummary carries non-sensitive metadata for a governed
+// execution attached to an investigation run. It never carries SQL, parameter
+// values, or result rows.
+type InvestigationExecutionSummary struct {
+	TargetID   uint64    `json:"targetId"`
+	TargetName string    `json:"targetName,omitempty"`
+	Engine     string    `json:"engine"`
+	Status     string    `json:"status"`
+	RowCount   int       `json:"rowCount"`
+	RecordedAt time.Time `json:"recordedAt"`
+}
+
+// InvestigationExecution is the owned governed execution evidence a run cites.
+// For non-owner readers of a shared run, private executionId and lockEvidence
+// are omitted and OwnerOnlyRedacted is set to true.
 type InvestigationExecution struct {
-	ExecutionID  string          `json:"executionId"`
-	LockEvidence *PGLockEvidence `json:"lockEvidence,omitempty"`
+	ExecutionID       string                         `json:"executionId,omitempty"`
+	Summary           *InvestigationExecutionSummary `json:"summary,omitempty"`
+	LockEvidence      *PGLockEvidence                `json:"lockEvidence,omitempty"`
+	OwnerOnlyRedacted bool                           `json:"ownerOnlyRedacted,omitempty"`
 }
 
 type SaveInvestigationRequest struct {
 	Deployment   string                `json:"deployment"`
 	Conclusion   string                `json:"conclusion"`
+	Visibility   string                `json:"visibility,omitempty"`
 	ExecutionID  string                `json:"executionId,omitempty"`
 	Evidence     *ServiceInvestigation `json:"evidence"`
 	CaptureToken string                `json:"captureToken"`
@@ -148,6 +207,7 @@ type SaveInvestigationRequest struct {
 
 type RerunInvestigationRequest struct {
 	Conclusion string `json:"conclusion,omitempty"`
+	Visibility string `json:"visibility,omitempty"`
 }
 
 type SavedInvestigationRunPage struct {

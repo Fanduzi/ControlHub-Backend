@@ -195,7 +195,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			deployments = deployments.WithExecutionEvidence(queryExecutionSvc)
 		}
 		if cfg.InvestigationMetricsURL != nil {
-			deployments.SetInvestigationMetrics(service.NewInvestigationMetrics(*cfg.InvestigationMetricsURL, cfg.InvestigationMetricsToken, cfg.InvestigationMetricsMetric))
+			metrics := service.NewInvestigationMetrics(*cfg.InvestigationMetricsURL, cfg.InvestigationMetricsToken, cfg.InvestigationMetricsMetric).
+				WithErrorMetric(cfg.InvestigationMetricsErrorMetric)
+			deployments.SetInvestigationMetrics(metrics)
 		}
 	}
 	var gitServiceCatalog *service.GitServiceCatalogService

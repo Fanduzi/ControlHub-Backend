@@ -14,6 +14,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
 )
 
 func TestServiceDeploymentHTTP(t *testing.T) {
@@ -29,10 +30,12 @@ func TestServiceDeploymentHTTP(t *testing.T) {
 	cfg := config.Config{JWTSecret: authzIntegrationSecret}
 	disabled, _ := serverboot.Build(db, cfg)
 	cfg.DeploymentInvestigation = true
-	deps, _ := serverboot.Build(db, cfg)
+	cfg.PersonalQueryTokens = true
+	deps, parts := serverboot.Build(db, cfg)
 	router := api.NewRouter(deps)
 	admin := mustLogin(t, router, adminEmail, "secret123")
 	editor := mustLogin(t, router, editorEmail, "secret123")
+	editorID := catalogCount(t, db, `select id from users where email=?`, editorEmail)
 	owner := catalogCount(t, db, `select id from owners where name='Platform Team'`)
 	create := func(name string, environment uint64) uint64 {
 		t.Helper()
@@ -111,5 +114,46 @@ func TestServiceDeploymentHTTP(t *testing.T) {
 	}
 	if got := countWhere(t, db, `select count(*) from audit_events where target_resource_id=? and actor_user_id=? and event_type='service.deployment.completed'`, staging, adminID); got != 1 {
 		t.Fatalf("expected one deployment audit, got %d", got)
+	}
+
+	// Machine credential path: deployments:write service principal records and replays receipts;
+	// wrong-scope principals and personal tokens are refused with 403.
+	releaseMachine, err := parts.MachinePrincipals.Create(t.Context(), service.AuthenticatedUser{ID: adminID, Role: "admin"}, model.MachinePrincipalCreateRequest{
+		Name: "ci-release-bot", Scopes: []model.MachineScope{model.MachineScopeDeploymentsWrite},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnlyMachine, err := parts.MachinePrincipals.Create(t.Context(), service.AuthenticatedUser{ID: adminID, Role: "admin"}, model.MachinePrincipalCreateRequest{
+		Name: "ci-readonly", Scopes: []model.MachineScope{model.MachineScopeInventoryRead},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	personalToken, err := parts.MachinePrincipals.CreateOwn(t.Context(), service.AuthenticatedUser{ID: editorID, Role: "editor"}, model.PersonalMachinePrincipalCreateRequest{
+		Name: "personal-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciService := create("m12-ci-service", envStaging)
+	machineInput := model.DeploymentReceipt{
+		EventID: "staging-ci-release-1", ServiceID: ciService, EnvironmentID: envStaging,
+		DeployedAt: time.Now().UTC().Truncate(time.Second).Add(-30 * time.Second),
+		SourceURL:  "https://github.com/Fanduzi/ControlHub-Backend/commit/46ac6c44a46e492f45964912fd5d3f16183f6092",
+	}
+	post(t, router, readOnlyMachine.Secret, machineInput, http.StatusForbidden)
+	post(t, router, personalToken.Secret, machineInput, http.StatusForbidden)
+	if got := post(t, router, releaseMachine.Secret, machineInput, http.StatusOK); !reflect.DeepEqual(got, machineInput) {
+		t.Fatalf("machine receipt mismatch: %+v", got)
+	}
+	if got := post(t, router, releaseMachine.Secret, machineInput, http.StatusOK); !reflect.DeepEqual(got, machineInput) {
+		t.Fatalf("machine replay mismatch: %+v", got)
+	}
+	if got := countWhere(t, db, `select count(*) from service_deployments where event_id=? and actor_user_id is null and actor_machine_principal_id=?`, machineInput.EventID, releaseMachine.Principal.ID); got != 1 {
+		t.Fatalf("expected machine-attributed deployment row, got %d", got)
+	}
+	if got := countWhere(t, db, `select count(*) from audit_events where target_resource_id=? and actor_user_id is null and actor_machine_principal_id=? and event_type='service.deployment.completed'`, ciService, releaseMachine.Principal.ID); got != 1 {
+		t.Fatalf("expected one machine-attributed deployment audit, got %d", got)
 	}
 }

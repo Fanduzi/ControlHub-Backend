@@ -14,9 +14,10 @@ import (
 )
 
 type scopeMatrixMachineService struct {
-	granted model.MachineScope
-	err     error
-	calls   int
+	granted         model.MachineScope
+	personalOwnerID uint64
+	err             error
+	calls           int
 }
 
 func (s *scopeMatrixMachineService) ListOwn(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
@@ -39,7 +40,7 @@ func (s *scopeMatrixMachineService) Authenticate(_ context.Context, _ string, re
 	if required != s.granted {
 		return model.MachinePrincipalIdentity{}, service.ErrMachineScopeDenied
 	}
-	return model.MachinePrincipalIdentity{ID: 91, Name: "collector-a", CredentialID: 92, Scopes: []model.MachineScope{s.granted}}, nil
+	return model.MachinePrincipalIdentity{ID: 91, Name: "collector-a", CredentialID: 92, PersonalOwnerID: s.personalOwnerID, Scopes: []model.MachineScope{s.granted}}, nil
 }
 
 func (*scopeMatrixMachineService) List(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
@@ -101,6 +102,9 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"collector ingestion preview", http.MethodPost, "/admin/ingestions/preview", model.MachineScopeInventoryIngest, http.StatusBadRequest, "validation_failed", false},
 		{"collector ingestion confirm", http.MethodPost, "/admin/ingestions/confirm", model.MachineScopeInventoryIngest, http.StatusBadRequest, "validation_failed", false},
 		{"collector health observation", http.MethodPost, "/resources/not-an-id/health-observations", model.MachineScopeHealthWrite, http.StatusBadRequest, "validation_failed", false},
+		{"deployments write scope cannot patch resources", http.MethodPatch, "/resources/1", model.MachineScopeDeploymentsWrite, http.StatusForbidden, "machine_scope_denied", false},
+		{"deployments write scope cannot read audit", http.MethodGet, "/audit-events", model.MachineScopeDeploymentsWrite, http.StatusForbidden, "machine_scope_denied", false},
+		{"deployments write scope cannot execute queries", http.MethodPost, "/query-targets/22/execute", model.MachineScopeDeploymentsWrite, http.StatusForbidden, "machine_scope_denied", false},
 		{"ingestion scope cannot write health", http.MethodPost, "/resources/not-an-id/health-observations", model.MachineScopeInventoryIngest, http.StatusForbidden, "machine_scope_denied", false},
 		{"health scope cannot ingest", http.MethodPost, "/admin/ingestions/preview", model.MachineScopeHealthWrite, http.StatusForbidden, "machine_scope_denied", false},
 		{"personal AI history requires human session", http.MethodGet, "/me/ai-query-executions", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
@@ -229,5 +233,23 @@ func TestMachineCredentialErrorsAreControlledAndOmitSecret(t *testing.T) {
 				t.Fatal("controlled error echoed the machine credential")
 			}
 		})
+	}
+}
+
+func TestRecordServiceDeploymentRejectsPersonalMachinePrincipal(t *testing.T) {
+	personal := &scopeMatrixMachineService{granted: model.MachineScopeDeploymentsWrite, personalOwnerID: 7}
+	server := NewTestServer()
+	server.deps.MachineCredentialService = personal
+	server.deps.DeploymentService = service.NewDeploymentService(nil, nil, nil)
+	body := `{"eventId":"rel-1","serviceId":1,"environmentId":2,"deployedAt":"2026-12-03T12:00:00Z","sourceUrl":"https://github.com/Fanduzi/ControlHub-Backend/commit/` + strings.Repeat("a", 40) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/admin/service-deployments", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	NewRouter(server.deps).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"machine_scope_denied"`) {
+		t.Fatalf("personal token on /admin/service-deployments = %d %s, want 403 machine_scope_denied", rec.Code, rec.Body.String())
 	}
 }

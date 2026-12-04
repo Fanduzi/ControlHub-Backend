@@ -9,14 +9,15 @@ import (
 type MachineScope string
 
 const (
-	MachineScopeInventoryRead   MachineScope = "inventory:read"
-	MachineScopeRelationsRead   MachineScope = "relations:read"
-	MachineScopeGovernedSelect  MachineScope = "governed-select"
-	MachineScopeAuditRead       MachineScope = "audit:read"
-	MachineScopeNamedViewsRead  MachineScope = "named-views:read"
-	MachineScopeInventoryIngest MachineScope = "inventory:ingest"
-	MachineScopeHealthWrite     MachineScope = "health:write"
-	MachineScopeCatalogSync     MachineScope = "inventory:catalog-sync"
+	MachineScopeInventoryRead    MachineScope = "inventory:read"
+	MachineScopeRelationsRead    MachineScope = "relations:read"
+	MachineScopeGovernedSelect   MachineScope = "governed-select"
+	MachineScopeAuditRead        MachineScope = "audit:read"
+	MachineScopeNamedViewsRead   MachineScope = "named-views:read"
+	MachineScopeInventoryIngest  MachineScope = "inventory:ingest"
+	MachineScopeHealthWrite      MachineScope = "health:write"
+	MachineScopeCatalogSync      MachineScope = "inventory:catalog-sync"
+	MachineScopeDeploymentsWrite MachineScope = "deployments:write"
 
 	DefaultMachineCredentialLifetime = 30 * 24 * time.Hour
 	MaxMachineCredentialLifetime     = 90 * 24 * time.Hour
@@ -31,6 +32,7 @@ var machineScopes = []MachineScope{
 	MachineScopeInventoryIngest,
 	MachineScopeHealthWrite,
 	MachineScopeCatalogSync,
+	MachineScopeDeploymentsWrite,
 }
 
 type MachinePrincipal struct {
