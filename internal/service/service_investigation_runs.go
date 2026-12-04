@@ -95,8 +95,8 @@ func (s *DeploymentService) reviewedEvidence(ctx context.Context, serviceID uint
 
 // RerunInvestigation samples the same anchored deployment again for an owner-scoped
 // run and stores the new evidence as its own run, leaving the earlier run intact.
-func (s *DeploymentService) RerunInvestigation(ctx context.Context, owner, runID uint64, conclusion string) (model.SavedInvestigationRun, error) {
-	return s.rerunInvestigationWithVisibility(ctx, owner, runID, conclusion, "", false)
+func (s *DeploymentService) RerunInvestigation(ctx context.Context, owner, runID uint64, conclusion, visibility string) (model.SavedInvestigationRun, error) {
+	return s.rerunInvestigationWithVisibility(ctx, owner, runID, conclusion, visibility, false)
 }
 
 // RerunVisibleInvestigation samples the same anchored deployment again for a
@@ -225,8 +225,11 @@ func (s *DeploymentService) GetInvestigation(ctx context.Context, owner, runID u
 	}
 	run.OwnedByCaller = true
 	if run.Execution != nil {
-		if _, accessErr := s.investigationExecution(ctx, owner, run.Execution.ExecutionID, run.Evidence.Dependencies); accessErr != nil {
+		freshExec, accessErr := s.investigationExecution(ctx, owner, run.Execution.ExecutionID, run.Evidence.Dependencies)
+		if accessErr != nil {
 			run.Execution = nil
+		} else if freshExec == nil || freshExec.LockEvidence == nil {
+			run.Execution.LockEvidence = nil
 		}
 	}
 	return run, nil
@@ -260,8 +263,11 @@ func (s *DeploymentService) GetVisibleInvestigation(ctx context.Context, caller,
 	}
 	if run.Execution != nil {
 		if run.OwnedByCaller {
-			if _, accessErr := s.investigationExecution(ctx, caller, run.Execution.ExecutionID, run.Evidence.Dependencies); accessErr != nil {
+			freshExec, accessErr := s.investigationExecution(ctx, caller, run.Execution.ExecutionID, run.Evidence.Dependencies)
+			if accessErr != nil {
 				run.Execution = nil
+			} else if freshExec == nil || freshExec.LockEvidence == nil {
+				run.Execution.LockEvidence = nil
 			}
 		} else {
 			run.Execution = &model.InvestigationExecution{

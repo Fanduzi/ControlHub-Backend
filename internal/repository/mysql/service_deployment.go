@@ -190,10 +190,13 @@ func (r *DeploymentRepository) DeploymentServiceEvidence(ctx context.Context, id
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	depRows, err := r.db.QueryContext(ctx, `select resource_id, dependency_resource_id
-		from git_service_catalog_dependencies
-		where resource_id in (`+buildInClause(len(ids))+`)
-		order by resource_id, dependency_resource_id`, args...)
+	depRows, err := r.db.QueryContext(ctx, `select d.resource_id, d.dependency_resource_id
+		from git_service_catalog_dependencies d
+		join git_service_catalog c
+		  on c.machine_principal_id = d.machine_principal_id
+		 and c.resource_id = d.resource_id
+		where d.resource_id in (`+buildInClause(len(ids))+`)
+		order by d.resource_id, d.dependency_resource_id`, args...)
 	if err != nil {
 		return nil, err
 	}

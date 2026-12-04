@@ -243,7 +243,7 @@ func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	}
 	// A saved receipt stays usable after it passes outside the recent-deployments list.
 	deployments.clock = fixedClock{now: first.CapturedAt.Add(48 * time.Hour)}
-	second, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "")
+	second, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,11 +262,22 @@ func TestRerunInvestigationAppendsAndKeepsTheEarlierRun(t *testing.T) {
 	if runs.runs[0].Conclusion != "first read" || runs.runs[0].ParentRunID != nil {
 		t.Fatal("the earlier run must stay untouched")
 	}
-	if _, err := deployments.RerunInvestigation(t.Context(), 8, first.ID, ""); !errors.Is(err, ErrInvestigationRunNotFound) {
+	if _, err := deployments.RerunInvestigation(t.Context(), 8, first.ID, "", ""); !errors.Is(err, ErrInvestigationRunNotFound) {
 		t.Fatalf("a foreign run must resolve as not found, got %v", err)
 	}
 	if len(runs.runs) != 2 {
 		t.Fatal("a refused rerun must not write a run")
+	}
+	if _, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "", "bogus"); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("invalid visibility on /me rerun must fail validation, got %v", err)
+	}
+	sharedRun, err := deployments.RerunInvestigation(t.Context(), 7, first.ID, "share note", model.InvestigationVisibilityShared)
+	if err != nil || sharedRun.Visibility != model.InvestigationVisibilityShared {
+		t.Fatalf("owner /me rerun should honor shared visibility, got run=%+v err=%v", sharedRun, err)
+	}
+	downgraded, err := deployments.RerunInvestigation(t.Context(), 7, sharedRun.ID, "private note", model.InvestigationVisibilityPersonal)
+	if err != nil || downgraded.Visibility != model.InvestigationVisibilityPersonal {
+		t.Fatalf("owner /me rerun must honor visibility=personal downgrade, got run=%+v err=%v", downgraded, err)
 	}
 }
 
@@ -358,5 +369,32 @@ func TestSharedInvestigationRedactsPrivateExecutionAndAllowsTeammateRerun(t *tes
 	personalOnly, err := deployments.ListVisibleInvestigations(t.Context(), 8, model.InvestigationScopePersonal)
 	if err != nil || len(personalOnly) != 1 || personalOnly[0].ID != rerun.ID {
 		t.Fatalf("personal scope list for teammate = %+v, err=%v", personalOnly, err)
+	}
+
+	// Tampering with errorRate against the signed captureToken is refused.
+	tampered := mustReview(t, deployments, 101, "orders-1")
+	tampered.ErrorRate = &model.InvestigationErrorRate{
+		State: "available", Source: "Prometheus", Metric: "tampered_metric",
+		Points: []model.InvestigationErrorRatePoint{{At: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC), Ratio: 0.9}},
+	}
+	if _, err := deployments.SaveInvestigation(t.Context(), 7, 101, saveRequest(tampered, "tampered error rate", "")); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("tampered errorRate must fail captureToken verification, got %v", err)
+	}
+
+	// Disabling PG lock evidence hides LockEvidence on reopen while retaining safe summary.
+	executions.fakeExecutionReader.err = ErrQueryExecutionNotFound
+	reopenedOwner, err := deployments.GetVisibleInvestigation(t.Context(), 7, shared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopenedOwner.Execution == nil || reopenedOwner.Execution.Summary == nil || reopenedOwner.Execution.LockEvidence != nil {
+		t.Fatalf("reopening with lock evidence disabled must clear LockEvidence while keeping Summary: %+v", reopenedOwner.Execution)
+	}
+	reopenedLegacy, err := deployments.GetInvestigation(t.Context(), 7, shared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopenedLegacy.Execution == nil || reopenedLegacy.Execution.Summary == nil || reopenedLegacy.Execution.LockEvidence != nil {
+		t.Fatalf("legacy reopen with lock evidence disabled must clear LockEvidence while keeping Summary: %+v", reopenedLegacy.Execution)
 	}
 }

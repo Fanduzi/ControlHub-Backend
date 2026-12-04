@@ -4069,7 +4069,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         '403':
-          description: Administrator role required
+          description: Administrator role or service deployments:write machine scope required
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -4262,7 +4262,7 @@ paths:
       parameters:
         - name: scope
           in: query
-          description: Filter visible runs by ownership and visibility. Defaults to all.
+          description: Filter visible runs by ownership and visibility (all = owned or shared; personal = all runs owned by caller including authored shared runs; shared = all shared runs). Defaults to all.
           schema:
             type: string
             enum: [all, personal, shared]
@@ -8438,7 +8438,7 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 5
+          maxItems: 8
           uniqueItems: true
           items:
             $ref: "#/components/schemas/MachineScope"
@@ -8469,7 +8469,7 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 5
+          maxItems: 8
           uniqueItems: true
           items:
             $ref: "#/components/schemas/MachineScope"
@@ -8484,7 +8484,7 @@ components:
         scopes:
           type: array
           minItems: 1
-          maxItems: 5
+          maxItems: 8
           uniqueItems: true
           items:
             $ref: "#/components/schemas/MachineScope"

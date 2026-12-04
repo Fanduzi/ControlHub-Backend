@@ -311,12 +311,13 @@ func syncGitCatalogRelations(ctx context.Context, tx *sql.Tx, state *gitCatalogS
 
 func (r *ResourceRepository) getGitServiceCatalog(ctx context.Context, resourceID uint64) (*model.GitServiceCatalog, error) {
 	view := model.GitServiceCatalog{Repository: model.GitServiceCatalogRepository}
-	err := r.db.QueryRowContext(ctx, `select catalog.declared_team,catalog.revision,catalog.database_resource_id,attempt.completed_at,
+	var principalID uint64
+	err := r.db.QueryRowContext(ctx, `select catalog.machine_principal_id,catalog.declared_team,catalog.revision,catalog.database_resource_id,attempt.completed_at,
 		attempt.result,success.completed_at,presence.missing_since
 		from git_service_catalog catalog join collector_scan_ledger attempt on attempt.id=catalog.last_attempt_id
 		join collector_scan_ledger success on success.id=catalog.last_success_id
 		left join collector_ci_scan_states presence on presence.resource_id=catalog.resource_id and presence.machine_principal_id=catalog.machine_principal_id
-		where catalog.resource_id=?`, resourceID).Scan(&view.DeclaredTeam, &view.Revision, &view.DatabaseResourceID, &view.LastAttemptAt,
+		where catalog.resource_id=?`, resourceID).Scan(&principalID, &view.DeclaredTeam, &view.Revision, &view.DatabaseResourceID, &view.LastAttemptAt,
 		&view.LastAttemptResult, &view.LastSuccessAt, &view.MissingSince)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -324,7 +325,7 @@ func (r *ResourceRepository) getGitServiceCatalog(ctx context.Context, resourceI
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `select dependency_resource_id from git_service_catalog_dependencies where resource_id=? order by dependency_resource_id`, resourceID)
+	rows, err := r.db.QueryContext(ctx, `select dependency_resource_id from git_service_catalog_dependencies where resource_id=? and machine_principal_id=? order by dependency_resource_id`, resourceID, principalID)
 	if err != nil {
 		return nil, err
 	}

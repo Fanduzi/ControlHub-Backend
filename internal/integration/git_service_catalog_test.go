@@ -391,3 +391,105 @@ func TestGitServiceCatalogAuditFailureRollsBack(t *testing.T) {
 		t.Fatal("failed audit left a committed ledger entry")
 	}
 }
+
+func TestGitServiceCatalogMultiDependencyRejections(t *testing.T) {
+	adminDB := setupTestDB(t)
+	dbName := uniqueImportDBName("git_catalog_multi_reject")
+	createDatabase(t, adminDB, dbName)
+	t.Cleanup(func() { dropDatabase(t, adminDB, dbName) })
+	db := openNamedTestDB(t, dbName)
+	applyMigrations(t, db)
+	adminID := insertAuthzTestUser(t, db, "catalog-reject@example.invalid", "admin")
+	issue, err := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).Create(t.Context(),
+		service.AuthenticatedUser{ID: adminID, Role: "admin"},
+		model.MachinePrincipalCreateRequest{Name: "catalog-reject", Scopes: []model.MachineScope{model.MachineScopeCatalogSync}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagingID := catalogCount(t, db, `select id from environments where slug='staging'`)
+	devID := catalogCount(t, db, `select id from environments where slug='dev'`)
+	ownerID := catalogCount(t, db, `select id from owners where name='DBA Team'`)
+	repo := mysql.NewResourceRepository(db)
+
+	validExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "valid-db"}
+	aliasExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "valid-db-alias"}
+	if _, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "neg-valid-db",
+		EnvironmentID: stagingID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{validExt, aliasExt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	archivedExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "archived-db"}
+	archivedRes, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "neg-archived-db",
+		EnvironmentID: stagingID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{archivedExt},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `update resources set archived_at=UTC_TIMESTAMP(6) where id=?`, archivedRes.ID)
+
+	wrongEnvExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "dev-db"}
+	if _, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "mysql", Name: "neg-dev-db",
+		EnvironmentID: devID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{wrongEnvExt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hostExt := model.ResourceExternalIdentifier{System: "m12-neg", Value: "staging-host"}
+	if _, err := repo.CreateResource(t.Context(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeHost, ResourceSubtype: "vm", Name: "neg-staging-host",
+		EnvironmentID: stagingID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning,
+		Origin: model.ResourceOriginManual, ExternalIdentifiers: []model.ResourceExternalIdentifier{hostExt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First create the service so we can also test self-dependency & negative updates.
+	seedScan := model.GitServiceScan{
+		ScanID: "seed-valid", Revision: strings.Repeat("a", 40), Result: model.CollectorScanResultComplete,
+		Service: &model.GitServiceDeclaration{DeclaredTeam: "Platform", Dependencies: []model.ResourceExternalIdentifier{validExt}},
+	}
+	if res, err := repo.SyncGitServiceCatalog(t.Context(), issue.Principal.ID, seedScan); err != nil || res != model.CollectorScanResultComplete {
+		t.Fatalf("seed scan = %s, err=%v", res, err)
+	}
+
+	selfExt := model.ResourceExternalIdentifier{System: "controlhub-git", Value: model.GitServiceCatalogIdentity}
+	cases := []struct {
+		name string
+		deps []model.ResourceExternalIdentifier
+	}{
+		{"archived", []model.ResourceExternalIdentifier{validExt, archivedExt}},
+		{"wrong-env", []model.ResourceExternalIdentifier{validExt, wrongEnvExt}},
+		{"disallowed-host", []model.ResourceExternalIdentifier{validExt, hostExt}},
+		{"self-dependency", []model.ResourceExternalIdentifier{validExt, selfExt}},
+		{"aliased-same-resource", []model.ResourceExternalIdentifier{validExt, aliasExt}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scan := model.GitServiceScan{
+				ScanID: fmt.Sprintf("neg-%d-%s", i, tc.name), Revision: strings.Repeat("b", 40),
+				Result:  model.CollectorScanResultComplete,
+				Service: &model.GitServiceDeclaration{DeclaredTeam: "Platform", Dependencies: tc.deps},
+			}
+			got, err := repo.SyncGitServiceCatalog(t.Context(), issue.Principal.ID, scan)
+			if err != nil {
+				t.Fatalf("unexpected repo error: %v", err)
+			}
+			if got != model.CollectorScanResultIncomplete {
+				t.Fatalf("scan %s returned %s, want incomplete", tc.name, got)
+			}
+		})
+	}
+	// >16 dependencies is rejected at model validation before reaching the repo.
+	tooMany := make([]model.ResourceExternalIdentifier, model.MaxGitServiceCatalogDependencies+1)
+	for i := range tooMany {
+		tooMany[i] = model.ResourceExternalIdentifier{System: "m12-neg", Value: fmt.Sprintf("dep-%d", i)}
+	}
+	if err := (model.GitServiceDeclaration{DeclaredTeam: "Platform", Dependencies: tooMany}).Validate(); err == nil {
+		t.Fatal("more than 16 dependencies must fail validation")
+	}
+}

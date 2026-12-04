@@ -1,4 +1,8 @@
 -- +goose Up
+ALTER TABLE machine_principal_credentials
+  DROP CHECK chk_machine_principal_credentials_scopes,
+  ADD CONSTRAINT chk_machine_principal_credentials_scopes CHECK (JSON_TYPE(scopes) = 'ARRAY' AND JSON_LENGTH(scopes) BETWEEN 1 AND 8);
+
 ALTER TABLE service_deployments
   MODIFY COLUMN actor_user_id BIGINT UNSIGNED NULL COMMENT 'Authenticated administrator who recorded the receipt; mutually exclusive with actor_machine_principal_id',
   ADD COLUMN actor_machine_principal_id BIGINT UNSIGNED NULL COMMENT 'Release machine principal that recorded the receipt; mutually exclusive with actor_user_id' AFTER actor_user_id,
@@ -24,6 +28,9 @@ DROP PROCEDURE IF EXISTS guard_m12_deployment_catalog_down;
 -- +goose StatementBegin
 CREATE PROCEDURE guard_m12_deployment_catalog_down()
 BEGIN
+  IF EXISTS (SELECT 1 FROM machine_principal_credentials WHERE JSON_LENGTH(scopes) > 7 LIMIT 1) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'machine credentials with 8 scopes must be rotated before rollback';
+  END IF;
   IF EXISTS (SELECT 1 FROM service_deployments WHERE actor_machine_principal_id IS NOT NULL LIMIT 1) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'machine-recorded service deployment receipts must be reconciled before rollback';
   END IF;
@@ -49,3 +56,7 @@ ALTER TABLE service_deployments
   DROP CHECK chk_service_deployment_actor,
   DROP COLUMN actor_machine_principal_id,
   MODIFY COLUMN actor_user_id BIGINT UNSIGNED NOT NULL COMMENT 'Authenticated administrator who recorded the receipt';
+
+ALTER TABLE machine_principal_credentials
+  DROP CHECK chk_machine_principal_credentials_scopes,
+  ADD CONSTRAINT chk_machine_principal_credentials_scopes CHECK (JSON_TYPE(scopes) = 'ARRAY' AND JSON_LENGTH(scopes) BETWEEN 1 AND 7);

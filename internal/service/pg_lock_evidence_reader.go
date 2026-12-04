@@ -124,5 +124,8 @@ func (s *QueryExecutionService) ReadOwnedExecutionSummary(ctx context.Context, o
 	if err != nil || !isNonProductionWorkbookTarget(target) {
 		return empty, ErrQueryExecutionNotFound
 	}
+	if isPGEngine(target.ConnectionContext.Engine) && !s.pgHTTPEntries {
+		return empty, ErrQueryExecutionNotFound
+	}
 	return summary, nil
 }

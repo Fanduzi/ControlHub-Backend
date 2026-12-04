@@ -30,7 +30,7 @@ var (
 // declare `dependencies` (1..16 unique external identifiers) or both.
 type GitServiceDeclaration struct {
 	DeclaredTeam string                       `json:"declaredTeam"`
-	Database     ResourceExternalIdentifier   `json:"database,omitempty"`
+	Database     ResourceExternalIdentifier   `json:"database,omitzero"`
 	Dependencies []ResourceExternalIdentifier `json:"dependencies,omitempty"`
 }
 
@@ -66,6 +66,9 @@ func (d GitServiceDeclaration) Validate() error {
 		if !gitCatalogSystem.MatchString(d.Database.System) || !gitCatalogValue.MatchString(d.Database.Value) {
 			return errors.New("invalid database external identifier")
 		}
+	}
+	if d.Dependencies != nil && len(d.Dependencies) == 0 {
+		return errors.New("dependencies must not be empty when supplied")
 	}
 	if len(d.Dependencies) > MaxGitServiceCatalogDependencies {
 		return errors.New("too many declared dependencies")

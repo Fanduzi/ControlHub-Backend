@@ -55,7 +55,7 @@ func (r *InvestigationRunRepository) InsertInvestigationRun(ctx context.Context,
 		return model.SavedInvestigationRun{}, err
 	}
 	var executionID any
-	if run.Execution != nil {
+	if run.Execution != nil && run.Execution.ExecutionID != "" {
 		executionID = run.Execution.ExecutionID
 	}
 	var parentID any

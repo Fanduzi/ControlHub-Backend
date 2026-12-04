@@ -1,10 +1,10 @@
 # Deployment investigation in non-production
 
-Enable `CONTROLHUB_DEPLOYMENT_INVESTIGATION=on` on an instance with `CONTROLHUB_ENVIRONMENT=nonproduction`, and apply migration 00038. This enables deployment receipts and the database investigation view.
+Enable `CONTROLHUB_DEPLOYMENT_INVESTIGATION=on` on an instance with `CONTROLHUB_ENVIRONMENT=nonproduction`, and apply migrations through `00042`. This enables deployment receipts, database and service investigation views, and team-shared investigation runs.
 
 ## Record a deployment receipt
 
-After a staging or development service is ready, the release operator submits its completed receipt to `POST /admin/service-deployments` with a fresh administrator session. Use the service's existing CI ID and exact environment ID. Use a stable event ID from the release workflow and the UTC completion timestamp. The source link is the GitHub commit for the deployed revision.
+After a staging or development service is ready, the release operator or CI pipeline submits its completed receipt to `POST /admin/service-deployments` using either a fresh administrator session or a service Machine Credential with the `deployments:write` scope (personal machine credentials are rejected). Use the service's existing CI ID and exact environment ID. Use a stable event ID from the release workflow and the UTC completion timestamp. The source link is the GitHub commit for the deployed revision.
 
 ```json
 {

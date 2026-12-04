@@ -141,7 +141,7 @@ func handleRerunInvestigation(deployments *service.DeploymentService) http.Handl
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		run, err := deployments.RerunInvestigation(ctx, actor, runID, request.Conclusion)
+		run, err := deployments.RerunInvestigation(ctx, actor, runID, request.Conclusion, request.Visibility)
 		if err != nil {
 			writeServiceError(w, err)
 			return
