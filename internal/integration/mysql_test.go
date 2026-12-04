@@ -96,6 +96,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"machine_principal_credentials",
 		"collector_scan_ledger",
 		"collector_ci_scan_states",
+		"git_service_catalog_dependencies",
 		"query_executions",
 		"query_execution_claims",
 		"audit_events",
@@ -145,8 +146,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 40 {
-		t.Fatalf("migration version = %d, want 40", maxVersion)
+	if maxVersion != 42 {
+		t.Fatalf("migration version = %d, want 42", maxVersion)
 	}
 
 	expectedTables := []string{
@@ -165,7 +166,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"audit_events",
 		"named_inventory_views",
 		"machine_principals", "machine_principal_credentials",
-		"collector_scan_ledger", "collector_ci_scan_states", "pg_execution_lock_checks", "service_deployments", "service_investigation_runs",
+		"collector_scan_ledger", "collector_ci_scan_states", "git_service_catalog_dependencies", "pg_execution_lock_checks", "service_deployments", "service_investigation_runs",
 		"query_execution_claims",
 	}
 	for _, table := range expectedTables {
