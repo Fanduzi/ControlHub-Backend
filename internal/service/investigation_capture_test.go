@@ -14,7 +14,7 @@ func TestCaptureTokenAcceptsDottedDeploymentEvents(t *testing.T) {
 		t.Run(eventID, func(t *testing.T) {
 			receipt := model.DeploymentReceipt{EventID: eventID, ServiceID: 101, EnvironmentID: 2,
 				DeployedAt: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC),
-				SourceURL:  "https://github.com/Fanduzi/ControlHub-Backend/commit/428483b8c875bae9b0e7275943969331ce4c709a"}
+				SourceURL:  "https://github.com/Fanduzi/ControlHub-Backend/commit/eb9e3da02379885db49567bc36bc7ffb82adb9c4"}
 			if err := receipt.Validate(receipt.DeployedAt.Add(time.Hour)); err != nil {
 				t.Fatalf("the model must accept this event ID: %v", err)
 			}

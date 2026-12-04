@@ -44,7 +44,7 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	insertAuthzTestUser(t, db, editorEmail, "editor")
 	backendRevision := deploymentFixtureRevision(t, ".")
 	frontend := os.Getenv("CONTROLHUB_DEPLOYMENT_BROWSER_CHECKOUT")
-	frontendRevision := "ba204b7676356811a9bbd49f8600a017777ea716" // metadata-only replay on the standalone backend suite
+	frontendRevision := "af74e22b67ac7e9df3e7124594052e92a3bf576b" // metadata-only replay on the standalone backend suite
 	if frontend != "" {
 		frontendRevision = deploymentFixtureRevision(t, frontend)
 	}
@@ -67,7 +67,7 @@ func TestDeploymentInvestigationHTTP(t *testing.T) {
 	editor := mustLogin(t, router, editorEmail, "secret123")
 	owner := catalogCount(t, db, `select id from owners where name='Platform Team'`)
 	// This committed staging declaration identifies the disposable PostgreSQL query target.
-	const catalogRevision = "26f4d5bf2c92d3d8b53afadf107002fe7c99288e"
+	const catalogRevision = "43cfca755b4c540bd61fd0916d5a3345357a391e"
 	mustExec(t, db, `insert into resource_external_identifiers (resource_id,external_system,external_value) values (?,'controlhub-staging','orders-postgresql')`, f.targetID)
 	runScan := deploymentCatalogCollector(t, server.URL, collector.Secret)
 	if output, err := runScan(catalogRevision, "m10-staging-inventory"); err != nil || output != "catalog scan m10-staging-inventory recorded as complete" {

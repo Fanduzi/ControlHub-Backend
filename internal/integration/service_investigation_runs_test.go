@@ -55,7 +55,7 @@ func TestServiceInvestigationRunsHTTP(t *testing.T) {
 		service, database, time.Now().UTC().Add(-time.Hour))
 	deployedAt := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
 	receipt, err := json.Marshal(model.DeploymentReceipt{EventID: "m11-runs-1", ServiceID: service, EnvironmentID: envStaging,
-		DeployedAt: deployedAt, SourceURL: "https://github.com/Fanduzi/ControlHub-Backend/commit/428483b8c875bae9b0e7275943969331ce4c709a"})
+		DeployedAt: deployedAt, SourceURL: "https://github.com/Fanduzi/ControlHub-Backend/commit/eb9e3da02379885db49567bc36bc7ffb82adb9c4"})
 	if err != nil {
 		t.Fatal(err)
 	}

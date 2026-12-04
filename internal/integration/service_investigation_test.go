@@ -53,7 +53,7 @@ func TestServiceInvestigationHTTP(t *testing.T) {
 	recent := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 	mustExec(t, db, `insert into resource_relations (from_resource_id,to_resource_id,relation_type,created_at) values (?,?,'depends_on',?)`, service, database, recent)
 	deployedAt := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
-	source := "https://github.com/Fanduzi/ControlHub-Backend/commit/428483b8c875bae9b0e7275943969331ce4c709a"
+	source := "https://github.com/Fanduzi/ControlHub-Backend/commit/eb9e3da02379885db49567bc36bc7ffb82adb9c4"
 	body, err := json.Marshal(model.DeploymentReceipt{EventID: "m11-orders-1", ServiceID: service, EnvironmentID: envStaging, DeployedAt: deployedAt, SourceURL: source})
 	if err != nil {
 		t.Fatal(err)

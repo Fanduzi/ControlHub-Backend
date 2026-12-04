@@ -1,5 +1,9 @@
 # ControlHub Release Candidate Evidence
 
+> History rewritten on 2026-12-04 to strip AI co-author trailers. The commit
+> SHAs, tree SHAs and archive digests recorded below describe the pre-rewrite
+> objects; a local bundle of that history is kept outside the repository.
+
 ## Candidate
 
 | Field | Value |

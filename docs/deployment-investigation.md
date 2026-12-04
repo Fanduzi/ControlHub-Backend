@@ -12,7 +12,7 @@ After a staging or development service is ready, the release operator submits it
   "serviceId": 101,
   "environmentId": 2,
   "deployedAt": "2026-12-02T21:45:00Z",
-  "sourceUrl": "https://github.com/Fanduzi/ControlHub-Backend/commit/624ea1311add8731189baa61ec72fce747e39aea"
+  "sourceUrl": "https://github.com/Fanduzi/ControlHub-Backend/commit/46ac6c44a46e492f45964912fd5d3f16183f6092"
 }
 ```
 
@@ -35,6 +35,6 @@ CONTROLHUB_DEPLOYMENT_BROWSER_CHECKOUT=/path/to/frontend \
   go test -tags=integration -count=1 -v -run '^(TestServiceDeploymentHTTP|TestDeploymentInvestigationHTTP)$' ./internal/integration
 ```
 
-The paired fixture starts a real Backend and Next Console. The catalog collector reads `.controlhub/service-catalog.json` from the pinned drill commit in the Backend repository. That declaration identifies `controlhub-staging/orders-postgresql`, the disposable PostgreSQL query target. The deployment receipts identify the revisions of the two running services. Use a Backend checkout with history so the collector can read the pinned object. [Drill declaration](https://github.com/Fanduzi/ControlHub-Backend/blob/26f4d5bf2c92d3d8b53afadf107002fe7c99288e/.controlhub/service-catalog.json)
+The paired fixture starts a real Backend and Next Console. The catalog collector reads `.controlhub/service-catalog.json` from the pinned drill commit in the Backend repository. That declaration identifies `controlhub-staging/orders-postgresql`, the disposable PostgreSQL query target. The deployment receipts identify the revisions of the two running services. Use a Backend checkout with history so the collector can read the pinned object. [Drill declaration](https://github.com/Fanduzi/ControlHub-Backend/blob/43cfca755b4c540bd61fd0916d5a3345357a391e/.controlhub/service-catalog.json)
 
 The browser starts at the service detail, checks the source revision and team, and follows the declared database dependency. It opens query history for that database and follows the observed lock time into the deployment investigation. The fixture then adds second-hop dependencies to exceed the service result limit. Chromium follows the same lock into the bounded result and verifies the coverage warning and both original deployment links. The test also checks role boundaries, replay, dependency direction, stale evidence, and exclusion of unrelated, cross-environment, and out-of-window receipts.

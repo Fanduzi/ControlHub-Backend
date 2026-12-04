@@ -101,7 +101,7 @@ func newRunTestService(t *testing.T, executions ExecutionEvidenceReader) (*Deplo
 	t.Helper()
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	receipt := model.DeploymentReceipt{EventID: "orders-1", ServiceID: 101, EnvironmentID: 2,
-		DeployedAt: now.Add(-5 * time.Minute), SourceURL: "https://github.com/Fanduzi/ControlHub-Backend/commit/428483b8c875bae9b0e7275943969331ce4c709a"}
+		DeployedAt: now.Add(-5 * time.Minute), SourceURL: "https://github.com/Fanduzi/ControlHub-Backend/commit/eb9e3da02379885db49567bc36bc7ffb82adb9c4"}
 	topologyRepo := &fakeTopologyRepo{resources: map[uint64]model.Resource{
 		101: {ID: 101, ResourceType: model.ResourceTypeService, DisplayName: "orders-api", EnvironmentID: 2},
 		102: {ID: 102, ResourceType: model.ResourceTypeDatabaseCluster, DisplayName: "orders-db", EnvironmentID: 2},

@@ -51,7 +51,7 @@ func TestServiceDeploymentHTTP(t *testing.T) {
 	input := model.DeploymentReceipt{
 		EventID: "staging-release-1", ServiceID: staging, EnvironmentID: envStaging,
 		DeployedAt: time.Now().UTC().Truncate(time.Second).Add(-time.Minute),
-		SourceURL:  "https://github.com/Fanduzi/ControlHub-Backend/commit/624ea1311add8731189baa61ec72fce747e39aea",
+		SourceURL:  "https://github.com/Fanduzi/ControlHub-Backend/commit/46ac6c44a46e492f45964912fd5d3f16183f6092",
 	}
 	post := func(t *testing.T, server http.Handler, token string, receipt model.DeploymentReceipt, status int) model.DeploymentReceipt {
 		t.Helper()
@@ -80,7 +80,7 @@ func TestServiceDeploymentHTTP(t *testing.T) {
 	invalid := input
 	invalid.SourceURL += "?query=fixture"
 	post(t, router, admin, invalid, http.StatusBadRequest)
-	invalid.SourceURL = "https://github.com/Fanduzi/../commit/624ea1311add8731189baa61ec72fce747e39aea"
+	invalid.SourceURL = "https://github.com/Fanduzi/../commit/46ac6c44a46e492f45964912fd5d3f16183f6092"
 	post(t, router, admin, invalid, http.StatusBadRequest)
 	t.Run("concurrent first delivery", func(t *testing.T) {
 		for range 3 {
