@@ -171,6 +171,9 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		router.With(fresh).Get("/me/investigations", handleListInvestigations(deps.DeploymentService))
 		router.With(fresh).Get("/me/investigations/{runId}", handleGetInvestigation(deps.DeploymentService))
 		router.With(fresh).Post("/me/investigations/{runId}/rerun", handleRerunInvestigation(deps.DeploymentService))
+		router.With(fresh).Get("/investigations", handleListVisibleInvestigations(deps.DeploymentService))
+		router.With(fresh).Get("/investigations/{runId}", handleGetVisibleInvestigation(deps.DeploymentService))
+		router.With(fresh).Post("/investigations/{runId}/rerun", handleRerunVisibleInvestigation(deps.DeploymentService))
 	}
 	if deps.GitServiceCatalogService != nil && deps.MachineCredentialService != nil {
 		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeCatalogSync)).

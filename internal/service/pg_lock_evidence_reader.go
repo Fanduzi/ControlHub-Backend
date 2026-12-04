@@ -14,6 +14,10 @@ type pgLockEvidenceReader interface {
 	OwnPGLockEvidence(context.Context, uint64, uint64) (model.PGLockEvidence, string, error)
 }
 
+type ownedExecutionSummaryReader interface {
+	OwnExecutionSummary(context.Context, uint64, uint64) (model.InvestigationExecutionSummary, error)
+}
+
 type pgLockEvidencePageReader interface {
 	OwnPGLockEvidencePage(context.Context, uint64, uint64, []uint64) (map[string]*model.PGLockEvidence, error)
 }
@@ -91,4 +95,34 @@ func (s *QueryExecutionService) ReadPGLockEvidence(ctx context.Context, identity
 		return empty, ErrQueryExecutionNotFound
 	}
 	return data, nil
+}
+
+// ReadOwnedExecutionSummary returns non-sensitive execution metadata for an
+// owned non-production query execution across any supported workbook engine.
+func (s *QueryExecutionService) ReadOwnedExecutionSummary(ctx context.Context, owner, executionID uint64) (model.InvestigationExecutionSummary, error) {
+	var empty model.InvestigationExecutionSummary
+	if owner == 0 || executionID == 0 {
+		return empty, ErrQueryValidationFailed
+	}
+	store, ok := s.executions.(ownedExecutionSummaryReader)
+	if !ok {
+		return empty, ErrQueryBackendFailure
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	summary, err := store.OwnExecutionSummary(readCtx, owner, executionID)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return empty, ErrQueryTimeout
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return empty, ErrQueryExecutionNotFound
+	}
+	if err != nil {
+		return empty, ErrQueryBackendFailure
+	}
+	target, err := s.findTarget(readCtx, summary.TargetID)
+	if err != nil || !isNonProductionWorkbookTarget(target) {
+		return empty, ErrQueryExecutionNotFound
+	}
+	return summary, nil
 }

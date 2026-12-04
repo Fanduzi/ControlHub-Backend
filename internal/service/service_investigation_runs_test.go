@@ -41,10 +41,71 @@ func (f *fakeRunRepo) GetInvestigationRun(_ context.Context, owner, id uint64) (
 	}
 	for _, run := range f.runs {
 		if run.ID == id {
+			run.OwnedByCaller = true
 			return run, nil
 		}
 	}
 	return model.SavedInvestigationRun{}, sql.ErrNoRows
+}
+
+func (f *fakeRunRepo) ListVisibleInvestigationRuns(_ context.Context, caller uint64, scope string, _ int) ([]model.SavedInvestigationRun, error) {
+	var out []model.SavedInvestigationRun
+	for i := len(f.runs) - 1; i >= 0; i-- {
+		run := f.runs[i]
+		owned := f.owners[run.ID] == caller
+		switch scope {
+		case model.InvestigationScopePersonal:
+			if !owned {
+				continue
+			}
+		case model.InvestigationScopeShared:
+			if run.Visibility != model.InvestigationVisibilityShared {
+				continue
+			}
+		default:
+			if !owned && run.Visibility != model.InvestigationVisibilityShared {
+				continue
+			}
+		}
+		run.OwnedByCaller = owned
+		out = append(out, run)
+	}
+	return out, nil
+}
+
+func (f *fakeRunRepo) GetVisibleInvestigationRun(_ context.Context, caller, id uint64) (model.SavedInvestigationRun, error) {
+	if f.getErr != nil {
+		return model.SavedInvestigationRun{}, f.getErr
+	}
+	for _, run := range f.runs {
+		if run.ID != id {
+			continue
+		}
+		owned := f.owners[run.ID] == caller
+		if !owned && run.Visibility != model.InvestigationVisibilityShared {
+			return model.SavedInvestigationRun{}, sql.ErrNoRows
+		}
+		run.OwnedByCaller = owned
+		return run, nil
+	}
+	return model.SavedInvestigationRun{}, sql.ErrNoRows
+}
+
+type fakeSummaryExecutionReader struct {
+	fakeExecutionReader
+	summary      model.InvestigationExecutionSummary
+	summaryErr   error
+	summaryOwner uint64
+}
+
+func (f *fakeSummaryExecutionReader) ReadOwnedExecutionSummary(_ context.Context, owner, _ uint64) (model.InvestigationExecutionSummary, error) {
+	if f.summaryErr != nil {
+		return model.InvestigationExecutionSummary{}, f.summaryErr
+	}
+	if f.summaryOwner != 0 && owner != f.summaryOwner {
+		return model.InvestigationExecutionSummary{}, ErrQueryExecutionNotFound
+	}
+	return f.summary, nil
 }
 
 type fakeExecutionReader struct {
@@ -226,5 +287,76 @@ func saveRequest(reviewed model.ServiceInvestigation, conclusion, executionID st
 	return model.SaveInvestigationRequest{
 		Deployment: reviewed.Selected.EventID, Conclusion: conclusion, ExecutionID: executionID,
 		Evidence: &reviewed, CaptureToken: reviewed.CaptureToken,
+	}
+}
+
+func TestSharedInvestigationRedactsPrivateExecutionAndAllowsTeammateRerun(t *testing.T) {
+	executions := &fakeSummaryExecutionReader{
+		fakeExecutionReader: fakeExecutionReader{
+			evidence: model.PGLockEvidence{
+				TargetID: 102, Status: model.PGLockWaitObserved,
+				RecordedAt: time.Date(2026, 12, 3, 11, 58, 0, 0, time.UTC),
+				Wait:       &model.PGLockWait{ObservedAt: time.Date(2026, 12, 3, 11, 58, 1, 0, time.UTC), BlockingSessions: 2},
+			},
+		},
+		summary: model.InvestigationExecutionSummary{
+			TargetID: 102, TargetName: "orders-db", Engine: "postgresql", Status: "success", RowCount: 14,
+			RecordedAt: time.Date(2026, 12, 3, 11, 58, 0, 0, time.UTC),
+		},
+		summaryOwner: 7,
+	}
+	deployments, _ := newRunTestService(t, executions)
+
+	// Invalid visibility is rejected.
+	badVis := saveRequest(mustReview(t, deployments, 101, "orders-1"), "bad vis", "")
+	badVis.Visibility = "public"
+	if _, err := deployments.SaveInvestigation(t.Context(), 7, 101, badVis); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("invalid visibility err = %v", err)
+	}
+
+	// Owner 7 saves one personal run and one shared run citing execution 42.
+	personal, err := deployments.SaveInvestigation(t.Context(), 7, 101, saveRequest(mustReview(t, deployments, 101, "orders-1"), "private draft", ""))
+	if err != nil || personal.Visibility != model.InvestigationVisibilityPersonal {
+		t.Fatalf("personal save = %+v, err=%v", personal, err)
+	}
+	sharedReq := saveRequest(mustReview(t, deployments, 101, "orders-1"), "shared finding", "42")
+	sharedReq.Visibility = model.InvestigationVisibilityShared
+	shared, err := deployments.SaveInvestigation(t.Context(), 7, 101, sharedReq)
+	if err != nil || shared.Visibility != model.InvestigationVisibilityShared || shared.Execution == nil || shared.Execution.Summary == nil || shared.Execution.LockEvidence == nil {
+		t.Fatalf("shared save = %+v, err=%v", shared, err)
+	}
+
+	// Teammate 8 cannot see personal run, sees shared run with private executionId & lockEvidence redacted.
+	if _, err := deployments.GetVisibleInvestigation(t.Context(), 8, personal.ID); !errors.Is(err, ErrInvestigationRunNotFound) {
+		t.Fatalf("teammate read private run err = %v", err)
+	}
+	teammateView, err := deployments.GetVisibleInvestigation(t.Context(), 8, shared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if teammateView.OwnedByCaller || teammateView.Execution == nil || !teammateView.Execution.OwnerOnlyRedacted || teammateView.Execution.ExecutionID != "" || teammateView.Execution.LockEvidence != nil {
+		t.Fatalf("teammate view leaked private execution details: %+v", teammateView.Execution)
+	}
+	if teammateView.Execution.Summary == nil || teammateView.Execution.Summary.RowCount != 14 || teammateView.Execution.Summary.Engine != "postgresql" {
+		t.Fatalf("teammate view lost safe execution summary: %+v", teammateView.Execution)
+	}
+
+	// Teammate 8 reruns shared run: creates new run owned by 8 citing parent, without inheriting owner 7's execution.
+	rerun, err := deployments.RerunVisibleInvestigation(t.Context(), 8, shared.ID, "verified recovery after rollback", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rerun.ParentRunID == nil || *rerun.ParentRunID != shared.ID || !rerun.OwnedByCaller || rerun.Visibility != model.InvestigationVisibilityShared || rerun.Execution != nil {
+		t.Fatalf("teammate rerun = %+v", rerun)
+	}
+
+	// List scope filtering works accurately for both operators.
+	sharedOnly, err := deployments.ListVisibleInvestigations(t.Context(), 8, model.InvestigationScopeShared)
+	if err != nil || len(sharedOnly) != 2 {
+		t.Fatalf("shared scope list = %d, err=%v", len(sharedOnly), err)
+	}
+	personalOnly, err := deployments.ListVisibleInvestigations(t.Context(), 8, model.InvestigationScopePersonal)
+	if err != nil || len(personalOnly) != 1 || personalOnly[0].ID != rerun.ID {
+		t.Fatalf("personal scope list for teammate = %+v, err=%v", personalOnly, err)
 	}
 }

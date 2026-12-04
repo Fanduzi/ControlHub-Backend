@@ -20,17 +20,30 @@ const (
 // ErrInvestigationRunNotFound hides whether a run exists for somebody else.
 var ErrInvestigationRunNotFound = fmt.Errorf("%w: investigation run not found", ErrResourceNotFound)
 
-// InvestigationRunRepository stores immutable run evidence. Reads are always
-// owner-scoped, so a foreign run ID is indistinguishable from a missing one.
+// InvestigationRunRepository stores immutable run evidence. Owner-scoped reads
+// hide foreign runs; visible reads return caller-owned or explicitly shared runs.
 type InvestigationRunRepository interface {
 	InsertInvestigationRun(context.Context, uint64, model.SavedInvestigationRun, time.Time) (model.SavedInvestigationRun, error)
 	ListInvestigationRuns(context.Context, uint64, int) ([]model.SavedInvestigationRun, error)
 	GetInvestigationRun(context.Context, uint64, uint64) (model.SavedInvestigationRun, error)
 }
 
+// VisibleInvestigationRunRepository extends InvestigationRunRepository with
+// team-shared reads while preserving 404 isolation for foreign personal runs.
+type VisibleInvestigationRunRepository interface {
+	ListVisibleInvestigationRuns(context.Context, uint64, string, int) ([]model.SavedInvestigationRun, error)
+	GetVisibleInvestigationRun(context.Context, uint64, uint64) (model.SavedInvestigationRun, error)
+}
+
 // ExecutionEvidenceReader proves the caller can already read one execution.
 type ExecutionEvidenceReader interface {
 	ReadPGLockEvidence(context.Context, model.QueryExecutionIdentity, uint64) (model.PGLockEvidence, error)
+}
+
+// OwnedExecutionSummaryReader resolves non-sensitive execution metadata across
+// all non-production workbook engines owned by the caller (interactive or personal AI).
+type OwnedExecutionSummaryReader interface {
+	ReadOwnedExecutionSummary(context.Context, uint64, uint64) (model.InvestigationExecutionSummary, error)
 }
 
 func (s *DeploymentService) WithInvestigationRuns(runs InvestigationRunRepository) *DeploymentService {
@@ -55,7 +68,11 @@ func (s *DeploymentService) SaveInvestigation(ctx context.Context, owner, servic
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
-	return s.persistInvestigation(ctx, owner, evidence, execution, nil, req.Conclusion)
+	visibility := req.Visibility
+	if visibility == "" {
+		visibility = model.InvestigationVisibilityPersonal
+	}
+	return s.persistInvestigation(ctx, owner, visibility, evidence, execution, nil, req.Conclusion)
 }
 
 // reviewedEvidence is the evidence the operator saw. The signed capture proves
@@ -76,13 +93,41 @@ func (s *DeploymentService) reviewedEvidence(ctx context.Context, serviceID uint
 	return evidence, nil
 }
 
-// RerunInvestigation samples the same anchored deployment again and stores the
-// new evidence as its own run, leaving the earlier run and its conclusion intact.
+// RerunInvestigation samples the same anchored deployment again for an owner-scoped
+// run and stores the new evidence as its own run, leaving the earlier run intact.
 func (s *DeploymentService) RerunInvestigation(ctx context.Context, owner, runID uint64, conclusion string) (model.SavedInvestigationRun, error) {
-	if owner == 0 || runID == 0 || s.runs == nil || len(strings.TrimSpace(conclusion)) > 2000 {
+	return s.rerunInvestigationWithVisibility(ctx, owner, runID, conclusion, "", false)
+}
+
+// RerunVisibleInvestigation samples the same anchored deployment again for a
+// caller-owned or team-shared run. When a teammate reruns a shared run, the new
+// run belongs to the teammate and never inherits the prior owner's private executionId.
+func (s *DeploymentService) RerunVisibleInvestigation(ctx context.Context, caller, runID uint64, conclusion, visibility string) (model.SavedInvestigationRun, error) {
+	return s.rerunInvestigationWithVisibility(ctx, caller, runID, conclusion, visibility, true)
+}
+
+func (s *DeploymentService) rerunInvestigationWithVisibility(ctx context.Context, caller, runID uint64, conclusion, visibility string, allowShared bool) (model.SavedInvestigationRun, error) {
+	if caller == 0 || runID == 0 || s.runs == nil || len(strings.TrimSpace(conclusion)) > 2000 {
 		return model.SavedInvestigationRun{}, ErrValidationFailed
 	}
-	previous, err := s.runs.GetInvestigationRun(ctx, owner, runID)
+	if visibility != "" && !model.ValidInvestigationVisibility(visibility) {
+		return model.SavedInvestigationRun{}, ErrValidationFailed
+	}
+	var (
+		previous model.SavedInvestigationRun
+		err      error
+	)
+	if allowShared {
+		if visibleRepo, ok := s.runs.(VisibleInvestigationRunRepository); ok {
+			previous, err = visibleRepo.GetVisibleInvestigationRun(ctx, caller, runID)
+		} else {
+			previous, err = s.runs.GetInvestigationRun(ctx, caller, runID)
+			previous.OwnedByCaller = true
+		}
+	} else {
+		previous, err = s.runs.GetInvestigationRun(ctx, caller, runID)
+		previous.OwnedByCaller = true
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.SavedInvestigationRun{}, ErrInvestigationRunNotFound
 	}
@@ -96,18 +141,24 @@ func (s *DeploymentService) RerunInvestigation(ctx context.Context, owner, runID
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
-	var executionID string
-	if previous.Execution != nil {
-		executionID = previous.Execution.ExecutionID
-	}
-	execution, err := s.investigationExecution(ctx, owner, executionID, evidence.Dependencies)
-	if err != nil {
-		return model.SavedInvestigationRun{}, err
+	var execution *model.InvestigationExecution
+	if previous.OwnedByCaller && previous.Execution != nil && previous.Execution.ExecutionID != "" {
+		execution, err = s.investigationExecution(ctx, caller, previous.Execution.ExecutionID, evidence.Dependencies)
+		if err != nil {
+			return model.SavedInvestigationRun{}, err
+		}
 	}
 	if strings.TrimSpace(conclusion) == "" {
 		conclusion = previous.Conclusion
 	}
-	return s.persistInvestigation(ctx, owner, evidence, execution, &previous.ID, conclusion)
+	targetVisibility := visibility
+	if targetVisibility == "" {
+		targetVisibility = previous.Visibility
+		if targetVisibility == "" {
+			targetVisibility = model.InvestigationVisibilityPersonal
+		}
+	}
+	return s.persistInvestigation(ctx, caller, targetVisibility, evidence, execution, &previous.ID, conclusion)
 }
 
 func (s *DeploymentService) ListInvestigations(ctx context.Context, owner uint64) ([]model.SavedInvestigationRun, error) {
@@ -117,6 +168,43 @@ func (s *DeploymentService) ListInvestigations(ctx context.Context, owner uint64
 	runs, err := s.runs.ListInvestigationRuns(ctx, owner, investigationRunListLimit)
 	for i := range runs {
 		runs[i].Execution = nil
+		if runs[i].Visibility == "" {
+			runs[i].Visibility = model.InvestigationVisibilityPersonal
+		}
+		runs[i].OwnedByCaller = true
+	}
+	return runs, err
+}
+
+func (s *DeploymentService) ListVisibleInvestigations(ctx context.Context, caller uint64, scope string) ([]model.SavedInvestigationRun, error) {
+	if caller == 0 || s.runs == nil {
+		return nil, ErrValidationFailed
+	}
+	if scope == "" {
+		scope = model.InvestigationScopeAll
+	}
+	if !model.ValidInvestigationScope(scope) {
+		return nil, ErrValidationFailed
+	}
+	var (
+		runs []model.SavedInvestigationRun
+		err  error
+	)
+	if visibleRepo, ok := s.runs.(VisibleInvestigationRunRepository); ok {
+		runs, err = visibleRepo.ListVisibleInvestigationRuns(ctx, caller, scope, investigationRunListLimit)
+	} else if scope == model.InvestigationScopeShared {
+		runs = []model.SavedInvestigationRun{}
+	} else {
+		runs, err = s.runs.ListInvestigationRuns(ctx, caller, investigationRunListLimit)
+		for i := range runs {
+			runs[i].OwnedByCaller = true
+		}
+	}
+	for i := range runs {
+		runs[i].Execution = nil
+		if runs[i].Visibility == "" {
+			runs[i].Visibility = model.InvestigationVisibilityPersonal
+		}
 	}
 	return runs, err
 }
@@ -129,12 +217,60 @@ func (s *DeploymentService) GetInvestigation(ctx context.Context, owner, runID u
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.SavedInvestigationRun{}, ErrInvestigationRunNotFound
 	}
-	if err == nil && run.Execution != nil {
+	if err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	if run.Visibility == "" {
+		run.Visibility = model.InvestigationVisibilityPersonal
+	}
+	run.OwnedByCaller = true
+	if run.Execution != nil {
 		if _, accessErr := s.investigationExecution(ctx, owner, run.Execution.ExecutionID, run.Evidence.Dependencies); accessErr != nil {
 			run.Execution = nil
 		}
 	}
-	return run, err
+	return run, nil
+}
+
+// GetVisibleInvestigation reads a run owned by caller or marked shared.
+// For non-owner viewers of a shared run, private executionId and lockEvidence
+// are stripped while non-sensitive execution summary metadata stays visible.
+func (s *DeploymentService) GetVisibleInvestigation(ctx context.Context, caller, runID uint64) (model.SavedInvestigationRun, error) {
+	if caller == 0 || runID == 0 || s.runs == nil {
+		return model.SavedInvestigationRun{}, ErrValidationFailed
+	}
+	var (
+		run model.SavedInvestigationRun
+		err error
+	)
+	if visibleRepo, ok := s.runs.(VisibleInvestigationRunRepository); ok {
+		run, err = visibleRepo.GetVisibleInvestigationRun(ctx, caller, runID)
+	} else {
+		run, err = s.runs.GetInvestigationRun(ctx, caller, runID)
+		run.OwnedByCaller = true
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.SavedInvestigationRun{}, ErrInvestigationRunNotFound
+	}
+	if err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	if run.Visibility == "" {
+		run.Visibility = model.InvestigationVisibilityPersonal
+	}
+	if run.Execution != nil {
+		if run.OwnedByCaller {
+			if _, accessErr := s.investigationExecution(ctx, caller, run.Execution.ExecutionID, run.Evidence.Dependencies); accessErr != nil {
+				run.Execution = nil
+			}
+		} else {
+			run.Execution = &model.InvestigationExecution{
+				Summary:           run.Execution.Summary,
+				OwnerOnlyRedacted: true,
+			}
+		}
+	}
+	return run, nil
 }
 
 // investigationExecution resolves an optional owned execution reference. Every
@@ -153,6 +289,21 @@ func (s *DeploymentService) investigationExecution(ctx context.Context, owner ui
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if summaryReader, ok := s.executions.(OwnedExecutionSummaryReader); ok {
+		summary, err := summaryReader.ReadOwnedExecutionSummary(readCtx, owner, id)
+		if err != nil || !slices.ContainsFunc(dependencies, func(dep model.InvestigationDependency) bool {
+			return dep.ResourceID == summary.TargetID
+		}) {
+			return nil, fmt.Errorf("%w: referenced execution evidence is unavailable", ErrValidationFailed)
+		}
+		var lockEvidence *model.PGLockEvidence
+		if strings.EqualFold(strings.TrimSpace(summary.Engine), "postgresql") {
+			if pgEv, pgErr := s.executions.ReadPGLockEvidence(readCtx, model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: owner}, id); pgErr == nil {
+				lockEvidence = &pgEv
+			}
+		}
+		return &model.InvestigationExecution{ExecutionID: raw, Summary: &summary, LockEvidence: lockEvidence}, nil
+	}
 	evidence, err := s.executions.ReadPGLockEvidence(readCtx, model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: owner}, id)
 	if err != nil || !slices.ContainsFunc(dependencies, func(dep model.InvestigationDependency) bool {
 		return dep.ResourceID == evidence.TargetID
@@ -162,9 +313,13 @@ func (s *DeploymentService) investigationExecution(ctx context.Context, owner ui
 	return &model.InvestigationExecution{ExecutionID: raw, LockEvidence: &evidence}, nil
 }
 
-func (s *DeploymentService) persistInvestigation(ctx context.Context, owner uint64, evidence model.ServiceInvestigation, execution *model.InvestigationExecution, parent *uint64, conclusion string) (model.SavedInvestigationRun, error) {
+func (s *DeploymentService) persistInvestigation(ctx context.Context, owner uint64, visibility string, evidence model.ServiceInvestigation, execution *model.InvestigationExecution, parent *uint64, conclusion string) (model.SavedInvestigationRun, error) {
+	if visibility == "" {
+		visibility = model.InvestigationVisibilityPersonal
+	}
 	run := model.SavedInvestigationRun{
 		ServiceID: evidence.Service.ServiceID, EnvironmentID: evidence.EnvironmentID,
+		Visibility: visibility, OwnedByCaller: true,
 		ParentRunID: parent, Conclusion: strings.TrimSpace(conclusion),
 		Evidence: evidence, Execution: execution,
 	}

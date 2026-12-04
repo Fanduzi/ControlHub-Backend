@@ -189,3 +189,81 @@ func handleGetInvestigation(deployments *service.DeploymentService) http.Handler
 		writeJSON(w, http.StatusOK, run)
 	}
 }
+
+func handleListVisibleInvestigations(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator")
+			return
+		}
+		params, err := url.ParseQuery(r.URL.RawQuery)
+		scope := model.InvestigationScopeAll
+		valid := err == nil && len(params) <= 1
+		if valid && len(params) == 1 {
+			values, exists := params["scope"]
+			valid = exists && len(values) == 1 && model.ValidInvestigationScope(values[0])
+			if valid {
+				scope = values[0]
+			}
+		}
+		if !valid {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "scope must be all, personal, or shared")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		runs, err := deployments.ListVisibleInvestigations(ctx, actor, scope)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, model.SavedInvestigationRunPage{Items: runs})
+	}
+}
+
+func handleGetVisibleInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		runID, idErr := parseUint64IDParam(chi.URLParam(r, "runId"), "investigation id")
+		if !ok || idErr != nil || r.URL.RawQuery != "" {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and an investigation ID")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		run, err := deployments.GetVisibleInvestigation(ctx, actor, runID)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, run)
+	}
+}
+
+func handleRerunVisibleInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := actorUserIDFromContext(r.Context())
+		runID, idErr := parseUint64IDParam(chi.URLParam(r, "runId"), "investigation id")
+		if !ok || idErr != nil || r.URL.RawQuery != "" {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and an investigation ID")
+			return
+		}
+		var request model.RerunInvestigationRequest
+		if err := decodeJSON(http.MaxBytesReader(w, r.Body, 64<<10), &request); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected a bounded rerun request")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		run, err := deployments.RerunVisibleInvestigation(ctx, actor, runID, request.Conclusion, request.Visibility)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, run)
+	}
+}

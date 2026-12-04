@@ -53,7 +53,8 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00041.
+- Upstream: MySQL 8.0 schema state through migration 00042.
+- Migration `00042_shared_investigations_and_query_citation.sql` adds `visibility` (`personal` default / `shared`) with `chk_service_investigation_visibility` and `ix_investigation_visibility` to `service_investigation_runs`; downgrade fails with SQLSTATE `45000` while any `shared` run exists.
 - Migration `00041_deployment_machine_actor_and_catalog_deps.sql` adds `actor_machine_principal_id` (mutually exclusive with `actor_user_id` via `chk_service_deployment_actor`) to `service_deployments` and creates `git_service_catalog_dependencies` backfilled from `git_service_catalog`; downgrade fails with SQLSTATE `45000` while machine-attributed deployments or multi-dependency catalog rows exist.
 - Downstream: `internal/repository/mysql` queries and integration tests.
 

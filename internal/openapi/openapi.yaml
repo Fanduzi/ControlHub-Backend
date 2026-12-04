@@ -4253,6 +4253,111 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /investigations:
+    get:
+      operationId: listVisibleInvestigations
+      summary: List caller-owned and team-shared saved investigation runs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: scope
+          in: query
+          description: Filter visible runs by ownership and visibility. Defaults to all.
+          schema:
+            type: string
+            enum: [all, personal, shared]
+      responses:
+        '200':
+          description: Up to 20 visible investigation runs, newest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRunPage'}
+        '400':
+          description: Invalid scope filter
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /investigations/{runId}:
+    get:
+      operationId: getVisibleInvestigation
+      summary: Read one caller-owned or team-shared saved investigation run
+      description: >-
+        Returns the stored run and its captured evidence when owned by the caller or explicitly
+        saved as shared. Non-owner readers never receive the author's private executionId or
+        PostgreSQL lock evidence; only non-sensitive execution summary metadata is retained.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      responses:
+        '200':
+          description: The stored run and its captured evidence
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRun'}
+        '400':
+          description: Invalid investigation ID
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Run not found or private to another operator
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /investigations/{runId}/rerun:
+    post:
+      operationId: rerunVisibleInvestigation
+      summary: Re-sample a caller-owned or team-shared investigation's anchored deployment as a new run
+      description: >-
+        Writes a new immutable run owned by the caller citing the earlier run as its parent.
+        When a teammate reruns a shared run, the original author's private executionId is never inherited.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RerunInvestigationRequest'}
+      responses:
+        '200':
+          description: The new run
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInvestigationRun'}
+        '400':
+          description: Invalid investigation ID or body
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '401':
+          description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '404':
+          description: Run not found, private to another operator, or its deployment is no longer recorded
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /resources/{id}/service-investigation:
     get:
       operationId: getServiceInvestigation
@@ -9337,6 +9442,7 @@ components:
       properties:
         deployment: {type: string, minLength: 1, maxLength: 128}
         conclusion: {type: string, minLength: 1, maxLength: 2000}
+        visibility: {type: string, enum: [personal, shared]}
         executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
         evidence: {$ref: '#/components/schemas/ServiceInvestigation'}
         captureToken: {type: string, minLength: 1, maxLength: 512}
@@ -9345,14 +9451,18 @@ components:
       additionalProperties: false
       properties:
         conclusion: {type: string, maxLength: 2000}
+        visibility: {type: string, enum: [personal, shared]}
     SavedInvestigationRun:
       type: object
       additionalProperties: false
-      required: [id, serviceId, environmentId, conclusion, evidence, capturedAt]
+      required: [id, serviceId, environmentId, visibility, ownedByCaller, conclusion, evidence, capturedAt]
       properties:
         id: {type: integer, format: int64, minimum: 1}
         serviceId: {type: integer, format: int64, minimum: 1}
         environmentId: {type: integer, format: int64, minimum: 1}
+        visibility: {type: string, enum: [personal, shared]}
+        ownedByCaller: {type: boolean}
+        authorLabel: {type: string}
         parentRunId:
           type: integer
           format: int64
@@ -9363,10 +9473,21 @@ components:
         execution:
           type: object
           additionalProperties: false
-          required: [executionId]
           properties:
             executionId: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+            summary:
+              type: object
+              additionalProperties: false
+              required: [targetId, engine, status, rowCount, recordedAt]
+              properties:
+                targetId: {type: integer, format: int64, minimum: 1}
+                targetName: {type: string}
+                engine: {type: string}
+                status: {type: string}
+                rowCount: {type: integer, minimum: 0}
+                recordedAt: {type: string, format: date-time}
             lockEvidence: {$ref: '#/components/schemas/PGLockEvidence'}
+            ownerOnlyRedacted: {type: boolean}
         capturedAt: {type: string, format: date-time}
     SavedInvestigationRunPage:
       type: object
