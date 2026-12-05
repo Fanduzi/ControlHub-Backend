@@ -1,0 +1,1225 @@
+package agentbridge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeRuntime struct {
+	id          string
+	displayName string
+	available   bool
+	unavailMsg  string
+
+	mu            sync.Mutex
+	startRequests []SessionStartRequest
+	handles       []*fakeSessionHandle
+	onStart       func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error)
+}
+
+func (r *fakeRuntime) ID() string          { return r.id }
+func (r *fakeRuntime) DisplayName() string { return r.displayName }
+func (r *fakeRuntime) Available() (bool, string) {
+	return r.available, r.unavailMsg
+}
+
+func (r *fakeRuntime) StartSession(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
+	r.mu.Lock()
+	r.startRequests = append(r.startRequests, req)
+	hook := r.onStart
+	r.mu.Unlock()
+
+	if hook != nil {
+		h, err := hook(req, cb)
+		if err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		r.handles = append(r.handles, h)
+		r.mu.Unlock()
+		return h, nil
+	}
+
+	h := &fakeSessionHandle{
+		sessionID: req.SessionID,
+		cb:        cb,
+	}
+	r.mu.Lock()
+	r.handles = append(r.handles, h)
+	r.mu.Unlock()
+	return h, nil
+}
+
+func (r *fakeRuntime) closedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, h := range r.handles {
+		if h.isClosed() {
+			n++
+		}
+	}
+	return n
+}
+
+type fakeSessionHandle struct {
+	sessionID string
+	cb        SessionCallbacks
+
+	onStartTurn  func(ctx context.Context, req TurnStartRequest, cb SessionCallbacks) (string, error)
+	onCancelTurn func(ctx context.Context, turnID string, cb SessionCallbacks) error
+
+	mu            sync.Mutex
+	closed        bool
+	canceledTurns []string
+}
+
+func (h *fakeSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (string, error) {
+	if h.onStartTurn != nil {
+		return h.onStartTurn(ctx, req, h.cb)
+	}
+	turnID := "turn_default"
+	h.cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_default"}`)})
+	h.cb.Emit(BridgeEvent{Type: EventMessageDelta, TurnID: turnID, Payload: json.RawMessage(`{"delta":"ok"}`)})
+	h.cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_default","stopReason":"end_turn"}`)})
+	return turnID, nil
+}
+
+func (h *fakeSessionHandle) CancelTurn(ctx context.Context, turnID string) error {
+	h.mu.Lock()
+	h.canceledTurns = append(h.canceledTurns, turnID)
+	h.mu.Unlock()
+	if h.onCancelTurn != nil {
+		return h.onCancelTurn(ctx, turnID, h.cb)
+	}
+	return nil
+}
+
+func (h *fakeSessionHandle) Close(_ context.Context) error {
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *fakeSessionHandle) isClosed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed
+}
+
+type sseFrame struct {
+	ID    string
+	Event string
+	Data  string
+}
+
+func readSSEFrames(t *testing.T, body io.Reader, wantCount int) ([]sseFrame, []string) {
+	t.Helper()
+	scanner := bufio.NewScanner(body)
+	var frames []sseFrame
+	var comments []string
+	var cur sseFrame
+	hasField := false
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if hasField {
+				frames = append(frames, cur)
+				cur = sseFrame{}
+				hasField = false
+				if wantCount > 0 && len(frames) >= wantCount {
+					break
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			comments = append(comments, line)
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "id: "); ok {
+			cur.ID = v
+			hasField = true
+		} else if v, ok := strings.CutPrefix(line, "event: "); ok {
+			cur.Event = v
+			hasField = true
+		} else if v, ok := strings.CutPrefix(line, "data: "); ok {
+			cur.Data = v
+			hasField = true
+		}
+	}
+	return frames, comments
+}
+
+func doBridgeRequest(t *testing.T, client *http.Client, method, url, origin, token string, body any) *http.Response {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request body: %v", err)
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v", method, url, err)
+	}
+	return resp
+}
+
+func TestPairingRateLimitExpiryAndIdleTTL(t *testing.T) {
+	t.Run("lockout after 10 failed attempts returns 429 even for valid code", func(t *testing.T) {
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{"http://localhost:3000"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		validCode := srv.PairingCode()
+		if !strings.HasPrefix(validCode, "CHB-") || len(validCode) < 28 {
+			t.Fatalf("unexpected generated pairing code format: %q", validCode)
+		}
+
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		for i := 1; i <= 10; i++ {
+			resp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", "http://localhost:3000", "", map[string]string{
+				"pairingCode": fmt.Sprintf("CHB-WRONG-%02d", i),
+			})
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("failed attempt %d status = %d, want 401", i, resp.StatusCode)
+			}
+		}
+
+		// Health now reports pairingAvailable: false.
+		hResp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", "", "", nil)
+		var health struct {
+			PairingAvailable bool `json:"pairingAvailable"`
+		}
+		if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+			t.Fatal(err)
+		}
+		hResp.Body.Close()
+		if health.PairingAvailable {
+			t.Fatal("expected pairingAvailable=false after lockout")
+		}
+
+		// 11th attempt with the VALID code must fail closed with 429 rate_limited.
+		resp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", "http://localhost:3000", "", map[string]string{
+			"pairingCode": validCode,
+		})
+		var errBody ErrorResponse
+		_ = json.NewDecoder(resp.Body).Decode(&errBody)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests || errBody.Error != "rate_limited" {
+			t.Fatalf("locked pair response = %d %+v, want 429 rate_limited", resp.StatusCode, errBody)
+		}
+	})
+
+	t.Run("pairing expiry, single-use reuse rejection, idle TTL, and absolute TTL", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			mu.Lock()
+			now = now.Add(d)
+			mu.Unlock()
+		}
+
+		// Sub-case A: pairing expires after PairingTTL.
+		srvExpired, err := NewServer(Config{
+			AllowedOrigins: []string{"http://localhost:3000"},
+			PairingCode:    "CHB-EXPIRINGTESTCODE1234567",
+			PairingTTL:     10 * time.Minute,
+			Now:            clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		advance(11 * time.Minute)
+		if srvExpired.auth.PairingAvailable() {
+			t.Fatal("expected expired pairing code to report unavailable")
+		}
+		if _, _, _, err := srvExpired.auth.Pair("CHB-EXPIRINGTESTCODE1234567"); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("expected ErrUnauthorized on expired pairing code, got %v", err)
+		}
+
+		// Sub-case B: single-use consumption + idle TTL + absolute TTL.
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{"http://localhost:3000"},
+			PairingTTL:     10 * time.Minute,
+			SessionTTL:     8 * time.Hour,
+			SessionIdleTTL: 2 * time.Hour,
+			Now:            clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := srv.PairingCode()
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		resp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", "http://localhost:3000", "", map[string]string{
+			"pairingCode": code,
+		})
+		var pairResp struct {
+			SessionToken string `json:"sessionToken"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&pairResp); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || pairResp.SessionToken == "" {
+			t.Fatalf("pair failed: status=%d token=%q", resp.StatusCode, pairResp.SessionToken)
+		}
+
+		// Reuse of the same pairing code returns 401.
+		reuseResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", "http://localhost:3000", "", map[string]string{
+			"pairingCode": code,
+		})
+		reuseResp.Body.Close()
+		if reuseResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("reused pairing code status = %d, want 401", reuseResp.StatusCode)
+		}
+
+		// Active token works before idle timeout (1h).
+		advance(1 * time.Hour)
+		capResp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/capabilities", "http://localhost:3000", pairResp.SessionToken, nil)
+		capResp.Body.Close()
+		if capResp.StatusCode != http.StatusOK {
+			t.Fatalf("capabilities after 1h status = %d, want 200", capResp.StatusCode)
+		}
+
+		// Idle timeout (> 2h without activity) invalidates session.
+		advance(2*time.Hour + time.Second)
+		capResp = doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/capabilities", "http://localhost:3000", pairResp.SessionToken, nil)
+		capResp.Body.Close()
+		if capResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("capabilities after idle timeout status = %d, want 401", capResp.StatusCode)
+		}
+
+		// Sub-case C: absolute TTL (8h) expires even with continuous activity inside idle TTL.
+		srvAbs, err := NewServer(Config{
+			AllowedOrigins: []string{"http://localhost:3000"},
+			PairingTTL:     10 * time.Minute,
+			SessionTTL:     8 * time.Hour,
+			SessionIdleTTL: 2 * time.Hour,
+			Now:            clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		absToken, _, _, err := srvAbs.auth.Pair(srvAbs.PairingCode())
+		if err != nil {
+			t.Fatalf("Pair for absolute TTL: %v", err)
+		}
+		for i := 0; i < 7; i++ {
+			advance(1 * time.Hour)
+			if _, ok := srvAbs.auth.Authenticate("Bearer " + absToken); !ok {
+				t.Fatalf("expected token valid at hour %d", i+1)
+			}
+		}
+		advance(1*time.Hour + time.Second)
+		if _, ok := srvAbs.auth.Authenticate("Bearer " + absToken); ok {
+			t.Fatal("expected token expired after absolute 8h TTL")
+		}
+	})
+}
+
+func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
+	wsDir := t.TempDir()
+	repoDir := filepath.Join(wsDir, "payments-api")
+	if err := os.Mkdir(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolvedRepo, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const personalToken = "chmp_super_secret_token_do_not_leak_999"
+
+	var (
+		turnBlockMu sync.Mutex
+		turnRelease chan struct{}
+		approvalRes chan struct {
+			dec ApprovalDecision
+			err error
+		}
+	)
+
+	rt := &fakeRuntime{
+		id:          "fake",
+		displayName: "Fake Local Agent",
+		available:   true,
+	}
+	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		h := &fakeSessionHandle{
+			sessionID: req.SessionID,
+			cb:        cb,
+		}
+		h.onStartTurn = func(ctx context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
+			switch turnReq.Prompt {
+			case "blocking-turn":
+				turnBlockMu.Lock()
+				rel := make(chan struct{})
+				turnRelease = rel
+				turnBlockMu.Unlock()
+
+				turnID := "turn_blocking"
+				cb.Emit(BridgeEvent{
+					Type:    EventTurnStarted,
+					TurnID:  turnID,
+					Payload: json.RawMessage(`{"turnId":"turn_blocking"}`),
+				})
+				go func() {
+					// Emit delta containing personalToken to prove redaction.
+					cb.Emit(BridgeEvent{
+						Type:    EventMessageDelta,
+						TurnID:  turnID,
+						Payload: json.RawMessage(`{"delta":"token=` + personalToken + ` ok"}`),
+					})
+					<-rel
+					cb.Emit(BridgeEvent{
+						Type:    EventTurnCompleted,
+						TurnID:  turnID,
+						Payload: json.RawMessage(`{"turnId":"turn_blocking","stopReason":"end_turn"}`),
+					})
+				}()
+				return turnID, nil
+
+			case "approval-turn":
+				turnID := "turn_approval"
+				resCh := make(chan struct {
+					dec ApprovalDecision
+					err error
+				}, 1)
+				turnBlockMu.Lock()
+				approvalRes = resCh
+				turnBlockMu.Unlock()
+
+				cb.Emit(BridgeEvent{
+					Type:    EventTurnStarted,
+					TurnID:  turnID,
+					Payload: json.RawMessage(`{"turnId":"turn_approval"}`),
+				})
+				go func() {
+					dec, reqErr := cb.RequestApproval(context.Background(), ApprovalRequest{
+						TurnID:  turnID,
+						Kind:    ApprovalKindCommand,
+						Title:   "Run unit tests",
+						Command: "go test ./...",
+						Cwd:     req.WorkspaceDir,
+						Options: []ApprovalOption{
+							{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
+							{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
+						},
+					})
+					resCh <- struct {
+						dec ApprovalDecision
+						err error
+					}{dec: dec, err: reqErr}
+					cb.Emit(BridgeEvent{
+						Type:    EventTurnCompleted,
+						TurnID:  turnID,
+						Payload: json.RawMessage(`{"turnId":"turn_approval","stopReason":"end_turn"}`),
+					})
+				}()
+				return turnID, nil
+
+			case "cancel-turn":
+				turnID := "turn_cancel"
+				resCh := make(chan struct {
+					dec ApprovalDecision
+					err error
+				}, 1)
+				turnBlockMu.Lock()
+				approvalRes = resCh
+				turnBlockMu.Unlock()
+
+				cb.Emit(BridgeEvent{
+					Type:    EventTurnStarted,
+					TurnID:  turnID,
+					Payload: json.RawMessage(`{"turnId":"turn_cancel"}`),
+				})
+				go func() {
+					dec, reqErr := cb.RequestApproval(context.Background(), ApprovalRequest{
+						TurnID:  turnID,
+						Kind:    ApprovalKindPermission,
+						Title:   "Escalate tool permission",
+						Command: "echo hi",
+					})
+					resCh <- struct {
+						dec ApprovalDecision
+						err error
+					}{dec: dec, err: reqErr}
+					cb.Emit(BridgeEvent{
+						Type:    EventTurnCompleted,
+						TurnID:  turnID,
+						Payload: json.RawMessage(`{"turnId":"turn_cancel","stopReason":"cancelled"}`),
+					})
+				}()
+				return turnID, nil
+
+			case "leak-error":
+				return "", errors.New("upstream failed with " + personalToken)
+
+			default:
+				turnID := "turn_quick"
+				cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_quick"}`)})
+				cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_quick","stopReason":"end_turn"}`)})
+				return turnID, nil
+			}
+		}
+		return h, nil
+	}
+
+	unavailRT := &fakeRuntime{
+		id:          "acp",
+		displayName: "ACP agent",
+		available:   false,
+		unavailMsg:  "not configured",
+	}
+
+	srv, err := NewServer(Config{
+		AllowedOrigins:     []string{"http://localhost:3000"},
+		Workspaces:         []string{repoDir},
+		Runtimes:           []Runtime{rt, unavailRT},
+		MCPConfig:          MCPConfig{Command: "/usr/local/bin/controlhub-mcp", URL: "https://controlhub.example", PersonalToken: personalToken},
+		MaxSessionsPerAuth: 2,
+		KeepaliveInterval:  40 * time.Millisecond,
+		ApprovalTimeout:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	origin := "http://localhost:3000"
+
+	// 1. Health check before pairing.
+	resp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/health", "", "", nil)
+	var healthResp struct {
+		OK               bool   `json:"ok"`
+		ProtocolVersion  string `json:"protocolVersion"`
+		BridgeVersion    string `json:"bridgeVersion"`
+		PairingAvailable bool   `json:"pairingAvailable"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&healthResp); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !healthResp.OK || healthResp.ProtocolVersion != ProtocolVersion || !healthResp.PairingAvailable {
+		t.Fatalf("unexpected health response: %d %+v", resp.StatusCode, healthResp)
+	}
+
+	// 2. Pair and obtain Bearer session token.
+	pairRespRaw := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", origin, "", map[string]string{
+		"pairingCode": srv.PairingCode(),
+	})
+	var pairResp struct {
+		SessionToken string             `json:"sessionToken"`
+		ExpiresAt    string             `json:"expiresAt"`
+		Capabilities BridgeCapabilities `json:"capabilities"`
+	}
+	if err := json.NewDecoder(pairRespRaw.Body).Decode(&pairResp); err != nil {
+		t.Fatal(err)
+	}
+	pairRespRaw.Body.Close()
+	if pairRespRaw.StatusCode != http.StatusOK || pairResp.SessionToken == "" {
+		t.Fatalf("pair failed: %d %+v", pairRespRaw.StatusCode, pairResp)
+	}
+	token := pairResp.SessionToken
+	if !pairResp.Capabilities.MCPConfigured || len(pairResp.Capabilities.Workspaces) != 1 || pairResp.Capabilities.Workspaces[0].Label != "payments-api" {
+		t.Fatalf("unexpected capabilities: %+v", pairResp.Capabilities)
+	}
+
+	// 3. Capabilities endpoint requires Bearer token.
+	unauthCap := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/capabilities", origin, "", nil)
+	unauthCap.Body.Close()
+	if unauthCap.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated capabilities status = %d, want 401", unauthCap.StatusCode)
+	}
+	capResp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/capabilities", origin, token, nil)
+	capBytes, _ := io.ReadAll(capResp.Body)
+	capResp.Body.Close()
+	if capResp.StatusCode != http.StatusOK {
+		t.Fatalf("capabilities status = %d", capResp.StatusCode)
+	}
+	if strings.Contains(string(capBytes), personalToken) || strings.Contains(string(capBytes), resolvedRepo) {
+		t.Fatalf("capabilities leaked secret or raw filesystem path: %s", string(capBytes))
+	}
+
+	validContext := map[string]any{
+		"schema":     ContextSchemaV1,
+		"kind":       "query_error",
+		"resourceId": 42,
+	}
+
+	// 4. Reject unknown workspaceId (400) and unavailable adapter (503).
+	badWS := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter":     "fake",
+		"workspaceId": "ws-404",
+		"action":      "query_assist",
+		"context":     validContext,
+	})
+	badWS.Body.Close()
+	if badWS.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown workspaceId status = %d, want 400", badWS.StatusCode)
+	}
+
+	unavailResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter": "acp",
+		"action":  "query_assist",
+		"context": validContext,
+	})
+	unavailResp.Body.Close()
+	if unavailResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable adapter status = %d, want 503", unavailResp.StatusCode)
+	}
+
+	// 5. Create session #1 with ws-1.
+	createResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter":     "fake",
+		"workspaceId": "ws-1",
+		"action":      "query_assist",
+		"context":     validContext,
+	})
+	var sess1 SessionInfo
+	if err := json.NewDecoder(createResp.Body).Decode(&sess1); err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated || sess1.SessionID == "" || sess1.WorkspaceID != "ws-1" {
+		t.Fatalf("create session 1 = %d %+v", createResp.StatusCode, sess1)
+	}
+
+	// Verify runtime received canonical WorkspaceDir and deterministic instructions.
+	rt.mu.Lock()
+	if len(rt.startRequests) != 1 || rt.startRequests[0].WorkspaceDir != resolvedRepo {
+		t.Fatalf("unexpected start request: %+v", rt.startRequests)
+	}
+	if !strings.Contains(rt.startRequests[0].DeveloperInstructions, "query_assist") {
+		t.Fatalf("missing action instructions: %q", rt.startRequests[0].DeveloperInstructions)
+	}
+	rt.mu.Unlock()
+
+	// 6. Create session #2 without workspaceId -> ephemeral temp dir created, and 3rd hits max limit 429.
+	createResp2 := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter": "fake",
+		"action":  "topology_qa",
+		"context": map[string]any{"schema": ContextSchemaV1, "kind": "topology"},
+	})
+	var sess2 SessionInfo
+	_ = json.NewDecoder(createResp2.Body).Decode(&sess2)
+	createResp2.Body.Close()
+	if createResp2.StatusCode != http.StatusCreated {
+		t.Fatalf("create session 2 status = %d, want 201", createResp2.StatusCode)
+	}
+	rt.mu.Lock()
+	ephemeralDir := rt.startRequests[1].WorkspaceDir
+	rt.mu.Unlock()
+	if _, err := os.Stat(ephemeralDir); err != nil {
+		t.Fatalf("expected ephemeral workspace dir %q to exist: %v", ephemeralDir, err)
+	}
+
+	limitResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter": "fake",
+		"action":  "topology_qa",
+		"context": map[string]any{"schema": ContextSchemaV1, "kind": "topology"},
+	})
+	var limitErr ErrorResponse
+	_ = json.NewDecoder(limitResp.Body).Decode(&limitErr)
+	limitResp.Body.Close()
+	if limitResp.StatusCode != http.StatusTooManyRequests || limitErr.Error != "session_limit_reached" {
+		t.Fatalf("session limit response = %d %+v, want 429 session_limit_reached", limitResp.StatusCode, limitErr)
+	}
+
+	// Delete session #2 and verify its ephemeral temp dir is removed.
+	del2 := doBridgeRequest(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/sessions/"+sess2.SessionID, origin, token, nil)
+	del2.Body.Close()
+	if del2.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete session 2 status = %d, want 204", del2.StatusCode)
+	}
+	if _, err := os.Stat(ephemeralDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral dir %q to be deleted, stat err=%v", ephemeralDir, err)
+	}
+
+	// 7. Start SSE stream on session #1 and verify blocking turn + concurrent 409 + secret redaction + keepalive.
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseReq.Header.Set("Origin", origin)
+	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseResp, err := ts.Client().Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sseResp.StatusCode != http.StatusOK || !strings.HasPrefix(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("unexpected SSE headers: status=%d ct=%q", sseResp.StatusCode, sseResp.Header.Get("Content-Type"))
+	}
+
+	type sseReadResult struct {
+		frames   []sseFrame
+		comments []string
+	}
+	sseDone := make(chan sseReadResult, 1)
+	go func() {
+		frames, comments := readSSEFrames(t, sseResp.Body, 4) // session.ready, turn.started, message.delta, turn.completed
+		sseDone <- sseReadResult{frames: frames, comments: comments}
+	}()
+
+	turnResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/turns", origin, token, map[string]any{
+		"prompt": "blocking-turn",
+	})
+	turnResp.Body.Close()
+	if turnResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start blocking turn status = %d, want 202", turnResp.StatusCode)
+	}
+
+	// Concurrent turn MUST fail with 409 turn_in_progress.
+	conflictResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/turns", origin, token, map[string]any{
+		"prompt": "second-turn",
+	})
+	var conflictErr ErrorResponse
+	_ = json.NewDecoder(conflictResp.Body).Decode(&conflictErr)
+	conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusConflict || conflictErr.Error != "turn_in_progress" {
+		t.Fatalf("concurrent turn = %d %+v, want 409 turn_in_progress", conflictResp.StatusCode, conflictErr)
+	}
+
+	// Wait briefly so at least one : keepalive heartbeat fires on the open stream.
+	time.Sleep(70 * time.Millisecond)
+
+	// Release blocking turn.
+	turnBlockMu.Lock()
+	close(turnRelease)
+	turnBlockMu.Unlock()
+
+	res := <-sseDone
+	cancelSSE()
+	sseResp.Body.Close()
+
+	wantTypes := []string{"session.ready", "turn.started", "message.delta", "turn.completed"}
+	if len(res.frames) != len(wantTypes) {
+		t.Fatalf("got %d frames, want %d: %+v", len(res.frames), len(wantTypes), res.frames)
+	}
+	for i, want := range wantTypes {
+		if res.frames[i].Event != want {
+			t.Errorf("frame[%d].Event = %q, want %q", i, res.frames[i].Event, want)
+		}
+		if res.frames[i].ID != fmt.Sprintf("%d", i+1) {
+			t.Errorf("frame[%d].ID = %q, want %d", i, res.frames[i].ID, i+1)
+		}
+		if strings.Contains(res.frames[i].Data, personalToken) {
+			t.Fatalf("SSE frame %d leaked personalToken: %s", i, res.frames[i].Data)
+		}
+	}
+	if !strings.Contains(res.frames[2].Data, "[REDACTED]") {
+		t.Errorf("expected redacted marker in message.delta, got %s", res.frames[2].Data)
+	}
+	if len(res.comments) == 0 || res.comments[0] != ": keepalive" {
+		t.Errorf("expected at least one : keepalive comment, got %v", res.comments)
+	}
+
+	// Verify afterSeq=2 replays ONLY seq 3 and seq 4 cleanly.
+	replayCtx, cancelReplay := context.WithTimeout(context.Background(), 2*time.Second)
+	replayReq, _ := http.NewRequestWithContext(replayCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=2", nil)
+	replayReq.Header.Set("Origin", origin)
+	replayReq.Header.Set("Authorization", "Bearer "+token)
+	replayResp, err := ts.Client().Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayFrames, _ := readSSEFrames(t, replayResp.Body, 2)
+	cancelReplay()
+	replayResp.Body.Close()
+	if len(replayFrames) != 2 || replayFrames[0].ID != "3" || replayFrames[1].ID != "4" {
+		t.Fatalf("afterSeq=2 replay got %+v, want seq 3 and 4", replayFrames)
+	}
+
+	// Verify HTTP error scrubbing when runtime returns an error containing personalToken.
+	leakResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/turns", origin, token, map[string]any{
+		"prompt": "leak-error",
+	})
+	leakBody, _ := io.ReadAll(leakResp.Body)
+	leakResp.Body.Close()
+	if strings.Contains(string(leakBody), personalToken) {
+		t.Fatalf("HTTP error response leaked personalToken: %s", string(leakBody))
+	}
+
+	// 8. Interactive approval round-trip: invalid optionId (400), approve with optionId (200), duplicate (404).
+	apprTurn := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/turns", origin, token, map[string]any{
+		"prompt": "approval-turn",
+	})
+	apprTurn.Body.Close()
+	if apprTurn.StatusCode != http.StatusAccepted {
+		t.Fatalf("approval turn status = %d, want 202", apprTurn.StatusCode)
+	}
+
+	// Stream from afterSeq=4 to capture approval.requested (seq 5=turn.started, seq 6=approval.requested).
+	apprStreamCtx, cancelApprStream := context.WithTimeout(context.Background(), 3*time.Second)
+	apprReq, _ := http.NewRequestWithContext(apprStreamCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=4", nil)
+	apprReq.Header.Set("Origin", origin)
+	apprReq.Header.Set("Authorization", "Bearer "+token)
+	apprResp, err := ts.Client().Do(apprReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apprFrames, _ := readSSEFrames(t, apprResp.Body, 2)
+	if len(apprFrames) != 2 || apprFrames[1].Event != "approval.requested" {
+		cancelApprStream()
+		apprResp.Body.Close()
+		t.Fatalf("expected approval.requested frame, got %+v", apprFrames)
+	}
+	var apprEnv struct {
+		Payload struct {
+			ApprovalID string `json:"approvalId"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal([]byte(apprFrames[1].Data), &apprEnv); err != nil {
+		t.Fatal(err)
+	}
+	approvalID := apprEnv.Payload.ApprovalID
+	if approvalID == "" {
+		t.Fatal("missing approvalId in approval.requested payload")
+	}
+
+	// Unknown optionId must return 400 and leave approval pending.
+	badOpt := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/approvals/"+approvalID, origin, token, map[string]string{
+		"decision": "approve",
+		"optionId": "invalid_opt",
+	})
+	badOpt.Body.Close()
+	if badOpt.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid optionId status = %d, want 400", badOpt.StatusCode)
+	}
+
+	// Valid approval resolution with allow_once.
+	okOpt := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/approvals/"+approvalID, origin, token, map[string]string{
+		"decision": "approve",
+		"optionId": "allow_once",
+	})
+	okOpt.Body.Close()
+	if okOpt.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d, want 200", okOpt.StatusCode)
+	}
+
+	// Second resolution for same approvalId returns 404.
+	dupOpt := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/approvals/"+approvalID, origin, token, map[string]string{
+		"decision": "decline",
+	})
+	dupOpt.Body.Close()
+	if dupOpt.StatusCode != http.StatusNotFound {
+		t.Fatalf("duplicate approval status = %d, want 404", dupOpt.StatusCode)
+	}
+
+	// Verify runtime received ApprovalApprove + allow_once and SSE emits approval.resolved + turn.completed.
+	turnBlockMu.Lock()
+	resCh := approvalRes
+	turnBlockMu.Unlock()
+	gotAppr := <-resCh
+	if gotAppr.err != nil || gotAppr.dec.Decision != ApprovalApprove || gotAppr.dec.OptionID != "allow_once" {
+		t.Fatalf("runtime approval result = (%+v, %v), want approve/allow_once", gotAppr.dec, gotAppr.err)
+	}
+
+	afterApprFrames, _ := readSSEFrames(t, apprResp.Body, 2) // approval.resolved, turn.completed
+	cancelApprStream()
+	apprResp.Body.Close()
+	if len(afterApprFrames) != 2 || afterApprFrames[0].Event != "approval.resolved" || afterApprFrames[1].Event != "turn.completed" {
+		t.Fatalf("expected approval.resolved + turn.completed, got %+v", afterApprFrames)
+	}
+
+	// 9. Explicit decline approval round-trip + invalid afterSeq check + idle cancel check.
+	badAfter := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=-1", origin, token, nil)
+	badAfter.Body.Close()
+	if badAfter.StatusCode != http.StatusBadRequest {
+		t.Fatalf("negative afterSeq status = %d, want 400", badAfter.StatusCode)
+	}
+
+	idleCancel := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/cancel", origin, token, nil)
+	var idleCancelBody struct {
+		Canceled bool `json:"canceled"`
+	}
+	_ = json.NewDecoder(idleCancel.Body).Decode(&idleCancelBody)
+	idleCancel.Body.Close()
+	if idleCancel.StatusCode != http.StatusAccepted || idleCancelBody.Canceled {
+		t.Fatalf("idle cancel = %d %+v, want 202 canceled=false", idleCancel.StatusCode, idleCancelBody)
+	}
+
+	// Decline approval round-trip.
+	decTurn := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/turns", origin, token, map[string]any{
+		"prompt": "approval-turn",
+	})
+	decTurn.Body.Close()
+	if decTurn.StatusCode != http.StatusAccepted {
+		t.Fatalf("start decline approval turn status = %d, want 202", decTurn.StatusCode)
+	}
+	decCtx, cancelDecSSE := context.WithTimeout(context.Background(), 3*time.Second)
+	decReq, _ := http.NewRequestWithContext(decCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=8", nil)
+	decReq.Header.Set("Origin", origin)
+	decReq.Header.Set("Authorization", "Bearer "+token)
+	decResp, err := ts.Client().Do(decReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decFrames, _ := readSSEFrames(t, decResp.Body, 2)
+	var decEnv struct {
+		Payload struct {
+			ApprovalID string `json:"approvalId"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal([]byte(decFrames[1].Data), &decEnv); err != nil {
+		t.Fatal(err)
+	}
+	declineHTTP := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/approvals/"+decEnv.Payload.ApprovalID, origin, token, map[string]string{
+		"decision": "decline",
+	})
+	declineHTTP.Body.Close()
+	if declineHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("decline status = %d, want 200", declineHTTP.StatusCode)
+	}
+	turnBlockMu.Lock()
+	decResCh := approvalRes
+	turnBlockMu.Unlock()
+	gotDecline := <-decResCh
+	if gotDecline.err != nil || gotDecline.dec.Decision != ApprovalDecline {
+		t.Fatalf("runtime decline result = (%+v, %v), want decline/nil", gotDecline.dec, gotDecline.err)
+	}
+	decAfter, _ := readSSEFrames(t, decResp.Body, 2)
+	cancelDecSSE()
+	decResp.Body.Close()
+	if len(decAfter) != 2 || decAfter[0].Event != "approval.resolved" || !strings.Contains(decAfter[0].Data, `"decline"`) || decAfter[1].Event != "turn.completed" {
+		t.Fatalf("expected approval.resolved(decline) + turn.completed, got %+v", decAfter)
+	}
+
+	// 10. Cancel turn interrupts active turn AND cancels pending approval fail-closed.
+	cancelTurnResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/turns", origin, token, map[string]any{
+		"prompt": "cancel-turn",
+	})
+	cancelTurnResp.Body.Close()
+	if cancelTurnResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start cancel-turn status = %d, want 202", cancelTurnResp.StatusCode)
+	}
+
+	// Wait until approval.requested (seq 14) is published.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	waitReq, _ := http.NewRequestWithContext(waitCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=12", nil)
+	waitReq.Header.Set("Origin", origin)
+	waitReq.Header.Set("Authorization", "Bearer "+token)
+	waitResp, err := ts.Client().Do(waitReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = readSSEFrames(t, waitResp.Body, 2) // turn.started, approval.requested
+	cancelWait()
+	waitResp.Body.Close()
+
+	doCancel := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/cancel", origin, token, nil)
+	var cancelBody struct {
+		Canceled bool `json:"canceled"`
+	}
+	_ = json.NewDecoder(doCancel.Body).Decode(&cancelBody)
+	doCancel.Body.Close()
+	if doCancel.StatusCode != http.StatusAccepted || !cancelBody.Canceled {
+		t.Fatalf("cancel response = %d %+v, want 202 canceled=true", doCancel.StatusCode, cancelBody)
+	}
+
+	turnBlockMu.Lock()
+	cancelResCh := approvalRes
+	turnBlockMu.Unlock()
+	gotCanceled := <-cancelResCh
+	if gotCanceled.dec.Decision != ApprovalCancel || !errors.Is(gotCanceled.err, ErrApprovalCanceled) {
+		t.Fatalf("expected fail-closed cancel approval, got dec=%+v err=%v", gotCanceled.dec, gotCanceled.err)
+	}
+
+	// 11. DELETE /v1/auth/session revokes token AND closes active agent sessions cleanly.
+	revokeSSECtx, cancelRevokeSSE := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelRevokeSSE()
+	revReq, _ := http.NewRequestWithContext(revokeSSECtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=0", nil)
+	revReq.Header.Set("Origin", origin)
+	revReq.Header.Set("Authorization", "Bearer "+token)
+	revSSEResp, err := ts.Client().Do(revReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	revCh := make(chan []sseFrame, 1)
+	go func() {
+		frames, _ := readSSEFrames(t, revSSEResp.Body, 0) // drain until stream closes
+		revCh <- frames
+	}()
+
+	revokeResp := doBridgeRequest(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/auth/session", origin, token, nil)
+	revokeResp.Body.Close()
+	if revokeResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/auth/session status = %d, want 204", revokeResp.StatusCode)
+	}
+
+	closedFrames := <-revCh
+	revSSEResp.Body.Close()
+	foundClosed := false
+	for _, f := range closedFrames {
+		if f.Event == "session.closed" && strings.Contains(f.Data, "auth_session_revoked") {
+			foundClosed = true
+		}
+	}
+	if !foundClosed {
+		t.Fatalf("expected session.closed event on auth revoke, got %+v", closedFrames)
+	}
+	if rt.closedCount() != 2 {
+		t.Fatalf("expected both runtime handles closed, got %d", rt.closedCount())
+	}
+
+	// Revoked Bearer token is immediately rejected.
+	postRevoke := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/capabilities", origin, token, nil)
+	postRevoke.Body.Close()
+	if postRevoke.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("capabilities after revoke status = %d, want 401", postRevoke.StatusCode)
+	}
+}
+
+func TestApprovalTimeoutAndCloseFailClosed(t *testing.T) {
+	t.Run("approval timeout fails closed to decline", func(t *testing.T) {
+		resCh := make(chan struct {
+			dec ApprovalDecision
+			err error
+		}, 1)
+
+		rt := &fakeRuntime{
+			id:          "fake",
+			displayName: "Fake",
+			available:   true,
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+				return &fakeSessionHandle{
+					sessionID: req.SessionID,
+					cb:        cb,
+					onStartTurn: func(ctx context.Context, _ TurnStartRequest, cb SessionCallbacks) (string, error) {
+						go func() {
+							dec, err := cb.RequestApproval(context.Background(), ApprovalRequest{
+								TurnID: "turn_timeout",
+								Kind:   ApprovalKindFileChange,
+								Title:  "Modify file",
+							})
+							resCh <- struct {
+								dec ApprovalDecision
+								err error
+							}{dec: dec, err: err}
+						}()
+						return "turn_timeout", nil
+					},
+				}, nil
+			},
+		}
+
+		srv, err := NewServer(Config{
+			AllowedOrigins:  []string{"http://localhost:3000"},
+			Runtimes:        []Runtime{rt},
+			ApprovalTimeout: 40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		origin := "http://localhost:3000"
+
+		pairResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", origin, "", map[string]string{"pairingCode": srv.PairingCode()})
+		var p struct {
+			SessionToken string `json:"sessionToken"`
+		}
+		_ = json.NewDecoder(pairResp.Body).Decode(&p)
+		pairResp.Body.Close()
+
+		createResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, p.SessionToken, map[string]any{
+			"adapter": "fake",
+			"action":  "investigation_draft",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "service_investigation"},
+		})
+		var sess SessionInfo
+		_ = json.NewDecoder(createResp.Body).Decode(&sess)
+		createResp.Body.Close()
+
+		turnResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess.SessionID+"/turns", origin, p.SessionToken, map[string]any{
+			"prompt": "trigger-timeout",
+		})
+		turnResp.Body.Close()
+
+		out := <-resCh
+		if out.dec.Decision != ApprovalDecline || !errors.Is(out.err, ErrApprovalTimeout) {
+			t.Fatalf("timeout outcome = (%+v, %v), want decline/ErrApprovalTimeout", out.dec, out.err)
+		}
+	})
+
+	t.Run("session delete while approval pending fails closed to cancel", func(t *testing.T) {
+		resCh := make(chan struct {
+			dec ApprovalDecision
+			err error
+		}, 1)
+		requestedCh := make(chan struct{}, 1)
+
+		rt := &fakeRuntime{
+			id:          "fake",
+			displayName: "Fake",
+			available:   true,
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+				return &fakeSessionHandle{
+					sessionID: req.SessionID,
+					cb:        cb,
+					onStartTurn: func(ctx context.Context, _ TurnStartRequest, cb SessionCallbacks) (string, error) {
+						go func() {
+							go func() {
+								time.Sleep(15 * time.Millisecond)
+								requestedCh <- struct{}{}
+							}()
+							dec, err := cb.RequestApproval(context.Background(), ApprovalRequest{
+								TurnID: "turn_close",
+								Kind:   ApprovalKindCommand,
+								Title:  "Run command",
+							})
+							resCh <- struct {
+								dec ApprovalDecision
+								err error
+							}{dec: dec, err: err}
+						}()
+						return "turn_close", nil
+					},
+				}, nil
+			},
+		}
+
+		srv, err := NewServer(Config{
+			AllowedOrigins:  []string{"http://localhost:3000"},
+			Runtimes:        []Runtime{rt},
+			ApprovalTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		origin := "http://localhost:3000"
+
+		pairResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", origin, "", map[string]string{"pairingCode": srv.PairingCode()})
+		var p struct {
+			SessionToken string `json:"sessionToken"`
+		}
+		_ = json.NewDecoder(pairResp.Body).Decode(&p)
+		pairResp.Body.Close()
+
+		createResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, p.SessionToken, map[string]any{
+			"adapter": "fake",
+			"action":  "investigation_draft",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "saved_investigation"},
+		})
+		var sess SessionInfo
+		_ = json.NewDecoder(createResp.Body).Decode(&sess)
+		createResp.Body.Close()
+
+		turnResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess.SessionID+"/turns", origin, p.SessionToken, map[string]any{
+			"prompt": "trigger-close",
+		})
+		turnResp.Body.Close()
+
+		<-requestedCh
+
+		delResp := doBridgeRequest(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/sessions/"+sess.SessionID, origin, p.SessionToken, nil)
+		delResp.Body.Close()
+		if delResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE session status = %d, want 204", delResp.StatusCode)
+		}
+
+		out := <-resCh
+		if out.dec.Decision != ApprovalCancel || !errors.Is(out.err, ErrSessionClosed) {
+			t.Fatalf("close outcome = (%+v, %v), want cancel/ErrSessionClosed", out.dec, out.err)
+		}
+	})
+}
+
+func TestEventHubRingBufferWraparound(t *testing.T) {
+	hub := NewEventHub(4)
+	for i := 1; i <= 10; i++ {
+		ev, ok := hub.Publish(BridgeEvent{
+			Type:    EventMessageDelta,
+			Payload: json.RawMessage(fmt.Sprintf(`{"n":%d}`, i)),
+		})
+		if !ok || ev.Seq != uint64(i) {
+			t.Fatalf("publish %d = (%+v, %v)", i, ev, ok)
+		}
+	}
+
+	replay, sub, closed := hub.Subscribe(0)
+	defer hub.Unsubscribe(sub)
+	if closed {
+		t.Fatal("hub unexpectedly closed")
+	}
+	if len(replay) != 4 {
+		t.Fatalf("expected 4 retained events, got %d", len(replay))
+	}
+	for i, wantSeq := range []uint64{7, 8, 9, 10} {
+		if replay[i].Seq != wantSeq {
+			t.Errorf("replay[%d].Seq = %d, want %d", i, replay[i].Seq, wantSeq)
+		}
+	}
+
+	// Publish seq 11 after Subscribe and ensure live channel delivers it with no gap.
+	hub.Publish(BridgeEvent{Type: EventTurnCompleted, Payload: json.RawMessage(`{}`)})
+	select {
+	case ev := <-sub.ch:
+		if ev.Seq != 11 {
+			t.Fatalf("live event seq = %d, want 11", ev.Seq)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for live event")
+	}
+
+	// Publish seq 12 and Close: subscriber drains seq 12 before channel closes.
+	hub.Publish(BridgeEvent{Type: EventSessionClosed, Payload: json.RawMessage(`{"reason":"done"}`)})
+	hub.Close()
+
+	ev, ok := <-sub.ch
+	if !ok || ev.Seq != 12 || ev.Type != EventSessionClosed {
+		t.Fatalf("expected seq 12 session.closed before close, got (%+v, %v)", ev, ok)
+	}
+	if _, ok := <-sub.ch; ok {
+		t.Fatal("expected subscriber channel closed after draining final event")
+	}
+}

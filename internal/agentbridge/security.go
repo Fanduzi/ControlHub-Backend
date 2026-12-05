@@ -1,0 +1,252 @@
+package agentbridge
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// ValidateLoopbackAddr verifies that addr is an explicit host:port binding
+// restricted to loopback (127.0.0.1, ::1, or localhost). Empty hosts (":4318"),
+// wildcards ("0.0.0.0", "[::]"), and non-loopback addresses are refused fail-closed.
+func ValidateLoopbackAddr(addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return errors.New("listen address must not be empty")
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: must be host:port on loopback", addr)
+	}
+	if !validPort(portStr, true) {
+		return fmt.Errorf("invalid listen port %q", portStr)
+	}
+	if !isLoopbackHostToken(host) {
+		return fmt.Errorf("refusing non-loopback listen host %q: only 127.0.0.1, ::1, or localhost are allowed", host)
+	}
+	return nil
+}
+
+// ValidateBoundListenerAddr performs a post-bind defense-in-depth check on the
+// OS-assigned net.Addr (e.g. guarding against a poisoned /etc/hosts entry for localhost).
+func ValidateBoundListenerAddr(addr net.Addr) error {
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok || tcpAddr == nil || tcpAddr.IP == nil {
+		return errors.New("listener did not bind to a TCP loopback address")
+	}
+	ip, ok := netip.AddrFromSlice(tcpAddr.IP)
+	if !ok {
+		return errors.New("listener IP could not be parsed")
+	}
+	ip = ip.Unmap()
+	if !ip.IsLoopback() {
+		return fmt.Errorf("listener bound to non-loopback IP %s", ip.String())
+	}
+	return nil
+}
+
+// ValidateLoopbackHost checks an HTTP Host header against DNS-rebinding attacks,
+// permitting only 127.0.0.1, [::1], or localhost (with optional numeric port).
+func ValidateLoopbackHost(rawHost string) bool {
+	if rawHost == "" {
+		return false
+	}
+	for i := 0; i < len(rawHost); i++ {
+		c := rawHost[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	if host, portStr, err := net.SplitHostPort(rawHost); err == nil {
+		if !validPort(portStr, false) {
+			return false
+		}
+		// Require brackets around IPv6 addresses in Host headers (net.SplitHostPort
+		// enforces brackets for IPv6 with port, so host is "::1").
+		return isLoopbackHostToken(host)
+	}
+	// No port present.
+	if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+		inner := rawHost[1 : len(rawHost)-1]
+		return inner == "::1"
+	}
+	if strings.Contains(rawHost, ":") {
+		// Unbracketed IPv6 or malformed host:port.
+		return false
+	}
+	return rawHost == "127.0.0.1" || strings.EqualFold(rawHost, "localhost")
+}
+
+func isLoopbackHostToken(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	return ip == netip.MustParseAddr("127.0.0.1") || ip == netip.MustParseAddr("::1")
+}
+
+func validPort(portStr string, allowZero bool) bool {
+	if portStr == "" {
+		return false
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port > 65535 {
+		return false
+	}
+	if !allowZero && port == 0 {
+		return false
+	}
+	return port >= 0
+}
+
+// ParseAllowedOrigins validates and canonicalizes an explicit allowlist of
+// exact scheme://host[:port] origins (http/https only, no paths/queries/fragments,
+// no wildcards). At least one origin must be provided.
+func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, error) {
+	if len(rawOrigins) == 0 {
+		return nil, nil, errors.New("at least one allowed origin must be configured")
+	}
+	set := make(map[string]struct{}, len(rawOrigins))
+	ordered := make([]string, 0, len(rawOrigins))
+
+	for _, raw := range rawOrigins {
+		origin := strings.TrimSpace(raw)
+		if origin == "" {
+			return nil, nil, errors.New("allowed origin must not be empty")
+		}
+		if strings.Contains(origin, "*") {
+			return nil, nil, fmt.Errorf("wildcard origin %q is forbidden", origin)
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid origin %q: %w", origin, err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return nil, nil, fmt.Errorf("invalid origin %q: scheme must be http or https", origin)
+		}
+		if u.Hostname() == "" || u.Host == "" {
+			return nil, nil, fmt.Errorf("invalid origin %q: host is required", origin)
+		}
+		if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return nil, nil, fmt.Errorf("invalid origin %q: must be exact scheme://host[:port] without path, query, userinfo, or fragment", origin)
+		}
+		if port := u.Port(); port != "" && !validPort(port, false) {
+			return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+		}
+		canonical := scheme + "://" + strings.ToLower(u.Host)
+		if _, exists := set[canonical]; !exists {
+			set[canonical] = struct{}{}
+			ordered = append(ordered, canonical)
+		}
+	}
+	return set, ordered, nil
+}
+
+// securityMiddleware enforces DNS-rebinding Host validation, strict Origin
+// allowlisting, CORS headers, and Chromium Private Network Access (PNA) preflight.
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Vary", "Origin, Access-Control-Request-Private-Network")
+
+		if !ValidateLoopbackHost(r.Host) {
+			s.writeError(w, http.StatusForbidden, "forbidden", "non-loopback Host header rejected")
+			return
+		}
+
+		origin := r.Header.Get("Origin")
+		_, originAllowed := s.allowedOrigins[origin]
+
+		if r.Method == http.MethodOptions {
+			if origin == "" || !originAllowed {
+				s.writeError(w, http.StatusForbidden, "forbidden", "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		isHealthProbe := r.Method == http.MethodGet && r.URL.Path == "/v1/health"
+		if origin == "" {
+			if !isHealthProbe {
+				s.writeError(w, http.StatusForbidden, "forbidden", "Origin header is required")
+				return
+			}
+		} else {
+			if !originAllowed {
+				s.writeError(w, http.StatusForbidden, "forbidden", "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// secretRedactor scrubs configured secrets (such as CONTROLHUB_PERSONAL_TOKEN)
+// from outgoing HTTP messages and SSE payloads so credentials never leak.
+type secretRedactor struct {
+	raw        string
+	jsonEscRaw string
+}
+
+func newSecretRedactor(secret string) secretRedactor {
+	if secret == "" {
+		return secretRedactor{}
+	}
+	escaped := ""
+	if b, err := json.Marshal(secret); err == nil && len(b) >= 2 {
+		escaped = string(b[1 : len(b)-1])
+	}
+	return secretRedactor{
+		raw:        secret,
+		jsonEscRaw: escaped,
+	}
+}
+
+func (r secretRedactor) scrubString(s string) string {
+	if r.raw == "" || s == "" {
+		return s
+	}
+	out := strings.ReplaceAll(s, r.raw, "[REDACTED]")
+	if r.jsonEscRaw != "" && r.jsonEscRaw != r.raw {
+		out = strings.ReplaceAll(out, r.jsonEscRaw, "[REDACTED]")
+	}
+	return out
+}
+
+func (r secretRedactor) scrubJSON(raw json.RawMessage) json.RawMessage {
+	if r.raw == "" || len(raw) == 0 {
+		return raw
+	}
+	out := bytes.ReplaceAll(raw, []byte(r.raw), []byte("[REDACTED]"))
+	if r.jsonEscRaw != "" && r.jsonEscRaw != r.raw {
+		out = bytes.ReplaceAll(out, []byte(r.jsonEscRaw), []byte("[REDACTED]"))
+	}
+	return json.RawMessage(out)
+}

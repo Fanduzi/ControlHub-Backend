@@ -1,0 +1,588 @@
+package agentbridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config configures the local agentbridge HTTP+SSE server.
+type Config struct {
+	AllowedOrigins     []string
+	Workspaces         []string
+	Runtimes           []Runtime
+	MCPConfig          MCPConfig
+	PairingCode        string // Test-only override; leave empty for random 128-bit code.
+	PairingTTL         time.Duration
+	MaxPairingFailures int
+	SessionTTL         time.Duration
+	SessionIdleTTL     time.Duration
+	MaxSessionsPerAuth int
+	EventBufferSize    int
+	KeepaliveInterval  time.Duration
+	ApprovalTimeout    time.Duration
+	Now                func() time.Time
+}
+
+// Server implements the zero-trust loopback HTTP+SSE daemon for ControlHub BYOA.
+type Server struct {
+	allowedOrigins     map[string]struct{}
+	allowedOriginsList []string
+	workspaces         *WorkspaceRegistry
+	auth               *AuthManager
+	sessions           *SessionManager
+	mcpConfigured      bool
+	redactor           secretRedactor
+	keepaliveInterval  time.Duration
+	handler            http.Handler
+}
+
+// NewServer validates configuration and wires the HTTP+SSE router and security
+// middleware without starting a network listener.
+func NewServer(cfg Config) (*Server, error) {
+	originSet, originList, err := ParseAllowedOrigins(cfg.AllowedOrigins)
+	if err != nil {
+		return nil, err
+	}
+	workspaces, err := NewWorkspaceRegistry(cfg.Workspaces)
+	if err != nil {
+		return nil, err
+	}
+	auth, err := NewAuthManager(AuthConfig{
+		PairingCode:       cfg.PairingCode,
+		PairingTTL:        cfg.PairingTTL,
+		MaxFailedAttempts: cfg.MaxPairingFailures,
+		SessionTTL:        cfg.SessionTTL,
+		SessionIdleTTL:    cfg.SessionIdleTTL,
+		Now:               cfg.Now,
+	})
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := NewSessionManager(SessionManagerConfig{
+		Runtimes:           cfg.Runtimes,
+		Workspaces:         workspaces,
+		MCPConfig:          cfg.MCPConfig,
+		MaxSessionsPerAuth: cfg.MaxSessionsPerAuth,
+		EventBufferSize:    cfg.EventBufferSize,
+		ApprovalTimeout:    cfg.ApprovalTimeout,
+		Now:                cfg.Now,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	keepalive := cfg.KeepaliveInterval
+	if keepalive <= 0 {
+		keepalive = DefaultKeepaliveInterval
+	}
+
+	s := &Server{
+		allowedOrigins:     originSet,
+		allowedOriginsList: originList,
+		workspaces:         workspaces,
+		auth:               auth,
+		sessions:           sessions,
+		mcpConfigured:      cfg.MCPConfig.Configured(),
+		redactor:           newSecretRedactor(cfg.MCPConfig.PersonalToken),
+		keepaliveInterval:  keepalive,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/health", s.handleHealth)
+	mux.HandleFunc("POST /v1/pair", s.handlePair)
+	mux.HandleFunc("DELETE /v1/auth/session", s.requireAuth(s.handleDeleteAuthSession))
+	mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.handleCapabilities))
+	mux.HandleFunc("POST /v1/sessions", s.requireAuth(s.handleCreateSession))
+	mux.HandleFunc("POST /v1/sessions/{sessionId}/turns", s.requireAuth(s.handleStartTurn))
+	mux.HandleFunc("GET /v1/sessions/{sessionId}/events", s.requireAuth(s.handleSessionEvents))
+	mux.HandleFunc("POST /v1/sessions/{sessionId}/cancel", s.requireAuth(s.handleCancelTurn))
+	mux.HandleFunc("POST /v1/sessions/{sessionId}/approvals/{approvalId}", s.requireAuth(s.handleResolveApproval))
+	mux.HandleFunc("DELETE /v1/sessions/{sessionId}", s.requireAuth(s.handleDeleteSession))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s.writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
+	})
+
+	s.handler = s.securityMiddleware(mux)
+	return s, nil
+}
+
+// Handler returns the root http.Handler wrapped with Host/Origin/CORS/PNA guards.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// PairingCode returns the active one-time pairing code (empty once consumed/locked).
+func (s *Server) PairingCode() string {
+	return s.auth.PairingCode()
+}
+
+// AllowedOrigins returns the canonicalized allowlisted origins in config order.
+func (s *Server) AllowedOrigins() []string {
+	out := make([]string, len(s.allowedOriginsList))
+	copy(out, s.allowedOriginsList)
+	return out
+}
+
+// Workspaces returns the public {id, label} workspace allowlist.
+func (s *Server) Workspaces() []WorkspaceInfo {
+	return s.workspaces.List()
+}
+
+// Capabilities returns the BridgeCapabilities document.
+func (s *Server) Capabilities() BridgeCapabilities {
+	return BridgeCapabilities{
+		ProtocolVersion: ProtocolVersion,
+		BridgeVersion:   BridgeVersion,
+		MCPConfigured:   s.mcpConfigured,
+		Adapters:        s.sessions.Adapters(),
+		Workspaces:      s.workspaces.List(),
+	}
+}
+
+// Close terminates all active agent sessions cleanly.
+func (s *Server) Close(ctx context.Context) error {
+	s.sessions.CloseAll(ctx, "server_shutdown")
+	return nil
+}
+
+// ListenAndServe binds strictly to a loopback listenAddr, optionally enables TLS,
+// invokes onReady with the bound address, and serves until ctx is canceled.
+func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey string, onReady func(boundAddr string)) error {
+	if err := ValidateLoopbackAddr(listenAddr); err != nil {
+		return err
+	}
+	if (tlsCert == "") != (tlsKey == "") {
+		return errors.New("both --tls-cert and --tls-key must be set together")
+	}
+
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", listenAddr, err)
+	}
+	if err := ValidateBoundListenerAddr(ln.Addr()); err != nil {
+		_ = ln.Close()
+		return err
+	}
+
+	httpSrv := &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// WriteTimeout MUST stay 0 so long-lived SSE streams are not killed.
+	}
+
+	if onReady != nil {
+		onReady(ln.Addr().String())
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		var serveErr error
+		if tlsCert != "" {
+			serveErr = httpSrv.ServeTLS(ln, tlsCert, tlsKey)
+		} else {
+			serveErr = httpSrv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case serveErr := <-errCh:
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.Close(shutdownCtx)
+		return serveErr
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// Close active sessions first so open SSE streams receive session.closed
+		// and terminate cleanly before httpSrv.Shutdown drains connections.
+		_ = s.Close(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+		return <-errCh
+	}
+}
+
+type authedHandler func(w http.ResponseWriter, r *http.Request, authSessionID string)
+
+func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		authSessionID, ok := s.auth.Authenticate(r.Header.Get("Authorization"))
+		if !ok {
+			s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing, expired, or invalid session token")
+			return
+		}
+		next(w, r, authSessionID)
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	s.writeJSON(w, http.StatusOK, struct {
+		OK               bool   `json:"ok"`
+		ProtocolVersion  string `json:"protocolVersion"`
+		BridgeVersion    string `json:"bridgeVersion"`
+		PairingAvailable bool   `json:"pairingAvailable"`
+	}{
+		OK:               true,
+		ProtocolVersion:  ProtocolVersion,
+		BridgeVersion:    BridgeVersion,
+		PairingAvailable: s.auth.PairingAvailable(),
+	})
+}
+
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	if s.auth.IsPairingLocked() {
+		s.writeError(w, http.StatusTooManyRequests, "rate_limited", ErrPairingRateLimited.Error())
+		return
+	}
+
+	var req struct {
+		PairingCode string `json:"pairingCode"`
+	}
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxPairBodyBytes, &req); status != 0 {
+		s.writeError(w, status, code, msg)
+		return
+	}
+	if strings.TrimSpace(req.PairingCode) == "" {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "pairingCode is required")
+		return
+	}
+
+	token, expiresAt, _, err := s.auth.Pair(req.PairingCode)
+	if err != nil {
+		if errors.Is(err, ErrPairingRateLimited) {
+			s.writeError(w, http.StatusTooManyRequests, "rate_limited", ErrPairingRateLimited.Error())
+			return
+		}
+		if errors.Is(err, ErrUnauthorized) {
+			s.writeError(w, http.StatusUnauthorized, "unauthorized", "invalid, expired, or already-used pairing code")
+			return
+		}
+		s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to complete pairing")
+		return
+	}
+
+	s.writeJSON(w, http.StatusOK, struct {
+		SessionToken string             `json:"sessionToken"`
+		ExpiresAt    string             `json:"expiresAt"`
+		Capabilities BridgeCapabilities `json:"capabilities"`
+	}{
+		SessionToken: token,
+		ExpiresAt:    expiresAt.UTC().Format(time.RFC3339),
+		Capabilities: s.Capabilities(),
+	})
+}
+
+func (s *Server) handleDeleteAuthSession(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	s.auth.Revoke(authSessionID)
+	s.sessions.CloseByAuthSession(r.Context(), authSessionID, "auth_session_revoked")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request, _ string) {
+	s.writeJSON(w, http.StatusOK, s.Capabilities())
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	var req struct {
+		Adapter     string          `json:"adapter"`
+		WorkspaceID string          `json:"workspaceId"`
+		Action      Action          `json:"action"`
+		Context     json.RawMessage `json:"context"`
+	}
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req); status != 0 {
+		s.writeError(w, status, code, msg)
+		return
+	}
+	if strings.TrimSpace(req.Adapter) == "" {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "adapter is required")
+		return
+	}
+
+	info, err := s.sessions.CreateSession(r.Context(), CreateSessionParams{
+		AuthSessionID: authSessionID,
+		AdapterID:     req.Adapter,
+		WorkspaceID:   req.WorkspaceID,
+		Action:        req.Action,
+		Context:       req.Context,
+	})
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+
+	s.writeJSON(w, http.StatusCreated, struct {
+		SessionID   string `json:"sessionId"`
+		Adapter     string `json:"adapter"`
+		Action      Action `json:"action"`
+		WorkspaceID string `json:"workspaceId,omitempty"`
+		CreatedAt   string `json:"createdAt"`
+	}{
+		SessionID:   info.SessionID,
+		Adapter:     info.Adapter,
+		Action:      info.Action,
+		WorkspaceID: info.WorkspaceID,
+		CreatedAt:   info.CreatedAt.UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	sessionID := r.PathValue("sessionId")
+	var req struct {
+		Prompt  string          `json:"prompt"`
+		Context json.RawMessage `json:"context"`
+	}
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req); status != 0 {
+		s.writeError(w, status, code, msg)
+		return
+	}
+
+	turnID, err := s.sessions.StartTurn(r.Context(), authSessionID, sessionID, TurnStartRequest{
+		Prompt:  req.Prompt,
+		Context: req.Context,
+	})
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+
+	s.writeJSON(w, http.StatusAccepted, struct {
+		TurnID string `json:"turnId"`
+	}{
+		TurnID: turnID,
+	})
+}
+
+func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	sessionID := r.PathValue("sessionId")
+
+	var afterSeq uint64
+	if rawAfter := r.URL.Query().Get("afterSeq"); rawAfter != "" {
+		parsed, err := strconv.ParseUint(rawAfter, 10, 64)
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "bad_request", "afterSeq must be a non-negative integer")
+			return
+		}
+		afterSeq = parsed
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		s.writeError(w, http.StatusInternalServerError, "internal_error", "streaming unsupported")
+		return
+	}
+
+	replay, sub, closed, hub, err := s.sessions.SubscribeEvents(authSessionID, sessionID, afterSeq)
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	if sub != nil {
+		defer hub.Unsubscribe(sub)
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	lastSeq := afterSeq
+	for _, ev := range replay {
+		if ev.Seq <= lastSeq {
+			continue
+		}
+		if err := writeSSEEvent(w, ev); err != nil {
+			return
+		}
+		lastSeq = ev.Seq
+	}
+	flusher.Flush()
+
+	if closed || sub == nil {
+		return
+	}
+
+	ticker := time.NewTicker(s.keepaliveInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-sub.ch:
+			if !open {
+				return
+			}
+			if ev.Seq <= lastSeq {
+				continue
+			}
+			if err := writeSSEEvent(w, ev); err != nil {
+				return
+			}
+			flusher.Flush()
+			lastSeq = ev.Seq
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	sessionID := r.PathValue("sessionId")
+	canceled, err := s.sessions.CancelTurn(r.Context(), authSessionID, sessionID)
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusAccepted, struct {
+		Canceled bool `json:"canceled"`
+	}{
+		Canceled: canceled,
+	})
+}
+
+func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	sessionID := r.PathValue("sessionId")
+	approvalID := r.PathValue("approvalId")
+
+	var req struct {
+		Decision ApprovalDecisionKind `json:"decision"`
+		OptionID string               `json:"optionId"`
+	}
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req); status != 0 {
+		s.writeError(w, status, code, msg)
+		return
+	}
+
+	resolved, err := s.sessions.ResolveApproval(authSessionID, sessionID, approvalID, ApprovalDecision{
+		Decision: req.Decision,
+		OptionID: req.OptionID,
+	})
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+
+	s.writeJSON(w, http.StatusOK, struct {
+		ApprovalID string               `json:"approvalId"`
+		Decision   ApprovalDecisionKind `json:"decision"`
+		OptionID   string               `json:"optionId,omitempty"`
+	}{
+		ApprovalID: approvalID,
+		Decision:   resolved.Decision,
+		OptionID:   resolved.OptionID,
+	})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	sessionID := r.PathValue("sessionId")
+	if err := s.sessions.DeleteSession(r.Context(), authSessionID, sessionID); err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeSSEEvent(w io.Writer, ev BridgeEvent) error {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, data)
+	return err
+}
+
+func (s *Server) writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrBadRequest):
+		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	case errors.Is(err, ErrUnauthorized):
+		s.writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+	case errors.Is(err, ErrSessionNotFound), errors.Is(err, ErrApprovalNotFound):
+		s.writeError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, ErrTurnInProgress):
+		s.writeError(w, http.StatusConflict, "turn_in_progress", err.Error())
+	case errors.Is(err, ErrSessionLimitReached):
+		s.writeError(w, http.StatusTooManyRequests, "session_limit_reached", err.Error())
+	case errors.Is(err, ErrPairingRateLimited):
+		s.writeError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
+	case errors.Is(err, ErrAdapterUnavailable):
+		s.writeError(w, http.StatusServiceUnavailable, "adapter_unavailable", err.Error())
+	default:
+		s.writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+	}
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func (s *Server) writeError(w http.ResponseWriter, status int, code, msg string) {
+	s.writeJSON(w, status, ErrorResponse{
+		Error:   code,
+		Message: s.redactor.scrubString(msg),
+	})
+}
+
+func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int64, target any) (int, string, string) {
+	if r.Body == nil {
+		return http.StatusBadRequest, "bad_request", "request body is required"
+	}
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || mediaType != "application/json" {
+			return http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"
+		}
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, maxBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size"
+		}
+		return http.StatusBadRequest, "bad_request", "failed to read request body"
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return http.StatusBadRequest, "bad_request", "request body must be a JSON object"
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(target); err != nil {
+		return http.StatusBadRequest, "bad_request", fmt.Sprintf("invalid JSON body: %v", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return http.StatusBadRequest, "bad_request", "request body must contain a single JSON object"
+	}
+	return 0, "", ""
+}
