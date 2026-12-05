@@ -9,15 +9,17 @@ import (
 type MachineScope string
 
 const (
-	MachineScopeInventoryRead    MachineScope = "inventory:read"
-	MachineScopeRelationsRead    MachineScope = "relations:read"
-	MachineScopeGovernedSelect   MachineScope = "governed-select"
-	MachineScopeAuditRead        MachineScope = "audit:read"
-	MachineScopeNamedViewsRead   MachineScope = "named-views:read"
-	MachineScopeInventoryIngest  MachineScope = "inventory:ingest"
-	MachineScopeHealthWrite      MachineScope = "health:write"
-	MachineScopeCatalogSync      MachineScope = "inventory:catalog-sync"
-	MachineScopeDeploymentsWrite MachineScope = "deployments:write"
+	MachineScopeInventoryRead       MachineScope = "inventory:read"
+	MachineScopeRelationsRead       MachineScope = "relations:read"
+	MachineScopeGovernedSelect      MachineScope = "governed-select"
+	MachineScopeAuditRead           MachineScope = "audit:read"
+	MachineScopeNamedViewsRead      MachineScope = "named-views:read"
+	MachineScopeInventoryIngest     MachineScope = "inventory:ingest"
+	MachineScopeHealthWrite         MachineScope = "health:write"
+	MachineScopeCatalogSync         MachineScope = "inventory:catalog-sync"
+	MachineScopeDeploymentsWrite    MachineScope = "deployments:write"
+	MachineScopeInvestigationsRead  MachineScope = "investigations:read"
+	MachineScopeInvestigationsDraft MachineScope = "investigations:draft"
 
 	DefaultMachineCredentialLifetime = 30 * 24 * time.Hour
 	MaxMachineCredentialLifetime     = 90 * 24 * time.Hour
@@ -33,6 +35,16 @@ var machineScopes = []MachineScope{
 	MachineScopeHealthWrite,
 	MachineScopeCatalogSync,
 	MachineScopeDeploymentsWrite,
+	MachineScopeInvestigationsRead,
+	MachineScopeInvestigationsDraft,
+}
+
+var personalMachineScopes = []MachineScope{
+	MachineScopeInventoryRead,
+	MachineScopeRelationsRead,
+	MachineScopeGovernedSelect,
+	MachineScopeInvestigationsRead,
+	MachineScopeInvestigationsDraft,
 }
 
 type MachinePrincipal struct {
@@ -61,11 +73,12 @@ type MachinePrincipalListItem struct {
 }
 
 type MachineCredentialLifecycle struct {
-	ID         uint64     `json:"id"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	ExpiresAt  time.Time  `json:"expiresAt"`
-	LastUsedAt *time.Time `json:"lastUsedAt"`
-	RevokedAt  *time.Time `json:"revokedAt"`
+	ID         uint64         `json:"id"`
+	Scopes     []MachineScope `json:"scopes,omitempty"`
+	CreatedAt  time.Time      `json:"createdAt"`
+	ExpiresAt  time.Time      `json:"expiresAt"`
+	LastUsedAt *time.Time     `json:"lastUsedAt"`
+	RevokedAt  *time.Time     `json:"revokedAt"`
 }
 
 type MachineCredential struct {
@@ -151,6 +164,39 @@ func NormalizeMachineScopes(scopes []MachineScope) ([]MachineScope, error) {
 		return nil, fmt.Errorf("unknown machine scope")
 	}
 	return normalized, nil
+}
+
+// NormalizePersonalMachineScopes validates and orders the closed allowlist of
+// scopes permitted on personally owned machine tokens. Duplicates, unknown
+// scopes, and administrative/collector/audit scopes are rejected.
+func NormalizePersonalMachineScopes(scopes []MachineScope) ([]MachineScope, error) {
+	if len(scopes) == 0 {
+		return nil, fmt.Errorf("at least one scope is required")
+	}
+	requested := make(map[MachineScope]struct{}, len(scopes))
+	for _, scope := range scopes {
+		if _, exists := requested[scope]; exists {
+			return nil, fmt.Errorf("duplicate scope %q", scope)
+		}
+		requested[scope] = struct{}{}
+	}
+	normalized := make([]MachineScope, 0, len(scopes))
+	for _, scope := range personalMachineScopes {
+		if _, exists := requested[scope]; exists {
+			normalized = append(normalized, scope)
+			delete(requested, scope)
+		}
+	}
+	if len(requested) != 0 {
+		return nil, fmt.Errorf("scope is not permitted for personal machine tokens")
+	}
+	return normalized, nil
+}
+
+// IsPersonalOnlyMachineScope reports whether a scope is human-owner-bound and
+// therefore forbidden on non-personal administrator service principals.
+func IsPersonalOnlyMachineScope(scope MachineScope) bool {
+	return scope == MachineScopeInvestigationsRead || scope == MachineScopeInvestigationsDraft
 }
 
 func ResolveMachineCredentialExpiry(now time.Time, requested *time.Time) (time.Time, error) {

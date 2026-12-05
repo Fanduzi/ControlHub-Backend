@@ -103,3 +103,63 @@ func TestNormalizeMachineScopesKeepsCatalogSyncDedicated(t *testing.T) {
 		t.Fatalf("dedicated catalog scope = %v %v", got, err)
 	}
 }
+
+func TestNormalizePersonalMachineScopesAcceptsOnlyAllowlist(t *testing.T) {
+	got, err := NormalizePersonalMachineScopes([]MachineScope{
+		MachineScopeInvestigationsDraft,
+		MachineScopeGovernedSelect,
+		MachineScopeRelationsRead,
+		MachineScopeInventoryRead,
+		MachineScopeInvestigationsRead,
+	})
+	if err != nil {
+		t.Fatalf("NormalizePersonalMachineScopes: %v", err)
+	}
+	want := []MachineScope{
+		MachineScopeInventoryRead,
+		MachineScopeRelationsRead,
+		MachineScopeGovernedSelect,
+		MachineScopeInvestigationsRead,
+		MachineScopeInvestigationsDraft,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("personal scopes = %v, want %v", got, want)
+	}
+	// Canonical ordering matches NormalizeMachineScopes so DB round-trips stay identical.
+	roundTrip, err := NormalizeMachineScopes(got)
+	if err != nil || !reflect.DeepEqual(roundTrip, want) {
+		t.Fatalf("NormalizeMachineScopes(NormalizePersonalMachineScopes) = %v, %v", roundTrip, err)
+	}
+
+	for name, scopes := range map[string][]MachineScope{
+		"empty":           nil,
+		"unknown":         {"inventory:write"},
+		"duplicate":       {MachineScopeGovernedSelect, MachineScopeGovernedSelect},
+		"audit read":      {MachineScopeAuditRead},
+		"named views":     {MachineScopeNamedViewsRead},
+		"ingest":          {MachineScopeInventoryIngest},
+		"health write":    {MachineScopeHealthWrite},
+		"catalog sync":    {MachineScopeCatalogSync},
+		"deployments":     {MachineScopeDeploymentsWrite},
+		"mixed forbidden": {MachineScopeGovernedSelect, MachineScopeAuditRead},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := NormalizePersonalMachineScopes(scopes); err == nil {
+				t.Fatalf("NormalizePersonalMachineScopes(%v) succeeded, want rejection", scopes)
+			}
+		})
+	}
+
+	if !IsPersonalOnlyMachineScope(MachineScopeInvestigationsRead) || !IsPersonalOnlyMachineScope(MachineScopeInvestigationsDraft) {
+		t.Fatal("investigations scopes must be classified personal-only")
+	}
+	for _, shared := range []MachineScope{
+		MachineScopeInventoryRead, MachineScopeRelationsRead, MachineScopeGovernedSelect,
+		MachineScopeAuditRead, MachineScopeNamedViewsRead, MachineScopeInventoryIngest,
+		MachineScopeHealthWrite, MachineScopeCatalogSync, MachineScopeDeploymentsWrite,
+	} {
+		if IsPersonalOnlyMachineScope(shared) {
+			t.Fatalf("%s must not be classified personal-only", shared)
+		}
+	}
+}

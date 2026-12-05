@@ -268,3 +268,49 @@ func TestQueryExplainServicePGRunnerErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
+	target := makeReadyPGTarget(105)
+	target.EnvironmentSlug = "staging"
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+
+	t.Run("gate open succeeds with budget and machine audit", func(t *testing.T) {
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{}
+		svc, runner := newPGExplainService(t,
+			[]model.QueryTarget{target},
+			map[uint64]model.QueryCredentialMetadata{105: readyPGCredential(105, "e2e")},
+			nil,
+		)
+		svc.WithPersonalExplain(budget, audit)
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Seq Scan","Plan Rows":100}}]`)}
+		resp, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select 1", Database: "labdb"})
+		if err != nil {
+			t.Fatalf("ExplainPersonal PG error: %v", err)
+		}
+		if resp.Engine != model.ExplainEnginePostgreSQL || len(resp.Nodes) == 0 {
+			t.Fatalf("unexpected PG explain response: %+v", resp)
+		}
+		if budget.reserveCalls != 1 || budget.settleCalls != 1 || len(audit.calls) != 1 || audit.calls[0].result != "success" {
+			t.Fatalf("budget/audit mismatch: reserve=%d settle=%d audit=%+v", budget.reserveCalls, budget.settleCalls, audit.calls)
+		}
+	})
+
+	t.Run("gate closed rejects with ErrQueryNotAllowed before budget", func(t *testing.T) {
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{}
+		targetRepo := fakeTargetRepo{targets: []model.QueryTarget{target}}
+		execRepo := &fakeExecRepo{credentials: map[uint64]model.QueryCredentialMetadata{105: readyPGCredential(105, "e2e")}}
+		access := NewTargetAccessResolver(targetRepo, execRepo, &fakeResolver{dsn: pgExplainTestDSN})
+		svc := NewQueryExplainService(
+			NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
+			access, &fakeExplainExecutor{}, NewExplainNormalizer(), &fakeClock{t: time.Now()}, nil,
+		).WithPersonalExplain(budget, audit)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select 1", Database: "labdb"}); !errors.Is(err, ErrQueryNotAllowed) {
+			t.Fatalf("gate closed personal PG err = %v, want ErrQueryNotAllowed", err)
+		}
+		if budget.reserveCalls != 0 || len(audit.calls) != 0 {
+			t.Fatalf("gate closed must not reserve budget or write audit")
+		}
+	})
+}

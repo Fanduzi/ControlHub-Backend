@@ -36,11 +36,16 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	authService := service.NewAuthService(mysql.NewUserRepository(db), authzIntegrationSecret)
 	qtRepo := mysql.NewQueryTargetRepository(db)
 	machines := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).WithPersonalQueries()
+	topologySvc := service.NewTopologyService(relationRepo)
+	deploymentsSvc := service.NewDeploymentService(mysql.NewDeploymentRepository(db), topologySvc, wallClock{}).
+		WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)).
+		WithCaptureKey([]byte(authzIntegrationSecret))
 	router := api.NewRouter(api.Dependencies{
 		ResourceService:            service.NewResourceService(resourceRepo, relationRepo),
 		ProfileService:             profileService,
 		RelationService:            service.NewRelationService(relationRepo),
-		TopologyService:            service.NewTopologyService(relationRepo),
+		TopologyService:            topologySvc,
+		DeploymentService:          deploymentsSvc,
 		AuditService:               service.NewAuditService(mysql.NewAuditRepository(db)),
 		MachinePrincipalService:    machines,
 		MachineCredentialService:   machines,
@@ -74,6 +79,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	// Self-contained fixture target (complete mysql profile) so the boundary
 	// does not depend on fuzz-mutable seed profiles.
 	targetID := createBoundaryQueryTarget(t, resourceRepo)
+	stagingDBID, stagingServiceID := createBoundaryInvestigationResources(t, resourceRepo)
 
 	// The boundary provisions its own admin/editor actors: the 0002 seed
 	// users are disabled by the seed-credential remediation migration and
@@ -89,23 +95,47 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	t.Cleanup(func() { deleteAuthzTestUser(t, db, editor2ID) })
 	editor2Token := mustLogin(t, router, "authz-boundary-editor2@example.com", "secret123")
 
-	// The sample personal-revoke path must name a real credential of the caller.
+	invSaveBody, editorRunID, adminRunID, sharedRunID := seedBoundaryInvestigations(t, deploymentsSvc, stagingServiceID, editorID, adminID)
+
+	// The sample personal-revoke and investigation paths must name real
+	// resources and runs owned by the caller.
 	pathForActor := func(op operatoraccess.Operation, userID uint64) string {
-		if op.Path == "/me/machine-credentials/{credentialId}/revoke" {
+		switch op.Path {
+		case "/me/machine-credentials/{credentialId}/revoke":
 			issued, err := machines.CreateOwn(t.Context(), service.AuthenticatedUser{ID: userID}, model.PersonalMachinePrincipalCreateRequest{Name: "boundary revoke"})
 			if err != nil {
 				t.Fatal(err)
 			}
 			return fmt.Sprintf("/me/machine-credentials/%d/revoke", issued.Credential.ID)
+		case "/resources/{id}/deployment-investigation":
+			return fmt.Sprintf("/resources/%d/deployment-investigation", stagingDBID)
+		case "/resources/{id}/service-investigation":
+			return fmt.Sprintf("/resources/%d/service-investigation", stagingServiceID)
+		case "/resources/{id}/investigations":
+			return fmt.Sprintf("/resources/%d/investigations", stagingServiceID)
+		case "/me/investigations/{runId}":
+			if userID == adminID {
+				return fmt.Sprintf("/me/investigations/%d", adminRunID)
+			}
+			return fmt.Sprintf("/me/investigations/%d", editorRunID)
+		case "/investigations/{runId}":
+			return fmt.Sprintf("/investigations/%d", sharedRunID)
+		default:
+			return boundaryRequestPath(op, targetID)
 		}
-		return boundaryRequestPath(op, targetID)
+	}
+	bodyForOp := func(op operatoraccess.Operation) string {
+		if op.Method == http.MethodPost && op.Path == "/resources/{id}/investigations" {
+			return invSaveBody
+		}
+		return boundaryBody(op)
 	}
 
 	// Anonymous: every protected operation rejects with 401.
 	for _, op := range operatoraccess.All() {
 		op := op
 		t.Run("anonymous "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, boundaryRequestPath(op, targetID), boundaryBody(op), "")
+			got, body := doBoundaryRequest(t, router, op.Method, boundaryRequestPath(op, targetID), bodyForOp(op), "")
 			if got != http.StatusUnauthorized {
 				t.Fatalf("status = %d, want 401; body=%s", got, body)
 			}
@@ -121,7 +151,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		op := op
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, editorID), boundaryBody(op), editorToken)
+			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, editorID), bodyForOp(op), editorToken)
 			switch op.Class {
 			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval:
 				if got != http.StatusForbidden {
@@ -142,7 +172,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		op := op
 		t.Run("admin "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, adminID), boundaryBody(op), adminToken)
+			got, body := doBoundaryRequest(t, router, op.Method, pathForActor(op, adminID), bodyForOp(op), adminToken)
 			if op.Class == operatoraccess.FreshTargetApproval {
 				if got != http.StatusForbidden {
 					t.Fatalf("status = %d, want 403 without target approval; body=%s", got, body)
@@ -243,6 +273,82 @@ func createBoundaryQueryTarget(t *testing.T, resourceRepo *mysql.ResourceReposit
 		t.Fatalf("upsert boundary target profile: %v", err)
 	}
 	return created.ID
+}
+
+func createBoundaryInvestigationResources(t *testing.T, resourceRepo *mysql.ResourceRepository) (uint64, uint64) {
+	t.Helper()
+	suffix := time.Now().UnixNano()
+	dbRes, err := resourceRepo.CreateResource(context.Background(), model.ResourceCreateInput{
+		ResourceType:    model.ResourceTypeDatabaseInstance,
+		ResourceSubtype: "mysql",
+		Name:            fmt.Sprintf("boundary-inv-db-%d", suffix),
+		DisplayName:     "Boundary Investigation DB",
+		EnvironmentID:   envStaging,
+		OwnerID:         ownerDBA,
+		LifecycleStatus: model.LifecycleStatusRunning,
+		HealthStatus:    model.HealthStatusHealthy,
+		Source:          "manual",
+		Labels:          map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("create boundary investigation db: %v", err)
+	}
+	svcRes, err := resourceRepo.CreateResource(context.Background(), model.ResourceCreateInput{
+		ResourceType:    model.ResourceTypeService,
+		ResourceSubtype: "api",
+		Name:            fmt.Sprintf("boundary-inv-svc-%d", suffix),
+		DisplayName:     "Boundary Investigation Service",
+		EnvironmentID:   envStaging,
+		OwnerID:         ownerDBA,
+		LifecycleStatus: model.LifecycleStatusRunning,
+		HealthStatus:    model.HealthStatusHealthy,
+		Source:          "manual",
+		Labels:          map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("create boundary investigation service: %v", err)
+	}
+	return dbRes.ID, svcRes.ID
+}
+
+func seedBoundaryInvestigations(t *testing.T, deployments *service.DeploymentService, serviceID, editorID, adminID uint64) (string, uint64, uint64, uint64) {
+	t.Helper()
+	eventID := fmt.Sprintf("boundary-deploy-%d", time.Now().UnixNano())
+	if _, err := deployments.Record(context.Background(), service.DeploymentActor{UserID: adminID}, model.DeploymentReceipt{
+		EventID:       eventID,
+		ServiceID:     serviceID,
+		EnvironmentID: envStaging,
+		DeployedAt:    time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond),
+		SourceURL:     "https://github.com/Fanduzi/ControlHub-Backend/commit/" + strings.Repeat("a", 40),
+	}); err != nil {
+		t.Fatalf("record boundary deployment: %v", err)
+	}
+	reviewed, err := deployments.InvestigateService(context.Background(), serviceID, eventID)
+	if err != nil {
+		t.Fatalf("boundary InvestigateService: %v", err)
+	}
+	saveReq := model.SaveInvestigationRequest{
+		Deployment:   eventID,
+		Conclusion:   "boundary test run",
+		Visibility:   model.InvestigationVisibilityPersonal,
+		Evidence:     &reviewed,
+		CaptureToken: reviewed.CaptureToken,
+	}
+	raw, err := json.Marshal(saveReq)
+	if err != nil {
+		t.Fatalf("marshal boundary save request: %v", err)
+	}
+	sharedReq := saveReq
+	sharedReq.Visibility = model.InvestigationVisibilityShared
+	editorRun, err := deployments.SaveInvestigation(context.Background(), editorID, serviceID, sharedReq)
+	if err != nil {
+		t.Fatalf("seed editor investigation run: %v", err)
+	}
+	adminRun, err := deployments.SaveInvestigation(context.Background(), adminID, serviceID, saveReq)
+	if err != nil {
+		t.Fatalf("seed admin investigation run: %v", err)
+	}
+	return string(raw), editorRun.ID, adminRun.ID, editorRun.ID
 }
 
 // boundaryCreateSavedStatement creates a saved statement and asserts the

@@ -20,6 +20,7 @@ import (
 // an Explain method.
 type queryExplainAPI interface {
 	Explain(ctx context.Context, actorUserID uint64, targetID uint64, req model.ExplainRequest) (model.ExplainResponse, error)
+	ExplainPersonal(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, req model.ExplainRequest) (model.ExplainResponse, error)
 }
 
 // handleExplainQuery handles POST /query-targets/{id}/explain. It decodes
@@ -42,12 +43,26 @@ func handleExplainQuery(svc queryExplainAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "statement is required")
 			return
 		}
-		actorUserID, ok := actorUserIDFromContext(r.Context())
-		if !ok {
-			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
-			return
+		var resp model.ExplainResponse
+		if machine, isMachine := machinePrincipalFromContext(r.Context()); isMachine {
+			if machine.PersonalOwnerID == 0 {
+				writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+				return
+			}
+			identity, ok := queryExecutionIdentityFromContext(r.Context())
+			if !ok || identity.Kind != model.QueryExecutionActorMachine || identity.PersonalOwnerID == 0 {
+				writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+				return
+			}
+			resp, err = svc.ExplainPersonal(r.Context(), identity, targetID, req)
+		} else {
+			actorUserID, ok := actorUserIDFromContext(r.Context())
+			if !ok {
+				writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+				return
+			}
+			resp, err = svc.Explain(r.Context(), actorUserID, targetID, req)
 		}
-		resp, err := svc.Explain(r.Context(), actorUserID, targetID, req)
 		if err != nil {
 			writeQueryExplainError(w, err)
 			return
@@ -64,6 +79,11 @@ func handleExplainQuery(svc queryExplainAPI) http.HandlerFunc {
 // pattern because Vitess parse errors can contain user SQL/literals.
 func writeQueryExplainError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, service.ErrMachineScopeDenied):
+		writeMachineCredentialError(w, err)
+	case errors.Is(err, service.ErrQueryRateLimited):
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusTooManyRequests, "query_rate_limited", "personal query window exhausted")
 	case errors.Is(err, service.ErrQueryValidationFailed):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", "statement is not a permitted read-only SELECT")
 	case errors.Is(err, service.ErrQueryPageOutOfRange):

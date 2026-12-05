@@ -99,6 +99,14 @@ func All() []Operation {
 		{RouterAdmin, "GET", "/ops/query-evidence-metrics", "/ops/query-evidence-metrics"},
 		{RouterAdmin, "GET", "/ops/auth-audit-metrics", "/ops/auth-audit-metrics"},
 		{RouterAdmin, "GET", "/admin/legacy-hash-count", "/admin/legacy-hash-count"},
+		// Investigation reads and personal draft creation (fresh human session or personal token).
+		{FreshAnyRole, "GET", "/resources/{id}/deployment-investigation", "/resources/1/deployment-investigation"},
+		{FreshAnyRole, "GET", "/resources/{id}/service-investigation", "/resources/5/service-investigation"},
+		{FreshAnyRole, "POST", "/resources/{id}/investigations", "/resources/5/investigations"},
+		{FreshAnyRole, "GET", "/me/investigations", "/me/investigations"},
+		{FreshAnyRole, "GET", "/me/investigations/{runId}", "/me/investigations/1"},
+		{FreshAnyRole, "GET", "/investigations", "/investigations"},
+		{FreshAnyRole, "GET", "/investigations/{runId}", "/investigations/1"},
 		// Fresh-any-role query surfaces.
 		{FreshAnyRole, "POST", "/query-targets/{id}/execute", "/query-targets/22/execute"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/explain", "/query-targets/22/explain"},

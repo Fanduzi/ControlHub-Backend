@@ -163,6 +163,10 @@ func (boundaryExplainStub) Explain(_ context.Context, _, _ uint64, _ model.Expla
 	return model.ExplainResponse{}, nil
 }
 
+func (boundaryExplainStub) ExplainPersonal(_ context.Context, _ model.QueryExecutionIdentity, _ uint64, _ model.ExplainRequest) (model.ExplainResponse, error) {
+	return model.ExplainResponse{}, nil
+}
+
 type boundarySchemaStub struct{}
 
 func (boundarySchemaStub) SearchCatalog(_ context.Context, _ uint64, _ *service.QueryTargetService, _ uint64, _ string) (model.SchemaCatalogSearchResponse, error) {

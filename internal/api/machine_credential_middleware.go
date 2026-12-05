@@ -55,6 +55,38 @@ func requireUserOrMachineCredential(svc machineCredentialAPI, scope model.Machin
 	}
 }
 
+// requireUserOrPersonalCredential admits either an authenticated human session
+// or a personally owned machine credential carrying the required scope. Service
+// machine principals (PersonalOwnerID == 0) and unwired machine credential
+// services fail closed with 403 machine_scope_denied.
+func requireUserOrPersonalCredential(svc machineCredentialAPI, scope model.MachineScope, requireUser func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		user := requireUser(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHeader := r.Header.Get("Authorization")
+			if strings.HasPrefix(authHeader, "Bearer chmp_") {
+				if svc == nil {
+					writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+					return
+				}
+				token := strings.TrimPrefix(authHeader, "Bearer ")
+				identity, err := svc.Authenticate(r.Context(), token, scope)
+				if err != nil {
+					writeMachineCredentialError(w, err)
+					return
+				}
+				if identity.PersonalOwnerID == 0 {
+					writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), machinePrincipalContextKey{}, identity)))
+				return
+			}
+			user.ServeHTTP(w, r)
+		})
+	}
+}
+
 func writeMachineCredentialError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrMachineScopeDenied):

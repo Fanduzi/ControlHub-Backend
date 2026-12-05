@@ -28,6 +28,12 @@ type QueryExplainAuditRecorder interface {
 	RecordExplainAttempt(ctx context.Context, actorUserID, targetResourceID uint64, outcome model.ExplainAuditOutcome) error
 }
 
+// PersonalMetadataAuditRecorder writes machine-attributed metadata audit rows
+// (actor_user_id = NULL, actor_machine_principal_id = machineID).
+type PersonalMetadataAuditRecorder interface {
+	InsertPersonalMetadataAudit(ctx context.Context, machineID, targetID uint64, event, result string) error
+}
+
 // QueryExplainService orchestrates governed Explain: it resolves target
 // access through the same path as execution, checks engine capability,
 // guards the statement through the narrow SELECT-only entry, calls the typed
@@ -47,9 +53,11 @@ type QueryExplainService struct {
 	// answer query_explain_not_supported. They are set only by
 	// WithPGExplain, which serverboot calls under the same
 	// CONTROLHUB_PG_HTTP_ENTRIES release gate as execution.
-	clickHouse   *CHPreview
-	pgRunner     PGExplainExecutor
-	pgNormalizer *PGExplainNormalizer
+	clickHouse     *CHPreview
+	pgRunner       PGExplainExecutor
+	pgNormalizer   *PGExplainNormalizer
+	personalBudget PersonalQueryBudget
+	personalAudit  PersonalMetadataAuditRecorder
 }
 
 // NewQueryExplainService wires the service. guard is the same concrete
@@ -94,6 +102,15 @@ func (s *QueryExplainService) WithPGExplain(runner PGExplainExecutor, normalizer
 	return s
 }
 
+// WithPersonalExplain wires the per-owner personal query budget and
+// machine-attributed metadata audit sink required for personal-token Explain.
+// Without both wired, ExplainPersonal fails closed with ErrQueryBackendFailure.
+func (s *QueryExplainService) WithPersonalExplain(budget PersonalQueryBudget, audit PersonalMetadataAuditRecorder) *QueryExplainService {
+	s.personalBudget = budget
+	s.personalAudit = audit
+	return s
+}
+
 // Explain runs one governed EXPLAIN for a target and returns the normalized
 // v1 response. The order (design line 35-46):
 //
@@ -115,39 +132,103 @@ func (s *QueryExplainService) Explain(ctx context.Context, actorUserID uint64, t
 	if err != nil {
 		return model.ExplainResponse{}, err
 	}
+	resp, outcome, runErr := s.explainTarget(ctx, actorUserID, target, req)
+	if outcome != "" {
+		if target.ConnectionContext.Engine == "clickhouse" && s.clickHouse != nil {
+			auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
+			defer cancelAudit()
+			s.recordAudit(auditCtx, actorUserID, target.ResourceID, outcome)
+		} else {
+			s.recordAudit(ctx, actorUserID, target.ResourceID, outcome)
+		}
+	}
+	if runErr != nil {
+		return model.ExplainResponse{}, runErr
+	}
+	return resp, nil
+}
+
+// ExplainPersonal runs governed EXPLAIN for a personally owned machine
+// credential. It enforces non-production target eligibility, per-owner call
+// budgeting (1 call reserved, 0 rows settled), and machine-attributed metadata
+// audit persistence before returning the normalized plan.
+func (s *QueryExplainService) ExplainPersonal(ctx context.Context, identity model.QueryExecutionIdentity, targetID uint64, req model.ExplainRequest) (model.ExplainResponse, error) {
+	var empty model.ExplainResponse
+	if identity.Kind != model.QueryExecutionActorMachine || identity.PersonalOwnerID == 0 || identity.Validate() != nil {
+		return empty, ErrMachineScopeDenied
+	}
+	target, err := s.access.ResolveTarget(ctx, targetID)
+	if err != nil {
+		return empty, err
+	}
+	if !eligiblePersonalTarget(target, s.pgRunner != nil && s.pgNormalizer != nil) {
+		return empty, ErrQueryNotAllowed
+	}
+	if s.personalBudget == nil || s.personalAudit == nil {
+		return empty, ErrQueryBackendFailure
+	}
+	reservation, err := s.personalBudget.Reserve(ctx, identity.PersonalOwnerID, 1)
+	if err != nil {
+		if errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryNotAllowed) {
+			return empty, err
+		}
+		return empty, ErrQueryBackendFailure
+	}
+	resp, outcome, runErr := s.explainTarget(ctx, identity.PersonalOwnerID, target, req)
+	if ctx.Err() != nil && runErr == nil {
+		runErr = ErrQueryTimeout
+		outcome = model.ExplainAuditError
+	}
+	evidence, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
+	defer cancel()
+	settleErr := s.personalBudget.Settle(evidence, identity.PersonalOwnerID, reservation, 0, 0)
+	auditOutcome := outcome
+	if auditOutcome == "" || settleErr != nil {
+		if runErr != nil || settleErr != nil {
+			auditOutcome = model.ExplainAuditError
+		} else {
+			auditOutcome = model.ExplainAuditSuccess
+		}
+	}
+	if err := s.personalAudit.InsertPersonalMetadataAudit(evidence, identity.ID, target.ResourceID, "query.explain", string(auditOutcome)); err != nil || settleErr != nil {
+		return empty, ErrQueryBackendFailure
+	}
+	if runErr != nil {
+		return empty, runErr
+	}
+	return resp, nil
+}
+
+func (s *QueryExplainService) explainTarget(ctx context.Context, actorUserID uint64, target model.QueryTarget, req model.ExplainRequest) (model.ExplainResponse, model.ExplainAuditOutcome, error) {
 	if target.ConnectionContext.Engine == "clickhouse" && s.clickHouse != nil {
-		return s.explainClickHouse(ctx, actorUserID, target, req)
+		return s.explainClickHouseTarget(ctx, actorUserID, target, req)
 	}
 	if req.ClickHouseGeneration != "" || req.MaxRows != 0 || req.Pagination != nil {
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditRejected)
-		return model.ExplainResponse{}, ErrQueryValidationFailed
+		return model.ExplainResponse{}, model.ExplainAuditRejected, ErrQueryValidationFailed
 	}
 	if isPGEngine(target.ConnectionContext.Engine) {
-		return s.explainPG(ctx, actorUserID, target, req)
+		return s.explainPGTarget(ctx, target, req)
 	}
 
-	access, err := s.access.Resolve(ctx, actorUserID, targetID)
+	access, err := s.access.Resolve(ctx, actorUserID, target.ResourceID)
 	if err != nil {
 		if errors.Is(err, ErrQueryTargetNotFound) {
-			return model.ExplainResponse{}, err
+			return model.ExplainResponse{}, "", err
 		}
 		var accessErr *TargetAccessError
 		if errors.As(err, &accessErr) {
-			s.recordAudit(ctx, actorUserID, access.Target.ResourceID, model.ExplainAuditRejected)
-			return model.ExplainResponse{}, fmt.Errorf("%w: %s", ErrQueryNotAllowed, accessErr.Error())
+			return model.ExplainResponse{}, model.ExplainAuditRejected, fmt.Errorf("%w: %s", ErrQueryNotAllowed, accessErr.Error())
 		}
-		return model.ExplainResponse{}, err
+		return model.ExplainResponse{}, "", err
 	}
 
 	if !isExplainEngine(target.ConnectionContext.Engine) {
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditUnsupported)
-		return model.ExplainResponse{}, ErrQueryExplainNotSupported
+		return model.ExplainResponse{}, model.ExplainAuditUnsupported, ErrQueryExplainNotSupported
 	}
 
 	guarded, err := s.guard.GuardExplainSelect(req.Statement)
 	if err != nil {
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditRejected)
-		return model.ExplainResponse{}, fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
+		return model.ExplainResponse{}, model.ExplainAuditRejected, fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}
 
 	timeout := defaultExplainTimeout
@@ -160,24 +241,18 @@ func (s *QueryExplainService) Explain(ctx context.Context, actorUserID uint64, t
 	raw, err := s.executor.Explain(execCtx, access.dsn, NewExplainStatement(guarded.ExecutableSQL))
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditError)
-			return model.ExplainResponse{}, ErrQueryTimeout
+			return model.ExplainResponse{}, model.ExplainAuditError, ErrQueryTimeout
 		}
 		if errors.Is(err, ErrQueryExplainNotSupported) {
-			s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditUnsupported)
-			return model.ExplainResponse{}, ErrQueryExplainNotSupported
+			return model.ExplainResponse{}, model.ExplainAuditUnsupported, ErrQueryExplainNotSupported
 		}
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditError)
-		return model.ExplainResponse{}, ErrQueryBackendFailure
+		return model.ExplainResponse{}, model.ExplainAuditError, ErrQueryBackendFailure
 	}
 
 	result, err := s.normalizer.Normalize(raw)
 	if err != nil {
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditUnsupported)
-		return model.ExplainResponse{}, ErrQueryExplainNotSupported
+		return model.ExplainResponse{}, model.ExplainAuditUnsupported, ErrQueryExplainNotSupported
 	}
-
-	s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditSuccess)
 
 	return model.ExplainResponse{
 		TargetResourceID: target.ResourceID,
@@ -186,45 +261,42 @@ func (s *QueryExplainService) Explain(ctx context.Context, actorUserID uint64, t
 		Nodes:            result.Nodes,
 		Risks:            result.Risks,
 		Truncated:        result.Truncated,
-	}, nil
+	}, model.ExplainAuditSuccess, nil
 }
 
-// explainPG runs governed EXPLAIN for a PostgreSQL target. The order mirrors
+// explainPGTarget runs governed EXPLAIN for a PostgreSQL target. The order mirrors
 // the MySQL path with PG-native pieces: (target,database) connection access
 // via ResolvePGExecution, the pg_query read-only SELECT guard, a read-only
 // transaction with the pinned search_path and an armed statement_timeout,
 // EXPLAIN (FORMAT JSON), then the PG normalizer. It never executes the bare
 // SELECT (ANALYZE is never requested) and never creates a query_executions
 // row.
-func (s *QueryExplainService) explainPG(ctx context.Context, actorUserID uint64, target model.QueryTarget, req model.ExplainRequest) (model.ExplainResponse, error) {
+func (s *QueryExplainService) explainPGTarget(ctx context.Context, target model.QueryTarget, req model.ExplainRequest) (model.ExplainResponse, model.ExplainAuditOutcome, error) {
 	if s.pgRunner == nil || s.pgNormalizer == nil {
 		// Release gate closed: PG Explain is not part of this build's HTTP
 		// surface. Same verdict as an unsupported engine.
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditUnsupported)
-		return model.ExplainResponse{}, ErrQueryExplainNotSupported
+		return model.ExplainResponse{}, model.ExplainAuditUnsupported, ErrQueryExplainNotSupported
 	}
 
 	access, err := s.access.ResolvePGExecution(ctx, target.ResourceID, req.Database)
 	if err != nil {
 		if errors.Is(err, ErrQueryTargetNotFound) {
-			return model.ExplainResponse{}, err
+			return model.ExplainResponse{}, "", err
 		}
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditRejected)
 		if errors.Is(err, ErrSchemaValidationFailed) {
 			// An empty database names no connection identity — the same
 			// request-shape sentinel the schema entries return; the handler
 			// maps it to schema_validation_failed like those routes do.
-			return model.ExplainResponse{}, ErrSchemaValidationFailed
+			return model.ExplainResponse{}, model.ExplainAuditRejected, ErrSchemaValidationFailed
 		}
-		return model.ExplainResponse{}, pgAccessRefusalError(err)
+		return model.ExplainResponse{}, model.ExplainAuditRejected, pgAccessRefusalError(err)
 	}
 
 	// The pg_query guard proves a single read-only SelectStmt — the PG
 	// counterpart of GuardExplainSelect. A user-typed EXPLAIN or any
 	// non-SELECT is rejected here, before any wire traffic.
 	if _, err := pgsql.GuardPG(req.Statement); err != nil {
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditRejected)
-		return model.ExplainResponse{}, fmt.Errorf("%w: statement is not a permitted read-only SELECT", ErrQueryValidationFailed)
+		return model.ExplainResponse{}, model.ExplainAuditRejected, fmt.Errorf("%w: statement is not a permitted read-only SELECT", ErrQueryValidationFailed)
 	}
 
 	// An empty schema resolves to the connection's configured default, the
@@ -244,24 +316,18 @@ func (s *QueryExplainService) explainPG(ctx context.Context, actorUserID uint64,
 	raw, err := s.pgRunner.Explain(execCtx, access.pgConfig, pinnedSchema, req.Statement)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrQueryTimeout) {
-			s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditError)
-			return model.ExplainResponse{}, ErrQueryTimeout
+			return model.ExplainResponse{}, model.ExplainAuditError, ErrQueryTimeout
 		}
 		if errors.Is(err, ErrQueryExplainNotSupported) {
-			s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditUnsupported)
-			return model.ExplainResponse{}, ErrQueryExplainNotSupported
+			return model.ExplainResponse{}, model.ExplainAuditUnsupported, ErrQueryExplainNotSupported
 		}
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditError)
-		return model.ExplainResponse{}, ErrQueryBackendFailure
+		return model.ExplainResponse{}, model.ExplainAuditError, ErrQueryBackendFailure
 	}
 
 	result, err := s.pgNormalizer.Normalize(raw)
 	if err != nil {
-		s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditUnsupported)
-		return model.ExplainResponse{}, ErrQueryExplainNotSupported
+		return model.ExplainResponse{}, model.ExplainAuditUnsupported, ErrQueryExplainNotSupported
 	}
-
-	s.recordAudit(ctx, actorUserID, target.ResourceID, model.ExplainAuditSuccess)
 
 	return model.ExplainResponse{
 		TargetResourceID: target.ResourceID,
@@ -270,7 +336,7 @@ func (s *QueryExplainService) explainPG(ctx context.Context, actorUserID uint64,
 		Nodes:            result.Nodes,
 		Risks:            result.Risks,
 		Truncated:        result.Truncated,
-	}, nil
+	}, model.ExplainAuditSuccess, nil
 }
 
 // recordAudit is best-effort. Unlike execute's persist-or-fail policy, an

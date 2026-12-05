@@ -73,9 +73,9 @@ func (s *MachinePrincipalService) ListOwn(ctx context.Context, actor Authenticat
 	return s.repo.ListOwned(ctx, actor.ID)
 }
 
-// CreateOwn issues a token owned by the calling person. It can only carry the
-// governed-select scope: a personal AI client may read through the same
-// governed path a human uses, never administrate.
+// CreateOwn issues a token owned by the calling person. When scopes are
+// omitted it defaults to governed-select for backward compatibility; otherwise
+// it enforces the closed personal-token allowlist.
 func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor AuthenticatedUser, req model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
 	if actor.ID == 0 {
 		return model.MachineCredentialIssue{}, ErrMachinePrincipalForbidden
@@ -83,12 +83,13 @@ func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor Authentic
 	if !s.personalQueries {
 		return model.MachineCredentialIssue{}, ErrPersonalQueryDisabled
 	}
-	scopes := req.Scopes
-	if len(scopes) == 0 {
-		scopes = []model.MachineScope{model.MachineScopeGovernedSelect}
+	requestedScopes := req.Scopes
+	if len(requestedScopes) == 0 {
+		requestedScopes = []model.MachineScope{model.MachineScopeGovernedSelect}
 	}
-	if len(scopes) != 1 || scopes[0] != model.MachineScopeGovernedSelect {
-		return model.MachineCredentialIssue{}, fmt.Errorf("%w: a personal token can only carry the %s scope", ErrMachinePrincipalValidation, model.MachineScopeGovernedSelect)
+	scopes, err := model.NormalizePersonalMachineScopes(requestedScopes)
+	if err != nil {
+		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
 	}
 	name, err := normalizeMachinePrincipalName(req.Name)
 	if err != nil {
@@ -141,7 +142,8 @@ func (s *MachinePrincipalService) Rotate(ctx context.Context, actor Authenticate
 	if err != nil {
 		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
 	}
-	// Rotation must not widen a personal token beyond its personal scope.
+	// Rotation must not widen a personal token beyond the personal allowlist,
+	// and must not grant human-owner-bound scopes to a service principal.
 	owner, err := s.repo.OwnerOfCredential(ctx, oldCredentialID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.MachineCredentialIssue{}, ErrMachineCredentialNotFound
@@ -149,8 +151,17 @@ func (s *MachinePrincipalService) Rotate(ctx context.Context, actor Authenticate
 	if err != nil {
 		return model.MachineCredentialIssue{}, err
 	}
-	if owner != nil && (len(scopes) != 1 || scopes[0] != model.MachineScopeGovernedSelect) {
-		return model.MachineCredentialIssue{}, fmt.Errorf("%w: a personal token can only carry the %s scope", ErrMachinePrincipalValidation, model.MachineScopeGovernedSelect)
+	if owner != nil {
+		scopes, err = model.NormalizePersonalMachineScopes(req.Scopes)
+		if err != nil {
+			return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
+		}
+	} else {
+		for _, scope := range scopes {
+			if model.IsPersonalOnlyMachineScope(scope) {
+				return model.MachineCredentialIssue{}, fmt.Errorf("%w: scope %s is only permitted for personal tokens", ErrMachinePrincipalValidation, scope)
+			}
+		}
 	}
 	expiresAt, err := model.ResolveMachineCredentialExpiry(now, req.ExpiresAt)
 	if err != nil {
@@ -215,17 +226,23 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 	if !machineCredentialHasScope(auth.Credential.Scopes, requiredScope) {
 		return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
 	}
-	// A personal token lives only while its owner stays the same active person.
-	// Deactivation and role changes bump authorization_version, so re-enabling
-	// the account never resurrects credentials issued before it.
+	// A personal token lives only while its owner stays the same active person
+	// and may only exercise scopes in the personal allowlist. Deactivation and
+	// role changes bump authorization_version, so re-enabling the account never
+	// resurrects credentials issued before it.
 	if auth.Principal.OwnerUserID != nil {
 		if !s.personalQueries {
+			return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
+		}
+		if _, err := model.NormalizePersonalMachineScopes([]model.MachineScope{requiredScope}); err != nil {
 			return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
 		}
 		if !auth.OwnerActive || auth.Principal.OwnerAuthorizationVersion == nil ||
 			*auth.Principal.OwnerAuthorizationVersion != auth.OwnerCurrentAuthorizationVersion {
 			return model.MachinePrincipalIdentity{}, ErrMachineCredentialRevoked
 		}
+	} else if model.IsPersonalOnlyMachineScope(requiredScope) {
+		return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
 	}
 	if err := s.repo.MarkUsed(ctx, auth.Credential.ID, now); errors.Is(err, sql.ErrNoRows) {
 		return model.MachinePrincipalIdentity{}, ErrMachineCredentialInvalid
@@ -286,6 +303,11 @@ func (s *MachinePrincipalService) Create(ctx context.Context, actor Authenticate
 	scopes, err := model.NormalizeMachineScopes(req.Scopes)
 	if err != nil {
 		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
+	}
+	for _, scope := range scopes {
+		if model.IsPersonalOnlyMachineScope(scope) {
+			return model.MachineCredentialIssue{}, fmt.Errorf("%w: scope %s is only permitted for personal tokens", ErrMachinePrincipalValidation, scope)
+		}
 	}
 	expiresAt, err := model.ResolveMachineCredentialExpiry(now, req.ExpiresAt)
 	if err != nil {

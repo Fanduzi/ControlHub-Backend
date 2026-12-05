@@ -445,3 +445,161 @@ func TestExplainServiceNoHistoryRow(t *testing.T) {
 	// The struct fields are: guard, access, executor, normalizer, clock, audit.
 	// None of these is QueryExecutionRepository or has an InsertExecution method.
 }
+
+type fakeExplainPersonalBudget struct {
+	reserveOwner  uint64
+	reserveCalls  int
+	reserveLimit  int
+	reserveErr    error
+	settleOwner   uint64
+	settleCalls   int
+	settleExecID  uint64
+	settleRows    int
+	settleErr     error
+	nextReserveID uint64
+}
+
+func (b *fakeExplainPersonalBudget) Reserve(_ context.Context, owner uint64, limit int) (uint64, error) {
+	b.reserveCalls++
+	b.reserveOwner = owner
+	b.reserveLimit = limit
+	if b.reserveErr != nil {
+		return 0, b.reserveErr
+	}
+	b.nextReserveID++
+	return b.nextReserveID, nil
+}
+
+func (b *fakeExplainPersonalBudget) Settle(_ context.Context, owner, _ uint64, execID uint64, rows int) error {
+	b.settleCalls++
+	b.settleOwner = owner
+	b.settleExecID = execID
+	b.settleRows = rows
+	return b.settleErr
+}
+
+type fakePersonalExplainAudit struct {
+	calls []struct {
+		machineID uint64
+		targetID  uint64
+		event     string
+		result    string
+	}
+	err error
+}
+
+func (a *fakePersonalExplainAudit) InsertPersonalMetadataAudit(_ context.Context, machineID, targetID uint64, event, result string) error {
+	a.calls = append(a.calls, struct {
+		machineID uint64
+		targetID  uint64
+		event     string
+		result    string
+	}{machineID: machineID, targetID: targetID, event: event, result: result})
+	return a.err
+}
+
+func TestExplainPersonalNonProdSuccessBudgetAndMachineAudit(t *testing.T) {
+	t.Parallel()
+	raw := ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"access_type": "ALL", "rows_examined_per_scan": 120000}}}`)}
+	exec := &fakeExplainExecutor{raw: raw}
+	userAudit := &fakeAuditRecorder{}
+	budget := &fakeExplainPersonalBudget{}
+	machineAudit := &fakePersonalExplainAudit{}
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "staging"
+	svc := newExplainService(t, exec, userAudit, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+		WithPersonalExplain(budget, machineAudit)
+
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+	resp, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big"})
+	if err != nil {
+		t.Fatalf("ExplainPersonal error: %v", err)
+	}
+	if resp.TargetResourceID != 616 || resp.Engine != model.ExplainEngineMySQL || len(resp.Nodes) == 0 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if budget.reserveCalls != 1 || budget.reserveOwner != 7 || budget.reserveLimit != 1 {
+		t.Fatalf("budget reserve = calls:%d owner:%d limit:%d", budget.reserveCalls, budget.reserveOwner, budget.reserveLimit)
+	}
+	if budget.settleCalls != 1 || budget.settleOwner != 7 || budget.settleExecID != 0 || budget.settleRows != 0 {
+		t.Fatalf("budget settle = calls:%d owner:%d exec:%d rows:%d", budget.settleCalls, budget.settleOwner, budget.settleExecID, budget.settleRows)
+	}
+	if len(userAudit.calls) != 0 {
+		t.Fatalf("personal explain must not write human user audit row, got %+v", userAudit.calls)
+	}
+	if len(machineAudit.calls) != 1 || machineAudit.calls[0].machineID != 91 || machineAudit.calls[0].targetID != 616 || machineAudit.calls[0].event != "query.explain" || machineAudit.calls[0].result != "success" {
+		t.Fatalf("machine audit = %+v", machineAudit.calls)
+	}
+}
+
+func TestExplainPersonalRejectsProductionTargetAndServicePrincipal(t *testing.T) {
+	t.Parallel()
+	exec := &fakeExplainExecutor{}
+	budget := &fakeExplainPersonalBudget{}
+	machineAudit := &fakePersonalExplainAudit{}
+	prodTarget := makeReadyMySQLTarget(t, 616)
+	prodTarget.EnvironmentSlug = "prod"
+	prodTarget.ConnectionContext.Environment = "production"
+	svc := newExplainService(t, exec, nil, []model.QueryTarget{prodTarget}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+		WithPersonalExplain(budget, machineAudit)
+
+	personal := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+	if _, err := svc.ExplainPersonal(context.Background(), personal, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryNotAllowed) {
+		t.Fatalf("prod personal explain err = %v, want ErrQueryNotAllowed", err)
+	}
+	if exec.called || budget.reserveCalls != 0 || len(machineAudit.calls) != 0 {
+		t.Fatalf("prod target should fail before budget/db: exec=%v reserve=%d audit=%d", exec.called, budget.reserveCalls, len(machineAudit.calls))
+	}
+
+	servicePrincipal := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91}
+	if _, err := svc.ExplainPersonal(context.Background(), servicePrincipal, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrMachineScopeDenied) {
+		t.Fatalf("service principal explain err = %v, want ErrMachineScopeDenied", err)
+	}
+}
+
+func TestExplainPersonalBudgetExceededAndFailClosedAudit(t *testing.T) {
+	t.Parallel()
+	raw := ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"access_type": "ALL", "rows_examined_per_scan": 4}}}`)}
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "dev"
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+
+	t.Run("budget exceeded returns rate limited", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: raw}
+		budget := &fakeExplainPersonalBudget{reserveErr: ErrQueryRateLimited}
+		audit := &fakePersonalExplainAudit{}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryRateLimited) {
+			t.Fatalf("err = %v, want ErrQueryRateLimited", err)
+		}
+		if exec.called || budget.settleCalls != 0 {
+			t.Fatalf("rate-limited request must not reach executor or settle")
+		}
+	})
+
+	t.Run("unwired budget or audit fails closed", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: raw}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryBackendFailure) {
+			t.Fatalf("unwired err = %v, want ErrQueryBackendFailure", err)
+		}
+		if exec.called {
+			t.Fatal("unwired personal explain must not execute")
+		}
+	})
+
+	t.Run("audit write failure fails closed", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: raw}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{err: errors.New("audit db down")}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryBackendFailure) {
+			t.Fatalf("audit failure err = %v, want ErrQueryBackendFailure", err)
+		}
+		if budget.settleCalls != 1 {
+			t.Fatalf("expected reservation settlement on audit failure, got %d", budget.settleCalls)
+		}
+	})
+}

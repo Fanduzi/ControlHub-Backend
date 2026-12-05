@@ -48,6 +48,14 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/query-targets/{id}/redis/keys", "GET", "governed-select"},
 		{"/query-targets/{id}/clickhouse-preview", "GET", "governed-select"},
 		{"/query-targets/{id}/execute", "POST", "governed-select"},
+		{"/query-targets/{id}/explain", "POST", "governed-select"},
+		{"/resources/{id}/deployment-investigation", "GET", "investigations:read"},
+		{"/resources/{id}/service-investigation", "GET", "investigations:read"},
+		{"/resources/{id}/investigations", "POST", "investigations:draft"},
+		{"/me/investigations", "GET", "investigations:read"},
+		{"/me/investigations/{runId}", "GET", "investigations:read"},
+		{"/investigations", "GET", "investigations:read"},
+		{"/investigations/{runId}", "GET", "investigations:read"},
 		{"/audit-events", "GET", "audit:read"},
 		{"/resources/{id}/audit-events", "GET", "audit:read"},
 		{"/inventory/views", "GET", "named-views:read"},
@@ -64,6 +72,41 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		}
 		if got := fmt.Sprint(op.Extensions["x-machine-scope"]); got != route.scope {
 			t.Fatalf("%s %s x-machine-scope = %q, want %q", route.method, route.path, got, route.scope)
+		}
+	}
+
+	for _, route := range []struct{ path, method string }{
+		{"/me/investigations/{runId}/rerun", "POST"},
+		{"/investigations/{runId}/rerun", "POST"},
+	} {
+		op := operationAt(t, doc, route.path, route.method)
+		if op.Security != nil && hasSecurity(*op.Security, "machineCredential") {
+			t.Fatalf("%s %s must remain operator session only (must not document machineCredential)", route.method, route.path)
+		}
+		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
+			t.Fatalf("%s %s must not document x-machine-scope", route.method, route.path)
+		}
+	}
+
+	scopeEnum := doc.Components.Schemas["MachineScope"].Value.Enum
+	for _, want := range []string{"investigations:read", "investigations:draft"} {
+		if !containsEnum(scopeEnum, want) {
+			t.Fatalf("MachineScope enum missing %q", want)
+		}
+	}
+
+	personalScopes := doc.Components.Schemas["PersonalMachinePrincipalCreateRequest"].Value.Properties["scopes"].Value
+	if personalScopes == nil || personalScopes.Items == nil || personalScopes.Items.Value == nil {
+		t.Fatal("PersonalMachinePrincipalCreateRequest.scopes schema missing")
+	}
+	for _, want := range []string{"governed-select", "inventory:read", "relations:read", "investigations:read", "investigations:draft"} {
+		if !containsEnum(personalScopes.Items.Value.Enum, want) {
+			t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes enum missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"audit:read", "named-views:read", "inventory:ingest", "health:write", "inventory:catalog-sync", "deployments:write"} {
+		if containsEnum(personalScopes.Items.Value.Enum, forbidden) {
+			t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes must not allow %q", forbidden)
 		}
 	}
 
@@ -129,7 +172,10 @@ func TestOpenAPIMachinePrincipalListLifecycleContract(t *testing.T) {
 			t.Fatalf("MachineCredentialLifecycle.%s must be required", required)
 		}
 	}
-	for _, forbidden := range []string{"secret", "secretHash", "lookupId", "scopes", "machinePrincipalId", "rotatedFromCredentialId"} {
+	if scopesProp := credential.Value.Properties["scopes"]; scopesProp == nil || scopesProp.Value == nil || !scopesProp.Value.ReadOnly {
+		t.Fatal("MachineCredentialLifecycle.scopes must be documented as read-only")
+	}
+	for _, forbidden := range []string{"secret", "secretHash", "lookupId", "machinePrincipalId", "rotatedFromCredentialId"} {
 		if credential.Value.Properties[forbidden] != nil {
 			t.Fatalf("MachineCredentialLifecycle must not expose %s", forbidden)
 		}

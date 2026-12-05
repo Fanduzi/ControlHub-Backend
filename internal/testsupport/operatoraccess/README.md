@@ -6,7 +6,7 @@ authorization class.
 ## Files
 | File | Responsibility |
 |------|---------------|
-| policy.go | Protected-operation table, including schema metadata, admin ingestion preview/confirmation, health-observation ingestion, and authenticated relationship-rule discovery, with authorization classes and canonical/concrete paths |
+| policy.go | Protected-operation table, including schema metadata, admin ingestion preview/confirmation, health-observation ingestion, authenticated relationship-rule discovery, and personal-token-admitted investigation reads/draft saves, with authorization classes and canonical/concrete paths |
 
 `/me/ai-query-executions` is a fresh-user read. The backend checks personal principal ownership on every lookup.
 

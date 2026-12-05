@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"time"
@@ -11,6 +12,42 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
+
+func investigationCallerFromContext(ctx context.Context) (uint64, *model.MachinePrincipalIdentity, error) {
+	if machine, ok := machinePrincipalFromContext(ctx); ok {
+		if machine.PersonalOwnerID == 0 {
+			return 0, nil, service.ErrMachineScopeDenied
+		}
+		return machine.PersonalOwnerID, &machine, nil
+	}
+	if actor, ok := actorUserIDFromContext(ctx); ok && actor != 0 {
+		return actor, nil, nil
+	}
+	return 0, nil, service.ErrValidationFailed
+}
+
+func runInvestigationCall(ctx context.Context, deployments *service.DeploymentService, machine *model.MachinePrincipalIdentity, fn func(context.Context) error) error {
+	if machine == nil {
+		return fn(ctx)
+	}
+	return deployments.ChargePersonalCall(ctx, machine.PersonalOwnerID, fn)
+}
+
+func writeInvestigationError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, service.ErrMachineScopeDenied):
+		writeMachineCredentialError(w, err)
+	case errors.Is(err, service.ErrQueryRateLimited):
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusTooManyRequests, "query_rate_limited", "personal query window exhausted")
+	case errors.Is(err, service.ErrQueryNotAllowed):
+		writeJSONError(w, http.StatusForbidden, "query_not_allowed", "personal token access unavailable")
+	case errors.Is(err, service.ErrQueryBackendFailure):
+		writeJSONError(w, http.StatusBadGateway, "query_backend_error", "personal budget unavailable")
+	default:
+		writeServiceError(w, err)
+	}
+}
 
 func handleRecordDeployment(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +83,11 @@ func handleRecordDeployment(deployments *service.DeploymentService) http.Handler
 
 func handleServiceInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		_, machine, callerErr := investigationCallerFromContext(r.Context())
+		if callerErr != nil {
+			writeInvestigationError(w, callerErr)
+			return
+		}
 		id, idErr := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
 		params, err := url.ParseQuery(r.URL.RawQuery)
 		valid := err == nil && len(params) <= 1
@@ -63,9 +105,13 @@ func handleServiceInvestigation(deployments *service.DeploymentService) http.Han
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		result, err := deployments.InvestigateService(ctx, id, eventID)
-		if err != nil {
-			writeServiceError(w, err)
+		var result model.ServiceInvestigation
+		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
+			var callErr error
+			result, callErr = deployments.InvestigateService(ctx, id, eventID)
+			return callErr
+		}); err != nil {
+			writeInvestigationError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -75,6 +121,11 @@ func handleServiceInvestigation(deployments *service.DeploymentService) http.Han
 
 func handleDeploymentInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		_, machine, callerErr := investigationCallerFromContext(r.Context())
+		if callerErr != nil {
+			writeInvestigationError(w, callerErr)
+			return
+		}
 		id, idErr := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
 		params, err := url.ParseQuery(r.URL.RawQuery)
 		if idErr != nil || err != nil || (len(params) > 0 && (len(params) != 1 || len(params["at"]) != 1)) {
@@ -91,9 +142,13 @@ func handleDeploymentInvestigation(deployments *service.DeploymentService) http.
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		result, err := deployments.Investigate(ctx, id, at)
-		if err != nil {
-			writeServiceError(w, err)
+		var result model.DeploymentInvestigation
+		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
+			var callErr error
+			result, callErr = deployments.Investigate(ctx, id, at)
+			return callErr
+		}); err != nil {
+			writeInvestigationError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -103,9 +158,13 @@ func handleDeploymentInvestigation(deployments *service.DeploymentService) http.
 
 func handleSaveInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := actorUserIDFromContext(r.Context())
+		actor, machine, callerErr := investigationCallerFromContext(r.Context())
+		if callerErr != nil {
+			writeInvestigationError(w, callerErr)
+			return
+		}
 		id, idErr := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
-		if !ok || idErr != nil || r.URL.RawQuery != "" {
+		if idErr != nil || r.URL.RawQuery != "" {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and a resource ID")
 			return
 		}
@@ -114,11 +173,22 @@ func handleSaveInvestigation(deployments *service.DeploymentService) http.Handle
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected a bounded save request")
 			return
 		}
+		if machine != nil {
+			if request.Visibility != "" && request.Visibility != model.InvestigationVisibilityPersonal {
+				writeMachineCredentialError(w, service.ErrMachineScopeDenied)
+				return
+			}
+			request.Visibility = model.InvestigationVisibilityPersonal
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		run, err := deployments.SaveInvestigation(ctx, actor, id, request)
-		if err != nil {
-			writeServiceError(w, err)
+		var run model.SavedInvestigationRun
+		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
+			var callErr error
+			run, callErr = deployments.SaveInvestigation(ctx, actor, id, request)
+			return callErr
+		}); err != nil {
+			writeInvestigationError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -153,16 +223,24 @@ func handleRerunInvestigation(deployments *service.DeploymentService) http.Handl
 
 func handleListInvestigations(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := actorUserIDFromContext(r.Context())
-		if !ok || r.URL.RawQuery != "" {
+		actor, machine, callerErr := investigationCallerFromContext(r.Context())
+		if callerErr != nil {
+			writeInvestigationError(w, callerErr)
+			return
+		}
+		if r.URL.RawQuery != "" {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator")
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		runs, err := deployments.ListInvestigations(ctx, actor)
-		if err != nil {
-			writeServiceError(w, err)
+		var runs []model.SavedInvestigationRun
+		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
+			var callErr error
+			runs, callErr = deployments.ListInvestigations(ctx, actor)
+			return callErr
+		}); err != nil {
+			writeInvestigationError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -172,17 +250,25 @@ func handleListInvestigations(deployments *service.DeploymentService) http.Handl
 
 func handleGetInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := actorUserIDFromContext(r.Context())
+		actor, machine, callerErr := investigationCallerFromContext(r.Context())
+		if callerErr != nil {
+			writeInvestigationError(w, callerErr)
+			return
+		}
 		runID, idErr := parseUint64IDParam(chi.URLParam(r, "runId"), "investigation id")
-		if !ok || idErr != nil || r.URL.RawQuery != "" {
+		if idErr != nil || r.URL.RawQuery != "" {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and an investigation ID")
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		run, err := deployments.GetInvestigation(ctx, actor, runID)
-		if err != nil {
-			writeServiceError(w, err)
+		var run model.SavedInvestigationRun
+		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
+			var callErr error
+			run, callErr = deployments.GetInvestigation(ctx, actor, runID)
+			return callErr
+		}); err != nil {
+			writeInvestigationError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -192,9 +278,9 @@ func handleGetInvestigation(deployments *service.DeploymentService) http.Handler
 
 func handleListVisibleInvestigations(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := actorUserIDFromContext(r.Context())
-		if !ok {
-			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator")
+		actor, machine, callerErr := investigationCallerFromContext(r.Context())
+		if callerErr != nil {
+			writeInvestigationError(w, callerErr)
 			return
 		}
 		params, err := url.ParseQuery(r.URL.RawQuery)
@@ -213,9 +299,13 @@ func handleListVisibleInvestigations(deployments *service.DeploymentService) htt
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		runs, err := deployments.ListVisibleInvestigations(ctx, actor, scope)
-		if err != nil {
-			writeServiceError(w, err)
+		var runs []model.SavedInvestigationRun
+		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
+			var callErr error
+			runs, callErr = deployments.ListVisibleInvestigations(ctx, actor, scope)
+			return callErr
+		}); err != nil {
+			writeInvestigationError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -225,17 +315,25 @@ func handleListVisibleInvestigations(deployments *service.DeploymentService) htt
 
 func handleGetVisibleInvestigation(deployments *service.DeploymentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := actorUserIDFromContext(r.Context())
+		actor, machine, callerErr := investigationCallerFromContext(r.Context())
+		if callerErr != nil {
+			writeInvestigationError(w, callerErr)
+			return
+		}
 		runID, idErr := parseUint64IDParam(chi.URLParam(r, "runId"), "investigation id")
-		if !ok || idErr != nil || r.URL.RawQuery != "" {
+		if idErr != nil || r.URL.RawQuery != "" {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "expected an authenticated operator and an investigation ID")
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		run, err := deployments.GetVisibleInvestigation(ctx, actor, runID)
-		if err != nil {
-			writeServiceError(w, err)
+		var run model.SavedInvestigationRun
+		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
+			var callErr error
+			run, callErr = deployments.GetVisibleInvestigation(ctx, actor, runID)
+			return callErr
+		}); err != nil {
+			writeInvestigationError(w, err)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")

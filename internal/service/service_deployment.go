@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -48,17 +49,49 @@ type DeploymentRepository interface {
 }
 
 type DeploymentService struct {
-	repo       DeploymentRepository
-	topology   *TopologyService
-	clock      Clock
-	metrics    *InvestigationMetrics
-	captureKey []byte
-	runs       InvestigationRunRepository
-	executions ExecutionEvidenceReader
+	repo           DeploymentRepository
+	topology       *TopologyService
+	clock          Clock
+	metrics        *InvestigationMetrics
+	captureKey     []byte
+	runs           InvestigationRunRepository
+	executions     ExecutionEvidenceReader
+	personalBudget PersonalQueryBudget
 }
 
 func NewDeploymentService(repo DeploymentRepository, topology *TopologyService, clock Clock) *DeploymentService {
 	return &DeploymentService{repo: repo, topology: topology, clock: clock}
+}
+
+func (s *DeploymentService) WithPersonalQueryBudget(budget PersonalQueryBudget) *DeploymentService {
+	s.personalBudget = budget
+	return s
+}
+
+// ChargePersonalCall enforces the per-owner PersonalQueryBudget (1 call
+// reserved, 0 business rows settled) for a personal-token investigation call
+// when a personal budget is wired.
+func (s *DeploymentService) ChargePersonalCall(ctx context.Context, ownerID uint64, fn func(context.Context) error) error {
+	if ownerID == 0 {
+		return ErrMachineScopeDenied
+	}
+	if s.personalBudget == nil {
+		return fn(ctx)
+	}
+	reservation, err := s.personalBudget.Reserve(ctx, ownerID, 1)
+	if err != nil {
+		if errors.Is(err, ErrQueryRateLimited) || errors.Is(err, ErrQueryNotAllowed) {
+			return err
+		}
+		return ErrQueryBackendFailure
+	}
+	runErr := fn(ctx)
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
+	defer cancel()
+	if settleErr := s.personalBudget.Settle(settleCtx, ownerID, reservation, 0, 0); settleErr != nil {
+		return ErrQueryBackendFailure
+	}
+	return runErr
 }
 
 func (s *DeploymentService) SetInvestigationMetrics(metrics *InvestigationMetrics) {

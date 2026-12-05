@@ -130,7 +130,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	).WithPGContext(queryExecutionRepo, accessResolver)
 	namedInventoryViewSvc := service.NewNamedInventoryViewService(mysql.NewNamedInventoryViewRepository(db))
 	machinePrincipalSvc := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
-	queryExecutionSvc.WithPersonalQueryBudget(mysql.NewPersonalQueryBudget(db, 30, 1000))
+	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
+	queryExecutionSvc.WithPersonalQueryBudget(personalBudget)
 	if cfg.PersonalQueryTokens {
 		machinePrincipalSvc.WithPersonalQueries()
 	}
@@ -145,7 +146,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		service.NewExplainNormalizer(),
 		RealClock{},
 		service.NewExplainAuditRecorder(queryExecutionRepo),
-	)
+	).WithPersonalExplain(personalBudget, queryDisclosureRepo)
 
 	// Release assembly gate: CONTROLHUB_PG_HTTP_ENTRIES=on opens the
 	// construction-time capabilities atomically in this single branch —
@@ -190,7 +191,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	if cfg.DeploymentInvestigation {
 		deployments = service.NewDeploymentService(mysql.NewDeploymentRepository(db), topology, RealClock{}).
 			WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)).
-			WithCaptureKey([]byte(cfg.JWTSecret))
+			WithCaptureKey([]byte(cfg.JWTSecret)).
+			WithPersonalQueryBudget(personalBudget)
 		if queryExecutionSvc != nil {
 			deployments = deployments.WithExecutionEvidence(queryExecutionSvc)
 		}

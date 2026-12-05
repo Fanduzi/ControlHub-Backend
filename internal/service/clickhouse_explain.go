@@ -11,7 +11,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func (s *QueryExplainService) explainClickHouse(ctx context.Context, user uint64, target model.QueryTarget, req model.ExplainRequest) (model.ExplainResponse, error) {
+func (s *QueryExplainService) explainClickHouseTarget(ctx context.Context, user uint64, target model.QueryTarget, req model.ExplainRequest) (model.ExplainResponse, model.ExplainAuditOutcome, error) {
 	attempt, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
 	defer cancel()
 	var plan NormalizeResult
@@ -75,13 +75,10 @@ func (s *QueryExplainService) explainClickHouse(ctx context.Context, user uint64
 	default:
 		outcome = model.ExplainAuditError
 	}
-	audit, cancelAudit := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
-	defer cancelAudit()
-	s.recordAudit(audit, user, target.ResourceID, outcome)
 	if err != nil {
-		return model.ExplainResponse{}, err
+		return model.ExplainResponse{}, outcome, err
 	}
-	return model.ExplainResponse{TargetResourceID: target.ResourceID, Engine: model.ExplainEngineClickHouse, FormatVersion: model.ExplainFormatVersion, Nodes: plan.Nodes, Risks: plan.Risks, Truncated: plan.Truncated}, nil
+	return model.ExplainResponse{TargetResourceID: target.ResourceID, Engine: model.ExplainEngineClickHouse, FormatVersion: model.ExplainFormatVersion, Nodes: plan.Nodes, Risks: plan.Risks, Truncated: plan.Truncated}, outcome, nil
 }
 
 func chExplainFailure(err error) error {

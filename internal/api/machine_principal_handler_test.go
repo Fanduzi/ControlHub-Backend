@@ -134,8 +134,8 @@ func TestMachinePrincipalListReturnsSafeCredentialLifecycleMetadata(t *testing.T
 	router := machinePrincipalRouter(&fakeMachinePrincipalAPI{items: []model.MachinePrincipalListItem{{
 		ID: 1, Name: "inventory-agent", CreatedByUserID: 7, CreatedAt: createdAt,
 		Credentials: []model.MachineCredentialLifecycle{
-			{ID: 20, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), LastUsedAt: &lastUsedAt},
-			{ID: 21, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), RevokedAt: &revokedAt},
+			{ID: 20, Scopes: []model.MachineScope{model.MachineScopeInventoryRead}, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), LastUsedAt: &lastUsedAt},
+			{ID: 21, Scopes: []model.MachineScope{model.MachineScopeGovernedSelect}, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), RevokedAt: &revokedAt},
 		},
 	}}})
 	rec := httptest.NewRecorder()
@@ -145,12 +145,12 @@ func TestMachinePrincipalListReturnsSafeCredentialLifecycleMetadata(t *testing.T
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
-	for _, required := range []string{"\"credentials\"", "\"id\":20", "\"createdAt\"", "\"expiresAt\"", "\"lastUsedAt\"", "\"revokedAt\""} {
+	for _, required := range []string{"\"credentials\"", "\"id\":20", "\"scopes\":[\"inventory:read\"]", "\"createdAt\"", "\"expiresAt\"", "\"lastUsedAt\"", "\"revokedAt\""} {
 		if !strings.Contains(rec.Body.String(), required) {
 			t.Fatalf("list missing %s: %s", required, rec.Body.String())
 		}
 	}
-	for _, forbidden := range []string{"secret", "hash", "lookup", "scope", "machinePrincipalId", "rotatedFromCredentialId"} {
+	for _, forbidden := range []string{"secret", "hash", "lookup", "machinePrincipalId", "rotatedFromCredentialId"} {
 		if strings.Contains(strings.ToLower(rec.Body.String()), strings.ToLower(forbidden)) {
 			t.Fatalf("list exposed %q: %s", forbidden, rec.Body.String())
 		}

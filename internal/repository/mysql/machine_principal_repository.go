@@ -30,7 +30,7 @@ func (r *MachinePrincipalRepository) ListOwned(ctx context.Context, ownerUserID 
 
 func (r *MachinePrincipalRepository) list(ctx context.Context, ownerUserID *uint64) ([]model.MachinePrincipalListItem, error) {
 	query := `SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.created_at,
-		c.id, c.created_at, c.expires_at, c.last_used_at, c.revoked_at,
+		c.id, c.scopes, c.created_at, c.expires_at, c.last_used_at, c.revoked_at,
 		p.owner_user_id IS NOT NULL AND NOT EXISTS (
 			SELECT 1 FROM users u WHERE u.id=p.owner_user_id AND u.is_active=1
 			AND u.authorization_version=p.owner_authorization_version
@@ -54,9 +54,10 @@ func (r *MachinePrincipalRepository) list(ctx context.Context, ownerUserID *uint
 		var item model.MachinePrincipalListItem
 		var owner sql.Null[uint64]
 		var credentialID sql.Null[uint64]
+		var scopesRaw []byte
 		var credentialCreatedAt, expiresAt, lastUsedAt, revokedAt sql.NullTime
 		if err := rows.Scan(&item.ID, &item.Name, &item.CreatedByUserID, &owner, &item.CreatedAt,
-			&credentialID, &credentialCreatedAt, &expiresAt, &lastUsedAt, &revokedAt, &item.OwnerInvalidated); err != nil {
+			&credentialID, &scopesRaw, &credentialCreatedAt, &expiresAt, &lastUsedAt, &revokedAt, &item.OwnerInvalidated); err != nil {
 			return nil, err
 		}
 		if owner.Valid {
@@ -70,6 +71,19 @@ func (r *MachinePrincipalRepository) list(ctx context.Context, ownerUserID *uint
 		}
 		if credentialID.Valid {
 			credential := model.MachineCredentialLifecycle{ID: credentialID.V, CreatedAt: credentialCreatedAt.Time, ExpiresAt: expiresAt.Time}
+			if len(scopesRaw) > 0 {
+				var scopes []model.MachineScope
+				if err := json.Unmarshal(scopesRaw, &scopes); err != nil {
+					return nil, fmt.Errorf("decode machine credential scopes: %w", err)
+				}
+				if len(scopes) > 0 {
+					scopes, err = model.NormalizeMachineScopes(scopes)
+					if err != nil {
+						return nil, fmt.Errorf("validate stored machine credential scopes: %w", err)
+					}
+					credential.Scopes = scopes
+				}
+			}
 			if lastUsedAt.Valid {
 				usedAt := lastUsedAt.Time
 				credential.LastUsedAt = &usedAt
