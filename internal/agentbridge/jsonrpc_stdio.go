@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,7 +49,7 @@ func (e *rpcError) Error() string {
 }
 
 type rpcWireMessage struct {
-	JSONRPC string          `json:"jsonrpc,omitempty"`
+	JSONRPC json.RawMessage `json:"jsonrpc,omitempty"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
 	Params  json.RawMessage `json:"params,omitempty"`
@@ -61,62 +62,76 @@ type rpcCallResult struct {
 	err    error
 }
 
+type rpcRequestMetaKey struct{}
+
+func rpcRequestMeta(ctx context.Context) any {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Value(rpcRequestMetaKey{})
+}
+
 type rpcRequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, *rpcError)
 type rpcNotificationHandler func(method string, params json.RawMessage)
 
 type stdioRPCConfig struct {
-	Command        string
-	Args           []string
-	Dir            string
-	Env            []string
-	Redactor       secretRedactor
-	ShutdownGrace  time.Duration
-	MaxLineBytes   int
-	AllowOmitted   bool // Codex omits "jsonrpc"; ACP requires strict "2.0".
-	OnNotification rpcNotificationHandler
-	OnRequest      rpcRequestHandler
-	OnExit         func(err error)
+	Command          string
+	Args             []string
+	Dir              string
+	Env              []string
+	Redactor         secretRedactor
+	ShutdownGrace    time.Duration
+	MaxLineBytes     int
+	AllowOmitted     bool // Codex omits "jsonrpc" key; ACP requires strict "2.0".
+	OnNotification   rpcNotificationHandler
+	OnRequestPrepare func(method string) any // Runs synchronously in stdout reader before goroutine spawn.
+	OnRequest        rpcRequestHandler
+	OnExit           func(err error)
 }
 
 // stdioRPCClient manages a single direct child subprocess speaking NDJSON
 // JSON-RPC 2.0 over stdin/stdout, with bounded redacted stderr capture and
-// Unix process-group termination that never signals a reaped PGID.
+// POSIX-safe Unix process-group teardown that reaps the leader only after the
+// entire process group is dead.
 type stdioRPCClient struct {
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
+	stdoutRead    io.Closer
+	stderrRead    io.Closer
 	redactor      secretRedactor
 	shutdownGrace time.Duration
 	maxLineBytes  int
 	allowOmitted  bool
 	stderrBuf     *redactedTailBuffer
 
-	onNotification rpcNotificationHandler
-	onRequest      rpcRequestHandler
-	onExit         func(err error)
+	onNotification   rpcNotificationHandler
+	onRequestPrepare func(method string) any
+	onRequest        rpcRequestHandler
+	onExit           func(err error)
 
 	outCh    chan []byte
 	writeErr error
 
 	nextID atomic.Int64
 
-	mu           sync.Mutex
-	closing      bool
-	closed       bool
-	exitErr      error
-	pending      map[string]chan rpcCallResult
-	procMu       sync.Mutex
-	reaped       bool
-	clientCtx    context.Context
-	clientCancel context.CancelFunc
-	reqSem       chan struct{}
-	reqWG        sync.WaitGroup
+	mu            sync.Mutex
+	closing       bool
+	explicitClose bool
+	closed        bool
+	exitErr       error
+	pending       map[string]chan rpcCallResult
+	clientCtx     context.Context
+	clientCancel  context.CancelFunc
+	reqSem        chan struct{}
+	reqWG         sync.WaitGroup
 
 	closingCh     chan struct{}
 	closingChOnce sync.Once
 	writerDone    chan struct{}
-	waitDone      chan struct{} // closed once cmd.Wait() finishes
-	done          chan struct{} // closed once readLoop, stderr, writer, and waitDone finish
-	closeOnce     sync.Once
+	readDone      chan struct{}
+	stderrDone    chan struct{}
+	done          chan struct{} // closed once teardown finishes reaping and draining
+	teardownOnce  sync.Once
 	writerWG      sync.WaitGroup
 }
 
@@ -175,37 +190,39 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 
 	clientCtx, clientCancel := context.WithCancel(context.Background())
 	c := &stdioRPCClient{
-		cmd:            cmd,
-		stdin:          stdinWrite,
-		redactor:       cfg.Redactor,
-		shutdownGrace:  grace,
-		maxLineBytes:   maxLine,
-		allowOmitted:   cfg.AllowOmitted,
-		stderrBuf:      newRedactedTailBuffer(maxStderrCaptureBytes, cfg.Redactor),
-		onNotification: cfg.OnNotification,
-		onRequest:      cfg.OnRequest,
-		onExit:         cfg.OnExit,
-		outCh:          make(chan []byte, maxOutboundFrames),
-		pending:        make(map[string]chan rpcCallResult),
-		clientCtx:      clientCtx,
-		clientCancel:   clientCancel,
-		reqSem:         make(chan struct{}, maxConcurrentServerRequests),
-		closingCh:      make(chan struct{}),
-		writerDone:     make(chan struct{}),
-		waitDone:       make(chan struct{}),
-		done:           make(chan struct{}),
+		cmd:              cmd,
+		stdin:            stdinWrite,
+		stdoutRead:       stdoutRead,
+		stderrRead:       stderrRead,
+		redactor:         cfg.Redactor,
+		shutdownGrace:    grace,
+		maxLineBytes:     maxLine,
+		allowOmitted:     cfg.AllowOmitted,
+		stderrBuf:        newRedactedTailBuffer(maxStderrCaptureBytes, cfg.Redactor),
+		onNotification:   cfg.OnNotification,
+		onRequestPrepare: cfg.OnRequestPrepare,
+		onRequest:        cfg.OnRequest,
+		onExit:           cfg.OnExit,
+		outCh:            make(chan []byte, maxOutboundFrames),
+		pending:          make(map[string]chan rpcCallResult),
+		clientCtx:        clientCtx,
+		clientCancel:     clientCancel,
+		reqSem:           make(chan struct{}, maxConcurrentServerRequests),
+		closingCh:        make(chan struct{}),
+		writerDone:       make(chan struct{}),
+		readDone:         make(chan struct{}),
+		stderrDone:       make(chan struct{}),
+		done:             make(chan struct{}),
 	}
 
-	stderrDone := make(chan struct{})
 	go func() {
-		defer close(stderrDone)
+		defer close(c.stderrDone)
 		defer func() { _ = stderrRead.Close() }()
 		_, _ = io.Copy(c.stderrBuf, stderrRead)
 	}()
 
-	readDone := make(chan struct{})
 	go func() {
-		defer close(readDone)
+		defer close(c.readDone)
 		defer func() { _ = stdoutRead.Close() }()
 		c.readLoop(stdoutRead)
 	}()
@@ -213,18 +230,31 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 	c.writerWG.Add(1)
 	go c.writeLoop()
 
-	go func() {
-		waitErr := cmd.Wait()
-		c.procMu.Lock()
-		c.reaped = true
-		c.procMu.Unlock()
-		close(c.waitDone)
+	return c, nil
+}
 
+// teardown is the single sync.Once-guarded shutdown and reaping path. It kills
+// the entire Unix process group BEFORE calling cmd.Wait(), preventing both
+// orphan descendants and stale-PGID reuse.
+func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, causeErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.teardownOnce.Do(func() {
+		c.mu.Lock()
+		c.closing = true
+		if explicitClose {
+			c.explicitClose = true
+		}
+		c.mu.Unlock()
+
+		c.signalClosing()
 		c.clientCancel()
+		// Close stdin first to unblock any writer goroutine waiting on a full pipe.
+		_ = c.stdin.Close()
 
-		// Allow stdout and stderr pipes to finish draining any buffered bytes.
-		// If an unrelated descendant still holds a pipe open, close the parent
-		// read ends after a brief grace window so goroutines never leak.
+		waitErr := terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
+
 		drainWait := func(ch <-chan struct{}, closer io.Closer) {
 			select {
 			case <-ch:
@@ -234,10 +264,13 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 				<-ch
 			}
 		}
-		drainWait(readDone, stdoutRead)
-		drainWait(stderrDone, stderrRead)
+		drainWait(c.readDone, c.stdoutRead)
+		drainWait(c.stderrDone, c.stderrRead)
 
-		finalErr := c.buildExitError(waitErr)
+		finalErr := causeErr
+		if finalErr == nil {
+			finalErr = c.buildExitError(waitErr)
+		}
 
 		c.mu.Lock()
 		c.closed = true
@@ -246,26 +279,21 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		} else {
 			finalErr = c.exitErr
 		}
-		wasClosing := c.closing
+		wasExplicit := c.explicitClose
 		pending := c.pending
 		c.pending = make(map[string]chan rpcCallResult)
 		c.mu.Unlock()
 
-		// Unblock any stalled writer immediately and join all worker goroutines.
-		c.signalClosing()
-		_ = stdinWrite.Close()
 		c.reqWG.Wait()
 		c.writerWG.Wait()
 
 		failPending(pending, finalErr)
 		close(c.done)
 
-		if !wasClosing && c.onExit != nil {
+		if !wasExplicit && c.onExit != nil {
 			c.onExit(finalErr)
 		}
-	}()
-
-	return c, nil
+	})
 }
 
 func (c *stdioRPCClient) signalClosing() {
@@ -382,6 +410,19 @@ func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, ou
 }
 
 func (c *stdioRPCClient) Notify(method string, params any) error {
+	return c.NotifyContext(c.clientCtx, method, params)
+}
+
+func (c *stdioRPCClient) NotifyContext(ctx context.Context, method string, params any) error {
+	if ctx == nil {
+		ctx = c.clientCtx
+	}
+	sendCtx, cancel := context.WithCancel(c.clientCtx)
+	stop := context.AfterFunc(ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
 	msg := struct {
 		JSONRPC string `json:"jsonrpc"`
 		Method  string `json:"method"`
@@ -391,7 +432,7 @@ func (c *stdioRPCClient) Notify(method string, params any) error {
 		Method:  method,
 		Params:  params,
 	}
-	return c.writeJSON(c.clientCtx, msg)
+	return c.writeJSON(sendCtx, msg)
 }
 
 func (c *stdioRPCClient) replyResult(rawID json.RawMessage, result any) error {
@@ -524,6 +565,7 @@ func (c *stdioRPCClient) writeLoop() {
 				_ = c.stdin.Close()
 				if !closing {
 					c.failTransport(wErr)
+					go c.teardown(context.Background(), false, wErr)
 				}
 				return
 			}
@@ -535,58 +577,20 @@ func (c *stdioRPCClient) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closing = true
-		c.mu.Unlock()
+	c.mu.Lock()
+	c.closing = true
+	c.explicitClose = true
+	c.mu.Unlock()
 
-		c.signalClosing()
-		c.clientCancel()
-		// Closing stdin first unblocks any in-flight write with ErrClosed/EPIPE.
-		_ = c.stdin.Close()
+	c.teardown(ctx, true, nil)
 
-		c.terminate(ctx)
-
-		// Wait briefly for cleanup goroutine to finish draining and failing pending RPCs.
-		timer := time.NewTimer(2 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-c.done:
-		case <-timer.C:
-		}
-	})
-	return nil
-}
-
-// terminate sends SIGTERM then SIGKILL to the child process group while the
-// leader is unreaped, and never signals -pgid after cmd.Wait returns.
-func (c *stdioRPCClient) terminate(ctx context.Context) {
-	signalGroup(c, false)
-	grace := c.shutdownGrace
-	timer := time.NewTimer(grace)
+	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
 	select {
-	case <-c.waitDone:
-		return
+	case <-c.done:
 	case <-timer.C:
-	case <-ctx.Done():
 	}
-	signalGroup(c, true)
-	killWait := time.NewTimer(2 * time.Second)
-	defer killWait.Stop()
-	select {
-	case <-c.waitDone:
-	case <-killWait.C:
-	}
-}
-
-func signalGroup(c *stdioRPCClient, force bool) {
-	c.procMu.Lock()
-	defer c.procMu.Unlock()
-	if c.reaped {
-		return
-	}
-	_ = signalChildProcessGroup(c.cmd, force)
+	return nil
 }
 
 func (c *stdioRPCClient) readLoop(stdout io.Reader) {
@@ -595,16 +599,19 @@ func (c *stdioRPCClient) readLoop(stdout io.Reader) {
 		line, err := readBoundedLine(br, c.maxLineBytes)
 		if errors.Is(err, errLineTooLong) {
 			c.failTransport(errLineTooLong)
+			go c.teardown(context.Background(), false, errLineTooLong)
 			return
 		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			c.handleLine(line)
 		}
 		if err != nil {
+			readErr := errTransportClosed
 			if !errors.Is(err, io.EOF) {
-				c.failTransport(fmt.Errorf("read json-rpc stream: %w", err))
-				return
+				readErr = fmt.Errorf("read json-rpc stream: %w", err)
 			}
+			c.failTransport(readErr)
+			go c.teardown(context.Background(), false, readErr)
 			return
 		}
 	}
@@ -665,6 +672,15 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 		c.reqWG.Add(1)
 		c.mu.Unlock()
 
+		var reqMeta any
+		if c.onRequestPrepare != nil {
+			reqMeta = c.onRequestPrepare(method)
+		}
+		reqCtx := c.clientCtx
+		if reqMeta != nil {
+			reqCtx = context.WithValue(reqCtx, rpcRequestMetaKey{}, reqMeta)
+		}
+
 		go func() {
 			defer c.reqWG.Done()
 			defer func() { <-c.reqSem }()
@@ -673,7 +689,7 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 				_ = c.replyError(rawID, -32601, "Method not found")
 				return
 			}
-			result, rErr := c.onRequest(c.clientCtx, method, rawParams)
+			result, rErr := c.onRequest(reqCtx, method, rawParams)
 			if rErr != nil {
 				_ = c.replyError(rawID, rErr.Code, rErr.Message)
 				return
@@ -721,9 +737,10 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 }
 
 // parseRPCMessage parses a single NDJSON JSON-RPC message. When allowOmitted is
-// true (Codex app-server), a missing "jsonrpc" member is accepted; ACP frames
-// must carry exactly "2.0". Any present "id" member must be a non-null string
-// or number (rejecting id: null requests/responses).
+// true (Codex app-server), a key-absent "jsonrpc" member is accepted while
+// explicit "jsonrpc": null or "jsonrpc": "" are still rejected; ACP frames must
+// carry exactly "2.0". Any present "id" member must be a non-null string or
+// number (rejecting id: null requests/responses).
 func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -733,11 +750,16 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		return nil, err
 	}
-	switch {
-	case msg.JSONRPC == "2.0":
-	case msg.JSONRPC == "" && allowOmitted:
-	default:
-		return &msg, fmt.Errorf("%w: %q", errInvalidJSONRPCVersion, msg.JSONRPC)
+	rawVer := bytes.TrimSpace(msg.JSONRPC)
+	if len(rawVer) == 0 {
+		if !allowOmitted {
+			return &msg, fmt.Errorf("%w: missing", errInvalidJSONRPCVersion)
+		}
+	} else {
+		var ver string
+		if err := json.Unmarshal(rawVer, &ver); err != nil || ver != "2.0" {
+			return &msg, fmt.Errorf("%w: %s", errInvalidJSONRPCVersion, string(rawVer))
+		}
 	}
 	if len(bytes.TrimSpace(msg.ID)) > 0 {
 		if _, err := canonicalRPCID(msg.ID); err != nil {
@@ -780,8 +802,8 @@ func canonicalRPCID(raw json.RawMessage) (string, error) {
 }
 
 // readBoundedLine reads a single '\n'-terminated NDJSON line up to maxBytes
-// without bufio.Scanner's 64 KiB cap. If a line exceeds maxBytes, the rest of
-// the line is drained until '\n' or EOF and errLineTooLong is returned.
+// without bufio.Scanner's 64 KiB cap. It fails immediately upon crossing
+// maxBytes instead of reading unbounded trailing bytes.
 func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 	var buf []byte
 	for {
@@ -795,13 +817,7 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			if len(buf)+len(frag) > maxBytes {
-				// Drain remainder of this oversized line until newline or EOF.
-				for {
-					_, drainErr := br.ReadSlice('\n')
-					if !errors.Is(drainErr, bufio.ErrBufferFull) {
-						return nil, errLineTooLong
-					}
-				}
+				return nil, errLineTooLong
 			}
 			buf = append(buf, frag...)
 			continue
@@ -871,11 +887,14 @@ func buildChildEnv(baseEnv []string, mcpCfg MCPConfig, includeMCPEnv bool, extra
 	}
 	out := make([]string, 0, len(baseEnv)+len(extraEnv)+4)
 	for _, entry := range baseEnv {
+		envName, _, hasEq := strings.Cut(entry, "=")
 		drop := false
-		for _, name := range mcpVars {
-			if strings.HasPrefix(entry, name+"=") {
-				drop = true
-				break
+		if hasEq {
+			for _, name := range mcpVars {
+				if strings.EqualFold(envName, name) {
+					drop = true
+					break
+				}
 			}
 		}
 		if !drop {
@@ -914,7 +933,7 @@ func checkExecutableAvailable(bin string) (string, bool, string) {
 		if err != nil || info.IsDir() {
 			return "", false, fmt.Sprintf("executable %q not found", candidate)
 		}
-		if info.Mode()&0o111 == 0 {
+		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 			return "", false, fmt.Sprintf("file %q is not executable", candidate)
 		}
 		return abs, true, ""

@@ -20,20 +20,31 @@ func TestParseRPCMessageVersionsAndIDValidation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("allowOmitted=%v unexpected error: %v", allowOmitted, err)
 			}
-			if msg.JSONRPC != "2.0" || !hasRPCID(msg.ID) {
+			if string(msg.JSONRPC) != `"2.0"` || !hasRPCID(msg.ID) {
 				t.Fatalf("unexpected parsed message: %+v", msg)
 			}
 		}
 	})
 
-	t.Run("accepts omitted jsonrpc ONLY when allowOmitted=true (Codex) and rejects for ACP", func(t *testing.T) {
+	t.Run("accepts key-absent jsonrpc ONLY when allowOmitted=true (Codex) and rejects null/empty/ACP", func(t *testing.T) {
 		raw := []byte(`{"id":7,"result":{"thread":{"id":"thr_1"}}}`)
 		msg, err := parseRPCMessage(raw, true)
 		if err != nil {
-			t.Fatalf("expected omitted jsonrpc to be accepted for Codex, got error: %v", err)
+			t.Fatalf("expected key-absent jsonrpc to be accepted for Codex, got error: %v", err)
 		}
-		if msg.JSONRPC != "" || !hasRPCID(msg.ID) {
+		if len(msg.JSONRPC) != 0 || !hasRPCID(msg.ID) {
 			t.Fatalf("unexpected parsed message: %+v", msg)
+		}
+
+		// Explicit "jsonrpc": null or "jsonrpc": "" MUST be rejected even in Codex mode!
+		for _, bad := range []string{
+			`{"jsonrpc":null,"id":7,"result":{}}`,
+			`{"jsonrpc":"","id":7,"result":{}}`,
+			`{"jsonrpc":2.0,"id":7,"result":{}}`,
+		} {
+			if _, err := parseRPCMessage([]byte(bad), true); !errors.Is(err, errInvalidJSONRPCVersion) {
+				t.Errorf("parseRPCMessage(%s, true) = %v, want errInvalidJSONRPCVersion", bad, err)
+			}
 		}
 
 		if _, err := parseRPCMessage(raw, false); !errors.Is(err, errInvalidJSONRPCVersion) {
@@ -116,19 +127,19 @@ func TestReadBoundedLineLargeOversizedAndUnterminatedEOF(t *testing.T) {
 		t.Fatalf("line2 = %q, want %q", string(line2), `{"ok":true}`)
 	}
 
-	// 2. Oversized line beyond maxBytes must drain cleanly and return errLineTooLong.
-	oversized := strings.Repeat("x", 2048) + "\n" + `{"after":1}` + "\n"
+	// 2. Oversized line beyond maxBytes must fail IMMEDIATELY without draining unbounded trailing bytes.
+	oversized := strings.Repeat("x", 2048) + "\n"
 	br2 := bufio.NewReaderSize(strings.NewReader(oversized), 256)
 	_, err = readBoundedLine(br2, 512)
 	if !errors.Is(err, errLineTooLong) {
 		t.Fatalf("expected errLineTooLong, got %v", err)
 	}
-	nextLine, err := readBoundedLine(br2, 512)
-	if err != nil {
-		t.Fatalf("expected valid line after oversized drain, got %v", err)
-	}
-	if string(nextLine) != `{"after":1}` {
-		t.Fatalf("nextLine = %q, want %q", string(nextLine), `{"after":1}`)
+	// Unconsumed bytes must remain unread (proving we stopped immediately upon crossing maxBytes).
+	if br2.Buffered() == 0 {
+		remaining, _ := io.ReadAll(br2)
+		if len(remaining) == 0 {
+			t.Fatal("readBoundedLine drained the entire oversized stream instead of failing immediately")
+		}
 	}
 
 	// 3. Unterminated trailing line at EOF is dropped with io.EOF.
@@ -250,7 +261,7 @@ func TestBuildChildEnvIsolation(t *testing.T) {
 	base := []string{
 		"PATH=/usr/bin",
 		"CONTROLHUB_MCP_URL=https://stale.example",
-		"CONTROLHUB_PERSONAL_TOKEN=chmp_stale_parent_secret",
+		"ControlHub_Personal_Token=chmp_stale_parent_secret",
 		"CONTROLHUB_MCP_ALLOWED_TOOLS=run_readonly_query",
 		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1",
 		"HOME=/tmp/home",

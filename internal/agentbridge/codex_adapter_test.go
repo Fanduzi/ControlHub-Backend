@@ -320,6 +320,11 @@ doneTurn1:
 		t.Fatal("timed out waiting for pending approval before CancelTurn")
 	}
 
+	// CancelTurn for a non-matching turnID must return errNoActiveTurn WITHOUT canceling the active turn's pending approval!
+	if err := handle.CancelTurn(context.Background(), "wrong_other_turn"); !errors.Is(err, errNoActiveTurn) {
+		t.Fatalf("CancelTurn(wrong_other_turn) = %v, want errNoActiveTurn", err)
+	}
+
 	if err := handle.CancelTurn(context.Background(), cancelTurnID); err != nil {
 		t.Fatalf("CancelTurn: %v", err)
 	}
@@ -332,7 +337,7 @@ doneTurn1:
 		t.Fatalf("cancel stopReason = %q, want interrupted", canceledPayload.StopReason)
 	}
 
-	// --- Scenario 4: willRetry=true ignored, willRetry=false emits sanitized turn.failed ---
+	// --- Scenario 4: willRetry=true ignored, willRetry=false emits controlled code + fixed safe message ---
 	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "error-fatal"}); err != nil {
 		t.Fatalf("StartTurn(error-fatal): %v", err)
 	}
@@ -342,8 +347,8 @@ doneTurn1:
 		Message string `json:"message"`
 	}
 	_ = json.Unmarshal(failedEv.Payload, &failPayload)
-	if failPayload.Code != "contextWindowExceeded" || !strings.Contains(failPayload.Message, "[REDACTED]") {
-		t.Fatalf("unexpected error-fatal payload: %s", string(failedEv.Payload))
+	if failPayload.Code != "contextWindowExceeded" || strings.Contains(failPayload.Message, token) || strings.Contains(failPayload.Message, "boom with") {
+		t.Fatalf("unexpected error-fatal payload (must keep safe fixed message without free-form text): %s", string(failedEv.Payload))
 	}
 
 	// --- Scenario 5: Subprocess crash mid-turn emits fixed safe turn.failed (no raw stderr leaked) ---
@@ -464,10 +469,42 @@ func TestCodexCancelDuringInFlightTurnStart(t *testing.T) {
 				if p.StopReason != "interrupted" {
 					t.Fatalf("stopReason = %q, want interrupted", p.StopReason)
 				}
-				return
+				goto testDisconnectReconcile
 			}
 		case <-deadline:
 			t.Fatal("timed out waiting for interrupted turn.completed")
+		}
+	}
+
+testDisconnectReconcile:
+	// Disconnect mid-turn/start: caller context cancels BEFORE turn/start replies.
+	// Detached reconciler must STILL receive the delayed runtimeTurnID and send
+	// turn/interrupt so the turn stops cleanly!
+	discCtx, cancelDisc := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancelDisc()
+	if _, err := handle.StartTurn(discCtx, TurnStartRequest{Prompt: "slow-turn-start"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on mid-start disconnect, got %v", err)
+	}
+	// Calling CancelTurn waits for the detached reconciler to finish sending turn/interrupt.
+	if err := handle.CancelTurn(context.Background(), ""); err != nil {
+		t.Fatalf("CancelTurn waiting on reconciler: %v", err)
+	}
+	deadline2 := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-eventCh:
+			if ev.Type == EventTurnCompleted {
+				var p struct {
+					StopReason string `json:"stopReason"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				if p.StopReason != "interrupted" {
+					t.Fatalf("reconciled stopReason = %q, want interrupted", p.StopReason)
+				}
+				return
+			}
+		case <-deadline2:
+			t.Fatal("timed out waiting for reconciled interrupted turn.completed")
 		}
 	}
 }
@@ -483,7 +520,7 @@ func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 	codexRT := NewCodexRuntime(CodexRuntimeConfig{
 		Binary:    os.Args[0],
 		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
-		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=1", "CODEX_EXPECT_TOKEN=" + tokenSecret},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=1", "CODEX_EXPECT_TOKEN=" + tokenSecret, "CODEX_EXPECT_ALLOWED_TOOLS=" + strings.Join(MCPToolsForAction(ActionQueryAssist), ",")},
 	})
 
 	srv, err := NewServer(Config{
@@ -671,11 +708,19 @@ func runCodexHelperMain() int {
 		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: personal token found in argv!\n")
 		return 11
 	}
+	if !strings.Contains(joinedArgs, `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`) {
+		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing shell_environment_policy.exclude in %v\n", appArgs)
+		return 16
+	}
 	if expectMCP {
 		if !strings.Contains(joinedArgs, "mcp_servers.controlhub.command=") ||
 			!strings.Contains(joinedArgs, `mcp_servers.controlhub.env_vars=["CONTROLHUB_MCP_URL","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_ALLOWED_TOOLS"]`) {
 			fmt.Fprintf(os.Stderr, "missing expected -c mcp_servers.controlhub.* flags in %v\n", appArgs)
 			return 12
+		}
+		if wantTools := os.Getenv("CODEX_EXPECT_ALLOWED_TOOLS"); wantTools != "" && !strings.Contains(joinedArgs, "--allowed-tools="+wantTools) {
+			fmt.Fprintf(os.Stderr, "missing --allowed-tools=%s in codex mcp args: %v\n", wantTools, appArgs)
+			return 17
 		}
 		if os.Getenv("CONTROLHUB_MCP_URL") != "https://controlhub.internal" || os.Getenv("CONTROLHUB_PERSONAL_TOKEN") != expectToken {
 			fmt.Fprintf(os.Stderr, "missing expected MCP env vars in child env\n")
@@ -734,8 +779,8 @@ func runCodexHelperMain() int {
 		}
 
 		// Outgoing messages from our bridge MUST always include jsonrpc: "2.0".
-		if msg.JSONRPC != "2.0" {
-			fmt.Fprintf(os.Stderr, "client omitted or wrong jsonrpc version: %q\n", msg.JSONRPC)
+		if string(bytes.TrimSpace(msg.JSONRPC)) != `"2.0"` {
+			fmt.Fprintf(os.Stderr, "client omitted or wrong jsonrpc version: %s\n", string(msg.JSONRPC))
 			return 21
 		}
 
@@ -810,11 +855,14 @@ func runCodexHelperMain() int {
 			if os.Getenv("CODEX_BAD_CWD") == "1" {
 				respCwd = os.TempDir()
 			}
-			// Omitted "jsonrpc" again.
+			// Omitted "jsonrpc" again, populated with full ThreadStartResponse schema fields.
 			sendRaw(map[string]any{
 				"id": msg.ID,
 				"result": map[string]any{
 					"thread":            map[string]any{"id": threadID},
+					"model":             "gpt-5.3-codex",
+					"modelProvider":     "openai",
+					"reasoningEffort":   "medium",
 					"approvalsReviewer": reviewer,
 					"approvalPolicy":    policy,
 					"sandbox": map[string]any{
@@ -928,17 +976,17 @@ func runCodexHelperMain() int {
 					}
 
 					// 1. Command approve -> accept
-					if !checkDecision(callClient("a1", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i1", "command": "echo hi", "cwd": "/tmp"}), "accept") {
+					if !checkDecision(callClient("a1", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i1", "kind": "command", "command": "echo hi", "cwd": "/tmp", "startedAtMs": 1700000001}), "accept") {
 						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a1 mismatch"}}}})
 						return
 					}
 					// 2. Command decline -> decline
-					if !checkDecision(callClient("a2", "2.0", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i2", "command": "rm -rf /", "cwd": "/tmp"}), "decline") {
+					if !checkDecision(callClient("a2", "2.0", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i2", "kind": "command", "command": "rm -rf /", "cwd": "/tmp", "startedAtMs": 1700000002}), "decline") {
 						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a2 mismatch"}}}})
 						return
 					}
 					// 3. Command timeout -> decline (fail closed)
-					if !checkDecision(callClient("a3", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i3", "command": "sleep 9"}), "decline") {
+					if !checkDecision(callClient("a3", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i3", "kind": "command", "command": "sleep 9", "cwd": "/tmp", "startedAtMs": 1700000003}), "decline") {
 						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a3 mismatch"}}}})
 						return
 					}

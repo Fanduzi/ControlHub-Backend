@@ -28,6 +28,7 @@ type fakeRuntime struct {
 	startRequests []SessionStartRequest
 	handles       []*fakeSessionHandle
 	onStart       func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error)
+	onStartCtx    func(ctx context.Context, req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error)
 }
 
 func (r *fakeRuntime) ID() string          { return r.id }
@@ -36,12 +37,23 @@ func (r *fakeRuntime) Available() (bool, string) {
 	return r.available, r.unavailMsg
 }
 
-func (r *fakeRuntime) StartSession(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
+func (r *fakeRuntime) StartSession(ctx context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
 	r.mu.Lock()
 	r.startRequests = append(r.startRequests, req)
+	hookCtx := r.onStartCtx
 	hook := r.onStart
 	r.mu.Unlock()
 
+	if hookCtx != nil {
+		h, err := hookCtx(ctx, req, cb)
+		if err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		r.handles = append(r.handles, h)
+		r.mu.Unlock()
+		return h, nil
+	}
 	if hook != nil {
 		h, err := hook(req, cb)
 		if err != nil {
@@ -84,6 +96,7 @@ type fakeSessionHandle struct {
 
 	mu            sync.Mutex
 	closed        bool
+	turnSeq       int
 	canceledTurns []string
 }
 
@@ -91,10 +104,13 @@ func (h *fakeSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest)
 	if h.onStartTurn != nil {
 		return h.onStartTurn(ctx, req, h.cb)
 	}
-	turnID := "turn_default"
-	h.cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_default"}`)})
+	h.mu.Lock()
+	h.turnSeq++
+	turnID := fmt.Sprintf("turn_default_%d", h.turnSeq)
+	h.mu.Unlock()
+	h.cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"` + turnID + `"}`)})
 	h.cb.Emit(BridgeEvent{Type: EventMessageDelta, TurnID: turnID, Payload: json.RawMessage(`{"delta":"ok"}`)})
-	h.cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_default","stopReason":"end_turn"}`)})
+	h.cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"` + turnID + `","stopReason":"end_turn"}`)})
 	return turnID, nil
 }
 
@@ -462,7 +478,10 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 				return turnID, nil
 
 			case "approval-turn":
-				turnID := "turn_approval"
+				h.mu.Lock()
+				h.turnSeq++
+				turnID := fmt.Sprintf("turn_approval_%d", h.turnSeq)
+				h.mu.Unlock()
 				resCh := make(chan struct {
 					dec ApprovalDecision
 					err error
@@ -474,7 +493,7 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 				cb.Emit(BridgeEvent{
 					Type:    EventTurnStarted,
 					TurnID:  turnID,
-					Payload: json.RawMessage(`{"turnId":"turn_approval"}`),
+					Payload: json.RawMessage(`{"turnId":"` + turnID + `"}`),
 				})
 				go func() {
 					dec, reqErr := cb.RequestApproval(context.Background(), ApprovalRequest{
@@ -495,7 +514,7 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 					cb.Emit(BridgeEvent{
 						Type:    EventTurnCompleted,
 						TurnID:  turnID,
-						Payload: json.RawMessage(`{"turnId":"turn_approval","stopReason":"end_turn"}`),
+						Payload: json.RawMessage(`{"turnId":"` + turnID + `","stopReason":"end_turn"}`),
 					})
 				}()
 				return turnID, nil

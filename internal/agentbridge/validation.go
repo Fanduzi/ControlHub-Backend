@@ -2,6 +2,7 @@ package agentbridge
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -88,6 +91,11 @@ func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 		if err := dec.Decode(&val); err != nil {
 			return fmt.Errorf("%w: invalid value for context key %q", ErrBadRequest, key)
 		}
+		for _, exact := range []string{"schema", "kind", "subject", "rootResourceId"} {
+			if strings.EqualFold(key, exact) && key != exact {
+				return fmt.Errorf("%w: context key %q must use exact case %q", ErrBadRequest, key, exact)
+			}
+		}
 		switch key {
 		case "schema":
 			if err := json.Unmarshal(val, &schemaVal); err != nil {
@@ -161,6 +169,9 @@ func validateTopologySubject(raw json.RawMessage) error {
 			return fmt.Errorf("%w: topology context.subject must not include displayName", ErrBadRequest)
 		}
 		if strings.EqualFold(k, "rootResourceId") {
+			if k != "rootResourceId" {
+				return fmt.Errorf("%w: topology context.subject key %q must use exact case \"rootResourceId\"", ErrBadRequest, k)
+			}
 			if err := validatePositiveIntJSON(v, "context.subject.rootResourceId"); err != nil {
 				return err
 			}
@@ -344,6 +355,9 @@ func ResolveMCPConfigWithEnv(mcpBin, rawURL, personalToken string, allowInsecure
 	if err != nil {
 		return MCPConfig{}, false, err.Error()
 	}
+	if err := probeMCPBinaryCapabilities(resolvedBin); err != nil {
+		return MCPConfig{}, false, err.Error()
+	}
 	return MCPConfig{
 		Command:               resolvedBin,
 		URL:                   normalizedURL,
@@ -352,10 +366,57 @@ func ResolveMCPConfigWithEnv(mcpBin, rawURL, personalToken string, allowInsecure
 	}, true, ""
 }
 
+// probeMCPBinaryCapabilities runs `<mcpBin> --print-capabilities` with a
+// bounded timeout and scrubbed environment, failing closed if an older binary
+// does not advertise supportsAllowedTools=true.
+func probeMCPBinaryCapabilities(binPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binPath, "--print-capabilities")
+	cmd.Env = buildChildEnv(os.Environ(), MCPConfig{}, false, nil)
+
+	var stdout bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &stdout, remaining: 4 << 10}
+	cmd.Stderr = io.Discard
+
+	if err := cmd.Run(); err != nil {
+		return errors.New("controlhub-mcp binary failed capability probe (--print-capabilities)")
+	}
+	var caps struct {
+		SupportsAllowedTools bool `json:"supportsAllowedTools"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &caps); err != nil || !caps.SupportsAllowedTools {
+		return errors.New("controlhub-mcp binary does not advertise supportsAllowedTools capability")
+	}
+	return nil
+}
+
+type limitedWriter struct {
+	w         io.Writer
+	remaining int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	orig := len(p)
+	if l.remaining <= 0 {
+		return orig, nil
+	}
+	if len(p) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.w.Write(p)
+	l.remaining -= n
+	if err != nil {
+		return n, err
+	}
+	return orig, nil
+}
+
 func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 	candidate := strings.TrimSpace(explicitPath)
 	if candidate != "" {
-		if strings.ContainsRune(candidate, os.PathSeparator) {
+		if strings.ContainsRune(candidate, os.PathSeparator) || strings.Contains(candidate, "/") {
 			abs, err := filepath.Abs(candidate)
 			if err != nil {
 				return "", fmt.Errorf("resolve mcp binary path: %w", err)
@@ -364,7 +425,7 @@ func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 			if err != nil || info.IsDir() {
 				return "", errors.New("specified mcp binary does not exist or is a directory")
 			}
-			if info.Mode()&0o111 == 0 {
+			if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 				return "", errors.New("specified mcp binary is not executable")
 			}
 			return abs, nil
@@ -381,7 +442,7 @@ func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 	}
 	if exe, err := os.Executable(); err == nil {
 		sibling := filepath.Join(filepath.Dir(exe), fallbackName)
-		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() && (runtime.GOOS == "windows" || info.Mode()&0o111 != 0) {
 			return filepath.Abs(sibling)
 		}
 	}

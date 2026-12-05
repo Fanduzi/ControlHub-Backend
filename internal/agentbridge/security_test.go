@@ -501,6 +501,9 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 		`{"schema":"controlhub.agent-context/v1","kind":"arbitrary_shell"}`,
 		`{"schema":"controlhub.agent-context/v1","schema":"controlhub.agent-context/v1","kind":"query_error"}`,
 		`{"schema":"controlhub.agent-context/v1","SCHEMA":"controlhub.agent-context/v1","kind":"query_error"}`,
+		`{"Schema":"controlhub.agent-context/v1","kind":"query_error"}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","Subject":{"rootResourceId":1}}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"RootResourceId":1}}`,
 		`{"schema":"controlhub.agent-context/v1","kind":"query_error"}{}`,
 	}
 	for _, raw := range badContexts {
@@ -560,10 +563,11 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 		t.Fatalf("text/plain Content-Type status = %d, want 415", rec.Code)
 	}
 
-	// Duplicate and case-folded JSON fields -> 400.
+	// Duplicate, case-folded, and wrong-case JSON fields -> 400.
 	for _, dupBody := range []string{
 		`{"pairingCode":"a","pairingCode":"b"}`,
 		`{"pairingCode":"a","PAIRINGCODE":"b"}`,
+		`{"PairingCode":"a"}`,
 	} {
 		req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/v1/pair", strings.NewReader(dupBody))
 		req.Header.Set("Origin", "http://localhost:3000")
@@ -571,7 +575,7 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("duplicate JSON field %s status = %d, want 400", dupBody, rec.Code)
+			t.Fatalf("duplicate/case-variant JSON field %s status = %d, want 400", dupBody, rec.Code)
 		}
 	}
 }
@@ -579,7 +583,15 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 func TestResolveMCPConfigValidation(t *testing.T) {
 	dir := t.TempDir()
 	fakeBin := filepath.Join(dir, "controlhub-mcp")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nif [ \"$1\" = \"--print-capabilities\" ]; then echo '{\"supportsAllowedTools\":true}'; exit 0; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldBin := filepath.Join(dir, "old-controlhub-mcp")
+	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonCapBin := filepath.Join(dir, "nocap-controlhub-mcp")
+	if err := os.WriteFile(nonCapBin, []byte("#!/bin/sh\necho '{\"supportsAllowedTools\":false}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	nonExec := filepath.Join(dir, "nonexec")
@@ -587,13 +599,23 @@ func TestResolveMCPConfigValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Valid HTTPS + chmp_ token + executable binary.
+	// Valid HTTPS + chmp_ token + capable executable binary.
 	cfg, ok, reason := ResolveMCPConfig(fakeBin, "https://controlhub.example.internal", "chmp_secret_123")
 	if !ok || reason != "" || !cfg.Configured() || cfg.AllowInsecureLoopback {
 		t.Fatalf("expected valid HTTPS MCP config, got ok=%v reason=%q cfg=%+v", ok, reason, cfg)
 	}
 	if strings.Contains(cfg.String(), "chmp_secret_123") {
 		t.Fatalf("MCPConfig.String() leaked PersonalToken: %s", cfg.String())
+	}
+
+	// Older binary failing --print-capabilities probe fails closed!
+	if _, ok, reason := ResolveMCPConfig(oldBin, "https://controlhub.example.internal", "chmp_secret_123"); ok {
+		t.Fatal("expected old controlhub-mcp binary without --print-capabilities to fail closed")
+	} else if !strings.Contains(reason, "capability") {
+		t.Fatalf("unexpected reason for old binary: %q", reason)
+	}
+	if _, ok, _ := ResolveMCPConfig(nonCapBin, "https://controlhub.example.internal", "chmp_secret_123"); ok {
+		t.Fatal("expected binary advertising supportsAllowedTools=false to fail closed")
 	}
 
 	// Loopback HTTP REJECTED without CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1.

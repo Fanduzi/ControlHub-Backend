@@ -1,6 +1,7 @@
 package agentbridge
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"unicode/utf8"
@@ -13,7 +14,8 @@ const (
 )
 
 type eventSubscription struct {
-	ch chan BridgeEvent
+	ch          chan BridgeEvent
+	queuedBytes int
 }
 
 // EventHub maintains a per-session monotonically sequenced bounded ring buffer
@@ -48,8 +50,9 @@ func bridgeEventSize(ev BridgeEvent) int {
 	return len(ev.Payload) + len(ev.TurnID) + len(ev.SessionID) + len(ev.Type) + 64
 }
 
-// Publish assigns the next monotonic seq, stores the event in the ring buffer,
-// and delivers it non-blockingly to all active subscribers.
+// Publish assigns the next monotonic seq, enforces the single-event and total
+// ring byte budgets, stores the event in the ring buffer, and delivers it
+// non-blockingly to subscribers within each subscriber's retained byte budget.
 func (h *EventHub) Publish(ev BridgeEvent) (BridgeEvent, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -58,13 +61,24 @@ func (h *EventHub) Publish(ev BridgeEvent) (BridgeEvent, bool) {
 		return BridgeEvent{}, false
 	}
 
+	if bridgeEventSize(ev) > h.maxBytes {
+		ev.Payload = json.RawMessage(`{"truncated":true}`)
+	}
+
 	h.seq++
 	ev.Seq = h.seq
+	evSize := bridgeEventSize(ev)
 	h.storeLocked(ev)
 
 	for sub := range h.subs {
+		if sub.queuedBytes+evSize > h.maxBytes {
+			delete(h.subs, sub)
+			close(sub.ch)
+			continue
+		}
 		select {
 		case sub.ch <- ev:
+			sub.queuedBytes += evSize
 		default:
 			// Slow consumer: disconnect it so the client can reconnect with afterSeq.
 			delete(h.subs, sub)
@@ -72,6 +86,29 @@ func (h *EventHub) Publish(ev BridgeEvent) (BridgeEvent, bool) {
 		}
 	}
 	return ev, true
+}
+
+// AckRead credits back the byte budget for one event dequeued by an SSE subscriber.
+func (h *EventHub) AckRead(sub *eventSubscription, ev BridgeEvent) {
+	if sub == nil {
+		return
+	}
+	evSize := bridgeEventSize(ev)
+	h.mu.Lock()
+	if _, ok := h.subs[sub]; ok {
+		sub.queuedBytes -= evSize
+		if sub.queuedBytes < 0 {
+			sub.queuedBytes = 0
+		}
+	}
+	h.mu.Unlock()
+}
+
+// IsClosed reports whether the EventHub has been closed.
+func (h *EventHub) IsClosed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed
 }
 
 func (h *EventHub) storeLocked(ev BridgeEvent) {

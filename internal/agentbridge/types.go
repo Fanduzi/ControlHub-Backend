@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -164,11 +165,37 @@ func MCPToolsForAction(action Action) []string {
 	}
 }
 
-// WithAllowedTools returns a copy scoped to the given tool allowlist.
+// WithAllowedTools returns a copy scoped to the given tool allowlist,
+// attaching --allowed-tools=<csv> to Args so even a binary swap fails closed.
 func (c MCPConfig) WithAllowedTools(tools []string) MCPConfig {
-	c.Args = append([]string(nil), c.Args...)
 	c.AllowedTools = append([]string(nil), tools...)
+	c.Args = effectiveMCPArgs(c)
 	return c
+}
+
+// effectiveMCPArgs returns a non-nil copy of cfg.Args with any prior
+// --allowed-tools flag replaced by the authoritative --allowed-tools=<csv> flag
+// whenever cfg.AllowedTools is non-empty.
+func effectiveMCPArgs(cfg MCPConfig) []string {
+	args := make([]string, 0, len(cfg.Args)+1)
+	for i := 0; i < len(cfg.Args); i++ {
+		a := cfg.Args[i]
+		if a == "--allowed-tools" {
+			// Skip separate flag value if present.
+			if i+1 < len(cfg.Args) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--allowed-tools=") {
+			continue
+		}
+		args = append(args, a)
+	}
+	if len(cfg.AllowedTools) > 0 {
+		args = append(args, "--allowed-tools="+strings.Join(cfg.AllowedTools, ","))
+	}
+	return args
 }
 
 // Configured reports whether MCPConfig carries a complete, usable MCP configuration.

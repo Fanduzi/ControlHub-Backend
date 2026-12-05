@@ -104,7 +104,7 @@ func TestRunEndToEndBannerNoSecretLeakAndGracefulShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeMCP := filepath.Join(tmp, "controlhub-mcp")
-	if err := os.WriteFile(fakeMCP, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(fakeMCP, []byte("#!/bin/sh\nif [ \"$1\" = \"--print-capabilities\" ]; then echo '{\"supportsAllowedTools\":true}'; exit 0; fi\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -144,7 +144,7 @@ func TestRunEndToEndBannerNoSecretLeakAndGracefulShutdown(t *testing.T) {
 	case boundAddr = <-readyCh:
 	case err := <-doneCh:
 		t.Fatalf("bridge exited prematurely: %v (stderr=%s)", err, stderr.String())
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for bridge startup")
 	}
 

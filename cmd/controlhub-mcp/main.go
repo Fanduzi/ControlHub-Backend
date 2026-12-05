@@ -3,8 +3,12 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -29,12 +33,52 @@ func newServerWithEnv(up *mcpserver.Upstream, allowedRaw string) (*mcp.Server, e
 	})
 }
 
-func run() error {
-	allowed, err := mcpserver.ParseAllowedToolsEnv(os.Getenv("CONTROLHUB_MCP_ALLOWED_TOOLS"))
+func runWithIO(
+	args []string,
+	getenv func(string) string,
+	stdout io.Writer,
+	stderr io.Writer,
+	serve func(func(*mcpserver.Upstream) *mcp.Server) error,
+) error {
+	fs := flag.NewFlagSet("controlhub-mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var allowedFlag string
+	var printCaps bool
+	fs.StringVar(&allowedFlag, "allowed-tools", "", "Optional comma-separated allowlist of MCP tools to register (overrides CONTROLHUB_MCP_ALLOWED_TOOLS)")
+	fs.BoolVar(&printCaps, "print-capabilities", false, "Print supported CLI capabilities as JSON and exit")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if printCaps {
+		_, err := io.WriteString(stdout, "{\"supportsAllowedTools\":true}\n")
+		return err
+	}
+
+	allowedFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "allowed-tools" {
+			allowedFlagSet = true
+		}
+	})
+
+	rawAllowed := getenv("CONTROLHUB_MCP_ALLOWED_TOOLS")
+	if allowedFlagSet {
+		if strings.TrimSpace(allowedFlag) == "" {
+			return errors.New("--allowed-tools must not be empty")
+		}
+		rawAllowed = allowedFlag
+	}
+
+	allowed, err := mcpserver.ParseAllowedToolsEnv(rawAllowed)
 	if err != nil {
 		return err
 	}
-	return mcpserver.RunStdio(func(up *mcpserver.Upstream) *mcp.Server {
+	return serve(func(up *mcpserver.Upstream) *mcp.Server {
 		srv, buildErr := mcpserver.NewFullServerWithOptions(up, mcpserver.ServerOptions{
 			AllowedTools: allowed,
 		})
@@ -43,6 +87,10 @@ func run() error {
 		}
 		return srv
 	})
+}
+
+func run() error {
+	return runWithIO(os.Args[1:], os.Getenv, os.Stdout, os.Stderr, mcpserver.RunStdio)
 }
 
 func main() {

@@ -1,6 +1,11 @@
 # Full-stack ControlHub MCP server
 
-`main.go` launches the stdio MCP server (`ServerInfo.Name = "controlhub"`, `Version = "1.0.0"`) backed by `internal/mcpserver.NewFullServer`.
+`main.go` launches the stdio MCP server (`ServerInfo.Name = "controlhub"`, `Version = "1.0.0"`) backed by `internal/mcpserver.NewFullServerWithOptions`.
+
+Optional flags:
+
+- `--allowed-tools <csv>`: restricts registered tools to an explicit least-privilege subset (overrides `CONTROLHUB_MCP_ALLOWED_TOOLS`; fails closed on empty or unknown tool names).
+- `--print-capabilities`: prints `{"supportsAllowedTools":true}` JSON and exits 0 (used by `controlhub-agent-bridge` to verify fail-closed tool scoping support).
 
 It exposes all 14 governed personal-token tools across five scopes:
 

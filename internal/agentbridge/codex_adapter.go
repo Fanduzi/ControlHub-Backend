@@ -68,14 +68,18 @@ func (a *CodexAppServerAdapter) Available() (bool, string) {
 }
 
 func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig) []string {
-	args := make([]string, 0, len(a.extraArgs)+8)
+	args := make([]string, 0, len(a.extraArgs)+12)
 	args = append(args, a.extraArgs...)
 	args = append(args, "app-server", "--stdio")
+	// Always exclude CONTROLHUB_* variables from Codex shell tool environments so
+	// agent shell commands never inherit CONTROLHUB_PERSONAL_TOKEN, while
+	// mcp_servers.controlhub.env_vars still passes them strictly to controlhub-mcp.
+	args = append(args, "-c", `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`)
 
 	if mcpCfg.Configured() {
 		args = append(args, "-c", "mcp_servers.controlhub.command="+tomlQuoteString(mcpCfg.Command))
-		if len(mcpCfg.Args) > 0 {
-			args = append(args, "-c", "mcp_servers.controlhub.args="+tomlQuoteStringArray(mcpCfg.Args))
+		if mcpArgs := effectiveMCPArgs(mcpCfg); len(mcpArgs) > 0 {
+			args = append(args, "-c", "mcp_servers.controlhub.args="+tomlQuoteStringArray(mcpArgs))
 		}
 		envVars := []string{"CONTROLHUB_MCP_URL", "CONTROLHUB_PERSONAL_TOKEN", "CONTROLHUB_MCP_ALLOWED_TOOLS"}
 		if mcpCfg.AllowInsecureLoopback {
@@ -97,14 +101,22 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		callbacks = CallbackFuncs{}
 	}
 
+	canonicalWorkspace, err := canonicalizeExistingDir(req.WorkspaceDir)
+	if err != nil {
+		return nil, errors.New("authorized workspace directory is invalid or inaccessible")
+	}
+
 	redactor := newSecretRedactor(req.MCPConfig.PersonalToken)
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	handle := &codexSessionHandle{
 		redactor:             redactor,
 		callbacks:            callbacks,
 		sessionID:            req.SessionID,
-		workspaceDir:         req.WorkspaceDir,
+		workspaceDir:         canonicalWorkspace,
 		action:               req.Action,
 		initialContext:       append(json.RawMessage(nil), req.Context...),
+		sessionCtx:           sessionCtx,
+		sessionCancel:        sessionCancel,
 		turnTerminalEmitted:  make(map[string]bool),
 		streamedMessageItems: make(map[string]bool),
 		approvalCancels:      make(map[uint64]context.CancelFunc),
@@ -116,17 +128,18 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	rpc, err := startStdioRPCClient(stdioRPCConfig{
 		Command:        resolvedBin,
 		Args:           args,
-		Dir:            req.WorkspaceDir,
+		Dir:            canonicalWorkspace,
 		Env:            env,
 		Redactor:       redactor,
 		ShutdownGrace:  a.shutdownGrace,
-		AllowOmitted:   true, // Codex app-server frames may omit "jsonrpc"
+		AllowOmitted:   true, // Codex app-server frames may omit the "jsonrpc" key
 		OnNotification: handle.handleNotification,
 		OnRequest:      handle.handleServerRequest,
 		OnExit:         handle.handleProcessExit,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("launch codex app-server: %w", err)
+		sessionCancel()
+		return nil, errors.New("failed to launch codex app-server")
 	}
 	handle.rpc = rpc
 
@@ -143,23 +156,26 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	}
 	var initResp codexInitializeResponse
 	if err := rpc.Call(initCtx, "initialize", initParams, &initResp); err != nil {
+		sessionCancel()
 		_ = rpc.Close(context.Background())
-		return nil, fmt.Errorf("codex initialize: %s", redactor.scrubString(err.Error()))
+		return nil, errors.New("codex initialize handshake failed")
 	}
 	if err := verifyCodexInitialize(initResp); err != nil {
+		sessionCancel()
 		_ = rpc.Close(context.Background())
 		return nil, err
 	}
 
 	// 2. initialized notification
 	if err := rpc.Notify("initialized", map[string]any{}); err != nil {
+		sessionCancel()
 		_ = rpc.Close(context.Background())
-		return nil, fmt.Errorf("codex initialized notification: %s", redactor.scrubString(err.Error()))
+		return nil, errors.New("codex initialized notification failed")
 	}
 
 	// 3. thread/start (strictly read-only sandbox + explicit approval policy)
 	threadParams := map[string]any{
-		"cwd":                   req.WorkspaceDir,
+		"cwd":                   canonicalWorkspace,
 		"sandbox":               "read-only",
 		"approvalPolicy":        "on-request",
 		"approvalsReviewer":     "user",
@@ -168,12 +184,14 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	}
 	var threadResp codexThreadStartResponse
 	if err := rpc.Call(initCtx, "thread/start", threadParams, &threadResp); err != nil {
+		sessionCancel()
 		_ = rpc.Close(context.Background())
-		return nil, fmt.Errorf("codex thread/start: %s", redactor.scrubString(err.Error()))
+		return nil, errors.New("codex thread/start failed")
 	}
 
-	threadID, verifyErr := verifyCodexThreadStart(threadResp, req.WorkspaceDir)
+	threadID, verifyErr := verifyCodexThreadStart(threadResp, canonicalWorkspace)
 	if verifyErr != nil {
+		sessionCancel()
 		_ = rpc.Close(context.Background())
 		return nil, verifyErr
 	}
@@ -221,50 +239,63 @@ type codexThreadStartResponse struct {
 	Cwd string `json:"cwd"`
 }
 
-func verifyCodexThreadStart(resp codexThreadStartResponse, wantWorkspace string) (string, error) {
+func verifyCodexThreadStart(resp codexThreadStartResponse, canonicalWorkspace string) (string, error) {
 	threadID := strings.TrimSpace(resp.Thread.ID)
 	if threadID == "" {
 		return "", errors.New("codex thread/start returned empty thread.id")
 	}
 	if resp.ApprovalsReviewer != "user" {
-		return "", fmt.Errorf("codex thread/start returned approvalsReviewer %q (expected \"user\")", resp.ApprovalsReviewer)
+		return "", errors.New("codex thread/start returned unexpected approvalsReviewer (expected user)")
 	}
 	if resp.ApprovalPolicy != "on-request" && resp.ApprovalPolicy != "untrusted" {
-		return "", fmt.Errorf("codex thread/start returned approvalPolicy %q (expected on-request or untrusted)", resp.ApprovalPolicy)
+		return "", errors.New("codex thread/start returned unexpected approvalPolicy (expected on-request or untrusted)")
 	}
 	if resp.Sandbox.Type != "readOnly" {
-		return "", fmt.Errorf("codex thread/start returned sandbox.type %q (expected readOnly)", resp.Sandbox.Type)
+		return "", errors.New("codex thread/start returned unexpected sandbox.type (expected readOnly)")
 	}
 	if resp.Sandbox.NetworkAccess {
 		return "", errors.New("codex thread/start enabled sandbox.networkAccess (expected false)")
 	}
-	if !sameWorkspacePath(resp.Cwd, wantWorkspace) {
+	if !matchesCanonicalWorkspace(resp.Cwd, canonicalWorkspace) {
 		return "", errors.New("codex thread/start returned a cwd outside the authorized workspace")
 	}
 	return threadID, nil
 }
 
-// sameWorkspacePath compares canonicalized workspace paths via EvalSymlinks.
-func sameWorkspacePath(got, want string) bool {
-	got = strings.TrimSpace(got)
-	want = strings.TrimSpace(want)
-	if got == "" || want == "" {
+func canonicalizeExistingDir(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("workspace path is empty")
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(resolved)
+	info, err := os.Stat(clean)
+	if err != nil || !info.IsDir() {
+		return "", errors.New("workspace path is not a directory")
+	}
+	return clean, nil
+}
+
+// matchesCanonicalWorkspace resolves only respCwd via EvalSymlinks and compares
+// it directly against the immutable startup canonicalDir (never re-resolving
+// the expected path, preventing dual-resolution agreement on a swapped symlink).
+func matchesCanonicalWorkspace(respCwd, immutableCanonicalDir string) bool {
+	respCwd = strings.TrimSpace(respCwd)
+	if respCwd == "" || immutableCanonicalDir == "" {
 		return false
 	}
-	canon := func(p string) (string, bool) {
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return "", false
-		}
-		resolved, err := filepath.EvalSymlinks(abs)
-		if err != nil {
-			return "", false
-		}
-		return filepath.Clean(resolved), true
+	resolved, err := canonicalizeExistingDir(respCwd)
+	if err != nil {
+		return false
 	}
-	cg, ok1 := canon(got)
-	cw, ok2 := canon(want)
-	return ok1 && ok2 && cg == cw
+	return resolved == filepath.Clean(immutableCanonicalDir)
 }
 
 const (
@@ -281,6 +312,10 @@ type codexSessionHandle struct {
 	action         Action
 	initialContext json.RawMessage
 
+	sessionCtx    context.Context
+	sessionCancel context.CancelFunc
+	turnWG        sync.WaitGroup
+
 	mu                   sync.Mutex
 	closed               bool
 	threadID             string
@@ -288,6 +323,7 @@ type codexSessionHandle struct {
 	activeTurnID         string
 	pendingTurn          bool
 	cancelRequested      bool
+	reconcileDone        chan struct{}
 	turnTerminalEmitted  map[string]bool
 	turnTerminalOrder    []string
 	streamedMessageItems map[string]bool
@@ -345,43 +381,150 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		"approvalPolicy": "on-request",
 	}
 
-	var resp struct {
-		Turn struct {
-			ID string `json:"id"`
-		} `json:"turn"`
-	}
-	callErr := h.rpc.Call(ctx, "turn/start", params, &resp)
-
-	h.mu.Lock()
-	h.pendingTurn = false
-	cancelEarly := h.cancelRequested
-	h.cancelRequested = false
-	h.mu.Unlock()
-
-	if callErr != nil {
-		return "", fmt.Errorf("codex turn/start: %s", h.redactor.scrubString(callErr.Error()))
-	}
-	turnID := strings.TrimSpace(resp.Turn.ID)
-	if turnID == "" {
-		return "", errors.New("codex turn/start returned empty turn.id")
+	_, resCh, startErr := h.rpc.startCall(ctx, "turn/start", params)
+	if startErr != nil {
+		h.mu.Lock()
+		h.pendingTurn = false
+		h.cancelRequested = false
+		h.mu.Unlock()
+		return "", errors.New("codex turn/start failed")
 	}
 
-	h.mu.Lock()
-	if !h.turnTerminalEmitted[turnID] {
-		h.activeTurnID = turnID
-	}
-	h.mu.Unlock()
-
-	if cancelEarly {
-		// A cancel arrived while turn/start was in flight: interrupt the turn that
-		// just became addressable using a fresh bounded context instead of a
-		// potentially canceled HTTP request context.
-		if err := h.interrupt(context.Background(), turnID); err != nil {
-			return turnID, err
+	decodeTurnStart := func(res rpcCallResult) (string, error) {
+		if res.err != nil {
+			return "", errors.New("codex turn/start failed")
 		}
+		var resp struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if len(bytes.TrimSpace(res.result)) == 0 || json.Unmarshal(res.result, &resp) != nil {
+			return "", errors.New("codex turn/start returned invalid response")
+		}
+		tid := strings.TrimSpace(resp.Turn.ID)
+		if tid == "" {
+			return "", errors.New("codex turn/start returned empty turn.id")
+		}
+		return tid, nil
 	}
 
-	return turnID, nil
+	select {
+	case res := <-resCh:
+		h.mu.Lock()
+		h.pendingTurn = false
+		cancelEarly := h.cancelRequested
+		h.cancelRequested = false
+		h.mu.Unlock()
+
+		turnID, err := decodeTurnStart(res)
+		if err != nil {
+			return "", err
+		}
+
+		h.mu.Lock()
+		if !h.turnTerminalEmitted[turnID] {
+			h.activeTurnID = turnID
+		}
+		h.mu.Unlock()
+
+		if cancelEarly {
+			if err := h.interrupt(context.Background(), turnID); err != nil {
+				return turnID, err
+			}
+		}
+		return turnID, nil
+
+	case <-ctx.Done():
+		// Do NOT discard the in-flight turn/start RPC result when the caller
+		// disconnects mid-request. Keep waiting in a bounded detached reconciler
+		// so we immediately turn/interrupt the returned runtimeTurnID (or retire
+		// the session if interrupt fails/times out).
+		h.mu.Lock()
+		if h.closed {
+			h.pendingTurn = false
+			h.cancelRequested = false
+			h.mu.Unlock()
+			return "", ctx.Err()
+		}
+		h.cancelRequested = true
+		doneCh := make(chan struct{})
+		h.reconcileDone = doneCh
+		h.turnWG.Add(1)
+		h.mu.Unlock()
+
+		go func() {
+			defer h.turnWG.Done()
+			defer func() {
+				h.mu.Lock()
+				h.pendingTurn = false
+				h.cancelRequested = false
+				if h.reconcileDone == doneCh {
+					h.reconcileDone = nil
+				}
+				h.mu.Unlock()
+				close(doneCh)
+			}()
+
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case res := <-resCh:
+				turnID, err := decodeTurnStart(res)
+				if err != nil {
+					return
+				}
+				h.mu.Lock()
+				if !h.turnTerminalEmitted[turnID] {
+					h.activeTurnID = turnID
+				}
+				isClosed := h.closed
+				h.mu.Unlock()
+				if isClosed {
+					return
+				}
+				if err := h.interrupt(context.Background(), turnID); err != nil {
+					h.retireTransport()
+				}
+			case <-h.sessionCtx.Done():
+			case <-timer.C:
+				// turn/start never replied after disconnect: retire the session so
+				// an uninterruptible child turn can never remain stranded.
+				h.retireTransport()
+			}
+		}()
+
+		return "", ctx.Err()
+
+	case <-h.rpc.done:
+		select {
+		case res := <-resCh:
+			h.mu.Lock()
+			h.pendingTurn = false
+			h.cancelRequested = false
+			h.mu.Unlock()
+			return decodeTurnStart(res)
+		default:
+		}
+		h.mu.Lock()
+		h.pendingTurn = false
+		h.cancelRequested = false
+		h.mu.Unlock()
+		return "", errors.New("codex turn/start failed")
+	}
+}
+
+func (h *codexSessionHandle) retireTransport() {
+	h.mu.Lock()
+	var onGone func()
+	if !h.closed && !h.transportGoneFired && h.onTransportGone != nil {
+		h.transportGoneFired = true
+		onGone = h.onTransportGone
+	}
+	h.mu.Unlock()
+	if onGone != nil {
+		onGone()
+	}
 }
 
 func (h *codexSessionHandle) interrupt(ctx context.Context, turnID string) error {
@@ -400,21 +543,39 @@ func (h *codexSessionHandle) interrupt(ctx context.Context, turnID string) error
 		"turnId":   turnID,
 	}
 	if err := h.rpc.Call(callCtx, "turn/interrupt", params, nil); err != nil {
-		return fmt.Errorf("codex turn/interrupt: %s", h.redactor.scrubString(err.Error()))
+		return errors.New("codex turn/interrupt failed")
 	}
 	return nil
 }
 
 func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) error {
-	h.cancelPendingApprovals()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return nil
 	}
+	reconcileCh := h.reconcileDone
 	reqTurnID := strings.TrimSpace(turnID)
+	if reconcileCh != nil && reqTurnID == "" {
+		cancels := h.takeApprovalCancelsLocked()
+		h.mu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
+		select {
+		case <-reconcileCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	var effectiveTurnID string
+	var pendingOnly bool
 	if h.activeTurnID != "" {
 		if reqTurnID != "" && reqTurnID != h.activeTurnID {
 			h.mu.Unlock()
@@ -425,28 +586,53 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 		if h.pendingTurn && reqTurnID == "" {
 			// turn/start has not returned yet: interrupt as soon as it does.
 			h.cancelRequested = true
+			pendingOnly = true
+		} else {
 			h.mu.Unlock()
-			return nil
+			return errNoActiveTurn
 		}
-		h.mu.Unlock()
-		return errNoActiveTurn
 	}
+	// Only cancel pending approvals AFTER confirming targetTurn matches.
+	cancels := h.takeApprovalCancelsLocked()
 	h.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	if pendingOnly {
+		return nil
+	}
 
 	return h.interrupt(ctx, effectiveTurnID)
 }
 
 func (h *codexSessionHandle) Close(ctx context.Context) error {
+	h.sessionCancel()
+
 	h.mu.Lock()
 	h.closed = true
 	h.activeTurnID = ""
+	cancels := h.takeApprovalCancelsLocked()
 	h.mu.Unlock()
 
-	h.cancelPendingApprovals()
-	if h.rpc != nil {
-		return h.rpc.Close(ctx)
+	for _, fn := range cancels {
+		fn()
 	}
-	return nil
+	var err error
+	if h.rpc != nil {
+		err = h.rpc.Close(ctx)
+	}
+	h.turnWG.Wait()
+	return err
+}
+
+func (h *codexSessionHandle) takeApprovalCancelsLocked() []context.CancelFunc {
+	cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
+	for k, fn := range h.approvalCancels {
+		delete(h.approvalCancels, k)
+		cancels = append(cancels, fn)
+	}
+	return cancels
 }
 
 func (h *codexSessionHandle) registerApprovalCancel(parent context.Context) (context.Context, func()) {
@@ -1086,7 +1272,9 @@ func (h *codexSessionHandle) codexToolCompletion(item codexThreadItem) (status, 
 	}
 
 	if errMsg != "" {
-		summary = h.redactor.scrubString(truncateText(errMsg, 240))
+		// Always redact BEFORE truncating so secrets cannot be truncated into
+		// unredacted fragments.
+		summary = truncateText(h.redactor.scrubString(errMsg), 240)
 	} else if item.Status == "declined" {
 		summary = "Declined"
 	} else if item.Type == "commandExecution" && item.ExitCode != nil && *item.ExitCode != 0 {
@@ -1095,22 +1283,29 @@ func (h *codexSessionHandle) codexToolCompletion(item codexThreadItem) (status, 
 	return status, summary
 }
 
+// extractTurnError returns a safe controlled error code and fixed browser-facing
+// message without exposing arbitrary free-form runtime diagnostic text.
 func (h *codexSessionHandle) extractTurnError(errObj *codexTurnError, fallbackCode, fallbackMsg string) (string, string) {
 	code := fallbackCode
-	msg := fallbackMsg
-	if errObj == nil {
-		return code, msg
-	}
-	if extracted := extractCodexErrorCode(errObj.CodexErrorInfo); extracted != "" {
-		code = extracted
-	}
-	if m := strings.TrimSpace(errObj.Message); m != "" {
-		msg = m
-		if details := strings.TrimSpace(errObj.AdditionalDetails); details != "" && !strings.Contains(m, details) {
-			msg += ": " + details
+	if errObj != nil {
+		if extracted := extractCodexErrorCode(errObj.CodexErrorInfo); isSafeErrorCode(extracted) {
+			code = extracted
 		}
 	}
-	return h.redactor.scrubString(code), h.redactor.scrubString(msg)
+	return code, fallbackMsg
+}
+
+func isSafeErrorCode(code string) bool {
+	if code == "" || len(code) > 64 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func extractCodexErrorCode(raw json.RawMessage) string {

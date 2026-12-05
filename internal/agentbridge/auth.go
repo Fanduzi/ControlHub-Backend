@@ -274,6 +274,20 @@ func (a *AuthManager) notifyInvalidated(id, reason string) {
 	}
 }
 
+// IsValid reports whether authSessionID is currently active and unexpired.
+func (a *AuthManager) IsValid(authSessionID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return false
+	}
+	sess := a.sessions[authSessionID]
+	if sess == nil {
+		return false
+	}
+	return a.now().UTC().Before(a.deadline(sess))
+}
+
 // Revoke invalidates the auth session so its bearer token is immediately rejected.
 func (a *AuthManager) Revoke(authSessionID string) {
 	a.mu.Lock()

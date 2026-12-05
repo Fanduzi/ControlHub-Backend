@@ -2,17 +2,25 @@
 
 package agentbridge
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+	"time"
+)
 
 // configureChildProcessGroup is a no-op where process groups are unavailable.
 func configureChildProcessGroup(_ *exec.Cmd) {}
 
-// signalChildProcessGroup kills only the direct child leader. Non-Unix platforms
-// have no POSIX process-group signalling, so grandchildren that detach from the
-// leader are NOT reaped here; those runtimes must clean up their own helpers.
-func signalChildProcessGroup(cmd *exec.Cmd, _ bool) error {
-	if cmd == nil || cmd.Process == nil {
+// terminateAndReapChild kills only the direct child leader and reaps it.
+// Non-Unix platforms have no POSIX process-group signalling, so grandchildren
+// that detach from the leader are NOT reaped here; those runtimes must clean
+// up their own helpers.
+func terminateAndReapChild(_ context.Context, cmd *exec.Cmd, _ time.Duration) error {
+	if cmd == nil {
 		return nil
 	}
-	return cmd.Process.Kill()
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	return cmd.Wait()
 }

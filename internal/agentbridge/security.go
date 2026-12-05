@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ValidateLoopbackAddr verifies that addr is an explicit host:port binding
@@ -191,6 +192,20 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network")
+
+		// Arm a bounded read deadline at the entry of EVERY POST route (before
+		// auth, Content-Type, or /cancel dispatch) so early rejections never hang
+		// draining a stalled HTTP/1 client request body.
+		if r.Method == http.MethodPost {
+			rc := http.NewResponseController(w)
+			if err := rc.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to arm request body read deadline")
+				return
+			}
+			defer func() {
+				_ = rc.SetReadDeadline(time.Time{})
+			}()
+		}
 
 		if !ValidateLoopbackHost(r.Host) {
 			s.writeError(w, http.StatusForbidden, "forbidden", "non-loopback Host header rejected")

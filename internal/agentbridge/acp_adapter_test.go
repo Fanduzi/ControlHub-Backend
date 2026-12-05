@@ -214,6 +214,16 @@ doneStream:
 	if msgBuf.String() != "Root cause identified." || !strings.Contains(thoughtBuf.String(), "Checking dependency latency.") || !strings.Contains(thoughtBuf.String(), "Plan: Inspect metrics; Verify locks") {
 		t.Fatalf("unexpected text/thought: msg=%q thought=%q", msgBuf.String(), thoughtBuf.String())
 	}
+	// Verify secret spanning the 400-rune plan truncation boundary was REDACTED BEFORE TRUNCATION!
+	if strings.Contains(thoughtBuf.String(), token[:10]) {
+		t.Fatalf("plan truncation leaked partial token prefix before redaction: %q", thoughtBuf.String())
+	}
+	// Verify secret spanning the 240-rune tool summary truncation boundary was REDACTED BEFORE TRUNCATION!
+	for _, ev := range turnEvents {
+		if strings.Contains(string(ev.Payload), token[:10]) {
+			t.Fatalf("event %s leaked truncated token fragment: %s", ev.Type, string(ev.Payload))
+		}
+	}
 	if !sawToolStart || !sawToolProg || !sawToolDoneOK || !sawToolDoneFail {
 		t.Fatalf("missing tool updates: start=%v prog=%v ok=%v fail=%v", sawToolStart, sawToolProg, sawToolDoneOK, sawToolDoneFail)
 	}
@@ -648,8 +658,8 @@ func runACPHelperMain() int {
 			fmt.Fprintf(os.Stderr, "invalid json from client: %v\n", uErr)
 			return 20
 		}
-		if msg.JSONRPC != "2.0" {
-			fmt.Fprintf(os.Stderr, "client omitted jsonrpc 2.0: %q\n", msg.JSONRPC)
+		if string(bytes.TrimSpace(msg.JSONRPC)) != `"2.0"` {
+			fmt.Fprintf(os.Stderr, "client omitted jsonrpc 2.0: %s\n", string(msg.JSONRPC))
 			return 21
 		}
 
@@ -715,13 +725,15 @@ func runACPHelperMain() int {
 					fmt.Fprintf(os.Stderr, "McpServerStdio MUST NOT include type field: %s\n", string(rawServers))
 					return 27
 				}
-				if string(bytes.TrimSpace(serverMaps[0]["args"])) != "[]" {
-					fmt.Fprintf(os.Stderr, "McpServerStdio args must be [] not null: %s\n", string(serverMaps[0]["args"]))
+				rawArgs := bytes.TrimSpace(serverMaps[0]["args"])
+				if len(rawArgs) == 0 || rawArgs[0] != '[' {
+					fmt.Fprintf(os.Stderr, "McpServerStdio args must be a JSON array, got: %s\n", string(rawArgs))
 					return 28
 				}
 				var servers []struct {
 					Name    string      `json:"name"`
 					Command string      `json:"command"`
+					Args    []string    `json:"args"`
 					Env     []acpEnvVar `json:"env"`
 				}
 				_ = json.Unmarshal(rawServers, &servers)
@@ -737,9 +749,21 @@ func runACPHelperMain() int {
 					fmt.Fprintf(os.Stderr, "unexpected mcpServer env vars\n")
 					return 30
 				}
-				if wantTools := os.Getenv("ACP_EXPECT_ALLOWED_TOOLS"); wantTools != "" && envMap["CONTROLHUB_MCP_ALLOWED_TOOLS"] != wantTools {
-					fmt.Fprintf(os.Stderr, "unexpected CONTROLHUB_MCP_ALLOWED_TOOLS: got %q want %q\n", envMap["CONTROLHUB_MCP_ALLOWED_TOOLS"], wantTools)
-					return 33
+				if wantTools := os.Getenv("ACP_EXPECT_ALLOWED_TOOLS"); wantTools != "" {
+					if envMap["CONTROLHUB_MCP_ALLOWED_TOOLS"] != wantTools {
+						fmt.Fprintf(os.Stderr, "unexpected CONTROLHUB_MCP_ALLOWED_TOOLS: got %q want %q\n", envMap["CONTROLHUB_MCP_ALLOWED_TOOLS"], wantTools)
+						return 33
+					}
+					foundFlag := false
+					for _, arg := range servers[0].Args {
+						if arg == "--allowed-tools="+wantTools {
+							foundFlag = true
+						}
+					}
+					if !foundFlag {
+						fmt.Fprintf(os.Stderr, "missing --allowed-tools=%s in ACP mcpServers[0].args: %v\n", wantTools, servers[0].Args)
+						return 34
+					}
 				}
 			} else if len(serverMaps) != 0 {
 				fmt.Fprintf(os.Stderr, "expected empty mcpServers [], got %d\n", len(serverMaps))
@@ -805,14 +829,16 @@ func runACPHelperMain() int {
 					sendUpdate(map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "Checking dependency latency."}})
 					sendUpdate(map[string]any{"sessionUpdate": "plan", "entries": []map[string]any{
 						{"content": "Inspect metrics", "status": "in_progress", "priority": "high"},
-						{"content": "Verify locks", "status": "pending", "priority": "medium"},
+						{"content": "Verify locks " + strings.Repeat("p", 370) + expectToken, "status": "pending", "priority": "medium"},
 					}})
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "get_service_investigation", "kind": "fetch", "status": "pending"})
-					sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "in_progress", "content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "reading evidence " + expectToken}}}})
+					sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "in_progress", "content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": strings.Repeat("s", 225) + expectToken}}}})
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed", "title": "get_service_investigation"})
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc2", "status": "failed", "title": "bad_tool"})
 					// Initial tool_call that ALREADY carries terminal status completed and programmatic name.
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc_instant", "name": "list_targets", "title": "List targets", "kind": "fetch", "status": "completed"})
+					// Non-standard recursive wrapper on agent_message_chunk must be ignored by strict typed ContentBlock decoder!
+					sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "IGNORED_WRAPPER"}}})
 					// Omitted jsonrpc notification must be ignored by strict ACP transport!
 					sendJSON(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": sessionID, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "IGNORED_NON_2_0"}}}})
 					sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Root cause "}})
@@ -900,6 +926,33 @@ func runACPHelperMain() int {
 					_ = json.Unmarshal(mismatchResp.Result, &mismatchParsed)
 					if mismatchParsed.Outcome.Outcome != "cancelled" {
 						sendJSON(map[string]any{"jsonrpc": "2.0", "id": reqID, "error": map[string]any{"code": -32000, "message": "mismatched sessionId was not auto-cancelled"}})
+						return
+					}
+
+					// Invalid permission options (empty optionId / unknown kind) MUST auto-cancel WITHOUT prompting UI!
+					badOptsCh := registerAgentReq("s:p_bad_opts")
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "p_bad_opts",
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": sessionID,
+							"toolCall":  map[string]any{"toolCallId": "badopts", "title": "Invalid options", "kind": "execute"},
+							"options": []map[string]any{
+								{"optionId": "", "name": "Empty ID", "kind": "allow_once"},
+								{"optionId": "weird", "name": "Unknown kind", "kind": "allow_root"},
+							},
+						},
+					})
+					badOptsResp := <-badOptsCh
+					var badOptsParsed struct {
+						Outcome struct {
+							Outcome string `json:"outcome"`
+						} `json:"outcome"`
+					}
+					_ = json.Unmarshal(badOptsResp.Result, &badOptsParsed)
+					if badOptsParsed.Outcome.Outcome != "cancelled" {
+						sendJSON(map[string]any{"jsonrpc": "2.0", "id": reqID, "error": map[string]any{"code": -32000, "message": "invalid permission options were not auto-cancelled"}})
 						return
 					}
 

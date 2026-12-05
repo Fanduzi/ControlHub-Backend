@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -138,6 +139,53 @@ func TestStdioRPCBlockedStdinPipeDuringClose(t *testing.T) {
 	}
 }
 
+func TestStdioRPCKillsStubbornGrandchildEvenWhenLeaderExitsEarly(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "stubborn.pid")
+
+	rpc, err := startStdioRPCClient(stdioRPCConfig{
+		Command:       os.Args[0],
+		Args:          []string{"-test.run=^TestProcGroupHelperProcess$", "--", pidFile},
+		Dir:           tmpDir,
+		Env:           append(os.Environ(), "GO_WANT_PROCGROUP_HELPER=1", "GO_WANT_STUBBORN_GRANDCHILD=1"),
+		ShutdownGrace: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("startStdioRPCClient: %v", err)
+	}
+
+	var resp struct {
+		GrandchildPID int `json:"grandchildPid"`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rpc.Call(ctx, "spawn_grandchild", map[string]any{}, &resp); err != nil {
+		_ = rpc.Close(context.Background())
+		t.Fatalf("spawn_grandchild RPC: %v", err)
+	}
+	if resp.GrandchildPID <= 0 {
+		_ = rpc.Close(context.Background())
+		t.Fatalf("invalid grandchild pid: %d", resp.GrandchildPID)
+	}
+
+	// Leader exits on SIGTERM while grandchild ignores SIGTERM; teardown MUST
+	// keep leader unreaped until SIGKILL wipes out -pgid so zero orphans survive!
+	if err := rpc.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		err := syscall.Kill(resp.GrandchildPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = syscall.Kill(resp.GrandchildPID, syscall.SIGKILL)
+	t.Fatalf("SIGTERM-ignoring grandchild pid %d survived process group teardown after leader exit", resp.GrandchildPID)
+}
+
 func TestProcGroupHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_PROCGROUP_HELPER") != "1" {
 		return
@@ -147,6 +195,9 @@ func TestProcGroupHelperProcess(t *testing.T) {
 		select {}
 	}
 	if os.Getenv("GO_WANT_PROCGROUP_GRANDCHILD") == "1" {
+		if os.Getenv("GO_WANT_STUBBORN_GRANDCHILD") == "1" {
+			signal.Ignore(syscall.SIGTERM)
+		}
 		// Sleep forever until signaled by process-group termination.
 		select {}
 	}
@@ -167,6 +218,9 @@ func TestProcGroupHelperProcess(t *testing.T) {
 	// Spawn a grandchild in the same process group.
 	grandchild := exec.Command(os.Args[0], "-test.run=^TestProcGroupHelperProcess$")
 	grandchild.Env = append(os.Environ(), "GO_WANT_PROCGROUP_HELPER=1", "GO_WANT_PROCGROUP_GRANDCHILD=1")
+	if os.Getenv("GO_WANT_STUBBORN_GRANDCHILD") == "1" {
+		grandchild.Env = append(grandchild.Env, "GO_WANT_STUBBORN_GRANDCHILD=1")
+	}
 	if err := grandchild.Start(); err != nil {
 		os.Exit(4)
 	}
@@ -180,6 +234,12 @@ func TestProcGroupHelperProcess(t *testing.T) {
 	}
 
 	fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"grandchildPid":%d}}`+"\n", string(req.ID), grandchild.Process.Pid)
+	// When testing stubborn grandchild, exit leader immediately so only the
+	// SIGTERM-ignoring grandchild remains in the unreaped process group!
+	if os.Getenv("GO_WANT_STUBBORN_GRANDCHILD") == "1" {
+		time.Sleep(30 * time.Millisecond)
+		os.Exit(0)
+	}
 	// Block until signaled so Close() exercises process-group termination.
 	select {}
 }

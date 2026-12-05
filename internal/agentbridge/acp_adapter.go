@@ -147,20 +147,21 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 	env := buildChildEnv(os.Environ(), MCPConfig{}, false, a.extraEnv)
 
 	rpc, err := startStdioRPCClient(stdioRPCConfig{
-		Command:        resolvedCmd,
-		Args:           append([]string(nil), a.args...),
-		Dir:            req.WorkspaceDir,
-		Env:            env,
-		Redactor:       redactor,
-		ShutdownGrace:  a.shutdownGrace,
-		AllowOmitted:   false, // ACP requires strict "jsonrpc": "2.0"
-		OnNotification: handle.handleNotification,
-		OnRequest:      handle.handleServerRequest,
-		OnExit:         handle.handleProcessExit,
+		Command:          resolvedCmd,
+		Args:             append([]string(nil), a.args...),
+		Dir:              req.WorkspaceDir,
+		Env:              env,
+		Redactor:         redactor,
+		ShutdownGrace:    a.shutdownGrace,
+		AllowOmitted:     false, // ACP requires strict "jsonrpc": "2.0"
+		OnNotification:   handle.handleNotification,
+		OnRequestPrepare: handle.prepareServerRequest,
+		OnRequest:        handle.handleServerRequest,
+		OnExit:           handle.handleProcessExit,
 	})
 	if err != nil {
 		sessionCancel()
-		return nil, fmt.Errorf("launch acp agent: %w", err)
+		return nil, errors.New("failed to launch acp agent")
 	}
 	handle.rpc = rpc
 
@@ -188,7 +189,7 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 	if err := rpc.Call(initCtx, "initialize", initParams, &initResp); err != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
-		return nil, fmt.Errorf("acp initialize: %s", redactor.scrubString(err.Error()))
+		return nil, errors.New("acp initialize handshake failed")
 	}
 	if initResp.ProtocolVersion != acpProtocolVersion {
 		sessionCancel()
@@ -199,12 +200,10 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 	// 2. session/new (mcpServers is ALWAYS a JSON array, never null)
 	mcpServers := make([]acpMCPServerStdio, 0, 1)
 	if req.MCPConfig.Configured() {
-		mcpArgs := make([]string, len(req.MCPConfig.Args))
-		copy(mcpArgs, req.MCPConfig.Args)
 		mcpServers = append(mcpServers, acpMCPServerStdio{
 			Name:    "controlhub",
 			Command: req.MCPConfig.Command,
-			Args:    mcpArgs,
+			Args:    effectiveMCPArgs(req.MCPConfig),
 			Env:     acpMCPEnv(req.MCPConfig),
 		})
 	}
@@ -218,7 +217,7 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 	if err := rpc.Call(initCtx, "session/new", newSessParams, &sessResp); err != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
-		return nil, fmt.Errorf("acp session/new: %s", redactor.scrubString(err.Error()))
+		return nil, errors.New("acp session/new failed")
 	}
 	if strings.TrimSpace(sessResp.SessionID) == "" {
 		sessionCancel()
@@ -249,6 +248,12 @@ func acpMCPEnv(cfg MCPConfig) []acpEnvVar {
 
 const maxACPTrackedTools = 256
 
+type acpTurnSnapshot struct {
+	turnID  string
+	turnGen uint64
+	active  bool
+}
+
 type acpSessionHandle struct {
 	rpc                   *stdioRPCClient
 	redactor              secretRedactor
@@ -267,6 +272,7 @@ type acpSessionHandle struct {
 	userClosed         bool
 	acpSessionID       string
 	turnCount          int
+	turnGen            uint64
 	activeTurnID       string
 	turnCanceled       bool
 	nextApprovalKey    uint64
@@ -274,6 +280,23 @@ type acpSessionHandle struct {
 	toolNames          map[string]string
 	onTransportGone    func()
 	transportGoneFired bool
+}
+
+// prepareServerRequest runs synchronously inside the stdout reader goroutine
+// BEFORE the request handler goroutine is spawned, binding permission requests
+// strictly to the turn that was active when the request arrived on the wire.
+func (h *acpSessionHandle) prepareServerRequest(method string) any {
+	if method != "session/request_permission" {
+		return nil
+	}
+	h.mu.Lock()
+	snap := acpTurnSnapshot{
+		turnID:  h.activeTurnID,
+		turnGen: h.turnGen,
+		active:  !h.closed && !h.turnCanceled && h.activeTurnID != "",
+	}
+	h.mu.Unlock()
+	return snap
 }
 
 // OnTransportClosed registers a callback fired once when the child exits
@@ -343,9 +366,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	})
 	if err != nil {
 		h.mu.Unlock()
-		return "", fmt.Errorf("acp session/prompt: %s", h.redactor.scrubString(err.Error()))
+		return "", errors.New("acp session/prompt failed")
 	}
 
+	h.turnGen++
 	h.activeTurnID = turnID
 	h.turnCanceled = false
 	h.toolNames = make(map[string]string)
@@ -378,28 +402,34 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			return
 		}
 
+		invalidPromptResp := false
 		if callErr == nil {
 			if len(bytes.TrimSpace(raw)) == 0 {
-				callErr = errors.New("acp PromptResponse is empty")
+				invalidPromptResp = true
+				callErr = errors.New("acp prompt response missing stopReason")
 			} else if err := json.Unmarshal(raw, &resp); err != nil {
-				callErr = errors.New("invalid acp PromptResponse")
+				invalidPromptResp = true
+				callErr = errors.New("acp prompt response malformed")
 			} else if strings.TrimSpace(resp.StopReason) == "" {
-				callErr = errors.New("acp PromptResponse is missing stopReason")
+				invalidPromptResp = true
+				callErr = errors.New("acp prompt response missing stopReason")
 			}
 		}
 
 		if callErr != nil {
+			// Fixed safe browser-facing messages only; never echo raw child RPC text.
 			code := "acp_prompt_failed"
 			msg := "acp agent turn failed"
 			var rErr *rpcError
 			if errors.As(callErr, &rErr) {
 				code = fmt.Sprintf("rpc_%d", rErr.Code)
-				msg = h.redactor.scrubString(rErr.Message)
+				msg = "acp agent returned an error"
 			} else if errors.Is(callErr, errTransportClosed) {
 				code = "process_exited"
 				msg = "acp agent subprocess exited unexpectedly"
-			} else {
-				msg = h.redactor.scrubString(callErr.Error())
+			} else if invalidPromptResp {
+				code = "invalid_prompt_response"
+				msg = "acp agent returned an invalid prompt response (missing stopReason)"
 			}
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
@@ -449,7 +479,20 @@ func (h *acpSessionHandle) awaitCallResult(resCh <-chan rpcCallResult, out *json
 	}
 }
 
-func (h *acpSessionHandle) CancelTurn(_ context.Context, turnID string) error {
+func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sendCtx := ctx
+	var cancelSend context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		sendCtx, cancelSend = context.WithTimeout(ctx, 5*time.Second)
+		defer cancelSend()
+	}
+
+	// Hold h.mu while validating the active turn AND enqueueing session/cancel so
+	// a successor StartTurn can never interleave session/prompt ahead of cancel.
+	// Close() cancels h.sessionCtx before locking h.mu, avoiding AB-BA deadlock.
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -462,17 +505,24 @@ func (h *acpSessionHandle) CancelTurn(_ context.Context, turnID string) error {
 	}
 	h.turnCanceled = true
 	acpSessID := h.acpSessionID
-	h.mu.Unlock()
+	cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
+	for k, fn := range h.approvalCancels {
+		delete(h.approvalCancels, k)
+		cancels = append(cancels, fn)
+	}
+	for _, fn := range cancels {
+		fn()
+	}
 
-	// Cancel pending permissions first so every session/request_permission
-	// replies { outcome: { outcome: "cancelled" } } per ACP v1.
-	h.cancelPendingApprovals()
-
+	var notifyErr error
 	if acpSessID != "" {
 		// ACP v1 session/cancel is a JSON-RPC notification (no id).
-		if err := h.rpc.Notify("session/cancel", map[string]any{"sessionId": acpSessID}); err != nil {
-			return fmt.Errorf("acp session/cancel: %s", h.redactor.scrubString(err.Error()))
-		}
+		notifyErr = h.rpc.NotifyContext(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
+	}
+	h.mu.Unlock()
+
+	if notifyErr != nil {
+		return errors.New("acp session/cancel failed")
 	}
 	return nil
 }
@@ -514,10 +564,10 @@ func (h *acpSessionHandle) currentTurnID() string {
 	return h.activeTurnID
 }
 
-func (h *acpSessionHandle) registerApprovalCancel(parent context.Context) (context.Context, func(), bool) {
+func (h *acpSessionHandle) registerApprovalCancel(parent context.Context, wantTurnID string, wantGen uint64) (context.Context, func(), bool) {
 	apprCtx, cancel := context.WithCancel(parent)
 	h.mu.Lock()
-	if h.closed || h.turnCanceled || h.activeTurnID == "" {
+	if h.closed || h.turnCanceled || h.activeTurnID == "" || h.activeTurnID != wantTurnID || h.turnGen != wantGen {
 		h.mu.Unlock()
 		cancel()
 		return apprCtx, func() {}, false
@@ -569,45 +619,65 @@ func (h *acpSessionHandle) handleProcessExit(_ error) {
 	}
 }
 
-type acpContentBlock struct {
-	Type    string          `json:"type"`
-	Text    string          `json:"text"`
-	Content json.RawMessage `json:"content"`
+type acpTextContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
 }
 
-// extractACPContentText decodes ACP v1 ContentBlock and ToolCallContent shapes.
-func extractACPContentText(raw json.RawMessage) string {
+type acpToolCallContentItem struct {
+	Type    string              `json:"type"`
+	Text    string              `json:"text"`
+	Content acpTextContentBlock `json:"content"`
+}
+
+// decodeACPTextContentBlock strictly decodes an ACP v1 TextContent block
+// ({ "type": "text", "text": "..." }) without recursive wrapper guessing.
+func decodeACPTextContentBlock(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var block acpTextContentBlock
+	if err := json.Unmarshal(trimmed, &block); err != nil {
+		return ""
+	}
+	if block.Type != "text" {
+		return ""
+	}
+	return block.Text
+}
+
+// decodeACPToolCallContent decodes ACP v1 ToolCallContent[] items
+// ({ "type": "content", "content": { "type": "text", "text": "..." } }).
+func decodeACPToolCallContent(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return ""
 	}
-	switch trimmed[0] {
-	case '{':
-		var block acpContentBlock
-		if err := json.Unmarshal(trimmed, &block); err != nil {
-			return ""
-		}
-		switch block.Type {
-		case "text":
-			return block.Text
-		case "content":
-			return extractACPContentText(block.Content)
-		}
+	if trimmed[0] == '{' {
+		return decodeACPTextContentBlock(trimmed)
+	}
+	if trimmed[0] != '[' {
 		return ""
-	case '[':
-		var blocks []json.RawMessage
-		if err := json.Unmarshal(trimmed, &blocks); err != nil {
-			return ""
-		}
-		var parts []string
-		for _, item := range blocks {
-			if t := extractACPContentText(item); t != "" {
-				parts = append(parts, t)
+	}
+	var items []acpToolCallContentItem
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return ""
+	}
+	var parts []string
+	for _, item := range items {
+		switch item.Type {
+		case "content":
+			if item.Content.Type == "text" && item.Content.Text != "" {
+				parts = append(parts, item.Content.Text)
+			}
+		case "text":
+			if item.Text != "" {
+				parts = append(parts, item.Text)
 			}
 		}
-		return strings.Join(parts, "")
 	}
-	return ""
+	return strings.Join(parts, "")
 }
 
 func (h *acpSessionHandle) handleNotification(method string, params json.RawMessage) {
@@ -676,7 +746,7 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 
 	switch upd.SessionUpdate {
 	case "agent_message_chunk":
-		text := extractACPContentText(upd.Content)
+		text := decodeACPTextContentBlock(upd.Content)
 		if text == "" {
 			return
 		}
@@ -690,7 +760,7 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 		})
 
 	case "agent_thought_chunk":
-		text := extractACPContentText(upd.Content)
+		text := decodeACPTextContentBlock(upd.Content)
 		if text == "" {
 			return
 		}
@@ -710,7 +780,8 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 				parts = append(parts, text)
 			}
 		}
-		plan := h.redactor.scrubString(truncateText(strings.Join(parts, "; "), 400))
+		// Always redact BEFORE truncating so secrets are never sliced into unredacted prefixes.
+		plan := truncateText(h.redactor.scrubString(strings.Join(parts, "; ")), 400)
 		if plan == "" {
 			return
 		}
@@ -726,7 +797,8 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	case "tool_call", "tool_call_update":
 		status := strings.ToLower(strings.TrimSpace(upd.Status))
 		title := h.redactor.scrubString(strings.TrimSpace(upd.Title))
-		summary := h.redactor.scrubString(truncateText(extractACPContentText(upd.Content), 240))
+		// Always redact BEFORE truncating.
+		summary := truncateText(h.redactor.scrubString(decodeACPToolCallContent(upd.Content)), 240)
 		name := resolveToolName()
 
 		if upd.SessionUpdate == "tool_call" {
@@ -828,6 +900,12 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		return acpCancelledPermissionOutcome(), nil
 	}
 
+	// Verify the turn snapshot captured synchronously inside the stdout reader.
+	snap, hasSnap := rpcRequestMeta(ctx).(acpTurnSnapshot)
+	if !hasSnap || !snap.active {
+		return acpCancelledPermissionOutcome(), nil
+	}
+
 	// Fail closed on a permission request for a different ACP session; never
 	// surface a mismatched prompt to the operator.
 	h.mu.Lock()
@@ -843,32 +921,51 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	}
 	detail := h.redactor.scrubString(strings.TrimSpace(req.ToolCall.Kind))
 
-	options := make([]ApprovalOption, len(req.Options))
+	// Validate every offered option BEFORE publishing approval.requested.
+	// Require non-empty raw optionId and a recognized ACP v1 permission kind;
+	// if zero valid selectable options remain, fail closed immediately.
+	options := make([]ApprovalOption, 0, len(req.Options))
 	rawByPublic := make(map[string]string, len(req.Options))
-	for i, opt := range req.Options {
-		publicID := fmt.Sprintf("opt-%d", i+1)
-		options[i] = ApprovalOption{
+	for _, opt := range req.Options {
+		rawOptID := strings.TrimSpace(opt.OptionID)
+		if rawOptID == "" || !isValidACPPermissionKind(opt.Kind) {
+			continue
+		}
+		publicID := fmt.Sprintf("opt-%d", len(options)+1)
+		options = append(options, ApprovalOption{
 			OptionID: publicID,
 			Name:     h.redactor.scrubString(opt.Name),
 			Kind:     opt.Kind,
-		}
-		rawByPublic[publicID] = opt.OptionID
+		})
+		rawByPublic[publicID] = rawOptID
+	}
+	if len(options) == 0 {
+		return acpCancelledPermissionOutcome(), nil
 	}
 
-	apprCtx, cleanup, ok := h.registerApprovalCancel(ctx)
+	apprCtx, cleanup, ok := h.registerApprovalCancel(ctx, snap.turnID, snap.turnGen)
 	if !ok {
 		return acpCancelledPermissionOutcome(), nil
 	}
 	defer cleanup()
 
 	dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
-		TurnID:  h.currentTurnID(),
+		TurnID:  snap.turnID,
 		Kind:    ApprovalKindPermission,
 		Title:   title,
 		Detail:  detail,
 		Options: options,
 	})
 	return mapACPPermissionOutcome(options, rawByPublic, dec, err), nil
+}
+
+func isValidACPPermissionKind(kind string) bool {
+	switch kind {
+	case "allow_once", "allow_always", "reject_once", "reject_always":
+		return true
+	default:
+		return false
+	}
 }
 
 func acpCancelledPermissionOutcome() map[string]any {

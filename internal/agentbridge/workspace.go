@@ -115,8 +115,8 @@ func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral b
 	if !ok {
 		return "", false, fmt.Errorf("%w: unknown workspaceId %q", ErrBadRequest, workspaceID)
 	}
-	// Re-resolve both the configured path and canonical startup path to defeat
-	// symlink-swap TOCTOU between daemon startup and session creation.
+	// Re-resolve the configured path and canonical startup path against the
+	// immutable startup canonical directory to defeat symlink-swap TOCTOU.
 	reResolvedRaw, err := filepath.EvalSymlinks(entry.rawAbs)
 	if err != nil {
 		return "", false, fmt.Errorf("%w: workspace %q is no longer accessible", ErrBadRequest, workspaceID)
@@ -128,8 +128,8 @@ func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral b
 	if filepath.Clean(reResolvedRaw) != entry.dir || filepath.Clean(reResolvedDir) != entry.dir {
 		return "", false, fmt.Errorf("%w: workspace %q symlink target changed after bridge startup", ErrBadRequest, workspaceID)
 	}
-	info, err := os.Stat(entry.dir)
-	if err != nil || !info.IsDir() {
+	linfo, err := os.Lstat(entry.dir)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
 		return "", false, fmt.Errorf("%w: workspace %q is no longer a directory", ErrBadRequest, workspaceID)
 	}
 	return entry.dir, false, nil

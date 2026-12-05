@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -76,14 +77,17 @@ func NewServer(cfg Config) (*Server, error) {
 		EventBufferSize:    cfg.EventBufferSize,
 		ApprovalTimeout:    cfg.ApprovalTimeout,
 		Now:                cfg.Now,
+		isAuthValid:        auth.IsValid,
 	})
 	if err != nil {
 		return nil, err
 	}
 	// Auth lifetime owns the agent sessions it created: expiry, revocation, and
-	// shutdown all funnel through one invalidation hook.
+	// shutdown all funnel through one invalidation hook with a bounded join ctx.
 	auth.onInvalidate = func(authID, reason string) {
-		sessions.CloseByAuthSession(context.Background(), authID, reason)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sessions.CloseByAuthSession(closeCtx, authID, reason)
 	}
 
 	keepalive := cfg.KeepaliveInterval
@@ -289,7 +293,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PairingCode string `json:"pairingCode"`
 	}
-	if status, code, msg := decodeStrictJSONObject(w, r, MaxPairBodyBytes, &req); status != 0 {
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxPairBodyBytes, &req, "pairingCode"); status != 0 {
 		s.writeError(w, status, code, msg)
 		return
 	}
@@ -340,7 +344,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, aut
 		Action      Action          `json:"action"`
 		Context     json.RawMessage `json:"context"`
 	}
-	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req); status != 0 {
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req, "adapter", "workspaceId", "action", "context"); status != 0 {
 		s.writeError(w, status, code, msg)
 		return
 	}
@@ -383,7 +387,7 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request, authSes
 		Prompt  string          `json:"prompt"`
 		Context json.RawMessage `json:"context"`
 	}
-	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req); status != 0 {
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req, "prompt", "context"); status != 0 {
 		s.writeError(w, status, code, msg)
 		return
 	}
@@ -412,7 +416,12 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request, authSes
 func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, authSessionID string) {
 	sessionID := r.PathValue("sessionId")
 
-	rawAfter := r.URL.Query()["afterSeq"]
+	queryVals, qErr := url.ParseQuery(r.URL.RawQuery)
+	if qErr != nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "malformed query string")
+		return
+	}
+	rawAfter := queryVals["afterSeq"]
 	if len(rawAfter) > 1 {
 		s.writeError(w, http.StatusBadRequest, "bad_request", "afterSeq must be specified at most once")
 		return
@@ -447,29 +456,40 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 		defer hub.Unsubscribe(sub)
 	}
 
+	writeWithDeadline := func(fn func() error) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		err := fn()
+		if err == nil {
+			flusher.Flush()
+		}
+		// Always clear write deadline after flushing so idle TLS/HTTP2 streams
+		// never trip the previous write's deadline before the next keepalive.
+		_ = rc.SetWriteDeadline(time.Time{})
+		return err
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	revoked := func() bool { return r.Context().Err() != nil }
 	lastSeq := afterSeq
 	for _, ev := range replay {
-		if revoked() {
+		if revoked() || (!closed && hub.IsClosed()) {
 			return
 		}
 		if ev.Seq <= lastSeq {
 			continue
 		}
-		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		if err := writeSSEEvent(w, ev); err != nil {
+		if err := writeWithDeadline(func() error { return writeSSEEvent(w, ev) }); err != nil {
 			return
 		}
 		lastSeq = ev.Seq
 	}
-	flusher.Flush()
 
 	if closed || sub == nil {
 		return
@@ -486,24 +506,28 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 			if !open || revoked() {
 				return
 			}
+			hub.AckRead(sub, ev)
+			// Stop draining non-terminal backlog immediately once session is closed.
+			if hub.IsClosed() && ev.Type != EventTurnFailed && ev.Type != EventSessionClosed {
+				continue
+			}
 			if ev.Seq <= lastSeq {
 				continue
 			}
-			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			if err := writeSSEEvent(w, ev); err != nil {
+			if err := writeWithDeadline(func() error { return writeSSEEvent(w, ev) }); err != nil {
 				return
 			}
-			flusher.Flush()
 			lastSeq = ev.Seq
 		case <-ticker.C:
-			if revoked() {
+			if revoked() || hub.IsClosed() {
 				return
 			}
-			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+			if err := writeWithDeadline(func() error {
+				_, err := io.WriteString(w, ": keepalive\n\n")
+				return err
+			}); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }
@@ -530,7 +554,7 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request, a
 		Decision ApprovalDecisionKind `json:"decision"`
 		OptionID string               `json:"optionId"`
 	}
-	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req); status != 0 {
+	if status, code, msg := decodeStrictJSONObject(w, r, MaxSessionBodyBytes, &req, "decision", "optionId"); status != 0 {
 		s.writeError(w, status, code, msg)
 		return
 	}
@@ -611,7 +635,7 @@ func (s *Server) writeError(w http.ResponseWriter, status int, code, msg string)
 	})
 }
 
-func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int64, target any) (int, string, string) {
+func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int64, target any, allowedTopKeys ...string) (int, string, string) {
 	if r.Body == nil {
 		return http.StatusBadRequest, "bad_request", "request body is required"
 	}
@@ -619,13 +643,6 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int
 	if err != nil || mediaType != "application/json" {
 		return http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"
 	}
-	rc := http.NewResponseController(w)
-	if err := rc.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		return http.StatusInternalServerError, "internal_error", "failed to arm request body read deadline"
-	}
-	defer func() {
-		_ = rc.SetReadDeadline(time.Time{})
-	}()
 
 	limited := http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, err := io.ReadAll(limited)
@@ -644,6 +661,11 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int
 	if err := rejectDuplicateJSONKeys(trimmed); err != nil {
 		return http.StatusBadRequest, "bad_request", err.Error()
 	}
+	if len(allowedTopKeys) > 0 {
+		if err := requireExactTopLevelJSONKeys(trimmed, allowedTopKeys); err != nil {
+			return http.StatusBadRequest, "bad_request", err.Error()
+		}
+	}
 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
@@ -655,6 +677,42 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int
 		return http.StatusBadRequest, "bad_request", "request body must contain a single JSON object"
 	}
 	return 0, "", ""
+}
+
+// requireExactTopLevelJSONKeys rejects unknown or case-variant top-level JSON
+// field names (Go's encoding/json matches struct tags case-insensitively).
+func requireExactTopLevelJSONKeys(raw []byte, allowed []string) error {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, k := range allowed {
+		allowedSet[k] = struct{}{}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("invalid JSON body")
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return errors.New("request body must be a JSON object")
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return errors.New("invalid JSON body")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("invalid JSON body")
+		}
+		if _, ok := allowedSet[key]; !ok {
+			return fmt.Errorf("unknown or incorrectly cased JSON field %q", key)
+		}
+		var discard json.RawMessage
+		if err := dec.Decode(&discard); err != nil {
+			return errors.New("invalid JSON body")
+		}
+	}
+	return nil
 }
 
 // rejectDuplicateJSONKeys fails closed on exact, case-folded, or Unicode-folded
