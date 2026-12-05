@@ -307,8 +307,10 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		} else {
 			m.inFlightByAuth[params.AuthSessionID] = n - 1
 		}
+		pool := m.takeEphemeralPoolIfDrainedLocked()
 		m.inFlightCond.Broadcast()
 		m.mu.Unlock()
+		m.cleanupEphemeralPool(pool)
 	}()
 
 	releaseSlot := func() {
@@ -686,6 +688,15 @@ func (m *SessionManager) ensureEphemeralPool() (string, *os.Root, error) {
 	return cleanDir, poolRoot, nil
 }
 
+func (m *SessionManager) takeEphemeralPoolIfDrainedLocked() *ephemeralWorkspacePool {
+	if !m.closed || m.inFlightTotal != 0 || m.closingTotal != 0 || len(m.sessions) != 0 || m.ephemeralPool == nil {
+		return nil
+	}
+	pool := m.ephemeralPool
+	m.ephemeralPool = nil
+	return pool
+}
+
 func (m *SessionManager) cleanupEphemeralPool(pool *ephemeralWorkspacePool) {
 	if pool == nil {
 		return
@@ -728,7 +739,7 @@ func (m *SessionManager) cleanupEphemeralPool(pool *ephemeralWorkspacePool) {
 		m.recordWorkspaceCleanupError(errors.New("ephemeral workspace pool identity changed before removal: refusing to unlink replacement"))
 		return
 	}
-	if rmErr := pool.parentRoot.Remove(pool.baseName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+	if rmErr := pool.parentRoot.Remove(pool.baseName); rmErr != nil {
 		m.recordWorkspaceCleanupError(rmErr)
 	}
 	closeAll()
@@ -815,7 +826,7 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 		// Close child dirFD and workspace root BEFORE removing baseName
 		// (required on Windows where open handles block directory removal).
 		closeChildHandles()
-		if err := ws.parentRoot.Remove(ws.baseName); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := ws.parentRoot.Remove(ws.baseName); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1395,11 +1406,7 @@ func (m *SessionManager) CloseAll(ctx context.Context, reason string) {
 		if len(targets) == 0 {
 			if (m.inFlightTotal == 0 && m.closingTotal == 0) || ctx.Err() != nil {
 				m.clearAllClosedReplaysLocked()
-				var pool *ephemeralWorkspacePool
-				if m.inFlightTotal == 0 && m.closingTotal == 0 {
-					pool = m.ephemeralPool
-					m.ephemeralPool = nil
-				}
+				pool := m.takeEphemeralPoolIfDrainedLocked()
 				m.mu.Unlock()
 				m.cleanupEphemeralPool(pool)
 				return
@@ -1588,6 +1595,7 @@ func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSe
 		} else {
 			m.closingByAuth[sess.ownerAuthSessionID] = n - 1
 		}
+		pool := m.takeEphemeralPoolIfDrainedLocked()
 		m.inFlightCond.Broadcast()
 		sess.emitInternal(BridgeEvent{
 			Timestamp: m.now().UTC(),
@@ -1597,6 +1605,7 @@ func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSe
 		})
 		sess.hub.Close()
 		m.mu.Unlock()
+		m.cleanupEphemeralPool(pool)
 	}()
 
 	if sess.handle != nil {

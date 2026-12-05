@@ -981,7 +981,7 @@ func TestStdioRPCRound19Hardening(t *testing.T) {
 			go func() {
 				defer close(enqDone)
 				<-start
-				enqErr = rpc.EnqueueReserved(res, []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`+"\n"))
+				enqErr = rpc.EnqueueReserved(context.Background(), res, []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`+"\n"))
 			}()
 			teardownDone := make(chan struct{})
 			go func() {
@@ -1034,7 +1034,7 @@ func TestStdioRPCRound19Hardening(t *testing.T) {
 				t.Fatalf("iter %d ReserveSend2: %v", iter, err)
 			}
 			rpc2.teardown(context.Background(), false, errTransportClosed)
-			if err := rpc2.EnqueueReserved(res2, []byte(`{"jsonrpc":"2.0","id":2,"result":{}}`+"\n")); err == nil {
+			if err := rpc2.EnqueueReserved(context.Background(), res2, []byte(`{"jsonrpc":"2.0","id":2,"result":{}}`+"\n")); err == nil {
 				clientCancel()
 				clientCancel2()
 				t.Fatalf("iter %d: EnqueueReserved returned nil AFTER teardown closed transport", iter)

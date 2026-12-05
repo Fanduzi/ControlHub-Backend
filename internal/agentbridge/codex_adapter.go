@@ -630,6 +630,7 @@ type codexSessionHandle struct {
 	outboundSemOnce sync.Once
 	outboundSem     chan struct{}
 	synthRecvSeq    atomic.Uint64
+	emitter         orderedEventEmitter
 
 	mu                      sync.Mutex
 	closed                  bool
@@ -771,17 +772,55 @@ func (h *codexSessionHandle) finishTerminalEmit(emitDone chan struct{}) {
 	close(emitDone)
 }
 
+func (h *codexSessionHandle) emitAsync(ev BridgeEvent) {
+	h.emitter.Enqueue(func() {
+		h.callbacks.Emit(ev)
+	})
+}
+
+func (h *codexSessionHandle) waitPriorEmits(ctx context.Context) bool {
+	ch := h.emitter.LastDone()
+	if ch == nil {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// dispatchOrderedTerminalEmitLocked enqueues fn onto the handle's single FIFO
+// event emitter while holding h.mu and tracks its completion channel in BOTH
+// h.terminalEmitDone and h.lastTerminalEmitDone so every streaming and terminal
+// event executes strictly in FIFO order off readLoop and exit/retirement waits
+// for all queued emits before firing OnTransportClosed. Caller MUST hold h.mu.
+func (h *codexSessionHandle) dispatchOrderedTerminalEmitLocked(fn func()) chan struct{} {
+	emitDone := make(chan struct{})
+	h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+	h.lastTerminalEmitDone = emitDone
+	h.emitter.Enqueue(func() {
+		defer h.finishTerminalEmit(emitDone)
+		if fn != nil {
+			fn()
+		}
+	})
+	return emitDone
+}
+
 func (h *codexSessionHandle) waitTerminalEmits() {
 	for {
 		h.mu.Lock()
 		if len(h.terminalEmitDone) == 0 {
 			h.mu.Unlock()
-			return
+			break
 		}
 		ch := h.terminalEmitDone[0]
 		h.mu.Unlock()
 		<-ch
 	}
+	h.emitter.WaitDrained()
 }
 
 func codexExitCodeAndMsg(err error) (code, msg string) {
@@ -1164,7 +1203,7 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 	if len(buffered) > 0 {
 		for {
 			h.mu.Lock()
-			if h.closed || h.retiring || len(st.postBindQueue) == 0 {
+			if h.closed || h.retiring {
 				st.flushing = false
 				st.postBindQueue = nil
 				st.postBindBytes = 0
@@ -1172,6 +1211,23 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 					h.activeStart = nil
 				}
 				st.closeStartDone()
+				h.mu.Unlock()
+				break
+			}
+			if len(st.postBindQueue) == 0 {
+				st.flushing = false
+				st.postBindQueue = nil
+				st.postBindBytes = 0
+				if h.activeStart == st {
+					h.activeStart = nil
+				}
+				// Close st.startDoneCh via the single FIFO emitter without blocking
+				// StartTurn so buffered turn.started/tool.started strictly precede
+				// waiting approvals while synchronous StartTurn inside a prior turn's
+				// terminal Emit callback can never self-deadlock on h.emitter.
+				h.emitter.Enqueue(func() {
+					st.closeStartDone()
+				})
 				h.mu.Unlock()
 				break
 			}
@@ -1197,20 +1253,22 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 				if h.activeStart == st {
 					h.activeStart = nil
 				}
-				st.closeStartDone()
-				var emitDone chan struct{}
-				if shouldEmit && st.releaseWorkerWG != nil {
-					emitDone = make(chan struct{})
-					h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+				if shouldEmit {
+					methodCopy := item.method
+					paramsCopy := append(json.RawMessage(nil), item.params...)
+					h.dispatchOrderedTerminalEmitLocked(func() {
+						defer st.closeStartDone()
+						h.emitValidatedTerminalNotification(methodCopy, paramsCopy, emitTurnID)
+					})
+				} else {
+					h.emitter.Enqueue(func() {
+						st.closeStartDone()
+					})
 				}
 				h.mu.Unlock()
 				if st.releaseWorkerWG != nil {
 					st.releaseWorkerWG()
 				}
-				if shouldEmit {
-					h.emitValidatedTerminalNotification(item.method, item.params, emitTurnID)
-				}
-				h.finishTerminalEmit(emitDone)
 				break
 			}
 			if termKind == codexTerminalMalformed {
@@ -1259,19 +1317,7 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 	}
 	var emitDone chan struct{}
 	if shouldEmit {
-		emitDone = make(chan struct{})
-		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
-	}
-	h.mu.Unlock()
-
-	for _, fn := range cancels {
-		fn()
-	}
-	if releaseWG != nil {
-		releaseWG()
-	}
-	go func() {
-		if shouldEmit {
+		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    emitTurnID,
@@ -1286,8 +1332,23 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 					Message: "codex returned an invalid turn completion notification",
 				}),
 			})
+		})
+	} else {
+		emitDone = h.lastTerminalEmitDone
+	}
+	h.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	if releaseWG != nil {
+		releaseWG()
+	}
+	go func() {
+		if emitDone != nil {
+			<-emitDone
 		}
-		h.finishTerminalEmit(emitDone)
+		h.waitTerminalEmits()
 		if rpc != nil {
 			_ = rpc.Close(context.Background())
 		}
@@ -1312,8 +1373,9 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 	if emitTurnID == "" && st != nil {
 		emitTurnID = st.publicTurnID
 	}
+	shouldEmit := !wasClosed && emitTurnID != ""
 	if turnID != "" {
-		h.markTurnTerminalLocked(turnID)
+		shouldEmit = shouldEmit && h.markTurnTerminalLocked(turnID)
 	}
 	h.clearStartLocked(st)
 	cancels := h.takeApprovalCancelsLocked()
@@ -1322,22 +1384,9 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 	if st != nil {
 		releaseWG = st.releaseWorkerWG
 	}
-	shouldEmit := !wasClosed && emitTurnID != ""
 	var emitDone chan struct{}
 	if shouldEmit {
-		emitDone = make(chan struct{})
-		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
-	}
-	h.mu.Unlock()
-
-	for _, fn := range cancels {
-		fn()
-	}
-	if releaseWG != nil {
-		releaseWG()
-	}
-	go func() {
-		if shouldEmit {
+		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    emitTurnID,
@@ -1352,8 +1401,23 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 					Message: "codex notification buffer exceeded capacity",
 				}),
 			})
+		})
+	} else {
+		emitDone = h.lastTerminalEmitDone
+	}
+	h.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	if releaseWG != nil {
+		releaseWG()
+	}
+	go func() {
+		if emitDone != nil {
+			<-emitDone
 		}
-		h.finishTerminalEmit(emitDone)
+		h.waitTerminalEmits()
 		if rpc != nil {
 			_ = rpc.Close(context.Background())
 		}
@@ -1629,7 +1693,7 @@ func (h *codexSessionHandle) retireTransportIfTurnOwns(turnID string, expectedGe
 		h.activeStart == nil &&
 		h.activeTurnID == turnID &&
 		h.activeTurnGen == expectedGen &&
-		(expectedPublicTurnID == "" || h.activePublicTurnID == expectedPublicTurnID) &&
+		h.activePublicTurnID == expectedPublicTurnID &&
 		!h.isTurnTerminalLocked(turnID) {
 		h.retiring = true
 		pubID = h.activePublicTurnID
@@ -1828,7 +1892,7 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string, t
 		return errNoActiveTurn
 	}
 
-	rpcKey, resCh, startErr := rpc.startCallReserved(res, "turn/interrupt", params)
+	rpcKey, resCh, startErr := rpc.startCallReserved(callCtx, res, "turn/interrupt", params)
 	if startErr != nil {
 		preDispatchCancel := errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded)
 		retErr := errTurnInterruptAmbiguous
@@ -1894,12 +1958,34 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string, t
 	// Retain ownership in h.interrupts unconditionally after dispatch (both on
 	// success and on ambiguous/timeout outcomes) so concurrent cleanup or later
 	// cancel calls never dispatch a duplicate turn/interrupt for the same turn.
+	// Before returning errTurnInterruptAmbiguous, recheck whether the target turn
+	// already completed cleanly on stdout while turn/interrupt was timing out or
+	// failing; if so, wait for its scheduled terminal emit and return nil so
+	// SessionManager preserves turn.completed and does NOT retire a healthy session.
+	var waitEmit chan struct{}
 	h.mu.Lock()
-	is.err = retErr
-	is.ambiguous = ambiguous
+	if ambiguous && !h.closed && !h.retiring && (h.activeTurnID != turnID || h.activeTurnGen != targetGen) {
+		waitEmit = h.lastTerminalEmitDone
+		ambiguous = false
+		retErr = nil
+	}
+	if waitEmit == nil {
+		is.err = retErr
+		is.ambiguous = ambiguous
+		h.mu.Unlock()
+		close(is.done)
+		return retErr
+	}
+	h.mu.Unlock()
+
+	<-waitEmit
+
+	h.mu.Lock()
+	is.err = nil
+	is.ambiguous = false
 	h.mu.Unlock()
 	close(is.done)
-	return retErr
+	return nil
 }
 
 func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) error {
@@ -2648,9 +2734,24 @@ func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartStat
 	cancels := h.takeApprovalCancelsLocked()
 	rpc := h.rpc
 	var emitDone chan struct{}
-	if emitFailed && expectStart != nil && expectStart.releaseWorkerWG != nil {
-		emitDone = make(chan struct{})
-		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+	if emitFailed {
+		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
+			// Fixed safe browser-facing message; never expose raw child stderr.
+			h.callbacks.Emit(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    emitTurnID,
+				Type:      EventTurnFailed,
+				Payload: mustMarshalPayload(struct {
+					TurnID  string `json:"turnId"`
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				}{
+					TurnID:  emitTurnID,
+					Code:    code,
+					Message: msg,
+				}),
+			})
+		})
 	}
 	h.mu.Unlock()
 
@@ -2660,32 +2761,15 @@ func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartStat
 	if expectStart != nil && expectStart.releaseWorkerWG != nil {
 		expectStart.releaseWorkerWG()
 	}
-	if emitFailed {
-		// Fixed safe browser-facing message; never expose raw child stderr.
-		h.callbacks.Emit(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    emitTurnID,
-			Type:      EventTurnFailed,
-			Payload: mustMarshalPayload(struct {
-				TurnID  string `json:"turnId"`
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			}{
-				TurnID:  emitTurnID,
-				Code:    code,
-				Message: msg,
-			}),
-		})
+	if emitDone != nil {
+		<-emitDone
 	}
-	h.finishTerminalEmit(emitDone)
 	if code == "protocol_error" && rpc != nil {
 		rpc.failTransport(errMalformedRPCResponse)
 		go func() { _ = rpc.Close(context.Background()) }()
 	}
 	if !wasClosed {
-		if !emitFailed {
-			h.waitTerminalEmits()
-		}
+		h.waitTerminalEmits()
 		h.markTransportClosedReadyAndFire()
 	}
 }
@@ -2767,6 +2851,7 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 
 func (h *codexSessionHandle) handleNotification(method string, params json.RawMessage) {
 	h.handleNotificationWithSeq(h.synthRecvSeq.Add(1), method, params)
+	h.emitter.WaitDrained()
 }
 
 func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method string, params json.RawMessage) {
@@ -2901,7 +2986,7 @@ func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method st
 func (h *codexSessionHandle) dispatchNotification(method string, params json.RawMessage, runtimeTurnID, emitTurnID string, recvSeq uint64) {
 	switch method {
 	case "turn/started":
-		h.callbacks.Emit(BridgeEvent{
+		h.emitAsync(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventTurnStarted,
@@ -2932,7 +3017,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			}
 			h.mu.Unlock()
 		}
-		h.callbacks.Emit(BridgeEvent{
+		h.emitAsync(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventMessageDelta,
@@ -2948,7 +3033,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil || p.Delta == "" {
 			return
 		}
-		h.callbacks.Emit(BridgeEvent{
+		h.emitAsync(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventReasoningDelta,
@@ -3017,7 +3102,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if !isTool {
 			return
 		}
-		h.callbacks.Emit(BridgeEvent{
+		h.emitAsync(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolStarted,
@@ -3042,7 +3127,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return
 		}
-		h.callbacks.Emit(BridgeEvent{
+		h.emitAsync(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolProgress,
@@ -3083,7 +3168,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			delete(h.streamedMessageItems, digest)
 			h.mu.Unlock()
 			if !alreadyStreamed && p.Item.Text != "" {
-				h.callbacks.Emit(BridgeEvent{
+				h.emitAsync(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    emitTurnID,
 					Type:      EventMessageDelta,
@@ -3099,7 +3184,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			return
 		}
 		status, summary := h.codexToolCompletion(p.Item)
-		h.callbacks.Emit(BridgeEvent{
+		h.emitAsync(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolCompleted,
@@ -3129,27 +3214,19 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			h.mu.Unlock()
 			return
 		}
-		// Atomically mark terminal, clear active turn, and register terminalEmitDone
-		// under h.mu, then emit OFF readLoop so synchronous handle.Close() inside
-		// Emit(EventTurnCompleted/EventTurnFailed) never deadlocks on <-c.readDone!
+		// Atomically mark terminal, clear active turn, and dispatch on the
+		// handle's single FIFO event emitter under h.mu so readLoop never calls
+		// Emit synchronously and strict ordering is preserved across turns.
 		h.mu.Lock()
 		if !h.markTurnTerminalLocked(runtimeTurnID) {
 			h.mu.Unlock()
 			return
 		}
-		prevEmit := h.lastTerminalEmitDone
-		emitDone := make(chan struct{})
-		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
-		h.lastTerminalEmitDone = emitDone
-		h.mu.Unlock()
 		paramsCopy := append(json.RawMessage(nil), params...)
-		go func(prev, done chan struct{}, p json.RawMessage) {
-			if prev != nil {
-				<-prev
-			}
-			defer h.finishTerminalEmit(done)
-			h.emitValidatedTerminalNotification(method, p, emitTurnID)
-		}(prevEmit, emitDone, paramsCopy)
+		h.dispatchOrderedTerminalEmitLocked(func() {
+			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
+		})
+		h.mu.Unlock()
 
 	case "error":
 		willRetry, _, ok := parseCodexErrorNotification(params)
@@ -3161,19 +3238,11 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			h.mu.Unlock()
 			return
 		}
-		prevEmit := h.lastTerminalEmitDone
-		emitDone := make(chan struct{})
-		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
-		h.lastTerminalEmitDone = emitDone
-		h.mu.Unlock()
 		paramsCopy := append(json.RawMessage(nil), params...)
-		go func(prev, done chan struct{}, p json.RawMessage) {
-			if prev != nil {
-				<-prev
-			}
-			defer h.finishTerminalEmit(done)
-			h.emitValidatedTerminalNotification(method, p, emitTurnID)
-		}(prevEmit, emitDone, paramsCopy)
+		h.dispatchOrderedTerminalEmitLocked(func() {
+			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
+		})
+		h.mu.Unlock()
 	}
 }
 
@@ -3341,6 +3410,12 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			return map[string]any{"decision": "decline"}, nil
 		}
 		defer cleanup()
+		if !h.waitPriorEmits(apprCtx) {
+			if h.isTurnCanceled(reqTurnID) {
+				return map[string]any{"decision": "cancel"}, nil
+			}
+			return map[string]any{"decision": "decline"}, nil
+		}
 
 		dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
 			TurnID:  emitTurnID,
@@ -3406,6 +3481,12 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			return map[string]any{"decision": "decline"}, nil
 		}
 		defer cleanup()
+		if !h.waitPriorEmits(apprCtx) {
+			if h.isTurnCanceled(reqTurnID) {
+				return map[string]any{"decision": "cancel"}, nil
+			}
+			return map[string]any{"decision": "decline"}, nil
+		}
 
 		dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
 			TurnID: emitTurnID,
@@ -3432,7 +3513,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			_ = json.Unmarshal(params, &p)
 			if p.ItemID != "" {
 				if emitTurnID, _, _, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID); ok {
-					h.callbacks.Emit(BridgeEvent{
+					h.emitAsync(BridgeEvent{
 						SessionID: h.sessionID,
 						TurnID:    emitTurnID,
 						Type:      EventToolCompleted,
@@ -3485,8 +3566,8 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		if respond := rpcResponder(ctx); respond != nil {
 			_ = respond(replyCtx, outcome, nil)
 		}
-		shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
-		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose)
+		emitDone, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+		h.finishReplyEnqueueFailureRetirement(emitDone, notifyGone, cancels, rpcToClose)
 		return outcome
 	}
 
@@ -3549,9 +3630,9 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		res, resErr := replyHandle.Reserve(replyCtx)
 		if resErr != nil {
 			outcome = map[string]any{"decision": "cancel"}
-			shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+			emitDone, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
 			h.releaseOutbound()
-			h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose)
+			h.finishReplyEnqueueFailureRetirement(emitDone, notifyGone, cancels, rpcToClose)
 			return outcome
 		}
 		// Step 2: Revalidate turn & exact proposal revision AND enqueue the
@@ -3573,9 +3654,9 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		// Fence retirement (h.retiring/h.closed) and fail transport synchronously
 		// BEFORE releasing h.outboundSem so a second waiting approval handler can
 		// never acquire outboundSem and enqueue "accept".
-		shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+		emitDone, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
 		h.releaseOutbound()
-		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose)
+		h.finishReplyEnqueueFailureRetirement(emitDone, notifyGone, cancels, rpcToClose)
 		return outcome
 	}
 	h.releaseOutbound()
@@ -3585,9 +3666,10 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 // beginReplyEnqueueFailureRetirement synchronously marks the Codex session
 // retiring/closed, captures the currently active turn (including a successor
 // turn in activeStart awaiting its runtime ID) so it receives turn.failed,
+// enqueues EventTurnFailed onto the handle's single FIFO emitter under h.mu,
 // and fails the transport closed. OnTransportClosed is armed ONLY after
 // EventTurnFailed emission completes inside finishReplyEnqueueFailureRetirement.
-func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, emitTurnID string) (bool, string, bool, []context.CancelFunc, *stdioRPCClient) {
+func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, emitTurnID string) (chan struct{}, bool, []context.CancelFunc, *stdioRPCClient) {
 	h.mu.Lock()
 	wasClosed := h.closed
 	h.retiring = true
@@ -3615,38 +3697,45 @@ func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, e
 	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
 	rpcToClose := h.rpc
-	h.mu.Unlock()
-
-	if rpcToClose != nil {
-		rpcToClose.failTransport(errTransportClosed)
-	}
-	return shouldEmit, targetEmit, !wasClosed, cancels, rpcToClose
-}
-
-// finishReplyEnqueueFailureRetirement cancels pending approvals, emits
-// turn.failed when applicable, closes the child process, and ONLY THEN marks
-// transportClosedReady and invokes OnTransportClosed asynchronously so the
-// server-request goroutine can return and unblock stdioRPCClient.reqWG.
-func (h *codexSessionHandle) finishReplyEnqueueFailureRetirement(shouldEmit bool, emitTurnID string, notifyGone bool, cancels []context.CancelFunc, rpcToClose *stdioRPCClient) {
-	for _, fn := range cancels {
-		fn()
-	}
-	go func() {
-		if shouldEmit {
+	var emitDone chan struct{}
+	if shouldEmit {
+		finalEmitTurnID := targetEmit
+		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
-				TurnID:    emitTurnID,
+				TurnID:    finalEmitTurnID,
 				Type:      EventTurnFailed,
 				Payload: mustMarshalPayload(struct {
 					TurnID  string `json:"turnId"`
 					Code    string `json:"code"`
 					Message string `json:"message"`
 				}{
-					TurnID:  emitTurnID,
+					TurnID:  finalEmitTurnID,
 					Code:    "approval_reply_failed",
 					Message: "agent approval reply failed to send",
 				}),
 			})
+		})
+	}
+	h.mu.Unlock()
+
+	if rpcToClose != nil {
+		rpcToClose.failTransport(errTransportClosed)
+	}
+	return emitDone, !wasClosed, cancels, rpcToClose
+}
+
+// finishReplyEnqueueFailureRetirement cancels pending approvals, waits for the
+// queued turn.failed emit when applicable, closes the child process, and ONLY
+// THEN marks transportClosedReady and invokes OnTransportClosed asynchronously
+// so the server-request goroutine can return and unblock stdioRPCClient.reqWG.
+func (h *codexSessionHandle) finishReplyEnqueueFailureRetirement(emitDone chan struct{}, notifyGone bool, cancels []context.CancelFunc, rpcToClose *stdioRPCClient) {
+	for _, fn := range cancels {
+		fn()
+	}
+	go func() {
+		if emitDone != nil {
+			<-emitDone
 		}
 		if rpcToClose != nil {
 			closeCtx, cancelClose := context.WithTimeout(context.Background(), defaultShutdownGrace)

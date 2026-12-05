@@ -6573,3 +6573,213 @@ func TestACPRound24Hardening(t *testing.T) {
 		})
 	}
 }
+
+func TestACPRound26Hardening(t *testing.T) {
+	// Item 5: Streaming agent_message_chunk received on a LIVE readLoop (with
+	// stdout pipe still open and an active prompt worker) synchronously calling
+	// handle.Close() inside Emit(EventMessageDelta) MUST return promptly with
+	// zero deadlock!
+	t.Run("streaming_delta_emit_calling_Close_synchronously_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		closeDone := make(chan error, 1)
+		var closeOnce sync.Once
+		var h *acpSessionHandle
+		h = &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r26_acp_delta_close",
+			acpSessionID:    "acp_r26_delta_close",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventMessageDelta {
+						closeOnce.Do(func() {
+							closeDone <- h.Close(context.Background())
+						})
+					}
+				},
+			},
+		}
+
+		stdoutR, stdoutW := io.Pipe()
+		defer func() { _ = stdoutW.Close() }()
+		readDone := make(chan struct{})
+		rpc := &stdioRPCClient{
+			stdoutRead:        stdoutR,
+			outCh:             make(chan []byte, 4),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			readDone:          readDone,
+			done:              make(chan struct{}),
+			maxLineBytes:      maxJSONRPCLineBytes,
+			clientCtx:         rpcCtx,
+			clientCancel:      rpcCancel,
+			redactor:          newSecretRedactor(),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequestPrepare:  h.prepareServerRequest,
+			onRequest:         h.handleServerRequest,
+			onExit:            h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		go func() {
+			defer close(readDone)
+			defer func() { _ = stdoutR.Close() }()
+			rpc.readLoop(stdoutR)
+		}()
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{
+			TurnID: "pub_r26_acp_delta",
+			Prompt: "stream and close",
+		}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		select {
+		case <-rpc.outCh:
+			rpc.returnSendSlot()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for session/prompt frame")
+		}
+
+		// Keep stdoutW OPEN while Emit(EventMessageDelta) synchronously calls h.Close()!
+		_, _ = fmt.Fprintln(stdoutW, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_r26_delta_close","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"streaming chunk"}}}}`)
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close inside ACP streaming delta Emit returned err: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside ACP streaming delta Emit on live readLoop did not return")
+		}
+	})
+
+	// Item 5b: Streaming deltas and terminal completion delivered back-to-back
+	// over a live readLoop preserve strict FIFO order:
+	// turn.started -> delta 1 -> delta 2 -> turn.completed!
+	t.Run("streaming_deltas_ordered_strictly_between_turn_started_and_turn_completed", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		var mu sync.Mutex
+		var got []string
+		doneCh := make(chan struct{}, 1)
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r26_acp_fifo",
+			acpSessionID:    "acp_r26_fifo",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					if ev.Type == EventMessageDelta {
+						var p struct {
+							Delta string `json:"delta"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						got = append(got, "delta:"+p.Delta)
+					} else {
+						got = append(got, string(ev.Type))
+					}
+					mu.Unlock()
+					if ev.Type == EventTurnCompleted {
+						select {
+						case doneCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+			},
+		}
+
+		stdoutR, stdoutW := io.Pipe()
+		readDone := make(chan struct{})
+		rpc := &stdioRPCClient{
+			stdoutRead:        stdoutR,
+			outCh:             make(chan []byte, 4),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			readDone:          readDone,
+			done:              make(chan struct{}),
+			maxLineBytes:      maxJSONRPCLineBytes,
+			clientCtx:         rpcCtx,
+			clientCancel:      rpcCancel,
+			redactor:          newSecretRedactor(),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequestPrepare:  h.prepareServerRequest,
+			onRequest:         h.handleServerRequest,
+			onExit:            h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		go func() {
+			defer close(readDone)
+			defer func() { _ = stdoutR.Close() }()
+			rpc.readLoop(stdoutR)
+		}()
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{
+			TurnID: "pub_r26_fifo",
+			Prompt: "fifo check",
+		}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		var promptFrame []byte
+		select {
+		case promptFrame = <-rpc.outCh:
+			rpc.returnSendSlot()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for session/prompt")
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(promptFrame, &req)
+
+		_, _ = fmt.Fprintln(stdoutW, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_r26_fifo","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"one"}}}}`)
+		_, _ = fmt.Fprintln(stdoutW, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_r26_fifo","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"two"}}}}`)
+		_, _ = fmt.Fprintf(stdoutW, `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`+"\n", string(req.ID))
+		_ = stdoutW.Close()
+
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for EventTurnCompleted")
+		}
+		_ = h.Close(context.Background())
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{"turn.started", "delta:one", "delta:two", "turn.completed"}
+		if len(got) != len(want) {
+			t.Fatalf("ACP FIFO order = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("ACP FIFO order[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	})
+}

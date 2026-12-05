@@ -280,3 +280,104 @@ func (r *streamRedactor) FlushPrefix(prefix string) map[string]string {
 	}
 	return out
 }
+
+type orderedEmitItem struct {
+	fn   func()
+	done chan struct{}
+}
+
+// orderedEventEmitter dispatches adapter EventSink callbacks in strict FIFO
+// order on a single on-demand background goroutine so stdout readLoop never
+// invokes user callbacks synchronously (preventing deadlock if a streaming or
+// terminal Emit callback calls handle.Close()). The worker goroutine exits
+// automatically when the queue empties, so zero-value handles never leak
+// goroutines.
+//
+// Lock hierarchy: e.mu is strictly a leaf lock (never invokes fn or acquires
+// any adapter mutex while held).
+type orderedEventEmitter struct {
+	mu      sync.Mutex
+	queue   []orderedEmitItem
+	running bool
+	lastCh  chan struct{}
+}
+
+// Enqueue appends fn to the FIFO queue and returns a channel closed once fn
+// finishes executing. Safe to invoke while holding an adapter mutex because it
+// never blocks or invokes fn synchronously.
+func (e *orderedEventEmitter) Enqueue(fn func()) chan struct{} {
+	done := make(chan struct{})
+	if fn == nil {
+		close(done)
+		return done
+	}
+	e.mu.Lock()
+	e.queue = append(e.queue, orderedEmitItem{fn: fn, done: done})
+	e.lastCh = done
+	startWorker := !e.running
+	if startWorker {
+		e.running = true
+	}
+	e.mu.Unlock()
+	if startWorker {
+		go e.drain()
+	}
+	return done
+}
+
+func (e *orderedEventEmitter) drain() {
+	for {
+		e.mu.Lock()
+		if len(e.queue) == 0 {
+			e.running = false
+			e.mu.Unlock()
+			return
+		}
+		item := e.queue[0]
+		e.queue[0] = orderedEmitItem{}
+		e.queue = e.queue[1:]
+		if len(e.queue) == 0 {
+			e.queue = nil
+		} else if cap(e.queue) > 64 && len(e.queue)*4 < cap(e.queue) {
+			compacted := make([]orderedEmitItem, len(e.queue))
+			copy(compacted, e.queue)
+			e.queue = compacted
+		}
+		e.mu.Unlock()
+
+		func() {
+			defer close(item.done)
+			item.fn()
+		}()
+	}
+}
+
+// LastDone returns the completion channel for the most recently enqueued
+// callback, or nil if no callback has been enqueued yet.
+func (e *orderedEventEmitter) LastDone() <-chan struct{} {
+	e.mu.Lock()
+	ch := e.lastCh
+	e.mu.Unlock()
+	return ch
+}
+
+// WaitDrained blocks until all callbacks enqueued prior to this call (and any
+// queued while draining) have completed. NEVER call WaitDrained from
+// handle.Close() because an Emit callback may invoke handle.Close() synchronously.
+func (e *orderedEventEmitter) WaitDrained() {
+	for {
+		e.mu.Lock()
+		ch := e.lastCh
+		e.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		<-ch
+		e.mu.Lock()
+		if e.lastCh == ch && len(e.queue) == 0 {
+			e.mu.Unlock()
+			return
+		}
+		e.mu.Unlock()
+	}
+}

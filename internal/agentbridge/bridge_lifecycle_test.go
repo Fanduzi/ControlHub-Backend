@@ -2096,3 +2096,183 @@ func TestEphemeralWorkspacePoolPinningAndENOENT(t *testing.T) {
 		}
 	})
 }
+
+func TestEphemeralWorkspacePoolAutoCleanupAfterTimedOutCloseAll(t *testing.T) {
+	// Item 7a: When CloseAll hits its deadline while a session teardown is still
+	// in flight, finishing that final teardown MUST automatically remove the
+	// ephemeral workspace pool directory and close its FDs without requiring a
+	// second CloseAll call.
+	t.Run("in_flight_teardown_finishing_after_timed_out_CloseAll_cleans_pool", func(t *testing.T) {
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+		var wsPath string
+
+		rt := &fakeRuntime{
+			id:          "fake_r26_teardown",
+			displayName: "FakeR26Teardown",
+			available:   true,
+			onStart: func(req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+				wsPath = req.WorkspaceDir
+				return &fakeSessionHandle{
+					onClose: func(_ context.Context) error {
+						close(closeEntered)
+						<-releaseClose
+						return nil
+					},
+				}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r26_pool_td",
+			AdapterID:     "fake_r26_teardown",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		poolDir := filepath.Dir(wsPath)
+		t.Cleanup(func() { _ = os.RemoveAll(poolDir) })
+
+		delDone := make(chan error, 1)
+		go func() {
+			delDone <- mgr.DeleteSession(context.Background(), "auth_r26_pool_td", sess.SessionID)
+		}()
+		select {
+		case <-closeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for in-flight DeleteSession handle.Close")
+		}
+
+		// CloseAll times out while DeleteSession teardown is still in flight.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		mgr.CloseAll(shortCtx, "shutdown")
+
+		// Pool directory MUST still exist while the in-flight teardown owns its workspace.
+		if info, statErr := os.Lstat(poolDir); statErr != nil || !info.IsDir() {
+			close(releaseClose)
+			<-delDone
+			t.Fatalf("expected poolDir %q to remain while teardown is in flight (statErr=%v)", poolDir, statErr)
+		}
+
+		// Release the final in-flight teardown -> pool directory & FDs MUST be
+		// cleaned up automatically with ZERO second CloseAll call!
+		close(releaseClose)
+		select {
+		case err := <-delDone:
+			if err != nil {
+				t.Fatalf("DeleteSession: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for DeleteSession completion")
+		}
+
+		if _, statErr := os.Lstat(poolDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected poolDir %q to be auto-removed after final teardown, got statErr=%v", poolDir, statErr)
+		}
+		mgr.mu.Lock()
+		remainingPool := mgr.ephemeralPool
+		cleanupErrs := mgr.workspaceCleanupErrors
+		lastErr := mgr.lastWorkspaceCleanupErr
+		mgr.mu.Unlock()
+		if remainingPool != nil {
+			t.Fatal("expected mgr.ephemeralPool == nil after automatic cleanup")
+		}
+		if cleanupErrs != 0 {
+			t.Fatalf("unexpected workspace cleanup errors: count=%d lastErr=%q", cleanupErrs, lastErr)
+		}
+	})
+
+	// Item 7b: When CloseAll hits its deadline while a CreateSession startup is
+	// still in flight (after creating ephemeralPool + scratch dir), finishing
+	// that startup MUST automatically remove the pool directory and FDs too!
+	t.Run("in_flight_startup_finishing_after_timed_out_CloseAll_cleans_pool", func(t *testing.T) {
+		startEntered := make(chan struct{})
+		releaseStart := make(chan struct{})
+		var wsPath string
+
+		rt := &fakeRuntime{
+			id:          "fake_r26_startup",
+			displayName: "FakeR26Startup",
+			available:   true,
+			onStartCtx: func(_ context.Context, req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+				wsPath = req.WorkspaceDir
+				close(startEntered)
+				<-releaseStart
+				return &fakeSessionHandle{}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		createDone := make(chan error, 1)
+		go func() {
+			_, cErr := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_r26_pool_st",
+				AdapterID:     "fake_r26_startup",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			createDone <- cErr
+		}()
+		select {
+		case <-startEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for in-flight CreateSession")
+		}
+		poolDir := filepath.Dir(wsPath)
+		t.Cleanup(func() { _ = os.RemoveAll(poolDir) })
+
+		// CloseAll times out while CreateSession startup is still in flight.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		mgr.CloseAll(shortCtx, "shutdown")
+
+		if info, statErr := os.Lstat(poolDir); statErr != nil || !info.IsDir() {
+			close(releaseStart)
+			<-createDone
+			t.Fatalf("expected poolDir %q to remain while startup is in flight (statErr=%v)", poolDir, statErr)
+		}
+
+		close(releaseStart)
+		select {
+		case cErr := <-createDone:
+			if !errors.Is(cErr, ErrSessionClosed) {
+				t.Fatalf("CreateSession err = %v, want ErrSessionClosed", cErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for CreateSession completion")
+		}
+
+		if _, statErr := os.Lstat(poolDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected poolDir %q to be auto-removed after final startup exit, got statErr=%v", poolDir, statErr)
+		}
+		mgr.mu.Lock()
+		remainingPool := mgr.ephemeralPool
+		cleanupErrs := mgr.workspaceCleanupErrors
+		lastErr := mgr.lastWorkspaceCleanupErr
+		mgr.mu.Unlock()
+		if remainingPool != nil {
+			t.Fatal("expected mgr.ephemeralPool == nil after automatic cleanup")
+		}
+		if cleanupErrs != 0 {
+			t.Fatalf("unexpected workspace cleanup errors: count=%d lastErr=%q", cleanupErrs, lastErr)
+		}
+	})
+}

@@ -129,7 +129,7 @@ func (h *stdioRPCReplyHandle) SendReserved(res *rpcSendReservation, result any, 
 	if err != nil {
 		return err
 	}
-	return h.client.EnqueueReserved(res, frame)
+	return h.client.EnqueueReserved(nil, res, frame)
 }
 
 func (h *stdioRPCReplyHandle) Send(ctx context.Context, result any, rErr *rpcError) error {
@@ -236,17 +236,18 @@ type stdioRPCClient struct {
 	reqSem          chan struct{}
 	reqWG           sync.WaitGroup
 
-	closingCh     chan struct{}
-	closingChOnce sync.Once
-	writerDone    chan struct{}
-	readDone      chan struct{}
-	stderrDone    chan struct{}
-	stopWatch     func()
-	watchDone     chan struct{}
-	done          chan struct{} // closed once teardown finishes reaping and draining
-	teardownOnce  sync.Once
-	exitOnce      sync.Once
-	writerWG      sync.WaitGroup
+	closingCh                 chan struct{}
+	closingChOnce             sync.Once
+	writerDone                chan struct{}
+	readDone                  chan struct{}
+	stderrDone                chan struct{}
+	stopWatch                 func()
+	watchDone                 chan struct{}
+	done                      chan struct{} // closed once teardown finishes reaping and draining
+	teardownOnce              sync.Once
+	exitOnce                  sync.Once
+	writerWG                  sync.WaitGroup
+	beforeStartCallCommitLock func() // Optional test hook invoked right before c.mu.Lock in startCallReserved.
 }
 
 func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
@@ -633,8 +634,14 @@ func (c *stdioRPCClient) startCall(ctx context.Context, method string, params an
 // frame non-blockingly using a pre-reserved send slot from ReserveSend,
 // consuming/releasing res so callers can revalidate turn ownership and enqueue
 // atomically under their own mutex without blocking on a full outCh.
-func (c *stdioRPCClient) startCallReserved(res *rpcSendReservation, method string, params any) (string, <-chan rpcCallResult, error) {
+// Caller ctx.Err() and transport state are rechecked inside ONE c.mu critical
+// section immediately before placing frame on c.outCh so an expired ctx never
+// registers a pending call or transmits on the wire.
+func (c *stdioRPCClient) startCallReserved(ctx context.Context, res *rpcSendReservation, method string, params any) (string, <-chan rpcCallResult, error) {
 	defer res.Release()
+	if res == nil || res.client != c {
+		return "", nil, errors.New("missing rpc send reservation")
+	}
 	id := c.nextID.Add(1)
 	key := "n:" + strconv.FormatInt(id, 10)
 	resCh := make(chan rpcCallResult, 1)
@@ -656,7 +663,33 @@ func (c *stdioRPCClient) startCallReserved(res *rpcSendReservation, method strin
 	}
 	frame := append(encoded, '\n')
 
+	if !res.released.CompareAndSwap(false, true) {
+		return "", nil, errors.New("rpc send reservation already consumed")
+	}
+	releaseToken := func() {
+		if res.fallback {
+			c.sendMu.Lock()
+			if c.fallbackReserved > 0 {
+				c.fallbackReserved--
+			}
+			c.sendMu.Unlock()
+			return
+		}
+		c.returnSendSlot()
+	}
+
+	if hook := c.beforeStartCallCommitLock; hook != nil {
+		hook()
+	}
+
 	c.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			releaseToken()
+			return "", nil, err
+		}
+	}
 	if c.closed || c.closing || c.transportFailed {
 		tErr := c.exitErr
 		if tErr == nil {
@@ -665,18 +698,38 @@ func (c *stdioRPCClient) startCallReserved(res *rpcSendReservation, method strin
 			tErr = fmt.Errorf("%w: %w", errTransportClosed, tErr)
 		}
 		c.mu.Unlock()
+		releaseToken()
 		return "", nil, tErr
 	}
-	c.pending[key] = resCh
-	c.mu.Unlock()
 
-	if err := c.EnqueueReserved(res, frame); err != nil {
-		c.mu.Lock()
-		delete(c.pending, key)
-		c.mu.Unlock()
-		return "", nil, err
+	if res.fallback {
+		c.sendMu.Lock()
+		if c.fallbackReserved > 0 {
+			c.fallbackReserved--
+		}
+		select {
+		case c.outCh <- frame:
+			c.pending[key] = resCh
+			c.sendMu.Unlock()
+			c.mu.Unlock()
+			return key, resCh, nil
+		default:
+			c.sendMu.Unlock()
+			c.mu.Unlock()
+			return "", nil, errWriteQueueFull
+		}
 	}
-	return key, resCh, nil
+
+	select {
+	case c.outCh <- frame:
+		c.pending[key] = resCh
+		c.mu.Unlock()
+		return key, resCh, nil
+	default:
+		c.mu.Unlock()
+		c.returnSendSlot()
+		return "", nil, errWriteQueueFull
+	}
 }
 
 func (c *stdioRPCClient) cancelPending(key string) {
@@ -1127,8 +1180,10 @@ func (c *stdioRPCClient) ReserveSend(ctx context.Context) (*rpcSendReservation, 
 
 // EnqueueReserved non-blockingly enqueues frame using a slot obtained from
 // ReserveSend. Safe to invoke while holding an adapter mutex because it never
-// blocks on c.outCh and c.mu is strictly a leaf lock.
-func (c *stdioRPCClient) EnqueueReserved(res *rpcSendReservation, frame []byte) error {
+// blocks on c.outCh and c.mu is strictly a leaf lock. If ctx is non-nil and
+// already canceled/expired when c.mu is acquired, the reservation is released
+// cleanly without placing frame on c.outCh.
+func (c *stdioRPCClient) EnqueueReserved(ctx context.Context, res *rpcSendReservation, frame []byte) error {
 	if res == nil || res.client != c {
 		return errors.New("missing rpc send reservation")
 	}
@@ -1147,9 +1202,17 @@ func (c *stdioRPCClient) EnqueueReserved(res *rpcSendReservation, frame []byte) 
 		c.returnSendSlot()
 	}
 
-	// Hold c.mu across BOTH closed-check AND guaranteed non-blocking outCh send
-	// so EnqueueReserved can never return nil after teardown marks c.closing=true.
+	// Hold c.mu across ctx.Err(), closed-check, AND guaranteed non-blocking
+	// outCh send so EnqueueReserved never sends on an expired ctx or returns nil
+	// after teardown marks c.closing=true.
 	c.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			releaseToken()
+			return err
+		}
+	}
 	if c.closed || c.closing || c.transportFailed {
 		c.mu.Unlock()
 		releaseToken()
@@ -1259,7 +1322,7 @@ func (c *stdioRPCClient) writeJSON(ctx context.Context, v any) error {
 		if err != nil {
 			return err
 		}
-		return c.EnqueueReserved(res, frame)
+		return c.EnqueueReserved(ctx, res, frame)
 	}
 
 	c.mu.Lock()
