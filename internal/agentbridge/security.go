@@ -269,10 +269,14 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 			// Per WHATWG URL §3.5.5, reject abbreviated, octal, hex, or integer
 			// IPv4 forms (e.g. 127.1, 0177.0.0.1, 0x7f.1, 2130706433) so allowlist
 			// entries always match canonical browser-serialized dotted-quad IPv4.
-			addr, addrErr := netip.ParseAddr(host)
-			if addrErr != nil || !addr.Is4() || addr.String() != host {
+			// Per WHATWG §3.5.5, a single trailing dot on canonical dotted-quad IPv4
+			// (e.g. 127.0.0.1.) is stripped to canonical dotted-quad (127.0.0.1).
+			trimmedIPv4 := strings.TrimSuffix(host, ".")
+			addr, addrErr := netip.ParseAddr(trimmedIPv4)
+			if addrErr != nil || !addr.Is4() || addr.String() != trimmedIPv4 {
 				return nil, nil, fmt.Errorf("invalid origin %q: IPv4 host must be canonical dotted-quad form", origin)
 			}
+			host = addr.String()
 		} else if !isValidWHATWGASCIIDomain(host) {
 			return nil, nil, fmt.Errorf("invalid origin %q: invalid ASCII domain hostname", origin)
 		}
@@ -338,24 +342,22 @@ func isForbiddenWHATWGHostByte(b byte) bool {
 	}
 }
 
-// isValidWHATWGASCIIDomain validates a lowercase ASCII domain per WHATWG host
-// parsing: allows valid WHATWG ASCII characters (including underscores '_'),
-// rejects forbidden host code points, empty labels / leading-or-trailing dots,
-// and validates any xn-- Punycode label strictly per RFC 3492 + canonical round-trip.
+// isValidWHATWGASCIIDomain validates a lowercase ASCII domain per WHATWG URL
+// Standard §3.5.3 non-strict host parsing (beStrict=false): preserves trailing
+// dots, empty labels, underscores '_', and labels/domains beyond DNS 63/253
+// limits while rejecting WHATWG forbidden host code points and validating every
+// xn-- Punycode label strictly per RFC 3492 + canonical round-trip.
 func isValidWHATWGASCIIDomain(host string) bool {
-	if host == "" || len(host) > 253 {
+	if host == "" {
 		return false
+	}
+	for i := 0; i < len(host); i++ {
+		if isForbiddenWHATWGHostByte(host[i]) {
+			return false
+		}
 	}
 	labels := strings.Split(host, ".")
 	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			if isForbiddenWHATWGHostByte(label[i]) {
-				return false
-			}
-		}
 		if strings.HasPrefix(label, "xn--") && !isValidPunycodeLabel(label) {
 			return false
 		}

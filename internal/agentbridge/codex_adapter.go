@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -521,9 +522,11 @@ type codexInterruptState struct {
 }
 
 const (
-	maxCodexFileChangeEntries      = 64
-	maxCodexFileChangeSummaryBytes = 3072
-	maxCodexFileChangeMetaBytes    = 512
+	maxCodexFileChangeEntries          = 64
+	maxCodexFileChangeSummaryBytes     = 3072
+	maxCodexFileChangeMetaBytes        = 512
+	minCodexFileChangeDiffPreviewBytes = 64
+	codexTruncatedSuffix               = "\n...[truncated]"
 )
 
 type codexFileChangeSummary struct {
@@ -2711,18 +2714,17 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		return "", codexFileChangeSummary{}, false
 	}
 	var rawChanges []json.RawMessage
-	if err := json.Unmarshal(trimmedChanges, &rawChanges); err != nil || len(rawChanges) == 0 {
+	if err := json.Unmarshal(trimmedChanges, &rawChanges); err != nil || len(rawChanges) == 0 || len(rawChanges) > maxCodexFileChangeEntries {
 		return "", codexFileChangeSummary{}, false
 	}
 
 	type parsedChange struct {
-		path     string
-		kind     string
-		movePath string
-		diff     string
+		displayPath     string
+		kind            string
+		displayMovePath string
+		diff            string
 	}
-	entries := make([]parsedChange, 0, min(len(rawChanges), maxCodexFileChangeEntries))
-	omitted := 0
+	entries := make([]parsedChange, 0, len(rawChanges))
 	for _, rawElem := range rawChanges {
 		cFields, cErr := decodeStrictJSONObjectFields(rawElem, []string{"path", "kind", "diff"})
 		if cErr != nil {
@@ -2736,7 +2738,7 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		}
 		pathVal, errPath := decodeStrictJSONString(pathRaw)
 		diffVal, errDiff := decodeStrictJSONString(diffRaw)
-		if errPath != nil || errDiff != nil || strings.TrimSpace(pathVal) == "" {
+		if errPath != nil || errDiff != nil || pathVal == "" {
 			return "", codexFileChangeSummary{}, false
 		}
 		kindFields, kErr := decodeStrictJSONObjectFields(kindRaw, []string{"type", "move_path"})
@@ -2751,77 +2753,177 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		if errKindType != nil || (kindType != "add" && kindType != "delete" && kindType != "update") {
 			return "", codexFileChangeSummary{}, false
 		}
-		var movePathVal string
+		var displayMovePath string
 		if moveRaw, hasMove := kindFields["move_path"]; hasMove && hasNonNullJSON(moveRaw) {
 			mp, errMove := decodeStrictJSONString(moveRaw)
-			if errMove != nil || strings.TrimSpace(mp) == "" {
+			if errMove != nil || mp == "" {
 				return "", codexFileChangeSummary{}, false
 			}
-			movePathVal = redactor.scrubString(strings.TrimSpace(mp))
+			displayMovePath = formatExactFilePath(redactor.scrubString(mp))
 		}
-		if len(entries) < maxCodexFileChangeEntries {
-			entries = append(entries, parsedChange{
-				path:     redactor.scrubString(strings.TrimSpace(pathVal)),
-				kind:     kindType,
-				movePath: movePathVal,
-				diff:     redactor.scrubString(diffVal),
-			})
-		} else {
-			omitted++
-		}
+		entries = append(entries, parsedChange{
+			displayPath:     formatExactFilePath(redactor.scrubString(pathVal)),
+			kind:            kindType,
+			displayMovePath: displayMovePath,
+			diff:            redactor.scrubString(diffVal),
+		})
 	}
 
 	var title string
-	if len(rawChanges) == 1 {
+	if len(entries) == 1 {
 		first := entries[0]
-		label := first.kind + " " + first.path
-		if first.movePath != "" {
-			label += " -> " + first.movePath
+		label := first.kind + " " + first.displayPath
+		if first.displayMovePath != "" {
+			label += " -> " + first.displayMovePath
 		}
 		title = "Apply file changes: " + truncateText(label, 80)
 	} else {
-		title = fmt.Sprintf("Apply file changes (%d files): %s", len(rawChanges), truncateText(entries[0].path, 60))
+		title = fmt.Sprintf("Apply file changes (%d files): %s", len(entries), truncateText(entries[0].displayPath, 60))
 	}
 
-	var b strings.Builder
-	b.WriteString("Files:\n")
+	var headerBuf strings.Builder
+	headerBuf.WriteString("Files:\n")
 	for _, e := range entries {
-		b.WriteString("- ")
-		b.WriteString(e.kind)
-		b.WriteByte(' ')
-		b.WriteString(e.path)
-		if e.movePath != "" {
-			b.WriteString(" -> ")
-			b.WriteString(e.movePath)
+		headerBuf.WriteString("- ")
+		headerBuf.WriteString(e.kind)
+		headerBuf.WriteByte(' ')
+		headerBuf.WriteString(e.displayPath)
+		if e.displayMovePath != "" {
+			headerBuf.WriteString(" -> ")
+			headerBuf.WriteString(e.displayMovePath)
 		}
-		b.WriteByte('\n')
+		headerBuf.WriteByte('\n')
 	}
-	if omitted > 0 {
-		fmt.Fprintf(&b, "- (+%d more files)\n", omitted)
+	if headerBuf.Len() > maxCodexFileChangeSummaryBytes {
+		// Cannot fit every affected file's complete identity inside the reserved
+		// proposal budget -> decline fail-closed rather than hiding paths.
+		return "", codexFileChangeSummary{}, false
 	}
-	wroteDiffHeader := false
+
+	type diffSpec struct {
+		displayPath string
+		normDiff    string
+		minReq      int
+		overhead    int
+	}
+	var diffs []diffSpec
 	for _, e := range entries {
-		if strings.TrimSpace(e.diff) == "" {
+		if e.diff == "" {
 			continue
 		}
-		if !wroteDiffHeader {
-			b.WriteString("\nDiff:\n")
-			wroteDiffHeader = true
+		norm := strings.TrimRight(e.diff, "\n")
+		if norm == "" {
+			norm = strconv.Quote(e.diff)
 		}
-		b.WriteString("--- ")
-		b.WriteString(e.path)
-		b.WriteByte('\n')
-		b.WriteString(e.diff)
-		if !strings.HasSuffix(e.diff, "\n") {
-			b.WriteByte('\n')
+		minReq := len(norm)
+		if minReq > minCodexFileChangeDiffPreviewBytes {
+			minReq = minCodexFileChangeDiffPreviewBytes + len(codexTruncatedSuffix)
 		}
-		if b.Len() > maxCodexFileChangeSummaryBytes {
+		diffs = append(diffs, diffSpec{
+			displayPath: e.displayPath,
+			normDiff:    norm,
+			minReq:      minReq,
+		})
+	}
+
+	if len(diffs) == 0 {
+		detail := strings.TrimRight(headerBuf.String(), "\n")
+		if strings.TrimSpace(detail) == "" || len(detail) > maxCodexFileChangeSummaryBytes {
+			return "", codexFileChangeSummary{}, false
+		}
+		return itemID, codexFileChangeSummary{
+			Title:  title,
+			Detail: detail,
+		}, true
+	}
+
+	const diffBanner = "\nDiff:\n"
+	totalOverhead := len(diffBanner)
+	totalMinDiff := 0
+	for i := range diffs {
+		oh := len("--- ") + len(diffs[i].displayPath) + 1
+		if i < len(diffs)-1 {
+			oh++ // newline separating consecutive diff blocks
+		}
+		diffs[i].overhead = oh
+		totalOverhead += oh
+		totalMinDiff += diffs[i].minReq
+	}
+	availForDiffs := maxCodexFileChangeSummaryBytes - headerBuf.Len() - totalOverhead
+	if availForDiffs < totalMinDiff {
+		// Budget cannot hold all file headers plus a meaningful diff preview for
+		// EVERY diff-bearing entry -> decline fail-closed.
+		return "", codexFileChangeSummary{}, false
+	}
+
+	// Fair water-filling budget allocation across diff-bearing entries so short
+	// diffs render in full and longer diffs split remaining space fairly while
+	// every entry receives at least its minimum meaningful threshold.
+	alloc := make([]int, len(diffs))
+	settled := make([]bool, len(diffs))
+	remBudget := availForDiffs
+	remCount := len(diffs)
+	for remCount > 0 {
+		share := remBudget / remCount
+		progressed := false
+		for i, ds := range diffs {
+			if settled[i] {
+				continue
+			}
+			if len(ds.normDiff) <= share {
+				alloc[i] = len(ds.normDiff)
+				settled[i] = true
+				remBudget -= alloc[i]
+				remCount--
+				progressed = true
+			}
+		}
+		if !progressed {
+			base := remBudget / remCount
+			extra := remBudget % remCount
+			for i := range diffs {
+				if settled[i] {
+					continue
+				}
+				a := base
+				if extra > 0 {
+					a++
+					extra--
+				}
+				alloc[i] = a
+				settled[i] = true
+			}
 			break
 		}
 	}
 
-	detail := boundUTF8Bytes(strings.TrimRight(b.String(), "\n"), maxCodexFileChangeSummaryBytes)
-	if strings.TrimSpace(detail) == "" {
+	var b strings.Builder
+	b.Grow(maxCodexFileChangeSummaryBytes)
+	b.WriteString(headerBuf.String())
+	b.WriteString(diffBanner)
+	for i, ds := range diffs {
+		if alloc[i] < ds.minReq {
+			return "", codexFileChangeSummary{}, false
+		}
+		preview := ds.normDiff
+		if len(preview) > alloc[i] {
+			preview = boundUTF8Bytes(preview, alloc[i])
+			body := strings.TrimSuffix(preview, codexTruncatedSuffix)
+			if len(body) == 0 || (strings.TrimSpace(ds.normDiff) != "" && strings.TrimSpace(body) == "") {
+				return "", codexFileChangeSummary{}, false
+			}
+		}
+		b.WriteString("--- ")
+		b.WriteString(ds.displayPath)
+		b.WriteByte('\n')
+		b.WriteString(preview)
+		if i < len(diffs)-1 {
+			b.WriteByte('\n')
+		}
+	}
+
+	detail := b.String()
+	if strings.TrimSpace(detail) == "" || len(detail) > maxCodexFileChangeSummaryBytes {
 		return "", codexFileChangeSummary{}, false
 	}
 	return itemID, codexFileChangeSummary{
@@ -2830,15 +2932,30 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 	}, true
 }
 
+// formatExactFilePath preserves exact path identity without trimming whitespace;
+// paths with leading/trailing whitespace, control characters, quotes, or " -> "
+// are rendered unambiguously with strconv.Quote so they cannot spoof trimmed
+// paths or inject lines into the approval preview.
+func formatExactFilePath(p string) string {
+	if strings.TrimSpace(p) != p || strings.Contains(p, `"`) || strings.Contains(p, " -> ") {
+		return strconv.Quote(p)
+	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return strconv.Quote(p)
+		}
+	}
+	return p
+}
+
 func boundUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	const suffix = "\n...[truncated]"
-	if maxBytes <= len(suffix) {
+	if maxBytes <= len(codexTruncatedSuffix) {
 		return s[:maxBytes]
 	}
-	limit := maxBytes - len(suffix)
+	limit := maxBytes - len(codexTruncatedSuffix)
 	cut := 0
 	for i := range s {
 		if i > limit {
@@ -2846,7 +2963,7 @@ func boundUTF8Bytes(s string, maxBytes int) string {
 		}
 		cut = i
 	}
-	return strings.TrimRight(s[:cut], "\n") + suffix
+	return strings.TrimRight(s[:cut], "\n") + codexTruncatedSuffix
 }
 
 func hasNonNullJSON(raw json.RawMessage) bool {

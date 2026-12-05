@@ -140,16 +140,17 @@ type stdioRPCClient struct {
 	nextID  atomic.Int64
 	recvSeq atomic.Uint64
 
-	mu            sync.Mutex
-	closing       bool
-	explicitClose bool
-	closed        bool
-	exitErr       error
-	pending       map[string]chan rpcCallResult
-	clientCtx     context.Context
-	clientCancel  context.CancelFunc
-	reqSem        chan struct{}
-	reqWG         sync.WaitGroup
+	mu              sync.Mutex
+	closing         bool
+	explicitClose   bool
+	transportFailed bool
+	closed          bool
+	exitErr         error
+	pending         map[string]chan rpcCallResult
+	clientCtx       context.Context
+	clientCancel    context.CancelFunc
+	reqSem          chan struct{}
+	reqWG           sync.WaitGroup
 
 	closingCh     chan struct{}
 	closingChOnce sync.Once
@@ -301,10 +302,27 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if !explicitClose {
+		c.mu.Lock()
+		if !c.explicitClose {
+			c.transportFailed = true
+			if causeErr != nil && c.exitErr == nil {
+				c.exitErr = causeErr
+			}
+		}
+		c.mu.Unlock()
+	}
 	c.teardownOnce.Do(func() {
 		c.mu.Lock()
 		c.closing = true
-		if explicitClose {
+		if !explicitClose {
+			if !c.explicitClose {
+				c.transportFailed = true
+			}
+			if causeErr != nil && c.exitErr == nil {
+				c.exitErr = causeErr
+			}
+		} else if !c.transportFailed {
 			c.explicitClose = true
 		}
 		c.mu.Unlock()
@@ -372,15 +390,24 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 	// Invoke onExit strictly OUTSIDE teardownOnce.Do so a concurrent Close()
 	// caller (e.g. an ACP prompt worker holding h.turnWG) never deadlocks
 	// waiting on teardownOnce while onExit waits on h.turnWG.Wait().
-	if !explicitClose && c.onExit != nil {
+	// If a transport failure already occurred before a racing explicit Close(),
+	// onExit MUST still run (asynchronously from explicit Close so a prompt
+	// worker holding h.turnWG never self-deadlocks on handleProcessExit).
+	if c.onExit != nil {
 		c.mu.Lock()
-		wasExplicit := c.explicitClose
+		shouldNotifyExit := c.transportFailed || (!explicitClose && !c.explicitClose)
 		finalErr := c.exitErr
 		c.mu.Unlock()
-		if !wasExplicit {
-			c.exitOnce.Do(func() {
-				c.onExit(finalErr)
-			})
+		if shouldNotifyExit {
+			if explicitClose {
+				go c.exitOnce.Do(func() {
+					c.onExit(finalErr)
+				})
+			} else {
+				c.exitOnce.Do(func() {
+					c.onExit(finalErr)
+				})
+			}
 		}
 	}
 }
@@ -771,7 +798,9 @@ func (c *stdioRPCClient) Close(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	c.closing = true
-	c.explicitClose = true
+	if !c.transportFailed {
+		c.explicitClose = true
+	}
 	c.mu.Unlock()
 
 	c.teardown(ctx, true, nil)
@@ -816,6 +845,9 @@ func (c *stdioRPCClient) readLoop(stdout io.Reader) {
 func (c *stdioRPCClient) failTransport(err error) {
 	c.mu.Lock()
 	c.closed = true
+	if !c.explicitClose {
+		c.transportFailed = true
+	}
 	pending := c.pending
 	c.pending = make(map[string]chan rpcCallResult)
 	if c.exitErr == nil {

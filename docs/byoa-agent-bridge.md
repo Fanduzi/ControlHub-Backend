@@ -52,7 +52,7 @@ Every security boundary fails closed:
    - `query_assist`: drafts and diagnoses read-only SQL for explicit **"Insert into worksheet"** review — never automatically executes SQL.
    - `investigation_draft`: correlates telemetry and local code while respecting `executionRedacted` privacy boundaries and `investigations:draft` token scopes.
    - `topology_qa`: reasons over canonical numeric resource IDs and topology edges (`subject.displayName` is rejected).
-   - SSE event streams retain up to 512 events / 2 MiB per session and cap concurrent subscribers at 4 (`429 rate_limited`). Omitting `afterSeq` or passing `afterSeq=0` starts a fresh subscription from the retained buffer tail without `410`; any positive `afterSeq > 0` whose predecessor events were evicted returns HTTP `410 Gone` (`error: "replay_gap"`), and duplicate, malformed, or future `afterSeq` returns `400 bad_request`. Unexpected subprocess termination emits `turn.failed` (`code: "process_exited"`) and `session.closed`, releasing the session quota slot.
+   - SSE event streams retain up to 512 events / 2 MiB per session and cap concurrent subscribers at 4 (`429 rate_limited`). Omitting `afterSeq` or passing `afterSeq=0` replays from the oldest retained event without `410`; positive `afterSeq > 0` returns HTTP `410 Gone` (`error: "replay_gap"`) only when an event after `afterSeq` was already evicted (`afterSeq < oldestRetainedSeq - 1`, whereas `afterSeq == oldestRetainedSeq - 1` still succeeds because no subsequent event was lost). Duplicate, malformed, or future `afterSeq` returns `400 bad_request`. Unexpected subprocess termination emits `turn.failed` (`code: "process_exited"`) and `session.closed`, releasing the session quota slot.
 
 ## Quickstart
 

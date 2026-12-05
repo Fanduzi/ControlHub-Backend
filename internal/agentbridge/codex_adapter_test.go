@@ -3737,6 +3737,286 @@ func (w *codexReplyFailureHandleWrap) OnTurnTransportRetire(fn func(string, stri
 	w.h.OnTurnTransportRetire(fn)
 }
 
+func TestCodexRound15Hardening(t *testing.T) {
+	newFCBase := func(t *testing.T, onReq func(ApprovalRequest) (ApprovalDecision, error)) (*codexSessionHandle, func()) {
+		t.Helper()
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		h := &codexSessionHandle{
+			sessionID:           "sess_r15_fc",
+			threadID:            "thr_r15_1",
+			activeTurnID:        "rt_r15_1",
+			activePublicTurnID:  "pub_r15_1",
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					return onReq(req)
+				},
+			},
+		}
+		return h, sessionCancel
+	}
+
+	// 1a. >64 file changes MUST decline fail-closed without prompting the operator.
+	t.Run("file_change_over_64_files_declines_fail_closed", func(t *testing.T) {
+		var prompts int
+		h, cleanup := newFCBase(t, func(_ ApprovalRequest) (ApprovalDecision, error) {
+			prompts++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+		defer cleanup()
+
+		changes := make([]map[string]any, 65)
+		for i := range changes {
+			changes[i] = map[string]any{
+				"path": fmt.Sprintf("f%02d.go", i),
+				"kind": map[string]any{"type": "add"},
+				"diff": "+ok\n",
+			}
+		}
+		notifParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r15_1",
+			"turnId":   "rt_r15_1",
+			"item":     map[string]any{"id": "fc_65", "type": "fileChange", "changes": changes},
+		})
+		h.handleNotification("item/started", notifParams)
+
+		apprParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r15_1",
+			"turnId":   "rt_r15_1",
+			"itemId":   "fc_65",
+		})
+		res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", apprParams)
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "decline" || prompts != 0 {
+			t.Fatalf(">64 files reply=%#v prompts=%d, want decline/0", res, prompts)
+		}
+	})
+
+	// 1b. Long list of files whose headers exhaust or crowd out meaningful diff
+	//     previews within the 3,072-byte reserved budget MUST decline fail-closed!
+	t.Run("file_change_unpreviewable_budget_exhaustion_declines_fail_closed", func(t *testing.T) {
+		var prompts int
+		h, cleanup := newFCBase(t, func(_ ApprovalRequest) (ApprovalDecision, error) {
+			prompts++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+		defer cleanup()
+
+		// Subcase 1: Headers alone exceed 3,072 bytes (40 x 90-byte paths).
+		manyLongPaths := make([]map[string]any, 40)
+		for i := range manyLongPaths {
+			manyLongPaths[i] = map[string]any{
+				"path": fmt.Sprintf("very/deep/directory/structure/segment/%s/file_%02d.go", strings.Repeat("p", 50), i),
+				"kind": map[string]any{"type": "update"},
+				"diff": "+x\n",
+			}
+		}
+		n1, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r15_1",
+			"turnId":   "rt_r15_1",
+			"item":     map[string]any{"id": "fc_hdr_overflow", "type": "fileChange", "changes": manyLongPaths},
+		})
+		h.handleNotification("item/started", n1)
+		a1, _ := json.Marshal(map[string]any{"threadId": "thr_r15_1", "turnId": "rt_r15_1", "itemId": "fc_hdr_overflow"})
+		res1, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", a1)
+		if resMap, ok := res1.(map[string]any); !ok || resMap["decision"] != "decline" {
+			t.Fatalf("header-overflow reply=%#v, want decline", res1)
+		}
+
+		// Subcase 2: Headers fit (<2,000 bytes), but 35 diff-bearing files each carry
+		// a 120-byte diff so headers + 35*(--- path + >=64B preview) > 3,072 bytes!
+		crowdDiffs := make([]map[string]any, 35)
+		for i := range crowdDiffs {
+			crowdDiffs[i] = map[string]any{
+				"path": fmt.Sprintf("pkg/sub/file_%02d.go", i),
+				"kind": map[string]any{"type": "update"},
+				"diff": "+" + strings.Repeat("d", 120) + "\n",
+			}
+		}
+		n2, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r15_1",
+			"turnId":   "rt_r15_1",
+			"item":     map[string]any{"id": "fc_diff_crowd", "type": "fileChange", "changes": crowdDiffs},
+		})
+		h.handleNotification("item/started", n2)
+		a2, _ := json.Marshal(map[string]any{"threadId": "thr_r15_1", "turnId": "rt_r15_1", "itemId": "fc_diff_crowd"})
+		res2, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", a2)
+		if resMap, ok := res2.(map[string]any); !ok || resMap["decision"] != "decline" {
+			t.Fatalf("diff-crowded reply=%#v, want decline", res2)
+		}
+		if prompts != 0 {
+			t.Fatalf("unpreviewable proposals prompted operator %d times, want 0", prompts)
+		}
+	})
+
+	// 1c. Filenames with leading/trailing spaces or control chars MUST NOT be
+	//     TrimSpace-mangled; render unambiguously (quoted) preserving exact identity.
+	t.Run("file_change_exact_path_whitespace_and_control_chars_preserved", func(t *testing.T) {
+		var gotReq ApprovalRequest
+		h, cleanup := newFCBase(t, func(req ApprovalRequest) (ApprovalDecision, error) {
+			gotReq = req
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+		defer cleanup()
+
+		notif, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r15_1",
+			"turnId":   "rt_r15_1",
+			"item": map[string]any{
+				"id":   "fc_ws",
+				"type": "fileChange",
+				"changes": []map[string]any{
+					{
+						"path": " leading_and_trailing.go ",
+						"kind": map[string]any{"type": "update", "move_path": " dest\tpath.go "},
+						"diff": "+exact\n",
+					},
+				},
+			},
+		})
+		h.handleNotification("item/started", notif)
+		appr, _ := json.Marshal(map[string]any{"threadId": "thr_r15_1", "turnId": "rt_r15_1", "itemId": "fc_ws"})
+		res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", appr)
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" {
+			t.Fatalf("whitespace-path reply=%#v, want accept", res)
+		}
+		wantSrc := `" leading_and_trailing.go "`
+		wantDst := `" dest\tpath.go "`
+		if !strings.Contains(gotReq.Title, wantSrc) {
+			t.Fatalf("Title did not preserve exact quoted whitespace path %s: %q", wantSrc, gotReq.Title)
+		}
+		if !strings.Contains(gotReq.Detail, wantSrc+" -> "+wantDst) || !strings.Contains(gotReq.Detail, "--- "+wantSrc) {
+			t.Fatalf("Detail did not preserve exact quoted path/move_path:\n%s", gotReq.Detail)
+		}
+	})
+
+	// 1d. Multi-file proposal where all headers + meaningful diff previews fit
+	//     shows EVERY path/op + FULL short diffs + generous truncated diff preview!
+	t.Run("file_change_multi_file_all_headers_and_meaningful_diffs_fit", func(t *testing.T) {
+		var gotReq ApprovalRequest
+		h, cleanup := newFCBase(t, func(req ApprovalRequest) (ApprovalDecision, error) {
+			gotReq = req
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+		defer cleanup()
+
+		longDiff := "+" + strings.Repeat("L", 3500) + "\n"
+		notif, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r15_1",
+			"turnId":   "rt_r15_1",
+			"item": map[string]any{
+				"id":   "fc_multi_fit",
+				"type": "fileChange",
+				"changes": []map[string]any{
+					{"path": "a.go", "kind": map[string]any{"type": "add"}, "diff": "+short_diff_a\n"},
+					{"path": "b.go", "kind": map[string]any{"type": "update"}, "diff": longDiff},
+					{"path": "c.go", "kind": map[string]any{"type": "delete"}, "diff": "-short_diff_c\n"},
+				},
+			},
+		})
+		h.handleNotification("item/started", notif)
+		appr, _ := json.Marshal(map[string]any{"threadId": "thr_r15_1", "turnId": "rt_r15_1", "itemId": "fc_multi_fit"})
+		res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", appr)
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" {
+			t.Fatalf("multi-file fit reply=%#v, want accept", res)
+		}
+		for _, want := range []string{"- add a.go", "- update b.go", "- delete c.go", "--- a.go\n+short_diff_a", "--- b.go\n+" + strings.Repeat("L", 64), "\n...[truncated]", "--- c.go\n-short_diff_c"} {
+			if !strings.Contains(gotReq.Detail, want) {
+				t.Fatalf("Detail missing %q:\n%s", want, gotReq.Detail)
+			}
+		}
+		if len(gotReq.Detail) > maxCodexFileChangeSummaryBytes {
+			t.Fatalf("proposal Detail exceeded reserved budget: len=%d > %d", len(gotReq.Detail), maxCodexFileChangeSummaryBytes)
+		}
+	})
+
+	// 5. Non-empty whitespace-only opaque runtimeTurnID accepted by codex_adapter
+	//    MUST also be accepted verbatim by SessionManager without falsely
+	//    rejecting or retiring the session!
+	t.Run("whitespace_only_opaque_runtime_turn_id_accepted_by_session_manager", func(t *testing.T) {
+		const opaqueID = "   "
+		var canceledArg string
+		var cbRef SessionCallbacks
+		rt := &fakeRuntime{
+			id:          "codex",
+			displayName: "Opaque ID Stub",
+			available:   true,
+			onStart: func(_ SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+				cbRef = cb
+				return &fakeSessionHandle{
+					onStartTurn: func(_ context.Context, _ TurnStartRequest, _ SessionCallbacks) (string, error) {
+						return opaqueID, nil
+					},
+					onCancelTurn: func(_ context.Context, turnID string, _ SessionCallbacks) error {
+						canceledArg = turnID
+						return nil
+					},
+				}, nil
+			},
+		}
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_ws_opaque",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_ws_opaque", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		pubTurnID, err := mgr.StartTurn(context.Background(), "auth_ws_opaque", sess.SessionID, TurnStartRequest{Prompt: "opaque"})
+		if err != nil {
+			t.Fatalf("StartTurn with whitespace-only opaque runtimeTurnID failed: %v", err)
+		}
+		// Event carrying exact opaqueID MUST route cleanly to pubTurnID!
+		cbRef.Emit(BridgeEvent{
+			SessionID: sess.SessionID,
+			TurnID:    opaqueID,
+			Type:      EventMessageDelta,
+			Payload: mustMarshalPayload(struct {
+				Delta string `json:"delta"`
+			}{Delta: "opaque-ok"}),
+		})
+		var sawDelta bool
+		deadline := time.After(2 * time.Second)
+		for !sawDelta {
+			select {
+			case ev := <-sub.ch:
+				if ev.Type == EventMessageDelta && ev.TurnID == pubTurnID {
+					sawDelta = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for routed message.delta for opaque runtimeTurnID")
+			}
+		}
+		// CancelTurn MUST delegate exact verbatim opaqueID to the runtime!
+		canceled, err := mgr.CancelTurn(context.Background(), "auth_ws_opaque", sess.SessionID)
+		if err != nil || !canceled || canceledArg != opaqueID {
+			t.Fatalf("CancelTurn = (%v, %v), canceledArg=%q, want (true, nil, %q)", canceled, err, canceledArg, opaqueID)
+		}
+	})
+}
+
 // TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
 // subprocess executed via os.Args[0] during Codex adapter tests.
 func TestCodexHelperProcess(t *testing.T) {

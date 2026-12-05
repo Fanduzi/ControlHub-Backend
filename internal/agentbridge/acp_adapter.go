@@ -287,29 +287,30 @@ type acpSessionHandle struct {
 	outboundSemOnce sync.Once
 	outboundSem     chan struct{}
 
-	mu                   sync.Mutex
-	closed               bool
-	exiting              bool
-	retiring             bool
-	userClosed           bool
-	acpSessionID         string
-	turnCount            int
-	turnGen              uint64
-	turnStarting         bool
-	startingTurnID       string
-	activeTurnID         string
-	turnStartedCh        chan struct{}
-	turnCanceled         bool
-	nextApprovalKey      uint64
-	approvalCancels      map[uint64]context.CancelFunc
-	toolNames            map[string]string
-	onTransportGone      func()
-	onTurnRetire         func(publicTurnID, reason string)
-	pendingTurnRetireID  string
-	pendingTurnRetireWhy string
-	transportGoneFired   bool
-	beforePromptClose    func() // Optional test hook invoked right before synchronous rpcToClose.Close.
-	onExitEntered        func() // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
+	mu                    sync.Mutex
+	closed                bool
+	exiting               bool
+	retiring              bool
+	userClosed            bool
+	acpSessionID          string
+	turnCount             int
+	turnGen               uint64
+	turnStarting          bool
+	startingTurnID        string
+	activeTurnID          string
+	turnStartedCh         chan struct{}
+	turnCanceled          bool
+	nextApprovalKey       uint64
+	approvalCancels       map[uint64]context.CancelFunc
+	toolNames             map[string]string
+	onTransportGone       func()
+	onTurnRetire          func(publicTurnID, reason string)
+	pendingTurnRetireID   string
+	pendingTurnRetireWhy  string
+	transportGoneFired    bool
+	beforePromptClose     func() // Optional test hook invoked right before synchronous rpcToClose.Close.
+	beforeTurnStartedEmit func() // Optional test hook invoked right before Emit(EventTurnStarted).
+	onExitEntered         func() // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
 }
 
 func (h *acpSessionHandle) outboundSemChan() chan struct{} {
@@ -573,6 +574,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	h.mu.Unlock()
 	h.releaseOutbound()
 
+	if hook := h.beforeTurnStartedEmit; hook != nil {
+		hook()
+	}
 	h.callbacks.Emit(BridgeEvent{
 		SessionID: h.sessionID,
 		TurnID:    turnID,
@@ -585,9 +589,13 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	// strictly AFTER turn.started has been published.
 	closeStarted()
 
-	go func() {
+	go func(myGen uint64) {
 		defer h.turnWG.Done()
-		defer h.clearActiveTurn(turnID)
+		defer func() {
+			for _, fn := range h.clearActiveTurn(turnID, myGen) {
+				fn()
+			}
+		}()
 
 		var raw json.RawMessage
 		callErr := h.awaitCallResult(resCh, &raw)
@@ -638,8 +646,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			// JSON-RPC 2.0 section 5.1 rejection), claim retirement AND initiate
 			// transport shutdown BEFORE emitting EventTurnFailed so a slow/blocked
 			// callback cannot delay teardown and SessionManager cannot admit a
-			// successor turn onto a dying child.
-			var fireTurn func(string, string)
+			// successor turn onto a dying child. Notify SessionManager via the
+			// unconditional session-wide OnTransportClosed callback (NOT a
+			// turn-scoped callback) because the entire session transport is dead.
 			var fireGone func()
 			var rpcToClose *stdioRPCClient
 			if !isDefinitiveRPCRejection {
@@ -647,7 +656,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				wasClosed := h.closed
 				h.retiring = true
 				h.closed = true
-				if h.activeTurnID == turnID {
+				if h.activeTurnID == turnID && h.turnGen == myGen {
 					h.activeTurnID = ""
 					h.turnStartedCh = nil
 					h.turnCanceled = false
@@ -658,17 +667,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					delete(h.approvalCancels, k)
 					cancels = append(cancels, fn)
 				}
-				if !wasClosed && !h.userClosed && !h.transportGoneFired {
-					if h.onTurnRetire != nil {
-						h.transportGoneFired = true
-						fireTurn = h.onTurnRetire
-					} else if h.onTransportGone != nil {
-						h.transportGoneFired = true
-						fireGone = h.onTransportGone
-					} else {
-						h.pendingTurnRetireID = turnID
-						h.pendingTurnRetireWhy = "acp_prompt_ambiguous"
-					}
+				if !wasClosed && !h.userClosed && !h.transportGoneFired && h.onTransportGone != nil {
+					h.transportGoneFired = true
+					fireGone = h.onTransportGone
 				}
 				rpcToClose = h.rpc
 				h.mu.Unlock()
@@ -683,6 +684,13 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = rpcToClose.Close(closeCtx)
 					cancelClose()
+				}
+			} else {
+				// Definitive RPC rejection leaves the session healthy: clear active
+				// turn state BEFORE publishing EventTurnFailed so a successor turn
+				// triggered immediately upon receiving turn.failed succeeds cleanly.
+				for _, fn := range h.clearActiveTurn(turnID, myGen) {
+					fn()
 				}
 			}
 
@@ -700,14 +708,18 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					Message: msg,
 				}),
 			})
-			if fireTurn != nil {
-				fireTurn(turnID, "acp_prompt_ambiguous")
-			} else if fireGone != nil {
+			if fireGone != nil {
 				fireGone()
 			}
 			return
 		}
 
+		// Clear active turn state BEFORE publishing EventTurnCompleted because
+		// SessionManager releases sess.turnActive inside Emit, allowing a client
+		// to launch a successor turn immediately before this goroutine's defer runs.
+		for _, fn := range h.clearActiveTurn(turnID, myGen) {
+			fn()
+		}
 		h.callbacks.Emit(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    turnID,
@@ -720,7 +732,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				StopReason: stopReason,
 			}),
 		})
-	}()
+	}(thisGen)
 
 	return turnID, nil
 }
@@ -911,15 +923,24 @@ func (h *acpSessionHandle) Close(ctx context.Context) error {
 	return err
 }
 
-func (h *acpSessionHandle) clearActiveTurn(turnID string) {
+func (h *acpSessionHandle) clearActiveTurn(turnID string, turnGen uint64) []context.CancelFunc {
 	h.mu.Lock()
-	if h.activeTurnID == turnID {
+	var cancels []context.CancelFunc
+	if h.activeTurnID == turnID && h.turnGen == turnGen {
 		h.activeTurnID = ""
 		h.turnStartedCh = nil
 		h.turnCanceled = false
 		h.toolNames = make(map[string]string)
+		if len(h.approvalCancels) > 0 {
+			cancels = make([]context.CancelFunc, 0, len(h.approvalCancels))
+			for k, fn := range h.approvalCancels {
+				delete(h.approvalCancels, k)
+				cancels = append(cancels, fn)
+			}
+		}
 	}
 	h.mu.Unlock()
+	return cancels
 }
 
 func (h *acpSessionHandle) currentTurnID() string {

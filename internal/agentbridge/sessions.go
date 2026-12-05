@@ -478,7 +478,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	stopAuthLink()
 	cancelTurnCtx()
 
-	if err != nil || strings.TrimSpace(runtimeTurnID) == "" {
+	if err != nil || runtimeTurnID == "" {
 		// Scope ALL state reads and cleanup strictly to this start generation so a
 		// stale failure can never read or interrupt a successor turn's runtime ID.
 		sess.mu.Lock()
@@ -494,7 +494,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		}
 		sess.mu.Unlock()
 
-		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || errors.Is(err, errSessionRetired) || errors.Is(err, ErrSessionClosed) || (err == nil && strings.TrimSpace(runtimeTurnID) == "")
+		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || errors.Is(err, errSessionRetired) || errors.Is(err, ErrSessionClosed) || (err == nil && runtimeTurnID == "")
 		if sameGen && ambiguousStart {
 			// Unusable/ambiguous start reply: retire the session fail-closed ONLY
 			// if this start generation still owns the active turn.
