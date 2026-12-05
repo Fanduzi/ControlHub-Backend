@@ -179,6 +179,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		canceledTurns:        make(map[string]bool),
 		streamedMessageItems: make(map[string]bool),
 		approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+		outboundSem:          make(chan struct{}, 1),
 	}
 
 	args := a.buildSpawnArgs(req.MCPConfig, iso)
@@ -470,29 +471,73 @@ type codexSessionHandle struct {
 	sessionCancel context.CancelFunc
 	turnWG        sync.WaitGroup
 
-	mu                   sync.Mutex
-	closed               bool
-	retiring             bool
-	threadID             string
-	turnCount            int
-	activeStart          *codexStartState
-	activeTurnID         string
-	activePublicTurnID   string
-	interrupts           map[string]*codexInterruptState
-	interruptOrder       []string
-	turnTerminalEmitted  map[string]bool
-	turnTerminalOrder    []string
-	canceledTurns        map[string]bool
-	canceledTurnOrder    []string
-	streamedMessageItems map[string]bool
-	nextApprovalKey      uint64
-	approvalCancels      map[string]map[uint64]context.CancelFunc
-	onTransportGone      func()
-	onTurnRetire         func(publicTurnID, reason string)
-	pendingTurnRetireID  string
-	pendingTurnRetireWhy string
-	transportGoneFired   bool
-	beforeEarlyInterrupt func() // Optional test hook invoked right before early interruptOnce.
+	// outboundSem serializes Codex approval reply enqueue against turn/interrupt
+	// enqueue + h.canceledTurns mutation using a context-cancellable 1-buffered
+	// semaphore so "accept" can never be enqueued after "turn/interrupt" while
+	// CancelTurn still honors its caller deadline on a stalled outbound queue.
+	// Lock hierarchy: outboundSem is ALWAYS acquired before mu (never mu -> outboundSem).
+	outboundSemOnce sync.Once
+	outboundSem     chan struct{}
+
+	mu                      sync.Mutex
+	closed                  bool
+	retiring                bool
+	threadID                string
+	turnCount               int
+	activeStart             *codexStartState
+	activeTurnID            string
+	activePublicTurnID      string
+	interrupts              map[string]*codexInterruptState
+	interruptOrder          []string
+	turnTerminalEmitted     map[string]bool
+	turnTerminalOrder       []string
+	canceledTurns           map[string]bool
+	canceledTurnOrder       []string
+	streamedMessageItems    map[string]bool
+	nextApprovalKey         uint64
+	approvalCancels         map[string]map[uint64]context.CancelFunc
+	onTransportGone         func()
+	onTurnRetire            func(publicTurnID, reason string)
+	pendingTurnRetireID     string
+	pendingTurnRetireWhy    string
+	transportGoneFired      bool
+	beforeEarlyInterrupt    func() // Optional test hook invoked right before early interruptOnce.
+	onInterruptEnqueueEnter func() // Optional test hook invoked right before turn/interrupt startCall.
+}
+
+func (h *codexSessionHandle) outboundSemChan() chan struct{} {
+	h.outboundSemOnce.Do(func() {
+		if h.outboundSem == nil {
+			h.outboundSem = make(chan struct{}, 1)
+		}
+	})
+	return h.outboundSem
+}
+
+func (h *codexSessionHandle) acquireOutbound(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	sem := h.outboundSemChan()
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+	}
+	if ctx == nil {
+		sem <- struct{}{}
+		return true
+	}
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (h *codexSessionHandle) releaseOutbound() {
+	<-h.outboundSemChan()
 }
 
 func (h *codexSessionHandle) emitTurnIDLocked() string {
@@ -1284,6 +1329,24 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 		"turnId":   turnID,
 	}
 
+	// Acquire context-cancellable outboundSem around turn/interrupt enqueue +
+	// h.canceledTurns[turnID] mutation so no concurrent Codex approval handler
+	// can enqueue "accept" on rpc.outCh after "turn/interrupt" is enqueued.
+	if !h.acquireOutbound(callCtx) {
+		retErr := callCtx.Err()
+		h.mu.Lock()
+		is.err = retErr
+		if h.interrupts[turnID] == is {
+			delete(h.interrupts, turnID)
+		}
+		h.mu.Unlock()
+		close(is.done)
+		return retErr
+	}
+	if hook := h.onInterruptEnqueueEnter; hook != nil {
+		hook()
+	}
+
 	rpcKey, resCh, startErr := h.rpc.startCall(callCtx, "turn/interrupt", params)
 	if startErr != nil {
 		// Pre-dispatch cancellation never put turn/interrupt on the wire:
@@ -1308,6 +1371,7 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 			cancels = h.takeTurnApprovalCancelsLocked(turnID)
 		}
 		h.mu.Unlock()
+		h.releaseOutbound()
 		for _, fn := range cancels {
 			fn()
 		}
@@ -1315,9 +1379,17 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 		return retErr
 	}
 
-	// turn/interrupt has been enqueued on the wire: fence and cancel ONLY
-	// approvals belonging to this interrupted turnID (never a successor turn!).
-	h.cancelTurnApprovals(turnID)
+	// turn/interrupt has been enqueued on the wire: atomically fence this turnID
+	// BEFORE releasing outboundSem, then cancel ONLY approvals belonging to this
+	// interrupted turnID (never a successor turn!).
+	h.mu.Lock()
+	h.markTurnCanceledLocked(turnID)
+	cancels := h.takeTurnApprovalCancelsLocked(turnID)
+	h.mu.Unlock()
+	h.releaseOutbound()
+	for _, fn := range cancels {
+		fn()
+	}
 
 	var retErr error
 	var ambiguous bool
@@ -2199,7 +2271,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			Command: cmdText,
 			Cwd:     h.redactor.scrubString(strings.TrimSpace(p.Cwd)),
 		})
-		return map[string]any{"decision": mapCodexApprovalDecision(dec, err)}, nil
+		return h.sendApprovalDecision(ctx, reqTurnID, dec, err), nil
 
 	case "item/fileChange/requestApproval":
 		reqThreadID, reqTurnID, idsOK := extractStrictCodexApprovalIDs(params)
@@ -2244,7 +2316,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			Title:  "Apply file changes",
 			Detail: h.redactor.scrubString(detail),
 		})
-		return map[string]any{"decision": mapCodexApprovalDecision(dec, err)}, nil
+		return h.sendApprovalDecision(ctx, reqTurnID, dec, err), nil
 
 	case "item/permissions/requestApproval":
 		// Fail closed immediately: never grant additional sandbox/filesystem/network
@@ -2287,6 +2359,40 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			Message: "Method not found",
 		}
 	}
+}
+
+// sendApprovalDecision atomically rechecks turn cancellation/closure and
+// enqueues the Codex approval reply onto rpc.outCh under h.outboundSem so no
+// "accept" reply can ever be enqueued after a "turn/interrupt" for turnID.
+func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID string, dec ApprovalDecision, err error) map[string]any {
+	sessionCtx := h.sessionCtx
+	if sessionCtx == nil {
+		sessionCtx = context.Background()
+	}
+	replyCtx, cancelReply := context.WithTimeout(sessionCtx, 5*time.Second)
+	defer cancelReply()
+
+	if !h.acquireOutbound(replyCtx) {
+		outcome := map[string]any{"decision": "cancel"}
+		if respond := rpcResponder(ctx); respond != nil {
+			_ = respond(replyCtx, outcome, nil)
+		}
+		return outcome
+	}
+	h.mu.Lock()
+	fenced := h.canceledTurns[turnID] || h.closed || h.retiring || h.activeTurnID != turnID || h.turnTerminalEmitted[turnID]
+	h.mu.Unlock()
+
+	decision := mapCodexApprovalDecision(dec, err)
+	if fenced && decision == "accept" {
+		decision = "cancel"
+	}
+	outcome := map[string]any{"decision": decision}
+	if respond := rpcResponder(ctx); respond != nil {
+		_ = respond(replyCtx, outcome, nil)
+	}
+	h.releaseOutbound()
+	return outcome
 }
 
 func hasNonNullJSON(raw json.RawMessage) bool {

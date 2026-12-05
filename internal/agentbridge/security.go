@@ -251,7 +251,7 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 			if addrErr != nil || !addr.Is6() || addr.Zone() != "" {
 				return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
 			}
-			host = "[" + addr.String() + "]"
+			host = "[" + formatWHATWGIPv6(addr) + "]"
 		} else if strings.Contains(host, ":") {
 			return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
 		}
@@ -262,6 +262,48 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 		}
 	}
 	return set, ordered, nil
+}
+
+// formatWHATWGIPv6 serializes an IPv6 address strictly per WHATWG URL Standard
+// §3.5.4 (8 lowercase 16-bit hex pieces with the longest >1 zero run compressed
+// to "::", never emitting dotted IPv4-mapped notation like "::ffff:192.0.2.1").
+func formatWHATWGIPv6(addr netip.Addr) string {
+	raw := addr.As16()
+	var pieces [8]uint16
+	for i := 0; i < 8; i++ {
+		pieces[i] = uint16(raw[2*i])<<8 | uint16(raw[2*i+1])
+	}
+	compressStart := -1
+	compressLen := 0
+	for i := 0; i < 8; {
+		if pieces[i] != 0 {
+			i++
+			continue
+		}
+		j := i
+		for j < 8 && pieces[j] == 0 {
+			j++
+		}
+		if runLen := j - i; runLen > 1 && runLen > compressLen {
+			compressStart = i
+			compressLen = runLen
+		}
+		i = j
+	}
+	var b strings.Builder
+	for i := 0; i < 8; {
+		if i == compressStart {
+			b.WriteString("::")
+			i += compressLen
+			continue
+		}
+		b.WriteString(strconv.FormatUint(uint64(pieces[i]), 16))
+		if i < 7 && i+1 != compressStart {
+			b.WriteByte(':')
+		}
+		i++
+	}
+	return b.String()
 }
 
 // securityMiddleware enforces DNS-rebinding Host validation, strict Origin

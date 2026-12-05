@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2158,8 +2157,8 @@ func TestACPRound9ManagerPreCancelAndStrictSessionID(t *testing.T) {
 func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) {
 	// 1. Deterministically force readLoop exit (teardown->onExit->turnWG.Wait)
 	//    to collide directly with ACP's ambiguous-prompt synchronous rpcToClose.Close
-	//    via ah.beforePromptClose waiting on <-ah.rpc.done, AND bound CloseAll on all
-	//    paths so any regression fails fast instead of hanging the suite.
+	//    via ah.onExitEntered + ah.beforePromptClose, AND run CloseAll inside a
+	//    bounded goroutine so any deadlock regression fails fast instead of hanging!
 	t.Run("concurrent_transport_exit_and_ambiguous_prompt_close_no_deadlock", func(t *testing.T) {
 		for iter := 0; iter < 5; iter++ {
 			rt := NewACPRuntime(ACPRuntimeConfig{
@@ -2177,9 +2176,18 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 				t.Fatal(err)
 			}
 			closeMgr := func(reason string) {
-				cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cCancel()
-				mgr.CloseAll(cCtx, reason)
+				doneCh := make(chan struct{})
+				go func() {
+					cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cCancel()
+					mgr.CloseAll(cCtx, reason)
+					close(doneCh)
+				}()
+				select {
+				case <-doneCh:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("iter %d mgr.CloseAll(%q) did not finish within 2s (deadlock regression)", iter, reason)
+				}
 			}
 
 			sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
@@ -2192,24 +2200,28 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 				closeMgr("fail")
 				t.Fatalf("iter %d CreateSession: %v", iter, err)
 			}
-			// Install deterministic collision hook: wait for readLoop's teardown
-			// to close ah.rpc.done (and enter onExit->turnWG.Wait) BEFORE the
+			// Install deterministic collision hooks: wait until handleProcessExit
+			// has ACTUALLY been entered (right before h.turnWG.Wait) BEFORE the
 			// prompt worker calls synchronous rpcToClose.Close(closeCtx)!
 			mgr.mu.Lock()
 			ms := mgr.sessions[sess.SessionID]
 			mgr.mu.Unlock()
 			ah := ms.handle.(*acpSessionHandle)
+			exitEnteredCh := make(chan struct{})
+			var exitEnteredOnce sync.Once
+			ah.onExitEntered = func() {
+				exitEnteredOnce.Do(func() { close(exitEnteredCh) })
+			}
 			hookHit := make(chan bool, 1)
 			ah.beforePromptClose = func() {
-				closedBeforeTimeout := false
+				observedOnExit := false
 				select {
-				case <-ah.rpc.done:
-					closedBeforeTimeout = true
+				case <-exitEnteredCh:
+					observedOnExit = true
 				case <-time.After(1 * time.Second):
 				}
-				time.Sleep(10 * time.Millisecond)
 				select {
-				case hookHit <- closedBeforeTimeout:
+				case hookHit <- observedOnExit:
 				default:
 				}
 			}
@@ -2499,26 +2511,29 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 		}
 	})
 
-	// 4. Wire-level ordering invariant under h.outboundMu: capture EVERY outbound
-	//    JSON-RPC frame queued to agent stdin while ApprovalApprove races CancelTurn
-	//    across 30 iterations and assert NO "selected" permission reply EVER appears
-	//    after a "session/cancel" notification on the wire!
+	// 4. Wire-level ordering invariant through production stdioRPCClient.handleLine:
+	//    feed raw JSON-RPC 2.0 session/request_permission frames into rpc.handleLine
+	//    while ApprovalApprove races CancelTurn across 30 iterations and assert:
+	//    (a) EXACTLY 2 frames (zero duplicate replies from fallback!), and
+	//    (b) NO "selected" permission reply EVER appears after "session/cancel"!
 	t.Run("wire_ordering_no_selected_permission_after_session_cancel", func(t *testing.T) {
+		rawPermFrame, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "perm_wire_1",
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "acp_wire_1",
+				"toolCall":  map[string]any{"toolCallId": "tc_wire", "title": "Run", "kind": "execute"},
+				"options": []map[string]any{
+					{"optionId": "raw_allow_wire", "name": "Allow once", "kind": "allow_once"},
+				},
+			},
+		})
 		for iter := 0; iter < 30; iter++ {
 			sessionCtx, sessionCancel := context.WithCancel(context.Background())
-			rpc := &stdioRPCClient{
-				outCh:      make(chan []byte, 8),
-				closingCh:  make(chan struct{}),
-				writerDone: make(chan struct{}),
-				done:       make(chan struct{}),
-				clientCtx:  context.Background(),
-				redactor:   newSecretRedactor(),
-				pending:    make(map[string]chan rpcCallResult),
-			}
 			inRequest := make(chan struct{})
 			startRace := make(chan struct{})
 			h := &acpSessionHandle{
-				rpc:             rpc,
 				redactor:        newSecretRedactor(),
 				sessionID:       "sess_wire_order",
 				acpSessionID:    "acp_wire_1",
@@ -2527,6 +2542,7 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 				sessionCtx:      sessionCtx,
 				sessionCancel:   sessionCancel,
 				approvalCancels: make(map[uint64]context.CancelFunc),
+				outboundSem:     make(chan struct{}, 1),
 				callbacks: CallbackFuncs{
 					RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
 						close(inRequest)
@@ -2535,52 +2551,40 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 					},
 				},
 			}
+			rpc := &stdioRPCClient{
+				outCh:            make(chan []byte, 8),
+				closingCh:        make(chan struct{}),
+				writerDone:       make(chan struct{}),
+				done:             make(chan struct{}),
+				clientCtx:        context.Background(),
+				redactor:         newSecretRedactor(),
+				pending:          make(map[string]chan rpcCallResult),
+				reqSem:           make(chan struct{}, 4),
+				onRequestPrepare: h.prepareServerRequest,
+				onRequest:        h.handleServerRequest,
+			}
+			h.rpc = rpc
 
-			rawID := json.RawMessage(`"perm_wire_1"`)
-			var replied atomic.Bool
-			respond := rpcRespondFunc(func(result any, rErr *rpcError) error {
-				if !replied.CompareAndSwap(false, true) {
-					return nil
-				}
-				if rErr != nil {
-					return rpc.replyError(rawID, rErr.Code, rErr.Message)
-				}
-				return rpc.replyResult(rawID, result)
-			})
-			reqCtx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
-				turnID:  "turn_wire_1",
-				turnGen: 1,
-				active:  true,
-			})
-			reqCtx = context.WithValue(reqCtx, rpcResponderKey{}, respond)
-			params, _ := json.Marshal(map[string]any{
-				"sessionId": "acp_wire_1",
-				"toolCall":  map[string]any{"toolCallId": "tc_wire", "title": "Run", "kind": "execute"},
-				"options": []map[string]any{
-					{"optionId": "raw_allow_wire", "name": "Allow once", "kind": "allow_once"},
-				},
-			})
+			// Dispatch via production stdioRPCClient.handleLine!
+			if fatal := rpc.handleLine(rawPermFrame); fatal {
+				sessionCancel()
+				t.Fatalf("iter %d handleLine returned fatal=true", iter)
+			}
 
-			var wg sync.WaitGroup
-			wg.Add(2)
+			var cancelWG sync.WaitGroup
+			cancelWG.Add(1)
 			go func() {
-				defer wg.Done()
-				res, rErr := h.handleServerRequest(reqCtx, "session/request_permission", params)
-				if !replied.Load() {
-					_ = respond(res, rErr)
-				}
-			}()
-			go func() {
-				defer wg.Done()
+				defer cancelWG.Done()
 				<-startRace
 				_ = h.CancelTurn(context.Background(), "turn_wire_1")
 			}()
 
 			// Wait until RequestApproval is active, then release BOTH goroutines
-			// simultaneously to collide directly on h.outboundMu!
+			// simultaneously to collide directly on h.outboundSem!
 			<-inRequest
 			close(startRace)
-			wg.Wait()
+			rpc.reqWG.Wait()
+			cancelWG.Wait()
 			sessionCancel()
 
 			// Drain all frames in exact FIFO wire order from rpc.outCh.
@@ -2612,5 +2616,101 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 				t.Fatalf("iter %d expected 2 outbound frames (permission reply + session/cancel), got %d (sawCancel=%v)", iter, frameCount, sawCancelNotif)
 			}
 		}
+	})
+
+	// 5. Context-cancellable ACP outboundSem: while a permission reply holds
+	//    outboundSem blocked on a saturated outCh, CancelTurn with a short caller
+	//    deadline MUST return context.DeadlineExceeded promptly without hanging
+	//    and without mutating h.turnCanceled!
+	t.Run("cancel_turn_honors_caller_deadline_while_permission_reply_stalled_on_outCh", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_stalled_sem",
+			acpSessionID:    "acp_stalled_1",
+			activeTurnID:    "turn_stalled_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:            make(chan []byte, 1),
+			closingCh:        make(chan struct{}),
+			writerDone:       make(chan struct{}),
+			done:             make(chan struct{}),
+			clientCtx:        sessionCtx,
+			redactor:         newSecretRedactor(),
+			pending:          make(map[string]chan rpcCallResult),
+			reqSem:           make(chan struct{}, 4),
+			onRequestPrepare: h.prepareServerRequest,
+			onRequest:        h.handleServerRequest,
+		}
+		h.rpc = rpc
+		// Saturate outCh so the permission reply blocks inside respond while holding outboundSem.
+		rpc.outCh <- []byte("{}\n")
+
+		rawPermFrame, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "perm_stalled_1",
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "acp_stalled_1",
+				"toolCall":  map[string]any{"toolCallId": "tc_stalled", "title": "Run", "kind": "execute"},
+				"options": []map[string]any{
+					{"optionId": "raw_allow_stalled", "name": "Allow once", "kind": "allow_once"},
+				},
+			},
+		})
+		if fatal := rpc.handleLine(rawPermFrame); fatal {
+			t.Fatal("handleLine returned fatal=true")
+		}
+
+		// Wait until the permission reply has acquired h.outboundSem and is stalled on outCh.
+		waitSem := time.Now().Add(2 * time.Second)
+		for len(h.outboundSem) == 0 {
+			if time.Now().After(waitSem) {
+				sessionCancel()
+				rpc.reqWG.Wait()
+				t.Fatal("timed out waiting for permission reply to acquire outboundSem")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		startedAt := time.Now()
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		err := h.CancelTurn(cancelCtx, "turn_stalled_1")
+		elapsed := time.Since(startedAt)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			sessionCancel()
+			rpc.reqWG.Wait()
+			t.Fatalf("CancelTurn while permission reply stalled = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			sessionCancel()
+			rpc.reqWG.Wait()
+			t.Fatalf("CancelTurn hung past caller deadline: %v", elapsed)
+		}
+		h.mu.Lock()
+		canceledFlag := h.turnCanceled
+		h.mu.Unlock()
+		if canceledFlag {
+			sessionCancel()
+			rpc.reqWG.Wait()
+			t.Fatal("expected h.turnCanceled to remain false after CancelTurn timed out on outboundSem")
+		}
+
+		// Drain outCh so the stalled permission reply finishes cleanly.
+		<-rpc.outCh
+		rpc.reqWG.Wait()
 	})
 }

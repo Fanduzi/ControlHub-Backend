@@ -66,7 +66,7 @@ type rpcCallResult struct {
 type rpcRequestMetaKey struct{}
 type rpcResponderKey struct{}
 
-type rpcRespondFunc func(result any, rErr *rpcError) error
+type rpcRespondFunc func(ctx context.Context, result any, rErr *rpcError) error
 
 func rpcRequestMeta(ctx context.Context) any {
 	if ctx == nil {
@@ -542,6 +542,10 @@ func (c *stdioRPCClient) Notify(ctx context.Context, method string, params any) 
 }
 
 func (c *stdioRPCClient) replyResult(rawID json.RawMessage, result any) error {
+	return c.replyResultCtx(c.clientCtx, rawID, result)
+}
+
+func (c *stdioRPCClient) replyResultCtx(ctx context.Context, rawID json.RawMessage, result any) error {
 	if result == nil {
 		result = map[string]any{}
 	}
@@ -554,10 +558,14 @@ func (c *stdioRPCClient) replyResult(rawID json.RawMessage, result any) error {
 		ID:      rawID,
 		Result:  result,
 	}
-	return c.writeJSON(c.clientCtx, msg)
+	return c.writeJSONLinked(ctx, msg)
 }
 
 func (c *stdioRPCClient) replyError(rawID json.RawMessage, code int, message string) error {
+	return c.replyErrorCtx(c.clientCtx, rawID, code, message)
+}
+
+func (c *stdioRPCClient) replyErrorCtx(ctx context.Context, rawID json.RawMessage, code int, message string) error {
 	msg := struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
@@ -570,7 +578,43 @@ func (c *stdioRPCClient) replyError(rawID json.RawMessage, code int, message str
 			Message: c.redactor.scrubString(message),
 		},
 	}
-	return c.writeJSON(c.clientCtx, msg)
+	return c.writeJSONLinked(ctx, msg)
+}
+
+func (c *stdioRPCClient) writeJSONLinked(ctx context.Context, v any) error {
+	if ctx != nil && ctx != c.clientCtx {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if c.clientCtx != nil && c.clientCtx.Err() != nil {
+		return errTransportClosed
+	}
+	sendCtx := c.clientCtx
+	if sendCtx == nil {
+		sendCtx = context.Background()
+	}
+	if ctx != nil && ctx != c.clientCtx {
+		var cancel context.CancelFunc
+		sendCtx, cancel = context.WithCancel(sendCtx)
+		stop := context.AfterFunc(ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
+	err := c.writeJSON(sendCtx, v)
+	if err != nil {
+		if ctx != nil && ctx != c.clientCtx {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, context.Canceled) {
+				return ctxErr
+			}
+		}
+		if c.clientCtx != nil && c.clientCtx.Err() != nil && errors.Is(err, context.Canceled) {
+			return errTransportClosed
+		}
+	}
+	return err
 }
 
 // replyErrorNonBlocking enqueues a JSON-RPC error frame without ever blocking
@@ -840,19 +884,19 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 				return
 			}
 			var replied atomic.Bool
-			respond := rpcRespondFunc(func(result any, rErr *rpcError) error {
+			respond := rpcRespondFunc(func(respCtx context.Context, result any, rErr *rpcError) error {
 				if !replied.CompareAndSwap(false, true) {
 					return nil
 				}
 				if rErr != nil {
-					return c.replyError(rawID, rErr.Code, rErr.Message)
+					return c.replyErrorCtx(respCtx, rawID, rErr.Code, rErr.Message)
 				}
-				return c.replyResult(rawID, result)
+				return c.replyResultCtx(respCtx, rawID, result)
 			})
 			callCtx := context.WithValue(reqCtx, rpcResponderKey{}, respond)
 			result, rErr := c.onRequest(callCtx, method, rawParams)
 			if !replied.Load() {
-				_ = respond(result, rErr)
+				_ = respond(c.clientCtx, result, rErr)
 			}
 		}()
 

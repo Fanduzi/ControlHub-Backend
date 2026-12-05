@@ -135,6 +135,11 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"http://[0:0:0:0:0:0:0:1]:3000",
 		"https://[0000::0001]:443",
 		"https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:8443",
+		"https://[::ffff:192.0.2.1]",
+		"https://[::ffff:192.0.2.1]:443",
+		"http://[1:0:0:2:0:0:0:3]:80",
+		"http://[1:0:0:2:0:0:3:4]:8080",
+		"http://[2001:db8:0:1:2:3:4:5]:80",
 		"http://localhost:3100",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
@@ -151,6 +156,10 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"http://[::1]:3000",
 		"https://[::1]",
 		"https://[2001:db8::1]:8443",
+		"https://[::ffff:c000:201]",
+		"http://[1:0:0:2::3]",
+		"http://[1::2:0:0:3:4]:8080",
+		"http://[2001:db8:0:1:2:3:4:5]",
 		"http://localhost:3100",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
@@ -164,14 +173,15 @@ func TestParseAllowedOrigins(t *testing.T) {
 		}
 	}
 
-	// Verify middleware matches browser-serialized default-port and compressed IPv6
-	// Origin headers against expanded/explicit-default-port allowlist entries.
+	// Verify middleware matches browser-serialized default-port and WHATWG IPv6
+	// Origin headers (including IPv4-mapped ::ffff:c000:201) against expanded/explicit configs.
 	srv, err := NewServer(Config{
 		AllowedOrigins: []string{
 			"https://console.example.com:443",
 			"http://localhost:80",
 			"http://[0:0:0:0:0:0:0:1]:3000",
 			"https://[0000::0001]:443",
+			"https://[::ffff:192.0.2.1]:443",
 		},
 		PairingCode: "CHB-DEFAULTPORTORIGIN123456",
 	})
@@ -183,6 +193,7 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"http://localhost",
 		"http://[::1]:3000",
 		"https://[::1]",
+		"https://[::ffff:c000:201]",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/health", nil)
 		req.Header.Set("Origin", browserOrigin)

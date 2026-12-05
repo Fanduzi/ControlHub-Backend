@@ -2459,23 +2459,67 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 			}
 		}
 
-		// LIVE ctx with 50ms timeout passes SessionManager up-front ctx.Err() check
-		// and expires post-delegation while Codex startCall blocks on saturated outCh!
-		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		// Synchronize deterministically on actual post-delegation entry into
+		// interruptOnce -> h.rpc.startCall (blocking on saturated outCh with
+		// pending RPC registered) BEFORE canceling the caller context!
+		enteredInterrupt := make(chan struct{})
+		handleRef.onInterruptEnqueueEnter = func() {
+			close(enteredInterrupt)
+		}
+		cancelCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		canceled, cancelErr := mgr.CancelTurn(cancelCtx, "auth_codex_mgr_blocked", sess.SessionID)
-		if canceled || !errors.Is(cancelErr, context.DeadlineExceeded) {
-			t.Fatalf("blocked-enqueue mgr.CancelTurn = (%v, %v), want (false, context.DeadlineExceeded)", canceled, cancelErr)
+		cancelResCh := make(chan struct {
+			canceled bool
+			err      error
+		}, 1)
+		go func() {
+			cOK, cErr := mgr.CancelTurn(cancelCtx, "auth_codex_mgr_blocked", sess.SessionID)
+			cancelResCh <- struct {
+				canceled bool
+				err      error
+			}{canceled: cOK, err: cErr}
+		}()
+
+		select {
+		case <-enteredInterrupt:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for mgr.CancelTurn to delegate into codex interruptOnce")
+		}
+		// Confirm startCall registered the pending turn/interrupt call and is blocked on outCh.
+		waitPending := time.Now().Add(2 * time.Second)
+		for {
+			rpc.mu.Lock()
+			n := len(rpc.pending)
+			rpc.mu.Unlock()
+			if n == 1 {
+				break
+			}
+			if time.Now().After(waitPending) {
+				t.Fatal("timed out waiting for startCall to block on saturated outCh")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		cancel()
+
+		cancelRes := <-cancelResCh
+		if cancelRes.canceled || !errors.Is(cancelRes.err, context.Canceled) {
+			t.Fatalf("blocked-enqueue mgr.CancelTurn = (%v, %v), want (false, context.Canceled)", cancelRes.canceled, cancelRes.err)
+		}
+		rpc.mu.Lock()
+		remainingPending := len(rpc.pending)
+		rpc.mu.Unlock()
+		if remainingPending != 0 {
+			t.Fatalf("expected failed pre-enqueue startCall to clean up pending map, got %d", remainingPending)
 		}
 		if apprCtx.Err() != nil {
-			t.Fatalf("Codex approval ctx erroneously canceled on blocked-enqueue timeout: %v", apprCtx.Err())
+			t.Fatalf("Codex approval ctx erroneously canceled on blocked-enqueue cancel: %v", apprCtx.Err())
 		}
 
 		// Manager-owned pending approval MUST stay pending and resolvable!
 		if _, err := mgr.ResolveApproval("auth_codex_mgr_blocked", sess.SessionID, approvalID, ApprovalDecision{
 			Decision: ApprovalApprove,
 		}); err != nil {
-			t.Fatalf("ResolveApproval after Codex blocked-enqueue timeout failed: %v", err)
+			t.Fatalf("ResolveApproval after Codex blocked-enqueue cancel failed: %v", err)
 		}
 		select {
 		case res := <-apprResCh:
@@ -2484,6 +2528,135 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for Codex approval outcome")
+		}
+	})
+
+	// 4. Wire-level ordering invariant through production stdioRPCClient.handleLine:
+	//    concurrent Codex commandExecution & fileChange approval resolution +
+	//    CancelTurn across 30 iterations MUST NEVER emit decision:"accept" after
+	//    a "turn/interrupt" frame on rpc.outCh, and MUST send zero duplicate replies!
+	t.Run("wire_ordering_no_codex_accept_after_turn_interrupt", func(t *testing.T) {
+		for iter := 0; iter < 30; iter++ {
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			inRequest := make(chan struct{})
+			startRace := make(chan struct{})
+			h := &codexSessionHandle{
+				redactor:            newSecretRedactor(),
+				sessionID:           "sess_codex_wire",
+				threadID:            "thr_wire_1",
+				activeTurnID:        "rt_wire_1",
+				activePublicTurnID:  "pub_wire_1",
+				sessionCtx:          sessionCtx,
+				sessionCancel:       sessionCancel,
+				turnTerminalEmitted: make(map[string]bool),
+				canceledTurns:       make(map[string]bool),
+				approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+				interrupts:          make(map[string]*codexInterruptState),
+				outboundSem:         make(chan struct{}, 1),
+				callbacks: CallbackFuncs{
+					RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+						close(inRequest)
+						<-startRace
+						return ApprovalDecision{Decision: ApprovalApprove}, nil
+					},
+				},
+			}
+			rpc := &stdioRPCClient{
+				outCh:        make(chan []byte, 8),
+				closingCh:    make(chan struct{}),
+				writerDone:   make(chan struct{}),
+				done:         make(chan struct{}),
+				clientCtx:    context.Background(),
+				redactor:     newSecretRedactor(),
+				allowOmitted: true,
+				pending:      make(map[string]chan rpcCallResult),
+				reqSem:       make(chan struct{}, 4),
+				onRequest:    h.handleServerRequest,
+			}
+			h.rpc = rpc
+
+			method := "item/commandExecution/requestApproval"
+			params := map[string]any{"threadId": "thr_wire_1", "turnId": "rt_wire_1", "itemId": "c1", "command": "ls"}
+			if iter%2 == 1 {
+				method = "item/fileChange/requestApproval"
+				params = map[string]any{"threadId": "thr_wire_1", "turnId": "rt_wire_1", "itemId": "f1", "reason": "patch"}
+			}
+			rawReqFrame, _ := json.Marshal(map[string]any{
+				"id":     "appr_wire_1",
+				"method": method,
+				"params": params,
+			})
+			if fatal := rpc.handleLine(rawReqFrame); fatal {
+				sessionCancel()
+				t.Fatalf("iter %d handleLine returned fatal=true", iter)
+			}
+
+			var cancelWG sync.WaitGroup
+			cancelWG.Add(1)
+			go func() {
+				defer cancelWG.Done()
+				<-startRace
+				// Short timeout is fine: turn/interrupt enqueue is synchronous on outCh;
+				// we satisfy its pending reply right after both enqueue paths complete.
+				_ = h.CancelTurn(context.Background(), "rt_wire_1")
+			}()
+
+			<-inRequest
+			close(startRace)
+
+			// Wait until BOTH frames (turn/interrupt + approval reply) are queued,
+			// then deliver a valid reply to turn/interrupt so CancelTurn exits cleanly.
+			waitTwo := time.Now().Add(2 * time.Second)
+			for len(rpc.outCh) < 2 {
+				if time.Now().After(waitTwo) {
+					sessionCancel()
+					t.Fatalf("iter %d timed out waiting for 2 outbound frames (got %d)", iter, len(rpc.outCh))
+				}
+				time.Sleep(1 * time.Millisecond)
+			}
+			// Drain in exact FIFO wire order and satisfy the pending turn/interrupt call.
+			sawInterrupt := false
+			frameCount := 0
+			for len(rpc.outCh) > 0 {
+				frame := <-rpc.outCh
+				frameCount++
+				var msg struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Result struct {
+						Decision string `json:"decision"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal(frame, &msg); err != nil {
+					sessionCancel()
+					t.Fatalf("iter %d invalid outbound frame %s: %v", iter, string(frame), err)
+				}
+				if msg.Method == "turn/interrupt" {
+					sawInterrupt = true
+					key, _ := canonicalRPCID(msg.ID)
+					rpc.mu.Lock()
+					ch := rpc.pending[key]
+					delete(rpc.pending, key)
+					rpc.mu.Unlock()
+					if ch != nil {
+						ch <- rpcCallResult{result: json.RawMessage(`{}`)}
+					}
+					continue
+				}
+				if sawInterrupt && msg.Result.Decision == "accept" {
+					sessionCancel()
+					t.Fatalf("iter %d WIRE ORDER VIOLATION (%s): 'accept' approval reply appeared AFTER turn/interrupt: %s", iter, method, string(frame))
+				}
+			}
+			rpc.reqWG.Wait()
+			cancelWG.Wait()
+			sessionCancel()
+			if len(rpc.outCh) != 0 {
+				t.Fatalf("iter %d unexpected extra/duplicate outbound frames: %d", iter, len(rpc.outCh))
+			}
+			if frameCount != 2 || !sawInterrupt {
+				t.Fatalf("iter %d expected 2 outbound frames (approval reply + turn/interrupt), got %d (sawInterrupt=%v)", iter, frameCount, sawInterrupt)
+			}
 		}
 	})
 }

@@ -63,7 +63,7 @@ go install ./cmd/controlhub-agent-bridge
 go install ./cmd/controlhub-mcp
 ```
 
-Issue a least-privilege personal token (`chmp_...`) as described in [personal ControlHub access over MCP](personal-query-mcp.md), then export `CONTROLHUB_MCP_URL` and `CONTROLHUB_PERSONAL_TOKEN` via your local secret manager or launcher. Both MCP variables are optional — omitting them runs the bridge with workspace + context-pack assistance only (`mcpConfigured: false`).
+Issue a least-privilege personal token (`chmp_...`) as described in [personal ControlHub access over MCP](personal-query-mcp.md), then export `CONTROLHUB_MCP_URL` and `CONTROLHUB_PERSONAL_TOKEN` via your local secret manager or launcher. Both MCP variables are optional — omitting them disables only the **bridge-managed** ControlHub MCP server (`mcpConfigured: false`), leaving workspace + context-pack assistance active (local Codex or ACP runtimes may still load MCP servers configured in the developer's own local agent config).
 
 ### Option A: Codex (`codex app-server --stdio`)
 

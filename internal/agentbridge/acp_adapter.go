@@ -149,6 +149,7 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 		sessionCancel:         sessionCancel,
 		approvalCancels:       make(map[uint64]context.CancelFunc),
 		toolNames:             make(map[string]string),
+		outboundSem:           make(chan struct{}, 1),
 	}
 
 	// Allowlist child env strictly so host DB/backend secrets and
@@ -278,11 +279,13 @@ type acpSessionHandle struct {
 	sessionCancel context.CancelFunc
 	turnWG        sync.WaitGroup
 
-	// outboundMu serializes ACP permission-reply enqueue against session/cancel
-	// enqueue + h.turnCanceled mutation so a "selected" permission outcome can
-	// never be enqueued onto stdioRPCClient.outCh after a session/cancel frame.
-	// Lock hierarchy: outboundMu is ALWAYS acquired before mu (never mu -> outboundMu).
-	outboundMu sync.Mutex
+	// outboundSem serializes ACP permission-reply enqueue against session/cancel
+	// enqueue + h.turnCanceled mutation using a context-cancellable 1-buffered
+	// semaphore so a stalled permission reply on a saturated outCh can never
+	// hold CancelTurn past its caller deadline.
+	// Lock hierarchy: outboundSem is ALWAYS acquired before mu (never mu -> outboundSem).
+	outboundSemOnce sync.Once
+	outboundSem     chan struct{}
 
 	mu                   sync.Mutex
 	closed               bool
@@ -303,6 +306,42 @@ type acpSessionHandle struct {
 	pendingTurnRetireWhy string
 	transportGoneFired   bool
 	beforePromptClose    func() // Optional test hook invoked right before synchronous rpcToClose.Close.
+	onExitEntered        func() // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
+}
+
+func (h *acpSessionHandle) outboundSemChan() chan struct{} {
+	h.outboundSemOnce.Do(func() {
+		if h.outboundSem == nil {
+			h.outboundSem = make(chan struct{}, 1)
+		}
+	})
+	return h.outboundSem
+}
+
+func (h *acpSessionHandle) acquireOutbound(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	sem := h.outboundSemChan()
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+	}
+	if ctx == nil {
+		sem <- struct{}{}
+		return true
+	}
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (h *acpSessionHandle) releaseOutbound() {
+	<-h.outboundSemChan()
 }
 
 // prepareServerRequest runs synchronously inside the stdout reader goroutine
@@ -616,7 +655,7 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 	}
 
 	// Fast pre-check under h.mu so invalid/closed/retiring/pre-canceled calls
-	// return immediately without contending on h.outboundMu.
+	// return immediately without contending on h.outboundSem.
 	reqTurnID := strings.TrimSpace(turnID)
 	h.mu.Lock()
 	if h.retiring {
@@ -635,16 +674,43 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 		h.mu.Unlock()
 		return err
 	}
+	sessionCtx := h.sessionCtx
+	if sessionCtx == nil {
+		sessionCtx = context.Background()
+	}
 	h.mu.Unlock()
 
-	// Hold h.outboundMu -> h.mu while re-validating the active turn, enqueueing
-	// session/cancel, and flipping h.turnCanceled so neither a successor
-	// StartTurn (session/prompt) nor a racing permission reply ("selected") can
-	// ever be enqueued after session/cancel on the outbound frame queue.
-	// Close() cancels h.sessionCtx and rpc.clientCtx without locking outboundMu
-	// or mu, preventing AB-BA deadlock.
-	h.outboundMu.Lock()
-	defer h.outboundMu.Unlock()
+	sendCtx, stopCancel := context.WithCancel(sessionCtx)
+	stopLink := context.AfterFunc(baseCtx, stopCancel)
+	defer func() {
+		stopLink()
+		stopCancel()
+	}()
+
+	// Acquire context-cancellable h.outboundSem before h.mu so CancelTurn
+	// honors its caller deadline even if a permission reply is stalled on a
+	// saturated outbound queue, while preserving strict wire ordering between
+	// session/cancel and permission replies.
+	if !h.acquireOutbound(sendCtx) {
+		if sessionCtx.Err() != nil {
+			h.mu.Lock()
+			retiring := h.retiring
+			closed := h.closed
+			h.mu.Unlock()
+			if retiring {
+				return errSessionRetired
+			}
+			if closed {
+				return nil
+			}
+			return errSessionRetired
+		}
+		if err := baseCtx.Err(); err != nil {
+			return err
+		}
+		return sendCtx.Err()
+	}
+	defer h.releaseOutbound()
 
 	h.mu.Lock()
 	if h.retiring {
@@ -664,21 +730,13 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 		return err
 	}
 	acpSessID := h.acpSessionID
-	sessionCtx := h.sessionCtx
-	if sessionCtx == nil {
-		sessionCtx = context.Background()
-	}
 
 	var notifyErr error
 	if acpSessID != "" {
-		sendCtx, stopCancel := context.WithCancel(sessionCtx)
-		stopLink := context.AfterFunc(baseCtx, stopCancel)
 		// ACP v1 session/cancel is a JSON-RPC notification (no id).
 		// Enqueue BEFORE flipping h.turnCanceled or canceling approvals so a
 		// definite pre-enqueue context cancel/deadline preserves active turn state.
 		notifyErr = h.rpc.Notify(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
-		stopLink()
-		stopCancel()
 	}
 	if notifyErr != nil {
 		preEnqueueCancel := sessionCtx.Err() == nil && baseCtx.Err() != nil &&
@@ -793,6 +851,9 @@ func (h *acpSessionHandle) handleProcessExit(_ error) {
 	// to observe the transport error and emit turn.failed before retiring the
 	// managed session and closing its event hub.
 	h.cancelPendingApprovals()
+	if hook := h.onExitEntered; hook != nil {
+		hook()
+	}
 	h.turnWG.Wait()
 
 	h.mu.Lock()
@@ -1317,11 +1378,25 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		Detail:  detail,
 		Options: options,
 	})
-	// Serialize final h.turnCanceled recheck + outbound reply enqueue under
-	// h.outboundMu so a "selected" response is either enqueued strictly BEFORE
-	// session/cancel, or CancelTurn enqueued session/cancel first and flipped
-	// h.turnCanceled=true so we reply "cancelled".
-	h.outboundMu.Lock()
+	// Serialize final h.turnCanceled recheck + bounded outbound reply enqueue
+	// under h.outboundSem so a "selected" response is either enqueued strictly
+	// BEFORE session/cancel, or CancelTurn enqueued session/cancel first and
+	// flipped h.turnCanceled=true so we reply "cancelled", while bounding write
+	// enqueue so a stalled child stdin can never hold outboundSem indefinitely.
+	sessionCtx := h.sessionCtx
+	if sessionCtx == nil {
+		sessionCtx = context.Background()
+	}
+	replyCtx, cancelReply := context.WithTimeout(sessionCtx, 5*time.Second)
+	defer cancelReply()
+
+	if !h.acquireOutbound(replyCtx) {
+		outcome := acpCancelledPermissionOutcome()
+		if respond := rpcResponder(ctx); respond != nil {
+			_ = respond(replyCtx, outcome, nil)
+		}
+		return outcome, nil
+	}
 	h.mu.Lock()
 	canceledOrInactive := h.turnCanceled || h.closed || h.retiring || h.activeTurnID != snap.turnID || h.turnGen != snap.turnGen
 	h.mu.Unlock()
@@ -1332,9 +1407,9 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		outcome = mapACPPermissionOutcome(options, rawByPublic, dec, err)
 	}
 	if respond := rpcResponder(ctx); respond != nil {
-		_ = respond(outcome, nil)
+		_ = respond(replyCtx, outcome, nil)
 	}
-	h.outboundMu.Unlock()
+	h.releaseOutbound()
 	return outcome, nil
 }
 
