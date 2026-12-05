@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -527,20 +526,8 @@ func isValidPunycodeLabel(label string) bool {
 	if !inserted {
 		return false
 	}
-	for _, r := range out {
-		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Co, r) || unicode.Is(unicode.Z, r) {
-			return false
-		}
-		if (r >= 0xFDD0 && r <= 0xFDEF) || (r&0xFFFE == 0xFFFE) {
-			return false
-		}
-		if r < 0x80 {
-			if isForbiddenWHATWGHostByte(byte(r)) || r == '.' || (r >= 'A' && r <= 'Z') {
-				return false
-			}
-		} else if unicode.ToLower(r) != r {
-			return false
-		}
+	if !validateIDNALabelRunes(out) {
+		return false
 	}
 	reencoded, ok := punycodeEncode(out)
 	return ok && reencoded == encoded

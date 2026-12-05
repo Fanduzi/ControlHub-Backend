@@ -524,6 +524,7 @@ type codexInterruptState struct {
 const (
 	maxCodexFileChangeEntries          = 64
 	maxCodexFileChangeSummaryBytes     = 3072
+	maxCodexCommandSummaryBytes        = 3072
 	maxCodexFileChangeMetaBytes        = 512
 	minCodexFileChangeDiffPreviewBytes = 64
 	codexTruncatedSuffix               = "\n...[truncated]"
@@ -533,6 +534,19 @@ type codexFileChangeSummary struct {
 	Title   string
 	Detail  string
 	RecvSeq uint64
+}
+
+type codexCommandExecSummary struct {
+	Command string
+	Cwd     string
+	RecvSeq uint64
+}
+
+type codexApprovalRevalidate struct {
+	kind       string // "fileChange" or "commandExecution"
+	itemID     string
+	recvSeq    uint64
+	hadTracked bool
 }
 
 type codexSessionHandle struct {
@@ -573,6 +587,7 @@ type codexSessionHandle struct {
 	canceledTurnOrder       []string
 	streamedMessageItems    map[string]bool
 	fileChanges             map[string]map[string]codexFileChangeSummary
+	commandExecs            map[string]map[string]codexCommandExecSummary
 	nextApprovalKey         uint64
 	approvalCancels         map[string]map[uint64]context.CancelFunc
 	onTransportGone         func()
@@ -1615,6 +1630,7 @@ func (h *codexSessionHandle) Close(ctx context.Context) error {
 	h.activeTurnID = ""
 	h.activePublicTurnID = ""
 	h.fileChanges = nil
+	h.commandExecs = nil
 	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
 	h.mu.Unlock()
@@ -1759,7 +1775,67 @@ func (h *codexSessionHandle) markTurnTerminalLocked(key string) bool {
 	if key != "" && h.fileChanges != nil {
 		delete(h.fileChanges, key)
 	}
+	if key != "" && h.commandExecs != nil {
+		delete(h.commandExecs, key)
+	}
 	return true
+}
+
+func (h *codexSessionHandle) storeCommandExecSummary(turnID, itemID string, summary codexCommandExecSummary) {
+	if turnID == "" || itemID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.commandExecs == nil {
+		h.commandExecs = make(map[string]map[string]codexCommandExecSummary)
+	}
+	turnMap := h.commandExecs[turnID]
+	if turnMap == nil {
+		if len(h.commandExecs) >= maxCodexTrackedTurns {
+			return
+		}
+		turnMap = make(map[string]codexCommandExecSummary)
+		h.commandExecs[turnID] = turnMap
+	}
+	if _, exists := turnMap[itemID]; !exists && len(turnMap) >= maxCodexTrackedItems {
+		return
+	}
+	turnMap[itemID] = summary
+}
+
+func (h *codexSessionHandle) deleteCommandExecSummary(turnID, itemID string) {
+	if turnID == "" || itemID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if turnMap := h.commandExecs[turnID]; turnMap != nil {
+		delete(turnMap, itemID)
+		if len(turnMap) == 0 {
+			delete(h.commandExecs, turnID)
+		}
+	}
+}
+
+func (h *codexSessionHandle) lookupCommandExecSummary(turnID, itemID string, reqSeq uint64) (summary codexCommandExecSummary, found bool, superseded bool) {
+	if turnID == "" || itemID == "" || reqSeq == 0 {
+		return codexCommandExecSummary{}, false, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	turnMap := h.commandExecs[turnID]
+	if turnMap == nil {
+		return codexCommandExecSummary{}, false, false
+	}
+	s, ok := turnMap[itemID]
+	if !ok {
+		return codexCommandExecSummary{}, false, false
+	}
+	if s.RecvSeq == 0 || s.RecvSeq >= reqSeq {
+		return codexCommandExecSummary{}, false, true
+	}
+	return s, true, false
 }
 
 func (h *codexSessionHandle) storeFileChangeSummary(turnID, itemID string, summary codexFileChangeSummary) {
@@ -2174,6 +2250,13 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			} else if p.Item.ID != "" {
 				h.deleteFileChangeSummary(runtimeTurnID, p.Item.ID)
 			}
+		} else if p.Item.Type == "commandExecution" {
+			if itemID, summary, ok := decodeCodexCommandExecProposal(params); ok {
+				summary.RecvSeq = recvSeq
+				h.storeCommandExecSummary(runtimeTurnID, itemID, summary)
+			} else if p.Item.ID != "" {
+				h.deleteCommandExecSummary(runtimeTurnID, p.Item.ID)
+			}
 		}
 		name, title, kind, isTool := h.describeToolItem(p.Item)
 		if !isTool {
@@ -2243,6 +2326,8 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		}
 		if p.Item.Type == "fileChange" && p.Item.ID != "" {
 			h.deleteFileChangeSummary(runtimeTurnID, p.Item.ID)
+		} else if p.Item.Type == "commandExecution" && p.Item.ID != "" {
+			h.deleteCommandExecSummary(runtimeTurnID, p.Item.ID)
 		}
 		name, _, _, isTool := h.describeToolItem(p.Item)
 		if !isTool {
@@ -2385,15 +2470,8 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if !idsOK {
 			return map[string]any{"decision": "decline"}, nil
 		}
-		var p struct {
-			ItemID                 string          `json:"itemId"`
-			Kind                   string          `json:"kind"`
-			Command                string          `json:"command"`
-			Cwd                    string          `json:"cwd"`
-			Reason                 string          `json:"reason"`
-			NetworkApprovalContext json.RawMessage `json:"networkApprovalContext"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil {
+		reqItemID, reqKind, reqCmd, hasReqCmd, reqCwd, hasReqCwd, reqReason, reqActions, hasNetEsc, fieldsOK := decodeStrictCodexCommandApprovalParams(params)
+		if !fieldsOK {
 			return map[string]any{"decision": "decline"}, nil
 		}
 		emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
@@ -2405,14 +2483,57 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		}
 		// Auto-decline non-command (stdin/subcommand) or network-policy escalation
 		// variants that the bridge UI cannot faithfully represent.
-		if (p.Kind != "" && p.Kind != "command") || hasNonNullJSON(p.NetworkApprovalContext) {
+		if (reqKind != "" && reqKind != "command") || hasNetEsc {
 			return map[string]any{"decision": "decline"}, nil
 		}
-		cmdText := h.redactor.scrubString(strings.TrimSpace(p.Command))
-		title := "Run command"
-		if cmdText != "" {
-			title = "Run command: " + truncateText(cmdText, 80)
+		reqSeq, hasSeq := rpcRequestSeq(ctx)
+		if !hasSeq {
+			reqSeq = h.synthRecvSeq.Add(1)
 		}
+		tracked, hasTracked, superseded := h.lookupCommandExecSummary(reqTurnID, reqItemID, reqSeq)
+		if superseded {
+			return map[string]any{"decision": "decline"}, nil
+		}
+		// If BOTH the approval request and prior item/started supply command or
+		// cwd and they disagree, fail closed immediately.
+		if hasTracked {
+			if hasReqCmd && reqCmd != "" && tracked.Command != "" && reqCmd != tracked.Command {
+				return map[string]any{"decision": "decline"}, nil
+			}
+			if hasReqCwd && reqCwd != "" && tracked.Cwd != "" && reqCwd != tracked.Cwd {
+				return map[string]any{"decision": "decline"}, nil
+			}
+		}
+		effectiveCmd := reqCmd
+		if effectiveCmd == "" && hasTracked {
+			effectiveCmd = tracked.Command
+		}
+		effectiveCwd := reqCwd
+		if effectiveCwd == "" && hasTracked {
+			effectiveCwd = tracked.Cwd
+		}
+		// Require exact, non-empty, unredacted command AND cwd (never fall back
+		// to a generic "Run command" prompt without exact execution identity).
+		if effectiveCmd == "" || effectiveCwd == "" {
+			return map[string]any{"decision": "decline"}, nil
+		}
+		if h.redactor.scrubString(effectiveCmd) != effectiveCmd || h.redactor.scrubString(effectiveCwd) != effectiveCwd {
+			return map[string]any{"decision": "decline"}, nil
+		}
+		displayCmd := formatExactCommandText(effectiveCmd)
+		displayCwd := formatExactFilePath(effectiveCwd)
+		cmdProposal := "Command: " + displayCmd + "\nCwd: " + displayCwd
+		if len(cmdProposal) > maxCodexCommandSummaryBytes {
+			return map[string]any{"decision": "decline"}, nil
+		}
+		detailParts := []string{cmdProposal}
+		if reason := h.redactor.scrubString(strings.TrimSpace(reqReason)); reason != "" {
+			detailParts = append(detailParts, boundUTF8Bytes("Reason: "+reason, maxCodexFileChangeMetaBytes))
+		}
+		if actions := h.redactor.scrubString(strings.TrimSpace(reqActions)); actions != "" {
+			detailParts = append(detailParts, boundUTF8Bytes("Actions: "+actions, maxCodexFileChangeMetaBytes))
+		}
+		title := "Run command: " + truncateText(displayCmd, 80)
 		apprCtx, cleanup, regOK := h.registerApprovalCancel(ctx, reqTurnID)
 		if !regOK {
 			if h.isTurnCanceled(reqTurnID) {
@@ -2426,11 +2547,17 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			TurnID:  emitTurnID,
 			Kind:    ApprovalKindCommand,
 			Title:   title,
-			Detail:  h.redactor.scrubString(strings.TrimSpace(p.Reason)),
-			Command: cmdText,
-			Cwd:     h.redactor.scrubString(strings.TrimSpace(p.Cwd)),
+			Detail:  strings.Join(detailParts, "\n\n"),
+			Command: displayCmd,
+			Cwd:     displayCwd,
 		})
-		return h.sendApprovalDecision(ctx, reqTurnID, emitTurnID, dec, err), nil
+		reval := codexApprovalRevalidate{
+			kind:       "commandExecution",
+			itemID:     reqItemID,
+			recvSeq:    tracked.RecvSeq,
+			hadTracked: hasTracked,
+		}
+		return h.sendApprovalDecision(ctx, reqTurnID, emitTurnID, reval, dec, err), nil
 
 	case "item/fileChange/requestApproval":
 		reqThreadID, reqTurnID, idsOK := extractStrictCodexApprovalIDs(params)
@@ -2485,7 +2612,12 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			Title:  summary.Title,
 			Detail: detail,
 		})
-		return h.sendApprovalDecision(ctx, reqTurnID, emitTurnID, dec, err), nil
+		reval := codexApprovalRevalidate{
+			kind:    "fileChange",
+			itemID:  reqItemID,
+			recvSeq: summary.RecvSeq,
+		}
+		return h.sendApprovalDecision(ctx, reqTurnID, emitTurnID, reval, dec, err), nil
 
 	case "item/permissions/requestApproval":
 		// Fail closed immediately: never grant additional sandbox/filesystem/network
@@ -2531,11 +2663,12 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 }
 
 // sendApprovalDecision atomically rechecks turn cancellation/closure and
-// enqueues the Codex approval reply onto rpc.outCh under h.outboundSem so no
-// "accept" reply can ever be enqueued after a "turn/interrupt" for turnID.
+// proposal revision invariance, then enqueues the Codex approval reply onto
+// rpc.outCh under h.outboundSem so no "accept" reply can ever be enqueued after
+// a "turn/interrupt" for turnID or after the displayed proposal was superseded.
 // If enqueueing the reply times out or fails, the transport is retired
 // fail-closed so the child can never resume waiting on a dropped approval reply.
-func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, emitTurnID string, dec ApprovalDecision, err error) map[string]any {
+func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, emitTurnID string, reval codexApprovalRevalidate, dec ApprovalDecision, err error) map[string]any {
 	sessionCtx := h.sessionCtx
 	if sessionCtx == nil {
 		sessionCtx = context.Background()
@@ -2554,11 +2687,34 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 	}
 	h.mu.Lock()
 	fenced := h.canceledTurns[turnID] || h.closed || h.retiring || h.activeTurnID != turnID || h.turnTerminalEmitted[turnID]
+	staleProposal := false
+	if !fenced && reval.itemID != "" {
+		switch reval.kind {
+		case "fileChange":
+			cur, ok := h.fileChanges[turnID][reval.itemID]
+			if !ok || reval.recvSeq == 0 || cur.RecvSeq != reval.recvSeq {
+				staleProposal = true
+			}
+		case "commandExecution":
+			cur, ok := h.commandExecs[turnID][reval.itemID]
+			if reval.hadTracked {
+				if !ok || reval.recvSeq == 0 || cur.RecvSeq != reval.recvSeq {
+					staleProposal = true
+				}
+			} else if ok {
+				staleProposal = true
+			}
+		}
+	}
 	h.mu.Unlock()
 
 	decision := mapCodexApprovalDecision(dec, err)
-	if fenced && decision == "accept" {
-		decision = "cancel"
+	if decision == "accept" {
+		if fenced {
+			decision = "cancel"
+		} else if staleProposal {
+			decision = "decline"
+		}
 	}
 	outcome := map[string]any{"decision": decision}
 	var respErr error
@@ -2579,24 +2735,23 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 }
 
 // beginReplyEnqueueFailureRetirement synchronously marks the Codex session
-// retiring/closed, claims the unconditional session-wide OnTransportClosed
-// callback (never turn-scoped retirement, because the entire child transport is
-// being destroyed), and fails the transport closed.
+// retiring/closed, captures the currently active turn (even if a successor turn
+// started after the stale approval's original turn) so it receives turn.failed,
+// claims unconditional OnTransportClosed, and fails the transport closed.
 func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, emitTurnID string) (bool, string, []context.CancelFunc, *stdioRPCClient, func()) {
 	h.mu.Lock()
 	wasClosed := h.closed
 	h.retiring = true
 	h.closed = true
-	if runtimeTurnID == "" {
-		runtimeTurnID = h.activeTurnID
+	// Always prefer failing the CURRENTLY active committed turn (including a
+	// successor turn) over a stale approval's already-completed turn.
+	targetRuntime := h.activeTurnID
+	targetEmit := h.emitTurnIDLocked()
+	if targetRuntime == "" {
+		targetRuntime = runtimeTurnID
+		targetEmit = emitTurnID
 	}
-	if emitTurnID == "" {
-		emitTurnID = h.emitTurnIDLocked()
-	}
-	shouldEmit := !wasClosed && emitTurnID != ""
-	if runtimeTurnID != "" {
-		shouldEmit = shouldEmit && h.markTurnTerminalLocked(runtimeTurnID)
-	}
+	shouldEmit := !wasClosed && targetRuntime != "" && targetEmit != "" && h.markTurnTerminalLocked(targetRuntime)
 	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
 	var fireGone func()
@@ -2610,7 +2765,7 @@ func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, e
 	if rpcToClose != nil {
 		rpcToClose.failTransport(errTransportClosed)
 	}
-	return shouldEmit, emitTurnID, cancels, rpcToClose, fireGone
+	return shouldEmit, targetEmit, cancels, rpcToClose, fireGone
 }
 
 // finishReplyEnqueueFailureRetirement cancels pending approvals, emits
@@ -2827,7 +2982,7 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 			norm = strconv.Quote(e.diff)
 		}
 		minReq := len(norm)
-		if minReq > minCodexFileChangeDiffPreviewBytes {
+		if minReq > minCodexFileChangeDiffPreviewBytes+len(codexTruncatedSuffix) {
 			minReq = minCodexFileChangeDiffPreviewBytes + len(codexTruncatedSuffix)
 		}
 		diffs = append(diffs, diffSpec{
@@ -2943,6 +3098,128 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		Title:  title,
 		Detail: detail,
 	}, true
+}
+
+// formatExactCommandText preserves exact command text without trimming spaces;
+// commands with leading/trailing whitespace, tabs/newlines/control/non-graphic/
+// format runes, or non-ASCII whitespace are quoted unambiguously via
+// strconv.Quote while ordinary single-line commands remain human-readable.
+func formatExactCommandText(cmd string) string {
+	if strings.TrimSpace(cmd) != cmd {
+		return strconv.Quote(cmd)
+	}
+	for _, r := range cmd {
+		if r == ' ' {
+			continue
+		}
+		if unicode.IsSpace(r) || !unicode.IsGraphic(r) || unicode.Is(unicode.Cf, r) {
+			return strconv.Quote(cmd)
+		}
+	}
+	return cmd
+}
+
+// decodeCodexCommandExecProposal strictly decodes a commandExecution item from
+// item/started params, preserving opaque itemId, command, and cwd verbatim.
+func decodeCodexCommandExecProposal(params json.RawMessage) (string, codexCommandExecSummary, bool) {
+	paramsFields, err := decodeStrictJSONObjectFields(params, []string{"item"})
+	if err != nil {
+		return "", codexCommandExecSummary{}, false
+	}
+	itemRaw, hasItem := paramsFields["item"]
+	if !hasItem {
+		return "", codexCommandExecSummary{}, false
+	}
+	itemFields, err := decodeStrictJSONObjectFields(itemRaw, []string{"id", "type", "command", "cwd"})
+	if err != nil {
+		return "", codexCommandExecSummary{}, false
+	}
+	typeRaw, hasType := itemFields["type"]
+	idRaw, hasID := itemFields["id"]
+	if !hasType || !hasID {
+		return "", codexCommandExecSummary{}, false
+	}
+	itemType, err := decodeStrictJSONString(typeRaw)
+	if err != nil || itemType != "commandExecution" {
+		return "", codexCommandExecSummary{}, false
+	}
+	itemID, err := decodeStrictJSONString(idRaw)
+	if err != nil || itemID == "" {
+		return "", codexCommandExecSummary{}, false
+	}
+	var cmdVal, cwdVal string
+	if cmdRaw, hasCmd := itemFields["command"]; hasCmd && hasNonNullJSON(cmdRaw) {
+		cmdVal, err = decodeStrictJSONString(cmdRaw)
+		if err != nil {
+			return "", codexCommandExecSummary{}, false
+		}
+	}
+	if cwdRaw, hasCwd := itemFields["cwd"]; hasCwd && hasNonNullJSON(cwdRaw) {
+		cwdVal, err = decodeStrictJSONString(cwdRaw)
+		if err != nil {
+			return "", codexCommandExecSummary{}, false
+		}
+	}
+	return itemID, codexCommandExecSummary{
+		Command: cmdVal,
+		Cwd:     cwdVal,
+	}, true
+}
+
+// decodeStrictCodexCommandApprovalParams strictly decodes item/commandExecution/
+// requestApproval params, preserving exact verbatim itemId, command, and cwd.
+func decodeStrictCodexCommandApprovalParams(params json.RawMessage) (
+	itemID, kind, command string, hasCommand bool, cwd string, hasCwd bool,
+	reason, actions string, hasNetworkEscalation, ok bool,
+) {
+	fields, err := decodeStrictJSONObjectFields(params, []string{"itemId", "kind", "command", "cwd", "reason", "commandActions", "networkApprovalContext"})
+	if err != nil {
+		return "", "", "", false, "", false, "", "", false, false
+	}
+	itemRaw, hasItem := fields["itemId"]
+	if !hasItem {
+		return "", "", "", false, "", false, "", "", false, false
+	}
+	itemID, err = decodeStrictJSONString(itemRaw)
+	if err != nil || itemID == "" {
+		return "", "", "", false, "", false, "", "", false, false
+	}
+	if kindRaw, hasKind := fields["kind"]; hasKind && hasNonNullJSON(kindRaw) {
+		kind, err = decodeStrictJSONString(kindRaw)
+		if err != nil {
+			return "", "", "", false, "", false, "", "", false, false
+		}
+	}
+	if cmdRaw, okCmd := fields["command"]; okCmd && hasNonNullJSON(cmdRaw) {
+		command, err = decodeStrictJSONString(cmdRaw)
+		if err != nil {
+			return "", "", "", false, "", false, "", "", false, false
+		}
+		hasCommand = true
+	}
+	if cwdRaw, okCwd := fields["cwd"]; okCwd && hasNonNullJSON(cwdRaw) {
+		cwd, err = decodeStrictJSONString(cwdRaw)
+		if err != nil {
+			return "", "", "", false, "", false, "", "", false, false
+		}
+		hasCwd = true
+	}
+	if reasonRaw, okReason := fields["reason"]; okReason && hasNonNullJSON(reasonRaw) {
+		reason, err = decodeStrictJSONString(reasonRaw)
+		if err != nil {
+			return "", "", "", false, "", false, "", "", false, false
+		}
+	}
+	if actRaw, okAct := fields["commandActions"]; okAct && hasNonNullJSON(actRaw) {
+		var compact bytes.Buffer
+		if cErr := json.Compact(&compact, actRaw); cErr == nil {
+			actions = compact.String()
+		}
+	}
+	if netRaw, okNet := fields["networkApprovalContext"]; okNet && hasNonNullJSON(netRaw) {
+		hasNetworkEscalation = true
+	}
+	return itemID, kind, command, hasCommand, cwd, hasCwd, reason, actions, hasNetworkEscalation, true
 }
 
 // formatExactFilePath preserves exact path identity without trimming whitespace;

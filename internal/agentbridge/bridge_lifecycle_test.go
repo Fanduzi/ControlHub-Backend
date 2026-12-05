@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,10 +124,26 @@ type fakeSessionHandle struct {
 	onCancelTurn func(ctx context.Context, turnID string, cb SessionCallbacks) error
 	onClose      func(ctx context.Context) error
 
-	mu            sync.Mutex
-	closed        bool
-	turnSeq       int
-	canceledTurns []string
+	mu              sync.Mutex
+	closed          bool
+	turnSeq         int
+	canceledTurns   []string
+	onTransportGone func()
+}
+
+func (h *fakeSessionHandle) OnTransportClosed(fn func()) {
+	h.mu.Lock()
+	h.onTransportGone = fn
+	h.mu.Unlock()
+}
+
+func (h *fakeSessionHandle) triggerTransportClosed() {
+	h.mu.Lock()
+	fn := h.onTransportGone
+	h.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (h *fakeSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (string, error) {
@@ -1320,5 +1337,278 @@ func TestEventHubRingBufferWraparound(t *testing.T) {
 	}
 	if _, ok := <-sub.ch; ok {
 		t.Fatal("expected subscriber channel closed after draining final event")
+	}
+}
+
+func TestClosedSessionSSEReplayAndAuthPurge(t *testing.T) {
+	var nowMu sync.Mutex
+	currentNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return currentNow
+	}
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		currentNow = currentNow.Add(d)
+		nowMu.Unlock()
+	}
+
+	var handleMu sync.Mutex
+	handles := make(map[string]*fakeSessionHandle)
+	rt := &fakeRuntime{
+		id:          "fake",
+		displayName: "Fake",
+		available:   true,
+		onStart: func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+			h := &fakeSessionHandle{
+				sessionID: req.SessionID,
+				cb:        cb,
+				onStartTurn: func(_ context.Context, _ TurnStartRequest, cb SessionCallbacks) (string, error) {
+					cb.Emit(BridgeEvent{
+						SessionID: req.SessionID,
+						TurnID:    "rt_replay_1",
+						Type:      EventTurnStarted,
+						Payload:   json.RawMessage(`{"turnId":"rt_replay_1"}`),
+					})
+					return "rt_replay_1", nil
+				},
+			}
+			handleMu.Lock()
+			handles[req.SessionID] = h
+			handleMu.Unlock()
+			return h, nil
+		},
+	}
+
+	srv, err := NewServer(Config{
+		AllowedOrigins:     []string{"http://localhost:3000"},
+		Runtimes:           []Runtime{rt},
+		MaxSessionsPerAuth: 1,
+		EventBufferSize:    8,
+		Now:                nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	origin := "http://localhost:3000"
+
+	// Pair owning auth session A and separate cross-auth session B.
+	pairToken := func() string {
+		resp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", origin, "", map[string]string{"pairingCode": srv.PairingCode()})
+		defer resp.Body.Close()
+		var p struct {
+			SessionToken string `json:"sessionToken"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+			t.Fatal(err)
+		}
+		return p.SessionToken
+	}
+	tokenA := pairToken()
+	// Register a second valid auth session B directly to test HTTP cross-auth isolation (404).
+	tokenB := "chb_cross_auth_replay_test_token_b"
+	authBCtx, authBCancel := context.WithCancel(context.Background())
+	defer authBCancel()
+	srv.auth.mu.Lock()
+	srv.auth.sessions["auth_cross_b"] = &authSession{
+		id:         "auth_cross_b",
+		tokenHash:  sha256.Sum256([]byte(tokenB)),
+		expiresAt:  nowFn().Add(time.Hour),
+		lastSeenAt: nowFn(),
+		ctx:        authBCtx,
+		cancel:     authBCancel,
+	}
+	srv.auth.mu.Unlock()
+
+	createSession := func(token string) SessionInfo {
+		resp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+			"adapter": "fake",
+			"action":  "query_assist",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+		})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("POST /v1/sessions status=%d body=%s", resp.StatusCode, string(body))
+		}
+		var info SessionInfo
+		if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+
+	// 1. Create Session 1 under authA, start a turn (no SSE client connected).
+	sess1 := createSession(tokenA)
+	turnResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/turns", origin, tokenA, map[string]any{
+		"prompt": "crash-while-disconnected",
+	})
+	turnResp.Body.Close()
+	if turnResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /turns status=%d, want 202", turnResp.StatusCode)
+	}
+
+	handleMu.Lock()
+	h1 := handles[sess1.SessionID]
+	handleMu.Unlock()
+	// Emit 10 message deltas (overflowing EventBufferSize=8 so seq=1 is evicted!),
+	// then turn.failed, then trigger transport exit (OnTransportClosed).
+	for i := 0; i < 10; i++ {
+		h1.cb.Emit(BridgeEvent{
+			SessionID: sess1.SessionID,
+			TurnID:    "rt_replay_1",
+			Type:      EventMessageDelta,
+			Payload:   json.RawMessage(fmt.Sprintf(`{"delta":"chunk-%d"}`, i)),
+		})
+	}
+	h1.cb.Emit(BridgeEvent{
+		SessionID: sess1.SessionID,
+		TurnID:    "rt_replay_1",
+		Type:      EventTurnFailed,
+		Payload:   json.RawMessage(`{"turnId":"rt_replay_1","code":"process_exited","message":"crashed"}`),
+	})
+	h1.triggerTransportClosed()
+
+	// 2. Active concurrency quota slot (1/1) MUST be released immediately after exit!
+	quotaDeadline := time.Now().Add(2 * time.Second)
+	var sess2 SessionInfo
+	for {
+		resp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, tokenA, map[string]any{
+			"adapter": "fake",
+			"action":  "query_assist",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+		})
+		if resp.StatusCode == http.StatusCreated {
+			_ = json.NewDecoder(resp.Body).Decode(&sess2)
+			resp.Body.Close()
+			break
+		}
+		resp.Body.Close()
+		if time.Now().After(quotaDeadline) {
+			t.Fatal("active concurrency quota slot was not released immediately after transport exit")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. Disconnected owning client reconnecting AFTER exit receives retained turn.failed + session.closed!
+	replayCtx, cancelReplay := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelReplay()
+	replayReq, _ := http.NewRequestWithContext(replayCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=10", nil)
+	replayReq.Header.Set("Origin", origin)
+	replayReq.Header.Set("Authorization", "Bearer "+tokenA)
+	replayResp, err := ts.Client().Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(replayResp.Body)
+		replayResp.Body.Close()
+		t.Fatalf("closed-session SSE replay status=%d body=%s, want 200", replayResp.StatusCode, string(body))
+	}
+	frames, _ := readSSEFrames(t, replayResp.Body, 0) // MUST reach clean EOF without blocking!
+	replayResp.Body.Close()
+	var sawTurnFailed, sawSessionClosed bool
+	for _, f := range frames {
+		if f.Event == string(EventTurnFailed) {
+			sawTurnFailed = true
+		}
+		if f.Event == string(EventSessionClosed) {
+			sawSessionClosed = true
+		}
+	}
+	if !sawTurnFailed || !sawSessionClosed {
+		t.Fatalf("closed-session SSE replay missing events (failed=%v closed=%v): %+v", sawTurnFailed, sawSessionClosed, frames)
+	}
+
+	// 4. Evicted cursor on closed session MUST return 410 replay_gap!
+	gapResp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=1", origin, tokenA, nil)
+	gapBody, _ := io.ReadAll(gapResp.Body)
+	gapResp.Body.Close()
+	if gapResp.StatusCode != http.StatusGone || !strings.Contains(string(gapBody), "replay_gap") {
+		t.Fatalf("evicted closed-session cursor status=%d body=%s, want 410 replay_gap", gapResp.StatusCode, string(gapBody))
+	}
+
+	// 5. Cross-auth access to closed session replay MUST return 404!
+	crossResp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=0", origin, tokenB, nil)
+	crossResp.Body.Close()
+	if crossResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-auth closed-session replay status=%d, want 404", crossResp.StatusCode)
+	}
+
+	// 6. Active-session mutation endpoints MUST still reject closed sessions with 404!
+	for _, mut := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/v1/sessions/" + sess1.SessionID + "/turns", map[string]any{"prompt": "hi"}},
+		{http.MethodPost, "/v1/sessions/" + sess1.SessionID + "/cancel", nil},
+		{http.MethodPost, "/v1/sessions/" + sess1.SessionID + "/approvals/appr_x", map[string]any{"decision": "approve"}},
+		{http.MethodDelete, "/v1/sessions/" + sess1.SessionID, nil},
+	} {
+		resp := doBridgeRequest(t, ts.Client(), mut.method, ts.URL+mut.path, origin, tokenA, mut.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("mutation %s %s on closed session status=%d, want 404", mut.method, mut.path, resp.StatusCode)
+		}
+	}
+
+	// 7. TTL eviction removes expired closed replay entries cleanly!
+	// First verify Session 2 closed replay works before TTL, then advance clock past 5m.
+	del2 := doBridgeRequest(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/sessions/"+sess2.SessionID, origin, tokenA, nil)
+	del2.Body.Close()
+	if del2.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE sess2 status=%d, want 204", del2.StatusCode)
+	}
+	advanceNow(closedReplayTTL + time.Second)
+	expiredResp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=0", origin, tokenA, nil)
+	expiredResp.Body.Close()
+	if expiredResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired closed-session replay status=%d, want 404", expiredResp.StatusCode)
+	}
+
+	// 8. Auth disconnect (DELETE /v1/auth/session -> CloseByAuthSession) purges retained closed replays immediately!
+	sess3 := createSession(tokenA)
+	handleMu.Lock()
+	h3 := handles[sess3.SessionID]
+	handleMu.Unlock()
+	h3.triggerTransportClosed()
+
+	// Confirm sess3 is retained before auth disconnect.
+	waitRetained := time.Now().Add(2 * time.Second)
+	for {
+		resp := doBridgeRequest(t, ts.Client(), http.MethodGet, ts.URL+"/v1/sessions/"+sess3.SessionID+"/events?afterSeq=0", origin, tokenA, nil)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && strings.Contains(string(body), string(EventSessionClosed)) {
+			break
+		}
+		if time.Now().After(waitRetained) {
+			t.Fatalf("sess3 replay did not show session.closed: status=%d body=%s", resp.StatusCode, string(body))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Capture owning authID via SessionManager.closedReplays, disconnect authA, and assert purge!
+	var ownerAuthID string
+	srv.sessions.mu.Lock()
+	if entry, ok := srv.sessions.closedReplays[sess3.SessionID]; ok {
+		ownerAuthID = entry.ownerAuthSessionID
+	}
+	srv.sessions.mu.Unlock()
+	if ownerAuthID == "" {
+		t.Fatal("expected sess3 in SessionManager.closedReplays before auth disconnect")
+	}
+
+	revokeResp := doBridgeRequest(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/auth/session", origin, tokenA, nil)
+	revokeResp.Body.Close()
+	if revokeResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/auth/session status=%d, want 204", revokeResp.StatusCode)
+	}
+	if _, _, _, _, err := srv.sessions.SubscribeEvents(ownerAuthID, sess3.SessionID, 0); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("SubscribeEvents after auth disconnect err=%v, want ErrSessionNotFound", err)
 	}
 }
