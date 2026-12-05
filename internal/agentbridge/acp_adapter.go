@@ -395,11 +395,13 @@ type acpSessionHandle struct {
 	onTurnRetire                 func(publicTurnID, reason string)
 	pendingTurnRetireID          string
 	pendingTurnRetireWhy         string
+	transportClosedReady         bool
 	transportGoneFired           bool
 	beforePromptClose            func()       // Optional test hook invoked right before synchronous rpcToClose.Close.
 	beforePromptErrClassify      func()       // Optional test hook invoked right before atomic prompt-error userClosed check+detach.
 	beforePromptCompleteClassify func()       // Optional test hook invoked right before atomic prompt-completion classify+detach.
 	beforeTurnStartedEmit        func()       // Optional test hook invoked right before Emit(EventTurnStarted).
+	beforeOuterUpdateDecode      func()       // Optional test hook invoked after capturing active turnGen before decoding outer session/update routing.
 	onNotificationEntered        func(string) // Optional test hook invoked after handleNotification snapshots active turn before awaiting startedCh.
 	onExitEntered                func()       // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
 }
@@ -459,15 +461,32 @@ func (h *acpSessionHandle) prepareServerRequest(method string) any {
 
 // OnTransportClosed registers a callback fired once when the child exits
 // unexpectedly so the session manager can retire the dead managed session.
+// Immediate delivery on late registration happens ONLY after
+// transportClosedReady is set (strictly AFTER EventTurnFailed emission /
+// turnWG completion), so late registration can never fire ahead of turn.failed.
 func (h *acpSessionHandle) OnTransportClosed(fn func()) {
 	h.mu.Lock()
 	h.onTransportGone = fn
-	fire := h.closed && !h.userClosed && !h.transportGoneFired && fn != nil
+	fire := h.transportClosedReady && !h.userClosed && !h.transportGoneFired && fn != nil
 	if fire {
 		h.transportGoneFired = true
 	}
 	h.mu.Unlock()
 	if fire {
+		fn()
+	}
+}
+
+func (h *acpSessionHandle) markTransportClosedReadyAndFire() {
+	h.mu.Lock()
+	h.transportClosedReady = true
+	var fn func()
+	if !h.userClosed && !h.transportGoneFired && h.onTransportGone != nil {
+		h.transportGoneFired = true
+		fn = h.onTransportGone
+	}
+	h.mu.Unlock()
+	if fn != nil {
 		fn()
 	}
 }
@@ -673,21 +692,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	h.mu.Unlock()
 	h.releaseOutbound()
 
-	if hook := h.beforeTurnStartedEmit; hook != nil {
-		hook()
-	}
-	h.callbacks.Emit(BridgeEvent{
-		SessionID: h.sessionID,
-		TurnID:    turnID,
-		Type:      EventTurnStarted,
-		Payload: mustMarshalPayload(struct {
-			TurnID string `json:"turnId"`
-		}{TurnID: turnID}),
-	})
-	// Unblock inbound session/update and session/request_permission handlers
-	// strictly AFTER turn.started has been published.
-	closeStarted()
-
+	// Launch the prompt worker BEFORE emitting EventTurnStarted, gated on
+	// startedCh / sessionCtx.Done(), so if a direct caller synchronously calls
+	// handle.Close() inside Emit(EventTurnStarted), sessionCtx cancels, this
+	// worker exits cleanly releasing turnWG, and Close() never deadlocks.
 	go func(myGen uint64) {
 		defer h.turnWG.Done()
 		defer func() {
@@ -695,6 +703,12 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				fn()
 			}
 		}()
+
+		select {
+		case <-startedCh:
+		case <-h.sessionCtx.Done():
+			return
+		}
 
 		var raw json.RawMessage
 		callErr := h.awaitCallResult(resCh, &raw)
@@ -748,7 +762,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			if hook := h.beforePromptErrClassify; hook != nil {
 				hook()
 			}
-			var fireGone func()
+			notifyGone := false
 			var rpcToClose *stdioRPCClient
 			if !isDefinitiveRPCRejection {
 				h.mu.Lock()
@@ -768,10 +782,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					delete(h.approvalCancels, k)
 					cancels = append(cancels, fn)
 				}
-				if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
-					h.transportGoneFired = true
-					fireGone = h.onTransportGone
-				}
+				notifyGone = !wasClosed
 				rpcToClose = h.rpc
 				h.mu.Unlock()
 				for _, fn := range cancels {
@@ -817,8 +828,8 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					Message: msg,
 				}),
 			})
-			if fireGone != nil {
-				fireGone()
+			if notifyGone {
+				h.markTransportClosedReadyAndFire()
 			}
 			return
 		}
@@ -871,6 +882,21 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			}),
 		})
 	}(thisGen)
+
+	if hook := h.beforeTurnStartedEmit; hook != nil {
+		hook()
+	}
+	h.callbacks.Emit(BridgeEvent{
+		SessionID: h.sessionID,
+		TurnID:    turnID,
+		Type:      EventTurnStarted,
+		Payload: mustMarshalPayload(struct {
+			TurnID string `json:"turnId"`
+		}{TurnID: turnID}),
+	})
+	// Unblock inbound session/update, session/request_permission, and prompt
+	// completion worker strictly AFTER turn.started has been published.
+	closeStarted()
 
 	return turnID, nil
 }
@@ -1045,17 +1071,19 @@ func isValidACPStopReason(reason string) bool {
 }
 
 func (h *acpSessionHandle) Close(ctx context.Context) error {
-	// Cancel sessionCtx BEFORE locking h.mu so any StartTurn blocked on a full
-	// outbound queue unblocks immediately without AB-BA deadlock.
-	h.sessionCancel()
-
+	// Mark userClosed/closed under h.mu BEFORE cancelling sessionCtx so a
+	// waking prompt worker can NEVER observe userClosed==false and emit a
+	// spurious EventTurnFailed. (h.mu is never held across blocking outbound
+	// sends, so acquiring h.mu here cannot deadlock with StartTurn.)
 	h.mu.Lock()
 	h.closed = true
 	h.userClosed = true
 	h.activeTurnID = ""
+	h.turnStartedCh = nil
 	h.resetTurnTrackingLocked()
 	h.mu.Unlock()
 
+	h.sessionCancel()
 	h.cancelPendingApprovals()
 
 	var err error
@@ -1158,15 +1186,8 @@ func (h *acpSessionHandle) handleProcessExit(_ error) {
 
 	h.mu.Lock()
 	h.closed = true
-	var onGone func()
-	if !h.userClosed && !h.transportGoneFired && h.onTransportGone != nil {
-		h.transportGoneFired = true
-		onGone = h.onTransportGone
-	}
 	h.mu.Unlock()
-	if onGone != nil {
-		onGone()
-	}
+	h.markTransportClosedReadyAndFire()
 }
 
 // decodeStrictACPTextContentBlock strictly decodes an ACP v1 TextContent block
@@ -1486,64 +1507,58 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	h.handleNotificationWithSeq(h.synthRecvSeq.Add(1), method, params)
 }
 
-func (h *acpSessionHandle) markActiveTurnCompletionCorrupted() {
-	h.mu.Lock()
-	if !h.closed && !h.retiring && h.activeTurnID != "" {
-		h.toolCallsOverflow = true
-		h.toolCallsCompletionCorrupted = true
-	}
-	h.mu.Unlock()
-}
-
 func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method string, params json.RawMessage) {
 	if method != "session/update" {
 		return
 	}
-	// Strictly distinguish a verified foreign session (exact duplicate-free
-	// "sessionId" key present, valid strict UTF-8 non-empty string, and
-	// != h.acpSessionID -> safely ignore) from malformed/missing/case-variant/
-	// duplicate outer routing (mark active turn completionCorrupted fail-closed!).
-	topFields, err := decodeStrictJSONObjectEnvelope(params, []string{"sessionId", "update"})
-	if err != nil {
-		h.markActiveTurnCompletionCorrupted()
-		return
-	}
-	sessRaw, hasSess := topFields["sessionId"]
-	if !hasSess {
-		h.markActiveTurnCompletionCorrupted()
-		return
-	}
-	notifSessionID, err := decodeStrictJSONString(sessRaw)
-	if err != nil || strings.TrimSpace(notifSessionID) == "" {
-		h.markActiveTurnCompletionCorrupted()
-		return
-	}
-
+	// Snapshot expectedSession and active turn generation BEFORE decoding outer
+	// routing so a malformed routing frame belonging to Turn 1 can NEVER
+	// corrupt successor Turn 2 after handoff.
 	h.mu.Lock()
 	if h.closed || h.retiring {
 		h.mu.Unlock()
 		return
 	}
 	expectedSession := h.acpSessionID
-	if expectedSession == "" || notifSessionID != expectedSession {
-		h.mu.Unlock()
+	turnID := h.activeTurnID
+	turnGen := h.turnGen
+	startedCh := h.turnStartedCh
+	hookBeforeOuter := h.beforeOuterUpdateDecode
+	h.mu.Unlock()
+	if expectedSession == "" || turnID == "" {
 		return
 	}
-	turnID := h.activeTurnID
-	if turnID == "" {
-		h.mu.Unlock()
+	if hookBeforeOuter != nil {
+		hookBeforeOuter()
+	}
+
+	// Strictly distinguish a verified foreign session (exact duplicate-free
+	// "sessionId" key present, valid strict UTF-8 non-empty string, and
+	// != expectedSession -> safely ignore) from malformed/missing/case-variant/
+	// duplicate outer routing (mark captured turnGen completionCorrupted!).
+	topFields, err := decodeStrictJSONObjectEnvelope(params, []string{"sessionId", "update"})
+	if err != nil {
+		h.markToolCallsCompletionCorrupted(turnGen)
+		return
+	}
+	sessRaw, hasSess := topFields["sessionId"]
+	if !hasSess {
+		h.markToolCallsCompletionCorrupted(turnGen)
+		return
+	}
+	notifSessionID, err := decodeStrictJSONString(sessRaw)
+	if err != nil || strings.TrimSpace(notifSessionID) == "" {
+		h.markToolCallsCompletionCorrupted(turnGen)
+		return
+	}
+	if notifSessionID != expectedSession {
 		return
 	}
 	updateRaw, hasUpdate := topFields["update"]
 	if !hasUpdate {
-		h.toolCallsOverflow = true
-		h.toolCallsCompletionCorrupted = true
-		h.mu.Unlock()
+		h.markToolCallsCompletionCorrupted(turnGen)
 		return
 	}
-	turnGen := h.turnGen
-	startedCh := h.turnStartedCh
-	h.mu.Unlock()
 	if startedCh != nil {
 		if hook := h.onNotificationEntered; hook != nil {
 			hook(method)
@@ -1563,12 +1578,12 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 
 	// Use ONE strict exact-case identity & completion-status decoder across
 	// BOTH proposal tracking AND telemetry so tracking and telemetry can never
-	// disagree via case-folded keys ("ToolCallId"/"Status") or duplicates.
+	// disagree via case-folded keys ("ToolCallId"/"Status") or duplicate
+	// "sessionUpdate" discriminators. Any malformed update envelope or duplicate
+	// top-level key unconditionally corrupts the captured active turn fail-closed.
 	meta, metaErr := decodeStrictACPSessionUpdateMeta(updateRaw)
 	if metaErr != nil {
-		if looksLikeACPToolOrTerminalUpdate(updateRaw) {
-			h.markToolCallsCompletionCorrupted(turnGen)
-		}
+		h.markToolCallsCompletionCorrupted(turnGen)
 		return
 	}
 	if meta.SessionUpdate == "tool_call" || meta.SessionUpdate == "tool_call_update" {
@@ -2004,8 +2019,8 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		if respond := rpcResponder(ctx); respond != nil {
 			_ = respond(replyCtx, outcome, nil)
 		}
-		cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
-		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
+		cancels, rpcToClose, notifyGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
+		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, notifyGone)
 		return outcome, nil
 	}
 	computeOutcomeLocked := func() map[string]any {
@@ -2039,9 +2054,9 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		res, resErr := replyHandle.Reserve(replyCtx)
 		if resErr != nil {
 			outcome = acpCancelledPermissionOutcome()
-			cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
+			cancels, rpcToClose, notifyGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
 			h.releaseOutbound()
-			h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
+			h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, notifyGone)
 			return outcome, nil
 		}
 		// Step 2: Revalidate turn & exact toolCallId revision AND enqueue reply
@@ -2062,9 +2077,9 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		// Fence retirement (h.retiring/h.closed) and fail the transport
 		// synchronously BEFORE releasing h.outboundSem so a second waiting
 		// permission handler can never acquire outboundSem and enqueue "selected".
-		cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
+		cancels, rpcToClose, notifyGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
 		h.releaseOutbound()
-		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
+		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, notifyGone)
 		return outcome, nil
 	}
 	h.releaseOutbound()
@@ -2072,10 +2087,10 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 }
 
 // beginReplyEnqueueFailureRetirement synchronously marks the ACP handle
-// retiring/closed, claims the unconditional session-wide OnTransportClosed
-// callback (never turn-scoped retirement, because the entire child transport is
-// being destroyed), and fails the transport closed.
-func (h *acpSessionHandle) beginReplyEnqueueFailureRetirement(_ string) ([]context.CancelFunc, *stdioRPCClient, func()) {
+// retiring/closed and fails the transport closed. OnTransportClosed is armed
+// ONLY after h.turnWG.Wait() completes inside finishReplyEnqueueFailureRetirement
+// so late registration can never fire ahead of in-flight turn.failed.
+func (h *acpSessionHandle) beginReplyEnqueueFailureRetirement(_ string) ([]context.CancelFunc, *stdioRPCClient, bool) {
 	h.mu.Lock()
 	wasClosed := h.closed
 	h.retiring = true
@@ -2089,26 +2104,22 @@ func (h *acpSessionHandle) beginReplyEnqueueFailureRetirement(_ string) ([]conte
 		delete(h.approvalCancels, k)
 		cancels = append(cancels, fn)
 	}
-	var fireGone func()
-	if !wasClosed && !h.userClosed && !h.transportGoneFired && h.onTransportGone != nil {
-		h.transportGoneFired = true
-		fireGone = h.onTransportGone
-	}
 	rpcToClose := h.rpc
 	h.mu.Unlock()
 
 	if rpcToClose != nil {
 		rpcToClose.failTransport(errTransportClosed)
 	}
-	return cancels, rpcToClose, fireGone
+	return cancels, rpcToClose, !wasClosed
 }
 
 // finishReplyEnqueueFailureRetirement cancels pending approvals, closes the
 // failed transport, waits for any active prompt worker to finish publishing
-// turn.failed (h.turnWG.Wait), and then invokes unconditional OnTransportClosed
-// asynchronously so the server-request goroutine can return and unblock
-// stdioRPCClient.reqWG without discarding in-flight turn.failed events.
-func (h *acpSessionHandle) finishReplyEnqueueFailureRetirement(cancels []context.CancelFunc, rpcToClose *stdioRPCClient, fireGone func()) {
+// turn.failed (h.turnWG.Wait), and ONLY THEN marks transportClosedReady and
+// invokes unconditional OnTransportClosed asynchronously so the server-request
+// goroutine can return and unblock stdioRPCClient.reqWG without discarding
+// in-flight turn.failed events.
+func (h *acpSessionHandle) finishReplyEnqueueFailureRetirement(cancels []context.CancelFunc, rpcToClose *stdioRPCClient, notifyGone bool) {
 	for _, fn := range cancels {
 		fn()
 	}
@@ -2119,8 +2130,8 @@ func (h *acpSessionHandle) finishReplyEnqueueFailureRetirement(cancels []context
 			cancelClose()
 		}
 		h.turnWG.Wait()
-		if fireGone != nil {
-			fireGone()
+		if notifyGone {
+			h.markTransportClosedReadyAndFire()
 		}
 	}()
 }
@@ -2369,39 +2380,9 @@ func decodeStrictACPSessionUpdateMeta(updateRaw json.RawMessage) (acpStrictUpdat
 	return meta, nil
 }
 
-// looksLikeACPToolOrTerminalUpdate inspects a rejected session/update payload
-// solely to determine whether it may have been a malformed tool_call /
-// tool_call_update / terminal status notification (so tracking fails closed).
-func looksLikeACPToolOrTerminalUpdate(updateRaw json.RawMessage) bool {
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(updateRaw, &rawMap); err != nil {
-		return true
-	}
-	sawSessionUpdate := false
-	for k, v := range rawMap {
-		switch strings.ToLower(k) {
-		case "toolcallid", "status":
-			return true
-		case "sessionupdate":
-			sawSessionUpdate = true
-			var s string
-			if err := json.Unmarshal(v, &s); err != nil {
-				return true
-			}
-			switch strings.ToLower(strings.TrimSpace(s)) {
-			case "agent_message_chunk", "agent_thought_chunk", "plan",
-				"available_commands_update", "current_mode_update", "config_option_update":
-			default:
-				return true
-			}
-		}
-	}
-	return !sawSessionUpdate
-}
-
 func (h *acpSessionHandle) markToolCallsCompletionCorrupted(turnGen uint64) {
 	h.mu.Lock()
-	if !h.closed && !h.retiring && h.turnGen == turnGen {
+	if !h.closed && !h.retiring && h.turnGen == turnGen && h.activeTurnID != "" {
 		h.toolCallsOverflow = true
 		h.toolCallsCompletionCorrupted = true
 	}

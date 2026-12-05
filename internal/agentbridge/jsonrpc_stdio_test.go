@@ -1104,6 +1104,8 @@ func TestStdioRPCRound20IngressUTF8Hardening(t *testing.T) {
 		{"surrogate_string_id", []byte(`{"jsonrpc":"2.0","id":"id_\uDC00","result":{}}`)},
 		{"invalid_utf8_string_id", []byte("{\"jsonrpc\":\"2.0\",\"id\":\"id_\xff\",\"result\":{}}")},
 		{"surrogate_jsonrpc_version", []byte(`{"jsonrpc":"2.\uD800","method":"ping"}`)},
+		{"surrogate_unknown_envelope_key", []byte(`{"jsonrpc":"2.0","method":"ping","extra\uD800":1}`)},
+		{"invalid_utf8_unknown_envelope_key", []byte("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"extra\xff\":1}")},
 	}
 	for _, tc := range badFrames {
 		if _, err := parseRPCMessage(tc.line, false); err == nil {

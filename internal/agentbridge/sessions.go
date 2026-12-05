@@ -475,9 +475,7 @@ func removeSessionWorkspace(dir string) error {
 		return nil
 	}
 	if statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-		if info.Mode().Perm()&0o700 != 0o700 {
-			_ = os.Chmod(dir, 0o700)
-		}
+		ensureDirWritableNoFollow(dir)
 		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 			if d == nil {
 				return nil
@@ -487,12 +485,11 @@ func removeSessionWorkspace(dir string) error {
 				return nil
 			}
 			if typ.IsDir() {
-				// Re-verify non-symlink directory via Lstat and restore 0700
-				// BEFORE WalkDir reads/descends into children so populated
-				// 0500/0000 nested directories are always unlocked cleanly.
-				if li, lErr := os.Lstat(path); lErr == nil && li.Mode()&os.ModeSymlink == 0 && li.IsDir() && li.Mode().Perm()&0o700 != 0o700 {
-					_ = os.Chmod(path, 0o700)
-				}
+				// Open strictly as a non-symlink directory (O_DIRECTORY|O_NOFOLLOW)
+				// and restore 0700 via fchmod BEFORE WalkDir reads/descends into
+				// children so populated 0500 nested directories are unlocked with
+				// zero path re-resolution TOCTOU.
+				ensureDirWritableNoFollow(path)
 				return nil
 			}
 			if runtime.GOOS == "windows" && typ.IsRegular() {

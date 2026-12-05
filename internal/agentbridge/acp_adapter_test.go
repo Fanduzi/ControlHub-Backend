@@ -5816,3 +5816,341 @@ func TestACPRound20Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestACPRound21Hardening(t *testing.T) {
+	// Item 2: Late OnTransportClosed registration while ACP EventTurnFailed is in
+	// flight MUST fire strictly AFTER EventTurnFailed completes.
+	t.Run("late_OnTransportClosed_during_turn_failed_fires_strictly_after_turn_failed", func(t *testing.T) {
+		var orderMu sync.Mutex
+		var order []string
+		goneCh := make(chan struct{}, 1)
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		var h *acpSessionHandle
+		h = &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_r21_late",
+			acpSessionID:    "acp_r21_late",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnFailed {
+						orderMu.Lock()
+						order = append(order, "turn_failed_begin")
+						orderMu.Unlock()
+						h.OnTransportClosed(func() {
+							orderMu.Lock()
+							order = append(order, "on_transport_closed")
+							orderMu.Unlock()
+							select {
+							case goneCh <- struct{}{}:
+							default:
+							}
+						})
+						orderMu.Lock()
+						order = append(order, "turn_failed_end")
+						orderMu.Unlock()
+					}
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    sessionCtx,
+			clientCancel: sessionCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_r21_late", Prompt: "hi"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		frame := <-rpc.outCh
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(frame, &req); err != nil {
+			t.Fatal(err)
+		}
+		// Invalid prompt stopReason triggers non-definitive failure + EventTurnFailed -> markTransportClosedReadyAndFire.
+		rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"bogus"}}`, string(req.ID))))
+
+		select {
+		case <-goneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for late OnTransportClosed")
+		}
+		h.turnWG.Wait()
+
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		want := []string{"turn_failed_begin", "turn_failed_end", "on_transport_closed"}
+		if len(order) != len(want) || order[0] != want[0] || order[1] != want[1] || order[2] != want[2] {
+			t.Fatalf("callback ordering = %v, want %v", order, want)
+		}
+	})
+
+	// Item 3: Real Close() racing against a blocked waiting prompt worker (no hooks,
+	// no pre-waiting on userClosed) sets userClosed=true BEFORE cancelling sessionCtx
+	// and emits ZERO spurious EventTurnFailed across repeated tight races.
+	t.Run("real_close_racing_blocked_prompt_worker_emits_zero_spurious_turn_failed", func(t *testing.T) {
+		for iter := 0; iter < 25; iter++ {
+			var eventsMu sync.Mutex
+			var events []BridgeEvent
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			h := &acpSessionHandle{
+				redactor:        newSecretRedactor(),
+				sessionID:       "sess_acp_r21_close",
+				acpSessionID:    "acp_r21_close",
+				sessionCtx:      sessionCtx,
+				sessionCancel:   sessionCancel,
+				approvalCancels: make(map[uint64]context.CancelFunc),
+				toolNames:       make(map[string]string),
+				toolCalls:       make(map[string]acpTrackedToolCall),
+				outboundSem:     make(chan struct{}, 1),
+				callbacks: CallbackFuncs{
+					EmitFunc: func(ev BridgeEvent) {
+						eventsMu.Lock()
+						events = append(events, ev)
+						eventsMu.Unlock()
+					},
+				},
+			}
+			rpc := &stdioRPCClient{
+				outCh:        make(chan []byte, 4),
+				closingCh:    make(chan struct{}),
+				writerDone:   make(chan struct{}),
+				done:         make(chan struct{}),
+				clientCtx:    sessionCtx,
+				clientCancel: sessionCancel,
+				redactor:     newSecretRedactor(),
+				pending:      make(map[string]chan rpcCallResult),
+				reqSem:       make(chan struct{}, 2),
+			}
+			rpc.initSendSlots()
+			h.rpc = rpc
+
+			if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: fmt.Sprintf("turn_r21_c_%d", iter), Prompt: "hi"}); err != nil {
+				t.Fatalf("iter %d StartTurn: %v", iter, err)
+			}
+			<-rpc.outCh
+
+			// Call real Close() directly while prompt worker is blocked awaiting response.
+			if err := h.Close(context.Background()); err != nil {
+				t.Fatalf("iter %d Close: %v", iter, err)
+			}
+
+			eventsMu.Lock()
+			for _, ev := range events {
+				if ev.Type == EventTurnFailed {
+					eventsMu.Unlock()
+					t.Fatalf("iter %d: spurious EventTurnFailed emitted during explicit Close(): %+v", iter, events)
+				}
+			}
+			eventsMu.Unlock()
+		}
+	})
+
+	// Item 6: Duplicate sessionUpdate discriminator ("tool_call_update" + "agent_message_chunk")
+	// without tool identity/status fields unconditionally corrupts active turn and downgrades
+	// pending approval to cancelled!
+	t.Run("duplicate_sessionUpdate_discriminator_corrupts_pending_approval", func(t *testing.T) {
+		inAppr := make(chan struct{})
+		releaseAppr := make(chan struct{})
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_r21_dup_disc",
+			acpSessionID:    "acp_r21_dup_disc",
+			activeTurnID:    "turn_r21_dup_disc",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					close(inAppr)
+					<-releaseAppr
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+		reqCtx := context.WithValue(sessionCtx, rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_r21_dup_disc",
+			turnGen: 1,
+			active:  true,
+		})
+		perm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r21_dup_disc",
+			"toolCall":  map[string]any{"toolCallId": "tc_dup_disc", "title": "Run ls", "rawInput": map[string]any{"cmd": "ls"}},
+			"options":   []map[string]any{{"optionId": "allow_1", "name": "Allow once", "kind": "allow_once"}},
+		})
+		resCh := make(chan any, 1)
+		go func() {
+			r, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm)
+			resCh <- r
+		}()
+		<-inAppr
+		// Duplicate sessionUpdate key with NO toolCallId or status fields — a lossy
+		// Go map decode would see only "agent_message_chunk" and miss the corruption!
+		h.handleNotification("session/update", json.RawMessage(`{"sessionId":"acp_r21_dup_disc","update":{"sessionUpdate":"tool_call_update","sessionUpdate":"agent_message_chunk"}}`))
+		close(releaseAppr)
+		got := <-resCh
+		if gotOutcome := got.(map[string]any)["outcome"].(map[string]any)["outcome"]; gotOutcome != "cancelled" {
+			t.Fatalf("duplicate sessionUpdate discriminator outcome = %q, want cancelled", gotOutcome)
+		}
+	})
+
+	// Item 7: Direct caller invoking handle.Close() synchronously inside the
+	// EventTurnStarted callback returns promptly with ZERO deadlock!
+	t.Run("direct_caller_close_inside_turn_started_callback_does_not_deadlock", func(t *testing.T) {
+		var eventsMu sync.Mutex
+		var events []BridgeEvent
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var h *acpSessionHandle
+		closeErrCh := make(chan error, 1)
+		h = &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_r21_cb_close",
+			acpSessionID:    "acp_r21_cb_close",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					eventsMu.Lock()
+					events = append(events, ev)
+					eventsMu.Unlock()
+					if ev.Type == EventTurnStarted {
+						// Synchronous Close() inside turn.started callback!
+						closeErrCh <- h.Close(context.Background())
+					}
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    sessionCtx,
+			clientCancel: sessionCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_r21_cb_close", Prompt: "hi"})
+			done <- err
+		}()
+
+		select {
+		case startErr := <-done:
+			if startErr != nil {
+				t.Fatalf("StartTurn returned unexpected err: %v", startErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DEADLOCK: StartTurn hung when Close() was called synchronously inside turn.started callback")
+		}
+		select {
+		case closeErr := <-closeErrCh:
+			if closeErr != nil {
+				t.Fatalf("Close inside turn.started returned err: %v", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close() result")
+		}
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		for _, ev := range events {
+			if ev.Type == EventTurnFailed {
+				t.Fatalf("unexpected EventTurnFailed after synchronous Close() in turn.started: %+v", events)
+			}
+		}
+	})
+
+	// Item 8: Capturing turnGen BEFORE decoding outer session/update routing ensures
+	// a malformed Turn 1 outer routing error can NEVER corrupt successor Turn 2.
+	t.Run("turn1_outer_routing_error_does_not_corrupt_turn2_after_handoff", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_r21_handoff",
+			acpSessionID:    "acp_r21_handoff",
+			activeTurnID:    "turn_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+
+		// Right after handleNotificationWithSeq captures (turn_1, gen=1) and BEFORE
+		// it decodes the malformed outer routing frame, hand off to Turn 2 (gen=2)!
+		h.beforeOuterUpdateDecode = func() {
+			h.mu.Lock()
+			h.activeTurnID = "turn_2"
+			h.turnGen = 2
+			h.resetTurnTrackingLocked()
+			h.mu.Unlock()
+		}
+
+		h.handleNotification("session/update", json.RawMessage(`{"SessionId":"acp_r21_handoff","update":{"sessionUpdate":"tool_call_update"}}`))
+
+		h.mu.Lock()
+		corrupted := h.toolCallsCompletionCorrupted
+		h.mu.Unlock()
+		if corrupted {
+			t.Fatal("Turn 1 outer routing error corrupted successor Turn 2!")
+		}
+
+		// Turn 2 permission request MUST succeed cleanly!
+		reqCtx2 := context.WithValue(sessionCtx, rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_2",
+			turnGen: 2,
+			active:  true,
+		})
+		perm2, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r21_handoff",
+			"toolCall":  map[string]any{"toolCallId": "tc_turn2", "title": "Run ls", "rawInput": map[string]any{"cmd": "ls"}},
+			"options":   []map[string]any{{"optionId": "allow_t2", "name": "Allow once", "kind": "allow_once"}},
+		})
+		res, _ := h.handleServerRequest(reqCtx2, "session/request_permission", perm2)
+		if gotOutcome := res.(map[string]any)["outcome"].(map[string]any)["outcome"]; gotOutcome != "selected" {
+			t.Fatalf("Turn 2 permission outcome = %q, want selected", gotOutcome)
+		}
+	})
+}

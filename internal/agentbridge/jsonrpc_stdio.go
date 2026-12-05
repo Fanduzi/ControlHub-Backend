@@ -533,10 +533,12 @@ func (c *stdioRPCClient) startCall(ctx context.Context, method string, params an
 	resCh := make(chan rpcCallResult, 1)
 
 	c.mu.Lock()
-	if c.closed || c.closing {
+	if c.closed || c.closing || c.transportFailed {
 		err := c.exitErr
 		if err == nil {
 			err = errTransportClosed
+		} else if !errors.Is(err, errTransportClosed) {
+			err = fmt.Errorf("%w: %w", errTransportClosed, err)
 		}
 		c.mu.Unlock()
 		return "", nil, err
@@ -1136,7 +1138,7 @@ func (c *stdioRPCClient) writeLoop() {
 			default:
 			}
 			if _, err := c.stdin.Write(frame); err != nil {
-				wErr := fmt.Errorf("write json-rpc message: %w", err)
+				wErr := fmt.Errorf("%w: write json-rpc message: %w", errTransportClosed, err)
 				c.mu.Lock()
 				if c.writeErr == nil {
 					c.writeErr = wErr
@@ -1199,7 +1201,7 @@ func (c *stdioRPCClient) readLoop(stdout io.Reader) {
 		if err != nil {
 			readErr := errTransportClosed
 			if !errors.Is(err, io.EOF) {
-				readErr = fmt.Errorf("read json-rpc stream: %w", err)
+				readErr = fmt.Errorf("%w: read json-rpc stream: %w", errTransportClosed, err)
 			}
 			c.failTransport(readErr)
 			go c.teardown(context.Background(), false, readErr)
@@ -1254,12 +1256,22 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 				// Notifications with unsupported/missing jsonrpc version are ignored.
 				return false
 			}
-			if hasRPCID(msg.ID) && c.failCorrelatedPending(msg.ID, err) {
-				return false
+			if hasRPCID(msg.ID) {
+				protoErr := fmt.Errorf("%w: %w", errMalformedRPCResponse, err)
+				if c.failCorrelatedPending(msg.ID, protoErr) {
+					c.failTransport(protoErr)
+					go c.teardown(context.Background(), false, protoErr)
+					return true
+				}
 			}
 		} else if errors.Is(err, errMalformedRPCResponse) && msg != nil {
-			if hasRPCID(msg.ID) && c.failCorrelatedPending(msg.ID, err) {
-				return false
+			if hasRPCID(msg.ID) {
+				protoErr := fmt.Errorf("%w: %w", errMalformedRPCResponse, err)
+				if c.failCorrelatedPending(msg.ID, protoErr) {
+					c.failTransport(protoErr)
+					go c.teardown(context.Background(), false, protoErr)
+					return true
+				}
 			}
 		} else if rawID, ok := extractUniqueResponseIDBestEffort(line); ok {
 			// Best-effort safe correlation for any malformed JSON-RPC response or
@@ -1426,6 +1438,9 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 		return nil, errors.New("json-rpc frame must be a JSON object")
 	}
 
+	if err := validateStrictTopLevelObjectKeyUTF8(trimmed); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	tok, err := dec.Token()
@@ -1649,6 +1664,9 @@ func decodeStrictJSONObjectFieldsCore(raw json.RawMessage, exactKeys []string, v
 			return nil, err
 		}
 	}
+	if err := validateStrictTopLevelObjectKeyUTF8(trimmed); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	tok, err := dec.Token()
@@ -1819,6 +1837,129 @@ func validateStrictJSONUTF8(raw json.RawMessage) error {
 		return errors.New("unterminated JSON string")
 	}
 	return nil
+}
+
+// validateStrictTopLevelObjectKeyUTF8 scans a top-level JSON object's raw
+// member-name string literals and validates each via validateStrictJSONUTF8
+// (rejecting raw invalid UTF-8 and unpaired UTF-16 surrogates in member names)
+// while skipping field values untouched so adapters can still receive and
+// classify malformed "params" payloads.
+func validateStrictTopLevelObjectKeyUTF8(raw []byte) error {
+	i := skipRawJSONWS(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return nil
+	}
+	i = skipRawJSONWS(raw, i+1)
+	if i < len(raw) && raw[i] == '}' {
+		return nil
+	}
+	for i < len(raw) {
+		if raw[i] != '"' {
+			return nil
+		}
+		keyEnd, ok := scanRawJSONStringEnd(raw, i)
+		if !ok {
+			return errors.New("unterminated JSON object key string")
+		}
+		if err := validateStrictJSONUTF8(raw[i:keyEnd]); err != nil {
+			return fmt.Errorf("invalid UTF-8 in JSON envelope key: %w", err)
+		}
+		i = skipRawJSONWS(raw, keyEnd)
+		if i >= len(raw) || raw[i] != ':' {
+			return nil
+		}
+		i = skipRawJSONWS(raw, i+1)
+		next, ok := skipRawJSONValue(raw, i)
+		if !ok {
+			return nil
+		}
+		i = skipRawJSONWS(raw, next)
+		if i >= len(raw) || raw[i] == '}' {
+			return nil
+		}
+		if raw[i] != ',' {
+			return nil
+		}
+		i = skipRawJSONWS(raw, i+1)
+	}
+	return nil
+}
+
+func skipRawJSONWS(raw []byte, i int) int {
+	for i < len(raw) {
+		switch raw[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanRawJSONStringEnd(raw []byte, start int) (int, bool) {
+	if start >= len(raw) || raw[start] != '"' {
+		return 0, false
+	}
+	for j := start + 1; j < len(raw); {
+		switch raw[j] {
+		case '\\':
+			if j+1 >= len(raw) {
+				return 0, false
+			}
+			j += 2
+		case '"':
+			return j + 1, true
+		default:
+			j++
+		}
+	}
+	return 0, false
+}
+
+func skipRawJSONValue(raw []byte, i int) (int, bool) {
+	if i >= len(raw) {
+		return 0, false
+	}
+	switch raw[i] {
+	case '"':
+		return scanRawJSONStringEnd(raw, i)
+	case '{', '[':
+		depth := 1
+		for j := i + 1; j < len(raw); {
+			switch raw[j] {
+			case '"':
+				end, ok := scanRawJSONStringEnd(raw, j)
+				if !ok {
+					return 0, false
+				}
+				j = end
+			case '{', '[':
+				depth++
+				j++
+			case '}', ']':
+				depth--
+				j++
+				if depth == 0 {
+					return j, true
+				}
+			default:
+				j++
+			}
+		}
+		return 0, false
+	default:
+		j := i
+		for j < len(raw) {
+			switch raw[j] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return j, j > i
+			default:
+				j++
+			}
+		}
+		return j, j > i
+	}
 }
 
 func parseHex4(b []byte) (uint16, bool) {

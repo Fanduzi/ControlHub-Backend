@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -179,7 +180,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		interrupts:           make(map[string]*codexInterruptState),
 		turnTerminalEmitted:  make(map[string]bool),
 		canceledTurns:        make(map[string]bool),
-		streamedMessageItems: make(map[string]bool),
+		streamedMessageItems: make(map[[32]byte]struct{}),
 		approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 		outboundSem:          make(chan struct{}, 1),
 	}
@@ -626,7 +627,7 @@ type codexSessionHandle struct {
 	turnTerminalOrder       []string
 	canceledTurns           map[string]bool
 	canceledTurnOrder       []string
-	streamedMessageItems    map[string]bool
+	streamedMessageItems    map[[32]byte]struct{}
 	items                   map[string]*codexTurnItemCache
 	itemsOverflow           bool
 	nextApprovalKey         uint64
@@ -635,6 +636,7 @@ type codexSessionHandle struct {
 	onTurnRetire            func(publicTurnID, reason string)
 	pendingTurnRetireID     string
 	pendingTurnRetireWhy    string
+	transportClosedReady    bool
 	transportGoneFired      bool
 	beforeEarlyInterrupt    func() // Optional test hook invoked right before early interruptOnce.
 	onInterruptEnqueueEnter func() // Optional test hook invoked right before turn/interrupt startCall.
@@ -701,15 +703,32 @@ func (h *codexSessionHandle) clearStartLocked(st *codexStartState) {
 
 // OnTransportClosed registers a callback fired once when the child exits
 // unexpectedly so the session manager can retire the dead managed session.
+// Immediate delivery on late registration happens ONLY after
+// transportClosedReady is set (strictly AFTER any EventTurnFailed emission
+// has completed), so late registration can never fire ahead of turn.failed.
 func (h *codexSessionHandle) OnTransportClosed(fn func()) {
 	h.mu.Lock()
 	h.onTransportGone = fn
-	fire := h.closed && !h.transportGoneFired && fn != nil
+	fire := h.transportClosedReady && !h.transportGoneFired && fn != nil
 	if fire {
 		h.transportGoneFired = true
 	}
 	h.mu.Unlock()
 	if fire {
+		fn()
+	}
+}
+
+func (h *codexSessionHandle) markTransportClosedReadyAndFire() {
+	h.mu.Lock()
+	h.transportClosedReady = true
+	var fn func()
+	if !h.transportGoneFired && h.onTransportGone != nil {
+		h.transportGoneFired = true
+		fn = h.onTransportGone
+	}
+	h.mu.Unlock()
+	if fn != nil {
 		fn()
 	}
 }
@@ -910,14 +929,28 @@ func classifyCodexTerminalNotification(method string, params json.RawMessage) co
 func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallResult) (turnID string, cancelEarly bool, err error) {
 	turnID, decErr := decodeCodexTurnStart(res)
 	if decErr != nil {
+		// On an unsupported "jsonrpc" version in turn/start reply, classify as
+		// protocol_error (NOT process_exited!), fail activeStart once, and tear
+		// down the misbehaving child transport cleanly.
+		if res.err != nil && errors.Is(res.err, errInvalidJSONRPCVersion) {
+			h.mu.Lock()
+			if !h.closed && !h.retiring && h.activeStart == st {
+				h.failTransportExitLocked(st, "protocol_error", "codex app-server returned an unsupported jsonrpc version")
+				return "", false, fmt.Errorf("%w: %w", errSessionRetired, errInvalidJSONRPCVersion)
+			}
+			h.clearStartLocked(st)
+			h.mu.Unlock()
+			return "", false, fmt.Errorf("%w: %w", errSessionRetired, errInvalidJSONRPCVersion)
+		}
 		// On a real transport failure/EOF/child exit (res.err != nil and NOT a
-		// definitive JSON-RPC error response), coordinate atomically with
-		// handleProcessExit via failTransportExitLocked so EventTurnFailed is
-		// emitted for st.publicTurnID EXACTLY ONCE before OnTransportClosed!
+		// definitive JSON-RPC error response or malformed non-version reply),
+		// coordinate atomically with handleProcessExit via failTransportExitLocked
+		// so EventTurnFailed is emitted for st.publicTurnID EXACTLY ONCE before
+		// OnTransportClosed!
 		if res.err != nil && !errors.Is(decErr, errTurnStartRejected) && !errors.Is(res.err, errMalformedRPCResponse) {
 			h.mu.Lock()
 			if !h.closed && !h.retiring && h.activeStart == st {
-				h.failTransportExitLocked(st)
+				h.failTransportExitLocked(st, "", "")
 				return "", false, errSessionRetired
 			}
 			h.clearStartLocked(st)
@@ -1109,11 +1142,6 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 	}
 	h.clearStartLocked(st)
 	cancels := h.takeApprovalCancelsLocked()
-	var onGone func()
-	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
-		h.transportGoneFired = true
-		onGone = h.onTransportGone
-	}
 	rpc := h.rpc
 	h.mu.Unlock()
 
@@ -1139,8 +1167,8 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 	if rpc != nil {
 		go func() { _ = rpc.Close(context.Background()) }()
 	}
-	if onGone != nil {
-		onGone()
+	if !wasClosed {
+		h.markTransportClosedReadyAndFire()
 	}
 }
 
@@ -1163,11 +1191,6 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 	}
 	h.clearStartLocked(st)
 	cancels := h.takeApprovalCancelsLocked()
-	var onGone func()
-	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
-		h.transportGoneFired = true
-		onGone = h.onTransportGone
-	}
 	rpc := h.rpc
 	h.mu.Unlock()
 
@@ -1193,8 +1216,8 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 	if rpc != nil {
 		go func() { _ = rpc.Close(context.Background()) }()
 	}
-	if onGone != nil {
-		onGone()
+	if !wasClosed {
+		h.markTransportClosedReadyAndFire()
 	}
 }
 
@@ -1255,7 +1278,7 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		if !callerCanceledBeforeDispatch && errors.Is(startErr, errTransportClosed) {
 			h.mu.Lock()
 			if !h.closed && !h.retiring && h.activeStart == st {
-				h.failTransportExitLocked(st)
+				h.failTransportExitLocked(st, "", "")
 				return "", errSessionRetired
 			}
 			h.clearStartLocked(st)
@@ -1392,6 +1415,14 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		return "", ctx.Err()
 
 	case <-startTimer.C:
+		// Check resCh non-blockingly first so an already-ready transport exit
+		// or response is handled cleanly via completeStart / failTransportExitLocked
+		// instead of dropping activeStart on a deadline tie.
+		select {
+		case res := <-resCh:
+			return completeStart(res)
+		default:
+		}
 		// codexTurnStartTimeout expired while caller ctx was still connected.
 		h.rpc.cancelPending(rpcKey)
 		h.retireTransportIfStartOwns(st, "turn_start_timeout")
@@ -1408,7 +1439,7 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		}
 		h.mu.Lock()
 		if !h.closed && !h.retiring && h.activeStart == st {
-			h.failTransportExitLocked(st)
+			h.failTransportExitLocked(st, "", "")
 			return "", errSessionRetired
 		}
 		h.clearStartLocked(st)
@@ -1864,7 +1895,7 @@ func (h *codexSessionHandle) markTurnTerminalLocked(key string) bool {
 		h.activePublicTurnID = ""
 	}
 	// Clear per-turn item tracking so long-lived sessions stay bounded in memory.
-	h.streamedMessageItems = make(map[string]bool)
+	h.streamedMessageItems = make(map[[32]byte]struct{})
 	if key != "" && h.items != nil {
 		delete(h.items, key)
 	}
@@ -2156,10 +2187,15 @@ func (h *codexSessionHandle) waitAndMatchActiveApproval(ctx context.Context, thr
 
 // failTransportExitLocked atomically marks the handle retiring/closed, claims
 // at-most-once EventTurnFailed for the active turn or pending activeStart
-// (shared between StartTurn/bindAndFlushStart transport failures and
-// handleProcessExit), cancels pending approvals, and claims at-most-once
-// onTransportGone. Caller MUST hold h.mu; this method unlocks h.mu.
-func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartState) {
+// (shared between StartTurn/bindAndFlushStart transport/protocol failures and
+// handleProcessExit), cancels pending approvals, emits EventTurnFailed, and
+// ONLY AFTER EventTurnFailed completes marks transportClosedReady and invokes
+// OnTransportClosed. Caller MUST hold h.mu; this method unlocks h.mu.
+func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartState, code, msg string) {
+	if code == "" {
+		code = "process_exited"
+		msg = "codex app-server subprocess exited unexpectedly"
+	}
 	wasClosed := h.closed
 	h.retiring = true
 	h.closed = true
@@ -2184,11 +2220,7 @@ func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartStat
 		}
 	}
 	cancels := h.takeApprovalCancelsLocked()
-	var onGone func()
-	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
-		h.transportGoneFired = true
-		onGone = h.onTransportGone
-	}
+	rpc := h.rpc
 	h.mu.Unlock()
 
 	for _, fn := range cancels {
@@ -2206,19 +2238,29 @@ func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartStat
 				Message string `json:"message"`
 			}{
 				TurnID:  emitTurnID,
-				Code:    "process_exited",
-				Message: "codex app-server subprocess exited unexpectedly",
+				Code:    code,
+				Message: msg,
 			}),
 		})
 	}
-	if onGone != nil {
-		onGone()
+	if code == "protocol_error" && rpc != nil {
+		rpc.failTransport(errMalformedRPCResponse)
+		go func() { _ = rpc.Close(context.Background()) }()
+	}
+	if !wasClosed {
+		h.markTransportClosedReadyAndFire()
 	}
 }
 
-func (h *codexSessionHandle) handleProcessExit(_ error) {
+func (h *codexSessionHandle) handleProcessExit(exitErr error) {
+	code := "process_exited"
+	msg := "codex app-server subprocess exited unexpectedly"
+	if errors.Is(exitErr, errInvalidJSONRPCVersion) {
+		code = "protocol_error"
+		msg = "codex app-server returned an unsupported jsonrpc version"
+	}
 	h.mu.Lock()
-	h.failTransportExitLocked(nil)
+	h.failTransportExitLocked(nil, code, msg)
 }
 
 func extractCodexNotificationMeta(method string, params json.RawMessage) (threadID, turnID string, ok bool) {
@@ -2441,9 +2483,13 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			return
 		}
 		if p.ItemID != "" {
+			digest := sha256.Sum256([]byte(p.ItemID))
 			h.mu.Lock()
+			if h.streamedMessageItems == nil {
+				h.streamedMessageItems = make(map[[32]byte]struct{})
+			}
 			if len(h.streamedMessageItems) < maxCodexTrackedItems {
-				h.streamedMessageItems[p.ItemID] = true
+				h.streamedMessageItems[digest] = struct{}{}
 			}
 			h.mu.Unlock()
 		}
@@ -2595,9 +2641,10 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		p.Item.ID = metaItemID
 		p.Item.Type = metaItemType
 		if p.Item.Type == "agentMessage" {
+			digest := sha256.Sum256([]byte(p.Item.ID))
 			h.mu.Lock()
-			alreadyStreamed := h.streamedMessageItems[p.Item.ID]
-			delete(h.streamedMessageItems, p.Item.ID)
+			_, alreadyStreamed := h.streamedMessageItems[digest]
+			delete(h.streamedMessageItems, digest)
 			h.mu.Unlock()
 			if !alreadyStreamed && p.Item.Text != "" {
 				h.callbacks.Emit(BridgeEvent{
@@ -2967,8 +3014,8 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		if respond := rpcResponder(ctx); respond != nil {
 			_ = respond(replyCtx, outcome, nil)
 		}
-		shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
-		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone)
+		shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose)
 		return outcome
 	}
 
@@ -3028,9 +3075,9 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		res, resErr := replyHandle.Reserve(replyCtx)
 		if resErr != nil {
 			outcome = map[string]any{"decision": "cancel"}
-			shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+			shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
 			h.releaseOutbound()
-			h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone)
+			h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose)
 			return outcome
 		}
 		// Step 2: Revalidate turn & exact proposal revision AND enqueue the
@@ -3052,9 +3099,9 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		// Fence retirement (h.retiring/h.closed) and fail transport synchronously
 		// BEFORE releasing h.outboundSem so a second waiting approval handler can
 		// never acquire outboundSem and enqueue "accept".
-		shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+		shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
 		h.releaseOutbound()
-		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone)
+		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, notifyGone, cancels, rpcToClose)
 		return outcome
 	}
 	h.releaseOutbound()
@@ -3064,8 +3111,9 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 // beginReplyEnqueueFailureRetirement synchronously marks the Codex session
 // retiring/closed, captures the currently active turn (including a successor
 // turn in activeStart awaiting its runtime ID) so it receives turn.failed,
-// claims unconditional OnTransportClosed, and fails the transport closed.
-func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, emitTurnID string) (bool, string, []context.CancelFunc, *stdioRPCClient, func()) {
+// and fails the transport closed. OnTransportClosed is armed ONLY after
+// EventTurnFailed emission completes inside finishReplyEnqueueFailureRetirement.
+func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, emitTurnID string) (bool, string, bool, []context.CancelFunc, *stdioRPCClient) {
 	h.mu.Lock()
 	wasClosed := h.closed
 	h.retiring = true
@@ -3092,25 +3140,20 @@ func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, e
 	}
 	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
-	var fireGone func()
-	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
-		h.transportGoneFired = true
-		fireGone = h.onTransportGone
-	}
 	rpcToClose := h.rpc
 	h.mu.Unlock()
 
 	if rpcToClose != nil {
 		rpcToClose.failTransport(errTransportClosed)
 	}
-	return shouldEmit, targetEmit, cancels, rpcToClose, fireGone
+	return shouldEmit, targetEmit, !wasClosed, cancels, rpcToClose
 }
 
 // finishReplyEnqueueFailureRetirement cancels pending approvals, emits
-// turn.failed when applicable, closes the child process, and invokes
-// unconditional OnTransportClosed asynchronously so the server-request
-// goroutine can return and unblock stdioRPCClient.reqWG.
-func (h *codexSessionHandle) finishReplyEnqueueFailureRetirement(shouldEmit bool, emitTurnID string, cancels []context.CancelFunc, rpcToClose *stdioRPCClient, fireGone func()) {
+// turn.failed when applicable, closes the child process, and ONLY THEN marks
+// transportClosedReady and invokes OnTransportClosed asynchronously so the
+// server-request goroutine can return and unblock stdioRPCClient.reqWG.
+func (h *codexSessionHandle) finishReplyEnqueueFailureRetirement(shouldEmit bool, emitTurnID string, notifyGone bool, cancels []context.CancelFunc, rpcToClose *stdioRPCClient) {
 	for _, fn := range cancels {
 		fn()
 	}
@@ -3137,8 +3180,8 @@ func (h *codexSessionHandle) finishReplyEnqueueFailureRetirement(shouldEmit bool
 			cancelClose()
 		}
 		h.turnWG.Wait()
-		if fireGone != nil {
-			fireGone()
+		if notifyGone {
+			h.markTransportClosedReadyAndFire()
 		}
 	}()
 }
