@@ -1478,12 +1478,22 @@ func (h *codexSessionHandle) markTurnTerminal(turnID string) bool {
 
 func (h *codexSessionHandle) matchesThread(threadID string) bool {
 	if threadID == "" {
-		return true
+		return false
 	}
 	h.mu.Lock()
 	expected := h.threadID
 	h.mu.Unlock()
-	return expected == "" || threadID == expected
+	return expected != "" && threadID == expected
+}
+
+func (h *codexSessionHandle) isForeignThread(threadID string) bool {
+	if threadID == "" {
+		return false
+	}
+	h.mu.Lock()
+	expected := h.threadID
+	h.mu.Unlock()
+	return expected != "" && threadID != expected
 }
 
 // waitAndMatchActiveApproval waits if turn/start is still awaiting its
@@ -1562,20 +1572,23 @@ func (h *codexSessionHandle) handleProcessExit(_ error) {
 func extractCodexNotificationMeta(method string, params json.RawMessage) (threadID, turnID string, ok bool) {
 	switch method {
 	case "turn/started", "turn/completed":
-		// Use strict exact-case duplicate-free decoding so duplicate or wrong-case
-		// "threadId", "turn", or "id" keys are NEVER classified as foreign via
-		// permissive json.Unmarshal and instead route as unreadable completions.
+		// Use strict exact-case duplicate-free decoding and REQUIRE a present
+		// non-empty exact-case "threadId" (per Codex TurnCompletedNotification)
+		// so absent, null, empty, duplicate, or wrong-case "threadId" is NEVER
+		// attributed to the active turn or falsely discarded as foreign.
 		fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turn"})
 		if err != nil {
 			return "", "", false
 		}
-		if rawThread, hasThread := fields["threadId"]; hasThread {
-			if tid, tErr := decodeStrictJSONString(rawThread); tErr == nil {
-				threadID = tid
-			} else {
-				return "", "", false
-			}
+		rawThread, hasThread := fields["threadId"]
+		if !hasThread {
+			return "", "", false
 		}
+		tidThread, tErr := decodeStrictJSONString(rawThread)
+		if tErr != nil || strings.TrimSpace(tidThread) == "" {
+			return "", "", false
+		}
+		threadID = tidThread
 		turnRaw, hasTurn := fields["turn"]
 		if !hasTurn {
 			return threadID, "", false
@@ -1599,21 +1612,24 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 		if err != nil {
 			return "", "", false
 		}
-		if rawThread, hasThread := fields["threadId"]; hasThread {
-			tid, tErr := decodeStrictJSONString(rawThread)
-			if tErr != nil {
-				return "", "", false
-			}
-			threadID = tid
+		rawThread, hasThread := fields["threadId"]
+		if !hasThread {
+			return "", "", false
 		}
-		if rawTurn, hasTurn := fields["turnId"]; hasTurn {
-			tid, tErr := decodeStrictJSONString(rawTurn)
-			if tErr != nil {
-				return "", "", false
-			}
-			turnID = strings.TrimSpace(tid)
+		tidThread, tErr := decodeStrictJSONString(rawThread)
+		if tErr != nil || strings.TrimSpace(tidThread) == "" {
+			return "", "", false
 		}
-		return threadID, turnID, true
+		threadID = tidThread
+		rawTurn, hasTurn := fields["turnId"]
+		if !hasTurn {
+			return threadID, "", false
+		}
+		tidTurn, tErr := decodeStrictJSONString(rawTurn)
+		if tErr != nil || strings.TrimSpace(tidTurn) == "" {
+			return threadID, "", false
+		}
+		return threadID, strings.TrimSpace(tidTurn), true
 	default:
 		return "", "", false
 	}
@@ -1621,12 +1637,13 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 
 func (h *codexSessionHandle) handleNotification(method string, params json.RawMessage) {
 	threadID, turnID, ok := extractCodexNotificationMeta(method, params)
-	if !ok || turnID == "" {
-		// If a turn/completed notification has missing/unreadable/duplicate
-		// turn.id (and is not explicitly for a different thread), route it in
-		// FIFO order through activeStart queues when buffering/flushing, or
-		// fail closed immediately if a live turn is active without an activeStart.
-		if method == "turn/completed" && h.matchesThread(threadID) {
+	if !ok || turnID == "" || threadID == "" {
+		// If a turn/completed notification has missing/null/empty/duplicate/
+		// wrong-case threadId or unreadable turn.id (and is NOT unambiguously
+		// addressed to a different thread via a single exact-case threadId),
+		// route it in FIFO order through activeStart queues when buffering/
+		// flushing, or fail closed immediately if a live turn is active.
+		if method == "turn/completed" && !h.isForeignThread(threadID) {
 			h.mu.Lock()
 			if h.closed || h.retiring {
 				h.mu.Unlock()
@@ -1973,12 +1990,35 @@ func (h *codexSessionHandle) emitValidatedTerminalNotification(method string, pa
 	}
 }
 
+func extractStrictCodexApprovalIDs(params json.RawMessage) (threadID, turnID string, ok bool) {
+	fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turnId"})
+	if err != nil {
+		return "", "", false
+	}
+	rawThread, hasThread := fields["threadId"]
+	rawTurn, hasTurn := fields["turnId"]
+	if !hasThread || !hasTurn {
+		return "", "", false
+	}
+	threadID, err = decodeStrictJSONString(rawThread)
+	if err != nil || strings.TrimSpace(threadID) == "" {
+		return "", "", false
+	}
+	turnID, err = decodeStrictJSONString(rawTurn)
+	if err != nil || strings.TrimSpace(turnID) == "" {
+		return "", "", false
+	}
+	return threadID, strings.TrimSpace(turnID), true
+}
+
 func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method string, params json.RawMessage) (any, *rpcError) {
 	switch method {
 	case "item/commandExecution/requestApproval":
+		reqThreadID, reqTurnID, idsOK := extractStrictCodexApprovalIDs(params)
+		if !idsOK {
+			return map[string]any{"decision": "decline"}, nil
+		}
 		var p struct {
-			ThreadID               string          `json:"threadId"`
-			TurnID                 string          `json:"turnId"`
 			ItemID                 string          `json:"itemId"`
 			Kind                   string          `json:"kind"`
 			Command                string          `json:"command"`
@@ -1989,7 +2029,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if err := json.Unmarshal(params, &p); err != nil {
 			return map[string]any{"decision": "decline"}, nil
 		}
-		emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, p.ThreadID, p.TurnID)
+		emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
 		if !ok {
 			return map[string]any{"decision": "decline"}, nil
 		}
@@ -2017,9 +2057,11 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		return map[string]any{"decision": mapCodexApprovalDecision(dec, err)}, nil
 
 	case "item/fileChange/requestApproval":
+		reqThreadID, reqTurnID, idsOK := extractStrictCodexApprovalIDs(params)
+		if !idsOK {
+			return map[string]any{"decision": "decline"}, nil
+		}
 		var p struct {
-			ThreadID  string `json:"threadId"`
-			TurnID    string `json:"turnId"`
 			ItemID    string `json:"itemId"`
 			Reason    string `json:"reason"`
 			GrantRoot string `json:"grantRoot"`
@@ -2027,7 +2069,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if err := json.Unmarshal(params, &p); err != nil {
 			return map[string]any{"decision": "decline"}, nil
 		}
-		emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, p.ThreadID, p.TurnID)
+		emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
 		if !ok {
 			return map[string]any{"decision": "decline"}, nil
 		}
@@ -2053,30 +2095,30 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 	case "item/permissions/requestApproval":
 		// Fail closed immediately: never grant additional sandbox/filesystem/network
 		// permission escalations beyond the session's read-only sandbox policy.
-		var p struct {
-			ThreadID string `json:"threadId"`
-			TurnID   string `json:"turnId"`
-			ItemID   string `json:"itemId"`
-		}
-		_ = json.Unmarshal(params, &p)
-		if p.ItemID != "" {
-			if emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, p.ThreadID, p.TurnID); ok {
-				h.callbacks.Emit(BridgeEvent{
-					SessionID: h.sessionID,
-					TurnID:    emitTurnID,
-					Type:      EventToolCompleted,
-					Payload: mustMarshalPayload(struct {
-						ToolCallID string `json:"toolCallId"`
-						Name       string `json:"name"`
-						Status     string `json:"status"`
-						Summary    string `json:"summary"`
-					}{
-						ToolCallID: p.ItemID,
-						Name:       "permissions",
-						Status:     "failed",
-						Summary:    "Denied sandbox permission escalation (read-only policy enforced)",
-					}),
-				})
+		if reqThreadID, reqTurnID, idsOK := extractStrictCodexApprovalIDs(params); idsOK {
+			var p struct {
+				ItemID string `json:"itemId"`
+			}
+			_ = json.Unmarshal(params, &p)
+			if p.ItemID != "" {
+				if emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID); ok {
+					h.callbacks.Emit(BridgeEvent{
+						SessionID: h.sessionID,
+						TurnID:    emitTurnID,
+						Type:      EventToolCompleted,
+						Payload: mustMarshalPayload(struct {
+							ToolCallID string `json:"toolCallId"`
+							Name       string `json:"name"`
+							Status     string `json:"status"`
+							Summary    string `json:"summary"`
+						}{
+							ToolCallID: p.ItemID,
+							Name:       "permissions",
+							Status:     "failed",
+							Summary:    "Denied sandbox permission escalation (read-only policy enforced)",
+						}),
+					})
+				}
 			}
 		}
 		return map[string]any{"permissions": map[string]any{}}, nil

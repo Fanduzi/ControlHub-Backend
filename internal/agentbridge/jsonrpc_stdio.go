@@ -749,15 +749,15 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			if hasRPCID(msg.ID) && c.failCorrelatedPending(msg.ID, err) {
 				return false
 			}
-		} else if errors.Is(err, errMalformedRPCResponse) && msg != nil && msg.Method == "" {
+		} else if errors.Is(err, errMalformedRPCResponse) && msg != nil {
 			if hasRPCID(msg.ID) && c.failCorrelatedPending(msg.ID, err) {
 				return false
 			}
 		} else if rawID, ok := extractUniqueResponseIDBestEffort(line); ok {
-			// Best-effort safe correlation for any malformed JSON-RPC response frame
-			// rejected early by strict envelope validation (e.g., duplicate or wrong-case
-			// non-ID keys like "Result" or duplicate "result") that still carries a
-			// single unambiguous exact-case "id", no "method", and clean EOF after '}'.
+			// Best-effort safe correlation for any malformed JSON-RPC response or
+			// mixed method+(result|error) frame rejected early by strict envelope
+			// validation that still carries a single unambiguous exact-case "id"
+			// and clean EOF after '}'.
 			if c.failCorrelatedPending(rawID, fmt.Errorf("%w: %v", errMalformedRPCResponse, err)) {
 				return false
 			}
@@ -968,6 +968,9 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 			return nil, err
 		}
 	}
+	if msg.Method != "" && (hasResultField || hasErrorField) {
+		return &msg, fmt.Errorf("%w: mixed method and response fields", errMalformedRPCResponse)
+	}
 	if !hasIDField && msg.Method == "" {
 		return &msg, fmt.Errorf("%w: response missing id", errMalformedRPCResponse)
 	}
@@ -998,9 +1001,10 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 }
 
 // extractUniqueResponseIDBestEffort scans a malformed top-level JSON object
-// frame to find a single unambiguous exact-case "id" when no "method" key
-// (in any casing) is present, so malformed correlated replies fail pending
-// RPC calls immediately instead of hanging until timeout.
+// frame to find a single unambiguous exact-case "id" when it is response-shaped
+// (no "method" key, or a mixed frame carrying "result"/"error" alongside "method"),
+// so malformed correlated replies fail pending RPC calls immediately instead of
+// hanging until timeout.
 func extractUniqueResponseIDBestEffort(line []byte) (json.RawMessage, bool) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -1018,6 +1022,8 @@ func extractUniqueResponseIDBestEffort(line []byte) (json.RawMessage, bool) {
 
 	var rawID json.RawMessage
 	idCount := 0
+	hasMethod := false
+	hasResponseField := false
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -1032,7 +1038,10 @@ func extractUniqueResponseIDBestEffort(line []byte) (json.RawMessage, bool) {
 			return nil, false
 		}
 		if strings.EqualFold(key, "method") {
-			return nil, false
+			hasMethod = true
+		}
+		if strings.EqualFold(key, "result") || strings.EqualFold(key, "error") {
+			hasResponseField = true
 		}
 		if strings.EqualFold(key, "id") {
 			if key != "id" || idCount > 0 {
@@ -1050,6 +1059,9 @@ func extractUniqueResponseIDBestEffort(line []byte) (json.RawMessage, bool) {
 		return nil, false
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	if hasMethod && !hasResponseField {
 		return nil, false
 	}
 	if idCount != 1 {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -330,7 +331,43 @@ func TestSecurityMiddlewareHostOriginCORSPNA(t *testing.T) {
 	})
 }
 
-func TestWorkspaceRegistrySymlinksDedupAndEphemeral(t *testing.T) {
+func TestWorkspaceRegistryEphemeralFallbackDir(t *testing.T) {
+	reg, err := NewWorkspaceRegistry(nil)
+	if err != nil {
+		t.Fatalf("NewWorkspaceRegistry(nil): %v", err)
+	}
+	// Unknown workspaceId fails closed.
+	if _, _, err := reg.Resolve("ws-999"); err == nil {
+		t.Fatal("expected error for unknown workspaceId")
+	}
+	// Empty workspaceId allocates a clean ephemeral temp dir (0o500 on Unix; best-effort on Windows).
+	tmpDir, ephemeral, err := reg.Resolve("")
+	if err != nil || !ephemeral || tmpDir == "" {
+		t.Fatalf("Resolve(\"\") = (%q, %v, %v)", tmpDir, ephemeral, err)
+	}
+	info, err := os.Stat(tmpDir)
+	if err != nil || !info.IsDir() {
+		removeSessionWorkspace(tmpDir)
+		t.Fatalf("ephemeral dir %q not created cleanly: %v", tmpDir, err)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o500 {
+			removeSessionWorkspace(tmpDir)
+			t.Fatalf("ephemeral dir mode = %#o, want 0500", perm)
+		}
+	} else {
+		if entries, rErr := os.ReadDir(tmpDir); rErr != nil || len(entries) != 0 {
+			removeSessionWorkspace(tmpDir)
+			t.Fatalf("ephemeral dir %q not readable/empty on Windows: entries=%d err=%v", tmpDir, len(entries), rErr)
+		}
+	}
+	removeSessionWorkspace(tmpDir)
+	if _, err := os.Stat(tmpDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ephemeral dir %q to be removed, stat err = %v", tmpDir, err)
+	}
+}
+
+func TestWorkspaceRegistrySymlinksAndDedup(t *testing.T) {
 	base := t.TempDir()
 	realRepo := filepath.Join(base, "order-service")
 	if err := os.Mkdir(realRepo, 0o755); err != nil {
@@ -342,6 +379,9 @@ func TestWorkspaceRegistrySymlinksDedupAndEphemeral(t *testing.T) {
 	}
 	symlinkRepo := filepath.Join(base, "order-link")
 	if err := os.Symlink(realRepo, symlinkRepo); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on Windows without elevated privileges: %v", err)
+		}
 		t.Fatal(err)
 	}
 
@@ -373,26 +413,6 @@ func TestWorkspaceRegistrySymlinksDedupAndEphemeral(t *testing.T) {
 	// Unknown workspaceId fails closed.
 	if _, _, err := reg.Resolve("ws-999"); err == nil {
 		t.Fatal("expected error for unknown workspaceId")
-	}
-
-	// Empty workspaceId allocates a clean read-only (0o500) temp dir.
-	tmpDir, ephemeral, err := reg.Resolve("")
-	if err != nil || !ephemeral || tmpDir == "" {
-		t.Fatalf("Resolve(\"\") = (%q, %v, %v)", tmpDir, ephemeral, err)
-	}
-	defer removeSessionWorkspace(tmpDir)
-	info, err := os.Stat(tmpDir)
-	if err != nil || !info.IsDir() {
-		t.Fatalf("ephemeral dir %q not created cleanly: %v", tmpDir, err)
-	}
-	if runtime.GOOS != "windows" {
-		if perm := info.Mode().Perm(); perm != 0o500 {
-			t.Fatalf("ephemeral dir mode = %#o, want 0500", perm)
-		}
-	} else {
-		if entries, rErr := os.ReadDir(tmpDir); rErr != nil || len(entries) != 0 {
-			t.Fatalf("ephemeral dir %q not readable/empty on Windows: entries=%d err=%v", tmpDir, len(entries), rErr)
-		}
 	}
 
 	// Symlink-swap TOCTOU detection: swapping a registered workspace symlink

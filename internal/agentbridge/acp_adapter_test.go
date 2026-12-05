@@ -842,6 +842,48 @@ func runACPHelperMain() int {
 					"result":  map[string]any{"stopReason": "bogus_reason"},
 				})
 
+			case strings.Contains(promptText, "two-stage-permission-after-precancel"):
+				// Send permission #1 immediately, wait for approval, then send
+				// permission #2, and complete cleanly only if BOTH are approved.
+				go func(reqID json.RawMessage) {
+					for i, id := range []string{"stage1_perm", "stage2_perm"} {
+						permCh := registerAgentReq("s:" + id)
+						sendJSON(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"method":  "session/request_permission",
+							"params": map[string]any{
+								"sessionId": sessionID,
+								"toolCall":  map[string]any{"toolCallId": "tc_" + id, "title": fmt.Sprintf("Stage %d", i+1), "kind": "execute"},
+								"options": []map[string]any{
+									{"optionId": "allow_" + id, "name": "Allow once", "kind": "allow_once"},
+								},
+							},
+						})
+						resp := <-permCh
+						var parsed struct {
+							Outcome struct {
+								Outcome  string `json:"outcome"`
+								OptionID string `json:"optionId"`
+							} `json:"outcome"`
+						}
+						_ = json.Unmarshal(resp.Result, &parsed)
+						if parsed.Outcome.Outcome != "selected" || parsed.Outcome.OptionID != "allow_"+id {
+							sendJSON(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      reqID,
+								"error":   map[string]any{"code": -32000, "message": "permission " + id + " was canceled"},
+							})
+							return
+						}
+					}
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}(rawID)
+
 			case strings.Contains(promptText, "delayed-permission-after-precancel"):
 				go func(reqID json.RawMessage) {
 					// Give caller time to run a pre-canceled CancelTurn before asking permission.
@@ -1744,8 +1786,8 @@ func TestACPBrokenAndAmbiguousPromptRepliesRetireSessionBeforeSuccessor(t *testi
 }
 
 func TestACPRound8TransportCloseBeforeEmitRetiringCancelFirstTurnAndPreCancel(t *testing.T) {
-	// 1. Ambiguous ACP stopReason ("bogus_reason") closes/fails the transport
-	//    BEFORE EventTurnFailed returns (even if Emit blocks!).
+	// 1. Ambiguous ACP stopReason ("bogus_reason") finishes bounded synchronous
+	//    rpc.Close BEFORE emitting EventTurnFailed (ah.rpc.done already closed on entry!).
 	t.Run("transport_closed_before_turn_failed_emit", func(t *testing.T) {
 		wsDir := canonicalTempDir(t)
 		rt := NewACPRuntime(ACPRuntimeConfig{
@@ -1754,8 +1796,8 @@ func TestACPRound8TransportCloseBeforeEmitRetiringCancelFirstTurnAndPreCancel(t 
 			ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
 			AllowUnsandboxed: true,
 		})
-		emitEntered := make(chan struct{})
-		emitRelease := make(chan struct{})
+		emitEntered := make(chan bool, 1)
+		var ahMu sync.Mutex
 		var ah *acpSessionHandle
 
 		h, err := rt.StartSession(context.Background(), SessionStartRequest{
@@ -1766,33 +1808,40 @@ func TestACPRound8TransportCloseBeforeEmitRetiringCancelFirstTurnAndPreCancel(t 
 		}, CallbackFuncs{
 			EmitFunc: func(ev BridgeEvent) {
 				if ev.Type == EventTurnFailed {
-					close(emitEntered)
-					<-emitRelease
+					ahMu.Lock()
+					cur := ah
+					ahMu.Unlock()
+					closedOnEntry := false
+					if cur != nil {
+						select {
+						case <-cur.rpc.done:
+							closedOnEntry = true
+						default:
+						}
+					}
+					emitEntered <- closedOnEntry
 				}
 			},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		ahMu.Lock()
 		ah = h.(*acpSessionHandle)
+		ahMu.Unlock()
 		defer h.Close(context.Background())
 
 		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_bogus_1", Prompt: "malformed-prompt-reply-bogus-stop"}); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case <-emitEntered:
+		case closedOnEntry := <-emitEntered:
+			if !closedOnEntry {
+				t.Fatal("ACP transport was NOT synchronously closed before EventTurnFailed emit entered")
+			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for EventTurnFailed emit")
 		}
-		// While Emit is STILL blocked, transport teardown MUST already be underway/done!
-		select {
-		case <-ah.rpc.done:
-		case <-time.After(2 * time.Second):
-			close(emitRelease)
-			t.Fatal("ACP transport was NOT closed before EventTurnFailed emit completed")
-		}
-		close(emitRelease)
 	})
 
 	// 2. CancelTurn checks h.retiring BEFORE h.closed so malformed-completion
@@ -1905,6 +1954,186 @@ func TestACPRound8TransportCloseBeforeEmitRetiringCancelFirstTurnAndPreCancel(t 
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for turn.completed after pre-canceled CancelTurn")
+		}
+	})
+}
+
+func TestACPRound9ManagerPreCancelAndStrictSessionID(t *testing.T) {
+	// 1. SessionManager.CancelTurn with a pre-canceled ctx MUST NOT set
+	//    sess.turnCancelRequested or cancel existing pending approvals, AND
+	//    subsequent approvals on the same running turn MUST remain accepted!
+	t.Run("manager_pre_canceled_cancel_turn_preserves_pending_and_subsequent_approvals", func(t *testing.T) {
+		wsDir := canonicalTempDir(t)
+		rt := NewACPRuntime(ACPRuntimeConfig{
+			Command:          os.Args[0],
+			Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+			ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+			AllowUnsandboxed: true,
+		})
+		reg, err := NewWorkspaceRegistry([]string{wsDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:   []Runtime{rt},
+			Workspaces: reg,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_acp_r9",
+			AdapterID:     "acp",
+			WorkspaceID:   "ws-1",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_acp_r9", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		if _, err := mgr.StartTurn(context.Background(), "auth_acp_r9", sess.SessionID, TurnStartRequest{
+			Prompt: "two-stage-permission-after-precancel",
+		}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+
+		waitApprovalID := func(stage string) string {
+			t.Helper()
+			deadline := time.After(3 * time.Second)
+			for {
+				select {
+				case ev := <-sub.ch:
+					if ev.Type == EventApprovalRequested {
+						var p struct {
+							ApprovalID string `json:"approvalId"`
+						}
+						if err := json.Unmarshal(ev.Payload, &p); err != nil || p.ApprovalID == "" {
+							t.Fatalf("%s: malformed approval.requested: %s", stage, string(ev.Payload))
+						}
+						return p.ApprovalID
+					}
+					if ev.Type == EventTurnFailed {
+						t.Fatalf("%s: unexpected turn.failed: %s", stage, string(ev.Payload))
+					}
+				case <-deadline:
+					t.Fatalf("%s: timed out waiting for approval.requested", stage)
+				}
+			}
+		}
+
+		// Wait for approval #1 to be pending in SessionManager.
+		appr1 := waitApprovalID("stage1")
+
+		// Pre-canceled CancelTurn MUST fail with context.Canceled and leave
+		// approval #1 pending + sess.turnCancelRequested == false!
+		preCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if canceled, err := mgr.CancelTurn(preCtx, "auth_acp_r9", sess.SessionID); !errors.Is(err, context.Canceled) || canceled {
+			t.Fatalf("pre-canceled mgr.CancelTurn = (%v, %v), want (false, context.Canceled)", canceled, err)
+		}
+
+		// Approval #1 MUST still be resolvable via ResolveApproval!
+		if _, err := mgr.ResolveApproval("auth_acp_r9", sess.SessionID, appr1, ApprovalDecision{
+			Decision: ApprovalApprove,
+			OptionID: "opt-1",
+		}); err != nil {
+			t.Fatalf("ResolveApproval(stage1) after pre-canceled CancelTurn failed: %v", err)
+		}
+
+		// Subsequent approval #2 on the SAME turn MUST also be accepted and resolvable!
+		appr2 := waitApprovalID("stage2")
+		if _, err := mgr.ResolveApproval("auth_acp_r9", sess.SessionID, appr2, ApprovalDecision{
+			Decision: ApprovalApprove,
+			OptionID: "opt-1",
+		}); err != nil {
+			t.Fatalf("ResolveApproval(stage2) after pre-canceled CancelTurn failed: %v", err)
+		}
+
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-sub.ch:
+				if ev.Type == EventTurnCompleted {
+					return
+				}
+				if ev.Type == EventTurnFailed {
+					t.Fatalf("unexpected turn.failed after approving both stages: %s", string(ev.Payload))
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for turn.completed after approving both stages")
+			}
+		}
+	})
+
+	// 2. ACP session/update and session/request_permission with absent, null,
+	//    empty, or wrong-case sessionId MUST NEVER be attributed to active turn.
+	t.Run("strict_non_empty_exact_case_session_id_required", func(t *testing.T) {
+		emitted := 0
+		requested := 0
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_strict_acp",
+			acpSessionID:    "acp_real_1",
+			activeTurnID:    "turn_strict_1",
+			turnGen:         1,
+			sessionCtx:      context.Background(),
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(_ BridgeEvent) {
+					emitted++
+				},
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					requested++
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+
+		badUpdates := []string{
+			`{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ABSENT_SID"}}}`,
+			`{"sessionId":null,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"NULL_SID"}}}`,
+			`{"sessionId":"","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"EMPTY_SID"}}}`,
+			`{"sessionId":"   ","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"SPACE_SID"}}}`,
+			`{"SessionId":"acp_real_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CASE_SID"}}}`,
+		}
+		for _, raw := range badUpdates {
+			h.handleNotification("session/update", json.RawMessage(raw))
+		}
+		if emitted != 0 {
+			t.Fatalf("expected 0 emitted events for missing/null/empty/wrong-case sessionId, got %d", emitted)
+		}
+
+		reqCtx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_strict_1",
+			turnGen: 1,
+			active:  true,
+		})
+		badPerms := []string{
+			`{"toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`,
+			`{"sessionId":null,"toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`,
+			`{"sessionId":"","toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`,
+			`{"sessionId":"   ","toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`,
+		}
+		for _, raw := range badPerms {
+			res, rpcErr := h.handleServerRequest(reqCtx, "session/request_permission", json.RawMessage(raw))
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr for %s: %+v", raw, rpcErr)
+			}
+			out := res.(map[string]any)["outcome"].(map[string]any)["outcome"]
+			if out != "cancelled" {
+				t.Fatalf("expected cancelled for %s, got %#v", raw, res)
+			}
+		}
+		if requested != 0 {
+			t.Fatalf("expected 0 RequestApproval callbacks for missing/null/empty sessionId, got %d", requested)
 		}
 	})
 }

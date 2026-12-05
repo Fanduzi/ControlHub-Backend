@@ -1632,10 +1632,18 @@ func TestCodexRound7RetirementFIFOCancelEarlyCompleteAndByteBudget(t *testing.T)
 	//    AFTER stillActive==true and BEFORE interruptOnce acquires h.mu ->
 	//    interruptOnce returns errNoActiveTurn, and completeStart returns (turnID, nil)!
 	t.Run("early_cancel_after_clean_completion_returns_success", func(t *testing.T) {
+		barrierDir := t.TempDir()
+		readyPath := filepath.Join(barrierDir, "turn_start_ready")
+		releasePath := filepath.Join(barrierDir, "turn_start_release")
+
 		rt := NewCodexRuntime(CodexRuntimeConfig{
 			Binary:    os.Args[0],
 			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
-			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+			ExtraEnv: []string{
+				"GO_WANT_CODEX_HELPER=1",
+				"CODEX_TURN_START_READY_FILE=" + readyPath,
+				"CODEX_TURN_START_RELEASE_FILE=" + releasePath,
+			},
 		})
 		h, err := rt.StartSession(context.Background(), SessionStartRequest{
 			SessionID:             "sess_r7_early_done",
@@ -1677,10 +1685,25 @@ func TestCodexRound7RetirementFIFOCancelEarlyCompleteAndByteBudget(t *testing.T)
 				err error
 			}{id: id, err: sErr}
 		}()
-		time.Sleep(25 * time.Millisecond)
+
+		// Deterministically wait until the helper has received turn/start.
+		readyDeadline := time.Now().Add(3 * time.Second)
+		for {
+			if _, err := os.Stat(readyPath); err == nil {
+				break
+			}
+			if time.Now().After(readyDeadline) {
+				t.Fatal("timed out waiting for helper turn/start ready barrier")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		if err := h.CancelTurn(context.Background(), "pub_early_done"); err != nil {
 			t.Fatalf("mid-start CancelTurn: %v", err)
 		}
+		if err := os.WriteFile(releasePath, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write release barrier: %v", err)
+		}
+
 		res := <-startResCh
 		if !hookRan {
 			t.Fatal("expected beforeEarlyInterrupt hook to run inside completeStart")
@@ -1867,6 +1890,129 @@ func TestCodexRound8RetiringCancelForeignThreadIDAndFirstTurnPreCancel(t *testin
 			t.Fatal("timed out waiting for turn.completed")
 		}
 	})
+}
+
+func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
+	// 1. Non-terminal notifications (turn/started, item/agentMessage/delta, error)
+	//    with absent, null, or empty threadId MUST NEVER be attributed to active turn.
+	t.Run("missing_null_empty_thread_id_never_attributed_to_active_turn", func(t *testing.T) {
+		emitted := 0
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_strict_codex",
+			threadID:             "thr_real_1",
+			activeTurnID:         "rt_turn_1",
+			activePublicTurnID:   "pub_turn_1",
+			sessionCtx:           context.Background(),
+			turnTerminalEmitted:  make(map[string]bool),
+			streamedMessageItems: make(map[string]bool),
+			approvalCancels:      make(map[uint64]context.CancelFunc),
+			interrupts:           make(map[string]*codexInterruptState),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(_ BridgeEvent) {
+					emitted++
+				},
+			},
+		}
+
+		badNotifs := []struct {
+			method string
+			params string
+		}{
+			{"turn/started", `{"turn":{"id":"rt_turn_1"}}`},
+			{"turn/started", `{"threadId":null,"turn":{"id":"rt_turn_1"}}`},
+			{"turn/started", `{"threadId":"","turn":{"id":"rt_turn_1"}}`},
+			{"item/agentMessage/delta", `{"turnId":"rt_turn_1","itemId":"m1","delta":"ABSENT_TID"}`},
+			{"item/agentMessage/delta", `{"threadId":null,"turnId":"rt_turn_1","itemId":"m1","delta":"NULL_TID"}`},
+			{"item/agentMessage/delta", `{"threadId":"","turnId":"rt_turn_1","itemId":"m1","delta":"EMPTY_TID"}`},
+			{"item/agentMessage/delta", `{"threadId":"   ","turnId":"rt_turn_1","itemId":"m1","delta":"SPACE_TID"}`},
+			{"error", `{"turnId":"rt_turn_1","willRetry":false,"error":{"message":"err"}}`},
+		}
+		for _, tc := range badNotifs {
+			h.handleNotification(tc.method, json.RawMessage(tc.params))
+		}
+		if emitted != 0 {
+			t.Fatalf("expected 0 emitted events for missing/null/empty threadId notifications, got %d", emitted)
+		}
+
+		// Approval requests with absent, null, empty, or wrong-case threadId MUST decline fail-closed!
+		requested := 0
+		h.callbacks = CallbackFuncs{
+			RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+				requested++
+				return ApprovalDecision{Decision: ApprovalApprove}, nil
+			},
+		}
+		for _, raw := range []string{
+			`{"turnId":"rt_turn_1","itemId":"c1","command":"ls"}`,
+			`{"threadId":null,"turnId":"rt_turn_1","itemId":"c1","command":"ls"}`,
+			`{"threadId":"","turnId":"rt_turn_1","itemId":"c1","command":"ls"}`,
+			`{"ThreadId":"thr_real_1","turnId":"rt_turn_1","itemId":"c1","command":"ls"}`,
+		} {
+			res, rpcErr := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", json.RawMessage(raw))
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr for %s: %+v", raw, rpcErr)
+			}
+			if res.(map[string]any)["decision"] != "decline" {
+				t.Fatalf("expected decline for %s, got %#v", raw, res)
+			}
+		}
+		if requested != 0 {
+			t.Fatalf("expected 0 RequestApproval calls for invalid threadId, got %d", requested)
+		}
+	})
+
+	// 2. turn/completed with absent, null, or empty threadId MUST fail closed via
+	//    invalid_turn_completed and retire the session (NEVER succeed or be ignored!).
+	for _, tc := range []struct {
+		name   string
+		params string
+	}{
+		{name: "absent_thread_id_completed", params: `{"turn":{"id":"rt_turn_1","status":"completed"}}`},
+		{name: "null_thread_id_completed", params: `{"threadId":null,"turn":{"id":"rt_turn_1","status":"completed"}}`},
+		{name: "empty_thread_id_completed", params: `{"threadId":"","turn":{"id":"rt_turn_1","status":"completed"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var failedCode string
+			retired := false
+			h := &codexSessionHandle{
+				redactor:             newSecretRedactor(),
+				sessionID:            "sess_strict_comp",
+				threadID:             "thr_real_1",
+				activeTurnID:         "rt_turn_1",
+				activePublicTurnID:   "pub_turn_1",
+				sessionCtx:           context.Background(),
+				turnTerminalEmitted:  make(map[string]bool),
+				streamedMessageItems: make(map[string]bool),
+				approvalCancels:      make(map[uint64]context.CancelFunc),
+				interrupts:           make(map[string]*codexInterruptState),
+				onTransportGone: func() {
+					retired = true
+				},
+				callbacks: CallbackFuncs{
+					EmitFunc: func(ev BridgeEvent) {
+						if ev.Type == EventTurnFailed {
+							var p struct {
+								Code string `json:"code"`
+							}
+							_ = json.Unmarshal(ev.Payload, &p)
+							failedCode = p.Code
+						}
+					},
+				},
+			}
+			h.handleNotification("turn/completed", json.RawMessage(tc.params))
+			if failedCode != "invalid_turn_completed" {
+				t.Fatalf("%s: failedCode = %q, want invalid_turn_completed", tc.name, failedCode)
+			}
+			h.mu.Lock()
+			isRetiring := h.retiring
+			h.mu.Unlock()
+			if !retired || !isRetiring {
+				t.Fatalf("%s: expected session retirement (retired=%v h.retiring=%v)", tc.name, retired, isRetiring)
+			}
+		})
+	}
 }
 
 func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
@@ -2533,8 +2679,21 @@ func runCodexHelperMain() int {
 			}
 
 			if strings.Contains(promptText, "slow-turn-start") {
-				// Delay replying to turn/start so CancelTurn arrives while turn/start is in flight.
-				time.Sleep(100 * time.Millisecond)
+				if readyFile := os.Getenv("CODEX_TURN_START_READY_FILE"); readyFile != "" {
+					_ = os.WriteFile(readyFile, []byte("ready"), 0o600)
+					if releaseFile := os.Getenv("CODEX_TURN_START_RELEASE_FILE"); releaseFile != "" {
+						deadline := time.Now().Add(5 * time.Second)
+						for time.Now().Before(deadline) {
+							if _, err := os.Stat(releaseFile); err == nil {
+								break
+							}
+							time.Sleep(5 * time.Millisecond)
+						}
+					}
+				} else {
+					// Delay replying to turn/start so CancelTurn arrives while turn/start is in flight.
+					time.Sleep(100 * time.Millisecond)
+				}
 			}
 
 			// Reply to turn/start first (omitting "jsonrpc").

@@ -569,14 +569,22 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	return publicTurnID, nil
 }
 
-// CancelTurn cancels pending approvals fail-closed and interrupts any active turn.
+// CancelTurn interrupts any active turn and cancels pending approvals fail-closed
+// strictly AFTER the runtime adapter accepts cancellation (or reports an
+// ambiguous/retired state), so a definite pre-enqueue caller cancel/deadline
+// preserves active turn state and pending approvals.
 func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionID string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sess, err := m.getOwnedSession(authSessionID, sessionID)
 	if err != nil {
 		return false, err
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
-	dec := ApprovalDecision{Decision: ApprovalCancel}
 	sess.mu.Lock()
 	if sess.closed {
 		sess.mu.Unlock()
@@ -588,41 +596,71 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 	if cancelTarget == "" {
 		cancelTarget = sess.activeTurnID
 	}
-	if active {
-		sess.turnCancelRequested = true
-	}
-	canceledApprovals := len(sess.approvals)
-	for id, p := range sess.approvals {
-		delete(sess.approvals, id)
-		sess.emitApprovalResolved(p.id, p.turnID, dec)
-		p.resCh <- approvalOutcome{dec: dec, err: ErrApprovalCanceled}
+	handle := sess.handle
+	if !active || cancelTarget == "" {
+		canceledApprovals := sess.cancelPendingApprovalsLocked(0, false)
+		sess.mu.Unlock()
+		return canceledApprovals > 0, nil
 	}
 	sess.mu.Unlock()
 
-	if !active || cancelTarget == "" {
-		return canceledApprovals > 0, nil
-	}
-
-	if err := sess.handle.CancelTurn(ctx, cancelTarget); err != nil {
-		if errors.Is(err, errNoActiveTurn) {
+	cancelErr := handle.CancelTurn(ctx, cancelTarget)
+	if cancelErr != nil {
+		if errors.Is(cancelErr, errNoActiveTurn) {
+			sess.mu.Lock()
+			canceledApprovals := 0
+			if !sess.closed && sess.turnGen == gen {
+				canceledApprovals = sess.cancelPendingApprovalsLocked(gen, true)
+			}
+			sess.mu.Unlock()
 			return canceledApprovals > 0, nil
 		}
-		if errors.Is(err, errTurnInterruptAmbiguous) || errors.Is(err, errSessionRetired) {
+		if errors.Is(cancelErr, errTurnInterruptAmbiguous) || errors.Is(cancelErr, errSessionRetired) {
+			sess.mu.Lock()
+			if !sess.closed && sess.turnGen == gen && sess.turnActive {
+				sess.turnCancelRequested = true
+				sess.cancelPendingApprovalsLocked(gen, true)
+			}
+			sess.mu.Unlock()
 			// Ambiguous interrupt outcome or already-retiring transport: retire
 			// cleanly while this generation still owns the session so the session
 			// is never stranded permanently busy.
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			m.closeSessionIfTurnOwns(closeCtx, sess, gen, "turn_cancel_ambiguous")
 			closeCancel()
+			return false, errors.New("failed to cancel active turn")
+		}
+		if errors.Is(cancelErr, context.Canceled) || errors.Is(cancelErr, context.DeadlineExceeded) {
+			// Definite pre-enqueue caller cancellation/deadline: preserve
+			// sess.turnCancelRequested and pending approvals on the running turn.
+			return false, cancelErr
 		}
 		return false, errors.New("failed to cancel active turn")
 	}
+
 	sess.mu.Lock()
-	if sess.turnGen == gen {
+	if !sess.closed && sess.turnGen == gen && sess.turnActive {
+		sess.turnCancelRequested = true
 		sess.turnCancelDelegated = true
+		sess.cancelPendingApprovalsLocked(gen, true)
 	}
 	sess.mu.Unlock()
 	return true, nil
+}
+
+func (s *managedSession) cancelPendingApprovalsLocked(gen uint64, filterGen bool) int {
+	dec := ApprovalDecision{Decision: ApprovalCancel}
+	canceled := 0
+	for id, p := range s.approvals {
+		if filterGen && p.gen != gen {
+			continue
+		}
+		delete(s.approvals, id)
+		s.emitApprovalResolved(p.id, p.turnID, dec)
+		p.resCh <- approvalOutcome{dec: dec, err: ErrApprovalCanceled}
+		canceled++
+	}
+	return canceled
 }
 
 // ResolveApproval delivers an operator's explicit decision to a pending

@@ -353,6 +353,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%w: %w", errTurnStartRejected, err)
+	}
 	callCtx, stopCancel := context.WithCancel(h.sessionCtx)
 	stopLink := context.AfterFunc(ctx, stopCancel)
 	defer func() {
@@ -365,9 +368,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		h.mu.Unlock()
 		return "", ErrSessionClosed
 	}
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		h.mu.Unlock()
-		return "", fmt.Errorf("%w: acp session/prompt canceled before dispatch", errTurnStartRejected)
+		return "", fmt.Errorf("%w: %w", errTurnStartRejected, err)
 	}
 	isFirstTurn := h.turnCount == 0
 	acpSessID := h.acpSessionID
@@ -413,7 +416,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			return "", ErrSessionClosed
 		}
 		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return "", fmt.Errorf("%w: acp session/prompt canceled before dispatch", errTurnStartRejected)
+			return "", fmt.Errorf("%w: %w", errTurnStartRejected, ctx.Err())
 		}
 		return "", errors.New("acp session/prompt failed")
 	}
@@ -532,7 +535,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				}
 				if rpcToClose != nil {
 					rpcToClose.failTransport(errTransportClosed)
-					go func() { _ = rpcToClose.Close(context.Background()) }()
+					closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = rpcToClose.Close(closeCtx)
+					cancelClose()
 				}
 			}
 
@@ -914,11 +919,17 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	if method != "session/update" {
 		return
 	}
-	var notif struct {
-		SessionID string          `json:"sessionId"`
-		Update    json.RawMessage `json:"update"`
+	topFields, err := decodeStrictJSONObjectFields(params, []string{"sessionId", "update"})
+	if err != nil {
+		return
 	}
-	if err := json.Unmarshal(params, &notif); err != nil {
+	sessRaw, hasSess := topFields["sessionId"]
+	updateRaw, hasUpdate := topFields["update"]
+	if !hasSess || !hasUpdate {
+		return
+	}
+	notifSessionID, err := decodeStrictJSONString(sessRaw)
+	if err != nil || strings.TrimSpace(notifSessionID) == "" {
 		return
 	}
 
@@ -931,7 +942,7 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	turnID := h.activeTurnID
 	startedCh := h.turnStartedCh
 	h.mu.Unlock()
-	if notif.SessionID != "" && expectedSession != "" && notif.SessionID != expectedSession {
+	if expectedSession == "" || notifSessionID != expectedSession {
 		return
 	}
 	if turnID == "" {
@@ -959,7 +970,7 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 			Priority string `json:"priority"`
 		} `json:"entries"`
 	}
-	if err := json.Unmarshal(notif.Update, &upd); err != nil {
+	if err := json.Unmarshal(updateRaw, &upd); err != nil {
 		return
 	}
 
@@ -1136,13 +1147,13 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	if err != nil {
 		return acpCancelledPermissionOutcome(), nil
 	}
-	var reqSessionID string
-	if sessRaw, ok := topFields["sessionId"]; ok {
-		s, sErr := decodeStrictJSONString(sessRaw)
-		if sErr != nil {
-			return acpCancelledPermissionOutcome(), nil
-		}
-		reqSessionID = s
+	sessRaw, hasSess := topFields["sessionId"]
+	if !hasSess {
+		return acpCancelledPermissionOutcome(), nil
+	}
+	reqSessionID, sErr := decodeStrictJSONString(sessRaw)
+	if sErr != nil || strings.TrimSpace(reqSessionID) == "" {
+		return acpCancelledPermissionOutcome(), nil
 	}
 	toolCallRaw, hasToolCall := topFields["toolCall"]
 	optionsRaw, hasOptions := topFields["options"]
@@ -1201,12 +1212,12 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		}
 	}
 
-	// Fail closed on a permission request for a different ACP session; never
-	// surface a mismatched prompt to the operator.
+	// Fail closed on a permission request for a missing or different ACP session;
+	// never surface a mismatched prompt to the operator.
 	h.mu.Lock()
 	expectedSession := h.acpSessionID
 	h.mu.Unlock()
-	if expectedSession != "" && reqSessionID != expectedSession {
+	if expectedSession == "" || reqSessionID != expectedSession {
 		return acpCancelledPermissionOutcome(), nil
 	}
 

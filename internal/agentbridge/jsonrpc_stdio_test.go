@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -595,15 +596,25 @@ func TestStdioRPCBrokenUncorrelatableFrameFailsTransportClosed(t *testing.T) {
 		{name: "id_less_response", reply: `{"jsonrpc":"2.0","result":{"ok":true}}`},
 		{name: "unmatched_malformed_response", reply: `{"jsonrpc":"2.0","id":999,"error":{}}`},
 		{name: "trailing_garbage_after_object", reply: `{"jsonrpc":"2.0","id":1,"result":{"ok":true}} trailing`},
+		{name: "unmatched_mixed_method_and_result", reply: `{"jsonrpc":"2.0","id":999,"method":"ping","result":{}}`},
+		{name: "id_less_mixed_method_and_result", reply: `{"jsonrpc":"2.0","method":"ping","result":{}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			var routed atomic.Bool
 			rpc, err := startStdioRPCClient(stdioRPCConfig{
 				Command:       os.Args[0],
 				Args:          []string{"-test.run=^TestMalformedReplyHelperProcess$"},
 				Dir:           t.TempDir(),
 				Env:           append(os.Environ(), "GO_WANT_MALFORMED_REPLY_HELPER=1", "MALFORMED_REPLY_LINE="+tc.reply),
 				ShutdownGrace: 200 * time.Millisecond,
+				OnNotification: func(_ string, _ json.RawMessage) {
+					routed.Store(true)
+				},
+				OnRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+					routed.Store(true)
+					return map[string]any{}, nil
+				},
 			})
 			if err != nil {
 				t.Fatalf("startStdioRPCClient: %v", err)
@@ -619,6 +630,71 @@ func TestStdioRPCBrokenUncorrelatableFrameFailsTransportClosed(t *testing.T) {
 			}
 			if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
 				t.Fatalf("%s: expected prompt fail-closed on broken frame, took %v", tc.name, elapsed)
+			}
+			if routed.Load() {
+				t.Fatalf("%s: malformed frame was routed to notification/request handler", tc.name)
+			}
+		})
+	}
+}
+
+func TestStdioRPCMixedMethodAndResponseEnvelopeRejectedAndCorrelated(t *testing.T) {
+	// 1. parseRPCMessage rejects mixed envelopes carrying BOTH method and result/error.
+	for _, raw := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":-1,"message":"x"}}`,
+		`{"jsonrpc":"2.0","method":"ping","result":{}}`,
+		`{"jsonrpc":"2.0","method":"ping","error":{"code":-1,"message":"x"}}`,
+	} {
+		if _, err := parseRPCMessage([]byte(raw), false); !errors.Is(err, errMalformedRPCResponse) {
+			t.Fatalf("parseRPCMessage(%s) err = %v, want errMalformedRPCResponse", raw, err)
+		}
+	}
+
+	// 2. Live transport: mixed frames carrying the pending call's id fail the
+	//    pending waiter immediately and are NEVER routed to onRequest/onNotification.
+	cases := []struct {
+		name  string
+		reply string
+	}{
+		{name: "mixed_method_and_result", reply: `{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}`},
+		{name: "mixed_method_and_error", reply: `{"jsonrpc":"2.0","id":1,"method":"ping","error":{"code":-1,"message":"x"}}`},
+		{name: "mixed_method_and_wrong_case_result", reply: `{"jsonrpc":"2.0","id":1,"method":"ping","Result":{}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var routed atomic.Bool
+			rpc, err := startStdioRPCClient(stdioRPCConfig{
+				Command:       os.Args[0],
+				Args:          []string{"-test.run=^TestMalformedReplyHelperProcess$"},
+				Dir:           t.TempDir(),
+				Env:           append(os.Environ(), "GO_WANT_MALFORMED_REPLY_HELPER=1", "MALFORMED_REPLY_LINE="+tc.reply),
+				ShutdownGrace: 200 * time.Millisecond,
+				OnNotification: func(_ string, _ json.RawMessage) {
+					routed.Store(true)
+				},
+				OnRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+					routed.Store(true)
+					return map[string]any{}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("startStdioRPCClient: %v", err)
+			}
+			defer rpc.Close(context.Background())
+
+			startedAt := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = rpc.Call(ctx, "ping", map[string]any{}, nil)
+			if !errors.Is(err, errMalformedRPCResponse) {
+				t.Fatalf("%s: err = %v, want errMalformedRPCResponse", tc.name, err)
+			}
+			if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
+				t.Fatalf("%s: expected immediate correlated failure, took %v", tc.name, elapsed)
+			}
+			if routed.Load() {
+				t.Fatalf("%s: mixed envelope was erroneously routed to request/notification handler", tc.name)
 			}
 		})
 	}
