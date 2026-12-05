@@ -444,6 +444,16 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 	if rels.Unverified {
 		return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 	}
+	for name := range rels.CTENames {
+		if isMySQLSyntheticDerivedName(name) {
+			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		}
+	}
+	for name := range rels.DerivedAliases {
+		if isMySQLSyntheticDerivedName(name) {
+			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		}
+	}
 	if len(rels.Tables) == 0 {
 		return mysqlExplainApproval{
 			unaliased:      map[string]bool{},
@@ -459,6 +469,10 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 	aliasToBase := make(map[string]string, len(rels.Tables))
 	expectedCounts := make(map[string]int, len(rels.Tables))
 	inCTELabels := make(map[string]bool)
+	cteCountMultiplier := 1
+	if rels.CTEReferenceCount > cteCountMultiplier {
+		cteCountMultiplier = rels.CTEReferenceCount
+	}
 	for _, ref := range rels.Tables {
 		if ref.Name == "" || isMySQLSyntheticDerivedName(ref.Name) || (ref.Alias != "" && isMySQLSyntheticDerivedName(ref.Alias)) {
 			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
@@ -478,9 +492,11 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 		} else {
 			unaliased[ref.Name] = true
 		}
-		expectedCounts[label]++
 		if ref.InCTE {
+			expectedCounts[label] += cteCountMultiplier
 			inCTELabels[label] = true
+		} else {
+			expectedCounts[label]++
 		}
 	}
 	approved, err := s.personalAudit.ApprovedPersonalObjects(ctx, targetID, defaultDB, "", objects)
@@ -580,7 +596,7 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 		if !admitted {
 			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
-		if !approval.inCTELabels[tbl.name] {
+		if !rels.HasRecursiveCTE || !approval.inCTELabels[tbl.name] {
 			seenNonMat[tbl.name]++
 			if seenNonMat[tbl.name] > approval.expectedCounts[tbl.name] {
 				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked

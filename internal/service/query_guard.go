@@ -182,10 +182,12 @@ type ExplainMySQLTableRef struct {
 // derived-table aliases extracted from a guarded MySQL Explain SELECT AST.
 // Unverified is true when a table expression form cannot be proven safe.
 type ExplainMySQLRelations struct {
-	Tables         []ExplainMySQLTableRef
-	CTENames       map[string]bool
-	DerivedAliases map[string]bool
-	Unverified     bool
+	Tables            []ExplainMySQLTableRef
+	CTENames          map[string]bool
+	DerivedAliases    map[string]bool
+	CTEReferenceCount int
+	HasRecursiveCTE   bool
+	Unverified        bool
 }
 
 func (g *QueryGuard) GuardExplainSelect(statement string) (GuardedQuery, error) {
@@ -257,6 +259,9 @@ func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bo
 }
 
 func collectWithCTEs(with *sqlparser.With, scope map[string]bool, out *ExplainMySQLRelations) {
+	if with.Recursive {
+		out.HasRecursiveCTE = true
+	}
 	for _, cte := range with.CTEs {
 		name := strings.ToLower(cte.ID.String())
 		if with.Recursive && name != "" {
@@ -289,6 +294,9 @@ func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, inCTE boo
 				qual := expr.Qualifier.String()
 				name := expr.Name.String()
 				if qual == "" && (strings.EqualFold(name, "dual") || scope[strings.ToLower(name)]) {
+					if scope[strings.ToLower(name)] {
+						out.CTEReferenceCount++
+					}
 					if !n.As.IsEmpty() {
 						out.DerivedAliases[n.As.String()] = true
 					}

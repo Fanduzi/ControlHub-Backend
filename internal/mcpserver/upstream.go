@@ -66,9 +66,30 @@ type client struct {
 }
 
 type wireErrorEnvelope struct {
-	Code    string            `json:"error"`
-	Message string            `json:"message,omitempty"`
-	Details map[string]string `json:"details,omitempty"`
+	Code    string          `json:"error"`
+	Message string          `json:"message,omitempty"`
+	Details json.RawMessage `json:"details,omitempty"`
+}
+
+func validErrorDetails(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return false
+	}
+	var m map[string]*string
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if dec.Decode(&m) != nil || dec.Decode(new(any)) != io.EOF {
+		return false
+	}
+	for _, v := range m {
+		if v == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func validPersonalToken(token string) bool {
@@ -235,7 +256,7 @@ func decodeStrictHTTPError(
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	dec.DisallowUnknownFields()
-	if dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF {
+	if dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !validErrorDetails(e.Details) {
 		return fallback, false, false
 	}
 	if requireKnownWithMessage {

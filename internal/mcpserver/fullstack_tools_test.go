@@ -880,6 +880,17 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		case "4xx_invalid_details_type":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":["not","an","object"]}`))
+		case "4xx_null_details":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":null}`))
+		case "4xx_null_detail_value":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":{"field":null}}`))
+		case "mismatched_top_env":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 91, ServiceID: 5, EnvironmentID: 2, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
+			})
 		case "padded_conclusion":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 90, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
@@ -1030,10 +1041,13 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		{"4xx_missing_message", ""},
 		{"4xx_unknown_code", ""},
 		{"4xx_invalid_details_type", ""},
+		{"4xx_null_details", ""},
+		{"4xx_null_detail_value", ""},
 		{"4xx_token_leak_duplicate", ""},
 		{"shared_response", ""},
 		{"zero_id", ""},
 		{"missing_env", ""},
+		{"mismatched_top_env", ""},
 		{"zero_captured_at", ""},
 		{"wrong_evidence_service", ""},
 		{"omitted_owner_flag", ""},

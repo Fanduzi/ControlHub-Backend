@@ -828,3 +828,52 @@ func TestExplainPersonalBudgetExceededAndFailClosedAudit(t *testing.T) {
 		}
 	})
 }
+
+func TestExplainPersonalMySQLRejectsSyntheticCTEDerivedNamesAndExcessScans(t *testing.T) {
+	t.Parallel()
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "dev"
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+
+	t.Run("rejects synthetic-looking CTE name and derived alias at AST check", func(t *testing.T) {
+		for _, stmt := range []string{
+			"WITH `<derived1>` AS (SELECT id FROM orders) SELECT * FROM `<derived1>`",
+			"SELECT * FROM (SELECT id FROM orders) AS `<derived1>`",
+		} {
+			exec := &fakeExplainExecutor{}
+			budget := &fakeExplainPersonalBudget{}
+			audit := &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}}
+			svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+				WithPersonalExplain(budget, audit)
+			if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+				t.Fatalf("stmt %q err = %v, want ErrQueryDisclosureBlocked", stmt, err)
+			}
+			if exec.called {
+				t.Fatalf("stmt %q must fail closed before executor runs", stmt)
+			}
+		}
+	})
+
+	t.Run("enforces scan multiplicity when label is shared across CTE and outer query", func(t *testing.T) {
+		// CTE references orders once (1 outer CTE ref -> 1), outer joins orders once (1) -> max 2 scans.
+		// A forged plan returning 3 scans of orders must fail closed.
+		rawThreeScans := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		exec := &fakeExplainExecutor{raw: rawThreeScans}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		stmt := "WITH c AS (SELECT id FROM orders) SELECT * FROM c JOIN orders ON c.id = orders.id"
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("excess CTE+outer scans err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+	})
+}
