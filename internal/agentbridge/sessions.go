@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -129,17 +132,20 @@ type SessionManager struct {
 	managerCtx         context.Context
 	managerCancel      context.CancelFunc
 
-	mu                sync.Mutex
-	closed            bool
-	sessions          map[string]*managedSession
-	closedReplays     map[string]*closedSessionReplay
-	closedReplayOrder []string
-	reservedByAuth    map[string]int
-	inFlightTotal     int
-	inFlightByAuth    map[string]int
-	closingTotal      int
-	closingByAuth     map[string]int
-	inFlightCond      *sync.Cond
+	mu                      sync.Mutex
+	closed                  bool
+	sessions                map[string]*managedSession
+	closedReplays           map[string]*closedSessionReplay
+	closedReplayOrder       []string
+	reservedByAuth          map[string]int
+	inFlightTotal           int
+	inFlightByAuth          map[string]int
+	closingTotal            int
+	closingByAuth           map[string]int
+	workspaceCleanupErrors  int
+	lastWorkspaceCleanupErr string
+	onWorkspaceCleanupError func(error)
+	inFlightCond            *sync.Cond
 }
 
 // NewSessionManager constructs a SessionManager for the configured runtimes.
@@ -302,7 +308,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 
 	sessionID, err := GenerateSessionID("sess_", 12)
 	if err != nil {
-		removeSessionWorkspace(ephemeralDir)
+		_ = m.cleanupSessionWorkspace(ephemeralDir)
 		releaseSlot()
 		return SessionInfo{}, fmt.Errorf("mint session id: %w", err)
 	}
@@ -344,7 +350,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	cancelStart()
 	if err != nil {
 		sess.hub.Close()
-		removeSessionWorkspace(ephemeralDir)
+		_ = m.cleanupSessionWorkspace(ephemeralDir)
 		releaseSlot()
 		if authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(params.AuthSessionID)) {
 			return SessionInfo{}, ErrUnauthorized
@@ -362,7 +368,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}
 	if handle == nil {
 		sess.hub.Close()
-		removeSessionWorkspace(ephemeralDir)
+		_ = m.cleanupSessionWorkspace(ephemeralDir)
 		releaseSlot()
 		return SessionInfo{}, errors.New("failed to start agent session")
 	}
@@ -377,7 +383,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	if wasClosed || authInvalid || reqCanceled {
 		m.mu.Unlock()
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
-		closeUnpublishedSession(closeCtx, sess, handle, ephemeralDir)
+		m.closeUnpublishedSession(closeCtx, sess, handle, ephemeralDir)
 		cancelClose()
 		releaseSlot()
 		if authInvalid {
@@ -426,21 +432,68 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}, nil
 }
 
-func closeUnpublishedSession(ctx context.Context, sess *managedSession, handle SessionHandle, ephemeralDir string) {
+func (m *SessionManager) closeUnpublishedSession(ctx context.Context, sess *managedSession, handle SessionHandle, ephemeralDir string) {
 	sess.mu.Lock()
 	sess.closed = true
 	sess.mu.Unlock()
 	sess.hub.Close()
 	_ = handle.Close(ctx)
-	removeSessionWorkspace(ephemeralDir)
+	_ = m.cleanupSessionWorkspace(ephemeralDir)
 }
 
-func removeSessionWorkspace(dir string) {
-	if dir == "" {
-		return
+func (m *SessionManager) cleanupSessionWorkspace(dir string) error {
+	err := removeSessionWorkspace(dir)
+	if err == nil {
+		return nil
 	}
-	_ = os.Chmod(dir, 0o700)
-	_ = os.RemoveAll(dir)
+	scrubbed := m.redactor.scrubString(err.Error())
+	log.Printf("agentbridge: warning: failed to remove ephemeral workspace: %s", scrubbed)
+	m.mu.Lock()
+	m.workspaceCleanupErrors++
+	m.lastWorkspaceCleanupErr = scrubbed
+	hook := m.onWorkspaceCleanupError
+	m.mu.Unlock()
+	if hook != nil {
+		hook(err)
+	}
+	return err
+}
+
+// removeSessionWorkspace recursively restores owner permissions on non-symlink
+// directories (0700 before descending) and files (0600) inside an ephemeral
+// session scratch directory and removes the directory tree, returning any
+// remaining OS removal error (ignoring ErrNotExist).
+func removeSessionWorkspace(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	info, statErr := os.Lstat(dir)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return nil
+	}
+	if statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		_ = os.Chmod(dir, 0o700)
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+			if d == nil {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				// Restore rwx BEFORE WalkDir reads/descends into children so
+				// populated 0500/0000 nested directories are always unlocked.
+				_ = os.Chmod(path, 0o700)
+				return nil
+			}
+			_ = os.Chmod(path, 0o600)
+			return nil
+		})
+	}
+	if err := os.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // StartTurn starts a single active turn on sessionID, rejecting concurrent turns
@@ -1192,7 +1245,7 @@ func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSe
 	if sess.handle != nil {
 		_ = sess.handle.Close(ctx)
 	}
-	removeSessionWorkspace(sess.ephemeralDir)
+	_ = m.cleanupSessionWorkspace(sess.ephemeralDir)
 }
 
 func (m *SessionManager) pruneClosedReplaysLocked(now time.Time) {

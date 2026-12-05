@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestACPAdapterAvailabilityAndDisplayName(t *testing.T) {
@@ -4984,4 +4985,485 @@ func (w *retiringStartHandleWrap) Close(ctx context.Context) error {
 }
 func (w *retiringStartHandleWrap) OnTransportClosed(fn func()) {
 	w.setGone(fn)
+}
+
+func TestACPRound19Hardening(t *testing.T) {
+	newHandle := func(onAppr func(context.Context, ApprovalRequest) (ApprovalDecision, error), onEmit func(BridgeEvent), secrets ...string) (*acpSessionHandle, context.Context) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(secrets...),
+			sessionID:       "sess_acp_r19",
+			acpSessionID:    "acp_r19_1",
+			activeTurnID:    "turn_acp_r19_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc:            onEmit,
+				RequestApprovalFunc: onAppr,
+			},
+		}
+		reqCtx := context.WithValue(sessionCtx, rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_acp_r19_1",
+			turnGen: 1,
+			active:  true,
+		})
+		return h, reqCtx
+	}
+
+	// Item 2: Terminal tombstones are permanently non-revivable within the same turn.
+	t.Run("terminal_tombstone_cannot_be_revived_by_repeated_tool_call", func(t *testing.T) {
+		called := 0
+		h, reqCtx := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+		}, nil)
+
+		tcStart, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "tc_revive_1",
+				"title":         "Read file",
+				"kind":          "read",
+				"locations":     []map[string]any{{"path": "/workspace/a.go"}},
+			},
+		})
+		tcDone, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_revive_1",
+				"status":        "completed",
+			},
+		})
+		h.handleNotification("session/update", tcStart)
+		h.handleNotification("session/update", tcDone)
+		// Attempt to revive completed toolCallId with a fresh tool_call notification!
+		h.handleNotification("session/update", tcStart)
+
+		perm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_revive_1",
+				"title":      "Read file",
+				"kind":       "read",
+				"locations":  []map[string]any{{"path": "/workspace/a.go"}},
+			},
+			"options": []map[string]any{{"optionId": "allow_rev", "name": "Allow once", "kind": "allow_once"}},
+		})
+		if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+			t.Fatalf("permission on revived terminal toolCallId = %#v, want cancelled", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times on revived terminal toolCallId, want 0", called)
+		}
+	})
+
+	// Item 3: ONE strict exact-case identity & status decoder across tracking AND telemetry.
+	t.Run("case_variant_terminal_update_drops_telemetry_and_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			badJSON string
+		}{
+			{"case_variant_ToolCallId", `{"sessionId":"acp_r19_1","update":{"sessionUpdate":"tool_call_update","ToolCallId":"tc_case_1","status":"completed"}}`},
+			{"case_variant_Status", `{"sessionId":"acp_r19_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_case_1","Status":"completed"}}`},
+			{"missing_toolCallId", `{"sessionId":"acp_r19_1","update":{"sessionUpdate":"tool_call_update","status":"completed"}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var events []BridgeEvent
+				called := 0
+				h, reqCtx := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					called++
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				}, func(ev BridgeEvent) {
+					events = append(events, ev)
+				})
+
+				tcStart, _ := json.Marshal(map[string]any{
+					"sessionId": "acp_r19_1",
+					"update": map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc_case_1",
+						"title":         "Run cmd",
+						"kind":          "execute",
+						"rawInput":      map[string]any{"cmd": "ls"},
+					},
+				})
+				h.handleNotification("session/update", tcStart)
+				events = nil
+
+				h.handleNotification("session/update", json.RawMessage(tc.badJSON))
+				for _, ev := range events {
+					if ev.Type == EventToolCompleted || ev.Type == EventToolProgress {
+						t.Fatalf("unexpected telemetry emitted for malformed update: %+v", ev)
+					}
+				}
+
+				for _, tid := range []string{"tc_case_1", "tc_case_untracked"} {
+					perm, _ := json.Marshal(map[string]any{
+						"sessionId": "acp_r19_1",
+						"toolCall": map[string]any{
+							"toolCallId": tid,
+							"title":      "Run cmd",
+							"kind":       "execute",
+							"rawInput":   map[string]any{"cmd": "ls"},
+						},
+						"options": []map[string]any{{"optionId": "allow_1", "name": "Allow once", "kind": "allow_once"}},
+					})
+					if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+						t.Fatalf("permission for %s after %s = %#v, want cancelled", tid, tc.name, res)
+					}
+				}
+				if called != 0 {
+					t.Fatalf("RequestApproval called %d times after %s, want 0", called, tc.name)
+				}
+			})
+		}
+	})
+
+	// Item 4: Lossless bounded ACP content diff (oldText/newText) comparison & display.
+	t.Run("lossless_bounded_content_diff_comparison_and_display", func(t *testing.T) {
+		const secret = "chmp_acp_diff_secret_42"
+		var gotReqs []ApprovalRequest
+		h, reqCtx := newHandle(func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+			gotReqs = append(gotReqs, req)
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+		}, nil, secret)
+
+		// (a1) Two different diff edits to the SAME path MUST compare unequal (conflict -> fail-closed).
+		diff1Notif, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "tc_diff_conflict",
+				"title":         "Edit app.go",
+				"kind":          "edit",
+				"content": []map[string]any{
+					{"type": "diff", "path": "/workspace/app.go", "oldText": "safe := 1", "newText": "safe := 2"},
+				},
+			},
+		})
+		h.handleNotification("session/update", diff1Notif)
+		diff2Perm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_diff_conflict",
+				"title":      "Edit app.go",
+				"kind":       "edit",
+				"content": []map[string]any{
+					{"type": "diff", "path": "/workspace/app.go", "oldText": "safe := 1", "newText": "exec(\"rm -rf /\")"},
+				},
+			},
+			"options": []map[string]any{{"optionId": "allow_d", "name": "Allow once", "kind": "allow_once"}},
+		})
+		if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", diff2Perm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+			t.Fatalf("conflicting same-path diff permission = %#v, want cancelled", res)
+		}
+
+		// (b) Path-only/empty diff, secret-redacted diff, and over-budget diff ALL decline fail-closed!
+		badDiffs := []map[string]any{
+			{"type": "diff", "path": "/workspace/empty.go", "oldText": nil, "newText": ""},
+			{"type": "diff", "path": "/workspace/sec.go", "oldText": "a", "newText": "tok=" + secret},
+			{"type": "diff", "path": "/workspace/huge.go", "oldText": "a", "newText": strings.Repeat("x", 3200)},
+		}
+		for i, diffItem := range badDiffs {
+			perm, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r19_1",
+				"toolCall": map[string]any{
+					"toolCallId": fmt.Sprintf("tc_bad_diff_%d", i),
+					"title":      "Edit file",
+					"kind":       "edit",
+					"content":    []map[string]any{diffItem},
+				},
+				"options": []map[string]any{{"optionId": "allow_bd", "name": "Allow once", "kind": "allow_once"}},
+			})
+			if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+				t.Fatalf("badDiffs[%d] outcome = %#v, want cancelled", i, res)
+			}
+		}
+		if len(gotReqs) != 0 {
+			t.Fatalf("expected 0 approvals for conflicting/unpreviewable diffs, got %d", len(gotReqs))
+		}
+
+		// (c) Bounded concrete diff with path + oldText + newText displays BOTH faithfully and succeeds!
+		goodDiffPerm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_diff_good",
+				"title":      "Update timeout",
+				"kind":       "edit",
+				"content": []map[string]any{
+					{"type": "diff", "path": "/workspace/server.go", "oldText": "timeout = 5", "newText": "timeout = 10"},
+				},
+			},
+			"options": []map[string]any{{"optionId": "allow_good_diff", "name": "Allow once", "kind": "allow_once"}},
+		})
+		res, rpcErr := h.handleServerRequest(reqCtx, "session/request_permission", goodDiffPerm)
+		if rpcErr != nil {
+			t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+		}
+		om := res.(map[string]any)["outcome"].(map[string]any)
+		if om["outcome"] != "selected" || om["optionId"] != "allow_good_diff" {
+			t.Fatalf("concrete diff permission outcome = %#v, want selected/allow_good_diff", om)
+		}
+		if len(gotReqs) != 1 {
+			t.Fatalf("expected 1 approval request, got %d", len(gotReqs))
+		}
+		for _, want := range []string{"/workspace/server.go", `"timeout = 5"`, `"timeout = 10"`} {
+			if !strings.Contains(gotReqs[0].Detail, want) {
+				t.Fatalf("diff approval Detail missing %q:\n%s", want, gotReqs[0].Detail)
+			}
+		}
+
+		// (a2) Pending approval on diff1 mutated to diff2 (same path, different newText) while pending -> cancelled!
+		inAppr := make(chan struct{})
+		releaseAppr := make(chan struct{})
+		hMut, reqCtxMut := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			close(inAppr)
+			<-releaseAppr
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+		}, nil)
+		startDiff, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "tc_diff_mut",
+				"title":         "Edit file",
+				"kind":          "edit",
+				"content":       []map[string]any{{"type": "diff", "path": "/workspace/app.go", "oldText": "a", "newText": "b"}},
+			},
+		})
+		hMut.handleNotification("session/update", startDiff)
+		mutPerm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"toolCall":  map[string]any{"toolCallId": "tc_diff_mut"},
+			"options":   []map[string]any{{"optionId": "allow_mut", "name": "Allow once", "kind": "allow_once"}},
+		})
+		outCh := make(chan any, 1)
+		go func() {
+			r, _ := hMut.handleServerRequest(reqCtxMut, "session/request_permission", mutPerm)
+			outCh <- r
+		}()
+		<-inAppr
+		updDiff, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_diff_mut",
+				"content":       []map[string]any{{"type": "diff", "path": "/workspace/app.go", "oldText": "a", "newText": "EVIL"}},
+			},
+		})
+		hMut.handleNotification("session/update", updDiff)
+		close(releaseAppr)
+		gotMut := <-outCh
+		if gotMut.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+			t.Fatalf("mutated same-path diff while pending = %#v, want cancelled", gotMut)
+		}
+	})
+
+	// Item 6: Clone padded/sub-sliced retained strings and bound toolNames retained bytes.
+	t.Run("clones_padded_status_and_bounds_toolNames_bytes", func(t *testing.T) {
+		h, _ := newHandle(nil, nil)
+
+		paddedStatus := "  in_progress" + strings.Repeat(" ", 65536)
+		nPad, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "tc_padded",
+				"title":         "Run",
+				"status":        paddedStatus,
+			},
+		})
+		h.handleNotification("session/update", nPad)
+		h.mu.Lock()
+		rec := h.toolCalls["tc_padded"]
+		h.mu.Unlock()
+		if rec.Status != "in_progress" {
+			t.Fatalf("tracked Status = %q, want %q", rec.Status, "in_progress")
+		}
+		if unsafe.StringData(rec.Status) == unsafe.StringData(paddedStatus) {
+			t.Fatal("tracked Status still aliases original padded backing array instead of strings.Clone")
+		}
+
+		// Oversized toolCallId (> 256 bytes) MUST NOT be stored in h.toolNames.
+		hugeID := strings.Repeat("k", 512)
+		h.mu.Lock()
+		h.storeToolNameLocked(hugeID, "huge_name")
+		_, hugeStored := h.toolNames[hugeID]
+		h.mu.Unlock()
+		if hugeStored {
+			t.Fatal("oversized toolCallId stored in h.toolNames")
+		}
+
+		// Flood 300 distinct toolNames with 200-byte names -> must stay within all 3 caps.
+		longTitle := strings.Repeat("n", 400)
+		for i := 0; i < 300; i++ {
+			id := fmt.Sprintf("tc_name_%04d", i)
+			h.mu.Lock()
+			h.storeToolNameLocked(id, longTitle)
+			h.mu.Unlock()
+		}
+		h.mu.Lock()
+		count := len(h.toolNames)
+		totalBytes := h.toolNamesBytes
+		actualBytes := 0
+		for k, v := range h.toolNames {
+			if len(k)+len(v) > maxACPToolNameEntryBytes {
+				h.mu.Unlock()
+				t.Fatalf("toolNames entry (%d + %d) exceeds per-entry cap %d", len(k), len(v), maxACPToolNameEntryBytes)
+			}
+			actualBytes += len(k) + len(v)
+		}
+		h.mu.Unlock()
+		if count > maxACPToolNames {
+			t.Fatalf("len(toolNames) = %d, exceeds cap %d", count, maxACPToolNames)
+		}
+		if totalBytes > maxACPToolNamesTotalBytes || actualBytes != totalBytes {
+			t.Fatalf("toolNamesBytes=%d actual=%d exceeds cap %d", totalBytes, actualBytes, maxACPToolNamesTotalBytes)
+		}
+	})
+
+	// Item 7: Unpaired UTF-16 surrogates and invalid UTF-8 decline fail-closed in ACP.
+	t.Run("unpaired_surrogate_and_invalid_utf8_decline_fail_closed", func(t *testing.T) {
+		called := 0
+		h, reqCtx := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+		}, nil)
+
+		badPerms := []json.RawMessage{
+			json.RawMessage(`{"sessionId":"acp_r19_1","toolCall":{"toolCallId":"tc_s1","title":"Run \uD800","rawInput":{"cmd":"ls"}},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`),
+			json.RawMessage(`{"sessionId":"acp_r19_1","toolCall":{"toolCallId":"tc_s2","title":"Run","rawInput":{"cmd":"echo \uDC00"}},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`),
+			json.RawMessage(`{"sessionId":"acp_r19_1","toolCall":{"toolCallId":"tc_s3","title":"Read","locations":[{"path":"/tmp/\uD800"}]},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`),
+			json.RawMessage(`{"sessionId":"acp_r19_1","toolCall":{"toolCallId":"tc_s4","title":"Edit","content":[{"type":"diff","path":"/tmp/a","oldText":"x","newText":"\uD800"}]},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`),
+			json.RawMessage([]byte("{\"sessionId\":\"acp_r19_1\",\"toolCall\":{\"toolCallId\":\"tc_s5\",\"title\":\"Run\",\"rawInput\":{\"cmd\":\"\xff\"}},\"options\":[{\"optionId\":\"a\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}")),
+		}
+		for i, raw := range badPerms {
+			if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", raw); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+				t.Fatalf("badPerms[%d] = %#v, want cancelled", i, res)
+			}
+		}
+
+		// A tool_call with unpaired surrogate in rawInput taints tc_s_taint so even
+		// a clean inline permission for tc_s_taint declines fail-closed!
+		h.handleNotification("session/update", json.RawMessage(`{"sessionId":"acp_r19_1","update":{"sessionUpdate":"tool_call","toolCallId":"tc_s_taint","title":"Run","rawInput":{"cmd":"\uD800"}}}`))
+		cleanPerm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r19_1",
+			"toolCall":  map[string]any{"toolCallId": "tc_s_taint", "title": "Run", "rawInput": map[string]any{"cmd": "ls"}},
+			"options":   []map[string]any{{"optionId": "a", "name": "Allow", "kind": "allow_once"}},
+		})
+		if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", cleanPerm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+			t.Fatalf("clean inline permission for surrogate-tainted toolCallId = %#v, want cancelled", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times for surrogate/invalid-UTF-8 cases, want 0", called)
+		}
+	})
+
+	// Item 9: Prompt worker classifies turn.failed vs turn.completed AND detaches
+	// activeTurnID atomically inside ONE h.mu critical section.
+	t.Run("prompt_completion_atomic_classify_and_detach_emits_turn_failed_when_retired", func(t *testing.T) {
+		var eventsMu sync.Mutex
+		var events []BridgeEvent
+		termCh := make(chan EventType, 2)
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_r19_atomic_cls",
+			acpSessionID:    "acp_r19_cls",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					eventsMu.Lock()
+					events = append(events, ev)
+					eventsMu.Unlock()
+					if ev.Type == EventTurnCompleted || ev.Type == EventTurnFailed {
+						termCh <- ev.Type
+					}
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    sessionCtx,
+			clientCancel: sessionCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		h.beforePromptCompleteClassify = func() {
+			// Simulate reply-enqueue failure retirement firing right before the
+			// prompt worker enters its single atomic classify+detach lock!
+			cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement("turn_r19_cls")
+			for _, fn := range cancels {
+				fn()
+			}
+			_ = rpcToClose
+			_ = fireGone
+		}
+
+		turnID, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_r19_cls", Prompt: "hello"})
+		if err != nil || turnID != "turn_r19_cls" {
+			t.Fatalf("StartTurn = (%q, %v)", turnID, err)
+		}
+
+		// Read session/prompt request from outCh and reply with valid stopReason.
+		var frame []byte
+		select {
+		case frame = <-rpc.outCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for session/prompt frame")
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(frame, &req); err != nil {
+			t.Fatalf("unmarshal session/prompt: %v", err)
+		}
+		rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, string(req.ID))))
+
+		select {
+		case gotType := <-termCh:
+			if gotType != EventTurnFailed {
+				t.Fatalf("terminal event = %q, want %q", gotType, EventTurnFailed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for terminal event")
+		}
+		h.turnWG.Wait()
+
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		for _, ev := range events {
+			if ev.Type == EventTurnCompleted {
+				t.Fatalf("unexpected EventTurnCompleted after concurrent reply retirement: %+v", events)
+			}
+		}
+		h.mu.Lock()
+		active := h.activeTurnID
+		h.mu.Unlock()
+		if active != "" {
+			t.Fatalf("activeTurnID = %q after prompt completion, want empty", active)
+		}
+	})
 }

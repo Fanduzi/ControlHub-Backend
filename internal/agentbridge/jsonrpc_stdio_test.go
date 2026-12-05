@@ -945,3 +945,146 @@ func TestStdioRPCWriteErrorRacingCloseStillFiresOnExit(t *testing.T) {
 		t.Fatal("timed out waiting for racing Close() to finish")
 	}
 }
+
+func TestStdioRPCRound19Hardening(t *testing.T) {
+	// Item 5: EnqueueReserved holds c.mu across closed-check AND non-blocking
+	// outCh send, so once teardown marks closing=true it NEVER returns nil.
+	t.Run("enqueue_reserved_never_returns_nil_after_teardown_closes_transport", func(t *testing.T) {
+		for iter := 0; iter < 50; iter++ {
+			clientCtx, clientCancel := context.WithCancel(context.Background())
+			rpc := &stdioRPCClient{
+				outCh:        make(chan []byte, 4),
+				closingCh:    make(chan struct{}),
+				writerDone:   make(chan struct{}),
+				done:         make(chan struct{}),
+				clientCtx:    clientCtx,
+				clientCancel: clientCancel,
+				redactor:     newSecretRedactor(),
+				pending:      make(map[string]chan rpcCallResult),
+				reqSem:       make(chan struct{}, 2),
+			}
+			rpc.initSendSlots()
+
+			res, err := rpc.ReserveSend(context.Background())
+			if err != nil {
+				clientCancel()
+				t.Fatalf("iter %d ReserveSend: %v", iter, err)
+			}
+
+			// Start teardown concurrently with EnqueueReserved.
+			start := make(chan struct{})
+			var enqErr error
+			enqDone := make(chan struct{})
+			go func() {
+				defer close(enqDone)
+				<-start
+				enqErr = rpc.EnqueueReserved(res, []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`+"\n"))
+			}()
+			teardownDone := make(chan struct{})
+			go func() {
+				defer close(teardownDone)
+				<-start
+				rpc.teardown(context.Background(), false, errTransportClosed)
+			}()
+			close(start)
+			<-enqDone
+			<-teardownDone
+
+			// After teardown completes, any subsequent ReserveSend or EnqueueReserved MUST fail.
+			if _, rErr := rpc.ReserveSend(context.Background()); rErr == nil {
+				clientCancel()
+				t.Fatalf("iter %d: ReserveSend succeeded after teardown", iter)
+			}
+			if enqErr == nil {
+				// If EnqueueReserved won the c.mu race BEFORE teardown set closing=true,
+				// the frame MUST actually be present in outCh (never silently dropped).
+				if len(rpc.outCh) != 1 {
+					clientCancel()
+					t.Fatalf("iter %d: EnqueueReserved returned nil without placing frame in outCh", iter)
+				}
+			} else {
+				// If EnqueueReserved lost the race, outCh MUST remain empty.
+				if len(rpc.outCh) != 0 {
+					clientCancel()
+					t.Fatalf("iter %d: EnqueueReserved returned err=%v yet placed frame in outCh", iter, enqErr)
+				}
+			}
+
+			// Sequential check: reserve BEFORE teardown, enqueue AFTER teardown -> MUST return error!
+			clientCtx2, clientCancel2 := context.WithCancel(context.Background())
+			rpc2 := &stdioRPCClient{
+				outCh:        make(chan []byte, 2),
+				closingCh:    make(chan struct{}),
+				writerDone:   make(chan struct{}),
+				done:         make(chan struct{}),
+				clientCtx:    clientCtx2,
+				clientCancel: clientCancel2,
+				redactor:     newSecretRedactor(),
+				pending:      make(map[string]chan rpcCallResult),
+				reqSem:       make(chan struct{}, 2),
+			}
+			rpc2.initSendSlots()
+			res2, err := rpc2.ReserveSend(context.Background())
+			if err != nil {
+				clientCancel()
+				clientCancel2()
+				t.Fatalf("iter %d ReserveSend2: %v", iter, err)
+			}
+			rpc2.teardown(context.Background(), false, errTransportClosed)
+			if err := rpc2.EnqueueReserved(res2, []byte(`{"jsonrpc":"2.0","id":2,"result":{}}`+"\n")); err == nil {
+				clientCancel()
+				clientCancel2()
+				t.Fatalf("iter %d: EnqueueReserved returned nil AFTER teardown closed transport", iter)
+			}
+			clientCancel()
+			clientCancel2()
+		}
+	})
+
+	// Item 7: validateStrictJSONUTF8 / strict JSON decoding rejects malformed
+	// UTF-8 bytes and unpaired UTF-16 surrogates while accepting valid pairs.
+	t.Run("validate_strict_json_utf8_rejects_unpaired_surrogates_and_invalid_utf8", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			raw  json.RawMessage
+		}{
+			{"raw_invalid_utf8", json.RawMessage([]byte("\"bad\xffutf8\""))},
+			{"lone_high_surrogate", json.RawMessage(`"\uD800"`)},
+			{"lone_low_surrogate", json.RawMessage(`"\uDC00"`)},
+			{"high_followed_by_ascii_escape", json.RawMessage(`"\uD800\u0041"`)},
+			{"reversed_surrogate_pair", json.RawMessage(`"\uDC00\uD800"`)},
+			{"truncated_unicode_escape", json.RawMessage(`"\uD80"`)},
+			{"surrogate_inside_object_value", json.RawMessage(`{"cmd":"echo \uD83D"}`)},
+		}
+		for _, tc := range badCases {
+			if err := validateStrictJSONUTF8(tc.raw); err == nil {
+				t.Errorf("%s: validateStrictJSONUTF8 unexpectedly succeeded for %s", tc.name, string(tc.raw))
+			}
+		}
+		if _, err := decodeStrictJSONString(json.RawMessage(`"\uD800"`)); err == nil {
+			t.Fatal("decodeStrictJSONString accepted lone high surrogate")
+		}
+		if _, err := decodeStrictJSONObjectFields(json.RawMessage(`{"a":"ok","b":"\uDC00"}`), []string{"a", "b"}); err == nil {
+			t.Fatal("decodeStrictJSONObjectFields accepted lone low surrogate")
+		}
+
+		goodCases := []struct {
+			name string
+			raw  json.RawMessage
+			want string
+		}{
+			{"valid_surrogate_pair_emoji", json.RawMessage(`"\uD83D\uDE00"`), "😀"},
+			{"escaped_backslash_literal_surrogate", json.RawMessage(`"\\uD800"`), `\uD800`},
+			{"valid_multibyte_utf8", json.RawMessage(`"你好世界"`), "你好世界"},
+		}
+		for _, tc := range goodCases {
+			if err := validateStrictJSONUTF8(tc.raw); err != nil {
+				t.Errorf("%s: validateStrictJSONUTF8 failed: %v", tc.name, err)
+			}
+			got, err := decodeStrictJSONString(tc.raw)
+			if err != nil || got != tc.want {
+				t.Errorf("%s: decodeStrictJSONString = (%q, %v), want (%q, nil)", tc.name, got, err, tc.want)
+			}
+		}
+	})
+}

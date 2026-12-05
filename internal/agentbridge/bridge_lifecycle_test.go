@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1606,5 +1607,123 @@ func TestClosedSessionSSEReplayAndAuthPurge(t *testing.T) {
 	}
 	if _, _, _, _, err := srv.sessions.SubscribeEvents(ownerAuthID, sess3.SessionID, 0); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("SubscribeEvents after auth disconnect err=%v, want ErrSessionNotFound", err)
+	}
+}
+
+// TestEphemeralWorkspaceRecursiveCleanupAndErrorHandling verifies Round-19 Item 10:
+// populated non-writable nested subdirectories (0500 dirs containing 0400 files)
+// inside an ephemeral session workspace are removed cleanly on session close with
+// zero leftover files or cleanup errors, and remaining OS removal failures are
+// recorded honestly with secret redaction rather than silently discarded.
+func TestEphemeralWorkspaceRecursiveCleanupAndErrorHandling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX 0500/0400 directory/file mode enforcement test runs on Unix")
+	}
+
+	var createdWorkspaceDir string
+	rt := &fakeRuntime{
+		id:          "fake",
+		displayName: "Fake",
+		available:   true,
+		onStart: func(req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+			createdWorkspaceDir = req.WorkspaceDir
+			// Temporarily unlock root to populate nested 0500 dirs and a 0400 file,
+			// then lock every level back down to 0500/0400 before returning.
+			if err := os.Chmod(req.WorkspaceDir, 0o700); err != nil {
+				return nil, err
+			}
+			nested := filepath.Join(req.WorkspaceDir, "sub", "deep")
+			if err := os.MkdirAll(nested, 0o700); err != nil {
+				return nil, err
+			}
+			roFile := filepath.Join(nested, "readonly.txt")
+			if err := os.WriteFile(roFile, []byte("locked"), 0o400); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(nested, 0o500); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(filepath.Join(req.WorkspaceDir, "sub"), 0o500); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(req.WorkspaceDir, 0o500); err != nil {
+				return nil, err
+			}
+			return &fakeSessionHandle{}, nil
+		},
+	}
+
+	const secret = "chmp_cleanup_secret_token_99"
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes: []Runtime{rt},
+		MCPConfig: MCPConfig{
+			PersonalToken: secret,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+	defer mgr.CloseAll(context.Background(), "done")
+
+	sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_r19_ws",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if createdWorkspaceDir == "" {
+		t.Fatal("expected ephemeral workspace dir to be created")
+	}
+
+	if err := mgr.DeleteSession(context.Background(), "auth_r19_ws", sess.SessionID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, statErr := os.Stat(createdWorkspaceDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("ephemeral workspace %q still exists after session close (stat err=%v)", createdWorkspaceDir, statErr)
+	}
+	mgr.mu.Lock()
+	cleanupErrs := mgr.workspaceCleanupErrors
+	mgr.mu.Unlock()
+	if cleanupErrs != 0 {
+		t.Fatalf("workspaceCleanupErrors = %d, want 0", cleanupErrs)
+	}
+
+	// Verify cleanupSessionWorkspace records & redacts genuine OS removal errors
+	// (when a non-root user cannot unlink from a read-only parent directory).
+	if os.Geteuid() != 0 {
+		lockedParent := filepath.Join(t.TempDir(), "parent_"+secret)
+		victim := filepath.Join(lockedParent, "child")
+		if err := os.MkdirAll(victim, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedParent, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(lockedParent, 0o700)
+			_ = os.RemoveAll(lockedParent)
+		})
+
+		var hookCalled bool
+		mgr.mu.Lock()
+		mgr.onWorkspaceCleanupError = func(error) { hookCalled = true }
+		mgr.mu.Unlock()
+
+		if err := mgr.cleanupSessionWorkspace(victim); err == nil {
+			t.Fatal("expected cleanupSessionWorkspace to return OS removal error for read-only parent")
+		}
+		mgr.mu.Lock()
+		gotErrs := mgr.workspaceCleanupErrors
+		lastErr := mgr.lastWorkspaceCleanupErr
+		mgr.mu.Unlock()
+		if !hookCalled || gotErrs != 1 {
+			t.Fatalf("expected cleanup error recorded once (hookCalled=%v count=%d)", hookCalled, gotErrs)
+		}
+		if strings.Contains(lastErr, secret) {
+			t.Fatalf("lastWorkspaceCleanupErr leaked secret: %q", lastErr)
+		}
 	}
 }

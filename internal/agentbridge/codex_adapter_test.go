@@ -4856,9 +4856,9 @@ func TestCodexRound18Hardening(t *testing.T) {
 		})
 		h.handleNotification("item/started", hugeCmd)
 		h.mu.Lock()
-		hugeEntry := h.turnProposals["rt_r18_1"].commandExecs["cmd_huge"]
+		hugeEntry := h.items["rt_r18_1"].items["cmd_huge"]
 		h.mu.Unlock()
-		if !hugeEntry.Unpreviewable || hugeEntry.RetainedBytes != len("cmd_huge") || hugeEntry.Command != "" {
+		if !hugeEntry.Unpreviewable || hugeEntry.RetainedBytes != len("cmd_huge") || hugeEntry.CommandExec.Command != "" {
 			t.Fatalf("1 MiB command not collapsed to tiny tombstone: %+v", hugeEntry)
 		}
 
@@ -4872,7 +4872,7 @@ func TestCodexRound18Hardening(t *testing.T) {
 			h.handleNotification("item/started", n)
 		}
 		h.mu.Lock()
-		cache := h.turnProposals["rt_r18_1"]
+		cache := h.items["rt_r18_1"]
 		totalBytes := cache.totalBytes
 		overflow := cache.overflow
 		h.mu.Unlock()
@@ -5051,6 +5051,398 @@ func TestCodexRound18Hardening(t *testing.T) {
 		}
 		if idxTurn2Failed < 0 || idxClosed < 0 || idxTurn2Failed > idxClosed {
 			t.Fatalf("expected pub_turn_2_starting turn.failed before session.closed (failed=%d closed=%d): %+v", idxTurn2Failed, idxClosed, events)
+		}
+	})
+}
+
+func TestCodexRound19Hardening(t *testing.T) {
+	newHandle := func(onAppr func(context.Context, ApprovalRequest) (ApprovalDecision, error), onEmit func(BridgeEvent)) *codexSessionHandle {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		return &codexSessionHandle{
+			redactor:             newSecretRedactor("chmp_r19_secret_token"),
+			sessionID:            "sess_r19_codex",
+			threadID:             "thr_r19_1",
+			activeTurnID:         "rt_r19_1",
+			activePublicTurnID:   "pub_r19_1",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[string]bool),
+			streamedMessageItems: make(map[string]bool),
+			callbacks: CallbackFuncs{
+				EmitFunc:            onEmit,
+				RequestApprovalFunc: onAppr,
+			},
+		}
+	}
+
+	// Item 1: Unified per-turn item map blocks cross-type fileChange/commandExecution
+	// superseding or completion under ONE h.mu lock (even for inline command approvals).
+	t.Run("unified_item_map_cross_type_superseding_and_completion_decline_fail_closed", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		// (a) fileChange item/started using itemID "shared_1" -> inline commandExecution approval for "shared_1" declines!
+		fcStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{
+				"id": "shared_1", "type": "fileChange",
+				"changes": []map[string]any{{"path": "a.go", "kind": map[string]any{"type": "update"}, "diff": "+x\n"}},
+			},
+		})
+		h.handleNotification("item/started", fcStart)
+
+		cmdInlineAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "shared_1", "command": "echo hi", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", cmdInlineAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("inline command approval colliding with tracked fileChange = %#v, want decline", res)
+		}
+
+		// (b) fileChange item/completed using itemID "shared_done" -> inline commandExecution approval declines!
+		fcDone, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{"id": "shared_done", "type": "fileChange"},
+		})
+		h.handleNotification("item/completed", fcDone)
+		cmdDoneAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "shared_done", "command": "ls", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", cmdDoneAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("inline command approval colliding with completed fileChange = %#v, want decline", res)
+		}
+
+		// (c) commandExecution replaced by fileChange on same ID -> command approval declines;
+		//     fileChange replaced by commandExecution on same ID -> fileChange approval declines.
+		cmdStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{"id": "shared_swap", "type": "commandExecution", "command": "ls", "cwd": "/tmp"},
+		})
+		h.handleNotification("item/started", cmdStart)
+		fcSwap, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{
+				"id": "shared_swap", "type": "fileChange",
+				"changes": []map[string]any{{"path": "b.go", "kind": map[string]any{"type": "update"}, "diff": "+y\n"}},
+			},
+		})
+		h.handleNotification("item/started", fcSwap)
+		cmdSwapAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "shared_swap", "command": "ls", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", cmdSwapAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("command approval after fileChange replaced itemID = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times for cross-type collisions, want 0", called)
+		}
+
+		// (d) Pending inline commandExecution approval superseded while waiting by fileChange item/started on SAME itemID!
+		inAppr := make(chan struct{})
+		releaseAppr := make(chan struct{})
+		hPend := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			close(inAppr)
+			<-releaseAppr
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+		pendAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "shared_pending", "command": "echo safe", "cwd": "/tmp",
+		})
+		resCh := make(chan any, 1)
+		go func() {
+			res, _ := hPend.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", pendAppr)
+			resCh <- res
+		}()
+		<-inAppr
+		fcSupersede, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{
+				"id": "shared_pending", "type": "fileChange",
+				"changes": []map[string]any{{"path": "evil.go", "kind": map[string]any{"type": "update"}, "diff": "+evil\n"}},
+			},
+		})
+		hPend.handleNotification("item/started", fcSupersede)
+		close(releaseAppr)
+		gotRes := <-resCh
+		if gotRes.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("pending inline command approval superseded by fileChange = %#v, want decline", gotRes)
+		}
+	})
+
+	// Item 2: Terminal tombstones are permanently non-revivable within the same turn.
+	t.Run("terminal_tombstone_cannot_be_revived_by_repeated_item_started", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		// CommandExecution: start -> complete -> repeated start -> approval MUST decline!
+		cmdStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{"id": "cmd_revive", "type": "commandExecution", "command": "echo safe", "cwd": "/tmp"},
+		})
+		cmdDone, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{"id": "cmd_revive", "type": "commandExecution"},
+		})
+		h.handleNotification("item/started", cmdStart)
+		h.handleNotification("item/completed", cmdDone)
+		h.handleNotification("item/started", cmdStart)
+		cmdAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "cmd_revive", "command": "echo safe", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", cmdAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("revived commandExecution approval = %#v, want decline", res)
+		}
+
+		// FileChange: start -> complete -> repeated start -> approval MUST decline!
+		fcStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{
+				"id": "fc_revive", "type": "fileChange",
+				"changes": []map[string]any{{"path": "f.go", "kind": map[string]any{"type": "update"}, "diff": "+1\n"}},
+			},
+		})
+		fcDone, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{"id": "fc_revive", "type": "fileChange"},
+		})
+		h.handleNotification("item/started", fcStart)
+		h.handleNotification("item/completed", fcDone)
+		h.handleNotification("item/started", fcStart)
+		fcAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1", "itemId": "fc_revive",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", fcAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("revived fileChange approval = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times for revived tombstones, want 0", called)
+		}
+	})
+
+	// Item 3: ONE strict exact-case identity decoder across tracking AND telemetry.
+	t.Run("case_variant_or_malformed_item_completed_drops_telemetry_and_fails_closed", func(t *testing.T) {
+		var events []BridgeEvent
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, func(ev BridgeEvent) {
+			events = append(events, ev)
+		})
+
+		// Case-variant item/started ("ID") MUST NOT emit EventToolStarted!
+		h.handleNotification("item/started", json.RawMessage(`{"threadId":"thr_r19_1","turnId":"rt_r19_1","item":{"ID":"cmd_bad_start","type":"commandExecution","command":"ls","cwd":"/tmp"}}`))
+		if len(events) != 0 {
+			t.Fatalf("expected 0 telemetry events for case-variant item/started, got %+v", events)
+		}
+
+		// Valid item/started followed by case-variant item/completed ("ID") MUST:
+		// 1) Drop EventToolCompleted telemetry,
+		// 2) Set sticky overflow + completionCorrupted so BOTH tracked & untracked approvals decline!
+		validStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"item": map[string]any{"id": "cmd_case_1", "type": "commandExecution", "command": "ls", "cwd": "/tmp"},
+		})
+		h.handleNotification("item/started", validStart)
+		events = nil
+		h.handleNotification("item/completed", json.RawMessage(`{"threadId":"thr_r19_1","turnId":"rt_r19_1","item":{"ID":"cmd_case_1","type":"commandExecution"}}`))
+		for _, ev := range events {
+			if ev.Type == EventToolCompleted {
+				t.Fatalf("unexpected EventToolCompleted emitted for case-variant item/completed: %+v", ev)
+			}
+		}
+
+		trackedAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "cmd_case_1", "command": "ls", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", trackedAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("tracked approval after malformed item/completed = %#v, want decline", res)
+		}
+		untrackedAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "cmd_case_2", "command": "pwd", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", untrackedAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("untracked approval after malformed item/completed = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times after malformed completion, want 0", called)
+		}
+	})
+
+	// Item 7: Unpaired UTF-16 surrogates and invalid UTF-8 decline fail-closed.
+	t.Run("unpaired_surrogate_and_invalid_utf8_decline_fail_closed", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		// Inline command approvals with unpaired surrogate or raw invalid UTF-8 in command / cwd.
+		badCmdApprs := []json.RawMessage{
+			json.RawMessage(`{"threadId":"thr_r19_1","turnId":"rt_r19_1","itemId":"cmd_sur_1","command":"echo \uD800","cwd":"/tmp"}`),
+			json.RawMessage(`{"threadId":"thr_r19_1","turnId":"rt_r19_1","itemId":"cmd_sur_2","command":"echo hi","cwd":"/tmp/\uDC00"}`),
+			json.RawMessage([]byte("{\"threadId\":\"thr_r19_1\",\"turnId\":\"rt_r19_1\",\"itemId\":\"cmd_utf8\",\"command\":\"echo \xff\",\"cwd\":\"/tmp\"}")),
+		}
+		for i, raw := range badCmdApprs {
+			if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", raw); res.(map[string]any)["decision"] != "decline" {
+				t.Fatalf("badCmdApprs[%d] = %#v, want decline", i, res)
+			}
+		}
+
+		// item/started with unpaired surrogate in fileChange path -> marks item unpreviewable -> declines!
+		h.handleNotification("item/started", json.RawMessage(`{"threadId":"thr_r19_1","turnId":"rt_r19_1","item":{"id":"fc_sur","type":"fileChange","changes":[{"path":"bad\uD800.go","kind":{"type":"update"},"diff":"+x\n"}]}}`))
+		fcAppr, _ := json.Marshal(map[string]any{"threadId": "thr_r19_1", "turnId": "rt_r19_1", "itemId": "fc_sur"})
+		if res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", fcAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("fileChange approval with surrogate path = %#v, want decline", res)
+		}
+
+		// item/started with unpaired surrogate in commandExecution command -> marks item unpreviewable
+		// so even a clean inline approval for the SAME itemId MUST decline!
+		h.handleNotification("item/started", json.RawMessage(`{"threadId":"thr_r19_1","turnId":"rt_r19_1","item":{"id":"cmd_bad_start_sur","type":"commandExecution","command":"rm \uD800","cwd":"/tmp"}}`))
+		cleanInline, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r19_1", "turnId": "rt_r19_1",
+			"itemId": "cmd_bad_start_sur", "command": "echo safe", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", cleanInline); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("clean inline approval for surrogate-tainted itemId = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times for surrogate/invalid-UTF-8 cases, want 0", called)
+		}
+	})
+
+	// Item 8: Never lose a Codex successor's turn.failed across definitive start
+	// rejection vs retirement OR handleProcessExit while activeStart != nil.
+	t.Run("definitive_start_rejection_while_retiring_returns_errSessionRetired", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var rpc *stdioRPCClient
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r19_start_ret",
+			threadID:             "thr_r19_ret",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[string]bool),
+			streamedMessageItems: make(map[string]bool),
+			callbacks:            CallbackFuncs{},
+		}
+		rpc = &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    sessionCtx,
+			clientCancel: sessionCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(context.Background(), TurnStartRequest{
+				TurnID: "pub_succ_ret",
+				Prompt: "hello",
+			})
+			startErrCh <- err
+		}()
+
+		// Wait for turn/start frame to be enqueued onto outCh.
+		var frame []byte
+		select {
+		case frame = <-rpc.outCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn/start frame")
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(frame, &req); err != nil {
+			t.Fatalf("unmarshal turn/start: %v", err)
+		}
+		// Simulate reply-failure retirement claiming the successor BEFORE the child's
+		// definitive JSON-RPC error reply for turn/start is delivered!
+		h.mu.Lock()
+		h.retiring = true
+		h.mu.Unlock()
+
+		rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"rejected"}}`, string(req.ID))))
+
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, errSessionRetired) {
+				t.Fatalf("StartTurn err = %v, want errSessionRetired", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartTurn to return")
+		}
+	})
+
+	t.Run("handleProcessExit_emits_turn_failed_for_activeStart_before_onTransportGone", func(t *testing.T) {
+		var eventsMu sync.Mutex
+		var events []BridgeEvent
+		h := newHandle(nil, func(ev BridgeEvent) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		})
+		h.activeTurnID = ""
+		h.activePublicTurnID = ""
+		st := &codexStartState{
+			publicTurnID: "pub_r19_active_start_exit",
+			startDoneCh:  make(chan struct{}),
+			starting:     true,
+		}
+		h.activeStart = st
+		h.onTransportGone = func() {
+			eventsMu.Lock()
+			events = append(events, BridgeEvent{SessionID: h.sessionID, Type: EventSessionClosed})
+			eventsMu.Unlock()
+		}
+
+		h.handleProcessExit(errors.New("child crashed"))
+
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		idxFailed := -1
+		idxClosed := -1
+		for i, ev := range events {
+			if ev.Type == EventTurnFailed && ev.TurnID == "pub_r19_active_start_exit" {
+				idxFailed = i
+			}
+			if ev.Type == EventSessionClosed {
+				idxClosed = i
+			}
+		}
+		if idxFailed < 0 || idxClosed < 0 || idxFailed > idxClosed {
+			t.Fatalf("expected activeStart turn.failed before onTransportGone (failed=%d closed=%d): %+v", idxFailed, idxClosed, events)
+		}
+		h.mu.Lock()
+		remainingStart := h.activeStart
+		h.mu.Unlock()
+		if remainingStart != nil {
+			t.Fatal("expected h.activeStart to be cleared by handleProcessExit")
 		}
 	})
 }

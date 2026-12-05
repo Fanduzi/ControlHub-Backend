@@ -534,28 +534,30 @@ const (
 )
 
 type codexFileChangeSummary struct {
-	Title         string
-	Detail        string
-	RecvSeq       uint64
-	Terminal      bool
-	Unpreviewable bool
-	RetainedBytes int
+	Title  string
+	Detail string
 }
 
 type codexCommandExecSummary struct {
-	Command       string
-	Cwd           string
+	Command string
+	Cwd     string
+}
+
+type codexTrackedItem struct {
+	ItemType      string // "fileChange", "commandExecution", or other
 	RecvSeq       uint64
 	Terminal      bool
 	Unpreviewable bool
+	FileChange    codexFileChangeSummary
+	CommandExec   codexCommandExecSummary
 	RetainedBytes int
 }
 
-type codexTurnProposalCache struct {
-	fileChanges  map[string]codexFileChangeSummary
-	commandExecs map[string]codexCommandExecSummary
-	totalBytes   int
-	overflow     bool
+type codexTurnItemCache struct {
+	items               map[string]codexTrackedItem
+	totalBytes          int
+	overflow            bool // sticky per-turn cap overflow (blocks untracked/inline approvals)
+	completionCorrupted bool // sticky per-turn malformed completion identity (blocks all approvals)
 }
 
 type codexApprovalRevalidate struct {
@@ -602,8 +604,8 @@ type codexSessionHandle struct {
 	canceledTurns           map[string]bool
 	canceledTurnOrder       []string
 	streamedMessageItems    map[string]bool
-	turnProposals           map[string]*codexTurnProposalCache
-	turnProposalsOverflow   bool
+	items                   map[string]*codexTurnItemCache
+	itemsOverflow           bool
 	nextApprovalKey         uint64
 	approvalCancels         map[string]map[uint64]context.CancelFunc
 	onTransportGone         func()
@@ -891,6 +893,7 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 		h.mu.Lock()
 		owns := h.activeStart == st
 		alreadyRetiring := h.retiring
+		alreadyClosed := h.closed
 		if owns && !errors.Is(decErr, errTurnStartRejected) && !h.closed && !h.retiring {
 			h.retiring = true
 			if !h.transportGoneFired {
@@ -913,7 +916,10 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 		} else if fireGone != nil {
 			fireGone()
 		}
-		if alreadyRetiring && !errors.Is(decErr, errTurnStartRejected) {
+		// If reply/exit retirement already claimed this successor turn, return
+		// errSessionRetired even on a definitive RPC rejection so SessionManager
+		// does not clear sess.turnActive and drop the retiring turn.failed event.
+		if alreadyRetiring || alreadyClosed {
 			return "", false, errSessionRetired
 		}
 		return "", false, decErr
@@ -1203,7 +1209,7 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 	if startErr != nil {
 		callerCanceledBeforeDispatch := ctx.Err() != nil && (errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded))
 		h.mu.Lock()
-		alreadyRetiring := h.retiring
+		alreadyRetiring := h.retiring || h.closed
 		h.mu.Unlock()
 		if !callerCanceledBeforeDispatch && !alreadyRetiring {
 			h.retireTransportIfStartOwns(st, "turn_start_failed")
@@ -1211,11 +1217,11 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		h.mu.Lock()
 		h.clearStartLocked(st)
 		h.mu.Unlock()
-		if callerCanceledBeforeDispatch {
-			return "", fmt.Errorf("%w: codex turn/start canceled before dispatch", errTurnStartRejected)
-		}
 		if alreadyRetiring {
 			return "", errSessionRetired
+		}
+		if callerCanceledBeforeDispatch {
+			return "", fmt.Errorf("%w: codex turn/start canceled before dispatch", errTurnStartRejected)
 		}
 		return "", fmt.Errorf("%w: codex turn/start failed", errTurnStartAmbiguous)
 	}
@@ -1347,7 +1353,7 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		default:
 		}
 		h.mu.Lock()
-		alreadyRetiring := h.retiring
+		alreadyRetiring := h.retiring || h.closed
 		h.mu.Unlock()
 		if !alreadyRetiring {
 			h.retireTransportIfStartOwns(st, "turn_start_failed")
@@ -1667,8 +1673,8 @@ func (h *codexSessionHandle) Close(ctx context.Context) error {
 	h.closed = true
 	h.activeTurnID = ""
 	h.activePublicTurnID = ""
-	h.turnProposals = nil
-	h.turnProposalsOverflow = false
+	h.items = nil
+	h.itemsOverflow = false
 	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
 	h.mu.Unlock()
@@ -1810,79 +1816,104 @@ func (h *codexSessionHandle) markTurnTerminalLocked(key string) bool {
 	}
 	// Clear per-turn item tracking so long-lived sessions stay bounded in memory.
 	h.streamedMessageItems = make(map[string]bool)
-	if key != "" && h.turnProposals != nil {
-		delete(h.turnProposals, key)
+	if key != "" && h.items != nil {
+		delete(h.items, key)
 	}
 	return true
 }
 
-func (h *codexSessionHandle) ensureTurnProposalCacheLocked(turnID string) *codexTurnProposalCache {
-	if h.turnProposals == nil {
-		h.turnProposals = make(map[string]*codexTurnProposalCache)
+func (h *codexSessionHandle) ensureTurnItemCacheLocked(turnID string) *codexTurnItemCache {
+	if h.items == nil {
+		h.items = make(map[string]*codexTurnItemCache)
 	}
-	cache := h.turnProposals[turnID]
+	cache := h.items[turnID]
 	if cache != nil {
 		return cache
 	}
-	if len(h.turnProposals) >= maxCodexTrackedTurns {
-		h.turnProposalsOverflow = true
+	if len(h.items) >= maxCodexTrackedTurns {
+		h.itemsOverflow = true
 		return nil
 	}
-	cache = &codexTurnProposalCache{
-		fileChanges:  make(map[string]codexFileChangeSummary),
-		commandExecs: make(map[string]codexCommandExecSummary),
+	cache = &codexTurnItemCache{
+		items: make(map[string]codexTrackedItem),
 	}
-	h.turnProposals[turnID] = cache
+	h.items[turnID] = cache
 	return cache
 }
 
-func (c *codexTurnProposalCache) totalItems() int {
-	return len(c.fileChanges) + len(c.commandExecs)
-}
-
-func (h *codexSessionHandle) storeCommandExecSummary(turnID, itemID string, summary codexCommandExecSummary) {
+// upsertTurnItem atomically updates the unified per-turn item table under ONE
+// h.mu.Lock(). Terminal tombstones are permanently non-revivable within the
+// same turn, cross-type itemID reuse atomically supersedes the prior entry,
+// oversized keys/payloads collapse fail-closed, and count/byte caps trigger a
+// sticky per-turn overflow flag without evicting existing records.
+func (h *codexSessionHandle) upsertTurnItem(turnID, itemID string, item codexTrackedItem) {
 	if turnID == "" || itemID == "" {
 		return
 	}
-	// Never retain oversized keys or multi-MB raw payloads: if the key itself
-	// exceeds the per-entry bound, set sticky overflow without storing it;
-	// oversize values degrade to a tiny unpreviewable tombstone.
+	itemID = strings.Clone(itemID)
+	item.ItemType = strings.Clone(item.ItemType)
 	if len(itemID) > maxCodexProposalEntryBytes {
 		h.mu.Lock()
-		if cache := h.ensureTurnProposalCacheLocked(turnID); cache != nil {
+		if cache := h.ensureTurnItemCacheLocked(turnID); cache != nil {
 			cache.overflow = true
 		}
 		h.mu.Unlock()
 		return
 	}
-	if !summary.Terminal && !summary.Unpreviewable {
-		if len(itemID)+len(summary.Command)+len(summary.Cwd) > maxCodexProposalEntryBytes {
-			summary = codexCommandExecSummary{RecvSeq: summary.RecvSeq, Unpreviewable: true}
+	if !item.Terminal && !item.Unpreviewable {
+		switch item.ItemType {
+		case "fileChange":
+			item.FileChange.Title = strings.Clone(item.FileChange.Title)
+			item.FileChange.Detail = strings.Clone(item.FileChange.Detail)
+			if len(itemID)+len(item.FileChange.Title)+len(item.FileChange.Detail) > maxCodexProposalEntryBytes {
+				item.Unpreviewable = true
+			}
+		case "commandExecution":
+			item.CommandExec.Command = strings.Clone(item.CommandExec.Command)
+			item.CommandExec.Cwd = strings.Clone(item.CommandExec.Cwd)
+			if len(itemID)+len(item.CommandExec.Command)+len(item.CommandExec.Cwd) > maxCodexProposalEntryBytes {
+				item.Unpreviewable = true
+			}
+		default:
+			item.Unpreviewable = true
 		}
 	}
-	if summary.Terminal || summary.Unpreviewable {
-		summary.Command = ""
-		summary.Cwd = ""
-		summary.RetainedBytes = len(itemID)
+	if item.Terminal || item.Unpreviewable {
+		item.FileChange = codexFileChangeSummary{}
+		item.CommandExec = codexCommandExecSummary{}
+		item.RetainedBytes = len(itemID)
+	} else if item.ItemType == "fileChange" {
+		item.CommandExec = codexCommandExecSummary{}
+		item.RetainedBytes = len(itemID) + len(item.FileChange.Title) + len(item.FileChange.Detail)
 	} else {
-		summary.RetainedBytes = len(itemID) + len(summary.Command) + len(summary.Cwd)
+		item.FileChange = codexFileChangeSummary{}
+		item.RetainedBytes = len(itemID) + len(item.CommandExec.Command) + len(item.CommandExec.Cwd)
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	cache := h.ensureTurnProposalCacheLocked(turnID)
+	cache := h.ensureTurnItemCacheLocked(turnID)
 	if cache == nil {
 		return
 	}
-	if old, exists := cache.commandExecs[itemID]; exists {
-		delta := summary.RetainedBytes - old.RetainedBytes
-		if summary.Terminal || summary.Unpreviewable || cache.totalBytes+delta <= maxCodexProposalBytesPerTurn {
+	if old, exists := cache.items[itemID]; exists {
+		// Terminal tombstones are permanently non-revivable within the same turn.
+		if old.Terminal {
+			if item.RecvSeq > old.RecvSeq {
+				old.RecvSeq = item.RecvSeq
+				cache.items[itemID] = old
+			}
+			return
+		}
+		delta := item.RetainedBytes - old.RetainedBytes
+		if item.Terminal || item.Unpreviewable || cache.totalBytes+delta <= maxCodexProposalBytesPerTurn {
 			cache.totalBytes += delta
-			cache.commandExecs[itemID] = summary
+			cache.items[itemID] = item
 		} else {
 			cache.totalBytes += len(itemID) - old.RetainedBytes
-			cache.commandExecs[itemID] = codexCommandExecSummary{
-				RecvSeq:       summary.RecvSeq,
+			cache.items[itemID] = codexTrackedItem{
+				ItemType:      item.ItemType,
+				RecvSeq:       item.RecvSeq,
 				Unpreviewable: true,
 				RetainedBytes: len(itemID),
 			}
@@ -1890,193 +1921,116 @@ func (h *codexSessionHandle) storeCommandExecSummary(turnID, itemID string, summ
 		}
 		return
 	}
-	if cache.totalItems() >= maxCodexProposalItemsPerTurn || cache.totalBytes+summary.RetainedBytes > maxCodexProposalBytesPerTurn {
+	if len(cache.items) >= maxCodexProposalItemsPerTurn || cache.totalBytes+item.RetainedBytes > maxCodexProposalBytesPerTurn {
 		cache.overflow = true
 		return
 	}
-	cache.totalBytes += summary.RetainedBytes
-	cache.commandExecs[itemID] = summary
+	cache.totalBytes += item.RetainedBytes
+	cache.items[itemID] = item
 }
 
-func (h *codexSessionHandle) markCommandExecTerminal(turnID, itemID string, recvSeq uint64) {
+func (h *codexSessionHandle) markItemTerminal(turnID, itemID, itemType string, recvSeq uint64) {
 	if turnID == "" || itemID == "" {
 		return
 	}
-	h.storeCommandExecSummary(turnID, itemID, codexCommandExecSummary{
+	h.upsertTurnItem(turnID, itemID, codexTrackedItem{
+		ItemType: itemType,
 		RecvSeq:  recvSeq,
 		Terminal: true,
 	})
 }
 
-func (h *codexSessionHandle) lookupCommandExecSummary(turnID, itemID string, reqSeq uint64) (summary codexCommandExecSummary, found bool, blocked bool) {
+func (h *codexSessionHandle) markTurnCompletionCorrupted(turnID string) {
+	if turnID == "" {
+		return
+	}
+	h.mu.Lock()
+	if cache := h.ensureTurnItemCacheLocked(turnID); cache != nil {
+		cache.overflow = true
+		cache.completionCorrupted = true
+	}
+	h.mu.Unlock()
+}
+
+func (h *codexSessionHandle) lookupCommandExecItem(turnID, itemID string, reqSeq uint64) (item codexTrackedItem, found bool, blocked bool) {
 	if turnID == "" || itemID == "" || reqSeq == 0 {
-		return codexCommandExecSummary{}, false, false
+		return codexTrackedItem{}, false, false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.turnProposalsOverflow {
-		return codexCommandExecSummary{}, false, true
+	if h.itemsOverflow {
+		return codexTrackedItem{}, false, true
 	}
-	cache := h.turnProposals[turnID]
+	cache := h.items[turnID]
 	if cache == nil {
-		return codexCommandExecSummary{}, false, false
+		return codexTrackedItem{}, false, false
 	}
-	s, ok := cache.commandExecs[itemID]
+	if cache.completionCorrupted {
+		return codexTrackedItem{}, false, true
+	}
+	cur, ok := cache.items[itemID]
 	if !ok {
 		if cache.overflow {
-			return codexCommandExecSummary{}, false, true
+			return codexTrackedItem{}, false, true
 		}
-		return codexCommandExecSummary{}, false, false
+		return codexTrackedItem{}, false, false
 	}
-	if s.Terminal || s.Unpreviewable || s.RecvSeq == 0 || s.RecvSeq >= reqSeq {
-		return codexCommandExecSummary{}, false, true
+	if cur.ItemType != "commandExecution" || cur.Terminal || cur.Unpreviewable || cur.RecvSeq == 0 || cur.RecvSeq >= reqSeq {
+		return codexTrackedItem{}, false, true
 	}
-	return s, true, false
+	return cur, true, false
 }
 
-func (h *codexSessionHandle) storeFileChangeSummary(turnID, itemID string, summary codexFileChangeSummary) {
-	if turnID == "" || itemID == "" {
-		return
-	}
-	if len(itemID) > maxCodexProposalEntryBytes {
-		h.mu.Lock()
-		if cache := h.ensureTurnProposalCacheLocked(turnID); cache != nil {
-			cache.overflow = true
-		}
-		h.mu.Unlock()
-		return
-	}
-	if !summary.Terminal && !summary.Unpreviewable {
-		if len(itemID)+len(summary.Title)+len(summary.Detail) > maxCodexProposalEntryBytes {
-			summary = codexFileChangeSummary{RecvSeq: summary.RecvSeq, Unpreviewable: true}
-		}
-	}
-	if summary.Terminal || summary.Unpreviewable {
-		summary.Title = ""
-		summary.Detail = ""
-		summary.RetainedBytes = len(itemID)
-	} else {
-		summary.RetainedBytes = len(itemID) + len(summary.Title) + len(summary.Detail)
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	cache := h.ensureTurnProposalCacheLocked(turnID)
-	if cache == nil {
-		return
-	}
-	if old, exists := cache.fileChanges[itemID]; exists {
-		delta := summary.RetainedBytes - old.RetainedBytes
-		if summary.Terminal || summary.Unpreviewable || cache.totalBytes+delta <= maxCodexProposalBytesPerTurn {
-			cache.totalBytes += delta
-			cache.fileChanges[itemID] = summary
-		} else {
-			cache.totalBytes += len(itemID) - old.RetainedBytes
-			cache.fileChanges[itemID] = codexFileChangeSummary{
-				RecvSeq:       summary.RecvSeq,
-				Unpreviewable: true,
-				RetainedBytes: len(itemID),
-			}
-			cache.overflow = true
-		}
-		return
-	}
-	if cache.totalItems() >= maxCodexProposalItemsPerTurn || cache.totalBytes+summary.RetainedBytes > maxCodexProposalBytesPerTurn {
-		cache.overflow = true
-		return
-	}
-	cache.totalBytes += summary.RetainedBytes
-	cache.fileChanges[itemID] = summary
-}
-
-func (h *codexSessionHandle) markFileChangeTerminal(turnID, itemID string, recvSeq uint64) {
-	if turnID == "" || itemID == "" {
-		return
-	}
-	h.storeFileChangeSummary(turnID, itemID, codexFileChangeSummary{
-		RecvSeq:  recvSeq,
-		Terminal: true,
-	})
-}
-
-func (h *codexSessionHandle) invalidateTrackedProposalsForOtherType(turnID, itemID, activeType string, recvSeq uint64) {
-	if turnID == "" || itemID == "" {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	cache := h.turnProposals[turnID]
-	if cache == nil {
-		return
-	}
-	if activeType != "fileChange" {
-		if old, exists := cache.fileChanges[itemID]; exists {
-			cache.totalBytes += len(itemID) - old.RetainedBytes
-			cache.fileChanges[itemID] = codexFileChangeSummary{
-				RecvSeq:       recvSeq,
-				Unpreviewable: true,
-				RetainedBytes: len(itemID),
-			}
-		}
-	}
-	if activeType != "commandExecution" {
-		if old, exists := cache.commandExecs[itemID]; exists {
-			cache.totalBytes += len(itemID) - old.RetainedBytes
-			cache.commandExecs[itemID] = codexCommandExecSummary{
-				RecvSeq:       recvSeq,
-				Unpreviewable: true,
-				RetainedBytes: len(itemID),
-			}
-		}
-	}
-}
-
-func (h *codexSessionHandle) lookupFileChangeSummary(turnID, itemID string, reqSeq uint64) (codexFileChangeSummary, bool) {
+func (h *codexSessionHandle) lookupFileChangeItem(turnID, itemID string, reqSeq uint64) (codexTrackedItem, bool) {
 	if turnID == "" || itemID == "" || reqSeq == 0 {
-		return codexFileChangeSummary{}, false
+		return codexTrackedItem{}, false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.turnProposalsOverflow {
-		return codexFileChangeSummary{}, false
+	if h.itemsOverflow {
+		return codexTrackedItem{}, false
 	}
-	cache := h.turnProposals[turnID]
-	if cache == nil {
-		return codexFileChangeSummary{}, false
+	cache := h.items[turnID]
+	if cache == nil || cache.completionCorrupted {
+		return codexTrackedItem{}, false
 	}
-	summary, ok := cache.fileChanges[itemID]
-	if !ok || summary.Terminal || summary.Unpreviewable || summary.RecvSeq == 0 || summary.RecvSeq >= reqSeq || strings.TrimSpace(summary.Detail) == "" {
-		return codexFileChangeSummary{}, false
+	cur, ok := cache.items[itemID]
+	if !ok || cur.ItemType != "fileChange" || cur.Terminal || cur.Unpreviewable || cur.RecvSeq == 0 || cur.RecvSeq >= reqSeq || strings.TrimSpace(cur.FileChange.Detail) == "" {
+		return codexTrackedItem{}, false
 	}
-	return summary, true
+	return cur, true
 }
 
-// extractCodexItemMeta extracts ONLY item.id and item.type without decoding
-// optional telemetry fields (exitCode, success, status, error, etc.) so a
-// malformed telemetry field on item/started or item/completed can NEVER skip
-// proposal cache invalidation or terminal tombstoning.
-func extractCodexItemMeta(params json.RawMessage) (itemID, itemType string) {
-	var rawParams struct {
-		Item json.RawMessage `json:"item"`
+// extractStrictCodexItemIdentity strictly decodes ONLY params.item.{id, type}
+// with exact-case, duplicate-free, valid-UTF-8/no-surrogate JSON checking,
+// ignoring optional telemetry fields (exitCode, success, status, error, etc.).
+func extractStrictCodexItemIdentity(params json.RawMessage) (itemID, itemType string, ok bool) {
+	topFields, err := decodeStrictJSONObjectEnvelope(params, []string{"item"})
+	if err != nil {
+		return "", "", false
 	}
-	if err := json.Unmarshal(params, &rawParams); err != nil || len(bytes.TrimSpace(rawParams.Item)) == 0 {
-		return "", ""
+	itemRaw, hasItem := topFields["item"]
+	if !hasItem {
+		return "", "", false
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(rawParams.Item, &fields); err != nil {
-		return "", ""
+	itemFields, err := decodeStrictJSONObjectEnvelope(itemRaw, []string{"id", "type"})
+	if err != nil {
+		return "", "", false
 	}
-	if rawID, ok := fields["id"]; ok {
-		if s, err := decodeStrictJSONString(rawID); err == nil {
-			itemID = s
-		}
+	idRaw, hasID := itemFields["id"]
+	typeRaw, hasType := itemFields["type"]
+	if !hasID || !hasType {
+		return "", "", false
 	}
-	if rawType, ok := fields["type"]; ok {
-		if s, err := decodeStrictJSONString(rawType); err == nil {
-			itemType = s
-		}
+	itemID, err = decodeStrictJSONString(idRaw)
+	if err != nil || itemID == "" {
+		return "", "", false
 	}
-	return itemID, itemType
+	itemType, err = decodeStrictJSONString(typeRaw)
+	if err != nil || itemType == "" {
+		return "", "", false
+	}
+	return strings.Clone(itemID), strings.Clone(itemType), true
 }
 
 func (h *codexSessionHandle) markTurnTerminal(turnID string) bool {
@@ -2148,11 +2102,23 @@ func (h *codexSessionHandle) handleProcessExit(_ error) {
 
 	h.mu.Lock()
 	wasClosed := h.closed
+	h.retiring = true
 	h.closed = true
 	turnID := h.activeTurnID
 	emitTurnID := h.emitTurnIDLocked()
+	if turnID == "" && h.activeStart != nil {
+		turnID = h.activeStart.runtimeTurnID
+		emitTurnID = h.activeStart.publicTurnID
+	}
 	h.clearStartLocked(h.activeStart)
-	emitFailed := !wasClosed && turnID != "" && h.markTurnTerminalLocked(turnID)
+	var emitFailed bool
+	if !wasClosed && emitTurnID != "" {
+		if turnID != "" {
+			emitFailed = h.markTurnTerminalLocked(turnID)
+		} else {
+			emitFailed = h.markTurnTerminalLocked(emitTurnID)
+		}
+	}
 	var onGone func()
 	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
 		h.transportGoneFired = true
@@ -2189,7 +2155,7 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 		// non-empty exact-case "threadId" (per Codex TurnCompletedNotification)
 		// so absent, null, empty, duplicate, or wrong-case "threadId" is NEVER
 		// attributed to the active turn or falsely discarded as foreign.
-		fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turn"})
+		fields, err := decodeStrictJSONObjectEnvelope(params, []string{"threadId", "turn"})
 		if err != nil {
 			return "", "", false
 		}
@@ -2206,7 +2172,7 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 		if !hasTurn {
 			return threadID, "", false
 		}
-		turnFields, err := decodeStrictJSONObjectFields(turnRaw, []string{"id"})
+		turnFields, err := decodeStrictJSONObjectEnvelope(turnRaw, []string{"id"})
 		if err != nil {
 			return threadID, "", false
 		}
@@ -2221,7 +2187,7 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 		return threadID, tid, true
 	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 		"item/started", "item/mcpToolCall/progress", "item/completed", "error":
-		fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turnId"})
+		fields, err := decodeStrictJSONObjectEnvelope(params, []string{"threadId", "turnId"})
 		if err != nil {
 			return "", "", false
 		}
@@ -2301,6 +2267,19 @@ func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method st
 			if h.activeTurnID != "" {
 				h.failMalformedTurnCompletedLocked(nil, h.activeTurnID, h.emitTurnIDLocked())
 				return
+			}
+			h.mu.Unlock()
+		} else if method == "item/completed" && !h.isForeignThread(threadID) {
+			h.mu.Lock()
+			if !h.closed && !h.retiring {
+				if h.activeTurnID != "" {
+					if cache := h.ensureTurnItemCacheLocked(h.activeTurnID); cache != nil {
+						cache.overflow = true
+						cache.completionCorrupted = true
+					}
+				} else if h.activeStart != nil {
+					h.itemsOverflow = true
+				}
 			}
 			h.mu.Unlock()
 		}
@@ -2424,39 +2403,50 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		})
 
 	case "item/started":
-		// Pre-telemetry proposal tracking/invalidation runs FIRST using only
-		// (item.id, item.type) so unrelated malformed telemetry fields (e.g.
-		// exitCode/status/error) can NEVER leave a stale proposal revision valid.
-		metaItemID, metaItemType := extractCodexItemMeta(params)
+		// Use ONE strict exact-case, duplicate-free, valid-UTF-8 identity decoder
+		// across BOTH tracking and telemetry; drop malformed/case-variant items.
+		metaItemID, metaItemType, idOK := extractStrictCodexItemIdentity(params)
+		if !idOK {
+			return
+		}
+		// Pre-telemetry unified item tracking runs FIRST under ONE h.mu lock so
+		// unrelated malformed telemetry fields (e.g. exitCode/status/error) can
+		// NEVER leave a stale proposal revision valid.
 		switch metaItemType {
 		case "fileChange":
 			if itemID, summary, ok := decodeCodexFileChangeProposal(params, h.redactor); ok {
-				summary.RecvSeq = recvSeq
-				h.storeFileChangeSummary(runtimeTurnID, itemID, summary)
-				h.invalidateTrackedProposalsForOtherType(runtimeTurnID, itemID, "fileChange", recvSeq)
-			} else if metaItemID != "" {
-				h.storeFileChangeSummary(runtimeTurnID, metaItemID, codexFileChangeSummary{
+				h.upsertTurnItem(runtimeTurnID, itemID, codexTrackedItem{
+					ItemType:   "fileChange",
+					RecvSeq:    recvSeq,
+					FileChange: summary,
+				})
+			} else {
+				h.upsertTurnItem(runtimeTurnID, metaItemID, codexTrackedItem{
+					ItemType:      "fileChange",
 					RecvSeq:       recvSeq,
 					Unpreviewable: true,
 				})
-				h.invalidateTrackedProposalsForOtherType(runtimeTurnID, metaItemID, "fileChange", recvSeq)
 			}
 		case "commandExecution":
 			if itemID, summary, ok := decodeCodexCommandExecProposal(params); ok {
-				summary.RecvSeq = recvSeq
-				h.storeCommandExecSummary(runtimeTurnID, itemID, summary)
-				h.invalidateTrackedProposalsForOtherType(runtimeTurnID, itemID, "commandExecution", recvSeq)
-			} else if metaItemID != "" {
-				h.storeCommandExecSummary(runtimeTurnID, metaItemID, codexCommandExecSummary{
+				h.upsertTurnItem(runtimeTurnID, itemID, codexTrackedItem{
+					ItemType:    "commandExecution",
+					RecvSeq:     recvSeq,
+					CommandExec: summary,
+				})
+			} else {
+				h.upsertTurnItem(runtimeTurnID, metaItemID, codexTrackedItem{
+					ItemType:      "commandExecution",
 					RecvSeq:       recvSeq,
 					Unpreviewable: true,
 				})
-				h.invalidateTrackedProposalsForOtherType(runtimeTurnID, metaItemID, "commandExecution", recvSeq)
 			}
 		default:
-			if metaItemID != "" {
-				h.invalidateTrackedProposalsForOtherType(runtimeTurnID, metaItemID, metaItemType, recvSeq)
-			}
+			h.upsertTurnItem(runtimeTurnID, metaItemID, codexTrackedItem{
+				ItemType:      metaItemType,
+				RecvSeq:       recvSeq,
+				Unpreviewable: true,
+			})
 		}
 
 		var p struct {
@@ -2465,6 +2455,8 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return
 		}
+		p.Item.ID = metaItemID
+		p.Item.Type = metaItemType
 		name, title, kind, isTool := h.describeToolItem(p.Item)
 		if !isTool {
 			return
@@ -2508,33 +2500,17 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		})
 
 	case "item/completed":
-		// Pre-telemetry terminal tombstoning runs FIRST so malformed optional
-		// telemetry fields can NEVER skip marking a completed item terminal.
-		metaItemID, metaItemType := extractCodexItemMeta(params)
-		if metaItemID != "" {
-			switch metaItemType {
-			case "fileChange":
-				h.markFileChangeTerminal(runtimeTurnID, metaItemID, recvSeq)
-			case "commandExecution":
-				h.markCommandExecTerminal(runtimeTurnID, metaItemID, recvSeq)
-			default:
-				// If item.type was omitted/unknown on item/completed, still
-				// tombstone any tracked proposal under this itemID.
-				h.mu.Lock()
-				var hadFC, hadCmd bool
-				if cache := h.turnProposals[runtimeTurnID]; cache != nil {
-					_, hadFC = cache.fileChanges[metaItemID]
-					_, hadCmd = cache.commandExecs[metaItemID]
-				}
-				h.mu.Unlock()
-				if hadFC {
-					h.markFileChangeTerminal(runtimeTurnID, metaItemID, recvSeq)
-				}
-				if hadCmd {
-					h.markCommandExecTerminal(runtimeTurnID, metaItemID, recvSeq)
-				}
-			}
+		// Strict exact-case identity decoding across BOTH tracking and telemetry.
+		// Any ambiguous/missing/case-variant identity on item/completed fails
+		// closed for the turn (sticky overflow + completionCorrupted) and drops
+		// the malformed telemetry.
+		metaItemID, metaItemType, idOK := extractStrictCodexItemIdentity(params)
+		if !idOK {
+			h.markTurnCompletionCorrupted(runtimeTurnID)
+			return
 		}
+		// Pre-telemetry non-revivable terminal tombstoning runs FIRST under ONE h.mu lock.
+		h.markItemTerminal(runtimeTurnID, metaItemID, metaItemType, recvSeq)
 
 		var p struct {
 			Item codexThreadItem `json:"item"`
@@ -2542,6 +2518,8 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return
 		}
+		p.Item.ID = metaItemID
+		p.Item.Type = metaItemType
 		if p.Item.Type == "agentMessage" {
 			h.mu.Lock()
 			alreadyStreamed := h.streamedMessageItems[p.Item.ID]
@@ -2720,27 +2698,27 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if !hasSeq {
 			reqSeq = h.synthRecvSeq.Add(1)
 		}
-		tracked, hasTracked, superseded := h.lookupCommandExecSummary(reqTurnID, reqItemID, reqSeq)
-		if superseded {
+		tracked, hasTracked, blocked := h.lookupCommandExecItem(reqTurnID, reqItemID, reqSeq)
+		if blocked {
 			return map[string]any{"decision": "decline"}, nil
 		}
 		// If BOTH the approval request and prior item/started supply command or
 		// cwd and they disagree, fail closed immediately.
 		if hasTracked {
-			if hasReqCmd && reqCmd != "" && tracked.Command != "" && reqCmd != tracked.Command {
+			if hasReqCmd && reqCmd != "" && tracked.CommandExec.Command != "" && reqCmd != tracked.CommandExec.Command {
 				return map[string]any{"decision": "decline"}, nil
 			}
-			if hasReqCwd && reqCwd != "" && tracked.Cwd != "" && reqCwd != tracked.Cwd {
+			if hasReqCwd && reqCwd != "" && tracked.CommandExec.Cwd != "" && reqCwd != tracked.CommandExec.Cwd {
 				return map[string]any{"decision": "decline"}, nil
 			}
 		}
 		effectiveCmd := reqCmd
 		if effectiveCmd == "" && hasTracked {
-			effectiveCmd = tracked.Command
+			effectiveCmd = tracked.CommandExec.Command
 		}
 		effectiveCwd := reqCwd
 		if effectiveCwd == "" && hasTracked {
-			effectiveCwd = tracked.Cwd
+			effectiveCwd = tracked.CommandExec.Cwd
 		}
 		// Require exact, non-empty, unredacted command AND cwd (never fall back
 		// to a generic "Run command" prompt without exact execution identity).
@@ -2815,14 +2793,14 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if !hasSeq {
 			reqSeq = h.synthRecvSeq.Add(1)
 		}
-		summary, hasSummary := h.lookupFileChangeSummary(reqTurnID, reqItemID, reqSeq)
-		if !hasSummary || strings.TrimSpace(summary.Detail) == "" {
+		trackedFC, hasSummary := h.lookupFileChangeItem(reqTurnID, reqItemID, reqSeq)
+		if !hasSummary || strings.TrimSpace(trackedFC.FileChange.Detail) == "" {
 			return map[string]any{"decision": "decline"}, nil
 		}
 		// Place the file-change proposal (affected paths/kinds/move_path + diff
 		// preview, bounded within its dedicated 3072-byte budget) FIRST so long
 		// optional reason/grantRoot metadata can never hide or truncate it.
-		detailParts := []string{summary.Detail}
+		detailParts := []string{trackedFC.FileChange.Detail}
 		if reason := h.redactor.scrubString(strings.TrimSpace(reqReason)); reason != "" {
 			detailParts = append(detailParts, boundUTF8Bytes("Reason: "+reason, maxCodexFileChangeMetaBytes))
 		}
@@ -2842,13 +2820,13 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
 			TurnID: emitTurnID,
 			Kind:   ApprovalKindFileChange,
-			Title:  summary.Title,
+			Title:  trackedFC.FileChange.Title,
 			Detail: detail,
 		})
 		reval := codexApprovalRevalidate{
 			kind:    "fileChange",
 			itemID:  reqItemID,
-			recvSeq: summary.RecvSeq,
+			recvSeq: trackedFC.RecvSeq,
 		}
 		return h.sendApprovalDecision(ctx, reqTurnID, emitTurnID, reval, dec, err), nil
 
@@ -2924,33 +2902,33 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		fenced := h.canceledTurns[turnID] || h.closed || h.retiring || h.activeTurnID != turnID || h.turnTerminalEmitted[turnID]
 		staleProposal := false
 		if !fenced && reval.itemID != "" {
-			cache := h.turnProposals[turnID]
+			cache := h.items[turnID]
 			switch reval.kind {
 			case "fileChange":
-				if h.turnProposalsOverflow || cache == nil {
+				if h.itemsOverflow || cache == nil || cache.completionCorrupted {
 					staleProposal = true
 				} else {
-					cur, ok := cache.fileChanges[reval.itemID]
-					if !ok || cur.Terminal || cur.Unpreviewable || reval.recvSeq == 0 || cur.RecvSeq != reval.recvSeq {
+					cur, ok := cache.items[reval.itemID]
+					if !ok || cur.ItemType != "fileChange" || cur.Terminal || cur.Unpreviewable || reval.recvSeq == 0 || cur.RecvSeq != reval.recvSeq {
 						staleProposal = true
 					}
 				}
 			case "commandExecution":
-				if h.turnProposalsOverflow {
+				if h.itemsOverflow || (cache != nil && cache.completionCorrupted) {
 					staleProposal = true
 				} else if reval.hadTracked {
 					if cache == nil {
 						staleProposal = true
 					} else {
-						cur, ok := cache.commandExecs[reval.itemID]
-						if !ok || cur.Terminal || cur.Unpreviewable || reval.recvSeq == 0 || cur.RecvSeq != reval.recvSeq {
+						cur, ok := cache.items[reval.itemID]
+						if !ok || cur.ItemType != "commandExecution" || cur.Terminal || cur.Unpreviewable || reval.recvSeq == 0 || cur.RecvSeq != reval.recvSeq {
 							staleProposal = true
 						}
 					}
 				} else if cache != nil {
 					if cache.overflow {
 						staleProposal = true
-					} else if _, exists := cache.commandExecs[reval.itemID]; exists {
+					} else if _, exists := cache.items[reval.itemID]; exists {
 						staleProposal = true
 					}
 				}

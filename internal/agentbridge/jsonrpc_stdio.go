@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -862,7 +863,7 @@ func (c *stdioRPCClient) ReserveSend(ctx context.Context) (*rpcSendReservation, 
 		return nil, errTransportClosed
 	}
 	c.mu.Lock()
-	if c.closed || c.closing {
+	if c.closed || c.closing || c.transportFailed {
 		c.mu.Unlock()
 		return nil, errTransportClosed
 	}
@@ -886,7 +887,7 @@ func (c *stdioRPCClient) ReserveSend(ctx context.Context) (*rpcSendReservation, 
 			res := &rpcSendReservation{client: c}
 			// Re-verify transport is still open after acquiring slot.
 			c.mu.Lock()
-			closed := c.closed || c.closing
+			closed := c.closed || c.closing || c.transportFailed
 			c.mu.Unlock()
 			if closed {
 				res.Release()
@@ -921,7 +922,7 @@ func (c *stdioRPCClient) ReserveSend(ctx context.Context) (*rpcSendReservation, 
 	}()
 	for {
 		c.mu.Lock()
-		closed := c.closed || c.closing
+		closed := c.closed || c.closing || c.transportFailed
 		c.mu.Unlock()
 		if closed {
 			return nil, errTransportClosed
@@ -979,10 +980,11 @@ func (c *stdioRPCClient) EnqueueReserved(res *rpcSendReservation, frame []byte) 
 		c.returnSendSlot()
 	}
 
+	// Hold c.mu across BOTH closed-check AND guaranteed non-blocking outCh send
+	// so EnqueueReserved can never return nil after teardown marks c.closing=true.
 	c.mu.Lock()
-	closed := c.closed || c.closing
-	c.mu.Unlock()
-	if closed {
+	if c.closed || c.closing || c.transportFailed {
+		c.mu.Unlock()
 		releaseToken()
 		return errTransportClosed
 	}
@@ -995,17 +997,21 @@ func (c *stdioRPCClient) EnqueueReserved(res *rpcSendReservation, frame []byte) 
 		select {
 		case c.outCh <- frame:
 			c.sendMu.Unlock()
+			c.mu.Unlock()
 			return nil
 		default:
 			c.sendMu.Unlock()
+			c.mu.Unlock()
 			return errWriteQueueFull
 		}
 	}
 
 	select {
 	case c.outCh <- frame:
+		c.mu.Unlock()
 		return nil
 	default:
+		c.mu.Unlock()
 		c.returnSendSlot()
 		return errWriteQueueFull
 	}
@@ -1024,23 +1030,25 @@ func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, 
 	}
 
 	c.mu.Lock()
-	closed := c.closed || c.closing
-	c.mu.Unlock()
-	if closed {
+	if c.closed || c.closing || c.transportFailed {
+		c.mu.Unlock()
 		return false
 	}
 	if c.sendSlots != nil {
 		select {
 		case <-c.sendSlots:
 		default:
+			c.mu.Unlock()
 			c.failTransport(errWriteQueueFull)
 			go c.teardown(context.Background(), false, errWriteQueueFull)
 			return false
 		}
 		select {
 		case c.outCh <- frame:
+			c.mu.Unlock()
 			return true
 		default:
+			c.mu.Unlock()
 			c.returnSendSlot()
 			c.failTransport(errWriteQueueFull)
 			go c.teardown(context.Background(), false, errWriteQueueFull)
@@ -1049,8 +1057,10 @@ func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, 
 	}
 	select {
 	case c.outCh <- frame:
+		c.mu.Unlock()
 		return true
 	default:
+		c.mu.Unlock()
 		c.failTransport(errWriteQueueFull)
 		go c.teardown(context.Background(), false, errWriteQueueFull)
 		return false
@@ -1612,12 +1622,32 @@ func extractUniqueResponseIDBestEffort(line []byte) (json.RawMessage, bool) {
 }
 
 // decodeStrictJSONObjectFields parses a single JSON object token-by-token,
-// rejecting exact or case-folded duplicate keys and any case-variant spelling
-// of exactKeys, and returns a map of exact-case field names to raw JSON values.
+// rejecting invalid UTF-8 / unpaired UTF-16 surrogates anywhere in raw, exact
+// or case-folded duplicate keys, and any case-variant spelling of exactKeys,
+// returning a map of exact-case field names to raw JSON values.
 func decodeStrictJSONObjectFields(raw json.RawMessage, exactKeys []string) (map[string]json.RawMessage, error) {
+	return decodeStrictJSONObjectFieldsCore(raw, exactKeys, true)
+}
+
+// decodeStrictJSONObjectEnvelope parses outer notification/routing envelopes
+// with exact-case duplicate-free top-level keys without rejecting the outer
+// frame solely because an unrelated nested sibling value contains invalid
+// UTF-8 / unpaired surrogates (individual extracted identity strings are still
+// validated via decodeStrictJSONString, and nested proposal/approval objects
+// use decodeStrictJSONObjectFields).
+func decodeStrictJSONObjectEnvelope(raw json.RawMessage, exactKeys []string) (map[string]json.RawMessage, error) {
+	return decodeStrictJSONObjectFieldsCore(raw, exactKeys, false)
+}
+
+func decodeStrictJSONObjectFieldsCore(raw json.RawMessage, exactKeys []string, validateWholeUTF8 bool) (map[string]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, errors.New("value must be a JSON object")
+	}
+	if validateWholeUTF8 {
+		if err := validateStrictJSONUTF8(trimmed); err != nil {
+			return nil, err
+		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
@@ -1728,10 +1758,97 @@ func decodeStrictJSONInt(raw json.RawMessage) (int, error) {
 	return int(v), nil
 }
 
+// validateStrictJSONUTF8 verifies that raw is valid UTF-8 and that no JSON
+// string literal inside raw contains an unpaired UTF-16 surrogate escape
+// (\uD800-\uDFFF), preventing Go's encoding/json from silently collapsing
+// distinct malformed wire strings into identical U+FFFD replacement runes.
+func validateStrictJSONUTF8(raw json.RawMessage) error {
+	if !utf8.Valid(raw) {
+		return errors.New("JSON contains invalid UTF-8")
+	}
+	inString := false
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if !inString {
+			if b == '"' {
+				inString = true
+			}
+			i++
+			continue
+		}
+		if b == '"' {
+			inString = false
+			i++
+			continue
+		}
+		if b != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			return errors.New("unterminated JSON escape sequence")
+		}
+		if raw[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		if i+6 > len(raw) {
+			return errors.New("truncated JSON unicode escape")
+		}
+		u1, ok := parseHex4(raw[i+2 : i+6])
+		if !ok {
+			return errors.New("invalid JSON unicode escape")
+		}
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			return errors.New("JSON string contains unpaired low UTF-16 surrogate")
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			if i+12 > len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' {
+				return errors.New("JSON string contains unpaired high UTF-16 surrogate")
+			}
+			u2, ok2 := parseHex4(raw[i+8 : i+12])
+			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
+				return errors.New("JSON string contains unpaired high UTF-16 surrogate")
+			}
+			i += 12
+			continue
+		}
+		i += 6
+	}
+	if inString {
+		return errors.New("unterminated JSON string")
+	}
+	return nil
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v uint16
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
 func decodeStrictJSONString(raw json.RawMessage) (string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '"' {
 		return "", errors.New("not a JSON string")
+	}
+	if err := validateStrictJSONUTF8(trimmed); err != nil {
+		return "", err
 	}
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err != nil {
