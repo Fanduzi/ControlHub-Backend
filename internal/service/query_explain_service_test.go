@@ -15,11 +15,14 @@ import (
 // fakeExplainExecutor captures the ExplainStatement it receives so the test
 // can assert the sealed form is EXPLAIN-prefixed and never the bare SELECT.
 type fakeExplainExecutor struct {
-	receivedStmt ExplainStatement
-	receivedDSN  string
-	raw          ExplainRawPlan
-	err          error
-	called       bool
+	receivedStmt       ExplainStatement
+	receivedDSN        string
+	receivedDB         string
+	receivedBaseTables []string
+	views              map[string]bool
+	raw                ExplainRawPlan
+	err                error
+	called             bool
 }
 
 func (f *fakeExplainExecutor) Explain(ctx context.Context, dsn string, stmt ExplainStatement) (ExplainRawPlan, error) {
@@ -27,6 +30,17 @@ func (f *fakeExplainExecutor) Explain(ctx context.Context, dsn string, stmt Expl
 	f.receivedStmt = stmt
 	f.receivedDSN = dsn
 	return f.raw, f.err
+}
+
+func (f *fakeExplainExecutor) ExplainPersonalBaseTables(ctx context.Context, dsn, database string, baseTables []string, stmt ExplainStatement) (ExplainRawPlan, error) {
+	f.receivedDB = database
+	f.receivedBaseTables = append([]string(nil), baseTables...)
+	for _, tbl := range baseTables {
+		if f.views[tbl] {
+			return ExplainRawPlan{}, ErrQueryDisclosureBlocked
+		}
+	}
+	return f.Explain(ctx, dsn, stmt)
 }
 
 // fakeAuditRecorder records every outcome for assertion.
@@ -684,6 +698,41 @@ func TestExplainPersonalMySQLDisclosureApproval(t *testing.T) {
 		audit.calls = nil
 		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from (select * from approved_view) as d"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
 			t.Fatalf("inner materialized view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Bare synthetic-looking table name `<derived1>` without materialized_from_subquery
+		// (e.g. a quoted base table literally named `<derived1>`) must fail closed.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "<derived1>", "access_type": "ALL"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("bare <derived1> without materialized_from_subquery err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Merged view colliding with another table's alias fails closed via per-source
+		// plan multiplicity check even without live BASE TABLE rejection.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"nested_loop": [
+			{"table": {"table_name": "secret_payroll", "access_type": "ALL"}},
+			{"table": {"table_name": "secret_payroll", "key": "idx_secret_ssn", "access_type": "ref"}}
+		]}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big as secret_payroll join approved_view on secret_payroll.id = approved_view.id"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("merged-view alias collision err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// At the live DB metadata boundary, any VIEW (even aliased to match its own
+		// underlying table) is rejected by ExplainPersonalBaseTables before EXPLAIN runs.
+		exec.views = map[string]bool{"approved_view": true}
+		exec.called = false
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_payroll", "key": "idx_secret_ssn", "access_type": "ref"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view as secret_payroll"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("view rejected at BASE TABLE metadata check err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if exec.called {
+			t.Fatal("EXPLAIN must not run when BASE TABLE verification rejects a VIEW")
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("view BASE TABLE rejection audit = %+v, want rejected", audit.calls)
 		}
 	})
 

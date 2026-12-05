@@ -278,8 +278,20 @@ func (s *QueryExplainService) explainTarget(ctx context.Context, actorUserID uin
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	raw, err := s.executor.Explain(execCtx, access.dsn, NewExplainStatement(guarded.ExecutableSQL))
+	var raw ExplainRawPlan
+	if personal {
+		personalExec, ok := s.executor.(MySQLPersonalExplainExecutor)
+		if !ok {
+			return model.ExplainResponse{}, model.ExplainAuditError, ErrQueryBackendFailure
+		}
+		raw, err = personalExec.ExplainPersonalBaseTables(execCtx, access.dsn, mysqlPersonalDB, mysqlApproval.baseTables, NewExplainStatement(guarded.ExecutableSQL))
+	} else {
+		raw, err = s.executor.Explain(execCtx, access.dsn, NewExplainStatement(guarded.ExecutableSQL))
+	}
 	if err != nil {
+		if errors.Is(err, ErrQueryDisclosureBlocked) {
+			return model.ExplainResponse{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return model.ExplainResponse{}, model.ExplainAuditError, ErrQueryTimeout
 		}
@@ -420,9 +432,11 @@ func (s *QueryExplainService) explainPGTarget(ctx context.Context, target model.
 }
 
 type mysqlExplainApproval struct {
-	unaliased   map[string]bool
-	aliasToBase map[string]string
-	approved    map[string]bool
+	baseTables     []string
+	unaliased      map[string]bool
+	aliasToBase    map[string]string
+	approved       map[string]bool
+	expectedCounts map[string]int
 }
 
 func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context, targetID uint64, defaultDB string, rels ExplainMySQLRelations) (mysqlExplainApproval, model.ExplainAuditOutcome, error) {
@@ -431,15 +445,17 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 	}
 	if len(rels.Tables) == 0 {
 		return mysqlExplainApproval{
-			unaliased:   map[string]bool{},
-			aliasToBase: map[string]string{},
-			approved:    map[string]bool{},
+			unaliased:      map[string]bool{},
+			aliasToBase:    map[string]string{},
+			approved:       map[string]bool{},
+			expectedCounts: map[string]int{},
 		}, "", nil
 	}
 	objects := make([]string, 0, len(rels.Tables))
 	seen := make(map[string]bool, len(rels.Tables))
 	unaliased := make(map[string]bool, len(rels.Tables))
 	aliasToBase := make(map[string]string, len(rels.Tables))
+	expectedCounts := make(map[string]int, len(rels.Tables))
 	for _, ref := range rels.Tables {
 		if ref.Name == "" {
 			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
@@ -454,8 +470,10 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 		}
 		if ref.Alias != "" {
 			aliasToBase[ref.Alias] = ref.Name
+			expectedCounts[ref.Alias]++
 		} else {
 			unaliased[ref.Name] = true
+			expectedCounts[ref.Name]++
 		}
 	}
 	approved, err := s.personalAudit.ApprovedPersonalObjects(ctx, targetID, defaultDB, "", objects)
@@ -468,9 +486,11 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 		}
 	}
 	return mysqlExplainApproval{
-		unaliased:   unaliased,
-		aliasToBase: aliasToBase,
-		approved:    approved,
+		baseTables:     objects,
+		unaliased:      unaliased,
+		aliasToBase:    aliasToBase,
+		approved:       approved,
+		expectedCounts: expectedCounts,
 	}, "", nil
 }
 
@@ -521,6 +541,7 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 	var rawTables []rawMySQLPlanTable
 	collectRawMySQLPlanTables(raw.Tree(), &rawTables)
 	verifiedMaterialized := make(map[string]bool)
+	seenNonMat := make(map[string]int)
 	for _, tbl := range rawTables {
 		if tbl.name == "" {
 			if tbl.key != "" {
@@ -536,16 +557,24 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 			}
 			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
-		if approval.unaliased[tbl.name] {
-			continue
+		// Non-materialized plan tables must map strictly to an approved AST base
+		// table or its explicit AST alias (never bare synthetic-looking names
+		// like `<derived1>` without materialized_from_subquery).
+		admitted := approval.unaliased[tbl.name]
+		if !admitted {
+			if base, ok := approval.aliasToBase[tbl.name]; ok && approval.approved[base] {
+				admitted = true
+			}
 		}
-		if base, ok := approval.aliasToBase[tbl.name]; ok && approval.approved[base] {
-			continue
+		if !admitted {
+			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
-		if isMySQLSyntheticDerivedName(tbl.name) && (tbl.key == "" || isMySQLSyntheticAutoKey(tbl.key)) {
-			continue
+		if len(rels.CTENames) == 0 {
+			seenNonMat[tbl.name]++
+			if seenNonMat[tbl.name] > approval.expectedCounts[tbl.name] {
+				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
 		}
-		return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 	}
 	for _, node := range nodes {
 		if node.Index != "" && node.Relation == "" {
@@ -561,8 +590,7 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 		if base, ok := approval.aliasToBase[rel]; ok && approval.approved[base] {
 			continue
 		}
-		if (verifiedMaterialized[rel] || isMySQLSyntheticDerivedName(rel)) &&
-			(node.Index == "" || isMySQLSyntheticAutoKey(node.Index)) {
+		if verifiedMaterialized[rel] && (node.Index == "" || isMySQLSyntheticAutoKey(node.Index)) {
 			continue
 		}
 		return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
@@ -691,6 +719,12 @@ func (s *QueryExplainService) verifyPGPersonalExplainPlan(
 	extraSeen := make(map[string]map[string]bool)
 	verifiedRelations := make(map[string]bool)
 	for _, rn := range rawNodes {
+		if rn.relation == "" && pgNodeRequiresVerifiedRelation(rn.nodeType) {
+			// Pushed-down Foreign Scans, Custom/Function/Table Function Scans,
+			// and relation scans that omit Relation Name cannot prove schema/
+			// relation provenance and must fail closed.
+			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		}
 		if rn.relation != "" {
 			// Personal PG Explain runs EXPLAIN (FORMAT JSON, VERBOSE), so every
 			// scan node with a Relation Name must carry an explicit Schema.
@@ -756,6 +790,27 @@ func (s *QueryExplainService) verifyPGPersonalExplainPlan(
 		return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 	}
 	return "", nil
+}
+
+func pgNodeRequiresVerifiedRelation(nodeType string) bool {
+	switch nodeType {
+	case "Seq Scan",
+		"Index Scan",
+		"Index Only Scan",
+		"Bitmap Heap Scan",
+		"Tid Scan",
+		"Tid Range Scan",
+		"Sample Scan",
+		"Foreign Scan",
+		"Custom Scan",
+		"Function Scan",
+		"Table Function Scan",
+		"Table Func Scan",
+		"Named Tuplestore Scan":
+		return true
+	default:
+		return false
+	}
 }
 
 func isUnderVerifiedBitmapHeap(node model.ExplainNode, byID map[string]model.ExplainNode, verifiedRelations map[string]bool) bool {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
 )
@@ -65,6 +66,14 @@ type QueryExplainExecutor interface {
 	Explain(ctx context.Context, dsn string, stmt ExplainStatement) (ExplainRawPlan, error)
 }
 
+// MySQLPersonalExplainExecutor extends QueryExplainExecutor for personally
+// owned machine credentials by verifying inside the same read-only transaction
+// that every AST-referenced table in database is a BASE TABLE (never a VIEW)
+// before running EXPLAIN FORMAT=JSON.
+type MySQLPersonalExplainExecutor interface {
+	ExplainPersonalBaseTables(ctx context.Context, dsn, database string, baseTables []string, stmt ExplainStatement) (ExplainRawPlan, error)
+}
+
 // MySQLExplainExecutor runs EXPLAIN FORMAT=JSON against a MySQL target using
 // a per-request connection and a read-only transaction. It reads the single
 // JSON cell into a []byte first, rejects oversize input before unmarshalling,
@@ -80,6 +89,18 @@ func NewMySQLExplainExecutor() *MySQLExplainExecutor {
 // Explain runs EXPLAIN FORMAT=JSON <guarded select> against the target DB.
 // The dsn is used only to open the connection and never leaves this method.
 func (e *MySQLExplainExecutor) Explain(ctx context.Context, dsn string, stmt ExplainStatement) (ExplainRawPlan, error) {
+	return e.explainTx(ctx, dsn, "", nil, stmt, false)
+}
+
+// ExplainPersonalBaseTables verifies every name in baseTables is a MySQL BASE
+// TABLE in database inside the same read-only transaction before running
+// EXPLAIN FORMAT=JSON, rejecting views and missing tables with
+// ErrQueryDisclosureBlocked.
+func (e *MySQLExplainExecutor) ExplainPersonalBaseTables(ctx context.Context, dsn, database string, baseTables []string, stmt ExplainStatement) (ExplainRawPlan, error) {
+	return e.explainTx(ctx, dsn, database, baseTables, stmt, true)
+}
+
+func (e *MySQLExplainExecutor) explainTx(ctx context.Context, dsn, database string, baseTables []string, stmt ExplainStatement, verifyBaseTables bool) (ExplainRawPlan, error) {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return ExplainRawPlan{}, fmt.Errorf("open target database: %w", err)
@@ -92,6 +113,42 @@ func (e *MySQLExplainExecutor) Explain(ctx context.Context, dsn string, stmt Exp
 		return ExplainRawPlan{}, err
 	}
 	defer tx.Rollback()
+
+	if verifyBaseTables && len(baseTables) > 0 {
+		args := make([]any, 0, len(baseTables)+1)
+		args = append(args, database)
+		for _, name := range baseTables {
+			args = append(args, name)
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(baseTables)), ",")
+		metaQuery := `SELECT TABLE_NAME FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_TYPE = 'BASE TABLE' AND BINARY TABLE_NAME IN (` + placeholders + `)`
+		metaRows, err := tx.QueryContext(ctx, metaQuery, args...)
+		if err != nil {
+			return ExplainRawPlan{}, classifyExplainDriverError(err)
+		}
+		found := make(map[string]bool, len(baseTables))
+		for metaRows.Next() {
+			var name string
+			if scanErr := metaRows.Scan(&name); scanErr != nil {
+				_ = metaRows.Close()
+				return ExplainRawPlan{}, classifyExplainDriverError(scanErr)
+			}
+			found[name] = true
+		}
+		metaErr := metaRows.Err()
+		closeErr := metaRows.Close()
+		if metaErr != nil {
+			return ExplainRawPlan{}, classifyExplainDriverError(metaErr)
+		}
+		if closeErr != nil {
+			return ExplainRawPlan{}, classifyExplainDriverError(closeErr)
+		}
+		for _, name := range baseTables {
+			if !found[name] {
+				return ExplainRawPlan{}, ErrQueryDisclosureBlocked
+			}
+		}
+	}
 
 	dispatched := dispatchSQLForExplain(stmt)
 	rows, err := tx.QueryContext(ctx, dispatched)

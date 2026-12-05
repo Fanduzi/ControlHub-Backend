@@ -424,6 +424,31 @@ func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
 		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
 			t.Fatalf("PG orphan bitmap index scan err = %v, want ErrQueryDisclosureBlocked", err)
 		}
+
+		// Pushed-down Foreign Scan (and Custom/Function/Table Function Scans) that omit
+		// Relation Name and Index Name cannot prove schema/relation provenance and must fail closed.
+		for _, planJSON := range []string{
+			`[{"Plan":{"Node Type":"Foreign Scan","Plan Rows":50}}]`,
+			`[{"Plan":{"Node Type":"Custom Scan","Plan Rows":50}}]`,
+			`[{"Plan":{"Node Type":"Function Scan","Function Name":"pg_ls_dir","Plan Rows":10}}]`,
+			`[{"Plan":{"Node Type":"Table Function Scan","Plan Rows":10}}]`,
+		} {
+			runner.raw = ExplainRawPlan{tree: parseJSON(t, planJSON)}
+			audit.calls = nil
+			if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+				t.Fatalf("PG relation-less scan %s: err = %v, want ErrQueryDisclosureBlocked", planJSON, err)
+			}
+			if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+				t.Fatalf("PG relation-less scan %s: audit = %+v, want rejected", planJSON, audit.calls)
+			}
+		}
+
+		// Foreign Scan WITH an explicit verified approved (Schema, Relation Name) succeeds.
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Foreign Scan","Relation Name":"orders","Schema":"e2e","Plan Rows":5}}]`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"}); err != nil {
+			t.Fatalf("PG approved schema-qualified Foreign Scan failed: %v", err)
+		}
 	})
 
 	t.Run("gate closed rejects with ErrQueryNotAllowed before budget", func(t *testing.T) {
