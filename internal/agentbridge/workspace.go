@@ -9,8 +9,9 @@ import (
 )
 
 type workspaceEntry struct {
-	info WorkspaceInfo
-	dir  string
+	info   WorkspaceInfo
+	rawAbs string
+	dir    string
 }
 
 // WorkspaceRegistry holds the canonicalized, deduplicated allowlist of
@@ -38,6 +39,7 @@ func NewWorkspaceRegistry(rawPaths []string) (*WorkspaceRegistry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("resolve workspace %q: %w", trimmed, err)
 		}
+		abs = filepath.Clean(abs)
 		resolved, err := filepath.EvalSymlinks(abs)
 		if err != nil {
 			return nil, fmt.Errorf("resolve symlinks for workspace %q: %w", trimmed, err)
@@ -65,7 +67,8 @@ func NewWorkspaceRegistry(rawPaths []string) (*WorkspaceRegistry, error) {
 				ID:    id,
 				Label: label,
 			},
-			dir: resolved,
+			rawAbs: abs,
+			dir:    resolved,
 		}
 		reg.ordered = append(reg.ordered, entry)
 		reg.byID[id] = entry
@@ -85,14 +88,20 @@ func (r *WorkspaceRegistry) List() []WorkspaceInfo {
 	return out
 }
 
-// Resolve looks up an opaque workspaceId and returns its canonical directory.
-// If workspaceId is empty, it allocates a clean empty per-session temp directory
-// and returns ephemeral=true so the caller cleans it up when the session closes.
+// Resolve looks up an opaque workspaceId, re-verifies via EvalSymlinks that it
+// still resolves to the exact canonical startup directory (blocking symlink-swap
+// TOCTOU), and returns its canonical path. If workspaceId is empty, it allocates
+// a clean empty read-only (0o500) per-session temp directory and returns
+// ephemeral=true so the caller cleans it up when the session closes.
 func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral bool, err error) {
 	if workspaceID == "" {
 		tmpDir, mkErr := os.MkdirTemp("", "controlhub-agent-ws-*")
 		if mkErr != nil {
 			return "", false, fmt.Errorf("create ephemeral session workspace: %w", mkErr)
+		}
+		if chmodErr := os.Chmod(tmpDir, 0o500); chmodErr != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", false, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
 		}
 		if resolved, symErr := filepath.EvalSymlinks(tmpDir); symErr == nil {
 			tmpDir = filepath.Clean(resolved)
@@ -105,6 +114,23 @@ func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral b
 	entry, ok := r.byID[workspaceID]
 	if !ok {
 		return "", false, fmt.Errorf("%w: unknown workspaceId %q", ErrBadRequest, workspaceID)
+	}
+	// Re-resolve both the configured path and canonical startup path to defeat
+	// symlink-swap TOCTOU between daemon startup and session creation.
+	reResolvedRaw, err := filepath.EvalSymlinks(entry.rawAbs)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: workspace %q is no longer accessible", ErrBadRequest, workspaceID)
+	}
+	reResolvedDir, err := filepath.EvalSymlinks(entry.dir)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: workspace %q is no longer accessible", ErrBadRequest, workspaceID)
+	}
+	if filepath.Clean(reResolvedRaw) != entry.dir || filepath.Clean(reResolvedDir) != entry.dir {
+		return "", false, fmt.Errorf("%w: workspace %q symlink target changed after bridge startup", ErrBadRequest, workspaceID)
+	}
+	info, err := os.Stat(entry.dir)
+	if err != nil || !info.IsDir() {
+		return "", false, fmt.Errorf("%w: workspace %q is no longer a directory", ErrBadRequest, workspaceID)
 	}
 	return entry.dir, false, nil
 }

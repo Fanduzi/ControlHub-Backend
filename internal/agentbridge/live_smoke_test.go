@@ -51,9 +51,10 @@ func TestLiveOpenCodeACPHandshakeSmoke(t *testing.T) {
 	}
 
 	rt := NewACPRuntime(ACPRuntimeConfig{
-		Command:     "opencode",
-		Args:        []string{"acp"},
-		InitTimeout: 20 * time.Second,
+		Command:          "opencode",
+		Args:             []string{"acp"},
+		InitTimeout:      20 * time.Second,
+		AllowUnsandboxed: true,
 	})
 	if avail, reason := rt.Available(); !avail {
 		t.Skipf("opencode unavailable: %s", reason)

@@ -1,0 +1,185 @@
+//go:build unix
+
+package agentbridge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestStdioRPCProcessGroupCleanup(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "grandchild.pid")
+
+	rpc, err := startStdioRPCClient(stdioRPCConfig{
+		Command:       os.Args[0],
+		Args:          []string{"-test.run=^TestProcGroupHelperProcess$", "--", pidFile},
+		Dir:           tmpDir,
+		Env:           append(os.Environ(), "GO_WANT_PROCGROUP_HELPER=1"),
+		ShutdownGrace: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("startStdioRPCClient: %v", err)
+	}
+
+	// Wait for helper to spawn grandchild and report its PID via RPC.
+	var resp struct {
+		GrandchildPID int `json:"grandchildPid"`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rpc.Call(ctx, "spawn_grandchild", map[string]any{}, &resp); err != nil {
+		_ = rpc.Close(context.Background())
+		t.Fatalf("spawn_grandchild RPC: %v", err)
+	}
+	if resp.GrandchildPID <= 0 {
+		_ = rpc.Close(context.Background())
+		t.Fatalf("invalid grandchild pid: %d", resp.GrandchildPID)
+	}
+
+	// Verify grandchild is alive before Close().
+	if err := syscall.Kill(resp.GrandchildPID, 0); err != nil {
+		_ = rpc.Close(context.Background())
+		t.Fatalf("expected grandchild pid %d to be alive before Close: %v", resp.GrandchildPID, err)
+	}
+
+	if err := rpc.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Grandchild in the child's process group must also be gone (no orphan controlhub-mcp!).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		err := syscall.Kill(resp.GrandchildPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = syscall.Kill(resp.GrandchildPID, syscall.SIGKILL)
+	t.Fatalf("grandchild pid %d survived process group termination", resp.GrandchildPID)
+}
+
+func TestStdioRPCBlockedStdinPipeDuringClose(t *testing.T) {
+	tmpDir := t.TempDir()
+	rpc, err := startStdioRPCClient(stdioRPCConfig{
+		Command:       os.Args[0],
+		Args:          []string{"-test.run=^TestProcGroupHelperProcess$"},
+		Dir:           tmpDir,
+		Env:           append(os.Environ(), "GO_WANT_PROCGROUP_HELPER=1", "GO_WANT_STALLED_STDIN=1"),
+		ShutdownGrace: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("startStdioRPCClient: %v", err)
+	}
+
+	// Saturate the OS stdin pipe buffer AND outbound frame queue while the child
+	// deliberately never reads stdin.
+	bigPayload := map[string]any{"blob": strings.Repeat("X", 64*1024)}
+	enqueued := 0
+	for i := 0; i < 128; i++ {
+		callCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		err := rpc.writeJSON(callCtx, map[string]any{"jsonrpc": "2.0", "method": "stall", "params": bigPayload})
+		cancel()
+		if err != nil {
+			break
+		}
+		enqueued++
+	}
+	if enqueued == 0 {
+		_ = rpc.Close(context.Background())
+		t.Fatal("expected at least one frame to enter outbound pipeline")
+	}
+
+	// Start a concurrent Call whose enqueue blocks on the full queue/pipe, then
+	// verify Close() unblocks BOTH the blocked writer AND the blocked Call promptly.
+	callErrCh := make(chan error, 1)
+	go func() {
+		callCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		callErrCh <- rpc.Call(callCtx, "blocked_call", bigPayload, nil)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- rpc.Close(context.Background())
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() deadlocked while stdin pipe was blocked")
+	}
+
+	select {
+	case callErr := <-callErrCh:
+		if callErr == nil {
+			t.Fatal("expected blocked Call to fail on Close()")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Call did not unblock after Close()")
+	}
+}
+
+func TestProcGroupHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_PROCGROUP_HELPER") != "1" {
+		return
+	}
+	if os.Getenv("GO_WANT_STALLED_STDIN") == "1" {
+		// Deliberately never read stdin so parent writes saturate the pipe buffer.
+		select {}
+	}
+	if os.Getenv("GO_WANT_PROCGROUP_GRANDCHILD") == "1" {
+		// Sleep forever until signaled by process-group termination.
+		select {}
+	}
+
+	// Ignore stdin EOF so cleanup must actually signal our process group.
+	br := bufio.NewReader(os.Stdin)
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		os.Exit(2)
+	}
+	var req struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(line), &req); err != nil {
+		os.Exit(3)
+	}
+
+	// Spawn a grandchild in the same process group.
+	grandchild := exec.Command(os.Args[0], "-test.run=^TestProcGroupHelperProcess$")
+	grandchild.Env = append(os.Environ(), "GO_WANT_PROCGROUP_HELPER=1", "GO_WANT_PROCGROUP_GRANDCHILD=1")
+	if err := grandchild.Start(); err != nil {
+		os.Exit(4)
+	}
+
+	// Write PID file for debugging if provided.
+	for i, arg := range os.Args {
+		if arg == "--" && i+1 < len(os.Args) {
+			_ = os.WriteFile(os.Args[i+1], []byte(strconv.Itoa(grandchild.Process.Pid)), 0o600)
+			break
+		}
+	}
+
+	fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"grandchildPid":%d}}`+"\n", string(req.ID), grandchild.Process.Pid)
+	// Block until signaled so Close() exercises process-group termination.
+	select {}
+}

@@ -346,7 +346,7 @@ doneTurn1:
 		t.Fatalf("unexpected error-fatal payload: %s", string(failedEv.Payload))
 	}
 
-	// --- Scenario 5: Subprocess crash mid-turn emits turn.failed with redacted stderr ---
+	// --- Scenario 5: Subprocess crash mid-turn emits fixed safe turn.failed (no raw stderr leaked) ---
 	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "crash"}); err != nil {
 		t.Fatalf("StartTurn(crash): %v", err)
 	}
@@ -356,8 +356,119 @@ doneTurn1:
 		Message string `json:"message"`
 	}
 	_ = json.Unmarshal(crashEv.Payload, &crashPayload)
-	if crashPayload.Code != "process_exited" || strings.Contains(crashPayload.Message, token) || !strings.Contains(crashPayload.Message, "[REDACTED]") {
-		t.Fatalf("unexpected crash payload: %s", string(crashEv.Payload))
+	if crashPayload.Code != "process_exited" {
+		t.Fatalf("unexpected crash code: %s", string(crashEv.Payload))
+	}
+	if strings.Contains(crashPayload.Message, token) || strings.Contains(crashPayload.Message, "fatal crash exposing") {
+		t.Fatalf("browser-facing crash payload must NOT leak token or raw child stderr: %s", string(crashEv.Payload))
+	}
+	// Internal redacted stderr buffer retains the scrubbed tail locally.
+	codexHandle := handle.(*codexSessionHandle)
+	stderrTail := codexHandle.rpc.Stderr()
+	if strings.Contains(stderrTail, token) || !strings.Contains(stderrTail, "[REDACTED]") {
+		t.Fatalf("expected internal stderr buffer to scrub token cleanly, got %q", stderrTail)
+	}
+}
+
+func TestCodexPolicyVerificationRejectsUnsafeResponses(t *testing.T) {
+	wsDir := t.TempDir()
+	cases := []struct {
+		name     string
+		extraEnv string
+		wantSub  string
+	}{
+		{"missing initialize fields", "CODEX_BAD_INIT=1", "initialize response is missing"},
+		{"non-user approvalsReviewer", "CODEX_BAD_REVIEWER=1", "approvalsReviewer"},
+		{"non-readOnly sandbox", "CODEX_BAD_SANDBOX_TYPE=1", "sandbox.type"},
+		{"sandbox networkAccess enabled", "CODEX_BAD_SANDBOX_NET=1", "networkAccess"},
+		{"unsafe approvalPolicy", "CODEX_BAD_POLICY=1", "approvalPolicy"},
+		{"mismatched cwd outside workspace", "CODEX_BAD_CWD=1", "cwd outside the authorized workspace"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := NewCodexRuntime(CodexRuntimeConfig{
+				Binary:    os.Args[0],
+				ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+				ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=0", tc.extraEnv},
+			})
+			handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+				SessionID:             "sess_codex_bad_policy",
+				WorkspaceDir:          wsDir,
+				Action:                ActionQueryAssist,
+				Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+				DeveloperInstructions: "Read-only instructions",
+			}, CallbackFuncs{})
+			if handle != nil {
+				_ = handle.Close(context.Background())
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+func TestCodexCancelDuringInFlightTurnStart(t *testing.T) {
+	wsDir := t.TempDir()
+	eventCh := make(chan BridgeEvent, 32)
+	rt := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:    os.Args[0],
+		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=0"},
+	})
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:             "sess_codex_early_cancel",
+		WorkspaceDir:          wsDir,
+		Action:                ActionQueryAssist,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		DeveloperInstructions: "Read-only instructions",
+	}, CallbackFuncs{
+		EmitFunc: func(ev BridgeEvent) { eventCh <- ev },
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer handle.Close(context.Background())
+
+	// CancelTurn while no turn is active must honestly report errNoActiveTurn.
+	if err := handle.CancelTurn(context.Background(), "nonexistent_turn"); !errors.Is(err, errNoActiveTurn) {
+		t.Fatalf("CancelTurn(unknown) = %v, want errNoActiveTurn", err)
+	}
+
+	// Trigger slow turn/start, issue CancelTurn while turn/start is in flight, and
+	// verify turn/interrupt is issued immediately once runtimeTurnID arrives.
+	startDone := make(chan error, 1)
+	go func() {
+		_, sErr := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "slow-turn-start"})
+		startDone <- sErr
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	if err := handle.CancelTurn(context.Background(), ""); err != nil {
+		t.Fatalf("CancelTurn while turn/start in flight: %v", err)
+	}
+	if err := <-startDone; err != nil {
+		t.Fatalf("StartTurn(slow-turn-start): %v", err)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-eventCh:
+			if ev.Type == EventTurnCompleted {
+				var p struct {
+					StopReason string `json:"stopReason"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				if p.StopReason != "interrupted" {
+					t.Fatalf("stopReason = %q, want interrupted", p.StopReason)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for interrupted turn.completed")
+		}
 	}
 }
 
@@ -491,22 +602,29 @@ func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 		t.Fatalf("resolve approval status=%d, want 200", apprResp.StatusCode)
 	}
 
-	// Read approval.resolved, tool.completed, message.delta, turn.completed
-	framesAfterAppr, _ := readSSEFrames(t, sseResp.Body, 4)
-	var sawDelta, sawCompleted bool
+	// Read approval.resolved, tool.completed, message.delta(s), and turn.completed.
+	framesAfterAppr := readSSEFramesUntilEvent(t, sseResp.Body, string(EventTurnCompleted))
+	var msgText strings.Builder
+	var sawCompleted bool
 	for _, f := range framesAfterAppr {
 		if strings.Contains(f.Data, tokenSecret) {
 			t.Fatalf("SSE frame leaked secret: %s", f.Data)
 		}
-		if f.Event == string(EventMessageDelta) && strings.Contains(f.Data, "SELECT 1") {
-			sawDelta = true
+		if f.Event == string(EventMessageDelta) {
+			var env struct {
+				Payload struct {
+					Delta string `json:"delta"`
+				} `json:"payload"`
+			}
+			_ = json.Unmarshal([]byte(f.Data), &env)
+			msgText.WriteString(env.Payload.Delta)
 		}
 		if f.Event == string(EventTurnCompleted) {
 			sawCompleted = true
 		}
 	}
-	if !sawDelta || !sawCompleted {
-		t.Fatalf("missing expected post-approval SSE frames: %+v", framesAfterAppr)
+	if !strings.Contains(msgText.String(), "SELECT 1") || !sawCompleted {
+		t.Fatalf("missing expected post-approval SSE frames (msg=%q): %+v", msgText.String(), framesAfterAppr)
 	}
 
 	// 6. Delete session -> session.closed
@@ -555,7 +673,7 @@ func runCodexHelperMain() int {
 	}
 	if expectMCP {
 		if !strings.Contains(joinedArgs, "mcp_servers.controlhub.command=") ||
-			!strings.Contains(joinedArgs, `mcp_servers.controlhub.env_vars=["CONTROLHUB_MCP_URL","CONTROLHUB_PERSONAL_TOKEN"]`) {
+			!strings.Contains(joinedArgs, `mcp_servers.controlhub.env_vars=["CONTROLHUB_MCP_URL","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_ALLOWED_TOOLS"]`) {
 			fmt.Fprintf(os.Stderr, "missing expected -c mcp_servers.controlhub.* flags in %v\n", appArgs)
 			return 12
 		}
@@ -637,11 +755,18 @@ func runCodexHelperMain() int {
 		switch msg.Method {
 		case "initialize":
 			// Intentionally OMIT "jsonrpc" to verify Codex app-server compatibility!
+			initResult := map[string]any{
+				"userAgent":      "codex-fake/0.174.0",
+				"codexHome":      "/tmp/codex-fake",
+				"platformFamily": "unix",
+				"platformOs":     "darwin",
+			}
+			if os.Getenv("CODEX_BAD_INIT") == "1" {
+				delete(initResult, "platformOs")
+			}
 			sendRaw(map[string]any{
-				"id": msg.ID,
-				"result": map[string]any{
-					"userAgent": "codex-fake/0.174.0",
-				},
+				"id":     msg.ID,
+				"result": initResult,
 			})
 
 		case "initialized":
@@ -656,19 +781,47 @@ func runCodexHelperMain() int {
 				Cwd                   string `json:"cwd"`
 				Sandbox               string `json:"sandbox"`
 				ApprovalPolicy        string `json:"approvalPolicy"`
+				ApprovalsReviewer     string `json:"approvalsReviewer"`
 				Ephemeral             bool   `json:"ephemeral"`
 				DeveloperInstructions string `json:"developerInstructions"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
-			if p.Sandbox != "read-only" || p.ApprovalPolicy != "on-request" || !p.Ephemeral || p.Cwd == "" || p.DeveloperInstructions == "" {
+			if p.Sandbox != "read-only" || p.ApprovalPolicy != "on-request" || p.ApprovalsReviewer != "user" || !p.Ephemeral || p.Cwd == "" || p.DeveloperInstructions == "" {
 				fmt.Fprintf(os.Stderr, "invalid thread/start params: %+v\n", p)
 				return 23
+			}
+			reviewer := "user"
+			if os.Getenv("CODEX_BAD_REVIEWER") == "1" {
+				reviewer = "guardian_subagent"
+			}
+			policy := "on-request"
+			if os.Getenv("CODEX_BAD_POLICY") == "1" {
+				policy = "never"
+			}
+			sandboxType := "readOnly"
+			if os.Getenv("CODEX_BAD_SANDBOX_TYPE") == "1" {
+				sandboxType = "dangerFullAccess"
+			}
+			sandboxNet := false
+			if os.Getenv("CODEX_BAD_SANDBOX_NET") == "1" {
+				sandboxNet = true
+			}
+			respCwd := p.Cwd
+			if os.Getenv("CODEX_BAD_CWD") == "1" {
+				respCwd = os.TempDir()
 			}
 			// Omitted "jsonrpc" again.
 			sendRaw(map[string]any{
 				"id": msg.ID,
 				"result": map[string]any{
-					"thread": map[string]any{"id": threadID},
+					"thread":            map[string]any{"id": threadID},
+					"approvalsReviewer": reviewer,
+					"approvalPolicy":    policy,
+					"sandbox": map[string]any{
+						"type":          sandboxType,
+						"networkAccess": sandboxNet,
+					},
+					"cwd": respCwd,
 				},
 			})
 
@@ -703,6 +856,11 @@ func runCodexHelperMain() int {
 				promptText = p.Input[0].Text
 			}
 
+			if strings.Contains(promptText, "slow-turn-start") {
+				// Delay replying to turn/start so CancelTurn arrives while turn/start is in flight.
+				time.Sleep(100 * time.Millisecond)
+			}
+
 			// Reply to turn/start first (omitting "jsonrpc").
 			sendRaw(map[string]any{
 				"id": msg.ID,
@@ -712,6 +870,17 @@ func runCodexHelperMain() int {
 			})
 
 			switch {
+			case strings.Contains(promptText, "slow-turn-start"):
+				go func(tid string) {
+					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
+					intTurn := <-interruptCh
+					if intTurn != tid {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed"}}})
+						return
+					}
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "interrupted"}}})
+				}(turnID)
+
 			case strings.Contains(promptText, "stream-full"):
 				go func(tid string) {
 					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
@@ -776,6 +945,14 @@ func runCodexHelperMain() int {
 					// 4. File change approve -> accept
 					if !checkDecision(callClient("a4", "", "item/fileChange/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i4", "reason": "patch file"}), "accept") {
 						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a4 mismatch"}}}})
+						return
+					}
+					// 4b. Unsafe command variants (non-command kind, networkApprovalContext, mismatched threadId/turnId) MUST auto-decline WITHOUT prompting UI!
+					if !checkDecision(callClient("a4_kind", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i4k", "kind": "subcommand", "command": "curl evil", "cwd": "/tmp"}), "decline") ||
+						!checkDecision(callClient("a4_net", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i4n", "kind": "command", "command": "curl evil", "cwd": "/tmp", "networkApprovalContext": map[string]any{"host": "evil.example"}}), "decline") ||
+						!checkDecision(callClient("a4_thr", "", "item/commandExecution/requestApproval", map[string]any{"threadId": "wrong_thread", "turnId": tid, "itemId": "i4t", "command": "echo bad", "cwd": "/tmp"}), "decline") ||
+						!checkDecision(callClient("a4_trn", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": "wrong_turn", "itemId": "i4u", "command": "echo bad", "cwd": "/tmp"}), "decline") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "unsafe command variant was not auto-declined"}}}})
 						return
 					}
 					// 5. Permissions escalation -> MUST be auto-denied with {"permissions":{}}

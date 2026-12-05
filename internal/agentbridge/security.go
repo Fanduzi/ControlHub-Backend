@@ -28,7 +28,13 @@ func ValidateLoopbackAddr(addr string) error {
 	if !validPort(portStr, true) {
 		return fmt.Errorf("invalid listen port %q", portStr)
 	}
-	if !isLoopbackHostToken(host) {
+	if strings.HasPrefix(addr, "[") {
+		if !isIPv6LoopbackToken(host) {
+			return fmt.Errorf("refusing bracketed non-IPv6 listen host %q: only [::1] may be bracketed", addr)
+		}
+		return nil
+	}
+	if !isNonIPv6LoopbackHostToken(host) {
 		return fmt.Errorf("refusing non-loopback listen host %q: only 127.0.0.1, ::1, or localhost are allowed", host)
 	}
 	return nil
@@ -68,23 +74,33 @@ func ValidateLoopbackHost(rawHost string) bool {
 		if !validPort(portStr, false) {
 			return false
 		}
-		// Require brackets around IPv6 addresses in Host headers (net.SplitHostPort
-		// enforces brackets for IPv6 with port, so host is "::1").
-		return isLoopbackHostToken(host)
+		// Brackets are valid ONLY for IPv6 loopback ([::1]); reject bracketed
+		// hostnames or IPv4 addresses such as [localhost]:4318 or [127.0.0.1]:4318.
+		if strings.HasPrefix(rawHost, "[") {
+			return isIPv6LoopbackToken(host)
+		}
+		return isNonIPv6LoopbackHostToken(host)
 	}
 	// No port present.
 	if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
-		inner := rawHost[1 : len(rawHost)-1]
-		return inner == "::1"
+		return isIPv6LoopbackToken(rawHost[1 : len(rawHost)-1])
 	}
-	if strings.Contains(rawHost, ":") {
+	if strings.Contains(rawHost, ":") || strings.ContainsAny(rawHost, "[]") {
 		// Unbracketed IPv6 or malformed host:port.
 		return false
 	}
-	return rawHost == "127.0.0.1" || strings.EqualFold(rawHost, "localhost")
+	return isNonIPv6LoopbackHostToken(rawHost)
 }
 
-func isLoopbackHostToken(host string) bool {
+func isIPv6LoopbackToken(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Is6() || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	return ip == netip.MustParseAddr("::1")
+}
+
+func isNonIPv6LoopbackHostToken(host string) bool {
 	if host == "" {
 		return false
 	}
@@ -92,10 +108,18 @@ func isLoopbackHostToken(host string) bool {
 		return true
 	}
 	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Is4() {
+		return false
+	}
+	return ip == netip.MustParseAddr("127.0.0.1")
+}
+
+func isNumericLoopbackIP(host string) bool {
+	ip, err := netip.ParseAddr(host)
 	if err != nil || ip.Zone() != "" || ip.Is4In6() {
 		return false
 	}
-	return ip == netip.MustParseAddr("127.0.0.1") || ip == netip.MustParseAddr("::1")
+	return ip.IsLoopback()
 }
 
 func validPort(portStr string, allowZero bool) bool {
@@ -166,38 +190,67 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Vary", "Origin, Access-Control-Request-Private-Network")
+		w.Header().Set("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network")
 
 		if !ValidateLoopbackHost(r.Host) {
 			s.writeError(w, http.StatusForbidden, "forbidden", "non-loopback Host header rejected")
 			return
 		}
 
-		origin := r.Header.Get("Origin")
+		originValues := r.Header.Values("Origin")
+		if len(originValues) > 1 {
+			s.writeError(w, http.StatusForbidden, "forbidden", "multiple Origin headers rejected")
+			return
+		}
+		hasOrigin := len(originValues) == 1
+		origin := ""
+		if hasOrigin {
+			origin = originValues[0]
+		}
 		_, originAllowed := s.allowedOrigins[origin]
 
 		if r.Method == http.MethodOptions {
-			if origin == "" || !originAllowed {
+			if !hasOrigin || origin == "" || !originAllowed {
 				s.writeError(w, http.StatusForbidden, "forbidden", "origin not allowed")
+				return
+			}
+			reqMethods := r.Header.Values("Access-Control-Request-Method")
+			if len(reqMethods) != 1 || !isAllowedPreflightMethod(strings.TrimSpace(reqMethods[0])) {
+				s.writeError(w, http.StatusForbidden, "forbidden", "preflight request method not allowed")
+				return
+			}
+			if !areAllowedPreflightHeaders(r.Header.Values("Access-Control-Request-Headers")) {
+				s.writeError(w, http.StatusForbidden, "forbidden", "preflight request header not allowed")
+				return
+			}
+			pnaValues := r.Header.Values("Access-Control-Request-Private-Network")
+			if len(pnaValues) > 1 {
+				s.writeError(w, http.StatusForbidden, "forbidden", "invalid private network preflight header")
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+			if len(pnaValues) == 1 {
+				if !strings.EqualFold(strings.TrimSpace(pnaValues[0]), "true") {
+					s.writeError(w, http.StatusForbidden, "forbidden", "invalid private network preflight header")
+					return
+				}
+				w.Header().Set("Access-Control-Allow-Private-Network", "true")
+			}
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
 		isHealthProbe := r.Method == http.MethodGet && r.URL.Path == "/v1/health"
-		if origin == "" {
+		if !hasOrigin {
 			if !isHealthProbe {
 				s.writeError(w, http.StatusForbidden, "forbidden", "Origin header is required")
 				return
 			}
 		} else {
-			if !originAllowed {
+			if origin == "" || !originAllowed {
 				s.writeError(w, http.StatusForbidden, "forbidden", "origin not allowed")
 				return
 			}
@@ -206,6 +259,32 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isAllowedPreflightMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func areAllowedPreflightHeaders(values []string) bool {
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			name := strings.ToLower(strings.TrimSpace(part))
+			if name == "" {
+				continue
+			}
+			switch name {
+			case "authorization", "content-type":
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // secretRedactor scrubs configured secrets (such as CONTROLHUB_PERSONAL_TOKEN)

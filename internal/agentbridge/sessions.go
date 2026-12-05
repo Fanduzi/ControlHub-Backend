@@ -12,18 +12,25 @@ import (
 )
 
 type approvalOutcome struct {
-	decision ApprovalDecision
-	err      error
+	dec ApprovalDecision
+	err error
 }
 
 type pendingApproval struct {
-	id      string
-	turnID  string
-	options []ApprovalOption
-	resCh   chan approvalOutcome
+	id           string
+	turnID       string
+	gen          uint64
+	options      []ApprovalOption
+	rawOptionIDs map[string]string
+	resCh        chan approvalOutcome
+}
+
+type transportExitNotifier interface {
+	OnTransportClosed(fn func())
 }
 
 type managedSession struct {
+	authCtx            context.Context
 	id                 string
 	ownerAuthSessionID string
 	adapterID          string
@@ -35,14 +42,16 @@ type managedSession struct {
 	hub                *EventHub
 	handle             SessionHandle
 	manager            *SessionManager
+	streams            *streamRedactor
 
-	mu                sync.Mutex
-	closed            bool
-	turnActive        bool
-	turnGen           uint64
-	activeTurnID      string
-	turnEndedInFlight bool
-	approvals         map[string]*pendingApproval
+	mu                  sync.Mutex
+	closed              bool
+	turnActive          bool
+	turnGen             uint64
+	activeTurnID        string
+	activeRuntimeTurnID string
+	turnCancelRequested bool
+	approvals           map[string]*pendingApproval
 }
 
 // SessionInfo describes a newly created session returned by POST /v1/sessions.
@@ -57,6 +66,7 @@ type SessionInfo struct {
 // CreateSessionParams holds validated inputs for starting an agent session.
 type CreateSessionParams struct {
 	AuthSessionID string
+	AuthCtx       context.Context
 	AdapterID     string
 	WorkspaceID   string
 	Action        Action
@@ -86,8 +96,11 @@ type SessionManager struct {
 	eventBufferSize    int
 	approvalTimeout    time.Duration
 	now                func() time.Time
+	managerCtx         context.Context
+	managerCancel      context.CancelFunc
 
 	mu             sync.Mutex
+	closed         bool
 	sessions       map[string]*managedSession
 	reservedByAuth map[string]int
 }
@@ -128,6 +141,7 @@ func NewSessionManager(cfg SessionManagerConfig) (*SessionManager, error) {
 		order = append(order, id)
 	}
 
+	managerCtx, managerCancel := context.WithCancel(context.Background())
 	return &SessionManager{
 		runtimes:           runtimes,
 		runtimeOrder:       order,
@@ -138,6 +152,8 @@ func NewSessionManager(cfg SessionManagerConfig) (*SessionManager, error) {
 		eventBufferSize:    eventBuf,
 		approvalTimeout:    approvalTimeout,
 		now:                nowFn,
+		managerCtx:         managerCtx,
+		managerCancel:      managerCancel,
 		sessions:           make(map[string]*managedSession),
 		reservedByAuth:     make(map[string]int),
 	}, nil
@@ -168,7 +184,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	if err := ValidateAction(params.Action); err != nil {
 		return SessionInfo{}, err
 	}
-	if err := ValidateContextEnvelope(params.Context); err != nil {
+	if err := ValidateContextEnvelope(params.Action, params.Context); err != nil {
 		return SessionInfo{}, err
 	}
 	rt, ok := m.runtimes[params.AdapterID]
@@ -182,9 +198,21 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		}
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrAdapterUnavailable, msg)
 	}
+	authCtx := params.AuthCtx
+	if authCtx == nil {
+		authCtx = context.Background()
+	}
 
-	// Atomically reserve a session slot for this auth session before spawning the runtime.
+	// Atomically verify open/valid auth + manager state and reserve a session slot.
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return SessionInfo{}, ErrSessionClosed
+	}
+	if authCtx.Err() != nil {
+		m.mu.Unlock()
+		return SessionInfo{}, ErrUnauthorized
+	}
 	activeCount := m.reservedByAuth[params.AuthSessionID]
 	if activeCount >= m.maxSessionsPerAuth {
 		m.mu.Unlock()
@@ -212,21 +240,17 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	if ephemeral {
 		ephemeralDir = wsDir
 	}
-	cleanupWorkspace := func() {
-		if ephemeralDir != "" {
-			_ = os.RemoveAll(ephemeralDir)
-		}
-	}
 
-	sessionID, err := randomPrefixedID("sess_", 12)
+	sessionID, err := GenerateSessionID("sess_", 12)
 	if err != nil {
-		cleanupWorkspace()
+		removeSessionWorkspace(ephemeralDir)
 		releaseSlot()
 		return SessionInfo{}, fmt.Errorf("mint session id: %w", err)
 	}
 
 	now := m.now().UTC()
 	sess := &managedSession{
+		authCtx:            authCtx,
 		id:                 sessionID,
 		ownerAuthSessionID: params.AuthSessionID,
 		adapterID:          params.AdapterID,
@@ -237,9 +261,11 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		createdAt:          now,
 		hub:                NewEventHub(m.eventBufferSize),
 		manager:            m,
+		streams:            newStreamRedactor(m.redactor),
 		approvals:          make(map[string]*pendingApproval),
 	}
 
+	mcpConfig := m.mcpConfig.WithAllowedTools(MCPToolsForAction(params.Action))
 	callbacks := &sessionCallbacksAdapter{session: sess}
 	startReq := SessionStartRequest{
 		SessionID:             sessionID,
@@ -247,27 +273,65 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		Action:                params.Action,
 		Context:               append(json.RawMessage(nil), params.Context...),
 		DeveloperInstructions: DeveloperInstructionsForAction(params.Action, m.mcpConfig.Configured()),
-		MCPConfig:             m.mcpConfig,
+		MCPConfig:             mcpConfig,
 	}
 
-	handle, err := rt.StartSession(ctx, startReq, callbacks)
+	startCtx, cancelStart := context.WithCancel(authCtx)
+	stopReqLink := context.AfterFunc(ctx, cancelStart)
+	stopMgrLink := context.AfterFunc(m.managerCtx, cancelStart)
+	handle, err := rt.StartSession(startCtx, startReq, callbacks)
+	stopReqLink()
+	stopMgrLink()
+	cancelStart()
 	if err != nil {
 		sess.hub.Close()
-		cleanupWorkspace()
+		removeSessionWorkspace(ephemeralDir)
 		releaseSlot()
+		if authCtx.Err() != nil {
+			return SessionInfo{}, ErrUnauthorized
+		}
+		m.mu.Lock()
+		isClosed := m.closed
+		m.mu.Unlock()
+		if isClosed {
+			return SessionInfo{}, ErrSessionClosed
+		}
 		return SessionInfo{}, fmt.Errorf("start %s session: %s", params.AdapterID, m.redactor.scrubString(err.Error()))
 	}
 	if handle == nil {
 		sess.hub.Close()
-		cleanupWorkspace()
+		removeSessionWorkspace(ephemeralDir)
 		releaseSlot()
 		return SessionInfo{}, errors.New("runtime returned nil session handle")
 	}
 
-	sess.handle = handle
+	// Publish only if auth and manager are still open; otherwise close immediately
+	// with a fresh bounded teardown context so child process and temp dir clean up.
 	m.mu.Lock()
+	if m.closed || authCtx.Err() != nil {
+		mgrClosed := m.closed
+		m.mu.Unlock()
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+		closeUnpublishedSession(closeCtx, sess, handle, ephemeralDir)
+		cancelClose()
+		releaseSlot()
+		if authCtx.Err() != nil {
+			return SessionInfo{}, ErrUnauthorized
+		}
+		if mgrClosed {
+			return SessionInfo{}, ErrSessionClosed
+		}
+		return SessionInfo{}, ErrSessionClosed
+	}
+	sess.handle = handle
 	m.sessions[sessionID] = sess
 	m.mu.Unlock()
+
+	if notifier, ok := handle.(transportExitNotifier); ok {
+		notifier.OnTransportClosed(func() {
+			go m.closeSession(context.Background(), sess, "runtime_exited")
+		})
+	}
 
 	readyPayload, _ := json.Marshal(struct {
 		Adapter     string `json:"adapter"`
@@ -292,27 +356,53 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}, nil
 }
 
+func closeUnpublishedSession(ctx context.Context, sess *managedSession, handle SessionHandle, ephemeralDir string) {
+	sess.mu.Lock()
+	sess.closed = true
+	sess.mu.Unlock()
+	sess.hub.Close()
+	_ = handle.Close(ctx)
+	removeSessionWorkspace(ephemeralDir)
+}
+
+func removeSessionWorkspace(dir string) {
+	if dir == "" {
+		return
+	}
+	_ = os.Chmod(dir, 0o700)
+	_ = os.RemoveAll(dir)
+}
+
 // StartTurn starts a single active turn on sessionID, rejecting concurrent turns
 // with ErrTurnInProgress (409).
 func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID string, req TurnStartRequest) (string, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return "", fmt.Errorf("%w: prompt is required", ErrBadRequest)
 	}
-	if len(req.Context) > 0 && strings.TrimSpace(string(req.Context)) != "null" {
-		if err := ValidateContextEnvelope(req.Context); err != nil {
-			return "", err
-		}
-	}
 
 	sess, err := m.getOwnedSession(authSessionID, sessionID)
 	if err != nil {
 		return "", err
+	}
+	if len(req.Context) > 0 && strings.TrimSpace(string(req.Context)) != "null" {
+		if err := ValidateContextEnvelope(sess.action, req.Context); err != nil {
+			return "", err
+		}
+	}
+
+	publicTurnID, idErr := GenerateSessionID("turn_", 8)
+	if idErr != nil {
+		return "", fmt.Errorf("mint turn id: %w", idErr)
 	}
 
 	sess.mu.Lock()
 	if sess.closed {
 		sess.mu.Unlock()
 		return "", ErrSessionNotFound
+	}
+	if sess.authCtx.Err() != nil {
+		sess.mu.Unlock()
+		return "", ErrUnauthorized
 	}
 	if sess.turnActive {
 		sess.mu.Unlock()
@@ -321,37 +411,69 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	sess.turnActive = true
 	sess.turnGen++
 	gen := sess.turnGen
-	sess.activeTurnID = ""
-	sess.turnEndedInFlight = false
+	sess.activeTurnID = publicTurnID
+	sess.activeRuntimeTurnID = ""
+	sess.turnCancelRequested = false
 	sess.mu.Unlock()
 
-	turnID, err := sess.handle.StartTurn(ctx, req)
-	if err != nil {
+	turnCtx, cancelTurnCtx := context.WithCancel(ctx)
+	stopAuthLink := context.AfterFunc(sess.authCtx, cancelTurnCtx)
+	runtimeTurnID, err := sess.handle.StartTurn(turnCtx, req)
+	stopAuthLink()
+	cancelTurnCtx()
+
+	if err != nil || strings.TrimSpace(runtimeTurnID) == "" {
+		// If the caller disconnected or auth ended after StartTurn was dispatched,
+		// run bounded CancelTurn cleanup BEFORE releasing the active-turn guard so
+		// the child is never left running unguarded.
+		if ctx.Err() != nil || sess.authCtx.Err() != nil {
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = sess.handle.CancelTurn(cancelCtx, "")
+			cancel()
+		}
+		var pendingList []*pendingApproval
 		sess.mu.Lock()
 		if sess.turnGen == gen {
 			sess.turnActive = false
 			sess.activeTurnID = ""
-			sess.turnEndedInFlight = false
+			sess.activeRuntimeTurnID = ""
+			sess.turnCancelRequested = false
+			for id, p := range sess.approvals {
+				if p.gen == gen {
+					delete(sess.approvals, id)
+					p.resCh <- approvalOutcome{dec: ApprovalDecision{Decision: ApprovalCancel}, err: ErrApprovalCanceled}
+					pendingList = append(pendingList, p)
+				}
+			}
 		}
 		sess.mu.Unlock()
-		return "", fmt.Errorf("start turn: %s", m.redactor.scrubString(err.Error()))
-	}
-
-	if strings.TrimSpace(turnID) == "" {
-		var idErr error
-		turnID, idErr = randomPrefixedID("turn_", 8)
-		if idErr != nil {
-			turnID = fmt.Sprintf("turn_%d", gen)
+		for _, p := range pendingList {
+			sess.emitApprovalResolved(p.id, p.turnID, ApprovalDecision{Decision: ApprovalCancel})
 		}
+		if err != nil {
+			if sess.authCtx.Err() != nil {
+				return "", ErrUnauthorized
+			}
+			return "", fmt.Errorf("start turn: %s", m.redactor.scrubString(err.Error()))
+		}
+		return "", errors.New("runtime returned empty turn id")
 	}
 
+	var needCancel bool
 	sess.mu.Lock()
-	if sess.turnGen == gen && !sess.turnEndedInFlight {
-		sess.activeTurnID = turnID
+	if sess.turnGen == gen && sess.turnActive {
+		sess.activeRuntimeTurnID = runtimeTurnID
+		needCancel = sess.turnCancelRequested || ctx.Err() != nil || sess.authCtx.Err() != nil
 	}
 	sess.mu.Unlock()
 
-	return turnID, nil
+	if needCancel {
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = sess.handle.CancelTurn(cancelCtx, runtimeTurnID)
+		cancel()
+	}
+
+	return publicTurnID, nil
 }
 
 // CancelTurn cancels pending approvals fail-closed and interrupts any active turn.
@@ -361,31 +483,37 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 		return false, err
 	}
 
+	dec := ApprovalDecision{Decision: ApprovalCancel}
 	sess.mu.Lock()
 	if sess.closed {
 		sess.mu.Unlock()
 		return false, ErrSessionNotFound
 	}
 	active := sess.turnActive
-	turnID := sess.activeTurnID
+	runtimeTurnID := sess.activeRuntimeTurnID
+	if active {
+		sess.turnCancelRequested = true
+	}
 	pendingList := make([]*pendingApproval, 0, len(sess.approvals))
 	for id, p := range sess.approvals {
 		delete(sess.approvals, id)
+		p.resCh <- approvalOutcome{dec: dec, err: ErrApprovalCanceled}
 		pendingList = append(pendingList, p)
 	}
 	sess.mu.Unlock()
 
-	dec := ApprovalDecision{Decision: ApprovalCancel}
 	for _, p := range pendingList {
 		sess.emitApprovalResolved(p.id, p.turnID, dec)
-		p.resCh <- approvalOutcome{decision: dec, err: ErrApprovalCanceled}
 	}
 
 	if !active {
 		return len(pendingList) > 0, nil
 	}
 
-	if err := sess.handle.CancelTurn(ctx, turnID); err != nil {
+	if err := sess.handle.CancelTurn(ctx, runtimeTurnID); err != nil {
+		if errors.Is(err, errNoActiveTurn) {
+			return len(pendingList) > 0, nil
+		}
 		return false, fmt.Errorf("cancel turn: %s", m.redactor.scrubString(err.Error()))
 	}
 	return true, nil
@@ -411,25 +539,80 @@ func (m *SessionManager) ResolveApproval(authSessionID, sessionID, approvalID st
 		return ApprovalDecision{}, ErrSessionNotFound
 	}
 	pending, ok := sess.approvals[approvalID]
-	if !ok {
+	if !ok || pending.gen != sess.turnGen || sess.turnCancelRequested {
 		sess.mu.Unlock()
 		return ApprovalDecision{}, ErrApprovalNotFound
 	}
-	if decision.Decision == ApprovalApprove || decision.Decision == ApprovalDecline {
-		if decision.OptionID != "" && len(pending.options) > 0 && !containsApprovalOption(pending.options, decision.OptionID) {
-			sess.mu.Unlock()
-			return ApprovalDecision{}, fmt.Errorf("%w: unknown optionId %q", ErrBadRequest, decision.OptionID)
-		}
-	} else {
-		decision.OptionID = ""
+	effectivePublic, resolveErr := resolveApprovalDecision(pending.options, decision)
+	if resolveErr != nil {
+		sess.mu.Unlock()
+		return ApprovalDecision{}, resolveErr
 	}
 	delete(sess.approvals, approvalID)
 	turnID := pending.turnID
+	runtimeDecision := effectivePublic
+	if effectivePublic.OptionID != "" {
+		if rawID, mapped := pending.rawOptionIDs[effectivePublic.OptionID]; mapped {
+			runtimeDecision.OptionID = rawID
+		}
+	}
+	pending.resCh <- approvalOutcome{dec: runtimeDecision, err: nil}
 	sess.mu.Unlock()
 
-	sess.emitApprovalResolved(approvalID, turnID, decision)
-	pending.resCh <- approvalOutcome{decision: decision, err: nil}
-	return decision, nil
+	sess.emitApprovalResolved(approvalID, turnID, effectivePublic)
+	return effectivePublic, nil
+}
+
+func resolveApprovalDecision(offered []ApprovalOption, decision ApprovalDecision) (ApprovalDecision, error) {
+	if decision.Decision == ApprovalCancel {
+		return ApprovalDecision{Decision: ApprovalCancel}, nil
+	}
+	if len(offered) == 0 {
+		if decision.OptionID != "" {
+			return ApprovalDecision{}, fmt.Errorf("%w: unknown optionId %q", ErrBadRequest, decision.OptionID)
+		}
+		return ApprovalDecision{Decision: decision.Decision}, nil
+	}
+
+	switch decision.Decision {
+	case ApprovalApprove:
+		if decision.OptionID != "" {
+			opt, ok := findApprovalOption(offered, decision.OptionID)
+			if !ok {
+				return ApprovalDecision{}, fmt.Errorf("%w: unknown optionId %q", ErrBadRequest, decision.OptionID)
+			}
+			if opt.Kind != "allow_once" && opt.Kind != "allow_always" {
+				return ApprovalDecision{}, fmt.Errorf("%w: optionId %q is not an allow option", ErrBadRequest, decision.OptionID)
+			}
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: opt.OptionID}, nil
+		}
+		if opt, ok := firstApprovalOptionByKind(offered, "allow_once"); ok {
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: opt.OptionID}, nil
+		}
+		return ApprovalDecision{}, fmt.Errorf("%w: no default allow_once option available; specify optionId explicitly", ErrBadRequest)
+
+	case ApprovalDecline:
+		if decision.OptionID != "" {
+			opt, ok := findApprovalOption(offered, decision.OptionID)
+			if !ok {
+				return ApprovalDecision{}, fmt.Errorf("%w: unknown optionId %q", ErrBadRequest, decision.OptionID)
+			}
+			if opt.Kind != "reject_once" && opt.Kind != "reject_always" {
+				return ApprovalDecision{}, fmt.Errorf("%w: optionId %q is not a reject option", ErrBadRequest, decision.OptionID)
+			}
+			return ApprovalDecision{Decision: ApprovalDecline, OptionID: opt.OptionID}, nil
+		}
+		// Prefer reject_once; NEVER silently escalate to reject_always. When no
+		// reject_once option exists, transition to a single effective cancel outcome
+		// so HTTP 200, SSE approval.resolved, and ACP wire reply agree 100%.
+		if opt, ok := firstApprovalOptionByKind(offered, "reject_once"); ok {
+			return ApprovalDecision{Decision: ApprovalDecline, OptionID: opt.OptionID}, nil
+		}
+		return ApprovalDecision{Decision: ApprovalCancel}, nil
+
+	default:
+		return ApprovalDecision{}, fmt.Errorf("%w: unsupported approval decision %q", ErrBadRequest, string(decision.Decision))
+	}
 }
 
 // SubscribeEvents attaches an SSE client to sessionID's EventHub with replay.
@@ -438,7 +621,10 @@ func (m *SessionManager) SubscribeEvents(authSessionID, sessionID string, afterS
 	if err != nil {
 		return nil, nil, false, nil, err
 	}
-	replay, sub, closed := sess.hub.Subscribe(afterSeq)
+	replay, sub, closed, subErr := sess.hub.Subscribe(afterSeq)
+	if subErr != nil {
+		return nil, nil, false, nil, subErr
+	}
 	return replay, sub, closed, sess.hub, nil
 }
 
@@ -468,9 +654,12 @@ func (m *SessionManager) CloseByAuthSession(ctx context.Context, authSessionID, 
 	}
 }
 
-// CloseAll closes all active sessions across all auth sessions (used on shutdown).
+// CloseAll closes all active sessions across all auth sessions (used on shutdown)
+// and marks the SessionManager closed so no concurrent StartSession can publish.
 func (m *SessionManager) CloseAll(ctx context.Context, reason string) {
 	m.mu.Lock()
+	m.closed = true
+	m.managerCancel()
 	targets := make([]*managedSession, 0, len(m.sessions))
 	for _, sess := range m.sessions {
 		targets = append(targets, sess)
@@ -493,6 +682,7 @@ func (m *SessionManager) getOwnedSession(authSessionID, sessionID string) (*mana
 }
 
 func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession, reason string) {
+	dec := ApprovalDecision{Decision: ApprovalCancel}
 	sess.mu.Lock()
 	if sess.closed {
 		sess.mu.Unlock()
@@ -501,9 +691,12 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	sess.closed = true
 	sess.turnActive = false
 	sess.activeTurnID = ""
+	sess.activeRuntimeTurnID = ""
+	sess.turnCancelRequested = false
 	pendingList := make([]*pendingApproval, 0, len(sess.approvals))
 	for id, p := range sess.approvals {
 		delete(sess.approvals, id)
+		p.resCh <- approvalOutcome{dec: dec, err: ErrSessionClosed}
 		pendingList = append(pendingList, p)
 	}
 	sess.mu.Unlock()
@@ -520,11 +713,9 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	}
 	m.mu.Unlock()
 
-	// Fail-closed all pending approvals before closing the handle.
+	// Emit fail-closed approval resolutions before closing the handle.
 	for _, p := range pendingList {
-		dec := ApprovalDecision{Decision: ApprovalCancel}
 		sess.emitApprovalResolved(p.id, p.turnID, dec)
-		p.resCh <- approvalOutcome{decision: dec, err: ErrSessionClosed}
 	}
 
 	if sess.handle != nil {
@@ -544,9 +735,7 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	})
 	sess.hub.Close()
 
-	if sess.ephemeralDir != "" {
-		_ = os.RemoveAll(sess.ephemeralDir)
-	}
+	removeSessionWorkspace(sess.ephemeralDir)
 }
 
 func (s *managedSession) emitInternal(ev BridgeEvent) {
@@ -554,6 +743,7 @@ func (s *managedSession) emitInternal(ev BridgeEvent) {
 		ev.Timestamp = s.manager.now().UTC()
 	}
 	ev.SessionID = s.id
+	ev.TurnID = s.manager.redactor.scrubString(ev.TurnID)
 	if len(ev.Payload) == 0 {
 		ev.Payload = json.RawMessage(`{}`)
 	} else {
@@ -562,36 +752,110 @@ func (s *managedSession) emitInternal(ev BridgeEvent) {
 	s.hub.Publish(ev)
 }
 
+type flushedDelta struct {
+	kind  EventType
+	delta string
+}
+
+func rewritePayloadTurnID(raw json.RawMessage, publicTurnID string) json.RawMessage {
+	if len(raw) == 0 || publicTurnID == "" {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw
+	}
+	if _, exists := obj["turnId"]; !exists {
+		return raw
+	}
+	encodedID, err := json.Marshal(publicTurnID)
+	if err != nil {
+		return raw
+	}
+	obj["turnId"] = encodedID
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return json.RawMessage(out)
+}
+
 func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
-	switch ev.Type {
-	case EventTurnStarted:
-		if ev.TurnID != "" && s.activeTurnID == "" {
-			s.activeTurnID = ev.TurnID
+
+	var flushed []flushedDelta
+	if ev.Type != EventSessionReady && ev.Type != EventSessionClosed {
+		if !s.turnActive || s.activeTurnID == "" {
+			s.mu.Unlock()
+			return
 		}
-	case EventTurnCompleted, EventTurnFailed:
-		if ev.TurnID == "" {
-			ev.TurnID = s.activeTurnID
+		if ev.TurnID != "" {
+			if s.activeRuntimeTurnID == "" {
+				s.activeRuntimeTurnID = ev.TurnID
+			} else if ev.TurnID != s.activeRuntimeTurnID && ev.TurnID != s.activeTurnID {
+				s.mu.Unlock()
+				return
+			}
 		}
-		s.turnActive = false
-		s.activeTurnID = ""
-		s.turnEndedInFlight = true
-	default:
-		if ev.TurnID == "" && s.activeTurnID != "" && ev.Type != EventSessionReady && ev.Type != EventSessionClosed {
-			ev.TurnID = s.activeTurnID
+		publicTurnID := s.activeTurnID
+		ev.TurnID = publicTurnID
+		ev.Payload = rewritePayloadTurnID(ev.Payload, publicTurnID)
+
+		switch ev.Type {
+		case EventMessageDelta, EventReasoningDelta:
+			streamKind := "message"
+			if ev.Type == EventReasoningDelta {
+				streamKind = "reasoning"
+			}
+			var p struct {
+				Delta string `json:"delta"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err == nil {
+				safe := s.streams.Delta(publicTurnID+"|"+streamKind, p.Delta)
+				if safe == "" {
+					s.mu.Unlock()
+					return
+				}
+				ev.Payload = mustMarshalPayload(struct {
+					Delta string `json:"delta"`
+				}{Delta: safe})
+			}
+
+		case EventTurnCompleted, EventTurnFailed:
+			if tail := s.streams.Flush(publicTurnID + "|reasoning"); tail != "" {
+				flushed = append(flushed, flushedDelta{kind: EventReasoningDelta, delta: tail})
+			}
+			if tail := s.streams.Flush(publicTurnID + "|message"); tail != "" {
+				flushed = append(flushed, flushedDelta{kind: EventMessageDelta, delta: tail})
+			}
+			s.turnActive = false
+			s.activeTurnID = ""
+			s.activeRuntimeTurnID = ""
+			s.turnCancelRequested = false
 		}
 	}
 	s.mu.Unlock()
 
+	for _, item := range flushed {
+		s.emitInternal(BridgeEvent{
+			Timestamp: s.manager.now().UTC(),
+			SessionID: s.id,
+			TurnID:    ev.TurnID,
+			Type:      item.kind,
+			Payload: mustMarshalPayload(struct {
+				Delta string `json:"delta"`
+			}{Delta: item.delta}),
+		})
+	}
 	s.emitInternal(ev)
 }
 
 func (s *managedSession) requestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
-	approvalID, err := randomPrefixedID("appr_", 8)
+	approvalID, err := GenerateSessionID("appr_", 8)
 	if err != nil {
 		return ApprovalDecision{Decision: ApprovalCancel}, fmt.Errorf("mint approval id: %w", err)
 	}
@@ -601,18 +865,39 @@ func (s *managedSession) requestApproval(ctx context.Context, req ApprovalReques
 		s.mu.Unlock()
 		return ApprovalDecision{Decision: ApprovalCancel}, ErrSessionClosed
 	}
-	turnID := req.TurnID
-	if turnID == "" {
-		turnID = s.activeTurnID
+	if !s.turnActive || s.turnCancelRequested || ctx.Err() != nil || s.authCtx.Err() != nil {
+		s.mu.Unlock()
+		return ApprovalDecision{Decision: ApprovalCancel}, ErrApprovalCanceled
 	}
+	if req.TurnID != "" {
+		if s.activeRuntimeTurnID == "" {
+			s.activeRuntimeTurnID = req.TurnID
+		} else if req.TurnID != s.activeRuntimeTurnID && req.TurnID != s.activeTurnID {
+			s.mu.Unlock()
+			return ApprovalDecision{Decision: ApprovalCancel}, ErrApprovalCanceled
+		}
+	}
+	turnID := s.activeTurnID
+	gen := s.turnGen
 	opts := make([]ApprovalOption, len(req.Options))
-	copy(opts, req.Options)
+	rawOptionIDs := make(map[string]string, len(req.Options))
+	for i, opt := range req.Options {
+		publicOptID := fmt.Sprintf("opt-%d", i+1)
+		opts[i] = ApprovalOption{
+			OptionID: publicOptID,
+			Name:     s.manager.redactor.scrubString(opt.Name),
+			Kind:     opt.Kind,
+		}
+		rawOptionIDs[publicOptID] = opt.OptionID
+	}
 
 	pending := &pendingApproval{
-		id:      approvalID,
-		turnID:  turnID,
-		options: opts,
-		resCh:   make(chan approvalOutcome, 1),
+		id:           approvalID,
+		turnID:       turnID,
+		gen:          gen,
+		options:      opts,
+		rawOptionIDs: rawOptionIDs,
+		resCh:        make(chan approvalOutcome, 1),
 	}
 	s.approvals[approvalID] = pending
 	s.mu.Unlock()
@@ -645,33 +930,43 @@ func (s *managedSession) requestApproval(ctx context.Context, req ApprovalReques
 	timer := time.NewTimer(s.manager.approvalTimeout)
 	defer timer.Stop()
 
+	timeoutDec := ApprovalDecision{Decision: ApprovalDecline}
+	if len(opts) > 0 {
+		timeoutDec = ApprovalDecision{Decision: ApprovalCancel}
+	}
+
 	select {
 	case out := <-pending.resCh:
-		return out.decision, out.err
+		return out.dec, out.err
 	case <-timer.C:
-		s.resolvePendingInternal(approvalID, ApprovalDecision{Decision: ApprovalDecline}, ErrApprovalTimeout)
-		out := <-pending.resCh
-		return out.decision, out.err
+		return s.resolvePendingInternal(pending, gen, timeoutDec, ErrApprovalTimeout)
 	case <-ctx.Done():
-		s.resolvePendingInternal(approvalID, ApprovalDecision{Decision: ApprovalCancel}, ctx.Err())
-		out := <-pending.resCh
-		return out.decision, out.err
+		return s.resolvePendingInternal(pending, gen, ApprovalDecision{Decision: ApprovalCancel}, ctx.Err())
+	case <-s.authCtx.Done():
+		return s.resolvePendingInternal(pending, gen, ApprovalDecision{Decision: ApprovalCancel}, ErrSessionClosed)
 	}
 }
 
-func (s *managedSession) resolvePendingInternal(approvalID string, dec ApprovalDecision, resolveErr error) {
+func (s *managedSession) resolvePendingInternal(pending *pendingApproval, gen uint64, dec ApprovalDecision, resolveErr error) (ApprovalDecision, error) {
 	s.mu.Lock()
-	pending, ok := s.approvals[approvalID]
-	if !ok {
+	cur, ok := s.approvals[pending.id]
+	if !ok || cur != pending || s.turnGen != gen || !s.turnActive {
 		s.mu.Unlock()
-		return
+		// Another resolver (ResolveApproval, CancelTurn, or closeSession) won the
+		// mutex first and already delivered the single winning outcome to resCh.
+		select {
+		case out := <-pending.resCh:
+			return out.dec, out.err
+		default:
+			return ApprovalDecision{Decision: ApprovalCancel}, ErrApprovalCanceled
+		}
 	}
-	delete(s.approvals, approvalID)
+	delete(s.approvals, pending.id)
 	turnID := pending.turnID
 	s.mu.Unlock()
 
-	s.emitApprovalResolved(approvalID, turnID, dec)
-	pending.resCh <- approvalOutcome{decision: dec, err: resolveErr}
+	s.emitApprovalResolved(pending.id, turnID, dec)
+	return dec, resolveErr
 }
 
 func (s *managedSession) emitApprovalResolved(approvalID, turnID string, dec ApprovalDecision) {
@@ -691,15 +986,6 @@ func (s *managedSession) emitApprovalResolved(approvalID, turnID string, dec App
 		Type:      EventApprovalResolved,
 		Payload:   payload,
 	})
-}
-
-func containsApprovalOption(options []ApprovalOption, optionID string) bool {
-	for _, opt := range options {
-		if opt.OptionID == optionID {
-			return true
-		}
-	}
-	return false
 }
 
 type sessionCallbacksAdapter struct {

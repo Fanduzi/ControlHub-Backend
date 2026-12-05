@@ -21,6 +21,7 @@ import (
 const (
 	maxJSONRPCLineBytes         = 4 << 20 // 4 MiB max NDJSON line size
 	maxStderrCaptureBytes       = 8 << 10 // 8 KiB bounded stderr tail
+	maxOutboundFrames           = 64      // bounded writer queue depth
 	defaultRPCInitTimeout       = 15 * time.Second
 	defaultShutdownGrace        = 2 * time.Second
 	maxConcurrentServerRequests = 16
@@ -30,6 +31,7 @@ var (
 	errLineTooLong           = errors.New("jsonrpc line exceeds maximum allowed size")
 	errInvalidJSONRPCVersion = errors.New("unsupported jsonrpc version")
 	errTransportClosed       = errors.New("stdio json-rpc transport closed")
+	errWriteQueueFull        = errors.New("stdio json-rpc outbound queue is full")
 )
 
 type rpcError struct {
@@ -70,6 +72,7 @@ type stdioRPCConfig struct {
 	Redactor       secretRedactor
 	ShutdownGrace  time.Duration
 	MaxLineBytes   int
+	AllowOmitted   bool // Codex omits "jsonrpc"; ACP requires strict "2.0".
 	OnNotification rpcNotificationHandler
 	OnRequest      rpcRequestHandler
 	OnExit         func(err error)
@@ -77,38 +80,44 @@ type stdioRPCConfig struct {
 
 // stdioRPCClient manages a single direct child subprocess speaking NDJSON
 // JSON-RPC 2.0 over stdin/stdout, with bounded redacted stderr capture and
-// Unix process-group termination.
+// Unix process-group termination that never signals a reaped PGID.
 type stdioRPCClient struct {
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
 	redactor      secretRedactor
 	shutdownGrace time.Duration
 	maxLineBytes  int
+	allowOmitted  bool
 	stderrBuf     *redactedTailBuffer
 
 	onNotification rpcNotificationHandler
 	onRequest      rpcRequestHandler
 	onExit         func(err error)
 
-	writeMu     sync.Mutex
-	stdinClosed bool
+	outCh    chan []byte
+	writeErr error
 
 	nextID atomic.Int64
 
-	mu      sync.Mutex
-	closing bool
-	closed  bool
-	exitErr error
-	pending map[string]chan rpcCallResult
-
+	mu           sync.Mutex
+	closing      bool
+	closed       bool
+	exitErr      error
+	pending      map[string]chan rpcCallResult
+	procMu       sync.Mutex
+	reaped       bool
 	clientCtx    context.Context
 	clientCancel context.CancelFunc
 	reqSem       chan struct{}
 	reqWG        sync.WaitGroup
 
-	waitDone  chan struct{} // closed once cmd.Wait() finishes
-	done      chan struct{} // closed once readLoop, stderr, and waitDone finish
-	closeOnce sync.Once
+	closingCh     chan struct{}
+	closingChOnce sync.Once
+	writerDone    chan struct{}
+	waitDone      chan struct{} // closed once cmd.Wait() finishes
+	done          chan struct{} // closed once readLoop, stderr, writer, and waitDone finish
+	closeOnce     sync.Once
+	writerWG      sync.WaitGroup
 }
 
 func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
@@ -124,50 +133,65 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		grace = defaultShutdownGrace
 	}
 
+	// Explicit pipes: the parent closes its child-side ends right after Start so
+	// cmd.Wait can run immediately instead of waiting for inherited pipe EOF.
+	stdinRead, stdinWrite, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("open child stdin pipe: %w", err)
+	}
+	stdoutRead, stdoutWrite, err := os.Pipe()
+	if err != nil {
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
+		return nil, fmt.Errorf("open child stdout pipe: %w", err)
+	}
+	stderrRead, stderrWrite, err := os.Pipe()
+	if err != nil {
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
+		_ = stdoutRead.Close()
+		_ = stdoutWrite.Close()
+		return nil, fmt.Errorf("open child stderr pipe: %w", err)
+	}
+
 	// Launch directly without any shell invocation.
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	cmd.Dir = cfg.Dir
 	cmd.Env = cfg.Env
+	cmd.Stdin = stdinRead
+	cmd.Stdout = stdoutWrite
+	cmd.Stderr = stderrWrite
 	configureChildProcessGroup(cmd)
 
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("open child stdin pipe: %w", err)
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		return nil, fmt.Errorf("open child stdout pipe: %w", err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		return nil, fmt.Errorf("open child stderr pipe: %w", err)
-	}
-
 	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		_ = stderrPipe.Close()
+		for _, f := range []*os.File{stdinRead, stdinWrite, stdoutRead, stdoutWrite, stderrRead, stderrWrite} {
+			_ = f.Close()
+		}
 		return nil, fmt.Errorf("start subprocess: %s", cfg.Redactor.scrubString(err.Error()))
 	}
+	_ = stdinRead.Close()
+	_ = stdoutWrite.Close()
+	_ = stderrWrite.Close()
 
 	clientCtx, clientCancel := context.WithCancel(context.Background())
 	c := &stdioRPCClient{
 		cmd:            cmd,
-		stdin:          stdinPipe,
+		stdin:          stdinWrite,
 		redactor:       cfg.Redactor,
 		shutdownGrace:  grace,
 		maxLineBytes:   maxLine,
+		allowOmitted:   cfg.AllowOmitted,
 		stderrBuf:      newRedactedTailBuffer(maxStderrCaptureBytes, cfg.Redactor),
 		onNotification: cfg.OnNotification,
 		onRequest:      cfg.OnRequest,
 		onExit:         cfg.OnExit,
+		outCh:          make(chan []byte, maxOutboundFrames),
 		pending:        make(map[string]chan rpcCallResult),
 		clientCtx:      clientCtx,
 		clientCancel:   clientCancel,
 		reqSem:         make(chan struct{}, maxConcurrentServerRequests),
+		closingCh:      make(chan struct{}),
+		writerDone:     make(chan struct{}),
 		waitDone:       make(chan struct{}),
 		done:           make(chan struct{}),
 	}
@@ -175,40 +199,65 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
-		_, _ = io.Copy(c.stderrBuf, stderrPipe)
+		defer func() { _ = stderrRead.Close() }()
+		_, _ = io.Copy(c.stderrBuf, stderrRead)
 	}()
 
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
-		c.readLoop(stdoutPipe)
+		defer func() { _ = stdoutRead.Close() }()
+		c.readLoop(stdoutRead)
 	}()
 
+	c.writerWG.Add(1)
+	go c.writeLoop()
+
 	go func() {
-		// Wait until stdout and stderr pipes reach EOF before calling cmd.Wait,
-		// as required by os/exec.Cmd.StdoutPipe / StderrPipe documentation.
-		<-readDone
-		<-stderrDone
 		waitErr := cmd.Wait()
+		c.procMu.Lock()
+		c.reaped = true
+		c.procMu.Unlock()
 		close(c.waitDone)
 
 		c.clientCancel()
-		c.reqWG.Wait()
+
+		// Allow stdout and stderr pipes to finish draining any buffered bytes.
+		// If an unrelated descendant still holds a pipe open, close the parent
+		// read ends after a brief grace window so goroutines never leak.
+		drainWait := func(ch <-chan struct{}, closer io.Closer) {
+			select {
+			case <-ch:
+				return
+			case <-time.After(500 * time.Millisecond):
+				_ = closer.Close()
+				<-ch
+			}
+		}
+		drainWait(readDone, stdoutRead)
+		drainWait(stderrDone, stderrRead)
 
 		finalErr := c.buildExitError(waitErr)
 
 		c.mu.Lock()
 		c.closed = true
-		c.exitErr = finalErr
+		if c.exitErr == nil {
+			c.exitErr = finalErr
+		} else {
+			finalErr = c.exitErr
+		}
 		wasClosing := c.closing
 		pending := c.pending
 		c.pending = make(map[string]chan rpcCallResult)
 		c.mu.Unlock()
 
-		for _, ch := range pending {
-			ch <- rpcCallResult{err: finalErr}
-		}
+		// Unblock any stalled writer immediately and join all worker goroutines.
+		c.signalClosing()
+		_ = stdinWrite.Close()
+		c.reqWG.Wait()
+		c.writerWG.Wait()
 
+		failPending(pending, finalErr)
 		close(c.done)
 
 		if !wasClosing && c.onExit != nil {
@@ -219,26 +268,38 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 	return c, nil
 }
 
-func (c *stdioRPCClient) buildExitError(waitErr error) error {
-	stderrTail := strings.TrimSpace(c.stderrBuf.String())
-	if waitErr == nil {
-		if stderrTail != "" {
-			return fmt.Errorf("%w (stderr: %s)", errTransportClosed, stderrTail)
+func (c *stdioRPCClient) signalClosing() {
+	c.closingChOnce.Do(func() {
+		close(c.closingCh)
+	})
+}
+
+func failPending(pending map[string]chan rpcCallResult, err error) {
+	for _, ch := range pending {
+		select {
+		case ch <- rpcCallResult{err: err}:
+		default:
+			// A response was already delivered; never block shutdown on it.
 		}
+	}
+}
+
+func (c *stdioRPCClient) buildExitError(waitErr error) error {
+	// Never embed raw child stderr in errors returned toward HTTP/SSE callers;
+	// redacted stderr remains accessible locally via c.Stderr().
+	if waitErr == nil {
 		return errTransportClosed
 	}
-	msg := c.redactor.scrubString(waitErr.Error())
-	if stderrTail != "" {
-		return fmt.Errorf("agent subprocess exited (%s): %s", msg, stderrTail)
-	}
-	return fmt.Errorf("agent subprocess exited: %s", msg)
+	return fmt.Errorf("%w: agent subprocess exited unexpectedly", errTransportClosed)
 }
 
 func (c *stdioRPCClient) Stderr() string {
 	return c.stderrBuf.String()
 }
 
-func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, out any) error {
+// startCall registers a pending call and enqueues its frame synchronously,
+// returning the response channel so callers can return before the reply arrives.
+func (c *stdioRPCClient) startCall(ctx context.Context, method string, params any) (string, <-chan rpcCallResult, error) {
 	id := c.nextID.Add(1)
 	key := "n:" + strconv.FormatInt(id, 10)
 	resCh := make(chan rpcCallResult, 1)
@@ -250,7 +311,7 @@ func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, ou
 			err = errTransportClosed
 		}
 		c.mu.Unlock()
-		return err
+		return "", nil, err
 	}
 	c.pending[key] = resCh
 	c.mu.Unlock()
@@ -267,15 +328,22 @@ func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, ou
 		Params:  params,
 	}
 
-	if err := c.writeJSON(msg); err != nil {
+	if err := c.writeJSON(ctx, msg); err != nil {
 		c.mu.Lock()
 		delete(c.pending, key)
 		c.mu.Unlock()
+		return "", nil, err
+	}
+	return key, resCh, nil
+}
+
+func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, out any) error {
+	key, resCh, err := c.startCall(ctx, method, params)
+	if err != nil {
 		return err
 	}
 
-	select {
-	case res := <-resCh:
+	decodeResult := func(res rpcCallResult) error {
 		if res.err != nil {
 			return res.err
 		}
@@ -285,12 +353,23 @@ func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, ou
 			}
 		}
 		return nil
+	}
+
+	select {
+	case res := <-resCh:
+		return decodeResult(res)
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.pending, key)
 		c.mu.Unlock()
 		return ctx.Err()
 	case <-c.done:
+		// Drain any response that arrived right before transport shutdown.
+		select {
+		case res := <-resCh:
+			return decodeResult(res)
+		default:
+		}
 		c.mu.Lock()
 		err := c.exitErr
 		delete(c.pending, key)
@@ -312,7 +391,7 @@ func (c *stdioRPCClient) Notify(method string, params any) error {
 		Method:  method,
 		Params:  params,
 	}
-	return c.writeJSON(msg)
+	return c.writeJSON(c.clientCtx, msg)
 }
 
 func (c *stdioRPCClient) replyResult(rawID json.RawMessage, result any) error {
@@ -328,7 +407,7 @@ func (c *stdioRPCClient) replyResult(rawID json.RawMessage, result any) error {
 		ID:      rawID,
 		Result:  result,
 	}
-	return c.writeJSON(msg)
+	return c.writeJSON(c.clientCtx, msg)
 }
 
 func (c *stdioRPCClient) replyError(rawID json.RawMessage, code int, message string) error {
@@ -344,25 +423,112 @@ func (c *stdioRPCClient) replyError(rawID json.RawMessage, code int, message str
 			Message: c.redactor.scrubString(message),
 		},
 	}
-	return c.writeJSON(msg)
+	return c.writeJSON(c.clientCtx, msg)
 }
 
-func (c *stdioRPCClient) writeJSON(v any) error {
+// replyErrorNonBlocking enqueues a JSON-RPC error frame without ever blocking
+// the stdout reader loop when the child's stdin pipe is backpressured.
+func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, message string) {
+	msg := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   rpcError        `json:"error"`
+	}{
+		JSONRPC: "2.0",
+		ID:      rawID,
+		Error: rpcError{
+			Code:    code,
+			Message: c.redactor.scrubString(message),
+		},
+	}
+	encoded, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	frame := append(encoded, '\n')
+
+	c.mu.Lock()
+	closed := c.closed || c.closing
+	c.mu.Unlock()
+	if closed {
+		return
+	}
+	select {
+	case c.outCh <- frame:
+	default:
+	}
+}
+
+// writeJSON enqueues one frame for the dedicated writer goroutine. A stalled
+// child pipe can only block that goroutine, never Call/Notify/Close callers.
+func (c *stdioRPCClient) writeJSON(ctx context.Context, v any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	encoded, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal json-rpc message: %w", err)
 	}
-	encoded = append(encoded, '\n')
+	frame := append(encoded, '\n')
 
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.stdinClosed {
+	c.mu.Lock()
+	if c.closed || c.closing {
+		c.mu.Unlock()
 		return errTransportClosed
 	}
-	if _, err := c.stdin.Write(encoded); err != nil {
-		return fmt.Errorf("write json-rpc message: %w", err)
+	c.mu.Unlock()
+
+	select {
+	case c.outCh <- frame:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closingCh:
+		return errTransportClosed
+	case <-c.writerDone:
+		c.mu.Lock()
+		wErr := c.writeErr
+		c.mu.Unlock()
+		if wErr != nil {
+			return wErr
+		}
+		return errTransportClosed
+	case <-c.done:
+		return errTransportClosed
 	}
-	return nil
+}
+
+func (c *stdioRPCClient) writeLoop() {
+	defer close(c.writerDone)
+	defer c.writerWG.Done()
+	for {
+		select {
+		case <-c.closingCh:
+			return
+		case <-c.done:
+			return
+		case frame := <-c.outCh:
+			select {
+			case <-c.closingCh:
+				return
+			default:
+			}
+			if _, err := c.stdin.Write(frame); err != nil {
+				wErr := fmt.Errorf("write json-rpc message: %w", err)
+				c.mu.Lock()
+				if c.writeErr == nil {
+					c.writeErr = wErr
+				}
+				closing := c.closing
+				c.mu.Unlock()
+				_ = c.stdin.Close()
+				if !closing {
+					c.failTransport(wErr)
+				}
+				return
+			}
+		}
+	}
 }
 
 func (c *stdioRPCClient) Close(ctx context.Context) error {
@@ -374,18 +540,12 @@ func (c *stdioRPCClient) Close(ctx context.Context) error {
 		c.closing = true
 		c.mu.Unlock()
 
+		c.signalClosing()
 		c.clientCancel()
+		// Closing stdin first unblocks any in-flight write with ErrClosed/EPIPE.
+		_ = c.stdin.Close()
 
-		// Hint clean shutdown by closing stdin first.
-		c.writeMu.Lock()
-		if !c.stdinClosed {
-			c.stdinClosed = true
-			_ = c.stdin.Close()
-		}
-		c.writeMu.Unlock()
-
-		// Terminate the entire process group (SIGTERM -> grace -> SIGKILL).
-		terminateChildProcessGroup(ctx, c.cmd, c.waitDone, c.shutdownGrace)
+		c.terminate(ctx)
 
 		// Wait briefly for cleanup goroutine to finish draining and failing pending RPCs.
 		timer := time.NewTimer(2 * time.Second)
@@ -398,28 +558,82 @@ func (c *stdioRPCClient) Close(ctx context.Context) error {
 	return nil
 }
 
+// terminate sends SIGTERM then SIGKILL to the child process group while the
+// leader is unreaped, and never signals -pgid after cmd.Wait returns.
+func (c *stdioRPCClient) terminate(ctx context.Context) {
+	signalGroup(c, false)
+	grace := c.shutdownGrace
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-c.waitDone:
+		return
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	signalGroup(c, true)
+	killWait := time.NewTimer(2 * time.Second)
+	defer killWait.Stop()
+	select {
+	case <-c.waitDone:
+	case <-killWait.C:
+	}
+}
+
+func signalGroup(c *stdioRPCClient, force bool) {
+	c.procMu.Lock()
+	defer c.procMu.Unlock()
+	if c.reaped {
+		return
+	}
+	_ = signalChildProcessGroup(c.cmd, force)
+}
+
 func (c *stdioRPCClient) readLoop(stdout io.Reader) {
 	br := bufio.NewReaderSize(stdout, 64*1024)
 	for {
 		line, err := readBoundedLine(br, c.maxLineBytes)
 		if errors.Is(err, errLineTooLong) {
-			// Oversized frame already drained to newline; continue reading safely.
-			continue
+			c.failTransport(errLineTooLong)
+			return
 		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			c.handleLine(line)
 		}
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				c.failTransport(fmt.Errorf("read json-rpc stream: %w", err))
+				return
+			}
 			return
 		}
 	}
 }
 
+// failTransport deterministically fails every pending call after a framing or
+// transport error so callers never hang until their own context deadline.
+func (c *stdioRPCClient) failTransport(err error) {
+	c.mu.Lock()
+	c.closed = true
+	pending := c.pending
+	c.pending = make(map[string]chan rpcCallResult)
+	if c.exitErr == nil {
+		c.exitErr = err
+	}
+	c.mu.Unlock()
+	c.signalClosing()
+	c.clientCancel()
+	failPending(pending, err)
+	_ = c.stdin.Close()
+}
+
 func (c *stdioRPCClient) handleLine(line []byte) {
-	msg, err := parseRPCMessage(line)
+	msg, err := parseRPCMessage(line, c.allowOmitted)
 	if err != nil {
 		if errors.Is(err, errInvalidJSONRPCVersion) && msg != nil && hasRPCID(msg.ID) && msg.Method != "" {
-			_ = c.replyError(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version")
+			if _, idErr := canonicalRPCID(msg.ID); idErr == nil {
+				c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version")
+			}
 		}
 		return
 	}
@@ -438,11 +652,19 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 		select {
 		case c.reqSem <- struct{}{}:
 		default:
-			_ = c.replyError(rawID, -32000, "bridge busy handling concurrent server requests")
+			c.replyErrorNonBlocking(rawID, -32000, "bridge busy handling concurrent server requests")
 			return
 		}
 
+		c.mu.Lock()
+		if c.closed || c.closing {
+			c.mu.Unlock()
+			<-c.reqSem
+			return
+		}
 		c.reqWG.Add(1)
+		c.mu.Unlock()
+
 		go func() {
 			defer c.reqWG.Done()
 			defer func() { <-c.reqSem }()
@@ -472,6 +694,10 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 		if keyErr != nil {
 			return
 		}
+		hasResult := len(bytes.TrimSpace(msg.Result)) > 0
+		if (!hasResult && msg.Error == nil) || (hasResult && msg.Error != nil) {
+			return
+		}
 		c.mu.Lock()
 		ch, ok := c.pending[key]
 		if ok {
@@ -494,10 +720,11 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 	}
 }
 
-// parseRPCMessage parses a single NDJSON JSON-RPC message.
-// Incoming messages from Codex app-server may omit "jsonrpc"; both "2.0" and
-// omitted ("") are accepted while any other version (such as "1.0") is rejected.
-func parseRPCMessage(line []byte) (*rpcWireMessage, error) {
+// parseRPCMessage parses a single NDJSON JSON-RPC message. When allowOmitted is
+// true (Codex app-server), a missing "jsonrpc" member is accepted; ACP frames
+// must carry exactly "2.0". Any present "id" member must be a non-null string
+// or number (rejecting id: null requests/responses).
+func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, errors.New("json-rpc frame must be a JSON object")
@@ -506,8 +733,16 @@ func parseRPCMessage(line []byte) (*rpcWireMessage, error) {
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		return nil, err
 	}
-	if msg.JSONRPC != "" && msg.JSONRPC != "2.0" {
+	switch {
+	case msg.JSONRPC == "2.0":
+	case msg.JSONRPC == "" && allowOmitted:
+	default:
 		return &msg, fmt.Errorf("%w: %q", errInvalidJSONRPCVersion, msg.JSONRPC)
+	}
+	if len(bytes.TrimSpace(msg.ID)) > 0 {
+		if _, err := canonicalRPCID(msg.ID); err != nil {
+			return nil, err
+		}
 	}
 	return &msg, nil
 }
@@ -528,6 +763,9 @@ func canonicalRPCID(raw json.RawMessage) (string, error) {
 			return "", err
 		}
 		return "s:" + s, nil
+	}
+	if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
+		return "", errors.New("rpc id must be a string or number")
 	}
 	var n json.Number
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
@@ -568,14 +806,8 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 			buf = append(buf, frag...)
 			continue
 		}
-		// EOF or other I/O error.
-		if len(frag) > 0 {
-			if len(buf)+len(frag) > maxBytes {
-				return nil, errLineTooLong
-			}
-			buf = append(buf, frag...)
-		}
-		return bytes.TrimRight(buf, "\r\n"), err
+		// EOF or other I/O error on an unterminated line: drop the partial frame.
+		return nil, err
 	}
 }
 
@@ -627,16 +859,28 @@ func (b *redactedTailBuffer) String() string {
 }
 
 // buildChildEnv returns an environment slice copied from baseEnv with any
-// pre-existing CONTROLHUB_MCP_URL / CONTROLHUB_PERSONAL_TOKEN stripped.
-// When includeMCPEnv is true and mcpCfg.Configured(), those two variables are
-// appended strictly via cmd.Env (never argv).
+// pre-existing CONTROLHUB_MCP_* variables stripped. When includeMCPEnv is true
+// and mcpCfg.Configured(), the MCP variables (including the action-scoped tool
+// allowlist) are appended strictly via cmd.Env, never argv.
 func buildChildEnv(baseEnv []string, mcpCfg MCPConfig, includeMCPEnv bool, extraEnv []string) []string {
-	out := make([]string, 0, len(baseEnv)+len(extraEnv)+2)
+	mcpVars := []string{
+		"CONTROLHUB_MCP_URL",
+		"CONTROLHUB_PERSONAL_TOKEN",
+		"CONTROLHUB_MCP_ALLOWED_TOOLS",
+		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK",
+	}
+	out := make([]string, 0, len(baseEnv)+len(extraEnv)+4)
 	for _, entry := range baseEnv {
-		if strings.HasPrefix(entry, "CONTROLHUB_MCP_URL=") || strings.HasPrefix(entry, "CONTROLHUB_PERSONAL_TOKEN=") {
-			continue
+		drop := false
+		for _, name := range mcpVars {
+			if strings.HasPrefix(entry, name+"=") {
+				drop = true
+				break
+			}
 		}
-		out = append(out, entry)
+		if !drop {
+			out = append(out, entry)
+		}
 	}
 	out = append(out, extraEnv...)
 	if includeMCPEnv && mcpCfg.Configured() {
@@ -644,6 +888,12 @@ func buildChildEnv(baseEnv []string, mcpCfg MCPConfig, includeMCPEnv bool, extra
 			"CONTROLHUB_MCP_URL="+mcpCfg.URL,
 			"CONTROLHUB_PERSONAL_TOKEN="+mcpCfg.PersonalToken,
 		)
+		if len(mcpCfg.AllowedTools) > 0 {
+			out = append(out, "CONTROLHUB_MCP_ALLOWED_TOOLS="+strings.Join(mcpCfg.AllowedTools, ","))
+		}
+		if mcpCfg.AllowInsecureLoopback {
+			out = append(out, "CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1")
+		}
 	}
 	return out
 }

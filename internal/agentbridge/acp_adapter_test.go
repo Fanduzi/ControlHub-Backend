@@ -31,18 +31,27 @@ func TestACPAdapterAvailabilityAndDisplayName(t *testing.T) {
 		t.Fatalf("expected ErrAdapterUnavailable, got %v", err)
 	}
 
-	// 2. Configured with executable path
+	// 2. Configured with executable path WITHOUT AllowUnsandboxed -> unavailable fail-closed.
 	tmp := t.TempDir()
 	fakeBin := filepath.Join(tmp, "opencode")
 	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rtOK := NewACPRuntime(ACPRuntimeConfig{Command: fakeBin, Args: []string{"acp"}})
-	if rtOK.DisplayName() != "ACP agent (opencode)" {
-		t.Fatalf("displayName = %q, want %q", rtOK.DisplayName(), "ACP agent (opencode)")
+	rtNoOptIn := NewACPRuntime(ACPRuntimeConfig{Command: fakeBin, Args: []string{"acp"}})
+	if rtNoOptIn.DisplayName() != "ACP agent (opencode)" {
+		t.Fatalf("displayName = %q, want %q", rtNoOptIn.DisplayName(), "ACP agent (opencode)")
 	}
+	if avail, reason := rtNoOptIn.Available(); avail || !strings.Contains(reason, "--acp-allow-unsandboxed") {
+		t.Fatalf("expected unavailable requiring --acp-allow-unsandboxed, got (%v, %q)", avail, reason)
+	}
+	if _, err := rtNoOptIn.StartSession(context.Background(), SessionStartRequest{}, nil); !errors.Is(err, ErrAdapterUnavailable) {
+		t.Fatalf("expected ErrAdapterUnavailable without AllowUnsandboxed, got %v", err)
+	}
+
+	// 2b. Configured with AllowUnsandboxed: true -> available.
+	rtOK := NewACPRuntime(ACPRuntimeConfig{Command: fakeBin, Args: []string{"acp"}, AllowUnsandboxed: true})
 	if avail, reason := rtOK.Available(); !avail || reason != "" {
-		t.Fatalf("expected available=true, got (%v, %q)", avail, reason)
+		t.Fatalf("expected available=true with AllowUnsandboxed, got (%v, %q)", avail, reason)
 	}
 
 	// 3. Configured with missing binary
@@ -55,9 +64,10 @@ func TestACPAdapterAvailabilityAndDisplayName(t *testing.T) {
 func TestACPAdapterRejectsUnsupportedProtocolVersion(t *testing.T) {
 	wsDir := t.TempDir()
 	rt := NewACPRuntime(ACPRuntimeConfig{
-		Command:  os.Args[0],
-		Args:     []string{"-test.run=^TestACPHelperProcess$", "--"},
-		ExtraEnv: []string{"GO_WANT_ACP_HELPER=1", "ACP_PROTOCOL_VERSION=99"},
+		Command:          os.Args[0],
+		Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+		ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_PROTOCOL_VERSION=99"},
+		AllowUnsandboxed: true,
 	})
 	_, err := rt.StartSession(context.Background(), SessionStartRequest{
 		SessionID:    "sess_acp_badver",
@@ -98,9 +108,10 @@ func TestACPAdapterFullProtocolStreamingPermissionsAndCancel(t *testing.T) {
 	}
 
 	rt := NewACPRuntime(ACPRuntimeConfig{
-		Command:  os.Args[0],
-		Args:     []string{"-test.run=^TestACPHelperProcess$", "--"},
-		ExtraEnv: []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=1", "ACP_EXPECT_TOKEN=" + token},
+		Command:          os.Args[0],
+		Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+		ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=1", "ACP_EXPECT_TOKEN=" + token},
+		AllowUnsandboxed: true,
 	})
 	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
 		SessionID:             "sess_acp_proto",
@@ -200,14 +211,27 @@ doneStream:
 			}
 		}
 	}
-	if msgBuf.String() != "Root cause identified." || thoughtBuf.String() != "Checking dependency latency." {
+	if msgBuf.String() != "Root cause identified." || !strings.Contains(thoughtBuf.String(), "Checking dependency latency.") || !strings.Contains(thoughtBuf.String(), "Plan: Inspect metrics; Verify locks") {
 		t.Fatalf("unexpected text/thought: msg=%q thought=%q", msgBuf.String(), thoughtBuf.String())
 	}
 	if !sawToolStart || !sawToolProg || !sawToolDoneOK || !sawToolDoneFail {
 		t.Fatalf("missing tool updates: start=%v prog=%v ok=%v fail=%v", sawToolStart, sawToolProg, sawToolDoneOK, sawToolDoneFail)
 	}
+	// Verify initial terminal tool_call emitted tool.started followed by tool.completed preserving programmatic name!
+	var sawInstantStart, sawInstantDone bool
+	for _, ev := range turnEvents {
+		if ev.Type == EventToolStarted && strings.Contains(string(ev.Payload), `"toolCallId":"tc_instant"`) && strings.Contains(string(ev.Payload), `"name":"list_targets"`) {
+			sawInstantStart = true
+		}
+		if ev.Type == EventToolCompleted && strings.Contains(string(ev.Payload), `"toolCallId":"tc_instant"`) && strings.Contains(string(ev.Payload), `"name":"list_targets"`) && strings.Contains(string(ev.Payload), `"status":"completed"`) {
+			sawInstantDone = true
+		}
+	}
+	if !sawInstantStart || !sawInstantDone {
+		t.Fatalf("expected initial terminal tool_call to emit tool.started + tool.completed preserving programmatic name; events=%+v", turnEvents)
+	}
 
-	// --- Scenario 2: session/request_permission option validation & unknown method -32601 ---
+	// --- Scenario 2: session/request_permission opaque option IDs, sessionId mismatch auto-cancel, & unknown method -32601 ---
 	permStep := 0
 	apprMu.Lock()
 	apprHandler = func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
@@ -215,19 +239,26 @@ doneStream:
 		if req.Kind != ApprovalKindPermission || len(req.Options) != 4 {
 			t.Errorf("unexpected permission request #%d: %+v", permStep, req)
 		}
+		// Verify raw ACP option IDs NEVER reach ApprovalRequest; only opaque opt-1..opt-4!
+		for i, opt := range req.Options {
+			wantID := fmt.Sprintf("opt-%d", i+1)
+			if opt.OptionID != wantID {
+				t.Errorf("perm #%d option[%d].OptionID = %q, want opaque %q", permStep, i, opt.OptionID, wantID)
+			}
+		}
 		switch permStep {
 		case 1:
-			// Explicit allow_once
-			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt_allow_once"}, nil
+			// Explicit allow_once (opt-2 maps to raw opt_allow_once)
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-2"}, nil
 		case 2:
 			// Empty optionId -> must fall back to first allow_once (never allow_always!)
 			return ApprovalDecision{Decision: ApprovalApprove}, nil
 		case 3:
-			// Mismatched optionId (approve with reject_once) -> MUST fail closed to cancelled!
-			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt_reject_once"}, nil
+			// Mismatched optionId (approve with reject_once opt-3) -> MUST fail closed to cancelled!
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-3"}, nil
 		case 4:
-			// Explicit reject_always
-			return ApprovalDecision{Decision: ApprovalDecline, OptionID: "opt_reject_always"}, nil
+			// Explicit reject_always (opt-4 maps to raw opt_reject_always)
+			return ApprovalDecision{Decision: ApprovalDecline, OptionID: "opt-4"}, nil
 		case 5:
 			// Empty decline optionId -> falls back to first reject_once
 			return ApprovalDecision{Decision: ApprovalDecline}, nil
@@ -282,11 +313,21 @@ doneStream:
 		t.Fatalf("ACP cancel stopReason = %q, want cancelled", cancelPayload.StopReason)
 	}
 
+	// --- Scenario 3b: Missing stopReason on ACP PromptResponse MUST emit turn.failed ---
+	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "missing-stop-reason"}); err != nil {
+		t.Fatalf("StartTurn(missing-stop-reason): %v", err)
+	}
+	failEv := waitEvent(EventTurnFailed)
+	if !strings.Contains(string(failEv.Payload), "stopReason") {
+		t.Fatalf("expected missing stopReason turn.failed, got %s", string(failEv.Payload))
+	}
+
 	// --- Scenario 4: Without MCP configured, session/new still sends mcpServers: [] ---
 	rtNoMCP := NewACPRuntime(ACPRuntimeConfig{
-		Command:  os.Args[0],
-		Args:     []string{"-test.run=^TestACPHelperProcess$", "--"},
-		ExtraEnv: []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+		Command:          os.Args[0],
+		Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+		ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+		AllowUnsandboxed: true,
 	})
 	handleNoMCP, err := rtNoMCP.StartSession(context.Background(), SessionStartRequest{
 		SessionID:    "sess_acp_nomcp",
@@ -311,9 +352,10 @@ func TestACPAdapterEndToEndHTTPAndSSE(t *testing.T) {
 	wsDir := t.TempDir()
 
 	acpRT := NewACPRuntime(ACPRuntimeConfig{
-		Command:  os.Args[0],
-		Args:     []string{"-test.run=^TestACPHelperProcess$", "--"},
-		ExtraEnv: []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=1", "ACP_EXPECT_TOKEN=" + tokenSecret},
+		Command:          os.Args[0],
+		Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+		ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=1", "ACP_EXPECT_TOKEN=" + tokenSecret, "ACP_EXPECT_ALLOWED_TOOLS=" + strings.Join(MCPToolsForAction(ActionTopologyQA), ",")},
+		AllowUnsandboxed: true,
 	})
 
 	srv, err := NewServer(Config{
@@ -399,6 +441,9 @@ func TestACPAdapterEndToEndHTTPAndSSE(t *testing.T) {
 			t.Fatalf("ACP SSE frame leaked secret: %s", f.Data)
 		}
 		if f.Event == string(EventApprovalRequested) {
+			if strings.Contains(f.Data, "opt_allow_once") || strings.Contains(f.Data, "opt_reject_once") {
+				t.Fatalf("raw ACP optionId leaked into SSE approval.requested: %s", f.Data)
+			}
 			var env struct {
 				Payload struct {
 					ApprovalID string           `json:"approvalId"`
@@ -410,7 +455,7 @@ func TestACPAdapterEndToEndHTTPAndSSE(t *testing.T) {
 				t.Fatal(err)
 			}
 			approvalID = env.Payload.ApprovalID
-			if env.Payload.Kind != "permission" || len(env.Payload.Options) != 2 {
+			if env.Payload.Kind != "permission" || len(env.Payload.Options) != 2 || env.Payload.Options[0].OptionID != "opt-1" || env.Payload.Options[1].OptionID != "opt-2" {
 				t.Fatalf("unexpected ACP approval.requested payload: %s", f.Data)
 			}
 		}
@@ -419,32 +464,120 @@ func TestACPAdapterEndToEndHTTPAndSSE(t *testing.T) {
 		t.Fatalf("did not receive ACP approval.requested: %+v", preFrames)
 	}
 
-	// 5. Resolve approval via HTTP with opt_allow_once
+	// 5. Resolve approval via HTTP with opaque public optionId "opt-1" (mapped internally to raw opt_allow_once).
 	apprResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/approvals/"+approvalID, origin, pairData.SessionToken, map[string]string{
 		"decision": "approve",
-		"optionId": "opt_allow_once",
+		"optionId": "opt-1",
 	})
 	apprResp.Body.Close()
 	if apprResp.StatusCode != http.StatusOK {
 		t.Fatalf("resolve ACP approval status=%d, want 200", apprResp.StatusCode)
 	}
 
-	// Expect approval.resolved, tool.completed, message.delta, turn.completed
-	postFrames, _ := readSSEFrames(t, sseResp.Body, 4)
-	var sawDelta, sawCompleted bool
+	// Expect approval.resolved, tool.completed, message.delta(s), and turn.completed.
+	postFrames := readSSEFramesUntilEvent(t, sseResp.Body, string(EventTurnCompleted))
+	var msgText strings.Builder
+	var sawCompleted bool
 	for _, f := range postFrames {
 		if strings.Contains(f.Data, tokenSecret) {
 			t.Fatalf("ACP SSE frame leaked secret: %s", f.Data)
 		}
-		if f.Event == string(EventMessageDelta) && strings.Contains(f.Data, "opt_allow_once") {
-			sawDelta = true
+		if f.Event == string(EventMessageDelta) {
+			var env struct {
+				Payload struct {
+					Delta string `json:"delta"`
+				} `json:"payload"`
+			}
+			_ = json.Unmarshal([]byte(f.Data), &env)
+			msgText.WriteString(env.Payload.Delta)
 		}
 		if f.Event == string(EventTurnCompleted) {
 			sawCompleted = true
 		}
 	}
-	if !sawDelta || !sawCompleted {
-		t.Fatalf("missing expected post-permission ACP frames: %+v", postFrames)
+	if !strings.Contains(msgText.String(), "opt_allow_once") || !sawCompleted {
+		t.Fatalf("missing expected post-permission ACP frames (msg=%q): %+v", msgText.String(), postFrames)
+	}
+
+	// 5b. Single effective approval outcome: decline when ACP offers ONLY reject_always
+	// MUST NEVER silently escalate to reject_always; HTTP 200, SSE approval.resolved,
+	// and ACP wire reply MUST all agree on cancel!
+	turnResp2 := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/turns", origin, pairData.SessionToken, map[string]any{
+		"prompt": "e2e-reject-always-only",
+	})
+	turnResp2.Body.Close()
+	if turnResp2.StatusCode != http.StatusAccepted {
+		t.Fatalf("start reject-always-only turn status=%d, want 202", turnResp2.StatusCode)
+	}
+	raFrames, _ := readSSEFrames(t, sseResp.Body, 2) // turn.started, approval.requested
+	var raApprID string
+	for _, f := range raFrames {
+		if f.Event == string(EventApprovalRequested) {
+			var env struct {
+				Payload struct {
+					ApprovalID string `json:"approvalId"`
+				} `json:"payload"`
+			}
+			_ = json.Unmarshal([]byte(f.Data), &env)
+			raApprID = env.Payload.ApprovalID
+		}
+	}
+	if raApprID == "" {
+		t.Fatalf("missing approval.requested for reject-always-only: %+v", raFrames)
+	}
+	raHTTP := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/approvals/"+raApprID, origin, pairData.SessionToken, map[string]string{
+		"decision": "decline",
+	})
+	var raHTTPBody struct {
+		Decision ApprovalDecisionKind `json:"decision"`
+		OptionID string               `json:"optionId"`
+	}
+	_ = json.NewDecoder(raHTTP.Body).Decode(&raHTTPBody)
+	raHTTP.Body.Close()
+	if raHTTP.StatusCode != http.StatusOK || raHTTPBody.Decision != ApprovalCancel || raHTTPBody.OptionID != "" {
+		t.Fatalf("decline with reject_always-only HTTP = %d %+v, want 200 decision=cancel optionId=\"\"", raHTTP.StatusCode, raHTTPBody)
+	}
+	raPost := readSSEFramesUntilEvent(t, sseResp.Body, string(EventTurnCompleted))
+	if len(raPost) < 3 || raPost[0].Event != string(EventApprovalResolved) || !strings.Contains(raPost[0].Data, `"decision":"cancel"`) {
+		t.Fatalf("expected SSE approval.resolved decision=cancel, got %+v", raPost)
+	}
+	var raMsg strings.Builder
+	for _, f := range raPost {
+		if f.Event == string(EventMessageDelta) {
+			var env struct {
+				Payload struct {
+					Delta string `json:"delta"`
+				} `json:"payload"`
+			}
+			_ = json.Unmarshal([]byte(f.Data), &env)
+			raMsg.WriteString(env.Payload.Delta)
+		}
+	}
+	if !strings.Contains(raMsg.String(), "ACPOutcome=cancelled") {
+		t.Fatalf("expected ACP wire outcome=cancelled, got msg=%q frames=%+v", raMsg.String(), raPost)
+	}
+
+	// 5c. HTTP POST /cancel while ACP permission is pending returns {outcome:{outcome:"cancelled"}} on wire!
+	turnResp3 := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/turns", origin, pairData.SessionToken, map[string]any{
+		"prompt": "cancel-while-permission",
+	})
+	turnResp3.Body.Close()
+	if turnResp3.StatusCode != http.StatusAccepted {
+		t.Fatalf("start cancel-while-permission turn status=%d, want 202", turnResp3.StatusCode)
+	}
+	_, _ = readSSEFrames(t, sseResp.Body, 2) // turn.started, approval.requested
+	cancelHTTP := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/cancel", origin, pairData.SessionToken, nil)
+	var cancelHTTPBody struct {
+		Canceled bool `json:"canceled"`
+	}
+	_ = json.NewDecoder(cancelHTTP.Body).Decode(&cancelHTTPBody)
+	cancelHTTP.Body.Close()
+	if cancelHTTP.StatusCode != http.StatusAccepted || !cancelHTTPBody.Canceled {
+		t.Fatalf("HTTP cancel = %d %+v, want 202 canceled=true", cancelHTTP.StatusCode, cancelHTTPBody)
+	}
+	cancelPost, _ := readSSEFrames(t, sseResp.Body, 2) // approval.resolved, turn.completed
+	if cancelPost[0].Event != string(EventApprovalResolved) || !strings.Contains(cancelPost[0].Data, `"cancel"`) || cancelPost[1].Event != string(EventTurnCompleted) || !strings.Contains(cancelPost[1].Data, `"cancelled"`) {
+		t.Fatalf("unexpected post-cancel ACP frames: %+v", cancelPost)
 	}
 
 	// 6. Delete session cleanly
@@ -586,19 +719,13 @@ func runACPHelperMain() int {
 					fmt.Fprintf(os.Stderr, "McpServerStdio args must be [] not null: %s\n", string(serverMaps[0]["args"]))
 					return 28
 				}
-				var srv struct {
-					Name    string      `json:"name"`
-					Command string      `json:"command"`
-					Env     []acpEnvVar `json:"env"`
-				}
-				_ = json.Unmarshal(rawServers, &[]any{&srv})
 				var servers []struct {
 					Name    string      `json:"name"`
 					Command string      `json:"command"`
 					Env     []acpEnvVar `json:"env"`
 				}
 				_ = json.Unmarshal(rawServers, &servers)
-				if len(servers) != 1 || servers[0].Name != "controlhub" || servers[0].Command == "" || len(servers[0].Env) != 2 {
+				if len(servers) != 1 || servers[0].Name != "controlhub" || servers[0].Command == "" || len(servers[0].Env) < 2 {
 					fmt.Fprintf(os.Stderr, "unexpected mcpServer entry: %+v\n", servers)
 					return 29
 				}
@@ -609,6 +736,10 @@ func runACPHelperMain() int {
 				if envMap["CONTROLHUB_MCP_URL"] != "https://controlhub.internal" || envMap["CONTROLHUB_PERSONAL_TOKEN"] != expectToken {
 					fmt.Fprintf(os.Stderr, "unexpected mcpServer env vars\n")
 					return 30
+				}
+				if wantTools := os.Getenv("ACP_EXPECT_ALLOWED_TOOLS"); wantTools != "" && envMap["CONTROLHUB_MCP_ALLOWED_TOOLS"] != wantTools {
+					fmt.Fprintf(os.Stderr, "unexpected CONTROLHUB_MCP_ALLOWED_TOOLS: got %q want %q\n", envMap["CONTROLHUB_MCP_ALLOWED_TOOLS"], wantTools)
+					return 33
 				}
 			} else if len(serverMaps) != 0 {
 				fmt.Fprintf(os.Stderr, "expected empty mcpServers [], got %d\n", len(serverMaps))
@@ -672,10 +803,18 @@ func runACPHelperMain() int {
 						})
 					}
 					sendUpdate(map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "Checking dependency latency."}})
+					sendUpdate(map[string]any{"sessionUpdate": "plan", "entries": []map[string]any{
+						{"content": "Inspect metrics", "status": "in_progress", "priority": "high"},
+						{"content": "Verify locks", "status": "pending", "priority": "medium"},
+					}})
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "get_service_investigation", "kind": "fetch", "status": "pending"})
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "in_progress", "content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "reading evidence " + expectToken}}}})
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed", "title": "get_service_investigation"})
 					sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc2", "status": "failed", "title": "bad_tool"})
+					// Initial tool_call that ALREADY carries terminal status completed and programmatic name.
+					sendUpdate(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc_instant", "name": "list_targets", "title": "List targets", "kind": "fetch", "status": "completed"})
+					// Omitted jsonrpc notification must be ignored by strict ACP transport!
+					sendJSON(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": sessionID, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "IGNORED_NON_2_0"}}}})
 					sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Root cause "}})
 					sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "identified."}})
 					sendJSON(map[string]any{
@@ -740,6 +879,30 @@ func runACPHelperMain() int {
 						}
 					}
 
+					// Mismatched sessionId on session/request_permission MUST auto-cancel WITHOUT prompting UI!
+					mismatchCh := registerAgentReq("s:p_wrong_sess")
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "p_wrong_sess",
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "acp_foreign_session",
+							"toolCall":  map[string]any{"toolCallId": "wrong", "title": "Foreign session op", "kind": "execute"},
+							"options":   opts,
+						},
+					})
+					mismatchResp := <-mismatchCh
+					var mismatchParsed struct {
+						Outcome struct {
+							Outcome string `json:"outcome"`
+						} `json:"outcome"`
+					}
+					_ = json.Unmarshal(mismatchResp.Result, &mismatchParsed)
+					if mismatchParsed.Outcome.Outcome != "cancelled" {
+						sendJSON(map[string]any{"jsonrpc": "2.0", "id": reqID, "error": map[string]any{"code": -32000, "message": "mismatched sessionId was not auto-cancelled"}})
+						return
+					}
+
 					// Unknown agent request (fs/read_text_file) must return -32601!
 					fsCh := registerAgentReq("s:fs1")
 					sendJSON(map[string]any{
@@ -787,6 +950,50 @@ func runACPHelperMain() int {
 						return
 					}
 					sendJSON(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "cancelled"}})
+				}(rawID)
+
+			case strings.Contains(promptText, "missing-stop-reason"):
+				sendJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rawID,
+					"result":  map[string]any{},
+				})
+
+			case strings.Contains(promptText, "e2e-reject-always-only"):
+				go func(reqID json.RawMessage) {
+					permCh := registerAgentReq("s:e2e_ra")
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "e2e_ra",
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": sessionID,
+							"toolCall":  map[string]any{"toolCallId": "tc_ra", "title": "Only reject_always offered", "kind": "execute"},
+							"options": []map[string]any{
+								{"optionId": "raw_allow_always", "name": "Allow always", "kind": "allow_always"},
+								{"optionId": "raw_reject_always", "name": "Reject always", "kind": "reject_always"},
+							},
+						},
+					})
+					resp := <-permCh
+					var parsed struct {
+						Outcome struct {
+							Outcome string `json:"outcome"`
+						} `json:"outcome"`
+					}
+					_ = json.Unmarshal(resp.Result, &parsed)
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sessionID,
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": "ACPOutcome=" + parsed.Outcome.Outcome},
+							},
+						},
+					})
+					sendJSON(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
 				}(rawID)
 
 			case strings.Contains(promptText, "e2e-permission"):

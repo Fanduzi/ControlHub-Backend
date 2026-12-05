@@ -166,6 +166,44 @@ func readSSEFrames(t *testing.T, body io.Reader, wantCount int) ([]sseFrame, []s
 	return frames, comments
 }
 
+func readSSEFramesUntilEvent(t *testing.T, body io.Reader, stopEvent string) []sseFrame {
+	t.Helper()
+	scanner := bufio.NewScanner(body)
+	var frames []sseFrame
+	var cur sseFrame
+	hasField := false
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if hasField {
+				frames = append(frames, cur)
+				done := cur.Event == stopEvent
+				cur = sseFrame{}
+				hasField = false
+				if done {
+					break
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "id: "); ok {
+			cur.ID = v
+			hasField = true
+		} else if v, ok := strings.CutPrefix(line, "event: "); ok {
+			cur.Event = v
+			hasField = true
+		} else if v, ok := strings.CutPrefix(line, "data: "); ok {
+			cur.Data = v
+			hasField = true
+		}
+	}
+	return frames
+}
+
 func doBridgeRequest(t *testing.T, client *http.Client, method, url, origin, token string, body any) *http.Response {
 	t.Helper()
 	var r io.Reader
@@ -833,10 +871,13 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 		t.Fatalf("invalid optionId status = %d, want 400", badOpt.StatusCode)
 	}
 
-	// Valid approval resolution with allow_once.
+	// Valid approval resolution with opaque public optionId "opt-1" (mapped back to "allow_once" for runtime).
+	if strings.Contains(apprFrames[1].Data, `"optionId":"allow_once"`) {
+		t.Fatalf("raw runtime optionId leaked in approval.requested: %s", apprFrames[1].Data)
+	}
 	okOpt := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sess1.SessionID+"/approvals/"+approvalID, origin, token, map[string]string{
 		"decision": "approve",
-		"optionId": "allow_once",
+		"optionId": "opt-1",
 	})
 	okOpt.Body.Close()
 	if okOpt.StatusCode != http.StatusOK {
@@ -971,7 +1012,7 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 		t.Fatalf("expected fail-closed cancel approval, got dec=%+v err=%v", gotCanceled.dec, gotCanceled.err)
 	}
 
-	// 11. DELETE /v1/auth/session revokes token AND closes active agent sessions cleanly.
+	// 11. DELETE /v1/auth/session revokes token, terminates open SSE stream immediately, AND closes active agent sessions cleanly.
 	revokeSSECtx, cancelRevokeSSE := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelRevokeSSE()
 	revReq, _ := http.NewRequestWithContext(revokeSSECtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=0", nil)
@@ -984,7 +1025,7 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 
 	revCh := make(chan []sseFrame, 1)
 	go func() {
-		frames, _ := readSSEFrames(t, revSSEResp.Body, 0) // drain until stream closes
+		frames, _ := readSSEFrames(t, revSSEResp.Body, 0) // drain until stream terminates on auth revoke
 		revCh <- frames
 	}()
 
@@ -994,17 +1035,12 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 		t.Fatalf("DELETE /v1/auth/session status = %d, want 204", revokeResp.StatusCode)
 	}
 
-	closedFrames := <-revCh
+	select {
+	case <-revCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("open SSE stream did not terminate promptly after auth revocation")
+	}
 	revSSEResp.Body.Close()
-	foundClosed := false
-	for _, f := range closedFrames {
-		if f.Event == "session.closed" && strings.Contains(f.Data, "auth_session_revoked") {
-			foundClosed = true
-		}
-	}
-	if !foundClosed {
-		t.Fatalf("expected session.closed event on auth revoke, got %+v", closedFrames)
-	}
 	if rt.closedCount() != 2 {
 		t.Fatalf("expected both runtime handles closed, got %d", rt.closedCount())
 	}
@@ -1186,7 +1222,10 @@ func TestEventHubRingBufferWraparound(t *testing.T) {
 		}
 	}
 
-	replay, sub, closed := hub.Subscribe(0)
+	replay, sub, closed, err := hub.Subscribe(0)
+	if err != nil {
+		t.Fatalf("hub.Subscribe(0): %v", err)
+	}
 	defer hub.Unsubscribe(sub)
 	if closed {
 		t.Fatal("hub unexpectedly closed")

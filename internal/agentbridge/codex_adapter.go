@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -76,7 +77,11 @@ func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig) []string {
 		if len(mcpCfg.Args) > 0 {
 			args = append(args, "-c", "mcp_servers.controlhub.args="+tomlQuoteStringArray(mcpCfg.Args))
 		}
-		args = append(args, "-c", `mcp_servers.controlhub.env_vars=["CONTROLHUB_MCP_URL","CONTROLHUB_PERSONAL_TOKEN"]`)
+		envVars := []string{"CONTROLHUB_MCP_URL", "CONTROLHUB_PERSONAL_TOKEN", "CONTROLHUB_MCP_ALLOWED_TOOLS"}
+		if mcpCfg.AllowInsecureLoopback {
+			envVars = append(envVars, "CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK")
+		}
+		args = append(args, "-c", "mcp_servers.controlhub.env_vars="+tomlQuoteStringArray(envVars))
 	}
 	return args
 }
@@ -115,6 +120,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		Env:            env,
 		Redactor:       redactor,
 		ShutdownGrace:  a.shutdownGrace,
+		AllowOmitted:   true, // Codex app-server frames may omit "jsonrpc"
 		OnNotification: handle.handleNotification,
 		OnRequest:      handle.handleServerRequest,
 		OnExit:         handle.handleProcessExit,
@@ -135,9 +141,14 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		},
 		"capabilities": map[string]any{},
 	}
-	if err := rpc.Call(initCtx, "initialize", initParams, nil); err != nil {
+	var initResp codexInitializeResponse
+	if err := rpc.Call(initCtx, "initialize", initParams, &initResp); err != nil {
 		_ = rpc.Close(context.Background())
 		return nil, fmt.Errorf("codex initialize: %s", redactor.scrubString(err.Error()))
+	}
+	if err := verifyCodexInitialize(initResp); err != nil {
+		_ = rpc.Close(context.Background())
+		return nil, err
 	}
 
 	// 2. initialized notification
@@ -151,29 +162,115 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		"cwd":                   req.WorkspaceDir,
 		"sandbox":               "read-only",
 		"approvalPolicy":        "on-request",
+		"approvalsReviewer":     "user",
 		"ephemeral":             true,
 		"developerInstructions": req.DeveloperInstructions,
 	}
-	var threadResp struct {
-		Thread struct {
-			ID string `json:"id"`
-		} `json:"thread"`
-	}
+	var threadResp codexThreadStartResponse
 	if err := rpc.Call(initCtx, "thread/start", threadParams, &threadResp); err != nil {
 		_ = rpc.Close(context.Background())
 		return nil, fmt.Errorf("codex thread/start: %s", redactor.scrubString(err.Error()))
 	}
-	if strings.TrimSpace(threadResp.Thread.ID) == "" {
+
+	threadID, verifyErr := verifyCodexThreadStart(threadResp, req.WorkspaceDir)
+	if verifyErr != nil {
 		_ = rpc.Close(context.Background())
-		return nil, errors.New("codex thread/start returned empty thread.id")
+		return nil, verifyErr
 	}
 
 	handle.mu.Lock()
-	handle.threadID = threadResp.Thread.ID
+	handle.threadID = threadID
 	handle.mu.Unlock()
 
 	return handle, nil
 }
+
+type codexInitializeResponse struct {
+	UserAgent      string `json:"userAgent"`
+	CodexHome      string `json:"codexHome"`
+	PlatformFamily string `json:"platformFamily"`
+	PlatformOS     string `json:"platformOs"`
+}
+
+func verifyCodexInitialize(resp codexInitializeResponse) error {
+	for name, value := range map[string]string{
+		"userAgent":      resp.UserAgent,
+		"codexHome":      resp.CodexHome,
+		"platformFamily": resp.PlatformFamily,
+		"platformOs":     resp.PlatformOS,
+	} {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("codex initialize response is missing %s", name)
+		}
+	}
+	return nil
+}
+
+// codexThreadStartResponse mirrors the app-server ThreadStartResponse fields the
+// bridge verifies before admitting a session.
+type codexThreadStartResponse struct {
+	Thread struct {
+		ID string `json:"id"`
+	} `json:"thread"`
+	ApprovalsReviewer string `json:"approvalsReviewer"`
+	ApprovalPolicy    string `json:"approvalPolicy"`
+	Sandbox           struct {
+		Type          string `json:"type"`
+		NetworkAccess bool   `json:"networkAccess"`
+	} `json:"sandbox"`
+	Cwd string `json:"cwd"`
+}
+
+func verifyCodexThreadStart(resp codexThreadStartResponse, wantWorkspace string) (string, error) {
+	threadID := strings.TrimSpace(resp.Thread.ID)
+	if threadID == "" {
+		return "", errors.New("codex thread/start returned empty thread.id")
+	}
+	if resp.ApprovalsReviewer != "user" {
+		return "", fmt.Errorf("codex thread/start returned approvalsReviewer %q (expected \"user\")", resp.ApprovalsReviewer)
+	}
+	if resp.ApprovalPolicy != "on-request" && resp.ApprovalPolicy != "untrusted" {
+		return "", fmt.Errorf("codex thread/start returned approvalPolicy %q (expected on-request or untrusted)", resp.ApprovalPolicy)
+	}
+	if resp.Sandbox.Type != "readOnly" {
+		return "", fmt.Errorf("codex thread/start returned sandbox.type %q (expected readOnly)", resp.Sandbox.Type)
+	}
+	if resp.Sandbox.NetworkAccess {
+		return "", errors.New("codex thread/start enabled sandbox.networkAccess (expected false)")
+	}
+	if !sameWorkspacePath(resp.Cwd, wantWorkspace) {
+		return "", errors.New("codex thread/start returned a cwd outside the authorized workspace")
+	}
+	return threadID, nil
+}
+
+// sameWorkspacePath compares canonicalized workspace paths via EvalSymlinks.
+func sameWorkspacePath(got, want string) bool {
+	got = strings.TrimSpace(got)
+	want = strings.TrimSpace(want)
+	if got == "" || want == "" {
+		return false
+	}
+	canon := func(p string) (string, bool) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", false
+		}
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", false
+		}
+		return filepath.Clean(resolved), true
+	}
+	cg, ok1 := canon(got)
+	cw, ok2 := canon(want)
+	return ok1 && ok2 && cg == cw
+}
+
+const (
+	maxCodexTrackedItems = 1024
+	maxCodexTrackedTurns = 256
+)
 
 type codexSessionHandle struct {
 	rpc            *stdioRPCClient
@@ -189,10 +286,30 @@ type codexSessionHandle struct {
 	threadID             string
 	turnCount            int
 	activeTurnID         string
+	pendingTurn          bool
+	cancelRequested      bool
 	turnTerminalEmitted  map[string]bool
+	turnTerminalOrder    []string
 	streamedMessageItems map[string]bool
 	nextApprovalKey      uint64
 	approvalCancels      map[uint64]context.CancelFunc
+	onTransportGone      func()
+	transportGoneFired   bool
+}
+
+// OnTransportClosed registers a callback fired once when the child exits
+// unexpectedly so the session manager can retire the dead managed session.
+func (h *codexSessionHandle) OnTransportClosed(fn func()) {
+	h.mu.Lock()
+	h.onTransportGone = fn
+	fire := h.closed && !h.transportGoneFired && fn != nil
+	if fire {
+		h.transportGoneFired = true
+	}
+	h.mu.Unlock()
+	if fire {
+		fn()
+	}
 }
 
 func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (string, error) {
@@ -204,6 +321,8 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 	threadID := h.threadID
 	h.turnCount++
 	turnNum := h.turnCount
+	h.pendingTurn = true
+	h.cancelRequested = false
 	var effectiveCtx json.RawMessage
 	if len(bytes.TrimSpace(req.Context)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Context), []byte("null")) {
 		effectiveCtx = req.Context
@@ -231,8 +350,16 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	if err := h.rpc.Call(ctx, "turn/start", params, &resp); err != nil {
-		return "", fmt.Errorf("codex turn/start: %s", h.redactor.scrubString(err.Error()))
+	callErr := h.rpc.Call(ctx, "turn/start", params, &resp)
+
+	h.mu.Lock()
+	h.pendingTurn = false
+	cancelEarly := h.cancelRequested
+	h.cancelRequested = false
+	h.mu.Unlock()
+
+	if callErr != nil {
+		return "", fmt.Errorf("codex turn/start: %s", h.redactor.scrubString(callErr.Error()))
 	}
 	turnID := strings.TrimSpace(resp.Turn.ID)
 	if turnID == "" {
@@ -245,7 +372,37 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 	}
 	h.mu.Unlock()
 
+	if cancelEarly {
+		// A cancel arrived while turn/start was in flight: interrupt the turn that
+		// just became addressable using a fresh bounded context instead of a
+		// potentially canceled HTTP request context.
+		if err := h.interrupt(context.Background(), turnID); err != nil {
+			return turnID, err
+		}
+	}
+
 	return turnID, nil
+}
+
+func (h *codexSessionHandle) interrupt(ctx context.Context, turnID string) error {
+	h.mu.Lock()
+	threadID := h.threadID
+	h.mu.Unlock()
+
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		callCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	params := map[string]any{
+		"threadId": threadID,
+		"turnId":   turnID,
+	}
+	if err := h.rpc.Call(callCtx, "turn/interrupt", params, nil); err != nil {
+		return fmt.Errorf("codex turn/interrupt: %s", h.redactor.scrubString(err.Error()))
+	}
+	return nil
 }
 
 func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) error {
@@ -256,32 +413,27 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 		h.mu.Unlock()
 		return nil
 	}
-	threadID := h.threadID
-	effectiveTurnID := strings.TrimSpace(turnID)
-	if effectiveTurnID == "" {
+	reqTurnID := strings.TrimSpace(turnID)
+	var effectiveTurnID string
+	if h.activeTurnID != "" {
+		if reqTurnID != "" && reqTurnID != h.activeTurnID {
+			h.mu.Unlock()
+			return errNoActiveTurn
+		}
 		effectiveTurnID = h.activeTurnID
+	} else {
+		if h.pendingTurn && reqTurnID == "" {
+			// turn/start has not returned yet: interrupt as soon as it does.
+			h.cancelRequested = true
+			h.mu.Unlock()
+			return nil
+		}
+		h.mu.Unlock()
+		return errNoActiveTurn
 	}
 	h.mu.Unlock()
 
-	if effectiveTurnID == "" {
-		return nil
-	}
-
-	callCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		callCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-
-	params := map[string]any{
-		"threadId": threadID,
-		"turnId":   effectiveTurnID,
-	}
-	if err := h.rpc.Call(callCtx, "turn/interrupt", params, nil); err != nil {
-		return fmt.Errorf("codex turn/interrupt: %s", h.redactor.scrubString(err.Error()))
-	}
-	return nil
+	return h.interrupt(ctx, effectiveTurnID)
 }
 
 func (h *codexSessionHandle) Close(ctx context.Context) error {
@@ -332,6 +484,27 @@ func (h *codexSessionHandle) cancelPendingApprovals() {
 	}
 }
 
+func (h *codexSessionHandle) markTurnTerminalLocked(key string) bool {
+	if key != "" && h.turnTerminalEmitted[key] {
+		return false
+	}
+	if key != "" {
+		if len(h.turnTerminalOrder) >= maxCodexTrackedTurns {
+			oldest := h.turnTerminalOrder[0]
+			h.turnTerminalOrder = h.turnTerminalOrder[1:]
+			delete(h.turnTerminalEmitted, oldest)
+		}
+		h.turnTerminalEmitted[key] = true
+		h.turnTerminalOrder = append(h.turnTerminalOrder, key)
+	}
+	if h.activeTurnID == key {
+		h.activeTurnID = ""
+	}
+	// Clear per-turn item tracking so long-lived sessions stay bounded in memory.
+	h.streamedMessageItems = make(map[string]bool)
+	return true
+}
+
 func (h *codexSessionHandle) markTurnTerminal(turnID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -342,16 +515,7 @@ func (h *codexSessionHandle) markTurnTerminal(turnID string) bool {
 	if key == "" {
 		key = h.activeTurnID
 	}
-	if key != "" && h.turnTerminalEmitted[key] {
-		return false
-	}
-	if key != "" {
-		h.turnTerminalEmitted[key] = true
-	}
-	if h.activeTurnID == key {
-		h.activeTurnID = ""
-	}
-	return true
+	return h.markTurnTerminalLocked(key)
 }
 
 func (h *codexSessionHandle) currentTurnID() string {
@@ -370,41 +534,56 @@ func (h *codexSessionHandle) matchesThread(threadID string) bool {
 	return expected == "" || threadID == expected
 }
 
-func (h *codexSessionHandle) handleProcessExit(err error) {
+func (h *codexSessionHandle) matchesActiveApproval(threadID, turnID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.threadID == "" || threadID != h.threadID {
+		return false
+	}
+	if turnID == "" || h.turnTerminalEmitted[turnID] {
+		return false
+	}
+	if h.activeTurnID != "" {
+		return turnID == h.activeTurnID
+	}
+	return h.pendingTurn
+}
+
+func (h *codexSessionHandle) handleProcessExit(_ error) {
 	h.cancelPendingApprovals()
 
 	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return
-	}
+	wasClosed := h.closed
+	h.closed = true
 	turnID := h.activeTurnID
-	if turnID == "" || h.turnTerminalEmitted[turnID] {
-		h.mu.Unlock()
-		return
+	emitFailed := !wasClosed && turnID != "" && h.markTurnTerminalLocked(turnID)
+	var onGone func()
+	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
+		h.transportGoneFired = true
+		onGone = h.onTransportGone
 	}
-	h.turnTerminalEmitted[turnID] = true
-	h.activeTurnID = ""
 	h.mu.Unlock()
 
-	msg := "codex app-server subprocess exited unexpectedly"
-	if err != nil {
-		msg = h.redactor.scrubString(err.Error())
+	if emitFailed {
+		// Fixed safe browser-facing message; never expose raw child stderr.
+		h.callbacks.Emit(BridgeEvent{
+			SessionID: h.sessionID,
+			TurnID:    turnID,
+			Type:      EventTurnFailed,
+			Payload: mustMarshalPayload(struct {
+				TurnID  string `json:"turnId"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}{
+				TurnID:  turnID,
+				Code:    "process_exited",
+				Message: "codex app-server subprocess exited unexpectedly",
+			}),
+		})
 	}
-	h.callbacks.Emit(BridgeEvent{
-		SessionID: h.sessionID,
-		TurnID:    turnID,
-		Type:      EventTurnFailed,
-		Payload: mustMarshalPayload(struct {
-			TurnID  string `json:"turnId"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		}{
-			TurnID:  turnID,
-			Code:    "process_exited",
-			Message: msg,
-		}),
-	})
+	if onGone != nil {
+		onGone()
+	}
 }
 
 func (h *codexSessionHandle) handleNotification(method string, params json.RawMessage) {
@@ -449,7 +628,9 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 		}
 		if p.ItemID != "" {
 			h.mu.Lock()
-			h.streamedMessageItems[p.ItemID] = true
+			if len(h.streamedMessageItems) < maxCodexTrackedItems {
+				h.streamedMessageItems[p.ItemID] = true
+			}
 			h.mu.Unlock()
 		}
 		if p.Delta == "" {
@@ -680,14 +861,24 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 	switch method {
 	case "item/commandExecution/requestApproval":
 		var p struct {
-			ThreadID string `json:"threadId"`
-			TurnID   string `json:"turnId"`
-			ItemID   string `json:"itemId"`
-			Command  string `json:"command"`
-			Cwd      string `json:"cwd"`
-			Reason   string `json:"reason"`
+			ThreadID               string          `json:"threadId"`
+			TurnID                 string          `json:"turnId"`
+			ItemID                 string          `json:"itemId"`
+			Kind                   string          `json:"kind"`
+			Command                string          `json:"command"`
+			Cwd                    string          `json:"cwd"`
+			Reason                 string          `json:"reason"`
+			NetworkApprovalContext json.RawMessage `json:"networkApprovalContext"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
+			return map[string]any{"decision": "decline"}, nil
+		}
+		if !h.matchesActiveApproval(p.ThreadID, p.TurnID) {
+			return map[string]any{"decision": "decline"}, nil
+		}
+		// Auto-decline non-command (stdin/subcommand) or network-policy escalation
+		// variants that the bridge UI cannot faithfully represent.
+		if (p.Kind != "" && p.Kind != "command") || hasNonNullJSON(p.NetworkApprovalContext) {
 			return map[string]any{"decision": "decline"}, nil
 		}
 		cmdText := h.redactor.scrubString(strings.TrimSpace(p.Command))
@@ -717,6 +908,9 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			GrantRoot string `json:"grantRoot"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
+			return map[string]any{"decision": "decline"}, nil
+		}
+		if !h.matchesActiveApproval(p.ThreadID, p.TurnID) {
 			return map[string]any{"decision": "decline"}, nil
 		}
 		detail := strings.TrimSpace(p.Reason)
@@ -776,6 +970,11 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			Message: "Method not found",
 		}
 	}
+}
+
+func hasNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func mapCodexApprovalDecision(dec ApprovalDecision, err error) string {

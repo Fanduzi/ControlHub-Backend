@@ -2,53 +2,58 @@ package agentbridge
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
 
-func TestParseRPCMessageVersions(t *testing.T) {
-	t.Run("accepts jsonrpc 2.0", func(t *testing.T) {
-		msg, err := parseRPCMessage([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if msg.JSONRPC != "2.0" || !hasRPCID(msg.ID) {
-			t.Fatalf("unexpected parsed message: %+v", msg)
+func TestParseRPCMessageVersionsAndIDValidation(t *testing.T) {
+	t.Run("accepts jsonrpc 2.0 in both strict and omitted modes", func(t *testing.T) {
+		for _, allowOmitted := range []bool{false, true} {
+			msg, err := parseRPCMessage([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`), allowOmitted)
+			if err != nil {
+				t.Fatalf("allowOmitted=%v unexpected error: %v", allowOmitted, err)
+			}
+			if msg.JSONRPC != "2.0" || !hasRPCID(msg.ID) {
+				t.Fatalf("unexpected parsed message: %+v", msg)
+			}
 		}
 	})
 
-	t.Run("accepts omitted jsonrpc field for Codex compatibility", func(t *testing.T) {
-		msg, err := parseRPCMessage([]byte(`{"id":7,"result":{"thread":{"id":"thr_1"}}}`))
+	t.Run("accepts omitted jsonrpc ONLY when allowOmitted=true (Codex) and rejects for ACP", func(t *testing.T) {
+		raw := []byte(`{"id":7,"result":{"thread":{"id":"thr_1"}}}`)
+		msg, err := parseRPCMessage(raw, true)
 		if err != nil {
-			t.Fatalf("expected omitted jsonrpc to be accepted, got error: %v", err)
+			t.Fatalf("expected omitted jsonrpc to be accepted for Codex, got error: %v", err)
 		}
 		if msg.JSONRPC != "" || !hasRPCID(msg.ID) {
 			t.Fatalf("unexpected parsed message: %+v", msg)
 		}
 
-		notif, err := parseRPCMessage([]byte(`{"method":"turn/started","params":{"turn":{"id":"t1"}}}`))
+		if _, err := parseRPCMessage(raw, false); !errors.Is(err, errInvalidJSONRPCVersion) {
+			t.Fatalf("expected strict ACP mode to reject omitted jsonrpc with errInvalidJSONRPCVersion, got %v", err)
+		}
+
+		notif, err := parseRPCMessage([]byte(`{"method":"turn/started","params":{"turn":{"id":"t1"}}}`), true)
 		if err != nil {
-			t.Fatalf("expected omitted jsonrpc notification to be accepted: %v", err)
+			t.Fatalf("expected omitted jsonrpc notification to be accepted for Codex: %v", err)
 		}
 		if notif.Method != "turn/started" || hasRPCID(notif.ID) {
 			t.Fatalf("unexpected parsed notification: %+v", notif)
 		}
+		if _, err := parseRPCMessage([]byte(`{"method":"session/update","params":{}}`), false); !errors.Is(err, errInvalidJSONRPCVersion) {
+			t.Fatalf("expected strict ACP mode to reject omitted jsonrpc notification, got %v", err)
+		}
 	})
 
 	t.Run("rejects unsupported jsonrpc 1.0", func(t *testing.T) {
-		msg, err := parseRPCMessage([]byte(`{"jsonrpc":"1.0","id":1,"method":"ping"}`))
+		msg, err := parseRPCMessage([]byte(`{"jsonrpc":"1.0","id":1,"method":"ping"}`), true)
 		if !errors.Is(err, errInvalidJSONRPCVersion) {
 			t.Fatalf("expected errInvalidJSONRPCVersion, got (%+v, %v)", msg, err)
 		}
@@ -57,9 +62,19 @@ func TestParseRPCMessageVersions(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects non-object JSON", func(t *testing.T) {
-		if _, err := parseRPCMessage([]byte(`["not","an","object"]`)); err == nil {
-			t.Fatal("expected error for JSON array frame")
+	t.Run("rejects id:null requests and non-string/non-number IDs", func(t *testing.T) {
+		badFrames := []string{
+			`{"jsonrpc":"2.0","id":null,"method":"session/request_permission","params":{}}`,
+			`{"jsonrpc":"2.0","id":null,"result":{}}`,
+			`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+			`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
+			`{"jsonrpc":"2.0","id":[1],"method":"ping"}`,
+			`["not","an","object"]`,
+		}
+		for _, frame := range badFrames {
+			if _, err := parseRPCMessage([]byte(frame), false); err == nil {
+				t.Errorf("parseRPCMessage(%s) expected error, got nil", frame)
+			}
 		}
 	})
 }
@@ -73,12 +88,14 @@ func TestCanonicalRPCID(t *testing.T) {
 	if err != nil || id2 != "s:req-abc" {
 		t.Fatalf("string id = (%q, %v), want s:req-abc", id2, err)
 	}
-	if _, err := canonicalRPCID(json.RawMessage(`null`)); err == nil {
-		t.Fatal("expected error for null id")
+	for _, bad := range []string{`null`, `true`, `{}`, `[]`, ``} {
+		if _, err := canonicalRPCID(json.RawMessage(bad)); err == nil {
+			t.Errorf("expected error for id %q", bad)
+		}
 	}
 }
 
-func TestReadBoundedLineLargeAndOversized(t *testing.T) {
+func TestReadBoundedLineLargeOversizedAndUnterminatedEOF(t *testing.T) {
 	// 1. Line far larger than bufio.Scanner's 64 KiB default (512 KiB) must succeed.
 	bigPayload := strings.Repeat("a", 512*1024)
 	input := bigPayload + "\n" + `{"ok":true}` + "\n"
@@ -99,7 +116,7 @@ func TestReadBoundedLineLargeAndOversized(t *testing.T) {
 		t.Fatalf("line2 = %q, want %q", string(line2), `{"ok":true}`)
 	}
 
-	// 2. Oversized line beyond maxBytes must drain cleanly and keep the stream synced.
+	// 2. Oversized line beyond maxBytes must drain cleanly and return errLineTooLong.
 	oversized := strings.Repeat("x", 2048) + "\n" + `{"after":1}` + "\n"
 	br2 := bufio.NewReaderSize(strings.NewReader(oversized), 256)
 	_, err = readBoundedLine(br2, 512)
@@ -113,6 +130,51 @@ func TestReadBoundedLineLargeAndOversized(t *testing.T) {
 	if string(nextLine) != `{"after":1}` {
 		t.Fatalf("nextLine = %q, want %q", string(nextLine), `{"after":1}`)
 	}
+
+	// 3. Unterminated trailing line at EOF is dropped with io.EOF.
+	br3 := bufio.NewReader(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+	partial, err := readBoundedLine(br3, 1024)
+	if !errors.Is(err, io.EOF) || len(partial) != 0 {
+		t.Fatalf("unterminated EOF = (%q, %v), want (nil, io.EOF)", string(partial), err)
+	}
+}
+
+func TestStdioRPCOversizedLineFailsPendingCallsDeterministically(t *testing.T) {
+	rpc, err := startStdioRPCClient(stdioRPCConfig{
+		Command:       os.Args[0],
+		Args:          []string{"-test.run=^TestOversizedLineHelperProcess$"},
+		Dir:           t.TempDir(),
+		Env:           append(os.Environ(), "GO_WANT_OVERSIZED_HELPER=1"),
+		MaxLineBytes:  512,
+		ShutdownGrace: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("startStdioRPCClient: %v", err)
+	}
+	defer rpc.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err = rpc.Call(ctx, "trigger_oversized", map[string]any{}, nil)
+	if !errors.Is(err, errLineTooLong) {
+		t.Fatalf("expected errLineTooLong on oversized line, got %v", err)
+	}
+}
+
+func TestOversizedLineHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_OVERSIZED_HELPER") != "1" {
+		return
+	}
+	br := bufio.NewReader(os.Stdin)
+	if _, err := br.ReadBytes('\n'); err != nil {
+		os.Exit(1)
+	}
+	// Send a response with neither result nor error (ignored), then an oversized line.
+	fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":1}`)
+	fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":1,"result":{"blob":"%s"}}`+"\n", strings.Repeat("Z", 2048))
+	// Wait briefly until stdin closes.
+	_, _ = io.Copy(io.Discard, br)
+	os.Exit(0)
 }
 
 func TestRedactedTailBufferAcrossChunkBoundaries(t *testing.T) {
@@ -189,18 +251,29 @@ func TestBuildChildEnvIsolation(t *testing.T) {
 		"PATH=/usr/bin",
 		"CONTROLHUB_MCP_URL=https://stale.example",
 		"CONTROLHUB_PERSONAL_TOKEN=chmp_stale_parent_secret",
+		"CONTROLHUB_MCP_ALLOWED_TOOLS=run_readonly_query",
+		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1",
 		"HOME=/tmp/home",
 	}
 
-	// 1. When includeMCPEnv=false, parent secrets are stripped.
+	// 1. When includeMCPEnv=false, all CONTROLHUB_MCP_* parent vars are stripped.
 	stripped := buildChildEnv(base, MCPConfig{
-		Command:       "/bin/controlhub-mcp",
-		URL:           "https://controlhub.internal",
-		PersonalToken: "chmp_new_secret",
+		Command:               "/bin/controlhub-mcp",
+		URL:                   "http://127.0.0.1:8080",
+		PersonalToken:         "chmp_new_secret",
+		AllowedTools:          []string{"list_targets"},
+		AllowInsecureLoopback: true,
 	}, false, []string{"EXTRA=1"})
 	joined := strings.Join(stripped, "\n")
-	if strings.Contains(joined, "CONTROLHUB_PERSONAL_TOKEN") || strings.Contains(joined, "CONTROLHUB_MCP_URL") {
-		t.Fatalf("expected CONTROLHUB_MCP_* stripped when includeMCPEnv=false: %s", joined)
+	for _, forbidden := range []string{
+		"CONTROLHUB_PERSONAL_TOKEN",
+		"CONTROLHUB_MCP_URL",
+		"CONTROLHUB_MCP_ALLOWED_TOOLS",
+		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("expected %s stripped when includeMCPEnv=false: %s", forbidden, joined)
+		}
 	}
 	if !strings.Contains(joined, "EXTRA=1") {
 		t.Fatalf("expected extraEnv present: %s", joined)
@@ -208,115 +281,24 @@ func TestBuildChildEnvIsolation(t *testing.T) {
 
 	// 2. When includeMCPEnv=true and Configured(), fresh values replace stale parent values.
 	injected := buildChildEnv(base, MCPConfig{
-		Command:       "/bin/controlhub-mcp",
-		URL:           "https://controlhub.internal",
-		PersonalToken: "chmp_new_secret",
+		Command:               "/bin/controlhub-mcp",
+		URL:                   "http://127.0.0.1:8080",
+		PersonalToken:         "chmp_new_secret",
+		AllowedTools:          []string{"list_targets", "describe_table"},
+		AllowInsecureLoopback: true,
 	}, true, nil)
 	joinedInj := strings.Join(injected, "\n")
-	if strings.Contains(joinedInj, "chmp_stale_parent_secret") {
-		t.Fatalf("stale token survived into child env: %s", joinedInj)
+	if strings.Contains(joinedInj, "chmp_stale_parent_secret") || strings.Contains(joinedInj, "run_readonly_query") {
+		t.Fatalf("stale MCP env survived into child env: %s", joinedInj)
 	}
-	if !strings.Contains(joinedInj, "CONTROLHUB_MCP_URL=https://controlhub.internal") ||
-		!strings.Contains(joinedInj, "CONTROLHUB_PERSONAL_TOKEN=chmp_new_secret") {
-		t.Fatalf("expected fresh MCP env vars injected: %s", joinedInj)
-	}
-}
-
-func TestStdioRPCProcessGroupCleanup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix process group cleanup test")
-	}
-
-	tmpDir := t.TempDir()
-	pidFile := filepath.Join(tmpDir, "grandchild.pid")
-
-	rpc, err := startStdioRPCClient(stdioRPCConfig{
-		Command:       os.Args[0],
-		Args:          []string{"-test.run=^TestProcGroupHelperProcess$", "--", pidFile},
-		Dir:           tmpDir,
-		Env:           append(os.Environ(), "GO_WANT_PROCGROUP_HELPER=1"),
-		ShutdownGrace: 300 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("startStdioRPCClient: %v", err)
-	}
-
-	// Wait for helper to spawn grandchild and report its PID via RPC.
-	var resp struct {
-		GrandchildPID int `json:"grandchildPid"`
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := rpc.Call(ctx, "spawn_grandchild", map[string]any{}, &resp); err != nil {
-		_ = rpc.Close(context.Background())
-		t.Fatalf("spawn_grandchild RPC: %v", err)
-	}
-	if resp.GrandchildPID <= 0 {
-		_ = rpc.Close(context.Background())
-		t.Fatalf("invalid grandchild pid: %d", resp.GrandchildPID)
-	}
-
-	// Verify grandchild is alive before Close().
-	if err := syscall.Kill(resp.GrandchildPID, 0); err != nil {
-		_ = rpc.Close(context.Background())
-		t.Fatalf("expected grandchild pid %d to be alive before Close: %v", resp.GrandchildPID, err)
-	}
-
-	if err := rpc.Close(context.Background()); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	// Grandchild in the child's process group must also be gone (no orphan controlhub-mcp!).
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		err := syscall.Kill(resp.GrandchildPID, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	_ = syscall.Kill(resp.GrandchildPID, syscall.SIGKILL)
-	t.Fatalf("grandchild pid %d survived process group termination", resp.GrandchildPID)
-}
-
-func TestProcGroupHelperProcess(t *testing.T) {
-	if os.Getenv("GO_WANT_PROCGROUP_HELPER") != "1" {
-		return
-	}
-	if os.Getenv("GO_WANT_PROCGROUP_GRANDCHILD") == "1" {
-		// Sleep forever until signaled by process-group termination.
-		select {}
-	}
-
-	// Ignore stdin EOF so cleanup must actually signal our process group.
-	br := bufio.NewReader(os.Stdin)
-	line, err := br.ReadBytes('\n')
-	if err != nil {
-		os.Exit(2)
-	}
-	var req struct {
-		ID json.RawMessage `json:"id"`
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(line), &req); err != nil {
-		os.Exit(3)
-	}
-
-	// Spawn a grandchild in the same process group.
-	grandchild := exec.Command(os.Args[0], "-test.run=^TestProcGroupHelperProcess$")
-	grandchild.Env = append(os.Environ(), "GO_WANT_PROCGROUP_HELPER=1", "GO_WANT_PROCGROUP_GRANDCHILD=1")
-	if err := grandchild.Start(); err != nil {
-		os.Exit(4)
-	}
-
-	// Write PID file for debugging if provided.
-	for i, arg := range os.Args {
-		if arg == "--" && i+1 < len(os.Args) {
-			_ = os.WriteFile(os.Args[i+1], []byte(strconv.Itoa(grandchild.Process.Pid)), 0o600)
-			break
+	for _, want := range []string{
+		"CONTROLHUB_MCP_URL=http://127.0.0.1:8080",
+		"CONTROLHUB_PERSONAL_TOKEN=chmp_new_secret",
+		"CONTROLHUB_MCP_ALLOWED_TOOLS=list_targets,describe_table",
+		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1",
+	} {
+		if !strings.Contains(joinedInj, want) {
+			t.Fatalf("expected %q in child env: %s", want, joinedInj)
 		}
 	}
-
-	fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"grandchildPid":%d}}`+"\n", string(req.ID), grandchild.Process.Pid)
-	// Block until signaled so Close() exercises process-group termination.
-	select {}
 }

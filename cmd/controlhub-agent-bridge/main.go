@@ -46,16 +46,17 @@ func (f *csvRepeatableFlag) Set(value string) error {
 }
 
 type cliOptions struct {
-	listenAddr     string
-	allowedOrigins []string
-	workspaces     []string
-	mcpBin         string
-	codexBin       string
-	acpCmd         string
-	acpArgs        []string
-	pairingTTL     time.Duration
-	tlsCert        string
-	tlsKey         string
+	listenAddr          string
+	allowedOrigins      []string
+	workspaces          []string
+	mcpBin              string
+	codexBin            string
+	acpCmd              string
+	acpArgs             []string
+	acpAllowUnsandboxed bool
+	pairingTTL          time.Duration
+	tlsCert             string
+	tlsKey              string
 }
 
 func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
@@ -74,6 +75,7 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.StringVar(&opts.codexBin, "codex-bin", "codex", "Path or binary name for Codex CLI")
 	fs.StringVar(&opts.acpCmd, "acp-cmd", "", "Optional ACP v1 agent command")
 	fs.Var(&acpArgs, "acp-arg", "Optional argument passed to --acp-cmd (repeatable)")
+	fs.BoolVar(&opts.acpAllowUnsandboxed, "acp-allow-unsandboxed", false, "Explicitly opt in to external ACP CLI sessions (external ACP CLI manages its own sandbox)")
 	fs.DurationVar(&opts.pairingTTL, "pairing-ttl", agentbridge.DefaultPairingTTL, "One-time pairing code expiration TTL")
 	fs.StringVar(&opts.tlsCert, "tls-cert", "", "Optional TLS certificate path for HTTPS loopback")
 	fs.StringVar(&opts.tlsKey, "tls-key", "", "Optional TLS private key path for HTTPS loopback")
@@ -106,8 +108,9 @@ func buildDefaultRuntimes(opts cliOptions) []agentbridge.Runtime {
 			Binary: opts.codexBin,
 		}),
 		agentbridge.NewACPRuntime(agentbridge.ACPRuntimeConfig{
-			Command: opts.acpCmd,
-			Args:    opts.acpArgs,
+			Command:          opts.acpCmd,
+			Args:             opts.acpArgs,
+			AllowUnsandboxed: opts.acpAllowUnsandboxed,
 		}),
 	}
 }
@@ -164,10 +167,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		return err
 	}
 
-	mcpCfg, mcpConfigured, mcpReason := agentbridge.ResolveMCPConfig(
+	mcpCfg, mcpConfigured, mcpReason := agentbridge.ResolveMCPConfigWithEnv(
 		opts.mcpBin,
 		getenv("CONTROLHUB_MCP_URL"),
 		getenv("CONTROLHUB_PERSONAL_TOKEN"),
+		getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK") == "1",
 	)
 
 	if runtimes == nil {

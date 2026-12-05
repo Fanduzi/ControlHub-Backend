@@ -46,7 +46,7 @@ func TestParseFlagsDefaultsAndValidation(t *testing.T) {
 	if len(opts.allowedOrigins) != 2 || opts.allowedOrigins[0] != "http://localhost:3000" || opts.allowedOrigins[1] != "http://localhost:3100" {
 		t.Errorf("allowedOrigins = %v", opts.allowedOrigins)
 	}
-	if opts.codexBin != "codex" || opts.pairingTTL != 10*time.Minute {
+	if opts.codexBin != "codex" || opts.pairingTTL != 10*time.Minute || opts.acpAllowUnsandboxed {
 		t.Errorf("unexpected defaults: %+v", opts)
 	}
 
@@ -58,12 +58,13 @@ func TestParseFlagsDefaultsAndValidation(t *testing.T) {
 		"--acp-cmd", "opencode",
 		"--acp-arg", "acp",
 		"--acp-arg", "--stdio",
+		"--acp-allow-unsandboxed",
 		"--pairing-ttl", "5m",
 	}, &stderr)
 	if err != nil {
 		t.Fatalf("parseFlags custom: %v", err)
 	}
-	if len(opts.allowedOrigins) != 3 || len(opts.acpArgs) != 2 || opts.pairingTTL != 5*time.Minute {
+	if len(opts.allowedOrigins) != 3 || len(opts.acpArgs) != 2 || opts.pairingTTL != 5*time.Minute || !opts.acpAllowUnsandboxed {
 		t.Fatalf("unexpected custom opts: %+v", opts)
 	}
 
@@ -246,16 +247,30 @@ func TestBuildDefaultRuntimesWiresRealCodexAndACPAdapters(t *testing.T) {
 		t.Fatalf("expected acp unavailable with --acp-cmd hint, got (%v, %q)", avail, reason)
 	}
 
-	// 2. Both configured with valid binaries -> both available and labeled cleanly.
-	rtsBoth := buildDefaultRuntimes(cliOptions{
+	// 2. ACP binary configured WITHOUT --acp-allow-unsandboxed -> unavailable with clear hint.
+	rtsNoOptIn := buildDefaultRuntimes(cliOptions{
 		codexBin: fakeCodex,
 		acpCmd:   fakeACP,
 		acpArgs:  []string{"acp"},
+	})
+	if rtsNoOptIn[1].DisplayName() != "ACP agent (opencode)" {
+		t.Fatalf("acp displayName = %q, want %q", rtsNoOptIn[1].DisplayName(), "ACP agent (opencode)")
+	}
+	if avail, reason := rtsNoOptIn[1].Available(); avail || !strings.Contains(reason, "--acp-allow-unsandboxed") {
+		t.Fatalf("expected acp unavailable without --acp-allow-unsandboxed, got (%v, %q)", avail, reason)
+	}
+
+	// 3. Both configured with --acp-allow-unsandboxed -> both available and labeled cleanly.
+	rtsBoth := buildDefaultRuntimes(cliOptions{
+		codexBin:            fakeCodex,
+		acpCmd:              fakeACP,
+		acpArgs:             []string{"acp"},
+		acpAllowUnsandboxed: true,
 	})
 	if rtsBoth[1].DisplayName() != "ACP agent (opencode)" {
 		t.Fatalf("acp displayName = %q, want %q", rtsBoth[1].DisplayName(), "ACP agent (opencode)")
 	}
 	if avail, reason := rtsBoth[1].Available(); !avail || reason != "" {
-		t.Fatalf("expected configured acp available, got (%v, %q)", avail, reason)
+		t.Fatalf("expected configured acp with opt-in available, got (%v, %q)", avail, reason)
 	}
 }

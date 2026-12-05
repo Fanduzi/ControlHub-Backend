@@ -46,6 +46,8 @@ func TestValidateLoopbackAddr(t *testing.T) {
 		"127.0.0.1:99999",
 		"127.0.0.1:-1",
 		"127.0.0.1:abc",
+		"[localhost]:4318",
+		"[127.0.0.1]:4318",
 	}
 	for _, addr := range invalid {
 		if err := ValidateLoopbackAddr(addr); err == nil {
@@ -106,6 +108,11 @@ func TestValidateLoopbackHost(t *testing.T) {
 		"user@127.0.0.1:4318",
 		"127.0.0.1:4318/path",
 		"127.0.0.1:4318 ",
+		"[localhost]:4318",
+		"[localhost]",
+		"[127.0.0.1]:4318",
+		"[127.0.0.1]",
+		"[::ffff:127.0.0.1]:4318",
 	}
 	for _, host := range invalid {
 		if ValidateLoopbackHost(host) {
@@ -252,6 +259,7 @@ func TestSecurityMiddlewareHostOriginCORSPNA(t *testing.T) {
 	t.Run("OPTIONS preflight rejects untrusted Origin", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:4318/v1/sessions", nil)
 		req.Header.Set("Origin", "https://attacker.example")
+		req.Header.Set("Access-Control-Request-Method", "POST")
 		req.Header.Set("Access-Control-Request-Private-Network", "true")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -263,6 +271,60 @@ func TestSecurityMiddlewareHostOriginCORSPNA(t *testing.T) {
 		}
 		if got := rec.Header().Get("Access-Control-Allow-Private-Network"); got != "" {
 			t.Errorf("expected empty ACAPN, got %q", got)
+		}
+	})
+
+	t.Run("multiple Origin headers rejected fail-closed", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/health", nil)
+		req.Header.Add("Origin", "http://localhost:3000")
+		req.Header.Add("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("multiple Origin status = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("bracketed non-IPv6 Host rejected fail-closed", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/health", nil)
+		req.Host = "[localhost]:4318"
+		req.Header.Set("Origin", "http://localhost:3000")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("[localhost]:4318 status = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("strict OPTIONS preflight rejects missing/disallowed method or headers", func(t *testing.T) {
+		// Missing Access-Control-Request-Method -> 403
+		req := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:4318/v1/sessions", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("missing ACRM status = %d, want 403", rec.Code)
+		}
+
+		// Disallowed method PUT -> 403
+		req = httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:4318/v1/sessions", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("Access-Control-Request-Method", "PUT")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("PUT ACRM status = %d, want 403", rec.Code)
+		}
+
+		// Disallowed custom request header -> 403
+		req = httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:4318/v1/sessions", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		req.Header.Set("Access-Control-Request-Headers", "Authorization, X-Evil")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("disallowed ACRH status = %d, want 403", rec.Code)
 		}
 	})
 }
@@ -312,14 +374,38 @@ func TestWorkspaceRegistrySymlinksDedupAndEphemeral(t *testing.T) {
 		t.Fatal("expected error for unknown workspaceId")
 	}
 
-	// Empty workspaceId allocates a clean temp dir.
+	// Empty workspaceId allocates a clean read-only (0o500) temp dir.
 	tmpDir, ephemeral, err := reg.Resolve("")
 	if err != nil || !ephemeral || tmpDir == "" {
 		t.Fatalf("Resolve(\"\") = (%q, %v, %v)", tmpDir, ephemeral, err)
 	}
-	defer os.RemoveAll(tmpDir)
-	if info, err := os.Stat(tmpDir); err != nil || !info.IsDir() {
+	defer removeSessionWorkspace(tmpDir)
+	info, err := os.Stat(tmpDir)
+	if err != nil || !info.IsDir() {
 		t.Fatalf("ephemeral dir %q not created cleanly: %v", tmpDir, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o500 {
+		t.Fatalf("ephemeral dir mode = %#o, want 0500", perm)
+	}
+
+	// Symlink-swap TOCTOU detection: swapping a registered workspace symlink
+	// after startup MUST fail closed on Resolve().
+	swapLink := filepath.Join(base, "swap-ws")
+	if err := os.Symlink(realRepo, swapLink); err != nil {
+		t.Fatal(err)
+	}
+	swapReg, err := NewWorkspaceRegistry([]string{swapLink})
+	if err != nil {
+		t.Fatalf("NewWorkspaceRegistry(swapLink): %v", err)
+	}
+	if err := os.Remove(swapLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secondRepo, swapLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := swapReg.Resolve("ws-1"); err == nil {
+		t.Fatal("expected symlink-swapped workspace to fail closed on Resolve()")
 	}
 
 	// Non-directory and missing paths rejected.
@@ -349,18 +435,59 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 		t.Error("expected unknown action to fail validation")
 	}
 
-	validKinds := []ContextKind{
-		ContextKindQueryError,
-		ContextKindQueryExplain,
-		ContextKindQueryExecution,
-		ContextKindServiceInvestigation,
-		ContextKindSavedInvestigation,
-		ContextKindTopology,
+	validPairs := []struct {
+		action Action
+		kind   ContextKind
+	}{
+		{ActionQueryAssist, ContextKindQueryError},
+		{ActionQueryAssist, ContextKindQueryExplain},
+		{ActionQueryAssist, ContextKindQueryExecution},
+		{ActionInvestigationDraft, ContextKindServiceInvestigation},
+		{ActionInvestigationDraft, ContextKindSavedInvestigation},
+		{ActionTopologyQA, ContextKindTopology},
 	}
-	for _, kind := range validKinds {
-		raw := json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"` + string(kind) + `","resourceId":42}`)
-		if err := ValidateContextEnvelope(raw); err != nil {
-			t.Errorf("ValidateContextEnvelope(%s) unexpected error: %v", kind, err)
+	for _, tc := range validPairs {
+		raw := json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"` + string(tc.kind) + `","rootResourceId":42}`)
+		if err := ValidateContextEnvelope(tc.action, raw); err != nil {
+			t.Errorf("ValidateContextEnvelope(%s, %s) unexpected error: %v", tc.action, tc.kind, err)
+		}
+	}
+
+	// Action <-> kind mismatches fail closed.
+	mismatchPairs := []struct {
+		action Action
+		kind   ContextKind
+	}{
+		{ActionQueryAssist, ContextKindTopology},
+		{ActionQueryAssist, ContextKindServiceInvestigation},
+		{ActionInvestigationDraft, ContextKindQueryError},
+		{ActionInvestigationDraft, ContextKindTopology},
+		{ActionTopologyQA, ContextKindQueryExplain},
+		{ActionTopologyQA, ContextKindSavedInvestigation},
+	}
+	for _, tc := range mismatchPairs {
+		raw := json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"` + string(tc.kind) + `"}`)
+		if err := ValidateContextEnvelope(tc.action, raw); err == nil {
+			t.Errorf("ValidateContextEnvelope(%s, %s) expected mismatch error, got nil", tc.action, tc.kind)
+		}
+	}
+
+	// Topology privacy and rootResourceId constraints.
+	if err := ValidateContextEnvelope(ActionTopologyQA, json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"rootResourceId":7}}`)); err != nil {
+		t.Errorf("valid topology subject failed: %v", err)
+	}
+	badTopologyContexts := []string{
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"rootResourceId":7,"displayName":"Prod DB"}}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"DisplayName":"Prod DB"}}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"rootResourceId":0}}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","subject":{"rootResourceId":"42"}}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","rootResourceId":0}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","rootResourceId":-5}`,
+		`{"schema":"controlhub.agent-context/v1","kind":"topology","rootResourceId":1.5}`,
+	}
+	for _, raw := range badTopologyContexts {
+		if err := ValidateContextEnvelope(ActionTopologyQA, json.RawMessage(raw)); err == nil {
+			t.Errorf("ValidateContextEnvelope(topology_qa, %q) expected error, got nil", raw)
 		}
 	}
 
@@ -373,10 +500,11 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 		`{"schema":"controlhub.agent-context/v1"}`,
 		`{"schema":"controlhub.agent-context/v1","kind":"arbitrary_shell"}`,
 		`{"schema":"controlhub.agent-context/v1","schema":"controlhub.agent-context/v1","kind":"query_error"}`,
+		`{"schema":"controlhub.agent-context/v1","SCHEMA":"controlhub.agent-context/v1","kind":"query_error"}`,
 		`{"schema":"controlhub.agent-context/v1","kind":"query_error"}{}`,
 	}
 	for _, raw := range badContexts {
-		if err := ValidateContextEnvelope(json.RawMessage(raw)); err == nil {
+		if err := ValidateContextEnvelope("", json.RawMessage(raw)); err == nil {
 			t.Errorf("ValidateContextEnvelope(%q) expected error, got nil", raw)
 		}
 	}
@@ -431,6 +559,21 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 	if rec.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("text/plain Content-Type status = %d, want 415", rec.Code)
 	}
+
+	// Duplicate and case-folded JSON fields -> 400.
+	for _, dupBody := range []string{
+		`{"pairingCode":"a","pairingCode":"b"}`,
+		`{"pairingCode":"a","PAIRINGCODE":"b"}`,
+	} {
+		req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4318/v1/pair", strings.NewReader(dupBody))
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("Content-Type", "application/json")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("duplicate JSON field %s status = %d, want 400", dupBody, rec.Code)
+		}
+	}
 }
 
 func TestResolveMCPConfigValidation(t *testing.T) {
@@ -444,24 +587,50 @@ func TestResolveMCPConfigValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Valid HTTPS + token + executable binary.
+	// Valid HTTPS + chmp_ token + executable binary.
 	cfg, ok, reason := ResolveMCPConfig(fakeBin, "https://controlhub.example.internal", "chmp_secret_123")
-	if !ok || reason != "" || !cfg.Configured() {
-		t.Fatalf("expected valid HTTPS MCP config, got ok=%v reason=%q cfg=%s", ok, reason, cfg.String())
+	if !ok || reason != "" || !cfg.Configured() || cfg.AllowInsecureLoopback {
+		t.Fatalf("expected valid HTTPS MCP config, got ok=%v reason=%q cfg=%+v", ok, reason, cfg)
 	}
 	if strings.Contains(cfg.String(), "chmp_secret_123") {
 		t.Fatalf("MCPConfig.String() leaked PersonalToken: %s", cfg.String())
 	}
 
-	// Valid loopback HTTP + token + executable binary.
-	if _, ok, reason := ResolveMCPConfig(fakeBin, "http://127.0.0.1:8080", "chmp_secret_123"); !ok {
-		t.Fatalf("expected loopback HTTP MCP URL to succeed, got reason=%q", reason)
+	// Loopback HTTP REJECTED without CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1.
+	t.Setenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK", "")
+	if _, ok, reason := ResolveMCPConfig(fakeBin, "http://127.0.0.1:8080", "chmp_secret_123"); ok {
+		t.Fatal("expected loopback HTTP MCP URL to be rejected without CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1")
+	} else if !strings.Contains(reason, "CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1") {
+		t.Fatalf("unexpected reason: %q", reason)
 	}
 
-	// Non-loopback HTTP rejected.
+	// Numeric loopback HTTP ALLOWED when CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1 is set.
+	t.Setenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK", "1")
+	if cfgHTTP, ok, reason := ResolveMCPConfig(fakeBin, "http://127.0.0.1:8080", "chmp_secret_123"); !ok || !cfgHTTP.AllowInsecureLoopback {
+		t.Fatalf("expected numeric loopback HTTP MCP URL to succeed with opt-in, got ok=%v allow=%v reason=%q", ok, cfgHTTP.AllowInsecureLoopback, reason)
+	}
+	if cfgIPv6, ok, reason := ResolveMCPConfig(fakeBin, "http://[::1]:8080", "chmp_secret_123"); !ok || !cfgIPv6.AllowInsecureLoopback {
+		t.Fatalf("expected [::1] HTTP MCP URL to succeed with opt-in, got ok=%v reason=%q", ok, reason)
+	}
+
+	// http://localhost is REJECTED even with CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1
+	// to stay 100% aligned with internal/mcpserver.NewUpstream numeric loopback check.
+	if _, ok, _ := ResolveMCPConfig(fakeBin, "http://localhost:8080", "chmp_secret_123"); ok {
+		t.Fatal("expected http://localhost to be rejected (must be numeric loopback IP)")
+	}
+
+	// Non-loopback HTTP rejected even with opt-in.
 	if _, ok, reason := ResolveMCPConfig(fakeBin, "http://controlhub.example.internal", "chmp_secret_123"); ok {
 		t.Fatal("expected non-loopback HTTP MCP URL to be rejected")
 	} else if strings.Contains(reason, "chmp_secret_123") {
+		t.Fatalf("error reason leaked token: %q", reason)
+	}
+
+	// Token missing chmp_ prefix rejected without leaking token.
+	nonPrefixTok := "plain_secret_without_prefix"
+	if _, ok, reason := ResolveMCPConfig(fakeBin, "https://controlhub.example.internal", nonPrefixTok); ok {
+		t.Fatal("expected token without chmp_ prefix to be rejected")
+	} else if strings.Contains(reason, nonPrefixTok) {
 		t.Fatalf("error reason leaked token: %q", reason)
 	}
 

@@ -3,52 +3,31 @@
 package agentbridge
 
 import (
-	"context"
 	"os/exec"
 	"syscall"
-	"time"
 )
 
+// configureChildProcessGroup puts the child in its own process group so every
+// descendant (including controlhub-mcp) can be terminated together.
 func configureChildProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
 }
 
-func terminateChildProcessGroup(ctx context.Context, cmd *exec.Cmd, waitDone <-chan struct{}, grace time.Duration) {
+// signalChildProcessGroup signals the whole child process group: SIGTERM first,
+// then SIGKILL when force is true. The caller must never call this after the
+// leader has been reaped, since -pgid could then name an unrelated process group.
+func signalChildProcessGroup(cmd *exec.Cmd, force bool) error {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return nil
 	}
 	pid := cmd.Process.Pid
 	if pid <= 0 {
-		return
+		return nil
 	}
-
-	// Send SIGTERM to the entire child process group (-pid) so grandchildren
-	// such as controlhub-mcp are also signaled cleanly.
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-
-	if grace <= 0 {
-		grace = defaultShutdownGrace
+	if force {
+		return syscall.Kill(-pid, syscall.SIGKILL)
 	}
-
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-
-	select {
-	case <-waitDone:
-		return
-	case <-timer.C:
-	case <-ctx.Done():
-	}
-
-	// Escalate to SIGKILL on the entire process group so no orphan processes survive.
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-
-	killWait := time.NewTimer(2 * time.Second)
-	defer killWait.Stop()
-	select {
-	case <-waitDone:
-	case <-killWait.C:
-	}
+	return syscall.Kill(-pid, syscall.SIGTERM)
 }

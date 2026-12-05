@@ -19,8 +19,30 @@ func newServer(up *mcpserver.Upstream) *mcp.Server {
 	return mcpserver.NewFullServer(up)
 }
 
+func newServerWithEnv(up *mcpserver.Upstream, allowedRaw string) (*mcp.Server, error) {
+	allowed, err := mcpserver.ParseAllowedToolsEnv(allowedRaw)
+	if err != nil {
+		return nil, err
+	}
+	return mcpserver.NewFullServerWithOptions(up, mcpserver.ServerOptions{
+		AllowedTools: allowed,
+	})
+}
+
 func run() error {
-	return mcpserver.RunStdio(mcpserver.NewFullServer)
+	allowed, err := mcpserver.ParseAllowedToolsEnv(os.Getenv("CONTROLHUB_MCP_ALLOWED_TOOLS"))
+	if err != nil {
+		return err
+	}
+	return mcpserver.RunStdio(func(up *mcpserver.Upstream) *mcp.Server {
+		srv, buildErr := mcpserver.NewFullServerWithOptions(up, mcpserver.ServerOptions{
+			AllowedTools: allowed,
+		})
+		if buildErr != nil {
+			panic(buildErr)
+		}
+		return srv
+	})
 }
 
 func main() {

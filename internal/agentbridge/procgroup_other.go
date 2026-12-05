@@ -2,28 +2,17 @@
 
 package agentbridge
 
-import (
-	"context"
-	"os/exec"
-	"time"
-)
+import "os/exec"
 
+// configureChildProcessGroup is a no-op where process groups are unavailable.
 func configureChildProcessGroup(_ *exec.Cmd) {}
 
-func terminateChildProcessGroup(ctx context.Context, cmd *exec.Cmd, waitDone <-chan struct{}, grace time.Duration) {
+// signalChildProcessGroup kills only the direct child leader. Non-Unix platforms
+// have no POSIX process-group signalling, so grandchildren that detach from the
+// leader are NOT reaped here; those runtimes must clean up their own helpers.
+func signalChildProcessGroup(cmd *exec.Cmd, _ bool) error {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return nil
 	}
-	_ = cmd.Process.Kill()
-
-	if grace <= 0 {
-		grace = defaultShutdownGrace
-	}
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-	select {
-	case <-waitDone:
-	case <-timer.C:
-	case <-ctx.Done():
-	}
+	return cmd.Process.Kill()
 }

@@ -80,6 +80,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Auth lifetime owns the agent sessions it created: expiry, revocation, and
+	// shutdown all funnel through one invalidation hook.
+	auth.onInvalidate = func(authID, reason string) {
+		sessions.CloseByAuthSession(context.Background(), authID, reason)
+	}
 
 	keepalive := cfg.KeepaliveInterval
 	if keepalive <= 0 {
@@ -149,8 +154,9 @@ func (s *Server) Capabilities() BridgeCapabilities {
 	}
 }
 
-// Close terminates all active agent sessions cleanly.
+// Close terminates all auth sessions and active agent sessions cleanly.
 func (s *Server) Close(ctx context.Context) error {
+	s.auth.close()
 	s.sessions.CloseAll(ctx, "server_shutdown")
 	return nil
 }
@@ -223,13 +229,41 @@ type authedHandler func(w http.ResponseWriter, r *http.Request, authSessionID st
 
 func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		authSessionID, ok := s.auth.Authenticate(r.Header.Get("Authorization"))
+		authCtx, authSessionID, ok := s.auth.authenticateRequest(r.Header.Get("Authorization"))
 		if !ok {
 			s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing, expired, or invalid session token")
 			return
 		}
-		next(w, r, authSessionID)
+		ctx, cancel := context.WithCancel(r.Context())
+		stop := context.AfterFunc(authCtx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+		next(w, r.WithContext(ctx), authSessionID)
 	}
+}
+
+func (a *AuthManager) authenticateRequest(header string) (context.Context, string, bool) {
+	sess := a.authenticate(header)
+	if sess == nil {
+		return nil, "", false
+	}
+	return sess.ctx, sess.id, true
+}
+
+// sessionContext returns the auth session's lifetime context (canceled on expiry,
+// revocation, or shutdown). Unknown ids yield an already-canceled context.
+func (a *AuthManager) sessionContext(authSessionID string) context.Context {
+	a.mu.Lock()
+	sess := a.sessions[authSessionID]
+	a.mu.Unlock()
+	if sess == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	return sess.ctx
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -291,7 +325,6 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteAuthSession(w http.ResponseWriter, r *http.Request, authSessionID string) {
 	s.auth.Revoke(authSessionID)
-	s.sessions.CloseByAuthSession(r.Context(), authSessionID, "auth_session_revoked")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -318,6 +351,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, aut
 
 	info, err := s.sessions.CreateSession(r.Context(), CreateSessionParams{
 		AuthSessionID: authSessionID,
+		AuthCtx:       s.auth.sessionContext(authSessionID),
 		AdapterID:     req.Adapter,
 		WorkspaceID:   req.WorkspaceID,
 		Action:        req.Action,
@@ -359,6 +393,11 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request, authSes
 		Context: req.Context,
 	})
 	if err != nil {
+		if r.Context().Err() != nil {
+			// StartTurn already performed bounded CancelTurn cleanup before
+			// releasing the active-turn guard; avoid writing to a closed socket.
+			return
+		}
 		s.writeDomainError(w, err)
 		return
 	}
@@ -373,9 +412,18 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request, authSes
 func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, authSessionID string) {
 	sessionID := r.PathValue("sessionId")
 
+	rawAfter := r.URL.Query()["afterSeq"]
+	if len(rawAfter) > 1 {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "afterSeq must be specified at most once")
+		return
+	}
 	var afterSeq uint64
-	if rawAfter := r.URL.Query().Get("afterSeq"); rawAfter != "" {
-		parsed, err := strconv.ParseUint(rawAfter, 10, 64)
+	if len(rawAfter) == 1 {
+		if rawAfter[0] == "" {
+			s.writeError(w, http.StatusBadRequest, "bad_request", "afterSeq must be a non-negative integer")
+			return
+		}
+		parsed, err := strconv.ParseUint(rawAfter[0], 10, 64)
 		if err != nil {
 			s.writeError(w, http.StatusBadRequest, "bad_request", "afterSeq must be a non-negative integer")
 			return
@@ -388,6 +436,7 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 		s.writeError(w, http.StatusInternalServerError, "internal_error", "streaming unsupported")
 		return
 	}
+	rc := http.NewResponseController(w)
 
 	replay, sub, closed, hub, err := s.sessions.SubscribeEvents(authSessionID, sessionID, afterSeq)
 	if err != nil {
@@ -401,14 +450,20 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
+	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	revoked := func() bool { return r.Context().Err() != nil }
 	lastSeq := afterSeq
 	for _, ev := range replay {
+		if revoked() {
+			return
+		}
 		if ev.Seq <= lastSeq {
 			continue
 		}
+		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if err := writeSSEEvent(w, ev); err != nil {
 			return
 		}
@@ -428,18 +483,23 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 		case <-r.Context().Done():
 			return
 		case ev, open := <-sub.ch:
-			if !open {
+			if !open || revoked() {
 				return
 			}
 			if ev.Seq <= lastSeq {
 				continue
 			}
+			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if err := writeSSEEvent(w, ev); err != nil {
 				return
 			}
 			flusher.Flush()
 			lastSeq = ev.Seq
 		case <-ticker.C:
+			if revoked() {
+				return
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return
 			}
@@ -526,8 +586,10 @@ func (s *Server) writeDomainError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusConflict, "turn_in_progress", err.Error())
 	case errors.Is(err, ErrSessionLimitReached):
 		s.writeError(w, http.StatusTooManyRequests, "session_limit_reached", err.Error())
-	case errors.Is(err, ErrPairingRateLimited):
+	case errors.Is(err, ErrRateLimited), errors.Is(err, ErrPairingRateLimited):
 		s.writeError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
+	case errors.Is(err, ErrReplayGap):
+		s.writeError(w, http.StatusGone, "replay_gap", "requested afterSeq predates the retained event buffer; reconnect without afterSeq")
 	case errors.Is(err, ErrAdapterUnavailable):
 		s.writeError(w, http.StatusServiceUnavailable, "adapter_unavailable", err.Error())
 	default:
@@ -553,12 +615,17 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int
 	if r.Body == nil {
 		return http.StatusBadRequest, "bad_request", "request body is required"
 	}
-	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
-		mediaType, _, err := mime.ParseMediaType(ct)
-		if err != nil || mediaType != "application/json" {
-			return http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"
-		}
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if err != nil || mediaType != "application/json" {
+		return http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"
 	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return http.StatusInternalServerError, "internal_error", "failed to arm request body read deadline"
+	}
+	defer func() {
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
 
 	limited := http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, err := io.ReadAll(limited)
@@ -574,6 +641,9 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return http.StatusBadRequest, "bad_request", "request body must be a JSON object"
 	}
+	if err := rejectDuplicateJSONKeys(trimmed); err != nil {
+		return http.StatusBadRequest, "bad_request", err.Error()
+	}
 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
@@ -585,4 +655,62 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int
 		return http.StatusBadRequest, "bad_request", "request body must contain a single JSON object"
 	}
 	return 0, "", ""
+}
+
+// rejectDuplicateJSONKeys fails closed on exact, case-folded, or Unicode-folded
+// duplicate member names at any object depth.
+func rejectDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	type frame struct {
+		isObject  bool
+		expectKey bool
+		keys      map[string]struct{}
+	}
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return errors.New("invalid JSON body")
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{':
+				stack = append(stack, frame{isObject: true, expectKey: true, keys: make(map[string]struct{})})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+				}
+			}
+			continue
+		}
+		if len(stack) == 0 {
+			continue
+		}
+		top := &stack[len(stack)-1]
+		if top.isObject && top.expectKey {
+			key, ok := tok.(string)
+			if !ok {
+				continue
+			}
+			folded := canonicalFoldKey(key)
+			if _, dup := top.keys[folded]; dup {
+				return fmt.Errorf("duplicate JSON field %q", key)
+			}
+			top.keys[folded] = struct{}{}
+			top.expectKey = false
+			continue
+		}
+		if top.isObject {
+			top.expectKey = true
+		}
+	}
 }

@@ -134,10 +134,41 @@ type BridgeEvent struct {
 // MCPConfig holds validated local controlhub-mcp launch parameters.
 // PersonalToken stays strictly inside process memory and is never serialized.
 type MCPConfig struct {
-	Command       string   `json:"-"`
-	Args          []string `json:"-"`
-	URL           string   `json:"-"`
-	PersonalToken string   `json:"-"`
+	Command               string   `json:"-"`
+	Args                  []string `json:"-"`
+	URL                   string   `json:"-"`
+	PersonalToken         string   `json:"-"`
+	AllowedTools          []string `json:"-"`
+	AllowInsecureLoopback bool     `json:"-"`
+}
+
+// MCPToolsForAction returns the least-privilege controlhub-mcp tool allowlist
+// bound to one BYOA action.
+func MCPToolsForAction(action Action) []string {
+	switch action {
+	case ActionQueryAssist:
+		return []string{"list_targets", "describe_table", "explain_query", "get_pg_lock_evidence"}
+	case ActionInvestigationDraft:
+		return []string{
+			"list_resources", "get_resource_profile", "traverse_topology", "list_targets",
+			"describe_table", "explain_query", "get_pg_lock_evidence", "get_service_investigation",
+			"get_deployment_investigation", "list_investigations", "get_investigation", "save_investigation_draft",
+		}
+	case ActionTopologyQA:
+		return []string{
+			"list_resources", "get_resource_profile", "traverse_topology", "get_service_investigation",
+			"get_deployment_investigation", "list_investigations", "get_investigation",
+		}
+	default:
+		return nil
+	}
+}
+
+// WithAllowedTools returns a copy scoped to the given tool allowlist.
+func (c MCPConfig) WithAllowedTools(tools []string) MCPConfig {
+	c.Args = append([]string(nil), c.Args...)
+	c.AllowedTools = append([]string(nil), tools...)
+	return c
 }
 
 // Configured reports whether MCPConfig carries a complete, usable MCP configuration.
@@ -250,6 +281,9 @@ var (
 	ErrApprovalNotFound    = errors.New("approval not found or already resolved")
 	ErrApprovalTimeout     = errors.New("approval timed out")
 	ErrApprovalCanceled    = errors.New("approval canceled")
+	ErrRateLimited         = errors.New("too many concurrent event subscribers for this session")
+	errNoActiveTurn        = errors.New("no matching active turn")
 	ErrAdapterUnavailable  = errors.New("requested adapter is unavailable")
+	ErrReplayGap           = errors.New("requested afterSeq predates the retained event buffer")
 	ErrBadRequest          = errors.New("bad request")
 )
