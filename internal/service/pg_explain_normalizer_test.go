@@ -323,3 +323,30 @@ func TestPGRelationFallbackAndBounds(t *testing.T) {
 		t.Errorf("valid names must be kept, got %q/%q", got.Nodes[3].Relation, got.Nodes[3].Index)
 	}
 }
+
+// TestPGVerboseOutputAndSchemaStripped proves EXPLAIN (FORMAT JSON, VERBOSE)
+// fields ("Schema", "Output", predicates, aliases) never leak out of Normalize.
+func TestPGVerboseOutputAndSchemaStripped(t *testing.T) {
+	raw := pgRawPlan(t, `[{"Plan":{
+		"Node Type":"Index Scan",
+		"Relation Name":"orders",
+		"Schema":"e2e",
+		"Alias":"o",
+		"Index Name":"idx_orders_pk",
+		"Output":["o.id","o.secret_column","'literal_token'"],
+		"Index Cond":"(o.id = 7)",
+		"Filter":"(o.ssn = '123-45-6789')",
+		"Plan Rows":1
+	}}]`)
+	got, err := NewPGExplainNormalizer().Normalize(raw)
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	data, _ := json.Marshal(got)
+	s := strings.ToLower(string(data))
+	for _, banned := range []string{"schema", "e2e", "output", "secret_column", "literal_token", "alias", "123-45-6789", "index cond", "filter"} {
+		if strings.Contains(s, banned) {
+			t.Fatalf("normalized verbose plan leaked %q: %s", banned, data)
+		}
+	}
+}

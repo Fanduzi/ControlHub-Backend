@@ -619,7 +619,11 @@ func TestExplainPersonalMySQLDisclosureApproval(t *testing.T) {
 			"select * from secret_payroll",
 			"select * from secret_payroll as big",
 			"with c as (select * from secret_payroll) select * from c",
+			"select * from (with c as (select * from secret_payroll) select * from c union select 1) as u",
+			"select * from big where id in (with c as (select id from secret_payroll) select id from c union select 1)",
 			"select * from information_schema.tables",
+			"select * from SANDBOX.big",
+			"select * from other_db.big",
 		} {
 			audit.calls = nil
 			if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
@@ -659,17 +663,43 @@ func TestExplainPersonalMySQLDisclosureApproval(t *testing.T) {
 		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
 			t.Fatalf("unprovable expansion audit = %+v, want rejected", audit.calls)
 		}
+
+		// View expanding to secret_base_table colliding with a derived alias must still
+		// fail closed because the merged view scan has no materialized_from_subquery.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_base_table", "access_type": "ALL"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view join (select 1) as secret_base_table"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("derived-alias collision view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Bare table name in plan when query only referenced an explicit alias fails closed.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "access_type": "ALL"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big as b"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("unmatched bare plan relation for aliased AST err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Materialized derived table whose inner query expands to an unapproved table fails closed.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "d", "access_type": "ALL", "materialized_from_subquery": {"query_block": {"table": {"table_name": "secret_base_table", "access_type": "ALL"}}}}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from (select * from approved_view) as d"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("inner materialized view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
 	})
 
-	t.Run("approved aliased table and literal-only select succeed", func(t *testing.T) {
+	t.Run("approved exact-qualified, aliased, materialized derived, and literal-only selects succeed", func(t *testing.T) {
 		exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "b", "access_type": "ALL"}}}`)}}
 		budget := &fakeExplainPersonalBudget{}
 		audit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
 		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
 			WithPersonalExplain(budget, audit)
 
-		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big as b"}); err != nil {
-			t.Fatalf("approved aliased select failed: %v", err)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from sandbox.big as b"}); err != nil {
+			t.Fatalf("approved exact-qualified aliased select failed: %v", err)
+		}
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "d", "access_type": "ALL", "materialized_from_subquery": {"query_block": {"table": {"table_name": "big", "access_type": "ALL"}}}}}}`)}
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from (select * from big) as d"}); err != nil {
+			t.Fatalf("approved materialized derived select failed: %v", err)
 		}
 		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"access_type": "const"}}}`)}
 		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); err != nil {

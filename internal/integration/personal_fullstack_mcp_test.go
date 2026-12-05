@@ -84,11 +84,22 @@ func TestPersonalFullStackMCP(t *testing.T) {
 	mustExec(t, db, `insert into resource_relations (from_resource_id,to_resource_id,relation_type,created_at) values (?,?,'depends_on',?)`,
 		serviceRes.ID, mysqlTarget, time.Now().UTC().Add(-time.Hour))
 	t.Cleanup(func() {
-		_, _ = db.Exec(`delete from service_investigation_runs where service_id = ?`, serviceRes.ID)
-		_, _ = db.Exec(`delete from service_deployments where service_id = ?`, serviceRes.ID)
-		_, _ = db.Exec(`delete from resource_relations where from_resource_id = ? or to_resource_id = ?`, serviceRes.ID, serviceRes.ID)
-		_, _ = db.Exec(`delete from resource_profiles_service where resource_id = ?`, serviceRes.ID)
-		_, _ = db.Exec(`delete from resources where id = ?`, serviceRes.ID)
+		cleanupQueries := []struct {
+			sql  string
+			args []any
+		}{
+			{`delete from service_investigation_runs where service_resource_id = ?`, []any{serviceRes.ID}},
+			{`delete from service_deployments where service_resource_id = ?`, []any{serviceRes.ID}},
+			{`delete from audit_events where target_resource_id = ?`, []any{serviceRes.ID}},
+			{`delete from resource_relations where from_resource_id = ? or to_resource_id = ?`, []any{serviceRes.ID, serviceRes.ID}},
+			{`delete from resource_profiles_service where resource_id = ?`, []any{serviceRes.ID}},
+			{`delete from resources where id = ?`, []any{serviceRes.ID}},
+		}
+		for _, q := range cleanupQueries {
+			if _, err := db.Exec(q.sql, q.args...); err != nil {
+				t.Errorf("cleanup %q: %v", q.sql, err)
+			}
+		}
 	})
 
 	const (

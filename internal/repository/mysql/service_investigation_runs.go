@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -112,6 +113,9 @@ func (r *InvestigationRunRepository) insertInvestigationRun(ctx context.Context,
 		auditErr = insertInventoryAuditTx(ctx, tx, owner, run.ServiceID, "service.investigation.saved", changes)
 	}
 	if auditErr != nil {
+		if machinePrincipalID != 0 {
+			return model.SavedInvestigationRun{}, fmt.Errorf("%w: machine investigation audit failed", service.ErrQueryBackendFailure)
+		}
 		return model.SavedInvestigationRun{}, auditErr
 	}
 	var displayName, email string

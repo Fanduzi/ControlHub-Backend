@@ -436,10 +436,11 @@ func (r *boundaryDeploymentRepo) ListDeployments(_ context.Context, _ uint64, id
 }
 
 type memoryInvestigationRunRepo struct {
-	runs          []model.SavedInvestigationRun
-	owners        map[uint64]uint64
-	auditMachines map[uint64]uint64
-	nextID        uint64
+	runs             []model.SavedInvestigationRun
+	owners           map[uint64]uint64
+	auditMachines    map[uint64]uint64
+	machineInsertErr error
+	nextID           uint64
 }
 
 func (m *memoryInvestigationRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
@@ -454,6 +455,9 @@ func (m *memoryInvestigationRunRepo) InsertInvestigationRun(_ context.Context, o
 }
 
 func (m *memoryInvestigationRunRepo) InsertPersonalMachineInvestigationRun(ctx context.Context, owner, machinePrincipalID uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	if m.machineInsertErr != nil {
+		return model.SavedInvestigationRun{}, m.machineInsertErr
+	}
 	saved, err := m.InsertInvestigationRun(ctx, owner, run, now)
 	if err != nil {
 		return model.SavedInvestigationRun{}, err

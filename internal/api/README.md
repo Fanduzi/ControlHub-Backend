@@ -81,8 +81,9 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | POST | /query-targets/{id}/execute | `governed-select` machine scope or fresh authenticated user; records principal identity, never credential identity/material |
 | GET | /audit-events and /resources/{id}/audit-events | `audit:read` machine scope or admin user |
 | GET | /inventory/views | `named-views:read` returns shared views only for machines; users retain personal/shared behavior |
-| GET/POST | /admin/machine-principals | Admin machine-principal administration; GET includes only credential IDs and lifecycle timestamps for reload-safe rotate/revoke |
-| POST | /admin/machine-credentials/{credentialId}/rotate or /revoke | Admin user credential lifecycle administration |
+| GET/POST | /admin/machine-principals | Admin machine-principal administration; GET includes credential IDs, read-only `scopes`, and lifecycle timestamps for reload-safe rotate/revoke |
+| POST | /admin/machine-credentials/{credentialId}/rotate or /revoke | Admin credential lifecycle administration: `rotate` is restricted to service principals (403 on personal tokens); `revoke` works as emergency kill-switch for both service and personal tokens |
+| GET/POST | /me/machine-principals | Owner-controlled personal token issuance (empty `scopes` defaults to `["governed-select"]`; explicit allowlist `governed-select`, `inventory:read`, `relations:read`, `investigations:read`, `investigations:draft`), listing with read-only `scopes`, and self-revocation |
 | POST | /resources/{id}/health-observations | `health:write` machine scope or admin User; machine observations replace the request observer with `machine:<verified principal name>`, while User observations retain their submitted observer |
 | POST | /admin/service-catalog/git-scans | Configured `inventory:catalog-sync` principal only. Records a staging Git scan and applies a complete declaration atomically. |
 | POST | /admin/ingestions/preview | `inventory:ingest` machine scope or admin User; bounded CSV/JSON upload preview with no writes and exact-match fingerprint; only a verified machine may preview an empty JSON array or header-only CSV for terminal scan confirmation |

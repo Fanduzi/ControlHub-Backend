@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 // verbatim — the runner is the only place wire traffic may occur.
 type fakePGExplainRunner struct {
 	called       bool
+	gotVerbose   bool
 	gotSchema    string
 	gotStatement string
 	gotCfg       *pgx.ConnConfig
@@ -27,6 +29,16 @@ type fakePGExplainRunner struct {
 
 func (f *fakePGExplainRunner) Explain(ctx context.Context, cfg *pgx.ConnConfig, pinnedSchema, statement string) (ExplainRawPlan, error) {
 	f.called = true
+	f.gotVerbose = false
+	f.gotSchema = pinnedSchema
+	f.gotStatement = statement
+	f.gotCfg = cfg
+	return f.raw, f.err
+}
+
+func (f *fakePGExplainRunner) ExplainVerbose(ctx context.Context, cfg *pgx.ConnConfig, pinnedSchema, statement string) (ExplainRawPlan, error) {
+	f.called = true
+	f.gotVerbose = true
 	f.gotSchema = pinnedSchema
 	f.gotStatement = statement
 	f.gotCfg = cfg
@@ -122,6 +134,9 @@ func TestQueryExplainServicePGSuccess(t *testing.T) {
 	}
 	if !runner.called {
 		t.Fatal("runner was not called")
+	}
+	if runner.gotVerbose {
+		t.Fatal("human Explain must invoke non-verbose Explain")
 	}
 	if runner.gotStatement != "select * from orders" {
 		t.Errorf("statement = %q, want the guarded original", runner.gotStatement)
@@ -274,7 +289,7 @@ func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
 	target.EnvironmentSlug = "staging"
 	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
 
-	t.Run("gate open succeeds with budget and machine audit", func(t *testing.T) {
+	t.Run("gate open succeeds with verbose schema provenance, strips verbose fields, budget and machine audit", func(t *testing.T) {
 		budget := &fakeExplainPersonalBudget{}
 		audit := &fakePersonalExplainAudit{approved: map[string]bool{"labdb.e2e.orders": true}}
 		svc, runner := newPGExplainService(t,
@@ -283,13 +298,23 @@ func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
 			nil,
 		)
 		svc.WithPersonalExplain(budget, audit)
-		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Plan Rows":100}}]`)}
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Bitmap Heap Scan","Relation Name":"orders","Schema":"e2e","Output":["orders.id","secret_verbose_col"],"Filter":"(ssn = '999-00-1111')","Plan Rows":100,"Plans":[{"Node Type":"Bitmap Index Scan","Index Name":"idx_orders_id","Index Cond":"(orders.id = 42)","Plan Rows":10}]}}]`)}
 		resp, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"})
 		if err != nil {
 			t.Fatalf("ExplainPersonal PG error: %v", err)
 		}
-		if resp.Engine != model.ExplainEnginePostgreSQL || len(resp.Nodes) == 0 {
+		if !runner.gotVerbose {
+			t.Fatal("ExplainPersonal PG must invoke ExplainVerbose for explicit Schema provenance")
+		}
+		if resp.Engine != model.ExplainEnginePostgreSQL || len(resp.Nodes) != 2 {
 			t.Fatalf("unexpected PG explain response: %+v", resp)
+		}
+		wire, _ := json.Marshal(resp)
+		lowerWire := strings.ToLower(string(wire))
+		for _, banned := range []string{"output", "secret_verbose_col", "999-00-1111", "filter", "index cond", "\"schema\""} {
+			if strings.Contains(lowerWire, banned) {
+				t.Fatalf("PG verbose explain response leaked %q: %s", banned, wire)
+			}
 		}
 		if budget.reserveCalls != 1 || budget.settleCalls != 1 || len(audit.calls) != 1 || audit.calls[0].result != "success" {
 			t.Fatalf("budget/audit mismatch: reserve=%d settle=%d audit=%+v", budget.reserveCalls, budget.settleCalls, audit.calls)
@@ -359,7 +384,7 @@ func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
 		}
 
 		// Approved view whose PG plan expands to an unapproved underlying table is blocked post-plan.
-		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Index Scan","Relation Name":"secret_base","Index Name":"idx_secret_ssn","Plan Rows":5}}]`)}
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Index Scan","Relation Name":"secret_base","Schema":"e2e","Index Name":"idx_secret_ssn","Plan Rows":5}}]`)}
 		audit.calls = nil
 		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from approved_view", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
 			t.Fatalf("PG view expansion err = %v, want ErrQueryDisclosureBlocked", err)
@@ -368,16 +393,36 @@ func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
 			t.Fatalf("PG view expansion audit = %+v, want rejected", audit.calls)
 		}
 
-		// Even if "orders" is approved in e2e, an expanded view plan returning
-		// "orders" without an explicit Schema has unprovable schema provenance
-		// (could be private.orders) and must fail closed.
+		// Even when e2e.orders is directly referenced in the AST, any scan node
+		// missing an explicit Schema must fail closed with ErrQueryDisclosureBlocked.
 		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Plan Rows":5}}]`)}
 		audit.calls = nil
-		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from approved_view", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
-			t.Fatalf("PG schemaless view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("PG missing-schema scan err = %v, want ErrQueryDisclosureBlocked", err)
 		}
 		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
-			t.Fatalf("PG schemaless view expansion audit = %+v, want rejected", audit.calls)
+			t.Fatalf("PG missing-schema scan audit = %+v, want rejected", audit.calls)
+		}
+
+		// View expanding to a same-named table in another unapproved schema (private.orders
+		// while e2e.orders is approved) is blocked using the VERBOSE Schema field.
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Hash Join","Plan Rows":10,"Plans":[
+			{"Node Type":"Seq Scan","Relation Name":"orders","Schema":"e2e","Plan Rows":5},
+			{"Node Type":"Seq Scan","Relation Name":"orders","Schema":"private","Plan Rows":5}
+		]}}]`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select a.id from orders a join approved_view b on a.id = b.id", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("PG cross-schema same-name view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("PG cross-schema same-name view expansion audit = %+v, want rejected", audit.calls)
+		}
+
+		// Orphan Bitmap Index Scan without a verified Bitmap Heap Scan parent fails closed.
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Bitmap Index Scan","Index Name":"idx_orphan_secret","Plan Rows":5}}]`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("PG orphan bitmap index scan err = %v, want ErrQueryDisclosureBlocked", err)
 		}
 	})
 

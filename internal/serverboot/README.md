@@ -17,7 +17,7 @@ The single dependency-injection seam that builds the production
 
 `Build` gives personal discovery the same approved Redis, MongoDB and ClickHouse projections the user surfaces use, so a token sees only its owner's approved names.
 
-`Build` connects the personal table metadata reader to the shared disclosure repository and owner query budget. Personal-token authentication and the PostgreSQL connection gate govern its use.
+`Build` connects the personal table metadata reader, personal Explain (`QueryExplainService.WithPersonalExplain`), and personal investigation routes (`DeploymentService.WithPersonalBudget`) to the shared disclosure repository (`ApprovedPersonalObjects` + `InsertPersonalMetadataAudit`) and per-owner query budget. Personal-token authentication and the PostgreSQL connection gate govern their use.
 
 `Build` wires the staging Git service catalog route when `CatalogCollectorID` is configured. The non-production configuration and the dedicated machine credential govern admission. [Setup](../../docs/git-service-catalog.md)
 

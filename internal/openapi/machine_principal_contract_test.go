@@ -152,6 +152,16 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	}
 
 	for _, route := range []struct{ path, method string }{
+		{"/me/investigations/{runId}/rerun", "POST"},
+		{"/investigations/{runId}/rerun", "POST"},
+	} {
+		op := operationAt(t, doc, route.path, route.method)
+		if op.Responses.Value("403") == nil {
+			t.Fatalf("%s %s must document 403 for rejected machine/personal credentials", route.method, route.path)
+		}
+	}
+
+	for _, route := range []struct{ path, method string }{
 		{"/admin/machine-principals", "GET"},
 		{"/admin/machine-principals", "POST"},
 		{"/admin/machine-credentials/{credentialId}/rotate", "POST"},

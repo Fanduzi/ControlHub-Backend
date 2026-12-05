@@ -389,7 +389,14 @@ func (s *DeploymentService) persistInvestigation(ctx context.Context, owner, mac
 		if !ok {
 			return model.SavedInvestigationRun{}, ErrQueryBackendFailure
 		}
-		return machineRepo.InsertPersonalMachineInvestigationRun(ctx, owner, machinePrincipalID, run, now)
+		saved, err := machineRepo.InsertPersonalMachineInvestigationRun(ctx, owner, machinePrincipalID, run, now)
+		if err != nil {
+			if errors.Is(err, ErrResourceNotFound) || errors.Is(err, ErrValidationFailed) || errors.Is(err, ErrMachineScopeDenied) {
+				return model.SavedInvestigationRun{}, err
+			}
+			return model.SavedInvestigationRun{}, ErrQueryBackendFailure
+		}
+		return saved, nil
 	}
 	return s.runs.InsertInvestigationRun(ctx, owner, run, now)
 }

@@ -4362,6 +4362,11 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential rejected (operator session required; machine_scope_denied)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Run not found for this owner or its deployment is no longer recorded
           content:
@@ -4506,6 +4511,11 @@ paths:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         '401':
           description: Fresh bearer credential required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential rejected (operator session required; machine_scope_denied)
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}

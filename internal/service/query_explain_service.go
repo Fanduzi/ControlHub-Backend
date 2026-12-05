@@ -257,8 +257,7 @@ func (s *QueryExplainService) explainTarget(ctx context.Context, actorUserID uin
 	}
 
 	var mysqlPersonalDB string
-	var mysqlApproved map[string]bool
-	var mysqlAliases map[string]bool
+	var mysqlApproval mysqlExplainApproval
 	if personal {
 		cfg, parseErr := mysqldriver.ParseDSN(access.dsn)
 		if parseErr != nil || cfg.DBName == "" || slices.Contains(systemDatabases, strings.ToLower(cfg.DBName)) {
@@ -266,7 +265,7 @@ func (s *QueryExplainService) explainTarget(ctx context.Context, actorUserID uin
 		}
 		mysqlPersonalDB = cfg.DBName
 		var outcome model.ExplainAuditOutcome
-		mysqlApproved, mysqlAliases, outcome, err = s.verifyMySQLPersonalExplainAST(ctx, boundTarget.ResourceID, mysqlPersonalDB, rels)
+		mysqlApproval, outcome, err = s.verifyMySQLPersonalExplainAST(ctx, boundTarget.ResourceID, mysqlPersonalDB, rels)
 		if err != nil {
 			return model.ExplainResponse{}, outcome, err
 		}
@@ -296,7 +295,7 @@ func (s *QueryExplainService) explainTarget(ctx context.Context, actorUserID uin
 	}
 
 	if personal {
-		if outcome, verifyErr := s.verifyMySQLPersonalExplainPlan(result.Nodes, rels, mysqlApproved, mysqlAliases); verifyErr != nil {
+		if outcome, verifyErr := s.verifyMySQLPersonalExplainPlan(raw, result.Nodes, rels, mysqlApproval); verifyErr != nil {
 			return model.ExplainResponse{}, outcome, verifyErr
 		}
 	}
@@ -363,7 +362,6 @@ func (s *QueryExplainService) explainPGTarget(ctx context.Context, target model.
 	}
 
 	var pgApprovedBySchema map[string]map[string]bool
-	var pgApprovedNames map[string]bool
 	var pgCTENames map[string]bool
 	if personal {
 		if access.Credential.DatabaseName == "" || pinnedSchema == "" ||
@@ -371,7 +369,7 @@ func (s *QueryExplainService) explainPGTarget(ctx context.Context, target model.
 			return model.ExplainResponse{}, model.ExplainAuditRejected, ErrQueryNotAllowed
 		}
 		var outcome model.ExplainAuditOutcome
-		pgApprovedBySchema, pgApprovedNames, pgCTENames, outcome, err = s.verifyPGPersonalExplainAST(ctx, boundTarget.ResourceID, access.Credential.DatabaseName, pinnedSchema, guardRes.Refs)
+		pgApprovedBySchema, pgCTENames, outcome, err = s.verifyPGPersonalExplainAST(ctx, boundTarget.ResourceID, access.Credential.DatabaseName, pinnedSchema, guardRes.Refs)
 		if err != nil {
 			return model.ExplainResponse{}, outcome, err
 		}
@@ -384,7 +382,12 @@ func (s *QueryExplainService) explainPGTarget(ctx context.Context, target model.
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	raw, err := s.pgRunner.Explain(execCtx, access.pgConfig, pinnedSchema, req.Statement)
+	var raw ExplainRawPlan
+	if personal {
+		raw, err = s.pgRunner.ExplainVerbose(execCtx, access.pgConfig, pinnedSchema, req.Statement)
+	} else {
+		raw, err = s.pgRunner.Explain(execCtx, access.pgConfig, pinnedSchema, req.Statement)
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrQueryTimeout) {
 			return model.ExplainResponse{}, model.ExplainAuditError, ErrQueryTimeout
@@ -401,7 +404,7 @@ func (s *QueryExplainService) explainPGTarget(ctx context.Context, target model.
 	}
 
 	if personal {
-		if outcome, verifyErr := s.verifyPGPersonalExplainPlan(ctx, boundTarget.ResourceID, access.Credential.DatabaseName, raw, result.Nodes, pgApprovedBySchema, pgApprovedNames, pgCTENames); verifyErr != nil {
+		if outcome, verifyErr := s.verifyPGPersonalExplainPlan(ctx, boundTarget.ResourceID, access.Credential.DatabaseName, raw, result.Nodes, pgApprovedBySchema, pgCTENames); verifyErr != nil {
 			return model.ExplainResponse{}, outcome, verifyErr
 		}
 	}
@@ -416,49 +419,134 @@ func (s *QueryExplainService) explainPGTarget(ctx context.Context, target model.
 	}, model.ExplainAuditSuccess, nil
 }
 
-func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context, targetID uint64, defaultDB string, rels ExplainMySQLRelations) (map[string]bool, map[string]bool, model.ExplainAuditOutcome, error) {
+type mysqlExplainApproval struct {
+	unaliased   map[string]bool
+	aliasToBase map[string]string
+	approved    map[string]bool
+}
+
+func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context, targetID uint64, defaultDB string, rels ExplainMySQLRelations) (mysqlExplainApproval, model.ExplainAuditOutcome, error) {
 	if rels.Unverified {
-		return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 	}
 	if len(rels.Tables) == 0 {
-		return map[string]bool{}, map[string]bool{}, "", nil
+		return mysqlExplainApproval{
+			unaliased:   map[string]bool{},
+			aliasToBase: map[string]string{},
+			approved:    map[string]bool{},
+		}, "", nil
 	}
 	objects := make([]string, 0, len(rels.Tables))
 	seen := make(map[string]bool, len(rels.Tables))
-	aliases := make(map[string]bool, len(rels.Tables))
+	unaliased := make(map[string]bool, len(rels.Tables))
+	aliasToBase := make(map[string]string, len(rels.Tables))
 	for _, ref := range rels.Tables {
 		if ref.Name == "" {
-			return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
-		if ref.Qualifier != "" && !strings.EqualFold(ref.Qualifier, defaultDB) {
-			return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		// Require exact database-qualifier match against the bound DSN database.
+		if ref.Qualifier != "" && ref.Qualifier != defaultDB {
+			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
 		if !seen[ref.Name] {
 			seen[ref.Name] = true
 			objects = append(objects, ref.Name)
 		}
 		if ref.Alias != "" {
-			aliases[ref.Alias] = true
+			aliasToBase[ref.Alias] = ref.Name
+		} else {
+			unaliased[ref.Name] = true
 		}
 	}
 	approved, err := s.personalAudit.ApprovedPersonalObjects(ctx, targetID, defaultDB, "", objects)
 	if err != nil {
-		return nil, nil, model.ExplainAuditError, ErrQueryBackendFailure
+		return mysqlExplainApproval{}, model.ExplainAuditError, ErrQueryBackendFailure
 	}
 	for _, obj := range objects {
 		if !approved[obj] {
-			return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
 	}
-	return approved, aliases, "", nil
+	return mysqlExplainApproval{
+		unaliased:   unaliased,
+		aliasToBase: aliasToBase,
+		approved:    approved,
+	}, "", nil
+}
+
+type rawMySQLPlanTable struct {
+	name                    string
+	key                     string
+	hasMaterializedSubquery bool
+}
+
+func collectRawMySQLPlanTables(tree interface{}, out *[]rawMySQLPlanTable) {
+	switch v := tree.(type) {
+	case []interface{}:
+		for _, item := range v {
+			collectRawMySQLPlanTables(item, out)
+		}
+	case map[string]interface{}:
+		if tbl, ok := v["table"].(map[string]interface{}); ok {
+			name, _ := tbl["table_name"].(string)
+			key, _ := tbl["key"].(string)
+			_, hasMat := tbl["materialized_from_subquery"]
+			*out = append(*out, rawMySQLPlanTable{
+				name:                    name,
+				key:                     key,
+				hasMaterializedSubquery: hasMat,
+			})
+			for k, child := range tbl {
+				if k == "table_name" || k == "key" {
+					continue
+				}
+				collectRawMySQLPlanTables(child, out)
+			}
+		}
+		for k, child := range v {
+			if k == "table" {
+				continue
+			}
+			collectRawMySQLPlanTables(child, out)
+		}
+	}
 }
 
 func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
+	raw ExplainRawPlan,
 	nodes []model.ExplainNode,
 	rels ExplainMySQLRelations,
-	approved map[string]bool,
-	aliases map[string]bool,
+	approval mysqlExplainApproval,
 ) (model.ExplainAuditOutcome, error) {
+	var rawTables []rawMySQLPlanTable
+	collectRawMySQLPlanTables(raw.Tree(), &rawTables)
+	verifiedMaterialized := make(map[string]bool)
+	for _, tbl := range rawTables {
+		if tbl.name == "" {
+			if tbl.key != "" {
+				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
+			continue
+		}
+		if tbl.hasMaterializedSubquery {
+			if (rels.CTENames[strings.ToLower(tbl.name)] || rels.DerivedAliases[tbl.name] || isMySQLSyntheticDerivedName(tbl.name)) &&
+				(tbl.key == "" || isMySQLSyntheticAutoKey(tbl.key)) {
+				verifiedMaterialized[tbl.name] = true
+				continue
+			}
+			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		}
+		if approval.unaliased[tbl.name] {
+			continue
+		}
+		if base, ok := approval.aliasToBase[tbl.name]; ok && approval.approved[base] {
+			continue
+		}
+		if isMySQLSyntheticDerivedName(tbl.name) && (tbl.key == "" || isMySQLSyntheticAutoKey(tbl.key)) {
+			continue
+		}
+		return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+	}
 	for _, node := range nodes {
 		if node.Index != "" && node.Relation == "" {
 			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
@@ -467,27 +555,32 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 		if rel == "" {
 			continue
 		}
-		if isMySQLSyntheticPlanRelation(rel) || approved[rel] || aliases[rel] {
+		if approval.unaliased[rel] {
 			continue
 		}
-		// CTEs and derived tables never carry real catalog indexes (MySQL only
-		// materializes synthetic <auto_keyN> indexes on them), so reject if a
-		// view-expanded base table collides with a CTE/derived alias and leaks
-		// a real index name.
-		if (rels.CTENames[strings.ToLower(rel)] || rels.DerivedAliases[rel]) &&
-			(node.Index == "" || isMySQLSyntheticPlanRelation(node.Index)) {
+		if base, ok := approval.aliasToBase[rel]; ok && approval.approved[base] {
 			continue
 		}
-		// MySQL EXPLAIN FORMAT=JSON omits database provenance on expanded view
-		// relations, so any plan relation not already verified from the AST
-		// fails closed.
+		if (verifiedMaterialized[rel] || isMySQLSyntheticDerivedName(rel)) &&
+			(node.Index == "" || isMySQLSyntheticAutoKey(node.Index)) {
+			continue
+		}
 		return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 	}
 	return "", nil
 }
 
-func isMySQLSyntheticPlanRelation(name string) bool {
-	return strings.HasPrefix(name, "<") && strings.HasSuffix(name, ">")
+func isMySQLSyntheticDerivedName(name string) bool {
+	if !strings.HasPrefix(name, "<") || !strings.HasSuffix(name, ">") {
+		return false
+	}
+	return strings.HasPrefix(name, "<derived") ||
+		strings.HasPrefix(name, "<union") ||
+		strings.HasPrefix(name, "<subquery")
+}
+
+func isMySQLSyntheticAutoKey(name string) bool {
+	return strings.HasPrefix(name, "<auto_key") && strings.HasSuffix(name, ">")
 }
 
 func (s *QueryExplainService) verifyPGPersonalExplainAST(
@@ -496,7 +589,7 @@ func (s *QueryExplainService) verifyPGPersonalExplainAST(
 	database string,
 	pinnedSchema string,
 	refs []pgsql.RangeVarRef,
-) (map[string]map[string]bool, map[string]bool, map[string]bool, model.ExplainAuditOutcome, error) {
+) (map[string]map[string]bool, map[string]bool, model.ExplainAuditOutcome, error) {
 	cteNames := make(map[string]bool)
 	bySchema := make(map[string][]string)
 	seenBySchema := make(map[string]map[string]bool)
@@ -506,17 +599,17 @@ func (s *QueryExplainService) verifyPGPersonalExplainAST(
 			continue
 		}
 		if ref.Name == "" {
-			return nil, nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
 		if ref.Catalog != "" && ref.Catalog != database {
-			return nil, nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
 		schema := pinnedSchema
 		if ref.Schema != "" {
 			schema = ref.Schema
 		}
 		if slices.Contains(pgExcludedSchemas(), schema) || strings.HasPrefix(schema, "pg_") {
-			return nil, nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
 		if seenBySchema[schema] == nil {
 			seenBySchema[schema] = make(map[string]bool)
@@ -527,44 +620,58 @@ func (s *QueryExplainService) verifyPGPersonalExplainAST(
 		}
 	}
 	approvedBySchema := make(map[string]map[string]bool, len(bySchema))
-	approvedNames := make(map[string]bool)
 	for schema, objects := range bySchema {
 		approved, err := s.personalAudit.ApprovedPersonalObjects(ctx, targetID, database, schema, objects)
 		if err != nil {
-			return nil, nil, nil, model.ExplainAuditError, ErrQueryBackendFailure
+			return nil, nil, model.ExplainAuditError, ErrQueryBackendFailure
 		}
 		approvedBySchema[schema] = approved
 		for _, obj := range objects {
 			if !approved[obj] {
-				return nil, nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+				return nil, nil, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 			}
-			approvedNames[obj] = true
 		}
 	}
-	return approvedBySchema, approvedNames, cteNames, "", nil
+	return approvedBySchema, cteNames, "", nil
 }
 
-type pgPlanRelationRef struct {
-	schema string
-	name   string
+type rawPGPlanNode struct {
+	nodeType        string
+	schema          string
+	relation        string
+	indexName       string
+	underBitmapHeap bool
 }
 
-func collectRawPGPlanRelations(tree interface{}, out *[]pgPlanRelationRef) {
+func collectRawPGPlanNodes(tree interface{}, underBitmapHeap bool, out *[]rawPGPlanNode) {
 	switch v := tree.(type) {
 	case []interface{}:
 		for _, item := range v {
-			collectRawPGPlanRelations(item, out)
+			collectRawPGPlanNodes(item, underBitmapHeap, out)
 		}
 	case map[string]interface{}:
 		if plan, ok := v["Plan"]; ok {
-			collectRawPGPlanRelations(plan, out)
+			collectRawPGPlanNodes(plan, underBitmapHeap, out)
 		}
-		if rel, ok := v["Relation Name"].(string); ok && rel != "" {
-			schema, _ := v["Schema"].(string)
-			*out = append(*out, pgPlanRelationRef{schema: schema, name: rel})
+		nodeType, _ := v["Node Type"].(string)
+		rel, _ := v["Relation Name"].(string)
+		schema, _ := v["Schema"].(string)
+		idx, _ := v["Index Name"].(string)
+		if nodeType != "" || rel != "" || idx != "" {
+			*out = append(*out, rawPGPlanNode{
+				nodeType:        nodeType,
+				schema:          schema,
+				relation:        rel,
+				indexName:       idx,
+				underBitmapHeap: underBitmapHeap,
+			})
+		}
+		childUnderBitmap := underBitmapHeap && (nodeType == "BitmapAnd" || nodeType == "BitmapOr")
+		if nodeType == "Bitmap Heap Scan" && rel != "" && schema != "" {
+			childUnderBitmap = true
 		}
 		if plans, ok := v["Plans"]; ok {
-			collectRawPGPlanRelations(plans, out)
+			collectRawPGPlanNodes(plans, childUnderBitmap, out)
 		}
 	}
 }
@@ -576,35 +683,42 @@ func (s *QueryExplainService) verifyPGPersonalExplainPlan(
 	raw ExplainRawPlan,
 	nodes []model.ExplainNode,
 	approvedBySchema map[string]map[string]bool,
-	approvedNames map[string]bool,
 	cteNames map[string]bool,
 ) (model.ExplainAuditOutcome, error) {
-	var rawRefs []pgPlanRelationRef
-	collectRawPGPlanRelations(raw.Tree(), &rawRefs)
+	var rawNodes []rawPGPlanNode
+	collectRawPGPlanNodes(raw.Tree(), false, &rawNodes)
 	extraBySchema := make(map[string][]string)
 	extraSeen := make(map[string]map[string]bool)
-	for _, ref := range rawRefs {
-		if ref.schema != "" {
-			if slices.Contains(pgExcludedSchemas(), ref.schema) || strings.HasPrefix(ref.schema, "pg_") {
+	verifiedRelations := make(map[string]bool)
+	for _, rn := range rawNodes {
+		if rn.relation != "" {
+			// Personal PG Explain runs EXPLAIN (FORMAT JSON, VERBOSE), so every
+			// scan node with a Relation Name must carry an explicit Schema.
+			if rn.schema == "" {
 				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 			}
-			if approvedBySchema[ref.schema][ref.name] {
+			if slices.Contains(pgExcludedSchemas(), rn.schema) || strings.HasPrefix(rn.schema, "pg_") {
+				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
+			if approvedBySchema[rn.schema][rn.relation] {
+				verifiedRelations[rn.relation] = true
 				continue
 			}
-			if extraSeen[ref.schema] == nil {
-				extraSeen[ref.schema] = make(map[string]bool)
+			if extraSeen[rn.schema] == nil {
+				extraSeen[rn.schema] = make(map[string]bool)
 			}
-			if !extraSeen[ref.schema][ref.name] {
-				extraSeen[ref.schema][ref.name] = true
-				extraBySchema[ref.schema] = append(extraBySchema[ref.schema], ref.name)
+			if !extraSeen[rn.schema][rn.relation] {
+				extraSeen[rn.schema][rn.relation] = true
+				extraBySchema[rn.schema] = append(extraBySchema[rn.schema], rn.relation)
 			}
 			continue
 		}
-		// Without an explicit "Schema" in the PG plan, any relation that was
-		// not already verified from the AST has unprovable schema provenance
-		// (e.g. a view expanding across schemas) and must fail closed.
-		if !approvedNames[ref.name] {
-			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		if rn.indexName != "" {
+			// Bitmap Index Scan carries Index Name without Relation Name/Schema;
+			// admit it only beneath a verified Bitmap Heap Scan.
+			if !(rn.nodeType == "Bitmap Index Scan" && rn.underBitmapHeap) {
+				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
 		}
 	}
 	for schema, objects := range extraBySchema {
@@ -616,17 +730,24 @@ func (s *QueryExplainService) verifyPGPersonalExplainPlan(
 			if !approved[obj] {
 				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 			}
-			approvedNames[obj] = true
+			verifiedRelations[obj] = true
 		}
+	}
+	nodesByID := make(map[string]model.ExplainNode, len(nodes))
+	for _, node := range nodes {
+		nodesByID[node.ID] = node
 	}
 	for _, node := range nodes {
 		if node.Index != "" && node.Relation == "" {
-			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			if !isUnderVerifiedBitmapHeap(node, nodesByID, verifiedRelations) {
+				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
+			continue
 		}
 		if node.Relation == "" {
 			continue
 		}
-		if approvedNames[node.Relation] {
+		if verifiedRelations[node.Relation] {
 			continue
 		}
 		if cteNames[node.Relation] && node.Index == "" {
@@ -635,6 +756,28 @@ func (s *QueryExplainService) verifyPGPersonalExplainPlan(
 		return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 	}
 	return "", nil
+}
+
+func isUnderVerifiedBitmapHeap(node model.ExplainNode, byID map[string]model.ExplainNode, verifiedRelations map[string]bool) bool {
+	if node.Label != "Bitmap Index Scan" || node.ParentID == nil {
+		return false
+	}
+	curID := *node.ParentID
+	for depth := 0; depth < MaxExplainPlanDepth; depth++ {
+		parent, ok := byID[curID]
+		if !ok {
+			return false
+		}
+		if parent.Label == "Bitmap Heap Scan" {
+			return parent.Relation != "" && verifiedRelations[parent.Relation]
+		}
+		if (parent.Label == "BitmapAnd" || parent.Label == "BitmapOr") && parent.ParentID != nil {
+			curID = *parent.ParentID
+			continue
+		}
+		return false
+	}
+	return false
 }
 
 // recordAudit is best-effort. Unlike execute's persist-or-fail policy, an

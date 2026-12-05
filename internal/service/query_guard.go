@@ -242,6 +242,9 @@ func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bo
 		return
 	case *sqlparser.Union:
 		scope := cloneCTEScope(cteScope)
+		if n.With != nil {
+			collectWithCTEs(n.With, scope, out)
+		}
 		collectMySQLExplainRelations(n.Left, scope, out)
 		collectMySQLExplainRelations(n.Right, scope, out)
 		walkExplainSubtree(n.OrderBy, scope, out)

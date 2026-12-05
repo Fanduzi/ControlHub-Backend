@@ -2,8 +2,10 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -517,5 +519,53 @@ func TestPersonalInvestigationFailsClosedWithoutBudget(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("human /investigations without personalBudget = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPersonalDraftAuditFailureReturns502(t *testing.T) {
+	machine := &multiScopeMachineService{
+		personalOwnerID: 7,
+		scopes: map[model.MachineScope]bool{
+			model.MachineScopeInvestigationsRead:  true,
+			model.MachineScopeInvestigationsDraft: true,
+		},
+	}
+	_, router, deployments, _, runs, _ := newPersonalInvestigationTestEnv(t, machine)
+	reviewed, err := deployments.InvestigateService(context.Background(), 5, "deploy-m13-1")
+	if err != nil {
+		t.Fatalf("InvestigateService: %v", err)
+	}
+	saveBody, err := json.Marshal(model.SaveInvestigationRequest{
+		Deployment:   "deploy-m13-1",
+		Conclusion:   "audit failure draft",
+		Visibility:   model.InvestigationVisibilityPersonal,
+		Evidence:     &reviewed,
+		CaptureToken: reviewed.CaptureToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "wrapped ErrQueryBackendFailure from repo", err: service.ErrQueryBackendFailure},
+		{name: "raw database audit error", err: errors.New("mysql audit_events write failed secret-detail")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs.machineInsertErr = tc.err
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/resources/5/investigations", bytes.NewReader(saveBody))
+			req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"error":"query_backend_error"`) {
+				t.Fatalf("POST /resources/5/investigations = %d %s, want 502 query_backend_error", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "secret-detail") {
+				t.Fatalf("response must not leak raw backend error detail: %s", rec.Body.String())
+			}
+		})
 	}
 }

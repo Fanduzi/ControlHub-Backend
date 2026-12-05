@@ -43,7 +43,7 @@ func writeInvestigationError(w http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrQueryNotAllowed):
 		writeJSONError(w, http.StatusForbidden, "query_not_allowed", "personal token access unavailable")
 	case errors.Is(err, service.ErrQueryBackendFailure):
-		writeJSONError(w, http.StatusBadGateway, "query_backend_error", "personal budget unavailable")
+		writeJSONError(w, http.StatusBadGateway, "query_backend_error", "personal budget or audit storage unavailable")
 	default:
 		writeServiceError(w, err)
 	}
