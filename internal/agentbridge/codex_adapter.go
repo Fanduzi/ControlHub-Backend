@@ -120,6 +120,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		initialContext:       append(json.RawMessage(nil), req.Context...),
 		sessionCtx:           sessionCtx,
 		sessionCancel:        sessionCancel,
+		interrupts:           make(map[string]*codexInterruptState),
 		turnTerminalEmitted:  make(map[string]bool),
 		streamedMessageItems: make(map[string]bool),
 		approvalCancels:      make(map[uint64]context.CancelFunc),
@@ -302,20 +303,69 @@ func matchesCanonicalWorkspace(respCwd, immutableCanonicalDir string) bool {
 }
 
 const (
-	maxCodexTrackedItems   = 1024
-	maxCodexTrackedTurns   = 256
-	maxCodexPreAckBuffered = 256
+	maxCodexTrackedItems = 1024
+	maxCodexTrackedTurns = 256
 )
 
 var (
+	maxCodexPreAckBuffered     = 256
+	maxCodexPostBindQueue      = 256
 	codexReconcileStartTimeout = 5 * time.Second
 	codexInterruptTimeout      = 5 * time.Second
+
+	// errTurnStartRejected indicates the runtime definitively rejected turn/start
+	// (valid JSON-RPC 2.0 error object or pre-send cancellation before dispatch).
+	errTurnStartRejected = errors.New("turn start rejected by runtime")
+	// errTurnStartAmbiguous indicates an unusable, malformed, empty-turn-id, or
+	// ambiguous turn/start failure where the bridge cannot prove no turn started.
+	errTurnStartAmbiguous = errors.New("turn start outcome ambiguous")
 )
 
 type codexBufferedNotif struct {
 	method string
 	params json.RawMessage
 	turnID string
+}
+
+// codexStartState encapsulates all mutable state for one turn/start lifecycle
+// (pre-ack buffering, post-bind FIFO flushing, and detached reconciliation) so
+// stale goroutines can never corrupt a successor turn start.
+type codexStartState struct {
+	publicTurnID      string
+	runtimeTurnID     string
+	startDoneCh       chan struct{}
+	startDoneOnce     sync.Once
+	reconcileDone     chan struct{}
+	reconcileDoneOnce sync.Once
+	reconcileErr      error
+
+	starting        bool
+	flushing        bool
+	detached        bool
+	cancelRequested bool
+
+	preAckNotifs  map[string][]codexBufferedNotif
+	preAckCount   int
+	postBindQueue []codexBufferedNotif
+}
+
+func (st *codexStartState) closeStartDone() {
+	st.startDoneOnce.Do(func() {
+		close(st.startDoneCh)
+	})
+}
+
+func (st *codexStartState) closeReconcileDone() {
+	if st.reconcileDone != nil {
+		st.reconcileDoneOnce.Do(func() {
+			close(st.reconcileDone)
+		})
+	}
+}
+
+type codexInterruptState struct {
+	done chan struct{}
+	err  error
 }
 
 type codexSessionHandle struct {
@@ -331,30 +381,22 @@ type codexSessionHandle struct {
 	sessionCancel context.CancelFunc
 	turnWG        sync.WaitGroup
 
-	mu                    sync.Mutex
-	closed                bool
-	threadID              string
-	turnCount             int
-	activeTurnID          string
-	activePublicTurnID    string
-	startingTurn          bool
-	flushingPreAck        bool
-	startDoneCh           chan struct{}
-	preAckNotifs          map[string][]codexBufferedNotif
-	preAckBufferedCount   int
-	preAckQueue           []codexBufferedNotif
-	pendingPublicTurnID   string
-	cancelRequested       bool
-	reconcileDone         chan struct{}
-	reconcilePublicTurnID string
-	reconcileErr          error
-	turnTerminalEmitted   map[string]bool
-	turnTerminalOrder     []string
-	streamedMessageItems  map[string]bool
-	nextApprovalKey       uint64
-	approvalCancels       map[uint64]context.CancelFunc
-	onTransportGone       func()
-	transportGoneFired    bool
+	mu                   sync.Mutex
+	closed               bool
+	threadID             string
+	turnCount            int
+	activeStart          *codexStartState
+	activeTurnID         string
+	activePublicTurnID   string
+	interrupts           map[string]*codexInterruptState
+	interruptOrder       []string
+	turnTerminalEmitted  map[string]bool
+	turnTerminalOrder    []string
+	streamedMessageItems map[string]bool
+	nextApprovalKey      uint64
+	approvalCancels      map[uint64]context.CancelFunc
+	onTransportGone      func()
+	transportGoneFired   bool
 }
 
 func (h *codexSessionHandle) emitTurnIDLocked() string {
@@ -364,17 +406,18 @@ func (h *codexSessionHandle) emitTurnIDLocked() string {
 	return h.activeTurnID
 }
 
-func (h *codexSessionHandle) finishStartFailureLocked() {
-	h.startingTurn = false
-	h.flushingPreAck = false
-	h.pendingPublicTurnID = ""
-	h.cancelRequested = false
-	h.preAckNotifs = nil
-	h.preAckBufferedCount = 0
-	h.preAckQueue = nil
-	if h.startDoneCh != nil {
-		close(h.startDoneCh)
-		h.startDoneCh = nil
+func (h *codexSessionHandle) clearStartLocked(st *codexStartState) {
+	if st == nil {
+		return
+	}
+	st.starting = false
+	st.flushing = false
+	st.preAckNotifs = nil
+	st.preAckCount = 0
+	st.postBindQueue = nil
+	st.closeStartDone()
+	if h.activeStart == st {
+		h.activeStart = nil
 	}
 }
 
@@ -393,23 +436,204 @@ func (h *codexSessionHandle) OnTransportClosed(fn func()) {
 	}
 }
 
+func decodeCodexTurnStart(res rpcCallResult) (string, error) {
+	if res.err != nil {
+		var rErr *rpcError
+		if errors.As(res.err, &rErr) {
+			return "", fmt.Errorf("%w: codex turn/start rejected", errTurnStartRejected)
+		}
+		return "", fmt.Errorf("%w: codex turn/start failed", errTurnStartAmbiguous)
+	}
+	trimmed := bytes.TrimSpace(res.result)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", fmt.Errorf("%w: codex turn/start returned invalid response", errTurnStartAmbiguous)
+	}
+	var resp struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if err := json.Unmarshal(trimmed, &resp); err != nil {
+		return "", fmt.Errorf("%w: codex turn/start returned invalid response", errTurnStartAmbiguous)
+	}
+	tid := strings.TrimSpace(resp.Turn.ID)
+	if tid == "" {
+		return "", fmt.Errorf("%w: codex turn/start returned empty turn.id", errTurnStartAmbiguous)
+	}
+	return tid, nil
+}
+
+func isCodexTerminalNotification(method string, params json.RawMessage) bool {
+	if method == "turn/completed" {
+		return true
+	}
+	if method == "error" {
+		var p struct {
+			WillRetry bool `json:"willRetry"`
+		}
+		return json.Unmarshal(params, &p) == nil && !p.WillRetry
+	}
+	return false
+}
+
+// bindAndFlushStart binds result.turn.id exclusively onto st, flushes ALL
+// matching pre-ack notifications in strict FIFO order (clearing h.activeStart
+// before emitting any terminal event), and fails closed by retiring the session
+// on any unusable/ambiguous reply or queue overflow.
+func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallResult) (turnID string, cancelEarly bool, err error) {
+	turnID, decErr := decodeCodexTurnStart(res)
+	if decErr != nil {
+		h.mu.Lock()
+		h.clearStartLocked(st)
+		h.mu.Unlock()
+		if !errors.Is(decErr, errTurnStartRejected) {
+			h.retireTransport()
+		}
+		return "", false, decErr
+	}
+
+	h.mu.Lock()
+	if h.closed || h.activeStart != st {
+		h.clearStartLocked(st)
+		h.mu.Unlock()
+		return "", false, ErrSessionClosed
+	}
+	st.runtimeTurnID = turnID
+	st.starting = false
+	cancelEarly = st.cancelRequested
+	h.activeTurnID = turnID
+	h.activePublicTurnID = st.publicTurnID
+	buffered := st.preAckNotifs[turnID]
+	st.preAckNotifs = nil
+	st.preAckCount = 0
+	if len(buffered) > maxCodexPostBindQueue {
+		emitTurnID := h.emitTurnIDLocked()
+		h.failOverflowLocked(st, emitTurnID)
+		return "", false, fmt.Errorf("%w: codex notification buffer overflow", errTurnStartAmbiguous)
+	}
+	st.postBindQueue = buffered
+	st.flushing = len(buffered) > 0
+	if !st.flushing {
+		if h.activeStart == st {
+			h.activeStart = nil
+		}
+	}
+	st.closeStartDone()
+	emitTurnID := h.emitTurnIDLocked()
+	h.mu.Unlock()
+
+	// Drain ALL matching pre-ack and post-bind queued notifications for st in
+	// strict FIFO order. Clear h.activeStart BEFORE emitting any terminal event
+	// so a successor turn start can never collide with st.
+	if len(buffered) > 0 {
+		for {
+			h.mu.Lock()
+			if h.closed || len(st.postBindQueue) == 0 {
+				st.flushing = false
+				st.postBindQueue = nil
+				if h.activeStart == st {
+					h.activeStart = nil
+				}
+				h.mu.Unlock()
+				break
+			}
+			item := st.postBindQueue[0]
+			st.postBindQueue = st.postBindQueue[1:]
+			terminal := isCodexTerminalNotification(item.method, item.params)
+			if terminal {
+				st.flushing = false
+				st.postBindQueue = nil
+				if h.activeStart == st {
+					h.activeStart = nil
+				}
+			}
+			h.mu.Unlock()
+
+			h.dispatchNotification(item.method, item.params, item.turnID, emitTurnID)
+			if terminal {
+				break
+			}
+		}
+	}
+
+	return turnID, cancelEarly, nil
+}
+
+// failOverflowLocked transitions the session to closed/retired fail-closed when
+// pre-ack or post-bind notification queues reach capacity so a terminal
+// notification can never be silently dropped leaving the session wedged.
+// Caller MUST hold h.mu; this method unlocks h.mu before emitting/retiring.
+func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID string) {
+	wasClosed := h.closed
+	h.closed = true
+	turnID := h.activeTurnID
+	if emitTurnID == "" {
+		emitTurnID = h.emitTurnIDLocked()
+	}
+	if emitTurnID == "" && st != nil {
+		emitTurnID = st.publicTurnID
+	}
+	if turnID != "" {
+		h.markTurnTerminalLocked(turnID)
+	}
+	h.clearStartLocked(st)
+	cancels := h.takeApprovalCancelsLocked()
+	var onGone func()
+	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
+		h.transportGoneFired = true
+		onGone = h.onTransportGone
+	}
+	rpc := h.rpc
+	h.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	if !wasClosed && emitTurnID != "" {
+		h.callbacks.Emit(BridgeEvent{
+			SessionID: h.sessionID,
+			TurnID:    emitTurnID,
+			Type:      EventTurnFailed,
+			Payload: mustMarshalPayload(struct {
+				TurnID  string `json:"turnId"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}{
+				TurnID:  emitTurnID,
+				Code:    "notification_buffer_overflow",
+				Message: "codex notification buffer exceeded capacity",
+			}),
+		})
+	}
+	if rpc != nil {
+		go func() { _ = rpc.Close(context.Background()) }()
+	}
+	if onGone != nil {
+		onGone()
+	}
+}
+
 func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (string, error) {
+	st := &codexStartState{
+		publicTurnID: strings.TrimSpace(req.TurnID),
+		startDoneCh:  make(chan struct{}),
+		starting:     true,
+		preAckNotifs: make(map[string][]codexBufferedNotif),
+	}
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return "", ErrSessionClosed
 	}
+	if h.activeStart != nil || h.activeTurnID != "" {
+		h.mu.Unlock()
+		return "", ErrTurnInProgress
+	}
 	threadID := h.threadID
 	h.turnCount++
 	turnNum := h.turnCount
-	h.startingTurn = true
-	h.flushingPreAck = false
-	h.pendingPublicTurnID = strings.TrimSpace(req.TurnID)
-	h.cancelRequested = false
-	h.preAckNotifs = make(map[string][]codexBufferedNotif)
-	h.preAckBufferedCount = 0
-	h.preAckQueue = nil
-	h.startDoneCh = make(chan struct{})
+	h.activeStart = st
 	var effectiveCtx json.RawMessage
 	if len(bytes.TrimSpace(req.Context)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Context), []byte("null")) {
 		effectiveCtx = req.Context
@@ -435,90 +659,26 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 	_, resCh, startErr := h.rpc.startCall(ctx, "turn/start", params)
 	if startErr != nil {
 		h.mu.Lock()
-		h.finishStartFailureLocked()
+		h.clearStartLocked(st)
 		h.mu.Unlock()
-		return "", errors.New("codex turn/start failed")
-	}
-
-	decodeTurnStart := func(res rpcCallResult) (string, error) {
-		if res.err != nil {
-			return "", errors.New("codex turn/start failed")
+		if errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded) {
+			return "", fmt.Errorf("%w: codex turn/start canceled before dispatch", errTurnStartRejected)
 		}
-		var resp struct {
-			Turn struct {
-				ID string `json:"id"`
-			} `json:"turn"`
-		}
-		if len(bytes.TrimSpace(res.result)) == 0 || json.Unmarshal(res.result, &resp) != nil {
-			return "", errors.New("codex turn/start returned invalid response")
-		}
-		tid := strings.TrimSpace(resp.Turn.ID)
-		if tid == "" {
-			return "", errors.New("codex turn/start returned empty turn.id")
-		}
-		return tid, nil
+		h.retireTransport()
+		return "", fmt.Errorf("%w: codex turn/start failed", errTurnStartAmbiguous)
 	}
 
 	completeStart := func(res rpcCallResult) (string, error) {
-		turnID, err := decodeTurnStart(res)
+		turnID, cancelEarly, err := h.bindAndFlushStart(st, res)
 		if err != nil {
-			h.mu.Lock()
-			h.finishStartFailureLocked()
-			h.mu.Unlock()
 			return "", err
 		}
-
-		h.mu.Lock()
-		if h.closed {
-			h.finishStartFailureLocked()
-			h.mu.Unlock()
-			return "", ErrSessionClosed
-		}
-		cancelEarly := h.cancelRequested
-		publicTurnID := h.pendingPublicTurnID
-		h.startingTurn = false
-		h.cancelRequested = false
-		h.pendingPublicTurnID = ""
-		h.activeTurnID = turnID
-		h.activePublicTurnID = publicTurnID
-		buffered := h.preAckNotifs[turnID]
-		h.preAckNotifs = nil
-		h.preAckBufferedCount = 0
-		h.flushingPreAck = len(buffered) > 0
-		h.preAckQueue = buffered
-		if h.startDoneCh != nil {
-			close(h.startDoneCh)
-			h.startDoneCh = nil
-		}
-		emitTurnID := h.emitTurnIDLocked()
-		h.mu.Unlock()
-
-		// Drain ONLY buffered pre-ack notifications belonging to the exact
-		// authoritative result.turn.id in strict FIFO order (discarding all others).
-		if len(buffered) > 0 {
-			for {
-				h.mu.Lock()
-				if len(h.preAckQueue) == 0 || h.closed {
-					h.flushingPreAck = false
-					h.preAckQueue = nil
-					h.mu.Unlock()
-					break
-				}
-				batch := h.preAckQueue
-				h.preAckQueue = nil
-				h.mu.Unlock()
-				for _, item := range batch {
-					h.dispatchNotification(item.method, item.params, item.turnID, emitTurnID)
-				}
-			}
-		}
-
 		if cancelEarly {
 			h.mu.Lock()
 			stillActive := !h.closed && h.activeTurnID == turnID && !h.turnTerminalEmitted[turnID]
 			h.mu.Unlock()
 			if stillActive {
-				if err := h.interrupt(context.Background(), turnID); err != nil {
+				if err := h.interruptOnce(context.Background(), turnID); err != nil {
 					h.retireTransport()
 					return turnID, err
 				}
@@ -533,85 +693,44 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 
 	case <-ctx.Done():
 		// Do NOT discard the in-flight turn/start RPC result when the caller
-		// disconnects mid-request. Keep waiting in a bounded detached reconciler
-		// so we immediately turn/interrupt the returned runtimeTurnID (or retire
-		// the session if the reply is unusable, times out, or interrupt fails).
+		// disconnects mid-request. Attach detached reconciliation strictly to
+		// this start state `st` so it can never touch a successor turn start.
 		h.mu.Lock()
-		if h.closed {
-			h.finishStartFailureLocked()
+		if h.closed || h.activeStart != st {
+			h.clearStartLocked(st)
 			h.mu.Unlock()
 			return "", ctx.Err()
 		}
-		h.cancelRequested = true
-		doneCh := make(chan struct{})
-		h.reconcileDone = doneCh
-		h.reconcilePublicTurnID = h.pendingPublicTurnID
-		h.reconcileErr = nil
+		st.cancelRequested = true
+		st.detached = true
+		st.reconcileDone = make(chan struct{})
 		h.turnWG.Add(1)
 		h.mu.Unlock()
 
-		go func() {
+		go func(st *codexStartState) {
 			defer h.turnWG.Done()
 			var recErr error
 			defer func() {
 				h.mu.Lock()
-				if h.startingTurn || h.startDoneCh != nil {
-					h.finishStartFailureLocked()
-				}
-				h.reconcileErr = recErr
-				h.reconcilePublicTurnID = ""
-				if h.reconcileDone == doneCh {
-					h.reconcileDone = nil
-				}
+				st.reconcileErr = recErr
+				h.clearStartLocked(st)
 				h.mu.Unlock()
-				close(doneCh)
+				st.closeReconcileDone()
 			}()
 
 			timer := time.NewTimer(codexReconcileStartTimeout)
 			defer timer.Stop()
 			select {
 			case res := <-resCh:
-				turnID, err := decodeTurnStart(res)
-				if err != nil {
-					var rErr *rpcError
-					if errors.As(res.err, &rErr) {
-						// Explicit JSON-RPC error: Codex rejected turn/start and never started a turn.
+				turnID, _, bindErr := h.bindAndFlushStart(st, res)
+				if bindErr != nil {
+					if errors.Is(bindErr, errTurnStartRejected) {
+						// Valid JSON-RPC 2.0 error: Codex definitively refused to launch a turn.
 						return
 					}
-					// Unusable/malformed/empty reply or transport error: cannot prove no
-					// turn started on the child, so retire the session fail-closed.
-					recErr = err
-					h.retireTransport()
+					// Unusable/malformed/empty/ambiguous reply: bindAndFlushStart already retired transport.
+					recErr = bindErr
 					return
-				}
-				h.mu.Lock()
-				alreadyTerminal := h.turnTerminalEmitted[turnID]
-				isClosed := h.closed
-				buffered := h.preAckNotifs[turnID]
-				h.startingTurn = false
-				h.flushingPreAck = false
-				h.pendingPublicTurnID = ""
-				h.cancelRequested = false
-				h.preAckNotifs = nil
-				h.preAckBufferedCount = 0
-				h.preAckQueue = nil
-				if h.startDoneCh != nil {
-					close(h.startDoneCh)
-					h.startDoneCh = nil
-				}
-				if !alreadyTerminal && !isClosed {
-					h.activeTurnID = turnID
-					h.activePublicTurnID = h.reconcilePublicTurnID
-				}
-				emitTurnID := h.emitTurnIDLocked()
-				h.mu.Unlock()
-
-				// If a terminal notification already arrived pre-ack, dispatch it so
-				// we don't drop terminal state or send a redundant turn/interrupt.
-				for _, item := range buffered {
-					if item.method == "turn/completed" || item.method == "error" {
-						h.dispatchNotification(item.method, item.params, item.turnID, emitTurnID)
-					}
 				}
 
 				h.mu.Lock()
@@ -620,7 +739,7 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 				if !stillActive {
 					return
 				}
-				if err := h.interrupt(context.Background(), turnID); err != nil {
+				if err := h.interruptOnce(context.Background(), turnID); err != nil {
 					recErr = err
 					h.retireTransport()
 					return
@@ -628,12 +747,10 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 			case <-h.sessionCtx.Done():
 				recErr = ErrSessionClosed
 			case <-timer.C:
-				// turn/start never replied after disconnect: retire the session so
-				// an uninterruptible child turn can never remain stranded.
 				recErr = errors.New("codex turn/start reconciliation timed out")
 				h.retireTransport()
 			}
-		}()
+		}(st)
 
 		return "", ctx.Err()
 
@@ -644,9 +761,10 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		default:
 		}
 		h.mu.Lock()
-		h.finishStartFailureLocked()
+		h.clearStartLocked(st)
 		h.mu.Unlock()
-		return "", errors.New("codex turn/start failed")
+		h.retireTransport()
+		return "", fmt.Errorf("%w: codex turn/start failed", errTurnStartAmbiguous)
 	}
 }
 
@@ -663,8 +781,29 @@ func (h *codexSessionHandle) retireTransport() {
 	}
 }
 
-func (h *codexSessionHandle) interrupt(ctx context.Context, turnID string) error {
+// interruptOnce sends at most one turn/interrupt RPC per exact runtimeTurnID.
+// Concurrent or subsequent callers for the same runtimeTurnID join the single
+// in-flight/completed interrupt result, preventing duplicate turn/interrupt RPCs
+// and keeping CancelTurn idempotent on an already-interrupted exact turnID.
+func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) error {
 	h.mu.Lock()
+	if existing, ok := h.interrupts[turnID]; ok {
+		h.mu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if len(h.interruptOrder) >= maxCodexTrackedTurns {
+		oldest := h.interruptOrder[0]
+		h.interruptOrder = h.interruptOrder[1:]
+		delete(h.interrupts, oldest)
+	}
+	is := &codexInterruptState{done: make(chan struct{})}
+	h.interrupts[turnID] = is
+	h.interruptOrder = append(h.interruptOrder, turnID)
 	threadID := h.threadID
 	h.mu.Unlock()
 
@@ -678,10 +817,19 @@ func (h *codexSessionHandle) interrupt(ctx context.Context, turnID string) error
 		"threadId": threadID,
 		"turnId":   turnID,
 	}
-	if err := h.rpc.Call(callCtx, "turn/interrupt", params, nil); err != nil {
-		return errors.New("codex turn/interrupt failed")
+	err := h.rpc.Call(callCtx, "turn/interrupt", params, nil)
+	if err != nil {
+		err = errors.New("codex turn/interrupt failed")
 	}
-	return nil
+
+	h.mu.Lock()
+	is.err = err
+	if err != nil && h.interrupts[turnID] == is {
+		delete(h.interrupts, turnID)
+	}
+	h.mu.Unlock()
+	close(is.done)
+	return err
 }
 
 func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) error {
@@ -700,59 +848,84 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 		h.mu.Unlock()
 		return nil
 	}
-	if h.reconcileDone != nil {
-		matchesReconcile := (h.reconcilePublicTurnID != "" && reqTurnID == h.reconcilePublicTurnID) ||
-			(h.activeTurnID != "" && reqTurnID == h.activeTurnID)
-		if !matchesReconcile {
+	if st := h.activeStart; st != nil {
+		matchesStart := (st.publicTurnID != "" && reqTurnID == st.publicTurnID) ||
+			(st.runtimeTurnID != "" && reqTurnID == st.runtimeTurnID)
+		if st.detached && st.reconcileDone != nil {
+			if !matchesStart {
+				h.mu.Unlock()
+				return errNoActiveTurn
+			}
+			reconcileCh := st.reconcileDone
+			cancels := h.takeApprovalCancelsLocked()
 			h.mu.Unlock()
-			return errNoActiveTurn
+			for _, fn := range cancels {
+				fn()
+			}
+			select {
+			case <-reconcileCh:
+				h.mu.Lock()
+				recErr := st.reconcileErr
+				h.mu.Unlock()
+				return recErr
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		reconcileCh := h.reconcileDone
-		cancels := h.takeApprovalCancelsLocked()
-		h.mu.Unlock()
-		for _, fn := range cancels {
-			fn()
-		}
-		select {
-		case <-reconcileCh:
-			h.mu.Lock()
-			recErr := h.reconcileErr
+		if st.starting {
+			if !matchesStart {
+				h.mu.Unlock()
+				return errNoActiveTurn
+			}
+			st.cancelRequested = true
+			cancels := h.takeApprovalCancelsLocked()
 			h.mu.Unlock()
-			return recErr
-		case <-ctx.Done():
-			return ctx.Err()
+			for _, fn := range cancels {
+				fn()
+			}
+			return nil
+		}
+		if st.flushing && matchesStart && st.runtimeTurnID != "" {
+			st.cancelRequested = true
+			effectiveTurnID := st.runtimeTurnID
+			cancels := h.takeApprovalCancelsLocked()
+			h.mu.Unlock()
+			for _, fn := range cancels {
+				fn()
+			}
+			return h.interruptOnce(ctx, effectiveTurnID)
 		}
 	}
 
-	var effectiveTurnID string
-	var pendingOnly bool
 	if h.activeTurnID != "" {
 		matchesActive := reqTurnID == h.activeTurnID || (h.activePublicTurnID != "" && reqTurnID == h.activePublicTurnID)
 		if !matchesActive {
 			h.mu.Unlock()
 			return errNoActiveTurn
 		}
-		effectiveTurnID = h.activeTurnID
-	} else if h.startingTurn && h.pendingPublicTurnID != "" && reqTurnID == h.pendingPublicTurnID {
-		// turn/start has not returned yet: interrupt as soon as it does.
-		h.cancelRequested = true
-		pendingOnly = true
-	} else {
+		effectiveTurnID := h.activeTurnID
+		cancels := h.takeApprovalCancelsLocked()
 		h.mu.Unlock()
-		return errNoActiveTurn
+		for _, fn := range cancels {
+			fn()
+		}
+		return h.interruptOnce(ctx, effectiveTurnID)
 	}
-	// Only cancel pending approvals AFTER confirming targetTurn matches.
-	cancels := h.takeApprovalCancelsLocked()
+
+	// Idempotent CancelTurn for an exact runtimeTurnID that was ALREADY
+	// interrupted so a follow-up cancel never fails or retires a healthy session.
+	if existing, ok := h.interrupts[reqTurnID]; ok {
+		h.mu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	h.mu.Unlock()
-
-	for _, fn := range cancels {
-		fn()
-	}
-	if pendingOnly {
-		return nil
-	}
-
-	return h.interrupt(ctx, effectiveTurnID)
+	return errNoActiveTurn
 }
 
 func (h *codexSessionHandle) Close(ctx context.Context) error {
@@ -762,7 +935,7 @@ func (h *codexSessionHandle) Close(ctx context.Context) error {
 	h.closed = true
 	h.activeTurnID = ""
 	h.activePublicTurnID = ""
-	h.finishStartFailureLocked()
+	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
 	h.mu.Unlock()
 
@@ -870,10 +1043,12 @@ func (h *codexSessionHandle) waitAndMatchActiveApproval(ctx context.Context, thr
 		return "", false
 	}
 	h.mu.Lock()
-	startDone := h.startDoneCh
-	starting := h.startingTurn
+	var startDone chan struct{}
+	if st := h.activeStart; st != nil && st.starting {
+		startDone = st.startDoneCh
+	}
 	h.mu.Unlock()
-	if starting && startDone != nil {
+	if startDone != nil {
 		select {
 		case <-startDone:
 		case <-ctx.Done():
@@ -902,7 +1077,7 @@ func (h *codexSessionHandle) handleProcessExit(_ error) {
 	h.closed = true
 	turnID := h.activeTurnID
 	emitTurnID := h.emitTurnIDLocked()
-	h.finishStartFailureLocked()
+	h.clearStartLocked(h.activeStart)
 	emitFailed := !wasClosed && turnID != "" && h.markTurnTerminalLocked(turnID)
 	var onGone func()
 	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
@@ -972,32 +1147,45 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 		h.mu.Unlock()
 		return
 	}
-	if h.startingTurn {
-		// Buffer pre-ack notifications keyed by turnId until turn/start returns
-		// the authoritative result.turn.id; all non-matching turnIds are discarded.
-		if h.preAckBufferedCount < maxCodexPreAckBuffered {
-			h.preAckNotifs[turnID] = append(h.preAckNotifs[turnID], codexBufferedNotif{
+	if st := h.activeStart; st != nil {
+		if st.starting {
+			// Buffer pre-ack notifications keyed by turnId up to maxCodexPreAckBuffered.
+			// On overflow, fail closed by retiring the session cleanly so a terminal
+			// notification can never be silently dropped.
+			if st.preAckCount >= maxCodexPreAckBuffered {
+				emitTurnID := st.publicTurnID
+				if emitTurnID == "" {
+					emitTurnID = turnID
+				}
+				h.failOverflowLocked(st, emitTurnID)
+				return
+			}
+			st.preAckNotifs[turnID] = append(st.preAckNotifs[turnID], codexBufferedNotif{
 				method: method,
 				params: append(json.RawMessage(nil), params...),
 				turnID: turnID,
 			})
-			h.preAckBufferedCount++
-		}
-		h.mu.Unlock()
-		return
-	}
-	if h.flushingPreAck {
-		if turnID != h.activeTurnID {
+			st.preAckCount++
 			h.mu.Unlock()
 			return
 		}
-		h.preAckQueue = append(h.preAckQueue, codexBufferedNotif{
-			method: method,
-			params: append(json.RawMessage(nil), params...),
-			turnID: turnID,
-		})
-		h.mu.Unlock()
-		return
+		if st.flushing {
+			if turnID != h.activeTurnID {
+				h.mu.Unlock()
+				return
+			}
+			if len(st.postBindQueue) >= maxCodexPostBindQueue {
+				h.failOverflowLocked(st, h.emitTurnIDLocked())
+				return
+			}
+			st.postBindQueue = append(st.postBindQueue, codexBufferedNotif{
+				method: method,
+				params: append(json.RawMessage(nil), params...),
+				turnID: turnID,
+			})
+			h.mu.Unlock()
+			return
+		}
 	}
 	if h.activeTurnID == "" || turnID != h.activeTurnID {
 		h.mu.Unlock()

@@ -382,17 +382,28 @@ func ResolveMCPConfigWithEnv(mcpBin, rawURL, personalToken string, allowInsecure
 	}, true, ""
 }
 
-// hashFileSHA256 computes the lowercase hex SHA-256 digest of a regular file.
+// hashFileSHA256 verifies path refers to a regular file BEFORE opening (so
+// special files such as FIFOs cannot block before timeouts), verifies the
+// opened descriptor matches via os.SameFile + IsRegular, and computes its
+// lowercase hex SHA-256 digest.
 func hashFileSHA256(path string) (string, error) {
+	preInfo, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !preInfo.Mode().IsRegular() {
+		return "", errors.New("not a regular file")
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "", errors.New("not a regular file")
+	postInfo, err := f.Stat()
+	if err != nil || !postInfo.Mode().IsRegular() || !os.SameFile(preInfo, postInfo) {
+		return "", errors.New("file changed or is not a regular file")
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
@@ -451,6 +462,59 @@ func siblingExecutableCandidates(goos, fallbackName string) []string {
 	return []string{fallbackName}
 }
 
+// resolveWindowsPATHEXT resolves an explicit Windows path against PATHEXT
+// extensions (matching Go's exec.LookPath / CreateProcess lookup order) so the
+// exact regular file that exec.Command will launch is hashed and pinned.
+func resolveWindowsPATHEXT(absPath, pathExtEnv string, statFn func(string) (os.FileInfo, error)) (string, bool) {
+	isRegular := func(p string) bool {
+		info, err := statFn(p)
+		return err == nil && info.Mode().IsRegular()
+	}
+
+	rawExt := strings.TrimSpace(pathExtEnv)
+	if rawExt == "" {
+		rawExt = ".COM;.EXE;.BAT;.CMD"
+	}
+	var exts []string
+	for _, part := range strings.Split(rawExt, ";") {
+		ext := strings.TrimSpace(part)
+		if ext == "" {
+			continue
+		}
+		if !strings.HasPrefix(ext, ".") {
+			ext = "." + ext
+		}
+		exts = append(exts, ext)
+	}
+
+	// If absPath already carries a PATHEXT extension and exists as a regular file, use it directly.
+	if fileExt := filepath.Ext(absPath); fileExt != "" {
+		for _, ext := range exts {
+			if strings.EqualFold(fileExt, ext) && isRegular(absPath) {
+				return absPath, true
+			}
+		}
+	}
+
+	// Try appending each PATHEXT extension in order (matching Go's Windows
+	// os/exec LookPath precedence, which lowercases PATHEXT entries).
+	for _, ext := range exts {
+		lower := strings.ToLower(ext)
+		if cand := absPath + lower; isRegular(cand) {
+			return cand, true
+		}
+		if lower != ext {
+			if cand := absPath + ext; isRegular(cand) {
+				return cand, true
+			}
+		}
+	}
+	if isRegular(absPath) {
+		return absPath, true
+	}
+	return "", false
+}
+
 func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 	candidate := strings.TrimSpace(explicitPath)
 	if candidate != "" {
@@ -459,9 +523,18 @@ func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("resolve mcp binary path: %w", err)
 			}
+			if runtime.GOOS == "windows" {
+				if found, lookErr := exec.LookPath(abs); lookErr == nil {
+					if absFound, absErr := filepath.Abs(found); absErr == nil {
+						abs = absFound
+					}
+				} else if resolved, ok := resolveWindowsPATHEXT(abs, os.Getenv("PATHEXT"), os.Stat); ok {
+					abs = resolved
+				}
+			}
 			info, err := os.Stat(abs)
-			if err != nil || info.IsDir() {
-				return "", errors.New("specified mcp binary does not exist or is a directory")
+			if err != nil || !info.Mode().IsRegular() {
+				return "", errors.New("specified mcp binary does not exist or is not a regular file")
 			}
 			if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 				return "", errors.New("specified mcp binary is not executable")
@@ -472,17 +545,34 @@ func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 		if err != nil {
 			return "", errors.New("specified mcp binary not found in PATH")
 		}
-		return filepath.Abs(found)
+		abs, err := filepath.Abs(found)
+		if err != nil {
+			return "", err
+		}
+		info, statErr := os.Stat(abs)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return "", errors.New("specified mcp binary is not a regular file")
+		}
+		return abs, nil
 	}
 
 	if found, err := exec.LookPath(fallbackName); err == nil {
-		return filepath.Abs(found)
+		if abs, absErr := filepath.Abs(found); absErr == nil {
+			if info, statErr := os.Stat(abs); statErr == nil && info.Mode().IsRegular() {
+				return abs, nil
+			}
+		}
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
+		if runtime.GOOS == "windows" {
+			if resolved, ok := resolveWindowsPATHEXT(filepath.Join(dir, fallbackName), os.Getenv("PATHEXT"), os.Stat); ok {
+				return filepath.Abs(resolved)
+			}
+		}
 		for _, name := range siblingExecutableCandidates(runtime.GOOS, fallbackName) {
 			sibling := filepath.Join(dir, name)
-			if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() && (runtime.GOOS == "windows" || info.Mode()&0o111 != 0) {
+			if info, statErr := os.Stat(sibling); statErr == nil && info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode()&0o111 != 0) {
 				return filepath.Abs(sibling)
 			}
 		}

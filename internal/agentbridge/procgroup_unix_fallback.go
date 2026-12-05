@@ -2,8 +2,8 @@
 
 package agentbridge
 
-// watchChildLeaderExit is a no-op on Unix variants without kqueue or waitid.
-func watchChildLeaderExit(_ int, stopCh <-chan struct{}) (bool, bool) {
-	<-stopCh
-	return false, false
+// startLeaderExitWatcher reports unsupported on Unix variants without kqueue
+// or Linux waitid so callers never block waiting on an unavailable watcher.
+func startLeaderExitWatcher(_ int) (exitedCh <-chan bool, stop func(), supported bool) {
+	return nil, func() {}, false
 }

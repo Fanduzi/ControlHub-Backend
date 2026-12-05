@@ -1,11 +1,11 @@
 package agentbridge
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,9 +15,58 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 type closeUnreadBodyKey struct{}
+
+// eofTrackingBody wraps an HTTP/1 POST request body to record whether the
+// handler drained the request body to io.EOF.
+type eofTrackingBody struct {
+	io.ReadCloser
+	drained *atomic.Bool
+}
+
+func (b *eofTrackingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.drained.Store(true)
+	}
+	return n, err
+}
+
+// postResponseGuard intercepts ANY HTTP/1 response with status >= 300 (including
+// ServeMux 301/307/308 path-normalization redirects, 404, 405, etc.) when the
+// POST request body was not drained to EOF, setting Connection: close BEFORE
+// WriteHeader and signaling securityMiddleware to expire the read deadline.
+type postResponseGuard struct {
+	http.ResponseWriter
+	bodyDrained *atomic.Bool
+	closeUnread *atomic.Bool
+	wroteHeader bool
+}
+
+func (g *postResponseGuard) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *postResponseGuard) WriteHeader(status int) {
+	if !g.wroteHeader {
+		g.wroteHeader = true
+		if status >= 300 && !g.bodyDrained.Load() {
+			g.Header().Set("Connection", "close")
+			g.closeUnread.Store(true)
+		}
+	}
+	g.ResponseWriter.WriteHeader(status)
+}
+
+func (g *postResponseGuard) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.ResponseWriter.Write(p)
+}
 
 // ValidateLoopbackAddr verifies that addr is an explicit host:port binding
 // restricted to loopback (127.0.0.1, ::1, or localhost). Empty hosts (":4318"),
@@ -199,11 +248,27 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network")
 
 		// Arm a bounded read deadline at the entry of EVERY POST route (before
-		// auth, Content-Type, or /cancel dispatch) so early rejections never hang
-		// draining a stalled HTTP/1 client request body.
+		// auth, Content-Type, ServeMux redirects, or /cancel dispatch) so early
+		// rejections and redirects never hang draining a stalled HTTP/1 body.
 		if r.Method == http.MethodPost {
 			var closeUnread atomic.Bool
+			var bodyDrained atomic.Bool
 			r = r.WithContext(context.WithValue(r.Context(), closeUnreadBodyKey{}, &closeUnread))
+			if r.ProtoMajor == 1 {
+				if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+					bodyDrained.Store(true)
+				} else {
+					r.Body = &eofTrackingBody{
+						ReadCloser: r.Body,
+						drained:    &bodyDrained,
+					}
+				}
+				w = &postResponseGuard{
+					ResponseWriter: w,
+					bodyDrained:    &bodyDrained,
+					closeUnread:    &closeUnread,
+				}
+			}
 			rc := http.NewResponseController(w)
 			readDeadline := s.postReadDeadline
 			if readDeadline <= 0 {
@@ -337,84 +402,176 @@ func areAllowedPreflightHeaders(values []string) bool {
 	return true
 }
 
-type redactedSecret struct {
-	raw        string
-	jsonEscRaw string
-}
-
 // secretRedactor scrubs configured sensitive values (CONTROLHUB_PERSONAL_TOKEN
 // and CONTROLHUB_MCP_URL) from outgoing HTTP messages, SSE payloads, and child
 // stderr so credentials and private upstream URLs never leak.
 type secretRedactor struct {
-	entries []redactedSecret
-	maxLen  int
+	patterns []string // unique raw & JSON-escaped forms sorted longest-first
+	maxLen   int
 }
 
 func newSecretRedactor(secrets ...string) secretRedactor {
-	seen := make(map[string]struct{}, len(secrets))
-	entries := make([]redactedSecret, 0, len(secrets))
+	seen := make(map[string]struct{}, len(secrets)*2)
+	patterns := make([]string, 0, len(secrets)*2)
 	maxLen := 0
+	addPattern := func(pat string) {
+		if pat == "" {
+			return
+		}
+		if _, dup := seen[pat]; dup {
+			return
+		}
+		seen[pat] = struct{}{}
+		if len(pat) > maxLen {
+			maxLen = len(pat)
+		}
+		patterns = append(patterns, pat)
+	}
 	for _, secret := range secrets {
 		if secret == "" {
 			continue
 		}
-		if _, dup := seen[secret]; dup {
-			continue
-		}
-		seen[secret] = struct{}{}
-		escaped := ""
+		addPattern(secret)
 		if b, err := json.Marshal(secret); err == nil && len(b) >= 2 {
-			escaped = string(b[1 : len(b)-1])
+			addPattern(string(b[1 : len(b)-1]))
 		}
-		if len(secret) > maxLen {
-			maxLen = len(secret)
-		}
-		if len(escaped) > maxLen {
-			maxLen = len(escaped)
-		}
-		entries = append(entries, redactedSecret{
-			raw:        secret,
-			jsonEscRaw: escaped,
-		})
 	}
-	// Replace longer secrets first so overlapping substrings cannot leave partials.
-	sort.Slice(entries, func(i, j int) bool {
-		return len(entries[i].raw) > len(entries[j].raw)
+	// Sort longest-first so longest matches win and overlapping prefix checks can stop early.
+	sort.Slice(patterns, func(i, j int) bool {
+		if len(patterns[i]) != len(patterns[j]) {
+			return len(patterns[i]) > len(patterns[j])
+		}
+		return patterns[i] < patterns[j]
 	})
 	return secretRedactor{
-		entries: entries,
-		maxLen:  maxLen,
+		patterns: patterns,
+		maxLen:   maxLen,
 	}
 }
 
 func (r secretRedactor) empty() bool {
-	return len(r.entries) == 0
+	return len(r.patterns) == 0
+}
+
+// scanStream scans raw unredacted bytes left-to-right and commits longest-match
+// redactions only when no longer registered secret could start at or overlap
+// the candidate position with future bytes. When final is false, any trailing
+// prefix of a registered secret or incomplete UTF-8 rune is held in remainder.
+func (r secretRedactor) scanStream(buf string, final bool) (emit string, remainder string) {
+	if len(r.patterns) == 0 || buf == "" {
+		if final || buf == "" {
+			return buf, ""
+		}
+		safeEnd := trimIncompleteTrailingUTF8(buf)
+		return buf[:safeEnd], buf[safeEnd:]
+	}
+
+	var out strings.Builder
+	pos := 0
+	for pos < len(buf) {
+		rem := buf[pos:]
+		// 1. If future bytes may arrive and rem is a proper prefix of ANY pattern,
+		//    hold back everything from pos so a shorter match never eagerly breaks
+		//    a longer secret spanning across chunks.
+		if !final {
+			needMore := false
+			for _, pat := range r.patterns {
+				if len(rem) < len(pat) && strings.HasPrefix(pat, rem) {
+					needMore = true
+					break
+				}
+			}
+			if needMore {
+				return out.String(), buf[pos:]
+			}
+		}
+
+		// 2. Find the longest pattern matching at pos (patterns are sorted longest-first).
+		matchedLen := 0
+		for _, pat := range r.patterns {
+			if len(rem) >= len(pat) && strings.HasPrefix(rem, pat) {
+				matchedLen = len(pat)
+				break
+			}
+		}
+
+		if matchedLen > 0 {
+			// Check whether a strictly LONGER pattern starting inside (pos, pos+matchedLen)
+			// either already matches or could still complete with future bytes.
+			deferForLonger := false
+			longerAlreadyMatches := false
+			for k := pos + 1; k < pos+matchedLen; k++ {
+				sub := buf[k:]
+				for _, pat := range r.patterns {
+					if len(pat) <= matchedLen {
+						break
+					}
+					if len(sub) >= len(pat) && strings.HasPrefix(sub, pat) {
+						longerAlreadyMatches = true
+						break
+					}
+					if !final && len(sub) < len(pat) && strings.HasPrefix(pat, sub) {
+						deferForLonger = true
+						break
+					}
+				}
+				if deferForLonger || longerAlreadyMatches {
+					break
+				}
+			}
+			if deferForLonger {
+				return out.String(), buf[pos:]
+			}
+			if !longerAlreadyMatches {
+				out.WriteString("[REDACTED]")
+				pos += matchedLen
+				continue
+			}
+		}
+
+		// 3. No committed redaction at pos: emit one UTF-8 rune, holding back any
+		//    incomplete multi-byte rune at the buffer end when !final.
+		if !final && !utf8.FullRuneInString(rem) {
+			return out.String(), buf[pos:]
+		}
+		_, size := utf8.DecodeRuneInString(rem)
+		if size <= 0 {
+			size = 1
+		}
+		out.WriteString(rem[:size])
+		pos += size
+	}
+	return out.String(), ""
+}
+
+func trimIncompleteTrailingUTF8(s string) int {
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	// Walk back at most utf8.UTFMax-1 bytes to find the start of the last rune.
+	start := n - 1
+	for start > 0 && n-start < utf8.UTFMax && !utf8.RuneStart(s[start]) {
+		start--
+	}
+	if utf8.FullRuneInString(s[start:]) {
+		return n
+	}
+	return start
 }
 
 func (r secretRedactor) scrubString(s string) string {
-	if len(r.entries) == 0 || s == "" {
+	if len(r.patterns) == 0 || s == "" {
 		return s
 	}
-	out := s
-	for _, e := range r.entries {
-		out = strings.ReplaceAll(out, e.raw, "[REDACTED]")
-		if e.jsonEscRaw != "" && e.jsonEscRaw != e.raw {
-			out = strings.ReplaceAll(out, e.jsonEscRaw, "[REDACTED]")
-		}
-	}
+	out, _ := r.scanStream(s, true)
 	return out
 }
 
 func (r secretRedactor) scrubJSON(raw json.RawMessage) json.RawMessage {
-	if len(r.entries) == 0 || len(raw) == 0 {
+	if len(r.patterns) == 0 || len(raw) == 0 {
 		return raw
 	}
-	out := []byte(raw)
-	for _, e := range r.entries {
-		out = bytes.ReplaceAll(out, []byte(e.raw), []byte("[REDACTED]"))
-		if e.jsonEscRaw != "" && e.jsonEscRaw != e.raw {
-			out = bytes.ReplaceAll(out, []byte(e.jsonEscRaw), []byte("[REDACTED]"))
-		}
-	}
+	out, _ := r.scanStream(string(raw), true)
 	return json.RawMessage(out)
 }

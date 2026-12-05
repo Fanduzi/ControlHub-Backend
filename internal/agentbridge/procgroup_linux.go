@@ -3,6 +3,7 @@
 package agentbridge
 
 import (
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -10,14 +11,33 @@ import (
 
 const linuxPPIDType = 1 // P_PID
 
-// watchChildLeaderExit detects unexpected child leader exit on Linux via
-// non-reaping waitid(P_PID, pid, WEXITED|WNOWAIT|WNOHANG) until either the
-// leader exits or stopCh is closed. It never reaps the child.
-func watchChildLeaderExit(pid int, stopCh <-chan struct{}) (bool, bool) {
+// startLeaderExitWatcher monitors child pid on Linux via non-reaping
+// waitid(P_PID, pid, WEXITED|WNOWAIT|WNOHANG) until either the leader exits
+// or stop() is called. It never reaps the child.
+func startLeaderExitWatcher(pid int) (exitedCh <-chan bool, stop func(), supported bool) {
 	if pid <= 0 {
-		return false, true
+		return nil, func() {}, false
 	}
 
+	ch := make(chan bool, 1)
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	var stopOnce sync.Once
+
+	go func() {
+		defer close(done)
+		defer close(ch)
+		ch <- watchChildLeaderExitLinux(pid, stopCh)
+	}()
+
+	stopFn := func() {
+		stopOnce.Do(func() { close(stopCh) })
+		<-done
+	}
+	return ch, stopFn, true
+}
+
+func watchChildLeaderExitLinux(pid int, stopCh <-chan struct{}) bool {
 	checkExited := func() (exited bool, supported bool) {
 		var siginfo [16]uint64 // 128-byte Linux siginfo_t; si_signo is non-zero iff exited
 		for {
@@ -44,9 +64,9 @@ func watchChildLeaderExit(pid int, stopCh <-chan struct{}) (bool, bool) {
 	}
 
 	if exited, ok := checkExited(); !ok {
-		return false, false
+		return false
 	} else if exited {
-		return true, true
+		return true
 	}
 
 	ticker := time.NewTicker(25 * time.Millisecond)
@@ -54,12 +74,12 @@ func watchChildLeaderExit(pid int, stopCh <-chan struct{}) (bool, bool) {
 	for {
 		select {
 		case <-stopCh:
-			return false, true
+			return false
 		case <-ticker.C:
 			if exited, ok := checkExited(); !ok {
-				return false, false
+				return false
 			} else if exited {
-				return true, true
+				return true
 			}
 		}
 	}

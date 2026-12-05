@@ -13,10 +13,9 @@ import (
 // configureChildProcessGroup is a no-op where process groups are unavailable.
 func configureChildProcessGroup(_ *exec.Cmd) {}
 
-// watchChildLeaderExit is a no-op on non-Unix platforms.
-func watchChildLeaderExit(_ int, stopCh <-chan struct{}) (bool, bool) {
-	<-stopCh
-	return false, false
+// startLeaderExitWatcher reports unsupported on non-Unix platforms.
+func startLeaderExitWatcher(_ int) (exitedCh <-chan bool, stop func(), supported bool) {
+	return nil, func() {}, false
 }
 
 // terminateAndReapChild kills only the direct child leader and reaps it.

@@ -130,6 +130,7 @@ type stdioRPCClient struct {
 	writerDone    chan struct{}
 	readDone      chan struct{}
 	stderrDone    chan struct{}
+	stopWatch     func()
 	watchDone     chan struct{}
 	done          chan struct{} // closed once teardown finishes reaping and draining
 	teardownOnce  sync.Once
@@ -229,18 +230,29 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		c.readLoop(stdoutRead)
 	}()
 
-	go func() {
-		defer close(c.watchDone)
-		if cmd.Process == nil || cmd.Process.Pid <= 0 {
-			return
-		}
-		if exited, supported := watchChildLeaderExit(cmd.Process.Pid, c.closingCh); supported && exited {
-			// Leader exited unexpectedly (even if an idle descendant still holds
-			// stdout/stderr open). Fail transport and tear down the full PGID.
-			c.failTransport(errTransportClosed)
-			go c.teardown(context.Background(), false, errTransportClosed)
-		}
-	}()
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	watchCh, stopWatch, watchSupported := startLeaderExitWatcher(pid)
+	c.stopWatch = stopWatch
+	if watchSupported && watchCh != nil {
+		go func() {
+			defer close(c.watchDone)
+			select {
+			case exited := <-watchCh:
+				if exited {
+					// Leader exited unexpectedly (even if an idle descendant still holds
+					// stdout/stderr open). Fail transport and tear down the full PGID.
+					c.failTransport(errTransportClosed)
+					go c.teardown(context.Background(), false, errTransportClosed)
+				}
+			case <-c.closingCh:
+			}
+		}()
+	} else {
+		close(c.watchDone)
+	}
 
 	c.writerWG.Add(1)
 	go c.writeLoop()
@@ -268,6 +280,9 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		// Close stdin first to unblock any writer goroutine waiting on a full pipe.
 		_ = c.stdin.Close()
 		// Stop and join the non-reaping leader watcher before reaping via cmd.Wait.
+		if c.stopWatch != nil {
+			c.stopWatch()
+		}
 		<-c.watchDone
 
 		waitErr := terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
@@ -825,15 +840,11 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 		case "result":
 			msg.Result = append(json.RawMessage(nil), val...)
 		case "error":
-			trimmedErr := bytes.TrimSpace(val)
-			if len(trimmedErr) == 0 || trimmedErr[0] != '{' {
-				return nil, errors.New("json-rpc error must be a JSON object")
+			rpcErr, err := parseRPCErrorObject(val)
+			if err != nil {
+				return nil, err
 			}
-			var rpcErr rpcError
-			if err := json.Unmarshal(trimmedErr, &rpcErr); err != nil {
-				return nil, errors.New("invalid json-rpc error object")
-			}
-			msg.Error = &rpcErr
+			msg.Error = rpcErr
 		}
 	}
 
@@ -865,6 +876,135 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 		}
 	}
 	return &msg, nil
+}
+
+// decodeStrictJSONObjectFields parses a single JSON object token-by-token,
+// rejecting exact or case-folded duplicate keys and any case-variant spelling
+// of exactKeys, and returns a map of exact-case field names to raw JSON values.
+func decodeStrictJSONObjectFields(raw json.RawMessage, exactKeys []string) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("value must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid JSON object")
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("value must be a JSON object")
+	}
+
+	seen := make(map[string]struct{}, len(exactKeys))
+	fields := make(map[string]json.RawMessage, len(exactKeys))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid JSON object key")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("JSON object key must be a string")
+		}
+		folded := canonicalFoldKey(key)
+		if _, dup := seen[folded]; dup {
+			return nil, fmt.Errorf("duplicate JSON field %q", key)
+		}
+		seen[folded] = struct{}{}
+		for _, exact := range exactKeys {
+			if strings.EqualFold(key, exact) && key != exact {
+				return nil, fmt.Errorf("JSON field %q must use exact case %q", key, exact)
+			}
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("invalid value for JSON field %q", key)
+		}
+		fields[key] = append(json.RawMessage(nil), val...)
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("malformed JSON object")
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, errors.New("malformed JSON object")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("unexpected trailing JSON data")
+	}
+	return fields, nil
+}
+
+// parseRPCErrorObject enforces JSON-RPC 2.0 section 5.1 error object structure:
+// exact-case duplicate-free keys with a required integer "code" and required
+// string "message" (optional "data"). Empty or malformed objects are rejected.
+func parseRPCErrorObject(raw json.RawMessage) (*rpcError, error) {
+	fields, err := decodeStrictJSONObjectFields(raw, []string{"code", "message", "data"})
+	if err != nil {
+		return nil, fmt.Errorf("invalid json-rpc error object: %w", err)
+	}
+	codeRaw, hasCode := fields["code"]
+	msgRaw, hasMessage := fields["message"]
+	if !hasCode || !hasMessage {
+		return nil, errors.New("json-rpc error object must include integer code and string message")
+	}
+	codeVal, err := decodeStrictJSONInt(codeRaw)
+	if err != nil {
+		return nil, errors.New("json-rpc error.code must be an integer")
+	}
+	msgVal, err := decodeStrictJSONString(msgRaw)
+	if err != nil {
+		return nil, errors.New("json-rpc error.message must be a string")
+	}
+	out := &rpcError{
+		Code:    codeVal,
+		Message: msgVal,
+	}
+	if dataRaw, hasData := fields["data"]; hasData {
+		out.Data = dataRaw
+	}
+	return out, nil
+}
+
+func decodeStrictJSONInt(raw json.RawMessage) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, errors.New("empty integer")
+	}
+	i := 0
+	if trimmed[0] == '-' {
+		i = 1
+		if len(trimmed) == 1 {
+			return 0, errors.New("invalid integer")
+		}
+	}
+	for ; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return 0, errors.New("not an integer")
+		}
+	}
+	v, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if int64(int(v)) != v {
+		return 0, errors.New("integer overflow")
+	}
+	return int(v), nil
+}
+
+func decodeStrictJSONString(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", errors.New("not a JSON string")
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", err
+	}
+	return s, nil
 }
 
 func hasRPCID(raw json.RawMessage) bool {
@@ -926,11 +1066,12 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 // redactedTailBuffer captures at most maxBytes of recent stderr output while
-// scrubbing secrets both on incoming writes and across chunk boundaries.
+// scrubbing secrets cleanly across chunk boundaries without eagerly breaking
+// longer overlapping secrets.
 type redactedTailBuffer struct {
 	mu       sync.Mutex
 	maxBytes int
-	redactor secretRedactor
+	stream   *streamRedactor
 	buf      []byte
 }
 
@@ -940,7 +1081,7 @@ func newRedactedTailBuffer(maxBytes int, redactor secretRedactor) *redactedTailB
 	}
 	return &redactedTailBuffer{
 		maxBytes: maxBytes,
-		redactor: redactor,
+		stream:   newStreamRedactor(redactor),
 	}
 }
 
@@ -953,15 +1094,11 @@ func (b *redactedTailBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	cleaned := []byte(b.redactor.scrubString(string(p)))
-	b.buf = append(b.buf, cleaned...)
-	// Re-scrub the combined buffer so secrets split across adjacent writes are
-	// redacted immediately before storage/truncation.
-	if !b.redactor.empty() {
-		b.buf = []byte(b.redactor.scrubString(string(b.buf)))
-	}
-	if len(b.buf) > b.maxBytes {
-		b.buf = append([]byte(nil), b.buf[len(b.buf)-b.maxBytes:]...)
+	if emit := b.stream.Delta("stderr", string(p)); emit != "" {
+		b.buf = append(b.buf, emit...)
+		if len(b.buf) > b.maxBytes {
+			b.buf = append([]byte(nil), b.buf[len(b.buf)-b.maxBytes:]...)
+		}
 	}
 	return origLen, nil
 }
@@ -969,7 +1106,17 @@ func (b *redactedTailBuffer) Write(p []byte) (int, error) {
 func (b *redactedTailBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.redactor.scrubString(string(b.buf))
+	tail := b.stream.Peek("stderr")
+	if tail == "" {
+		return string(b.buf)
+	}
+	combined := make([]byte, 0, len(b.buf)+len(tail))
+	combined = append(combined, b.buf...)
+	combined = append(combined, tail...)
+	if len(combined) > b.maxBytes {
+		combined = combined[len(combined)-b.maxBytes:]
+	}
+	return string(combined)
 }
 
 // buildChildEnv returns an environment slice copied from baseEnv with any

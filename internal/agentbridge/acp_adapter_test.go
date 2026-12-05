@@ -1208,26 +1208,37 @@ func TestACPStrictToolCallContentAndVerbatimRawOptionID(t *testing.T) {
 	if got := decodeACPToolCallContent(json.RawMessage(`[{"type":"text","text":"direct-text-invalid"}]`)); got != "" {
 		t.Fatalf("expected direct {type:text} ToolCallContent entry rejected, got %q", got)
 	}
-	// Mixed array: malformed siblings (number, null, direct text, empty diff path)
-	// must be skipped independently WITHOUT discarding valid content/diff/terminal siblings!
+	// Mixed array: malformed siblings (number, null, direct text, relative diff path,
+	// malformed oldText, case-variant keys, duplicate keys) must be skipped
+	// independently WITHOUT discarding valid content/diff/terminal siblings!
 	mixed := json.RawMessage(`[
 		123,
 		null,
 		{"type":"text","text":"REJECT_DIRECT_TEXT"},
 		{"type":"diff","path":"","newText":"missing path"},
+		{"type":"diff","path":"relative/a.go","newText":"relative rejected"},
+		{"type":"diff","path":"/repo/bad_old.go","newText":"ok","oldText":123},
+		{"Type":"content","content":{"type":"text","text":"CASE_VARIANT_REJECTED"}},
+		{"type":"content","content":{"type":"text","text":"a","text":"DUP_REJECTED"}},
 		{"type":"content","content":{"type":"text","text":"Valid nested text"}},
-		{"type":"diff","path":"internal/a.go","newText":"package a"},
+		{"type":"diff","path":"/repo/internal/a.go","newText":"package a","oldText":null},
+		{"type":"diff","path":"/repo/internal/b.go","newText":"package b","oldText":"old b"},
 		{"type":"terminal","terminalId":"term-7"}
 	]`)
 	gotMixed := decodeACPToolCallContent(mixed)
-	if strings.Contains(gotMixed, "REJECT_DIRECT_TEXT") ||
-		!strings.Contains(gotMixed, "Valid nested text") ||
-		!strings.Contains(gotMixed, "diff: internal/a.go") ||
-		!strings.Contains(gotMixed, "terminal: term-7") {
-		t.Fatalf("unexpected mixed ToolCallContent decode: %q", gotMixed)
+	for _, forbidden := range []string{"REJECT_DIRECT_TEXT", "relative/a.go", "bad_old.go", "CASE_VARIANT_REJECTED", "DUP_REJECTED"} {
+		if strings.Contains(gotMixed, forbidden) {
+			t.Fatalf("expected invalid ToolCallContent entry %q skipped, got: %q", forbidden, gotMixed)
+		}
+	}
+	for _, want := range []string{"Valid nested text", "diff: /repo/internal/a.go", "diff: /repo/internal/b.go", "terminal: term-7"} {
+		if !strings.Contains(gotMixed, want) {
+			t.Fatalf("expected valid ToolCallContent entry %q preserved, got: %q", want, gotMixed)
+		}
 	}
 
-	// 2. Verbatim whitespace-padded raw optionId preservation (no TrimSpace!).
+	// 2. Verbatim whitespace-padded raw optionId preservation (no TrimSpace!) AND
+	//    strict exact-case duplicate-free decoding on session/request_permission!
 	const paddedRawID = "  raw_opt_with_spaces  "
 	h := &acpSessionHandle{
 		redactor:        newSecretRedactor(),
@@ -1268,5 +1279,25 @@ func TestACPStrictToolCallContentAndVerbatimRawOptionID(t *testing.T) {
 	outcomeMap := resMap["outcome"].(map[string]any)
 	if outcomeMap["outcome"] != "selected" || outcomeMap["optionId"] != paddedRawID {
 		t.Fatalf("expected verbatim padded raw optionId %q, got %#v", paddedRawID, outcomeMap)
+	}
+
+	// Case-variant or duplicate JSON keys in session/request_permission MUST fail closed to cancelled!
+	badPermPayloads := []string{
+		`{"SessionId":"acp_s1","toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`,
+		`{"sessionId":"acp_s1","toolCall":{"ToolCallId":"tc1"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`,
+		`{"sessionId":"acp_s1","toolCall":{"toolCallId":"tc1"},"options":[{"OptionId":"a","name":"Allow","kind":"allow_once"}]}`,
+		`{"sessionId":"acp_s1","toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","Name":"Allow","kind":"allow_once"}]}`,
+		`{"sessionId":"acp_s1","toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","name":"Allow","Kind":"allow_once"}]}`,
+		`{"sessionId":"acp_s1","toolCall":{"toolCallId":"tc1"},"options":[{"optionId":"a","optionId":"b","name":"Allow","kind":"allow_once"}]}`,
+	}
+	for _, rawPerm := range badPermPayloads {
+		badRes, badErr := h.handleServerRequest(reqCtx, "session/request_permission", json.RawMessage(rawPerm))
+		if badErr != nil {
+			t.Fatalf("unexpected rpcErr for %s: %+v", rawPerm, badErr)
+		}
+		out := badRes.(map[string]any)["outcome"].(map[string]any)["outcome"]
+		if out != "cancelled" {
+			t.Fatalf("expected cancelled for malformed permission %s, got %#v", rawPerm, badRes)
+		}
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -40,11 +39,9 @@ func isProcessGroupAlive(pid int) bool {
 }
 
 // terminateAndReapChild signals the entire Unix process group (-pid) with
-// SIGTERM, waits up to grace for all members to exit, escalates to SIGKILL on
-// -pid if any member remains alive, and ONLY THEN calls cmd.Wait() to reap the
-// leader. Keeping cmd.Wait() last guarantees the PGID cannot be recycled while
-// signals are still being sent and guarantees stubborn descendants are reaped
-// even if the leader exits early.
+// SIGTERM, waits up to grace for members to exit, escalates to SIGKILL on
+// -pid if any member remains alive, polls briefly (up to 1s) for descendants
+// to exit, and then reaps the direct child via cmd.Wait().
 func terminateAndReapChild(ctx context.Context, cmd *exec.Cmd, grace time.Duration) error {
 	if cmd == nil {
 		return nil
@@ -125,24 +122,41 @@ func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBy
 		readCh <- readRes{data: data, err: rErr}
 	}()
 
-	watchStop := make(chan struct{})
-	var stopOnce sync.Once
-	stopWatch := func() {
-		stopOnce.Do(func() { close(watchStop) })
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
 	}
-	type watchRes struct {
-		exited    bool
-		supported bool
-	}
-	watchCh := make(chan watchRes, 1)
-	go func() {
-		pid := 0
-		if cmd.Process != nil {
-			pid = cmd.Process.Pid
+	watchCh, stopWatch, supported := startLeaderExitWatcher(pid)
+	if !supported {
+		// Fallback Unix without non-reaping leader exit watcher: wait for stdout
+		// EOF bounded by ctx, then wait for leader exit (killing -pgid on timeout).
+		select {
+		case res := <-readCh:
+			waitCh := make(chan error, 1)
+			go func() { waitCh <- cmd.Wait() }()
+			select {
+			case waitErr := <-waitCh:
+				if waitErr != nil {
+					return nil, waitErr
+				}
+				if res.err != nil {
+					return nil, res.err
+				}
+				return res.data, nil
+			case <-ctx.Done():
+				if pid > 0 {
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+				}
+				<-waitCh
+				return nil, ctx.Err()
+			}
+		case <-ctx.Done():
+			_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
+			_ = stdoutRead.Close()
+			<-readCh
+			return nil, ctx.Err()
 		}
-		exited, supported := watchChildLeaderExit(pid, watchStop)
-		watchCh <- watchRes{exited: exited, supported: supported}
-	}()
+	}
 
 	var out readRes
 	gotRead := false
@@ -153,16 +167,16 @@ func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBy
 			out = res
 			gotRead = true
 			readCh = nil
-		case wres := <-watchCh:
+		case exited := <-watchCh:
 			watchCh = nil
-			if !wres.supported || wres.exited {
+			if exited {
+				gotExit = true
+			} else {
+				// Runtime watcher fallback: do not deadlock; proceed once stdout hits EOF.
 				gotExit = true
 			}
 		case <-ctx.Done():
 			stopWatch()
-			if watchCh != nil {
-				<-watchCh
-			}
 			_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
 			_ = stdoutRead.Close()
 			if readCh != nil {
@@ -173,9 +187,6 @@ func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBy
 	}
 
 	stopWatch()
-	if watchCh != nil {
-		<-watchCh
-	}
 	waitErr := terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
 	if waitErr != nil {
 		return nil, waitErr

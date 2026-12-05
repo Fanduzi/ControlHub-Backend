@@ -111,6 +111,35 @@ func TestParseRPCMessageVersionsAndIDValidation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("enforces strict JSON-RPC 2.0 section 5.1 error object validation", func(t *testing.T) {
+		validErrFrame := `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params","data":{"field":"x"}}}`
+		msg, err := parseRPCMessage([]byte(validErrFrame), false)
+		if err != nil || msg.Error == nil || msg.Error.Code != -32602 || msg.Error.Message != "Invalid params" {
+			t.Fatalf("expected valid section 5.1 error parsed, got (%+v, %v)", msg, err)
+		}
+
+		badErrorFrames := []string{
+			`{"jsonrpc":"2.0","id":1,"error":{}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"message":"missing code"}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":"-32000","message":"string code"}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":1.5,"message":"float code"}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":123}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"Code":-32000,"message":"case variant code"}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"Message":"case variant msg"}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"code":-32001,"message":"dup code"}}`,
+			`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"a","Message":"b"}}`,
+		}
+		for _, frame := range badErrorFrames {
+			if _, err := parseRPCMessage([]byte(frame), true); err == nil {
+				t.Errorf("parseRPCMessage(%s, true) expected section 5.1 error rejection, got nil", frame)
+			}
+			if _, err := parseRPCMessage([]byte(frame), false); err == nil {
+				t.Errorf("parseRPCMessage(%s, false) expected section 5.1 error rejection, got nil", frame)
+			}
+		}
+	})
 }
 
 func TestCanonicalRPCID(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"unicode/utf8"
 )
 
 const (
@@ -231,47 +230,40 @@ func (h *EventHub) Close() {
 }
 
 // streamRedactor redacts all configured secrets across delta chunk boundaries
-// by withholding a trailing window of maxSecretLen-1 bytes until the next chunk.
+// by keeping raw unredacted bytes in per-stream buffers and only emitting text
+// once no longer registered secret could match or overlap at the tail.
 type streamRedactor struct {
 	redactor secretRedactor
-	keep     int
 	streams  map[string]string
 }
 
 func newStreamRedactor(redactor secretRedactor) *streamRedactor {
-	keep := redactor.maxLen - 1
-	if keep < 0 {
-		keep = 0
-	}
 	return &streamRedactor{
 		redactor: redactor,
-		keep:     keep,
 		streams:  make(map[string]string),
 	}
 }
 
-// Delta returns redacted text safe to emit now, scrubbing across chunk
-// boundaries BEFORE slicing the trailing window and respecting UTF-8 rune edges.
+// Delta returns redacted text safe to emit now without eagerly redacting a
+// shorter secret whose tail could still extend into a longer registered secret.
 func (r *streamRedactor) Delta(key, chunk string) string {
-	if r.keep == 0 {
-		return r.redactor.scrubString(chunk)
+	emit, rem := r.redactor.scanStream(r.streams[key]+chunk, false)
+	if rem == "" {
+		delete(r.streams, key)
+	} else {
+		r.streams[key] = rem
 	}
-	buf := r.redactor.scrubString(r.streams[key] + chunk)
-	if len(buf) <= r.keep {
-		r.streams[key] = buf
+	return emit
+}
+
+// Peek returns the scrubbed view of any currently held-back tail for key
+// without mutating stream state.
+func (r *streamRedactor) Peek(key string) string {
+	buf := r.streams[key]
+	if buf == "" {
 		return ""
 	}
-	flushLen := len(buf) - r.keep
-	for flushLen > 0 && !utf8.RuneStart(buf[flushLen]) {
-		flushLen--
-	}
-	if flushLen <= 0 {
-		r.streams[key] = buf
-		return ""
-	}
-	out := buf[:flushLen]
-	r.streams[key] = buf[flushLen:]
-	return out
+	return r.redactor.scrubString(buf)
 }
 
 // Flush releases any withheld tail for key (call on turn/item completion).

@@ -241,6 +241,43 @@ func TestStdioRPCDetectsUnexpectedLeaderExitWhileGrandchildHoldsStdoutOpen(t *te
 	t.Fatalf("stdout-holding grandchild pid %d survived leader-exit teardown", resp.GrandchildPID)
 }
 
+func TestHashFileSHA256AndResolveMCPRejectFIFOWithoutBlocking(t *testing.T) {
+	fifoPath := filepath.Join(t.TempDir(), "controlhub-mcp-fifo")
+	if err := exec.Command("mkfifo", "-m", "0755", fifoPath).Run(); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+
+	// Opening a FIFO without a writer would block indefinitely; hashFileSHA256
+	// and ResolveMCPConfigWithEnv MUST reject non-regular files via os.Stat BEFORE os.Open!
+	done := make(chan error, 1)
+	go func() {
+		_, err := hashFileSHA256(fifoPath)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected hashFileSHA256 to reject FIFO")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("hashFileSHA256 blocked opening a FIFO instead of rejecting non-regular file before open")
+	}
+
+	resolveDone := make(chan bool, 1)
+	go func() {
+		_, ok, _ := ResolveMCPConfigWithEnv(fifoPath, "https://controlhub.internal", "chmp_fifo_test", false)
+		resolveDone <- ok
+	}()
+	select {
+	case ok := <-resolveDone:
+		if ok {
+			t.Fatal("expected ResolveMCPConfigWithEnv to reject FIFO")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("ResolveMCPConfigWithEnv blocked on FIFO")
+	}
+}
+
 func TestProcGroupHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_PROCGROUP_HELPER") != "1" {
 		return

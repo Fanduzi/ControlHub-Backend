@@ -162,7 +162,10 @@ func TestRunEndToEndBannerNoSecretLeakAndGracefulShutdown(t *testing.T) {
 	if strings.Contains(banner, secretToken) {
 		t.Fatalf("startup banner leaked CONTROLHUB_PERSONAL_TOKEN: %s", banner)
 	}
-	if !strings.Contains(banner, "http://"+boundAddr) || !strings.Contains(banner, "ws-1=checkout-service") || !strings.Contains(banner, "configured") {
+	if !strings.Contains(banner, "http://"+boundAddr) ||
+		!strings.Contains(banner, "ws-1=checkout-service") ||
+		!strings.Contains(banner, "ControlHub MCP:  configured") ||
+		strings.Contains(banner, "ControlHub MCP:  not configured") {
 		t.Fatalf("unexpected startup banner:\n%s", banner)
 	}
 

@@ -1787,7 +1787,10 @@ func TestHTTP2TLSSSESurvivesPastWriteDeadlineAndEvictionStopsWithoutDrain(t *tes
 		ms2.hub.Publish(BridgeEvent{Type: EventMessageDelta, SessionID: sess2.SessionID, Payload: bigChunk})
 	}
 	// Stream MUST terminate promptly on eviction (EOF) WITHOUT delivering all 6 flooded chunks.
-	evictBody, _ := io.ReadAll(evictResp.Body)
+	evictBody, readErr := io.ReadAll(evictResp.Body)
+	if readErr != nil {
+		t.Fatalf("read evicted SSE stream: %v", readErr)
+	}
 	if strings.Count(string(evictBody), "event: message.delta") >= 6 {
 		t.Fatalf("evicted SSE stream drained entire stale backlog (%d events)", strings.Count(string(evictBody), "event: message.delta"))
 	}
@@ -1885,6 +1888,29 @@ func TestStalledHTTP1PostEarlyRejectAndCancelDoNotHang(t *testing.T) {
 		t.Fatalf("stalled /cancel took too long: %s", time.Since(startCancel))
 	}
 
+	// 3b. Stalled HTTP/1 POST hitting ServeMux path-normalization redirect (POST //v1/pair)
+	//     with unread 100KB body MUST set Connection: close via postResponseGuard and never stall!
+	conn3, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn3.Close()
+	_, _ = io.WriteString(conn3,
+		"POST //v1/pair HTTP/1.1\r\n"+
+			"Host: "+addr+"\r\n"+
+			"Origin: "+origin+"\r\n"+
+			"Content-Type: application/json\r\n"+
+			"Content-Length: 100000\r\n\r\n")
+	_ = conn3.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp3, err := http.ReadResponse(bufio.NewReader(conn3), nil)
+	if err != nil {
+		t.Fatalf("read ServeMux redirect response on stalled POST //v1/pair: %v", err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode < 300 || resp3.StatusCode >= 400 || !resp3.Close {
+		t.Fatalf("stalled POST //v1/pair = status %d Close=%v, want 3xx Close=true (Connection: close)", resp3.StatusCode, resp3.Close)
+	}
+
 	// 4. Server close completes promptly even while raw stalled TCP sockets were opened!
 	closeDone := make(chan struct{})
 	go func() {
@@ -1895,5 +1921,246 @@ func TestStalledHTTP1PostEarlyRejectAndCancelDoNotHang(t *testing.T) {
 	case <-closeDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("httptest.Server.Close hung draining unread HTTP/1 POST body")
+	}
+}
+
+func TestOverlappingMultiSecretStreamingAndStderrRedaction(t *testing.T) {
+	// 1. Shorter secret is a prefix of longer secret: ["abc", "abcdef"] split across chunks.
+	sr1 := newStreamRedactor(newSecretRedactor("abc", "abcdef"))
+	var out1 strings.Builder
+	out1.WriteString(sr1.Delta("s", "prefix abc"))
+	out1.WriteString(sr1.Delta("s", "def suffix"))
+	out1.WriteString(sr1.Flush("s"))
+	if got := out1.String(); got != "prefix [REDACTED] suffix" {
+		t.Fatalf("overlapping prefix secrets leaked: got %q, want %q", got, "prefix [REDACTED] suffix")
+	}
+
+	// 2. Token + MCP URL containing token + trailing suffix split across chunks.
+	sr2 := newStreamRedactor(newSecretRedactor("secret-tok", "http://127.0.0.1:8080/mcp?t=secret-tok-extra"))
+	var out2 strings.Builder
+	out2.WriteString(sr2.Delta("s", "url=http://127.0.0.1:8080/mcp?t=secret-tok"))
+	out2.WriteString(sr2.Delta("s", "-extra ok"))
+	out2.WriteString(sr2.Flush("s"))
+	if got := out2.String(); got != "url=[REDACTED] ok" {
+		t.Fatalf("overlapping URL+token secrets leaked: got %q, want %q", got, "url=[REDACTED] ok")
+	}
+
+	// 3. Internal overlap: shorter secret at pos 0 overlaps longer secret starting at pos 1.
+	sr3 := newStreamRedactor(newSecretRedactor("abc", "bcdef"))
+	var out3 strings.Builder
+	out3.WriteString(sr3.Delta("s", "xabcd"))
+	out3.WriteString(sr3.Delta("s", "efy"))
+	out3.WriteString(sr3.Flush("s"))
+	if got := out3.String(); got != "xa[REDACTED]y" {
+		t.Fatalf("internally overlapping secrets leaked: got %q, want %q", got, "xa[REDACTED]y")
+	}
+
+	// 4. Same prefix-overlapping secrets split across stderr redactedTailBuffer Writes.
+	tailBuf := newRedactedTailBuffer(256, newSecretRedactor("abc", "abcdef"))
+	_, _ = tailBuf.Write([]byte("stderr prefix abc"))
+	_, _ = tailBuf.Write([]byte("def suffix\n"))
+	if got := tailBuf.String(); got != "stderr prefix [REDACTED] suffix\n" {
+		t.Fatalf("redactedTailBuffer leaked overlapping secret: got %q, want %q", got, "stderr prefix [REDACTED] suffix\n")
+	}
+}
+
+func TestWindowsPATHEXTExecutableResolution(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "controlhub-mcp.exe")
+	if err := os.WriteFile(exePath, []byte("fake-pe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseNoExt := filepath.Join(dir, "controlhub-mcp")
+	resolved, ok := resolveWindowsPATHEXT(baseNoExt, ".COM;.EXE;.BAT;.CMD", os.Stat)
+	if !ok || resolved != exePath {
+		t.Fatalf("resolveWindowsPATHEXT(%q) = (%q, %v), want (%q, true)", baseNoExt, resolved, ok, exePath)
+	}
+
+	// Directory named controlhub-mcp.exe MUST NOT match as a regular file!
+	dirFake := filepath.Join(t.TempDir(), "tool.exe")
+	if err := os.Mkdir(dirFake, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := resolveWindowsPATHEXT(strings.TrimSuffix(dirFake, ".exe"), ".EXE", os.Stat); ok {
+		t.Fatalf("expected directory rejected by resolveWindowsPATHEXT, got %q", got)
+	}
+}
+
+func TestApprovalResolvedStrictlyPrecedesFastTurnCompleted(t *testing.T) {
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
+		h.onStartTurn = func(_ context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
+			go func() {
+				_, _ = cb.RequestApproval(context.Background(), ApprovalRequest{
+					TurnID: turnReq.TurnID,
+					Kind:   ApprovalKindCommand,
+					Title:  "Fast turn check",
+				})
+				// Immediately emit turn.completed the instant RequestApproval returns!
+				cb.Emit(BridgeEvent{
+					Type:    EventTurnCompleted,
+					TurnID:  turnReq.TurnID,
+					Payload: json.RawMessage(`{"turnId":"` + turnReq.TurnID + `","stopReason":"end_turn"}`),
+				})
+			}()
+			return turnReq.TurnID, nil
+		}
+		return h, nil
+	}
+
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes:        []Runtime{rt},
+		EventBufferSize: 512,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.CloseAll(context.Background(), "done")
+
+	sessInfo, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_order",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.mu.Lock()
+	ms := mgr.sessions[sessInfo.SessionID]
+	mgr.mu.Unlock()
+
+	for iter := 0; iter < 20; iter++ {
+		turnID, err := mgr.StartTurn(context.Background(), "auth_order", sessInfo.SessionID, TurnStartRequest{Prompt: "fast"})
+		if err != nil {
+			t.Fatalf("iter %d StartTurn: %v", iter, err)
+		}
+
+		// Wait for approval.requested for this turn.
+		var apprID string
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitDeadline) && apprID == "" {
+			replay, sub, _, _ := ms.hub.Subscribe(0)
+			ms.hub.Unsubscribe(sub)
+			for _, ev := range replay {
+				if ev.Type == EventApprovalRequested && ev.TurnID == turnID {
+					var p struct {
+						ApprovalID string `json:"approvalId"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					apprID = p.ApprovalID
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if apprID == "" {
+			t.Fatalf("iter %d timed out waiting for approval.requested", iter)
+		}
+
+		if _, err := mgr.ResolveApproval("auth_order", sessInfo.SessionID, apprID, ApprovalDecision{Decision: ApprovalApprove}); err != nil {
+			t.Fatalf("iter %d ResolveApproval: %v", iter, err)
+		}
+
+		// Wait for turn.completed for this turn and assert resolvedSeq < completedSeq!
+		var resolvedSeq, completedSeq uint64
+		waitDeadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitDeadline) && completedSeq == 0 {
+			replay, sub, _, _ := ms.hub.Subscribe(0)
+			ms.hub.Unsubscribe(sub)
+			for _, ev := range replay {
+				if ev.TurnID != turnID {
+					continue
+				}
+				if ev.Type == EventApprovalResolved {
+					resolvedSeq = ev.Seq
+				}
+				if ev.Type == EventTurnCompleted {
+					completedSeq = ev.Seq
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if resolvedSeq == 0 || completedSeq == 0 || resolvedSeq >= completedSeq {
+			t.Fatalf("iter %d causal ordering violated: approval.resolved(seq=%d) must strictly precede turn.completed(seq=%d)", iter, resolvedSeq, completedSeq)
+		}
+	}
+}
+
+func TestStaleStartFailureCannotCancelSuccessorTurn(t *testing.T) {
+	turn1Entered := make(chan struct{})
+	turn1Release := make(chan struct{})
+	var canceledMu sync.Mutex
+	var canceledIDs []string
+
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
+		h.onStartTurn = func(ctx context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
+			if turnReq.Prompt == "turn-1-stale" {
+				// Complete turn 1 immediately so a successor turn 2 can start, while
+				// turn 1's StartTurn goroutine is still stalled before returning an error!
+				cb.Emit(BridgeEvent{
+					Type:    EventTurnCompleted,
+					TurnID:  turnReq.TurnID,
+					Payload: json.RawMessage(`{"turnId":"` + turnReq.TurnID + `","stopReason":"end_turn"}`),
+				})
+				close(turn1Entered)
+				<-turn1Release
+				return "", context.Canceled
+			}
+			return "rt_successor_turn_2", nil
+		}
+		h.onCancelTurn = func(_ context.Context, turnID string, _ SessionCallbacks) error {
+			canceledMu.Lock()
+			canceledIDs = append(canceledIDs, turnID)
+			canceledMu.Unlock()
+			return nil
+		}
+		return h, nil
+	}
+
+	mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.CloseAll(context.Background(), "done")
+
+	sessInfo, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_gen",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	turn1Done := make(chan error, 1)
+	go func() {
+		_, err := mgr.StartTurn(ctx1, "auth_gen", sessInfo.SessionID, TurnStartRequest{Prompt: "turn-1-stale"})
+		turn1Done <- err
+	}()
+	<-turn1Entered
+
+	// Turn 2 starts and binds rt_successor_turn_2!
+	if _, err := mgr.StartTurn(context.Background(), "auth_gen", sessInfo.SessionID, TurnStartRequest{Prompt: "turn-2-active"}); err != nil {
+		t.Fatalf("turn-2 StartTurn: %v", err)
+	}
+
+	// Now turn 1 fails with canceled ctx: it MUST NOT read or cancel rt_successor_turn_2!
+	cancel1()
+	close(turn1Release)
+	<-turn1Done
+
+	canceledMu.Lock()
+	gotCanceled := append([]string(nil), canceledIDs...)
+	canceledMu.Unlock()
+	for _, id := range gotCanceled {
+		if id == "rt_successor_turn_2" {
+			t.Fatalf("stale turn-1 cleanup interrupted successor turn %q!", id)
+		}
 	}
 }

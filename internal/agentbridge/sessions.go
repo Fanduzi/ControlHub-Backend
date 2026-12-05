@@ -57,6 +57,7 @@ type managedSession struct {
 	activeTurnID        string
 	activeRuntimeTurnID string
 	turnCancelRequested bool
+	turnCancelDelegated bool
 	approvals           map[string]*pendingApproval
 }
 
@@ -448,6 +449,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	sess.activeTurnID = publicTurnID
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
+	sess.turnCancelDelegated = false
 	sess.mu.Unlock()
 
 	req.TurnID = publicTurnID
@@ -458,20 +460,35 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	cancelTurnCtx()
 
 	if err != nil || strings.TrimSpace(runtimeTurnID) == "" {
-		// If the caller disconnected, auth ended, or a cancel arrived while
-		// StartTurn was in flight, wait for the adapter's full start+interrupt
-		// reconciliation window using the exact turn ID (never an empty wildcard).
-		// If reconciliation fails or times out, retire the session immediately
-		// rather than releasing turnActive on a potentially still-running child.
+		// Scope ALL state reads and cleanup strictly to this start generation so a
+		// stale failure can never read or interrupt a successor turn's runtime ID.
 		sess.mu.Lock()
-		cancelTarget := sess.activeRuntimeTurnID
-		if cancelTarget == "" {
-			cancelTarget = publicTurnID
+		sameGen := sess.turnGen == gen
+		var cancelTarget string
+		var cancelRequested bool
+		if sameGen {
+			cancelTarget = sess.activeRuntimeTurnID
+			if cancelTarget == "" {
+				cancelTarget = publicTurnID
+			}
+			cancelRequested = sess.turnCancelRequested
 		}
-		cancelRequested := sess.turnGen == gen && sess.turnCancelRequested
 		sess.mu.Unlock()
 
-		if ctx.Err() != nil || sess.authCtx.Err() != nil || cancelRequested {
+		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || (err == nil && strings.TrimSpace(runtimeTurnID) == "")
+		if sameGen && ambiguousStart {
+			// Unusable/ambiguous start reply: cannot prove no turn launched on the
+			// child, so retire the session fail-closed instead of releasing turnActive.
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			m.closeSession(closeCtx, sess, "turn_start_ambiguous")
+			closeCancel()
+			if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
+				return "", ErrUnauthorized
+			}
+			return "", errors.New("failed to start agent turn")
+		}
+
+		if sameGen && !errors.Is(err, errTurnStartRejected) && (ctx.Err() != nil || sess.authCtx.Err() != nil || cancelRequested) {
 			cancelCtx, cancel := context.WithTimeout(context.Background(), turnDisconnectCancelTimeout)
 			cancelErr := sess.handle.CancelTurn(cancelCtx, cancelTarget)
 			cancel()
@@ -485,30 +502,26 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 				return "", errors.New("failed to start agent turn")
 			}
 		}
-		var pendingList []*pendingApproval
+
 		sess.mu.Lock()
 		if sess.turnGen == gen {
 			sess.turnActive = false
 			sess.activeTurnID = ""
 			sess.activeRuntimeTurnID = ""
 			sess.turnCancelRequested = false
+			sess.turnCancelDelegated = false
+			cancelDec := ApprovalDecision{Decision: ApprovalCancel}
 			for id, p := range sess.approvals {
 				if p.gen == gen {
 					delete(sess.approvals, id)
-					p.resCh <- approvalOutcome{dec: ApprovalDecision{Decision: ApprovalCancel}, err: ErrApprovalCanceled}
-					pendingList = append(pendingList, p)
+					sess.emitApprovalResolved(p.id, p.turnID, cancelDec)
+					p.resCh <- approvalOutcome{dec: cancelDec, err: ErrApprovalCanceled}
 				}
 			}
 		}
 		sess.mu.Unlock()
-		for _, p := range pendingList {
-			sess.emitApprovalResolved(p.id, p.turnID, ApprovalDecision{Decision: ApprovalCancel})
-		}
-		if err != nil {
-			if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
-				return "", ErrUnauthorized
-			}
-			return "", errors.New("failed to start agent turn")
+		if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
+			return "", ErrUnauthorized
 		}
 		return "", errors.New("failed to start agent turn")
 	}
@@ -517,7 +530,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	sess.mu.Lock()
 	if sess.turnGen == gen && sess.turnActive {
 		sess.activeRuntimeTurnID = runtimeTurnID
-		needCancel = sess.turnCancelRequested || ctx.Err() != nil || sess.authCtx.Err() != nil
+		needCancel = !sess.turnCancelDelegated && (sess.turnCancelRequested || ctx.Err() != nil || sess.authCtx.Err() != nil)
 	}
 	sess.mu.Unlock()
 
@@ -548,6 +561,7 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 		sess.mu.Unlock()
 		return false, ErrSessionNotFound
 	}
+	gen := sess.turnGen
 	active := sess.turnActive
 	cancelTarget := sess.activeRuntimeTurnID
 	if cancelTarget == "" {
@@ -556,33 +570,35 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 	if active {
 		sess.turnCancelRequested = true
 	}
-	pendingList := make([]*pendingApproval, 0, len(sess.approvals))
+	canceledApprovals := len(sess.approvals)
 	for id, p := range sess.approvals {
 		delete(sess.approvals, id)
+		sess.emitApprovalResolved(p.id, p.turnID, dec)
 		p.resCh <- approvalOutcome{dec: dec, err: ErrApprovalCanceled}
-		pendingList = append(pendingList, p)
 	}
 	sess.mu.Unlock()
 
-	for _, p := range pendingList {
-		sess.emitApprovalResolved(p.id, p.turnID, dec)
-	}
-
 	if !active || cancelTarget == "" {
-		return len(pendingList) > 0, nil
+		return canceledApprovals > 0, nil
 	}
 
 	if err := sess.handle.CancelTurn(ctx, cancelTarget); err != nil {
 		if errors.Is(err, errNoActiveTurn) {
-			return len(pendingList) > 0, nil
+			return canceledApprovals > 0, nil
 		}
 		return false, errors.New("failed to cancel active turn")
 	}
+	sess.mu.Lock()
+	if sess.turnGen == gen {
+		sess.turnCancelDelegated = true
+	}
+	sess.mu.Unlock()
 	return true, nil
 }
 
 // ResolveApproval delivers an operator's explicit decision to a pending
-// RequestApproval call and emits approval.resolved.
+// RequestApproval call and publishes approval.resolved atomically under sess.mu
+// BEFORE waking the waiting runtime goroutine.
 func (m *SessionManager) ResolveApproval(authSessionID, sessionID, approvalID string, decision ApprovalDecision) (ApprovalDecision, error) {
 	switch decision.Decision {
 	case ApprovalApprove, ApprovalDecline, ApprovalCancel:
@@ -622,10 +638,11 @@ func (m *SessionManager) ResolveApproval(authSessionID, sessionID, approvalID st
 		if len(pending.options) > 0 {
 			timeoutDec = ApprovalDecision{Decision: ApprovalCancel}
 		}
+		// Publish approval.resolved under sess.mu BEFORE waking the runtime and
+		// BEFORE closeSession can mark closed/close hub (hub.mu is a strict leaf lock).
+		sess.emitApprovalResolved(approvalID, pending.turnID, timeoutDec)
 		pending.resCh <- approvalOutcome{dec: timeoutDec, err: ErrApprovalTimeout}
-		turnID := pending.turnID
 		sess.mu.Unlock()
-		sess.emitApprovalResolved(approvalID, turnID, timeoutDec)
 		return ApprovalDecision{}, ErrApprovalNotFound
 	}
 	effectivePublic, resolveErr := resolveApprovalDecision(pending.options, decision)
@@ -641,10 +658,12 @@ func (m *SessionManager) ResolveApproval(authSessionID, sessionID, approvalID st
 			runtimeDecision.OptionID = rawID
 		}
 	}
+	// Publish approval.resolved BEFORE sending on pending.resCh so SSE strictly
+	// orders approval.resolved ahead of any subsequent runtime event (e.g. turn.completed).
+	sess.emitApprovalResolved(approvalID, turnID, effectivePublic)
 	pending.resCh <- approvalOutcome{dec: runtimeDecision, err: nil}
 	sess.mu.Unlock()
 
-	sess.emitApprovalResolved(approvalID, turnID, effectivePublic)
 	return effectivePublic, nil
 }
 
@@ -851,18 +870,15 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	sess.activeTurnID = ""
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
-	pendingList := make([]*pendingApproval, 0, len(sess.approvals))
+	sess.turnCancelDelegated = false
+	// Emit fail-closed approval resolutions while holding sess.mu before waking
+	// runtimes and before closing the handle/hub.
 	for id, p := range sess.approvals {
 		delete(sess.approvals, id)
+		sess.emitApprovalResolved(p.id, p.turnID, dec)
 		p.resCh <- approvalOutcome{dec: dec, err: ErrSessionClosed}
-		pendingList = append(pendingList, p)
 	}
 	sess.mu.Unlock()
-
-	// Emit fail-closed approval resolutions before closing the handle.
-	for _, p := range pendingList {
-		sess.emitApprovalResolved(p.id, p.turnID, dec)
-	}
 
 	if sess.handle != nil {
 		_ = sess.handle.Close(ctx)
@@ -934,7 +950,6 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 	}
 
 	var flushed []flushedDelta
-	var canceledApprovals []*pendingApproval
 	if ev.Type != EventSessionReady && ev.Type != EventSessionClosed {
 		if !s.turnActive || s.activeTurnID == "" {
 			s.mu.Unlock()
@@ -982,25 +997,22 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 			if tail := s.streams.Flush(publicTurnID + "|message"); tail != "" {
 				flushed = append(flushed, flushedDelta{kind: EventMessageDelta, delta: tail})
 			}
-			// Fail closed any pending approvals still open for this turn generation.
+			// Fail closed any pending approvals still open for this turn generation,
+			// emitting approval.resolved before waking waiters or publishing terminal turn event.
 			cancelDec := ApprovalDecision{Decision: ApprovalCancel}
 			for id, p := range s.approvals {
 				if p.gen == s.turnGen {
 					delete(s.approvals, id)
+					s.emitApprovalResolved(p.id, p.turnID, cancelDec)
 					p.resCh <- approvalOutcome{dec: cancelDec, err: ErrApprovalCanceled}
-					canceledApprovals = append(canceledApprovals, p)
 				}
 			}
 			s.turnActive = false
 			s.activeTurnID = ""
 			s.activeRuntimeTurnID = ""
 			s.turnCancelRequested = false
+			s.turnCancelDelegated = false
 		}
-	}
-	s.mu.Unlock()
-
-	for _, p := range canceledApprovals {
-		s.emitApprovalResolved(p.id, p.turnID, ApprovalDecision{Decision: ApprovalCancel})
 	}
 	for _, item := range flushed {
 		s.emitInternal(BridgeEvent{
@@ -1014,6 +1026,7 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 		})
 	}
 	s.emitInternal(ev)
+	s.mu.Unlock()
 }
 
 func (s *managedSession) requestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
@@ -1129,9 +1142,9 @@ func (s *managedSession) resolvePendingInternal(pending *pendingApproval, gen ui
 	}
 	delete(s.approvals, pending.id)
 	turnID := pending.turnID
+	s.emitApprovalResolved(pending.id, turnID, dec)
 	s.mu.Unlock()
 
-	s.emitApprovalResolved(pending.id, turnID, dec)
 	return dec, resolveErr
 }
 

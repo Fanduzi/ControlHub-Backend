@@ -376,6 +376,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	})
 	if err != nil {
 		h.mu.Unlock()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", fmt.Errorf("%w: acp session/prompt canceled before dispatch", errTurnStartRejected)
+		}
 		return "", errors.New("acp session/prompt failed")
 	}
 
@@ -629,32 +632,35 @@ func (h *acpSessionHandle) handleProcessExit(_ error) {
 	}
 }
 
-type acpTextContentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
 // decodeACPTextContentBlock strictly decodes an ACP v1 TextContent block
-// ({ "type": "text", "text": "..." }) without recursive wrapper guessing.
+// ({ "type": "text", "text": "..." }) with exact-case duplicate-free keys
+// and without recursive wrapper guessing.
 func decodeACPTextContentBlock(raw json.RawMessage) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	fields, err := decodeStrictJSONObjectFields(raw, []string{"type", "text"})
+	if err != nil {
 		return ""
 	}
-	var block acpTextContentBlock
-	if err := json.Unmarshal(trimmed, &block); err != nil {
+	typeRaw, hasType := fields["type"]
+	textRaw, hasText := fields["text"]
+	if !hasType || !hasText {
 		return ""
 	}
-	if block.Type != "text" {
+	blockType, err := decodeStrictJSONString(typeRaw)
+	if err != nil || blockType != "text" {
 		return ""
 	}
-	return block.Text
+	text, err := decodeStrictJSONString(textRaw)
+	if err != nil {
+		return ""
+	}
+	return text
 }
 
 // decodeACPToolCallContent strictly decodes ACP v1 ToolCallContent[] arrays,
 // decoding each tagged union element independently ("content", "diff",
-// "terminal") so one malformed entry is skipped without discarding valid
-// siblings, while rejecting bare {text} or direct {type:"text"} entries.
+// "terminal") with exact-case duplicate-free keys so one malformed entry is
+// skipped without discarding valid siblings, while rejecting bare {text} or
+// direct {type:"text"} entries.
 func decodeACPToolCallContent(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '[' {
@@ -674,42 +680,61 @@ func decodeACPToolCallContent(raw json.RawMessage) string {
 }
 
 func decodeACPToolCallContentEntry(raw json.RawMessage) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	fields, err := decodeStrictJSONObjectFields(raw, []string{"type", "content", "path", "newText", "oldText", "terminalId"})
+	if err != nil {
 		return ""
 	}
-	var disc struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(trimmed, &disc); err != nil {
+	typeRaw, hasType := fields["type"]
+	if !hasType {
 		return ""
 	}
-	switch disc.Type {
+	discType, err := decodeStrictJSONString(typeRaw)
+	if err != nil {
+		return ""
+	}
+	switch discType {
 	case "content":
-		var item struct {
-			Content json.RawMessage `json:"content"`
-		}
-		if err := json.Unmarshal(trimmed, &item); err != nil {
+		contentRaw, ok := fields["content"]
+		if !ok {
 			return ""
 		}
-		return decodeACPTextContentBlock(item.Content)
+		return decodeACPTextContentBlock(contentRaw)
 	case "diff":
-		var item struct {
-			Path    string  `json:"path"`
-			NewText *string `json:"newText"`
-		}
-		if err := json.Unmarshal(trimmed, &item); err != nil || strings.TrimSpace(item.Path) == "" || item.NewText == nil {
+		pathRaw, hasPath := fields["path"]
+		newTextRaw, hasNewText := fields["newText"]
+		if !hasPath || !hasNewText {
 			return ""
 		}
-		return "diff: " + strings.TrimSpace(item.Path)
+		pathVal, err := decodeStrictJSONString(pathRaw)
+		if err != nil {
+			return ""
+		}
+		pathVal = strings.TrimSpace(pathVal)
+		if pathVal == "" || (!filepath.IsAbs(pathVal) && !strings.HasPrefix(pathVal, "/")) {
+			return ""
+		}
+		if _, err := decodeStrictJSONString(newTextRaw); err != nil {
+			return ""
+		}
+		if oldTextRaw, hasOldText := fields["oldText"]; hasOldText {
+			trimmedOld := bytes.TrimSpace(oldTextRaw)
+			if !bytes.Equal(trimmedOld, []byte("null")) {
+				if _, err := decodeStrictJSONString(trimmedOld); err != nil {
+					return ""
+				}
+			}
+		}
+		return "diff: " + pathVal
 	case "terminal":
-		var item struct {
-			TerminalID string `json:"terminalId"`
-		}
-		if err := json.Unmarshal(trimmed, &item); err != nil || strings.TrimSpace(item.TerminalID) == "" {
+		termRaw, hasTerm := fields["terminalId"]
+		if !hasTerm {
 			return ""
 		}
-		return "terminal: " + strings.TrimSpace(item.TerminalID)
+		termID, err := decodeStrictJSONString(termRaw)
+		if err != nil || strings.TrimSpace(termID) == "" {
+			return ""
+		}
+		return "terminal: " + strings.TrimSpace(termID)
 	default:
 		return ""
 	}
@@ -922,16 +947,56 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		}
 	}
 
-	var req struct {
-		SessionID string `json:"sessionId"`
-		ToolCall  struct {
-			ToolCallID string `json:"toolCallId"`
-			Title      string `json:"title"`
-			Kind       string `json:"kind"`
-		} `json:"toolCall"`
-		Options []ApprovalOption `json:"options"`
+	topFields, err := decodeStrictJSONObjectFields(params, []string{"sessionId", "toolCall", "options"})
+	if err != nil {
+		return acpCancelledPermissionOutcome(), nil
 	}
-	if err := json.Unmarshal(params, &req); err != nil {
+	var reqSessionID string
+	if sessRaw, ok := topFields["sessionId"]; ok {
+		s, sErr := decodeStrictJSONString(sessRaw)
+		if sErr != nil {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		reqSessionID = s
+	}
+	toolCallRaw, hasToolCall := topFields["toolCall"]
+	optionsRaw, hasOptions := topFields["options"]
+	if !hasToolCall || !hasOptions {
+		return acpCancelledPermissionOutcome(), nil
+	}
+	tcFields, err := decodeStrictJSONObjectFields(toolCallRaw, []string{"toolCallId", "title", "kind"})
+	if err != nil {
+		return acpCancelledPermissionOutcome(), nil
+	}
+	tcIDRaw, hasTCID := tcFields["toolCallId"]
+	if !hasTCID {
+		return acpCancelledPermissionOutcome(), nil
+	}
+	tcID, err := decodeStrictJSONString(tcIDRaw)
+	if err != nil || strings.TrimSpace(tcID) == "" {
+		return acpCancelledPermissionOutcome(), nil
+	}
+	var tcTitle, tcKind string
+	if rawTitle, ok := tcFields["title"]; ok && !bytes.Equal(bytes.TrimSpace(rawTitle), []byte("null")) {
+		s, sErr := decodeStrictJSONString(rawTitle)
+		if sErr != nil {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		tcTitle = s
+	}
+	if rawKind, ok := tcFields["kind"]; ok && !bytes.Equal(bytes.TrimSpace(rawKind), []byte("null")) {
+		s, sErr := decodeStrictJSONString(rawKind)
+		if sErr != nil {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		tcKind = s
+	}
+	trimmedOpts := bytes.TrimSpace(optionsRaw)
+	if len(trimmedOpts) == 0 || trimmedOpts[0] != '[' {
+		return acpCancelledPermissionOutcome(), nil
+	}
+	var rawOptionElems []json.RawMessage
+	if err := json.Unmarshal(trimmedOpts, &rawOptionElems); err != nil || len(rawOptionElems) == 0 {
 		return acpCancelledPermissionOutcome(), nil
 	}
 
@@ -946,41 +1011,54 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	h.mu.Lock()
 	expectedSession := h.acpSessionID
 	h.mu.Unlock()
-	if expectedSession != "" && req.SessionID != expectedSession {
+	if expectedSession != "" && reqSessionID != expectedSession {
 		return acpCancelledPermissionOutcome(), nil
 	}
 
-	title := h.redactor.scrubString(strings.TrimSpace(req.ToolCall.Title))
+	title := h.redactor.scrubString(strings.TrimSpace(tcTitle))
 	if title == "" {
 		title = "Permission request"
 	}
-	detail := h.redactor.scrubString(strings.TrimSpace(req.ToolCall.Kind))
+	detail := h.redactor.scrubString(strings.TrimSpace(tcKind))
 
-	// Require a non-empty toolCall.toolCallId and strictly validate EVERY
-	// offered option BEFORE publishing approval.requested. Any blank name,
-	// blank optionId, invalid kind, or duplicate raw optionId fails closed.
-	// Preserve exact raw optionId verbatim (never TrimSpace) when replying.
-	if strings.TrimSpace(req.ToolCall.ToolCallID) == "" || len(req.Options) == 0 {
-		return acpCancelledPermissionOutcome(), nil
-	}
-	options := make([]ApprovalOption, 0, len(req.Options))
-	rawByPublic := make(map[string]string, len(req.Options))
-	seenRawIDs := make(map[string]struct{}, len(req.Options))
-	for _, opt := range req.Options {
-		if strings.TrimSpace(opt.OptionID) == "" || strings.TrimSpace(opt.Name) == "" || !isValidACPPermissionKind(opt.Kind) {
+	// Strictly decode every offered option with exact-case duplicate-free keys
+	// BEFORE publishing approval.requested. Any blank name, blank optionId,
+	// invalid kind, or duplicate raw optionId fails closed. Preserve exact raw
+	// optionId verbatim (never TrimSpace) when replying.
+	options := make([]ApprovalOption, 0, len(rawOptionElems))
+	rawByPublic := make(map[string]string, len(rawOptionElems))
+	seenRawIDs := make(map[string]struct{}, len(rawOptionElems))
+	for _, optRaw := range rawOptionElems {
+		optFields, optErr := decodeStrictJSONObjectFields(optRaw, []string{"optionId", "name", "kind"})
+		if optErr != nil {
 			return acpCancelledPermissionOutcome(), nil
 		}
-		if _, dup := seenRawIDs[opt.OptionID]; dup {
+		optIDRaw, okID := optFields["optionId"]
+		optNameRaw, okName := optFields["name"]
+		optKindRaw, okKind := optFields["kind"]
+		if !okID || !okName || !okKind {
 			return acpCancelledPermissionOutcome(), nil
 		}
-		seenRawIDs[opt.OptionID] = struct{}{}
+		rawOptID, errID := decodeStrictJSONString(optIDRaw)
+		optName, errName := decodeStrictJSONString(optNameRaw)
+		optKind, errKind := decodeStrictJSONString(optKindRaw)
+		if errID != nil || errName != nil || errKind != nil {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		if strings.TrimSpace(rawOptID) == "" || strings.TrimSpace(optName) == "" || !isValidACPPermissionKind(optKind) {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		if _, dup := seenRawIDs[rawOptID]; dup {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		seenRawIDs[rawOptID] = struct{}{}
 		publicID := fmt.Sprintf("opt-%d", len(options)+1)
 		options = append(options, ApprovalOption{
 			OptionID: publicID,
-			Name:     h.redactor.scrubString(opt.Name),
-			Kind:     opt.Kind,
+			Name:     h.redactor.scrubString(optName),
+			Kind:     optKind,
 		})
-		rawByPublic[publicID] = opt.OptionID
+		rawByPublic[publicID] = rawOptID
 	}
 
 	apprCtx, cleanup, ok := h.registerApprovalCancel(ctx, snap.turnID, snap.turnGen)
