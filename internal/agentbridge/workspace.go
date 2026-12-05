@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type workspaceEntry struct {
@@ -31,26 +32,30 @@ func NewWorkspaceRegistry(rawPaths []string) (*WorkspaceRegistry, error) {
 	seenDirs := make(map[string]struct{}, len(rawPaths))
 
 	for _, raw := range rawPaths {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if raw == "" || !utf8.ValidString(raw) {
 			return nil, errors.New("workspace path must not be empty")
 		}
-		abs, err := filepath.Abs(trimmed)
+		for _, r := range raw {
+			if unicode.IsControl(r) {
+				return nil, fmt.Errorf("workspace path %q must not contain control characters", raw)
+			}
+		}
+		abs, err := filepath.Abs(raw)
 		if err != nil {
-			return nil, fmt.Errorf("resolve workspace %q: %w", trimmed, err)
+			return nil, fmt.Errorf("resolve workspace %q: %w", raw, err)
 		}
 		abs = filepath.Clean(abs)
 		resolved, err := filepath.EvalSymlinks(abs)
 		if err != nil {
-			return nil, fmt.Errorf("resolve symlinks for workspace %q: %w", trimmed, err)
+			return nil, fmt.Errorf("resolve symlinks for workspace %q: %w", raw, err)
 		}
 		resolved = filepath.Clean(resolved)
 		info, err := os.Stat(resolved)
 		if err != nil {
-			return nil, fmt.Errorf("stat workspace %q: %w", trimmed, err)
+			return nil, fmt.Errorf("stat workspace %q: %w", raw, err)
 		}
 		if !info.IsDir() {
-			return nil, fmt.Errorf("workspace %q is not a directory", trimmed)
+			return nil, fmt.Errorf("workspace %q is not a directory", raw)
 		}
 		if _, dup := seenDirs[resolved]; dup {
 			continue
@@ -144,8 +149,13 @@ func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral b
 // filepath.EvalSymlinks equals dir itself (blocking symlink-swap TOCTOU without
 // re-resolving and accepting a swapped target).
 func verifyCanonicalWorkspaceDir(dir string) error {
-	if dir == "" || strings.TrimSpace(dir) != dir {
+	if dir == "" || !utf8.ValidString(dir) {
 		return errors.New("workspace directory must not be empty")
+	}
+	for _, r := range dir {
+		if unicode.IsControl(r) {
+			return errors.New("workspace directory must not contain control characters")
+		}
 	}
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return errors.New("workspace directory must be an absolute canonical path")

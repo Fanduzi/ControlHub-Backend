@@ -35,6 +35,10 @@ type transportExitNotifier interface {
 	OnTransportClosed(fn func())
 }
 
+type turnScopedTransportRetirer interface {
+	OnTurnTransportRetire(fn func(publicTurnID, reason string))
+}
+
 type managedSession struct {
 	authCtx            context.Context
 	id                 string
@@ -367,6 +371,11 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 			go m.closeSession(context.Background(), sess, "runtime_exited")
 		})
 	}
+	if turnRetirer, ok := handle.(turnScopedTransportRetirer); ok {
+		turnRetirer.OnTurnTransportRetire(func(publicTurnID, reason string) {
+			go m.closeSessionIfPublicTurnOwns(context.Background(), sess, publicTurnID, reason)
+		})
+	}
 
 	readyPayload, _ := json.Marshal(struct {
 		Adapter     string `json:"adapter"`
@@ -589,6 +598,14 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 	if err := sess.handle.CancelTurn(ctx, cancelTarget); err != nil {
 		if errors.Is(err, errNoActiveTurn) {
 			return canceledApprovals > 0, nil
+		}
+		if errors.Is(err, errTurnInterruptAmbiguous) {
+			// Ambiguous interrupt outcome (e.g. turn/interrupt timed out after
+			// dispatch): retire cleanly while this generation still owns the
+			// session so the session is not stranded permanently busy.
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			m.closeSessionIfTurnOwns(closeCtx, sess, gen, "turn_cancel_ambiguous")
+			closeCancel()
 		}
 		return false, errors.New("failed to cancel active turn")
 	}
@@ -881,6 +898,47 @@ func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *manag
 	}
 	sess.mu.Lock()
 	if sess.closed || sess.turnGen != gen || !sess.turnActive {
+		sess.mu.Unlock()
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.sessions, sess.id)
+	m.closingTotal++
+	m.closingByAuth[sess.ownerAuthSessionID]++
+	dec := ApprovalDecision{Decision: ApprovalCancel}
+	sess.closed = true
+	sess.turnActive = false
+	sess.activeTurnID = ""
+	sess.activeRuntimeTurnID = ""
+	sess.turnCancelRequested = false
+	sess.turnCancelDelegated = false
+	for id, p := range sess.approvals {
+		delete(sess.approvals, id)
+		sess.emitApprovalResolved(p.id, p.turnID, dec)
+		p.resCh <- approvalOutcome{dec: dec, err: ErrSessionClosed}
+	}
+	sess.mu.Unlock()
+	m.mu.Unlock()
+
+	m.finishCloseSession(ctx, sess, reason)
+	return true
+}
+
+// closeSessionIfPublicTurnOwns atomically verifies under m.mu -> sess.mu that
+// publicTurnID still owns the active turn on sess before retiring the session,
+// closing any handoff race between adapter retirement and a successor turn.
+func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess *managedSession, publicTurnID, reason string) bool {
+	if publicTurnID == "" {
+		m.closeSession(ctx, sess, reason)
+		return true
+	}
+	m.mu.Lock()
+	if cur, ok := m.sessions[sess.id]; !ok || cur != sess {
+		m.mu.Unlock()
+		return false
+	}
+	sess.mu.Lock()
+	if sess.closed || !sess.turnActive || sess.activeTurnID != publicTurnID {
 		sess.mu.Unlock()
 		m.mu.Unlock()
 		return false

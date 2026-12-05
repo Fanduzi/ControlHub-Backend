@@ -542,7 +542,7 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 	var notifyErr error
 	if acpSessID != "" {
 		// ACP v1 session/cancel is a JSON-RPC notification (no id).
-		notifyErr = h.rpc.NotifyContext(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
+		notifyErr = h.rpc.Notify(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
 	}
 	h.mu.Unlock()
 

@@ -108,18 +108,32 @@ func runCapabilityProbeWithWatcher(
 	if err != nil {
 		return nil, err
 	}
+	// ExtraFiles sentinel pipe stays open in the child until the leader (and any
+	// non-closing descendants) exit, allowing fallback Unix platforms without
+	// kqueue/waitid to wait across the full ctx deadline without a premature
+	// fixed-sleep SIGTERM cliff.
+	sentinelRead, sentinelWrite, err := os.Pipe()
+	if err != nil {
+		_ = stdoutRead.Close()
+		_ = stdoutWrite.Close()
+		return nil, err
+	}
 
 	cmd := exec.Command(binPath, "--print-capabilities")
 	cmd.Env = env
 	cmd.Stdout = stdoutWrite
+	cmd.ExtraFiles = []*os.File{sentinelWrite}
 	configureChildProcessGroup(cmd)
 
 	if err := cmd.Start(); err != nil {
 		_ = stdoutRead.Close()
 		_ = stdoutWrite.Close()
+		_ = sentinelRead.Close()
+		_ = sentinelWrite.Close()
 		return nil, err
 	}
 	_ = stdoutWrite.Close()
+	_ = sentinelWrite.Close()
 
 	type readRes struct {
 		data []byte
@@ -138,38 +152,54 @@ func runCapabilityProbeWithWatcher(
 	}
 	watchCh, stopWatch, supported := watcherFn(pid)
 	if !supported {
-		// Fallback Unix without non-reaping leader exit watcher: wait for stdout
-		// EOF bounded by ctx, then ALWAYS tear down the full process group BEFORE
-		// reaping the leader via cmd.Wait() (never returning success with live
-		// descendants and never signaling -pgid after reap).
-		select {
-		case res := <-readCh:
-			// Give a brief grace window (bounded by ctx) for a healthy leader
-			// that explicitly closed stdout just before exit(0) to finish exiting
-			// before SIGTERM/SIGKILL cleans up the process group and reaps it.
-			settle := time.NewTimer(25 * time.Millisecond)
+		// Fallback Unix without non-reaping leader exit watcher: wait for BOTH
+		// stdout EOF and ExtraFiles sentinel EOF within ctx's full budget so
+		// healthy post-stdout cleanup never hits a premature SIGTERM cliff,
+		// then ALWAYS run terminateAndReapChild so -pgid cleanup occurs strictly
+		// before cmd.Wait() reaps the leader.
+		sentinelDone := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, sentinelRead)
+			_ = sentinelRead.Close()
+			close(sentinelDone)
+		}()
+
+		var out readRes
+		gotRead := false
+		gotSentinel := false
+		for !gotRead || !gotSentinel {
 			select {
-			case <-settle.C:
+			case res := <-readCh:
+				out = res
+				gotRead = true
+				readCh = nil
+			case <-sentinelDone:
+				gotSentinel = true
+				sentinelDone = nil
 			case <-ctx.Done():
-				settle.Stop()
 				_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
+				_ = stdoutRead.Close()
+				_ = sentinelRead.Close()
+				if readCh != nil {
+					<-readCh
+				}
+				if sentinelDone != nil {
+					<-sentinelDone
+				}
 				return nil, ctx.Err()
 			}
-			waitErr := terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
-			if waitErr != nil {
-				return nil, waitErr
-			}
-			if res.err != nil {
-				return nil, res.err
-			}
-			return res.data, nil
-		case <-ctx.Done():
-			_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
-			_ = stdoutRead.Close()
-			<-readCh
-			return nil, ctx.Err()
 		}
+
+		waitErr := terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		if out.err != nil {
+			return nil, out.err
+		}
+		return out.data, nil
 	}
+	_ = sentinelRead.Close()
 
 	var out readRes
 	gotRead := false

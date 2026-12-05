@@ -1210,6 +1210,229 @@ func TestCodexRound5EnvAllowlistTimeoutMalformedTerminalAndInterruptRetention(t 
 	})
 }
 
+func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing.T) {
+	// 1. Strict Codex TurnStatus & ErrorNotification schema validation.
+	t.Run("strict_turn_status_and_error_notification_schemas", func(t *testing.T) {
+		for _, valid := range []string{
+			`{"threadId":"t1","turn":{"id":"c1","status":"completed"}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":"interrupted"}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":"failed","error":{"message":"boom"}}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":"completed","error":null}}`,
+		} {
+			if _, _, ok := parseCodexTurnCompleted(json.RawMessage(valid)); !ok {
+				t.Errorf("parseCodexTurnCompleted(%s) = false, want true", valid)
+			}
+		}
+		for _, invalid := range []string{
+			`{"threadId":"t1","turn":{"id":"c1"}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":null}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":"inProgress"}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":"unknownStatus"}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":""}}`,
+			`{"threadId":"t1","turn":{"id":"c1","status":"failed","error":{"code":123}}}`,
+		} {
+			if _, _, ok := parseCodexTurnCompleted(json.RawMessage(invalid)); ok {
+				t.Errorf("parseCodexTurnCompleted(%s) = true, want false", invalid)
+			}
+		}
+
+		// ErrorNotification MUST require explicit boolean willRetry AND non-null error object with string message.
+		if wr, te, ok := parseCodexErrorNotification(json.RawMessage(`{"threadId":"t1","turnId":"c1","willRetry":false,"error":{"message":"fatal"}}`)); !ok || wr || te == nil || te.Message != "fatal" {
+			t.Fatalf("valid ErrorNotification rejected: (%v, %+v, %v)", wr, te, ok)
+		}
+		for _, invalidErr := range []string{
+			`{"threadId":"t1","turnId":"c1","error":{"message":"missing willRetry"}}`,
+			`{"threadId":"t1","turnId":"c1","willRetry":false}`,
+			`{"threadId":"t1","turnId":"c1","willRetry":false,"error":null}`,
+			`{"threadId":"t1","turnId":"c1","willRetry":false,"error":{}}`,
+			`{"threadId":"t1","turnId":"c1","willRetry":"false","error":{"message":"str willRetry"}}`,
+		} {
+			if _, _, ok := parseCodexErrorNotification(json.RawMessage(invalidErr)); ok {
+				t.Errorf("parseCodexErrorNotification(%s) = true, want false", invalidErr)
+			}
+			if kind := classifyCodexTerminalNotification("error", json.RawMessage(invalidErr)); kind != codexTerminalNone {
+				t.Errorf("classifyCodexTerminalNotification(error, %s) = %v, want non-terminal", invalidErr, kind)
+			}
+		}
+	})
+
+	// 2. Unreadable/missing turn.id on live turn/completed while a turn is active
+	//    MUST fail closed (claim retirement BEFORE emitting invalid_turn_completed)
+	//    instead of silently dropping it and stranding the session busy.
+	t.Run("missing_turn_id_on_turn_completed_retires_fail_closed", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r6_noid",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_r6_noid", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		if _, err := mgr.StartTurn(context.Background(), "auth_r6_noid", sess.SessionID, TurnStartRequest{Prompt: "live-completed-missing-turn-id"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		sawInvalid := false
+		deadline := time.After(3 * time.Second)
+		for !sawInvalid {
+			select {
+			case ev := <-sub.ch:
+				if ev.Type == EventTurnFailed && strings.Contains(string(ev.Payload), "invalid_turn_completed") {
+					sawInvalid = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for invalid_turn_completed on missing turn.id")
+			}
+		}
+		retireDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(retireDeadline) {
+			if _, err := mgr.StartTurn(context.Background(), "auth_r6_noid", sess.SessionID, TurnStartRequest{Prompt: "after-retire"}); errors.Is(err, ErrSessionNotFound) {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("expected session retired fail-closed after missing-turnId turn/completed")
+	})
+
+	// 3. Explicit SessionManager.CancelTurn hitting turn/interrupt timeout
+	//    (errTurnInterruptAmbiguous) MUST retire the session cleanly while that
+	//    generation owns it rather than stranding it permanently busy.
+	t.Run("explicit_cancel_ambiguous_retires_session", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_SLOW_INTERRUPT_MS=300"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r6_can",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.StartTurn(context.Background(), "auth_r6_can", sess.SessionID, TurnStartRequest{Prompt: "slow-turn-start"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		_, cErr := mgr.CancelTurn(cancelCtx, "auth_r6_can", sess.SessionID)
+		cancel()
+		if cErr == nil {
+			t.Fatal("expected explicit CancelTurn to return error on interrupt timeout")
+		}
+		// Session MUST be retired cleanly (ErrSessionNotFound), NOT stranded ErrTurnInProgress!
+		if _, err := mgr.StartTurn(context.Background(), "auth_r6_can", sess.SessionID, TurnStartRequest{Prompt: "after-cancel"}); !errors.Is(err, ErrSessionNotFound) {
+			t.Fatalf("expected retired session (ErrSessionNotFound) after ambiguous CancelTurn, got %v", err)
+		}
+	})
+
+	// 4. Atomic turn-scoped retirement handoff: OnTurnTransportRetire passes
+	//    publicTurnID to SessionManager.closeSessionIfPublicTurnOwns, refusing
+	//    to close a session if a different publicTurnID now owns it, and setting
+	//    h.retiring=true blocks any subsequent StartTurn on h immediately.
+	t.Run("atomic_turn_scoped_retirement_handoff", func(t *testing.T) {
+		var retiredPubID, retiredReason string
+		h := &codexSessionHandle{
+			activeTurnID:        "rt_1",
+			activePublicTurnID:  "pub_1",
+			turnTerminalEmitted: make(map[string]bool),
+			interrupts:          make(map[string]*codexInterruptState),
+		}
+		h.OnTurnTransportRetire(func(publicTurnID, reason string) {
+			retiredPubID = publicTurnID
+			retiredReason = reason
+		})
+		h.retireTransportIfTurnOwns("rt_1", "turn_cancel_failed")
+		if retiredPubID != "pub_1" || retiredReason != "turn_cancel_failed" {
+			t.Fatalf("OnTurnTransportRetire got (%q, %q), want (pub_1, turn_cancel_failed)", retiredPubID, retiredReason)
+		}
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{Prompt: "blocked"}); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("expected retiring handle to reject StartTurn with ErrSessionClosed, got %v", err)
+		}
+	})
+
+	// 5. interruptOnce verifies activeTurnID == turnID before creating an entry
+	//    or touching RPC, so a stale cancel after cache eviction returns errNoActiveTurn.
+	t.Run("interrupt_once_rejects_stale_non_active_turn_id", func(t *testing.T) {
+		h := &codexSessionHandle{
+			activeTurnID:        "rt_current_2",
+			turnTerminalEmitted: make(map[string]bool),
+			interrupts:          make(map[string]*codexInterruptState),
+		}
+		if err := h.interruptOnce(context.Background(), "rt_evicted_1"); !errors.Is(err, errNoActiveTurn) {
+			t.Fatalf("interruptOnce(stale) = %v, want errNoActiveTurn", err)
+		}
+		if len(h.interrupts) != 0 {
+			t.Fatalf("stale interruptOnce must not populate h.interrupts: %+v", h.interrupts)
+		}
+	})
+
+	// 6. Codex StartTurn honors codexTurnStartTimeout even when outbound stdin
+	//    enqueue queue (outCh) is completely saturated!
+	t.Run("turn_start_bounds_stalled_outbound_enqueue", func(t *testing.T) {
+		origTimeout := codexTurnStartTimeout
+		codexTurnStartTimeout = 80 * time.Millisecond
+		defer func() { codexTurnStartTimeout = origTimeout }()
+
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			pending:    make(map[string]chan rpcCallResult),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  context.Background(),
+		}
+		rpc.outCh <- []byte("{}\n") // saturate outbound queue
+
+		retired := false
+		h := &codexSessionHandle{
+			rpc:                 rpc,
+			threadID:            "thr_1",
+			sessionCtx:          context.Background(),
+			turnTerminalEmitted: make(map[string]bool),
+			interrupts:          make(map[string]*codexInterruptState),
+		}
+		h.OnTurnTransportRetire(func(_, _ string) { retired = true })
+
+		startedAt := time.Now()
+		_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_stalled", Prompt: "hello"})
+		if !errors.Is(err, errTurnStartAmbiguous) {
+			t.Fatalf("StartTurn on saturated queue err = %v, want errTurnStartAmbiguous", err)
+		}
+		if elapsed := time.Since(startedAt); elapsed > 1*time.Second {
+			t.Fatalf("StartTurn hung past codexTurnStartTimeout on saturated queue: %v", elapsed)
+		}
+		if !retired {
+			t.Fatal("expected saturated turn/start timeout to claim transport retirement")
+		}
+	})
+}
+
 func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 	const (
 		origin      = "http://localhost:3000"
@@ -1404,6 +1627,10 @@ func runCodexHelperMain() int {
 	if expectToken != "" && strings.Contains(joinedArgs, expectToken) {
 		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: personal token found in argv!\n")
 		return 11
+	}
+	if !strings.Contains(joinedArgs, "features.hooks=false") {
+		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing -c features.hooks=false in %v\n", appArgs)
+		return 19
 	}
 	if !strings.Contains(joinedArgs, `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`) {
 		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing shell_environment_policy.exclude in %v\n", appArgs)
@@ -1688,6 +1915,19 @@ func runCodexHelperMain() int {
 					"id":     msg.ID,
 					"result": map[string]any{"turn": map[string]any{"id": turnID}},
 				})
+				continue
+			}
+
+			if strings.Contains(promptText, "live-completed-missing-turn-id") {
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					// Missing turn.id on turn/completed while turn is active!
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"status": "completed"}}})
+				}()
 				continue
 			}
 

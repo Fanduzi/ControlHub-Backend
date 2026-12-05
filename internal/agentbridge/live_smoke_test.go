@@ -47,6 +47,23 @@ func TestLiveCodexAppServerHandshakeSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live codex StartSession handshake failed: %v", err)
 	}
+	// Verify `-c features.hooks=false` actually disabled Codex command hooks live!
+	ch, ok := handle.(*codexSessionHandle)
+	if !ok || ch.rpc == nil {
+		_ = handle.Close(context.Background())
+		t.Fatal("expected *codexSessionHandle with active rpc client")
+	}
+	var hooksResp struct {
+		Hooks []json.RawMessage `json:"hooks"`
+	}
+	if err := ch.rpc.Call(ctx, "hooks/list", map[string]any{}, &hooksResp); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("live codex hooks/list failed: %v", err)
+	}
+	if len(hooksResp.Hooks) != 0 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("expected empty hooks list with -c features.hooks=false, got %d hooks", len(hooksResp.Hooks))
+	}
 	if err := handle.Close(context.Background()); err != nil {
 		t.Fatalf("live codex Close failed: %v", err)
 	}

@@ -3,6 +3,7 @@ package agentbridge
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -179,6 +180,20 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 	if (tlsCert == "") != (tlsKey == "") {
 		return errors.New("both --tls-cert and --tls-key must be set together")
 	}
+	var tlsCfg *tls.Config
+	if tlsCert != "" {
+		cert, err := tls.LoadX509KeyPair(tlsCert, tlsKey)
+		if err != nil {
+			return fmt.Errorf("load tls certificate/key: %w", err)
+		}
+		tlsCfg = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -188,9 +203,14 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 		_ = ln.Close()
 		return err
 	}
+	if ctx.Err() != nil {
+		_ = ln.Close()
+		return ctx.Err()
+	}
 
 	httpSrv := &http.Server{
 		Handler:           s.handler,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// WriteTimeout MUST stay 0 so long-lived SSE streams are not killed.
@@ -203,8 +223,8 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 	errCh := make(chan error, 1)
 	go func() {
 		var serveErr error
-		if tlsCert != "" {
-			serveErr = httpSrv.ServeTLS(ln, tlsCert, tlsKey)
+		if tlsCfg != nil {
+			serveErr = httpSrv.ServeTLS(ln, "", "")
 		} else {
 			serveErr = httpSrv.Serve(ln)
 		}

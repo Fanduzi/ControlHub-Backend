@@ -813,6 +813,16 @@ func runACPHelperMain() int {
 			}
 
 			switch {
+			case strings.Contains(promptText, "malformed-prompt-reply-wrong-case"):
+				writeMu.Lock()
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"Result":{"stopReason":"end_turn"}}`+"\n", string(rawID))
+				writeMu.Unlock()
+
+			case strings.Contains(promptText, "malformed-prompt-reply-empty"):
+				writeMu.Lock()
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s}`+"\n", string(rawID))
+				writeMu.Unlock()
+
 			case strings.Contains(promptText, "fast-immediate-delta-and-permission"):
 				// Immediately emit a delta AND a permission request upon receiving
 				// session/prompt (zero delay!) to verify turn.started ALWAYS precedes both.
@@ -1253,35 +1263,48 @@ func TestACPStrictToolCallContentAndVerbatimRawOptionID(t *testing.T) {
 	if got := decodeACPToolCallContent(json.RawMessage(`[{"type":"text","text":"direct-text-invalid"}]`)); got != "" {
 		t.Fatalf("expected direct {type:text} ToolCallContent entry rejected, got %q", got)
 	}
-	// Mixed array: malformed siblings (number, null, direct text, relative diff path,
+	// Mixed array using native OS absolute paths (portable across Unix & Windows):
+	// malformed siblings (number, null, direct text, relative diff path,
 	// leading-space diff path, control-char diff path, malformed oldText,
 	// case-variant keys, duplicate keys) must be skipped independently WITHOUT
 	// discarding valid content/diff/terminal siblings (and trailing-space diff paths
 	// are preserved verbatim without TrimSpace!).
-	mixed := json.RawMessage(`[
+	tmpBase := t.TempDir()
+	validPathA := filepath.Join(tmpBase, "internal", "a.go")
+	validPathB := filepath.Join(tmpBase, "internal", "b.go")
+	validPathSpace := filepath.Join(tmpBase, "file ")
+	badOldPath := filepath.Join(tmpBase, "bad_old.go")
+	ctrlPath := filepath.Join(tmpBase, "ctrl\nchar")
+	leadSpacePath := " " + filepath.Join(tmpBase, "lead_space.go")
+
+	mustJSONStr := func(s string) string {
+		b, _ := json.Marshal(s)
+		return string(b)
+	}
+	mixed := json.RawMessage(fmt.Sprintf(`[
 		123,
 		null,
 		{"type":"text","text":"REJECT_DIRECT_TEXT"},
 		{"type":"diff","path":"","newText":"missing path"},
 		{"type":"diff","path":"relative/a.go","newText":"relative rejected"},
-		{"type":"diff","path":" /etc/passwd","newText":"leading space rejected"},
-		{"type":"diff","path":"/tmp/ctrl\nchar","newText":"control char rejected"},
-		{"type":"diff","path":"/repo/bad_old.go","newText":"ok","oldText":123},
+		{"type":"diff","path":%s,"newText":"leading space rejected"},
+		{"type":"diff","path":%s,"newText":"control char rejected"},
+		{"type":"diff","path":%s,"newText":"ok","oldText":123},
 		{"Type":"content","content":{"type":"text","text":"CASE_VARIANT_REJECTED"}},
 		{"type":"content","content":{"type":"text","text":"a","text":"DUP_REJECTED"}},
 		{"type":"content","content":{"type":"text","text":"Valid nested text"}},
-		{"type":"diff","path":"/repo/internal/a.go","newText":"package a","oldText":null},
-		{"type":"diff","path":"/repo/internal/b.go","newText":"package b","oldText":"old b"},
-		{"type":"diff","path":"/tmp/file ","newText":"trailing space verbatim"},
+		{"type":"diff","path":%s,"newText":"package a","oldText":null},
+		{"type":"diff","path":%s,"newText":"package b","oldText":"old b"},
+		{"type":"diff","path":%s,"newText":"trailing space verbatim"},
 		{"type":"terminal","terminalId":"term-7"}
-	]`)
+	]`, mustJSONStr(leadSpacePath), mustJSONStr(ctrlPath), mustJSONStr(badOldPath), mustJSONStr(validPathA), mustJSONStr(validPathB), mustJSONStr(validPathSpace)))
 	gotMixed := decodeACPToolCallContent(mixed)
-	for _, forbidden := range []string{"REJECT_DIRECT_TEXT", "relative/a.go", "/etc/passwd", "ctrl", "bad_old.go", "CASE_VARIANT_REJECTED", "DUP_REJECTED"} {
+	for _, forbidden := range []string{"REJECT_DIRECT_TEXT", "relative/a.go", "lead_space.go", "ctrl", "bad_old.go", "CASE_VARIANT_REJECTED", "DUP_REJECTED"} {
 		if strings.Contains(gotMixed, forbidden) {
 			t.Fatalf("expected invalid ToolCallContent entry %q skipped, got: %q", forbidden, gotMixed)
 		}
 	}
-	for _, want := range []string{"Valid nested text", "diff: /repo/internal/a.go", "diff: /repo/internal/b.go", "diff: /tmp/file \n", "terminal: term-7"} {
+	for _, want := range []string{"Valid nested text", "diff: " + validPathA, "diff: " + validPathB, "diff: " + validPathSpace + "\n", "terminal: term-7"} {
 		if !strings.Contains(gotMixed, want) {
 			t.Fatalf("expected valid ToolCallContent entry %q preserved, got: %q", want, gotMixed)
 		}
@@ -1510,5 +1533,58 @@ func TestACPTurnStartedStrictlyPrecedesFastUpdatesAndPermissions(t *testing.T) {
 	}
 	if !seenDelta || !seenAppr || !seenDone {
 		t.Fatalf("missing expected post-start events in %v", got)
+	}
+}
+
+func TestACPMalformedCorrelatedPromptRepliesFailImmediately(t *testing.T) {
+	wsDir := canonicalTempDir(t)
+	for _, tc := range []struct {
+		name   string
+		prompt string
+	}{
+		{name: "wrong_case_result", prompt: "malformed-prompt-reply-wrong-case"},
+		{name: "missing_result_and_error", prompt: "malformed-prompt-reply-empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := NewACPRuntime(ACPRuntimeConfig{
+				Command:          os.Args[0],
+				Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+				ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+				AllowUnsandboxed: true,
+			})
+			failedCh := make(chan BridgeEvent, 4)
+			h, err := rt.StartSession(context.Background(), SessionStartRequest{
+				SessionID:    "sess_acp_mal_" + tc.name,
+				WorkspaceDir: wsDir,
+				Action:       ActionQueryAssist,
+				Context:      json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			}, CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnFailed {
+						failedCh <- ev
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("StartSession: %v", err)
+			}
+			defer h.Close(context.Background())
+
+			startedAt := time.Now()
+			if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_mal_1", Prompt: tc.prompt}); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			select {
+			case ev := <-failedCh:
+				if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
+					t.Fatalf("%s: expected prompt EventTurnFailed, took %v", tc.name, elapsed)
+				}
+				if ev.TurnID != "turn_mal_1" {
+					t.Fatalf("unexpected TurnID %q on turn.failed", ev.TurnID)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s: timed out waiting for immediate EventTurnFailed on malformed ACP prompt reply", tc.name)
+			}
+		})
 	}
 }

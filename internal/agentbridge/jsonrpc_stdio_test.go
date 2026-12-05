@@ -233,8 +233,9 @@ func TestOversizedLineHelperProcess(t *testing.T) {
 	if _, err := br.ReadBytes('\n'); err != nil {
 		os.Exit(1)
 	}
-	// Send a response with neither result nor error (ignored), then an oversized line.
-	fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":1}`)
+	// Send an unrelated notification before the oversized line so pending id=1
+	// is still active when the oversized response frame arrives.
+	fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"heartbeat","params":{}}`)
 	fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":1,"result":{"blob":"%s"}}`+"\n", strings.Repeat("Z", 2048))
 	// Wait briefly until stdin closes.
 	_, _ = io.Copy(io.Discard, br)
@@ -506,4 +507,79 @@ func TestImmediateExitHelperProcess(t *testing.T) {
 		return
 	}
 	os.Exit(0)
+}
+
+func TestStdioRPCMalformedCorrelatedRepliesFailImmediately(t *testing.T) {
+	cases := []struct {
+		name  string
+		reply string
+	}{
+		{name: "missing_result_and_error", reply: `{"jsonrpc":"2.0","id":1}`},
+		{name: "wrong_case_result", reply: `{"jsonrpc":"2.0","id":1,"Result":{"ok":true}}`},
+		{name: "duplicate_result", reply: `{"jsonrpc":"2.0","id":1,"result":{"a":1},"result":{"a":2}}`},
+		{name: "empty_error_object", reply: `{"jsonrpc":"2.0","id":1,"error":{}}`},
+		{name: "both_result_and_error", reply: `{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-1,"message":"bad"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc, err := startStdioRPCClient(stdioRPCConfig{
+				Command:       os.Args[0],
+				Args:          []string{"-test.run=^TestMalformedReplyHelperProcess$"},
+				Dir:           t.TempDir(),
+				Env:           append(os.Environ(), "GO_WANT_MALFORMED_REPLY_HELPER=1", "MALFORMED_REPLY_LINE="+tc.reply),
+				ShutdownGrace: 200 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("startStdioRPCClient: %v", err)
+			}
+			defer rpc.Close(context.Background())
+
+			startedAt := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = rpc.Call(ctx, "ping", map[string]any{}, nil)
+			if !errors.Is(err, errMalformedRPCResponse) {
+				t.Fatalf("%s: err = %v, want errMalformedRPCResponse", tc.name, err)
+			}
+			if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
+				t.Fatalf("%s: expected immediate correlated failure, took %v", tc.name, elapsed)
+			}
+		})
+	}
+}
+
+func TestMalformedReplyHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_MALFORMED_REPLY_HELPER") != "1" {
+		return
+	}
+	br := bufio.NewReader(os.Stdin)
+	if _, err := br.ReadBytes('\n'); err != nil {
+		os.Exit(1)
+	}
+	fmt.Fprintln(os.Stdout, os.Getenv("MALFORMED_REPLY_LINE"))
+	_, _ = io.Copy(io.Discard, br)
+	os.Exit(0)
+}
+
+func TestStdioRPCNotifyHonorsContextDeadlineWhenWriteQueueStalled(t *testing.T) {
+	c := &stdioRPCClient{
+		outCh:      make(chan []byte, 1),
+		closingCh:  make(chan struct{}),
+		writerDone: make(chan struct{}),
+		done:       make(chan struct{}),
+		clientCtx:  context.Background(),
+	}
+	// Saturate outbound frame queue so writeJSON blocks on enqueue.
+	c.outCh <- []byte("{}\n")
+
+	startedAt := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	err := c.Notify(ctx, "initialized", map[string]any{})
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Notify on saturated queue err = %v, want context error", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed > 1*time.Second {
+		t.Fatalf("Notify hung past ctx deadline: %v", elapsed)
+	}
 }

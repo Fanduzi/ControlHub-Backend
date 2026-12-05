@@ -312,42 +312,104 @@ func TestHashFileSHA256AndResolveMCPRejectFIFOWithoutBlocking(t *testing.T) {
 }
 
 func TestRunCapabilityProbeFallbackCleansUpDescendantsBeforeReap(t *testing.T) {
-	tmpDir := t.TempDir()
-	pidFile := filepath.Join(tmpDir, "probe_descendant.pid")
-	scriptPath := filepath.Join(tmpDir, "fake-mcp-probe.sh")
-	// Spawn a background descendant (closing stdout so readCh hits EOF!) and
-	// print valid capabilities JSON; the !supported fallback branch MUST kill
-	// the process group BEFORE reaping and returning success.
-	script := fmt.Sprintf("#!/bin/sh\n(sleep 30 >/dev/null 2>&1 </dev/null & echo $! > %q)\nprintf '{\"supportsAllowedTools\":true}\\n'\nexit 0\n", pidFile)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := runCapabilityProbeWithWatcher(ctx, scriptPath, os.Environ(), 4<<10, func(int) (<-chan bool, func(), bool) {
+	fallbackWatcher := func(int) (<-chan bool, func(), bool) {
 		return nil, func() {}, false
-	})
-	if err != nil {
-		t.Fatalf("runCapabilityProbeWithWatcher fallback: %v", err)
-	}
-	if !strings.Contains(string(out), `"supportsAllowedTools":true`) {
-		t.Fatalf("unexpected probe output: %q", string(out))
 	}
 
-	rawPID, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("read descendant pid file: %v", err)
-	}
-	descPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
-	if err != nil || descPID <= 0 {
-		t.Fatalf("invalid descendant pid %q: %v", string(rawPID), err)
-	}
-	// Descendant MUST already be terminated before runCapabilityProbeWithWatcher returned!
-	if !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
-		_ = syscall.Kill(descPID, syscall.SIGKILL)
-		t.Fatalf("fallback probe returned with live descendant pid %d", descPID)
-	}
+	// 1. Healthy probe that prints capabilities, closes stdout, performs 150ms
+	//    of post-stdout cleanup, and exits 0 MUST succeed (no premature 25ms
+	//    SIGTERM cliff!).
+	t.Run("healthy_post_stdout_cleanup_succeeds", func(t *testing.T) {
+		scriptPath := filepath.Join(t.TempDir(), "slow-cleanup-probe.sh")
+		script := "#!/bin/sh\nprintf '{\"supportsAllowedTools\":true}\\n'\nexec 1>&-\nsleep 0.15\nexit 0\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := runCapabilityProbeWithWatcher(ctx, scriptPath, os.Environ(), 4<<10, fallbackWatcher)
+		if err != nil {
+			t.Fatalf("healthy post-stdout cleanup probe failed on fallback path: %v", err)
+		}
+		if !strings.Contains(string(out), `"supportsAllowedTools":true`) {
+			t.Fatalf("unexpected probe output: %q", string(out))
+		}
+	})
+
+	// 2. Rogue descendant that closes stdout AND ExtraFiles sentinel fd 3 (3>&-)
+	//    MUST still be terminated via -pgid cleanup BEFORE returning!
+	t.Run("fd_closing_descendant_killed_before_reap", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		pidFile := filepath.Join(tmpDir, "probe_descendant_closed.pid")
+		scriptPath := filepath.Join(tmpDir, "fake-mcp-probe-closed.sh")
+		script := fmt.Sprintf("#!/bin/sh\nsleep 30 >/dev/null 2>&1 </dev/null 3>&- &\necho $! > %q\nprintf '{\"supportsAllowedTools\":true}\\n'\nexit 0\n", pidFile)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := runCapabilityProbeWithWatcher(ctx, scriptPath, os.Environ(), 4<<10, fallbackWatcher)
+		if err != nil {
+			t.Fatalf("runCapabilityProbeWithWatcher fallback: %v", err)
+		}
+		if !strings.Contains(string(out), `"supportsAllowedTools":true`) {
+			t.Fatalf("unexpected probe output: %q", string(out))
+		}
+		rawPID, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("read descendant pid file: %v", err)
+		}
+		descPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if err != nil || descPID <= 0 {
+			t.Fatalf("invalid descendant pid %q: %v", string(rawPID), err)
+		}
+		if !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
+			_ = syscall.Kill(descPID, syscall.SIGKILL)
+			t.Fatalf("fallback probe returned with live fd-closing descendant pid %d", descPID)
+		}
+	})
+
+	// 3. Descendant that inherits ExtraFiles sentinel fd 3 stays alive -> fails
+	//    closed at ctx cancel/deadline and kills descendant via -pgid before returning.
+	t.Run("sentinel_holding_descendant_killed_on_timeout", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		pidFile := filepath.Join(tmpDir, "probe_descendant_open.pid")
+		scriptPath := filepath.Join(tmpDir, "fake-mcp-probe-open.sh")
+		script := fmt.Sprintf("#!/bin/sh\nsleep 30 >/dev/null 2>&1 </dev/null &\necho $! > %q\nprintf '{\"supportsAllowedTools\":true}\\n'\nexit 0\n", pidFile)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// Wait until the script actually spawns sleep 30 and writes pidFile, then
+		// pause briefly (proving the probe stays blocked on sentinel fd 3) and cancel.
+		go func() {
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if data, err := os.ReadFile(pidFile); err == nil && len(bytes.TrimSpace(data)) > 0 {
+					time.Sleep(80 * time.Millisecond)
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		if _, err := runCapabilityProbeWithWatcher(ctx, scriptPath, os.Environ(), 4<<10, fallbackWatcher); !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context cancel/deadline for sentinel-holding descendant, got %v", err)
+		}
+		rawPID, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("read descendant pid file: %v", err)
+		}
+		descPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if err != nil || descPID <= 0 {
+			t.Fatalf("invalid descendant pid %q: %v", string(rawPID), err)
+		}
+		if !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
+			_ = syscall.Kill(descPID, syscall.SIGKILL)
+			t.Fatalf("fallback probe cancel left live descendant pid %d", descPID)
+		}
+	})
 }
 
 func TestProcGroupHelperProcess(t *testing.T) {

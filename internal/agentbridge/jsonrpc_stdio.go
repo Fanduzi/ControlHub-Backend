@@ -477,11 +477,7 @@ func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, ou
 	}
 }
 
-func (c *stdioRPCClient) Notify(method string, params any) error {
-	return c.NotifyContext(c.clientCtx, method, params)
-}
-
-func (c *stdioRPCClient) NotifyContext(ctx context.Context, method string, params any) error {
+func (c *stdioRPCClient) Notify(ctx context.Context, method string, params any) error {
 	if ctx == nil {
 		ctx = c.clientCtx
 	}
@@ -713,8 +709,18 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 			} else {
 				c.failCorrelatedPending(msg.ID, err)
 			}
-		} else if errors.Is(err, errMalformedRPCResponse) && msg != nil && hasRPCID(msg.ID) && msg.Method == "" {
+			return
+		}
+		if errors.Is(err, errMalformedRPCResponse) && msg != nil && hasRPCID(msg.ID) && msg.Method == "" {
 			c.failCorrelatedPending(msg.ID, err)
+			return
+		}
+		// Best-effort safe correlation for any malformed JSON-RPC response frame
+		// rejected early by strict envelope validation (e.g., duplicate or wrong-case
+		// non-ID keys like "Result" or duplicate "result") that still carries a
+		// single unambiguous exact-case "id" and no "method".
+		if rawID, ok := extractUniqueResponseIDBestEffort(line); ok {
+			c.failCorrelatedPending(rawID, fmt.Errorf("%w: %v", errMalformedRPCResponse, err))
 		}
 		return
 	}
@@ -921,6 +927,9 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	if hasIDField && msg.Method == "" && hasResultField && hasErrorField {
 		return &msg, fmt.Errorf("%w: response has both result and error", errMalformedRPCResponse)
 	}
+	if hasIDField && msg.Method == "" && !hasResultField && !hasErrorField {
+		return &msg, fmt.Errorf("%w: response missing result and error", errMalformedRPCResponse)
+	}
 	if !hasJSONRPC {
 		if !allowOmitted {
 			return &msg, fmt.Errorf("%w: missing", errInvalidJSONRPCVersion)
@@ -933,6 +942,67 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 		}
 	}
 	return &msg, nil
+}
+
+// extractUniqueResponseIDBestEffort scans a malformed top-level JSON object
+// frame to find a single unambiguous exact-case "id" when no "method" key
+// (in any casing) is present, so malformed correlated replies fail pending
+// RPC calls immediately instead of hanging until timeout.
+func extractUniqueResponseIDBestEffort(line []byte) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, false
+	}
+
+	var rawID json.RawMessage
+	idCount := 0
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, false
+		}
+		if strings.EqualFold(key, "method") {
+			return nil, false
+		}
+		if strings.EqualFold(key, "id") {
+			if key != "id" || idCount > 0 {
+				return nil, false
+			}
+			idCount++
+			rawID = append(json.RawMessage(nil), val...)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, false
+	}
+	if idCount != 1 {
+		return nil, false
+	}
+	if _, err := canonicalRPCID(rawID); err != nil {
+		return nil, false
+	}
+	return rawID, true
 }
 
 // decodeStrictJSONObjectFields parses a single JSON object token-by-token,

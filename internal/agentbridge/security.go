@@ -35,25 +35,26 @@ func (b *eofTrackingBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// postResponseGuard intercepts ANY HTTP/1 response with status >= 300 (including
-// ServeMux 301/307/308 path-normalization redirects, 404, 405, etc.) when the
-// POST request body was not drained to EOF, setting Connection: close BEFORE
-// WriteHeader and signaling securityMiddleware to expire the read deadline.
-type postResponseGuard struct {
+// unreadBodyResponseGuard intercepts ANY HTTP/1 response (across all methods,
+// including ServeMux redirects, 403/404/405 rejections, or GET/OPTIONS/DELETE
+// requests carrying an unsolicited body) when the request body was not drained
+// to EOF, setting Connection: close BEFORE WriteHeader and signaling
+// securityMiddleware to expire the read deadline.
+type unreadBodyResponseGuard struct {
 	http.ResponseWriter
 	bodyDrained *atomic.Bool
 	closeUnread *atomic.Bool
 	wroteHeader bool
 }
 
-func (g *postResponseGuard) Unwrap() http.ResponseWriter {
+func (g *unreadBodyResponseGuard) Unwrap() http.ResponseWriter {
 	return g.ResponseWriter
 }
 
-func (g *postResponseGuard) WriteHeader(status int) {
+func (g *unreadBodyResponseGuard) WriteHeader(status int) {
 	if !g.wroteHeader {
 		g.wroteHeader = true
-		if status >= 300 && !g.bodyDrained.Load() {
+		if !g.bodyDrained.Load() {
 			g.Header().Set("Connection", "close")
 			g.closeUnread.Store(true)
 		}
@@ -61,7 +62,7 @@ func (g *postResponseGuard) WriteHeader(status int) {
 	g.ResponseWriter.WriteHeader(status)
 }
 
-func (g *postResponseGuard) Write(p []byte) (int, error) {
+func (g *unreadBodyResponseGuard) Write(p []byte) (int, error) {
 	if !g.wroteHeader {
 		g.WriteHeader(http.StatusOK)
 	}
@@ -247,15 +248,18 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network")
 
-		// Arm a bounded read deadline at the entry of EVERY POST route (before
-		// auth, Content-Type, ServeMux redirects, or /cancel dispatch) so early
-		// rejections and redirects never hang draining a stalled HTTP/1 body.
-		if r.Method == http.MethodPost {
+		// Arm a bounded read deadline and unread-body guard at entry for EVERY
+		// POST request AND any HTTP/1 request carrying a body (Content-Length != 0
+		// or Transfer-Encoding set, across GET/OPTIONS/DELETE/POST/etc.) so early
+		// rejections, redirects, or unhandled bodies never hang draining a stalled
+		// HTTP/1 body. Normal bodyless SSE GET streams stay unaffected.
+		hasPossibleHTTP1Body := r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0)
+		if r.Method == http.MethodPost || hasPossibleHTTP1Body {
 			var closeUnread atomic.Bool
 			var bodyDrained atomic.Bool
 			r = r.WithContext(context.WithValue(r.Context(), closeUnreadBodyKey{}, &closeUnread))
 			if r.ProtoMajor == 1 {
-				if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+				if !hasPossibleHTTP1Body {
 					bodyDrained.Store(true)
 				} else {
 					r.Body = &eofTrackingBody{
@@ -263,7 +267,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 						drained:    &bodyDrained,
 					}
 				}
-				w = &postResponseGuard{
+				w = &unreadBodyResponseGuard{
 					ResponseWriter: w,
 					bodyDrained:    &bodyDrained,
 					closeUnread:    &closeUnread,
@@ -280,10 +284,10 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			defer func() {
-				if closeUnread.Load() {
+				if closeUnread.Load() || (hasPossibleHTTP1Body && !bodyDrained.Load()) {
 					// Expire the read deadline immediately so net/http's post-handler
 					// finishRequest -> reqBody.Close() never blocks draining an unread
-					// HTTP/1 POST body on a connection marked Connection: close.
+					// HTTP/1 body on a connection marked Connection: close.
 					_ = rc.SetReadDeadline(time.Now().Add(-time.Second))
 					return
 				}

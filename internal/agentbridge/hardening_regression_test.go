@@ -2278,3 +2278,157 @@ func TestLateTurn1InterruptFailureDoesNotKillSuccessorTurn2(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceRegistryAndCodexPreserveTrailingSpacePaths(t *testing.T) {
+	parent := canonicalTempDir(t)
+	dirPlain := filepath.Join(parent, "ws")
+	dirSpace := filepath.Join(parent, "ws ")
+	if err := os.Mkdir(dirPlain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dirSpace, 0o755); err != nil {
+		// Some filesystems (e.g. Windows NTFS) disallow trailing spaces in dir names.
+		t.Skipf("filesystem does not support trailing-space directory names: %v", err)
+	}
+
+	reg, err := NewWorkspaceRegistry([]string{dirSpace})
+	if err != nil {
+		t.Fatalf("NewWorkspaceRegistry(%q): %v", dirSpace, err)
+	}
+	resolved, ephemeral, err := reg.Resolve("ws-1")
+	if err != nil || ephemeral {
+		t.Fatalf("Resolve(ws-1) = (%q, %v, %v)", resolved, ephemeral, err)
+	}
+	if resolved != dirSpace {
+		t.Fatalf("Resolve(ws-1) trimmed trailing space: got %q, want %q", resolved, dirSpace)
+	}
+	if matchesCanonicalWorkspace(dirPlain, resolved) {
+		t.Fatalf("matchesCanonicalWorkspace erroneously matched %q against %q", dirPlain, resolved)
+	}
+	if !matchesCanonicalWorkspace(dirSpace, resolved) {
+		t.Fatalf("matchesCanonicalWorkspace rejected exact trailing-space dir %q", dirSpace)
+	}
+	if err := verifyCanonicalWorkspaceDir(resolved); err != nil {
+		t.Fatalf("verifyCanonicalWorkspaceDir rejected exact trailing-space dir %q: %v", resolved, err)
+	}
+}
+
+func TestStalledHTTP1NonPostBodiesDoNotHang(t *testing.T) {
+	srv, err := NewServer(Config{
+		AllowedOrigins: []string{"http://localhost:3000"},
+		PairingCode:    "CHB-NONPOST-STALL-1234",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.postReadDeadline = 150 * time.Millisecond
+	defer srv.Close(context.Background())
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	addr := strings.TrimPrefix(ts.URL, "http://")
+
+	cases := []struct {
+		name       string
+		rawReq     string
+		wantStatus string
+	}{
+		{
+			name: "get_untrusted_origin_stalled_body",
+			rawReq: "GET /v1/health HTTP/1.1\r\n" +
+				"Host: " + addr + "\r\n" +
+				"Origin: http://evil.example\r\n" +
+				"Content-Length: 100\r\n" +
+				"\r\n",
+			wantStatus: "403",
+		},
+		{
+			name: "get_health_ok_with_unsolicited_stalled_body",
+			rawReq: "GET /v1/health HTTP/1.1\r\n" +
+				"Host: " + addr + "\r\n" +
+				"Origin: http://localhost:3000\r\n" +
+				"Content-Length: 100\r\n" +
+				"\r\n",
+			wantStatus: "200",
+		},
+		{
+			name: "options_untrusted_origin_stalled_body",
+			rawReq: "OPTIONS /v1/pair HTTP/1.1\r\n" +
+				"Host: " + addr + "\r\n" +
+				"Origin: http://evil.example\r\n" +
+				"Access-Control-Request-Method: POST\r\n" +
+				"Content-Length: 100\r\n" +
+				"\r\n",
+			wantStatus: "403",
+		},
+		{
+			name: "options_valid_preflight_with_unsolicited_stalled_body",
+			rawReq: "OPTIONS /v1/pair HTTP/1.1\r\n" +
+				"Host: " + addr + "\r\n" +
+				"Origin: http://localhost:3000\r\n" +
+				"Access-Control-Request-Method: POST\r\n" +
+				"Content-Length: 100\r\n" +
+				"\r\n",
+			wantStatus: "204",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := conn.Write([]byte(tc.rawReq)); err != nil {
+				t.Fatalf("write raw req: %v", err)
+			}
+			// Do NOT write the 100 body bytes; server MUST respond immediately
+			// with Connection: close and close the TCP socket without hanging!
+			rawResp, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			respStr := string(rawResp)
+			if !strings.Contains(respStr, "HTTP/1.1 "+tc.wantStatus) {
+				t.Fatalf("%s: expected HTTP/1.1 %s, got:\n%s", tc.name, tc.wantStatus, respStr)
+			}
+			if !strings.Contains(strings.ToLower(respStr), "connection: close") {
+				t.Fatalf("%s: expected Connection: close header, got:\n%s", tc.name, respStr)
+			}
+		})
+	}
+}
+
+func TestListenAndServeInvalidTLSFailsBeforeBindingAndNeverCallsOnReady(t *testing.T) {
+	srv, err := NewServer(Config{
+		AllowedOrigins: []string{"http://localhost:3000"},
+		PairingCode:    "CHB-TLS-FAIL-BEFORE-BIND",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(context.Background())
+
+	dir := t.TempDir()
+	badCert := filepath.Join(dir, "bad.crt")
+	badKey := filepath.Join(dir, "bad.key")
+	if err := os.WriteFile(badCert, []byte("not-a-cert"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badKey, []byte("not-a-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	onReadyCalled := false
+	err = srv.ListenAndServe(context.Background(), "127.0.0.1:0", badCert, badKey, func(string) {
+		onReadyCalled = true
+	})
+	if err == nil {
+		t.Fatal("expected ListenAndServe to fail on invalid TLS cert/key")
+	}
+	if onReadyCalled {
+		t.Fatal("onReady MUST NOT be called when TLS certificate/key fails to load")
+	}
+}
