@@ -8731,7 +8731,7 @@ func TestCodexRound27Hardening(t *testing.T) {
 	// frame onto outCh and retiring the transport fail-closed.
 	t.Run("approval_reply_ctx_expires_while_rpc_mu_held_at_SendReserved_never_enqueues", func(t *testing.T) {
 		origTimeout := approvalReplyEnqueueTimeout
-		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		approvalReplyEnqueueTimeout = 60 * time.Millisecond
 		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
 
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
@@ -8740,9 +8740,7 @@ func TestCodexRound27Hardening(t *testing.T) {
 		defer clientCancel()
 
 		goneCh := make(chan struct{}, 1)
-		rpcMuLocked := make(chan struct{})
-		enqLockEntered := make(chan struct{})
-		rpcMuUnlocked := make(chan struct{})
+		helperDone := make(chan struct{})
 
 		var rpc *stdioRPCClient
 		h := &codexSessionHandle{
@@ -8790,19 +8788,18 @@ func TestCodexRound27Hardening(t *testing.T) {
 			onRequest:         h.handleServerRequest,
 			onExit:            h.handleProcessExit,
 			beforeEnqueueReservedLock: func() {
-				// Hold rpc.mu across the approvalReplyEnqueueTimeout (50ms) deadline
-				// right before EnqueueReserved acquires rpc.mu.Lock()!
+				// Acquire rpc.mu in a helper goroutine and return IMMEDIATELY while
+				// rpc.mu is STILL HELD so EnqueueReserved genuinely blocks contending
+				// on c.mu.Lock() until replyCtx expires (60ms < 110ms)!
+				locked := make(chan struct{})
 				go func() {
+					defer close(helperDone)
 					rpc.mu.Lock()
-					close(rpcMuLocked)
-					<-enqLockEntered
-					time.Sleep(80 * time.Millisecond)
+					close(locked)
+					time.Sleep(110 * time.Millisecond)
 					rpc.mu.Unlock()
-					close(rpcMuUnlocked)
 				}()
-				<-rpcMuLocked
-				close(enqLockEntered)
-				<-rpcMuUnlocked
+				<-locked
 			},
 		}
 		rpc.initSendSlots()
@@ -8815,6 +8812,7 @@ func TestCodexRound27Hardening(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for fail-closed retirement after expired SendReserved")
 		}
+		<-helperDone
 		rpc.reqWG.Wait()
 
 		select {
@@ -9193,6 +9191,385 @@ func TestCodexRound27Hardening(t *testing.T) {
 		want := []string{"turn.started", "turn.failed", "transport_closed"}
 		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 			t.Fatalf("flush+overflow order = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestCodexRound28Hardening(t *testing.T) {
+	// Item 1: Synchronously calling successor StartTurn inside a prior turn's
+	// terminal Emit callback when the transport fails during StartTurn MUST NOT
+	// deadlock on h.emitter AND must preserve strict order:
+	// pub_1:turn.completed -> pub_2:turn.failed -> transport_closed!
+	t.Run("successor_StartTurn_inside_terminal_emit_failing_transport_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		var mu sync.Mutex
+		var order []string
+		start2Done := make(chan error, 1)
+		goneCh := make(chan struct{}, 1)
+
+		var h *codexSessionHandle
+		var rpc *stdioRPCClient
+		h = &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r28_succ_fail",
+			threadID:             "thr_r28_succ_fail",
+			activeTurnID:         "rt_1",
+			activePublicTurnID:   "pub_1",
+			activeTurnGen:        1,
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					order = append(order, ev.TurnID+":"+string(ev.Type))
+					mu.Unlock()
+					if ev.TurnID == "pub_1" && ev.Type == EventTurnCompleted {
+						// Fail the transport right after Turn 2 enqueues turn/start!
+						go func() {
+							select {
+							case <-rpc.outCh:
+								rpc.returnSendSlot()
+								rpc.failTransport(errTransportClosed)
+								close(rpc.done)
+							case <-time.After(2 * time.Second):
+							}
+						}()
+						_, err := h.StartTurn(context.Background(), TurnStartRequest{
+							TurnID: "pub_2",
+							Prompt: "successor hitting transport exit",
+						})
+						start2Done <- err
+					}
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			mu.Lock()
+			order = append(order, "transport_closed")
+			mu.Unlock()
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		rpc = &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+			onExit:       h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		h.handleNotificationWithSeq(1, "turn/completed", json.RawMessage(
+			`{"threadId":"thr_r28_succ_fail","turn":{"id":"rt_1","status":"completed"}}`,
+		))
+
+		select {
+		case err := <-start2Done:
+			if !errors.Is(err, errSessionRetired) {
+				t.Fatalf("successor StartTurn err = %v, want errSessionRetired", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DEADLOCK: successor StartTurn inside terminal Emit on failing transport did not return")
+		}
+		select {
+		case <-goneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnTransportClosed")
+		}
+
+		mu.Lock()
+		got := append([]string(nil), order...)
+		mu.Unlock()
+		want := []string{"pub_1:turn.completed", "pub_2:turn.failed", "transport_closed"}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+	})
+
+	// Item 2: Cross-chunk streamRedactor MUST run strictly BEFORE
+	// EnqueueStreaming admission so dropping chunk 2 of a split secret under
+	// backpressure NEVER leaks the withheld secret prefix on turn flush!
+	t.Run("split_secret_dropped_chunk_never_leaks_prefix_on_flush", func(t *testing.T) {
+		const secret = "chmp_CODEX_SPLIT_SECRET_987654"
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+		completedCh := make(chan struct{}, 1)
+
+		var mu sync.Mutex
+		var emitted []BridgeEvent
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(secret),
+			sessionID:            "sess_r28_redact_drop",
+			threadID:             "thr_r28_redact_drop",
+			activeTurnID:         "rt_redact",
+			activePublicTurnID:   "pub_redact",
+			activeTurnGen:        1,
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			emitter: orderedEventEmitter{
+				maxStreamingItems: 2,
+				maxStreamingBytes: 512,
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnStarted {
+						close(gateEntered)
+						<-releaseGate
+					}
+					mu.Lock()
+					emitted = append(emitted, ev)
+					mu.Unlock()
+					if ev.Type == EventTurnCompleted {
+						select {
+						case completedCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+			},
+		}
+
+		// 1. Stall emitter on turn.started.
+		h.handleNotificationWithSeq(1, "turn/started", json.RawMessage(
+			`{"threadId":"thr_r28_redact_drop","turn":{"id":"rt_redact"}}`,
+		))
+		select {
+		case <-gateEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn.started gate")
+		}
+
+		// 2. Fill slot 1/2 of streaming queue BEFORE the split secret!
+		h.handleNotificationWithSeq(2, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r28_redact_drop","turnId":"rt_redact","itemId":"m1","delta":"pad1 "}`,
+		))
+		// 3. Deliver Chunk 1 carrying the secret prefix -> emits "before " (fills slot 2/2)
+		//    and withholds "chmp_CODEX_" inside h.streams!
+		h.handleNotificationWithSeq(3, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r28_redact_drop","turnId":"rt_redact","itemId":"m1","delta":"before chmp_CODEX_"}`,
+		))
+		// 4. Deliver Chunk 2 completing the secret while streaming queue is FULL (2/2)!
+		//    Cross-chunk redaction runs BEFORE EnqueueStreaming, consuming and redacting
+		//    the withheld prefix even though EnqueueStreaming drops Chunk 2!
+		h.handleNotificationWithSeq(4, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r28_redact_drop","turnId":"rt_redact","itemId":"m1","delta":"SPLIT_SECRET_987654 after"}`,
+		))
+		// 5. Complete the turn (flushes h.streams and enqueues critical EventTurnCompleted).
+		h.handleNotificationWithSeq(5, "turn/completed", json.RawMessage(
+			`{"threadId":"thr_r28_redact_drop","turn":{"id":"rt_redact","status":"completed"}}`,
+		))
+
+		close(releaseGate)
+		select {
+		case <-completedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for EventTurnCompleted")
+		}
+		h.waitTerminalEmits()
+
+		h.emitter.mu.Lock()
+		dropped := h.emitter.droppedStreaming
+		h.emitter.mu.Unlock()
+		if dropped == 0 {
+			t.Fatal("expected streaming backpressure drop to occur in test")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ev := range emitted {
+			raw := string(ev.Payload)
+			if strings.Contains(raw, "chmp_CODEX") || strings.Contains(raw, "SPLIT_SECRET") {
+				t.Fatalf("leaked secret prefix or fragment after backpressure drop: %s", raw)
+			}
+		}
+	})
+
+	// Item 3: Duplicate turn/started notifications for the same active turnGen
+	// MUST be deduplicated to ONE EventTurnStarted per turn generation!
+	t.Run("duplicate_turn_started_deduplicated_per_turnGen", func(t *testing.T) {
+		var mu sync.Mutex
+		startedByTurn := make(map[string]int)
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r28_dedupe",
+			threadID:             "thr_r28_dedupe",
+			activeTurnID:         "rt_1",
+			activePublicTurnID:   "pub_1",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnStarted {
+						mu.Lock()
+						startedByTurn[ev.TurnID]++
+						mu.Unlock()
+					}
+				},
+			},
+		}
+
+		for i := 0; i < 100; i++ {
+			h.handleNotificationWithSeq(uint64(i+1), "turn/started", json.RawMessage(
+				`{"threadId":"thr_r28_dedupe","turn":{"id":"rt_1"}}`,
+			))
+		}
+		h.emitter.WaitDrained()
+
+		// Advance to Turn 2 (new turnGen=2) and send 10 duplicates -> should emit 1 more!
+		h.mu.Lock()
+		h.activeTurnID = "rt_2"
+		h.activePublicTurnID = "pub_2"
+		h.activeTurnGen = 2
+		h.mu.Unlock()
+		for i := 0; i < 10; i++ {
+			h.handleNotificationWithSeq(uint64(200+i), "turn/started", json.RawMessage(
+				`{"threadId":"thr_r28_dedupe","turn":{"id":"rt_2"}}`,
+			))
+		}
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if startedByTurn["pub_1"] != 1 || startedByTurn["pub_2"] != 1 {
+			t.Fatalf("startedByTurn = %v, want pub_1=1 pub_2=1", startedByTurn)
+		}
+	})
+
+	// Item 4: Admitted tool.started / tool.completed pairs (<= 256/turn) MUST
+	// flow via EnqueueCritical so streaming floods NEVER drop them, while tools
+	// beyond 256 per turn are cleanly dropped on both start and completion!
+	t.Run("admitted_tool_lifecycle_preserved_under_streaming_flood_and_capped_at_256", func(t *testing.T) {
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+
+		var mu sync.Mutex
+		startedIDs := make(map[string]int)
+		completedIDs := make(map[string]int)
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r28_tools",
+			threadID:             "thr_r28_tools",
+			activeTurnID:         "rt_tools",
+			activePublicTurnID:   "pub_tools",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			emitter: orderedEventEmitter{
+				maxStreamingItems: 2,
+				maxStreamingBytes: 512,
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnStarted {
+						close(gateEntered)
+						<-releaseGate
+						return
+					}
+					var p struct {
+						ToolCallID string `json:"toolCallId"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					mu.Lock()
+					if ev.Type == EventToolStarted {
+						startedIDs[p.ToolCallID]++
+					} else if ev.Type == EventToolCompleted {
+						completedIDs[p.ToolCallID]++
+					}
+					mu.Unlock()
+				},
+			},
+		}
+
+		// Stall emitter on turn.started and flood streaming deltas past cap!
+		h.handleNotificationWithSeq(1, "turn/started", json.RawMessage(
+			`{"threadId":"thr_r28_tools","turn":{"id":"rt_tools"}}`,
+		))
+		select {
+		case <-gateEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn.started gate")
+		}
+		for i := 0; i < 10; i++ {
+			h.handleNotificationWithSeq(uint64(10+i), "item/agentMessage/delta", json.RawMessage(
+				`{"threadId":"thr_r28_tools","turnId":"rt_tools","itemId":"m_flood","delta":"flood_payload_chunk"}`,
+			))
+		}
+
+		// Emit 261 distinct tools (start + duplicate start + progress + complete + duplicate complete).
+		seq := uint64(100)
+		for i := 0; i < maxAdmittedToolLifecyclePerTurn+5; i++ {
+			tid := fmt.Sprintf("tool_%03d", i)
+			startJSON := json.RawMessage(fmt.Sprintf(
+				`{"threadId":"thr_r28_tools","turnId":"rt_tools","item":{"id":%q,"type":"mcpToolCall","server":"controlhub","tool":"list_targets"}}`, tid,
+			))
+			doneJSON := json.RawMessage(fmt.Sprintf(
+				`{"threadId":"thr_r28_tools","turnId":"rt_tools","item":{"id":%q,"type":"mcpToolCall","server":"controlhub","tool":"list_targets","status":"completed"}}`, tid,
+			))
+			h.handleNotificationWithSeq(seq, "item/started", startJSON)
+			seq++
+			if i == 0 {
+				h.handleNotificationWithSeq(seq, "item/started", startJSON) // duplicate start
+				seq++
+			}
+			h.handleNotificationWithSeq(seq, "item/completed", doneJSON)
+			seq++
+			if i == 0 {
+				h.handleNotificationWithSeq(seq, "item/completed", doneJSON) // duplicate complete
+				seq++
+			}
+		}
+
+		close(releaseGate)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(startedIDs) != maxAdmittedToolLifecyclePerTurn || len(completedIDs) != maxAdmittedToolLifecyclePerTurn {
+			t.Fatalf("got started=%d completed=%d, want %d/%d",
+				len(startedIDs), len(completedIDs), maxAdmittedToolLifecyclePerTurn, maxAdmittedToolLifecyclePerTurn)
+		}
+		if startedIDs["tool_000"] != 1 || completedIDs["tool_000"] != 1 {
+			t.Fatalf("duplicate start/complete not deduped for tool_000: started=%d completed=%d",
+				startedIDs["tool_000"], completedIDs["tool_000"])
+		}
+		for i := maxAdmittedToolLifecyclePerTurn; i < maxAdmittedToolLifecyclePerTurn+5; i++ {
+			tid := fmt.Sprintf("tool_%03d", i)
+			if startedIDs[tid] != 0 || completedIDs[tid] != 0 {
+				t.Fatalf("tool %s past 256 cap was not dropped (started=%d completed=%d)", tid, startedIDs[tid], completedIDs[tid])
+			}
 		}
 	})
 }

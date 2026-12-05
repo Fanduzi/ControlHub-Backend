@@ -446,17 +446,21 @@ func verifyMCPConfigBeforeLaunch(cfg MCPConfig) error {
 	return nil
 }
 
+const maxCapabilityProbeStdoutBytes = 4 << 10
+
+var errCapabilityProbeOverflow = errors.New("capability probe stdout exceeded maximum size")
+
 // probeMCPBinaryCapabilities runs `<mcpBin> --print-capabilities` with a
 // bounded timeout, explicit stdout pipe, process-group teardown on timeout, and
 // scrubbed environment, failing closed if an older binary does not advertise
-// both supportsAllowedTools=true and supportsEnvVarFlags=true.
+// both supportsAllowedTools=true and supportsEnvVarFlags=true or overflows stdout.
 func probeMCPBinaryCapabilities(binPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), mcpCapabilityProbeTimeout)
 	defer cancel()
 
 	env := buildChildEnv(os.Environ(), MCPConfig{}, false, nil)
-	stdout, err := runCapabilityProbe(ctx, binPath, env, 4<<10)
-	if err != nil {
+	stdout, err := runCapabilityProbe(ctx, binPath, env, maxCapabilityProbeStdoutBytes)
+	if err != nil || len(stdout) > maxCapabilityProbeStdoutBytes {
 		return errors.New("controlhub-mcp binary failed capability probe (--print-capabilities)")
 	}
 	var caps struct {

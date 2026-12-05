@@ -113,7 +113,11 @@ func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBy
 	}
 	readCh := make(chan readRes, 1)
 	go func() {
-		data, rErr := io.ReadAll(io.LimitReader(stdoutRead, int64(maxBytes)))
+		data, rErr := io.ReadAll(io.LimitReader(stdoutRead, int64(maxBytes)+1))
+		if rErr == nil && len(data) > maxBytes {
+			rErr = errCapabilityProbeOverflow
+			data = nil
+		}
 		_ = stdoutRead.Close()
 		readCh <- readRes{data: data, err: rErr}
 	}()

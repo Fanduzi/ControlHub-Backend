@@ -6790,7 +6790,7 @@ func TestACPRound27Hardening(t *testing.T) {
 	// reply frame onto outCh and retiring the transport fail-closed.
 	t.Run("permission_reply_ctx_expires_while_rpc_mu_held_at_SendReserved_never_enqueues", func(t *testing.T) {
 		origTimeout := approvalReplyEnqueueTimeout
-		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		approvalReplyEnqueueTimeout = 60 * time.Millisecond
 		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
 
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
@@ -6799,9 +6799,7 @@ func TestACPRound27Hardening(t *testing.T) {
 		defer rpcCancel()
 
 		goneCh := make(chan struct{}, 1)
-		rpcMuLocked := make(chan struct{})
-		enqLockEntered := make(chan struct{})
-		rpcMuUnlocked := make(chan struct{})
+		helperDone := make(chan struct{})
 
 		var rpc *stdioRPCClient
 		h := &acpSessionHandle{
@@ -6845,17 +6843,18 @@ func TestACPRound27Hardening(t *testing.T) {
 			onRequest:         h.handleServerRequest,
 			onExit:            h.handleProcessExit,
 			beforeEnqueueReservedLock: func() {
+				// Acquire rpc.mu in a helper goroutine and return IMMEDIATELY while
+				// rpc.mu is STILL HELD so EnqueueReserved genuinely blocks contending
+				// on c.mu.Lock() until replyCtx expires (60ms < 110ms)!
+				locked := make(chan struct{})
 				go func() {
+					defer close(helperDone)
 					rpc.mu.Lock()
-					close(rpcMuLocked)
-					<-enqLockEntered
-					time.Sleep(80 * time.Millisecond)
+					close(locked)
+					time.Sleep(110 * time.Millisecond)
 					rpc.mu.Unlock()
-					close(rpcMuUnlocked)
 				}()
-				<-rpcMuLocked
-				close(enqLockEntered)
-				<-rpcMuUnlocked
+				<-locked
 			},
 		}
 		rpc.initSendSlots()
@@ -6868,6 +6867,7 @@ func TestACPRound27Hardening(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for fail-closed ACP retirement after expired SendReserved")
 		}
+		<-helperDone
 		rpc.reqWG.Wait()
 
 		select {
@@ -7045,4 +7045,364 @@ func TestACPRound27Hardening(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestACPRound28Hardening(t *testing.T) {
+	// Item 1: Synchronously calling successor StartTurn inside a prior turn's
+	// terminal Emit callback when the transport exits right after session/prompt
+	// enqueue MUST NOT deadlock on h.emitter AND must preserve strict order:
+	// turn1:turn.started -> turn1:turn.completed -> turn2:turn.failed -> transport_closed!
+	t.Run("successor_StartTurn_inside_terminal_emit_post_enqueue_exit_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		var mu sync.Mutex
+		var order []string
+		start2Done := make(chan error, 1)
+		goneCh := make(chan struct{}, 1)
+		var triggerExitOnNextStart atomic.Bool
+
+		var h *acpSessionHandle
+		h = &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r28_acp_succ_exit",
+			acpSessionID:    "acp_r28_succ_exit",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			afterPromptEnqueue: func() {
+				if triggerExitOnNextStart.CompareAndSwap(true, false) {
+					exitEntered := make(chan struct{})
+					h.onExitEntered = func() { close(exitEntered) }
+					go h.handleProcessExit(errTransportClosed)
+					<-exitEntered
+				}
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					order = append(order, ev.TurnID+":"+string(ev.Type))
+					mu.Unlock()
+					if ev.TurnID == "turn1" && ev.Type == EventTurnCompleted {
+						triggerExitOnNextStart.Store(true)
+						_, err := h.StartTurn(context.Background(), TurnStartRequest{
+							TurnID: "turn2",
+							Prompt: "successor hitting post-enqueue exit",
+						})
+						start2Done <- err
+					}
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			mu.Lock()
+			order = append(order, "transport_closed")
+			mu.Unlock()
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		rpc := &stdioRPCClient{
+			outCh:             make(chan []byte, 8),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			done:              make(chan struct{}),
+			clientCtx:         rpcCtx,
+			clientCancel:      rpcCancel,
+			redactor:          newSecretRedactor(),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequestPrepare:  h.prepareServerRequest,
+			onRequest:         h.handleServerRequest,
+			onExit:            h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn1", Prompt: "t1"}); err != nil {
+			t.Fatalf("StartTurn(turn1): %v", err)
+		}
+		var p1Frame []byte
+		select {
+		case p1Frame = <-rpc.outCh:
+			rpc.returnSendSlot()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn1 session/prompt")
+		}
+		var p1 struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(p1Frame, &p1)
+
+		// Complete turn1 -> its Emit callback synchronously starts turn2 which hits post-enqueue exit!
+		rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, string(p1.ID))))
+
+		select {
+		case err := <-start2Done:
+			if !errors.Is(err, errSessionRetired) {
+				t.Fatalf("successor StartTurn err = %v, want errSessionRetired", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DEADLOCK: ACP successor StartTurn inside terminal Emit hitting post-enqueue exit did not return")
+		}
+		select {
+		case <-goneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnTransportClosed")
+		}
+
+		mu.Lock()
+		got := append([]string(nil), order...)
+		mu.Unlock()
+		want := []string{"turn1:turn.started", "turn1:turn.completed", "turn2:turn.failed", "transport_closed"}
+		if len(got) != len(want) {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("order[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	// Item 2: Cross-chunk streamRedactor MUST run strictly BEFORE
+	// EnqueueStreaming admission in ACP so dropping chunk 2 of a split secret
+	// under backpressure NEVER leaks the withheld secret prefix on turn flush!
+	t.Run("split_secret_dropped_chunk_never_leaks_prefix_on_flush", func(t *testing.T) {
+		const secret = "chmp_ACP_SPLIT_SECRET_123456"
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+		completedCh := make(chan struct{}, 1)
+
+		var mu sync.Mutex
+		var emitted []BridgeEvent
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(secret),
+			sessionID:       "sess_r28_acp_redact",
+			acpSessionID:    "acp_r28_redact",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			emitter: orderedEventEmitter{
+				maxStreamingItems: 2,
+				maxStreamingBytes: 512,
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventMessageDelta && strings.Contains(string(ev.Payload), "gate_hold") {
+						close(gateEntered)
+						<-releaseGate
+					}
+					mu.Lock()
+					emitted = append(emitted, ev)
+					mu.Unlock()
+					if ev.Type == EventTurnCompleted {
+						select {
+						case completedCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+			},
+		}
+
+		rpc := &stdioRPCClient{
+			outCh:             make(chan []byte, 8),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			done:              make(chan struct{}),
+			clientCtx:         rpcCtx,
+			clientCancel:      rpcCancel,
+			redactor:          newSecretRedactor(secret),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequestPrepare:  h.prepareServerRequest,
+			onRequest:         h.handleServerRequest,
+			onExit:            h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_redact", Prompt: "split"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		var pFrame []byte
+		select {
+		case pFrame = <-rpc.outCh:
+			rpc.returnSendSlot()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for session/prompt")
+		}
+		var p struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(pFrame, &p)
+
+		// 1. Stall emitter on a delta chunk (strictly after turn.started closed startedCh).
+		h.handleNotificationWithSeq(1, "session/update", json.RawMessage(
+			`{"sessionId":"acp_r28_redact","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"gate_hold "}}}`,
+		))
+		select {
+		case <-gateEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for gate_hold delta")
+		}
+
+		// 2. Fill slot 1/2 of streaming queue BEFORE the split secret!
+		h.handleNotificationWithSeq(2, "session/update", json.RawMessage(
+			`{"sessionId":"acp_r28_redact","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pad1 "}}}`,
+		))
+		// 3. Chunk 1 with secret prefix -> emits "before " (fills slot 2/2) and withholds "chmp_ACP_"!
+		h.handleNotificationWithSeq(3, "session/update", json.RawMessage(
+			`{"sessionId":"acp_r28_redact","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before chmp_ACP_"}}}`,
+		))
+		// 4. Chunk 2 completes the secret while streaming queue is FULL (2/2)!
+		//    Redacted BEFORE EnqueueStreaming drops it so withheld prefix never leaks!
+		h.handleNotificationWithSeq(4, "session/update", json.RawMessage(
+			`{"sessionId":"acp_r28_redact","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"SPLIT_SECRET_123456 after"}}}`,
+		))
+		// 5. Complete turn -> flushes h.streams and enqueues EventTurnCompleted.
+		rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, string(p.ID))))
+
+		close(releaseGate)
+		select {
+		case <-completedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for EventTurnCompleted")
+		}
+		_ = h.Close(context.Background())
+
+		h.emitter.mu.Lock()
+		dropped := h.emitter.droppedStreaming
+		h.emitter.mu.Unlock()
+		if dropped == 0 {
+			t.Fatal("expected streaming backpressure drop to occur in ACP test")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ev := range emitted {
+			raw := string(ev.Payload)
+			if strings.Contains(raw, "chmp_ACP") || strings.Contains(raw, "SPLIT_SECRET") {
+				t.Fatalf("ACP leaked secret prefix or fragment after backpressure drop: %s", raw)
+			}
+		}
+	})
+
+	// Item 4: Admitted ACP tool.started / tool.completed pairs (<= 256/turn)
+	// MUST flow via EnqueueCritical so streaming floods NEVER drop them, while
+	// tools beyond 256 per turn are cleanly dropped on both start and completion!
+	t.Run("admitted_tool_lifecycle_preserved_under_streaming_flood_and_capped_at_256", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+
+		var mu sync.Mutex
+		startedIDs := make(map[string]int)
+		completedIDs := make(map[string]int)
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r28_acp_tools",
+			acpSessionID:    "acp_r28_tools",
+			activeTurnID:    "turn_tools",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			emitter: orderedEventEmitter{
+				maxStreamingItems: 2,
+				maxStreamingBytes: 512,
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventMessageDelta && strings.Contains(string(ev.Payload), "gate_hold") {
+						close(gateEntered)
+						<-releaseGate
+						return
+					}
+					var p struct {
+						ToolCallID string `json:"toolCallId"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					mu.Lock()
+					if ev.Type == EventToolStarted {
+						startedIDs[p.ToolCallID]++
+					} else if ev.Type == EventToolCompleted {
+						completedIDs[p.ToolCallID]++
+					}
+					mu.Unlock()
+				},
+			},
+		}
+
+		// Stall emitter and saturate streaming cap with delta floods!
+		h.handleNotificationWithSeq(1, "session/update", json.RawMessage(
+			`{"sessionId":"acp_r28_tools","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"gate_hold"}}}`,
+		))
+		select {
+		case <-gateEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ACP gate_hold")
+		}
+		for i := 0; i < 10; i++ {
+			h.handleNotificationWithSeq(uint64(10+i), "session/update", json.RawMessage(
+				`{"sessionId":"acp_r28_tools","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"flood_chunk"}}}`,
+			))
+		}
+
+		seq := uint64(100)
+		for i := 0; i < maxAdmittedToolLifecyclePerTurn+5; i++ {
+			tid := fmt.Sprintf("tc_%03d", i)
+			startJSON := json.RawMessage(fmt.Sprintf(
+				`{"sessionId":"acp_r28_tools","update":{"sessionUpdate":"tool_call","toolCallId":%q,"title":"Run","kind":"execute"}}`, tid,
+			))
+			doneJSON := json.RawMessage(fmt.Sprintf(
+				`{"sessionId":"acp_r28_tools","update":{"sessionUpdate":"tool_call_update","toolCallId":%q,"status":"completed"}}`, tid,
+			))
+			h.handleNotificationWithSeq(seq, "session/update", startJSON)
+			seq++
+			h.handleNotificationWithSeq(seq, "session/update", doneJSON)
+			seq++
+		}
+
+		close(releaseGate)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(startedIDs) != maxAdmittedToolLifecyclePerTurn || len(completedIDs) != maxAdmittedToolLifecyclePerTurn {
+			t.Fatalf("ACP got started=%d completed=%d, want %d/%d",
+				len(startedIDs), len(completedIDs), maxAdmittedToolLifecyclePerTurn, maxAdmittedToolLifecyclePerTurn)
+		}
+		for i := maxAdmittedToolLifecyclePerTurn; i < maxAdmittedToolLifecyclePerTurn+5; i++ {
+			tid := fmt.Sprintf("tc_%03d", i)
+			if startedIDs[tid] != 0 || completedIDs[tid] != 0 {
+				t.Fatalf("ACP tool %s past 256 cap was not dropped (started=%d completed=%d)", tid, startedIDs[tid], completedIDs[tid])
+			}
+		}
+	})
 }

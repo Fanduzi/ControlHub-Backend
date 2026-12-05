@@ -2712,3 +2712,28 @@ func TestOrderedEventEmitterBoundsAndCriticalBypass(t *testing.T) {
 		}
 	})
 }
+
+func TestProbeMCPCapabilitiesRejectsStdoutOverflow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script helper test is unix-only")
+	}
+	// Item 6: A capability probe binary whose stdout exceeds 4 KiB MUST fail
+	// closed with overflow error even when the first 4 KiB prefix parses cleanly
+	// as valid capability JSON!
+	binPath := filepath.Join(t.TempDir(), "overflow-mcp")
+	padding := strings.Repeat(" ", maxCapabilityProbeStdoutBytes+256)
+	script := "#!/bin/sh\nprintf '{\"supportsAllowedTools\":true,\"supportsEnvVarFlags\":true}%s' '" + padding + "'\n"
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write overflow probe script: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := runCapabilityProbe(ctx, binPath, buildChildEnv(os.Environ(), MCPConfig{}, false, nil), maxCapabilityProbeStdoutBytes)
+	if err == nil {
+		t.Fatalf("expected runCapabilityProbe to fail on >%d byte stdout, got len=%d", maxCapabilityProbeStdoutBytes, len(out))
+	}
+	if err := probeMCPBinaryCapabilities(binPath); err == nil {
+		t.Fatal("expected probeMCPBinaryCapabilities to reject oversized stdout with valid JSON prefix")
+	}
+}

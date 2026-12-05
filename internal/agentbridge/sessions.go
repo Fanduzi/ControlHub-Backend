@@ -429,7 +429,23 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		}
 		return SessionInfo{}, ctx.Err()
 	}
+	readyPayload, _ := json.Marshal(struct {
+		Adapter     string `json:"adapter"`
+		WorkspaceID string `json:"workspaceId,omitempty"`
+	}{
+		Adapter:     sess.adapterID,
+		WorkspaceID: sess.workspaceID,
+	})
 	sess.handle = handle
+	// Publish session.ready strictly BEFORE exposing sess in m.sessions or
+	// registering OnTransportClosed so an immediate child exit right after
+	// handshake can NEVER close sess.hub ahead of session.ready.
+	sess.emitInternal(BridgeEvent{
+		Timestamp: now,
+		SessionID: sess.id,
+		Type:      EventSessionReady,
+		Payload:   readyPayload,
+	})
 	m.sessions[sessionID] = sess
 	m.mu.Unlock()
 
@@ -443,20 +459,6 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 			go m.closeSessionIfPublicTurnOwns(context.Background(), sess, publicTurnID, reason)
 		})
 	}
-
-	readyPayload, _ := json.Marshal(struct {
-		Adapter     string `json:"adapter"`
-		WorkspaceID string `json:"workspaceId,omitempty"`
-	}{
-		Adapter:     sess.adapterID,
-		WorkspaceID: sess.workspaceID,
-	})
-	sess.emitInternal(BridgeEvent{
-		Timestamp: now,
-		SessionID: sess.id,
-		Type:      EventSessionReady,
-		Payload:   readyPayload,
-	})
 
 	return SessionInfo{
 		SessionID:   sess.id,

@@ -2405,3 +2405,73 @@ func TestEphemeralWorkspacePoolCloseAllWaitsForInFlightPoolCleanup(t *testing.T)
 		t.Fatalf("unexpected post-CloseAll pool state: inFlight=%v cleanupErrs=%d", inFlight, cleanupErrs)
 	}
 }
+
+type immediateExitTestRuntime struct {
+	id string
+}
+
+func (r *immediateExitTestRuntime) ID() string                { return r.id }
+func (r *immediateExitTestRuntime) DisplayName() string       { return "Immediate Exit Stub" }
+func (r *immediateExitTestRuntime) Available() (bool, string) { return true, "" }
+func (r *immediateExitTestRuntime) StartSession(_ context.Context, _ SessionStartRequest, _ SessionCallbacks) (SessionHandle, error) {
+	return &immediateExitSessionHandle{}, nil
+}
+
+type immediateExitSessionHandle struct{}
+
+func (h *immediateExitSessionHandle) StartTurn(_ context.Context, _ TurnStartRequest) (string, error) {
+	return "", ErrSessionClosed
+}
+func (h *immediateExitSessionHandle) CancelTurn(_ context.Context, _ string) error { return nil }
+func (h *immediateExitSessionHandle) Close(_ context.Context) error                { return nil }
+func (h *immediateExitSessionHandle) OnTransportClosed(fn func()) {
+	// Fire immediately on registration to simulate a child dying right after handshake!
+	if fn != nil {
+		fn()
+	}
+}
+
+func TestSessionReadyPrecedesImmediateTransportExit(t *testing.T) {
+	// Item 5: EventSessionReady MUST be published strictly BEFORE
+	// OnTransportClosed is registered so a child exiting immediately after
+	// handshake still yields [session.ready, session.closed] in exact order!
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes:           []Runtime{&immediateExitTestRuntime{id: "imm_exit"}},
+		MaxSessionsPerAuth: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.CloseAll(context.Background(), "done")
+
+	sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_r28_ready",
+		AdapterID:     "imm_exit",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		replay, sub, closed, hub, subErr := mgr.SubscribeEvents("auth_r28_ready", sess.SessionID, 0)
+		if subErr != nil {
+			t.Fatalf("SubscribeEvents: %v", subErr)
+		}
+		if sub != nil && hub != nil {
+			hub.Unsubscribe(sub)
+		}
+		if closed {
+			if len(replay) != 2 || replay[0].Type != EventSessionReady || replay[1].Type != EventSessionClosed {
+				t.Fatalf("replay = %+v, want [session.ready, session.closed]", replay)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for immediate-exit session to close (replay=%+v)", replay)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

@@ -394,6 +394,8 @@ type acpSessionHandle struct {
 	toolCallsBytes               int
 	toolCallsOverflow            bool
 	toolCallsCompletionCorrupted bool
+	admittedTools                map[[32]byte]bool
+	streams                      *streamRedactor
 	onTransportGone              func()
 	onTurnRetire                 func(publicTurnID, reason string)
 	pendingTurnRetireID          string
@@ -692,12 +694,14 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	h.startingTurnID = ""
 	if h.closed || h.retiring || h.exiting {
 		isUserClosed := h.userClosed
+		if !isUserClosed {
+			h.flushStreamsLocked(turnID)
+		}
 		cancels := h.clearActiveTurnLocked(turnID, thisGen)
-		var qDone chan struct{}
 		if !isUserClosed {
 			failDone := make(chan struct{})
 			h.terminalEmitDone = append(h.terminalEmitDone, failDone)
-			qDone = h.emitter.EnqueueCritical(func() {
+			h.emitter.EnqueueCritical(func() {
 				defer h.finishTerminalEmit(failDone)
 				h.callbacks.Emit(BridgeEvent{
 					SessionID: h.sessionID,
@@ -721,16 +725,16 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		}
 		closeStarted()
 		h.releaseOutbound()
-		// Release h.turnWG BEFORE waiting on qDone so a direct caller invoking
-		// handle.Close() synchronously inside Emit never self-deadlocks on
-		// h.turnWG.Wait(). handleProcessExit waits on failDone + emitter before
-		// firing OnTransportClosed so turn.failed still precedes session.closed.
+		// Release h.turnWG and return immediately WITHOUT blocking on emitter
+		// drain so a terminal Emit callback synchronously calling StartTurn on
+		// a dying transport never deadlocks on h.emitter. failDone is already
+		// registered in h.terminalEmitDone so handleProcessExit waits for
+		// EventTurnFailed before firing OnTransportClosed.
 		if wgOwned {
 			wgOwned = false
 			h.turnWG.Done()
 		}
 		if !isUserClosed {
-			<-qDone
 			return "", errSessionRetired
 		}
 		return "", ErrSessionClosed
@@ -853,6 +857,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				wasClosed := h.closed
 				h.retiring = true
 				h.closed = true
+				h.flushStreamsLocked(turnID)
 				cancels := h.clearActiveTurnLocked(turnID, myGen)
 				for k, fn := range h.approvalCancels {
 					delete(h.approvalCancels, k)
@@ -894,6 +899,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			// turn.started ahead of this turn.failed event!
 			h.mu.Lock()
 			isUserClosed = h.userClosed
+			if !isUserClosed {
+				h.flushStreamsLocked(turnID)
+			}
 			cancels := h.clearActiveTurnLocked(turnID, myGen)
 			if !isUserClosed {
 				emitDone = make(chan struct{})
@@ -928,6 +936,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		h.mu.Lock()
 		isUserClosed = h.userClosed
 		retiringOrClosed := h.retiring || h.closed
+		if !isUserClosed {
+			h.flushStreamsLocked(turnID)
+		}
 		cancels := h.clearActiveTurnLocked(turnID, myGen)
 		if !isUserClosed {
 			var terminalEvent BridgeEvent
@@ -1205,6 +1216,8 @@ func (h *acpSessionHandle) resetTurnTrackingLocked() {
 	h.toolCallsBytes = 0
 	h.toolCallsOverflow = false
 	h.toolCallsCompletionCorrupted = false
+	h.admittedTools = nil
+	h.streams = nil
 }
 
 func (h *acpSessionHandle) clearActiveTurnLocked(turnID string, turnGen uint64) []context.CancelFunc {
@@ -1292,6 +1305,49 @@ func (h *acpSessionHandle) emitStreaming(ev BridgeEvent) {
 	h.emitter.EnqueueStreaming(bridgeEventSize(ev), func() {
 		h.callbacks.Emit(ev)
 	})
+}
+
+func (h *acpSessionHandle) emitCritical(ev BridgeEvent) {
+	h.emitter.EnqueueCritical(func() {
+		h.callbacks.Emit(ev)
+	})
+}
+
+func (h *acpSessionHandle) redactStreamDeltaLocked(streamKind, delta string) string {
+	if delta == "" {
+		return ""
+	}
+	if h.streams == nil {
+		h.streams = newStreamRedactor(h.redactor)
+	}
+	return h.streams.Delta(streamKind, delta)
+}
+
+func (h *acpSessionHandle) flushStreamsLocked(turnID string) {
+	if h.streams == nil {
+		return
+	}
+	if tail := h.streams.Flush("reasoning"); tail != "" && turnID != "" {
+		h.emitStreaming(BridgeEvent{
+			SessionID: h.sessionID,
+			TurnID:    turnID,
+			Type:      EventReasoningDelta,
+			Payload: mustMarshalPayload(struct {
+				Delta string `json:"delta"`
+			}{Delta: tail}),
+		})
+	}
+	if tail := h.streams.Flush("message"); tail != "" && turnID != "" {
+		h.emitStreaming(BridgeEvent{
+			SessionID: h.sessionID,
+			TurnID:    turnID,
+			Type:      EventMessageDelta,
+			Payload: mustMarshalPayload(struct {
+				Delta string `json:"delta"`
+			}{Delta: tail}),
+		})
+	}
+	h.streams = nil
 }
 
 func (h *acpSessionHandle) waitPriorEmits(ctx context.Context) bool {
@@ -1803,28 +1859,49 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		if text == "" {
 			return
 		}
-		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    turnID,
-			Type:      EventMessageDelta,
-			Payload: mustMarshalPayload(struct {
-				Delta string `json:"delta"`
-			}{Delta: text}),
-		})
+		h.mu.Lock()
+		if h.closed || h.retiring || h.activeTurnID != turnID || h.turnGen != turnGen {
+			h.mu.Unlock()
+			return
+		}
+		// Run cross-chunk streaming redaction strictly BEFORE EnqueueStreaming
+		// admission so a dropped continuation chunk can never leak a withheld
+		// secret prefix on a later delta or turn flush.
+		safe := h.redactStreamDeltaLocked("message", text)
+		if safe != "" {
+			h.emitStreaming(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    turnID,
+				Type:      EventMessageDelta,
+				Payload: mustMarshalPayload(struct {
+					Delta string `json:"delta"`
+				}{Delta: safe}),
+			})
+		}
+		h.mu.Unlock()
 
 	case "agent_thought_chunk":
 		text := decodeACPTextContentBlock(upd.Content)
 		if text == "" {
 			return
 		}
-		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    turnID,
-			Type:      EventReasoningDelta,
-			Payload: mustMarshalPayload(struct {
-				Delta string `json:"delta"`
-			}{Delta: text}),
-		})
+		h.mu.Lock()
+		if h.closed || h.retiring || h.activeTurnID != turnID || h.turnGen != turnGen {
+			h.mu.Unlock()
+			return
+		}
+		safe := h.redactStreamDeltaLocked("reasoning", text)
+		if safe != "" {
+			h.emitStreaming(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    turnID,
+				Type:      EventReasoningDelta,
+				Payload: mustMarshalPayload(struct {
+					Delta string `json:"delta"`
+				}{Delta: safe}),
+			})
+		}
+		h.mu.Unlock()
 
 	case "plan":
 		var parts []string
@@ -1838,14 +1915,23 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		if plan == "" {
 			return
 		}
-		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    turnID,
-			Type:      EventReasoningDelta,
-			Payload: mustMarshalPayload(struct {
-				Delta string `json:"delta"`
-			}{Delta: "Plan: " + plan}),
-		})
+		h.mu.Lock()
+		if h.closed || h.retiring || h.activeTurnID != turnID || h.turnGen != turnGen {
+			h.mu.Unlock()
+			return
+		}
+		safe := h.redactStreamDeltaLocked("reasoning", "Plan: "+plan)
+		if safe != "" {
+			h.emitStreaming(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    turnID,
+				Type:      EventReasoningDelta,
+				Payload: mustMarshalPayload(struct {
+					Delta string `json:"delta"`
+				}{Delta: safe}),
+			})
+		}
+		h.mu.Unlock()
 
 	case "tool_call", "tool_call_update":
 		status := strings.ToLower(strings.TrimSpace(upd.Status))
@@ -1853,61 +1939,73 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		// Always redact BEFORE truncating.
 		summary := truncateText(h.redactor.scrubString(decodeACPToolCallContent(upd.Content)), 240)
 		name := resolveToolName()
+		kindStr := h.redactor.scrubString(strings.TrimSpace(upd.Kind))
 
+		h.mu.Lock()
+		if h.closed || h.retiring || h.activeTurnID != turnID || h.turnGen != turnGen {
+			h.mu.Unlock()
+			return
+		}
 		if upd.SessionUpdate == "tool_call" {
-			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventToolStarted,
-				Payload: mustMarshalPayload(struct {
-					ToolCallID string `json:"toolCallId"`
-					Name       string `json:"name"`
-					Title      string `json:"title,omitempty"`
-					Kind       string `json:"kind,omitempty"`
-				}{
-					ToolCallID: upd.ToolCallID,
-					Name:       name,
-					Title:      title,
-					Kind:       h.redactor.scrubString(strings.TrimSpace(upd.Kind)),
-				}),
-			})
+			if admitToolStartLocked(&h.admittedTools, upd.ToolCallID) {
+				h.emitCritical(BridgeEvent{
+					SessionID: h.sessionID,
+					TurnID:    turnID,
+					Type:      EventToolStarted,
+					Payload: mustMarshalPayload(struct {
+						ToolCallID string `json:"toolCallId"`
+						Name       string `json:"name"`
+						Title      string `json:"title,omitempty"`
+						Kind       string `json:"kind,omitempty"`
+					}{
+						ToolCallID: upd.ToolCallID,
+						Name:       name,
+						Title:      title,
+						Kind:       kindStr,
+					}),
+				})
+			}
 		}
 
 		switch {
 		case status == "completed":
-			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventToolCompleted,
-				Payload: mustMarshalPayload(struct {
-					ToolCallID string `json:"toolCallId"`
-					Name       string `json:"name,omitempty"`
-					Status     string `json:"status"`
-					Summary    string `json:"summary,omitempty"`
-				}{
-					ToolCallID: upd.ToolCallID,
-					Name:       name,
-					Status:     "completed",
-					Summary:    summary,
-				}),
-			})
+			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
+				h.emitCritical(BridgeEvent{
+					SessionID: h.sessionID,
+					TurnID:    turnID,
+					Type:      EventToolCompleted,
+					Payload: mustMarshalPayload(struct {
+						ToolCallID string `json:"toolCallId"`
+						Name       string `json:"name,omitempty"`
+						Status     string `json:"status"`
+						Summary    string `json:"summary,omitempty"`
+					}{
+						ToolCallID: upd.ToolCallID,
+						Name:       name,
+						Status:     "completed",
+						Summary:    summary,
+					}),
+				})
+			}
 		case status == "failed" || status == "cancelled" || status == "canceled" || status == "error":
-			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventToolCompleted,
-				Payload: mustMarshalPayload(struct {
-					ToolCallID string `json:"toolCallId"`
-					Name       string `json:"name,omitempty"`
-					Status     string `json:"status"`
-					Summary    string `json:"summary,omitempty"`
-				}{
-					ToolCallID: upd.ToolCallID,
-					Name:       name,
-					Status:     "failed",
-					Summary:    summary,
-				}),
-			})
+			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
+				h.emitCritical(BridgeEvent{
+					SessionID: h.sessionID,
+					TurnID:    turnID,
+					Type:      EventToolCompleted,
+					Payload: mustMarshalPayload(struct {
+						ToolCallID string `json:"toolCallId"`
+						Name       string `json:"name,omitempty"`
+						Status     string `json:"status"`
+						Summary    string `json:"summary,omitempty"`
+					}{
+						ToolCallID: upd.ToolCallID,
+						Name:       name,
+						Status:     "failed",
+						Summary:    summary,
+					}),
+				})
+			}
 		case upd.SessionUpdate == "tool_call_update":
 			msg := summary
 			if msg == "" {
@@ -1929,6 +2027,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 				}),
 			})
 		}
+		h.mu.Unlock()
 	}
 }
 

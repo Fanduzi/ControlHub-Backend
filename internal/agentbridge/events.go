@@ -1,6 +1,7 @@
 package agentbridge
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -284,7 +285,56 @@ func (r *streamRedactor) FlushPrefix(prefix string) map[string]string {
 const (
 	defaultOrderedEmitterMaxStreamingItems = 2048
 	defaultOrderedEmitterMaxStreamingBytes = 4 * 1024 * 1024 // 4 MiB
+	maxAdmittedToolLifecyclePerTurn        = 256
 )
+
+// admitToolStartLocked bounds per-turn critical tool.started / tool.completed
+// lifecycle tracking to at most maxAdmittedToolLifecyclePerTurn (256) distinct
+// tool IDs stored as 32-byte SHA-256 digests (<= 8 KiB/turn). Returns true once
+// per admitted tool ID; duplicates and tools past the cap return false.
+func admitToolStartLocked(m *map[[32]byte]bool, toolCallID string) bool {
+	if toolCallID == "" {
+		return false
+	}
+	digest := sha256.Sum256([]byte(toolCallID))
+	if *m == nil {
+		*m = make(map[[32]byte]bool)
+	}
+	if _, exists := (*m)[digest]; exists {
+		return false
+	}
+	if len(*m) >= maxAdmittedToolLifecyclePerTurn {
+		return false
+	}
+	(*m)[digest] = false
+	return true
+}
+
+// admitToolCompleteLocked admits a matching tool.completed for an open admitted
+// tool (or a standalone tool.completed while under the 256-per-turn cap),
+// retaining the completed digest in the map so total distinct tools per turn
+// can never exceed maxAdmittedToolLifecyclePerTurn.
+func admitToolCompleteLocked(m *map[[32]byte]bool, toolCallID string) bool {
+	if toolCallID == "" {
+		return false
+	}
+	digest := sha256.Sum256([]byte(toolCallID))
+	if *m == nil {
+		*m = make(map[[32]byte]bool)
+	}
+	if completed, exists := (*m)[digest]; exists {
+		if completed {
+			return false
+		}
+		(*m)[digest] = true
+		return true
+	}
+	if len(*m) >= maxAdmittedToolLifecyclePerTurn {
+		return false
+	}
+	(*m)[digest] = true
+	return true
+}
 
 type orderedEmitItem struct {
 	fn          func()

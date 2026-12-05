@@ -649,6 +649,9 @@ type codexSessionHandle struct {
 	canceledTurns           map[string]bool
 	canceledTurnOrder       []string
 	streamedMessageItems    map[[32]byte]struct{}
+	admittedTools           map[[32]byte]bool
+	turnStartedEmittedGen   uint64
+	streams                 *streamRedactor
 	items                   map[string]*codexTurnItemCache
 	itemsOverflow           bool
 	nextApprovalKey         uint64
@@ -783,6 +786,43 @@ func (h *codexSessionHandle) emitCritical(ev BridgeEvent) {
 	h.emitter.EnqueueCritical(func() {
 		h.callbacks.Emit(ev)
 	})
+}
+
+func (h *codexSessionHandle) redactStreamDeltaLocked(streamKind, delta string) string {
+	if delta == "" {
+		return ""
+	}
+	if h.streams == nil {
+		h.streams = newStreamRedactor(h.redactor)
+	}
+	return h.streams.Delta(streamKind, delta)
+}
+
+func (h *codexSessionHandle) flushStreamsLocked(emitTurnID string) {
+	if h.streams == nil {
+		return
+	}
+	if tail := h.streams.Flush("reasoning"); tail != "" && emitTurnID != "" {
+		h.emitStreaming(BridgeEvent{
+			SessionID: h.sessionID,
+			TurnID:    emitTurnID,
+			Type:      EventReasoningDelta,
+			Payload: mustMarshalPayload(struct {
+				Delta string `json:"delta"`
+			}{Delta: tail}),
+		})
+	}
+	if tail := h.streams.Flush("message"); tail != "" && emitTurnID != "" {
+		h.emitStreaming(BridgeEvent{
+			SessionID: h.sessionID,
+			TurnID:    emitTurnID,
+			Type:      EventMessageDelta,
+			Payload: mustMarshalPayload(struct {
+				Delta string `json:"delta"`
+			}{Delta: tail}),
+		})
+	}
+	h.streams = nil
 }
 
 func (h *codexSessionHandle) waitPriorEmits(ctx context.Context) bool {
@@ -1167,6 +1207,8 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 	h.activeTurnID = turnID
 	h.activePublicTurnID = st.publicTurnID
 	h.activeTurnGen = st.turnGen
+	h.admittedTools = nil
+	h.streams = nil
 	if st.completionCorrupted {
 		if cache := h.ensureTurnItemCacheLocked(turnID); cache != nil {
 			cache.overflow = true
@@ -1271,6 +1313,7 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 					h.activeStart = nil
 				}
 				if shouldEmit {
+					h.flushStreamsLocked(emitTurnID)
 					methodCopy := item.method
 					paramsCopy := append(json.RawMessage(nil), item.params...)
 					h.dispatchOrderedTerminalEmitLocked(func() {
@@ -1341,6 +1384,7 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 	}
 	var emitDone chan struct{}
 	if shouldEmit {
+		h.flushStreamsLocked(emitTurnID)
 		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
@@ -1410,6 +1454,7 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 	}
 	var emitDone chan struct{}
 	if shouldEmit {
+		h.flushStreamsLocked(emitTurnID)
 		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
@@ -2134,6 +2179,8 @@ func (h *codexSessionHandle) Close(ctx context.Context) error {
 	h.activeTurnGen = 0
 	h.items = nil
 	h.itemsOverflow = false
+	h.admittedTools = nil
+	h.streams = nil
 	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
 	rpc := h.rpc
@@ -2320,12 +2367,16 @@ func (h *codexSessionHandle) markTurnTerminalLocked(key string) bool {
 		h.turnTerminalOrder = append(h.turnTerminalOrder, digest)
 	}
 	if h.activeTurnID == key {
+		if h.activeTurnGen == 0 {
+			h.turnStartedEmittedGen = 0
+		}
 		h.activeTurnID = ""
 		h.activePublicTurnID = ""
 		h.activeTurnGen = 0
 	}
 	// Clear per-turn item tracking so long-lived sessions stay bounded in memory.
 	h.streamedMessageItems = make(map[[32]byte]struct{})
+	h.admittedTools = nil
 	if key != "" && h.items != nil {
 		delete(h.items, key)
 	}
@@ -2753,6 +2804,7 @@ func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartStat
 	rpc := h.rpc
 	var emitDone chan struct{}
 	if emitFailed {
+		h.flushStreamsLocked(emitTurnID)
 		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
 			// Fixed safe browser-facing message; never expose raw child stderr.
 			h.callbacks.Emit(BridgeEvent{
@@ -2779,17 +2831,30 @@ func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartStat
 	if expectStart != nil && expectStart.releaseWorkerWG != nil {
 		expectStart.releaseWorkerWG()
 	}
-	if emitDone != nil {
-		<-emitDone
+	finishExit := func() {
+		if emitDone != nil {
+			<-emitDone
+		}
+		if code == "protocol_error" && rpc != nil {
+			rpc.failTransport(errMalformedRPCResponse)
+			_ = rpc.Close(context.Background())
+		}
+		if !wasClosed {
+			h.waitTerminalEmits()
+			h.markTransportClosedReadyAndFire()
+		}
 	}
-	if code == "protocol_error" && rpc != nil {
-		rpc.failTransport(errMalformedRPCResponse)
-		go func() { _ = rpc.Close(context.Background()) }()
+	if expectStart != nil {
+		// StartTurn / bindAndFlushStart path: NEVER block synchronously on
+		// <-emitDone so a terminal Emit callback synchronously calling
+		// StartTurn on a failing transport can never self-deadlock on h.emitter.
+		// emitDone is already registered in h.terminalEmitDone so
+		// handleProcessExit and finishExit both wait for EventTurnFailed before
+		// firing OnTransportClosed.
+		go finishExit()
+		return
 	}
-	if !wasClosed {
-		h.waitTerminalEmits()
-		h.markTransportClosedReadyAndFire()
-	}
+	finishExit()
 }
 
 func (h *codexSessionHandle) handleProcessExit(exitErr error) {
@@ -3009,6 +3074,7 @@ func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method st
 			h.mu.Unlock()
 			return
 		}
+		h.flushStreamsLocked(emitTurnID)
 		paramsCopy := append(json.RawMessage(nil), params...)
 		h.dispatchOrderedTerminalEmitLocked(func() {
 			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
@@ -3025,6 +3091,7 @@ func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method st
 			h.mu.Unlock()
 			return
 		}
+		h.flushStreamsLocked(emitTurnID)
 		paramsCopy := append(json.RawMessage(nil), params...)
 		h.dispatchOrderedTerminalEmitLocked(func() {
 			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
@@ -3046,6 +3113,20 @@ func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method st
 func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string, params json.RawMessage, runtimeTurnID, emitTurnID string, recvSeq uint64) {
 	switch method {
 	case "turn/started":
+		// Deduplicate EventTurnStarted per turnGen so duplicate turn/started
+		// notifications cannot accumulate an unbounded critical backlog.
+		gen := h.activeTurnGen
+		if gen != 0 {
+			if h.turnStartedEmittedGen == gen {
+				return
+			}
+			h.turnStartedEmittedGen = gen
+		} else {
+			if h.turnStartedEmittedGen != 0 {
+				return
+			}
+			h.turnStartedEmittedGen = 1
+		}
 		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
@@ -3075,13 +3156,20 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 				h.streamedMessageItems[digest] = struct{}{}
 			}
 		}
+		// Run cross-chunk streaming redaction strictly BEFORE EnqueueStreaming
+		// admission so a dropped continuation chunk can never leak a withheld
+		// secret prefix on a later delta or turn flush.
+		safe := h.redactStreamDeltaLocked("message", p.Delta)
+		if safe == "" {
+			return
+		}
 		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventMessageDelta,
 			Payload: mustMarshalPayload(struct {
 				Delta string `json:"delta"`
-			}{Delta: p.Delta}),
+			}{Delta: safe}),
 		})
 
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
@@ -3091,13 +3179,17 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if err := json.Unmarshal(params, &p); err != nil || p.Delta == "" {
 			return
 		}
+		safe := h.redactStreamDeltaLocked("reasoning", p.Delta)
+		if safe == "" {
+			return
+		}
 		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventReasoningDelta,
 			Payload: mustMarshalPayload(struct {
 				Delta string `json:"delta"`
-			}{Delta: p.Delta}),
+			}{Delta: safe}),
 		})
 
 	case "item/started":
@@ -3160,7 +3252,10 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if !isTool {
 			return
 		}
-		h.emitStreaming(BridgeEvent{
+		if !admitToolStartLocked(&h.admittedTools, p.Item.ID) {
+			return
+		}
+		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolStarted,
@@ -3224,14 +3319,17 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 			_, alreadyStreamed := h.streamedMessageItems[digest]
 			delete(h.streamedMessageItems, digest)
 			if !alreadyStreamed && p.Item.Text != "" {
-				h.emitStreaming(BridgeEvent{
-					SessionID: h.sessionID,
-					TurnID:    emitTurnID,
-					Type:      EventMessageDelta,
-					Payload: mustMarshalPayload(struct {
-						Delta string `json:"delta"`
-					}{Delta: p.Item.Text}),
-				})
+				safe := h.redactStreamDeltaLocked("message", p.Item.Text)
+				if safe != "" {
+					h.emitStreaming(BridgeEvent{
+						SessionID: h.sessionID,
+						TurnID:    emitTurnID,
+						Type:      EventMessageDelta,
+						Payload: mustMarshalPayload(struct {
+							Delta string `json:"delta"`
+						}{Delta: safe}),
+					})
+				}
 			}
 			return
 		}
@@ -3239,8 +3337,11 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if !isTool {
 			return
 		}
+		if !admitToolCompleteLocked(&h.admittedTools, p.Item.ID) {
+			return
+		}
 		status, summary := h.codexToolCompletion(p.Item)
-		h.emitStreaming(BridgeEvent{
+		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolCompleted,
@@ -3526,22 +3627,26 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			_ = json.Unmarshal(params, &p)
 			if p.ItemID != "" {
 				if emitTurnID, _, _, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID); ok {
-					h.emitStreaming(BridgeEvent{
-						SessionID: h.sessionID,
-						TurnID:    emitTurnID,
-						Type:      EventToolCompleted,
-						Payload: mustMarshalPayload(struct {
-							ToolCallID string `json:"toolCallId"`
-							Name       string `json:"name"`
-							Status     string `json:"status"`
-							Summary    string `json:"summary"`
-						}{
-							ToolCallID: p.ItemID,
-							Name:       "permissions",
-							Status:     "failed",
-							Summary:    "Denied sandbox permission escalation (read-only policy enforced)",
-						}),
-					})
+					h.mu.Lock()
+					if !h.closed && !h.retiring && admitToolCompleteLocked(&h.admittedTools, p.ItemID) {
+						h.emitCritical(BridgeEvent{
+							SessionID: h.sessionID,
+							TurnID:    emitTurnID,
+							Type:      EventToolCompleted,
+							Payload: mustMarshalPayload(struct {
+								ToolCallID string `json:"toolCallId"`
+								Name       string `json:"name"`
+								Status     string `json:"status"`
+								Summary    string `json:"summary"`
+							}{
+								ToolCallID: p.ItemID,
+								Name:       "permissions",
+								Status:     "failed",
+								Summary:    "Denied sandbox permission escalation (read-only policy enforced)",
+							}),
+						})
+					}
+					h.mu.Unlock()
 				}
 			}
 		}
@@ -3712,6 +3817,7 @@ func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, e
 	rpcToClose := h.rpc
 	var emitDone chan struct{}
 	if shouldEmit {
+		h.flushStreamsLocked(targetEmit)
 		finalEmitTurnID := targetEmit
 		emitDone = h.dispatchOrderedTerminalEmitLocked(func() {
 			h.callbacks.Emit(BridgeEvent{
