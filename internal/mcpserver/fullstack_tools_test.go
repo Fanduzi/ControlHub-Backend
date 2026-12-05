@@ -13,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/openapi"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -773,14 +775,20 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 
 		switch curMode {
 		case "ok":
+			var exec *model.InvestigationExecution
+			if parsed.ExecutionID != "" {
+				exec = &model.InvestigationExecution{ExecutionID: parsed.ExecutionID}
+			}
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 77, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, Execution: exec, CapturedAt: now,
 			})
-		case "ok_omitted_owner_flag":
-			// Omitted ownedByCaller (nil) with all other critical fields intact is accepted.
+		case "omitted_owner_flag":
 			evBytes, _ := json.Marshal(parsed.Evidence)
-			_, _ = fmt.Fprintf(w, `{"id":79,"serviceId":5,"environmentId":1,"visibility":"personal","conclusion":"draft","evidence":%s,"capturedAt":"%s"}`, evBytes, now.Format(time.RFC3339))
+			_, _ = fmt.Fprintf(w, `{"id":79,"serviceId":5,"environmentId":1,"visibility":"personal","conclusion":%q,"evidence":%s,"capturedAt":"%s"}`, parsed.Conclusion, evBytes, now.Format(time.RFC3339))
+		case "null_owner_flag":
+			evBytes, _ := json.Marshal(parsed.Evidence)
+			_, _ = fmt.Fprintf(w, `{"id":79,"serviceId":5,"environmentId":1,"visibility":"personal","ownedByCaller":null,"conclusion":%q,"evidence":%s,"capturedAt":"%s"}`, parsed.Conclusion, evBytes, now.Format(time.RFC3339))
 		case "shared_response":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 78, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityShared,
@@ -813,6 +821,44 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 				ID: 83, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
 				OwnedByCaller: false, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
 			})
+		case "mismatched_conclusion":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 84, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: "different conclusion", Evidence: *parsed.Evidence, CapturedAt: now,
+			})
+		case "mismatched_evidence_env":
+			badEv := *parsed.Evidence
+			badEv.EnvironmentID = 99
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 85, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: badEv, CapturedAt: now,
+			})
+		case "mismatched_selected_event":
+			badEv := *parsed.Evidence
+			sel := *badEv.Selected
+			sel.EventID = "other-deploy"
+			badEv.Selected = &sel
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 86, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: badEv, CapturedAt: now,
+			})
+		case "unexpected_execution_attached":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 87, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence,
+				Execution: &model.InvestigationExecution{ExecutionID: "42"}, CapturedAt: now,
+			})
+		case "missing_execution_attachment":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 88, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
+			})
+		case "mismatched_execution_id":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 89, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence,
+				Execution: &model.InvestigationExecution{ExecutionID: "99"}, CapturedAt: now,
+			})
 		case "4xx_html":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("<html><body>400 Bad Gateway Proxy Error</body></html>"))
@@ -821,16 +867,25 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":`))
 		case "4xx_trailing":
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":"machine_scope_denied"}{"extra":1}`))
+			_, _ = w.Write([]byte(`{"error":"machine_scope_denied","message":"denied"}{"extra":1}`))
 		case "4xx_oversized":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"` + strings.Repeat("x", maxErrorResponseBytes+64) + `"}`))
+		case "4xx_missing_message":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed"}`))
+		case "4xx_unknown_code":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"not_in_openapi_enum","message":"unknown"}`))
+		case "4xx_token_leak_duplicate":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"\u0063` + token[1:] + `","message":"safe"}`))
 		case "scope_denied":
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":"machine_scope_denied"}`))
+			_, _ = w.Write([]byte(`{"error":"machine_scope_denied","message":"machine credential scope is not permitted"}`))
 		case "rate_limited":
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"error":"query_rate_limited"}`))
+			_, _ = w.Write([]byte(`{"error":"query_rate_limited","message":"personal query window exhausted"}`))
 		case "504":
 			w.WriteHeader(http.StatusGatewayTimeout)
 			_, _ = w.Write([]byte("gateway timeout"))
@@ -840,8 +895,10 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 			w.(http.Flusher).Flush()
 		case "malformed":
 			_, _ = w.Write([]byte(`{"id":`))
+		case "malformed_literal_token":
+			_, _ = w.Write([]byte(`{"id":77,"note":"` + token))
 		case "trailing":
-			_, _ = w.Write([]byte(`{"id":77,"serviceId":5,"environmentId":1,"visibility":"personal","ownedByCaller":true,"conclusion":"ok","evidence":{"service":{"serviceId":5,"name":"Order API"},"environmentId":1,"windowStart":"2026-12-04T12:00:00Z","windowEnd":"2026-12-05T12:00:00Z","deployments":[],"selected":null,"dependencies":[],"topologyTruncated":false,"deploymentTruncated":false},"capturedAt":"2026-12-05T12:00:00Z"}{"extra":1}`))
+			_, _ = w.Write([]byte(`{"id":77,"serviceId":5,"environmentId":1,"visibility":"personal","ownedByCaller":true,"conclusion":"draft note","evidence":{"service":{"serviceId":5,"name":"Order API"},"environmentId":1,"windowStart":"2026-12-04T12:00:00Z","windowEnd":"2026-12-05T12:00:00Z","deployments":[],"selected":{"eventId":"deploy-1","serviceId":5,"environmentId":1,"deployedAt":"2026-12-05T11:55:00Z","sourceUrl":"https://github.com/Fanduzi/ControlHub-Backend/commit/` + strings.Repeat("a", 40) + `"},"dependencies":[],"topologyTruncated":false,"deploymentTruncated":false},"capturedAt":"2026-12-05T12:00:00Z"}{"extra":1}`))
 		case "oversized":
 			_, _ = w.Write([]byte(`{"conclusion":"` + strings.Repeat("a", maxResponseBytes+16) + `"}`))
 		}
@@ -937,35 +994,55 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		}
 	}
 
-	// Omitted ownedByCaller on an otherwise complete SavedInvestigationRun is accepted.
-	setMode("ok_omitted_owner_flag")
-	if txt, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{
-		"serviceId":  5,
-		"conclusion": "draft with omitted owner flag",
-		"evidence":   evidenceArg,
-	}); isErr || !strings.Contains(txt, `"id":79`) {
-		t.Fatalf("omitted ownedByCaller should succeed, got isErr=%t text=%s", isErr, txt)
-	}
-
-	// EVERY post-submit ambiguity (5xx, malformed/trailing/oversized 4xx,
-	// interrupted body, oversized/malformed/trailing 200, inconsistent/incomplete
-	// SavedInvestigationRun) MUST preserve unconfirmed-outcome signal and submit
-	// exactly 1 POST.
-	for _, m := range []string{
-		"504", "short_body", "oversized", "malformed", "trailing",
-		"4xx_html", "4xx_malformed", "4xx_trailing", "4xx_oversized",
-		"shared_response", "zero_id", "missing_env", "zero_captured_at",
-		"wrong_evidence_service", "not_owned_by_caller",
+	// EVERY post-submit ambiguity (5xx, malformed/trailing/oversized/missing-message/
+	// unknown-code/token-leaking 4xx, interrupted body, oversized/malformed/trailing 200,
+	// omitted/null/false ownedByCaller, mismatched conclusion/env/selected/execution)
+	// MUST preserve unconfirmed-outcome signal, leak zero token, and submit exactly 1 POST.
+	for _, tc := range []struct {
+		mode        string
+		executionID string
+	}{
+		{"504", ""},
+		{"short_body", ""},
+		{"oversized", ""},
+		{"malformed", ""},
+		{"malformed_literal_token", ""},
+		{"trailing", ""},
+		{"4xx_html", ""},
+		{"4xx_malformed", ""},
+		{"4xx_trailing", ""},
+		{"4xx_oversized", ""},
+		{"4xx_missing_message", ""},
+		{"4xx_unknown_code", ""},
+		{"4xx_token_leak_duplicate", ""},
+		{"shared_response", ""},
+		{"zero_id", ""},
+		{"missing_env", ""},
+		{"zero_captured_at", ""},
+		{"wrong_evidence_service", ""},
+		{"omitted_owner_flag", ""},
+		{"null_owner_flag", ""},
+		{"not_owned_by_caller", ""},
+		{"mismatched_conclusion", ""},
+		{"mismatched_evidence_env", ""},
+		{"mismatched_selected_event", ""},
+		{"unexpected_execution_attached", ""},
+		{"missing_execution_attachment", "42"},
+		{"mismatched_execution_id", "42"},
 	} {
-		setMode(m)
+		setMode(tc.mode)
 		before := posts.Load()
-		msg, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{
+		args := map[string]any{
 			"serviceId":  5,
 			"conclusion": "draft note",
 			"evidence":   evidenceArg,
-		})
-		if !isErr || !strings.Contains(msg, "investigation draft outcome unconfirmed; no retry was submitted") || posts.Load()-before != 1 {
-			t.Fatalf("mode %s got %q (isErr=%t posts=%d)", m, msg, isErr, posts.Load()-before)
+		}
+		if tc.executionID != "" {
+			args["executionId"] = tc.executionID
+		}
+		msg, isErr := callToolText(t, cs, "save_investigation_draft", args)
+		if !isErr || !strings.Contains(msg, "investigation draft outcome unconfirmed; no retry was submitted") || strings.Contains(msg, token) || posts.Load()-before != 1 {
+			t.Fatalf("mode %s got %q (isErr=%t posts=%d)", tc.mode, msg, isErr, posts.Load()-before)
 		}
 	}
 
@@ -1078,12 +1155,57 @@ func TestEscapedTokenLeakFailClosed(t *testing.T) {
 	if msg, isErr := callToolText(t, cs, "list_resources", map[string]any{}); !isErr || !strings.Contains(msg, "unsafe upstream response") || strings.Contains(msg, token) {
 		t.Fatalf("duplicate-key escaped upstream list leak not blocked: isErr=%t msg=%q", isErr, msg)
 	}
+	// 6. Read-tool 4xx duplicate-key escaped token leak fails closed with unsafe upstream response.
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"resource_not_found","message":"` + escapedToken + `","message":"safe"}`))
+	}))
+	defer errServer.Close()
+	errUp, err := NewUpstream(errServer.URL, token, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errCS := connectInMemory(t, NewFullServer(errUp))
+	if msg, isErr := callToolText(t, errCS, "list_resources", map[string]any{}); !isErr || !strings.Contains(msg, "unsafe upstream response") || strings.Contains(msg, token) {
+		t.Fatalf("read-tool 4xx duplicate escaped token leak not blocked: isErr=%t msg=%q", isErr, msg)
+	}
 }
 
-// TestRunQueryUnconfirmedOutcomesAndStrictSQL pins P2 findings #2 and #5:
-// once POST /execute is submitted, malformed 4xx, oversized/malformed/trailing/
-// unknown-field/inconsistent 200 responses all return the unconfirmed-outcome
-// error with exactly 1 POST sent, and full controlhub-mcp enforces strict SQL decoding.
+func TestKnownControlledErrorCodesMatchOpenAPI(t *testing.T) {
+	doc, err := openapi3.NewLoader().LoadFromData(openapi.YAML)
+	if err != nil {
+		t.Fatalf("load OpenAPI: %v", err)
+	}
+	errSchema := doc.Components.Schemas["ErrorResponse"]
+	if errSchema == nil || errSchema.Value == nil {
+		t.Fatal("ErrorResponse schema missing from OpenAPI")
+	}
+	codeProp := errSchema.Value.Properties["error"]
+	if codeProp == nil || codeProp.Value == nil {
+		t.Fatal("ErrorResponse.error property missing from OpenAPI")
+	}
+	openapiSet := make(map[string]struct{}, len(codeProp.Value.Enum))
+	for _, raw := range codeProp.Value.Enum {
+		code, ok := raw.(string)
+		if !ok {
+			t.Fatalf("non-string enum value %#v", raw)
+		}
+		openapiSet[code] = struct{}{}
+		if !isKnownControlledErrorCode(code) {
+			t.Errorf("OpenAPI ErrorResponse code %q missing from knownControlledErrorCodes", code)
+		}
+	}
+	for code := range knownControlledErrorCodes {
+		if _, ok := openapiSet[code]; !ok {
+			t.Errorf("knownControlledErrorCodes contains %q which is not in OpenAPI ErrorResponse.error enum", code)
+		}
+	}
+}
+
+// TestRunQueryUnconfirmedOutcomesAndStrictSQL pins P2 findings #1, #2, and #5:
+// once POST /execute is submitted, malformed/unknown/missing-message/token-leaking 4xx,
+// oversized/malformed/trailing/unknown-field/inconsistent 200 responses all return the
+// unconfirmed-outcome error with exactly 1 POST sent and zero token leakage.
 func TestRunQueryUnconfirmedOutcomesAndStrictSQL(t *testing.T) {
 	const token = "chmp_unconfirmed_sql"
 	escapedToken := `\u0063` + token[1:]
@@ -1095,11 +1217,15 @@ func TestRunQueryUnconfirmedOutcomesAndStrictSQL(t *testing.T) {
 		{"504 gateway timeout", http.StatusGatewayTimeout, "gateway timeout"},
 		{"400 HTML gateway error", http.StatusBadRequest, "<html>400 Bad Request</html>"},
 		{"400 malformed JSON", http.StatusBadRequest, `{"error":`},
-		{"403 trailing JSON on error", http.StatusForbidden, `{"error":"machine_scope_denied"}{"trailing":1}`},
+		{"403 trailing JSON on error", http.StatusForbidden, `{"error":"machine_scope_denied","message":"denied"}{"trailing":1}`},
 		{"400 oversized error body", http.StatusBadRequest, `{"error":"validation_failed","message":"` + strings.Repeat("a", maxErrorResponseBytes+64) + `"}`},
-		{"400 non-controlled code", http.StatusBadRequest, `{"error":"Not A Code!"}`},
+		{"400 missing message", http.StatusBadRequest, `{"error":"validation_failed"}`},
+		{"400 unknown code outside OpenAPI enum", http.StatusBadRequest, `{"error":"not_in_openapi_enum","message":"unknown"}`},
+		{"400 non-controlled code", http.StatusBadRequest, `{"error":"Not A Code!","message":"bad"}`},
+		{"400 duplicate key escaped token leak", http.StatusBadRequest, `{"error":"validation_failed","message":"` + escapedToken + `","message":"safe"}`},
 		{"oversized 200 body", http.StatusOK, `{"executionId":1,"rows":[["` + strings.Repeat("a", maxResponseBytes+16) + `"]]}`},
 		{"malformed 200 JSON", http.StatusOK, `{"executionId":1,"rows":[`},
+		{"malformed 200 JSON containing literal token preserves unconfirmed", http.StatusOK, `{"executionId":1,"rows":[["` + token + `"`},
 		{"malformed 200 JSON containing escaped token preserves unconfirmed", http.StatusOK, `{"executionId":1,"rows":[["` + escapedToken + `"`},
 		{"trailing JSON after valid SQL reply", http.StatusOK, `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}{"trailing":true}`},
 		{"unknown field on SQL reply in full server", http.StatusOK, `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"unexpectedExtra":"blocked"}`},
@@ -1127,8 +1253,8 @@ func TestRunQueryUnconfirmedOutcomesAndStrictSQL(t *testing.T) {
 			}
 			cs := connectInMemory(t, NewFullServer(up))
 			msg, isErr := callToolText(t, cs, "run_readonly_query", map[string]any{"targetId": 7, "statement": "SELECT id FROM orders"})
-			if !isErr || !strings.Contains(msg, "query outcome unconfirmed; no retry was submitted") || posts.Load() != 1 {
-				t.Fatalf("got isErr=%t msg=%q posts=%d, want unconfirmed error and 1 POST", isErr, msg, posts.Load())
+			if !isErr || !strings.Contains(msg, "query outcome unconfirmed; no retry was submitted") || strings.Contains(msg, token) || posts.Load() != 1 {
+				t.Fatalf("got isErr=%t msg=%q posts=%d, want unconfirmed error, no token, and 1 POST", isErr, msg, posts.Load())
 			}
 		})
 	}

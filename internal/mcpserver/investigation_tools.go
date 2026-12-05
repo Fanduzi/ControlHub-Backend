@@ -327,8 +327,14 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 		wire.Visibility != model.InvestigationVisibilityPersonal ||
 		wire.EnvironmentID == 0 ||
 		wire.CapturedAt.IsZero() ||
+		wire.OwnedByCaller == nil ||
+		!*wire.OwnedByCaller ||
+		strings.TrimSpace(wire.Conclusion) != conclusion ||
 		wire.Evidence.Service.ServiceID != in.ServiceID ||
-		(wire.OwnedByCaller != nil && !*wire.OwnedByCaller) {
+		(parsedEvidence.EnvironmentID > 0 && (wire.EnvironmentID != parsedEvidence.EnvironmentID || wire.Evidence.EnvironmentID != parsedEvidence.EnvironmentID)) ||
+		(parsedEvidence.Selected != nil && (wire.Evidence.Selected == nil || wire.Evidence.Selected.EventID != parsedEvidence.Selected.EventID)) ||
+		(in.ExecutionID != "" && (wire.Execution == nil || wire.Execution.ExecutionID != in.ExecutionID)) ||
+		(in.ExecutionID == "" && wire.Execution != nil) {
 		return nil, errDraftOutcomeUnconfirmed
 	}
 	out := model.SavedInvestigationRun{
@@ -336,7 +342,7 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 		ServiceID:     wire.ServiceID,
 		EnvironmentID: wire.EnvironmentID,
 		Visibility:    wire.Visibility,
-		OwnedByCaller: wire.OwnedByCaller == nil || *wire.OwnedByCaller,
+		OwnedByCaller: *wire.OwnedByCaller,
 		AuthorLabel:   wire.AuthorLabel,
 		ParentRunID:   wire.ParentRunID,
 		Conclusion:    wire.Conclusion,

@@ -199,19 +199,19 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 		return nil, err
 	}
 	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > req.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
-		if c.legacyQuery {
+		if c.legacyCompat {
 			return nil, errors.New("query result unavailable")
 		}
 		return nil, errOutcomeUnconfirmed
 	}
 	if target.Engine == "postgresql" && (res.Context == nil || res.Context.Database != req.Database || res.Context.Schema != req.Schema) {
-		if c.legacyQuery {
+		if c.legacyCompat {
 			return nil, errors.New("query connection mismatch")
 		}
 		return nil, errOutcomeUnconfirmed
 	}
 	if (target.Engine == "redis" && (len(res.Rows) != 1 || len(res.Columns) != 1 || *res.Truncated)) || !validToolPage(req, target.Engine, res) {
-		if c.legacyQuery {
+		if c.legacyCompat {
 			return nil, errors.New("incomplete query result")
 		}
 		return nil, errOutcomeUnconfirmed
@@ -226,7 +226,7 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	}
 	for i, row := range res.Rows {
 		if len(row) != len(names) || len(res.Flags[i]) != len(names) {
-			if c.legacyQuery {
+			if c.legacyCompat {
 				return nil, errors.New("incomplete query result")
 			}
 			return nil, errOutcomeUnconfirmed
@@ -252,7 +252,7 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
-		if c.legacyQuery {
+		if c.legacyCompat {
 			return nil, errors.New("query result unavailable")
 		}
 		return nil, errOutcomeUnconfirmed

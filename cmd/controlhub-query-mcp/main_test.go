@@ -40,10 +40,12 @@ func TestLegacyQueryMCPWireCompatibility(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
 	denyTargets := false
+	execMode := "mismatch"
 
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		isDenied := denyTargets
+		curExec := execMode
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/query-targets":
@@ -60,8 +62,18 @@ func TestLegacyQueryMCPWireCompatibility(t *testing.T) {
 		case "/me/query-executions/42/lock-evidence":
 			_, _ = w.Write([]byte(`{"executionId":"42","targetId":7,"status":"not_observed","recordedAt":"` + now.Format(time.RFC3339) + `"}`))
 		case "/query-targets/7/execute":
-			// Echo wrong PostgreSQL schema so legacy query connection mismatch triggers.
-			_, _ = w.Write([]byte(`{"executionId":91,"targetResourceId":7,"engine":"postgresql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"context":{"database":"orders","schema":"wrong"},"pagination":{"page":1,"pageSize":20,"hasPreviousPage":false,"hasNextPage":false}}`))
+			switch curExec {
+			case "mismatch":
+				// Echo wrong PostgreSQL schema so legacy query connection mismatch triggers.
+				_, _ = w.Write([]byte(`{"executionId":91,"targetResourceId":7,"engine":"postgresql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"context":{"database":"orders","schema":"wrong"},"pagination":{"page":1,"pageSize":20,"hasPreviousPage":false,"hasNextPage":false}}`))
+			case "extra_error_fields":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"query_not_allowed","message":"blocked","requestId":"req-legacy-123"}`))
+			case "malformed_200":
+				_, _ = w.Write([]byte(`{"executionId":91,"rows":[`))
+			case "oversized_200":
+				_, _ = w.Write([]byte(`{"executionId":91,"rows":[["` + strings.Repeat("a", (1<<20)+16) + `"]]}`))
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -119,23 +131,36 @@ func TestLegacyQueryMCPWireCompatibility(t *testing.T) {
 		}
 	}
 
-	// 3. Legacy SQL execute preserves exact "query connection mismatch" error.
-	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
-		Name:      "run_readonly_query",
-		Arguments: map[string]any{"targetId": 7, "database": "orders", "statement": "SELECT id FROM orders"},
-	})
-	if err != nil || res == nil || !res.IsError || len(res.Content) != 1 {
-		t.Fatalf("expected query connection mismatch error, got res=%+v err=%v", res, err)
-	}
-	if got := res.Content[0].(*mcp.TextContent).Text; got != "query connection mismatch" {
-		t.Fatalf("legacy PG mismatch error = %q, want exact %q", got, "query connection mismatch")
+	// 3. Legacy SQL execute preserves exact pre-M13 errors (mismatch, extra error fields, malformed/oversized 200).
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{"mismatch", "query connection mismatch"},
+		{"extra_error_fields", "query_not_allowed"},
+		{"malformed_200", "unexpected ControlHub response contract"},
+		{"oversized_200", "incomplete or oversized ControlHub response"},
+	} {
+		mu.Lock()
+		execMode = tc.mode
+		mu.Unlock()
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+			Name:      "run_readonly_query",
+			Arguments: map[string]any{"targetId": 7, "database": "orders", "statement": "SELECT id FROM orders"},
+		})
+		if err != nil || res == nil || !res.IsError || len(res.Content) != 1 {
+			t.Fatalf("mode %s expected error, got res=%+v err=%v", tc.mode, res, err)
+		}
+		if got := res.Content[0].(*mcp.TextContent).Text; got != tc.want {
+			t.Fatalf("mode %s error = %q, want exact %q", tc.mode, got, tc.want)
+		}
 	}
 
 	// 4. Legacy machine_scope_denied preserves exact pre-M13 wording.
 	mu.Lock()
 	denyTargets = true
 	mu.Unlock()
-	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_targets", Arguments: map[string]any{}})
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_targets", Arguments: map[string]any{}})
 	if err != nil || res == nil || !res.IsError || len(res.Content) != 1 {
 		t.Fatalf("expected tool error, got res=%+v err=%v", res, err)
 	}
