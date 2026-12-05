@@ -352,9 +352,10 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	// otherwise close immediately with a fresh bounded teardown context so child
 	// process and temp dir clean up and quota reservation is released.
 	m.mu.Lock()
+	wasClosed := m.closed
 	authInvalid := authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(params.AuthSessionID))
 	reqCanceled := ctx.Err() != nil
-	if m.closed || authInvalid || reqCanceled {
+	if wasClosed || authInvalid || reqCanceled {
 		m.mu.Unlock()
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
 		closeUnpublishedSession(closeCtx, sess, handle, ephemeralDir)
@@ -363,7 +364,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		if authInvalid {
 			return SessionInfo{}, ErrUnauthorized
 		}
-		if m.closed {
+		if wasClosed {
 			return SessionInfo{}, ErrSessionClosed
 		}
 		return SessionInfo{}, ctx.Err()

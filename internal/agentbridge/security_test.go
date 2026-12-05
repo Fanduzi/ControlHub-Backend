@@ -385,8 +385,14 @@ func TestWorkspaceRegistrySymlinksDedupAndEphemeral(t *testing.T) {
 	if err != nil || !info.IsDir() {
 		t.Fatalf("ephemeral dir %q not created cleanly: %v", tmpDir, err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o500 {
-		t.Fatalf("ephemeral dir mode = %#o, want 0500", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o500 {
+			t.Fatalf("ephemeral dir mode = %#o, want 0500", perm)
+		}
+	} else {
+		if entries, rErr := os.ReadDir(tmpDir); rErr != nil || len(entries) != 0 {
+			t.Fatalf("ephemeral dir %q not readable/empty on Windows: entries=%d err=%v", tmpDir, len(entries), rErr)
+		}
 	}
 
 	// Symlink-swap TOCTOU detection: swapping a registered workspace symlink

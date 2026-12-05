@@ -365,8 +365,11 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		h.mu.Unlock()
 		return "", ErrSessionClosed
 	}
-	h.turnCount++
-	turnNum := h.turnCount
+	if ctx.Err() != nil {
+		h.mu.Unlock()
+		return "", fmt.Errorf("%w: acp session/prompt canceled before dispatch", errTurnStartRejected)
+	}
+	isFirstTurn := h.turnCount == 0
 	acpSessID := h.acpSessionID
 
 	turnID := strings.TrimSpace(req.TurnID)
@@ -381,19 +384,20 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 
 	var instr string
 	var effectiveCtx json.RawMessage
-	if turnNum == 1 {
+	if isFirstTurn {
 		instr = h.developerInstructions
 	}
 	if len(bytes.TrimSpace(req.Context)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Context), []byte("null")) {
 		effectiveCtx = req.Context
-	} else if turnNum == 1 {
+	} else if isFirstTurn {
 		effectiveCtx = h.initialContext
 	}
 	fullPrompt := formatTurnPrompt(instr, h.action, effectiveCtx, req.Prompt)
 
 	// Enqueue session/prompt BEFORE releasing h.mu so a subsequent CancelTurn
-	// can never overtake the prompt frame on the outbound queue. Close() cancels
-	// h.sessionCtx before acquiring h.mu, avoiding any AB-BA deadlock.
+	// can never overtake the prompt frame on the outbound queue. Commit
+	// h.turnCount strictly AFTER enqueue succeeds so a pre-dispatch cancel
+	// preserves first-turn developer instructions and initial context.
 	_, resCh, err := h.rpc.startCall(callCtx, "session/prompt", map[string]any{
 		"sessionId": acpSessID,
 		"prompt": []map[string]any{
@@ -405,13 +409,17 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	})
 	if err != nil {
 		h.mu.Unlock()
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if h.sessionCtx.Err() != nil {
+			return "", ErrSessionClosed
+		}
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return "", fmt.Errorf("%w: acp session/prompt canceled before dispatch", errTurnStartRejected)
 		}
 		return "", errors.New("acp session/prompt failed")
 	}
 
 	startedCh := make(chan struct{})
+	h.turnCount++
 	h.turnGen++
 	h.activeTurnID = turnID
 	h.turnStartedCh = startedCh
@@ -456,11 +464,11 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			} else if srRaw, ok := fields["stopReason"]; !ok {
 				invalidPromptResp = true
 				callErr = errors.New("acp prompt response missing stopReason")
-			} else if sr, srErr := decodeStrictJSONString(srRaw); srErr != nil || strings.TrimSpace(sr) == "" {
+			} else if sr, srErr := decodeStrictJSONString(srRaw); srErr != nil || !isValidACPStopReason(sr) {
 				invalidPromptResp = true
-				callErr = errors.New("acp prompt response missing stopReason")
+				callErr = errors.New("acp prompt response has invalid stopReason")
 			} else {
-				stopReason = strings.TrimSpace(sr)
+				stopReason = sr
 			}
 		}
 
@@ -478,13 +486,14 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				msg = "acp agent subprocess exited unexpectedly"
 			} else if invalidPromptResp {
 				code = "invalid_prompt_response"
-				msg = "acp agent returned an invalid prompt response (missing stopReason)"
+				msg = "acp agent returned an invalid prompt response (invalid or missing stopReason)"
 			}
 
 			// On any ambiguous/malformed prompt result (not a definitive valid
-			// JSON-RPC 2.0 section 5.1 rejection), claim retirement BEFORE emitting
-			// EventTurnFailed so SessionManager cannot admit a successor turn onto
-			// a session whose old prompt may still emit late updates or approvals.
+			// JSON-RPC 2.0 section 5.1 rejection), claim retirement AND initiate
+			// transport shutdown BEFORE emitting EventTurnFailed so a slow/blocked
+			// callback cannot delay teardown and SessionManager cannot admit a
+			// successor turn onto a dying child.
 			var fireTurn func(string, string)
 			var fireGone func()
 			var rpcToClose *stdioRPCClient
@@ -521,6 +530,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				for _, fn := range cancels {
 					fn()
 				}
+				if rpcToClose != nil {
+					rpcToClose.failTransport(errTransportClosed)
+					go func() { _ = rpcToClose.Close(context.Background()) }()
+				}
 			}
 
 			h.callbacks.Emit(BridgeEvent{
@@ -537,9 +550,6 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					Message: msg,
 				}),
 			})
-			if rpcToClose != nil {
-				go func() { _ = rpcToClose.Close(context.Background()) }()
-			}
 			if fireTurn != nil {
 				fireTurn(turnID, "acp_prompt_ambiguous")
 			} else if fireGone != nil {
@@ -583,52 +593,84 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sendCtx := ctx
-	var cancelSend context.CancelFunc
+	baseCtx := ctx
+	var cancelTimeout context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		sendCtx, cancelSend = context.WithTimeout(ctx, 5*time.Second)
-		defer cancelSend()
+		baseCtx, cancelTimeout = context.WithTimeout(ctx, 5*time.Second)
+		defer cancelTimeout()
 	}
 
 	// Hold h.mu while validating the active turn AND enqueueing session/cancel so
 	// a successor StartTurn can never interleave session/prompt ahead of cancel.
 	// Close() cancels h.sessionCtx before locking h.mu, avoiding AB-BA deadlock.
 	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return nil
-	}
 	if h.retiring {
 		h.mu.Unlock()
 		return errSessionRetired
+	}
+	if h.closed {
+		h.mu.Unlock()
+		return nil
 	}
 	reqTurnID := strings.TrimSpace(turnID)
 	if reqTurnID == "" || h.activeTurnID == "" || reqTurnID != h.activeTurnID {
 		h.mu.Unlock()
 		return errNoActiveTurn
 	}
-	h.turnCanceled = true
+	if err := baseCtx.Err(); err != nil {
+		h.mu.Unlock()
+		return err
+	}
 	acpSessID := h.acpSessionID
+	sessionCtx := h.sessionCtx
+	if sessionCtx == nil {
+		sessionCtx = context.Background()
+	}
+
+	var notifyErr error
+	if acpSessID != "" {
+		sendCtx, stopCancel := context.WithCancel(sessionCtx)
+		stopLink := context.AfterFunc(baseCtx, stopCancel)
+		// ACP v1 session/cancel is a JSON-RPC notification (no id).
+		// Enqueue BEFORE flipping h.turnCanceled or canceling approvals so a
+		// definite pre-enqueue context cancel/deadline preserves active turn state.
+		notifyErr = h.rpc.Notify(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
+		stopLink()
+		stopCancel()
+	}
+	if notifyErr != nil {
+		preEnqueueCancel := sessionCtx.Err() == nil && baseCtx.Err() != nil &&
+			(errors.Is(notifyErr, context.Canceled) || errors.Is(notifyErr, context.DeadlineExceeded))
+		if !preEnqueueCancel {
+			h.retiring = true
+		}
+		h.mu.Unlock()
+		if preEnqueueCancel {
+			return baseCtx.Err()
+		}
+		return errSessionRetired
+	}
+
+	h.turnCanceled = true
 	cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
 	for k, fn := range h.approvalCancels {
 		delete(h.approvalCancels, k)
 		cancels = append(cancels, fn)
 	}
+	h.mu.Unlock()
 	for _, fn := range cancels {
 		fn()
 	}
-
-	var notifyErr error
-	if acpSessID != "" {
-		// ACP v1 session/cancel is a JSON-RPC notification (no id).
-		notifyErr = h.rpc.Notify(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
-	}
-	h.mu.Unlock()
-
-	if notifyErr != nil {
-		return errors.New("acp session/cancel failed")
-	}
 	return nil
+}
+
+func isValidACPStopReason(reason string) bool {
+	switch reason {
+	case "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled":
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *acpSessionHandle) Close(ctx context.Context) error {

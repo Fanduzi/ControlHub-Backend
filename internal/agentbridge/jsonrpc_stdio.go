@@ -413,10 +413,10 @@ func (c *stdioRPCClient) cancelPending(key string) {
 	c.mu.Unlock()
 }
 
-func (c *stdioRPCClient) failCorrelatedPending(rawID json.RawMessage, err error) {
+func (c *stdioRPCClient) failCorrelatedPending(rawID json.RawMessage, err error) bool {
 	key, idErr := canonicalRPCID(rawID)
 	if idErr != nil {
-		return
+		return false
 	}
 	c.mu.Lock()
 	ch, ok := c.pending[key]
@@ -425,12 +425,13 @@ func (c *stdioRPCClient) failCorrelatedPending(rawID json.RawMessage, err error)
 	}
 	c.mu.Unlock()
 	if !ok {
-		return
+		return false
 	}
 	select {
 	case ch <- rpcCallResult{err: err}:
 	default:
 	}
+	return true
 }
 
 func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, out any) error {
@@ -478,15 +479,24 @@ func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, ou
 }
 
 func (c *stdioRPCClient) Notify(ctx context.Context, method string, params any) error {
-	if ctx == nil {
-		ctx = c.clientCtx
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
-	sendCtx, cancel := context.WithCancel(c.clientCtx)
-	stop := context.AfterFunc(ctx, cancel)
-	defer func() {
-		stop()
-		cancel()
-	}()
+	if c.clientCtx.Err() != nil {
+		return errTransportClosed
+	}
+	sendCtx := c.clientCtx
+	if ctx != nil {
+		var cancel context.CancelFunc
+		sendCtx, cancel = context.WithCancel(c.clientCtx)
+		stop := context.AfterFunc(ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
 	msg := struct {
 		JSONRPC string `json:"jsonrpc"`
 		Method  string `json:"method"`
@@ -496,7 +506,18 @@ func (c *stdioRPCClient) Notify(ctx context.Context, method string, params any) 
 		Method:  method,
 		Params:  params,
 	}
-	return c.writeJSON(sendCtx, msg)
+	err := c.writeJSON(sendCtx, msg)
+	if err != nil {
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, context.Canceled) {
+				return ctxErr
+			}
+		}
+		if c.clientCtx.Err() != nil && errors.Is(err, context.Canceled) {
+			return errTransportClosed
+		}
+	}
+	return err
 }
 
 func (c *stdioRPCClient) replyResult(rawID json.RawMessage, result any) error {
@@ -725,25 +746,25 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 				// Notifications with unsupported/missing jsonrpc version are ignored.
 				return false
 			}
-			if hasRPCID(msg.ID) {
-				c.failCorrelatedPending(msg.ID, err)
+			if hasRPCID(msg.ID) && c.failCorrelatedPending(msg.ID, err) {
+				return false
+			}
+		} else if errors.Is(err, errMalformedRPCResponse) && msg != nil && msg.Method == "" {
+			if hasRPCID(msg.ID) && c.failCorrelatedPending(msg.ID, err) {
+				return false
+			}
+		} else if rawID, ok := extractUniqueResponseIDBestEffort(line); ok {
+			// Best-effort safe correlation for any malformed JSON-RPC response frame
+			// rejected early by strict envelope validation (e.g., duplicate or wrong-case
+			// non-ID keys like "Result" or duplicate "result") that still carries a
+			// single unambiguous exact-case "id", no "method", and clean EOF after '}'.
+			if c.failCorrelatedPending(rawID, fmt.Errorf("%w: %v", errMalformedRPCResponse, err)) {
 				return false
 			}
 		}
-		if errors.Is(err, errMalformedRPCResponse) && msg != nil && hasRPCID(msg.ID) && msg.Method == "" {
-			c.failCorrelatedPending(msg.ID, err)
-			return false
-		}
-		// Best-effort safe correlation for any malformed JSON-RPC response frame
-		// rejected early by strict envelope validation (e.g., duplicate or wrong-case
-		// non-ID keys like "Result" or duplicate "result") that still carries a
-		// single unambiguous exact-case "id" and no "method".
-		if rawID, ok := extractUniqueResponseIDBestEffort(line); ok {
-			c.failCorrelatedPending(rawID, fmt.Errorf("%w: %v", errMalformedRPCResponse, err))
-			return false
-		}
-		// Fail closed on syntactically broken or uncorrelatable damaged frames
-		// while pending RPC calls exist so callers never hang indefinitely.
+		// Fail closed on syntactically broken, ID-less, unmatched malformed, or
+		// trailing-garbage frames while pending RPC calls exist so callers never
+		// hang indefinitely.
 		if c.hasPending() {
 			malErr := fmt.Errorf("%w: %v", errMalformedRPCResponse, err)
 			c.failTransport(malErr)
@@ -947,6 +968,9 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 			return nil, err
 		}
 	}
+	if !hasIDField && msg.Method == "" {
+		return &msg, fmt.Errorf("%w: response missing id", errMalformedRPCResponse)
+	}
 	if errorObjErr != nil {
 		if hasIDField && msg.Method == "" {
 			return &msg, fmt.Errorf("%w: %v", errMalformedRPCResponse, errorObjErr)
@@ -1023,6 +1047,9 @@ func extractUniqueResponseIDBestEffort(line []byte) (json.RawMessage, bool) {
 		return nil, false
 	}
 	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, false
 	}
 	if idCount != 1 {

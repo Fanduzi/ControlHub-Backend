@@ -1628,8 +1628,9 @@ func TestCodexRound7RetirementFIFOCancelEarlyCompleteAndByteBudget(t *testing.T)
 		}
 	})
 
-	// 4. StartTurn early-cancel handoff where turn completes cleanly right before
-	//    interruptOnce runs (returning errNoActiveTurn) MUST succeed with (turnID, nil)!
+	// 4. StartTurn early-cancel handoff where turn completes cleanly STRICTLY
+	//    AFTER stillActive==true and BEFORE interruptOnce acquires h.mu ->
+	//    interruptOnce returns errNoActiveTurn, and completeStart returns (turnID, nil)!
 	t.Run("early_cancel_after_clean_completion_returns_success", func(t *testing.T) {
 		rt := NewCodexRuntime(CodexRuntimeConfig{
 			Binary:    os.Args[0],
@@ -1648,27 +1649,44 @@ func TestCodexRound7RetirementFIFOCancelEarlyCompleteAndByteBudget(t *testing.T)
 		}
 		defer h.Close(context.Background())
 
+		ch := h.(*codexSessionHandle)
+		hookRan := false
+		ch.beforeEarlyInterrupt = func() {
+			hookRan = true
+			// Deliver valid turn/completed strictly AFTER stillActive==true and
+			// BEFORE interruptOnce runs so interruptOnce hits errNoActiveTurn!
+			ch.mu.Lock()
+			tid := ch.activeTurnID
+			thrID := ch.threadID
+			ch.mu.Unlock()
+			raw, _ := json.Marshal(map[string]any{
+				"threadId": thrID,
+				"turn":     map[string]any{"id": tid, "status": "completed"},
+			})
+			ch.handleNotification("turn/completed", raw)
+		}
+
 		startResCh := make(chan struct {
 			id  string
 			err error
 		}, 1)
 		go func() {
-			id, sErr := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_early_done", Prompt: "pre-ack-slow-complete"})
+			id, sErr := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_early_done", Prompt: "slow-turn-start"})
 			startResCh <- struct {
 				id  string
 				err error
 			}{id: id, err: sErr}
 		}()
 		time.Sleep(25 * time.Millisecond)
-		// Mark cancelRequested while turn/start is in flight; pre-ack already
-		// carries valid turn/completed, so by the time completeStart finishes
-		// bindAndFlushStart, turn is already cleanly completed!
 		if err := h.CancelTurn(context.Background(), "pub_early_done"); err != nil {
 			t.Fatalf("mid-start CancelTurn: %v", err)
 		}
 		res := <-startResCh
+		if !hookRan {
+			t.Fatal("expected beforeEarlyInterrupt hook to run inside completeStart")
+		}
 		if res.err != nil || res.id == "" {
-			t.Fatalf("expected clean StartTurn success when turn completed before early interrupt, got (%q, %v)", res.id, res.err)
+			t.Fatalf("expected clean StartTurn success when interruptOnce returned errNoActiveTurn, got (%q, %v)", res.id, res.err)
 		}
 	})
 
@@ -1722,6 +1740,131 @@ func TestCodexRound7RetirementFIFOCancelEarlyCompleteAndByteBudget(t *testing.T)
 			case <-deadline:
 				t.Fatal("timed out waiting for byte-budget notification_buffer_overflow turn.failed")
 			}
+		}
+	})
+}
+
+func TestCodexRound8RetiringCancelForeignThreadIDAndFirstTurnPreCancel(t *testing.T) {
+	// 1. CancelTurn checks h.retiring BEFORE h.closed so malformed-completion
+	//    retirement (retiring=true && closed=true) returns errSessionRetired, NOT nil.
+	t.Run("cancel_turn_checks_retiring_before_closed", func(t *testing.T) {
+		h := &codexSessionHandle{
+			retiring:            true,
+			closed:              true,
+			turnTerminalEmitted: make(map[string]bool),
+			interrupts:          make(map[string]*codexInterruptState),
+		}
+		if err := h.CancelTurn(context.Background(), "pub_1"); !errors.Is(err, errSessionRetired) {
+			t.Fatalf("Codex CancelTurn(retiring&&closed) = %v, want errSessionRetired", err)
+		}
+	})
+
+	// 2. Duplicate or wrong-case threadId on turn/completed MUST NOT be classified
+	//    as foreign via permissive json.Unmarshal — it must fail closed!
+	for _, tc := range []struct {
+		name   string
+		prompt string
+	}{
+		{name: "duplicate_thread_id_completed", prompt: "live-dup-thread-id-completed"},
+		{name: "wrong_case_thread_id_completed", prompt: "live-wrong-case-thread-id-completed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := NewCodexRuntime(CodexRuntimeConfig{
+				Binary:    os.Args[0],
+				ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+				ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+			})
+			mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.CloseAll(context.Background(), "done")
+
+			sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_r8_thr",
+				AdapterID:     "codex",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, sub, _, hub, err := mgr.SubscribeEvents("auth_r8_thr", sess.SessionID, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hub.Unsubscribe(sub)
+
+			if _, err := mgr.StartTurn(context.Background(), "auth_r8_thr", sess.SessionID, TurnStartRequest{Prompt: tc.prompt}); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+			sawInvalid := false
+			deadline := time.After(3 * time.Second)
+			for !sawInvalid {
+				select {
+				case ev := <-sub.ch:
+					if ev.Type == EventTurnFailed && strings.Contains(string(ev.Payload), "invalid_turn_completed") {
+						sawInvalid = true
+					}
+				case <-deadline:
+					t.Fatalf("%s: timed out waiting for invalid_turn_completed (may have been discarded as foreign)", tc.name)
+				}
+			}
+			retireDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(retireDeadline) {
+				if _, err := mgr.StartTurn(context.Background(), "auth_r8_thr", sess.SessionID, TurnStartRequest{Prompt: "after"}); errors.Is(err, ErrSessionNotFound) {
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			t.Fatalf("%s: expected session retired fail-closed", tc.name)
+		})
+	}
+
+	// 3. Pre-canceled first StartTurn on Codex does NOT consume turnCount==0, so
+	//    the subsequent real StartTurn still receives the session's initialContext!
+	t.Run("first_turn_pre_cancel_preserves_initial_context", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		doneCh := make(chan EventType, 4)
+		h, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:             "sess_r8_first_precan",
+			WorkspaceDir:          canonicalTempDir(t),
+			Action:                ActionQueryAssist,
+			Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			DeveloperInstructions: "Read-only instructions",
+		}, CallbackFuncs{
+			EmitFunc: func(ev BridgeEvent) {
+				if ev.Type == EventTurnCompleted || ev.Type == EventTurnFailed {
+					doneCh <- ev.Type
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close(context.Background())
+
+		preCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := h.StartTurn(preCtx, TurnStartRequest{TurnID: "pub_0", Prompt: "require-initial-context"}); !errors.Is(err, errTurnStartRejected) {
+			t.Fatalf("expected pre-canceled StartTurn to return errTurnStartRejected, got %v", err)
+		}
+
+		// Real first turn: helper verifies "query_error" initialContext is present!
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_1", Prompt: "require-initial-context"}); err != nil {
+			t.Fatalf("real StartTurn after pre-canceled first turn failed: %v", err)
+		}
+		select {
+		case evType := <-doneCh:
+			if evType != EventTurnCompleted {
+				t.Fatalf("expected EventTurnCompleted (initialContext preserved), got %s", evType)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for turn.completed")
 		}
 	})
 }
@@ -2281,6 +2424,52 @@ func runCodexHelperMain() int {
 					"id":     msg.ID,
 					"result": map[string]any{"turn": map[string]any{"id": turnID}},
 				})
+				continue
+			}
+
+			if strings.Contains(promptText, "live-dup-thread-id-completed") {
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				go func(tid string) {
+					time.Sleep(15 * time.Millisecond)
+					// Duplicate threadId with second value foreign: MUST NOT discard as foreign!
+					writeMu.Lock()
+					_, _ = fmt.Fprintf(os.Stdout, `{"method":"turn/completed","params":{"threadId":"%s","threadId":"foreign_thr","turn":{"id":"%s","status":"completed"}}}`+"\n", threadID, tid)
+					writeMu.Unlock()
+				}(turnID)
+				continue
+			}
+
+			if strings.Contains(promptText, "live-wrong-case-thread-id-completed") {
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				go func(tid string) {
+					time.Sleep(15 * time.Millisecond)
+					// Wrong-case ThreadId with foreign value: MUST NOT discard as foreign!
+					writeMu.Lock()
+					_, _ = fmt.Fprintf(os.Stdout, `{"method":"turn/completed","params":{"ThreadId":"foreign_thr","turn":{"id":"%s","status":"completed"}}}`+"\n", tid)
+					writeMu.Unlock()
+				}(turnID)
+				continue
+			}
+
+			if strings.Contains(promptText, "require-initial-context") {
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				go func(tid string) {
+					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
+					if !strings.Contains(promptText, "query_error") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "missing initial context"}}}})
+						return
+					}
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "completed"}}})
+				}(turnID)
 				continue
 			}
 

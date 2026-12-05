@@ -55,7 +55,7 @@ func TestLiveCodexAppServerHandshakeSmoke(t *testing.T) {
 	}
 	var hooksResp struct {
 		Data []struct {
-			Hooks []json.RawMessage `json:"hooks"`
+			Hooks *[]json.RawMessage `json:"hooks"`
 		} `json:"data"`
 	}
 	if err := ch.rpc.Call(ctx, "hooks/list", map[string]any{}, &hooksResp); err != nil {
@@ -67,25 +67,25 @@ func TestLiveCodexAppServerHandshakeSmoke(t *testing.T) {
 		t.Fatal("expected non-empty hooks/list data[] response from codex app-server")
 	}
 	for i, entry := range hooksResp.Data {
-		if len(entry.Hooks) != 0 {
+		if entry.Hooks == nil || len(*entry.Hooks) != 0 {
 			_ = handle.Close(context.Background())
-			t.Fatalf("expected empty hooks list in data[%d] with -c features.hooks=false, got %d hooks", i, len(entry.Hooks))
+			t.Fatalf("expected present non-null empty hooks[] in data[%d] with -c features.hooks=false, got %v", i, entry.Hooks)
 		}
 	}
 
 	var cfgResp struct {
 		Config struct {
-			Notify   []json.RawMessage `json:"notify"`
-			Features map[string]any    `json:"features"`
+			Notify   *[]json.RawMessage `json:"notify"`
+			Features map[string]any     `json:"features"`
 		} `json:"config"`
 	}
 	if err := ch.rpc.Call(ctx, "config/read", map[string]any{}, &cfgResp); err != nil {
 		_ = handle.Close(context.Background())
 		t.Fatalf("live codex config/read failed: %v", err)
 	}
-	if len(cfgResp.Config.Notify) != 0 {
+	if cfgResp.Config.Notify == nil || len(*cfgResp.Config.Notify) != 0 {
 		_ = handle.Close(context.Background())
-		t.Fatalf("expected empty notify=[] in live codex config/read, got %d entries", len(cfgResp.Config.Notify))
+		t.Fatalf("expected present non-null empty notify=[] in live codex config/read, got %v", cfgResp.Config.Notify)
 	}
 	if hooksFlag, exists := cfgResp.Config.Features["hooks"]; !exists || hooksFlag != false {
 		_ = handle.Close(context.Background())

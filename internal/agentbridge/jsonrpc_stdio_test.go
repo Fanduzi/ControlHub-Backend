@@ -592,6 +592,9 @@ func TestStdioRPCBrokenUncorrelatableFrameFailsTransportClosed(t *testing.T) {
 		{name: "truncated_json_response", reply: `{"jsonrpc":"2.0","id":1,"result":{"ok":`},
 		{name: "duplicate_top_level_id", reply: `{"jsonrpc":"2.0","id":1,"id":2,"result":{"ok":true}}`},
 		{name: "non_json_garbage_stdout", reply: `BROKEN STDOUT GARBAGE`},
+		{name: "id_less_response", reply: `{"jsonrpc":"2.0","result":{"ok":true}}`},
+		{name: "unmatched_malformed_response", reply: `{"jsonrpc":"2.0","id":999,"error":{}}`},
+		{name: "trailing_garbage_after_object", reply: `{"jsonrpc":"2.0","id":1,"result":{"ok":true}} trailing`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

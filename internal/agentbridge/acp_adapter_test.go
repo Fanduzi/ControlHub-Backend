@@ -835,6 +835,53 @@ func runACPHelperMain() int {
 					"result":  map[string]any{"stopReason": ""},
 				})
 
+			case strings.Contains(promptText, "malformed-prompt-reply-bogus-stop"):
+				sendJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rawID,
+					"result":  map[string]any{"stopReason": "bogus_reason"},
+				})
+
+			case strings.Contains(promptText, "delayed-permission-after-precancel"):
+				go func(reqID json.RawMessage) {
+					// Give caller time to run a pre-canceled CancelTurn before asking permission.
+					time.Sleep(60 * time.Millisecond)
+					permCh := registerAgentReq("s:after_precan")
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "after_precan",
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": sessionID,
+							"toolCall":  map[string]any{"toolCallId": "tc_after", "title": "After precancel", "kind": "execute"},
+							"options": []map[string]any{
+								{"optionId": "allow_after", "name": "Allow once", "kind": "allow_once"},
+							},
+						},
+					})
+					resp := <-permCh
+					var parsed struct {
+						Outcome struct {
+							Outcome  string `json:"outcome"`
+							OptionID string `json:"optionId"`
+						} `json:"outcome"`
+					}
+					_ = json.Unmarshal(resp.Result, &parsed)
+					if parsed.Outcome.Outcome != "selected" || parsed.Outcome.OptionID != "allow_after" {
+						sendJSON(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      reqID,
+							"error":   map[string]any{"code": -32000, "message": "permission was auto-cancelled after pre-canceled CancelTurn"},
+						})
+						return
+					}
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}(rawID)
+
 			case strings.Contains(promptText, "fast-immediate-delta-and-permission"):
 				// Immediately emit a delta AND a permission request upon receiving
 				// session/prompt (zero delay!) to verify turn.started ALWAYS precedes both.
@@ -1608,6 +1655,7 @@ func TestACPBrokenAndAmbiguousPromptRepliesRetireSessionBeforeSuccessor(t *testi
 	}{
 		{name: "truncated_json_prompt_reply", prompt: "malformed-prompt-reply-truncated"},
 		{name: "empty_stop_reason_ambiguous_reply", prompt: "malformed-prompt-reply-empty-stop"},
+		{name: "bogus_stop_reason_ambiguous_reply", prompt: "malformed-prompt-reply-bogus-stop"},
 		{name: "wrong_case_result_ambiguous_reply", prompt: "malformed-prompt-reply-wrong-case"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1693,4 +1741,170 @@ func TestACPBrokenAndAmbiguousPromptRepliesRetireSessionBeforeSuccessor(t *testi
 			}
 		})
 	}
+}
+
+func TestACPRound8TransportCloseBeforeEmitRetiringCancelFirstTurnAndPreCancel(t *testing.T) {
+	// 1. Ambiguous ACP stopReason ("bogus_reason") closes/fails the transport
+	//    BEFORE EventTurnFailed returns (even if Emit blocks!).
+	t.Run("transport_closed_before_turn_failed_emit", func(t *testing.T) {
+		wsDir := canonicalTempDir(t)
+		rt := NewACPRuntime(ACPRuntimeConfig{
+			Command:          os.Args[0],
+			Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+			ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+			AllowUnsandboxed: true,
+		})
+		emitEntered := make(chan struct{})
+		emitRelease := make(chan struct{})
+		var ah *acpSessionHandle
+
+		h, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:    "sess_acp_close_order",
+			WorkspaceDir: wsDir,
+			Action:       ActionQueryAssist,
+			Context:      json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		}, CallbackFuncs{
+			EmitFunc: func(ev BridgeEvent) {
+				if ev.Type == EventTurnFailed {
+					close(emitEntered)
+					<-emitRelease
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ah = h.(*acpSessionHandle)
+		defer h.Close(context.Background())
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_bogus_1", Prompt: "malformed-prompt-reply-bogus-stop"}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-emitEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for EventTurnFailed emit")
+		}
+		// While Emit is STILL blocked, transport teardown MUST already be underway/done!
+		select {
+		case <-ah.rpc.done:
+		case <-time.After(2 * time.Second):
+			close(emitRelease)
+			t.Fatal("ACP transport was NOT closed before EventTurnFailed emit completed")
+		}
+		close(emitRelease)
+	})
+
+	// 2. CancelTurn checks h.retiring BEFORE h.closed so malformed-completion
+	//    retirement (retiring=true && closed=true) returns errSessionRetired, NOT nil.
+	t.Run("cancel_turn_checks_retiring_before_closed", func(t *testing.T) {
+		h := &acpSessionHandle{
+			retiring: true,
+			closed:   true,
+		}
+		if err := h.CancelTurn(context.Background(), "turn_1"); !errors.Is(err, errSessionRetired) {
+			t.Fatalf("ACP CancelTurn(retiring&&closed) = %v, want errSessionRetired", err)
+		}
+	})
+
+	// 3. Pre-canceled first StartTurn does NOT consume turnCount==0, so the
+	//    subsequent real StartTurn still sends developerInstructions + initialContext!
+	t.Run("first_turn_pre_cancel_preserves_instructions_and_initial_context", func(t *testing.T) {
+		wsDir := canonicalTempDir(t)
+		rt := NewACPRuntime(ACPRuntimeConfig{
+			Command:          os.Args[0],
+			Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+			ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+			AllowUnsandboxed: true,
+		})
+		doneCh := make(chan EventType, 4)
+		h, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:             "sess_acp_first_precan",
+			WorkspaceDir:          wsDir,
+			Action:                ActionInvestigationDraft,
+			Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"service_investigation"}`),
+			DeveloperInstructions: "Investigation instructions must survive pre-cancel",
+		}, CallbackFuncs{
+			EmitFunc: func(ev BridgeEvent) {
+				if ev.Type == EventTurnCompleted || ev.Type == EventTurnFailed {
+					doneCh <- ev.Type
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close(context.Background())
+
+		preCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := h.StartTurn(preCtx, TurnStartRequest{TurnID: "turn_0", Prompt: "stream-full"}); !errors.Is(err, errTurnStartRejected) {
+			t.Fatalf("expected pre-canceled StartTurn to return errTurnStartRejected, got %v", err)
+		}
+
+		// Real first turn ("stream-full" helper asserts both DeveloperInstructions
+		// and "service_investigation" context are present in prompt!).
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_1", Prompt: "stream-full"}); err != nil {
+			t.Fatalf("real StartTurn after pre-canceled first turn failed: %v", err)
+		}
+		select {
+		case evType := <-doneCh:
+			if evType != EventTurnCompleted {
+				t.Fatalf("expected EventTurnCompleted (instructions & initial context preserved), got %s", evType)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for turn.completed")
+		}
+	})
+
+	// 4. Pre-canceled CancelTurn on an active ACP turn preserves active turn state
+	//    (does NOT flip turnCanceled=true) so subsequent permission approvals still succeed!
+	t.Run("pre_canceled_cancel_turn_preserves_approvals", func(t *testing.T) {
+		wsDir := canonicalTempDir(t)
+		rt := NewACPRuntime(ACPRuntimeConfig{
+			Command:          os.Args[0],
+			Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+			ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+			AllowUnsandboxed: true,
+		})
+		doneCh := make(chan EventType, 4)
+		h, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:    "sess_acp_precan_cancel",
+			WorkspaceDir: wsDir,
+			Action:       ActionQueryAssist,
+			Context:      json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		}, CallbackFuncs{
+			EmitFunc: func(ev BridgeEvent) {
+				if ev.Type == EventTurnCompleted || ev.Type == EventTurnFailed {
+					doneCh <- ev.Type
+				}
+			},
+			RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+				return ApprovalDecision{Decision: ApprovalApprove, OptionID: req.Options[0].OptionID}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close(context.Background())
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_keep_appr", Prompt: "delayed-permission-after-precancel"}); err != nil {
+			t.Fatal(err)
+		}
+		preCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := h.CancelTurn(preCtx, "turn_keep_appr"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled ACP CancelTurn = %v, want context.Canceled", err)
+		}
+
+		// Subsequent permission request on turn_keep_appr MUST still be approved -> EventTurnCompleted!
+		select {
+		case evType := <-doneCh:
+			if evType != EventTurnCompleted {
+				t.Fatalf("expected EventTurnCompleted (permission approved after pre-canceled CancelTurn), got %s", evType)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for turn.completed after pre-canceled CancelTurn")
+		}
+	})
 }

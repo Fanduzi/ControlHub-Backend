@@ -429,6 +429,7 @@ type codexSessionHandle struct {
 	pendingTurnRetireID  string
 	pendingTurnRetireWhy string
 	transportGoneFired   bool
+	beforeEarlyInterrupt func() // Optional test hook invoked right before early interruptOnce.
 }
 
 func (h *codexSessionHandle) emitTurnIDLocked() string {
@@ -713,7 +714,8 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 	// while turn/start was in flight.
 	var buffered []codexBufferedNotif
 	bufferedBytes := 0
-	for _, n := range st.preAckNotifs {
+	for i, n := range st.preAckNotifs {
+		st.preAckNotifs[i] = codexBufferedNotif{}
 		if n.turnID == turnID || n.unreadableCompleted {
 			if n.unreadableCompleted {
 				n.turnID = turnID
@@ -761,7 +763,11 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 				break
 			}
 			item := st.postBindQueue[0]
+			st.postBindQueue[0] = codexBufferedNotif{}
 			st.postBindQueue = st.postBindQueue[1:]
+			if len(st.postBindQueue) == 0 {
+				st.postBindQueue = nil
+			}
 			st.postBindBytes -= len(item.params)
 			if st.postBindBytes < 0 {
 				st.postBindBytes = 0
@@ -926,13 +932,12 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		return "", ErrTurnInProgress
 	}
 	threadID := h.threadID
-	h.turnCount++
-	turnNum := h.turnCount
+	isFirstTurn := h.turnCount == 0
 	h.activeStart = st
 	var effectiveCtx json.RawMessage
 	if len(bytes.TrimSpace(req.Context)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Context), []byte("null")) {
 		effectiveCtx = req.Context
-	} else if turnNum == 1 {
+	} else if isFirstTurn {
 		effectiveCtx = h.initialContext
 	}
 	h.mu.Unlock()
@@ -975,6 +980,11 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		}
 		return "", fmt.Errorf("%w: codex turn/start failed", errTurnStartAmbiguous)
 	}
+	// Commit first-turn counter strictly AFTER prompt enqueue succeeded so a
+	// pre-dispatch cancel preserves initialContext for the next turn.
+	h.mu.Lock()
+	h.turnCount++
+	h.mu.Unlock()
 
 	completeStart := func(res rpcCallResult) (string, error) {
 		turnID, cancelEarly, err := h.bindAndFlushStart(st, res)
@@ -984,8 +994,12 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		if cancelEarly {
 			h.mu.Lock()
 			stillActive := !h.closed && !h.retiring && h.activeTurnID == turnID && !h.turnTerminalEmitted[turnID]
+			hook := h.beforeEarlyInterrupt
 			h.mu.Unlock()
 			if stillActive {
+				if hook != nil {
+					hook()
+				}
 				if err := h.interruptOnce(context.Background(), turnID); err != nil {
 					if errors.Is(err, errNoActiveTurn) {
 						// Turn completed cleanly before interruptOnce acquired h.mu;
@@ -1277,13 +1291,13 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 	}
 
 	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return nil
-	}
 	if h.retiring {
 		h.mu.Unlock()
 		return errSessionRetired
+	}
+	if h.closed {
+		h.mu.Unlock()
+		return nil
 	}
 	if st := h.activeStart; st != nil {
 		matchesStart := (st.publicTurnID != "" && reqTurnID == st.publicTurnID) ||
@@ -1548,16 +1562,12 @@ func (h *codexSessionHandle) handleProcessExit(_ error) {
 func extractCodexNotificationMeta(method string, params json.RawMessage) (threadID, turnID string, ok bool) {
 	switch method {
 	case "turn/started", "turn/completed":
-		// Use strict exact-case duplicate-free decoding so duplicate "id" or
-		// "turn" keys are flagged unreadable instead of silently picking the
-		// last duplicate key via json.Unmarshal.
+		// Use strict exact-case duplicate-free decoding so duplicate or wrong-case
+		// "threadId", "turn", or "id" keys are NEVER classified as foreign via
+		// permissive json.Unmarshal and instead route as unreadable completions.
 		fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turn"})
 		if err != nil {
-			var threadProbe struct {
-				ThreadID string `json:"threadId"`
-			}
-			_ = json.Unmarshal(params, &threadProbe)
-			return threadProbe.ThreadID, "", false
+			return "", "", false
 		}
 		if rawThread, hasThread := fields["threadId"]; hasThread {
 			if tid, tErr := decodeStrictJSONString(rawThread); tErr == nil {
@@ -1585,14 +1595,25 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 		return threadID, strings.TrimSpace(tid), true
 	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 		"item/started", "item/mcpToolCall/progress", "item/completed", "error":
-		var p struct {
-			ThreadID string `json:"threadId"`
-			TurnID   string `json:"turnId"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil {
+		fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turnId"})
+		if err != nil {
 			return "", "", false
 		}
-		return p.ThreadID, strings.TrimSpace(p.TurnID), true
+		if rawThread, hasThread := fields["threadId"]; hasThread {
+			tid, tErr := decodeStrictJSONString(rawThread)
+			if tErr != nil {
+				return "", "", false
+			}
+			threadID = tid
+		}
+		if rawTurn, hasTurn := fields["turnId"]; hasTurn {
+			tid, tErr := decodeStrictJSONString(rawTurn)
+			if tErr != nil {
+				return "", "", false
+			}
+			turnID = strings.TrimSpace(tid)
+		}
+		return threadID, turnID, true
 	default:
 		return "", "", false
 	}
