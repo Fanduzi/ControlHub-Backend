@@ -36,13 +36,39 @@ func TestOriginAndServerIdentity(t *testing.T) {
 	}
 }
 
-func TestLegacyQueryMCPErrorWordingCompatibility(t *testing.T) {
+func TestLegacyQueryMCPWireCompatibility(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	denyTargets := false
+
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"error":"machine_scope_denied","message":"denied"}`))
+		mu.Lock()
+		isDenied := denyTargets
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/query-targets":
+			if isDenied {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"machine_scope_denied","message":"denied"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders PG","engine":"postgresql","connections":[{"database":"orders","defaultSchema":"app"}]}]}`))
+		case "/query-targets/7/personal-table-schema":
+			_, _ = w.Write([]byte(`{"targetId":7,"engine":"postgresql","database":"orders","schema":"app","tables":[{"name":"orders"}]}`))
+		case "/query-targets/7/redis/keys":
+			_, _ = w.Write([]byte(`{"keys":["order:1"],"truncated":false}`))
+		case "/me/query-executions/42/lock-evidence":
+			_, _ = w.Write([]byte(`{"executionId":"42","targetId":7,"status":"not_observed","recordedAt":"` + now.Format(time.RFC3339) + `"}`))
+		case "/query-targets/7/execute":
+			// Echo wrong PostgreSQL schema so legacy query connection mismatch triggers.
+			_, _ = w.Write([]byte(`{"executionId":91,"targetResourceId":7,"engine":"postgresql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"context":{"database":"orders","schema":"wrong"},"pagination":{"page":1,"pageSize":20,"hasPreviousPage":false,"hasNextPage":false}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	defer fixture.Close()
-	up, err := newUpstream(fixture.URL, "chmp_legacy_scope", true)
+
+	up, err := newUpstream(fixture.URL, "chmp_legacy_wire", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,12 +83,63 @@ func TestLegacyQueryMCPErrorWordingCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
-	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_targets", Arguments: map[string]any{}})
+
+	// 1. Legacy read tools advertise OutputSchema (typed mcp.AddTool wire contract).
+	listed, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]*mcp.Tool, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		byName[tool.Name] = tool
+	}
+	for _, readTool := range []string{"list_targets", "describe_table", "search_redis_keys", "get_pg_lock_evidence"} {
+		tool, ok := byName[readTool]
+		if !ok || tool.OutputSchema == nil {
+			t.Fatalf("legacy tool %s must advertise non-nil OutputSchema", readTool)
+		}
+	}
+	if byName["run_readonly_query"].OutputSchema != nil {
+		t.Fatal("legacy run_readonly_query must keep nil OutputSchema")
+	}
+
+	// 2. Legacy read tools populate StructuredContent.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"list_targets", map[string]any{}},
+		{"describe_table", map[string]any{"targetId": 7, "database": "orders"}},
+		{"search_redis_keys", map[string]any{"targetId": 7, "prefix": "order:"}},
+		{"get_pg_lock_evidence", map[string]any{"executionId": "42"}},
+	} {
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+		if err != nil || res == nil || res.IsError || res.StructuredContent == nil {
+			t.Fatalf("legacy %s did not return StructuredContent: res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	// 3. Legacy SQL execute preserves exact "query connection mismatch" error.
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "run_readonly_query",
+		Arguments: map[string]any{"targetId": 7, "database": "orders", "statement": "SELECT id FROM orders"},
+	})
+	if err != nil || res == nil || !res.IsError || len(res.Content) != 1 {
+		t.Fatalf("expected query connection mismatch error, got res=%+v err=%v", res, err)
+	}
+	if got := res.Content[0].(*mcp.TextContent).Text; got != "query connection mismatch" {
+		t.Fatalf("legacy PG mismatch error = %q, want exact %q", got, "query connection mismatch")
+	}
+
+	// 4. Legacy machine_scope_denied preserves exact pre-M13 wording.
+	mu.Lock()
+	denyTargets = true
+	mu.Unlock()
+	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_targets", Arguments: map[string]any{}})
 	if err != nil || res == nil || !res.IsError || len(res.Content) != 1 {
 		t.Fatalf("expected tool error, got res=%+v err=%v", res, err)
 	}
-	got := res.Content[0].(*mcp.TextContent).Text
-	if got != "machine_scope_denied" {
+	if got := res.Content[0].(*mcp.TextContent).Text; got != "machine_scope_denied" {
 		t.Fatalf("legacy controlhub-query-mcp error = %q, want exact %q", got, "machine_scope_denied")
 	}
 }

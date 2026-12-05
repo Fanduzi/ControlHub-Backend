@@ -11,23 +11,25 @@ import (
 	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/fan/controlhub/internal/model"
 )
 
 type listInput struct {
-	Search string `json:"search,omitempty"`
-	Page   int    `json:"page,omitempty"`
+	Search string `json:"search,omitempty" jsonschema:"Optional target display name filter"`
+	Page   int    `json:"page,omitempty" jsonschema:"One-based page number; defaults to 1"`
 }
 
 type queryInput struct {
-	TargetID             uint64 `json:"targetId"`
-	Statement            string `json:"statement"`
-	Database             string `json:"database,omitempty"`
-	MaxRows              int    `json:"maxRows,omitempty"`
-	Page                 int    `json:"page,omitempty"`
-	PageSize             int    `json:"pageSize,omitempty"`
-	MongoSnapshot        string `json:"mongoSnapshot,omitempty"`
-	ClickHouseGeneration string `json:"clickHouseGeneration,omitempty"`
+	TargetID             uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
+	Statement            string `json:"statement" jsonschema:"One governed read in the target engine's query language"`
+	Database             string `json:"database,omitempty" jsonschema:"For PostgreSQL, select a database from list_targets"`
+	MaxRows              int    `json:"maxRows,omitempty" jsonschema:"Overall row cap, default 20, maximum 500; upstream limits still apply"`
+	Page                 int    `json:"page,omitempty" jsonschema:"MongoDB or ClickHouse page, starting at 1; specify pageSize"`
+	PageSize             int    `json:"pageSize,omitempty" jsonschema:"MongoDB or ClickHouse rows per page"`
+	MongoSnapshot        string `json:"mongoSnapshot,omitempty" jsonschema:"MongoDB snapshot from the preceding page of the same query"`
+	ClickHouseGeneration string `json:"clickHouseGeneration,omitempty" jsonschema:"ClickHouse generation returned by list_targets"`
 }
 
 func (c *client) targets(ctx context.Context, page int, id uint64, search string) (model.PersonalTargetPage, error) {
@@ -96,6 +98,14 @@ func validPersonalTarget(target model.PersonalQueryTarget) bool {
 		return len(target.SchemaPreview) > 0
 	}
 	return false
+}
+
+func (c *client) listTargetsTyped(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, model.PersonalTargetPage, error) {
+	if in.Page == 0 {
+		in.Page = 1
+	}
+	out, err := c.targets(ctx, in.Page, 0, strings.TrimSpace(in.Search))
+	return nil, out, err
 }
 
 func (c *client) listTargets(ctx context.Context, in listInput) (any, error) {
@@ -189,12 +199,21 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 		return nil, err
 	}
 	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > req.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
+		if c.legacyQuery {
+			return nil, errors.New("query result unavailable")
+		}
 		return nil, errOutcomeUnconfirmed
 	}
 	if target.Engine == "postgresql" && (res.Context == nil || res.Context.Database != req.Database || res.Context.Schema != req.Schema) {
+		if c.legacyQuery {
+			return nil, errors.New("query connection mismatch")
+		}
 		return nil, errOutcomeUnconfirmed
 	}
 	if (target.Engine == "redis" && (len(res.Rows) != 1 || len(res.Columns) != 1 || *res.Truncated)) || !validToolPage(req, target.Engine, res) {
+		if c.legacyQuery {
+			return nil, errors.New("incomplete query result")
+		}
 		return nil, errOutcomeUnconfirmed
 	}
 	pagination := res.Pagination
@@ -207,6 +226,9 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	}
 	for i, row := range res.Rows {
 		if len(row) != len(names) || len(res.Flags[i]) != len(names) {
+			if c.legacyQuery {
+				return nil, errors.New("incomplete query result")
+			}
 			return nil, errOutcomeUnconfirmed
 		}
 		for j, cell := range row {
@@ -230,7 +252,21 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
+		if c.legacyQuery {
+			return nil, errors.New("query result unavailable")
+		}
 		return nil, errOutcomeUnconfirmed
 	}
+	if containsTokenInJSONBytes(data, c.token) {
+		return nil, errors.New("unsafe upstream response")
+	}
 	return json.RawMessage(data), nil
+}
+
+func (c *client) runQueryTyped(ctx context.Context, _ *mcp.CallToolRequest, in queryInput) (*mcp.CallToolResult, any, error) {
+	raw, err := c.runQuery(ctx, in)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw.(json.RawMessage))}}}, nil, nil
 }

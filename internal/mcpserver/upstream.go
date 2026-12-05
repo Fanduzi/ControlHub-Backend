@@ -55,12 +55,20 @@ type Upstream struct {
 }
 
 // client pairs an immutable Upstream with server-profile behavior so
-// controlhub-query-mcp preserves its legacy wire/error wording while
-// controlhub-mcp enforces strict SQL decoding and scope-naming hints.
+// controlhub-query-mcp preserves its legacy wire/error contract while
+// controlhub-mcp enforces strict SQL decoding, strict write-error confirmation,
+// and scope-naming hints.
 type client struct {
 	*Upstream
 	strictSQL        bool
 	includeScopeHint bool
+	legacyQuery      bool
+}
+
+type wireErrorEnvelope struct {
+	Code    string          `json:"error"`
+	Message string          `json:"message,omitempty"`
+	Details json.RawMessage `json:"details,omitempty"`
 }
 
 func validPersonalToken(token string) bool {
@@ -157,34 +165,10 @@ func (u *Upstream) containsToken(values ...string) bool {
 	return false
 }
 
-// containsTokenInJSONValue recursively scans decoded JSON objects (both keys
-// and values), arrays, and strings so JSON unicode escapes like \u0063hmp_...
-// cannot bypass raw byte scanning.
-func containsTokenInJSONValue(v any, token string) bool {
-	if token == "" || v == nil {
-		return false
-	}
-	switch x := v.(type) {
-	case string:
-		return strings.Contains(x, token)
-	case []any:
-		for _, item := range x {
-			if containsTokenInJSONValue(item, token) {
-				return true
-			}
-		}
-	case map[string]any:
-		for k, val := range x {
-			if strings.Contains(k, token) || containsTokenInJSONValue(val, token) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// containsTokenInJSONBytes checks both raw bytes and decoded JSON keys/strings
-// for the personal token so neither literal nor unicode-escaped tokens pass.
+// containsTokenInJSONBytes scans raw bytes AND streams every decoded JSON
+// string token (both object keys and string values, including ALL duplicate
+// members at any depth without map overwrite) so Unicode escapes like
+// \u0063hmp_... cannot slip past credential screening.
 func containsTokenInJSONBytes(data []byte, token string) bool {
 	if token == "" || len(data) == 0 {
 		return false
@@ -194,32 +178,49 @@ func containsTokenInJSONBytes(data []byte, token string) bool {
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	var decoded any
-	if err := dec.Decode(&decoded); err != nil {
-		return false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			// Stop on EOF or syntax error without conflating malformed JSON
+			// with a token leak; strict JSON decoding handles syntax errors.
+			return false
+		}
+		if s, ok := tok.(string); ok && strings.Contains(s, token) {
+			return true
+		}
 	}
-	return containsTokenInJSONValue(decoded, token)
+}
+
+// decodeControlledHTTPError parses an upstream error response strictly.
+// validCode is true only when the response is a complete, strict JSON error
+// envelope carrying a valid controlled code that does not leak token.
+// validEnvelope is true when the response is a complete, strict JSON error
+// envelope (even if its code did not match controlledCodePattern).
+func decodeControlledHTTPError(status int, reader io.Reader, requiredScope model.MachineScope, includeScopeHint bool, token string) (err error, validCode bool, validEnvelope bool) {
+	fallback := fmt.Errorf("ControlHub request refused (HTTP %d)", status)
+	raw, readErr := io.ReadAll(io.LimitReader(reader, maxErrorResponseBytes+1))
+	if readErr != nil || len(raw) == 0 || len(raw) > maxErrorResponseBytes {
+		return fallback, false, false
+	}
+	var e wireErrorEnvelope
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	dec.DisallowUnknownFields()
+	if dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF {
+		return fallback, false, false
+	}
+	if controlledCodePattern.MatchString(e.Code) && (token == "" || !strings.Contains(e.Code, token)) {
+		if includeScopeHint && status == http.StatusForbidden && e.Code == "machine_scope_denied" && requiredScope != "" {
+			return fmt.Errorf("machine_scope_denied: personal token requires scope %q", requiredScope), true, true
+		}
+		return errors.New(e.Code), true, true
+	}
+	return fallback, false, true
 }
 
 func controlledHTTPError(status int, reader io.Reader, requiredScope model.MachineScope, includeScopeHint bool, token string) error {
-	raw, err := io.ReadAll(io.LimitReader(reader, maxErrorResponseBytes+1))
-	if err != nil || len(raw) > maxErrorResponseBytes {
-		return fmt.Errorf("ControlHub request refused (HTTP %d)", status)
-	}
-	var e struct {
-		Code string `json:"error"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if dec.Decode(&e) == nil && dec.Decode(new(any)) == io.EOF &&
-		controlledCodePattern.MatchString(e.Code) &&
-		(token == "" || !strings.Contains(e.Code, token)) {
-		if includeScopeHint && status == http.StatusForbidden && e.Code == "machine_scope_denied" && requiredScope != "" {
-			return fmt.Errorf("machine_scope_denied: personal token requires scope %q", requiredScope)
-		}
-		return errors.New(e.Code)
-	}
-	return fmt.Errorf("ControlHub request refused (HTTP %d)", status)
+	err, _, _ := decodeControlledHTTPError(status, reader, requiredScope, includeScopeHint, token)
+	return err
 }
 
 func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
@@ -257,7 +258,17 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		return errUpstreamNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		if opts.unconfirmedErr != nil && resp.StatusCode >= 500 {
+		if opts.unconfirmedErr != nil {
+			if resp.StatusCode < 400 || resp.StatusCode >= 500 {
+				return opts.unconfirmedErr
+			}
+			httpErr, validCode, validEnvelope := decodeControlledHTTPError(resp.StatusCode, resp.Body, opts.requiredScope, c.includeScopeHint, c.token)
+			if validCode {
+				return httpErr
+			}
+			if c.legacyQuery && validEnvelope {
+				return httpErr
+			}
 			return opts.unconfirmedErr
 		}
 		return controlledHTTPError(resp.StatusCode, resp.Body, opts.requiredScope, c.includeScopeHint, c.token)
@@ -269,9 +280,12 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		}
 		return errors.New("incomplete or oversized ControlHub response")
 	}
-	if containsTokenInJSONBytes(data, c.token) {
+	// 1. Check raw bytes for literal token leaks first.
+	if c.token != "" && bytes.Contains(data, []byte(c.token)) {
 		return errors.New("unsafe upstream response")
 	}
+	// 2. Strictly decode JSON before running decoded-token screening so
+	// malformed/trailing write replies always preserve the unconfirmed-outcome signal.
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	if opts.strict {
@@ -283,15 +297,18 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		}
 		return errors.New("unexpected ControlHub response contract")
 	}
+	// 3. Stream-scan every decoded JSON string token (including duplicate members)
+	// so Unicode escapes like \u0063hmp_... cannot leak.
+	if containsTokenInJSONBytes(data, c.token) {
+		return errors.New("unsafe upstream response")
+	}
 	return nil
 }
 
-// defaultClient wraps an Upstream with the full-stack server settings for
-// direct white-box unit callers.
 func (u *Upstream) fullClient() *client {
-	return &client{Upstream: u, strictSQL: true, includeScopeHint: true}
+	return &client{Upstream: u, strictSQL: true, includeScopeHint: true, legacyQuery: false}
 }
 
 func (u *Upstream) queryClient() *client {
-	return &client{Upstream: u, strictSQL: false, includeScopeHint: false}
+	return &client{Upstream: u, strictSQL: false, includeScopeHint: false, legacyQuery: true}
 }

@@ -8,17 +8,20 @@ import (
 	"net/url"
 	"strconv"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/fan/controlhub/internal/model"
 )
 
 type describeTableInput struct {
-	TargetID uint64 `json:"targetId"`
+	TargetID uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
 	model.PersonalTableSchemaQuery
 }
 
-func (c *client) describeTable(ctx context.Context, in describeTableInput) (any, error) {
+func (c *client) describeTableCore(ctx context.Context, in describeTableInput) (model.PersonalTableSchemaResponse, error) {
+	var empty model.PersonalTableSchemaResponse
 	if in.TargetID == 0 || in.Validate() != nil || c.containsToken(in.Table, in.Database) {
-		return nil, errors.New("invalid table schema selector")
+		return empty, errors.New("invalid table schema selector")
 	}
 	q := make(url.Values)
 	if in.Database != "" {
@@ -42,12 +45,21 @@ func (c *client) describeTable(ctx context.Context, in describeTableInput) (any,
 		strict:        true,
 		requiredScope: model.MachineScopeGovernedSelect,
 	}); err != nil {
-		return nil, err
+		return empty, err
 	}
 	if !matchesTableSchema(in, out) {
-		return nil, errors.New("unexpected table schema response")
+		return empty, errors.New("unexpected table schema response")
 	}
 	return out, nil
+}
+
+func (c *client) describeTable(ctx context.Context, in describeTableInput) (any, error) {
+	return c.describeTableCore(ctx, in)
+}
+
+func (c *client) describeTableTyped(ctx context.Context, _ *mcp.CallToolRequest, in describeTableInput) (*mcp.CallToolResult, model.PersonalTableSchemaResponse, error) {
+	out, err := c.describeTableCore(ctx, in)
+	return nil, out, err
 }
 
 func matchesTableSchema(in describeTableInput, out model.PersonalTableSchemaResponse) bool {

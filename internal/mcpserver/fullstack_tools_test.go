@@ -777,16 +777,54 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 				ID: 77, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
 				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
 			})
+		case "ok_omitted_owner_flag":
+			// Omitted ownedByCaller (nil) with all other critical fields intact is accepted.
+			evBytes, _ := json.Marshal(parsed.Evidence)
+			_, _ = fmt.Fprintf(w, `{"id":79,"serviceId":5,"environmentId":1,"visibility":"personal","conclusion":"draft","evidence":%s,"capturedAt":"%s"}`, evBytes, now.Format(time.RFC3339))
 		case "shared_response":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 78, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityShared,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, CapturedAt: now,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
 			})
 		case "zero_id":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 0, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, CapturedAt: now,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
 			})
+		case "missing_env":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 80, ServiceID: 5, EnvironmentID: 0, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
+			})
+		case "zero_captured_at":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 81, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence,
+			})
+		case "wrong_evidence_service":
+			badEv := *parsed.Evidence
+			badEv.Service.ServiceID = 999
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 82, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: badEv, CapturedAt: now,
+			})
+		case "not_owned_by_caller":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 83, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: false, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
+			})
+		case "4xx_html":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("<html><body>400 Bad Gateway Proxy Error</body></html>"))
+		case "4xx_malformed":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":`))
+		case "4xx_trailing":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"machine_scope_denied"}{"extra":1}`))
+		case "4xx_oversized":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"` + strings.Repeat("x", maxErrorResponseBytes+64) + `"}`))
 		case "scope_denied":
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":"machine_scope_denied"}`))
@@ -899,10 +937,26 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		}
 	}
 
-	// EVERY post-submit ambiguity (5xx, interrupted body, oversized, malformed JSON,
-	// trailing tokens, inconsistent response) MUST preserve unconfirmed-outcome signal
-	// and submit exactly 1 POST.
-	for _, m := range []string{"504", "short_body", "oversized", "malformed", "trailing", "shared_response", "zero_id"} {
+	// Omitted ownedByCaller on an otherwise complete SavedInvestigationRun is accepted.
+	setMode("ok_omitted_owner_flag")
+	if txt, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{
+		"serviceId":  5,
+		"conclusion": "draft with omitted owner flag",
+		"evidence":   evidenceArg,
+	}); isErr || !strings.Contains(txt, `"id":79`) {
+		t.Fatalf("omitted ownedByCaller should succeed, got isErr=%t text=%s", isErr, txt)
+	}
+
+	// EVERY post-submit ambiguity (5xx, malformed/trailing/oversized 4xx,
+	// interrupted body, oversized/malformed/trailing 200, inconsistent/incomplete
+	// SavedInvestigationRun) MUST preserve unconfirmed-outcome signal and submit
+	// exactly 1 POST.
+	for _, m := range []string{
+		"504", "short_body", "oversized", "malformed", "trailing",
+		"4xx_html", "4xx_malformed", "4xx_trailing", "4xx_oversized",
+		"shared_response", "zero_id", "missing_env", "zero_captured_at",
+		"wrong_evidence_service", "not_owned_by_caller",
+	} {
 		setMode(m)
 		before := posts.Load()
 		msg, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{
@@ -1005,22 +1059,48 @@ func TestEscapedTokenLeakFailClosed(t *testing.T) {
 	if msg, isErr := callToolText(t, cs, "save_investigation_draft", rawArgs); !isErr || draftPosts.Load() != 0 || strings.Contains(msg, token) {
 		t.Fatalf("escaped outgoing evidence leak not blocked: isErr=%t posts=%d msg=%q", isErr, draftPosts.Load(), msg)
 	}
+
+	// 5. Duplicate JSON member hiding an escaped token in an earlier key MUST NOT
+	// be overwritten or dropped on either outgoing evidence OR incoming upstream replies.
+	dupOutgoingArgs := json.RawMessage(`{"serviceId":5,"conclusion":"ok","evidence":{"service":{"serviceId":5,"name":"` + escapedToken + `","name":"safe"},"environmentId":1,"windowStart":"2026-12-04T12:00:00Z","windowEnd":"2026-12-05T12:00:00Z","deployments":[],"selected":{"eventId":"d1","serviceId":5,"environmentId":1,"deployedAt":"2026-12-05T11:55:00Z","sourceUrl":"https://github.com/Fanduzi/ControlHub-Backend/commit/` + strings.Repeat("a", 40) + `"},"dependencies":[],"topologyTruncated":false,"deploymentTruncated":false,"captureToken":"v1.tok"}}`)
+	if msg, isErr := callToolText(t, cs, "save_investigation_draft", dupOutgoingArgs); !isErr || draftPosts.Load() != 0 || strings.Contains(msg, token) {
+		t.Fatalf("duplicate-key escaped outgoing evidence leak not blocked: isErr=%t posts=%d msg=%q", isErr, draftPosts.Load(), msg)
+	}
+	mu.Lock()
+	profileBody = `{"resourceId":15,"resourceType":"service","resourceSubtype":"api","profile":{"a":"` + escapedToken + `","a":"safe"}}`
+	mu.Unlock()
+	if msg, isErr := callToolText(t, cs, "get_resource_profile", map[string]any{"resourceId": 15}); !isErr || !strings.Contains(msg, "unsafe upstream response") || strings.Contains(msg, token) {
+		t.Fatalf("duplicate-key escaped upstream profile leak not blocked: isErr=%t msg=%q", isErr, msg)
+	}
+	mu.Lock()
+	listBody = `{"items":[{"id":15,"resourceType":"service","resourceSubtype":"api","name":"api","displayName":"` + escapedToken + `","displayName":"safe","environmentId":1,"ownerId":1,"lifecycleStatus":"running","healthStatus":"healthy","healthFreshness":"fresh","origin":"manual","aliases":[],"externalIdentifiers":[],"labels":{},"createdAt":"2026-12-05T00:00:00Z","updatedAt":"2026-12-05T00:00:00Z"}],"pageInfo":{"page":1,"pageSize":20,"totalItems":1,"totalPages":1,"hasNextPage":false,"hasPreviousPage":false}}`
+	mu.Unlock()
+	if msg, isErr := callToolText(t, cs, "list_resources", map[string]any{}); !isErr || !strings.Contains(msg, "unsafe upstream response") || strings.Contains(msg, token) {
+		t.Fatalf("duplicate-key escaped upstream list leak not blocked: isErr=%t msg=%q", isErr, msg)
+	}
 }
 
 // TestRunQueryUnconfirmedOutcomesAndStrictSQL pins P2 findings #2 and #5:
-// once POST /execute is submitted, oversized/malformed/trailing/unknown-field/
-// inconsistent 200 responses all return the unconfirmed-outcome error with
-// exactly 1 POST sent, and full controlhub-mcp enforces strict SQL decoding.
+// once POST /execute is submitted, malformed 4xx, oversized/malformed/trailing/
+// unknown-field/inconsistent 200 responses all return the unconfirmed-outcome
+// error with exactly 1 POST sent, and full controlhub-mcp enforces strict SQL decoding.
 func TestRunQueryUnconfirmedOutcomesAndStrictSQL(t *testing.T) {
 	const token = "chmp_unconfirmed_sql"
+	escapedToken := `\u0063` + token[1:]
 	cases := []struct {
 		name   string
 		status int
 		body   string
 	}{
 		{"504 gateway timeout", http.StatusGatewayTimeout, "gateway timeout"},
+		{"400 HTML gateway error", http.StatusBadRequest, "<html>400 Bad Request</html>"},
+		{"400 malformed JSON", http.StatusBadRequest, `{"error":`},
+		{"403 trailing JSON on error", http.StatusForbidden, `{"error":"machine_scope_denied"}{"trailing":1}`},
+		{"400 oversized error body", http.StatusBadRequest, `{"error":"validation_failed","message":"` + strings.Repeat("a", maxErrorResponseBytes+64) + `"}`},
+		{"400 non-controlled code", http.StatusBadRequest, `{"error":"Not A Code!"}`},
 		{"oversized 200 body", http.StatusOK, `{"executionId":1,"rows":[["` + strings.Repeat("a", maxResponseBytes+16) + `"]]}`},
 		{"malformed 200 JSON", http.StatusOK, `{"executionId":1,"rows":[`},
+		{"malformed 200 JSON containing escaped token preserves unconfirmed", http.StatusOK, `{"executionId":1,"rows":[["` + escapedToken + `"`},
 		{"trailing JSON after valid SQL reply", http.StatusOK, `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}{"trailing":true}`},
 		{"unknown field on SQL reply in full server", http.StatusOK, `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"unexpectedExtra":"blocked"}`},
 		{"inconsistent targetResourceId", http.StatusOK, `{"executionId":91,"targetResourceId":999,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}`},

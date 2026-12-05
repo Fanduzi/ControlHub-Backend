@@ -212,6 +212,20 @@ type saveDraftWireRequest struct {
 	CaptureToken string          `json:"captureToken"`
 }
 
+type savedDraftWireResponse struct {
+	ID            uint64                        `json:"id"`
+	ServiceID     uint64                        `json:"serviceId"`
+	EnvironmentID uint64                        `json:"environmentId"`
+	Visibility    string                        `json:"visibility"`
+	OwnedByCaller *bool                         `json:"ownedByCaller"`
+	AuthorLabel   string                        `json:"authorLabel,omitempty"`
+	ParentRunID   *uint64                       `json:"parentRunId"`
+	Conclusion    string                        `json:"conclusion"`
+	Evidence      model.ServiceInvestigation    `json:"evidence"`
+	Execution     *model.InvestigationExecution `json:"execution,omitempty"`
+	CapturedAt    time.Time                     `json:"capturedAt"`
+}
+
 // prepareDraftEvidence strips an optional echoed reviewPath and extracts
 // captureToken without re-encoding nested numbers through float64, then
 // validates the resulting object strictly against model.ServiceInvestigation.
@@ -296,20 +310,39 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 		CaptureToken: captureToken,
 	}
 
-	var out model.SavedInvestigationRun
+	var wire savedDraftWireResponse
 	if err := c.doRequest(ctx, requestOptions{
 		method:         http.MethodPost,
 		path:           fmt.Sprintf("/resources/%d/investigations", in.ServiceID),
 		body:           req,
-		out:            &out,
+		out:            &wire,
 		strict:         true,
 		requiredScope:  model.MachineScopeInvestigationsDraft,
 		unconfirmedErr: errDraftOutcomeUnconfirmed,
 	}); err != nil {
 		return nil, err
 	}
-	if out.ID == 0 || out.ServiceID != in.ServiceID || out.Visibility != model.InvestigationVisibilityPersonal {
+	if wire.ID == 0 ||
+		wire.ServiceID != in.ServiceID ||
+		wire.Visibility != model.InvestigationVisibilityPersonal ||
+		wire.EnvironmentID == 0 ||
+		wire.CapturedAt.IsZero() ||
+		wire.Evidence.Service.ServiceID != in.ServiceID ||
+		(wire.OwnedByCaller != nil && !*wire.OwnedByCaller) {
 		return nil, errDraftOutcomeUnconfirmed
+	}
+	out := model.SavedInvestigationRun{
+		ID:            wire.ID,
+		ServiceID:     wire.ServiceID,
+		EnvironmentID: wire.EnvironmentID,
+		Visibility:    wire.Visibility,
+		OwnedByCaller: wire.OwnedByCaller == nil || *wire.OwnedByCaller,
+		AuthorLabel:   wire.AuthorLabel,
+		ParentRunID:   wire.ParentRunID,
+		Conclusion:    wire.Conclusion,
+		Evidence:      wire.Evidence,
+		Execution:     wire.Execution,
+		CapturedAt:    wire.CapturedAt,
 	}
 	return savedInvestigationOutput{
 		SavedInvestigationRun: out,
