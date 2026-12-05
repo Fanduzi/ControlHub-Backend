@@ -716,6 +716,9 @@ func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return http.StatusBadRequest, "bad_request", "request body must be a JSON object"
 	}
+	if err := validateStrictJSONUTF8(trimmed); err != nil {
+		return http.StatusBadRequest, "bad_request", err.Error()
+	}
 	if err := rejectDuplicateJSONKeys(trimmed); err != nil {
 		return http.StatusBadRequest, "bad_request", err.Error()
 	}
@@ -773,9 +776,22 @@ func requireExactTopLevelJSONKeys(raw []byte, allowed []string) error {
 	return nil
 }
 
+const maxJSONNestingDepth = 64
+
 // rejectDuplicateJSONKeys fails closed on exact, case-folded, or Unicode-folded
-// duplicate member names at any object depth.
+// duplicate member names at any object depth (up to maxJSONNestingDepth).
 func rejectDuplicateJSONKeys(raw []byte) error {
+	return rejectDuplicateJSONKeysWithOpts(raw, true, maxJSONNestingDepth)
+}
+
+// rejectDuplicateExactJSONKeys fails closed on exact-case duplicate object keys
+// at any nesting depth (up to maxDepth) without conflating distinct exact-case
+// keys such as {"path": ..., "PATH": ...}.
+func rejectDuplicateExactJSONKeys(raw []byte, maxDepth int) error {
+	return rejectDuplicateJSONKeysWithOpts(raw, false, maxDepth)
+}
+
+func rejectDuplicateJSONKeysWithOpts(raw []byte, caseFold bool, maxDepth int) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	type frame struct {
@@ -795,8 +811,14 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
 			case '{':
+				if maxDepth > 0 && len(stack) >= maxDepth {
+					return errors.New("JSON nesting depth exceeds maximum allowed limit")
+				}
 				stack = append(stack, frame{isObject: true, expectKey: true, keys: make(map[string]struct{})})
 			case '[':
+				if maxDepth > 0 && len(stack) >= maxDepth {
+					return errors.New("JSON nesting depth exceeds maximum allowed limit")
+				}
 				stack = append(stack, frame{})
 			case '}', ']':
 				if len(stack) > 0 {
@@ -817,11 +839,14 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 			if !ok {
 				continue
 			}
-			folded := canonicalFoldKey(key)
-			if _, dup := top.keys[folded]; dup {
+			lookup := key
+			if caseFold {
+				lookup = canonicalFoldKey(key)
+			}
+			if _, dup := top.keys[lookup]; dup {
 				return fmt.Errorf("duplicate JSON field %q", key)
 			}
-			top.keys[folded] = struct{}{}
+			top.keys[lookup] = struct{}{}
 			top.expectKey = false
 			continue
 		}

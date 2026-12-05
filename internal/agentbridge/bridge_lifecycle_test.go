@@ -1726,4 +1726,70 @@ func TestEphemeralWorkspaceRecursiveCleanupAndErrorHandling(t *testing.T) {
 			t.Fatalf("lastWorkspaceCleanupErr leaked secret: %q", lastErr)
 		}
 	}
+
+	// Item 5: Safe POSIX workspace cleanup MUST NEVER chmod regular files or hard
+	// links on Unix — verify an external 0444 file hard-linked inside a 0500 nested
+	// scratch subdirectory is unlinked cleanly while keeping its exact 0444 mode!
+	extDir := t.TempDir()
+	extFile := filepath.Join(extDir, "external_readonly.txt")
+	if err := os.WriteFile(extFile, []byte("precious"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(extFile, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	var hardLinkWS string
+	rtLink := &fakeRuntime{
+		id:          "fake_hl",
+		displayName: "FakeHL",
+		available:   true,
+		onStart: func(req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+			hardLinkWS = req.WorkspaceDir
+			if err := os.Chmod(req.WorkspaceDir, 0o700); err != nil {
+				return nil, err
+			}
+			nested := filepath.Join(req.WorkspaceDir, "locked_sub")
+			if err := os.MkdirAll(nested, 0o700); err != nil {
+				return nil, err
+			}
+			if err := os.Link(extFile, filepath.Join(nested, "linked.txt")); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(nested, 0o500); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(req.WorkspaceDir, 0o500); err != nil {
+				return nil, err
+			}
+			return &fakeSessionHandle{}, nil
+		},
+	}
+	mgrHL, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rtLink}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgrHL.CloseAll(context.Background(), "done")
+	sessHL, err := mgrHL.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_r20_hl",
+		AdapterID:     "fake_hl",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(hardlink): %v", err)
+	}
+	if err := mgrHL.DeleteSession(context.Background(), "auth_r20_hl", sessHL.SessionID); err != nil {
+		t.Fatalf("DeleteSession(hardlink): %v", err)
+	}
+	if _, statErr := os.Stat(hardLinkWS); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("hard-link workspace %q still exists (stat err=%v)", hardLinkWS, statErr)
+	}
+	extInfo, err := os.Stat(extFile)
+	if err != nil {
+		t.Fatalf("external hard-linked file stat failed: %v", err)
+	}
+	if perm := extInfo.Mode().Perm(); perm != 0o444 {
+		t.Fatalf("external hard-linked file mode mutated to %#o, want untouched 0444", perm)
+	}
 }

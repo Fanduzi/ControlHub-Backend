@@ -675,7 +675,7 @@ func (r secretRedactor) scanStream(buf string, final bool) (emit string, remaind
 			return buf, ""
 		}
 		safeEnd := trimIncompleteTrailingUTF8(buf)
-		return buf[:safeEnd], buf[safeEnd:]
+		return buf[:safeEnd], strings.Clone(buf[safeEnd:])
 	}
 
 	var out strings.Builder
@@ -694,7 +694,7 @@ func (r secretRedactor) scanStream(buf string, final bool) (emit string, remaind
 				}
 			}
 			if needMore {
-				return out.String(), buf[pos:]
+				return out.String(), strings.Clone(buf[pos:])
 			}
 		}
 
@@ -732,7 +732,7 @@ func (r secretRedactor) scanStream(buf string, final bool) (emit string, remaind
 				}
 			}
 			if deferForLonger {
-				return out.String(), buf[pos:]
+				return out.String(), strings.Clone(buf[pos:])
 			}
 			if !longerAlreadyMatches {
 				out.WriteString("[REDACTED]")
@@ -744,7 +744,7 @@ func (r secretRedactor) scanStream(buf string, final bool) (emit string, remaind
 		// 3. No committed redaction at pos: emit one UTF-8 rune, holding back any
 		//    incomplete multi-byte rune at the buffer end when !final.
 		if !final && !utf8.FullRuneInString(rem) {
-			return out.String(), buf[pos:]
+			return out.String(), strings.Clone(buf[pos:])
 		}
 		_, size := utf8.DecodeRuneInString(rem)
 		if size <= 0 {

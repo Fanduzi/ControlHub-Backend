@@ -2,11 +2,14 @@ package agentbridge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -1087,4 +1090,50 @@ func TestStdioRPCRound19Hardening(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStdioRPCRound20IngressUTF8Hardening(t *testing.T) {
+	// Item 6: RPC method, string id, and jsonrpc version reject unpaired surrogates
+	// and invalid UTF-8 while keeping params raw for adapter-level classification.
+	badFrames := []struct {
+		name string
+		line []byte
+	}{
+		{"surrogate_method", []byte(`{"jsonrpc":"2.0","method":"foo\uD800"}`)},
+		{"invalid_utf8_method", []byte("{\"jsonrpc\":\"2.0\",\"method\":\"foo\xff\"}")},
+		{"surrogate_string_id", []byte(`{"jsonrpc":"2.0","id":"id_\uDC00","result":{}}`)},
+		{"invalid_utf8_string_id", []byte("{\"jsonrpc\":\"2.0\",\"id\":\"id_\xff\",\"result\":{}}")},
+		{"surrogate_jsonrpc_version", []byte(`{"jsonrpc":"2.\uD800","method":"ping"}`)},
+	}
+	for _, tc := range badFrames {
+		if _, err := parseRPCMessage(tc.line, false); err == nil {
+			t.Errorf("%s: parseRPCMessage unexpectedly succeeded", tc.name)
+		}
+	}
+	// Params stays raw so adapters can still classify & mark completionCorrupted.
+	msg, err := parseRPCMessage([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"x":"\uD800"}}`), false)
+	if err != nil || msg == nil || msg.Method != "session/update" {
+		t.Fatalf("expected raw params to pass RPC envelope intact, got (%+v, %v)", msg, err)
+	}
+
+	// Item 6: HTTP JSON ingress (decodeStrictJSONObject) returns 400 Bad Request
+	// on unpaired UTF-16 surrogates and invalid UTF-8 bytes.
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"http_unpaired_surrogate", []byte(`{"code":"CHB-\uD800"}`)},
+		{"http_invalid_utf8", []byte("{\"code\":\"CHB-\xff\"}")},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/pair", bytes.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		var dst struct {
+			Code string `json:"code"`
+		}
+		status, code, _ := decodeStrictJSONObject(rec, req, MaxPairBodyBytes, &dst, "code")
+		if status != http.StatusBadRequest || code != "bad_request" {
+			t.Fatalf("%s: decodeStrictJSONObject = (%d, %q), want (400, bad_request)", tc.name, status, code)
+		}
+	}
 }

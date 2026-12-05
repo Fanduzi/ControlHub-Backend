@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestValidateLoopbackAddr(t *testing.T) {
@@ -888,5 +889,44 @@ func TestASCIIOriginRejectsPunycodeFailClosed(t *testing.T) {
 				t.Fatalf("ParseAllowedOrigins(%q) = (%v, %v), want ([%q], nil)", tc.origin, list, err, tc.want)
 			}
 		})
+	}
+}
+
+// TestStreamRedactorClonesRetainedSuffix verifies Round-20 Item 11: retained
+// streaming redaction tail suffixes are cloned so a short suffix never pins a
+// large delta chunk's backing allocation in memory.
+func TestStreamRedactorClonesRetainedSuffix(t *testing.T) {
+	redactor := newSecretRedactor("chmp_super_secret_token")
+	sr := newStreamRedactor(redactor)
+
+	bigChunk := strings.Repeat("a", 65536) + "chmp_"
+	emit := sr.Delta("k1", bigChunk)
+	if len(emit) != 65536 {
+		t.Fatalf("emit len = %d, want 65536", len(emit))
+	}
+	rem := sr.streams["k1"]
+	if rem != "chmp_" {
+		t.Fatalf("retained remainder = %q, want %q", rem, "chmp_")
+	}
+	bigBase := uintptr(unsafe.Pointer(unsafe.StringData(bigChunk)))
+	bigEnd := bigBase + uintptr(len(bigChunk))
+	remPtr := uintptr(unsafe.Pointer(unsafe.StringData(rem)))
+	if remPtr >= bigBase && remPtr < bigEnd {
+		t.Fatal("retained streaming redaction suffix still aliases large delta chunk backing array")
+	}
+
+	// Also verify incomplete trailing UTF-8 byte path clones the remainder.
+	srEmpty := newStreamRedactor(newSecretRedactor())
+	utf8Chunk := strings.Repeat("b", 65536) + "\xe4\xb8" // first 2 bytes of 3-byte '中'
+	_ = srEmpty.Delta("k2", utf8Chunk)
+	remUTF8 := srEmpty.streams["k2"]
+	if remUTF8 != "\xe4\xb8" {
+		t.Fatalf("retained UTF-8 remainder = %q, want %q", remUTF8, "\xe4\xb8")
+	}
+	uBase := uintptr(unsafe.Pointer(unsafe.StringData(utf8Chunk)))
+	uEnd := uBase + uintptr(len(utf8Chunk))
+	uRemPtr := uintptr(unsafe.Pointer(unsafe.StringData(remUTF8)))
+	if uRemPtr >= uBase && uRemPtr < uEnd {
+		t.Fatal("retained UTF-8 suffix still aliases large delta chunk backing array")
 	}
 }

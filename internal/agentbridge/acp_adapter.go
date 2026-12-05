@@ -200,18 +200,22 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 			"version": BridgeVersion,
 		},
 	}
-	var initResp struct {
-		ProtocolVersion int `json:"protocolVersion"`
-	}
-	if err := rpc.Call(initCtx, "initialize", initParams, &initResp); err != nil {
+	var rawInitResp json.RawMessage
+	if err := rpc.Call(initCtx, "initialize", initParams, &rawInitResp); err != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
 		return nil, errors.New("acp initialize handshake failed")
 	}
-	if initResp.ProtocolVersion != acpProtocolVersion {
+	protoVer, err := decodeACPInitProtocolVersion(rawInitResp)
+	if err != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
-		return nil, fmt.Errorf("unsupported ACP protocolVersion %d (expected %d)", initResp.ProtocolVersion, acpProtocolVersion)
+		return nil, errors.New("acp initialize handshake failed")
+	}
+	if protoVer != acpProtocolVersion {
+		sessionCancel()
+		_ = rpc.Close(context.Background())
+		return nil, fmt.Errorf("unsupported ACP protocolVersion %d (expected %d)", protoVer, acpProtocolVersion)
 	}
 
 	// 2. session/new (mcpServers is ALWAYS a JSON array, never null)
@@ -228,25 +232,52 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 		"cwd":        req.WorkspaceDir,
 		"mcpServers": mcpServers,
 	}
-	var sessResp struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := rpc.Call(initCtx, "session/new", newSessParams, &sessResp); err != nil {
+	var rawSessResp json.RawMessage
+	if err := rpc.Call(initCtx, "session/new", newSessParams, &rawSessResp); err != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
 		return nil, errors.New("acp session/new failed")
 	}
-	if strings.TrimSpace(sessResp.SessionID) == "" {
+	acpSessID, err := decodeACPNewSessionID(rawSessResp)
+	if err != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
-		return nil, errors.New("acp session/new returned empty sessionId")
+		return nil, errors.New("acp session/new returned invalid or empty sessionId")
 	}
 
 	handle.mu.Lock()
-	handle.acpSessionID = sessResp.SessionID
+	handle.acpSessionID = acpSessID
 	handle.mu.Unlock()
 
 	return handle, nil
+}
+
+func decodeACPInitProtocolVersion(raw json.RawMessage) (int, error) {
+	fields, err := decodeStrictJSONObjectFields(raw, []string{"protocolVersion"})
+	if err != nil {
+		return 0, err
+	}
+	pvRaw, hasPV := fields["protocolVersion"]
+	if !hasPV {
+		return 0, errors.New("missing protocolVersion")
+	}
+	return decodeStrictJSONInt(pvRaw)
+}
+
+func decodeACPNewSessionID(raw json.RawMessage) (string, error) {
+	fields, err := decodeStrictJSONObjectFields(raw, []string{"sessionId"})
+	if err != nil {
+		return "", err
+	}
+	sidRaw, hasSID := fields["sessionId"]
+	if !hasSID {
+		return "", errors.New("missing sessionId")
+	}
+	sid, err := decodeStrictJSONString(sidRaw)
+	if err != nil || strings.TrimSpace(sid) == "" {
+		return "", errors.New("invalid or empty sessionId")
+	}
+	return sid, nil
 }
 
 func acpMCPEnv(cfg MCPConfig) []acpEnvVar {
@@ -366,6 +397,7 @@ type acpSessionHandle struct {
 	pendingTurnRetireWhy         string
 	transportGoneFired           bool
 	beforePromptClose            func()       // Optional test hook invoked right before synchronous rpcToClose.Close.
+	beforePromptErrClassify      func()       // Optional test hook invoked right before atomic prompt-error userClosed check+detach.
 	beforePromptCompleteClassify func()       // Optional test hook invoked right before atomic prompt-completion classify+detach.
 	beforeTurnStartedEmit        func()       // Optional test hook invoked right before Emit(EventTurnStarted).
 	onNotificationEntered        func(string) // Optional test hook invoked after handleNotification snapshots active turn before awaiting startedCh.
@@ -709,32 +741,34 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				msg = "acp agent returned an invalid prompt response (invalid or missing stopReason)"
 			}
 
-			// On any ambiguous/malformed prompt result (not a definitive valid
-			// JSON-RPC 2.0 section 5.1 rejection), claim retirement AND initiate
-			// transport shutdown BEFORE emitting EventTurnFailed so a slow/blocked
-			// callback cannot delay teardown and SessionManager cannot admit a
-			// successor turn onto a dying child. Notify SessionManager via the
-			// unconditional session-wide OnTransportClosed callback (NOT a
-			// turn-scoped callback) because the entire session transport is dead.
+			// Sample h.userClosed AND detach active turn atomically inside ONE
+			// h.mu critical section (matching the success path) so a racing
+			// explicit Close() can never deliver a late EventTurnFailed to direct
+			// adapter callers.
+			if hook := h.beforePromptErrClassify; hook != nil {
+				hook()
+			}
 			var fireGone func()
 			var rpcToClose *stdioRPCClient
 			if !isDefinitiveRPCRejection {
 				h.mu.Lock()
+				if h.userClosed {
+					cancels := h.clearActiveTurnLocked(turnID, myGen)
+					h.mu.Unlock()
+					for _, fn := range cancels {
+						fn()
+					}
+					return
+				}
 				wasClosed := h.closed
 				h.retiring = true
 				h.closed = true
-				if h.activeTurnID == turnID && h.turnGen == myGen {
-					h.activeTurnID = ""
-					h.turnStartedCh = nil
-					h.turnCanceled = false
-					h.resetTurnTrackingLocked()
-				}
-				cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
+				cancels := h.clearActiveTurnLocked(turnID, myGen)
 				for k, fn := range h.approvalCancels {
 					delete(h.approvalCancels, k)
 					cancels = append(cancels, fn)
 				}
-				if !wasClosed && !h.userClosed && !h.transportGoneFired && h.onTransportGone != nil {
+				if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
 					h.transportGoneFired = true
 					fireGone = h.onTransportGone
 				}
@@ -753,11 +787,19 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					cancelClose()
 				}
 			} else {
-				// Definitive RPC rejection leaves the session healthy: clear active
-				// turn state BEFORE publishing EventTurnFailed so a successor turn
-				// triggered immediately upon receiving turn.failed succeeds cleanly.
-				for _, fn := range h.clearActiveTurn(turnID, myGen) {
+				// Definitive RPC rejection leaves the session healthy: sample
+				// h.userClosed and clear active turn atomically BEFORE publishing
+				// EventTurnFailed so a racing Close() suppresses turn.failed and
+				// a healthy successor turn succeeds cleanly.
+				h.mu.Lock()
+				isUserClosed = h.userClosed
+				cancels := h.clearActiveTurnLocked(turnID, myGen)
+				h.mu.Unlock()
+				for _, fn := range cancels {
 					fn()
+				}
+				if isUserClosed {
+					return
 				}
 			}
 
@@ -1274,6 +1316,9 @@ func decodeACPApprovalContent(raw json.RawMessage, redactor secretRedactor) (acp
 			if (!hasOldText || oldText == "") && newText == "" {
 				return acpApprovalContent{}, errors.New("approval diff entry lacks concrete oldText/newText change")
 			}
+			if hasOldText && oldText == newText {
+				return acpApprovalContent{}, errors.New("approval diff entry has identical oldText and newText")
+			}
 			if redactor.scrubString(pathVal) != pathVal || redactor.scrubString(newText) != newText || (hasOldText && redactor.scrubString(oldText) != oldText) {
 				return acpApprovalContent{}, errors.New("approval diff entry altered by secret redaction")
 			}
@@ -1441,21 +1486,36 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	h.handleNotificationWithSeq(h.synthRecvSeq.Add(1), method, params)
 }
 
+func (h *acpSessionHandle) markActiveTurnCompletionCorrupted() {
+	h.mu.Lock()
+	if !h.closed && !h.retiring && h.activeTurnID != "" {
+		h.toolCallsOverflow = true
+		h.toolCallsCompletionCorrupted = true
+	}
+	h.mu.Unlock()
+}
+
 func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method string, params json.RawMessage) {
 	if method != "session/update" {
 		return
 	}
+	// Strictly distinguish a verified foreign session (exact duplicate-free
+	// "sessionId" key present, valid strict UTF-8 non-empty string, and
+	// != h.acpSessionID -> safely ignore) from malformed/missing/case-variant/
+	// duplicate outer routing (mark active turn completionCorrupted fail-closed!).
 	topFields, err := decodeStrictJSONObjectEnvelope(params, []string{"sessionId", "update"})
 	if err != nil {
+		h.markActiveTurnCompletionCorrupted()
 		return
 	}
 	sessRaw, hasSess := topFields["sessionId"]
-	updateRaw, hasUpdate := topFields["update"]
-	if !hasSess || !hasUpdate {
+	if !hasSess {
+		h.markActiveTurnCompletionCorrupted()
 		return
 	}
 	notifSessionID, err := decodeStrictJSONString(sessRaw)
 	if err != nil || strings.TrimSpace(notifSessionID) == "" {
+		h.markActiveTurnCompletionCorrupted()
 		return
 	}
 
@@ -1465,16 +1525,25 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		return
 	}
 	expectedSession := h.acpSessionID
+	if expectedSession == "" || notifSessionID != expectedSession {
+		h.mu.Unlock()
+		return
+	}
 	turnID := h.activeTurnID
+	if turnID == "" {
+		h.mu.Unlock()
+		return
+	}
+	updateRaw, hasUpdate := topFields["update"]
+	if !hasUpdate {
+		h.toolCallsOverflow = true
+		h.toolCallsCompletionCorrupted = true
+		h.mu.Unlock()
+		return
+	}
 	turnGen := h.turnGen
 	startedCh := h.turnStartedCh
 	h.mu.Unlock()
-	if expectedSession == "" || notifSessionID != expectedSession {
-		return
-	}
-	if turnID == "" {
-		return
-	}
 	if startedCh != nil {
 		if hook := h.onNotificationEntered; hook != nil {
 			hook(method)
@@ -2159,6 +2228,9 @@ func canonicalizeACPJSON(raw json.RawMessage) (string, error) {
 	if err := validateStrictJSONUTF8(raw); err != nil {
 		return "", err
 	}
+	if err := rejectDuplicateExactJSONKeys(raw, maxJSONNestingDepth); err != nil {
+		return "", err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var val any
@@ -2576,13 +2648,22 @@ func (h *acpSessionHandle) storeTrackedToolCall(turnGen uint64, sessionUpdate st
 
 	// Never retain oversized keys or exceed strict count/byte caps: enforce a
 	// sticky fail-closed per-turn overflow flag without evicting existing records.
+	// If a terminal tombstone cannot be stored, also mark the turn
+	// completion-corrupted so no approval can ever pass even if later completions
+	// free bytes and a repeated start arrives for this toolCallId.
 	if len(rec.ToolCallID) > maxACPTrackedEntryBytes {
 		h.toolCallsOverflow = true
+		if rec.Terminal {
+			h.toolCallsCompletionCorrupted = true
+		}
 		return
 	}
 	rec.RetainedBytes = acpToolCallRetainedBytes(rec)
 	if len(h.toolCalls) >= maxACPTrackedTools || h.toolCallsBytes+rec.RetainedBytes > maxACPTrackedBytesPerTurn {
 		h.toolCallsOverflow = true
+		if rec.Terminal {
+			h.toolCallsCompletionCorrupted = true
+		}
 		return
 	}
 	h.toolCallsBytes += rec.RetainedBytes

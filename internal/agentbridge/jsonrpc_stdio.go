@@ -1479,9 +1479,9 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 			hasIDField = true
 			msg.ID = append(json.RawMessage(nil), val...)
 		case "method":
-			var m string
-			if err := json.Unmarshal(val, &m); err != nil || m == "" {
-				return nil, errors.New("json-rpc method must be a non-empty string")
+			m, err := decodeStrictJSONString(val)
+			if err != nil || m == "" {
+				return nil, errors.New("json-rpc method must be a non-empty valid UTF-8 string")
 			}
 			msg.Method = m
 		case "params":
@@ -1540,8 +1540,8 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 		}
 	} else {
 		rawVer := bytes.TrimSpace(msg.JSONRPC)
-		var ver string
-		if err := json.Unmarshal(rawVer, &ver); err != nil || ver != "2.0" {
+		ver, err := decodeStrictJSONString(rawVer)
+		if err != nil || ver != "2.0" {
 			return &msg, fmt.Errorf("%w: %s", errInvalidJSONRPCVersion, string(rawVer))
 		}
 	}
@@ -1868,8 +1868,8 @@ func canonicalRPCID(raw json.RawMessage) (string, error) {
 		return "", errors.New("empty rpc id")
 	}
 	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
+		s, err := decodeStrictJSONString(trimmed)
+		if err != nil {
 			return "", err
 		}
 		return "s:" + s, nil

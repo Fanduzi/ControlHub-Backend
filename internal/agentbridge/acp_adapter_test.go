@@ -5467,3 +5467,352 @@ func TestACPRound19Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestACPRound20Hardening(t *testing.T) {
+	newHandle := func(onAppr func(context.Context, ApprovalRequest) (ApprovalDecision, error), onEmit func(BridgeEvent)) (*acpSessionHandle, context.Context) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_r20",
+			acpSessionID:    "acp_r20_1",
+			activeTurnID:    "turn_acp_r20_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc:            onEmit,
+				RequestApprovalFunc: onAppr,
+			},
+		}
+		reqCtx := context.WithValue(sessionCtx, rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_acp_r20_1",
+			turnGen: 1,
+			active:  true,
+		})
+		return h, reqCtx
+	}
+
+	// Item 1: Dropped terminal tombstone at byte cap sets toolCallsCompletionCorrupted=true
+	// so even after later completions free space and a repeated tool_call arrives, approvals fail closed.
+	t.Run("dropped_terminal_tombstone_at_byte_cap_corrupts_turn_even_after_space_freed", func(t *testing.T) {
+		called := 0
+		h, reqCtx := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+		}, nil)
+
+		blob := strings.Repeat("b", 3500)
+		for i := 0; i < 80; i++ {
+			n, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r20_1",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    fmt.Sprintf("fill_tc_%03d", i),
+					"title":         "Op",
+					"rawInput":      map[string]any{"d": blob},
+				},
+			})
+			h.handleNotification("session/update", n)
+		}
+		// Pad remaining < 3500 bytes right up to maxACPTrackedBytesPerTurn so a new
+		// terminal tombstone cannot fit.
+		h.mu.Lock()
+		rem := maxACPTrackedBytesPerTurn - h.toolCallsBytes
+		h.mu.Unlock()
+		if rem > 24 {
+			padLen := rem - len("fill_pad_tc") - len(`{"p":""}`) - 2
+			if padLen > 0 && padLen <= 3500 {
+				nPad, _ := json.Marshal(map[string]any{
+					"sessionId": "acp_r20_1",
+					"update": map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "fill_pad_tc",
+						"rawInput":      map[string]any{"p": strings.Repeat("q", padLen)},
+					},
+				})
+				h.handleNotification("session/update", nPad)
+			}
+		}
+
+		// Deliver terminal completion for a brand-new ID whose tombstone cannot fit at byte cap!
+		dropDone, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r20_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_dropped_tombstone_id_1234567890",
+				"status":        "completed",
+			},
+		})
+		h.handleNotification("session/update", dropDone)
+
+		// Free space by completing several large filled tool calls.
+		for i := 0; i < 5; i++ {
+			doneFill, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r20_1",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    fmt.Sprintf("fill_tc_%03d", i),
+					"status":        "completed",
+				},
+			})
+			h.handleNotification("session/update", doneFill)
+		}
+
+		// Send repeated tool_call + permission for the previously dropped completed ID.
+		reviveTC, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r20_1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "tc_dropped_tombstone_id_1234567890",
+				"title":         "Revived",
+				"rawInput":      map[string]any{"cmd": "echo revived"},
+			},
+		})
+		h.handleNotification("session/update", reviveTC)
+		perm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r20_1",
+			"toolCall":  map[string]any{"toolCallId": "tc_dropped_tombstone_id_1234567890"},
+			"options":   []map[string]any{{"optionId": "allow_r", "name": "Allow once", "kind": "allow_once"}},
+		})
+		if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+			t.Fatalf("permission after dropped terminal tombstone = %#v, want cancelled", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times after dropped terminal tombstone, want 0", called)
+		}
+	})
+
+	// Item 3: Malformed outer session/update routing corrupts active turn & downgrades pending approve -> cancelled;
+	// verified foreign sessionId is safely ignored without corrupting the active turn.
+	t.Run("malformed_outer_session_update_routing_corrupts_pending_approval", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			notifJSON   string
+			wantOutcome string
+		}{
+			{"case_variant_SessionId", `{"SessionId":"acp_r20_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_p","status":"completed"}}`, "cancelled"},
+			{"missing_sessionId", `{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_p","status":"completed"}}`, "cancelled"},
+			{"missing_update_for_our_session", `{"sessionId":"acp_r20_1"}`, "cancelled"},
+			{"verified_foreign_session_ignored", `{"sessionId":"acp_other_session","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_p","status":"completed"}}`, "selected"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				inAppr := make(chan struct{})
+				releaseAppr := make(chan struct{})
+				h, reqCtx := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					close(inAppr)
+					<-releaseAppr
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				}, nil)
+
+				perm, _ := json.Marshal(map[string]any{
+					"sessionId": "acp_r20_1",
+					"toolCall": map[string]any{
+						"toolCallId": "tc_p",
+						"title":      "Run ls",
+						"rawInput":   map[string]any{"cmd": "ls"},
+					},
+					"options": []map[string]any{{"optionId": "allow_p", "name": "Allow once", "kind": "allow_once"}},
+				})
+				resCh := make(chan any, 1)
+				go func() {
+					r, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm)
+					resCh <- r
+				}()
+				<-inAppr
+				h.handleNotification("session/update", json.RawMessage(tc.notifJSON))
+				close(releaseAppr)
+				got := <-resCh
+				if gotOutcome := got.(map[string]any)["outcome"].(map[string]any)["outcome"]; gotOutcome != tc.wantOutcome {
+					t.Fatalf("%s: outcome = %q, want %q", tc.name, gotOutcome, tc.wantOutcome)
+				}
+			})
+		}
+	})
+
+	// Item 6: ACP handshake / session/new rejects unpaired surrogate, invalid UTF-8,
+	// case-variant keys, and duplicate keys.
+	t.Run("session_new_rejects_unpaired_surrogate_and_duplicate_keys", func(t *testing.T) {
+		badSess := []json.RawMessage{
+			json.RawMessage(`{"sessionId":"acp_\uD800"}`),
+			json.RawMessage([]byte("{\"sessionId\":\"acp_\xff\"}")),
+			json.RawMessage(`{"SessionId":"acp_1"}`),
+			json.RawMessage(`{"sessionId":"a","sessionId":"b"}`),
+			json.RawMessage(`{"sessionId":"   "}`),
+		}
+		for i, raw := range badSess {
+			if sid, err := decodeACPNewSessionID(raw); err == nil {
+				t.Fatalf("badSess[%d] unexpectedly accepted %q", i, sid)
+			}
+		}
+		if sid, err := decodeACPNewSessionID(json.RawMessage(`{"sessionId":"acp_ok_1","modes":{}}`)); err != nil || sid != "acp_ok_1" {
+			t.Fatalf("valid session/new = (%q, %v), want (acp_ok_1, nil)", sid, err)
+		}
+		if _, err := decodeACPInitProtocolVersion(json.RawMessage(`{"ProtocolVersion":1}`)); err == nil {
+			t.Fatal("decodeACPInitProtocolVersion accepted case-variant key")
+		}
+		if _, err := decodeACPInitProtocolVersion(json.RawMessage(`{"protocolVersion":1,"extra":"\uD800"}`)); err == nil {
+			t.Fatal("decodeACPInitProtocolVersion accepted unpaired surrogate")
+		}
+	})
+
+	// Item 7: Reject duplicate JSON keys recursively in ACP rawInput canonicalization.
+	t.Run("rawInput_rejects_duplicate_top_level_and_nested_keys", func(t *testing.T) {
+		called := 0
+		h, reqCtx := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+		}, nil)
+
+		deepObj := strings.Repeat(`{"a":`, 70) + `1` + strings.Repeat(`}`, 70)
+		badInputs := []string{
+			`{"cmd":"ls","cmd":"rm -rf /"}`,
+			`{"args":{"path":"/workspace/a","path":"/etc/passwd"}}`,
+			`{"items":[{"k":1,"k":2}]}`,
+			deepObj,
+		}
+		for i, rawIn := range badInputs {
+			perm := json.RawMessage(fmt.Sprintf(`{"sessionId":"acp_r20_1","toolCall":{"toolCallId":"tc_dup_%d","title":"Run","rawInput":%s},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`, i, rawIn))
+			if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+				t.Fatalf("badInputs[%d] = %#v, want cancelled", i, res)
+			}
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times for duplicate/deep rawInput, want 0", called)
+		}
+
+		// Positive check: distinct exact-case keys ({"path":"a","PATH":"b"}) still succeed!
+		goodPerm := json.RawMessage(`{"sessionId":"acp_r20_1","toolCall":{"toolCallId":"tc_case_ok","title":"Run","rawInput":{"env":{"path":"a","PATH":"b"}}},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`)
+		if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", goodPerm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "selected" {
+			t.Fatalf("distinct-case rawInput = %#v, want selected", res)
+		}
+	})
+
+	// Item 9: Reject identical non-empty oldText == newText diff fail-closed.
+	t.Run("identical_oldText_and_newText_diff_declines_fail_closed", func(t *testing.T) {
+		called := 0
+		h, reqCtx := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+		}, nil)
+		perm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r20_1",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_same_diff",
+				"title":      "Edit",
+				"content":    []map[string]any{{"type": "diff", "path": "/workspace/a.go", "oldText": "unchanged", "newText": "unchanged"}},
+			},
+			"options": []map[string]any{{"optionId": "a", "name": "Allow", "kind": "allow_once"}},
+		})
+		if res, _ := h.handleServerRequest(reqCtx, "session/request_permission", perm); res.(map[string]any)["outcome"].(map[string]any)["outcome"] != "cancelled" {
+			t.Fatalf("identical oldText==newText diff = %#v, want cancelled", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times for identical diff, want 0", called)
+		}
+	})
+
+	// Item 10: Single-lock atomic close-check + detach on ACP prompt RPC error path
+	// suppresses late turn.failed when racing with explicit Close().
+	t.Run("racing_close_with_prompt_rpc_error_suppresses_late_turn_failed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			reply func(id string) string
+		}{
+			{"definitive_rpc_error", func(id string) string {
+				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"boom"}}`, id)
+			}},
+			{"invalid_prompt_response", func(id string) string {
+				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"invalid_reason"}}`, id)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var eventsMu sync.Mutex
+				var events []BridgeEvent
+				sessionCtx, sessionCancel := context.WithCancel(context.Background())
+				defer sessionCancel()
+				h := &acpSessionHandle{
+					redactor:        newSecretRedactor(),
+					sessionID:       "sess_acp_r20_err_cls",
+					acpSessionID:    "acp_r20_err_cls",
+					sessionCtx:      sessionCtx,
+					sessionCancel:   sessionCancel,
+					approvalCancels: make(map[uint64]context.CancelFunc),
+					toolNames:       make(map[string]string),
+					toolCalls:       make(map[string]acpTrackedToolCall),
+					outboundSem:     make(chan struct{}, 1),
+					callbacks: CallbackFuncs{
+						EmitFunc: func(ev BridgeEvent) {
+							eventsMu.Lock()
+							events = append(events, ev)
+							eventsMu.Unlock()
+						},
+					},
+				}
+				rpc := &stdioRPCClient{
+					outCh:        make(chan []byte, 4),
+					closingCh:    make(chan struct{}),
+					writerDone:   make(chan struct{}),
+					done:         make(chan struct{}),
+					clientCtx:    sessionCtx,
+					clientCancel: sessionCancel,
+					redactor:     newSecretRedactor(),
+					pending:      make(map[string]chan rpcCallResult),
+					reqSem:       make(chan struct{}, 2),
+				}
+				rpc.initSendSlots()
+				h.rpc = rpc
+
+				closeDone := make(chan struct{})
+				h.beforePromptErrClassify = func() {
+					// Simulate explicit Close() winning h.mu right before the prompt
+					// worker enters its single atomic userClosed-check + detach lock!
+					go func() {
+						defer close(closeDone)
+						_ = h.Close(context.Background())
+					}()
+					deadline := time.Now().Add(time.Second)
+					for time.Now().Before(deadline) {
+						h.mu.Lock()
+						uc := h.userClosed
+						h.mu.Unlock()
+						if uc {
+							break
+						}
+						time.Sleep(1 * time.Millisecond)
+					}
+				}
+
+				if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_r20_err_cls", Prompt: "hi"}); err != nil {
+					t.Fatalf("StartTurn: %v", err)
+				}
+				frame := <-rpc.outCh
+				var req struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if err := json.Unmarshal(frame, &req); err != nil {
+					t.Fatal(err)
+				}
+				rpc.handleLine([]byte(tc.reply(string(req.ID))))
+
+				select {
+				case <-closeDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for racing Close()")
+				}
+
+				eventsMu.Lock()
+				defer eventsMu.Unlock()
+				for _, ev := range events {
+					if ev.Type == EventTurnFailed {
+						t.Fatalf("%s: unexpected late EventTurnFailed after explicit Close(): %+v", tc.name, events)
+					}
+				}
+			})
+		}
+	})
+}

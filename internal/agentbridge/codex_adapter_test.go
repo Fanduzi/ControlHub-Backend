@@ -5399,50 +5399,322 @@ func TestCodexRound19Hardening(t *testing.T) {
 		}
 	})
 
-	t.Run("handleProcessExit_emits_turn_failed_for_activeStart_before_onTransportGone", func(t *testing.T) {
-		var eventsMu sync.Mutex
-		var events []BridgeEvent
-		h := newHandle(nil, func(ev BridgeEvent) {
-			eventsMu.Lock()
-			events = append(events, ev)
-			eventsMu.Unlock()
+	t.Run("real_child_exit_before_turn_start_ack_emits_turn_failed_before_session_closed", func(t *testing.T) {
+		// Real pipe EOF / stdioRPCClient readLoop teardown during a pending
+		// turn/start wired end-to-end through SessionManager: teardown runs
+		// failPendingCalls BEFORE onExit (handleProcessExit), so StartTurn
+		// wakes up first and coordinates atomically via failTransportExitLocked
+		// to emit EXACTLY ONE EventTurnFailed for the successor turn strictly
+		// BEFORE EventSessionClosed!
+		stdoutR, stdoutW := io.Pipe()
+		stdinR, stdinW := io.Pipe()
+		defer stdoutW.Close()
+		defer stdinR.Close()
+
+		var handleRef *codexSessionHandle
+		rt := &acpDirectHandleTestRuntime{
+			id: "codex",
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
+				sessionCtx, sessionCancel := context.WithCancel(context.Background())
+				h := &codexSessionHandle{
+					redactor:             newSecretRedactor(),
+					callbacks:            cb,
+					sessionID:            req.SessionID,
+					threadID:             "thr_r20_real_exit",
+					sessionCtx:           sessionCtx,
+					sessionCancel:        sessionCancel,
+					approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+					canceledTurns:        make(map[string]bool),
+					turnTerminalEmitted:  make(map[string]bool),
+					streamedMessageItems: make(map[string]bool),
+					outboundSem:          make(chan struct{}, 1),
+				}
+				clientCtx, clientCancel := context.WithCancel(context.Background())
+				rpc := &stdioRPCClient{
+					stdin:          stdinW,
+					outCh:          make(chan []byte, 8),
+					closingCh:      make(chan struct{}),
+					writerDone:     make(chan struct{}),
+					done:           make(chan struct{}),
+					maxLineBytes:   maxJSONRPCLineBytes,
+					clientCtx:      clientCtx,
+					clientCancel:   clientCancel,
+					redactor:       newSecretRedactor(),
+					pending:        make(map[string]chan rpcCallResult),
+					reqSem:         make(chan struct{}, 4),
+					allowOmitted:   true,
+					onNotification: h.handleNotification,
+					onRequest:      h.handleServerRequest,
+					onExit:         h.handleProcessExit,
+				}
+				rpc.initSendSlots()
+				rpc.writerWG.Add(1)
+				go rpc.writeLoop()
+				go rpc.readLoop(stdoutR)
+				h.rpc = rpc
+				handleRef = h
+				return h, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r20_exit",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_r20_exit", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		// Read the turn/start request written to stdin, then immediately close
+		// stdoutW to simulate a real child crash BEFORE turn/start ack!
+		go func() {
+			br := bufio.NewReader(stdinR)
+			_, _ = br.ReadBytes('\n')
+			_ = stdoutW.Close()
+		}()
+
+		_, startErr := mgr.StartTurn(context.Background(), "auth_r20_exit", sess.SessionID, TurnStartRequest{Prompt: "crash before ack"})
+		if !errors.Is(startErr, errSessionRetired) {
+			t.Fatalf("StartTurn err = %v, want errSessionRetired", startErr)
+		}
+
+		var failedCount int
+		var sawSessionClosed bool
+		deadline := time.After(3 * time.Second)
+	drainLoop:
+		for {
+			select {
+			case ev, ok := <-sub.ch:
+				if !ok {
+					break drainLoop
+				}
+				if ev.Type == EventTurnFailed {
+					if sawSessionClosed {
+						t.Fatal("EventTurnFailed arrived AFTER EventSessionClosed!")
+					}
+					if ev.TurnID == "" {
+						t.Fatal("EventTurnFailed missing TurnID")
+					}
+					failedCount++
+				}
+				if ev.Type == EventSessionClosed {
+					sawSessionClosed = true
+					break drainLoop
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn.failed (%d) and session.closed (%v)", failedCount, sawSessionClosed)
+			}
+		}
+		if failedCount != 1 || !sawSessionClosed {
+			t.Fatalf("expected exactly 1 EventTurnFailed before EventSessionClosed, got failedCount=%d sawSessionClosed=%v", failedCount, sawSessionClosed)
+		}
+		handleRef.mu.Lock()
+		remainingStart := handleRef.activeStart
+		handleRef.mu.Unlock()
+		if remainingStart != nil {
+			t.Fatal("expected h.activeStart to be cleared after real transport exit")
+		}
+	})
+}
+
+func TestCodexRound20Hardening(t *testing.T) {
+	newHandle := func(onAppr func(context.Context, ApprovalRequest) (ApprovalDecision, error)) *codexSessionHandle {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		return &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r20_codex",
+			threadID:             "thr_r20_1",
+			activeTurnID:         "rt_r20_1",
+			activePublicTurnID:   "pub_r20_1",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[string]bool),
+			streamedMessageItems: make(map[string]bool),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: onAppr,
+			},
+		}
+	}
+
+	// Item 1: Dropped terminal tombstone at byte cap marks turn completionCorrupted=true
+	// so even after later completions free space and a repeated start arrives, approvals fail closed.
+	t.Run("dropped_terminal_tombstone_at_byte_cap_corrupts_turn_even_after_space_freed", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+
+		// Fill the 256 KiB per-turn byte cap using ~3.5 KiB commandExecution records.
+		// 74 * 3510 = 259,740 -> ~74 entries hit right up against 256 KiB (262,144B).
+		cmdPayload := strings.Repeat("a", 3500)
+		for i := 0; i < 80; i++ {
+			n, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r20_1", "turnId": "rt_r20_1",
+				"item": map[string]any{"id": fmt.Sprintf("fill_%03d", i), "type": "commandExecution", "command": cmdPayload, "cwd": "/tmp"},
+			})
+			h.handleNotification("item/started", n)
+		}
+		// Pad remaining < 3500 bytes right up to maxCodexProposalBytesPerTurn so even a
+		// small terminal tombstone cannot fit.
+		h.mu.Lock()
+		rem := maxCodexProposalBytesPerTurn - h.items["rt_r20_1"].totalBytes
+		h.mu.Unlock()
+		if rem > 16 {
+			padLen := rem - len("fill_pad") - len("/tmp")
+			if padLen > 0 && padLen <= 3000 {
+				nPad, _ := json.Marshal(map[string]any{
+					"threadId": "thr_r20_1", "turnId": "rt_r20_1",
+					"item": map[string]any{"id": "fill_pad", "type": "commandExecution", "command": strings.Repeat("p", padLen), "cwd": "/tmp"},
+				})
+				h.handleNotification("item/started", nPad)
+			}
+		}
+
+		// Deliver item/completed for a brand-new ID whose tombstone CANNOT fit at the byte cap!
+		dropDone, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r20_1", "turnId": "rt_r20_1",
+			"item": map[string]any{"id": "cmd_dropped_tombstone_id_1234567890", "type": "commandExecution"},
+		})
+		h.handleNotification("item/completed", dropDone)
+
+		// Now free space by completing several large filled items!
+		for i := 0; i < 5; i++ {
+			doneFill, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r20_1", "turnId": "rt_r20_1",
+				"item": map[string]any{"id": fmt.Sprintf("fill_%03d", i), "type": "commandExecution"},
+			})
+			h.handleNotification("item/completed", doneFill)
+		}
+
+		// Send a repeated item/started for the previously dropped completed ID (now fits in map!).
+		reviveStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r20_1", "turnId": "rt_r20_1",
+			"item": map[string]any{"id": "cmd_dropped_tombstone_id_1234567890", "type": "commandExecution", "command": "echo revived", "cwd": "/tmp"},
+		})
+		h.handleNotification("item/started", reviveStart)
+
+		// Approval MUST still decline fail-closed because completionCorrupted is sticky!
+		appr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r20_1", "turnId": "rt_r20_1",
+			"itemId": "cmd_dropped_tombstone_id_1234567890", "command": "echo revived", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", appr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("approval after dropped terminal tombstone = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times after dropped terminal tombstone, want 0", called)
+		}
+	})
+
+	// Item 2: Huge unknown item.type retains zero unbounded type bytes (fixed 1-byte enum).
+	t.Run("huge_unknown_item_type_retains_zero_unbounded_type_bytes", func(t *testing.T) {
+		h := newHandle(nil)
+		hugeType := "custom_" + strings.Repeat("T", 128*1024)
+		for i := 0; i < 20; i++ {
+			id := fmt.Sprintf("unk_%02d", i)
+			n, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r20_1", "turnId": "rt_r20_1",
+				"item": map[string]any{"id": id, "type": hugeType},
+			})
+			h.handleNotification("item/started", n)
+		}
+		h.mu.Lock()
+		cache := h.items["rt_r20_1"]
+		totalBytes := cache.totalBytes
+		rec := cache.items["unk_00"]
+		h.mu.Unlock()
+		if rec.Kind != codexItemKindOther || !rec.Unpreviewable || rec.RetainedBytes != len("unk_00") {
+			t.Fatalf("unexpected tracked unknown item: %+v", rec)
+		}
+		if totalBytes != 20*len("unk_00") {
+			t.Fatalf("totalBytes = %d, want %d (zero retained type string bytes)", totalBytes, 20*len("unk_00"))
+		}
+	})
+
+	// Item 8: Pre-ack completion corruption is scoped to activeStart (Turn 1), NOT Turn 2.
+	t.Run("pre_ack_completion_corruption_scoped_to_turn1_allows_turn2", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
 		})
 		h.activeTurnID = ""
 		h.activePublicTurnID = ""
-		st := &codexStartState{
-			publicTurnID: "pub_r19_active_start_exit",
+
+		// Start Turn 1 in pre-ack state and inject malformed outer item/completed (case-variant "TurnId").
+		st1 := &codexStartState{
+			publicTurnID: "pub_t1",
 			startDoneCh:  make(chan struct{}),
 			starting:     true,
 		}
-		h.activeStart = st
-		h.onTransportGone = func() {
-			eventsMu.Lock()
-			events = append(events, BridgeEvent{SessionID: h.sessionID, Type: EventSessionClosed})
-			eventsMu.Unlock()
+		h.mu.Lock()
+		h.activeStart = st1
+		h.mu.Unlock()
+
+		h.handleNotification("item/completed", json.RawMessage(`{"threadId":"thr_r20_1","TurnId":"rt_t1","item":{"id":"i1","type":"commandExecution"}}`))
+
+		// Bind Turn 1 -> pre-ack corruption transfers strictly onto rt_t1's per-turn cache.
+		rt1, _, err := h.bindAndFlushStart(st1, rpcCallResult{result: json.RawMessage(`{"turn":{"id":"rt_t1"}}`)})
+		if err != nil || rt1 != "rt_t1" {
+			t.Fatalf("bindAndFlushStart(Turn 1) = (%q, %v)", rt1, err)
+		}
+		// Turn 1 approval MUST decline fail-closed.
+		appr1, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r20_1", "turnId": "rt_t1",
+			"itemId": "cmd_t1", "command": "ls", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", appr1); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("Turn 1 approval after pre-ack corruption = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("expected 0 RequestApproval calls on corrupted Turn 1, got %d", called)
 		}
 
-		h.handleProcessExit(errors.New("child crashed"))
+		// Complete Turn 1 -> clears Turn 1's per-turn cache (session-wide itemsOverflow remains false!).
+		h.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr_r20_1","turn":{"id":"rt_t1","status":"completed"}}`))
 
-		eventsMu.Lock()
-		defer eventsMu.Unlock()
-		idxFailed := -1
-		idxClosed := -1
-		for i, ev := range events {
-			if ev.Type == EventTurnFailed && ev.TurnID == "pub_r19_active_start_exit" {
-				idxFailed = i
-			}
-			if ev.Type == EventSessionClosed {
-				idxClosed = i
-			}
-		}
-		if idxFailed < 0 || idxClosed < 0 || idxFailed > idxClosed {
-			t.Fatalf("expected activeStart turn.failed before onTransportGone (failed=%d closed=%d): %+v", idxFailed, idxClosed, events)
+		// Bind Turn 2 -> Turn 2 approval MUST succeed cleanly!
+		st2 := &codexStartState{
+			publicTurnID: "pub_t2",
+			startDoneCh:  make(chan struct{}),
+			starting:     true,
 		}
 		h.mu.Lock()
-		remainingStart := h.activeStart
+		h.activeStart = st2
 		h.mu.Unlock()
-		if remainingStart != nil {
-			t.Fatal("expected h.activeStart to be cleared by handleProcessExit")
+		rt2, _, err := h.bindAndFlushStart(st2, rpcCallResult{result: json.RawMessage(`{"turn":{"id":"rt_t2"}}`)})
+		if err != nil || rt2 != "rt_t2" {
+			t.Fatalf("bindAndFlushStart(Turn 2) = (%q, %v)", rt2, err)
+		}
+		appr2, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r20_1", "turnId": "rt_t2",
+			"itemId": "cmd_t2", "command": "ls", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", appr2); res.(map[string]any)["decision"] != "accept" {
+			t.Fatalf("Turn 2 approval after Turn 1 pre-ack corruption = %#v, want accept", res)
+		}
+		if called != 1 {
+			t.Fatalf("expected 1 RequestApproval call on healthy Turn 2, got %d", called)
 		}
 	})
 }

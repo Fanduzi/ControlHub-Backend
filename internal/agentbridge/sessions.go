@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -460,9 +461,11 @@ func (m *SessionManager) cleanupSessionWorkspace(dir string) error {
 }
 
 // removeSessionWorkspace recursively restores owner permissions on non-symlink
-// directories (0700 before descending) and files (0600) inside an ephemeral
-// session scratch directory and removes the directory tree, returning any
-// remaining OS removal error (ignoring ErrNotExist).
+// directories (0700 before descending) inside an ephemeral session scratch
+// directory and removes the directory tree, returning any remaining OS removal
+// error (ignoring ErrNotExist). On Unix, unlink(2) requires write+execute ONLY
+// on parent directories, so regular files, hard links, and special files are
+// NEVER chmodded; on Windows only, regular files clear read-only via 0600.
 func removeSessionWorkspace(dir string) error {
 	if dir == "" {
 		return nil
@@ -471,22 +474,30 @@ func removeSessionWorkspace(dir string) error {
 	if errors.Is(statErr, os.ErrNotExist) {
 		return nil
 	}
-	if statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-		_ = os.Chmod(dir, 0o700)
+	if statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		if info.Mode().Perm()&0o700 != 0o700 {
+			_ = os.Chmod(dir, 0o700)
+		}
 		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 			if d == nil {
 				return nil
 			}
-			if d.Type()&os.ModeSymlink != 0 {
+			typ := d.Type()
+			if typ&os.ModeSymlink != 0 {
 				return nil
 			}
-			if d.IsDir() {
-				// Restore rwx BEFORE WalkDir reads/descends into children so
-				// populated 0500/0000 nested directories are always unlocked.
-				_ = os.Chmod(path, 0o700)
+			if typ.IsDir() {
+				// Re-verify non-symlink directory via Lstat and restore 0700
+				// BEFORE WalkDir reads/descends into children so populated
+				// 0500/0000 nested directories are always unlocked cleanly.
+				if li, lErr := os.Lstat(path); lErr == nil && li.Mode()&os.ModeSymlink == 0 && li.IsDir() && li.Mode().Perm()&0o700 != 0o700 {
+					_ = os.Chmod(path, 0o700)
+				}
 				return nil
 			}
-			_ = os.Chmod(path, 0o600)
+			if runtime.GOOS == "windows" && typ.IsRegular() {
+				_ = os.Chmod(path, 0o600)
+			}
 			return nil
 		})
 	}

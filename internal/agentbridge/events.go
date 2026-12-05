@@ -3,6 +3,7 @@ package agentbridge
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -251,7 +252,7 @@ func (r *streamRedactor) Delta(key, chunk string) string {
 	if rem == "" {
 		delete(r.streams, key)
 	} else {
-		r.streams[key] = rem
+		r.streams[key] = strings.Clone(rem)
 	}
 	return emit
 }
