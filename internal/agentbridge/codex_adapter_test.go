@@ -8727,11 +8727,11 @@ func TestCodexRound26Hardening(t *testing.T) {
 
 func TestCodexRound27Hardening(t *testing.T) {
 	// Item 1: Passing replyCtx into SendReserved -> EnqueueReserved MUST reject
-	// an expired Codex approval reply inside c.mu.Lock(), placing ZERO approval
-	// frame onto outCh and retiring the transport fail-closed.
+	// a canceled/expired Codex approval reply inside c.mu.Lock(), placing ZERO
+	// approval frame onto outCh and retiring the transport fail-closed.
 	t.Run("approval_reply_ctx_expires_while_rpc_mu_held_at_SendReserved_never_enqueues", func(t *testing.T) {
 		origTimeout := approvalReplyEnqueueTimeout
-		approvalReplyEnqueueTimeout = 60 * time.Millisecond
+		approvalReplyEnqueueTimeout = 5 * time.Second
 		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
 
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
@@ -8741,6 +8741,7 @@ func TestCodexRound27Hardening(t *testing.T) {
 
 		goneCh := make(chan struct{}, 1)
 		helperDone := make(chan struct{})
+		var hookEntered atomic.Bool
 
 		var rpc *stdioRPCClient
 		h := &codexSessionHandle{
@@ -8790,13 +8791,17 @@ func TestCodexRound27Hardening(t *testing.T) {
 			beforeEnqueueReservedLock: func() {
 				// Acquire rpc.mu in a helper goroutine and return IMMEDIATELY while
 				// rpc.mu is STILL HELD so EnqueueReserved genuinely blocks contending
-				// on c.mu.Lock() until replyCtx expires (60ms < 110ms)!
+				// on c.mu.Lock(); then explicitly cancel replyCtx (via sessionCancel)
+				// while rpc.mu is held and release rpc.mu!
+				hookEntered.Store(true)
 				locked := make(chan struct{})
 				go func() {
 					defer close(helperDone)
 					rpc.mu.Lock()
 					close(locked)
-					time.Sleep(110 * time.Millisecond)
+					time.Sleep(25 * time.Millisecond)
+					sessionCancel()
+					<-sessionCtx.Done()
 					rpc.mu.Unlock()
 				}()
 				<-locked
@@ -8810,14 +8815,21 @@ func TestCodexRound27Hardening(t *testing.T) {
 		select {
 		case <-goneCh:
 		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for fail-closed retirement after expired SendReserved")
+			t.Fatal("timed out waiting for fail-closed retirement after canceled SendReserved")
 		}
-		<-helperDone
+		if !hookEntered.Load() {
+			t.Fatal("expected beforeEnqueueReservedLock to fire during SendReserved")
+		}
+		select {
+		case <-helperDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for rpc.mu lock helper goroutine")
+		}
 		rpc.reqWG.Wait()
 
 		select {
 		case frame := <-rpc.outCh:
-			t.Fatalf("expired SendReserved erroneously placed approval frame on outCh: %s", string(frame))
+			t.Fatalf("canceled SendReserved erroneously placed approval frame on outCh: %s", string(frame))
 		default:
 		}
 	})
@@ -9570,6 +9582,270 @@ func TestCodexRound28Hardening(t *testing.T) {
 			if startedIDs[tid] != 0 || completedIDs[tid] != 0 {
 				t.Fatalf("tool %s past 256 cap was not dropped (started=%d completed=%d)", tid, startedIDs[tid], completedIDs[tid])
 			}
+		}
+	})
+}
+
+func TestCodexRound29Hardening(t *testing.T) {
+	// Item 1: Multi-MB toolCallId / name / title / progress / summary MUST be
+	// strictly bounded BEFORE EnqueueCritical / EnqueueStreaming with a stable
+	// deterministic correlation toolCallId identical across start/progress/complete
+	// and never replaced as oversized by EventHub!
+	t.Run("oversized_tool_lifecycle_fields_bounded_with_stable_correlation_id", func(t *testing.T) {
+		hub := NewEventHub(32)
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r29_bounds",
+			threadID:             "thr_r29_bounds",
+			activeTurnID:         "rt_r29_b",
+			activePublicTurnID:   "pub_r29_b",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					pub, ok := hub.Publish(ev)
+					if !ok {
+						return
+					}
+					mu.Lock()
+					events = append(events, pub)
+					mu.Unlock()
+				},
+			},
+		}
+
+		bigID := "huge_id_" + strings.Repeat("X", 2*1024*1024)
+		bigTool := "huge_tool_" + strings.Repeat("T", 2*1024*1024)
+		bigMsg := "huge_progress_" + strings.Repeat("P", 2*1024*1024)
+
+		startJSON, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r29_bounds",
+			"turnId":   "rt_r29_b",
+			"item": map[string]any{
+				"id":     bigID,
+				"type":   "mcpToolCall",
+				"server": "controlhub",
+				"tool":   bigTool,
+			},
+		})
+		progJSON, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r29_bounds",
+			"turnId":   "rt_r29_b",
+			"itemId":   bigID,
+			"message":  bigMsg,
+		})
+		doneJSON, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r29_bounds",
+			"turnId":   "rt_r29_b",
+			"item": map[string]any{
+				"id":     bigID,
+				"type":   "mcpToolCall",
+				"server": "controlhub",
+				"tool":   bigTool,
+				"status": "completed",
+			},
+		})
+
+		h.handleNotification("item/started", startJSON)
+		h.handleNotification("item/mcpToolCall/progress", progJSON)
+		h.handleNotification("item/completed", doneJSON)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(events) != 3 {
+			t.Fatalf("expected 3 events (start, progress, complete), got %d", len(events))
+		}
+		var startID, progID, doneID string
+		for _, ev := range events {
+			if len(ev.Payload) > 4096 {
+				t.Fatalf("event %s payload not bounded: len=%d", ev.Type, len(ev.Payload))
+			}
+			if strings.Contains(string(ev.Payload), `"truncated":true`) {
+				t.Fatalf("EventHub replaced event %s payload as oversized: %s", ev.Type, string(ev.Payload))
+			}
+			var p struct {
+				ToolCallID string `json:"toolCallId"`
+				Name       string `json:"name"`
+				Title      string `json:"title"`
+				Message    string `json:"message"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				t.Fatalf("unmarshal %s payload: %v", ev.Type, err)
+			}
+			if !strings.HasPrefix(p.ToolCallID, "tool_") || len(p.ToolCallID) != 37 {
+				t.Fatalf("event %s toolCallId = %q (len=%d), want 37-byte tool_<32hex>", ev.Type, p.ToolCallID, len(p.ToolCallID))
+			}
+			if len(p.Name) > maxToolLifecycleNameBytes || len(p.Title) > maxToolLifecycleTitleBytes || len(p.Message) > maxToolLifecycleSummaryBytes {
+				t.Fatalf("event %s field exceeded byte cap: name=%d title=%d msg=%d", ev.Type, len(p.Name), len(p.Title), len(p.Message))
+			}
+			switch ev.Type {
+			case EventToolStarted:
+				startID = p.ToolCallID
+			case EventToolProgress:
+				progID = p.ToolCallID
+			case EventToolCompleted:
+				doneID = p.ToolCallID
+			}
+		}
+		if startID == "" || startID != progID || startID != doneID {
+			t.Fatalf("correlation toolCallId mismatch: start=%q prog=%q done=%q", startID, progID, doneID)
+		}
+	})
+
+	// Item 2: Interleaving item/reasoning/summaryTextDelta between two chunks of
+	// a split secret on item/reasoning/textDelta MUST NOT release the withheld
+	// secret prefix!
+	t.Run("interleaved_reasoning_summary_and_text_streams_do_not_leak_split_secret", func(t *testing.T) {
+		const secret = "chmp_REASONING_SPLIT_SECRET_555"
+		var mu sync.Mutex
+		var reasoningChunks []string
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(secret),
+			sessionID:            "sess_r29_reason",
+			threadID:             "thr_r29_reason",
+			activeTurnID:         "rt_reason",
+			activePublicTurnID:   "pub_reason",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventReasoningDelta {
+						var p struct {
+							Delta string `json:"delta"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						mu.Lock()
+						reasoningChunks = append(reasoningChunks, p.Delta)
+						mu.Unlock()
+					}
+				},
+			},
+		}
+
+		// Chunk 1 on textDelta holds "chmp_REASONING_".
+		h.handleNotification("item/reasoning/textDelta", json.RawMessage(
+			`{"threadId":"thr_r29_reason","turnId":"rt_reason","delta":"part1 chmp_REASONING_"}`,
+		))
+		// Interleaved summaryTextDelta MUST use separate stream key "reasoning_summary"!
+		h.handleNotification("item/reasoning/summaryTextDelta", json.RawMessage(
+			`{"threadId":"thr_r29_reason","turnId":"rt_reason","delta":"Summary update."}`,
+		))
+		// Chunk 2 on textDelta completes the secret and MUST be fully redacted!
+		h.handleNotification("item/reasoning/textDelta", json.RawMessage(
+			`{"threadId":"thr_r29_reason","turnId":"rt_reason","delta":"SPLIT_SECRET_555 part2"}`,
+		))
+		h.handleNotification("turn/completed", json.RawMessage(
+			`{"threadId":"thr_r29_reason","turn":{"id":"rt_reason","status":"completed"}}`,
+		))
+		h.waitTerminalEmits()
+
+		mu.Lock()
+		joined := strings.Join(reasoningChunks, "|")
+		mu.Unlock()
+		if strings.Contains(joined, "chmp_REASONING") || strings.Contains(joined, "SPLIT_SECRET") {
+			t.Fatalf("interleaved summary leaked split reasoning secret: %q", joined)
+		}
+		if !strings.Contains(joined, "Summary update.") || !strings.Contains(joined, "[REDACTED]") {
+			t.Fatalf("expected summary and redacted marker in reasoning output, got %q", joined)
+		}
+	})
+
+	// Item 3: A stale Turn 1 item/permissions/requestApproval arriving after
+	// Turn 2 binds (even reusing the SAME turnId and itemId!) MUST revalidate
+	// (activeTurnID, activeTurnGen, activePublicTurnID) under h.mu and leave
+	// Turn 2's admittedTools untouched!
+	t.Run("stale_turn1_permission_denial_does_not_consume_turn2_tool_admission", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		permPaused := make(chan struct{})
+		releasePerm := make(chan struct{})
+
+		var mu sync.Mutex
+		var toolEvents []BridgeEvent
+
+		var h *codexSessionHandle
+		h = &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r29_perm_gen",
+			threadID:             "thr_r29_perm_gen",
+			activeTurnID:         "t_reuse",
+			activePublicTurnID:   "pub_t1",
+			activeTurnGen:        1,
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			beforePermDenyEmitLock: func() {
+				close(permPaused)
+				<-releasePerm
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventToolStarted || ev.Type == EventToolCompleted {
+						mu.Lock()
+						toolEvents = append(toolEvents, ev)
+						mu.Unlock()
+					}
+				},
+			},
+		}
+
+		// Launch Turn 1 permission denial; it matches Turn 1 (gen=1) and pauses right before h.mu.Lock().
+		permDone := make(chan struct{})
+		go func() {
+			defer close(permDone)
+			_, _ = h.handleServerRequest(context.Background(), "item/permissions/requestApproval",
+				json.RawMessage(`{"threadId":"thr_r29_perm_gen","turnId":"t_reuse","itemId":"shared_item_1"}`))
+		}()
+		select {
+		case <-permPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Turn 1 permission denial to pause")
+		}
+
+		// Advance cleanly to Turn 2 reusing the EXACT SAME runtime turnId ("t_reuse") and itemId!
+		h.mu.Lock()
+		h.activeTurnID = "t_reuse"
+		h.activePublicTurnID = "pub_t2"
+		h.activeTurnGen = 2
+		h.admittedTools = nil
+		h.mu.Unlock()
+
+		// Release Turn 1's stale permission denial -> MUST NOT emit or touch Turn 2's admittedTools!
+		close(releasePerm)
+		select {
+		case <-permDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for stale permission denial return")
+		}
+		h.emitter.WaitDrained()
+
+		// Now Turn 2 emits item/started + item/completed for the EXACT SAME "shared_item_1"!
+		h.handleNotification("item/started", json.RawMessage(
+			`{"threadId":"thr_r29_perm_gen","turnId":"t_reuse","item":{"id":"shared_item_1","type":"mcpToolCall","server":"controlhub","tool":"list_targets"}}`,
+		))
+		h.handleNotification("item/completed", json.RawMessage(
+			`{"threadId":"thr_r29_perm_gen","turnId":"t_reuse","item":{"id":"shared_item_1","type":"mcpToolCall","server":"controlhub","tool":"list_targets","status":"completed"}}`,
+		))
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(toolEvents) != 2 || toolEvents[0].Type != EventToolStarted || toolEvents[1].Type != EventToolCompleted {
+			t.Fatalf("expected Turn 2 tool.started + tool.completed untouched by stale Turn 1 denial, got %+v", toolEvents)
+		}
+		if toolEvents[0].TurnID != "pub_t2" || toolEvents[1].TurnID != "pub_t2" || strings.Contains(string(toolEvents[1].Payload), "permissions") {
+			t.Fatalf("stale Turn 1 permission denial contaminated Turn 2 events: %+v", toolEvents)
 		}
 	})
 }

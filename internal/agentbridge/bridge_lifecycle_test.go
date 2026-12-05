@@ -2407,17 +2407,21 @@ func TestEphemeralWorkspacePoolCloseAllWaitsForInFlightPoolCleanup(t *testing.T)
 }
 
 type immediateExitTestRuntime struct {
-	id string
+	id         string
+	onRegClose func(sessionID string, fn func())
 }
 
 func (r *immediateExitTestRuntime) ID() string                { return r.id }
 func (r *immediateExitTestRuntime) DisplayName() string       { return "Immediate Exit Stub" }
 func (r *immediateExitTestRuntime) Available() (bool, string) { return true, "" }
-func (r *immediateExitTestRuntime) StartSession(_ context.Context, _ SessionStartRequest, _ SessionCallbacks) (SessionHandle, error) {
-	return &immediateExitSessionHandle{}, nil
+func (r *immediateExitTestRuntime) StartSession(_ context.Context, req SessionStartRequest, _ SessionCallbacks) (SessionHandle, error) {
+	return &immediateExitSessionHandle{sessionID: req.SessionID, onRegClose: r.onRegClose}, nil
 }
 
-type immediateExitSessionHandle struct{}
+type immediateExitSessionHandle struct {
+	sessionID  string
+	onRegClose func(sessionID string, fn func())
+}
 
 func (h *immediateExitSessionHandle) StartTurn(_ context.Context, _ TurnStartRequest) (string, error) {
 	return "", ErrSessionClosed
@@ -2425,18 +2429,49 @@ func (h *immediateExitSessionHandle) StartTurn(_ context.Context, _ TurnStartReq
 func (h *immediateExitSessionHandle) CancelTurn(_ context.Context, _ string) error { return nil }
 func (h *immediateExitSessionHandle) Close(_ context.Context) error                { return nil }
 func (h *immediateExitSessionHandle) OnTransportClosed(fn func()) {
-	// Fire immediately on registration to simulate a child dying right after handshake!
+	if h.onRegClose != nil {
+		h.onRegClose(h.sessionID, fn)
+		return
+	}
 	if fn != nil {
 		fn()
 	}
 }
 
 func TestSessionReadyPrecedesImmediateTransportExit(t *testing.T) {
-	// Item 5: EventSessionReady MUST be published strictly BEFORE
-	// OnTransportClosed is registered so a child exiting immediately after
-	// handshake still yields [session.ready, session.closed] in exact order!
-	mgr, err := NewSessionManager(SessionManagerConfig{
-		Runtimes:           []Runtime{&immediateExitTestRuntime{id: "imm_exit"}},
+	// Item 5/6: EventSessionReady MUST already be published in sess.hub at the
+	// exact instant OnTransportClosed is registered. Inside OnTransportClosed we
+	// trigger fn() AND block synchronously until sess.hub is closed BEFORE
+	// returning to CreateSession — deterministically failing if EventSessionReady
+	// were ever emitted after OnTransportClosed registration!
+	var mgr *SessionManager
+	rt := &immediateExitTestRuntime{
+		id: "imm_exit",
+		onRegClose: func(sessionID string, fn func()) {
+			if fn != nil {
+				fn()
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				_, sub, closed, hub, subErr := mgr.SubscribeEvents("auth_r28_ready", sessionID, 0)
+				if sub != nil && hub != nil {
+					hub.Unsubscribe(sub)
+				}
+				if subErr == nil && closed {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("timed out inside OnTransportClosed waiting for session %q to close", sessionID)
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		},
+	}
+
+	var err error
+	mgr, err = NewSessionManager(SessionManagerConfig{
+		Runtimes:           []Runtime{rt},
 		MaxSessionsPerAuth: 2,
 	})
 	if err != nil {
@@ -2454,24 +2489,17 @@ func TestSessionReadyPrecedesImmediateTransportExit(t *testing.T) {
 		t.Fatalf("CreateSession: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		replay, sub, closed, hub, subErr := mgr.SubscribeEvents("auth_r28_ready", sess.SessionID, 0)
-		if subErr != nil {
-			t.Fatalf("SubscribeEvents: %v", subErr)
-		}
-		if sub != nil && hub != nil {
-			hub.Unsubscribe(sub)
-		}
-		if closed {
-			if len(replay) != 2 || replay[0].Type != EventSessionReady || replay[1].Type != EventSessionClosed {
-				t.Fatalf("replay = %+v, want [session.ready, session.closed]", replay)
-			}
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for immediate-exit session to close (replay=%+v)", replay)
-		}
-		time.Sleep(5 * time.Millisecond)
+	replay, sub, closed, hub, subErr := mgr.SubscribeEvents("auth_r28_ready", sess.SessionID, 0)
+	if subErr != nil {
+		t.Fatalf("SubscribeEvents: %v", subErr)
+	}
+	if sub != nil && hub != nil {
+		hub.Unsubscribe(sub)
+	}
+	if !closed {
+		t.Fatalf("expected session to already be closed after synchronous OnTransportClosed wait (replay=%+v)", replay)
+	}
+	if len(replay) != 2 || replay[0].Type != EventSessionReady || replay[1].Type != EventSessionClosed {
+		t.Fatalf("replay = %+v, want [session.ready, session.closed]", replay)
 	}
 }

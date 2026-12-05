@@ -2,6 +2,7 @@ package agentbridge
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -286,7 +287,48 @@ const (
 	defaultOrderedEmitterMaxStreamingItems = 2048
 	defaultOrderedEmitterMaxStreamingBytes = 4 * 1024 * 1024 // 4 MiB
 	maxAdmittedToolLifecyclePerTurn        = 256
+
+	maxToolLifecycleIDBytes      = 128
+	maxToolLifecycleNameBytes    = 128
+	maxToolLifecycleTitleBytes   = 256
+	maxToolLifecycleKindBytes    = 64
+	maxToolLifecycleSummaryBytes = 1024
+	maxToolLifecycleStatusBytes  = 64
 )
+
+type sanitizedToolLifecycle struct {
+	ToolCallID string
+	Name       string
+	Title      string
+	Kind       string
+	Status     string
+	Summary    string
+}
+
+// sanitizeToolLifecyclePayload strictly bounds and clones every tool lifecycle
+// telemetry field BEFORE EnqueueCritical / EnqueueStreaming so multi-MB tool
+// IDs, names, titles, kinds, or summaries can never inflate the critical queue
+// or trigger SSE oversized-payload replacement. Tool IDs exceeding 128 bytes
+// map deterministically via SHA-256 to a stable 37-byte correlation ID
+// ("tool_<32-hex>") identical across tool.started, tool.progress, and
+// tool.completed.
+func sanitizeToolLifecyclePayload(rawID, name, title, kind, status, summary string) sanitizedToolLifecycle {
+	var safeID string
+	if len(rawID) <= maxToolLifecycleIDBytes {
+		safeID = strings.Clone(rawID)
+	} else {
+		sum := sha256.Sum256([]byte(rawID))
+		safeID = "tool_" + hex.EncodeToString(sum[:16])
+	}
+	return sanitizedToolLifecycle{
+		ToolCallID: safeID,
+		Name:       truncateUTF8Bytes(name, maxToolLifecycleNameBytes),
+		Title:      truncateUTF8Bytes(title, maxToolLifecycleTitleBytes),
+		Kind:       truncateUTF8Bytes(kind, maxToolLifecycleKindBytes),
+		Status:     truncateUTF8Bytes(status, maxToolLifecycleStatusBytes),
+		Summary:    truncateUTF8Bytes(summary, maxToolLifecycleSummaryBytes),
+	}
+}
 
 // admitToolStartLocked bounds per-turn critical tool.started / tool.completed
 // lifecycle tracking to at most maxAdmittedToolLifecyclePerTurn (256) distinct

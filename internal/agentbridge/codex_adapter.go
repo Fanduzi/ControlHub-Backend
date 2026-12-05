@@ -668,6 +668,7 @@ type codexSessionHandle struct {
 	onInterruptEnqueueEnter func() // Optional test hook invoked right before turn/interrupt startCall.
 	afterInterruptReserve   func() // Optional test hook invoked right after ReserveSend before h.mu.Lock in interruptOnce.
 	afterFlushNotifEnqueued func() // Optional test hook invoked after a pre-ack flushed notification is enqueued under h.mu.
+	beforePermDenyEmitLock  func() // Optional test hook invoked after waitAndMatchActiveApproval before h.mu.Lock in permissions denial.
 }
 
 func (h *codexSessionHandle) outboundSemChan() chan struct{} {
@@ -802,15 +803,17 @@ func (h *codexSessionHandle) flushStreamsLocked(emitTurnID string) {
 	if h.streams == nil {
 		return
 	}
-	if tail := h.streams.Flush("reasoning"); tail != "" && emitTurnID != "" {
-		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    emitTurnID,
-			Type:      EventReasoningDelta,
-			Payload: mustMarshalPayload(struct {
-				Delta string `json:"delta"`
-			}{Delta: tail}),
-		})
+	for _, key := range []string{"reasoning_summary", "reasoning_text"} {
+		if tail := h.streams.Flush(key); tail != "" && emitTurnID != "" {
+			h.emitStreaming(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    emitTurnID,
+				Type:      EventReasoningDelta,
+				Payload: mustMarshalPayload(struct {
+					Delta string `json:"delta"`
+				}{Delta: tail}),
+			})
+		}
 	}
 	if tail := h.streams.Flush("message"); tail != "" && emitTurnID != "" {
 		h.emitStreaming(BridgeEvent{
@@ -3179,7 +3182,11 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if err := json.Unmarshal(params, &p); err != nil || p.Delta == "" {
 			return
 		}
-		safe := h.redactStreamDeltaLocked("reasoning", p.Delta)
+		streamKey := "reasoning_text"
+		if method == "item/reasoning/summaryTextDelta" {
+			streamKey = "reasoning_summary"
+		}
+		safe := h.redactStreamDeltaLocked(streamKey, p.Delta)
 		if safe == "" {
 			return
 		}
@@ -3255,6 +3262,7 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if !admitToolStartLocked(&h.admittedTools, p.Item.ID) {
 			return
 		}
+		sanitized := sanitizeToolLifecyclePayload(p.Item.ID, name, title, kind, "", "")
 		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
@@ -3265,10 +3273,10 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 				Title      string `json:"title,omitempty"`
 				Kind       string `json:"kind,omitempty"`
 			}{
-				ToolCallID: p.Item.ID,
-				Name:       name,
-				Title:      title,
-				Kind:       kind,
+				ToolCallID: sanitized.ToolCallID,
+				Name:       sanitized.Name,
+				Title:      sanitized.Title,
+				Kind:       sanitized.Kind,
 			}),
 		})
 
@@ -3280,6 +3288,7 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if err := json.Unmarshal(params, &p); err != nil {
 			return
 		}
+		sanitized := sanitizeToolLifecyclePayload(p.ItemID, "", "", "", "", h.redactor.scrubString(p.Message))
 		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
@@ -3288,8 +3297,8 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 				ToolCallID string `json:"toolCallId"`
 				Message    string `json:"message"`
 			}{
-				ToolCallID: p.ItemID,
-				Message:    h.redactor.scrubString(p.Message),
+				ToolCallID: sanitized.ToolCallID,
+				Message:    sanitized.Summary,
 			}),
 		})
 
@@ -3341,6 +3350,7 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 			return
 		}
 		status, summary := h.codexToolCompletion(p.Item)
+		sanitized := sanitizeToolLifecyclePayload(p.Item.ID, name, "", "", status, summary)
 		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
@@ -3351,10 +3361,10 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 				Status     string `json:"status"`
 				Summary    string `json:"summary,omitempty"`
 			}{
-				ToolCallID: p.Item.ID,
-				Name:       name,
-				Status:     status,
-				Summary:    summary,
+				ToolCallID: sanitized.ToolCallID,
+				Name:       sanitized.Name,
+				Status:     sanitized.Status,
+				Summary:    sanitized.Summary,
 			}),
 		})
 	}
@@ -3626,9 +3636,24 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			}
 			_ = json.Unmarshal(params, &p)
 			if p.ItemID != "" {
-				if emitTurnID, _, _, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID); ok {
+				if emitTurnID, matchedGen, matchedPub, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID); ok {
+					if hook := h.beforePermDenyEmitLock; hook != nil {
+						hook()
+					}
 					h.mu.Lock()
-					if !h.closed && !h.retiring && admitToolCompleteLocked(&h.admittedTools, p.ItemID) {
+					stillOwns := !h.closed && !h.retiring &&
+						h.activeTurnID == reqTurnID &&
+						h.activeTurnGen == matchedGen &&
+						h.activePublicTurnID == matchedPub
+					if stillOwns && admitToolCompleteLocked(&h.admittedTools, p.ItemID) {
+						sanitized := sanitizeToolLifecyclePayload(
+							p.ItemID,
+							"permissions",
+							"",
+							"",
+							"failed",
+							"Denied sandbox permission escalation (read-only policy enforced)",
+						)
 						h.emitCritical(BridgeEvent{
 							SessionID: h.sessionID,
 							TurnID:    emitTurnID,
@@ -3639,10 +3664,10 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 								Status     string `json:"status"`
 								Summary    string `json:"summary"`
 							}{
-								ToolCallID: p.ItemID,
-								Name:       "permissions",
-								Status:     "failed",
-								Summary:    "Denied sandbox permission escalation (read-only policy enforced)",
+								ToolCallID: sanitized.ToolCallID,
+								Name:       sanitized.Name,
+								Status:     sanitized.Status,
+								Summary:    sanitized.Summary,
 							}),
 						})
 					}

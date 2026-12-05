@@ -6786,11 +6786,11 @@ func TestACPRound26Hardening(t *testing.T) {
 
 func TestACPRound27Hardening(t *testing.T) {
 	// Item 1: Passing replyCtx into SendReserved -> EnqueueReserved MUST reject
-	// an expired ACP permission reply inside c.mu.Lock(), placing ZERO permission
-	// reply frame onto outCh and retiring the transport fail-closed.
+	// a canceled/expired ACP permission reply inside c.mu.Lock(), placing ZERO
+	// permission reply frame onto outCh and retiring the transport fail-closed.
 	t.Run("permission_reply_ctx_expires_while_rpc_mu_held_at_SendReserved_never_enqueues", func(t *testing.T) {
 		origTimeout := approvalReplyEnqueueTimeout
-		approvalReplyEnqueueTimeout = 60 * time.Millisecond
+		approvalReplyEnqueueTimeout = 5 * time.Second
 		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
 
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
@@ -6800,6 +6800,7 @@ func TestACPRound27Hardening(t *testing.T) {
 
 		goneCh := make(chan struct{}, 1)
 		helperDone := make(chan struct{})
+		var hookEntered atomic.Bool
 
 		var rpc *stdioRPCClient
 		h := &acpSessionHandle{
@@ -6845,13 +6846,17 @@ func TestACPRound27Hardening(t *testing.T) {
 			beforeEnqueueReservedLock: func() {
 				// Acquire rpc.mu in a helper goroutine and return IMMEDIATELY while
 				// rpc.mu is STILL HELD so EnqueueReserved genuinely blocks contending
-				// on c.mu.Lock() until replyCtx expires (60ms < 110ms)!
+				// on c.mu.Lock(); then explicitly cancel replyCtx (via sessionCancel)
+				// while rpc.mu is held and release rpc.mu!
+				hookEntered.Store(true)
 				locked := make(chan struct{})
 				go func() {
 					defer close(helperDone)
 					rpc.mu.Lock()
 					close(locked)
-					time.Sleep(110 * time.Millisecond)
+					time.Sleep(25 * time.Millisecond)
+					sessionCancel()
+					<-sessionCtx.Done()
 					rpc.mu.Unlock()
 				}()
 				<-locked
@@ -6865,14 +6870,21 @@ func TestACPRound27Hardening(t *testing.T) {
 		select {
 		case <-goneCh:
 		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for fail-closed ACP retirement after expired SendReserved")
+			t.Fatal("timed out waiting for fail-closed ACP retirement after canceled SendReserved")
 		}
-		<-helperDone
+		if !hookEntered.Load() {
+			t.Fatal("expected beforeEnqueueReservedLock to fire during ACP SendReserved")
+		}
+		select {
+		case <-helperDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ACP rpc.mu lock helper goroutine")
+		}
 		rpc.reqWG.Wait()
 
 		select {
 		case frame := <-rpc.outCh:
-			t.Fatalf("expired SendReserved erroneously placed ACP permission reply on outCh: %s", string(frame))
+			t.Fatalf("canceled SendReserved erroneously placed ACP permission reply on outCh: %s", string(frame))
 		default:
 		}
 	})
@@ -7403,6 +7415,392 @@ func TestACPRound28Hardening(t *testing.T) {
 			if startedIDs[tid] != 0 || completedIDs[tid] != 0 {
 				t.Fatalf("ACP tool %s past 256 cap was not dropped (started=%d completed=%d)", tid, startedIDs[tid], completedIDs[tid])
 			}
+		}
+	})
+}
+
+func TestACPRound29Hardening(t *testing.T) {
+	// Item 1: Multi-MB toolCallId / name / title / kind / summary MUST be
+	// strictly bounded BEFORE EnqueueCritical / EnqueueStreaming with a stable
+	// deterministic correlation toolCallId identical across start/progress/complete
+	// and never replaced as oversized by EventHub!
+	t.Run("oversized_tool_lifecycle_fields_bounded_with_stable_correlation_id", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		hub := NewEventHub(32)
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r29_acp_bounds",
+			acpSessionID:    "acp_r29_bounds",
+			activeTurnID:    "turn_r29_b",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					pub, ok := hub.Publish(ev)
+					if !ok {
+						return
+					}
+					mu.Lock()
+					events = append(events, pub)
+					mu.Unlock()
+				},
+			},
+		}
+
+		bigID := "acp_huge_id_" + strings.Repeat("A", 2*1024*1024)
+		bigName := "acp_huge_name_" + strings.Repeat("N", 2*1024*1024)
+		bigTitle := "acp_huge_title_" + strings.Repeat("T", 2*1024*1024)
+		bigKind := "acp_huge_kind_" + strings.Repeat("K", 2*1024*1024)
+
+		startJSON, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r29_bounds",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    bigID,
+				"name":          bigName,
+				"title":         bigTitle,
+				"kind":          bigKind,
+			},
+		})
+		progJSON, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r29_bounds",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    bigID,
+				"title":         bigTitle,
+				"status":        "in_progress",
+			},
+		})
+		doneJSON, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r29_bounds",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    bigID,
+				"name":          bigName,
+				"status":        "completed",
+			},
+		})
+
+		h.handleNotification("session/update", startJSON)
+		h.handleNotification("session/update", progJSON)
+		h.handleNotification("session/update", doneJSON)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(events) != 3 {
+			t.Fatalf("expected 3 ACP tool events (start, progress, complete), got %d", len(events))
+		}
+		var startID, progID, doneID string
+		for _, ev := range events {
+			if len(ev.Payload) > 4096 {
+				t.Fatalf("ACP event %s payload not bounded: len=%d", ev.Type, len(ev.Payload))
+			}
+			if strings.Contains(string(ev.Payload), `"truncated":true`) {
+				t.Fatalf("EventHub replaced ACP event %s payload as oversized: %s", ev.Type, string(ev.Payload))
+			}
+			var p struct {
+				ToolCallID string `json:"toolCallId"`
+				Name       string `json:"name"`
+				Title      string `json:"title"`
+				Kind       string `json:"kind"`
+				Message    string `json:"message"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				t.Fatalf("unmarshal ACP %s payload: %v", ev.Type, err)
+			}
+			if !strings.HasPrefix(p.ToolCallID, "tool_") || len(p.ToolCallID) != 37 {
+				t.Fatalf("ACP event %s toolCallId = %q (len=%d), want 37-byte tool_<32hex>", ev.Type, p.ToolCallID, len(p.ToolCallID))
+			}
+			if len(p.Name) > maxToolLifecycleNameBytes || len(p.Title) > maxToolLifecycleTitleBytes || len(p.Kind) > maxToolLifecycleKindBytes || len(p.Message) > maxToolLifecycleSummaryBytes {
+				t.Fatalf("ACP event %s field exceeded byte cap: name=%d title=%d kind=%d msg=%d",
+					ev.Type, len(p.Name), len(p.Title), len(p.Kind), len(p.Message))
+			}
+			switch ev.Type {
+			case EventToolStarted:
+				startID = p.ToolCallID
+			case EventToolProgress:
+				progID = p.ToolCallID
+			case EventToolCompleted:
+				doneID = p.ToolCallID
+			}
+		}
+		if startID == "" || startID != progID || startID != doneID {
+			t.Fatalf("ACP correlation toolCallId mismatch: start=%q prog=%q done=%q", startID, progID, doneID)
+		}
+	})
+
+	// Item 2: Interleaving a plan update between two chunks of a split secret on
+	// agent_thought_chunk MUST NOT release the withheld secret prefix!
+	t.Run("interleaved_plan_and_thought_streams_do_not_leak_split_secret", func(t *testing.T) {
+		const secret = "chmp_ACP_THOUGHT_SECRET_777"
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var mu sync.Mutex
+		var reasoningChunks []string
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(secret),
+			sessionID:       "sess_r29_acp_reason",
+			acpSessionID:    "acp_r29_reason",
+			activeTurnID:    "turn_reason",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventReasoningDelta {
+						var p struct {
+							Delta string `json:"delta"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						mu.Lock()
+						reasoningChunks = append(reasoningChunks, p.Delta)
+						mu.Unlock()
+					}
+				},
+			},
+		}
+
+		// Chunk 1 on agent_thought_chunk holds "chmp_ACP_".
+		h.handleNotification("session/update", json.RawMessage(
+			`{"sessionId":"acp_r29_reason","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"step1 chmp_ACP_"}}}`,
+		))
+		// Interleaved plan update MUST use separate stream key "reasoning_plan"!
+		h.handleNotification("session/update", json.RawMessage(
+			`{"sessionId":"acp_r29_reason","update":{"sessionUpdate":"plan","entries":[{"content":"Inspect tables","status":"in_progress"}]}}`,
+		))
+		// Chunk 2 on agent_thought_chunk completes the secret and MUST be fully redacted!
+		h.handleNotification("session/update", json.RawMessage(
+			`{"sessionId":"acp_r29_reason","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"THOUGHT_SECRET_777 step2"}}}`,
+		))
+		h.mu.Lock()
+		h.flushStreamsLocked("turn_reason")
+		h.mu.Unlock()
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		joined := strings.Join(reasoningChunks, "|")
+		mu.Unlock()
+		if strings.Contains(joined, "chmp_ACP") || strings.Contains(joined, "THOUGHT_SECRET") {
+			t.Fatalf("interleaved plan update leaked split thought secret: %q", joined)
+		}
+		if !strings.Contains(joined, "Plan: Inspect tables") || !strings.Contains(joined, "[REDACTED]") {
+			t.Fatalf("expected plan and redacted marker in ACP reasoning output, got %q", joined)
+		}
+	})
+
+	// Item 4: Approval-reply enqueue failure retirement MUST flush ordinary
+	// trailing non-secret prefix text held by h.streams BEFORE resetting h.streams
+	// and BEFORE emitting EventTurnFailed!
+	t.Run("approval_reply_retirement_flushes_buffered_non_secret_prefix_before_turn_failed", func(t *testing.T) {
+		const secret = "chmp_FULL_SECRET_TOKEN"
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		var mu sync.Mutex
+		var order []string
+		goneCh := make(chan struct{}, 1)
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(secret),
+			sessionID:       "sess_r29_acp_flush_ret",
+			acpSessionID:    "acp_r29_flush_ret",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					if ev.Type == EventMessageDelta {
+						var p struct {
+							Delta string `json:"delta"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						order = append(order, "delta:"+p.Delta)
+					} else {
+						order = append(order, string(ev.Type))
+					}
+					mu.Unlock()
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			mu.Lock()
+			order = append(order, "transport_closed")
+			mu.Unlock()
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		rpc := &stdioRPCClient{
+			outCh:             make(chan []byte, 4),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			done:              make(chan struct{}),
+			clientCtx:         rpcCtx,
+			clientCancel:      rpcCancel,
+			redactor:          newSecretRedactor(secret),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequestPrepare:  h.prepareServerRequest,
+			onRequest:         h.handleServerRequest,
+			onExit:            h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_flush", Prompt: "flush on retire"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		select {
+		case <-rpc.outCh:
+			rpc.returnSendSlot()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for session/prompt")
+		}
+
+		// Stream ordinary trailing text matching a proper prefix of `secret` ("chmp_FU") -> held in h.streams!
+		h.handleNotification("session/update", json.RawMessage(
+			`{"sessionId":"acp_r29_flush_ret","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tail chmp_FU"}}}`,
+		))
+
+		// Trigger approval-reply enqueue failure retirement -> MUST flush "chmp_FU" BEFORE turn.failed!
+		cancels, rpcToClose, notifyGone := h.beginReplyEnqueueFailureRetirement("turn_flush")
+		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, notifyGone)
+
+		select {
+		case <-goneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnTransportClosed")
+		}
+
+		mu.Lock()
+		got := append([]string(nil), order...)
+		mu.Unlock()
+		want := []string{"turn.started", "delta:tail ", "delta:chmp_FU", "turn.failed", "transport_closed"}
+		if len(got) != len(want) {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("order[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	// Item 5: A discarded Turn 1 tool_call update (captured turnGen=1, delayed
+	// past Turn 2 handoff) MUST NOT read or write Turn 2's h.toolNames cache!
+	t.Run("discarded_turn1_tool_update_does_not_pollute_turn2_toolNames", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		outerPaused := make(chan struct{})
+		releaseOuter := make(chan struct{})
+		var pauseOnce sync.Once
+
+		var mu sync.Mutex
+		var turn2ToolNames []string
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r29_acp_tn",
+			acpSessionID:    "acp_r29_tn",
+			activeTurnID:    "turn_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			beforeOuterUpdateDecode: func() {
+				pauseOnce.Do(func() {
+					close(outerPaused)
+					<-releaseOuter
+				})
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.TurnID == "turn_2" && (ev.Type == EventToolStarted || ev.Type == EventToolCompleted) {
+						var p struct {
+							Name string `json:"name"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						mu.Lock()
+						turn2ToolNames = append(turn2ToolNames, p.Name)
+						mu.Unlock()
+					}
+				},
+			},
+		}
+
+		// Launch Turn 1 tool_call update; it captures turnGen=1 and pauses in beforeOuterUpdateDecode.
+		t1Done := make(chan struct{})
+		go func() {
+			defer close(t1Done)
+			h.handleNotificationWithSeq(1, "session/update", json.RawMessage(
+				`{"sessionId":"acp_r29_tn","update":{"sessionUpdate":"tool_call","toolCallId":"tc_shared","title":"STALE_TURN1_TITLE","kind":"execute"}}`,
+			))
+		}()
+		select {
+		case <-outerPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Turn 1 update to pause")
+		}
+
+		// Hand off cleanly to Turn 2 (turnGen=2, fresh h.toolNames).
+		h.mu.Lock()
+		h.activeTurnID = "turn_2"
+		h.turnGen = 2
+		h.resetTurnTrackingLocked()
+		h.mu.Unlock()
+
+		// Release discarded Turn 1 update -> MUST NOT seed Turn 2's h.toolNames["tc_shared"]!
+		close(releaseOuter)
+		select {
+		case <-t1Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for discarded Turn 1 update to return")
+		}
+
+		h.mu.Lock()
+		polluted := h.toolNames["tc_shared"]
+		h.mu.Unlock()
+		if polluted != "" {
+			t.Fatalf("discarded Turn 1 update polluted Turn 2 h.toolNames[tc_shared] = %q, want empty", polluted)
+		}
+
+		// Deliver Turn 2 tool_call_update for tc_shared with NO title/name -> must NOT emit STALE_TURN1_TITLE!
+		h.handleNotification("session/update", json.RawMessage(
+			`{"sessionId":"acp_r29_tn","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_shared","status":"completed"}}`,
+		))
+		mu.Lock()
+		defer mu.Unlock()
+		if len(turn2ToolNames) != 1 || turn2ToolNames[0] == "STALE_TURN1_TITLE" || turn2ToolNames[0] != "tool" {
+			t.Fatalf("Turn 2 tool names = %v, want [tool] (never STALE_TURN1_TITLE)", turn2ToolNames)
 		}
 	})
 }

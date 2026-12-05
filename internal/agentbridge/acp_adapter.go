@@ -1327,15 +1327,17 @@ func (h *acpSessionHandle) flushStreamsLocked(turnID string) {
 	if h.streams == nil {
 		return
 	}
-	if tail := h.streams.Flush("reasoning"); tail != "" && turnID != "" {
-		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    turnID,
-			Type:      EventReasoningDelta,
-			Payload: mustMarshalPayload(struct {
-				Delta string `json:"delta"`
-			}{Delta: tail}),
-		})
+	for _, key := range []string{"reasoning_thought", "reasoning_plan"} {
+		if tail := h.streams.Flush(key); tail != "" && turnID != "" {
+			h.emitStreaming(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    turnID,
+				Type:      EventReasoningDelta,
+				Payload: mustMarshalPayload(struct {
+					Delta string `json:"delta"`
+				}{Delta: tail}),
+			})
+		}
 	}
 	if tail := h.streams.Flush("message"); tail != "" && turnID != "" {
 		h.emitStreaming(BridgeEvent{
@@ -1829,12 +1831,10 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 	upd.ToolCallID = meta.ToolCallID
 	upd.Status = meta.Status
 
-	resolveToolName := func() string {
+	resolveToolNameLocked := func() string {
 		name := h.redactor.scrubString(strings.TrimSpace(upd.Name))
 		if name == "" && upd.ToolCallID != "" {
-			h.mu.Lock()
 			name = h.toolNames[upd.ToolCallID]
-			h.mu.Unlock()
 		}
 		if name == "" {
 			name = h.redactor.scrubString(strings.TrimSpace(upd.Title))
@@ -1846,9 +1846,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			name = "tool"
 		}
 		if upd.ToolCallID != "" {
-			h.mu.Lock()
 			h.storeToolNameLocked(upd.ToolCallID, name)
-			h.mu.Unlock()
 		}
 		return name
 	}
@@ -1890,7 +1888,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			h.mu.Unlock()
 			return
 		}
-		safe := h.redactStreamDeltaLocked("reasoning", text)
+		safe := h.redactStreamDeltaLocked("reasoning_thought", text)
 		if safe != "" {
 			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
@@ -1920,7 +1918,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			h.mu.Unlock()
 			return
 		}
-		safe := h.redactStreamDeltaLocked("reasoning", "Plan: "+plan)
+		safe := h.redactStreamDeltaLocked("reasoning_plan", "Plan: "+plan)
 		if safe != "" {
 			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
@@ -1938,7 +1936,6 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		title := h.redactor.scrubString(strings.TrimSpace(upd.Title))
 		// Always redact BEFORE truncating.
 		summary := truncateText(h.redactor.scrubString(decodeACPToolCallContent(upd.Content)), 240)
-		name := resolveToolName()
 		kindStr := h.redactor.scrubString(strings.TrimSpace(upd.Kind))
 
 		h.mu.Lock()
@@ -1946,8 +1943,12 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			h.mu.Unlock()
 			return
 		}
+		// Resolve and cache tool name strictly AFTER verifying turnGen ownership
+		// so a discarded Turn 1 update can never pollute Turn 2's h.toolNames cache.
+		name := resolveToolNameLocked()
 		if upd.SessionUpdate == "tool_call" {
 			if admitToolStartLocked(&h.admittedTools, upd.ToolCallID) {
+				sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, name, title, kindStr, "", "")
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
@@ -1958,10 +1959,10 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 						Title      string `json:"title,omitempty"`
 						Kind       string `json:"kind,omitempty"`
 					}{
-						ToolCallID: upd.ToolCallID,
-						Name:       name,
-						Title:      title,
-						Kind:       kindStr,
+						ToolCallID: sanitized.ToolCallID,
+						Name:       sanitized.Name,
+						Title:      sanitized.Title,
+						Kind:       sanitized.Kind,
 					}),
 				})
 			}
@@ -1970,6 +1971,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		switch {
 		case status == "completed":
 			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
+				sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, name, "", "", "completed", summary)
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
@@ -1980,15 +1982,16 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 						Status     string `json:"status"`
 						Summary    string `json:"summary,omitempty"`
 					}{
-						ToolCallID: upd.ToolCallID,
-						Name:       name,
-						Status:     "completed",
-						Summary:    summary,
+						ToolCallID: sanitized.ToolCallID,
+						Name:       sanitized.Name,
+						Status:     sanitized.Status,
+						Summary:    sanitized.Summary,
 					}),
 				})
 			}
 		case status == "failed" || status == "cancelled" || status == "canceled" || status == "error":
 			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
+				sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, name, "", "", "failed", summary)
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
@@ -1999,10 +2002,10 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 						Status     string `json:"status"`
 						Summary    string `json:"summary,omitempty"`
 					}{
-						ToolCallID: upd.ToolCallID,
-						Name:       name,
-						Status:     "failed",
-						Summary:    summary,
+						ToolCallID: sanitized.ToolCallID,
+						Name:       sanitized.Name,
+						Status:     sanitized.Status,
+						Summary:    sanitized.Summary,
 					}),
 				})
 			}
@@ -2014,6 +2017,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			if msg == "" {
 				msg = status
 			}
+			sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, "", "", "", "", msg)
 			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
@@ -2022,8 +2026,8 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 					ToolCallID string `json:"toolCallId"`
 					Message    string `json:"message"`
 				}{
-					ToolCallID: upd.ToolCallID,
-					Message:    msg,
+					ToolCallID: sanitized.ToolCallID,
+					Message:    sanitized.Summary,
 				}),
 			})
 		}
@@ -2353,6 +2357,13 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 func (h *acpSessionHandle) beginReplyEnqueueFailureRetirement(_ string) ([]context.CancelFunc, *stdioRPCClient, bool) {
 	h.mu.Lock()
 	wasClosed := h.closed
+	activeTurn := h.activeTurnID
+	if !wasClosed && !h.userClosed && activeTurn != "" {
+		// Flush any buffered non-secret trailing text held by streamRedactor
+		// strictly BEFORE clearing activeTurnID and resetting h.streams so
+		// ordinary trailing text is emitted ahead of the retiring turn.failed.
+		h.flushStreamsLocked(activeTurn)
+	}
 	h.retiring = true
 	h.closed = true
 	h.activeTurnID = ""
