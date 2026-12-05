@@ -71,6 +71,67 @@ type wireErrorEnvelope struct {
 	Details json.RawMessage `json:"details,omitempty"`
 }
 
+// hasDuplicateJSONKeys streams raw JSON and returns true if any JSON object at
+// any depth defines duplicate member keys (or if the payload is malformed JSON).
+func hasDuplicateJSONKeys(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	type frame struct {
+		isObject  bool
+		expectKey bool
+		keys      map[string]struct{}
+	}
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return len(stack) != 0
+		}
+		if err != nil {
+			return true
+		}
+		if len(stack) > 0 && stack[len(stack)-1].isObject && stack[len(stack)-1].expectKey {
+			if delim, ok := tok.(json.Delim); ok && delim == '}' {
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+				}
+				continue
+			}
+			key, ok := tok.(string)
+			if !ok {
+				return true
+			}
+			if _, dup := stack[len(stack)-1].keys[key]; dup {
+				return true
+			}
+			stack[len(stack)-1].keys[key] = struct{}{}
+			stack[len(stack)-1].expectKey = false
+			continue
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{':
+				stack = append(stack, frame{isObject: true, expectKey: true, keys: map[string]struct{}{}})
+			case '[':
+				stack = append(stack, frame{isObject: false})
+			case '}', ']':
+				if len(stack) == 0 {
+					return true
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+				}
+			}
+			continue
+		}
+		if len(stack) > 0 && stack[len(stack)-1].isObject {
+			stack[len(stack)-1].expectKey = true
+		}
+	}
+}
+
 func validErrorDetails(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -251,6 +312,9 @@ func decodeStrictHTTPError(
 	}
 	if containsTokenInJSONBytes(raw, token) {
 		return errors.New("unsafe upstream response"), false, true
+	}
+	if hasDuplicateJSONKeys(raw) {
+		return fallback, false, false
 	}
 	var e wireErrorEnvelope
 	dec := json.NewDecoder(bytes.NewReader(raw))

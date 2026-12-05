@@ -876,4 +876,39 @@ func TestExplainPersonalMySQLRejectsSyntheticCTEDerivedNamesAndExcessScans(t *te
 			t.Fatalf("excess CTE+outer scans err = %v, want ErrQueryDisclosureBlocked", err)
 		}
 	})
+
+	t.Run("enforces per-CTE scan cap without unrelated CTE inflation and rejects WITH RECURSIVE", func(t *testing.T) {
+		// c1 references orders once (1 outer ref -> max 1 scan of orders);
+		// unrelated c2 is referenced twice (max 2 scans of customers), which must NOT inflate orders' cap.
+		rawTwoOrders := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "customers", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		exec := &fakeExplainExecutor{raw: rawTwoOrders}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"orders": true, "customers": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		stmt := "WITH c1 AS (SELECT id FROM orders), c2 AS (SELECT id FROM customers) SELECT * FROM c1 JOIN c2 a ON c1.id = a.id JOIN c2 b ON c1.id = b.id"
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("unrelated CTE inflation err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// WITH RECURSIVE must fail closed before reaching the executor.
+		execRec := &fakeExplainExecutor{}
+		svcRec := newExplainService(t, execRec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		recStmt := "WITH RECURSIVE r AS (SELECT id FROM orders UNION ALL SELECT id FROM r) SELECT * FROM r"
+		if _, err := svcRec.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: recStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("WITH RECURSIVE err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execRec.called {
+			t.Fatal("WITH RECURSIVE must fail closed before executor runs")
+		}
+	})
 }

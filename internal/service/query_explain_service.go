@@ -437,7 +437,6 @@ type mysqlExplainApproval struct {
 	aliasToBase    map[string]string
 	approved       map[string]bool
 	expectedCounts map[string]int
-	inCTELabels    map[string]bool
 }
 
 func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context, targetID uint64, defaultDB string, rels ExplainMySQLRelations) (mysqlExplainApproval, model.ExplainAuditOutcome, error) {
@@ -460,19 +459,24 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 			aliasToBase:    map[string]string{},
 			approved:       map[string]bool{},
 			expectedCounts: map[string]int{},
-			inCTELabels:    map[string]bool{},
 		}, "", nil
+	}
+	// Compute exact per-CTE expansion count in reverse declaration order
+	// (acyclic DAG because WITH RECURSIVE fails closed above).
+	cteExpansions := make(map[string]int, len(rels.CTEOrder))
+	for i := len(rels.CTEOrder) - 1; i >= 0; i-- {
+		name := rels.CTEOrder[i]
+		total := rels.OuterCTERefs[name]
+		for parent, refCount := range rels.CTEDeps[name] {
+			total += refCount * cteExpansions[parent]
+		}
+		cteExpansions[name] = total
 	}
 	objects := make([]string, 0, len(rels.Tables))
 	seen := make(map[string]bool, len(rels.Tables))
 	unaliased := make(map[string]bool, len(rels.Tables))
 	aliasToBase := make(map[string]string, len(rels.Tables))
 	expectedCounts := make(map[string]int, len(rels.Tables))
-	inCTELabels := make(map[string]bool)
-	cteCountMultiplier := 1
-	if rels.CTEReferenceCount > cteCountMultiplier {
-		cteCountMultiplier = rels.CTEReferenceCount
-	}
 	for _, ref := range rels.Tables {
 		if ref.Name == "" || isMySQLSyntheticDerivedName(ref.Name) || (ref.Alias != "" && isMySQLSyntheticDerivedName(ref.Alias)) {
 			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
@@ -492,9 +496,8 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 		} else {
 			unaliased[ref.Name] = true
 		}
-		if ref.InCTE {
-			expectedCounts[label] += cteCountMultiplier
-			inCTELabels[label] = true
+		if ref.CTEName != "" {
+			expectedCounts[label] += cteExpansions[ref.CTEName]
 		} else {
 			expectedCounts[label]++
 		}
@@ -514,7 +517,6 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 		aliasToBase:    aliasToBase,
 		approved:       approved,
 		expectedCounts: expectedCounts,
-		inCTELabels:    inCTELabels,
 	}, "", nil
 }
 
@@ -596,11 +598,9 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 		if !admitted {
 			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
-		if !rels.HasRecursiveCTE || !approval.inCTELabels[tbl.name] {
-			seenNonMat[tbl.name]++
-			if seenNonMat[tbl.name] > approval.expectedCounts[tbl.name] {
-				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
-			}
+		seenNonMat[tbl.name]++
+		if seenNonMat[tbl.name] > approval.expectedCounts[tbl.name] {
+			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
 	}
 	for _, node := range nodes {

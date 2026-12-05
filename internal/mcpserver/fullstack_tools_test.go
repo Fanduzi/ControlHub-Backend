@@ -886,6 +886,12 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		case "4xx_null_detail_value":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":{"field":null}}`))
+		case "4xx_duplicate_null_details":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":null,"details":{}}`))
+		case "4xx_duplicate_null_detail_key":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":{"field":null,"field":"ok"}}`))
 		case "mismatched_top_env":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 91, ServiceID: 5, EnvironmentID: 2, Visibility: model.InvestigationVisibilityPersonal,
@@ -1043,6 +1049,8 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		{"4xx_invalid_details_type", ""},
 		{"4xx_null_details", ""},
 		{"4xx_null_detail_value", ""},
+		{"4xx_duplicate_null_details", ""},
+		{"4xx_duplicate_null_detail_key", ""},
 		{"4xx_token_leak_duplicate", ""},
 		{"shared_response", ""},
 		{"zero_id", ""},
