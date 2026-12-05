@@ -399,6 +399,7 @@ type acpSessionHandle struct {
 	pendingTurnRetireWhy         string
 	transportClosedReady         bool
 	transportGoneFired           bool
+	postEnqueueFailDone          []chan struct{}
 	beforePromptClose            func()       // Optional test hook invoked right before synchronous rpcToClose.Close.
 	beforePromptErrClassify      func()       // Optional test hook invoked right before atomic prompt-error userClosed check+detach.
 	beforePromptCompleteClassify func()       // Optional test hook invoked right before atomic prompt-completion classify+detach.
@@ -476,7 +477,7 @@ func (h *acpSessionHandle) OnTransportClosed(fn func()) {
 	}
 	h.mu.Unlock()
 	if fire {
-		fn()
+		go fn()
 	}
 }
 
@@ -691,16 +692,27 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	if h.closed || h.retiring || h.exiting {
 		isUserClosed := h.userClosed
 		cancels := h.clearActiveTurnLocked(turnID, thisGen)
+		var failDone chan struct{}
+		if !isUserClosed {
+			failDone = make(chan struct{})
+			h.postEnqueueFailDone = append(h.postEnqueueFailDone, failDone)
+		}
 		h.mu.Unlock()
 		for _, fn := range cancels {
 			fn()
 		}
 		closeStarted()
 		h.releaseOutbound()
+		// Release h.turnWG BEFORE calling synchronous Emit(EventTurnFailed) so a
+		// direct caller invoking handle.Close() synchronously inside Emit never
+		// self-deadlocks on h.turnWG.Wait(). handleProcessExit waits on failDone
+		// before firing OnTransportClosed so turn.failed still precedes session.closed.
+		if wgOwned {
+			wgOwned = false
+			h.turnWG.Done()
+		}
 		if !isUserClosed {
-			// session/prompt was already enqueued before child exit/retirement:
-			// emit EventTurnFailed BEFORE releasing turnWG so handleProcessExit
-			// never fires OnTransportClosed ahead of turn.failed!
+			defer close(failDone)
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
@@ -715,15 +727,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					Message: "acp agent subprocess exited unexpectedly",
 				}),
 			})
-			if wgOwned {
-				wgOwned = false
-				h.turnWG.Done()
-			}
 			return "", errSessionRetired
-		}
-		if wgOwned {
-			wgOwned = false
-			h.turnWG.Done()
 		}
 		return "", ErrSessionClosed
 	}
@@ -1226,6 +1230,21 @@ func (h *acpSessionHandle) handleProcessExit(_ error) {
 		hook()
 	}
 	h.turnWG.Wait()
+	for {
+		h.mu.Lock()
+		var waitChs []chan struct{}
+		if len(h.postEnqueueFailDone) > 0 {
+			waitChs = h.postEnqueueFailDone
+			h.postEnqueueFailDone = nil
+		}
+		h.mu.Unlock()
+		if len(waitChs) == 0 {
+			break
+		}
+		for _, ch := range waitChs {
+			<-ch
+		}
+	}
 
 	h.mu.Lock()
 	h.closed = true

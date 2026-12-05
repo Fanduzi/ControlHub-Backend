@@ -101,55 +101,90 @@ func (r *WorkspaceRegistry) List() []WorkspaceInfo {
 	return out
 }
 
+type pinnedEphemeralWorkspace struct {
+	dir   string
+	root  *os.Root
+	dirFD *os.File
+}
+
 // Resolve looks up an opaque workspaceId, re-verifies via EvalSymlinks that it
 // still resolves to the exact canonical startup directory (blocking symlink-swap
 // TOCTOU), and returns its canonical path. If workspaceId is empty, it allocates
 // a clean empty read-only (0o500) per-session temp directory and returns
 // ephemeral=true so the caller cleans it up when the session closes.
 func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral bool, err error) {
+	dir, ephemeral, pinned, err := r.resolveSessionWorkspace(workspaceID)
+	if pinned.dirFD != nil {
+		_ = pinned.dirFD.Close()
+	}
+	if pinned.root != nil {
+		_ = pinned.root.Close()
+	}
+	return dir, ephemeral, err
+}
+
+// resolveSessionWorkspace resolves workspaceID and, for ephemeral scratch
+// workspaces (workspaceID == ""), pins both an *os.File directory FD and an
+// *os.Root handle immediately after os.MkdirTemp before hardening permissions
+// to 0500 via the pinned handle (zero path-based os.Chmod).
+func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID string) (dir string, ephemeral bool, pinned pinnedEphemeralWorkspace, err error) {
 	if workspaceID == "" {
 		tmpDir, mkErr := os.MkdirTemp("", "controlhub-agent-ws-*")
 		if mkErr != nil {
-			return "", false, fmt.Errorf("create ephemeral session workspace: %w", mkErr)
+			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("create ephemeral session workspace: %w", mkErr)
 		}
-		if chmodErr := os.Chmod(tmpDir, 0o500); chmodErr != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", false, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
+		dirFD, openFDErr := os.Open(tmpDir)
+		if openFDErr != nil {
+			_ = os.Remove(tmpDir)
+			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace fd: %w", openFDErr)
+		}
+		root, openRootErr := os.OpenRoot(tmpDir)
+		if openRootErr != nil {
+			_ = dirFD.Close()
+			_ = os.Remove(tmpDir)
+			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace root: %w", openRootErr)
+		}
+		if chmodErr := dirFD.Chmod(0o500); chmodErr != nil {
+			if rootChmodErr := root.Chmod(".", 0o500); rootChmodErr != nil {
+				_ = dirFD.Close()
+				_ = root.Close()
+				_ = os.Remove(tmpDir)
+				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
+			}
 		}
 		resolved, symErr := filepath.EvalSymlinks(tmpDir)
 		if symErr != nil {
-			_ = os.Chmod(tmpDir, 0o700)
-			_ = os.RemoveAll(tmpDir)
-			return "", false, fmt.Errorf("canonicalize ephemeral session workspace: %w", symErr)
+			_ = removePinnedSessionWorkspace(pinnedEphemeralWorkspace{dir: tmpDir, root: root, dirFD: dirFD})
+			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("canonicalize ephemeral session workspace: %w", symErr)
 		}
 		tmpDir = filepath.Clean(resolved)
-		return tmpDir, true, nil
+		return tmpDir, true, pinnedEphemeralWorkspace{dir: tmpDir, root: root, dirFD: dirFD}, nil
 	}
 	if r == nil {
-		return "", false, fmt.Errorf("%w: unknown workspaceId %q", ErrBadRequest, workspaceID)
+		return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("%w: unknown workspaceId %q", ErrBadRequest, workspaceID)
 	}
 	entry, ok := r.byID[workspaceID]
 	if !ok {
-		return "", false, fmt.Errorf("%w: unknown workspaceId %q", ErrBadRequest, workspaceID)
+		return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("%w: unknown workspaceId %q", ErrBadRequest, workspaceID)
 	}
 	// Re-resolve the configured path and canonical startup path against the
 	// immutable startup canonical directory to defeat symlink-swap TOCTOU.
 	reResolvedRaw, err := filepath.EvalSymlinks(entry.rawAbs)
 	if err != nil {
-		return "", false, fmt.Errorf("%w: workspace %q is no longer accessible", ErrBadRequest, workspaceID)
+		return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("%w: workspace %q is no longer accessible", ErrBadRequest, workspaceID)
 	}
 	reResolvedDir, err := filepath.EvalSymlinks(entry.dir)
 	if err != nil {
-		return "", false, fmt.Errorf("%w: workspace %q is no longer accessible", ErrBadRequest, workspaceID)
+		return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("%w: workspace %q is no longer accessible", ErrBadRequest, workspaceID)
 	}
 	if filepath.Clean(reResolvedRaw) != entry.dir || filepath.Clean(reResolvedDir) != entry.dir {
-		return "", false, fmt.Errorf("%w: workspace %q symlink target changed after bridge startup", ErrBadRequest, workspaceID)
+		return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("%w: workspace %q symlink target changed after bridge startup", ErrBadRequest, workspaceID)
 	}
 	linfo, err := os.Lstat(entry.dir)
 	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
-		return "", false, fmt.Errorf("%w: workspace %q is no longer a directory", ErrBadRequest, workspaceID)
+		return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("%w: workspace %q is no longer a directory", ErrBadRequest, workspaceID)
 	}
-	return entry.dir, false, nil
+	return entry.dir, false, pinnedEphemeralWorkspace{}, nil
 }
 
 // verifyCanonicalWorkspaceDir verifies right before subprocess exec that dir is

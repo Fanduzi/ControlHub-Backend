@@ -1646,9 +1646,25 @@ func TestEphemeralWorkspaceRecursiveCleanupAndErrorHandling(t *testing.T) {
 			if err := os.Chmod(filepath.Join(req.WorkspaceDir, "sub"), 0o500); err != nil {
 				return nil, err
 			}
-			// Item 5: Also populate a completely unreadable/unsearchable 0000
-			// nested directory tree to prove os.OpenRoot cleanup unlocks and
-			// removes 0000 directories cleanly too!
+			// Item 5 (R22) + Item 1 (R23): Populate 0400 (read-only, non-searchable),
+			// 0000 (completely unreadable/unsearchable), AND a depth-140 nested tree,
+			// then even strip the workspace root itself to 0000 to prove pinned-FD +
+			// iterative os.Root cleanup unlocks and deletes everything cleanly with
+			// zero path-based os.Chmod and no depth-128 cap!
+			roOnlyNested := filepath.Join(req.WorkspaceDir, "ro400_sub", "ro400_deep")
+			if err := os.MkdirAll(roOnlyNested, 0o700); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(roOnlyNested, "ro400.txt"), []byte("four-hundred"), 0o400); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(roOnlyNested, 0o400); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(filepath.Join(req.WorkspaceDir, "ro400_sub"), 0o400); err != nil {
+				return nil, err
+			}
+
 			zeroNested := filepath.Join(req.WorkspaceDir, "zero_sub", "zero_deep")
 			if err := os.MkdirAll(zeroNested, 0o700); err != nil {
 				return nil, err
@@ -1662,7 +1678,34 @@ func TestEphemeralWorkspaceRecursiveCleanupAndErrorHandling(t *testing.T) {
 			if err := os.Chmod(filepath.Join(req.WorkspaceDir, "zero_sub"), 0o000); err != nil {
 				return nil, err
 			}
-			if err := os.Chmod(req.WorkspaceDir, 0o500); err != nil {
+
+			// Depth 140 (> 128) nested directory chain with restricted dirs.
+			deepDirs := make([]string, 0, 140)
+			cur := req.WorkspaceDir
+			for i := 0; i < 140; i++ {
+				cur = filepath.Join(cur, "d")
+				if err := os.Mkdir(cur, 0o700); err != nil {
+					return nil, err
+				}
+				deepDirs = append(deepDirs, cur)
+			}
+			if err := os.WriteFile(filepath.Join(cur, "leaf.txt"), []byte("depth140"), 0o400); err != nil {
+				return nil, err
+			}
+			for i := len(deepDirs) - 1; i >= 0; i-- {
+				switch i % 3 {
+				case 0:
+					_ = os.Chmod(deepDirs[i], 0o500)
+				case 1:
+					_ = os.Chmod(deepDirs[i], 0o400)
+				case 2:
+					_ = os.Chmod(deepDirs[i], 0o000)
+				}
+			}
+
+			// Even strip the workspace root itself to 0000; pinned dirFD.Chmod(0o700)
+			// must restore it with zero path-based os.Chmod!
+			if err := os.Chmod(req.WorkspaceDir, 0o000); err != nil {
 				return nil, err
 			}
 			return &fakeSessionHandle{}, nil

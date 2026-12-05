@@ -6619,6 +6619,444 @@ func TestCodexRound22Hardening(t *testing.T) {
 	})
 }
 
+func TestCodexRound23Hardening(t *testing.T) {
+	// Item 2a: A correlated malformed reply on a pending Codex turn/start MUST
+	// emit EventTurnFailed (code: "protocol_error") strictly before
+	// EventSessionClosed, and subsequent StartTurn sees ErrSessionNotFound.
+	t.Run("correlated_malformed_reply_on_pending_start_emits_protocol_error_before_closed", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r23_mal",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_r23_mal", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		_, startErr := mgr.StartTurn(context.Background(), "auth_r23_mal", sess.SessionID, TurnStartRequest{Prompt: "malformed-error-reply"})
+		if !errors.Is(startErr, errSessionRetired) {
+			t.Fatalf("StartTurn(malformed-error-reply) err = %v, want errSessionRetired", startErr)
+		}
+
+		var gotCode string
+		var sawClosed bool
+		deadline := time.After(3 * time.Second)
+	drainMal:
+		for {
+			select {
+			case ev, ok := <-sub.ch:
+				if !ok {
+					break drainMal
+				}
+				if ev.Type == EventTurnFailed {
+					if sawClosed {
+						t.Fatal("EventTurnFailed arrived AFTER EventSessionClosed")
+					}
+					var p struct {
+						Code string `json:"code"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					gotCode = p.Code
+				}
+				if ev.Type == EventSessionClosed {
+					sawClosed = true
+					break drainMal
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn.failed (%q) and session.closed (%v)", gotCode, sawClosed)
+			}
+		}
+		if gotCode != "protocol_error" || !sawClosed {
+			t.Fatalf("gotCode=%q sawClosed=%v, want protocol_error + true", gotCode, sawClosed)
+		}
+		if _, err := mgr.StartTurn(context.Background(), "auth_r23_mal", sess.SessionID, TurnStartRequest{Prompt: "after"}); !errors.Is(err, ErrSessionNotFound) {
+			t.Fatalf("follow-up StartTurn err = %v, want ErrSessionNotFound", err)
+		}
+	})
+
+	// Item 2b: Caller cancellation racing an already-recorded transport failure
+	// during StartTurn enqueue MUST still route through failTransportExitLocked
+	// and emit EventTurnFailed for activeStart.publicTurnID.
+	t.Run("caller_cancel_racing_recorded_transport_failure_during_enqueue_emits_turn_failed", func(t *testing.T) {
+		var eventsMu sync.Mutex
+		var events []BridgeEvent
+		goneCh := make(chan struct{}, 1)
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r23_cancel_enq",
+			threadID:             "thr_r23_cancel_enq",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					eventsMu.Lock()
+					events = append(events, ev)
+					eventsMu.Unlock()
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 1),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+			onExit:       h.handleProcessExit,
+		}
+		// Fill outCh so ReserveSend blocks until we both record transport failure
+		// and cancel caller ctx simultaneously!
+		rpc.outCh <- []byte(`{"method":"noop"}` + "\n")
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		callCtx, callCancel := context.WithCancel(context.Background())
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(callCtx, TurnStartRequest{
+				TurnID: "pub_r23_cancel_enq",
+				Prompt: "cancel race",
+			})
+			startErrCh <- err
+		}()
+
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for {
+			h.mu.Lock()
+			hasStart := h.activeStart != nil
+			h.mu.Unlock()
+			if hasStart && rpc.hasPending() {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatal("timed out waiting for StartTurn enqueue registration")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Record transport failure on rpc, then cancel caller ctx so startCall
+		// returns context.Canceled while rpc.TransportErr() != nil!
+		rpc.mu.Lock()
+		rpc.transportFailed = true
+		rpc.exitErr = errTransportClosed
+		rpc.mu.Unlock()
+		callCancel()
+
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, errSessionRetired) {
+				t.Fatalf("StartTurn err = %v, want errSessionRetired", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartTurn return")
+		}
+		select {
+		case <-goneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected OnTransportClosed to fire")
+		}
+
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		var gotFailed int
+		for _, ev := range events {
+			if ev.Type == EventTurnFailed && ev.TurnID == "pub_r23_cancel_enq" {
+				gotFailed++
+			}
+		}
+		if gotFailed != 1 {
+			t.Fatalf("expected 1 EventTurnFailed for pub_r23_cancel_enq, got %d (events=%+v)", gotFailed, events)
+		}
+	})
+
+	// Item 3: On a real pending (unbound) StartTurn where the Codex subprocess
+	// flushes an invalid "jsonrpc": "1.0" response AND exits immediately,
+	// EventTurnFailed MUST ALWAYS carry code: "protocol_error" (never
+	// "process_exited"), AND an unmatched invalid-version ID MUST NOT promote.
+	t.Run("pending_start_invalid_jsonrpc_with_immediate_child_exit_always_emits_protocol_error", func(t *testing.T) {
+		for iter := 0; iter < 5; iter++ {
+			rt := NewCodexRuntime(CodexRuntimeConfig{
+				Binary:    os.Args[0],
+				ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+				ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+			})
+			mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_r23_ver_exit",
+				AdapterID:     "codex",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if err != nil {
+				mgr.CloseAll(context.Background(), "done")
+				t.Fatalf("iter %d CreateSession: %v", iter, err)
+			}
+			_, sub, _, hub, err := mgr.SubscribeEvents("auth_r23_ver_exit", sess.SessionID, 0)
+			if err != nil {
+				mgr.CloseAll(context.Background(), "done")
+				t.Fatal(err)
+			}
+
+			_, startErr := mgr.StartTurn(context.Background(), "auth_r23_ver_exit", sess.SessionID, TurnStartRequest{
+				Prompt: "invalid-jsonrpc-immediate-exit",
+			})
+			if !errors.Is(startErr, errSessionRetired) {
+				hub.Unsubscribe(sub)
+				mgr.CloseAll(context.Background(), "done")
+				t.Fatalf("iter %d StartTurn err = %v, want errSessionRetired", iter, startErr)
+			}
+
+			var gotCode string
+			var sawClosed bool
+			deadline := time.After(3 * time.Second)
+		drainVer:
+			for {
+				select {
+				case ev, ok := <-sub.ch:
+					if !ok {
+						break drainVer
+					}
+					if ev.Type == EventTurnFailed {
+						if sawClosed {
+							t.Fatalf("iter %d: EventTurnFailed arrived AFTER EventSessionClosed", iter)
+						}
+						var p struct {
+							Code string `json:"code"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						gotCode = p.Code
+					}
+					if ev.Type == EventSessionClosed {
+						sawClosed = true
+						break drainVer
+					}
+				case <-deadline:
+					t.Fatalf("iter %d: timed out waiting for turn.failed (%q) and session.closed (%v)", iter, gotCode, sawClosed)
+				}
+			}
+			hub.Unsubscribe(sub)
+			mgr.CloseAll(context.Background(), "done")
+			if gotCode != "protocol_error" || !sawClosed {
+				t.Fatalf("iter %d: gotCode=%q sawClosed=%v, want protocol_error + true", iter, gotCode, sawClosed)
+			}
+		}
+
+		// Negative check: an unmatched invalid-version response ID arriving after
+		// failTransport(errTransportClosed) MUST NOT spuriously promote exitErr!
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      map[string]chan rpcCallResult{"n:1": make(chan rpcCallResult, 1)},
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+		}
+		rpc.failTransport(errTransportClosed)
+		rpc.handleLine([]byte(`{"jsonrpc":"1.0","id":99999,"result":{}}`))
+		if errors.Is(rpc.TransportErr(), errInvalidJSONRPCVersion) {
+			t.Fatalf("unmatched id 99999 spuriously promoted TransportErr to %v", rpc.TransportErr())
+		}
+		if !errors.Is(rpc.TransportErr(), errTransportClosed) {
+			t.Fatalf("TransportErr = %v, want errTransportClosed", rpc.TransportErr())
+		}
+	})
+
+	// Item 4: Late Codex OnTransportClosed registration (when transportClosedReady
+	// is already true) inside an Emit callback that synchronously calls Close()
+	// MUST dispatch asynchronously and never deadlock on turnWG.Wait().
+	t.Run("late_OnTransportClosed_inside_Emit_calling_Close_synchronously_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		closeDone := make(chan error, 1)
+		var h *codexSessionHandle
+		h = &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r23_late_cb",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			transportClosedReady: true,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(BridgeEvent) {
+					h.OnTransportClosed(func() {
+						closeDone <- h.Close(context.Background())
+					})
+				},
+			},
+		}
+		h.turnWG.Add(1)
+		h.callbacks.Emit(BridgeEvent{SessionID: h.sessionID, Type: EventTurnFailed})
+		// If OnTransportClosed had executed inline inside EmitFunc above, Close()
+		// would have deadlocked on h.turnWG.Wait() before reaching Done() below!
+		h.turnWG.Done()
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close inside late Codex OnTransportClosed returned err: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside late Codex OnTransportClosed did not return")
+		}
+	})
+
+	// Item 5: Reusing the exact same Codex runtime turn ID across Turn 1 ->
+	// Turn 2 -> Turn 3 evicts the prior terminal digest on bind so all 3 turns
+	// emit EventTurnCompleted and clear the active turn cleanly.
+	t.Run("reused_runtime_turn_id_completes_cleanly_across_multiple_turns", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		var completed []string
+		var mu sync.Mutex
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r23_reuse",
+			threadID:             "thr_r23_reuse",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnCompleted {
+						mu.Lock()
+						completed = append(completed, ev.TurnID)
+						mu.Unlock()
+					}
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:          make(chan []byte, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			reqSem:         make(chan struct{}, 2),
+			allowOmitted:   true,
+			onNotification: h.handleNotification,
+			onExit:         h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		const reusedRuntimeID = "rt_reused_same_id"
+		for i := 1; i <= 3; i++ {
+			pubID := fmt.Sprintf("pub_reuse_%d", i)
+			startResCh := make(chan error, 1)
+			go func() {
+				tid, err := h.StartTurn(context.Background(), TurnStartRequest{
+					TurnID: pubID,
+					Prompt: fmt.Sprintf("turn %d", i),
+				})
+				if err == nil && tid != reusedRuntimeID {
+					err = fmt.Errorf("got tid %q, want %q", tid, reusedRuntimeID)
+				}
+				startResCh <- err
+			}()
+
+			var frame []byte
+			select {
+			case frame = <-rpc.outCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("turn %d: timed out waiting for turn/start frame", i)
+			}
+			var req struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if err := json.Unmarshal(frame, &req); err != nil {
+				t.Fatal(err)
+			}
+			rpc.handleLine([]byte(fmt.Sprintf(`{"id":%s,"result":{"turn":{"id":%q}}}`, string(req.ID), reusedRuntimeID)))
+
+			select {
+			case err := <-startResCh:
+				if err != nil {
+					t.Fatalf("turn %d StartTurn failed: %v", i, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("turn %d: timed out waiting for StartTurn", i)
+			}
+
+			comp, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r23_reuse",
+				"turn":     map[string]any{"id": reusedRuntimeID, "status": "completed"},
+			})
+			h.handleNotification("turn/completed", comp)
+
+			h.mu.Lock()
+			active := h.activeTurnID
+			h.mu.Unlock()
+			if active != "" {
+				t.Fatalf("turn %d: activeTurnID = %q after turn/completed, want empty", i, active)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{"pub_reuse_1", "pub_reuse_2", "pub_reuse_3"}
+		if len(completed) != len(want) || completed[0] != want[0] || completed[1] != want[1] || completed[2] != want[2] {
+			t.Fatalf("completed turns = %v, want %v", completed, want)
+		}
+	})
+}
+
 // TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
 // subprocess executed via os.Args[0] during Codex adapter tests.
 func TestCodexHelperProcess(t *testing.T) {
@@ -7103,6 +7541,15 @@ func runCodexHelperMain() int {
 					writeMu.Unlock()
 				}(turnID)
 				continue
+			}
+
+			if strings.Contains(promptText, "invalid-jsonrpc-immediate-exit") {
+				sendRaw(map[string]any{
+					"jsonrpc": "1.0",
+					"id":      msg.ID,
+					"result":  map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				return 0
 			}
 
 			if strings.Contains(promptText, "live-wrong-case-thread-id-completed") {

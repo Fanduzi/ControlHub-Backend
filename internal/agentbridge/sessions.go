@@ -49,7 +49,7 @@ type managedSession struct {
 	action             Action
 	workspaceID        string
 	workspaceDir       string
-	ephemeralDir       string
+	ephemeral          pinnedEphemeralWorkspace
 	createdAt          time.Time
 	hub                *EventHub
 	handle             SessionHandle
@@ -60,6 +60,7 @@ type managedSession struct {
 	closing             bool // guarded by manager.mu
 	suppressReplay      bool // guarded by manager.mu
 	closed              bool
+	retiring            bool
 	turnActive          bool
 	turnStarting        bool
 	turnGen             uint64
@@ -295,19 +296,15 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		m.mu.Unlock()
 	}
 
-	wsDir, ephemeral, err := m.workspaces.Resolve(params.WorkspaceID)
+	wsDir, _, pinnedWS, err := m.workspaces.resolveSessionWorkspace(params.WorkspaceID)
 	if err != nil {
 		releaseSlot()
 		return SessionInfo{}, err
 	}
-	ephemeralDir := ""
-	if ephemeral {
-		ephemeralDir = wsDir
-	}
 
 	sessionID, err := GenerateSessionID("sess_", 12)
 	if err != nil {
-		_ = m.cleanupSessionWorkspace(ephemeralDir)
+		_ = m.cleanupPinnedSessionWorkspace(pinnedWS)
 		releaseSlot()
 		return SessionInfo{}, fmt.Errorf("mint session id: %w", err)
 	}
@@ -321,7 +318,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		action:             params.Action,
 		workspaceID:        params.WorkspaceID,
 		workspaceDir:       wsDir,
-		ephemeralDir:       ephemeralDir,
+		ephemeral:          pinnedWS,
 		createdAt:          now,
 		hub:                NewEventHub(m.eventBufferSize),
 		manager:            m,
@@ -349,7 +346,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	cancelStart()
 	if err != nil {
 		sess.hub.Close()
-		_ = m.cleanupSessionWorkspace(ephemeralDir)
+		_ = m.cleanupPinnedSessionWorkspace(pinnedWS)
 		releaseSlot()
 		if authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(params.AuthSessionID)) {
 			return SessionInfo{}, ErrUnauthorized
@@ -367,7 +364,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}
 	if handle == nil {
 		sess.hub.Close()
-		_ = m.cleanupSessionWorkspace(ephemeralDir)
+		_ = m.cleanupPinnedSessionWorkspace(pinnedWS)
 		releaseSlot()
 		return SessionInfo{}, errors.New("failed to start agent session")
 	}
@@ -382,7 +379,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	if wasClosed || authInvalid || reqCanceled {
 		m.mu.Unlock()
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
-		m.closeUnpublishedSession(closeCtx, sess, handle, ephemeralDir)
+		m.closeUnpublishedSession(closeCtx, sess, handle, pinnedWS)
 		cancelClose()
 		releaseSlot()
 		if authInvalid {
@@ -431,17 +428,22 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}, nil
 }
 
-func (m *SessionManager) closeUnpublishedSession(ctx context.Context, sess *managedSession, handle SessionHandle, ephemeralDir string) {
+func (m *SessionManager) closeUnpublishedSession(ctx context.Context, sess *managedSession, handle SessionHandle, ws pinnedEphemeralWorkspace) {
 	sess.mu.Lock()
 	sess.closed = true
+	sess.ephemeral = pinnedEphemeralWorkspace{}
 	sess.mu.Unlock()
 	sess.hub.Close()
 	_ = handle.Close(ctx)
-	_ = m.cleanupSessionWorkspace(ephemeralDir)
+	_ = m.cleanupPinnedSessionWorkspace(ws)
 }
 
 func (m *SessionManager) cleanupSessionWorkspace(dir string) error {
-	err := removeSessionWorkspace(dir)
+	return m.cleanupPinnedSessionWorkspace(pinnedEphemeralWorkspace{dir: dir})
+}
+
+func (m *SessionManager) cleanupPinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
+	err := removePinnedSessionWorkspace(ws)
 	if err == nil {
 		return nil
 	}
@@ -458,92 +460,185 @@ func (m *SessionManager) cleanupSessionWorkspace(dir string) error {
 	return err
 }
 
-const maxWorkspaceCleanupDepth = 128
+// clearConfinedWorkspaceRoot iteratively unlocks and removes every entry inside
+// an already-unlocked pinned os.Root without any recursion depth limit or
+// path-based os.Chmod. Every traversal and unlink uses openat/unlinkat confined
+// to wsRoot (O_NOFOLLOW at every component), holding at most two directory FDs
+// open at a time. On Unix, readable/searchable restricted directories (0500,
+// 0400, 0600) are unlocked via fchmod on an opened verified directory FD, and
+// unreadable directories (0000, 0100) fall back to confined curRoot.Chmod after
+// Lstat verifies a non-symlink directory; regular files, hard links, symlinks,
+// and special files are NEVER chmodded on Unix (on Windows only, regular files
+// clear read-only via 0600 before unlink).
+func clearConfinedWorkspaceRoot(wsRoot *os.Root) error {
+	if wsRoot == nil {
+		return nil
+	}
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
+	}
 
-// unlockWorkspaceTree walks an opened os.Root (confined via kernel openat +
-// O_NOFOLLOW at every ancestor component) and restores 0700 on non-symlink
-// directories — including unreadable 0000 subdirectories — before descending.
-// On Unix, unlink(2) requires write+execute ONLY on parent directories, so
-// regular files, hard links, and special files are NEVER chmodded; on Windows
-// only, regular files clear read-only via 0600.
-func unlockWorkspaceTree(root *os.Root, depth int) {
-	if root == nil || depth > maxWorkspaceCleanupDepth {
-		return
-	}
-	if info, err := root.Stat("."); err == nil && info.IsDir() && info.Mode().Perm()&0o700 != 0o700 {
-		_ = root.Chmod(".", 0o700)
-	}
-	f, err := root.Open(".")
-	if err != nil {
-		return
-	}
-	entries, _ := f.ReadDir(-1)
-	_ = f.Close()
+	stack := []string{"."}
+	var dirsToRemove []string
 
-	for _, ent := range entries {
-		name := ent.Name()
-		if name == "" || name == "." || name == ".." {
-			continue
-		}
-		if ent.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		info, lErr := root.Lstat(name)
-		if lErr != nil || info.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		if info.IsDir() {
-			subRoot, openErr := root.OpenRoot(name)
+	for len(stack) > 0 {
+		rel := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		curRoot := wsRoot
+		var closeCur bool
+		if rel != "." {
+			sub, openErr := wsRoot.OpenRoot(rel)
 			if openErr != nil {
-				// Unreadable/non-searchable nested directory (e.g. 0000): unlock
-				// confined to parent root FD first, then open sub-root to descend.
-				_ = root.Chmod(name, 0o700)
-				subRoot, openErr = root.OpenRoot(name)
+				recordErr(openErr)
+				continue
 			}
-			if openErr == nil {
-				unlockWorkspaceTree(subRoot, depth+1)
-				_ = subRoot.Close()
+			curRoot = sub
+			closeCur = true
+		}
+
+		dirFile, openErr := curRoot.Open(".")
+		if openErr != nil {
+			recordErr(openErr)
+			if closeCur {
+				_ = curRoot.Close()
 			}
 			continue
 		}
-		if runtime.GOOS == "windows" && info.Mode().IsRegular() {
-			_ = root.Chmod(name, 0o600)
+		entries, readErr := dirFile.ReadDir(-1)
+		_ = dirFile.Close()
+		if readErr != nil {
+			recordErr(readErr)
+		}
+
+		for _, ent := range entries {
+			name := ent.Name()
+			if name == "" || name == "." || name == ".." {
+				continue
+			}
+			if ent.Type()&os.ModeSymlink != 0 {
+				recordErr(curRoot.Remove(name))
+				continue
+			}
+			info, lErr := curRoot.Lstat(name)
+			if lErr != nil {
+				recordErr(lErr)
+				continue
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				recordErr(curRoot.Remove(name))
+				continue
+			}
+			if info.IsDir() {
+				if info.Mode().Perm()&0o700 != 0o700 {
+					if runtime.GOOS != "windows" {
+						if df, err := curRoot.Open(name); err == nil {
+							if fi, sErr := df.Stat(); sErr == nil && fi.IsDir() {
+								_ = df.Chmod(0o700)
+							}
+							_ = df.Close()
+						} else if errors.Is(err, os.ErrPermission) {
+							// Unreadable directory (e.g. 0000/0100) cannot be opened O_RDONLY;
+							// unlock strictly confined to curRoot after Lstat confirmed a dir.
+							_ = curRoot.Chmod(name, 0o700)
+						}
+					} else {
+						_ = curRoot.Chmod(name, 0o700)
+					}
+				}
+				childRel := name
+				if rel != "." {
+					childRel = rel + "/" + name
+				}
+				stack = append(stack, childRel)
+				dirsToRemove = append(dirsToRemove, childRel)
+				continue
+			}
+			if runtime.GOOS == "windows" && info.Mode().IsRegular() {
+				_ = curRoot.Chmod(name, 0o600)
+			}
+			recordErr(curRoot.Remove(name))
+		}
+
+		if closeCur {
+			_ = curRoot.Close()
 		}
 	}
+
+	// Remove unlocked subdirectories strictly bottom-up inside wsRoot so every
+	// directory is empty before unlinkat(AT_REMOVEDIR) with O(1) open FDs.
+	for i := len(dirsToRemove) - 1; i >= 0; i-- {
+		recordErr(wsRoot.Remove(dirsToRemove[i]))
+	}
+	return firstErr
 }
 
-// removeSessionWorkspace recursively restores owner permissions on non-symlink
-// directories (including 0500 and 0000 subdirectories) strictly confined inside
-// an ephemeral session scratch directory via os.OpenRoot, closes all directory
-// handles, and removes the directory tree, returning any remaining OS removal
-// error (ignoring ErrNotExist).
+// removeSessionWorkspace cleans up an ephemeral workspace path using confined
+// os.OpenRoot traversal with zero path-based os.Chmod.
 func removeSessionWorkspace(dir string) error {
-	if dir == "" {
+	return removePinnedSessionWorkspace(pinnedEphemeralWorkspace{dir: dir})
+}
+
+// removePinnedSessionWorkspace unlocks and empties an ephemeral workspace
+// strictly inside its pinned os.Root / directory FD (falling back to os.OpenRoot
+// only for direct path calls without a pinned handle), closes all directory
+// handles, and removes the empty workspace directory node via os.Remove.
+func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
+	closeHandles := func() {
+		if ws.dirFD != nil {
+			_ = ws.dirFD.Close()
+			ws.dirFD = nil
+		}
+		if ws.root != nil {
+			_ = ws.root.Close()
+			ws.root = nil
+		}
+	}
+	if ws.dir == "" {
+		closeHandles()
 		return nil
 	}
-	info, statErr := os.Lstat(dir)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return nil
-	}
-	if statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-		root, openErr := os.OpenRoot(dir)
-		if openErr != nil {
-			// If the ephemeral scratch root itself became unreadable (0000),
-			// restore 0700 on the verified non-symlink root before opening.
-			if info.Mode().Perm()&0o700 != 0o700 {
-				_ = os.Chmod(dir, 0o700)
-				root, openErr = os.OpenRoot(dir)
+
+	root := ws.root
+	if root != nil {
+		if ws.dirFD != nil {
+			if err := ws.dirFD.Chmod(0o700); err != nil {
+				_ = root.Chmod(".", 0o700)
+			}
+		} else {
+			_ = root.Chmod(".", 0o700)
+		}
+	} else {
+		info, statErr := os.Lstat(ws.dir)
+		if errors.Is(statErr, os.ErrNotExist) {
+			closeHandles()
+			return nil
+		}
+		if statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			opened, openErr := os.OpenRoot(ws.dir)
+			if openErr == nil {
+				root = opened
+				ws.root = opened
+				_ = root.Chmod(".", 0o700)
 			}
 		}
-		if openErr == nil {
-			unlockWorkspaceTree(root, 0)
-			_ = root.Close()
+	}
+
+	var firstErr error
+	if root != nil {
+		firstErr = clearConfinedWorkspaceRoot(root)
+	}
+	closeHandles()
+
+	if err := os.Remove(ws.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if firstErr == nil {
+			firstErr = err
 		}
 	}
-	if err := os.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	return firstErr
 }
 
 // StartTurn starts a single active turn on sessionID, rejecting concurrent turns
@@ -569,7 +664,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	}
 
 	sess.mu.Lock()
-	if sess.closed {
+	if sess.closed || sess.retiring {
 		sess.mu.Unlock()
 		return "", ErrSessionNotFound
 	}
@@ -616,7 +711,19 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		sess.mu.Unlock()
 
 		if sameGen && errors.Is(err, errSessionRetired) {
-			// The runtime adapter has already claimed retirement and will emit
+			sess.mu.Lock()
+			sess.retiring = true
+			turnStillActive := sess.turnActive && sess.turnGen == gen && !sess.closed
+			sess.mu.Unlock()
+			if !turnStillActive {
+				// EventTurnFailed already emitted and cleared turnActive; retire the
+				// managed session synchronously now (strictly after turn.failed) so
+				// an immediate follow-up StartTurn sees ErrSessionNotFound cleanly.
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				m.closeSession(closeCtx, sess, "runtime_exited")
+				closeCancel()
+			}
+			// Otherwise the runtime adapter has claimed retirement and will emit
 			// turn.failed before invoking OnTransportClosed; do NOT close the
 			// managed session ahead of in-flight turn.failed.
 			if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
@@ -1295,7 +1402,11 @@ func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSe
 	if sess.handle != nil {
 		_ = sess.handle.Close(ctx)
 	}
-	_ = m.cleanupSessionWorkspace(sess.ephemeralDir)
+	sess.mu.Lock()
+	ephemeralWS := sess.ephemeral
+	sess.ephemeral = pinnedEphemeralWorkspace{}
+	sess.mu.Unlock()
+	_ = m.cleanupPinnedSessionWorkspace(ephemeralWS)
 }
 
 func (m *SessionManager) pruneClosedReplaysLocked(now time.Time) {

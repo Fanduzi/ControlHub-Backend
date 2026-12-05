@@ -717,7 +717,7 @@ func (h *codexSessionHandle) OnTransportClosed(fn func()) {
 	}
 	h.mu.Unlock()
 	if fire {
-		fn()
+		go fn()
 	}
 }
 
@@ -738,6 +738,9 @@ func (h *codexSessionHandle) markTransportClosedReadyAndFire() {
 func codexExitCodeAndMsg(err error) (code, msg string) {
 	if errors.Is(err, errInvalidJSONRPCVersion) {
 		return "protocol_error", "codex app-server returned an unsupported jsonrpc version"
+	}
+	if errors.Is(err, errMalformedRPCResponse) {
+		return "protocol_error", "codex app-server returned a malformed json-rpc response"
 	}
 	return "process_exited", "codex app-server subprocess exited unexpectedly"
 }
@@ -951,20 +954,20 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 			h.mu.Unlock()
 			return "", false, fmt.Errorf("%w: %w", errSessionRetired, errInvalidJSONRPCVersion)
 		}
-		// On a real transport failure/EOF/child exit (res.err != nil and NOT a
-		// definitive JSON-RPC error response or malformed non-version reply),
-		// coordinate atomically with handleProcessExit via failTransportExitLocked
-		// so EventTurnFailed is emitted for st.publicTurnID EXACTLY ONCE before
+		// On a transport failure/EOF/child exit OR correlated fatal protocol error
+		// (res.err != nil and NOT a definitive JSON-RPC error response; excluding
+		// non-fatal malformed replies only when transportErr == nil), coordinate
+		// atomically with handleProcessExit via failTransportExitLocked so
+		// EventTurnFailed is emitted for st.publicTurnID EXACTLY ONCE before
 		// OnTransportClosed!
-		if res.err != nil && !errors.Is(decErr, errTurnStartRejected) && !errors.Is(res.err, errMalformedRPCResponse) {
-			h.mu.Lock()
-			rpc := h.rpc
-			h.mu.Unlock()
+		h.mu.Lock()
+		rpc := h.rpc
+		h.mu.Unlock()
+		transportErr := rpc.TransportErr()
+		if res.err != nil && !errors.Is(decErr, errTurnStartRejected) && (!errors.Is(res.err, errMalformedRPCResponse) || transportErr != nil) {
 			cause := res.err
-			if rpc != nil {
-				if te := rpc.TransportErr(); errors.Is(te, errInvalidJSONRPCVersion) {
-					cause = te
-				}
+			if errors.Is(transportErr, errInvalidJSONRPCVersion) || (!errors.Is(cause, errMalformedRPCResponse) && transportErr != nil) {
+				cause = transportErr
 			}
 			code, msg := codexExitCodeAndMsg(cause)
 			h.mu.Lock()
@@ -1028,6 +1031,13 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 	st.runtimeTurnID = turnID
 	st.starting = false
 	cancelEarly = st.cancelRequested
+	// Evict any prior terminal/cancel/interrupt record for turnID when binding a
+	// fresh successor turn so a reused runtime turn ID completes normally and
+	// never leaves the session permanently busy.
+	h.evictTurnTerminalLocked(turnID)
+	if !cancelEarly {
+		h.evictTurnCancelStateLocked(turnID)
+	}
 	if cancelEarly {
 		h.markTurnCanceledLocked(turnID)
 	}
@@ -1297,7 +1307,7 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 	if startErr != nil {
 		callerCanceledBeforeDispatch := ctx.Err() != nil && (errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded))
 		transportErr := rpc.TransportErr()
-		if !callerCanceledBeforeDispatch && (errors.Is(startErr, errTransportClosed) || transportErr != nil) {
+		if errors.Is(startErr, errTransportClosed) || transportErr != nil {
 			cause := startErr
 			if transportErr != nil {
 				cause = transportErr
@@ -1922,6 +1932,40 @@ func (h *codexSessionHandle) cancelPendingApprovals() {
 	}
 }
 
+func (h *codexSessionHandle) evictTurnCancelStateLocked(turnID string) {
+	if turnID == "" {
+		return
+	}
+	delete(h.canceledTurns, turnID)
+	for i := 0; i < len(h.canceledTurnOrder); i++ {
+		if h.canceledTurnOrder[i] == turnID {
+			h.canceledTurnOrder = append(h.canceledTurnOrder[:i], h.canceledTurnOrder[i+1:]...)
+			i--
+		}
+	}
+	delete(h.interrupts, turnID)
+	for i := 0; i < len(h.interruptOrder); i++ {
+		if h.interruptOrder[i] == turnID {
+			h.interruptOrder = append(h.interruptOrder[:i], h.interruptOrder[i+1:]...)
+			i--
+		}
+	}
+}
+
+func (h *codexSessionHandle) evictTurnTerminalLocked(key string) {
+	if key == "" {
+		return
+	}
+	digest := sha256.Sum256([]byte(key))
+	delete(h.turnTerminalEmitted, digest)
+	for i := 0; i < len(h.turnTerminalOrder); i++ {
+		if h.turnTerminalOrder[i] == digest {
+			h.turnTerminalOrder = append(h.turnTerminalOrder[:i], h.turnTerminalOrder[i+1:]...)
+			i--
+		}
+	}
+}
+
 func (h *codexSessionHandle) isTurnTerminalLocked(key string) bool {
 	if key == "" || len(h.turnTerminalEmitted) == 0 {
 		return false
@@ -2315,7 +2359,7 @@ func (h *codexSessionHandle) handleProcessExit(exitErr error) {
 	h.mu.Unlock()
 	cause := exitErr
 	if rpc != nil {
-		if te := rpc.TransportErr(); errors.Is(te, errInvalidJSONRPCVersion) {
+		if te := rpc.TransportErr(); errors.Is(te, errInvalidJSONRPCVersion) || errors.Is(te, errMalformedRPCResponse) {
 			cause = te
 		}
 	}

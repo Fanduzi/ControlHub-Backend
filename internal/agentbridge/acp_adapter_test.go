@@ -6347,3 +6347,124 @@ func TestACPRound22Hardening(t *testing.T) {
 		_ = handleRef
 	})
 }
+
+func TestACPRound23Hardening(t *testing.T) {
+	// Item 4a: ACP post-enqueue Emit(EventTurnFailed) calling handle.Close()
+	// synchronously MUST return promptly with zero deadlock on h.turnWG.Wait().
+	t.Run("post_enqueue_emit_turn_failed_calling_Close_synchronously_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		closeDone := make(chan error, 1)
+		var h *acpSessionHandle
+		h = &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r23_acp_reentrant_emit",
+			acpSessionID:    "acp_r23_reentrant",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnFailed {
+						closeDone <- h.Close(context.Background())
+					}
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    rpcCtx,
+			clientCancel: rpcCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+			onExit:       h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		exitDone := make(chan struct{})
+		h.afterPromptEnqueue = func() {
+			exitEntered := make(chan struct{})
+			h.onExitEntered = func() { close(exitEntered) }
+			go func() {
+				defer close(exitDone)
+				h.handleProcessExit(errTransportClosed)
+			}()
+			<-exitEntered
+		}
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(context.Background(), TurnStartRequest{
+				TurnID: "pub_r23_acp_reentrant",
+				Prompt: "reentrant close inside turn.failed",
+			})
+			startErrCh <- err
+		}()
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close inside ACP post-enqueue Emit(EventTurnFailed) returned err: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside ACP post-enqueue Emit(EventTurnFailed) did not return")
+		}
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, errSessionRetired) {
+				t.Fatalf("StartTurn err = %v, want errSessionRetired", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartTurn to return")
+		}
+		select {
+		case <-exitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for handleProcessExit to finish")
+		}
+	})
+
+	// Item 4b: Late ACP OnTransportClosed registration when transportClosedReady
+	// is already true MUST dispatch asynchronously (never inline) so calling
+	// handle.Close() synchronously inside the callback never deadlocks on turnWG.
+	t.Run("late_OnTransportClosed_calling_Close_synchronously_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		h := &acpSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r23_acp_late_cb",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			transportClosedReady: true,
+			approvalCancels:      make(map[uint64]context.CancelFunc),
+		}
+		closeDone := make(chan error, 1)
+		h.turnWG.Add(1)
+		h.OnTransportClosed(func() {
+			closeDone <- h.Close(context.Background())
+		})
+		// If OnTransportClosed had executed synchronously inline above, Close()
+		// would have deadlocked on h.turnWG.Wait() BEFORE reaching Done() below!
+		h.turnWG.Done()
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close inside late ACP OnTransportClosed returned err: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside late ACP OnTransportClosed did not return")
+		}
+	})
+}

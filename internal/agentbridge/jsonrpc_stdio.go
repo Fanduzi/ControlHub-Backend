@@ -230,6 +230,7 @@ type stdioRPCClient struct {
 	closed          bool
 	exitErr         error
 	pending         map[string]chan rpcCallResult
+	drainedPending  map[string]struct{}
 	clientCtx       context.Context
 	clientCancel    context.CancelFunc
 	reqSem          chan struct{}
@@ -360,6 +361,16 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 			select {
 			case exited := <-watchCh:
 				if exited {
+					// Give readLoop a short bounded window to drain any already-buffered
+					// stdout frames (e.g. an invalid-jsonrpc-version reply flushed right
+					// before exit) before stamping errTransportClosed.
+					drainTimer := time.NewTimer(50 * time.Millisecond)
+					select {
+					case <-c.readDone:
+					case <-c.closingCh:
+					case <-drainTimer.C:
+					}
+					drainTimer.Stop()
 					// Leader exited unexpectedly (even if an idle descendant still holds
 					// stdout/stderr open). Fail transport and tear down the full PGID.
 					c.failTransport(errTransportClosed)
@@ -379,6 +390,10 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 	return c, nil
 }
 
+func isProtocolCauseError(err error) bool {
+	return errors.Is(err, errInvalidJSONRPCVersion) || errors.Is(err, errMalformedRPCResponse)
+}
+
 // teardown is the single sync.Once-guarded shutdown and reaping path. It kills
 // the entire Unix process group BEFORE calling cmd.Wait(), preventing both
 // orphan descendants and stale-PGID reuse.
@@ -390,7 +405,7 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		c.mu.Lock()
 		if !c.explicitClose {
 			c.transportFailed = true
-			if causeErr != nil && (c.exitErr == nil || (errors.Is(causeErr, errInvalidJSONRPCVersion) && errors.Is(c.exitErr, errTransportClosed))) {
+			if causeErr != nil && (c.exitErr == nil || (isProtocolCauseError(causeErr) && errors.Is(c.exitErr, errTransportClosed))) {
 				c.exitErr = causeErr
 			}
 		}
@@ -403,7 +418,7 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 			if !c.explicitClose {
 				c.transportFailed = true
 			}
-			if causeErr != nil && c.exitErr == nil {
+			if causeErr != nil && (c.exitErr == nil || (isProtocolCauseError(causeErr) && errors.Is(c.exitErr, errTransportClosed))) {
 				c.exitErr = causeErr
 			}
 		} else if !c.transportFailed {
@@ -612,7 +627,13 @@ func (c *stdioRPCClient) failCorrelatedPendingAndTransport(rawID json.RawMessage
 	c.mu.Lock()
 	ch, ok := c.pending[key]
 	if !ok {
-		if errors.Is(err, errInvalidJSONRPCVersion) && c.transportFailed && !c.explicitClose && errors.Is(c.exitErr, errTransportClosed) {
+		// Only promote a late buffered protocol error if key genuinely belonged
+		// to a pending call previously drained by failTransport (never unmatched IDs).
+		if _, wasPending := c.drainedPending[key]; wasPending &&
+			isProtocolCauseError(err) &&
+			c.transportFailed && !c.explicitClose &&
+			errors.Is(c.exitErr, errTransportClosed) {
+			delete(c.drainedPending, key)
 			c.exitErr = err
 		}
 		c.mu.Unlock()
@@ -623,7 +644,7 @@ func (c *stdioRPCClient) failCorrelatedPendingAndTransport(rawID json.RawMessage
 	if !c.explicitClose {
 		c.transportFailed = true
 	}
-	if c.exitErr == nil || (errors.Is(err, errInvalidJSONRPCVersion) && errors.Is(c.exitErr, errTransportClosed)) {
+	if c.exitErr == nil || (isProtocolCauseError(err) && errors.Is(c.exitErr, errTransportClosed)) {
 		c.exitErr = err
 	}
 	restPending := c.pending
@@ -1288,8 +1309,16 @@ func (c *stdioRPCClient) failTransport(err error) {
 		c.transportFailed = true
 	}
 	pending := c.pending
+	if len(pending) > 0 {
+		if c.drainedPending == nil {
+			c.drainedPending = make(map[string]struct{}, len(pending))
+		}
+		for k := range pending {
+			c.drainedPending[k] = struct{}{}
+		}
+	}
 	c.pending = make(map[string]chan rpcCallResult)
-	if c.exitErr == nil || (errors.Is(err, errInvalidJSONRPCVersion) && errors.Is(c.exitErr, errTransportClosed)) {
+	if c.exitErr == nil || (isProtocolCauseError(err) && errors.Is(c.exitErr, errTransportClosed)) {
 		c.exitErr = err
 	}
 	c.mu.Unlock()
