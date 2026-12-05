@@ -48,6 +48,14 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/query-targets/{id}/redis/keys", "GET", "governed-select"},
 		{"/query-targets/{id}/clickhouse-preview", "GET", "governed-select"},
 		{"/query-targets/{id}/execute", "POST", "governed-select"},
+		{"/query-targets/{id}/explain", "POST", "governed-select"},
+		{"/resources/{id}/deployment-investigation", "GET", "investigations:read"},
+		{"/resources/{id}/service-investigation", "GET", "investigations:read"},
+		{"/resources/{id}/investigations", "POST", "investigations:draft"},
+		{"/me/investigations", "GET", "investigations:read"},
+		{"/me/investigations/{runId}", "GET", "investigations:read"},
+		{"/investigations", "GET", "investigations:read"},
+		{"/investigations/{runId}", "GET", "investigations:read"},
 		{"/audit-events", "GET", "audit:read"},
 		{"/resources/{id}/audit-events", "GET", "audit:read"},
 		{"/inventory/views", "GET", "named-views:read"},
@@ -64,6 +72,92 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		}
 		if got := fmt.Sprint(op.Extensions["x-machine-scope"]); got != route.scope {
 			t.Fatalf("%s %s x-machine-scope = %q, want %q", route.method, route.path, got, route.scope)
+		}
+	}
+
+	for _, route := range []struct{ path, method string }{
+		{"/me/investigations/{runId}/rerun", "POST"},
+		{"/investigations/{runId}/rerun", "POST"},
+	} {
+		op := operationAt(t, doc, route.path, route.method)
+		if op.Security != nil && hasSecurity(*op.Security, "machineCredential") {
+			t.Fatalf("%s %s must remain operator session only (must not document machineCredential)", route.method, route.path)
+		}
+		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
+			t.Fatalf("%s %s must not document x-machine-scope", route.method, route.path)
+		}
+	}
+
+	scopeEnum := doc.Components.Schemas["MachineScope"].Value.Enum
+	for _, want := range []string{"investigations:read", "investigations:draft"} {
+		if !containsEnum(scopeEnum, want) {
+			t.Fatalf("MachineScope enum missing %q", want)
+		}
+	}
+
+	// ServiceMachineScope must exclude personal-only investigations:* scopes and drive admin create/rotate.
+	serviceScopeEnum := doc.Components.Schemas["ServiceMachineScope"].Value.Enum
+	for _, forbidden := range []string{"investigations:read", "investigations:draft"} {
+		if containsEnum(serviceScopeEnum, forbidden) {
+			t.Fatalf("ServiceMachineScope must exclude personal-only scope %q", forbidden)
+		}
+	}
+	for _, schemaName := range []string{"MachinePrincipalCreateRequest", "MachineCredentialRotateRequest"} {
+		itemsRef := doc.Components.Schemas[schemaName].Value.Properties["scopes"].Value.Items.Ref
+		if itemsRef != "#/components/schemas/ServiceMachineScope" {
+			t.Fatalf("%s.scopes.items ref = %q, want #/components/schemas/ServiceMachineScope", schemaName, itemsRef)
+		}
+	}
+
+	personalScopes := doc.Components.Schemas["PersonalMachinePrincipalCreateRequest"].Value.Properties["scopes"].Value
+	if personalScopes == nil || personalScopes.Items == nil || personalScopes.Items.Value == nil {
+		t.Fatal("PersonalMachinePrincipalCreateRequest.scopes schema missing")
+	}
+	if personalScopes.MinItems != 0 {
+		t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes.minItems = %d, want 0 (empty defaults to governed-select)", personalScopes.MinItems)
+	}
+	if personalScopes.Items.Ref != "#/components/schemas/PersonalMachineScope" {
+		t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes.items ref = %q, want #/components/schemas/PersonalMachineScope", personalScopes.Items.Ref)
+	}
+	for _, want := range []string{"governed-select", "inventory:read", "relations:read", "investigations:read", "investigations:draft"} {
+		if !containsEnum(personalScopes.Items.Value.Enum, want) {
+			t.Fatalf("PersonalMachineScope enum missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"audit:read", "named-views:read", "inventory:ingest", "health:write", "inventory:catalog-sync", "deployments:write"} {
+		if containsEnum(personalScopes.Items.Value.Enum, forbidden) {
+			t.Fatalf("PersonalMachineScope must not allow %q", forbidden)
+		}
+	}
+
+	// Personal-admitted Explain and Investigation routes must document 429 (with Retry-After) and 502.
+	for _, route := range []struct{ path, method string }{
+		{"/query-targets/{id}/explain", "POST"},
+		{"/resources/{id}/deployment-investigation", "GET"},
+		{"/resources/{id}/service-investigation", "GET"},
+		{"/resources/{id}/investigations", "POST"},
+		{"/me/investigations", "GET"},
+		{"/me/investigations/{runId}", "GET"},
+		{"/investigations", "GET"},
+		{"/investigations/{runId}", "GET"},
+	} {
+		op := operationAt(t, doc, route.path, route.method)
+		resp429 := op.Responses.Value("429")
+		if resp429 == nil || resp429.Value == nil || resp429.Value.Headers["Retry-After"] == nil {
+			t.Fatalf("%s %s must document 429 with Retry-After header", route.method, route.path)
+		}
+		if op.Responses.Value("502") == nil {
+			t.Fatalf("%s %s must document 502 for fail-closed personal budget/audit failures", route.method, route.path)
+		}
+	}
+
+	for _, route := range []struct{ path, method string }{
+		{"/me/investigations/{runId}/rerun", "POST"},
+		{"/investigations/{runId}/rerun", "POST"},
+	} {
+		op := operationAt(t, doc, route.path, route.method)
+		if op.Responses.Value("403") == nil {
+			t.Fatalf("%s %s must document 403 for rejected machine/personal credentials", route.method, route.path)
 		}
 	}
 
@@ -129,7 +223,10 @@ func TestOpenAPIMachinePrincipalListLifecycleContract(t *testing.T) {
 			t.Fatalf("MachineCredentialLifecycle.%s must be required", required)
 		}
 	}
-	for _, forbidden := range []string{"secret", "secretHash", "lookupId", "scopes", "machinePrincipalId", "rotatedFromCredentialId"} {
+	if scopesProp := credential.Value.Properties["scopes"]; scopesProp == nil || scopesProp.Value == nil || !scopesProp.Value.ReadOnly {
+		t.Fatal("MachineCredentialLifecycle.scopes must be documented as read-only")
+	}
+	for _, forbidden := range []string{"secret", "secretHash", "lookupId", "machinePrincipalId", "rotatedFromCredentialId"} {
 		if credential.Value.Properties[forbidden] != nil {
 			t.Fatalf("MachineCredentialLifecycle must not expose %s", forbidden)
 		}

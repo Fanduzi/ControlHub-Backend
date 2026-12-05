@@ -2,9 +2,72 @@
 package service
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
 )
+
+type readOnlyCheckConnector struct {
+	raw    *sql.DB
+	dsn    string
+	seenRO *atomic.Int32
+	seenRW *atomic.Int32
+}
+
+func (c *readOnlyCheckConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.raw.Driver().Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &readOnlyCheckConn{Conn: conn, seenRO: c.seenRO, seenRW: c.seenRW}, nil
+}
+func (c *readOnlyCheckConnector) Driver() driver.Driver { return c.raw.Driver() }
+
+type readOnlyCheckConn struct {
+	driver.Conn
+	seenRO *atomic.Int32
+	seenRW *atomic.Int32
+}
+
+func (c *readOnlyCheckConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if opts.ReadOnly {
+		c.seenRO.Add(1)
+	} else {
+		c.seenRW.Add(1)
+	}
+	if btx, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return btx.BeginTx(ctx, opts)
+	}
+	return c.Conn.Begin()
+}
+
+func (c *readOnlyCheckConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if qc, ok := c.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, query, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func newReadOnlySQLMock(t *testing.T) (*sql.DB, sqlmock.Sqlmock, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	dsn := "sqlmock_ro_" + strings.ReplaceAll(t.Name(), "/", "_")
+	raw, mock, err := sqlmock.NewWithDSN(dsn)
+	if err != nil {
+		t.Fatalf("sqlmock.NewWithDSN: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	var seenRO, seenRW atomic.Int32
+	wrapped := sql.OpenDB(&readOnlyCheckConnector{raw: raw, dsn: dsn, seenRO: &seenRO, seenRW: &seenRW})
+	t.Cleanup(func() { _ = wrapped.Close() })
+	return wrapped, mock, &seenRO, &seenRW
+}
 
 // TestNewExplainStatementWrapsSelect proves the sealed ExplainStatement
 // contains ONLY the EXPLAIN-prefixed form. WHY: the executor reads
@@ -76,5 +139,65 @@ func TestMaxExplainPlanBytesConstant(t *testing.T) {
 	t.Parallel()
 	if MaxExplainPlanBytes != 1<<20 {
 		t.Errorf("MaxExplainPlanBytes changed: expected %d, got %d", 1<<20, MaxExplainPlanBytes)
+	}
+}
+
+func TestMySQLExplainExecutorVerifiesBaseTablesInSameReadOnlyTxBeforeExplain(t *testing.T) {
+	t.Parallel()
+	db, mock, seenRO, seenRW := newReadOnlySQLMock(t)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(
+		`SELECT TABLE_NAME FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_TYPE = 'BASE TABLE' AND BINARY TABLE_NAME IN (?,?)`,
+	)).WithArgs("labdb", "orders", "customers").WillReturnRows(
+		sqlmock.NewRows([]string{"TABLE_NAME"}).AddRow("orders").AddRow("customers"),
+	)
+	stmt := NewExplainStatement("select o.id from orders o join customers c on o.cid = c.id")
+	mock.ExpectQuery(regexp.QuoteMeta(stmt.WrappedSQL())).WillReturnRows(
+		sqlmock.NewRows([]string{"EXPLAIN"}).AddRow(`{"query_block":{"select_id":1}}`),
+	)
+	mock.ExpectRollback()
+
+	exec := NewMySQLExplainExecutor()
+	plan, err := exec.explainDB(context.Background(), db, "labdb", []string{"orders", "customers"}, stmt, true)
+	if err != nil {
+		t.Fatalf("explainDB personal base tables: %v", err)
+	}
+	if plan.Tree() == nil {
+		t.Fatal("expected parsed plan tree")
+	}
+	if seenRO.Load() != 1 || seenRW.Load() != 0 {
+		t.Fatalf("expected exactly 1 read-only BeginTx (ro=%d rw=%d)", seenRO.Load(), seenRW.Load())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations: %v", err)
+	}
+}
+
+func TestMySQLExplainExecutorRejectsViewBeforeRunningExplain(t *testing.T) {
+	t.Parallel()
+	db, mock, seenRO, seenRW := newReadOnlySQLMock(t)
+
+	mock.ExpectBegin()
+	// orders is a BASE TABLE, secret_view is omitted by TABLE_TYPE = 'BASE TABLE'.
+	mock.ExpectQuery(regexp.QuoteMeta(
+		`SELECT TABLE_NAME FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_TYPE = 'BASE TABLE' AND BINARY TABLE_NAME IN (?,?)`,
+	)).WithArgs("labdb", "orders", "secret_view").WillReturnRows(
+		sqlmock.NewRows([]string{"TABLE_NAME"}).AddRow("orders"),
+	)
+	// Crucially: NO EXPLAIN FORMAT=JSON query is expected; tx rolls back immediately.
+	mock.ExpectRollback()
+
+	exec := NewMySQLExplainExecutor()
+	stmt := NewExplainStatement("select * from orders join secret_view on orders.id = secret_view.id")
+	_, err := exec.explainDB(context.Background(), db, "labdb", []string{"orders", "secret_view"}, stmt, true)
+	if !errors.Is(err, ErrQueryDisclosureBlocked) {
+		t.Fatalf("expected ErrQueryDisclosureBlocked when referenced object is a VIEW, got %v", err)
+	}
+	if seenRO.Load() != 1 || seenRW.Load() != 0 {
+		t.Fatalf("expected exactly 1 read-only BeginTx (ro=%d rw=%d)", seenRO.Load(), seenRW.Load())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations: %v", err)
 	}
 }

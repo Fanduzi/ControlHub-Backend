@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -50,12 +52,45 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
-	router := NewRouter(deps)
 
 	now := time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)
+	boundaryDeployments, boundarySaveBody, editorRunID, adminRunID, sharedRunID := newBoundaryDeploymentFixture(t, deps.TopologyService, now)
+	deps.DeploymentService = boundaryDeployments
+	router := NewRouter(deps)
+
 	editorToken := mintToken(t, "test-secret", 7, "editor", now)
 	adminToken := mintToken(t, "test-secret", 1, "admin", now)
 	viewerToken := mintToken(t, "test-secret", 43, "viewer", now)
+
+	requestPathFor := func(op operatoraccess.Operation, userID uint64) string {
+		switch op.Path {
+		case "/me/investigations/{runId}":
+			if userID == 1 {
+				return "/me/investigations/" + strconv.FormatUint(adminRunID, 10)
+			}
+			return "/me/investigations/" + strconv.FormatUint(editorRunID, 10)
+		case "/me/investigations/{runId}/rerun":
+			if userID == 1 {
+				return "/me/investigations/" + strconv.FormatUint(adminRunID, 10) + "/rerun"
+			}
+			return "/me/investigations/" + strconv.FormatUint(editorRunID, 10) + "/rerun"
+		case "/investigations/{runId}":
+			return "/investigations/" + strconv.FormatUint(sharedRunID, 10)
+		case "/investigations/{runId}/rerun":
+			return "/investigations/" + strconv.FormatUint(sharedRunID, 10) + "/rerun"
+		default:
+			return op.RequestPath
+		}
+	}
+	requestBodyFor := func(op operatoraccess.Operation) string {
+		if op.Method == http.MethodPost && op.Path == "/resources/{id}/investigations" {
+			return boundarySaveBody
+		}
+		if op.Method == http.MethodPost && (op.Path == "/me/investigations/{runId}/rerun" || op.Path == "/investigations/{runId}/rerun") {
+			return `{"conclusion":"boundary rerun"}`
+		}
+		return boundaryBody(op)
+	}
 
 	// Anonymous: every protected operation rejects with 401 before any role
 	// consideration. Bodies are supplied where the route decodes one so the
@@ -63,7 +98,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	for _, op := range operatoraccess.All() {
 		op := op
 		t.Run("anonymous "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, op.RequestPath, boundaryBody(op), "")
+			got, body := doBoundaryRequest(t, router, op.Method, requestPathFor(op, 7), requestBodyFor(op), "")
 			if got != http.StatusUnauthorized {
 				t.Fatalf("status = %d, want 401; body=%s", got, body)
 			}
@@ -79,7 +114,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		op := op
 		t.Run("editor "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, op.RequestPath, boundaryBody(op), editorToken)
+			got, body := doBoundaryRequest(t, router, op.Method, requestPathFor(op, 7), requestBodyFor(op), editorToken)
 			switch op.Class {
 			case operatoraccess.RouterAdmin, operatoraccess.HandlerAdmin, operatoraccess.FreshTargetApproval:
 				if got != http.StatusForbidden {
@@ -99,7 +134,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		op := op
 		t.Run("admin "+op.Method+" "+op.Path, func(t *testing.T) {
-			got, body := doBoundaryRequest(t, router, op.Method, op.RequestPath, boundaryBody(op), adminToken)
+			got, body := doBoundaryRequest(t, router, op.Method, requestPathFor(op, 1), requestBodyFor(op), adminToken)
 			if op.Class == operatoraccess.FreshTargetApproval {
 				if got != http.StatusForbidden {
 					t.Fatalf("status = %d, want 403 without target approval; body=%s", got, body)
@@ -365,4 +400,174 @@ type boundaryGuard struct{}
 
 func (boundaryGuard) GuardSavedStatement(statement string) (string, error) {
 	return statement, nil
+}
+
+type boundaryFixedClock struct{ now time.Time }
+
+func (c boundaryFixedClock) Now() time.Time { return c.now }
+
+type boundaryDeploymentRepo struct {
+	receipt model.DeploymentReceipt
+}
+
+func (r *boundaryDeploymentRepo) RecordDeployment(_ context.Context, _ service.DeploymentActor, receipt model.DeploymentReceipt, _ time.Time) (model.DeploymentReceipt, error) {
+	return receipt, nil
+}
+
+func (r *boundaryDeploymentRepo) IsDeploymentEnvironment(context.Context, uint64) (bool, error) {
+	return true, nil
+}
+
+func (r *boundaryDeploymentRepo) DeploymentServiceEvidence(_ context.Context, ids []uint64) (map[uint64]model.DeploymentServiceEvidence, error) {
+	out := make(map[uint64]model.DeploymentServiceEvidence, len(ids))
+	for _, id := range ids {
+		out[id] = model.DeploymentServiceEvidence{Owner: "Platform Team"}
+	}
+	return out, nil
+}
+
+func (r *boundaryDeploymentRepo) ListDeployments(_ context.Context, _ uint64, ids []uint64, from, through time.Time, _ int) ([]model.DeploymentReceipt, error) {
+	for _, id := range ids {
+		if id == r.receipt.ServiceID && !r.receipt.DeployedAt.Before(from) && !r.receipt.DeployedAt.After(through) {
+			return []model.DeploymentReceipt{r.receipt}, nil
+		}
+	}
+	return nil, nil
+}
+
+type memoryInvestigationRunRepo struct {
+	runs             []model.SavedInvestigationRun
+	owners           map[uint64]uint64
+	auditMachines    map[uint64]uint64
+	machineInsertErr error
+	nextID           uint64
+}
+
+func (m *memoryInvestigationRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	m.nextID++
+	run.ID, run.CapturedAt = m.nextID, now
+	if m.owners == nil {
+		m.owners = map[uint64]uint64{}
+	}
+	m.owners[run.ID] = owner
+	m.runs = append(m.runs, run)
+	return run, nil
+}
+
+func (m *memoryInvestigationRunRepo) InsertPersonalMachineInvestigationRun(ctx context.Context, owner, machinePrincipalID uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	if m.machineInsertErr != nil {
+		return model.SavedInvestigationRun{}, m.machineInsertErr
+	}
+	saved, err := m.InsertInvestigationRun(ctx, owner, run, now)
+	if err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	if m.auditMachines == nil {
+		m.auditMachines = map[uint64]uint64{}
+	}
+	m.auditMachines[saved.ID] = machinePrincipalID
+	return saved, nil
+}
+
+func (m *memoryInvestigationRunRepo) ListInvestigationRuns(_ context.Context, owner uint64, limit int) ([]model.SavedInvestigationRun, error) {
+	out := make([]model.SavedInvestigationRun, 0)
+	for i := len(m.runs) - 1; i >= 0 && len(out) < limit; i-- {
+		if m.owners[m.runs[i].ID] == owner {
+			r := m.runs[i]
+			r.OwnedByCaller = true
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryInvestigationRunRepo) GetInvestigationRun(_ context.Context, owner, id uint64) (model.SavedInvestigationRun, error) {
+	for _, r := range m.runs {
+		if r.ID == id && m.owners[r.ID] == owner {
+			r.OwnedByCaller = true
+			return r, nil
+		}
+	}
+	return model.SavedInvestigationRun{}, sql.ErrNoRows
+}
+
+func (m *memoryInvestigationRunRepo) ListVisibleInvestigationRuns(_ context.Context, caller uint64, scope string, limit int) ([]model.SavedInvestigationRun, error) {
+	out := make([]model.SavedInvestigationRun, 0)
+	for i := len(m.runs) - 1; i >= 0 && len(out) < limit; i-- {
+		r := m.runs[i]
+		owned := m.owners[r.ID] == caller
+		switch scope {
+		case model.InvestigationScopePersonal:
+			if !owned {
+				continue
+			}
+		case model.InvestigationScopeShared:
+			if r.Visibility != model.InvestigationVisibilityShared {
+				continue
+			}
+		default:
+			if !owned && r.Visibility != model.InvestigationVisibilityShared {
+				continue
+			}
+		}
+		r.OwnedByCaller = owned
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (m *memoryInvestigationRunRepo) GetVisibleInvestigationRun(_ context.Context, caller, id uint64) (model.SavedInvestigationRun, error) {
+	for _, r := range m.runs {
+		if r.ID != id {
+			continue
+		}
+		owned := m.owners[r.ID] == caller
+		if !owned && r.Visibility != model.InvestigationVisibilityShared {
+			return model.SavedInvestigationRun{}, sql.ErrNoRows
+		}
+		r.OwnedByCaller = owned
+		return r, nil
+	}
+	return model.SavedInvestigationRun{}, sql.ErrNoRows
+}
+
+func newBoundaryDeploymentFixture(t *testing.T, topology *service.TopologyService, now time.Time) (*service.DeploymentService, string, uint64, uint64, uint64) {
+	t.Helper()
+	receipt := model.DeploymentReceipt{
+		EventID:       "boundary-deploy-1",
+		ServiceID:     5,
+		EnvironmentID: 1,
+		DeployedAt:    now.Add(-5 * time.Minute),
+		SourceURL:     "https://github.com/Fanduzi/ControlHub-Backend/commit/" + strings.Repeat("a", 40),
+	}
+	runs := &memoryInvestigationRunRepo{}
+	svc := service.NewDeploymentService(&boundaryDeploymentRepo{receipt: receipt}, topology, boundaryFixedClock{now: now}).
+		WithInvestigationRuns(runs).
+		WithCaptureKey([]byte("boundary-capture-key"))
+	reviewed, err := svc.InvestigateService(context.Background(), 5, receipt.EventID)
+	if err != nil {
+		t.Fatalf("boundary InvestigateService: %v", err)
+	}
+	saveReq := model.SaveInvestigationRequest{
+		Deployment:   receipt.EventID,
+		Conclusion:   "boundary verification run",
+		Visibility:   model.InvestigationVisibilityPersonal,
+		Evidence:     &reviewed,
+		CaptureToken: reviewed.CaptureToken,
+	}
+	raw, err := json.Marshal(saveReq)
+	if err != nil {
+		t.Fatalf("marshal boundary save request: %v", err)
+	}
+	sharedReq := saveReq
+	sharedReq.Visibility = model.InvestigationVisibilityShared
+	editorRun, err := svc.SaveInvestigation(context.Background(), 7, 5, sharedReq)
+	if err != nil {
+		t.Fatalf("seed editor run: %v", err)
+	}
+	adminRun, err := svc.SaveInvestigation(context.Background(), 1, 5, saveReq)
+	if err != nil {
+		t.Fatalf("seed admin run: %v", err)
+	}
+	return svc, string(raw), editorRun.ID, adminRun.ID, editorRun.ID
 }

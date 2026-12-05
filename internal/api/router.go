@@ -163,16 +163,18 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		freshAdmin := func(next http.Handler) http.Handler {
 			return fresh(requireAdminActor(emitter)(next))
 		}
+		invRead := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeInvestigationsRead, fresh)
+		invDraft := requireUserOrPersonalCredential(deps.MachineCredentialService, model.MachineScopeInvestigationsDraft, fresh)
 		router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeDeploymentsWrite, freshAdmin)).
 			Post("/admin/service-deployments", handleRecordDeployment(deps.DeploymentService))
-		router.With(fresh).Get("/resources/{id}/deployment-investigation", handleDeploymentInvestigation(deps.DeploymentService))
-		router.With(fresh).Get("/resources/{id}/service-investigation", handleServiceInvestigation(deps.DeploymentService))
-		router.With(fresh).Post("/resources/{id}/investigations", handleSaveInvestigation(deps.DeploymentService))
-		router.With(fresh).Get("/me/investigations", handleListInvestigations(deps.DeploymentService))
-		router.With(fresh).Get("/me/investigations/{runId}", handleGetInvestigation(deps.DeploymentService))
+		router.With(invRead).Get("/resources/{id}/deployment-investigation", handleDeploymentInvestigation(deps.DeploymentService))
+		router.With(invRead).Get("/resources/{id}/service-investigation", handleServiceInvestigation(deps.DeploymentService))
+		router.With(invDraft).Post("/resources/{id}/investigations", handleSaveInvestigation(deps.DeploymentService))
+		router.With(invRead).Get("/me/investigations", handleListInvestigations(deps.DeploymentService))
+		router.With(invRead).Get("/me/investigations/{runId}", handleGetInvestigation(deps.DeploymentService))
 		router.With(fresh).Post("/me/investigations/{runId}/rerun", handleRerunInvestigation(deps.DeploymentService))
-		router.With(fresh).Get("/investigations", handleListVisibleInvestigations(deps.DeploymentService))
-		router.With(fresh).Get("/investigations/{runId}", handleGetVisibleInvestigation(deps.DeploymentService))
+		router.With(invRead).Get("/investigations", handleListVisibleInvestigations(deps.DeploymentService))
+		router.With(invRead).Get("/investigations/{runId}", handleGetVisibleInvestigation(deps.DeploymentService))
 		router.With(fresh).Post("/investigations/{runId}/rerun", handleRerunVisibleInvestigation(deps.DeploymentService))
 	}
 	if deps.GitServiceCatalogService != nil && deps.MachineCredentialService != nil {
@@ -239,15 +241,23 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		)).Post("/query-targets/{id}/execute", handleExecuteQuery(deps.QueryExecutionService))
 	}
 
+	// Governed Explain accepts either a fresh human session or a personally
+	// owned governed-select token (service machine principals are rejected).
+	// Mounted whenever QueryExplainService is wired; personal tokens fail closed
+	// when MachineCredentialService is nil.
+	if deps.QueryExplainService != nil {
+		router.With(requireUserOrPersonalCredential(
+			deps.MachineCredentialService,
+			model.MachineScopeGovernedSelect,
+			requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter),
+		)).Post("/query-targets/{id}/explain", handleExplainQuery(deps.QueryExplainService))
+	}
+
 	// Sibling query routes remain fresh-User-only via requireFreshQueryActor
 	// (base signature/current Authorization Version check + bounded TTL).
 	// All protected routes, including inventory and dictionary reads above,
 	// enforce the fixed MaxQueryTokenAge freshness bound (Issue #21).
-	//
-	// The group is created when EITHER the execute or explain service is
-	// configured, so Explain does not accidentally depend on the execute
-	// service being wired (Oracle P2.9).
-	if deps.QueryExecutionService != nil || deps.QueryExecutionStatementService != nil || deps.QueryExplainService != nil {
+	if deps.QueryExecutionService != nil || deps.QueryExecutionStatementService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			if deps.QueryExecutionService != nil {
@@ -257,9 +267,6 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			}
 			if deps.QueryExecutionStatementService != nil {
 				r.Get("/query-targets/{id}/executions/{executionId}/statement", handleGetQueryExecutionStatement(deps.QueryExecutionStatementService))
-			}
-			if deps.QueryExplainService != nil {
-				r.Post("/query-targets/{id}/explain", handleExplainQuery(deps.QueryExplainService))
 			}
 		})
 	}

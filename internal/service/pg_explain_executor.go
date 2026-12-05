@@ -27,6 +27,7 @@ const pgExplainMaxStatementBytes = 1 << 20 // 1 MiB
 // unwrapped SELECT.
 type PGExplainExecutor interface {
 	Explain(ctx context.Context, cfg *pgx.ConnConfig, pinnedSchema, statement string) (ExplainRawPlan, error)
+	ExplainVerbose(ctx context.Context, cfg *pgx.ConnConfig, pinnedSchema, statement string) (ExplainRawPlan, error)
 }
 
 // PGExplainRunner runs EXPLAIN (FORMAT JSON) against a PostgreSQL target
@@ -49,10 +50,26 @@ func NewPGExplainRunner() *PGExplainRunner {
 // sentinels: ErrQueryTimeout, ErrQueryBackendFailure, or
 // ErrQueryExplainNotSupported for an unreadable plan cell.
 func (r *PGExplainRunner) Explain(ctx context.Context, cfg *pgx.ConnConfig, pinnedSchema, statement string) (ExplainRawPlan, error) {
+	return r.explain(ctx, cfg, pinnedSchema, statement, false)
+}
+
+// ExplainVerbose wraps the guarded SELECT in EXPLAIN (FORMAT JSON, VERBOSE) so
+// PostgreSQL emits explicit "Schema" alongside "Relation Name" on every scan
+// node for personal-token disclosure verification. PGExplainNormalizer strips
+// all verbose Output/filter expressions before any response leaves the service.
+func (r *PGExplainRunner) ExplainVerbose(ctx context.Context, cfg *pgx.ConnConfig, pinnedSchema, statement string) (ExplainRawPlan, error) {
+	return r.explain(ctx, cfg, pinnedSchema, statement, true)
+}
+
+func (r *PGExplainRunner) explain(ctx context.Context, cfg *pgx.ConnConfig, pinnedSchema, statement string, verbose bool) (ExplainRawPlan, error) {
 	if cfg == nil {
 		return ExplainRawPlan{}, ErrQueryBackendFailure
 	}
-	wrapped := "EXPLAIN (FORMAT JSON) " + statement
+	prefix := "EXPLAIN (FORMAT JSON) "
+	if verbose {
+		prefix = "EXPLAIN (FORMAT JSON, VERBOSE) "
+	}
+	wrapped := prefix + statement
 	if len(wrapped) > pgExplainMaxStatementBytes {
 		return ExplainRawPlan{}, ErrQueryExplainNotSupported
 	}

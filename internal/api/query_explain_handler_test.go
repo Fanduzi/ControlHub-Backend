@@ -18,17 +18,30 @@ import (
 
 // stubExplainAPI implements queryExplainAPI for handler tests.
 type stubExplainAPI struct {
-	gotActor  uint64
-	gotTarget uint64
-	gotReq    model.ExplainRequest
-	resp      model.ExplainResponse
-	err       error
-	called    bool
+	gotActor    uint64
+	gotIdentity model.QueryExecutionIdentity
+	gotTarget   uint64
+	gotReq      model.ExplainRequest
+	resp        model.ExplainResponse
+	err         error
+	called      bool
+	personal    bool
 }
 
 func (s *stubExplainAPI) Explain(_ context.Context, actor uint64, target uint64, req model.ExplainRequest) (model.ExplainResponse, error) {
 	s.called = true
+	s.personal = false
 	s.gotActor = actor
+	s.gotTarget = target
+	s.gotReq = req
+	return s.resp, s.err
+}
+
+func (s *stubExplainAPI) ExplainPersonal(_ context.Context, identity model.QueryExecutionIdentity, target uint64, req model.ExplainRequest) (model.ExplainResponse, error) {
+	s.called = true
+	s.personal = true
+	s.gotIdentity = identity
+	s.gotActor = identity.PersonalOwnerID
 	s.gotTarget = target
 	s.gotReq = req
 	return s.resp, s.err
@@ -358,4 +371,106 @@ func TestQueryExplain_FixedMessageRegression(t *testing.T) {
 			t.Errorf("case %s: body must contain fixed message %q, got: %s", tc.name, tc.msg, body)
 		}
 	}
+}
+
+func TestQueryExplain_PersonalTokenAdmissionAndIsolation(t *testing.T) {
+	okResp := model.ExplainResponse{
+		TargetResourceID: 616,
+		Engine:           model.ExplainEngineMySQL,
+		FormatVersion:    model.ExplainFormatVersion,
+		Nodes:            []model.ExplainNode{{ID: "0", Operation: model.ExplainOpTableAccess, Access: model.ExplainAccessFullScan}},
+		Risks:            []model.ExplainRisk{},
+	}
+
+	t.Run("personal token with governed-select calls ExplainPersonal", func(t *testing.T) {
+		stub := &stubExplainAPI{resp: okResp}
+		deps := Dependencies{
+			AuthService:              service.NewAuthService(testAuthUsers, "qe-test-secret"),
+			QueryExplainService:      stub,
+			MachineCredentialService: &scopeMatrixMachineService{granted: model.MachineScopeGovernedSelect, personalOwnerID: 7},
+			QueryExecutionAuth:       QueryExecutionAuthConfig{Clock: fixedClock(qeTestNow)},
+		}
+		rec := httptest.NewRecorder()
+		NewRouter(deps).ServeHTTP(rec, qeRequest(http.MethodPost, "/query-targets/616/explain", `{"statement":"select 1"}`, "chmp_personal.secret"))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		if !stub.called || !stub.personal || stub.gotIdentity.PersonalOwnerID != 7 || stub.gotIdentity.ID != 91 {
+			t.Fatalf("personal dispatch mismatch: called=%v personal=%v id=%+v", stub.called, stub.personal, stub.gotIdentity)
+		}
+	})
+
+	t.Run("service principal rejected with 403 machine_scope_denied", func(t *testing.T) {
+		stub := &stubExplainAPI{resp: okResp}
+		deps := Dependencies{
+			AuthService:              service.NewAuthService(testAuthUsers, "qe-test-secret"),
+			QueryExplainService:      stub,
+			MachineCredentialService: &scopeMatrixMachineService{granted: model.MachineScopeGovernedSelect, personalOwnerID: 0},
+			QueryExecutionAuth:       QueryExecutionAuthConfig{Clock: fixedClock(qeTestNow)},
+		}
+		rec := httptest.NewRecorder()
+		NewRouter(deps).ServeHTTP(rec, qeRequest(http.MethodPost, "/query-targets/616/explain", `{"statement":"select 1"}`, "chmp_service.secret"))
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"machine_scope_denied"`) {
+			t.Fatalf("status = %d body=%s, want 403 machine_scope_denied", rec.Code, rec.Body.String())
+		}
+		if stub.called {
+			t.Fatal("service principal must not reach Explain service")
+		}
+	})
+
+	t.Run("personal token without governed-select rejected with 403", func(t *testing.T) {
+		stub := &stubExplainAPI{resp: okResp}
+		deps := Dependencies{
+			AuthService:              service.NewAuthService(testAuthUsers, "qe-test-secret"),
+			QueryExplainService:      stub,
+			MachineCredentialService: &scopeMatrixMachineService{granted: model.MachineScopeInventoryRead, personalOwnerID: 7},
+			QueryExecutionAuth:       QueryExecutionAuthConfig{Clock: fixedClock(qeTestNow)},
+		}
+		rec := httptest.NewRecorder()
+		NewRouter(deps).ServeHTTP(rec, qeRequest(http.MethodPost, "/query-targets/616/explain", `{"statement":"select 1"}`, "chmp_personal.secret"))
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"machine_scope_denied"`) {
+			t.Fatalf("status = %d body=%s, want 403 machine_scope_denied", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("unwired MachineCredentialService fails closed for chmp_ while human session works", func(t *testing.T) {
+		stub := &stubExplainAPI{resp: okResp}
+		router := newExplainRouter(stub)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, qeRequest(http.MethodPost, "/query-targets/616/explain", `{"statement":"select 1"}`, "chmp_personal.secret"))
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"machine_scope_denied"`) {
+			t.Fatalf("unwired chmp_ = %d %s, want 403 machine_scope_denied", rec.Code, rec.Body.String())
+		}
+		token := mintToken(t, "qe-test-secret", 42, "admin", qeTestNow)
+		rec2 := httptest.NewRecorder()
+		router.ServeHTTP(rec2, qeRequest(http.MethodPost, "/query-targets/616/explain", `{"statement":"select 1"}`, token))
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("human session with nil MachineCredentialService = %d %s, want 200", rec2.Code, rec2.Body.String())
+		}
+	})
+
+	t.Run("rate limited maps to 429 query_rate_limited without leaking err.Error", func(t *testing.T) {
+		stub := &stubExplainAPI{err: fmt.Errorf("%w: secret-budget-detail-do-not-leak", service.ErrQueryRateLimited)}
+		deps := Dependencies{
+			AuthService:              service.NewAuthService(testAuthUsers, "qe-test-secret"),
+			QueryExplainService:      stub,
+			MachineCredentialService: &scopeMatrixMachineService{granted: model.MachineScopeGovernedSelect, personalOwnerID: 7},
+			QueryExecutionAuth:       QueryExecutionAuthConfig{Clock: fixedClock(qeTestNow)},
+		}
+		rec := httptest.NewRecorder()
+		NewRouter(deps).ServeHTTP(rec, qeRequest(http.MethodPost, "/query-targets/616/explain", `{"statement":"select 1"}`, "chmp_personal.secret"))
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `"error":"query_rate_limited"`) || !strings.Contains(body, `"personal query window exhausted"`) {
+			t.Fatalf("body = %s, want fixed query_rate_limited message", body)
+		}
+		if strings.Contains(body, "secret-budget-detail-do-not-leak") {
+			t.Fatalf("body leaked wrapped error detail: %s", body)
+		}
+	})
 }

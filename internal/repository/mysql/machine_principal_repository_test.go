@@ -65,11 +65,11 @@ func TestMachinePrincipalRepositoryListAggregatesSafeLifecycleMetadata(t *testin
 	revokedAt := createdAt.Add(2 * time.Hour)
 	maxCredentialID := ^uint64(0)
 	mock.ExpectQuery("SELECT p.id, p.name, p.created_by_user_id, p.owner_user_id, p.created_at").WillReturnRows(sqlmock.NewRows([]string{
-		"principal_id", "principal_name", "created_by_user_id", "owner_user_id", "principal_created_at", "credential_id", "credential_created_at", "expires_at", "last_used_at", "revoked_at", "owner_invalidated",
+		"principal_id", "principal_name", "created_by_user_id", "owner_user_id", "principal_created_at", "credential_id", "scopes", "credential_created_at", "expires_at", "last_used_at", "revoked_at", "owner_invalidated",
 	}).
-		AddRow(10, "inventory agent", 7, nil, createdAt, 20, createdAt, createdAt.Add(30*24*time.Hour), lastUsedAt, nil, false).
-		AddRow(10, "inventory agent", 7, nil, createdAt, 21, createdAt.Add(time.Minute), createdAt.Add(30*24*time.Hour), nil, revokedAt, false).
-		AddRow(11, "max-id agent", 7, nil, createdAt, "18446744073709551615", createdAt, createdAt.Add(30*24*time.Hour), nil, nil, false))
+		AddRow(10, "inventory agent", 7, nil, createdAt, 20, `["inventory:read"]`, createdAt, createdAt.Add(30*24*time.Hour), lastUsedAt, nil, false).
+		AddRow(10, "inventory agent", 7, nil, createdAt, 21, `["governed-select","inventory:read"]`, createdAt.Add(time.Minute), createdAt.Add(30*24*time.Hour), nil, revokedAt, false).
+		AddRow(11, "max-id agent", 7, nil, createdAt, "18446744073709551615", `["governed-select"]`, createdAt, createdAt.Add(30*24*time.Hour), nil, nil, false))
 
 	items, err := NewMachinePrincipalRepository(db).List(t.Context())
 	if err != nil {
@@ -78,11 +78,20 @@ func TestMachinePrincipalRepositoryListAggregatesSafeLifecycleMetadata(t *testin
 	if len(items) != 2 || len(items[0].Credentials) != 2 || items[0].Credentials[0].ID != 20 || items[0].Credentials[0].LastUsedAt == nil || items[0].Credentials[1].RevokedAt == nil || items[1].Credentials[0].ID != maxCredentialID {
 		t.Fatalf("aggregated lifecycle list = %#v", items)
 	}
+	if len(items[0].Credentials[0].Scopes) != 1 || items[0].Credentials[0].Scopes[0] != model.MachineScopeInventoryRead {
+		t.Fatalf("credential 20 scopes = %#v", items[0].Credentials[0].Scopes)
+	}
+	if len(items[0].Credentials[1].Scopes) != 2 || items[0].Credentials[1].Scopes[0] != model.MachineScopeInventoryRead || items[0].Credentials[1].Scopes[1] != model.MachineScopeGovernedSelect {
+		t.Fatalf("credential 21 canonical scopes = %#v", items[0].Credentials[1].Scopes)
+	}
 	raw, err := json.Marshal(items)
 	if err != nil {
 		t.Fatalf("marshal lifecycle list: %v", err)
 	}
-	for _, forbidden := range []string{"secret", "hash", "lookup", "scope", "machinePrincipalId", "rotatedFromCredentialId"} {
+	if !strings.Contains(string(raw), `"scopes":["inventory:read"]`) {
+		t.Fatalf("list missing scopes: %s", raw)
+	}
+	for _, forbidden := range []string{"secret", "hash", "lookup", "machinePrincipalId", "rotatedFromCredentialId"} {
 		if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(forbidden)) {
 			t.Fatalf("list exposed %q: %s", forbidden, raw)
 		}

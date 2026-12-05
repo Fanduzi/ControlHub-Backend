@@ -134,8 +134,8 @@ func TestMachinePrincipalListReturnsSafeCredentialLifecycleMetadata(t *testing.T
 	router := machinePrincipalRouter(&fakeMachinePrincipalAPI{items: []model.MachinePrincipalListItem{{
 		ID: 1, Name: "inventory-agent", CreatedByUserID: 7, CreatedAt: createdAt,
 		Credentials: []model.MachineCredentialLifecycle{
-			{ID: 20, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), LastUsedAt: &lastUsedAt},
-			{ID: 21, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), RevokedAt: &revokedAt},
+			{ID: 20, Scopes: []model.MachineScope{model.MachineScopeInventoryRead}, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), LastUsedAt: &lastUsedAt},
+			{ID: 21, Scopes: []model.MachineScope{model.MachineScopeGovernedSelect}, CreatedAt: createdAt, ExpiresAt: createdAt.Add(30 * 24 * time.Hour), RevokedAt: &revokedAt},
 		},
 	}}})
 	rec := httptest.NewRecorder()
@@ -145,12 +145,12 @@ func TestMachinePrincipalListReturnsSafeCredentialLifecycleMetadata(t *testing.T
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
-	for _, required := range []string{"\"credentials\"", "\"id\":20", "\"createdAt\"", "\"expiresAt\"", "\"lastUsedAt\"", "\"revokedAt\""} {
+	for _, required := range []string{"\"credentials\"", "\"id\":20", "\"scopes\":[\"inventory:read\"]", "\"createdAt\"", "\"expiresAt\"", "\"lastUsedAt\"", "\"revokedAt\""} {
 		if !strings.Contains(rec.Body.String(), required) {
 			t.Fatalf("list missing %s: %s", required, rec.Body.String())
 		}
 	}
-	for _, forbidden := range []string{"secret", "hash", "lookup", "scope", "machinePrincipalId", "rotatedFromCredentialId"} {
+	for _, forbidden := range []string{"secret", "hash", "lookup", "machinePrincipalId", "rotatedFromCredentialId"} {
 		if strings.Contains(strings.ToLower(rec.Body.String()), strings.ToLower(forbidden)) {
 			t.Fatalf("list exposed %q: %s", forbidden, rec.Body.String())
 		}
@@ -373,5 +373,99 @@ func TestMachinePrincipalPersonalRoutesUseCallerIdentity(t *testing.T) {
 	}
 	if svc.ownActor == 0 {
 		t.Fatal("personal routes did not pass an authenticated actor")
+	}
+}
+
+func TestAdminRotatePersonalCredentialReturnsForbiddenWhileRevokeSucceeds(t *testing.T) {
+	svc := &fakeMachinePrincipalAPI{
+		rotateErr: service.ErrPersonalCredentialRotateForbidden,
+	}
+	router := machinePrincipalRouter(svc)
+
+	rotRec := httptest.NewRecorder()
+	rotReq := httptest.NewRequest(http.MethodPost, "/admin/machine-credentials/21/rotate", strings.NewReader(`{"scopes":["governed-select"]}`))
+	rotReq.Header.Set("Authorization", "Bearer "+ssAdminToken(t))
+	rotReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rotRec, rotReq)
+	if rotRec.Code != http.StatusForbidden || !strings.Contains(rotRec.Body.String(), `"error":"forbidden"`) {
+		t.Fatalf("admin rotate personal = %d %s, want 403 forbidden", rotRec.Code, rotRec.Body.String())
+	}
+
+	revRec := httptest.NewRecorder()
+	revReq := httptest.NewRequest(http.MethodPost, "/admin/machine-credentials/21/revoke", nil)
+	revReq.Header.Set("Authorization", "Bearer "+ssAdminToken(t))
+	router.ServeHTTP(revRec, revReq)
+	if revRec.Code != http.StatusNoContent {
+		t.Fatalf("admin emergency revoke personal = %d %s, want 204", revRec.Code, revRec.Body.String())
+	}
+}
+
+func TestRepeatedAuthorizationHeadersFailClosed(t *testing.T) {
+	valid := issueMachineCredential(t)
+	machineSvc := &scopeMatrixMachineService{granted: model.MachineScopeGovernedSelect, personalOwnerID: 7}
+	srv := NewTestServer()
+	srv.deps.AuthService = newMiddlewareAuthService("test-secret")
+	srv.deps.QueryExecutionAuth = QueryExecutionAuthConfig{Clock: fixedClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))}
+	srv.deps.MachineCredentialService = machineSvc
+	srv.deps.QueryExplainService = &stubExplainAPI{resp: model.ExplainResponse{TargetResourceID: 616}}
+	router := NewRouter(srv.deps)
+
+	humanToken := mintToken(t, "test-secret", 7, "editor", time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+
+	// Direct middleware tests: repeated Authorization headers are rejected on every middleware.
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+		headers []string
+	}{
+		{
+			name:    "requireMachineCredential repeated",
+			handler: requireMachineCredential(machineSvc, model.MachineScopeGovernedSelect)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })),
+			headers: []string{"Bearer " + valid.token, "Bearer " + valid.token},
+		},
+		{
+			name:    "requireUserOrMachineCredential jwt then chmp",
+			handler: router,
+			headers: []string{"Bearer " + humanToken, "Bearer chmp_personal.secret"},
+		},
+		{
+			name:    "requireUserOrPersonalCredential chmp then jwt",
+			handler: router,
+			headers: []string{"Bearer chmp_personal.secret", "Bearer " + humanToken},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "/query-targets/616/explain"
+			method := http.MethodPost
+			body := `{"statement":"select 1"}`
+			if strings.Contains(tc.name, "UserOrMachine") {
+				path = "/resources"
+				method = http.MethodGet
+				body = ""
+			}
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			if body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			for _, h := range tc.headers {
+				req.Header.Add("Authorization", h)
+			}
+			rec := httptest.NewRecorder()
+			tc.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s = %d %s, want 401", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Human-only verifyBearer path also rejects repeated Authorization headers.
+	req := httptest.NewRequest(http.MethodGet, "/me/machine-principals", nil)
+	req.Header.Add("Authorization", "Bearer "+humanToken)
+	req.Header.Add("Authorization", "Bearer "+humanToken)
+	rec := httptest.NewRecorder()
+	srv.deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
+	NewRouter(srv.deps).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("human-only repeated Authorization = %d %s, want 401", rec.Code, rec.Body.String())
 	}
 }

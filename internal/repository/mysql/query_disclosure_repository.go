@@ -124,6 +124,35 @@ func (r *MySQLQueryDisclosureRepository) ApprovedPersonalSchemaFields(ctx contex
 	return approved, rows.Err()
 }
 
+// ApprovedPersonalObjects reports which object names in the canonical
+// (target, database, schema) scope have at least one raw_copy_allowed
+// disclosure policy.
+func (r *MySQLQueryDisclosureRepository) ApprovedPersonalObjects(ctx context.Context, targetID uint64, database, schema string, objects []string) (map[string]bool, error) {
+	if len(objects) == 0 {
+		return map[string]bool{}, nil
+	}
+	args := make([]any, 0, 3+len(objects))
+	args = append(args, targetID, database, schema)
+	for _, obj := range objects {
+		args = append(args, obj)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(objects)), ",")
+	rows, err := r.db.QueryContext(ctx, "SELECT DISTINCT object_name"+personalSchemaPolicyScope+" AND object_name IN ("+placeholders+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	approved := make(map[string]bool, len(objects))
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		approved[name] = true
+	}
+	return approved, rows.Err()
+}
+
 // InsertPersonalMetadataAudit attributes a metadata read independently from SQL execution history.
 func (r *MySQLQueryDisclosureRepository) InsertPersonalMetadataAudit(ctx context.Context, machineID, targetID uint64, event, result string) error {
 	_, err := r.db.ExecContext(ctx, insertExecutionAuditSQL, nil, machineID, targetID, event, result)

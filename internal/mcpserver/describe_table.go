@@ -1,4 +1,4 @@
-package main
+package mcpserver
 
 import (
 	"context"
@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -19,10 +18,10 @@ type describeTableInput struct {
 	model.PersonalTableSchemaQuery
 }
 
-func (u *upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in describeTableInput) (*mcp.CallToolResult, model.PersonalTableSchemaResponse, error) {
+func (c *client) describeTableCore(ctx context.Context, in describeTableInput) (model.PersonalTableSchemaResponse, error) {
 	var empty model.PersonalTableSchemaResponse
-	if in.TargetID == 0 || in.Validate() != nil || strings.Contains(in.Table, u.token) || strings.Contains(in.Database, u.token) {
-		return nil, empty, errors.New("invalid table schema selector")
+	if in.TargetID == 0 || in.Validate() != nil || c.containsToken(in.Table, in.Database) {
+		return empty, errors.New("invalid table schema selector")
 	}
 	q := make(url.Values)
 	if in.Database != "" {
@@ -39,13 +38,28 @@ func (u *upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in
 		path += "?" + q.Encode()
 	}
 	var out model.PersonalTableSchemaResponse
-	if err := u.request(ctx, http.MethodGet, path, nil, &out, true); err != nil {
-		return nil, empty, err
+	if err := c.doRequest(ctx, requestOptions{
+		method:        http.MethodGet,
+		path:          path,
+		out:           &out,
+		strict:        true,
+		requiredScope: model.MachineScopeGovernedSelect,
+	}); err != nil {
+		return empty, err
 	}
 	if !matchesTableSchema(in, out) {
-		return nil, empty, errors.New("unexpected table schema response")
+		return empty, errors.New("unexpected table schema response")
 	}
-	return nil, out, nil
+	return out, nil
+}
+
+func (c *client) describeTable(ctx context.Context, in describeTableInput) (any, error) {
+	return c.describeTableCore(ctx, in)
+}
+
+func (c *client) describeTableTyped(ctx context.Context, _ *mcp.CallToolRequest, in describeTableInput) (*mcp.CallToolResult, model.PersonalTableSchemaResponse, error) {
+	out, err := c.describeTableCore(ctx, in)
+	return nil, out, err
 }
 
 func matchesTableSchema(in describeTableInput, out model.PersonalTableSchemaResponse) bool {

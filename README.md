@@ -299,10 +299,13 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 | Module | Description | Doc |
 |--------|-------------|-----|
 | cmd/server | Application entry point, dependency wiring, graceful shutdown drain (Issue #37) | [README](cmd/server/README.md) |
+| cmd/controlhub-mcp | Full-stack 14-tool ControlHub MCP stdio server (`controlhub`) | [README](cmd/controlhub-mcp/README.md) |
+| cmd/controlhub-query-mcp | Backward-compatible 5-tool personal query MCP stdio server (`controlhub-query`) | [README](cmd/controlhub-query-mcp/README.md) |
 | cmd/controlhub-catalog-sync | One-shot committed Git declaration collector for the Staging service | [README](cmd/controlhub-catalog-sync/README.md) |
 | cmd/e2e-fixture-bootstrap | TEST/CI-ONLY admin+editor fixture provisioning for isolated E2E runs; refuses the retired 0002 seed identities | [README](cmd/e2e-fixture-bootstrap/README.md) |
 | cmd/e2e-pg-server | TEST/CI-ONLY long-lived E2E listener: the shared production assembly plus the explicit PostgreSQL HTTP + connections[] gates; refuses non-disposable metadata DSNs | [README](cmd/e2e-pg-server/README.md) |
 | internal/api | HTTP handlers, routing, CORS, test server | [README](internal/api/README.md) |
+| internal/mcpserver | Hardened shared MCP stdio client/server core and tool handlers | [README](internal/mcpserver/README.md) |
 | internal/service | Business logic, repository interfaces | [README](internal/service/README.md) |
 | internal/serverboot | Shared production dependency assembly (`serverboot.Build`) consumed by cmd/server and the E2E fixture listener | [README](internal/serverboot/README.md) |
 | internal/repository/mysql | MySQL data access, SQL queries | [README](internal/repository/mysql/README.md) |

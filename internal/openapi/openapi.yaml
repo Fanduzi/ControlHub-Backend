@@ -70,7 +70,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/machine-credentials/{credentialId}/rotate:
     post:
-      summary: Rotate a machine credential with overlap
+      summary: Rotate a service machine credential with overlap
+      description: >
+        Issues a replacement credential for an administrator service principal
+        (ownerUserId is null) while leaving the prior credential active for overlap.
+        Personal credentials owned by a user cannot be rotated by administrators
+        (returns 403 forbidden); administrators retain revoke as an emergency kill-switch.
       operationId: rotateMachineCredential
       parameters:
         - in: path
@@ -105,7 +110,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Authenticated user is not an admin
+          description: Authenticated user is not an admin, or the credential belongs to a personal principal (personal credentials cannot be rotated by administrators)
           content:
             application/json:
               schema:
@@ -306,7 +311,7 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
     post:
       summary: Issue a personal AI query token owned by the caller
-      description: The owner is the caller. The only grantable scope is governed-select, and the ordinary governed execute route remains the only executable route for it.
+      description: The owner is the caller. Defaults to governed-select when scopes are omitted; permitted personal scopes are governed-select, inventory:read, relations:read, investigations:read, and investigations:draft.
       operationId: createOwnMachinePrincipal
       requestBody:
         required: true
@@ -1025,12 +1030,22 @@ paths:
         primary-key granules reported for a MergeTree read. TiDB rejects EXPLAIN FORMAT=JSON
         and returns query_explain_not_supported. PostgreSQL Explain follows
         the same CONTROLHUB_PG_HTTP_ENTRIES release gate as execution — with
-        the gate closed a postgresql target answers
-        query_explain_not_supported. Requires a fresh Bearer token (bounded
-        TTL). The actor is derived from the verified token and is never
-        accepted in the request body.
+        the gate closed a fresh human session receives 409 query_explain_not_supported,
+        whereas a personal token receives 403 query_not_allowed because personal target
+        eligibility rejects before engine dispatch. Personal tokens (governed-select)
+        are restricted to eligible non-production targets (rechecked against the bound
+        target snapshot) and tables with raw_copy_allowed personal disclosure approval
+        (unapproved relations return 403 query_result_disclosure_blocked), enforce
+        per-owner call budgeting (429 query_rate_limited with Retry-After, 502 if
+        budget/audit is unavailable), and record machine-attributed metadata audits.
+        Service machine principals are rejected with 403 machine_scope_denied.
+        Requires a fresh Bearer token (bounded TTL) or an active personal governed-select
+        token. The actor is derived from the verified token and is never accepted in
+        the request body.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: governed-select
       parameters:
         - name: id
           in: path
@@ -1096,7 +1111,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Target not enabled or environment disallows execution
+          description: Target not enabled, environment/personal eligibility disallows execution, table lacks raw_copy_allowed personal disclosure approval, or machine credential scope denied
           content:
             application/json:
               schema:
@@ -1114,7 +1129,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Engine does not support the v1 Explain normalizer (e.g. TiDB)
+          description: Engine does not support the v1 Explain normalizer (e.g. TiDB, or PostgreSQL for human sessions when the PG HTTP gate is closed)
           content:
             application/json:
               schema:
@@ -1124,8 +1139,19 @@ paths:
                   value:
                     error: query_explain_not_supported
                     message: explain is not supported for this target engine
+        "429":
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "502":
-          description: Target database rejected or connection failed
+          description: Target database rejected, connection failed, or personal budget/audit storage unavailable
           content:
             application/json:
               schema:
@@ -4093,6 +4119,8 @@ paths:
         Dependency age and topology or event truncation describe evidence coverage.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: investigations:read
       parameters:
         - name: id
           in: path
@@ -4118,8 +4146,27 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential scope denied or service principal rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Eligible database CI or investigation feature is unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Personal token budget storage unavailable
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -4131,8 +4178,14 @@ paths:
         Stores one owner-scoped run from the evidence the caller reviewed and its signed capture. An
         optional execution reference must already be readable by the caller and belong to a recorded
         dependency of that service; every unreadable, unrelated or foreign reference is refused identically.
+        Personal tokens with investigations:draft must explicitly supply visibility "personal" (omitted,
+        empty, null, or "shared" visibility is rejected with 403 machine_scope_denied); the run remains
+        owned by the token's human owner while audit_events attributes the machine principal actor without
+        copying conclusion text.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: investigations:draft
       parameters:
         - name: id
           in: path
@@ -4159,8 +4212,27 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential scope denied, service principal rejected, or non-explicit/non-personal visibility supplied for a personal token
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Service CI, deployment or investigation feature is unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Personal token budget or machine audit storage unavailable
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -4170,6 +4242,8 @@ paths:
       summary: List the caller's saved investigation runs
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: investigations:read
       responses:
         '200':
           description: Up to 20 owner-scoped runs, newest first
@@ -4181,12 +4255,33 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential scope denied or service principal rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Personal token budget storage unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /me/investigations/{runId}:
     get:
       operationId: getMyInvestigation
       summary: Read one saved investigation run owned by the caller
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: investigations:read
       parameters:
         - name: runId
           in: path
@@ -4208,8 +4303,27 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential scope denied or service principal rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Run not found for this owner
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Personal token budget storage unavailable
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -4248,6 +4362,11 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential rejected (operator session required; machine_scope_denied)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Run not found for this owner or its deployment is no longer recorded
           content:
@@ -4259,6 +4378,8 @@ paths:
       summary: List caller-owned and team-shared saved investigation runs
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: investigations:read
       parameters:
         - name: scope
           in: query
@@ -4282,6 +4403,25 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential scope denied or service principal rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Personal token budget storage unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /investigations/{runId}:
     get:
       operationId: getVisibleInvestigation
@@ -4292,6 +4432,8 @@ paths:
         PostgreSQL lock evidence; only non-sensitive execution summary metadata is retained.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: investigations:read
       parameters:
         - name: runId
           in: path
@@ -4313,8 +4455,27 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential scope denied or service principal rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Run not found or private to another operator
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Personal token budget storage unavailable
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -4353,6 +4514,11 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential rejected (operator session required; machine_scope_denied)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Run not found, private to another operator, or its deployment is no longer recorded
           content:
@@ -4368,6 +4534,8 @@ paths:
         depends_on targets. Freshness describes recorded evidence and leaves causality unconfirmed.
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: investigations:read
       parameters:
         - name: id
           in: path
@@ -4393,8 +4561,27 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '403':
+          description: Machine credential scope denied or service principal rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '404':
           description: Eligible service CI or investigation feature is unavailable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '429':
+          description: Personal token rate limit exceeded
+          headers:
+            Retry-After:
+              schema: {type: integer}
+              description: Suggested retry delay in seconds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: Personal token budget storage unavailable
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -8393,7 +8580,15 @@ components:
           description: Optional human-readable reason for archiving. If provided, must be non-blank.
     MachineScope:
       type: string
+      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write, investigations:read, investigations:draft]
+    ServiceMachineScope:
+      type: string
+      description: Scopes grantable on administrator-managed service principals (excludes personal-only investigations:* scopes).
       enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write]
+    PersonalMachineScope:
+      type: string
+      description: Closed allowlist of scopes grantable on personally owned machine tokens.
+      enum: [inventory:read, relations:read, governed-select, investigations:read, investigations:draft]
     MachinePrincipal:
       type: object
       additionalProperties: false
@@ -8472,7 +8667,7 @@ components:
           maxItems: 8
           uniqueItems: true
           items:
-            $ref: "#/components/schemas/MachineScope"
+            $ref: "#/components/schemas/ServiceMachineScope"
         expiresAt:
           type: string
           format: date-time
@@ -8487,7 +8682,7 @@ components:
           maxItems: 8
           uniqueItems: true
           items:
-            $ref: "#/components/schemas/MachineScope"
+            $ref: "#/components/schemas/ServiceMachineScope"
         expiresAt:
           type: string
           format: date-time
@@ -8508,13 +8703,13 @@ components:
           minLength: 1
           maxLength: 120
         scopes:
-          description: Defaults to governed-select when omitted.
+          description: Defaults to governed-select when omitted or empty. Only personal-token allowlist scopes are permitted.
           type: array
-          minItems: 1
-          maxItems: 1
+          minItems: 0
+          maxItems: 5
+          uniqueItems: true
           items:
-            type: string
-            enum: [governed-select]
+            $ref: "#/components/schemas/PersonalMachineScope"
         expiresAt:
           type: string
           format: date-time
@@ -8581,6 +8776,15 @@ components:
         id:
           type: integer
           format: int64
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          readOnly: true
+          description: Read-only granted scopes for lifecycle inspection.
+          items:
+            $ref: "#/components/schemas/MachineScope"
         createdAt:
           type: string
           format: date-time

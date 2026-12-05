@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -15,11 +16,14 @@ import (
 // fakeExplainExecutor captures the ExplainStatement it receives so the test
 // can assert the sealed form is EXPLAIN-prefixed and never the bare SELECT.
 type fakeExplainExecutor struct {
-	receivedStmt ExplainStatement
-	receivedDSN  string
-	raw          ExplainRawPlan
-	err          error
-	called       bool
+	receivedStmt       ExplainStatement
+	receivedDSN        string
+	receivedDB         string
+	receivedBaseTables []string
+	views              map[string]bool
+	raw                ExplainRawPlan
+	err                error
+	called             bool
 }
 
 func (f *fakeExplainExecutor) Explain(ctx context.Context, dsn string, stmt ExplainStatement) (ExplainRawPlan, error) {
@@ -27,6 +31,17 @@ func (f *fakeExplainExecutor) Explain(ctx context.Context, dsn string, stmt Expl
 	f.receivedStmt = stmt
 	f.receivedDSN = dsn
 	return f.raw, f.err
+}
+
+func (f *fakeExplainExecutor) ExplainPersonalBaseTables(ctx context.Context, dsn, database string, baseTables []string, stmt ExplainStatement) (ExplainRawPlan, error) {
+	f.receivedDB = database
+	f.receivedBaseTables = append([]string(nil), baseTables...)
+	for _, tbl := range baseTables {
+		if f.views[tbl] {
+			return ExplainRawPlan{}, ErrQueryDisclosureBlocked
+		}
+	}
+	return f.Explain(ctx, dsn, stmt)
 }
 
 // fakeAuditRecorder records every outcome for assertion.
@@ -444,4 +459,530 @@ func TestExplainServiceNoHistoryRow(t *testing.T) {
 	_ = svc
 	// The struct fields are: guard, access, executor, normalizer, clock, audit.
 	// None of these is QueryExecutionRepository or has an InsertExecution method.
+}
+
+type fakeExplainPersonalBudget struct {
+	reserveOwner  uint64
+	reserveCalls  int
+	reserveLimit  int
+	reserveErr    error
+	settleOwner   uint64
+	settleCalls   int
+	settleExecID  uint64
+	settleRows    int
+	settleErr     error
+	nextReserveID uint64
+}
+
+func (b *fakeExplainPersonalBudget) Reserve(_ context.Context, owner uint64, limit int) (uint64, error) {
+	b.reserveCalls++
+	b.reserveOwner = owner
+	b.reserveLimit = limit
+	if b.reserveErr != nil {
+		return 0, b.reserveErr
+	}
+	b.nextReserveID++
+	return b.nextReserveID, nil
+}
+
+func (b *fakeExplainPersonalBudget) Settle(_ context.Context, owner, _ uint64, execID uint64, rows int) error {
+	b.settleCalls++
+	b.settleOwner = owner
+	b.settleExecID = execID
+	b.settleRows = rows
+	return b.settleErr
+}
+
+type fakePersonalExplainAudit struct {
+	calls []struct {
+		machineID uint64
+		targetID  uint64
+		event     string
+		result    string
+	}
+	approved    map[string]bool
+	approvedErr error
+	err         error
+}
+
+func (a *fakePersonalExplainAudit) InsertPersonalMetadataAudit(_ context.Context, machineID, targetID uint64, event, result string) error {
+	a.calls = append(a.calls, struct {
+		machineID uint64
+		targetID  uint64
+		event     string
+		result    string
+	}{machineID: machineID, targetID: targetID, event: event, result: result})
+	return a.err
+}
+
+func (a *fakePersonalExplainAudit) ApprovedPersonalObjects(_ context.Context, _ uint64, database, schema string, objects []string) (map[string]bool, error) {
+	if a.approvedErr != nil {
+		return nil, a.approvedErr
+	}
+	out := make(map[string]bool, len(objects))
+	for _, obj := range objects {
+		if a.approved[database+"."+schema+"."+obj] || a.approved[obj] {
+			out[obj] = true
+		}
+	}
+	return out, nil
+}
+
+type sequenceTargetRepo struct {
+	seq   []model.QueryTarget
+	index int
+}
+
+func (s *sequenceTargetRepo) ListQueryTargets(_ context.Context, _ model.QueryTargetListQuery) ([]model.QueryTarget, int, error) {
+	if len(s.seq) == 0 {
+		return nil, 0, nil
+	}
+	idx := s.index
+	if idx >= len(s.seq) {
+		idx = len(s.seq) - 1
+	}
+	s.index++
+	return []model.QueryTarget{s.seq[idx]}, 1, nil
+}
+
+func TestExplainPersonalNonProdSuccessBudgetAndMachineAudit(t *testing.T) {
+	t.Parallel()
+	raw := ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "access_type": "ALL", "rows_examined_per_scan": 120000}}}`)}
+	exec := &fakeExplainExecutor{raw: raw}
+	userAudit := &fakeAuditRecorder{}
+	budget := &fakeExplainPersonalBudget{}
+	machineAudit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "staging"
+	svc := newExplainService(t, exec, userAudit, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+		WithPersonalExplain(budget, machineAudit)
+
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+	resp, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big"})
+	if err != nil {
+		t.Fatalf("ExplainPersonal error: %v", err)
+	}
+	if resp.TargetResourceID != 616 || resp.Engine != model.ExplainEngineMySQL || len(resp.Nodes) == 0 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if budget.reserveCalls != 1 || budget.reserveOwner != 7 || budget.reserveLimit != 1 {
+		t.Fatalf("budget reserve = calls:%d owner:%d limit:%d", budget.reserveCalls, budget.reserveOwner, budget.reserveLimit)
+	}
+	if budget.settleCalls != 1 || budget.settleOwner != 7 || budget.settleExecID != 0 || budget.settleRows != 0 {
+		t.Fatalf("budget settle = calls:%d owner:%d exec:%d rows:%d", budget.settleCalls, budget.settleOwner, budget.settleExecID, budget.settleRows)
+	}
+	if len(userAudit.calls) != 0 {
+		t.Fatalf("personal explain must not write human user audit row, got %+v", userAudit.calls)
+	}
+	if len(machineAudit.calls) != 1 || machineAudit.calls[0].machineID != 91 || machineAudit.calls[0].targetID != 616 || machineAudit.calls[0].event != "query.explain" || machineAudit.calls[0].result != "success" {
+		t.Fatalf("machine audit = %+v", machineAudit.calls)
+	}
+}
+
+func TestExplainPersonalMySQLStagingToProdTOCTOU(t *testing.T) {
+	t.Parallel()
+	staging := makeReadyMySQLTarget(t, 616)
+	staging.EnvironmentSlug = "staging"
+	prod := makeReadyMySQLTarget(t, 616)
+	prod.EnvironmentSlug = "prod"
+	prod.ConnectionContext.Environment = "production"
+
+	// Even with an all_environments credential, promoting the target from staging
+	// to production between ResolveTarget and access.Resolve must fail closed.
+	allEnvCred := readyMySQLCredential(t)
+	allEnvCred.EnvironmentPolicy = model.QueryEnvPolicyAllEnvironments
+
+	exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "access_type": "ALL"}}}`)}}
+	budget := &fakeExplainPersonalBudget{}
+	machineAudit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
+	access := NewTargetAccessResolver(
+		&sequenceTargetRepo{seq: []model.QueryTarget{staging, prod}},
+		&fakeExecRepo{credentials: map[uint64]model.QueryCredentialMetadata{616: allEnvCred}},
+		&fakeResolver{dsn: explainTestDSN},
+	)
+	svc := NewQueryExplainService(
+		NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
+		access, exec, NewExplainNormalizer(), &fakeClock{t: time.Now()}, nil,
+	).WithPersonalExplain(budget, machineAudit)
+
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+	if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big"}); !errors.Is(err, ErrQueryNotAllowed) {
+		t.Fatalf("MySQL TOCTOU staging->prod err = %v, want ErrQueryNotAllowed", err)
+	}
+	if exec.called {
+		t.Fatal("executor must NOT be called when bound target snapshot is production")
+	}
+	if budget.settleCalls != 1 || len(machineAudit.calls) != 1 || machineAudit.calls[0].result != "rejected" {
+		t.Fatalf("budget/audit = settle:%d audit:%+v", budget.settleCalls, machineAudit.calls)
+	}
+}
+
+func TestExplainPersonalMySQLDisclosureApproval(t *testing.T) {
+	t.Parallel()
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "staging"
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+
+	t.Run("unapproved table blocked before DB execution", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_payroll", "key": "idx_ssn", "access_type": "ref"}}}`)}}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+
+		for _, stmt := range []string{
+			"select * from secret_payroll",
+			"select * from secret_payroll as big",
+			"with c as (select * from secret_payroll) select * from c",
+			"select * from (with c as (select * from secret_payroll) select * from c union select 1) as u",
+			"select * from big where id in (with c as (select id from secret_payroll) select id from c union select 1)",
+			"select * from information_schema.tables",
+			"select * from SANDBOX.big",
+			"select * from other_db.big",
+		} {
+			audit.calls = nil
+			if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+				t.Fatalf("stmt %q: err = %v, want ErrQueryDisclosureBlocked", stmt, err)
+			}
+			if exec.called {
+				t.Fatalf("stmt %q: executor must NOT be called for unapproved relation", stmt)
+			}
+			if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+				t.Fatalf("stmt %q: audit = %+v, want rejected", stmt, audit.calls)
+			}
+		}
+	})
+
+	t.Run("view expansion exposing unapproved or unprovable underlying table in plan is blocked", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_base_table", "key": "idx_secret", "access_type": "ref"}}}`)}}
+		budget := &fakeExplainPersonalBudget{}
+		// Even if "big" is approved in defaultDB, an expanded view plan returning
+		// "big" without AST reference has no DB provenance in MySQL EXPLAIN JSON
+		// (could be other_db.big) and must fail closed.
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..approved_view": true, "sandbox..big": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("audit = %+v, want rejected", audit.calls)
+		}
+
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "key": "idx_other_db", "access_type": "ref"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("unprovable cross-db view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("unprovable expansion audit = %+v, want rejected", audit.calls)
+		}
+
+		// View expanding to secret_base_table colliding with a derived alias must still
+		// fail closed because the merged view scan has no materialized_from_subquery.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_base_table", "access_type": "ALL"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view join (select 1) as secret_base_table"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("derived-alias collision view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Bare table name in plan when query only referenced an explicit alias fails closed.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "access_type": "ALL"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big as b"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("unmatched bare plan relation for aliased AST err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Materialized derived table whose inner query expands to an unapproved table fails closed.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "d", "access_type": "ALL", "materialized_from_subquery": {"query_block": {"table": {"table_name": "secret_base_table", "access_type": "ALL"}}}}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from (select * from approved_view) as d"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("inner materialized view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Bare synthetic-looking table name `<derived1>` without materialized_from_subquery
+		// (e.g. a quoted base table literally named `<derived1>`) must fail closed.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "<derived1>", "access_type": "ALL"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("bare <derived1> without materialized_from_subquery err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Merged view colliding with another table's alias fails closed via per-source
+		// plan multiplicity check even without live BASE TABLE rejection.
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"nested_loop": [
+			{"table": {"table_name": "secret_payroll", "access_type": "ALL"}},
+			{"table": {"table_name": "secret_payroll", "key": "idx_secret_ssn", "access_type": "ref"}}
+		]}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big as secret_payroll join approved_view on secret_payroll.id = approved_view.id"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("merged-view alias collision err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// At the live DB metadata boundary, any VIEW (even aliased to match its own
+		// underlying table) is rejected by ExplainPersonalBaseTables before EXPLAIN runs.
+		exec.views = map[string]bool{"approved_view": true}
+		exec.called = false
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_payroll", "key": "idx_secret_ssn", "access_type": "ref"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view as secret_payroll"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("view rejected at BASE TABLE metadata check err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if exec.called {
+			t.Fatal("EXPLAIN must not run when BASE TABLE verification rejects a VIEW")
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("view BASE TABLE rejection audit = %+v, want rejected", audit.calls)
+		}
+	})
+
+	t.Run("approved exact-qualified, aliased, materialized derived, and literal-only selects succeed", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "b", "access_type": "ALL"}}}`)}}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from sandbox.big as b"}); err != nil {
+			t.Fatalf("approved exact-qualified aliased select failed: %v", err)
+		}
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "d", "access_type": "ALL", "materialized_from_subquery": {"query_block": {"table": {"table_name": "big", "access_type": "ALL"}}}}}}`)}
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from (select * from big) as d"}); err != nil {
+			t.Fatalf("approved materialized derived select failed: %v", err)
+		}
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"access_type": "const"}}}`)}
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); err != nil {
+			t.Fatalf("literal select failed: %v", err)
+		}
+	})
+}
+
+func TestExplainPersonalRejectsProductionTargetAndServicePrincipal(t *testing.T) {
+	t.Parallel()
+	exec := &fakeExplainExecutor{}
+	budget := &fakeExplainPersonalBudget{}
+	machineAudit := &fakePersonalExplainAudit{}
+	prodTarget := makeReadyMySQLTarget(t, 616)
+	prodTarget.EnvironmentSlug = "prod"
+	prodTarget.ConnectionContext.Environment = "production"
+	svc := newExplainService(t, exec, nil, []model.QueryTarget{prodTarget}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+		WithPersonalExplain(budget, machineAudit)
+
+	personal := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+	if _, err := svc.ExplainPersonal(context.Background(), personal, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryNotAllowed) {
+		t.Fatalf("prod personal explain err = %v, want ErrQueryNotAllowed", err)
+	}
+	if exec.called || budget.reserveCalls != 0 || len(machineAudit.calls) != 0 {
+		t.Fatalf("prod target should fail before budget/db: exec=%v reserve=%d audit=%d", exec.called, budget.reserveCalls, len(machineAudit.calls))
+	}
+
+	servicePrincipal := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91}
+	if _, err := svc.ExplainPersonal(context.Background(), servicePrincipal, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrMachineScopeDenied) {
+		t.Fatalf("service principal explain err = %v, want ErrMachineScopeDenied", err)
+	}
+}
+
+func TestExplainPersonalBudgetExceededAndFailClosedAudit(t *testing.T) {
+	t.Parallel()
+	raw := ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"access_type": "ALL", "rows_examined_per_scan": 4}}}`)}
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "dev"
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+
+	t.Run("budget exceeded returns rate limited", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: raw}
+		budget := &fakeExplainPersonalBudget{reserveErr: ErrQueryRateLimited}
+		audit := &fakePersonalExplainAudit{}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryRateLimited) {
+			t.Fatalf("err = %v, want ErrQueryRateLimited", err)
+		}
+		if exec.called || budget.settleCalls != 0 {
+			t.Fatalf("rate-limited request must not reach executor or settle")
+		}
+	})
+
+	t.Run("unwired budget or audit fails closed", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: raw}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryBackendFailure) {
+			t.Fatalf("unwired err = %v, want ErrQueryBackendFailure", err)
+		}
+		if exec.called {
+			t.Fatal("unwired personal explain must not execute")
+		}
+	})
+
+	t.Run("audit write failure fails closed", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: raw}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{err: errors.New("audit db down")}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); !errors.Is(err, ErrQueryBackendFailure) {
+			t.Fatalf("audit failure err = %v, want ErrQueryBackendFailure", err)
+		}
+		if budget.settleCalls != 1 {
+			t.Fatalf("expected reservation settlement on audit failure, got %d", budget.settleCalls)
+		}
+	})
+}
+
+func TestExplainPersonalMySQLRejectsSyntheticCTEDerivedNamesAndExcessScans(t *testing.T) {
+	t.Parallel()
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "dev"
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+
+	t.Run("rejects synthetic-looking CTE name and derived alias at AST check", func(t *testing.T) {
+		for _, stmt := range []string{
+			"WITH `<derived1>` AS (SELECT id FROM orders) SELECT * FROM `<derived1>`",
+			"SELECT * FROM (SELECT id FROM orders) AS `<derived1>`",
+		} {
+			exec := &fakeExplainExecutor{}
+			budget := &fakeExplainPersonalBudget{}
+			audit := &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}}
+			svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+				WithPersonalExplain(budget, audit)
+			if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+				t.Fatalf("stmt %q err = %v, want ErrQueryDisclosureBlocked", stmt, err)
+			}
+			if exec.called {
+				t.Fatalf("stmt %q must fail closed before executor runs", stmt)
+			}
+		}
+	})
+
+	t.Run("enforces scan multiplicity when label is shared across CTE and outer query", func(t *testing.T) {
+		// CTE references orders once (1 outer CTE ref -> 1), outer joins orders once (1) -> max 2 scans.
+		// A forged plan returning 3 scans of orders must fail closed.
+		rawThreeScans := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		exec := &fakeExplainExecutor{raw: rawThreeScans}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		stmt := "WITH c AS (SELECT id FROM orders) SELECT * FROM c JOIN orders ON c.id = orders.id"
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("excess CTE+outer scans err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+	})
+
+	t.Run("enforces per-CTE scan cap without unrelated CTE inflation and rejects WITH RECURSIVE", func(t *testing.T) {
+		// c1 references orders once (1 outer ref -> max 1 scan of orders);
+		// unrelated c2 is referenced twice (max 2 scans of customers), which must NOT inflate orders' cap.
+		rawTwoOrders := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "customers", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		exec := &fakeExplainExecutor{raw: rawTwoOrders}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"orders": true, "customers": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+		stmt := "WITH c1 AS (SELECT id FROM orders), c2 AS (SELECT id FROM customers) SELECT * FROM c1 JOIN c2 a ON c1.id = a.id JOIN c2 b ON c1.id = b.id"
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("unrelated CTE inflation err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// WITH RECURSIVE must fail closed before reaching the executor.
+		execRec := &fakeExplainExecutor{}
+		svcRec := newExplainService(t, execRec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		recStmt := "WITH RECURSIVE r AS (SELECT id FROM orders UNION ALL SELECT id FROM r) SELECT * FROM r"
+		if _, err := svcRec.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: recStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("WITH RECURSIVE err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execRec.called {
+			t.Fatal("WITH RECURSIVE must fail closed before executor runs")
+		}
+
+		// Nested WITH inside a subquery must also fail closed before reaching the executor.
+		execNested := &fakeExplainExecutor{}
+		svcNested := newExplainService(t, execNested, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		nestedStmt := "SELECT * FROM (WITH sub AS (SELECT id FROM orders) SELECT id FROM sub) AS d"
+		if _, err := svcNested.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: nestedStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("nested subquery WITH err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execNested.called {
+			t.Fatal("nested subquery WITH must fail closed before executor runs")
+		}
+
+		// Chained CTE dependency propagation: c2 references c1 twice -> orders cap is 2 (2 allowed, 3 rejected).
+		chainedStmt := "WITH c1 AS (SELECT id FROM orders), c2 AS (SELECT a.id FROM c1 a JOIN c1 b ON a.id = b.id) SELECT * FROM c2"
+		rawTwo := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		svcChainOK := newExplainService(t, &fakeExplainExecutor{raw: rawTwo}, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		if _, err := svcChainOK.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: chainedStmt}); err != nil {
+			t.Fatalf("chained CTE within exact 2-scan bound failed: %v", err)
+		}
+		rawThree := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		svcChainExcess := newExplainService(t, &fakeExplainExecutor{raw: rawThree}, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		if _, err := svcChainExcess.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: chainedStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("chained CTE excess 3rd scan err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Nested WITH on a VALUES query expression must fail closed via walkExplainSubtree(*sqlparser.With).
+		execValues := &fakeExplainExecutor{}
+		svcValues := newExplainService(t, execValues, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		valuesStmt := "SELECT * FROM (WITH sub AS (SELECT id FROM orders) VALUES ROW(1)) AS v"
+		if _, err := svcValues.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: valuesStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("nested WITH on VALUES err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execValues.called {
+			t.Fatal("nested WITH on VALUES must fail closed before executor runs")
+		}
+
+		// Exponential 15-level doubling CTE (2^14 = 16384 > maxPersonalCTEExpansion=10000)
+		// must fail closed cleanly before touching the executor without int overflow.
+		var parts []string
+		parts = append(parts, "c0 AS (SELECT id FROM orders)")
+		for i := 1; i <= 14; i++ {
+			prev := fmt.Sprintf("c%d", i-1)
+			parts = append(parts, fmt.Sprintf("c%d AS (SELECT a.id FROM %s a JOIN %s b ON a.id = b.id)", i, prev, prev))
+		}
+		expStmt := "WITH " + strings.Join(parts, ", ") + " SELECT * FROM c14"
+		execExp := &fakeExplainExecutor{}
+		svcExp := newExplainService(t, execExp, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		if _, err := svcExp.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: expStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("exponential CTE cap err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execExp.called {
+			t.Fatal("exponential CTE exceeding cap must fail closed before executor runs")
+		}
+	})
 }

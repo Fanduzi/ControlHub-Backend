@@ -4,6 +4,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -168,23 +169,183 @@ func (g *QueryGuard) GuardPaginatedSelect(statement string, page, pageSize, requ
 // high_estimated_rows. The returned GuardedQuery.ExecutableSQL is the bare
 // parser-approved SELECT; the executor owns prepending EXPLAIN FORMAT=JSON.
 // This structural seam prevents the executor from ever seeing arbitrary SQL.
+// ExplainMySQLTableRef describes one base table reference found in a guarded
+// MySQL Explain SELECT AST.
+type ExplainMySQLTableRef struct {
+	Qualifier string
+	Name      string
+	Alias     string
+	CTEName   string
+}
+
+// ExplainMySQLRelations captures all base table references, CTE names, and
+// derived-table aliases extracted from a guarded MySQL Explain SELECT AST.
+// Unverified is true when a table expression form cannot be proven safe.
+type ExplainMySQLRelations struct {
+	Tables         []ExplainMySQLTableRef
+	CTENames       map[string]bool
+	CTEOrder       []string
+	OuterCTERefs   map[string]int
+	CTEDeps        map[string]map[string]int
+	DerivedAliases map[string]bool
+	Unverified     bool
+}
+
 func (g *QueryGuard) GuardExplainSelect(statement string) (GuardedQuery, error) {
+	guarded, _, err := g.GuardExplainSelectWithRelations(statement)
+	return guarded, err
+}
+
+// GuardExplainSelectWithRelations validates a bare SELECT for Explain and
+// extracts its lexically-scoped table references so personal Explain can verify
+// disclosure approval before touching the target database.
+func (g *QueryGuard) GuardExplainSelectWithRelations(statement string) (GuardedQuery, ExplainMySQLRelations, error) {
 	trimmed, err := trimQueryStatement(statement)
 	if err != nil {
-		return GuardedQuery{}, err
+		return GuardedQuery{}, ExplainMySQLRelations{}, err
 	}
 	stmt, err := g.parseSingleStatement(trimmed)
 	if err != nil {
-		return GuardedQuery{}, err
+		return GuardedQuery{}, ExplainMySQLRelations{}, err
 	}
 	sel, ok := stmt.(*sqlparser.Select)
 	if !ok {
-		return GuardedQuery{}, ErrQueryStatementNotAllowed
+		return GuardedQuery{}, ExplainMySQLRelations{}, ErrQueryStatementNotAllowed
 	}
 	if err := g.validateSelect(sel); err != nil {
-		return GuardedQuery{}, err
+		return GuardedQuery{}, ExplainMySQLRelations{}, err
 	}
-	return g.newGuardedQuery(trimmed, sqlparser.String(sel), 0, 0), nil
+	rels := ExplainMySQLRelations{
+		CTENames:       map[string]bool{},
+		OuterCTERefs:   map[string]int{},
+		CTEDeps:        map[string]map[string]int{},
+		DerivedAliases: map[string]bool{},
+	}
+	collectMySQLExplainRelations(sel, nil, "", true, &rels)
+	return g.newGuardedQuery(trimmed, sqlparser.String(sel), 0, 0), rels, nil
+}
+
+func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bool, enclosingCTE string, isRoot bool, out *ExplainMySQLRelations) {
+	if node == nil {
+		return
+	}
+	switch n := node.(type) {
+	case *sqlparser.Select:
+		scope := cloneCTEScope(cteScope)
+		if n.With != nil {
+			collectWithCTEs(n.With, scope, enclosingCTE, isRoot, out)
+		}
+		walkExplainSubtree(n.SelectExprs, scope, enclosingCTE, out)
+		for _, te := range n.From {
+			walkExplainSubtree(te, scope, enclosingCTE, out)
+		}
+		walkExplainSubtree(n.Where, scope, enclosingCTE, out)
+		walkExplainSubtree(n.GroupBy, scope, enclosingCTE, out)
+		walkExplainSubtree(n.Having, scope, enclosingCTE, out)
+		walkExplainSubtree(n.Windows, scope, enclosingCTE, out)
+		walkExplainSubtree(n.OrderBy, scope, enclosingCTE, out)
+		walkExplainSubtree(n.Limit, scope, enclosingCTE, out)
+		return
+	case *sqlparser.Union:
+		scope := cloneCTEScope(cteScope)
+		if n.With != nil {
+			collectWithCTEs(n.With, scope, enclosingCTE, isRoot, out)
+		}
+		collectMySQLExplainRelations(n.Left, scope, enclosingCTE, false, out)
+		collectMySQLExplainRelations(n.Right, scope, enclosingCTE, false, out)
+		walkExplainSubtree(n.OrderBy, scope, enclosingCTE, out)
+		walkExplainSubtree(n.Limit, scope, enclosingCTE, out)
+		return
+	default:
+		walkExplainSubtree(node, cloneCTEScope(cteScope), enclosingCTE, out)
+	}
+}
+
+func collectWithCTEs(with *sqlparser.With, scope map[string]bool, enclosingCTE string, isRoot bool, out *ExplainMySQLRelations) {
+	if !isRoot || with.Recursive {
+		// Only a single root non-recursive WITH block is admitted for exact
+		// per-CTE DAG expansion accounting; nested or recursive WITH fails closed.
+		out.Unverified = true
+		return
+	}
+	for _, cte := range with.CTEs {
+		name := strings.ToLower(cte.ID.String())
+		if enclosingCTE != "" || name == "" || out.CTENames[name] {
+			out.Unverified = true
+			return
+		}
+		collectMySQLExplainRelations(cte.Subquery, scope, name, false, out)
+		scope[name] = true
+		out.CTENames[name] = true
+		out.CTEOrder = append(out.CTEOrder, name)
+	}
+}
+
+func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, enclosingCTE string, out *ExplainMySQLRelations) {
+	if root == nil {
+		return
+	}
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		switch n := node.(type) {
+		case *sqlparser.With:
+			// Any WITH encountered below the root query (including on nested
+			// VALUES/SELECT/UNION expressions) fails closed.
+			out.Unverified = true
+			return false, nil
+		case *sqlparser.Select:
+			collectMySQLExplainRelations(n, scope, enclosingCTE, false, out)
+			return false, nil
+		case *sqlparser.Union:
+			collectMySQLExplainRelations(n, scope, enclosingCTE, false, out)
+			return false, nil
+		case *sqlparser.AliasedTableExpr:
+			switch expr := n.Expr.(type) {
+			case sqlparser.TableName:
+				qual := expr.Qualifier.String()
+				name := expr.Name.String()
+				lower := strings.ToLower(name)
+				if qual == "" && (strings.EqualFold(name, "dual") || scope[lower]) {
+					if scope[lower] {
+						if enclosingCTE == "" {
+							out.OuterCTERefs[lower]++
+						} else {
+							if out.CTEDeps[lower] == nil {
+								out.CTEDeps[lower] = map[string]int{}
+							}
+							out.CTEDeps[lower][enclosingCTE]++
+						}
+					}
+					if !n.As.IsEmpty() {
+						out.DerivedAliases[n.As.String()] = true
+					}
+					return false, nil
+				}
+				out.Tables = append(out.Tables, ExplainMySQLTableRef{
+					Qualifier: qual,
+					Name:      name,
+					Alias:     n.As.String(),
+					CTEName:   enclosingCTE,
+				})
+				return false, nil
+			case *sqlparser.DerivedTable:
+				if !n.As.IsEmpty() {
+					out.DerivedAliases[n.As.String()] = true
+				}
+				collectMySQLExplainRelations(expr.Select, scope, enclosingCTE, false, out)
+				return false, nil
+			default:
+				out.Unverified = true
+				return false, nil
+			}
+		}
+		return true, nil
+	}, root)
+}
+
+func cloneCTEScope(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	maps.Copy(dst, src)
+	return dst
 }
 
 // GuardSavedStatement validates a statement for saving in the query library.

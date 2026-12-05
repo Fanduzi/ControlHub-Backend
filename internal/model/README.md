@@ -18,7 +18,7 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 | pagination.go | PageInfo, ResourceListQuery with search, owner, and key-presence/exact-value label filters; ResourceLabelFilter; AuditListQuery including actor/resource search; pagination helpers/constants |
 | named_inventory_view.go | Minimal validated named-view contract containing inventory filters, sort, and columns without result/page snapshots |
 | named_inventory_view_test.go | Positive-ID and reusable-state validation regression tests |
-| machine_principal.go | Independent machine-principal metadata, admin credential-lifecycle records, five read/query scopes, reserved collector/release scopes `inventory:ingest`, `health:write`, `deployments:write`, and exclusive `inventory:catalog-sync`, plus 30/90-day expiry rules |
+| machine_principal.go | Independent machine-principal metadata, read-only credential-lifecycle records (including granted `scopes`, never secrets/hashes/lookupIds), the eleven closed `MachineScope` values (adding personal-only `investigations:read` and `investigations:draft`), the five-scope personal allowlist (`NormalizePersonalMachineScopes`), `IsPersonalOnlyMachineScope`, reserved collector/release scopes `inventory:ingest`, `health:write`, `deployments:write`, and exclusive `inventory:catalog-sync`, plus 30/90-day expiry rules |
 | git_service_catalog.go | Validated scan input and the last applied declaration, current scan result and presence in the service detail projection |
 | machine_principal_test.go | Closed read/query/collector-scope and bounded-expiry pure domain regression tests |
 | dictionary.go | DictionaryItem struct (shared by all dictionaries) |
@@ -72,7 +72,7 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 - `QueryWorkspaceWorksheet`, `QueryWorkspace`, and `QueryWorkspacePutRequest.Validate()` for bounded opaque worksheet persistence without query guarding or target lookup
 - `QueryExecutionRecord.FullStatement` / `HasFullStatement` as internal-only persistence data, server-computed public `CanRestore`, and `QueryExecutionStatementResponse` as the dedicated owner-reuse shape
 - `NamedInventoryView`, personal/shared scopes, state/request types, and validation for reusable inventory presentation state
-- `MachinePrincipal`, `MachineCredential`, safe `MachinePrincipalListItem`/`MachineCredentialLifecycle` projections, the nine closed `MachineScope` values (including `deployments:write`), and bounded expiry normalization
+- `MachinePrincipal`, `MachineCredential`, safe `MachinePrincipalListItem`/`MachineCredentialLifecycle` (with optional read-only `Scopes`) projections, the eleven closed `MachineScope` values (including `deployments:write`, `investigations:read`, `investigations:draft`), `NormalizePersonalMachineScopes`, `IsPersonalOnlyMachineScope`, and bounded expiry normalization
 - `CollectorScan`, `CollectorScanLedgerEntry`, `CollectorCIState`, `CollectorPresence`, `Resource.CollectorPresenceTruncated`, and `ApplyCollectorScan()` for capped complete-scan Missing transitions, truthful bounded per-principal reads, and retry matching
 - `ValidatePagination()`, `QueryExecutePaginationRequest`, `QueryExecutePaginationResponse`, `AllowedPageSizes` (Phase 38S governed query-result paging)
 
