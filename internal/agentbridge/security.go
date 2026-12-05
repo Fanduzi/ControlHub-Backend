@@ -2,6 +2,7 @@ package agentbridge
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,10 +10,14 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+type closeUnreadBodyKey struct{}
 
 // ValidateLoopbackAddr verifies that addr is an explicit host:port binding
 // restricted to loopback (127.0.0.1, ::1, or localhost). Empty hosts (":4318"),
@@ -197,23 +202,39 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		// auth, Content-Type, or /cancel dispatch) so early rejections never hang
 		// draining a stalled HTTP/1 client request body.
 		if r.Method == http.MethodPost {
+			var closeUnread atomic.Bool
+			r = r.WithContext(context.WithValue(r.Context(), closeUnreadBodyKey{}, &closeUnread))
 			rc := http.NewResponseController(w)
-			if err := rc.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			readDeadline := s.postReadDeadline
+			if readDeadline <= 0 {
+				readDeadline = 10 * time.Second
+			}
+			if err := rc.SetReadDeadline(time.Now().Add(readDeadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				markCloseUnreadBody(w, r)
 				s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to arm request body read deadline")
 				return
 			}
 			defer func() {
+				if closeUnread.Load() {
+					// Expire the read deadline immediately so net/http's post-handler
+					// finishRequest -> reqBody.Close() never blocks draining an unread
+					// HTTP/1 POST body on a connection marked Connection: close.
+					_ = rc.SetReadDeadline(time.Now().Add(-time.Second))
+					return
+				}
 				_ = rc.SetReadDeadline(time.Time{})
 			}()
 		}
 
 		if !ValidateLoopbackHost(r.Host) {
+			markCloseUnreadBody(w, r)
 			s.writeError(w, http.StatusForbidden, "forbidden", "non-loopback Host header rejected")
 			return
 		}
 
 		originValues := r.Header.Values("Origin")
 		if len(originValues) > 1 {
+			markCloseUnreadBody(w, r)
 			s.writeError(w, http.StatusForbidden, "forbidden", "multiple Origin headers rejected")
 			return
 		}
@@ -261,11 +282,13 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		isHealthProbe := r.Method == http.MethodGet && r.URL.Path == "/v1/health"
 		if !hasOrigin {
 			if !isHealthProbe {
+				markCloseUnreadBody(w, r)
 				s.writeError(w, http.StatusForbidden, "forbidden", "Origin header is required")
 				return
 			}
 		} else {
 			if origin == "" || !originAllowed {
+				markCloseUnreadBody(w, r)
 				s.writeError(w, http.StatusForbidden, "forbidden", "origin not allowed")
 				return
 			}
@@ -274,6 +297,18 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// markCloseUnreadBody instructs Go's HTTP/1 server to close the connection and
+// signals securityMiddleware's defer to expire the read deadline so net/http's
+// finishRequest -> reqBody.Close() never stalls draining an unread POST body.
+func markCloseUnreadBody(w http.ResponseWriter, r *http.Request) {
+	if r != nil && r.Method == http.MethodPost && r.ProtoMajor == 1 {
+		w.Header().Set("Connection", "close")
+		if flag, ok := r.Context().Value(closeUnreadBodyKey{}).(*atomic.Bool); ok && flag != nil {
+			flag.Store(true)
+		}
+	}
 }
 
 func isAllowedPreflightMethod(method string) bool {
@@ -302,45 +337,84 @@ func areAllowedPreflightHeaders(values []string) bool {
 	return true
 }
 
-// secretRedactor scrubs configured secrets (such as CONTROLHUB_PERSONAL_TOKEN)
-// from outgoing HTTP messages and SSE payloads so credentials never leak.
-type secretRedactor struct {
+type redactedSecret struct {
 	raw        string
 	jsonEscRaw string
 }
 
-func newSecretRedactor(secret string) secretRedactor {
-	if secret == "" {
-		return secretRedactor{}
+// secretRedactor scrubs configured sensitive values (CONTROLHUB_PERSONAL_TOKEN
+// and CONTROLHUB_MCP_URL) from outgoing HTTP messages, SSE payloads, and child
+// stderr so credentials and private upstream URLs never leak.
+type secretRedactor struct {
+	entries []redactedSecret
+	maxLen  int
+}
+
+func newSecretRedactor(secrets ...string) secretRedactor {
+	seen := make(map[string]struct{}, len(secrets))
+	entries := make([]redactedSecret, 0, len(secrets))
+	maxLen := 0
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		if _, dup := seen[secret]; dup {
+			continue
+		}
+		seen[secret] = struct{}{}
+		escaped := ""
+		if b, err := json.Marshal(secret); err == nil && len(b) >= 2 {
+			escaped = string(b[1 : len(b)-1])
+		}
+		if len(secret) > maxLen {
+			maxLen = len(secret)
+		}
+		if len(escaped) > maxLen {
+			maxLen = len(escaped)
+		}
+		entries = append(entries, redactedSecret{
+			raw:        secret,
+			jsonEscRaw: escaped,
+		})
 	}
-	escaped := ""
-	if b, err := json.Marshal(secret); err == nil && len(b) >= 2 {
-		escaped = string(b[1 : len(b)-1])
-	}
+	// Replace longer secrets first so overlapping substrings cannot leave partials.
+	sort.Slice(entries, func(i, j int) bool {
+		return len(entries[i].raw) > len(entries[j].raw)
+	})
 	return secretRedactor{
-		raw:        secret,
-		jsonEscRaw: escaped,
+		entries: entries,
+		maxLen:  maxLen,
 	}
 }
 
+func (r secretRedactor) empty() bool {
+	return len(r.entries) == 0
+}
+
 func (r secretRedactor) scrubString(s string) string {
-	if r.raw == "" || s == "" {
+	if len(r.entries) == 0 || s == "" {
 		return s
 	}
-	out := strings.ReplaceAll(s, r.raw, "[REDACTED]")
-	if r.jsonEscRaw != "" && r.jsonEscRaw != r.raw {
-		out = strings.ReplaceAll(out, r.jsonEscRaw, "[REDACTED]")
+	out := s
+	for _, e := range r.entries {
+		out = strings.ReplaceAll(out, e.raw, "[REDACTED]")
+		if e.jsonEscRaw != "" && e.jsonEscRaw != e.raw {
+			out = strings.ReplaceAll(out, e.jsonEscRaw, "[REDACTED]")
+		}
 	}
 	return out
 }
 
 func (r secretRedactor) scrubJSON(raw json.RawMessage) json.RawMessage {
-	if r.raw == "" || len(raw) == 0 {
+	if len(r.entries) == 0 || len(raw) == 0 {
 		return raw
 	}
-	out := bytes.ReplaceAll(raw, []byte(r.raw), []byte("[REDACTED]"))
-	if r.jsonEscRaw != "" && r.jsonEscRaw != r.raw {
-		out = bytes.ReplaceAll(out, []byte(r.jsonEscRaw), []byte("[REDACTED]"))
+	out := []byte(raw)
+	for _, e := range r.entries {
+		out = bytes.ReplaceAll(out, []byte(e.raw), []byte("[REDACTED]"))
+		if e.jsonEscRaw != "" && e.jsonEscRaw != e.raw {
+			out = bytes.ReplaceAll(out, []byte(e.jsonEscRaw), []byte("[REDACTED]"))
+		}
 	}
 	return json.RawMessage(out)
 }

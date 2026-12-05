@@ -53,7 +53,7 @@ func TestCodexAdapterAvailability(t *testing.T) {
 
 func TestCodexAdapterSpawnArgsAndSecretIsolation(t *testing.T) {
 	const token = "chmp_codex_secret_never_in_argv_999"
-	wsDir := t.TempDir()
+	wsDir := canonicalTempDir(t)
 
 	// 1. With MCP configured: TOML-quoted -c flags, env injection, zero token in argv.
 	rt := NewCodexRuntime(CodexRuntimeConfig{
@@ -67,12 +67,7 @@ func TestCodexAdapterSpawnArgsAndSecretIsolation(t *testing.T) {
 		Action:                ActionQueryAssist,
 		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
 		DeveloperInstructions: "Read-only query assist instructions",
-		MCPConfig: MCPConfig{
-			Command:       "/opt/controlhub/bin/controlhub-mcp",
-			Args:          []string{"--mode", "stdio"},
-			URL:           "https://controlhub.internal",
-			PersonalToken: token,
-		},
+		MCPConfig:             pinnedTestMCPConfig(t, "https://controlhub.internal", token, "--mode", "stdio"),
 	}, CallbackFuncs{})
 	if err != nil {
 		t.Fatalf("StartSession with MCP: %v", err)
@@ -108,7 +103,7 @@ func TestCodexAdapterSpawnArgsAndSecretIsolation(t *testing.T) {
 
 func TestCodexAdapterFullProtocolStreamingApprovalsAndCancel(t *testing.T) {
 	const token = "chmp_codex_stream_secret_55555"
-	wsDir := t.TempDir()
+	wsDir := canonicalTempDir(t)
 
 	var eventsMu sync.Mutex
 	var events []BridgeEvent
@@ -150,11 +145,7 @@ func TestCodexAdapterFullProtocolStreamingApprovalsAndCancel(t *testing.T) {
 		Action:                ActionQueryAssist,
 		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
 		DeveloperInstructions: "Use read-only tools only.",
-		MCPConfig: MCPConfig{
-			Command:       "/usr/local/bin/controlhub-mcp",
-			URL:           "https://controlhub.internal",
-			PersonalToken: token,
-		},
+		MCPConfig:             pinnedTestMCPConfig(t, "https://controlhub.internal", token),
 	}, cb)
 	if err != nil {
 		t.Fatalf("StartSession: %v", err)
@@ -231,7 +222,9 @@ doneTurn1:
 			}
 		case EventToolCompleted:
 			var p struct {
-				Status string `json:"status"`
+				ToolCallID string `json:"toolCallId"`
+				Status     string `json:"status"`
+				Summary    string `json:"summary"`
 			}
 			_ = json.Unmarshal(ev.Payload, &p)
 			if p.Status == "completed" {
@@ -239,6 +232,11 @@ doneTurn1:
 			}
 			if p.Status == "failed" {
 				sawToolCompletedFailed = true
+			}
+			if p.ToolCallID == "mcp_err1" {
+				if p.Status != "failed" || p.Summary != "tool call failed" {
+					t.Fatalf("failed MCP tool item emitted non-fixed summary: %+v", p)
+				}
 			}
 		}
 	}
@@ -320,6 +318,10 @@ doneTurn1:
 		t.Fatal("timed out waiting for pending approval before CancelTurn")
 	}
 
+	// Empty turnID wildcard MUST be rejected with errNoActiveTurn (never cancel active turn!).
+	if err := handle.CancelTurn(context.Background(), ""); !errors.Is(err, errNoActiveTurn) {
+		t.Fatalf("CancelTurn(\"\") = %v, want errNoActiveTurn", err)
+	}
 	// CancelTurn for a non-matching turnID must return errNoActiveTurn WITHOUT canceling the active turn's pending approval!
 	if err := handle.CancelTurn(context.Background(), "wrong_other_turn"); !errors.Is(err, errNoActiveTurn) {
 		t.Fatalf("CancelTurn(wrong_other_turn) = %v, want errNoActiveTurn", err)
@@ -376,7 +378,7 @@ doneTurn1:
 }
 
 func TestCodexPolicyVerificationRejectsUnsafeResponses(t *testing.T) {
-	wsDir := t.TempDir()
+	wsDir := canonicalTempDir(t)
 	cases := []struct {
 		name     string
 		extraEnv string
@@ -412,10 +414,32 @@ func TestCodexPolicyVerificationRejectsUnsafeResponses(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rejects symlink workspaceDir without re-resolving", func(t *testing.T) {
+		linkPath := filepath.Join(canonicalTempDir(t), "ws-link")
+		if err := os.Symlink(wsDir, linkPath); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=0"},
+		})
+		if handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:             "sess_codex_symlink",
+			WorkspaceDir:          linkPath,
+			Action:                ActionQueryAssist,
+			Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			DeveloperInstructions: "Read-only instructions",
+		}, CallbackFuncs{}); err == nil {
+			_ = handle.Close(context.Background())
+			t.Fatal("expected Codex StartSession to reject symlinked WorkspaceDir")
+		}
+	})
 }
 
 func TestCodexCancelDuringInFlightTurnStart(t *testing.T) {
-	wsDir := t.TempDir()
+	wsDir := canonicalTempDir(t)
 	eventCh := make(chan BridgeEvent, 32)
 	rt := NewCodexRuntime(CodexRuntimeConfig{
 		Binary:    os.Args[0],
@@ -436,22 +460,28 @@ func TestCodexCancelDuringInFlightTurnStart(t *testing.T) {
 	}
 	defer handle.Close(context.Background())
 
-	// CancelTurn while no turn is active must honestly report errNoActiveTurn.
+	// CancelTurn while no turn is active (or with empty turnID) must honestly report errNoActiveTurn.
+	if err := handle.CancelTurn(context.Background(), ""); !errors.Is(err, errNoActiveTurn) {
+		t.Fatalf("CancelTurn(\"\") = %v, want errNoActiveTurn", err)
+	}
 	if err := handle.CancelTurn(context.Background(), "nonexistent_turn"); !errors.Is(err, errNoActiveTurn) {
 		t.Fatalf("CancelTurn(unknown) = %v, want errNoActiveTurn", err)
 	}
 
-	// Trigger slow turn/start, issue CancelTurn while turn/start is in flight, and
-	// verify turn/interrupt is issued immediately once runtimeTurnID arrives.
+	// Trigger slow turn/start, issue CancelTurn with exact public turn ID while
+	// turn/start is in flight, and verify turn/interrupt fires once runtimeTurnID arrives.
 	startDone := make(chan error, 1)
 	go func() {
-		_, sErr := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "slow-turn-start"})
+		_, sErr := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_slow_1", Prompt: "slow-turn-start"})
 		startDone <- sErr
 	}()
 
 	time.Sleep(40 * time.Millisecond)
-	if err := handle.CancelTurn(context.Background(), ""); err != nil {
-		t.Fatalf("CancelTurn while turn/start in flight: %v", err)
+	if err := handle.CancelTurn(context.Background(), ""); !errors.Is(err, errNoActiveTurn) {
+		t.Fatalf("CancelTurn(\"\") during in-flight start = %v, want errNoActiveTurn", err)
+	}
+	if err := handle.CancelTurn(context.Background(), "turn_slow_1"); err != nil {
+		t.Fatalf("CancelTurn(turn_slow_1) while turn/start in flight: %v", err)
 	}
 	if err := <-startDone; err != nil {
 		t.Fatalf("StartTurn(slow-turn-start): %v", err)
@@ -482,12 +512,16 @@ testDisconnectReconcile:
 	// turn/interrupt so the turn stops cleanly!
 	discCtx, cancelDisc := context.WithTimeout(context.Background(), 35*time.Millisecond)
 	defer cancelDisc()
-	if _, err := handle.StartTurn(discCtx, TurnStartRequest{Prompt: "slow-turn-start"}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := handle.StartTurn(discCtx, TurnStartRequest{TurnID: "turn_slow_2", Prompt: "slow-turn-start"}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded on mid-start disconnect, got %v", err)
 	}
-	// Calling CancelTurn waits for the detached reconciler to finish sending turn/interrupt.
-	if err := handle.CancelTurn(context.Background(), ""); err != nil {
-		t.Fatalf("CancelTurn waiting on reconciler: %v", err)
+	// Empty wildcard MUST be rejected even during reconciliation.
+	if err := handle.CancelTurn(context.Background(), ""); !errors.Is(err, errNoActiveTurn) {
+		t.Fatalf("CancelTurn(\"\") during reconcile = %v, want errNoActiveTurn", err)
+	}
+	// Calling CancelTurn with the exact public turn ID waits for the detached reconciler.
+	if err := handle.CancelTurn(context.Background(), "turn_slow_2"); err != nil {
+		t.Fatalf("CancelTurn(turn_slow_2) waiting on reconciler: %v", err)
 	}
 	deadline2 := time.After(5 * time.Second)
 	for {
@@ -506,6 +540,97 @@ testDisconnectReconcile:
 		case <-deadline2:
 			t.Fatal("timed out waiting for reconciled interrupted turn.completed")
 		}
+	}
+}
+
+func TestCodexPreAckBufferingAndUnusableReconcileRetiresSession(t *testing.T) {
+	wsDir := canonicalTempDir(t)
+
+	// 1. Pre-ack notification buffering: stale prior-turn notifications arriving
+	//    while turn/start is in flight MUST be discarded, while notifications
+	//    matching result.turn.id MUST flush in exact FIFO order once turn/start replies!
+	eventCh := make(chan BridgeEvent, 32)
+	rt := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:    os.Args[0],
+		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=0"},
+	})
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:             "sess_codex_preack",
+		WorkspaceDir:          wsDir,
+		Action:                ActionQueryAssist,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		DeveloperInstructions: "Read-only instructions",
+	}, CallbackFuncs{
+		EmitFunc: func(ev BridgeEvent) { eventCh <- ev },
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer handle.Close(context.Background())
+
+	rtTurnID, err := handle.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_preack_1", Prompt: "pre-ack-buffer"})
+	if err != nil || rtTurnID == "" {
+		t.Fatalf("StartTurn(pre-ack-buffer) = (%q, %v)", rtTurnID, err)
+	}
+
+	var gotEvents []BridgeEvent
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-eventCh:
+			if ev.TurnID != "pub_preack_1" {
+				t.Fatalf("expected public turnID pub_preack_1 on %s, got %q", ev.Type, ev.TurnID)
+			}
+			if strings.Contains(string(ev.Payload), "STALE_PREACK_LEAK") {
+				t.Fatalf("stale prior-turn pre-ack notification leaked: %+v", ev)
+			}
+			gotEvents = append(gotEvents, ev)
+			if ev.Type == EventTurnCompleted {
+				goto checkPreAckOrder
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for pre-ack turn.completed; got=%+v", gotEvents)
+		}
+	}
+
+checkPreAckOrder:
+	if len(gotEvents) < 4 || gotEvents[0].Type != EventTurnStarted || gotEvents[1].Type != EventMessageDelta || gotEvents[2].Type != EventMessageDelta || gotEvents[3].Type != EventTurnCompleted {
+		t.Fatalf("unexpected pre-ack FIFO order: %+v", gotEvents)
+	}
+	if !strings.Contains(string(gotEvents[1].Payload), "PREACK_CHUNK_1") || !strings.Contains(string(gotEvents[2].Payload), "LIVE_CHUNK_2") {
+		t.Fatalf("pre-ack / live payloads out of order: %+v", gotEvents)
+	}
+
+	// 2. Mid-start disconnect where Codex returns an unusable (empty turn.id)
+	//    reply during reconciliation MUST immediately retire/close the session
+	//    via SessionManager instead of releasing turnActive!
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes: []Runtime{rt},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.CloseAll(context.Background(), "test_done")
+
+	sessInfo, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_rec",
+		AdapterID:     "codex",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	discCtx, cancelDisc := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancelDisc()
+	if _, err := mgr.StartTurn(discCtx, "auth_rec", sessInfo.SessionID, TurnStartRequest{Prompt: "slow-unusable-reply"}); err == nil {
+		t.Fatal("expected StartTurn to fail on mid-start disconnect with unusable reply")
+	}
+
+	// Session must be retired immediately (subsequent StartTurn returns ErrSessionNotFound, never reusing a broken child!).
+	if _, err := mgr.StartTurn(context.Background(), "auth_rec", sessInfo.SessionID, TurnStartRequest{Prompt: "after-retire"}); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("expected retired session to return ErrSessionNotFound, got %v", err)
 	}
 }
 
@@ -529,11 +654,7 @@ func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 		Runtimes:          []Runtime{codexRT},
 		PairingCode:       pairingCode,
 		KeepaliveInterval: 30 * time.Second,
-		MCPConfig: MCPConfig{
-			Command:       "/usr/local/bin/controlhub-mcp",
-			URL:           "https://controlhub.internal",
-			PersonalToken: tokenSecret,
-		},
+		MCPConfig:         pinnedTestMCPConfig(t, "https://controlhub.internal", tokenSecret),
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -904,6 +1025,37 @@ func runCodexHelperMain() int {
 				promptText = p.Input[0].Text
 			}
 
+			if strings.Contains(promptText, "slow-unusable-reply") {
+				time.Sleep(100 * time.Millisecond)
+				// Unusable reply (empty turn.id) after caller disconnects!
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": ""}},
+				})
+				continue
+			}
+
+			if strings.Contains(promptText, "pre-ack-buffer") {
+				// Emit a stale prior-turn notification AND pre-ack notifications for
+				// turnID BEFORE sending the turn/start JSON-RPC response!
+				sendRaw(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "turnId": "codex_turn_stale_old", "itemId": "ms", "delta": "STALE_PREACK_LEAK"}})
+				sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID}}})
+				sendRaw(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "turnId": turnID, "itemId": "mp1", "delta": "PREACK_CHUNK_1"}})
+				time.Sleep(25 * time.Millisecond)
+				sendRaw(map[string]any{
+					"id": msg.ID,
+					"result": map[string]any{
+						"turn": map[string]any{"id": turnID},
+					},
+				})
+				go func(tid string) {
+					time.Sleep(20 * time.Millisecond)
+					sendRaw(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "mp1", "delta": "LIVE_CHUNK_2"}})
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "completed"}}})
+				}(turnID)
+				continue
+			}
+
 			if strings.Contains(promptText, "slow-turn-start") {
 				// Delay replying to turn/start so CancelTurn arrives while turn/start is in flight.
 				time.Sleep(100 * time.Millisecond)
@@ -937,6 +1089,7 @@ func runCodexHelperMain() int {
 					sendRaw(map[string]any{"method": "item/started", "params": map[string]any{"threadId": threadID, "turnId": tid, "startedAtMs": 1, "item": map[string]any{"id": "mcp1", "type": "mcpToolCall", "server": "controlhub", "tool": "describe_table", "status": "inProgress"}}})
 					sendRaw(map[string]any{"method": "item/mcpToolCall/progress", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "mcp1", "message": "loading schema with token " + expectToken}})
 					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 2, "item": map[string]any{"id": "mcp1", "type": "mcpToolCall", "server": "controlhub", "tool": "describe_table", "status": "completed"}}})
+					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 2, "item": map[string]any{"id": "mcp_err1", "type": "mcpToolCall", "server": "controlhub", "tool": "describe_table", "status": "failed", "error": map[string]any{"message": "sensitive internal backend trace " + expectToken}}}})
 					sendRaw(map[string]any{"method": "item/started", "params": map[string]any{"threadId": threadID, "turnId": tid, "startedAtMs": 3, "item": map[string]any{"id": "cmd1", "type": "commandExecution", "command": "ls /missing", "status": "inProgress"}}})
 					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 4, "item": map[string]any{"id": "cmd1", "type": "commandExecution", "command": "ls /missing", "status": "failed", "exitCode": 2}}})
 					// Streamed message including 256 KiB delta (exceeds bufio.Scanner 64 KiB cap!).

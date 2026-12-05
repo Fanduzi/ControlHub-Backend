@@ -1,13 +1,17 @@
 package agentbridge
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -364,47 +368,59 @@ func TestCrossChunkStreamingSecretRedactionAndUTF8(t *testing.T) {
 	const (
 		origin = "http://localhost:3000"
 		secret = "chmp_split_secret_across_sse_chunks_42"
+		mcpURL = "https://private-mcp.controlhub.internal:8443"
 	)
 
 	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
 	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
 		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
-		h.onStartTurn = func(_ context.Context, _ TurnStartRequest, cb SessionCallbacks) (string, error) {
+		h.onStartTurn = func(_ context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
 			const rtTurnID = "runtime_secret_turn_999"
+			pubID := turnReq.TurnID
 			cb.Emit(BridgeEvent{
 				Type:    EventTurnStarted,
-				TurnID:  rtTurnID,
+				TurnID:  pubID,
 				Payload: json.RawMessage(`{"turnId":"` + rtTurnID + `"}`),
 			})
-			// Split the secret across 2 reasoning chunks and 3 message chunks with multi-byte UTF-8.
+			// Split BOTH PersonalToken and CONTROLHUB_MCP_URL across chunks with multi-byte UTF-8.
 			cb.Emit(BridgeEvent{
 				Type:    EventReasoningDelta,
-				TurnID:  rtTurnID,
+				TurnID:  pubID,
 				Payload: mustMarshalPayload(map[string]string{"delta": "思考中: " + secret[:11]}),
 			})
 			cb.Emit(BridgeEvent{
 				Type:    EventReasoningDelta,
-				TurnID:  rtTurnID,
-				Payload: mustMarshalPayload(map[string]string{"delta": secret[11:] + " 完成"}),
+				TurnID:  pubID,
+				Payload: mustMarshalPayload(map[string]string{"delta": secret[11:] + " url=" + mcpURL[:15]}),
+			})
+			cb.Emit(BridgeEvent{
+				Type:    EventReasoningDelta,
+				TurnID:  pubID,
+				Payload: mustMarshalPayload(map[string]string{"delta": mcpURL[15:] + " 完成"}),
 			})
 			cb.Emit(BridgeEvent{
 				Type:    EventMessageDelta,
-				TurnID:  rtTurnID,
+				TurnID:  pubID,
 				Payload: mustMarshalPayload(map[string]string{"delta": "前缀结果 " + secret[:10]}),
 			})
 			cb.Emit(BridgeEvent{
 				Type:    EventMessageDelta,
-				TurnID:  rtTurnID,
+				TurnID:  pubID,
 				Payload: mustMarshalPayload(map[string]string{"delta": secret[10:25]}),
 			})
 			cb.Emit(BridgeEvent{
 				Type:    EventMessageDelta,
-				TurnID:  rtTurnID,
-				Payload: mustMarshalPayload(map[string]string{"delta": secret[25:] + " 结尾✅"}),
+				TurnID:  pubID,
+				Payload: mustMarshalPayload(map[string]string{"delta": secret[25:] + " " + mcpURL[:20]}),
+			})
+			cb.Emit(BridgeEvent{
+				Type:    EventMessageDelta,
+				TurnID:  pubID,
+				Payload: mustMarshalPayload(map[string]string{"delta": mcpURL[20:] + " 结尾✅"}),
 			})
 			cb.Emit(BridgeEvent{
 				Type:    EventTurnCompleted,
-				TurnID:  rtTurnID,
+				TurnID:  pubID,
 				Payload: json.RawMessage(`{"turnId":"` + rtTurnID + `","stopReason":"end_turn"}`),
 			})
 			return rtTurnID, nil
@@ -416,11 +432,7 @@ func TestCrossChunkStreamingSecretRedactionAndUTF8(t *testing.T) {
 		AllowedOrigins: []string{origin},
 		Runtimes:       []Runtime{rt},
 		PairingCode:    "CHB-CROSS-CHUNK-REDACT-CODE",
-		MCPConfig: MCPConfig{
-			Command:       "/usr/local/bin/controlhub-mcp",
-			URL:           "https://controlhub.internal",
-			PersonalToken: secret,
-		},
+		MCPConfig:      pinnedTestMCPConfig(t, mcpURL, secret),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -475,8 +487,8 @@ func TestCrossChunkStreamingSecretRedactionAndUTF8(t *testing.T) {
 	var msgText, reasoningText strings.Builder
 	var sawStarted, sawDelta, sawCompleted bool
 	for _, f := range frames {
-		if strings.Contains(f.Data, secret) {
-			t.Fatalf("SSE frame %s leaked secret: %s", f.Event, f.Data)
+		if strings.Contains(f.Data, secret) || strings.Contains(f.Data, mcpURL) {
+			t.Fatalf("SSE frame %s leaked secret or MCP URL: %s", f.Event, f.Data)
 		}
 		if strings.Contains(f.Data, "runtime_secret_turn_999") {
 			t.Fatalf("SSE frame %s leaked raw runtime turnID: %s", f.Event, f.Data)
@@ -535,11 +547,11 @@ func TestCrossChunkStreamingSecretRedactionAndUTF8(t *testing.T) {
 	if !sawStarted || !sawDelta || !sawCompleted {
 		t.Fatalf("missing turn lifecycle events: started=%v delta=%v completed=%v (frames=%+v)", sawStarted, sawDelta, sawCompleted, frames)
 	}
-	if got := reasoningText.String(); got != "思考中: [REDACTED] 完成" {
-		t.Fatalf("redacted reasoning = %q, want %q", got, "思考中: [REDACTED] 完成")
+	if got := reasoningText.String(); got != "思考中: [REDACTED] url=[REDACTED] 完成" {
+		t.Fatalf("redacted reasoning = %q, want %q", got, "思考中: [REDACTED] url=[REDACTED] 完成")
 	}
-	if got := msgText.String(); got != "前缀结果 [REDACTED] 结尾✅" {
-		t.Fatalf("redacted message = %q, want %q", got, "前缀结果 [REDACTED] 结尾✅")
+	if got := msgText.String(); got != "前缀结果 [REDACTED] [REDACTED] 结尾✅" {
+		t.Fatalf("redacted message = %q, want %q", got, "前缀结果 [REDACTED] [REDACTED] 结尾✅")
 	}
 }
 
@@ -582,11 +594,7 @@ func TestActionScopedMCPAllowedToolsEnforcement(t *testing.T) {
 		AllowedOrigins: []string{origin},
 		Runtimes:       []Runtime{rt},
 		PairingCode:    "CHB-ACTION-MCP-TOOLS-CODE",
-		MCPConfig: MCPConfig{
-			Command:       "/usr/local/bin/controlhub-mcp",
-			URL:           "https://controlhub.internal",
-			PersonalToken: "chmp_action_scope_verify",
-		},
+		MCPConfig:      pinnedTestMCPConfig(t, "https://controlhub.internal", "chmp_action_scope_verify"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1034,16 +1042,17 @@ func TestDelayedPriorTurnEventCannotClaimSuccessorTurn(t *testing.T) {
 		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
 		h.onStartTurn = func(_ context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
 			if turnReq.Prompt == "turn-1" {
-				cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: "rt_turn_1", Payload: json.RawMessage(`{"turnId":"rt_turn_1"}`)})
-				cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: "rt_turn_1", Payload: json.RawMessage(`{"turnId":"rt_turn_1","stopReason":"end_turn"}`)})
+				cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnReq.TurnID, Payload: json.RawMessage(`{"turnId":"` + turnReq.TurnID + `"}`)})
+				cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnReq.TurnID, Payload: json.RawMessage(`{"turnId":"` + turnReq.TurnID + `","stopReason":"end_turn"}`)})
 				return "rt_turn_1", nil
 			}
-			// Simulate turn-2 still in-flight while a delayed event from rt_turn_1 arrives!
+			// Simulate turn-2 still in-flight while delayed events from ANY foreign/prior
+			// runtime turn ID arrive! None may bind activeRuntimeTurnID.
 			close(turn2Ready)
 			<-turn2Release
-			cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: "rt_turn_2", Payload: json.RawMessage(`{"turnId":"rt_turn_2"}`)})
-			cb.Emit(BridgeEvent{Type: EventMessageDelta, TurnID: "rt_turn_2", Payload: json.RawMessage(`{"delta":"REAL_TURN_2"}`)})
-			cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: "rt_turn_2", Payload: json.RawMessage(`{"turnId":"rt_turn_2","stopReason":"end_turn"}`)})
+			cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnReq.TurnID, Payload: json.RawMessage(`{"turnId":"` + turnReq.TurnID + `"}`)})
+			cb.Emit(BridgeEvent{Type: EventMessageDelta, TurnID: turnReq.TurnID, Payload: json.RawMessage(`{"delta":"REAL_TURN_2"}`)})
+			cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnReq.TurnID, Payload: json.RawMessage(`{"turnId":"` + turnReq.TurnID + `","stopReason":"end_turn"}`)})
 			return "rt_turn_2", nil
 		}
 		return h, nil
@@ -1084,8 +1093,10 @@ func TestDelayedPriorTurnEventCannotClaimSuccessorTurn(t *testing.T) {
 	}()
 	<-turn2Ready
 
-	// Inject a delayed event from retired rt_turn_1 while turn 2 is starting!
+	// Inject delayed events from BOTH prior rt_turn_1 AND an unseen ancient rt_turn_ancient
+	// (proving zero 256-window limit: no incoming event can ever claim activeRuntimeTurnID).
 	emitFn(BridgeEvent{Type: EventMessageDelta, TurnID: "rt_turn_1", Payload: json.RawMessage(`{"delta":"STALE_TURN_1_LEAK"}`)})
+	emitFn(BridgeEvent{Type: EventMessageDelta, TurnID: "rt_turn_ancient_999", Payload: json.RawMessage(`{"delta":"STALE_TURN_1_LEAK"}`)})
 	close(turn2Release)
 	if status := <-r2Done; status != http.StatusAccepted {
 		t.Fatalf("turn-2 status = %d, want 202", status)
@@ -1127,10 +1138,10 @@ func TestApprovalDeadlineCheckedInResolveAndCausalOrdering(t *testing.T) {
 	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
 	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
 		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
-		h.onStartTurn = func(_ context.Context, _ TurnStartRequest, cb SessionCallbacks) (string, error) {
+		h.onStartTurn = func(_ context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
 			go func() {
 				_, err := cb.RequestApproval(context.Background(), ApprovalRequest{
-					TurnID: "rt_appr_deadline",
+					TurnID: turnReq.TurnID,
 					Kind:   ApprovalKindCommand,
 					Title:  "Check deadline",
 				})
@@ -1268,7 +1279,9 @@ func TestMalformedQueryStringAndEventHubByteCaps(t *testing.T) {
 		t.Fatalf("expected oversized single event truncated, got (%+v, %v)", ev, ok)
 	}
 
-	// Per-subscriber retained byte budget (2 MiB) disconnects slow unread subscribers.
+	// Per-subscriber retained byte budget (2 MiB) marks slow unread subscriber
+	// evicted and closes stopCh immediately WITHOUT freeing its subscriber slot
+	// until the SSE handler calls Unsubscribe!
 	_, sub, _, err := hub.Subscribe(0)
 	if err != nil {
 		t.Fatal(err)
@@ -1277,11 +1290,20 @@ func TestMalformedQueryStringAndEventHubByteCaps(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		hub.Publish(BridgeEvent{Type: EventMessageDelta, Payload: chunk})
 	}
-	if hub.SubscriberCount() != 0 {
-		t.Fatalf("expected slow subscriber exceeding 2 MiB byte budget to be disconnected, count=%d", hub.SubscriberCount())
+	if !sub.evicted.Load() {
+		t.Fatal("expected slow subscriber exceeding 2 MiB byte budget to be marked evicted")
 	}
-	// Drain channel until closed.
-	for range sub.ch {
+	select {
+	case <-sub.stopCh:
+	default:
+		t.Fatal("expected evicted subscriber stopCh to be closed immediately")
+	}
+	if hub.SubscriberCount() != 1 {
+		t.Fatalf("expected evicted subscriber slot to stay reserved until Unsubscribe, count=%d", hub.SubscriberCount())
+	}
+	hub.Unsubscribe(sub)
+	if hub.SubscriberCount() != 0 {
+		t.Fatalf("expected Unsubscribe to free evicted subscriber slot, count=%d", hub.SubscriberCount())
 	}
 }
 
@@ -1335,4 +1357,543 @@ func TestCloseAllJoinsInFlightStartSessionCleanup(t *testing.T) {
 		t.Fatalf("CloseAll returned before ephemeral dir %q was removed: %v", ephemeralDir, statErr)
 	}
 	<-doneCreate
+}
+
+func TestSessionManagerCloseAllDirectJoinsInFlightStartupsAndInProgressCloses(t *testing.T) {
+	startEntered := make(chan string, 1)
+	closeEntered := make(chan struct{}, 1)
+	releaseClose := make(chan struct{})
+	var closeFinished sync.WaitGroup
+	closeFinished.Add(1)
+
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	var callNum int
+	var callMu sync.Mutex
+	rt.onStartCtx = func(ctx context.Context, req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		callMu.Lock()
+		callNum++
+		n := callNum
+		callMu.Unlock()
+		if n == 1 {
+			h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
+			h.onClose = func(_ context.Context) error {
+				closeEntered <- struct{}{}
+				<-releaseClose
+				closeFinished.Done()
+				return nil
+			}
+			return h, nil
+		}
+		// Session #2 stays in-flight until CloseAll cancels managerCtx.
+		startEntered <- req.WorkspaceDir
+		<-ctx.Done()
+		time.Sleep(40 * time.Millisecond)
+		return &fakeSessionHandle{sessionID: req.SessionID, cb: cb}, nil
+	}
+
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes:           []Runtime{rt},
+		MaxSessionsPerAuth: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Create session #1 (published).
+	s1, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_direct",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession #1: %v", err)
+	}
+
+	// 2. Start deleting session #1 (blocks inside handle.Close -> closingTotal=1, quota still held!).
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- mgr.DeleteSession(context.Background(), "auth_direct", s1.SessionID)
+	}()
+	<-closeEntered
+
+	// Verify quota is STILL held while session #1 is closing! (MaxSessionsPerAuth=2: s1 closing + s2 in-flight = 2 -> s3 MUST get ErrSessionLimitReached.)
+	start2Done := make(chan error, 1)
+	go func() {
+		_, sErr := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_direct",
+			AdapterID:     "fake",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		start2Done <- sErr
+	}()
+	s2Dir := <-startEntered
+
+	if _, limErr := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_direct",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	}); !errors.Is(limErr, ErrSessionLimitReached) {
+		t.Fatalf("expected quota held during closing + in-flight startup (ErrSessionLimitReached), got %v", limErr)
+	}
+
+	// 3. Call SessionManager.CloseAll DIRECTLY (not Server.Close): MUST wait for
+	//    BOTH s1's in-progress handle.Close AND s2's in-flight startup cleanup!
+	closeAllDone := make(chan struct{})
+	go func() {
+		defer close(closeAllDone)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		mgr.CloseAll(closeCtx, "direct_shutdown")
+	}()
+
+	// CloseAll MUST NOT return while s1's handle.Close is still blocked!
+	select {
+	case <-closeAllDone:
+		t.Fatal("SessionManager.CloseAll returned before in-progress DeleteSession finished handle.Close")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(releaseClose)
+	select {
+	case <-closeAllDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SessionManager.CloseAll timed out after releasing close")
+	}
+
+	// Immediately upon CloseAll returning, BOTH handles must be closed and s2's ephemeral dir removed!
+	if rt.closedCount() != 2 {
+		t.Fatalf("expected both handles closed before CloseAll returned, got closedCount=%d", rt.closedCount())
+	}
+	if _, statErr := os.Stat(s2Dir); !os.IsNotExist(statErr) {
+		t.Fatalf("s2 ephemeral dir %q not removed before CloseAll returned: %v", s2Dir, statErr)
+	}
+	if err := <-delDone; err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	<-start2Done
+}
+
+func TestResolveApprovalRejectsSynchronouslyExpiredAuthInsideLock(t *testing.T) {
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	auth, err := NewAuthManager(AuthConfig{
+		PairingCode:    "CHB-SYNC-AUTH-APPR-CODE",
+		SessionTTL:     1 * time.Hour,
+		SessionIdleTTL: 30 * time.Second,
+		Now:            clock,
+		// Deliberately suppress async expiry timers so authCtx is NOT canceled yet;
+		// ResolveApproval MUST still reject synchronously via auth.IsValid inside sess.mu!
+		afterFunc: func(time.Duration, func()) func() { return func() {} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, authID, err := auth.Pair("CHB-SYNC-AUTH-APPR-CODE")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	apprStarted := make(chan struct{}, 1)
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
+		h.onStartTurn = func(_ context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
+			go func() {
+				apprStarted <- struct{}{}
+				_, _ = cb.RequestApproval(context.Background(), ApprovalRequest{
+					TurnID: turnReq.TurnID,
+					Kind:   ApprovalKindCommand,
+					Title:  "Run check",
+				})
+			}()
+			return turnReq.TurnID, nil
+		}
+		return h, nil
+	}
+
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes:        []Runtime{rt},
+		ApprovalTimeout: 5 * time.Minute,
+		Now:             clock,
+		isAuthValid:     auth.IsValid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.CloseAll(context.Background(), "done")
+
+	sessInfo, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: authID,
+		AuthCtx:       auth.sessionContext(authID),
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.StartTurn(context.Background(), authID, sessInfo.SessionID, TurnStartRequest{Prompt: "ask"}); err != nil {
+		t.Fatal(err)
+	}
+	<-apprStarted
+
+	var approvalID string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && approvalID == "" {
+		mgr.mu.Lock()
+		ms := mgr.sessions[sessInfo.SessionID]
+		mgr.mu.Unlock()
+		replay, sub, _, _ := ms.hub.Subscribe(0)
+		ms.hub.Unsubscribe(sub)
+		for _, ev := range replay {
+			if ev.Type == EventApprovalRequested {
+				var p struct {
+					ApprovalID string `json:"approvalId"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				approvalID = p.ApprovalID
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if approvalID == "" {
+		t.Fatal("timed out waiting for approval.requested")
+	}
+
+	// Advance clock past auth idle TTL (30s) while approval deadline (5m) is still open
+	// and async timer has NOT fired (authCtx.Err() == nil).
+	nowMu.Lock()
+	curNow = curNow.Add(45 * time.Second)
+	nowMu.Unlock()
+
+	if _, err := mgr.ResolveApproval(authID, sessInfo.SessionID, approvalID, ApprovalDecision{Decision: ApprovalApprove}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ResolveApproval with synchronously expired auth = %v, want ErrUnauthorized", err)
+	}
+}
+
+func TestMCPBinarySHA256PinAndProbeTimeoutKillsStdoutHolderAndWindowsSibling(t *testing.T) {
+	// 1. Windows sibling executable candidates check .exe first.
+	winCands := siblingExecutableCandidates("windows", "controlhub-mcp")
+	if len(winCands) < 2 || winCands[0] != "controlhub-mcp.exe" {
+		t.Fatalf("windows sibling candidates = %v, want controlhub-mcp.exe first", winCands)
+	}
+	unixCands := siblingExecutableCandidates("linux", "controlhub-mcp")
+	if len(unixCands) != 1 || unixCands[0] != "controlhub-mcp" {
+		t.Fatalf("linux sibling candidates = %v, want [controlhub-mcp]", unixCands)
+	}
+
+	// 2. Codex StartSession fails closed if pinned controlhub-mcp changes on disk after ResolveMCPConfig.
+	wsDir := canonicalTempDir(t)
+	mcpCfg := pinnedTestMCPConfig(t, "https://controlhub.internal", "chmp_codex_pin_check")
+	if err := os.WriteFile(mcpCfg.Command, []byte("#!/bin/sh\necho replaced\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexRT := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:    os.Args[0],
+		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=1"},
+	})
+	if h, err := codexRT.StartSession(context.Background(), SessionStartRequest{
+		SessionID:             "sess_codex_tampered_mcp",
+		WorkspaceDir:          wsDir,
+		Action:                ActionQueryAssist,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		DeveloperInstructions: "Read-only",
+		MCPConfig:             mcpCfg,
+	}, CallbackFuncs{}); err == nil {
+		_ = h.Close(context.Background())
+		t.Fatal("expected Codex StartSession to fail closed when controlhub-mcp binary SHA-256 changed on disk")
+	}
+
+	// 3. Capability probe MUST NOT hang past timeout when probed binary spawns a
+	//    background descendant inheriting stdout!
+	if runtime.GOOS != "windows" {
+		prevTimeout := mcpCapabilityProbeTimeout
+		mcpCapabilityProbeTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { mcpCapabilityProbeTimeout = prevTimeout })
+
+		hangScript := filepath.Join(t.TempDir(), "controlhub-mcp-hang")
+		scriptBody := "#!/bin/sh\nsleep 30 &\necho '{\"supportsAllowedTools\":true}'\nexit 0\n"
+		if err := os.WriteFile(hangScript, []byte(scriptBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, ok, _ := ResolveMCPConfigWithEnv(hangScript, "https://controlhub.internal", "chmp_probe_timeout_test", false)
+		elapsed := time.Since(start)
+		if ok {
+			t.Fatal("expected capability probe with stdout-holding descendant to fail closed on timeout")
+		}
+		if elapsed > 2500*time.Millisecond {
+			t.Fatalf("capability probe hung past bounded timeout: elapsed=%s", elapsed)
+		}
+	}
+}
+
+func TestHTTP2TLSSSESurvivesPastWriteDeadlineAndEvictionStopsWithoutDrain(t *testing.T) {
+	const origin = "https://console.example"
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	var emitMu sync.Mutex
+	var emitFn func(BridgeEvent)
+	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		emitMu.Lock()
+		emitFn = cb.Emit
+		emitMu.Unlock()
+		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
+		h.onStartTurn = func(_ context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
+			return turnReq.TurnID, nil
+		}
+		return h, nil
+	}
+
+	srv, err := NewServer(Config{
+		AllowedOrigins:    []string{origin},
+		Runtimes:          []Runtime{rt},
+		PairingCode:       "CHB-HTTP2-SSE-LIVE-CODE",
+		KeepaliveInterval: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Short write deadline (< KeepaliveInterval) to prove cleared write deadlines
+	// let idle HTTP/2 TLS SSE streams survive past sseWriteDeadline!
+	srv.sseWriteDeadline = 120 * time.Millisecond
+	defer srv.Close(context.Background())
+
+	ts := httptest.NewUnstartedServer(srv.Handler())
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	client := ts.Client()
+	token := pairTestBridge(t, ts, origin, "CHB-HTTP2-SSE-LIVE-CODE")
+
+	createResp := doBridgeRequest(t, client, http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter": "fake",
+		"action":  "query_assist",
+		"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+	})
+	var sess SessionInfo
+	_ = json.NewDecoder(createResp.Body).Decode(&sess)
+	createResp.Body.Close()
+
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess.SessionID+"/events?afterSeq=0", nil)
+	sseReq.Header.Set("Origin", origin)
+	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatalf("open HTTP/2 TLS SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.ProtoMajor != 2 {
+		t.Fatalf("expected HTTP/2 negotiated over TLS, got HTTP/%d.%d", sseResp.ProtoMajor, sseResp.ProtoMinor)
+	}
+
+	// Read initial session.ready frame.
+	br := bufio.NewReader(sseResp.Body)
+	readLine := func() string {
+		line, rErr := br.ReadString('\n')
+		if rErr != nil {
+			t.Fatalf("SSE read failed after idle period: %v", rErr)
+		}
+		return line
+	}
+	// Consume session.ready event lines until blank line.
+	for {
+		if strings.TrimSpace(readLine()) == "" {
+			break
+		}
+	}
+
+	// Remain idle LONGER than sseWriteDeadline (120ms) and wait for a keepalive + live event!
+	sawKeepalive := false
+	for !sawKeepalive {
+		line := readLine()
+		if strings.HasPrefix(line, ": keepalive") {
+			sawKeepalive = true
+		}
+	}
+
+	// Start a turn and emit a live message.delta + turn.completed, then delete session
+	// and verify we receive through the terminal session.closed event over HTTP/2!
+	tr := doBridgeRequest(t, client, http.MethodPost, ts.URL+"/v1/sessions/"+sess.SessionID+"/turns", origin, token, map[string]any{"prompt": "h2-live"})
+	var turnBody struct {
+		TurnID string `json:"turnId"`
+	}
+	_ = json.NewDecoder(tr.Body).Decode(&turnBody)
+	tr.Body.Close()
+
+	emitMu.Lock()
+	ef := emitFn
+	emitMu.Unlock()
+	ef(BridgeEvent{Type: EventMessageDelta, TurnID: turnBody.TurnID, Payload: json.RawMessage(`{"delta":"H2_ALIVE_OK"}`)})
+	ef(BridgeEvent{Type: EventTurnCompleted, TurnID: turnBody.TurnID, Payload: json.RawMessage(`{"turnId":"` + turnBody.TurnID + `","stopReason":"end_turn"}`)})
+
+	delResp := doBridgeRequest(t, client, http.MethodDelete, ts.URL+"/v1/sessions/"+sess.SessionID, origin, token, nil)
+	delResp.Body.Close()
+
+	restBytes, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("read remaining HTTP/2 SSE stream: %v", err)
+	}
+	rest := string(restBytes)
+	if !strings.Contains(rest, "H2_ALIVE_OK") || !strings.Contains(rest, "event: session.closed") {
+		t.Fatalf("expected live delta and terminal session.closed over HTTP/2 SSE, got:\n%s", rest)
+	}
+
+	// Verify slow-subscriber eviction stops the SSE handler immediately WITHOUT
+	// draining stale queued events (using a fresh session).
+	create2 := doBridgeRequest(t, client, http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter": "fake",
+		"action":  "query_assist",
+		"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+	})
+	var sess2 SessionInfo
+	_ = json.NewDecoder(create2.Body).Decode(&sess2)
+	create2.Body.Close()
+
+	srv.sessions.mu.Lock()
+	ms2 := srv.sessions.sessions[sess2.SessionID]
+	srv.sessions.mu.Unlock()
+
+	evictCtx, cancelEvict := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelEvict()
+	evictReq, _ := http.NewRequestWithContext(evictCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess2.SessionID+"/events?afterSeq=0", nil)
+	evictReq.Header.Set("Origin", origin)
+	evictReq.Header.Set("Authorization", "Bearer "+token)
+	evictResp, err := client.Do(evictReq)
+	if err != nil {
+		t.Fatalf("open eviction SSE: %v", err)
+	}
+	defer evictResp.Body.Close()
+
+	// Wait until subscriber is attached, then flood > 2 MiB to trigger byte-budget eviction.
+	waitAttach := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitAttach) && ms2.hub.SubscriberCount() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	bigChunk := mustMarshalPayload(map[string]string{"delta": strings.Repeat("E", 600*1024)})
+	for i := 0; i < 6; i++ {
+		ms2.hub.Publish(BridgeEvent{Type: EventMessageDelta, SessionID: sess2.SessionID, Payload: bigChunk})
+	}
+	// Stream MUST terminate promptly on eviction (EOF) WITHOUT delivering all 6 flooded chunks.
+	evictBody, _ := io.ReadAll(evictResp.Body)
+	if strings.Count(string(evictBody), "event: message.delta") >= 6 {
+		t.Fatalf("evicted SSE stream drained entire stale backlog (%d events)", strings.Count(string(evictBody), "event: message.delta"))
+	}
+}
+
+func TestStalledHTTP1PostEarlyRejectAndCancelDoNotHang(t *testing.T) {
+	const origin = "http://localhost:3000"
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	srv, err := NewServer(Config{
+		AllowedOrigins: []string{origin},
+		Runtimes:       []Runtime{rt},
+		PairingCode:    "CHB-STALLED-HTTP1-CODE",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.postReadDeadline = 150 * time.Millisecond
+	defer srv.Close(context.Background())
+
+	ts := httptest.NewServer(srv.Handler())
+	token := pairTestBridge(t, ts, origin, "CHB-STALLED-HTTP1-CODE")
+
+	createResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+		"adapter": "fake",
+		"action":  "query_assist",
+		"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+	})
+	var sess SessionInfo
+	_ = json.NewDecoder(createResp.Body).Decode(&sess)
+	createResp.Body.Close()
+
+	addr := strings.TrimPrefix(ts.URL, "http://")
+
+	// 1. Stalled HTTP/1 POST hitting early 401 rejection (never sends the promised 100KB body).
+	//    Must reply 401 with Connection: close immediately without post-handler drain stall!
+	conn1, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn1.Close()
+	_, _ = io.WriteString(conn1,
+		"POST /v1/sessions HTTP/1.1\r\n"+
+			"Host: "+addr+"\r\n"+
+			"Origin: "+origin+"\r\n"+
+			"Authorization: Bearer invalid-token\r\n"+
+			"Content-Type: application/json\r\n"+
+			"Content-Length: 100000\r\n\r\n")
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp1, err := http.ReadResponse(bufio.NewReader(conn1), nil)
+	if err != nil {
+		t.Fatalf("read 401 response on stalled POST: %v", err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusUnauthorized || !resp1.Close {
+		t.Fatalf("stalled 401 = status %d Close=%v, want 401 Close=true (Connection: close)", resp1.StatusCode, resp1.Close)
+	}
+
+	// 2. Oversized POST body (> 4096 bytes) on /cancel returns 413 payload_too_large.
+	bigCancelReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/sessions/"+sess.SessionID+"/cancel", strings.NewReader(strings.Repeat("x", MaxPairBodyBytes+64)))
+	bigCancelReq.Header.Set("Origin", origin)
+	bigCancelReq.Header.Set("Authorization", "Bearer "+token)
+	bigCancelResp, err := ts.Client().Do(bigCancelReq)
+	if err != nil {
+		t.Fatalf("oversized /cancel: %v", err)
+	}
+	bigCancelResp.Body.Close()
+	if bigCancelResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized /cancel status = %d, want 413", bigCancelResp.StatusCode)
+	}
+
+	// 3. Stalled HTTP/1 POST body on /cancel (Content-Length: 500, body never sent)
+	//    MUST time out at postReadDeadline (150ms) and return 400 with Connection: close!
+	conn2, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	startCancel := time.Now()
+	_, _ = io.WriteString(conn2,
+		"POST /v1/sessions/"+sess.SessionID+"/cancel HTTP/1.1\r\n"+
+			"Host: "+addr+"\r\n"+
+			"Origin: "+origin+"\r\n"+
+			"Authorization: Bearer "+token+"\r\n"+
+			"Content-Length: 500\r\n\r\n")
+	_ = conn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp2, err := http.ReadResponse(bufio.NewReader(conn2), nil)
+	if err != nil {
+		t.Fatalf("read /cancel timeout response: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest || !resp2.Close {
+		t.Fatalf("stalled /cancel = status %d Close=%v, want 400 Close=true (Connection: close)", resp2.StatusCode, resp2.Close)
+	}
+	if time.Since(startCancel) > 1500*time.Millisecond {
+		t.Fatalf("stalled /cancel took too long: %s", time.Since(startCancel))
+	}
+
+	// 4. Server close completes promptly even while raw stalled TCP sockets were opened!
+	closeDone := make(chan struct{})
+	go func() {
+		ts.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("httptest.Server.Close hung draining unread HTTP/1 POST body")
+	}
 }

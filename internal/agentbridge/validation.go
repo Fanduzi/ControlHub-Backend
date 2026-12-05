@@ -3,6 +3,9 @@ package agentbridge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +20,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 )
+
+// mcpCapabilityProbeTimeout bounds `<mcp-bin> --print-capabilities`.
+// Package-level var so tests can exercise probe-timeout behavior quickly.
+var mcpCapabilityProbeTimeout = 10 * time.Second
 
 // ValidateAction checks that action is one of the three scoped BYOA actions.
 func ValidateAction(action Action) error {
@@ -355,62 +362,93 @@ func ResolveMCPConfigWithEnv(mcpBin, rawURL, personalToken string, allowInsecure
 	if err != nil {
 		return MCPConfig{}, false, err.Error()
 	}
+	hashBefore, err := hashFileSHA256(resolvedBin)
+	if err != nil {
+		return MCPConfig{}, false, "controlhub-mcp binary could not be read"
+	}
 	if err := probeMCPBinaryCapabilities(resolvedBin); err != nil {
 		return MCPConfig{}, false, err.Error()
 	}
+	hashAfter, err := hashFileSHA256(resolvedBin)
+	if err != nil || subtle.ConstantTimeCompare([]byte(hashBefore), []byte(hashAfter)) != 1 {
+		return MCPConfig{}, false, "controlhub-mcp binary changed during capability probe"
+	}
 	return MCPConfig{
 		Command:               resolvedBin,
+		BinarySHA256:          hashAfter,
 		URL:                   normalizedURL,
 		PersonalToken:         personalToken,
 		AllowInsecureLoopback: isHTTP,
 	}, true, ""
 }
 
+// hashFileSHA256 computes the lowercase hex SHA-256 digest of a regular file.
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("not a regular file")
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// verifyMCPConfigBeforeLaunch ensures that when MCP is configured, the exact
+// capability-probed executable at cfg.Command still matches its pinned SHA-256
+// digest right before launching an agent runtime (failing closed on disk swaps).
+func verifyMCPConfigBeforeLaunch(cfg MCPConfig) error {
+	if !cfg.hasAnyMCPField() {
+		return nil
+	}
+	if !cfg.Configured() {
+		return errors.New("controlhub-mcp configuration is incomplete or unverified")
+	}
+	actual, err := hashFileSHA256(cfg.Command)
+	if err != nil {
+		return errors.New("controlhub-mcp binary is no longer accessible")
+	}
+	expected := strings.ToLower(strings.TrimSpace(cfg.BinarySHA256))
+	if len(expected) != 64 || subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
+		return errors.New("controlhub-mcp binary integrity check failed")
+	}
+	return nil
+}
+
 // probeMCPBinaryCapabilities runs `<mcpBin> --print-capabilities` with a
-// bounded timeout and scrubbed environment, failing closed if an older binary
-// does not advertise supportsAllowedTools=true.
+// bounded timeout, explicit stdout pipe, process-group teardown on timeout, and
+// scrubbed environment, failing closed if an older binary does not advertise
+// supportsAllowedTools=true.
 func probeMCPBinaryCapabilities(binPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), mcpCapabilityProbeTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, binPath, "--print-capabilities")
-	cmd.Env = buildChildEnv(os.Environ(), MCPConfig{}, false, nil)
-
-	var stdout bytes.Buffer
-	cmd.Stdout = &limitedWriter{w: &stdout, remaining: 4 << 10}
-	cmd.Stderr = io.Discard
-
-	if err := cmd.Run(); err != nil {
+	env := buildChildEnv(os.Environ(), MCPConfig{}, false, nil)
+	stdout, err := runCapabilityProbe(ctx, binPath, env, 4<<10)
+	if err != nil {
 		return errors.New("controlhub-mcp binary failed capability probe (--print-capabilities)")
 	}
 	var caps struct {
 		SupportsAllowedTools bool `json:"supportsAllowedTools"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &caps); err != nil || !caps.SupportsAllowedTools {
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &caps); err != nil || !caps.SupportsAllowedTools {
 		return errors.New("controlhub-mcp binary does not advertise supportsAllowedTools capability")
 	}
 	return nil
 }
 
-type limitedWriter struct {
-	w         io.Writer
-	remaining int
-}
-
-func (l *limitedWriter) Write(p []byte) (int, error) {
-	orig := len(p)
-	if l.remaining <= 0 {
-		return orig, nil
+func siblingExecutableCandidates(goos, fallbackName string) []string {
+	if goos == "windows" && !strings.HasSuffix(strings.ToLower(fallbackName), ".exe") {
+		return []string{fallbackName + ".exe", fallbackName}
 	}
-	if len(p) > l.remaining {
-		p = p[:l.remaining]
-	}
-	n, err := l.w.Write(p)
-	l.remaining -= n
-	if err != nil {
-		return n, err
-	}
-	return orig, nil
+	return []string{fallbackName}
 }
 
 func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
@@ -441,9 +479,12 @@ func resolveExecutablePath(explicitPath, fallbackName string) (string, error) {
 		return filepath.Abs(found)
 	}
 	if exe, err := os.Executable(); err == nil {
-		sibling := filepath.Join(filepath.Dir(exe), fallbackName)
-		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() && (runtime.GOOS == "windows" || info.Mode()&0o111 != 0) {
-			return filepath.Abs(sibling)
+		dir := filepath.Dir(exe)
+		for _, name := range siblingExecutableCandidates(runtime.GOOS, fallbackName) {
+			sibling := filepath.Join(dir, name)
+			if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() && (runtime.GOOS == "windows" || info.Mode()&0o111 != 0) {
+				return filepath.Abs(sibling)
+			}
 		}
 	}
 	return "", fmt.Errorf("%s binary not found", fallbackName)

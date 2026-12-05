@@ -44,6 +44,8 @@ type Server struct {
 	mcpConfigured      bool
 	redactor           secretRedactor
 	keepaliveInterval  time.Duration
+	sseWriteDeadline   time.Duration
+	postReadDeadline   time.Duration
 	handler            http.Handler
 }
 
@@ -102,8 +104,10 @@ func NewServer(cfg Config) (*Server, error) {
 		auth:               auth,
 		sessions:           sessions,
 		mcpConfigured:      cfg.MCPConfig.Configured(),
-		redactor:           newSecretRedactor(cfg.MCPConfig.PersonalToken),
+		redactor:           newSecretRedactor(cfg.MCPConfig.PersonalToken, cfg.MCPConfig.URL),
 		keepaliveInterval:  keepalive,
+		sseWriteDeadline:   15 * time.Second,
+		postReadDeadline:   10 * time.Second,
 	}
 
 	mux := http.NewServeMux()
@@ -118,6 +122,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /v1/sessions/{sessionId}/approvals/{approvalId}", s.requireAuth(s.handleResolveApproval))
 	mux.HandleFunc("DELETE /v1/sessions/{sessionId}", s.requireAuth(s.handleDeleteSession))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		markCloseUnreadBody(w, r)
 		s.writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
 	})
 
@@ -235,6 +240,7 @@ func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authCtx, authSessionID, ok := s.auth.authenticateRequest(r.Header.Get("Authorization"))
 		if !ok {
+			markCloseUnreadBody(w, r)
 			s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing, expired, or invalid session token")
 			return
 		}
@@ -286,6 +292,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if s.auth.IsPairingLocked() {
+		markCloseUnreadBody(w, r)
 		s.writeError(w, http.StatusTooManyRequests, "rate_limited", ErrPairingRateLimited.Error())
 		return
 	}
@@ -440,12 +447,15 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 		afterSeq = parsed
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		s.writeError(w, http.StatusInternalServerError, "internal_error", "streaming unsupported")
 		return
 	}
 	rc := http.NewResponseController(w)
+	writeDeadline := s.sseWriteDeadline
+	if writeDeadline <= 0 {
+		writeDeadline = 15 * time.Second
+	}
 
 	replay, sub, closed, hub, err := s.sessions.SubscribeEvents(authSessionID, sessionID, afterSeq)
 	if err != nil {
@@ -457,10 +467,10 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 	}
 
 	writeWithDeadline := func(fn func() error) error {
-		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(writeDeadline))
 		err := fn()
 		if err == nil {
-			flusher.Flush()
+			err = rc.Flush()
 		}
 		// Always clear write deadline after flushing so idle TLS/HTTP2 streams
 		// never trip the previous write's deadline before the next keepalive.
@@ -471,15 +481,19 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
-	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	_ = rc.SetWriteDeadline(time.Now().Add(writeDeadline))
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	flushErr := rc.Flush()
 	_ = rc.SetWriteDeadline(time.Time{})
+	if flushErr != nil {
+		return
+	}
 
 	revoked := func() bool { return r.Context().Err() != nil }
+	evicted := func() bool { return sub != nil && sub.evicted.Load() }
 	lastSeq := afterSeq
 	for _, ev := range replay {
-		if revoked() || (!closed && hub.IsClosed()) {
+		if revoked() || evicted() {
 			return
 		}
 		if ev.Seq <= lastSeq {
@@ -489,6 +503,9 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 			return
 		}
 		lastSeq = ev.Seq
+		if ev.Type == EventSessionClosed {
+			return
+		}
 	}
 
 	if closed || sub == nil {
@@ -499,18 +516,19 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 	defer ticker.Stop()
 
 	for {
+		if evicted() || revoked() {
+			return
+		}
 		select {
 		case <-r.Context().Done():
 			return
+		case <-sub.stopCh:
+			return
 		case ev, open := <-sub.ch:
-			if !open || revoked() {
+			if !open || evicted() || revoked() {
 				return
 			}
 			hub.AckRead(sub, ev)
-			// Stop draining non-terminal backlog immediately once session is closed.
-			if hub.IsClosed() && ev.Type != EventTurnFailed && ev.Type != EventSessionClosed {
-				continue
-			}
 			if ev.Seq <= lastSeq {
 				continue
 			}
@@ -518,8 +536,11 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 				return
 			}
 			lastSeq = ev.Seq
+			if ev.Type == EventSessionClosed {
+				return
+			}
 		case <-ticker.C:
-			if revoked() || hub.IsClosed() {
+			if evicted() || revoked() {
 				return
 			}
 			if err := writeWithDeadline(func() error {
@@ -533,6 +554,19 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 }
 
 func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	if r.Body != nil && r.Body != http.NoBody {
+		limited := http.MaxBytesReader(w, r.Body, MaxPairBodyBytes)
+		if _, err := io.Copy(io.Discard, limited); err != nil {
+			markCloseUnreadBody(w, r)
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
+				return
+			}
+			s.writeError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
+			return
+		}
+	}
 	sessionID := r.PathValue("sessionId")
 	canceled, err := s.sessions.CancelTurn(r.Context(), authSessionID, sessionID)
 	if err != nil {
@@ -637,16 +671,19 @@ func (s *Server) writeError(w http.ResponseWriter, status int, code, msg string)
 
 func decodeStrictJSONObject(w http.ResponseWriter, r *http.Request, maxBytes int64, target any, allowedTopKeys ...string) (int, string, string) {
 	if r.Body == nil {
+		markCloseUnreadBody(w, r)
 		return http.StatusBadRequest, "bad_request", "request body is required"
 	}
 	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if err != nil || mediaType != "application/json" {
+		markCloseUnreadBody(w, r)
 		return http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"
 	}
 
 	limited := http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
+		markCloseUnreadBody(w, r)
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size"

@@ -88,6 +88,29 @@ func TestParseRPCMessageVersionsAndIDValidation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("rejects duplicate and case-folded top-level JSON-RPC envelope keys", func(t *testing.T) {
+		badEnvelopes := []string{
+			`{"jsonrpc":"2.0","method":"a","method":"b"}`,
+			`{"jsonrpc":"2.0","method":"a","Method":"b"}`,
+			`{"jsonrpc":"2.0","id":1,"ID":2,"result":{}}`,
+			`{"JSONRPC":"2.0","id":1,"result":{}}`,
+			`{"jsonrpc":"2.0","ID":1,"Method":"ping"}`,
+			`{"jsonrpc":"2.0","id":1,"Result":{}}`,
+			`{"jsonrpc":"2.0","id":1,"Error":{"code":-1,"message":"bad"}}`,
+			`{"jsonrpc":"2.0","method":"ping","Params":{}}`,
+			`{"jsonrpc":"2.0","id":1,"error":null}`,
+			`{"jsonrpc":"2.0","id":1,"result":{}} {"extra":true}`,
+		}
+		for _, frame := range badEnvelopes {
+			if _, err := parseRPCMessage([]byte(frame), true); err == nil {
+				t.Errorf("parseRPCMessage(%s, true) expected error, got nil", frame)
+			}
+			if _, err := parseRPCMessage([]byte(frame), false); err == nil {
+				t.Errorf("parseRPCMessage(%s, false) expected error, got nil", frame)
+			}
+		}
+	})
 }
 
 func TestCanonicalRPCID(t *testing.T) {
@@ -293,6 +316,7 @@ func TestBuildChildEnvIsolation(t *testing.T) {
 	// 2. When includeMCPEnv=true and Configured(), fresh values replace stale parent values.
 	injected := buildChildEnv(base, MCPConfig{
 		Command:               "/bin/controlhub-mcp",
+		BinarySHA256:          strings.Repeat("a", 64),
 		URL:                   "http://127.0.0.1:8080",
 		PersonalToken:         "chmp_new_secret",
 		AllowedTools:          []string{"list_targets", "describe_table"},

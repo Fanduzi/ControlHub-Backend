@@ -103,9 +103,13 @@ func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral b
 			_ = os.RemoveAll(tmpDir)
 			return "", false, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
 		}
-		if resolved, symErr := filepath.EvalSymlinks(tmpDir); symErr == nil {
-			tmpDir = filepath.Clean(resolved)
+		resolved, symErr := filepath.EvalSymlinks(tmpDir)
+		if symErr != nil {
+			_ = os.Chmod(tmpDir, 0o700)
+			_ = os.RemoveAll(tmpDir)
+			return "", false, fmt.Errorf("canonicalize ephemeral session workspace: %w", symErr)
 		}
+		tmpDir = filepath.Clean(resolved)
 		return tmpDir, true, nil
 	}
 	if r == nil {
@@ -133,4 +137,26 @@ func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral b
 		return "", false, fmt.Errorf("%w: workspace %q is no longer a directory", ErrBadRequest, workspaceID)
 	}
 	return entry.dir, false, nil
+}
+
+// verifyCanonicalWorkspaceDir verifies right before subprocess exec that dir is
+// already an absolute, cleaned, non-symlink existing directory whose
+// filepath.EvalSymlinks equals dir itself (blocking symlink-swap TOCTOU without
+// re-resolving and accepting a swapped target).
+func verifyCanonicalWorkspaceDir(dir string) error {
+	if dir == "" || strings.TrimSpace(dir) != dir {
+		return errors.New("workspace directory must not be empty")
+	}
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return errors.New("workspace directory must be an absolute canonical path")
+	}
+	linfo, err := os.Lstat(dir)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return errors.New("workspace directory must be an existing non-symlink directory")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || filepath.Clean(resolved) != dir {
+		return errors.New("workspace directory is not canonical")
+	}
+	return nil
 }

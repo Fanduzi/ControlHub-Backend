@@ -136,6 +136,7 @@ type BridgeEvent struct {
 // PersonalToken stays strictly inside process memory and is never serialized.
 type MCPConfig struct {
 	Command               string   `json:"-"`
+	BinarySHA256          string   `json:"-"`
 	Args                  []string `json:"-"`
 	URL                   string   `json:"-"`
 	PersonalToken         string   `json:"-"`
@@ -198,9 +199,16 @@ func effectiveMCPArgs(cfg MCPConfig) []string {
 	return args
 }
 
-// Configured reports whether MCPConfig carries a complete, usable MCP configuration.
+// Configured reports whether MCPConfig carries a complete, probed, and
+// SHA-256-pinned MCP configuration.
 func (c MCPConfig) Configured() bool {
-	return c.Command != "" && c.URL != "" && c.PersonalToken != ""
+	return c.Command != "" && c.BinarySHA256 != "" && c.URL != "" && c.PersonalToken != ""
+}
+
+// hasAnyMCPField reports whether any MCP launch parameter is partially populated
+// so adapters fail closed instead of silently dropping an unpinned MCP config.
+func (c MCPConfig) hasAnyMCPField() bool {
+	return c.Command != "" || c.BinarySHA256 != "" || c.URL != "" || c.PersonalToken != ""
 }
 
 // String implements fmt.Stringer without ever revealing PersonalToken.
@@ -220,6 +228,7 @@ type SessionStartRequest struct {
 
 // TurnStartRequest provides the validated turn inputs to a SessionHandle.
 type TurnStartRequest struct {
+	TurnID  string
 	Prompt  string
 	Context json.RawMessage
 }

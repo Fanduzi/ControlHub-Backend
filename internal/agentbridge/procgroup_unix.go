@@ -5,7 +5,10 @@ package agentbridge
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -88,4 +91,97 @@ func terminateAndReapChild(ctx context.Context, cmd *exec.Cmd, grace time.Durati
 		}
 	}
 	return cmd.Wait()
+}
+
+// runCapabilityProbe executes `<binPath> --print-capabilities` inside its own
+// Unix process group with an explicit stdout os.Pipe so an inherited descendant
+// holding stdout open can never block past ctx's deadline.
+func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBytes int) ([]byte, error) {
+	stdoutRead, stdoutWrite, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command(binPath, "--print-capabilities")
+	cmd.Env = env
+	cmd.Stdout = stdoutWrite
+	configureChildProcessGroup(cmd)
+
+	if err := cmd.Start(); err != nil {
+		_ = stdoutRead.Close()
+		_ = stdoutWrite.Close()
+		return nil, err
+	}
+	_ = stdoutWrite.Close()
+
+	type readRes struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan readRes, 1)
+	go func() {
+		data, rErr := io.ReadAll(io.LimitReader(stdoutRead, int64(maxBytes)))
+		_ = stdoutRead.Close()
+		readCh <- readRes{data: data, err: rErr}
+	}()
+
+	watchStop := make(chan struct{})
+	var stopOnce sync.Once
+	stopWatch := func() {
+		stopOnce.Do(func() { close(watchStop) })
+	}
+	type watchRes struct {
+		exited    bool
+		supported bool
+	}
+	watchCh := make(chan watchRes, 1)
+	go func() {
+		pid := 0
+		if cmd.Process != nil {
+			pid = cmd.Process.Pid
+		}
+		exited, supported := watchChildLeaderExit(pid, watchStop)
+		watchCh <- watchRes{exited: exited, supported: supported}
+	}()
+
+	var out readRes
+	gotRead := false
+	gotExit := false
+	for !gotRead || !gotExit {
+		select {
+		case res := <-readCh:
+			out = res
+			gotRead = true
+			readCh = nil
+		case wres := <-watchCh:
+			watchCh = nil
+			if !wres.supported || wres.exited {
+				gotExit = true
+			}
+		case <-ctx.Done():
+			stopWatch()
+			if watchCh != nil {
+				<-watchCh
+			}
+			_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
+			_ = stdoutRead.Close()
+			if readCh != nil {
+				<-readCh
+			}
+			return nil, ctx.Err()
+		}
+	}
+
+	stopWatch()
+	if watchCh != nil {
+		<-watchCh
+	}
+	waitErr := terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	if out.err != nil {
+		return nil, out.err
+	}
+	return out.data, nil
 }

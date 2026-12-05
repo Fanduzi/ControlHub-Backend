@@ -4,9 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
+
+func liveCanonicalTempDir(t *testing.T) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	return filepath.Clean(resolved)
+}
 
 // TestLiveCodexAppServerHandshakeSmoke verifies a real local `codex app-server --stdio`
 // handshake (initialize -> initialized -> thread/start -> Close) without issuing any LLM turn.
@@ -29,7 +39,7 @@ func TestLiveCodexAppServerHandshakeSmoke(t *testing.T) {
 
 	handle, err := rt.StartSession(ctx, SessionStartRequest{
 		SessionID:             "sess_live_codex_smoke",
-		WorkspaceDir:          t.TempDir(),
+		WorkspaceDir:          liveCanonicalTempDir(t),
 		Action:                ActionQueryAssist,
 		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
 		DeveloperInstructions: DeveloperInstructionsForAction(ActionQueryAssist, false),
@@ -65,7 +75,7 @@ func TestLiveOpenCodeACPHandshakeSmoke(t *testing.T) {
 
 	handle, err := rt.StartSession(ctx, SessionStartRequest{
 		SessionID:             "sess_live_acp_smoke",
-		WorkspaceDir:          t.TempDir(),
+		WorkspaceDir:          liveCanonicalTempDir(t),
 		Action:                ActionTopologyQA,
 		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"topology"}`),
 		DeveloperInstructions: DeveloperInstructionsForAction(ActionTopologyQA, false),

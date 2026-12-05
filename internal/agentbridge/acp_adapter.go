@@ -126,8 +126,14 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 	if callbacks == nil {
 		callbacks = CallbackFuncs{}
 	}
+	if err := verifyCanonicalWorkspaceDir(req.WorkspaceDir); err != nil {
+		return nil, errors.New("authorized workspace directory is invalid or inaccessible")
+	}
+	if err := verifyMCPConfigBeforeLaunch(req.MCPConfig); err != nil {
+		return nil, err
+	}
 
-	redactor := newSecretRedactor(req.MCPConfig.PersonalToken)
+	redactor := newSecretRedactor(req.MCPConfig.PersonalToken, req.MCPConfig.URL)
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	handle := &acpSessionHandle{
 		redactor:              redactor,
@@ -334,10 +340,14 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	turnNum := h.turnCount
 	acpSessID := h.acpSessionID
 
-	turnID, err := GenerateSessionID("turn_", 8)
-	if err != nil {
-		h.mu.Unlock()
-		return "", fmt.Errorf("mint acp turn id: %w", err)
+	turnID := strings.TrimSpace(req.TurnID)
+	if turnID == "" {
+		var idErr error
+		turnID, idErr = GenerateSessionID("turn_", 8)
+		if idErr != nil {
+			h.mu.Unlock()
+			return "", fmt.Errorf("mint acp turn id: %w", idErr)
+		}
 	}
 
 	var instr string
@@ -499,7 +509,7 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 		return nil
 	}
 	reqTurnID := strings.TrimSpace(turnID)
-	if h.activeTurnID == "" || (reqTurnID != "" && reqTurnID != h.activeTurnID) {
+	if reqTurnID == "" || h.activeTurnID == "" || reqTurnID != h.activeTurnID {
 		h.mu.Unlock()
 		return errNoActiveTurn
 	}
@@ -624,12 +634,6 @@ type acpTextContentBlock struct {
 	Text string `json:"text"`
 }
 
-type acpToolCallContentItem struct {
-	Type    string              `json:"type"`
-	Text    string              `json:"text"`
-	Content acpTextContentBlock `json:"content"`
-}
-
 // decodeACPTextContentBlock strictly decodes an ACP v1 TextContent block
 // ({ "type": "text", "text": "..." }) without recursive wrapper guessing.
 func decodeACPTextContentBlock(raw json.RawMessage) string {
@@ -647,37 +651,68 @@ func decodeACPTextContentBlock(raw json.RawMessage) string {
 	return block.Text
 }
 
-// decodeACPToolCallContent decodes ACP v1 ToolCallContent[] items
-// ({ "type": "content", "content": { "type": "text", "text": "..." } }).
+// decodeACPToolCallContent strictly decodes ACP v1 ToolCallContent[] arrays,
+// decoding each tagged union element independently ("content", "diff",
+// "terminal") so one malformed entry is skipped without discarding valid
+// siblings, while rejecting bare {text} or direct {type:"text"} entries.
 func decodeACPToolCallContent(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '[' {
 		return ""
 	}
-	if trimmed[0] == '{' {
-		return decodeACPTextContentBlock(trimmed)
-	}
-	if trimmed[0] != '[' {
-		return ""
-	}
-	var items []acpToolCallContentItem
-	if err := json.Unmarshal(trimmed, &items); err != nil {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
 		return ""
 	}
 	var parts []string
-	for _, item := range items {
-		switch item.Type {
-		case "content":
-			if item.Content.Type == "text" && item.Content.Text != "" {
-				parts = append(parts, item.Content.Text)
-			}
-		case "text":
-			if item.Text != "" {
-				parts = append(parts, item.Text)
-			}
+	for _, elem := range rawItems {
+		if text := decodeACPToolCallContentEntry(elem); text != "" {
+			parts = append(parts, text)
 		}
 	}
-	return strings.Join(parts, "")
+	return strings.Join(parts, "\n")
+}
+
+func decodeACPToolCallContentEntry(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var disc struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(trimmed, &disc); err != nil {
+		return ""
+	}
+	switch disc.Type {
+	case "content":
+		var item struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(trimmed, &item); err != nil {
+			return ""
+		}
+		return decodeACPTextContentBlock(item.Content)
+	case "diff":
+		var item struct {
+			Path    string  `json:"path"`
+			NewText *string `json:"newText"`
+		}
+		if err := json.Unmarshal(trimmed, &item); err != nil || strings.TrimSpace(item.Path) == "" || item.NewText == nil {
+			return ""
+		}
+		return "diff: " + strings.TrimSpace(item.Path)
+	case "terminal":
+		var item struct {
+			TerminalID string `json:"terminalId"`
+		}
+		if err := json.Unmarshal(trimmed, &item); err != nil || strings.TrimSpace(item.TerminalID) == "" {
+			return ""
+		}
+		return "terminal: " + strings.TrimSpace(item.TerminalID)
+	default:
+		return ""
+	}
 }
 
 func (h *acpSessionHandle) handleNotification(method string, params json.RawMessage) {
@@ -921,26 +956,31 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	}
 	detail := h.redactor.scrubString(strings.TrimSpace(req.ToolCall.Kind))
 
-	// Validate every offered option BEFORE publishing approval.requested.
-	// Require non-empty raw optionId and a recognized ACP v1 permission kind;
-	// if zero valid selectable options remain, fail closed immediately.
+	// Require a non-empty toolCall.toolCallId and strictly validate EVERY
+	// offered option BEFORE publishing approval.requested. Any blank name,
+	// blank optionId, invalid kind, or duplicate raw optionId fails closed.
+	// Preserve exact raw optionId verbatim (never TrimSpace) when replying.
+	if strings.TrimSpace(req.ToolCall.ToolCallID) == "" || len(req.Options) == 0 {
+		return acpCancelledPermissionOutcome(), nil
+	}
 	options := make([]ApprovalOption, 0, len(req.Options))
 	rawByPublic := make(map[string]string, len(req.Options))
+	seenRawIDs := make(map[string]struct{}, len(req.Options))
 	for _, opt := range req.Options {
-		rawOptID := strings.TrimSpace(opt.OptionID)
-		if rawOptID == "" || !isValidACPPermissionKind(opt.Kind) {
-			continue
+		if strings.TrimSpace(opt.OptionID) == "" || strings.TrimSpace(opt.Name) == "" || !isValidACPPermissionKind(opt.Kind) {
+			return acpCancelledPermissionOutcome(), nil
 		}
+		if _, dup := seenRawIDs[opt.OptionID]; dup {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		seenRawIDs[opt.OptionID] = struct{}{}
 		publicID := fmt.Sprintf("opt-%d", len(options)+1)
 		options = append(options, ApprovalOption{
 			OptionID: publicID,
 			Name:     h.redactor.scrubString(opt.Name),
 			Kind:     opt.Kind,
 		})
-		rawByPublic[publicID] = rawOptID
-	}
-	if len(options) == 0 {
-		return acpCancelledPermissionOutcome(), nil
+		rawByPublic[publicID] = opt.OptionID
 	}
 
 	apprCtx, cleanup, ok := h.registerApprovalCancel(ctx, snap.turnID, snap.turnGen)

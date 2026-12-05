@@ -18,6 +18,34 @@ import (
 	"time"
 )
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	return filepath.Clean(resolved)
+}
+
+func pinnedTestMCPConfig(t *testing.T, rawURL, token string, args ...string) MCPConfig {
+	t.Helper()
+	binPath := filepath.Join(t.TempDir(), "controlhub-mcp")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho '{\"supportsAllowedTools\":true}'\n"), 0o755); err != nil {
+		t.Fatalf("write fake controlhub-mcp: %v", err)
+	}
+	digest, err := hashFileSHA256(binPath)
+	if err != nil {
+		t.Fatalf("hashFileSHA256: %v", err)
+	}
+	return MCPConfig{
+		Command:       binPath,
+		BinarySHA256:  digest,
+		Args:          append([]string(nil), args...),
+		URL:           rawURL,
+		PersonalToken: token,
+	}
+}
+
 type fakeRuntime struct {
 	id          string
 	displayName string
@@ -93,6 +121,7 @@ type fakeSessionHandle struct {
 
 	onStartTurn  func(ctx context.Context, req TurnStartRequest, cb SessionCallbacks) (string, error)
 	onCancelTurn func(ctx context.Context, turnID string, cb SessionCallbacks) error
+	onClose      func(ctx context.Context) error
 
 	mu            sync.Mutex
 	closed        bool
@@ -104,10 +133,13 @@ func (h *fakeSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest)
 	if h.onStartTurn != nil {
 		return h.onStartTurn(ctx, req, h.cb)
 	}
-	h.mu.Lock()
-	h.turnSeq++
-	turnID := fmt.Sprintf("turn_default_%d", h.turnSeq)
-	h.mu.Unlock()
+	turnID := strings.TrimSpace(req.TurnID)
+	if turnID == "" {
+		h.mu.Lock()
+		h.turnSeq++
+		turnID = fmt.Sprintf("turn_default_%d", h.turnSeq)
+		h.mu.Unlock()
+	}
 	h.cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"` + turnID + `"}`)})
 	h.cb.Emit(BridgeEvent{Type: EventMessageDelta, TurnID: turnID, Payload: json.RawMessage(`{"delta":"ok"}`)})
 	h.cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"` + turnID + `","stopReason":"end_turn"}`)})
@@ -124,7 +156,15 @@ func (h *fakeSessionHandle) CancelTurn(ctx context.Context, turnID string) error
 	return nil
 }
 
-func (h *fakeSessionHandle) Close(_ context.Context) error {
+func (h *fakeSessionHandle) Close(ctx context.Context) error {
+	if h.onClose != nil {
+		if err := h.onClose(ctx); err != nil {
+			h.mu.Lock()
+			h.closed = true
+			h.mu.Unlock()
+			return err
+		}
+	}
 	h.mu.Lock()
 	h.closed = true
 	h.mu.Unlock()
@@ -455,11 +495,11 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 				turnRelease = rel
 				turnBlockMu.Unlock()
 
-				turnID := "turn_blocking"
+				turnID := turnReq.TurnID
 				cb.Emit(BridgeEvent{
 					Type:    EventTurnStarted,
 					TurnID:  turnID,
-					Payload: json.RawMessage(`{"turnId":"turn_blocking"}`),
+					Payload: json.RawMessage(`{"turnId":"` + turnID + `"}`),
 				})
 				go func() {
 					// Emit delta containing personalToken to prove redaction.
@@ -472,15 +512,16 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 					cb.Emit(BridgeEvent{
 						Type:    EventTurnCompleted,
 						TurnID:  turnID,
-						Payload: json.RawMessage(`{"turnId":"turn_blocking","stopReason":"end_turn"}`),
+						Payload: json.RawMessage(`{"turnId":"` + turnID + `","stopReason":"end_turn"}`),
 					})
 				}()
-				return turnID, nil
+				return "turn_blocking", nil
 
 			case "approval-turn":
+				turnID := turnReq.TurnID
 				h.mu.Lock()
 				h.turnSeq++
-				turnID := fmt.Sprintf("turn_approval_%d", h.turnSeq)
+				rtTurnID := fmt.Sprintf("turn_approval_%d", h.turnSeq)
 				h.mu.Unlock()
 				resCh := make(chan struct {
 					dec ApprovalDecision
@@ -517,10 +558,10 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 						Payload: json.RawMessage(`{"turnId":"` + turnID + `","stopReason":"end_turn"}`),
 					})
 				}()
-				return turnID, nil
+				return rtTurnID, nil
 
 			case "cancel-turn":
-				turnID := "turn_cancel"
+				turnID := turnReq.TurnID
 				resCh := make(chan struct {
 					dec ApprovalDecision
 					err error
@@ -532,7 +573,7 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 				cb.Emit(BridgeEvent{
 					Type:    EventTurnStarted,
 					TurnID:  turnID,
-					Payload: json.RawMessage(`{"turnId":"turn_cancel"}`),
+					Payload: json.RawMessage(`{"turnId":"` + turnID + `"}`),
 				})
 				go func() {
 					dec, reqErr := cb.RequestApproval(context.Background(), ApprovalRequest{
@@ -548,19 +589,19 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 					cb.Emit(BridgeEvent{
 						Type:    EventTurnCompleted,
 						TurnID:  turnID,
-						Payload: json.RawMessage(`{"turnId":"turn_cancel","stopReason":"cancelled"}`),
+						Payload: json.RawMessage(`{"turnId":"` + turnID + `","stopReason":"cancelled"}`),
 					})
 				}()
-				return turnID, nil
+				return "turn_cancel", nil
 
 			case "leak-error":
 				return "", errors.New("upstream failed with " + personalToken)
 
 			default:
-				turnID := "turn_quick"
-				cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_quick"}`)})
-				cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"turn_quick","stopReason":"end_turn"}`)})
-				return turnID, nil
+				turnID := turnReq.TurnID
+				cb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"` + turnID + `"}`)})
+				cb.Emit(BridgeEvent{Type: EventTurnCompleted, TurnID: turnID, Payload: json.RawMessage(`{"turnId":"` + turnID + `","stopReason":"end_turn"}`)})
+				return "turn_quick", nil
 			}
 		}
 		return h, nil
@@ -577,7 +618,7 @@ func TestBridgeFullLifecycleStreamingApprovalsAndRevoke(t *testing.T) {
 		AllowedOrigins:     []string{"http://localhost:3000"},
 		Workspaces:         []string{repoDir},
 		Runtimes:           []Runtime{rt, unavailRT},
-		MCPConfig:          MCPConfig{Command: "/usr/local/bin/controlhub-mcp", URL: "https://controlhub.example", PersonalToken: personalToken},
+		MCPConfig:          pinnedTestMCPConfig(t, "https://controlhub.example", personalToken),
 		MaxSessionsPerAuth: 2,
 		KeepaliveInterval:  40 * time.Millisecond,
 		ApprovalTimeout:    5 * time.Second,

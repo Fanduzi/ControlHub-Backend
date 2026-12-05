@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -15,7 +16,23 @@ const (
 
 type eventSubscription struct {
 	ch          chan BridgeEvent
+	chOnce      sync.Once
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	evicted     atomic.Bool
 	queuedBytes int
+}
+
+func (s *eventSubscription) closeCh() {
+	s.chOnce.Do(func() {
+		close(s.ch)
+	})
+}
+
+func (s *eventSubscription) closeStop() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
 }
 
 // EventHub maintains a per-session monotonically sequenced bounded ring buffer
@@ -71,18 +88,24 @@ func (h *EventHub) Publish(ev BridgeEvent) (BridgeEvent, bool) {
 	h.storeLocked(ev)
 
 	for sub := range h.subs {
+		if sub.evicted.Load() {
+			continue
+		}
 		if sub.queuedBytes+evSize > h.maxBytes {
-			delete(h.subs, sub)
-			close(sub.ch)
+			// Slow consumer exceeded byte budget: signal immediate eviction without
+			// freeing its subscriber slot until the SSE handler's Unsubscribe runs.
+			sub.evicted.Store(true)
+			sub.closeStop()
 			continue
 		}
 		select {
 		case sub.ch <- ev:
 			sub.queuedBytes += evSize
 		default:
-			// Slow consumer: disconnect it so the client can reconnect with afterSeq.
-			delete(h.subs, sub)
-			close(sub.ch)
+			// Slow consumer filled channel capacity: evict immediately without
+			// freeing the slot until the SSE handler exits and calls Unsubscribe.
+			sub.evicted.Store(true)
+			sub.closeStop()
 		}
 	}
 	return ev, true
@@ -164,7 +187,8 @@ func (h *EventHub) Subscribe(afterSeq uint64) (replay []BridgeEvent, sub *eventS
 		subBuf = defaultSSESubscriberBatch
 	}
 	sub = &eventSubscription{
-		ch: make(chan BridgeEvent, subBuf),
+		ch:     make(chan BridgeEvent, subBuf),
+		stopCh: make(chan struct{}),
 	}
 	h.subs[sub] = struct{}{}
 	return replay, sub, false, nil
@@ -177,21 +201,22 @@ func (h *EventHub) SubscriberCount() int {
 	return len(h.subs)
 }
 
-// Unsubscribe detaches a live subscriber and closes its channel.
+// Unsubscribe detaches a live subscriber, freeing its subscriber slot and
+// closing its channels.
 func (h *EventHub) Unsubscribe(sub *eventSubscription) {
 	if sub == nil {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if _, ok := h.subs[sub]; ok {
-		delete(h.subs, sub)
-		close(sub.ch)
-	}
+	delete(h.subs, sub)
+	sub.closeStop()
+	sub.closeCh()
+	h.mu.Unlock()
 }
 
-// Close marks the hub closed and closes all live subscriber channels after any
-// already-buffered events (such as session.closed) have been enqueued.
+// Close marks the hub closed and closes all live subscriber event channels
+// after any already-buffered events (such as session.closed) have been enqueued
+// so handlers drain cleanly through the terminal session.closed event.
 func (h *EventHub) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -201,13 +226,12 @@ func (h *EventHub) Close() {
 	h.closed = true
 	close(h.closedCh)
 	for sub := range h.subs {
-		delete(h.subs, sub)
-		close(sub.ch)
+		sub.closeCh()
 	}
 }
 
-// streamRedactor redacts the configured secret across delta chunk boundaries by
-// withholding a trailing window of len(secret)-1 bytes until the next chunk.
+// streamRedactor redacts all configured secrets across delta chunk boundaries
+// by withholding a trailing window of maxSecretLen-1 bytes until the next chunk.
 type streamRedactor struct {
 	redactor secretRedactor
 	keep     int
@@ -215,12 +239,9 @@ type streamRedactor struct {
 }
 
 func newStreamRedactor(redactor secretRedactor) *streamRedactor {
-	keep := len(redactor.raw) - 1
+	keep := redactor.maxLen - 1
 	if keep < 0 {
 		keep = 0
-	}
-	if escaped := len(redactor.jsonEscRaw) - 1; escaped > keep {
-		keep = escaped
 	}
 	return &streamRedactor{
 		redactor: redactor,

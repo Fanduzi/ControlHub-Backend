@@ -17,6 +17,16 @@ import (
 	"github.com/fan/controlhub/internal/agentbridge"
 )
 
+func TestMain(m *testing.M) {
+	// Act as an instant, zero-shell-overhead controlhub-mcp capability probe
+	// fixture when invoked with --print-capabilities by tests in this package.
+	if len(os.Args) == 2 && os.Args[1] == "--print-capabilities" {
+		_, _ = os.Stdout.WriteString(`{"supportsAllowedTools":true}` + "\n")
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -103,9 +113,9 @@ func TestRunEndToEndBannerNoSecretLeakAndGracefulShutdown(t *testing.T) {
 	if err := os.Mkdir(wsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fakeMCP := filepath.Join(tmp, "controlhub-mcp")
-	if err := os.WriteFile(fakeMCP, []byte("#!/bin/sh\nif [ \"$1\" = \"--print-capabilities\" ]; then echo '{\"supportsAllowedTools\":true}'; exit 0; fi\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
+	fakeMCP, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
 
 	const secretToken = "chmp_cli_banner_secret_never_print_12345"

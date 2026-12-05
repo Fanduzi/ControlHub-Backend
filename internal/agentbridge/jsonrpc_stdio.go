@@ -130,6 +130,7 @@ type stdioRPCClient struct {
 	writerDone    chan struct{}
 	readDone      chan struct{}
 	stderrDone    chan struct{}
+	watchDone     chan struct{}
 	done          chan struct{} // closed once teardown finishes reaping and draining
 	teardownOnce  sync.Once
 	writerWG      sync.WaitGroup
@@ -212,6 +213,7 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		writerDone:       make(chan struct{}),
 		readDone:         make(chan struct{}),
 		stderrDone:       make(chan struct{}),
+		watchDone:        make(chan struct{}),
 		done:             make(chan struct{}),
 	}
 
@@ -225,6 +227,19 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		defer close(c.readDone)
 		defer func() { _ = stdoutRead.Close() }()
 		c.readLoop(stdoutRead)
+	}()
+
+	go func() {
+		defer close(c.watchDone)
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return
+		}
+		if exited, supported := watchChildLeaderExit(cmd.Process.Pid, c.closingCh); supported && exited {
+			// Leader exited unexpectedly (even if an idle descendant still holds
+			// stdout/stderr open). Fail transport and tear down the full PGID.
+			c.failTransport(errTransportClosed)
+			go c.teardown(context.Background(), false, errTransportClosed)
+		}
 	}()
 
 	c.writerWG.Add(1)
@@ -252,6 +267,8 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		c.clientCancel()
 		// Close stdin first to unblock any writer goroutine waiting on a full pipe.
 		_ = c.stdin.Close()
+		// Stop and join the non-reaping leader watcher before reaping via cmd.Wait.
+		<-c.watchDone
 
 		waitErr := terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
 
@@ -736,34 +753,115 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 	}
 }
 
-// parseRPCMessage parses a single NDJSON JSON-RPC message. When allowOmitted is
-// true (Codex app-server), a key-absent "jsonrpc" member is accepted while
-// explicit "jsonrpc": null or "jsonrpc": "" are still rejected; ACP frames must
-// carry exactly "2.0". Any present "id" member must be a non-null string or
-// number (rejecting id: null requests/responses).
+// parseRPCMessage parses a single NDJSON JSON-RPC message strictly, rejecting
+// duplicate or case-folded top-level envelope keys (e.g. "Method", "ID",
+// "JSONRPC"). When allowOmitted is true (Codex app-server), a key-absent
+// "jsonrpc" member is accepted while explicit "jsonrpc": null or "" are still
+// rejected; ACP frames must carry exactly "2.0". Any present "id" member must
+// be a non-null string or number.
 func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, errors.New("json-rpc frame must be a JSON object")
 	}
-	var msg rpcWireMessage
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
-		return nil, err
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid json-rpc frame")
 	}
-	rawVer := bytes.TrimSpace(msg.JSONRPC)
-	if len(rawVer) == 0 {
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("json-rpc frame must be a JSON object")
+	}
+
+	var msg rpcWireMessage
+	seenKeys := make(map[string]struct{}, 6)
+	hasJSONRPC := false
+	hasIDField := false
+	envelopeKeys := []string{"jsonrpc", "id", "method", "params", "result", "error"}
+
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid json-rpc key")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("json-rpc key must be a string")
+		}
+		folded := canonicalFoldKey(key)
+		if _, dup := seenKeys[folded]; dup {
+			return nil, fmt.Errorf("duplicate json-rpc key %q", key)
+		}
+		seenKeys[folded] = struct{}{}
+
+		for _, exact := range envelopeKeys {
+			if strings.EqualFold(key, exact) && key != exact {
+				return nil, fmt.Errorf("json-rpc key %q must use exact case %q", key, exact)
+			}
+		}
+
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, errors.New("invalid json-rpc field value")
+		}
+
+		switch key {
+		case "jsonrpc":
+			hasJSONRPC = true
+			msg.JSONRPC = append(json.RawMessage(nil), val...)
+		case "id":
+			hasIDField = true
+			msg.ID = append(json.RawMessage(nil), val...)
+		case "method":
+			var m string
+			if err := json.Unmarshal(val, &m); err != nil || m == "" {
+				return nil, errors.New("json-rpc method must be a non-empty string")
+			}
+			msg.Method = m
+		case "params":
+			msg.Params = append(json.RawMessage(nil), val...)
+		case "result":
+			msg.Result = append(json.RawMessage(nil), val...)
+		case "error":
+			trimmedErr := bytes.TrimSpace(val)
+			if len(trimmedErr) == 0 || trimmedErr[0] != '{' {
+				return nil, errors.New("json-rpc error must be a JSON object")
+			}
+			var rpcErr rpcError
+			if err := json.Unmarshal(trimmedErr, &rpcErr); err != nil {
+				return nil, errors.New("invalid json-rpc error object")
+			}
+			msg.Error = &rpcErr
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("malformed json-rpc object")
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, errors.New("malformed json-rpc object")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("unexpected trailing data in json-rpc frame")
+	}
+
+	if hasIDField {
+		if _, err := canonicalRPCID(msg.ID); err != nil {
+			return nil, err
+		}
+	}
+	if !hasJSONRPC {
 		if !allowOmitted {
 			return &msg, fmt.Errorf("%w: missing", errInvalidJSONRPCVersion)
 		}
 	} else {
+		rawVer := bytes.TrimSpace(msg.JSONRPC)
 		var ver string
 		if err := json.Unmarshal(rawVer, &ver); err != nil || ver != "2.0" {
 			return &msg, fmt.Errorf("%w: %s", errInvalidJSONRPCVersion, string(rawVer))
-		}
-	}
-	if len(bytes.TrimSpace(msg.ID)) > 0 {
-		if _, err := canonicalRPCID(msg.ID); err != nil {
-			return nil, err
 		}
 	}
 	return &msg, nil
@@ -859,7 +957,7 @@ func (b *redactedTailBuffer) Write(p []byte) (int, error) {
 	b.buf = append(b.buf, cleaned...)
 	// Re-scrub the combined buffer so secrets split across adjacent writes are
 	// redacted immediately before storage/truncation.
-	if b.redactor.raw != "" {
+	if !b.redactor.empty() {
 		b.buf = []byte(b.redactor.scrubString(string(b.buf)))
 	}
 	if len(b.buf) > b.maxBytes {

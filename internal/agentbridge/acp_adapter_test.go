@@ -62,7 +62,7 @@ func TestACPAdapterAvailabilityAndDisplayName(t *testing.T) {
 }
 
 func TestACPAdapterRejectsUnsupportedProtocolVersion(t *testing.T) {
-	wsDir := t.TempDir()
+	wsDir := canonicalTempDir(t)
 	rt := NewACPRuntime(ACPRuntimeConfig{
 		Command:          os.Args[0],
 		Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
@@ -82,7 +82,7 @@ func TestACPAdapterRejectsUnsupportedProtocolVersion(t *testing.T) {
 
 func TestACPAdapterFullProtocolStreamingPermissionsAndCancel(t *testing.T) {
 	const token = "chmp_acp_secret_only_in_session_new_888"
-	wsDir := t.TempDir()
+	wsDir := canonicalTempDir(t)
 
 	// Ensure parent env secret does NOT leak into ACP child's general env.
 	t.Setenv("CONTROLHUB_PERSONAL_TOKEN", "chmp_parent_env_must_be_stripped")
@@ -119,11 +119,7 @@ func TestACPAdapterFullProtocolStreamingPermissionsAndCancel(t *testing.T) {
 		Action:                ActionInvestigationDraft,
 		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"service_investigation"}`),
 		DeveloperInstructions: "Correlate telemetry and code safely.",
-		MCPConfig: MCPConfig{
-			Command:       "/usr/local/bin/controlhub-mcp",
-			URL:           "https://controlhub.internal",
-			PersonalToken: token,
-		},
+		MCPConfig:             pinnedTestMCPConfig(t, "https://controlhub.internal", token),
 	}, cb)
 	if err != nil {
 		t.Fatalf("StartSession: %v", err)
@@ -311,6 +307,10 @@ doneStream:
 		t.Fatal("timed out waiting for pending permission before CancelTurn")
 	}
 
+	// Empty turnID wildcard MUST be rejected with errNoActiveTurn.
+	if err := handle.CancelTurn(context.Background(), ""); !errors.Is(err, errNoActiveTurn) {
+		t.Fatalf("CancelTurn(\"\") = %v, want errNoActiveTurn", err)
+	}
 	if err := handle.CancelTurn(context.Background(), cancelTurnID); err != nil {
 		t.Fatalf("CancelTurn: %v", err)
 	}
@@ -374,11 +374,7 @@ func TestACPAdapterEndToEndHTTPAndSSE(t *testing.T) {
 		Runtimes:          []Runtime{acpRT},
 		PairingCode:       pairingCode,
 		KeepaliveInterval: 30 * time.Second,
-		MCPConfig: MCPConfig{
-			Command:       "/usr/local/bin/controlhub-mcp",
-			URL:           "https://controlhub.internal",
-			PersonalToken: tokenSecret,
-		},
+		MCPConfig:         pinnedTestMCPConfig(t, "https://controlhub.internal", tokenSecret),
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -930,30 +926,70 @@ func runACPHelperMain() int {
 					}
 
 					// Invalid permission options (empty optionId / unknown kind) MUST auto-cancel WITHOUT prompting UI!
-					badOptsCh := registerAgentReq("s:p_bad_opts")
-					sendJSON(map[string]any{
-						"jsonrpc": "2.0",
-						"id":      "p_bad_opts",
-						"method":  "session/request_permission",
-						"params": map[string]any{
-							"sessionId": sessionID,
-							"toolCall":  map[string]any{"toolCallId": "badopts", "title": "Invalid options", "kind": "execute"},
-							"options": []map[string]any{
-								{"optionId": "", "name": "Empty ID", "kind": "allow_once"},
-								{"optionId": "weird", "name": "Unknown kind", "kind": "allow_root"},
+					for _, badReq := range []struct {
+						id     string
+						params map[string]any
+					}{
+						{
+							id: "p_bad_opts",
+							params: map[string]any{
+								"sessionId": sessionID,
+								"toolCall":  map[string]any{"toolCallId": "badopts", "title": "Invalid options", "kind": "execute"},
+								"options": []map[string]any{
+									{"optionId": "", "name": "Empty ID", "kind": "allow_once"},
+									{"optionId": "weird", "name": "Unknown kind", "kind": "allow_root"},
+								},
 							},
 						},
-					})
-					badOptsResp := <-badOptsCh
-					var badOptsParsed struct {
-						Outcome struct {
-							Outcome string `json:"outcome"`
-						} `json:"outcome"`
-					}
-					_ = json.Unmarshal(badOptsResp.Result, &badOptsParsed)
-					if badOptsParsed.Outcome.Outcome != "cancelled" {
-						sendJSON(map[string]any{"jsonrpc": "2.0", "id": reqID, "error": map[string]any{"code": -32000, "message": "invalid permission options were not auto-cancelled"}})
-						return
+						{
+							id: "p_empty_tcid",
+							params: map[string]any{
+								"sessionId": sessionID,
+								"toolCall":  map[string]any{"toolCallId": "", "title": "Missing toolCallId", "kind": "execute"},
+								"options":   opts,
+							},
+						},
+						{
+							id: "p_blank_name",
+							params: map[string]any{
+								"sessionId": sessionID,
+								"toolCall":  map[string]any{"toolCallId": "tc_blank_name", "title": "Blank name", "kind": "execute"},
+								"options": []map[string]any{
+									{"optionId": "ok1", "name": "Allow once", "kind": "allow_once"},
+									{"optionId": "ok2", "name": "   ", "kind": "reject_once"},
+								},
+							},
+						},
+						{
+							id: "p_dup_raw_id",
+							params: map[string]any{
+								"sessionId": sessionID,
+								"toolCall":  map[string]any{"toolCallId": "tc_dup_id", "title": "Duplicate optionId", "kind": "execute"},
+								"options": []map[string]any{
+									{"optionId": "dup_id", "name": "Allow once", "kind": "allow_once"},
+									{"optionId": "dup_id", "name": "Reject once", "kind": "reject_once"},
+								},
+							},
+						},
+					} {
+						badCh := registerAgentReq("s:" + badReq.id)
+						sendJSON(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      badReq.id,
+							"method":  "session/request_permission",
+							"params":  badReq.params,
+						})
+						badResp := <-badCh
+						var badParsed struct {
+							Outcome struct {
+								Outcome string `json:"outcome"`
+							} `json:"outcome"`
+						}
+						_ = json.Unmarshal(badResp.Result, &badParsed)
+						if badParsed.Outcome.Outcome != "cancelled" {
+							sendJSON(map[string]any{"jsonrpc": "2.0", "id": reqID, "error": map[string]any{"code": -32000, "message": badReq.id + " was not auto-cancelled"}})
+							return
+						}
 					}
 
 					// Unknown agent request (fs/read_text_file) must return -32601!
@@ -1118,5 +1154,119 @@ func runACPHelperMain() int {
 		if err != nil {
 			return 0
 		}
+	}
+}
+
+func TestACPAdapterRejectsSymlinkWorkspaceAndTamperedMCP(t *testing.T) {
+	realDir := canonicalTempDir(t)
+	linkPath := filepath.Join(canonicalTempDir(t), "acp-ws-link")
+	if err := os.Symlink(realDir, linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	rt := NewACPRuntime(ACPRuntimeConfig{
+		Command:          os.Args[0],
+		Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+		ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+		AllowUnsandboxed: true,
+	})
+	if h, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:    "sess_acp_symlink",
+		WorkspaceDir: linkPath,
+		Action:       ActionTopologyQA,
+		Context:      json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"topology"}`),
+	}, CallbackFuncs{}); err == nil {
+		_ = h.Close(context.Background())
+		t.Fatal("expected ACP StartSession to reject symlinked WorkspaceDir")
+	}
+
+	// Tampering with the pinned MCP executable on disk after startup MUST fail closed.
+	mcpCfg := pinnedTestMCPConfig(t, "https://controlhub.internal", "chmp_acp_pin_test")
+	if err := os.WriteFile(mcpCfg.Command, []byte("#!/bin/sh\necho tampered\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:    "sess_acp_tampered_mcp",
+		WorkspaceDir: realDir,
+		Action:       ActionTopologyQA,
+		Context:      json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"topology"}`),
+		MCPConfig:    mcpCfg,
+	}, CallbackFuncs{}); err == nil {
+		_ = h.Close(context.Background())
+		t.Fatal("expected ACP StartSession to fail closed when controlhub-mcp binary SHA-256 changed on disk")
+	}
+}
+
+func TestACPStrictToolCallContentAndVerbatimRawOptionID(t *testing.T) {
+	// 1. Strict ACP v1 ToolCallContent[] tagged union decoding.
+	if got := decodeACPToolCallContent(json.RawMessage(`{"text":"bare"}`)); got != "" {
+		t.Fatalf("expected bare {text} object rejected, got %q", got)
+	}
+	if got := decodeACPToolCallContent(json.RawMessage(`{"type":"text","text":"bare-typed"}`)); got != "" {
+		t.Fatalf("expected non-array {type:text} object rejected, got %q", got)
+	}
+	if got := decodeACPToolCallContent(json.RawMessage(`[{"type":"text","text":"direct-text-invalid"}]`)); got != "" {
+		t.Fatalf("expected direct {type:text} ToolCallContent entry rejected, got %q", got)
+	}
+	// Mixed array: malformed siblings (number, null, direct text, empty diff path)
+	// must be skipped independently WITHOUT discarding valid content/diff/terminal siblings!
+	mixed := json.RawMessage(`[
+		123,
+		null,
+		{"type":"text","text":"REJECT_DIRECT_TEXT"},
+		{"type":"diff","path":"","newText":"missing path"},
+		{"type":"content","content":{"type":"text","text":"Valid nested text"}},
+		{"type":"diff","path":"internal/a.go","newText":"package a"},
+		{"type":"terminal","terminalId":"term-7"}
+	]`)
+	gotMixed := decodeACPToolCallContent(mixed)
+	if strings.Contains(gotMixed, "REJECT_DIRECT_TEXT") ||
+		!strings.Contains(gotMixed, "Valid nested text") ||
+		!strings.Contains(gotMixed, "diff: internal/a.go") ||
+		!strings.Contains(gotMixed, "terminal: term-7") {
+		t.Fatalf("unexpected mixed ToolCallContent decode: %q", gotMixed)
+	}
+
+	// 2. Verbatim whitespace-padded raw optionId preservation (no TrimSpace!).
+	const paddedRawID = "  raw_opt_with_spaces  "
+	h := &acpSessionHandle{
+		redactor:        newSecretRedactor(),
+		sessionID:       "sess_raw_opt",
+		acpSessionID:    "acp_s1",
+		activeTurnID:    "turn_raw_1",
+		turnGen:         1,
+		approvalCancels: make(map[uint64]context.CancelFunc),
+		callbacks: CallbackFuncs{
+			RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+				if len(req.Options) != 1 || req.Options[0].OptionID != "opt-1" {
+					t.Fatalf("unexpected public options: %+v", req.Options)
+				}
+				return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+			},
+		},
+	}
+	reqCtx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+		turnID:  "turn_raw_1",
+		turnGen: 1,
+		active:  true,
+	})
+	params, _ := json.Marshal(map[string]any{
+		"sessionId": "acp_s1",
+		"toolCall":  map[string]any{"toolCallId": "tc_raw", "title": "Run tool", "kind": "execute"},
+		"options": []map[string]any{
+			{"optionId": paddedRawID, "name": "Allow once", "kind": "allow_once"},
+		},
+	})
+	res, rpcErr := h.handleServerRequest(reqCtx, "session/request_permission", params)
+	if rpcErr != nil {
+		t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+	}
+	resMap, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type: %T", res)
+	}
+	outcomeMap := resMap["outcome"].(map[string]any)
+	if outcomeMap["outcome"] != "selected" || outcomeMap["optionId"] != paddedRawID {
+		t.Fatalf("expected verbatim padded raw optionId %q, got %#v", paddedRawID, outcomeMap)
 	}
 }
