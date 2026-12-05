@@ -2714,3 +2714,284 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 		rpc.reqWG.Wait()
 	})
 }
+
+func TestACPRound13Hardening(t *testing.T) {
+	// 1. Timed-out permission reply enqueue on saturated outCh MUST fail closed
+	//    and retire the ACP transport/session so the child can never stall waiting
+	//    on a dropped permission reply.
+	t.Run("approval_reply_enqueue_timeout_retires_transport_fail_closed", func(t *testing.T) {
+		origTimeout := approvalReplyEnqueueTimeout
+		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		retiredCh := make(chan struct {
+			turnID string
+			reason string
+		}, 1)
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_reply_fail",
+			acpSessionID:    "acp_reply_fail_1",
+			activeTurnID:    "turn_reply_fail_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+		h.OnTurnTransportRetire(func(publicTurnID, reason string) {
+			retiredCh <- struct {
+				turnID string
+				reason string
+			}{turnID: publicTurnID, reason: reason}
+		})
+		rpc := &stdioRPCClient{
+			outCh:            make(chan []byte, 1),
+			closingCh:        make(chan struct{}),
+			writerDone:       make(chan struct{}),
+			done:             make(chan struct{}),
+			clientCtx:        sessionCtx,
+			redactor:         newSecretRedactor(),
+			pending:          make(map[string]chan rpcCallResult),
+			reqSem:           make(chan struct{}, 4),
+			onRequestPrepare: h.prepareServerRequest,
+			onRequest:        h.handleServerRequest,
+		}
+		h.rpc = rpc
+		// Saturate outCh (with writerDone open!) so the permission reply genuinely
+		// times out on approvalReplyEnqueueTimeout (50ms) rather than writerDone.
+		rpc.outCh <- []byte("{}\n")
+
+		startedAt := time.Now()
+		rawPermFrame, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "perm_timeout_1",
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "acp_reply_fail_1",
+				"toolCall":  map[string]any{"toolCallId": "tc_to", "title": "Run", "kind": "execute"},
+				"options": []map[string]any{
+					{"optionId": "raw_allow_to", "name": "Allow once", "kind": "allow_once"},
+				},
+			},
+		})
+		if fatal := rpc.handleLine(rawPermFrame); fatal {
+			t.Fatal("handleLine returned fatal=true")
+		}
+
+		// Server-request goroutine MUST finish promptly after the 50ms reply enqueue
+		// timeout without deadlocking reqWG.
+		reqDone := make(chan struct{})
+		go func() {
+			rpc.reqWG.Wait()
+			close(reqDone)
+		}()
+		select {
+		case <-reqDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ACP permission handler goroutine to exit after reply timeout")
+		}
+		if elapsed := time.Since(startedAt); elapsed < 40*time.Millisecond {
+			t.Fatalf("ACP approval reply exited too early (%v), expected >=40ms reply enqueue timeout", elapsed)
+		}
+
+		select {
+		case got := <-retiredCh:
+			if got.turnID != "turn_reply_fail_1" || got.reason != "acp_approval_reply_failed" {
+				t.Fatalf("unexpected retire callback payload: %+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnTurnTransportRetire after ACP approval reply timeout")
+		}
+
+		h.mu.Lock()
+		retiring := h.retiring
+		closed := h.closed
+		h.mu.Unlock()
+		if !retiring || !closed {
+			t.Fatalf("expected handle retiring=true closed=true, got retiring=%v closed=%v", retiring, closed)
+		}
+		if err := rpc.Notify(context.Background(), "session/cancel", map[string]any{"sessionId": "acp_reply_fail_1"}); err == nil {
+			t.Fatal("expected failed/closed rpc transport to reject subsequent Notify")
+		}
+	})
+
+	// 2. StartTurn blocked on a full outCh MUST NOT hold h.mu so a concurrent
+	//    CancelTurn with a short deadline returns context.DeadlineExceeded promptly.
+	t.Run("cancel_turn_honors_deadline_while_start_turn_blocked_on_outCh", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  sessionCtx,
+			redactor:   newSecretRedactor(),
+			pending:    make(map[string]chan rpcCallResult),
+		}
+		// Fill outCh so StartTurn blocks inside rpc.startCall("session/prompt").
+		rpc.outCh <- []byte("{}\n")
+
+		h := &acpSessionHandle{
+			rpc:             rpc,
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_start_blocked",
+			acpSessionID:    "acp_start_blocked_1",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			outboundSem:     make(chan struct{}, 1),
+		}
+
+		startCtx, cancelStart := context.WithCancel(context.Background())
+		defer cancelStart()
+		startDone := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(startCtx, TurnStartRequest{
+				TurnID: "turn_start_blocked",
+				Prompt: "blocked prompt",
+			})
+			startDone <- err
+		}()
+
+		// Wait until StartTurn has reserved outboundSem and entered startCall.
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for len(h.outboundSem) == 0 {
+			if time.Now().After(waitDeadline) {
+				cancelStart()
+				t.Fatal("timed out waiting for StartTurn to acquire outboundSem")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// Unrelated turnID must fail immediately without blocking on h.mu.
+		if err := h.CancelTurn(context.Background(), "unrelated_turn"); !errors.Is(err, errNoActiveTurn) {
+			cancelStart()
+			t.Fatalf("CancelTurn(unrelated_turn) = %v, want errNoActiveTurn", err)
+		}
+
+		// Matching starting turnID must block on outboundSem (NOT h.mu) and honor
+		// its short caller deadline promptly.
+		startedAt := time.Now()
+		shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelShort()
+		err := h.CancelTurn(shortCtx, "turn_start_blocked")
+		elapsed := time.Since(startedAt)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			cancelStart()
+			t.Fatalf("CancelTurn while StartTurn blocked = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			cancelStart()
+			t.Fatalf("CancelTurn hung past caller deadline: %v", elapsed)
+		}
+
+		cancelStart()
+		select {
+		case sErr := <-startDone:
+			if !errors.Is(sErr, errTurnStartRejected) {
+				t.Fatalf("canceled StartTurn = %v, want errTurnStartRejected", sErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for canceled StartTurn to return")
+		}
+		h.mu.Lock()
+		stillStarting := h.turnStarting
+		h.mu.Unlock()
+		if stillStarting {
+			t.Fatal("expected h.turnStarting=false after canceled StartTurn")
+		}
+	})
+
+	// 3. CancelTurn #1 blocked on a full outCh inside rpc.Notify MUST NOT hold
+	//    h.mu so a concurrent CancelTurn #2 with a short deadline returns
+	//    context.DeadlineExceeded promptly without hanging on h.mu.
+	t.Run("cancel_turn_honors_deadline_while_other_cancel_turn_blocked_on_outCh", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  sessionCtx,
+			redactor:   newSecretRedactor(),
+			pending:    make(map[string]chan rpcCallResult),
+		}
+		// Fill outCh so CancelTurn #1 blocks inside rpc.Notify("session/cancel").
+		rpc.outCh <- []byte("{}\n")
+
+		h := &acpSessionHandle{
+			rpc:             rpc,
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_cancel_blocked",
+			acpSessionID:    "acp_cancel_blocked_1",
+			activeTurnID:    "turn_cancel_blocked",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			outboundSem:     make(chan struct{}, 1),
+		}
+
+		cancel1Ctx, stopCancel1 := context.WithCancel(context.Background())
+		defer stopCancel1()
+		cancel1Done := make(chan error, 1)
+		go func() {
+			cancel1Done <- h.CancelTurn(cancel1Ctx, "turn_cancel_blocked")
+		}()
+
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for len(h.outboundSem) == 0 {
+			if time.Now().After(waitDeadline) {
+				stopCancel1()
+				t.Fatal("timed out waiting for CancelTurn #1 to acquire outboundSem")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// Non-matching turnID must return errNoActiveTurn immediately (proving h.mu is NOT held!).
+		if err := h.CancelTurn(context.Background(), "other_turn"); !errors.Is(err, errNoActiveTurn) {
+			stopCancel1()
+			t.Fatalf("CancelTurn(other_turn) while CancelTurn #1 blocked = %v, want errNoActiveTurn", err)
+		}
+
+		// Concurrent CancelTurn #2 for the same turn MUST honor its 50ms deadline.
+		startedAt := time.Now()
+		shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelShort()
+		err := h.CancelTurn(shortCtx, "turn_cancel_blocked")
+		elapsed := time.Since(startedAt)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			stopCancel1()
+			t.Fatalf("CancelTurn #2 while CancelTurn #1 blocked = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			stopCancel1()
+			t.Fatalf("CancelTurn #2 hung past caller deadline: %v", elapsed)
+		}
+
+		stopCancel1()
+		select {
+		case c1Err := <-cancel1Done:
+			if !errors.Is(c1Err, context.Canceled) {
+				t.Fatalf("canceled CancelTurn #1 = %v, want context.Canceled", c1Err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for canceled CancelTurn #1 to return")
+		}
+	})
+}

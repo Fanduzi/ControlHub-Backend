@@ -245,7 +245,13 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 				portSuffix = ":" + strconv.Itoa(portNum)
 			}
 		}
-		host := strings.ToLower(u.Hostname())
+		rawHost := u.Hostname()
+		for i := 0; i < len(rawHost); i++ {
+			if rawHost[i] > 0x7f || rawHost[i] <= 0x20 {
+				return nil, nil, fmt.Errorf("invalid origin %q: hostname must be ASCII (use punycode xn--... for internationalized domains)", origin)
+			}
+		}
+		host := strings.ToLower(rawHost)
 		if strings.HasPrefix(u.Host, "[") {
 			addr, addrErr := netip.ParseAddr(host)
 			if addrErr != nil || !addr.Is6() || addr.Zone() != "" {
@@ -254,6 +260,16 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 			host = "[" + formatWHATWGIPv6(addr) + "]"
 		} else if strings.Contains(host, ":") {
 			return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
+		} else if endsInIPv4Number(host) {
+			// Per WHATWG URL §3.5.5, reject abbreviated, octal, hex, or integer
+			// IPv4 forms (e.g. 127.1, 0177.0.0.1, 0x7f.1, 2130706433) so allowlist
+			// entries always match canonical browser-serialized dotted-quad IPv4.
+			addr, addrErr := netip.ParseAddr(host)
+			if addrErr != nil || !addr.Is4() || addr.String() != host {
+				return nil, nil, fmt.Errorf("invalid origin %q: IPv4 host must be canonical dotted-quad form", origin)
+			}
+		} else if !isValidASCIIDNSHost(host) {
+			return nil, nil, fmt.Errorf("invalid origin %q: invalid ASCII DNS hostname", origin)
 		}
 		canonical := scheme + "://" + host + portSuffix
 		if _, exists := set[canonical]; !exists {
@@ -262,6 +278,69 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 		}
 	}
 	return set, ordered, nil
+}
+
+// endsInIPv4Number reports whether host ends in a decimal or 0x-hex numeric
+// label per WHATWG URL Standard §3.5.5 ("ends in a number").
+func endsInIPv4Number(host string) bool {
+	if host == "" {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	if parts[len(parts)-1] == "" {
+		if len(parts) == 1 {
+			return false
+		}
+		parts = parts[:len(parts)-1]
+	}
+	last := parts[len(parts)-1]
+	if last == "" {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	if len(last) >= 2 && last[0] == '0' && (last[1] == 'x' || last[1] == 'X') {
+		for i := 2; i < len(last); i++ {
+			c := last[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// isValidASCIIDNSHost validates lowercase ASCII DNS hostname labels ([a-z0-9-],
+// non-empty, 1..63 chars each, no leading/trailing hyphen, total <= 253 bytes).
+func isValidASCIIDNSHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // formatWHATWGIPv6 serializes an IPv6 address strictly per WHATWG URL Standard

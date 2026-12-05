@@ -29,11 +29,12 @@ const (
 )
 
 var (
-	errLineTooLong           = errors.New("jsonrpc line exceeds maximum allowed size")
-	errInvalidJSONRPCVersion = errors.New("unsupported jsonrpc version")
-	errMalformedRPCResponse  = errors.New("malformed json-rpc response")
-	errTransportClosed       = errors.New("stdio json-rpc transport closed")
-	errWriteQueueFull        = errors.New("stdio json-rpc outbound queue is full")
+	errLineTooLong              = errors.New("jsonrpc line exceeds maximum allowed size")
+	errInvalidJSONRPCVersion    = errors.New("unsupported jsonrpc version")
+	errMalformedRPCResponse     = errors.New("malformed json-rpc response")
+	errTransportClosed          = errors.New("stdio json-rpc transport closed")
+	errWriteQueueFull           = errors.New("stdio json-rpc outbound queue is full")
+	approvalReplyEnqueueTimeout = 5 * time.Second
 )
 
 type rpcError struct {
@@ -295,23 +296,37 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		c.mu.Unlock()
 
 		c.signalClosing()
-		c.clientCancel()
+		if c.clientCancel != nil {
+			c.clientCancel()
+		}
 		// Close stdin first to unblock any writer goroutine waiting on a full pipe.
-		_ = c.stdin.Close()
+		if c.stdin != nil {
+			_ = c.stdin.Close()
+		}
 		// Stop and join the non-reaping leader watcher before reaping via cmd.Wait.
 		if c.stopWatch != nil {
 			c.stopWatch()
 		}
-		<-c.watchDone
+		if c.watchDone != nil {
+			<-c.watchDone
+		}
 
-		waitErr := terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
+		var waitErr error
+		if c.cmd != nil {
+			waitErr = terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
+		}
 
 		drainWait := func(ch <-chan struct{}, closer io.Closer) {
+			if ch == nil {
+				return
+			}
 			select {
 			case <-ch:
 				return
 			case <-time.After(500 * time.Millisecond):
-				_ = closer.Close()
+				if closer != nil {
+					_ = closer.Close()
+				}
 				<-ch
 			}
 		}
@@ -786,9 +801,13 @@ func (c *stdioRPCClient) failTransport(err error) {
 	}
 	c.mu.Unlock()
 	c.signalClosing()
-	c.clientCancel()
+	if c.clientCancel != nil {
+		c.clientCancel()
+	}
 	failPending(pending, err)
-	_ = c.stdin.Close()
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
 }
 
 func (c *stdioRPCClient) hasPending() bool {
@@ -896,7 +915,17 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			callCtx := context.WithValue(reqCtx, rpcResponderKey{}, respond)
 			result, rErr := c.onRequest(callCtx, method, rawParams)
 			if !replied.Load() {
-				_ = respond(c.clientCtx, result, rErr)
+				replyCtx, cancelReply := context.WithTimeout(c.clientCtx, approvalReplyEnqueueTimeout)
+				err := respond(replyCtx, result, rErr)
+				cancelReply()
+				if err != nil {
+					c.failTransport(errTransportClosed)
+					go func() {
+						closeCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownGrace)
+						defer cancel()
+						_ = c.Close(closeCtx)
+					}()
+				}
 			}
 		}()
 

@@ -141,6 +141,8 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"http://[1:0:0:2:0:0:3:4]:8080",
 		"http://[2001:db8:0:1:2:3:4:5]:80",
 		"http://localhost:3100",
+		"http://127.0.0.1:3000",
+		"https://xn--bcher-kva.example",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
 	})
@@ -161,6 +163,8 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"http://[1::2:0:0:3:4]:8080",
 		"http://[2001:db8:0:1:2:3:4:5]",
 		"http://localhost:3100",
+		"http://127.0.0.1:3000",
+		"https://xn--bcher-kva.example",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
 	}
@@ -219,6 +223,16 @@ func TestParseAllowedOrigins(t *testing.T) {
 		{"http://localhost:"},
 		{"http://[localhost]:3000"},
 		{"http://[127.0.0.1]:3000"},
+		{"http://127.1:3000"},
+		{"http://0177.0.0.1:3000"},
+		{"http://0x7f.1:3000"},
+		{"http://127.0x1:3000"},
+		{"http://2130706433:3000"},
+		{"http://127.0.0.1.:3000"},
+		{"https://bücher.example"},
+		{"http://-bad.example:3000"},
+		{"http://bad-.example:3000"},
+		{"http://a..b.example:3000"},
 	}
 	for _, list := range badLists {
 		if _, _, err := ParseAllowedOrigins(list); err == nil {

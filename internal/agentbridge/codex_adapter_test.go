@@ -282,7 +282,10 @@ doneTurn1:
 			// Command #3 -> timeout -> must fail closed as "decline"
 			return ApprovalDecision{Decision: ApprovalDecline}, ErrApprovalTimeout
 		case 4:
-			// FileChange -> approve
+			// FileChange -> verify correlated paths & diff preview surfaced, then approve
+			if !strings.Contains(req.Title, "README.md") || !strings.Contains(req.Detail, "README.md") || !strings.Contains(req.Detail, "+new") {
+				t.Errorf("fileChange approval missing correlated path/diff: title=%q detail=%q", req.Title, req.Detail)
+			}
 			return ApprovalDecision{Decision: ApprovalApprove}, nil
 		default:
 			return ApprovalDecision{Decision: ApprovalDecline}, nil
@@ -395,6 +398,9 @@ func TestCodexPolicyVerificationRejectsUnsafeResponses(t *testing.T) {
 		{"non-user approvalsReviewer", "CODEX_BAD_REVIEWER=1", "approvalsReviewer"},
 		{"non-readOnly sandbox", "CODEX_BAD_SANDBOX_TYPE=1", "sandbox.type"},
 		{"sandbox networkAccess enabled", "CODEX_BAD_SANDBOX_NET=1", "networkAccess"},
+		{"sandbox networkAccess missing", "CODEX_BAD_SANDBOX_NET=missing", "networkAccess"},
+		{"thread ephemeral false", "CODEX_BAD_EPHEMERAL=false", "thread.ephemeral"},
+		{"thread ephemeral missing", "CODEX_BAD_EPHEMERAL=missing", "thread.ephemeral"},
 		{"unsafe approvalPolicy", "CODEX_BAD_POLICY=1", "approvalPolicy"},
 		{"mismatched cwd outside workspace", "CODEX_BAD_CWD=1", "cwd outside the authorized workspace"},
 	}
@@ -2578,6 +2584,10 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 			method := "item/commandExecution/requestApproval"
 			params := map[string]any{"threadId": "thr_wire_1", "turnId": "rt_wire_1", "itemId": "c1", "command": "ls"}
 			if iter%2 == 1 {
+				h.storeFileChangeSummary("rt_wire_1", "f1", codexFileChangeSummary{
+					Title:  "Apply file changes: update patch.txt",
+					Detail: "Files:\n- update patch.txt\n\nDiff:\n--- patch.txt\n+ok",
+				})
 				method = "item/fileChange/requestApproval"
 				params = map[string]any{"threadId": "thr_wire_1", "turnId": "rt_wire_1", "itemId": "f1", "reason": "patch"}
 			}
@@ -2824,6 +2834,413 @@ func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 	}
 }
 
+func TestCodexRound13Hardening(t *testing.T) {
+	// 1. Codex item/fileChange/requestApproval MUST decline fail-closed without
+	//    prompting the human when no validated correlated item/started changes
+	//    exist, and MUST surface redacted paths, kinds/move_path, and diff preview
+	//    when correlated item/started changes are present.
+	t.Run("file_change_correlation_fail_closed_and_redacted_summary", func(t *testing.T) {
+		const secretTok = "chp_secret_diff_token_999"
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var reqCount int
+		var gotReq ApprovalRequest
+		h := &codexSessionHandle{
+			sessionID:           "sess_fc_corr",
+			threadID:            "thr_fc_1",
+			activeTurnID:        "rt_fc_1",
+			activePublicTurnID:  "pub_fc_1",
+			redactor:            newSecretRedactor(secretTok),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					reqCount++
+					gotReq = req
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+
+		// (a) Uncorrelated fileChange approval -> auto-declined, 0 prompts!
+		uncorrParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_fc_1",
+			"turnId":   "rt_fc_1",
+			"itemId":   "fc_missing",
+			"reason":   "blind write",
+		})
+		res, rErr := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", uncorrParams)
+		if rErr != nil {
+			t.Fatalf("unexpected rpcErr: %v", rErr)
+		}
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "decline" {
+			t.Fatalf("uncorrelated fileChange reply = %#v, want decision=decline", res)
+		}
+		if reqCount != 0 {
+			t.Fatalf("uncorrelated fileChange prompted operator %d times, want 0", reqCount)
+		}
+
+		// (b) Malformed item/started (empty changes / invalid kind) -> still fail-closed!
+		for _, badItem := range []map[string]any{
+			{"id": "fc_bad_1", "type": "fileChange", "changes": []any{}},
+			{"id": "fc_bad_2", "type": "fileChange", "changes": []map[string]any{
+				{"path": "a.go", "kind": map[string]any{"type": "chmod"}, "diff": "+x"},
+			}},
+			{"id": "fc_bad_3", "type": "fileChange", "changes": []map[string]any{
+				{"path": "", "kind": map[string]any{"type": "add"}, "diff": "+x"},
+			}},
+		} {
+			notifParams, _ := json.Marshal(map[string]any{
+				"threadId": "thr_fc_1",
+				"turnId":   "rt_fc_1",
+				"item":     badItem,
+			})
+			h.handleNotification("item/started", notifParams)
+			apprParams, _ := json.Marshal(map[string]any{
+				"threadId": "thr_fc_1",
+				"turnId":   "rt_fc_1",
+				"itemId":   badItem["id"],
+			})
+			res, _ = h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", apprParams)
+			if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "decline" {
+				t.Fatalf("malformed %v reply = %#v, want decline", badItem["id"], res)
+			}
+		}
+		if reqCount != 0 {
+			t.Fatalf("malformed fileChange items prompted operator %d times, want 0", reqCount)
+		}
+
+		// (c) Valid item/started with update + move_path + secret in diff -> prompts
+		//     operator with redacted paths, kinds, move_path, and diff preview!
+		validNotif, _ := json.Marshal(map[string]any{
+			"threadId": "thr_fc_1",
+			"turnId":   "rt_fc_1",
+			"item": map[string]any{
+				"id":     "fc_good_1",
+				"type":   "fileChange",
+				"status": "inProgress",
+				"changes": []map[string]any{
+					{
+						"path": "configs/old.yaml",
+						"kind": map[string]any{"type": "update", "move_path": "configs/new.yaml"},
+						"diff": "@@ -1 +1 @@\n-token: old\n+token: " + secretTok + "\n",
+					},
+					{
+						"path": "notes.txt",
+						"kind": map[string]any{"type": "add", "move_path": nil},
+						"diff": "+hello world\n",
+					},
+				},
+			},
+		})
+		h.handleNotification("item/started", validNotif)
+
+		goodParams, _ := json.Marshal(map[string]any{
+			"threadId":  "thr_fc_1",
+			"turnId":    "rt_fc_1",
+			"itemId":    "fc_good_1",
+			"reason":    "Update config with " + secretTok,
+			"grantRoot": "/workspace",
+		})
+		res, rErr = h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", goodParams)
+		if rErr != nil {
+			t.Fatalf("unexpected rpcErr: %v", rErr)
+		}
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" {
+			t.Fatalf("correlated fileChange reply = %#v, want decision=accept", res)
+		}
+		if reqCount != 1 {
+			t.Fatalf("expected 1 operator prompt, got %d", reqCount)
+		}
+		if gotReq.Kind != ApprovalKindFileChange || !strings.Contains(gotReq.Title, "2 files") || !strings.Contains(gotReq.Title, "configs/old.yaml") {
+			t.Fatalf("unexpected fileChange Title/Kind: %+v", gotReq)
+		}
+		for _, wantSub := range []string{"configs/old.yaml -> configs/new.yaml", "add notes.txt", "+hello world", "Requested write root: /workspace", "[REDACTED]"} {
+			if !strings.Contains(gotReq.Detail, wantSub) {
+				t.Fatalf("fileChange Detail missing %q:\n%s", wantSub, gotReq.Detail)
+			}
+		}
+		if strings.Contains(gotReq.Title, secretTok) || strings.Contains(gotReq.Detail, secretTok) {
+			t.Fatalf("secret leaked in fileChange approval request: title=%q detail=%q", gotReq.Title, gotReq.Detail)
+		}
+	})
+
+	// 2. Timed-out Codex approval reply enqueue on saturated outCh MUST fail
+	//    closed and retire the Codex transport/session.
+	t.Run("approval_reply_enqueue_timeout_retires_transport_fail_closed", func(t *testing.T) {
+		origTimeout := approvalReplyEnqueueTimeout
+		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		retiredCh := make(chan struct {
+			turnID string
+			reason string
+		}, 1)
+		eventsCh := make(chan BridgeEvent, 8)
+		h := &codexSessionHandle{
+			sessionID:           "sess_codex_reply_fail",
+			threadID:            "thr_reply_fail_1",
+			activeTurnID:        "rt_reply_fail_1",
+			activePublicTurnID:  "pub_reply_fail_1",
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					eventsCh <- ev
+				},
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+		h.OnTurnTransportRetire(func(publicTurnID, reason string) {
+			retiredCh <- struct {
+				turnID string
+				reason string
+			}{turnID: publicTurnID, reason: reason}
+		})
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 1),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    sessionCtx,
+			redactor:     newSecretRedactor(),
+			allowOmitted: true,
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 4),
+			onRequest:    h.handleServerRequest,
+		}
+		h.rpc = rpc
+		// Saturate outCh (with writerDone open!) so the Codex approval reply
+		// genuinely times out on approvalReplyEnqueueTimeout (50ms).
+		rpc.outCh <- []byte("{}\n")
+
+		startedAt := time.Now()
+		rawReqFrame, _ := json.Marshal(map[string]any{
+			"id":     "codex_appr_timeout_1",
+			"method": "item/commandExecution/requestApproval",
+			"params": map[string]any{
+				"threadId": "thr_reply_fail_1",
+				"turnId":   "rt_reply_fail_1",
+				"itemId":   "c_to_1",
+				"command":  "ls",
+			},
+		})
+		if fatal := rpc.handleLine(rawReqFrame); fatal {
+			t.Fatal("handleLine returned fatal=true")
+		}
+
+		reqDone := make(chan struct{})
+		go func() {
+			rpc.reqWG.Wait()
+			close(reqDone)
+		}()
+		select {
+		case <-reqDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Codex approval handler goroutine to exit after reply timeout")
+		}
+		if elapsed := time.Since(startedAt); elapsed < 40*time.Millisecond {
+			t.Fatalf("Codex approval reply exited too early (%v), expected >=40ms reply enqueue timeout", elapsed)
+		}
+
+		select {
+		case got := <-retiredCh:
+			if got.turnID != "pub_reply_fail_1" || got.reason != "codex_approval_reply_failed" {
+				t.Fatalf("unexpected retire callback payload: %+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnTurnTransportRetire after Codex approval reply timeout")
+		}
+
+		var sawFailed bool
+		deadline := time.After(2 * time.Second)
+		for !sawFailed {
+			select {
+			case ev := <-eventsCh:
+				if ev.Type == EventTurnFailed && ev.TurnID == "pub_reply_fail_1" {
+					sawFailed = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for EventTurnFailed after Codex approval reply timeout")
+			}
+		}
+
+		h.mu.Lock()
+		retiring := h.retiring
+		closed := h.closed
+		h.mu.Unlock()
+		if !retiring || !closed {
+			t.Fatalf("expected handle retiring=true closed=true, got retiring=%v closed=%v", retiring, closed)
+		}
+		if err := rpc.Notify(context.Background(), "initialized", map[string]any{}); err == nil {
+			t.Fatal("expected failed/closed Codex rpc transport to reject subsequent Notify")
+		}
+	})
+
+	// 3. Codex bindAndFlushStart MUST flush buffered pre-ack notifications
+	//    (emitting turn.started, tool.started, and populating fileChange proposals)
+	//    BEFORE waking waiting approval handlers so approval.requested never
+	//    overtakes buffered events and always sees correlated file changes.
+	t.Run("approval_waits_until_bind_and_flush_emits_pre_ack_events_and_file_change", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var orderMu sync.Mutex
+		var order []string
+		var capturedReq ApprovalRequest
+		inTurnStarted := make(chan struct{})
+		releaseTurnStarted := make(chan struct{})
+		approvalCalled := make(chan struct{}, 1)
+
+		st := &codexStartState{
+			publicTurnID: "pub_flush_1",
+			starting:     true,
+			startDoneCh:  make(chan struct{}),
+		}
+		h := &codexSessionHandle{
+			sessionID:           "sess_codex_flush_order",
+			threadID:            "thr_flush_1",
+			activeStart:         st,
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					orderMu.Lock()
+					order = append(order, string(ev.Type))
+					orderMu.Unlock()
+					if ev.Type == EventTurnStarted {
+						close(inTurnStarted)
+						<-releaseTurnStarted
+					}
+				},
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					orderMu.Lock()
+					order = append(order, string(EventApprovalRequested))
+					capturedReq = req
+					orderMu.Unlock()
+					approvalCalled <- struct{}{}
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+
+		// Buffer pre-ack turn/started + item/started (fileChange) while starting=true.
+		turnStartedParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_flush_1",
+			"turn":     map[string]any{"id": "rt_flush_1"},
+		})
+		itemStartedParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_flush_1",
+			"turnId":   "rt_flush_1",
+			"item": map[string]any{
+				"id":     "fc_pre_1",
+				"type":   "fileChange",
+				"status": "inProgress",
+				"changes": []map[string]any{
+					{
+						"path": "config.yaml",
+						"kind": map[string]any{"type": "update"},
+						"diff": "+safe: true\n",
+					},
+				},
+			},
+		})
+		h.handleNotification("turn/started", turnStartedParams)
+		h.handleNotification("item/started", itemStartedParams)
+
+		// Begin bindAndFlushStart; it will block inside Emit(turn.started) while st.flushing=true!
+		bindDone := make(chan error, 1)
+		go func() {
+			_, _, err := h.bindAndFlushStart(st, rpcCallResult{
+				result: json.RawMessage(`{"turn":{"id":"rt_flush_1"}}`),
+			})
+			bindDone <- err
+		}()
+
+		select {
+		case <-inTurnStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for bindAndFlushStart to emit turn.started")
+		}
+
+		// Launch concurrent item/fileChange/requestApproval while bindAndFlushStart is STILL flushing!
+		apprParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_flush_1",
+			"turnId":   "rt_flush_1",
+			"itemId":   "fc_pre_1",
+		})
+		apprResCh := make(chan any, 1)
+		go func() {
+			res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", apprParams)
+			apprResCh <- res
+		}()
+
+		// Approval MUST remain blocked while st.flushing is in progress.
+		select {
+		case <-approvalCalled:
+			close(releaseTurnStarted)
+			t.Fatal("approval.requested fired BEFORE bindAndFlushStart finished flushing buffered events!")
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		// Release flush -> item/started dispatches (tool.started + fileChange stored) -> approval wakes!
+		close(releaseTurnStarted)
+
+		select {
+		case err := <-bindDone:
+			if err != nil {
+				t.Fatalf("bindAndFlushStart error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for bindAndFlushStart")
+		}
+
+		select {
+		case res := <-apprResCh:
+			if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" {
+				t.Fatalf("fileChange approval reply = %#v, want decision=accept", res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for fileChange approval result")
+		}
+
+		orderMu.Lock()
+		gotOrder := append([]string(nil), order...)
+		gotReq := capturedReq
+		orderMu.Unlock()
+		wantOrder := []string{string(EventTurnStarted), string(EventToolStarted), string(EventApprovalRequested)}
+		if len(gotOrder) != len(wantOrder) || gotOrder[0] != wantOrder[0] || gotOrder[1] != wantOrder[1] || gotOrder[2] != wantOrder[2] {
+			t.Fatalf("event order = %v, want %v", gotOrder, wantOrder)
+		}
+		if !strings.Contains(gotReq.Title, "config.yaml") || !strings.Contains(gotReq.Detail, "+safe: true") {
+			t.Fatalf("approval did not observe correlated pre-ack fileChange: %+v", gotReq)
+		}
+	})
+}
+
 // TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
 // subprocess executed via os.Args[0] during Codex adapter tests.
 func TestCodexHelperProcess(t *testing.T) {
@@ -3052,9 +3469,25 @@ func runCodexHelperMain() int {
 			if os.Getenv("CODEX_BAD_SANDBOX_TYPE") == "1" {
 				sandboxType = "dangerFullAccess"
 			}
-			sandboxNet := false
-			if os.Getenv("CODEX_BAD_SANDBOX_NET") == "1" {
-				sandboxNet = true
+			sandboxObj := map[string]any{
+				"type": sandboxType,
+			}
+			switch os.Getenv("CODEX_BAD_SANDBOX_NET") {
+			case "1":
+				sandboxObj["networkAccess"] = true
+			case "missing":
+				// Omit networkAccess to test fail-closed validation.
+			default:
+				sandboxObj["networkAccess"] = false
+			}
+			threadObj := map[string]any{"id": threadID}
+			switch os.Getenv("CODEX_BAD_EPHEMERAL") {
+			case "false":
+				threadObj["ephemeral"] = false
+			case "missing":
+				// Omit ephemeral to test fail-closed validation.
+			default:
+				threadObj["ephemeral"] = true
 			}
 			respCwd := p.Cwd
 			if os.Getenv("CODEX_BAD_CWD") == "1" {
@@ -3064,17 +3497,14 @@ func runCodexHelperMain() int {
 			sendRaw(map[string]any{
 				"id": msg.ID,
 				"result": map[string]any{
-					"thread":            map[string]any{"id": threadID},
+					"thread":            threadObj,
 					"model":             "gpt-5.3-codex",
 					"modelProvider":     "openai",
 					"reasoningEffort":   "medium",
 					"approvalsReviewer": reviewer,
 					"approvalPolicy":    policy,
-					"sandbox": map[string]any{
-						"type":          sandboxType,
-						"networkAccess": sandboxNet,
-					},
-					"cwd": respCwd,
+					"sandbox":           sandboxObj,
+					"cwd":               respCwd,
 				},
 			})
 
@@ -3467,9 +3897,33 @@ func runCodexHelperMain() int {
 						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a3 mismatch"}}}})
 						return
 					}
-					// 4. File change approve -> accept
+					// 4. File change approve -> emit correlated item/started first, then accept
+					sendRaw(map[string]any{
+						"method": "item/started",
+						"params": map[string]any{
+							"threadId": threadID,
+							"turnId":   tid,
+							"item": map[string]any{
+								"id":     "i4",
+								"type":   "fileChange",
+								"status": "inProgress",
+								"changes": []map[string]any{
+									{
+										"path": "README.md",
+										"kind": map[string]any{"type": "update"},
+										"diff": "@@ -1 +1 @@\n-old\n+new\n",
+									},
+								},
+							},
+						},
+					})
 					if !checkDecision(callClient("a4", "", "item/fileChange/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i4", "reason": "patch file"}), "accept") {
 						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a4 mismatch"}}}})
+						return
+					}
+					// 4a. Uncorrelated fileChange approval (no item/started) MUST auto-decline fail-closed without prompting UI!
+					if !checkDecision(callClient("a4_uncorr", "", "item/fileChange/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i4_missing", "reason": "blind write"}), "decline") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "uncorrelated fileChange was not auto-declined"}}}})
 						return
 					}
 					// 4b. Unsafe command variants (non-command kind, networkApprovalContext, mismatched threadId/turnId) MUST auto-decline WITHOUT prompting UI!
