@@ -128,15 +128,52 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"HTTP://LOCALHOST:3000",
 		"https://console.example.internal:8443",
 		"http://localhost:3000",
+		"https://console.example.com:443",
+		"https://console.example.com",
+		"http://localhost:80",
+		"http://[::1]:80",
+		"http://localhost:3100",
+		"https://console.example.com:80",
+		"http://console.example.com:443",
 	})
 	if err != nil {
 		t.Fatalf("ParseAllowedOrigins unexpected error: %v", err)
 	}
-	if len(ordered) != 2 || len(set) != 2 {
-		t.Fatalf("expected 2 deduplicated origins, got %v", ordered)
+	want := []string{
+		"http://localhost:3000",
+		"https://console.example.internal:8443",
+		"https://console.example.com",
+		"http://localhost",
+		"http://[::1]",
+		"http://localhost:3100",
+		"https://console.example.com:80",
+		"http://console.example.com:443",
 	}
-	if ordered[0] != "http://localhost:3000" || ordered[1] != "https://console.example.internal:8443" {
-		t.Fatalf("unexpected canonical origins: %v", ordered)
+	if len(ordered) != len(want) || len(set) != len(want) {
+		t.Fatalf("expected %d canonical origins, got %v", len(want), ordered)
+	}
+	for i, w := range want {
+		if ordered[i] != w {
+			t.Fatalf("ordered[%d] = %q, want %q (all=%v)", i, ordered[i], w, ordered)
+		}
+	}
+
+	// Verify middleware matches browser-serialized default-port Origin against :443 allowlist entry.
+	srv, err := NewServer(Config{
+		AllowedOrigins: []string{"https://console.example.com:443", "http://localhost:80"},
+		PairingCode:    "CHB-DEFAULTPORTORIGIN123456",
+	})
+	if err != nil {
+		t.Fatalf("NewServer default-port origins: %v", err)
+	}
+	for _, browserOrigin := range []string{"https://console.example.com", "http://localhost"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/health", nil)
+		req.Header.Set("Origin", browserOrigin)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != browserOrigin {
+			t.Fatalf("Origin %q rejected: status=%d ACAO=%q", browserOrigin, rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+		}
 	}
 
 	badLists := [][]string{
@@ -151,6 +188,7 @@ func TestParseAllowedOrigins(t *testing.T) {
 		{"http://user:pass@localhost:3000"},
 		{"ftp://localhost:3000"},
 		{"localhost:3000"},
+		{"http://localhost:"},
 	}
 	for _, list := range badLists {
 		if _, _, err := ParseAllowedOrigins(list); err == nil {
@@ -612,6 +650,7 @@ func TestResolveMCPConfigValidation(t *testing.T) {
 	fakeBin := createPortableTestMCPBinary(t, dir, "controlhub-mcp")
 	oldBin := createPortableTestMCPBinary(t, dir, "old-controlhub-mcp")
 	nonCapBin := createPortableTestMCPBinary(t, dir, "nocap-controlhub-mcp")
+	noEnvFlagBin := createPortableTestMCPBinary(t, dir, "noenvflag-controlhub-mcp")
 	nonExec := filepath.Join(dir, "nonexec")
 	if err := os.WriteFile(nonExec, []byte("plain"), 0o644); err != nil {
 		t.Fatal(err)
@@ -634,6 +673,9 @@ func TestResolveMCPConfigValidation(t *testing.T) {
 	}
 	if _, ok, _ := ResolveMCPConfig(nonCapBin, "https://controlhub.example.internal", "chmp_secret_123"); ok {
 		t.Fatal("expected binary advertising supportsAllowedTools=false to fail closed")
+	}
+	if _, ok, _ := ResolveMCPConfig(noEnvFlagBin, "https://controlhub.example.internal", "chmp_secret_123"); ok {
+		t.Fatal("expected binary advertising supportsEnvVarFlags=false to fail closed")
 	}
 
 	// Loopback HTTP REJECTED without CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1.

@@ -363,9 +363,15 @@ func TestRunCapabilityProbeFallbackCleansUpDescendantsBeforeReap(t *testing.T) {
 		if err != nil || descPID <= 0 {
 			t.Fatalf("invalid descendant pid %q: %v", string(rawPID), err)
 		}
-		if !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
-			_ = syscall.Kill(descPID, syscall.SIGKILL)
-			t.Fatalf("fallback probe returned with live fd-closing descendant pid %d", descPID)
+		// Allow brief time for init/launchd to reap the already-SIGKILL'd zombie
+		// descendant (while a genuinely surviving `sleep 30` still fails cleanly).
+		waitDead := time.Now().Add(1 * time.Second)
+		for !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
+			if time.Now().After(waitDead) {
+				_ = syscall.Kill(descPID, syscall.SIGKILL)
+				t.Fatalf("fallback probe returned with live fd-closing descendant pid %d", descPID)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	})
 
@@ -405,9 +411,13 @@ func TestRunCapabilityProbeFallbackCleansUpDescendantsBeforeReap(t *testing.T) {
 		if err != nil || descPID <= 0 {
 			t.Fatalf("invalid descendant pid %q: %v", string(rawPID), err)
 		}
-		if !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
-			_ = syscall.Kill(descPID, syscall.SIGKILL)
-			t.Fatalf("fallback probe cancel left live descendant pid %d", descPID)
+		waitDead := time.Now().Add(1 * time.Second)
+		for !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
+			if time.Now().After(waitDead) {
+				_ = syscall.Kill(descPID, syscall.SIGKILL)
+				t.Fatalf("fallback probe cancel left live descendant pid %d", descPID)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	})
 

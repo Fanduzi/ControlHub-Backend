@@ -33,19 +33,44 @@ func newServerWithEnv(up *mcpserver.Upstream, allowedRaw string) (*mcp.Server, e
 	})
 }
 
+func isValidEnvVarName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
 func runWithIO(
 	args []string,
 	getenv func(string) string,
 	stdout io.Writer,
 	stderr io.Writer,
-	serve func(func(*mcpserver.Upstream) *mcp.Server) error,
+	serve func(mcpserver.StdioOptions, func(*mcpserver.Upstream) *mcp.Server) error,
 ) error {
 	fs := flag.NewFlagSet("controlhub-mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	var allowedFlag string
+	var tokenEnvFlag string
+	var urlEnvFlag string
+	var allowInsecureLoopbackFlag bool
 	var printCaps bool
 	fs.StringVar(&allowedFlag, "allowed-tools", "", "Optional comma-separated allowlist of MCP tools to register (overrides CONTROLHUB_MCP_ALLOWED_TOOLS)")
+	fs.StringVar(&tokenEnvFlag, "token-env", "CONTROLHUB_PERSONAL_TOKEN", "Environment variable name holding the ControlHub personal token (never pass token values on argv)")
+	fs.StringVar(&urlEnvFlag, "url-env", "CONTROLHUB_MCP_URL", "Environment variable name holding the ControlHub origin URL")
+	fs.BoolVar(&allowInsecureLoopbackFlag, "allow-insecure-loopback", false, "Allow http://127.0.0.1 or http://[::1] loopback URLs (also honored via CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1)")
 	fs.BoolVar(&printCaps, "print-capabilities", false, "Print supported CLI capabilities as JSON and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -55,8 +80,15 @@ func runWithIO(
 		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 	}
 	if printCaps {
-		_, err := io.WriteString(stdout, "{\"supportsAllowedTools\":true}\n")
+		_, err := io.WriteString(stdout, "{\"supportsAllowedTools\":true,\"supportsEnvVarFlags\":true}\n")
 		return err
+	}
+
+	if !isValidEnvVarName(tokenEnvFlag) {
+		return fmt.Errorf("--token-env %q is not a valid environment variable name", tokenEnvFlag)
+	}
+	if !isValidEnvVarName(urlEnvFlag) {
+		return fmt.Errorf("--url-env %q is not a valid environment variable name", urlEnvFlag)
 	}
 
 	allowedFlagSet := false
@@ -78,7 +110,15 @@ func runWithIO(
 	if err != nil {
 		return err
 	}
-	return serve(func(up *mcpserver.Upstream) *mcp.Server {
+
+	opts := mcpserver.StdioOptions{
+		URL:           getenv(urlEnvFlag),
+		PersonalToken: getenv(tokenEnvFlag),
+		AllowInsecureLoopback: allowInsecureLoopbackFlag ||
+			getenv("CONTROLHUB_E2E_FIXTURE_MODE") == "1" ||
+			getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK") == "1",
+	}
+	return serve(opts, func(up *mcpserver.Upstream) *mcp.Server {
 		srv, buildErr := mcpserver.NewFullServerWithOptions(up, mcpserver.ServerOptions{
 			AllowedTools: allowed,
 		})
@@ -90,7 +130,7 @@ func runWithIO(
 }
 
 func run() error {
-	return runWithIO(os.Args[1:], os.Getenv, os.Stdout, os.Stderr, mcpserver.RunStdio)
+	return runWithIO(os.Args[1:], os.Getenv, os.Stdout, os.Stderr, mcpserver.RunStdioWithOptions)
 }
 
 func main() {

@@ -5,7 +5,10 @@
 Optional flags:
 
 - `--allowed-tools <csv>`: restricts registered tools to an explicit least-privilege subset (overrides `CONTROLHUB_MCP_ALLOWED_TOOLS`; fails closed on empty or unknown tool names).
-- `--print-capabilities`: prints `{"supportsAllowedTools":true}` JSON and exits 0 (used by `controlhub-agent-bridge` to verify fail-closed tool scoping support).
+- `--token-env <name>`: environment variable name holding the ControlHub personal token (default `CONTROLHUB_PERSONAL_TOKEN`; validated as `^[A-Za-z_][A-Za-z0-9_]*$`, never accepts token values on `argv`).
+- `--url-env <name>`: environment variable name holding the ControlHub origin URL (default `CONTROLHUB_MCP_URL`; validated as `^[A-Za-z_][A-Za-z0-9_]*$`).
+- `--allow-insecure-loopback`: allows numeric loopback `http://127.0.0.1` / `http://[::1]` origins (also honored via `CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1`).
+- `--print-capabilities`: prints `{"supportsAllowedTools":true,"supportsEnvVarFlags":true}` JSON and exits 0 (used by `controlhub-agent-bridge` to verify fail-closed tool scoping and env-var indirection support).
 
 It exposes all 14 governed personal-token tools across five scopes:
 

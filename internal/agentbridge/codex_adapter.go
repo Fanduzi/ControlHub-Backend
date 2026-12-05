@@ -3,6 +3,8 @@ package agentbridge
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,31 +71,66 @@ func (a *CodexAppServerAdapter) Available() (bool, string) {
 	return ok, reason
 }
 
-func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig) []string {
-	args := make([]string, 0, len(a.extraArgs)+12)
+type codexMCPIsolation struct {
+	ServerName string
+	TokenEnv   string
+	URLEnv     string
+}
+
+func newCodexMCPIsolation() (codexMCPIsolation, error) {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return codexMCPIsolation{}, fmt.Errorf("generate codex mcp isolation suffix: %w", err)
+	}
+	suffix := hex.EncodeToString(raw[:])
+	return codexMCPIsolation{
+		ServerName: "controlhub_bridge_" + suffix,
+		TokenEnv:   "CONTROLHUB_BRIDGE_TOKEN_" + suffix,
+		URLEnv:     "CONTROLHUB_BRIDGE_URL_" + suffix,
+	}, nil
+}
+
+func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig, iso codexMCPIsolation) []string {
+	args := make([]string, 0, len(a.extraArgs)+16)
 	args = append(args, a.extraArgs...)
 	args = append(args, "app-server", "--stdio")
 	// Disable Codex command hooks, clear legacy notify commands, AND exclude
-	// CONTROLHUB_* variables from Codex shell tool environments so neither
-	// hooks, notify handlers, nor shell commands can inherit
-	// CONTROLHUB_PERSONAL_TOKEN, while mcp_servers.controlhub.env_vars still
-	// passes them strictly to controlhub-mcp.
+	// both per-session random bridge env vars and standard CONTROLHUB_* vars
+	// from Codex shell tool environments so neither hooks, notify handlers, nor
+	// shell commands can inherit the personal token, while the per-session
+	// isolated mcp_servers.<serverName>.env_vars passes them strictly to
+	// controlhub-mcp without colliding with saved [mcp_servers.controlhub] config.
+	shellExclude := []string{
+		"CONTROLHUB_PERSONAL_TOKEN",
+		"CONTROLHUB_MCP_URL",
+		"CONTROLHUB_MCP_ALLOWED_TOOLS",
+		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK",
+	}
+	if mcpCfg.Configured() && iso.TokenEnv != "" && iso.URLEnv != "" {
+		shellExclude = append([]string{iso.TokenEnv, iso.URLEnv}, shellExclude...)
+	}
 	args = append(args,
 		"-c", "features.hooks=false",
 		"-c", "notify=[]",
-		"-c", `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`,
+		"-c", "shell_environment_policy.exclude="+tomlQuoteStringArray(shellExclude),
 	)
 
 	if mcpCfg.Configured() {
-		args = append(args, "-c", "mcp_servers.controlhub.command="+tomlQuoteString(mcpCfg.Command))
-		if mcpArgs := effectiveMCPArgs(mcpCfg); len(mcpArgs) > 0 {
-			args = append(args, "-c", "mcp_servers.controlhub.args="+tomlQuoteStringArray(mcpArgs))
-		}
-		envVars := []string{"CONTROLHUB_MCP_URL", "CONTROLHUB_PERSONAL_TOKEN", "CONTROLHUB_MCP_ALLOWED_TOOLS"}
+		mcpArgs := append([]string(nil), effectiveMCPArgs(mcpCfg)...)
+		mcpArgs = append(mcpArgs,
+			"--token-env="+iso.TokenEnv,
+			"--url-env="+iso.URLEnv,
+		)
 		if mcpCfg.AllowInsecureLoopback {
-			envVars = append(envVars, "CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK")
+			mcpArgs = append(mcpArgs, "--allow-insecure-loopback")
 		}
-		args = append(args, "-c", "mcp_servers.controlhub.env_vars="+tomlQuoteStringArray(envVars))
+		prefix := "mcp_servers." + iso.ServerName + "."
+		args = append(args,
+			"-c", prefix+"command="+tomlQuoteString(mcpCfg.Command),
+			"-c", prefix+"args="+tomlQuoteStringArray(mcpArgs),
+			"-c", prefix+"env_vars="+tomlQuoteStringArray([]string{iso.TokenEnv, iso.URLEnv}),
+			"-c", prefix+"required=true",
+		)
 	}
 	return args
 }
@@ -117,6 +154,15 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	}
 	immutableWorkspace := req.WorkspaceDir
 
+	var iso codexMCPIsolation
+	if req.MCPConfig.Configured() {
+		var isoErr error
+		iso, isoErr = newCodexMCPIsolation()
+		if isoErr != nil {
+			return nil, errors.New("failed to initialize isolated codex mcp configuration")
+		}
+	}
+
 	redactor := newSecretRedactor(req.MCPConfig.PersonalToken, req.MCPConfig.URL)
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	handle := &codexSessionHandle{
@@ -134,11 +180,19 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		approvalCancels:      make(map[uint64]context.CancelFunc),
 	}
 
-	args := a.buildSpawnArgs(req.MCPConfig)
-	// Allowlist child env strictly so host DB/backend secrets are never inherited;
-	// inject scoped CONTROLHUB_MCP_* vars only when MCP is configured (kept out
-	// of Codex shell tools via shell_environment_policy.exclude).
-	env := buildChildEnv(os.Environ(), req.MCPConfig, true, a.extraEnv)
+	args := a.buildSpawnArgs(req.MCPConfig, iso)
+	// Allowlist child env strictly so host DB/backend secrets AND standard
+	// CONTROLHUB_PERSONAL_TOKEN / CONTROLHUB_MCP_URL are NEVER present in
+	// Codex's environment. When MCP is configured, inject ONLY the unguessable
+	// per-session env vars referenced by --token-env / --url-env and excluded
+	// from Codex shell tools via shell_environment_policy.exclude.
+	env := buildChildEnv(os.Environ(), MCPConfig{}, false, a.extraEnv)
+	if req.MCPConfig.Configured() {
+		env = append(env,
+			iso.URLEnv+"="+req.MCPConfig.URL,
+			iso.TokenEnv+"="+req.MCPConfig.PersonalToken,
+		)
+	}
 
 	rpc, err := startStdioRPCClient(stdioRPCConfig{
 		Command:        resolvedBin,
@@ -1221,9 +1275,9 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 	rpcKey, resCh, startErr := h.rpc.startCall(callCtx, "turn/interrupt", params)
 	if startErr != nil {
 		// Pre-dispatch cancellation never put turn/interrupt on the wire:
-		// release ownership in h.interrupts and preserve the original context
-		// error (NOT errTurnInterruptAmbiguous) so a pre-canceled caller never
-		// retires a healthy session.
+		// release ownership in h.interrupts, leave pending approvals untouched,
+		// and preserve the original context error (NOT errTurnInterruptAmbiguous)
+		// so a pre-canceled caller never retires a healthy session.
 		preDispatchCancel := errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded)
 		retErr := errTurnInterruptAmbiguous
 		if preDispatchCancel {
@@ -1231,17 +1285,26 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 		}
 		h.mu.Lock()
 		is.err = retErr
+		var cancels []context.CancelFunc
 		if preDispatchCancel {
 			if h.interrupts[turnID] == is {
 				delete(h.interrupts, turnID)
 			}
 		} else {
 			is.ambiguous = true
+			cancels = h.takeApprovalCancelsLocked()
 		}
 		h.mu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
 		close(is.done)
 		return retErr
 	}
+
+	// turn/interrupt has been enqueued on the wire: now cancel pending Codex
+	// approvals so an open interactive approval cannot block turn interruption.
+	h.cancelPendingApprovals()
 
 	var retErr error
 	var ambiguous bool
@@ -1307,12 +1370,12 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 				h.mu.Unlock()
 				return errNoActiveTurn
 			}
-			reconcileCh := st.reconcileDone
-			cancels := h.takeApprovalCancelsLocked()
-			h.mu.Unlock()
-			for _, fn := range cancels {
-				fn()
+			if err := ctx.Err(); err != nil {
+				h.mu.Unlock()
+				return err
 			}
+			reconcileCh := st.reconcileDone
+			h.mu.Unlock()
 			select {
 			case <-reconcileCh:
 				h.mu.Lock()
@@ -1328,6 +1391,10 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 				h.mu.Unlock()
 				return errNoActiveTurn
 			}
+			if err := ctx.Err(); err != nil {
+				h.mu.Unlock()
+				return err
+			}
 			st.cancelRequested = true
 			cancels := h.takeApprovalCancelsLocked()
 			h.mu.Unlock()
@@ -1337,14 +1404,15 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 			return nil
 		}
 		if st.flushing && matchesStart && st.runtimeTurnID != "" {
-			st.cancelRequested = true
 			effectiveTurnID := st.runtimeTurnID
-			cancels := h.takeApprovalCancelsLocked()
 			h.mu.Unlock()
-			for _, fn := range cancels {
-				fn()
+			err := h.interruptOnce(ctx, effectiveTurnID)
+			if err == nil || errors.Is(err, errTurnInterruptAmbiguous) || errors.Is(err, errSessionRetired) {
+				h.mu.Lock()
+				st.cancelRequested = true
+				h.mu.Unlock()
 			}
-			return h.interruptOnce(ctx, effectiveTurnID)
+			return err
 		}
 	}
 
@@ -1355,11 +1423,7 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 			return errNoActiveTurn
 		}
 		effectiveTurnID := h.activeTurnID
-		cancels := h.takeApprovalCancelsLocked()
 		h.mu.Unlock()
-		for _, fn := range cancels {
-			fn()
-		}
 		return h.interruptOnce(ctx, effectiveTurnID)
 	}
 

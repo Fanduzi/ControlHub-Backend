@@ -1622,7 +1622,7 @@ func TestMCPBinarySHA256PinAndProbeTimeoutKillsStdoutHolderAndWindowsSibling(t *
 		t.Cleanup(func() { mcpCapabilityProbeTimeout = prevTimeout })
 
 		hangScript := filepath.Join(t.TempDir(), "controlhub-mcp-hang")
-		scriptBody := "#!/bin/sh\nsleep 30 &\necho '{\"supportsAllowedTools\":true}'\nexit 0\n"
+		scriptBody := "#!/bin/sh\nsleep 30 &\necho '{\"supportsAllowedTools\":true,\"supportsEnvVarFlags\":true}'\nexit 0\n"
 		if err := os.WriteFile(hangScript, []byte(scriptBody), 0o755); err != nil {
 			t.Fatal(err)
 		}

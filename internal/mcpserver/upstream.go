@@ -216,16 +216,28 @@ func (u *Upstream) CloseIdleConnections() {
 	}
 }
 
-// RunStdio initializes an Upstream from process environment variables and serves
-// the MCP server constructed by build over stdio until interrupted.
+// StdioOptions configures upstream connection parameters for RunStdioWithOptions.
+type StdioOptions struct {
+	URL                   string
+	PersonalToken         string
+	AllowInsecureLoopback bool
+}
+
+// RunStdio initializes an Upstream from default process environment variables
+// and serves the MCP server constructed by build over stdio until interrupted.
 func RunStdio(build func(*Upstream) *mcp.Server) error {
-	allowInsecureLoopback := os.Getenv("CONTROLHUB_E2E_FIXTURE_MODE") == "1" ||
-		os.Getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK") == "1"
-	up, err := NewUpstream(
-		os.Getenv("CONTROLHUB_MCP_URL"),
-		os.Getenv("CONTROLHUB_PERSONAL_TOKEN"),
-		allowInsecureLoopback,
-	)
+	return RunStdioWithOptions(StdioOptions{
+		URL:           os.Getenv("CONTROLHUB_MCP_URL"),
+		PersonalToken: os.Getenv("CONTROLHUB_PERSONAL_TOKEN"),
+		AllowInsecureLoopback: os.Getenv("CONTROLHUB_E2E_FIXTURE_MODE") == "1" ||
+			os.Getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK") == "1",
+	}, build)
+}
+
+// RunStdioWithOptions initializes an Upstream from explicit StdioOptions and
+// serves the MCP server constructed by build over stdio until interrupted.
+func RunStdioWithOptions(opts StdioOptions, build func(*Upstream) *mcp.Server) error {
+	up, err := NewUpstream(opts.URL, opts.PersonalToken, opts.AllowInsecureLoopback)
 	if err != nil {
 		return err
 	}

@@ -229,10 +229,27 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 		if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return nil, nil, fmt.Errorf("invalid origin %q: must be exact scheme://host[:port] without path, query, userinfo, or fragment", origin)
 		}
-		if port := u.Port(); port != "" && !validPort(port, false) {
+		if strings.HasSuffix(u.Host, ":") {
 			return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
 		}
-		canonical := scheme + "://" + strings.ToLower(u.Host)
+		port := u.Port()
+		portSuffix := ""
+		if port != "" {
+			if !validPort(port, false) {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+			}
+			portNum, _ := strconv.Atoi(port)
+			// Match WHATWG URL origin serialization by omitting default ports
+			// (:80 for http, :443 for https) while preserving non-default ports.
+			if !((scheme == "http" && portNum == 80) || (scheme == "https" && portNum == 443)) {
+				portSuffix = ":" + strconv.Itoa(portNum)
+			}
+		}
+		host := strings.ToLower(u.Hostname())
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		canonical := scheme + "://" + host + portSuffix
 		if _, exists := set[canonical]; !exists {
 			set[canonical] = struct{}{}
 			ordered = append(ordered, canonical)

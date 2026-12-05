@@ -21,7 +21,7 @@ func TestMain(m *testing.M) {
 	// Act as an instant, zero-shell-overhead controlhub-mcp capability probe
 	// fixture when invoked with --print-capabilities by tests in this package.
 	if len(os.Args) == 2 && os.Args[1] == "--print-capabilities" {
-		_, _ = os.Stdout.WriteString(`{"supportsAllowedTools":true}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"supportsAllowedTools":true,"supportsEnvVarFlags":true}` + "\n")
 		os.Exit(0)
 	}
 	os.Exit(m.Run())

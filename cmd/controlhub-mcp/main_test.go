@@ -108,15 +108,16 @@ func TestControlHubMCPAllowedToolsEnvFilteringAndFailClosed(t *testing.T) {
 			return "bogus_tool"
 		}
 		return ""
-	}, &bytes.Buffer{}, &bytes.Buffer{}, mcpserver.RunStdio); err == nil {
+	}, &bytes.Buffer{}, &bytes.Buffer{}, mcpserver.RunStdioWithOptions); err == nil {
 		t.Fatal("expected runWithIO to fail closed on invalid CONTROLHUB_MCP_ALLOWED_TOOLS")
 	}
 }
 
 func TestControlHubMCPRunWithIOFlagsAndCapabilities(t *testing.T) {
-	// 1. --print-capabilities prints valid JSON and exits 0 without needing credentials.
+	// 1. --print-capabilities prints valid JSON advertising both supportsAllowedTools
+	//    and supportsEnvVarFlags and exits 0 without needing credentials.
 	var stdout, stderr bytes.Buffer
-	if err := runWithIO([]string{"--print-capabilities"}, func(string) string { return "" }, &stdout, &stderr, func(func(*mcpserver.Upstream) *mcp.Server) error {
+	if err := runWithIO([]string{"--print-capabilities"}, func(string) string { return "" }, &stdout, &stderr, func(mcpserver.StdioOptions, func(*mcpserver.Upstream) *mcp.Server) error {
 		t.Fatal("serve callback must not be invoked for --print-capabilities")
 		return nil
 	}); err != nil {
@@ -124,34 +125,61 @@ func TestControlHubMCPRunWithIOFlagsAndCapabilities(t *testing.T) {
 	}
 	var caps struct {
 		SupportsAllowedTools bool `json:"supportsAllowedTools"`
+		SupportsEnvVarFlags  bool `json:"supportsEnvVarFlags"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &caps); err != nil || !caps.SupportsAllowedTools {
+	if err := json.Unmarshal(stdout.Bytes(), &caps); err != nil || !caps.SupportsAllowedTools || !caps.SupportsEnvVarFlags {
 		t.Fatalf("unexpected --print-capabilities output: %q (err=%v)", stdout.String(), err)
 	}
 
-	// 2. --allowed-tools overrides env and wires exact filtered tool surface via production run callback.
+	// 2. --allowed-tools, --token-env, --url-env, and --allow-insecure-loopback
+	//    wire exact filtered tool surface and isolated env-var lookups without
+	//    ever touching CONTROLHUB_PERSONAL_TOKEN / CONTROLHUB_MCP_URL!
 	up, err := newUpstream("https://console.example.invalid", "chmp_flag_test", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var built *mcp.Server
+	var gotOpts mcpserver.StdioOptions
 	err = runWithIO(
-		[]string{"--allowed-tools=list_targets,describe_table"},
+		[]string{
+			"--allowed-tools=list_targets,describe_table",
+			"--token-env=CONTROLHUB_BRIDGE_TOKEN_abc123",
+			"--url-env=CONTROLHUB_BRIDGE_URL_abc123",
+			"--allow-insecure-loopback",
+		},
 		func(k string) string {
-			if k == "CONTROLHUB_MCP_ALLOWED_TOOLS" {
+			switch k {
+			case "CONTROLHUB_MCP_ALLOWED_TOOLS":
 				return "run_readonly_query"
+			case "CONTROLHUB_PERSONAL_TOKEN":
+				return "chmp_wrong_default_token"
+			case "CONTROLHUB_MCP_URL":
+				return "https://wrong.example.invalid"
+			case "CONTROLHUB_BRIDGE_TOKEN_abc123":
+				return "chmp_isolated_session_token"
+			case "CONTROLHUB_BRIDGE_URL_abc123":
+				return "http://127.0.0.1:8080"
+			default:
+				return ""
 			}
-			return ""
 		},
 		&bytes.Buffer{},
 		&bytes.Buffer{},
-		func(build func(*mcpserver.Upstream) *mcp.Server) error {
+		func(opts mcpserver.StdioOptions, build func(*mcpserver.Upstream) *mcp.Server) error {
+			gotOpts = opts
 			built = build(up)
 			return nil
 		},
 	)
 	if err != nil {
-		t.Fatalf("runWithIO --allowed-tools: %v", err)
+		t.Fatalf("runWithIO flags: %v", err)
+	}
+	if gotOpts.URL != "http://127.0.0.1:8080" || gotOpts.PersonalToken != "chmp_isolated_session_token" || !gotOpts.AllowInsecureLoopback {
+		t.Fatalf("unexpected StdioOptions from custom env flags: %+v", gotOpts)
+	}
+	// Verify the selected options produce a valid loopback Upstream.
+	if _, err := mcpserver.NewUpstream(gotOpts.URL, gotOpts.PersonalToken, gotOpts.AllowInsecureLoopback); err != nil {
+		t.Fatalf("NewUpstream from custom env flags failed: %v", err)
 	}
 	serverPipe, clientPipe := mcp.NewInMemoryTransports()
 	ss, err := built.Connect(t.Context(), serverPipe, nil)
@@ -177,13 +205,50 @@ func TestControlHubMCPRunWithIOFlagsAndCapabilities(t *testing.T) {
 		t.Fatalf("--allowed-tools registered %v, want [describe_table list_targets]", names)
 	}
 
-	// 3. Empty or unknown --allowed-tools fails closed.
+	// 3. Default standalone behavior (no flags) reads CONTROLHUB_MCP_URL,
+	//    CONTROLHUB_PERSONAL_TOKEN, and CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK.
+	var defaultOpts mcpserver.StdioOptions
+	err = runWithIO(
+		nil,
+		func(k string) string {
+			switch k {
+			case "CONTROLHUB_MCP_URL":
+				return "http://127.0.0.1:9090"
+			case "CONTROLHUB_PERSONAL_TOKEN":
+				return "chmp_default_standalone"
+			case "CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK":
+				return "1"
+			default:
+				return ""
+			}
+		},
+		&bytes.Buffer{},
+		&bytes.Buffer{},
+		func(opts mcpserver.StdioOptions, _ func(*mcpserver.Upstream) *mcp.Server) error {
+			defaultOpts = opts
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("runWithIO standalone defaults failed: %v", err)
+	}
+	if defaultOpts.URL != "http://127.0.0.1:9090" || defaultOpts.PersonalToken != "chmp_default_standalone" || !defaultOpts.AllowInsecureLoopback {
+		t.Fatalf("unexpected default StdioOptions: %+v", defaultOpts)
+	}
+
+	// 4. Empty, unknown, or invalid env var flag names fail closed.
 	for _, badArgs := range [][]string{
 		{"--allowed-tools="},
 		{"--allowed-tools=unknown_tool"},
+		{"--token-env="},
+		{"--token-env=1INVALID"},
+		{"--token-env=BAD-NAME"},
+		{"--token-env=FOO=BAR"},
+		{"--url-env="},
+		{"--url-env=https://evil.example"},
 		{"extra-positional"},
 	} {
-		if err := runWithIO(badArgs, func(string) string { return "" }, &bytes.Buffer{}, &bytes.Buffer{}, func(func(*mcpserver.Upstream) *mcp.Server) error {
+		if err := runWithIO(badArgs, func(string) string { return "" }, &bytes.Buffer{}, &bytes.Buffer{}, func(mcpserver.StdioOptions, func(*mcpserver.Upstream) *mcp.Server) error {
 			t.Fatalf("serve must not run for bad args %v", badArgs)
 			return nil
 		}); err == nil {

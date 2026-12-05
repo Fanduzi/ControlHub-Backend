@@ -436,7 +436,7 @@ func verifyMCPConfigBeforeLaunch(cfg MCPConfig) error {
 // probeMCPBinaryCapabilities runs `<mcpBin> --print-capabilities` with a
 // bounded timeout, explicit stdout pipe, process-group teardown on timeout, and
 // scrubbed environment, failing closed if an older binary does not advertise
-// supportsAllowedTools=true.
+// both supportsAllowedTools=true and supportsEnvVarFlags=true.
 func probeMCPBinaryCapabilities(binPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), mcpCapabilityProbeTimeout)
 	defer cancel()
@@ -448,9 +448,10 @@ func probeMCPBinaryCapabilities(binPath string) error {
 	}
 	var caps struct {
 		SupportsAllowedTools bool `json:"supportsAllowedTools"`
+		SupportsEnvVarFlags  bool `json:"supportsEnvVarFlags"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(stdout), &caps); err != nil || !caps.SupportsAllowedTools {
-		return errors.New("controlhub-mcp binary does not advertise supportsAllowedTools capability")
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &caps); err != nil || !caps.SupportsAllowedTools || !caps.SupportsEnvVarFlags {
+		return errors.New("controlhub-mcp binary does not advertise required capabilities (supportsAllowedTools, supportsEnvVarFlags)")
 	}
 	return nil
 }

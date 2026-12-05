@@ -57,6 +57,7 @@ type managedSession struct {
 	mu                  sync.Mutex
 	closed              bool
 	turnActive          bool
+	turnStarting        bool
 	turnGen             uint64
 	activeTurnID        string
 	lastPublicTurnID    string
@@ -460,6 +461,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		return "", ErrTurnInProgress
 	}
 	sess.turnActive = true
+	sess.turnStarting = true
 	sess.turnGen++
 	gen := sess.turnGen
 	sess.activeTurnID = publicTurnID
@@ -525,6 +527,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		sess.mu.Lock()
 		if sess.turnGen == gen {
 			sess.turnActive = false
+			sess.turnStarting = false
 			sess.activeTurnID = ""
 			sess.activeRuntimeTurnID = ""
 			sess.turnCancelRequested = false
@@ -548,8 +551,14 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	var needCancel bool
 	sess.mu.Lock()
 	if sess.turnGen == gen && sess.turnActive {
+		sess.turnStarting = false
 		sess.activeRuntimeTurnID = runtimeTurnID
 		needCancel = !sess.turnCancelDelegated && (sess.turnCancelRequested || ctx.Err() != nil || sess.authCtx.Err() != nil)
+		if needCancel {
+			sess.turnCancelRequested = true
+			sess.turnCancelDelegated = true
+			sess.cancelPendingApprovalsLocked(gen, true)
+		}
 	}
 	sess.mu.Unlock()
 
@@ -592,6 +601,7 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 	}
 	gen := sess.turnGen
 	active := sess.turnActive
+	wasStarting := sess.turnStarting
 	cancelTarget := sess.activeRuntimeTurnID
 	if cancelTarget == "" {
 		cancelTarget = sess.activeTurnID
@@ -605,6 +615,38 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 	sess.mu.Unlock()
 
 	cancelErr := handle.CancelTurn(ctx, cancelTarget)
+	if errors.Is(cancelErr, errNoActiveTurn) {
+		var retryTarget string
+		sess.mu.Lock()
+		if !sess.closed && sess.turnGen == gen && sess.turnActive {
+			if sess.turnStarting {
+				// StartTurn has not yet finished installing/binding this turn in
+				// the adapter. Record the cancel request so StartTurn cancels
+				// immediately once runtimeTurnID binds.
+				sess.turnCancelRequested = true
+				sess.turnCancelDelegated = false
+				sess.cancelPendingApprovalsLocked(gen, true)
+				sess.mu.Unlock()
+				return true, nil
+			}
+			if wasStarting && sess.activeRuntimeTurnID != "" {
+				// StartTurn finished binding while our pre-install CancelTurn
+				// returned errNoActiveTurn; retry once against the bound ID.
+				retryTarget = sess.activeRuntimeTurnID
+			}
+		}
+		if retryTarget == "" {
+			canceledApprovals := 0
+			if !sess.closed && sess.turnGen == gen {
+				canceledApprovals = sess.cancelPendingApprovalsLocked(gen, true)
+			}
+			sess.mu.Unlock()
+			return canceledApprovals > 0, nil
+		}
+		sess.mu.Unlock()
+		cancelErr = handle.CancelTurn(ctx, retryTarget)
+	}
+
 	if cancelErr != nil {
 		if errors.Is(cancelErr, errNoActiveTurn) {
 			sess.mu.Lock()
@@ -915,6 +957,7 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	sess.mu.Lock()
 	sess.closed = true
 	sess.turnActive = false
+	sess.turnStarting = false
 	sess.activeTurnID = ""
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
@@ -954,6 +997,7 @@ func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *manag
 	dec := ApprovalDecision{Decision: ApprovalCancel}
 	sess.closed = true
 	sess.turnActive = false
+	sess.turnStarting = false
 	sess.activeTurnID = ""
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
@@ -998,6 +1042,7 @@ func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess 
 	dec := ApprovalDecision{Decision: ApprovalCancel}
 	sess.closed = true
 	sess.turnActive = false
+	sess.turnStarting = false
 	sess.activeTurnID = ""
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
@@ -1160,6 +1205,7 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 				}
 			}
 			s.turnActive = false
+			s.turnStarting = false
 			s.activeTurnID = ""
 			s.activeRuntimeTurnID = ""
 			s.turnCancelRequested = false

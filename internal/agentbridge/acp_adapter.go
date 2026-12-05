@@ -1280,6 +1280,12 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		Detail:  detail,
 		Options: options,
 	})
+	h.mu.Lock()
+	canceledOrInactive := h.turnCanceled || h.closed || h.retiring || h.activeTurnID != snap.turnID || h.turnGen != snap.turnGen
+	h.mu.Unlock()
+	if canceledOrInactive {
+		return acpCancelledPermissionOutcome(), nil
+	}
 	return mapACPPermissionOutcome(options, rawByPublic, dec, err), nil
 }
 

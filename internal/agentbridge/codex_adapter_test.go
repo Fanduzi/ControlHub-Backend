@@ -2015,6 +2015,187 @@ func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
 	}
 }
 
+func TestCodexRound10IsolatedMCPArgsBlockedCancelAndPreInstallWindow(t *testing.T) {
+	// 1. Per-session random server key + env-var indirection prevents saved
+	//    [mcp_servers.controlhub] config merges, sets required=true, excludes
+	//    both random and standard CONTROLHUB_* vars from shell env, and keeps
+	//    secret token values completely off CLI argv.
+	t.Run("per_session_isolated_mcp_server_key_and_env_flags", func(t *testing.T) {
+		iso1, err := newCodexMCPIsolation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		iso2, err := newCodexMCPIsolation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if iso1.ServerName == iso2.ServerName || iso1.TokenEnv == iso2.TokenEnv || iso1.URLEnv == iso2.URLEnv {
+			t.Fatalf("expected unique per-session isolation keys, got %+v and %+v", iso1, iso2)
+		}
+		if !strings.HasPrefix(iso1.ServerName, "controlhub_bridge_") || len(iso1.ServerName) != len("controlhub_bridge_")+24 {
+			t.Fatalf("unexpected ServerName format: %q", iso1.ServerName)
+		}
+
+		adapter := NewCodexRuntime(CodexRuntimeConfig{Binary: "codex"})
+		secretTok := "chmp_never_on_argv_secret_999"
+		args := adapter.buildSpawnArgs(MCPConfig{
+			Command:               "/opt/bin/controlhub-mcp",
+			BinarySHA256:          strings.Repeat("a", 64),
+			URL:                   "http://127.0.0.1:8080",
+			PersonalToken:         secretTok,
+			AllowedTools:          []string{"list_targets", "describe_table"},
+			AllowInsecureLoopback: true,
+		}, iso1)
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, secretTok) {
+			t.Fatalf("secret token appeared in argv: %s", joined)
+		}
+		if strings.Contains(joined, "mcp_servers.controlhub.") {
+			t.Fatalf("static mcp_servers.controlhub.* key must never be used: %s", joined)
+		}
+		for _, want := range []string{
+			"mcp_servers." + iso1.ServerName + `.command="/opt/bin/controlhub-mcp"`,
+			"mcp_servers." + iso1.ServerName + `.args=["--allowed-tools=list_targets,describe_table","--token-env=` + iso1.TokenEnv + `","--url-env=` + iso1.URLEnv + `","--allow-insecure-loopback"]`,
+			"mcp_servers." + iso1.ServerName + `.env_vars=["` + iso1.TokenEnv + `","` + iso1.URLEnv + `"]`,
+			"mcp_servers." + iso1.ServerName + ".required=true",
+			`shell_environment_policy.exclude=["` + iso1.TokenEnv + `","` + iso1.URLEnv + `","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`,
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("missing expected Codex spawn arg %q in:\n%s", want, joined)
+			}
+		}
+	})
+
+	// 2. Codex CancelTurn MUST NOT cancel pending approvals if turn/interrupt
+	//    fails to enqueue before caller ctx expires (blocked outbound write queue).
+	t.Run("blocked_enqueue_cancel_turn_preserves_pending_approvals", func(t *testing.T) {
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  context.Background(),
+			pending:    make(map[string]chan rpcCallResult),
+		}
+		rpc.outCh <- []byte("{}\n")
+
+		h := &codexSessionHandle{
+			rpc:                 rpc,
+			redactor:            newSecretRedactor(),
+			sessionID:           "sess_codex_blocked_cancel",
+			threadID:            "thr_blocked_1",
+			activeTurnID:        "rt_blocked_1",
+			activePublicTurnID:  "pub_blocked_1",
+			sessionCtx:          context.Background(),
+			turnTerminalEmitted: make(map[string]bool),
+			approvalCancels:     make(map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+		}
+
+		apprCtx, cleanup := h.registerApprovalCancel(context.Background())
+		defer cleanup()
+
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		err := h.CancelTurn(cancelCtx, "rt_blocked_1")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked-enqueue Codex CancelTurn = %v, want context.DeadlineExceeded", err)
+		}
+		if apprCtx.Err() != nil {
+			t.Fatalf("pending Codex approval was erroneously canceled before turn/interrupt enqueued: %v", apprCtx.Err())
+		}
+		h.mu.Lock()
+		_, stillTracked := h.interrupts["rt_blocked_1"]
+		h.mu.Unlock()
+		if stillTracked {
+			t.Fatal("expected pre-enqueue failed interrupt to release ownership in h.interrupts")
+		}
+	})
+
+	// 3. SessionManager.CancelTurn invoked during the pre-install StartTurn window
+	//    (adapter hasn't registered activeTurnID yet and returns errNoActiveTurn)
+	//    MUST return canceled=true and cancel the turn immediately once it binds!
+	t.Run("session_manager_cancel_during_pre_install_turn_starting_window", func(t *testing.T) {
+		inPreInstall := make(chan struct{})
+		releaseBind := make(chan struct{})
+		canceledBoundCh := make(chan string, 1)
+
+		var boundMu sync.Mutex
+		boundRuntimeID := ""
+
+		rt := &fakeRuntime{
+			id:          "fake",
+			displayName: "Fake",
+			available:   true,
+			onStart: func(_ SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+				return &fakeSessionHandle{
+					onStartTurn: func(_ context.Context, _ TurnStartRequest, _ SessionCallbacks) (string, error) {
+						close(inPreInstall)
+						<-releaseBind
+						boundMu.Lock()
+						boundRuntimeID = "rt_bound_after_cancel"
+						boundMu.Unlock()
+						return "rt_bound_after_cancel", nil
+					},
+					onCancelTurn: func(_ context.Context, turnID string, _ SessionCallbacks) error {
+						boundMu.Lock()
+						cur := boundRuntimeID
+						boundMu.Unlock()
+						if cur == "" {
+							// Adapter hasn't installed the turn yet!
+							return errNoActiveTurn
+						}
+						canceledBoundCh <- turnID
+						return nil
+					},
+				}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_preinstall",
+			AdapterID:     "fake",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, sErr := mgr.StartTurn(context.Background(), "auth_preinstall", sess.SessionID, TurnStartRequest{Prompt: "slow-bind"})
+			startErrCh <- sErr
+		}()
+
+		<-inPreInstall
+		canceled, err := mgr.CancelTurn(context.Background(), "auth_preinstall", sess.SessionID)
+		if err != nil || !canceled {
+			close(releaseBind)
+			t.Fatalf("CancelTurn during pre-install window = (%v, %v), want (true, nil)", canceled, err)
+		}
+
+		close(releaseBind)
+		if sErr := <-startErrCh; sErr != nil {
+			t.Fatalf("StartTurn returned unexpected error: %v", sErr)
+		}
+		select {
+		case gotID := <-canceledBoundCh:
+			if gotID != "rt_bound_after_cancel" {
+				t.Fatalf("canceled runtimeTurnID = %q, want rt_bound_after_cancel", gotID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for deferred CancelTurn once pre-install StartTurn bound")
+		}
+	})
+}
+
 func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 	const (
 		origin      = "http://localhost:3000"
@@ -2218,27 +2399,62 @@ func runCodexHelperMain() int {
 		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing -c notify=[] in %v\n", appArgs)
 		return 20
 	}
-	if !strings.Contains(joinedArgs, `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`) {
-		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing shell_environment_policy.exclude in %v\n", appArgs)
-		return 16
-	}
 	if expectMCP {
-		if !strings.Contains(joinedArgs, "mcp_servers.controlhub.command=") ||
-			!strings.Contains(joinedArgs, `mcp_servers.controlhub.env_vars=["CONTROLHUB_MCP_URL","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_ALLOWED_TOOLS"]`) {
-			fmt.Fprintf(os.Stderr, "missing expected -c mcp_servers.controlhub.* flags in %v\n", appArgs)
+		if strings.Contains(joinedArgs, "mcp_servers.controlhub.") {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: static mcp_servers.controlhub.* key used instead of isolated per-session key: %v\n", appArgs)
+			return 12
+		}
+		// Standard CONTROLHUB_PERSONAL_TOKEN / CONTROLHUB_MCP_URL MUST NOT be in Codex's process env.
+		if os.Getenv("CONTROLHUB_PERSONAL_TOKEN") != "" || os.Getenv("CONTROLHUB_MCP_URL") != "" {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: standard CONTROLHUB_PERSONAL_TOKEN/CONTROLHUB_MCP_URL leaked into codex child env\n")
+			return 13
+		}
+		// Locate per-session isolated server key: mcp_servers.controlhub_bridge_<24hex>.command=...
+		var suffix string
+		for _, a := range appArgs {
+			if strings.HasPrefix(a, "mcp_servers.controlhub_bridge_") && strings.Contains(a, ".command=") {
+				rest := strings.TrimPrefix(a, "mcp_servers.controlhub_bridge_")
+				if idx := strings.Index(rest, ".command="); idx == 24 {
+					suffix = rest[:idx]
+					break
+				}
+			}
+		}
+		if suffix == "" {
+			fmt.Fprintf(os.Stderr, "missing per-session mcp_servers.controlhub_bridge_<24hex>.command= in %v\n", appArgs)
+			return 12
+		}
+		srvName := "controlhub_bridge_" + suffix
+		tokenEnv := "CONTROLHUB_BRIDGE_TOKEN_" + suffix
+		urlEnv := "CONTROLHUB_BRIDGE_URL_" + suffix
+		wantExclude := fmt.Sprintf(`shell_environment_policy.exclude=["%s","%s","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`, tokenEnv, urlEnv)
+		if !strings.Contains(joinedArgs, wantExclude) {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing per-session shell_environment_policy.exclude %s in %v\n", wantExclude, appArgs)
+			return 16
+		}
+		wantEnvVars := fmt.Sprintf(`mcp_servers.%s.env_vars=["%s","%s"]`, srvName, tokenEnv, urlEnv)
+		if !strings.Contains(joinedArgs, wantEnvVars) ||
+			!strings.Contains(joinedArgs, fmt.Sprintf("mcp_servers.%s.required=true", srvName)) ||
+			!strings.Contains(joinedArgs, "--token-env="+tokenEnv) ||
+			!strings.Contains(joinedArgs, "--url-env="+urlEnv) {
+			fmt.Fprintf(os.Stderr, "missing expected isolated mcp_servers.%s.* flags in %v\n", srvName, appArgs)
 			return 12
 		}
 		if wantTools := os.Getenv("CODEX_EXPECT_ALLOWED_TOOLS"); wantTools != "" && !strings.Contains(joinedArgs, "--allowed-tools="+wantTools) {
 			fmt.Fprintf(os.Stderr, "missing --allowed-tools=%s in codex mcp args: %v\n", wantTools, appArgs)
 			return 17
 		}
-		if os.Getenv("CONTROLHUB_MCP_URL") != "https://controlhub.internal" || os.Getenv("CONTROLHUB_PERSONAL_TOKEN") != expectToken {
-			fmt.Fprintf(os.Stderr, "missing expected MCP env vars in child env\n")
+		if os.Getenv(urlEnv) != "https://controlhub.internal" || os.Getenv(tokenEnv) != expectToken {
+			fmt.Fprintf(os.Stderr, "missing expected per-session MCP env vars (%s, %s) in child env\n", urlEnv, tokenEnv)
 			return 13
 		}
 	} else {
+		if !strings.Contains(joinedArgs, `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`) {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing shell_environment_policy.exclude in %v\n", appArgs)
+			return 16
+		}
 		if strings.Contains(joinedArgs, "mcp_servers.controlhub") {
-			fmt.Fprintf(os.Stderr, "unexpected mcp_servers.controlhub flag when MCP disabled: %v\n", appArgs)
+			fmt.Fprintf(os.Stderr, "unexpected mcp_servers.controlhub* flag when MCP disabled: %v\n", appArgs)
 			return 14
 		}
 		if os.Getenv("CONTROLHUB_PERSONAL_TOKEN") != "" || os.Getenv("CONTROLHUB_MCP_URL") != "" {

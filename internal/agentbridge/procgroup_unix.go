@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"time"
 )
@@ -39,52 +40,125 @@ func isProcessGroupAlive(pid int) bool {
 }
 
 // terminateAndReapChild signals the entire Unix process group (-pid) with
-// SIGTERM, waits up to grace for members to exit, escalates to SIGKILL on
-// -pid if any member remains alive, polls briefly (up to 1s) for descendants
-// to exit, and then reaps the direct child via cmd.Wait().
+// SIGTERM, waits up to grace for the leader to exit (via non-reaping watcher
+// where available so Linux zombie leaders never cause 3s kill(-pgid,0) stalls)
+// or for the process group to disappear, escalates to SIGKILL on -pid BEFORE
+// calling cmd.Wait() so surviving descendants are terminated cleanly, and then
+// reaps the direct child via cmd.Wait().
 func terminateAndReapChild(ctx context.Context, cmd *exec.Cmd, grace time.Duration) error {
 	if cmd == nil {
 		return nil
 	}
 	if cmd.Process != nil && cmd.Process.Pid > 0 {
 		pid := cmd.Process.Pid
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-
-		alive := isProcessGroupAlive(pid)
-		if alive {
-			deadline := time.NewTimer(grace)
-			ticker := time.NewTicker(10 * time.Millisecond)
-		waitGrace:
-			for alive {
-				select {
-				case <-deadline.C:
-					alive = isProcessGroupAlive(pid)
-					break waitGrace
-				case <-ctx.Done():
-					alive = isProcessGroupAlive(pid)
-					break waitGrace
-				case <-ticker.C:
-					alive = isProcessGroupAlive(pid)
-				}
-			}
-			deadline.Stop()
-			ticker.Stop()
+		watchCh, stopWatch, watchSupported := startLeaderExitWatcher(pid)
+		leaderExited := false
+		if watchSupported && watchCh != nil {
+			defer stopWatch()
 		}
 
-		if alive {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			killDeadline := time.NewTimer(1 * time.Second)
-			killTicker := time.NewTicker(10 * time.Millisecond)
-		waitKill:
-			for isProcessGroupAlive(pid) {
-				select {
-				case <-killDeadline.C:
-					break waitKill
-				case <-killTicker.C:
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+
+		if watchSupported && watchCh != nil {
+			if isProcessGroupAlive(pid) {
+				deadline := time.NewTimer(grace)
+				ticker := time.NewTicker(10 * time.Millisecond)
+			waitGraceWatch:
+				for {
+					select {
+					case exited, ok := <-watchCh:
+						if ok && exited {
+							leaderExited = true
+						}
+						watchCh = nil
+						break waitGraceWatch
+					case <-deadline.C:
+						break waitGraceWatch
+					case <-ctx.Done():
+						break waitGraceWatch
+					case <-ticker.C:
+						if !isProcessGroupAlive(pid) {
+							break waitGraceWatch
+						}
+					}
 				}
+				deadline.Stop()
+				ticker.Stop()
 			}
-			killDeadline.Stop()
-			killTicker.Stop()
+
+			// Always send SIGKILL to -pgid BEFORE cmd.Wait() so any surviving
+			// descendants in the process group are cleaned up cleanly.
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+
+			if runtime.GOOS != "linux" {
+				// On Darwin/BSD, kill(-pgid, 0) returns EPERM/ESRCH once only a
+				// zombie leader remains, so polling isProcessGroupAlive returns
+				// immediately when no descendants exist while waiting cleanly for
+				// any SIGKILL'd descendants to finish exiting before cmd.Wait().
+				killDeadline := time.NewTimer(1 * time.Second)
+				killTicker := time.NewTicker(10 * time.Millisecond)
+			waitKillBSD:
+				for isProcessGroupAlive(pid) {
+					select {
+					case <-killDeadline.C:
+						break waitKillBSD
+					case <-killTicker.C:
+					}
+				}
+				killDeadline.Stop()
+				killTicker.Stop()
+			} else if !leaderExited && watchCh != nil {
+				// On Linux, kill(-pgid, 0) returns 0 for an unreaped zombie
+				// leader; wait only for non-reaping waitid leader exit so we
+				// never stall 1s polling an already-exited zombie leader.
+				killDeadline := time.NewTimer(1 * time.Second)
+				select {
+				case exited, ok := <-watchCh:
+					if ok && exited {
+						leaderExited = true
+					}
+				case <-killDeadline.C:
+				}
+				killDeadline.Stop()
+			}
+			stopWatch()
+		} else {
+			alive := isProcessGroupAlive(pid)
+			if alive {
+				deadline := time.NewTimer(grace)
+				ticker := time.NewTicker(10 * time.Millisecond)
+			waitGrace:
+				for alive {
+					select {
+					case <-deadline.C:
+						alive = isProcessGroupAlive(pid)
+						break waitGrace
+					case <-ctx.Done():
+						alive = isProcessGroupAlive(pid)
+						break waitGrace
+					case <-ticker.C:
+						alive = isProcessGroupAlive(pid)
+					}
+				}
+				deadline.Stop()
+				ticker.Stop()
+			}
+
+			if alive {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				killDeadline := time.NewTimer(1 * time.Second)
+				killTicker := time.NewTicker(10 * time.Millisecond)
+			waitKill:
+				for isProcessGroupAlive(pid) {
+					select {
+					case <-killDeadline.C:
+						break waitKill
+					case <-killTicker.C:
+					}
+				}
+				killDeadline.Stop()
+				killTicker.Stop()
+			}
 		}
 	}
 	return cmd.Wait()

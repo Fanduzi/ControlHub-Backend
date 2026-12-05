@@ -30,7 +30,7 @@ func canonicalTempDir(t *testing.T) string {
 func pinnedTestMCPConfig(t *testing.T, rawURL, token string, args ...string) MCPConfig {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "controlhub-mcp")
-	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho '{\"supportsAllowedTools\":true}'\n"), 0o755); err != nil {
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho '{\"supportsAllowedTools\":true,\"supportsEnvVarFlags\":true}'\n"), 0o755); err != nil {
 		t.Fatalf("write fake controlhub-mcp: %v", err)
 	}
 	digest, err := hashFileSHA256(binPath)

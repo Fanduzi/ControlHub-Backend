@@ -135,6 +135,7 @@ type stdioRPCClient struct {
 	watchDone     chan struct{}
 	done          chan struct{} // closed once teardown finishes reaping and draining
 	teardownOnce  sync.Once
+	exitOnce      sync.Once
 	writerWG      sync.WaitGroup
 }
 
@@ -315,10 +316,8 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		c.closed = true
 		if c.exitErr == nil {
 			c.exitErr = finalErr
-		} else {
-			finalErr = c.exitErr
 		}
-		wasExplicit := c.explicitClose
+		finalErr = c.exitErr
 		pending := c.pending
 		c.pending = make(map[string]chan rpcCallResult)
 		c.mu.Unlock()
@@ -328,11 +327,22 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 
 		failPending(pending, finalErr)
 		close(c.done)
-
-		if !wasExplicit && c.onExit != nil {
-			c.onExit(finalErr)
-		}
 	})
+
+	// Invoke onExit strictly OUTSIDE teardownOnce.Do so a concurrent Close()
+	// caller (e.g. an ACP prompt worker holding h.turnWG) never deadlocks
+	// waiting on teardownOnce while onExit waits on h.turnWG.Wait().
+	if !explicitClose && c.onExit != nil {
+		c.mu.Lock()
+		wasExplicit := c.explicitClose
+		finalErr := c.exitErr
+		c.mu.Unlock()
+		if !wasExplicit {
+			c.exitOnce.Do(func() {
+				c.onExit(finalErr)
+			})
+		}
+	}
 }
 
 func (c *stdioRPCClient) signalClosing() {

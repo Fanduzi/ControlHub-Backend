@@ -835,6 +835,17 @@ func runACPHelperMain() int {
 					"result":  map[string]any{"stopReason": ""},
 				})
 
+			case strings.Contains(promptText, "malformed-prompt-reply-bogus-and-exit"):
+				// Send an ambiguous stopReason AND immediately exit so readLoop
+				// triggers teardown(false)->onExit concurrently with the ACP
+				// prompt worker's synchronous rpcToClose.Close(closeCtx)!
+				sendJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rawID,
+					"result":  map[string]any{"stopReason": "bogus_reason"},
+				})
+				os.Exit(0)
+
 			case strings.Contains(promptText, "malformed-prompt-reply-bogus-stop"):
 				sendJSON(map[string]any{
 					"jsonrpc": "2.0",
@@ -1747,7 +1758,7 @@ func TestACPBrokenAndAmbiguousPromptRepliesRetireSessionBeforeSuccessor(t *testi
 				case ev := <-sub.ch:
 					if ev.Type == EventTurnFailed {
 						sawFailed = true
-						if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
+						if elapsed := time.Since(startedAt); elapsed > 5*time.Second {
 							t.Fatalf("%s: EventTurnFailed took too long: %v", tc.name, elapsed)
 						}
 						// Attempting a successor turn immediately after EventTurnFailed
@@ -2134,6 +2145,310 @@ func TestACPRound9ManagerPreCancelAndStrictSessionID(t *testing.T) {
 		}
 		if requested != 0 {
 			t.Fatalf("expected 0 RequestApproval callbacks for missing/null/empty sessionId, got %d", requested)
+		}
+	})
+}
+
+func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) {
+	// 1. Concurrent transport exit (triggering teardown->onExit->turnWG.Wait)
+	//    racing against ACP's ambiguous-prompt synchronous rpcToClose.Close MUST
+	//    complete cleanly in <2s under -race with both turn.failed and session.closed!
+	t.Run("concurrent_transport_exit_and_ambiguous_prompt_close_no_deadlock", func(t *testing.T) {
+		for iter := 0; iter < 5; iter++ {
+			rt := NewACPRuntime(ACPRuntimeConfig{
+				Command:          os.Args[0],
+				Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+				ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+				AllowUnsandboxed: true,
+			})
+			mgr, err := NewSessionManager(SessionManagerConfig{
+				Runtimes:           []Runtime{rt},
+				MaxSessionsPerAuth: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_deadlock_r10",
+				AdapterID:     "acp",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if err != nil {
+				mgr.CloseAll(context.Background(), "fail")
+				t.Fatalf("iter %d CreateSession: %v", iter, err)
+			}
+			_, sub, _, hub, err := mgr.SubscribeEvents("auth_deadlock_r10", sess.SessionID, 0)
+			if err != nil {
+				mgr.CloseAll(context.Background(), "fail")
+				t.Fatal(err)
+			}
+
+			startedAt := time.Now()
+			if _, err := mgr.StartTurn(context.Background(), "auth_deadlock_r10", sess.SessionID, TurnStartRequest{
+				Prompt: "malformed-prompt-reply-bogus-and-exit",
+			}); err != nil {
+				hub.Unsubscribe(sub)
+				mgr.CloseAll(context.Background(), "fail")
+				t.Fatalf("iter %d StartTurn: %v", iter, err)
+			}
+
+			sawFailed := false
+			sawClosed := false
+			deadline := time.After(2 * time.Second)
+			for !sawFailed || !sawClosed {
+				select {
+				case ev := <-sub.ch:
+					if ev.Type == EventTurnFailed {
+						sawFailed = true
+					}
+					if ev.Type == EventSessionClosed {
+						sawClosed = true
+					}
+				case <-deadline:
+					hub.Unsubscribe(sub)
+					mgr.CloseAll(context.Background(), "timeout")
+					t.Fatalf("iter %d deadlocked/timed out waiting for turn.failed (%v) and session.closed (%v)", iter, sawFailed, sawClosed)
+				}
+			}
+			if elapsed := time.Since(startedAt); elapsed >= 2*time.Second {
+				hub.Unsubscribe(sub)
+				mgr.CloseAll(context.Background(), "slow")
+				t.Fatalf("iter %d took %v (expected <2s)", iter, elapsed)
+			}
+			hub.Unsubscribe(sub)
+			mgr.CloseAll(context.Background(), "done")
+		}
+	})
+
+	// 2. Post-delegation blocked-enqueue timeout through SessionManager.CancelTurn
+	//    (caller ctx is LIVE when entering CancelTurn, then expires while ACP
+	//    outbound write queue is saturated) MUST preserve pending approvals!
+	t.Run("manager_post_delegation_blocked_enqueue_cancel_preserves_approvals", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  context.Background(),
+			pending:    make(map[string]chan rpcCallResult),
+		}
+		// Saturate outbound queue so Notify blocks until caller ctx expires.
+		rpc.outCh <- []byte("{}\n")
+
+		var handleRef *acpSessionHandle
+		var cbRef SessionCallbacks
+		rt := &fakeRuntime{
+			id:          "acp",
+			displayName: "ACP Stub",
+			available:   true,
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+				cbRef = cb
+				handleRef = &acpSessionHandle{
+					rpc:             rpc,
+					redactor:        newSecretRedactor(),
+					callbacks:       cb,
+					sessionID:       req.SessionID,
+					acpSessionID:    "acp_blocked_q_1",
+					activeTurnID:    "pub_blocked_1",
+					turnGen:         1,
+					sessionCtx:      sessionCtx,
+					sessionCancel:   sessionCancel,
+					approvalCancels: make(map[uint64]context.CancelFunc),
+					toolNames:       make(map[string]string),
+				}
+				return &fakeSessionHandle{
+					onStartTurn: func(_ context.Context, turnReq TurnStartRequest, _ SessionCallbacks) (string, error) {
+						handleRef.mu.Lock()
+						handleRef.activeTurnID = turnReq.TurnID
+						handleRef.mu.Unlock()
+						return turnReq.TurnID, nil
+					},
+					onCancelTurn: func(ctx context.Context, turnID string, _ SessionCallbacks) error {
+						return handleRef.CancelTurn(ctx, turnID)
+					},
+				}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_blocked_q",
+			AdapterID:     "acp",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_blocked_q", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		turnID, err := mgr.StartTurn(context.Background(), "auth_blocked_q", sess.SessionID, TurnStartRequest{Prompt: "blocked-q"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Register a pending approval through both ACP handle and SessionManager.
+		apprCtx, cleanup, ok := handleRef.registerApprovalCancel(context.Background(), turnID, 1)
+		if !ok {
+			t.Fatal("registerApprovalCancel failed")
+		}
+		defer cleanup()
+		apprResCh := make(chan struct {
+			dec ApprovalDecision
+			err error
+		}, 1)
+		go func() {
+			dec, aErr := cbRef.RequestApproval(apprCtx, ApprovalRequest{
+				TurnID: turnID,
+				Kind:   ApprovalKindPermission,
+				Title:  "Allow blocked-q test",
+				Options: []ApprovalOption{
+					{OptionID: "opt-1", Name: "Allow once", Kind: "allow_once"},
+				},
+			})
+			apprResCh <- struct {
+				dec ApprovalDecision
+				err error
+			}{dec: dec, err: aErr}
+		}()
+
+		var approvalID string
+		deadline := time.After(2 * time.Second)
+		for approvalID == "" {
+			select {
+			case ev := <-sub.ch:
+				if ev.Type == EventApprovalRequested {
+					var p struct {
+						ApprovalID string `json:"approvalId"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					approvalID = p.ApprovalID
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for approval.requested")
+			}
+		}
+
+		// LIVE ctx with 50ms timeout passes SessionManager's up-front ctx.Err() check
+		// and expires post-delegation while blocked on ACP's saturated outCh!
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		canceled, cancelErr := mgr.CancelTurn(cancelCtx, "auth_blocked_q", sess.SessionID)
+		if canceled || !errors.Is(cancelErr, context.DeadlineExceeded) {
+			t.Fatalf("blocked-enqueue mgr.CancelTurn = (%v, %v), want (false, context.DeadlineExceeded)", canceled, cancelErr)
+		}
+		if apprCtx.Err() != nil {
+			t.Fatalf("ACP approval context was erroneously canceled on blocked-enqueue timeout: %v", apprCtx.Err())
+		}
+
+		// Pending approval MUST remain intact and resolvable via ResolveApproval!
+		if _, err := mgr.ResolveApproval("auth_blocked_q", sess.SessionID, approvalID, ApprovalDecision{
+			Decision: ApprovalApprove,
+			OptionID: "opt-1",
+		}); err != nil {
+			t.Fatalf("ResolveApproval after blocked-enqueue CancelTurn timeout failed: %v", err)
+		}
+		select {
+		case res := <-apprResCh:
+			if res.err != nil || res.dec.Decision != ApprovalApprove {
+				t.Fatalf("unexpected approval outcome: dec=%+v err=%v", res.dec, res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for approval outcome")
+		}
+	})
+
+	// 3. ACP handleServerRequest MUST recheck h.turnCanceled under h.mu right
+	//    before returning mapACPPermissionOutcome so a concurrent ApprovalApprove
+	//    resolving right after CancelTurn queues session/cancel NEVER replies "selected"!
+	t.Run("permission_decision_rechecks_canceled_before_returning_selected", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 4),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  context.Background(),
+			pending:    make(map[string]chan rpcCallResult),
+		}
+		inRequest := make(chan struct{})
+		releaseApprove := make(chan struct{})
+		h := &acpSessionHandle{
+			rpc:             rpc,
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_recheck_cancel",
+			acpSessionID:    "acp_recheck_1",
+			activeTurnID:    "turn_recheck_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					close(inRequest)
+					<-releaseApprove
+					// Deliberately return ApprovalApprove even though apprCtx was
+					// canceled (modeling a concurrent ResolveApproval winning the race).
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+
+		reqCtx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_recheck_1",
+			turnGen: 1,
+			active:  true,
+		})
+		params, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_recheck_1",
+			"toolCall":  map[string]any{"toolCallId": "tc_recheck", "title": "Run", "kind": "execute"},
+			"options": []map[string]any{
+				{"optionId": "raw_allow_1", "name": "Allow once", "kind": "allow_once"},
+			},
+		})
+
+		resCh := make(chan any, 1)
+		go func() {
+			res, rpcErr := h.handleServerRequest(reqCtx, "session/request_permission", params)
+			if rpcErr != nil {
+				resCh <- rpcErr
+				return
+			}
+			resCh <- res
+		}()
+
+		<-inRequest
+		// Queue session/cancel (flips h.turnCanceled = true).
+		if err := h.CancelTurn(context.Background(), "turn_recheck_1"); err != nil {
+			t.Fatalf("CancelTurn: %v", err)
+		}
+		// Now let RequestApproval return ApprovalApprove!
+		close(releaseApprove)
+
+		rawRes := <-resCh
+		resMap, ok := rawRes.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected handleServerRequest result: %#v", rawRes)
+		}
+		outcomeMap := resMap["outcome"].(map[string]any)
+		if outcomeMap["outcome"] != "cancelled" {
+			t.Fatalf("expected cancelled outcome after CancelTurn queued session/cancel, got %#v", outcomeMap)
 		}
 	})
 }

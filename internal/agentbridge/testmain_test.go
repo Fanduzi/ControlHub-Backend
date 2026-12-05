@@ -18,10 +18,13 @@ func TestMain(m *testing.M) {
 			case strings.HasPrefix(base, "old-controlhub-mcp"):
 				os.Exit(2)
 			case strings.HasPrefix(base, "nocap-controlhub-mcp"):
-				fmt.Println(`{"supportsAllowedTools":false}`)
+				fmt.Println(`{"supportsAllowedTools":false,"supportsEnvVarFlags":true}`)
+				os.Exit(0)
+			case strings.HasPrefix(base, "noenvflag-controlhub-mcp"):
+				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":false}`)
 				os.Exit(0)
 			default:
-				fmt.Println(`{"supportsAllowedTools":true}`)
+				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":true}`)
 				os.Exit(0)
 			}
 		}
