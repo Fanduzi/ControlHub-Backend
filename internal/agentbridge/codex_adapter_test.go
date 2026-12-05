@@ -4017,6 +4017,187 @@ func TestCodexRound15Hardening(t *testing.T) {
 	})
 }
 
+func TestCodexRound16Hardening(t *testing.T) {
+	newFCBase := func(t *testing.T, secrets []string, onReq func(ApprovalRequest) (ApprovalDecision, error)) (*codexSessionHandle, func()) {
+		t.Helper()
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		h := &codexSessionHandle{
+			sessionID:           "sess_r16_fc",
+			threadID:            "thr_r16_1",
+			activeTurnID:        "rt_r16_1",
+			activePublicTurnID:  "pub_r16_1",
+			redactor:            newSecretRedactor(secrets...),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					return onReq(req)
+				},
+			},
+		}
+		return h, sessionCancel
+	}
+
+	// 1. Validate actual rendered diff preview length (>= 64 bytes after UTF-8
+	//    rune slicing and trailing-newline trimming), declining fail-closed when
+	//    a multi-byte UTF-8 rune or trailing newlines push the rendered preview
+	//    below 64 bytes.
+	t.Run("rendered_diff_preview_below_64_bytes_at_utf8_or_newline_boundary_declines", func(t *testing.T) {
+		var prompts int
+		h, cleanup := newFCBase(t, nil, func(_ ApprovalRequest) (ApprovalDecision, error) {
+			prompts++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+		defer cleanup()
+
+		// Exact byte math:
+		//   headerBuf = "Files:\n" (7) + "- add " (6) + padPath (L) + "\n" (1) + "- update u.go\n" (14) = 28 + L
+		//   diffBanner = "\nDiff:\n" (7), secHeader = "--- u.go\n" (9)
+		//   total non-diff = 44 + L
+		// Choose L so availForDiffs == 64 + len("\n...[truncated]") == 79 exactly!
+		const targetAlloc = minCodexFileChangeDiffPreviewBytes + len(codexTruncatedSuffix) // 79
+		padLen := maxCodexFileChangeSummaryBytes - 44 - targetAlloc
+		padPath := strings.Repeat("p", padLen)
+
+		sendPair := func(itemID, diff string) any {
+			notif, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r16_1",
+				"turnId":   "rt_r16_1",
+				"item": map[string]any{
+					"id":   itemID,
+					"type": "fileChange",
+					"changes": []map[string]any{
+						{"path": padPath, "kind": map[string]any{"type": "add"}, "diff": ""},
+						{"path": "u.go", "kind": map[string]any{"type": "update"}, "diff": diff},
+					},
+				},
+			})
+			h.handleNotification("item/started", notif)
+			appr, _ := json.Marshal(map[string]any{"threadId": "thr_r16_1", "turnId": "rt_r16_1", "itemId": itemID})
+			res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", appr)
+			return res
+		}
+
+		// (a) 63 ASCII bytes + 4-byte emoji spanning byte 63..66 -> sliced to 63 bytes < 64 -> decline!
+		utf8BoundaryDiff := strings.Repeat("x", 63) + "😀" + strings.Repeat("y", 100)
+		if res := sendPair("fc_utf8_63", utf8BoundaryDiff); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("utf8 63B rendered preview reply = %#v, want decline", res)
+		}
+
+		// (b) 60 ASCII bytes + "\n\n\n\n" + trailing content -> TrimRight leaves 60 bytes < 64 -> decline!
+		newlineBoundaryDiff := strings.Repeat("x", 60) + "\n\n\n\n" + strings.Repeat("y", 100)
+		if res := sendPair("fc_nl_60", newlineBoundaryDiff); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("newline-trimmed 60B rendered preview reply = %#v, want decline", res)
+		}
+		if prompts != 0 {
+			t.Fatalf("sub-64B rendered previews prompted operator %d times, want 0", prompts)
+		}
+
+		// (c) Control: exact 64 ASCII bytes + trailing content -> rendered body is 64B >= 64 -> accept!
+		exact64Diff := strings.Repeat("x", 64) + strings.Repeat("y", 100)
+		if res := sendPair("fc_exact_64", exact64Diff); res.(map[string]any)["decision"] != "accept" || prompts != 1 {
+			t.Fatalf("exact 64B rendered preview reply = %#v prompts=%d, want accept/1", res, prompts)
+		}
+	})
+
+	// 2. If redacting path or move_path alters the string, decline fail-closed
+	//    immediately rather than showing a [REDACTED] file path for approval.
+	t.Run("redacted_path_or_move_path_declines_fail_closed", func(t *testing.T) {
+		const secret = "chmp_secret_path_tok_987"
+		var prompts int
+		h, cleanup := newFCBase(t, []string{secret}, func(_ ApprovalRequest) (ApprovalDecision, error) {
+			prompts++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+		defer cleanup()
+
+		cases := []struct {
+			id       string
+			path     string
+			movePath any
+		}{
+			{id: "fc_sec_path", path: "secrets/" + secret + ".yaml", movePath: nil},
+			{id: "fc_sec_move", path: "safe.yaml", movePath: "dest/" + secret + ".yaml"},
+		}
+		for _, tc := range cases {
+			kind := map[string]any{"type": "update"}
+			if tc.movePath != nil {
+				kind["move_path"] = tc.movePath
+			}
+			notif, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r16_1",
+				"turnId":   "rt_r16_1",
+				"item": map[string]any{
+					"id":   tc.id,
+					"type": "fileChange",
+					"changes": []map[string]any{
+						{"path": tc.path, "kind": kind, "diff": "+ok\n"},
+					},
+				},
+			})
+			h.handleNotification("item/started", notif)
+			appr, _ := json.Marshal(map[string]any{"threadId": "thr_r16_1", "turnId": "rt_r16_1", "itemId": tc.id})
+			res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", appr)
+			if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "decline" {
+				t.Fatalf("%s reply = %#v, want decline", tc.id, res)
+			}
+		}
+		if prompts != 0 {
+			t.Fatalf("redacted path/move_path prompted operator %d times, want 0", prompts)
+		}
+	})
+
+	// 3. formatExactFilePath MUST quote interior whitespace, Unicode line/format
+	//    separators (\u2028, \u2029, \u0085, \u200b), quotes, backslashes, and
+	//    unspaced "->", while keeping clean plain paths unquoted.
+	t.Run("format_exact_file_path_quotes_ambiguous_chars_and_keeps_plain_paths", func(t *testing.T) {
+		var gotReq ApprovalRequest
+		h, cleanup := newFCBase(t, nil, func(req ApprovalRequest) (ApprovalDecision, error) {
+			gotReq = req
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		})
+		defer cleanup()
+
+		notif, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r16_1",
+			"turnId":   "rt_r16_1",
+			"item": map[string]any{
+				"id":   "fc_quote_all",
+				"type": "fileChange",
+				"changes": []map[string]any{
+					{"path": "src/main.go", "kind": map[string]any{"type": "update"}, "diff": "+plain\n"},
+					{"path": "dir/my file.go", "kind": map[string]any{"type": "add"}, "diff": "+space\n"},
+					{"path": "a\u2028b.go", "kind": map[string]any{"type": "add"}, "diff": "+ls\n"},
+					{"path": "a\u2029b.go", "kind": map[string]any{"type": "add"}, "diff": "+ps\n"},
+					{"path": "a->b.go", "kind": map[string]any{"type": "update", "move_path": "c'd\\e.go"}, "diff": "+arrow\n"},
+				},
+			},
+		})
+		h.handleNotification("item/started", notif)
+		appr, _ := json.Marshal(map[string]any{"threadId": "thr_r16_1", "turnId": "rt_r16_1", "itemId": "fc_quote_all"})
+		res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", appr)
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" {
+			t.Fatalf("quote_all reply = %#v, want accept", res)
+		}
+		for _, want := range []string{
+			"- update src/main.go\n",
+			`- add "dir/my file.go"`,
+			`- add "a\u2028b.go"`,
+			`- add "a\u2029b.go"`,
+			`- update "a->b.go" -> "c'd\\e.go"`,
+		} {
+			if !strings.Contains(gotReq.Detail, want) {
+				t.Fatalf("Detail missing %q:\n%s", want, gotReq.Detail)
+			}
+		}
+	})
+}
+
 // TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
 // subprocess executed via os.Args[0] during Codex adapter tests.
 func TestCodexHelperProcess(t *testing.T) {

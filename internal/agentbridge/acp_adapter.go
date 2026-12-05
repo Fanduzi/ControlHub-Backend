@@ -308,9 +308,10 @@ type acpSessionHandle struct {
 	pendingTurnRetireID   string
 	pendingTurnRetireWhy  string
 	transportGoneFired    bool
-	beforePromptClose     func() // Optional test hook invoked right before synchronous rpcToClose.Close.
-	beforeTurnStartedEmit func() // Optional test hook invoked right before Emit(EventTurnStarted).
-	onExitEntered         func() // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
+	beforePromptClose     func()       // Optional test hook invoked right before synchronous rpcToClose.Close.
+	beforeTurnStartedEmit func()       // Optional test hook invoked right before Emit(EventTurnStarted).
+	onNotificationEntered func(string) // Optional test hook invoked after handleNotification snapshots active turn before awaiting startedCh.
+	onExitEntered         func()       // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
 }
 
 func (h *acpSessionHandle) outboundSemChan() chan struct{} {
@@ -1191,6 +1192,9 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 		return
 	}
 	if startedCh != nil {
+		if hook := h.onNotificationEntered; hook != nil {
+			hook(method)
+		}
 		select {
 		case <-startedCh:
 		case <-h.sessionCtx.Done():
@@ -1609,27 +1613,26 @@ func (h *acpSessionHandle) beginReplyEnqueueFailureRetirement(turnID string) ([]
 	return cancels, rpcToClose, fireGone
 }
 
-// finishReplyEnqueueFailureRetirement cancels pending approvals and closes the
-// failed transport + fires unconditional OnTransportClosed asynchronously so
-// the server-request goroutine can return and unblock stdioRPCClient.reqWG.
+// finishReplyEnqueueFailureRetirement cancels pending approvals, closes the
+// failed transport, waits for any active prompt worker to finish publishing
+// turn.failed (h.turnWG.Wait), and then invokes unconditional OnTransportClosed
+// asynchronously so the server-request goroutine can return and unblock
+// stdioRPCClient.reqWG without discarding in-flight turn.failed events.
 func (h *acpSessionHandle) finishReplyEnqueueFailureRetirement(cancels []context.CancelFunc, rpcToClose *stdioRPCClient, fireGone func()) {
 	for _, fn := range cancels {
 		fn()
 	}
-	if rpcToClose != nil {
-		go func() {
+	go func() {
+		if rpcToClose != nil {
 			closeCtx, cancelClose := context.WithTimeout(context.Background(), defaultShutdownGrace)
-			defer cancelClose()
 			_ = rpcToClose.Close(closeCtx)
-			if fireGone != nil {
-				fireGone()
-			}
-		}()
-		return
-	}
-	if fireGone != nil {
-		go fireGone()
-	}
+			cancelClose()
+		}
+		h.turnWG.Wait()
+		if fireGone != nil {
+			fireGone()
+		}
+	}()
 }
 
 func isValidACPPermissionKind(kind string) bool {

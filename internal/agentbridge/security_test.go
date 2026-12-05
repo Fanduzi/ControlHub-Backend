@@ -157,6 +157,8 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://xn--bcher-kva.example.",
 		"https://xn--ls8h.example",
 		"http://my_host.local:3000",
+		"https://a`b.example",
+		"https://a{b}.example",
 		"https://-bad.example:3000",
 		"https://bad-.example:3000",
 		"https://console.example.com:80",
@@ -194,6 +196,8 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://xn--bcher-kva.example.",
 		"https://xn--ls8h.example",
 		"http://my_host.local:3000",
+		"https://a`b.example",
+		"https://a{b}.example",
 		"https://-bad.example:3000",
 		"https://bad-.example:3000",
 		"https://console.example.com:80",
@@ -248,10 +252,13 @@ func TestParseAllowedOrigins(t *testing.T) {
 		{"http://localhost:3000/api"},
 		{"http://localhost:3000?x=1"},
 		{"http://localhost:3000#frag"},
+		{"https://example.com#"},
+		{"https://example.com?"},
 		{"http://user:pass@localhost:3000"},
 		{"ftp://localhost:3000"},
 		{"localhost:3000"},
 		{"http://localhost:"},
+		{"http://[::1]:"},
 		{"http://[localhost]:3000"},
 		{"http://[127.0.0.1]:3000"},
 		{"http://127.1:3000"},
@@ -273,6 +280,10 @@ func TestParseAllowedOrigins(t *testing.T) {
 		{"http://foo%2ebar.com:3000"},
 		{"http://127%2e0%2e0%2e1:3000"},
 		{"http://foo^bar.example:3000"},
+		{"https://a\\b.example"},
+		{"https://a<b.example"},
+		{"https://a>b.example"},
+		{"https://a|b.example"},
 	}
 	for _, list := range badLists {
 		if _, _, err := ParseAllowedOrigins(list); err == nil {
@@ -451,6 +462,25 @@ func TestSecurityMiddlewareHostOriginCORSPNA(t *testing.T) {
 			t.Fatalf("disallowed ACRH status = %d, want 403", rec.Code)
 		}
 	})
+}
+
+func TestWorkspaceRegistryRejectsSymlinkTargetWithControlChars(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("newline in filename is disallowed by Windows filesystem")
+	}
+	base := t.TempDir()
+	badTarget := filepath.Join(base, "bad\ntarget")
+	if err := os.MkdirAll(badTarget, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	cleanLink := filepath.Join(base, "clean-link")
+	if err := os.Symlink(badTarget, cleanLink); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	reg, err := NewWorkspaceRegistry([]string{cleanLink})
+	if err == nil || !strings.Contains(err.Error(), "control characters") {
+		t.Fatalf("NewWorkspaceRegistry(%q) = (%v, %v), want control characters error", cleanLink, reg, err)
+	}
 }
 
 func TestWorkspaceRegistryEphemeralFallbackDir(t *testing.T) {

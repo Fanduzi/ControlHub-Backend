@@ -2643,6 +2643,7 @@ func (h *codexSessionHandle) finishReplyEnqueueFailureRetirement(shouldEmit bool
 			_ = rpcToClose.Close(closeCtx)
 			cancelClose()
 		}
+		h.turnWG.Wait()
 		if fireGone != nil {
 			fireGone()
 		}
@@ -2753,16 +2754,26 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		if errKindType != nil || (kindType != "add" && kindType != "delete" && kindType != "update") {
 			return "", codexFileChangeSummary{}, false
 		}
+		scrubbedPath := redactor.scrubString(pathVal)
+		if scrubbedPath != pathVal {
+			// Never ask the operator to approve a file whose exact path cannot be
+			// displayed safely without redaction.
+			return "", codexFileChangeSummary{}, false
+		}
 		var displayMovePath string
 		if moveRaw, hasMove := kindFields["move_path"]; hasMove && hasNonNullJSON(moveRaw) {
 			mp, errMove := decodeStrictJSONString(moveRaw)
 			if errMove != nil || mp == "" {
 				return "", codexFileChangeSummary{}, false
 			}
-			displayMovePath = formatExactFilePath(redactor.scrubString(mp))
+			scrubbedMove := redactor.scrubString(mp)
+			if scrubbedMove != mp {
+				return "", codexFileChangeSummary{}, false
+			}
+			displayMovePath = formatExactFilePath(scrubbedMove)
 		}
 		entries = append(entries, parsedChange{
-			displayPath:     formatExactFilePath(redactor.scrubString(pathVal)),
+			displayPath:     formatExactFilePath(scrubbedPath),
 			kind:            kindType,
 			displayMovePath: displayMovePath,
 			diff:            redactor.scrubString(diffVal),
@@ -2909,9 +2920,11 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		if len(preview) > alloc[i] {
 			preview = boundUTF8Bytes(preview, alloc[i])
 			body := strings.TrimSuffix(preview, codexTruncatedSuffix)
-			if len(body) == 0 || (strings.TrimSpace(ds.normDiff) != "" && strings.TrimSpace(body) == "") {
+			if len(body) < minCodexFileChangeDiffPreviewBytes || (strings.TrimSpace(ds.normDiff) != "" && strings.TrimSpace(body) == "") {
 				return "", codexFileChangeSummary{}, false
 			}
+		} else if len(preview) == 0 {
+			return "", codexFileChangeSummary{}, false
 		}
 		b.WriteString("--- ")
 		b.WriteString(ds.displayPath)
@@ -2933,15 +2946,16 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 }
 
 // formatExactFilePath preserves exact path identity without trimming whitespace;
-// paths with leading/trailing whitespace, control characters, quotes, or " -> "
-// are rendered unambiguously with strconv.Quote so they cannot spoof trimmed
-// paths or inject lines into the approval preview.
+// paths containing any whitespace (leading, trailing, interior, or Unicode
+// whitespace/line separators), control/non-graphic/format runes, quotes,
+// backslashes, or "->" are rendered unambiguously with strconv.Quote so they
+// cannot spoof paths or inject lines into the approval preview.
 func formatExactFilePath(p string) string {
-	if strings.TrimSpace(p) != p || strings.Contains(p, `"`) || strings.Contains(p, " -> ") {
+	if strings.Contains(p, "->") {
 		return strconv.Quote(p)
 	}
 	for _, r := range p {
-		if unicode.IsControl(r) {
+		if unicode.IsSpace(r) || !unicode.IsGraphic(r) || unicode.Is(unicode.Cf, r) || r == '"' || r == '\'' || r == '\\' {
 			return strconv.Quote(p)
 		}
 	}

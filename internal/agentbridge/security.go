@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -220,24 +219,68 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 		if strings.Contains(origin, "%") {
 			return nil, nil, fmt.Errorf("invalid origin %q: percent-encoding is forbidden", origin)
 		}
-		u, err := url.Parse(origin)
-		if err != nil {
-			return nil, nil, fmt.Errorf("invalid origin %q: %w", origin, err)
+		// Direct exact-origin grammar: scheme "://" authority, with zero path,
+		// query, userinfo, fragment, backslash, whitespace, or control bytes.
+		sepIdx := strings.Index(origin, "://")
+		if sepIdx <= 0 {
+			return nil, nil, fmt.Errorf("invalid origin %q: must be exact scheme://host[:port]", origin)
 		}
-		scheme := strings.ToLower(u.Scheme)
+		scheme := strings.ToLower(origin[:sepIdx])
 		if scheme != "http" && scheme != "https" {
 			return nil, nil, fmt.Errorf("invalid origin %q: scheme must be http or https", origin)
 		}
-		if u.Hostname() == "" || u.Host == "" {
+		authority := origin[sepIdx+3:]
+		if authority == "" {
 			return nil, nil, fmt.Errorf("invalid origin %q: host is required", origin)
 		}
-		if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-			return nil, nil, fmt.Errorf("invalid origin %q: must be exact scheme://host[:port] without path, query, userinfo, or fragment", origin)
+		for i := 0; i < len(authority); i++ {
+			b := authority[i]
+			if b <= 0x20 || b >= 0x7f {
+				return nil, nil, fmt.Errorf("invalid origin %q: hostname must be printable ASCII (use punycode xn--... for internationalized domains)", origin)
+			}
+			switch b {
+			case '/', '?', '#', '@', '\\':
+				return nil, nil, fmt.Errorf("invalid origin %q: must be exact scheme://host[:port] without path, query, userinfo, or fragment", origin)
+			}
 		}
-		if strings.HasSuffix(u.Host, ":") {
-			return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+
+		var rawHost, port string
+		var isIPv6 bool
+		if strings.HasPrefix(authority, "[") {
+			closeIdx := strings.IndexByte(authority, ']')
+			if closeIdx < 0 {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
+			}
+			rawHost = authority[1:closeIdx]
+			rest := authority[closeIdx+1:]
+			if rest != "" {
+				if rest[0] != ':' || len(rest) == 1 {
+					return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+				}
+				port = rest[1:]
+			}
+			isIPv6 = true
+		} else {
+			if strings.ContainsAny(authority, "[]") {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid host", origin)
+			}
+			if colonIdx := strings.LastIndexByte(authority, ':'); colonIdx >= 0 {
+				if strings.IndexByte(authority, ':') != colonIdx {
+					return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
+				}
+				rawHost = authority[:colonIdx]
+				port = authority[colonIdx+1:]
+				if port == "" {
+					return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+				}
+			} else {
+				rawHost = authority
+			}
 		}
-		port := u.Port()
+		if rawHost == "" {
+			return nil, nil, fmt.Errorf("invalid origin %q: host is required", origin)
+		}
+
 		portSuffix := ""
 		if port != "" {
 			if !validPort(port, false) {
@@ -250,21 +293,14 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 				portSuffix = ":" + strconv.Itoa(portNum)
 			}
 		}
-		rawHost := u.Hostname()
-		for i := 0; i < len(rawHost); i++ {
-			if rawHost[i] > 0x7f || rawHost[i] <= 0x20 || rawHost[i] == 0x7f {
-				return nil, nil, fmt.Errorf("invalid origin %q: hostname must be printable ASCII (use punycode xn--... for internationalized domains)", origin)
-			}
-		}
+
 		host := strings.ToLower(rawHost)
-		if strings.HasPrefix(u.Host, "[") {
+		if isIPv6 {
 			addr, addrErr := netip.ParseAddr(host)
 			if addrErr != nil || !addr.Is6() || addr.Zone() != "" {
 				return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
 			}
 			host = "[" + formatWHATWGIPv6(addr) + "]"
-		} else if strings.Contains(host, ":") {
-			return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
 		} else if endsInIPv4Number(host) {
 			// Per WHATWG URL §3.5.5, reject abbreviated, octal, hex, or integer
 			// IPv4 forms (e.g. 127.1, 0177.0.0.1, 0x7f.1, 2130706433) so allowlist

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -854,4 +855,93 @@ func TestStdioRPCFailedFallbackAndConcurrencyLimitTriggerOnExitAndReclaimQuota(t
 
 		assertQuotaReclaimed(t, mgr, "auth_conclimit_exit")
 	})
+}
+
+type failingStdinRacingClose struct {
+	onClose func()
+}
+
+func (f *failingStdinRacingClose) Write(_ []byte) (int, error) {
+	return 0, errors.New("broken pipe")
+}
+
+func (f *failingStdinRacingClose) Close() error {
+	if f.onClose != nil {
+		f.onClose()
+	}
+	return nil
+}
+
+// TestStdioRPCWriteErrorRacingCloseStillFiresOnExit verifies that writeLoop
+// records transportFailed=true atomically under c.mu alongside writeErr so a
+// racing Close() arriving right after c.mu.Unlock() (inside stdin.Close) can
+// NEVER flip explicitClose=true and suppress onExit.
+func TestStdioRPCWriteErrorRacingCloseStillFiresOnExit(t *testing.T) {
+	clientCtx, clientCancel := context.WithCancel(context.Background())
+	defer clientCancel()
+
+	onExitCh := make(chan error, 1)
+	var closeOnce sync.Once
+	var rpc *stdioRPCClient
+	closeDone := make(chan struct{})
+
+	stdin := &failingStdinRacingClose{
+		onClose: func() {
+			closeOnce.Do(func() {
+				// Simulate Close() racing right after writeLoop releases c.mu
+				// and BEFORE writeLoop reaches c.failTransport(wErr).
+				go func() {
+					defer close(closeDone)
+					_ = rpc.Close(context.Background())
+				}()
+				// Wait briefly until Close has entered c.mu / teardownOnce.
+				deadline := time.Now().Add(time.Second)
+				for time.Now().Before(deadline) {
+					rpc.mu.Lock()
+					closing := rpc.closing
+					rpc.mu.Unlock()
+					if closing {
+						break
+					}
+					time.Sleep(1 * time.Millisecond)
+				}
+			})
+		},
+	}
+
+	rpc = &stdioRPCClient{
+		stdin:        stdin,
+		outCh:        make(chan []byte, 4),
+		closingCh:    make(chan struct{}),
+		writerDone:   make(chan struct{}),
+		done:         make(chan struct{}),
+		clientCtx:    clientCtx,
+		clientCancel: clientCancel,
+		redactor:     newSecretRedactor(),
+		pending:      make(map[string]chan rpcCallResult),
+		reqSem:       make(chan struct{}, 2),
+		onExit: func(err error) {
+			onExitCh <- err
+		},
+	}
+	rpc.writerWG.Add(1)
+	go rpc.writeLoop()
+
+	// Trigger write failure in writeLoop.
+	rpc.outCh <- []byte(`{"jsonrpc":"2.0","method":"ping"}` + "\n")
+
+	select {
+	case exitErr := <-onExitCh:
+		if exitErr == nil || !strings.Contains(exitErr.Error(), "broken pipe") {
+			t.Fatalf("expected onExit with preserved write error, got %v", exitErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("onExit was suppressed by racing Close() after unexpected write error")
+	}
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for racing Close() to finish")
+	}
 }

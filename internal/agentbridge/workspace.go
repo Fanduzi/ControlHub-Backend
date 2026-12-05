@@ -50,6 +50,14 @@ func NewWorkspaceRegistry(rawPaths []string) (*WorkspaceRegistry, error) {
 			return nil, fmt.Errorf("resolve symlinks for workspace %q: %w", raw, err)
 		}
 		resolved = filepath.Clean(resolved)
+		if resolved == "" || !utf8.ValidString(resolved) {
+			return nil, fmt.Errorf("workspace %q resolved to an invalid path", raw)
+		}
+		for _, r := range resolved {
+			if unicode.IsControl(r) {
+				return nil, fmt.Errorf("workspace %q resolves to a path containing control characters", raw)
+			}
+		}
 		info, err := os.Stat(resolved)
 		if err != nil {
 			return nil, fmt.Errorf("stat workspace %q: %w", raw, err)

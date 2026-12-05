@@ -780,6 +780,12 @@ func (c *stdioRPCClient) writeLoop() {
 					c.writeErr = wErr
 				}
 				closing := c.closing
+				if !closing && !c.explicitClose {
+					c.transportFailed = true
+					if c.exitErr == nil {
+						c.exitErr = wErr
+					}
+				}
 				c.mu.Unlock()
 				_ = c.stdin.Close()
 				if !closing {
