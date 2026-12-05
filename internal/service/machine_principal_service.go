@@ -16,14 +16,15 @@ import (
 )
 
 var (
-	ErrMachinePrincipalForbidden  = errors.New("machine principal administration forbidden")
-	ErrPersonalQueryDisabled      = errors.New("personal query tokens are not enabled")
-	ErrMachinePrincipalValidation = errors.New("machine principal validation failed")
-	ErrMachineCredentialNotFound  = errors.New("machine credential not found")
-	ErrMachineCredentialInvalid   = errors.New("invalid machine credential")
-	ErrMachineCredentialExpired   = errors.New("machine credential expired")
-	ErrMachineCredentialRevoked   = errors.New("machine credential revoked")
-	ErrMachineScopeDenied         = errors.New("machine credential scope denied")
+	ErrMachinePrincipalForbidden         = errors.New("machine principal administration forbidden")
+	ErrPersonalCredentialRotateForbidden = fmt.Errorf("%w: personal credentials cannot be rotated by an administrator", ErrMachinePrincipalForbidden)
+	ErrPersonalQueryDisabled             = errors.New("personal query tokens are not enabled")
+	ErrMachinePrincipalValidation        = errors.New("machine principal validation failed")
+	ErrMachineCredentialNotFound         = errors.New("machine credential not found")
+	ErrMachineCredentialInvalid          = errors.New("invalid machine credential")
+	ErrMachineCredentialExpired          = errors.New("machine credential expired")
+	ErrMachineCredentialRevoked          = errors.New("machine credential revoked")
+	ErrMachineScopeDenied                = errors.New("machine credential scope denied")
 )
 
 type MachineCredentialInsert struct {
@@ -138,12 +139,9 @@ func (s *MachinePrincipalService) Rotate(ctx context.Context, actor Authenticate
 		return model.MachineCredentialIssue{}, fmt.Errorf("%w: credential id must be positive", ErrMachinePrincipalValidation)
 	}
 	now := s.now().UTC()
-	scopes, err := model.NormalizeMachineScopes(req.Scopes)
-	if err != nil {
-		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
-	}
-	// Rotation must not widen a personal token beyond the personal allowlist,
-	// and must not grant human-owner-bound scopes to a service principal.
+	// Personal tokens belong exclusively to their human owner; administrators
+	// retain Revoke as an emergency kill-switch but must never mint a replacement
+	// secret that can act as another user.
 	owner, err := s.repo.OwnerOfCredential(ctx, oldCredentialID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.MachineCredentialIssue{}, ErrMachineCredentialNotFound
@@ -152,15 +150,15 @@ func (s *MachinePrincipalService) Rotate(ctx context.Context, actor Authenticate
 		return model.MachineCredentialIssue{}, err
 	}
 	if owner != nil {
-		scopes, err = model.NormalizePersonalMachineScopes(req.Scopes)
-		if err != nil {
-			return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
-		}
-	} else {
-		for _, scope := range scopes {
-			if model.IsPersonalOnlyMachineScope(scope) {
-				return model.MachineCredentialIssue{}, fmt.Errorf("%w: scope %s is only permitted for personal tokens", ErrMachinePrincipalValidation, scope)
-			}
+		return model.MachineCredentialIssue{}, ErrPersonalCredentialRotateForbidden
+	}
+	scopes, err := model.NormalizeMachineScopes(req.Scopes)
+	if err != nil {
+		return model.MachineCredentialIssue{}, fmt.Errorf("%w: %v", ErrMachinePrincipalValidation, err)
+	}
+	for _, scope := range scopes {
+		if model.IsPersonalOnlyMachineScope(scope) {
+			return model.MachineCredentialIssue{}, fmt.Errorf("%w: scope %s is only permitted for personal tokens", ErrMachinePrincipalValidation, scope)
 		}
 	}
 	expiresAt, err := model.ResolveMachineCredentialExpiry(now, req.ExpiresAt)

@@ -172,6 +172,8 @@ func writeMachinePrincipalError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrPersonalQueryDisabled):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "personal query tokens are not enabled")
+	case errors.Is(err, service.ErrPersonalCredentialRotateForbidden):
+		writeJSONError(w, http.StatusForbidden, "forbidden", "personal credentials cannot be rotated by an administrator")
 	case errors.Is(err, service.ErrMachinePrincipalForbidden):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "admin role is required")
 	case errors.Is(err, service.ErrMachinePrincipalValidation):

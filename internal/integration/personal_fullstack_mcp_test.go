@@ -4,6 +4,7 @@ package integration
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -305,6 +306,37 @@ func TestPersonalFullStackMCP(t *testing.T) {
 		savedOut.ReviewPath != fmt.Sprintf("/investigations/%d", savedOut.ID) {
 		t.Fatalf("save_investigation_draft unexpected result: %s err=%v", rawSaved, err)
 	}
+
+	// Verify DB ownership & machine-principal audit attribution for personal-token draft saves:
+	// owner_user_id stays aliceID, audit_events attributes actor_machine_principal_id == aliceFull.Principal.ID
+	// (actor_user_id IS NULL), and conclusion text is never copied into audit_events.changes.
+	var storedOwner uint64
+	if err := db.QueryRow(`SELECT owner_user_id FROM service_investigation_runs WHERE id = ?`, savedOut.ID).Scan(&storedOwner); err != nil {
+		t.Fatalf("query saved run owner: %v", err)
+	}
+	if storedOwner != aliceID {
+		t.Fatalf("saved run owner_user_id = %d, want aliceID %d", storedOwner, aliceID)
+	}
+	var auditUser, auditMachine sql.Null[uint64]
+	var auditChanges string
+	if err := db.QueryRow(`SELECT actor_user_id, actor_machine_principal_id, COALESCE(changes, '')
+		FROM audit_events
+		WHERE target_resource_id = ? AND event_type = 'service.investigation.saved'
+		ORDER BY id DESC LIMIT 1`, serviceRes.ID).Scan(&auditUser, &auditMachine, &auditChanges); err != nil {
+		t.Fatalf("query investigation audit event: %v", err)
+	}
+	if auditUser.Valid || !auditMachine.Valid || auditMachine.V != aliceFull.Principal.ID {
+		t.Fatalf("personal draft audit actor = (user:%v machine:%v), want (NULL, %d)", auditUser, auditMachine, aliceFull.Principal.ID)
+	}
+	if strings.Contains(auditChanges, "M13 full-stack stdio personal draft") {
+		t.Fatalf("audit_events.changes leaked conclusion text: %s", auditChanges)
+	}
+
+	// Unapproved table in explain_query fails closed with query_result_disclosure_blocked.
+	personalMCPCall(t, aliceClient, "explain_query", map[string]any{
+		"targetId":  mysqlTarget,
+		"statement": "SELECT id FROM users",
+	}, "query_result_disclosure_blocked")
 
 	// Alice can read back her personal draft via list_investigations & get_investigation.
 	rawInvList := personalMCPCall(t, aliceClient, "list_investigations", map[string]any{"scope": "personal"}, "")

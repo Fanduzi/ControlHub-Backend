@@ -155,7 +155,16 @@ func requireFreshQueryActor(authService *service.AuthService, cfg QueryExecution
 // authenticated user with the current server-owned role.
 func verifyBearer(authService *service.AuthService, emitter service.AuthAuditEmitter, w http.ResponseWriter, r *http.Request) (*service.AuthenticatedUser, bool) {
 	const prefix = "Bearer "
-	header := r.Header.Get("Authorization")
+	values := r.Header.Values("Authorization")
+	if len(values) > 1 {
+		emitter.EmitAuthAudit("auth.bearer", "rejected", nil, nil)
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
+		return nil, false
+	}
+	header := ""
+	if len(values) == 1 {
+		header = values[0]
+	}
 	if strings.HasPrefix(header, prefix+"chmp_") {
 		writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 		return nil, false

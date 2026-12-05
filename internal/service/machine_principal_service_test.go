@@ -508,32 +508,24 @@ func TestRotationCannotWidenAPersonalTokenScope(t *testing.T) {
 	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now })
 	admin := AuthenticatedUser{ID: 7, Role: "admin"}
 
-	// Personal credential 21 cannot be rotated to admin/write/audit scopes.
-	for _, forbidden := range [][]model.MachineScope{
+	// Administrators must NEVER rotate another user's personal credential (21):
+	// minting a new secret for a personal principal would let an admin impersonate
+	// that user and read their private investigations.
+	for _, scopes := range [][]model.MachineScope{
+		{model.MachineScopeGovernedSelect},
+		{model.MachineScopeInvestigationsRead, model.MachineScopeGovernedSelect},
 		{model.MachineScopeAuditRead},
-		{model.MachineScopeNamedViewsRead},
-		{model.MachineScopeInventoryIngest},
-		{model.MachineScopeHealthWrite},
-		{model.MachineScopeDeploymentsWrite},
-		{model.MachineScopeGovernedSelect, model.MachineScopeAuditRead},
 	} {
-		if _, err := svc.Rotate(t.Context(), admin, 21, model.MachineCredentialRotateRequest{Scopes: forbidden}); !errors.Is(err, ErrMachinePrincipalValidation) {
-			t.Fatalf("widened personal rotation(%v) error = %v, want validation", forbidden, err)
+		if _, err := svc.Rotate(t.Context(), admin, 21, model.MachineCredentialRotateRequest{Scopes: scopes}); !errors.Is(err, ErrMachinePrincipalForbidden) || !errors.Is(err, ErrPersonalCredentialRotateForbidden) {
+			t.Fatalf("admin Rotate personal credential(%v) error = %v, want ErrPersonalCredentialRotateForbidden", scopes, err)
 		}
 	}
 	if repo.rotateCalls != 0 {
-		t.Fatalf("widened personal rotation reached the repository %d times", repo.rotateCalls)
+		t.Fatalf("forbidden personal rotation reached the repository %d times", repo.rotateCalls)
 	}
-	// Personal credential 21 can rotate within the 5-scope personal allowlist.
-	issue, err := svc.Rotate(t.Context(), admin, 21, model.MachineCredentialRotateRequest{
-		Scopes: []model.MachineScope{model.MachineScopeInvestigationsRead, model.MachineScopeGovernedSelect, model.MachineScopeInventoryRead},
-	})
-	if err != nil {
-		t.Fatalf("personal rotation within allowlist failed: %v", err)
-	}
-	wantPersonal := []model.MachineScope{model.MachineScopeInventoryRead, model.MachineScopeGovernedSelect, model.MachineScopeInvestigationsRead}
-	if !reflect.DeepEqual(issue.Credential.Scopes, wantPersonal) {
-		t.Fatalf("personal rotation scopes = %#v, want %#v", issue.Credential.Scopes, wantPersonal)
+	// Administrators retain Revoke on personal credentials as an emergency kill-switch.
+	if err := svc.Revoke(t.Context(), admin, 21); err != nil {
+		t.Fatalf("admin emergency Revoke of personal credential failed: %v", err)
 	}
 	// Service principal credential 20 rejects personal-only investigations scopes.
 	for _, personalOnly := range []model.MachineScope{model.MachineScopeInvestigationsRead, model.MachineScopeInvestigationsDraft} {

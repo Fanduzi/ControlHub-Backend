@@ -22,12 +22,28 @@ func machinePrincipalFromContext(ctx context.Context) (model.MachinePrincipalIde
 	return identity, ok
 }
 
+func singleAuthorizationHeader(r *http.Request) (string, bool) {
+	values := r.Header.Values("Authorization")
+	if len(values) > 1 {
+		return "", false
+	}
+	if len(values) == 0 {
+		return "", true
+	}
+	return values[0], true
+}
+
 func requireMachineCredential(svc machineCredentialAPI, scope model.MachineScope) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHeader, ok := singleAuthorizationHeader(r)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "machine_credential_invalid", "ambiguous authorization header")
+				return
+			}
 			const prefix = "Bearer "
-			token := strings.TrimPrefix(r.Header.Get("Authorization"), prefix)
-			if token == r.Header.Get("Authorization") {
+			token := strings.TrimPrefix(authHeader, prefix)
+			if token == authHeader {
 				writeJSONError(w, http.StatusUnauthorized, "machine_credential_invalid", "machine credential is required")
 				return
 			}
@@ -46,7 +62,12 @@ func requireUserOrMachineCredential(svc machineCredentialAPI, scope model.Machin
 		machine := requireMachineCredential(svc, scope)(next)
 		user := requireUser(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer chmp_") {
+			authHeader, ok := singleAuthorizationHeader(r)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
+				return
+			}
+			if strings.HasPrefix(authHeader, "Bearer chmp_") {
 				machine.ServeHTTP(w, r)
 				return
 			}
@@ -57,13 +78,17 @@ func requireUserOrMachineCredential(svc machineCredentialAPI, scope model.Machin
 
 // requireUserOrPersonalCredential admits either an authenticated human session
 // or a personally owned machine credential carrying the required scope. Service
-// machine principals (PersonalOwnerID == 0) and unwired machine credential
-// services fail closed with 403 machine_scope_denied.
+// machine principals (PersonalOwnerID == 0), repeated Authorization headers,
+// and unwired machine credential services fail closed.
 func requireUserOrPersonalCredential(svc machineCredentialAPI, scope model.MachineScope, requireUser func(http.Handler) http.Handler) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		user := requireUser(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			authHeader := r.Header.Get("Authorization")
+			authHeader, ok := singleAuthorizationHeader(r)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
+				return
+			}
 			if strings.HasPrefix(authHeader, "Bearer chmp_") {
 				if svc == nil {
 					writeMachineCredentialError(w, service.ErrMachineScopeDenied)

@@ -11,10 +11,11 @@ import (
 )
 
 type fakeRunRepo struct {
-	runs   []model.SavedInvestigationRun
-	owners map[uint64]uint64
-	nextID uint64
-	getErr error
+	runs          []model.SavedInvestigationRun
+	owners        map[uint64]uint64
+	auditMachines map[uint64]uint64
+	nextID        uint64
+	getErr        error
 }
 
 func (f *fakeRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
@@ -26,6 +27,18 @@ func (f *fakeRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, ru
 	f.owners[run.ID] = owner
 	f.runs = append(f.runs, run)
 	return run, nil
+}
+
+func (f *fakeRunRepo) InsertPersonalMachineInvestigationRun(ctx context.Context, owner, machinePrincipalID uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	saved, err := f.InsertInvestigationRun(ctx, owner, run, now)
+	if err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	if f.auditMachines == nil {
+		f.auditMachines = map[uint64]uint64{}
+	}
+	f.auditMachines[saved.ID] = machinePrincipalID
+	return saved, nil
 }
 
 func (f *fakeRunRepo) ListInvestigationRuns(context.Context, uint64, int) ([]model.SavedInvestigationRun, error) {
@@ -361,10 +374,25 @@ func TestSharedInvestigationRedactsPrivateExecutionAndAllowsTeammateRerun(t *tes
 		t.Fatalf("teammate rerun = %+v", rerun)
 	}
 
-	// List scope filtering works accurately for both operators.
+	// List scope filtering works accurately for both operators, and foreign shared
+	// runs with execution citations retain the marker-only ownerOnlyRedacted flag.
 	sharedOnly, err := deployments.ListVisibleInvestigations(t.Context(), 8, model.InvestigationScopeShared)
 	if err != nil || len(sharedOnly) != 2 {
 		t.Fatalf("shared scope list = %d, err=%v", len(sharedOnly), err)
+	}
+	var sawRedactedMarker bool
+	for _, item := range sharedOnly {
+		if item.ID == shared.ID {
+			if item.Execution == nil || !item.Execution.OwnerOnlyRedacted || item.Execution.ExecutionID != "" || item.Execution.LockEvidence != nil || item.Execution.Summary != nil {
+				t.Fatalf("foreign shared list item must carry marker-only ownerOnlyRedacted: %+v", item.Execution)
+			}
+			sawRedactedMarker = true
+		} else if item.ID == rerun.ID && item.Execution != nil {
+			t.Fatalf("owned rerun without execution should omit execution in list: %+v", item.Execution)
+		}
+	}
+	if !sawRedactedMarker {
+		t.Fatal("shared list did not include owner 7's shared run")
 	}
 	personalOnly, err := deployments.ListVisibleInvestigations(t.Context(), 8, model.InvestigationScopePersonal)
 	if err != nil || len(personalOnly) != 1 || personalOnly[0].ID != rerun.ID {

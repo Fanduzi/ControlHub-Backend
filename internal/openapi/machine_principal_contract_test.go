@@ -95,18 +95,59 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		}
 	}
 
+	// ServiceMachineScope must exclude personal-only investigations:* scopes and drive admin create/rotate.
+	serviceScopeEnum := doc.Components.Schemas["ServiceMachineScope"].Value.Enum
+	for _, forbidden := range []string{"investigations:read", "investigations:draft"} {
+		if containsEnum(serviceScopeEnum, forbidden) {
+			t.Fatalf("ServiceMachineScope must exclude personal-only scope %q", forbidden)
+		}
+	}
+	for _, schemaName := range []string{"MachinePrincipalCreateRequest", "MachineCredentialRotateRequest"} {
+		itemsRef := doc.Components.Schemas[schemaName].Value.Properties["scopes"].Value.Items.Ref
+		if itemsRef != "#/components/schemas/ServiceMachineScope" {
+			t.Fatalf("%s.scopes.items ref = %q, want #/components/schemas/ServiceMachineScope", schemaName, itemsRef)
+		}
+	}
+
 	personalScopes := doc.Components.Schemas["PersonalMachinePrincipalCreateRequest"].Value.Properties["scopes"].Value
 	if personalScopes == nil || personalScopes.Items == nil || personalScopes.Items.Value == nil {
 		t.Fatal("PersonalMachinePrincipalCreateRequest.scopes schema missing")
 	}
+	if personalScopes.MinItems != 0 {
+		t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes.minItems = %d, want 0 (empty defaults to governed-select)", personalScopes.MinItems)
+	}
+	if personalScopes.Items.Ref != "#/components/schemas/PersonalMachineScope" {
+		t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes.items ref = %q, want #/components/schemas/PersonalMachineScope", personalScopes.Items.Ref)
+	}
 	for _, want := range []string{"governed-select", "inventory:read", "relations:read", "investigations:read", "investigations:draft"} {
 		if !containsEnum(personalScopes.Items.Value.Enum, want) {
-			t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes enum missing %q", want)
+			t.Fatalf("PersonalMachineScope enum missing %q", want)
 		}
 	}
 	for _, forbidden := range []string{"audit:read", "named-views:read", "inventory:ingest", "health:write", "inventory:catalog-sync", "deployments:write"} {
 		if containsEnum(personalScopes.Items.Value.Enum, forbidden) {
-			t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes must not allow %q", forbidden)
+			t.Fatalf("PersonalMachineScope must not allow %q", forbidden)
+		}
+	}
+
+	// Personal-admitted Explain and Investigation routes must document 429 (with Retry-After) and 502.
+	for _, route := range []struct{ path, method string }{
+		{"/query-targets/{id}/explain", "POST"},
+		{"/resources/{id}/deployment-investigation", "GET"},
+		{"/resources/{id}/service-investigation", "GET"},
+		{"/resources/{id}/investigations", "POST"},
+		{"/me/investigations", "GET"},
+		{"/me/investigations/{runId}", "GET"},
+		{"/investigations", "GET"},
+		{"/investigations/{runId}", "GET"},
+	} {
+		op := operationAt(t, doc, route.path, route.method)
+		resp429 := op.Responses.Value("429")
+		if resp429 == nil || resp429.Value == nil || resp429.Value.Headers["Retry-After"] == nil {
+			t.Fatalf("%s %s must document 429 with Retry-After header", route.method, route.path)
+		}
+		if op.Responses.Value("502") == nil {
+			t.Fatalf("%s %s must document 502 for fail-closed personal budget/audit failures", route.method, route.path)
 		}
 	}
 

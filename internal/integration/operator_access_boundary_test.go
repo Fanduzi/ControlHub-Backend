@@ -118,8 +118,15 @@ func TestOperatorAccessBoundary(t *testing.T) {
 				return fmt.Sprintf("/me/investigations/%d", adminRunID)
 			}
 			return fmt.Sprintf("/me/investigations/%d", editorRunID)
+		case "/me/investigations/{runId}/rerun":
+			if userID == adminID {
+				return fmt.Sprintf("/me/investigations/%d/rerun", adminRunID)
+			}
+			return fmt.Sprintf("/me/investigations/%d/rerun", editorRunID)
 		case "/investigations/{runId}":
 			return fmt.Sprintf("/investigations/%d", sharedRunID)
+		case "/investigations/{runId}/rerun":
+			return fmt.Sprintf("/investigations/%d/rerun", sharedRunID)
 		default:
 			return boundaryRequestPath(op, targetID)
 		}
@@ -127,6 +134,9 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	bodyForOp := func(op operatoraccess.Operation) string {
 		if op.Method == http.MethodPost && op.Path == "/resources/{id}/investigations" {
 			return invSaveBody
+		}
+		if op.Method == http.MethodPost && (op.Path == "/me/investigations/{runId}/rerun" || op.Path == "/investigations/{runId}/rerun") {
+			return `{"conclusion":"boundary rerun"}`
 		}
 		return boundaryBody(op)
 	}

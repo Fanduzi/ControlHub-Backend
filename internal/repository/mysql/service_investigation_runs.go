@@ -33,9 +33,23 @@ func NewInvestigationRunRepository(db *sql.DB) *InvestigationRunRepository {
 	return &InvestigationRunRepository{db: db}
 }
 
-// InsertInvestigationRun writes the run and its audit event in one transaction.
+// InsertInvestigationRun writes the run and its human-attributed audit event in one transaction.
 // The conclusion is stored but never copied into the audit trail.
 func (r *InvestigationRunRepository) InsertInvestigationRun(ctx context.Context, owner uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	return r.insertInvestigationRun(ctx, owner, 0, run, now)
+}
+
+// InsertPersonalMachineInvestigationRun writes a personal-token draft owned by
+// owner while attributing audit_events to actor_machine_principal_id (actor_user_id = NULL).
+// The conclusion is stored on the run but never copied into the audit trail.
+func (r *InvestigationRunRepository) InsertPersonalMachineInvestigationRun(ctx context.Context, owner, machinePrincipalID uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	if machinePrincipalID == 0 {
+		return model.SavedInvestigationRun{}, service.ErrMachineScopeDenied
+	}
+	return r.insertInvestigationRun(ctx, owner, machinePrincipalID, run, now)
+}
+
+func (r *InvestigationRunRepository) insertInvestigationRun(ctx context.Context, owner, machinePrincipalID uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
 	evidence, err := json.Marshal(investigationCapture{Service: run.Evidence, Execution: run.Execution})
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
@@ -91,8 +105,14 @@ func (r *InvestigationRunRepository) InsertInvestigationRun(ctx context.Context,
 	if run.ParentRunID != nil {
 		changes = append(changes, model.AuditChange{Field: "investigation.parentRunId", Operation: model.AuditChangeAdd, After: *run.ParentRunID})
 	}
-	if err := insertInventoryAuditTx(ctx, tx, owner, run.ServiceID, "service.investigation.saved", changes); err != nil {
-		return model.SavedInvestigationRun{}, err
+	var auditErr error
+	if machinePrincipalID != 0 {
+		auditErr = insertMachineInventoryAuditTx(ctx, tx, machinePrincipalID, run.ServiceID, "service.investigation.saved", changes)
+	} else {
+		auditErr = insertInventoryAuditTx(ctx, tx, owner, run.ServiceID, "service.investigation.saved", changes)
+	}
+	if auditErr != nil {
+		return model.SavedInvestigationRun{}, auditErr
 	}
 	var displayName, email string
 	_ = tx.QueryRowContext(ctx, `select coalesce(display_name,''), coalesce(email,'') from users where id=?`, owner).Scan(&displayName, &email)

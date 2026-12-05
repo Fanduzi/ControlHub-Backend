@@ -35,6 +35,13 @@ type VisibleInvestigationRunRepository interface {
 	GetVisibleInvestigationRun(context.Context, uint64, uint64) (model.SavedInvestigationRun, error)
 }
 
+// MachineInvestigationRunRepository extends InvestigationRunRepository so
+// personal-token draft writes retain the human owner on service_investigation_runs
+// while attributing audit_events to actor_machine_principal_id (actor_user_id = NULL).
+type MachineInvestigationRunRepository interface {
+	InsertPersonalMachineInvestigationRun(ctx context.Context, owner, machinePrincipalID uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error)
+}
+
 // ExecutionEvidenceReader proves the caller can already read one execution.
 type ExecutionEvidenceReader interface {
 	ReadPGLockEvidence(context.Context, model.QueryExecutionIdentity, uint64) (model.PGLockEvidence, error)
@@ -72,7 +79,44 @@ func (s *DeploymentService) SaveInvestigation(ctx context.Context, owner, servic
 	if visibility == "" {
 		visibility = model.InvestigationVisibilityPersonal
 	}
-	return s.persistInvestigation(ctx, owner, visibility, evidence, execution, nil, req.Conclusion)
+	return s.persistInvestigation(ctx, owner, 0, visibility, evidence, execution, nil, req.Conclusion)
+}
+
+// SavePersonalInvestigation saves a personal-only investigation draft on behalf
+// of a personally owned machine credential. Explicit visibility="personal" is
+// mandatory, the owner's personal budget is enforced fail-closed, and the audit
+// row attributes actor_machine_principal_id = identity.ID while owner_user_id
+// remains identity.PersonalOwnerID.
+func (s *DeploymentService) SavePersonalInvestigation(ctx context.Context, identity model.MachinePrincipalIdentity, serviceID uint64, req model.SaveInvestigationRequest) (model.SavedInvestigationRun, error) {
+	if identity.ID == 0 || identity.PersonalOwnerID == 0 {
+		return model.SavedInvestigationRun{}, ErrMachineScopeDenied
+	}
+	if req.Visibility != model.InvestigationVisibilityPersonal {
+		return model.SavedInvestigationRun{}, ErrMachineScopeDenied
+	}
+	if serviceID == 0 || s.runs == nil || req.Validate() != nil {
+		return model.SavedInvestigationRun{}, ErrValidationFailed
+	}
+	if _, ok := s.runs.(MachineInvestigationRunRepository); !ok {
+		return model.SavedInvestigationRun{}, ErrQueryBackendFailure
+	}
+	var saved model.SavedInvestigationRun
+	err := s.ChargePersonalCall(ctx, identity.PersonalOwnerID, func(ctx context.Context) error {
+		evidence, err := s.reviewedEvidence(ctx, serviceID, req)
+		if err != nil {
+			return err
+		}
+		execution, err := s.investigationExecution(ctx, identity.PersonalOwnerID, req.ExecutionID, evidence.Dependencies)
+		if err != nil {
+			return err
+		}
+		saved, err = s.persistInvestigation(ctx, identity.PersonalOwnerID, identity.ID, model.InvestigationVisibilityPersonal, evidence, execution, nil, req.Conclusion)
+		return err
+	})
+	if err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	return saved, nil
 }
 
 // reviewedEvidence is the evidence the operator saw. The signed capture proves
@@ -158,7 +202,7 @@ func (s *DeploymentService) rerunInvestigationWithVisibility(ctx context.Context
 			targetVisibility = model.InvestigationVisibilityPersonal
 		}
 	}
-	return s.persistInvestigation(ctx, caller, targetVisibility, evidence, execution, &previous.ID, conclusion)
+	return s.persistInvestigation(ctx, caller, 0, targetVisibility, evidence, execution, &previous.ID, conclusion)
 }
 
 func (s *DeploymentService) ListInvestigations(ctx context.Context, owner uint64) ([]model.SavedInvestigationRun, error) {
@@ -201,9 +245,15 @@ func (s *DeploymentService) ListVisibleInvestigations(ctx context.Context, calle
 		}
 	}
 	for i := range runs {
-		runs[i].Execution = nil
 		if runs[i].Visibility == "" {
 			runs[i].Visibility = model.InvestigationVisibilityPersonal
+		}
+		if runs[i].Execution != nil && !runs[i].OwnedByCaller {
+			runs[i].Execution = &model.InvestigationExecution{
+				OwnerOnlyRedacted: true,
+			}
+		} else {
+			runs[i].Execution = nil
 		}
 	}
 	return runs, err
@@ -319,7 +369,7 @@ func (s *DeploymentService) investigationExecution(ctx context.Context, owner ui
 	return &model.InvestigationExecution{ExecutionID: raw, LockEvidence: &evidence}, nil
 }
 
-func (s *DeploymentService) persistInvestigation(ctx context.Context, owner uint64, visibility string, evidence model.ServiceInvestigation, execution *model.InvestigationExecution, parent *uint64, conclusion string) (model.SavedInvestigationRun, error) {
+func (s *DeploymentService) persistInvestigation(ctx context.Context, owner, machinePrincipalID uint64, visibility string, evidence model.ServiceInvestigation, execution *model.InvestigationExecution, parent *uint64, conclusion string) (model.SavedInvestigationRun, error) {
 	if visibility == "" {
 		visibility = model.InvestigationVisibilityPersonal
 	}
@@ -334,5 +384,12 @@ func (s *DeploymentService) persistInvestigation(ctx context.Context, owner uint
 	// The capture token is short-lived review state, never part of the record.
 	run.Evidence.CaptureToken = ""
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
+	if machinePrincipalID != 0 {
+		machineRepo, ok := s.runs.(MachineInvestigationRunRepository)
+		if !ok {
+			return model.SavedInvestigationRun{}, ErrQueryBackendFailure
+		}
+		return machineRepo.InsertPersonalMachineInvestigationRun(ctx, owner, machinePrincipalID, run, now)
+	}
 	return s.runs.InsertInvestigationRun(ctx, owner, run, now)
 }

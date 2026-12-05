@@ -174,20 +174,23 @@ func handleSaveInvestigation(deployments *service.DeploymentService) http.Handle
 			return
 		}
 		if machine != nil {
-			if request.Visibility != "" && request.Visibility != model.InvestigationVisibilityPersonal {
+			if request.Visibility != model.InvestigationVisibilityPersonal {
 				writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 				return
 			}
-			request.Visibility = model.InvestigationVisibilityPersonal
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		var run model.SavedInvestigationRun
-		if err := runInvestigationCall(ctx, deployments, machine, func(ctx context.Context) error {
-			var callErr error
-			run, callErr = deployments.SaveInvestigation(ctx, actor, id, request)
-			return callErr
-		}); err != nil {
+		var (
+			run model.SavedInvestigationRun
+			err error
+		)
+		if machine != nil {
+			run, err = deployments.SavePersonalInvestigation(ctx, *machine, id, request)
+		} else {
+			run, err = deployments.SaveInvestigation(ctx, actor, id, request)
+		}
+		if err != nil {
 			writeInvestigationError(w, err)
 			return
 		}

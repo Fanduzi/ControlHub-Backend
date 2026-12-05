@@ -199,9 +199,26 @@ func TestPersonalTokenInvestigationReadsAndRedaction(t *testing.T) {
 	if rec := doPersonal(http.MethodGet, "/investigations/"+strconv.FormatUint(bobPersonal.ID, 10)); rec.Code != http.StatusNotFound {
 		t.Fatalf("/investigations/{foreignPersonal} = %d, want 404", rec.Code)
 	}
-	// Shared teammate run preserves ownerOnlyRedacted (no executionId, no lockEvidence, safe summary retained).
+	// Shared teammate run preserves ownerOnlyRedacted in BOTH list and detail projections.
 	if rec := doPersonal(http.MethodGet, "/investigations"); rec.Code != http.StatusOK {
 		t.Fatalf("/investigations = %d %s", rec.Code, rec.Body.String())
+	} else {
+		var page model.SavedInvestigationRunPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode /investigations page: %v", err)
+		}
+		var sawBobShared bool
+		for _, item := range page.Items {
+			if item.ID == bobShared.ID {
+				sawBobShared = true
+				if item.OwnedByCaller || item.Execution == nil || !item.Execution.OwnerOnlyRedacted || item.Execution.ExecutionID != "" || item.Execution.LockEvidence != nil {
+					t.Fatalf("list item for teammate shared run must carry marker-only ownerOnlyRedacted: %+v", item.Execution)
+				}
+			}
+		}
+		if !sawBobShared {
+			t.Fatalf("list did not include teammate shared run %d", bobShared.ID)
+		}
 	}
 	if rec := doPersonal(http.MethodGet, "/investigations/"+strconv.FormatUint(bobShared.ID, 10)); rec.Code != http.StatusOK {
 		t.Fatalf("/investigations/{bobShared} = %d %s", rec.Code, rec.Body.String())
@@ -273,25 +290,39 @@ func TestPersonalTokenInvestigationDraftAndRerunBoundaries(t *testing.T) {
 		return rec
 	}
 
-	// Hard reject visibility="shared" with 403 machine_scope_denied before budget or DB writes.
-	sharedRec := postPersonal("/resources/5/investigations", model.SaveInvestigationRequest{
-		Deployment:   "deploy-m13-1",
-		Conclusion:   "attempt to publish shared from personal token",
-		Visibility:   model.InvestigationVisibilityShared,
-		Evidence:     &reviewed,
-		CaptureToken: reviewed.CaptureToken,
-	})
-	if sharedRec.Code != http.StatusForbidden || !strings.Contains(sharedRec.Body.String(), `"error":"machine_scope_denied"`) {
-		t.Fatalf("personal token visibility=shared = %d %s, want 403 machine_scope_denied", sharedRec.Code, sharedRec.Body.String())
+	// Hard reject omitted, empty, null, or "shared" visibility with 403 machine_scope_denied before budget or DB writes.
+	rawEvidence, err := json.Marshal(&reviewed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCaptureToken, err := json.Marshal(reviewed.CaptureToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, rawBody := range map[string]string{
+		"omitted visibility": `{"deployment":"deploy-m13-1","conclusion":"omitted vis","evidence":` + string(rawEvidence) + `,"captureToken":` + string(rawCaptureToken) + `}`,
+		"empty visibility":   `{"deployment":"deploy-m13-1","conclusion":"empty vis","visibility":"","evidence":` + string(rawEvidence) + `,"captureToken":` + string(rawCaptureToken) + `}`,
+		"null visibility":    `{"deployment":"deploy-m13-1","conclusion":"null vis","visibility":null,"evidence":` + string(rawEvidence) + `,"captureToken":` + string(rawCaptureToken) + `}`,
+		"shared visibility":  `{"deployment":"deploy-m13-1","conclusion":"shared vis","visibility":"shared","evidence":` + string(rawEvidence) + `,"captureToken":` + string(rawCaptureToken) + `}`,
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/resources/5/investigations", strings.NewReader(rawBody))
+		req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"machine_scope_denied"`) {
+			t.Fatalf("personal token %s = %d %s, want 403 machine_scope_denied", name, rec.Code, rec.Body.String())
+		}
 	}
 	if len(runs.runs) != 0 || len(budget.reserves) != 0 {
-		t.Fatalf("rejected shared draft touched storage/budget: runs=%d reserves=%d", len(runs.runs), len(budget.reserves))
+		t.Fatalf("rejected visibility drafts touched storage/budget: runs=%d reserves=%d", len(runs.runs), len(budget.reserves))
 	}
 
 	// Foreign executionId is rejected (400 validation_failed), cannot cite Bob's execution 99.
 	foreignExecRec := postPersonal("/resources/5/investigations", model.SaveInvestigationRequest{
 		Deployment:   "deploy-m13-1",
 		Conclusion:   "citing foreign execution",
+		Visibility:   model.InvestigationVisibilityPersonal,
 		ExecutionID:  "99",
 		Evidence:     &reviewed,
 		CaptureToken: reviewed.CaptureToken,
@@ -300,10 +331,12 @@ func TestPersonalTokenInvestigationDraftAndRerunBoundaries(t *testing.T) {
 		t.Fatalf("foreign executionId = %d %s, want 400", foreignExecRec.Code, foreignExecRec.Body.String())
 	}
 
-	// Valid personal draft with owner-owned executionId (42) and omitted visibility forces visibility="personal".
+	// Valid personal draft with explicit visibility="personal" and owner-owned executionId (42) succeeds,
+	// persists human owner 7, and attributes audit to machine principal 91.
 	okRec := postPersonal("/resources/5/investigations", model.SaveInvestigationRequest{
 		Deployment:   "deploy-m13-1",
 		Conclusion:   "personal draft from MCP",
+		Visibility:   model.InvestigationVisibilityPersonal,
 		ExecutionID:  "42",
 		Evidence:     &reviewed,
 		CaptureToken: reviewed.CaptureToken,
@@ -317,6 +350,9 @@ func TestPersonalTokenInvestigationDraftAndRerunBoundaries(t *testing.T) {
 	}
 	if saved.Visibility != model.InvestigationVisibilityPersonal || !saved.OwnedByCaller || saved.Execution == nil || saved.Execution.ExecutionID != "42" {
 		t.Fatalf("saved personal draft mismatch: %+v", saved)
+	}
+	if runs.owners[saved.ID] != 7 || runs.auditMachines[saved.ID] != 91 {
+		t.Fatalf("draft ownership/audit attribution mismatch: owner=%d auditMachine=%d, want 7/91", runs.owners[saved.ID], runs.auditMachines[saved.ID])
 	}
 
 	// Both /rerun routes stay strictly Operator Session only (reject personal token with 403 machine_scope_denied).
@@ -402,5 +438,84 @@ func TestInvestigationRoutesRejectServicePrincipalsWrongScopeAndUnwiredMachineAu
 				}
 			}
 		})
+	}
+}
+
+func TestPersonalInvestigationFailsClosedWithoutBudget(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	srv := NewTestServer()
+	srv.deps.AuthService = newMiddlewareAuthService("test-secret")
+	srv.deps.QueryExecutionAuth = QueryExecutionAuthConfig{Clock: fixedClock(now)}
+	srv.deps.MachineCredentialService = &multiScopeMachineService{
+		personalOwnerID: 7,
+		scopes: map[model.MachineScope]bool{
+			model.MachineScopeInvestigationsRead:  true,
+			model.MachineScopeInvestigationsDraft: true,
+		},
+	}
+	receipt := model.DeploymentReceipt{
+		EventID:       "deploy-nobudget-1",
+		ServiceID:     5,
+		EnvironmentID: 1,
+		DeployedAt:    now.Add(-5 * time.Minute),
+		SourceURL:     "https://github.com/Fanduzi/ControlHub-Backend/commit/" + strings.Repeat("d", 40),
+	}
+	runs := &memoryInvestigationRunRepo{}
+	// Deliberately omit WithPersonalQueryBudget so personalBudget == nil.
+	deployments := service.NewDeploymentService(&boundaryDeploymentRepo{receipt: receipt}, srv.deps.TopologyService, boundaryFixedClock{now: now}).
+		WithInvestigationRuns(runs).
+		WithCaptureKey([]byte("m13-nobudget-key"))
+	srv.deps.DeploymentService = deployments
+	router := NewRouter(srv.deps)
+
+	reviewed, err := deployments.InvestigateService(context.Background(), 5, receipt.EventID)
+	if err != nil {
+		t.Fatalf("seed InvestigateService: %v", err)
+	}
+	seeded, err := deployments.SaveInvestigation(context.Background(), 7, 5, model.SaveInvestigationRequest{
+		Deployment: receipt.EventID, Conclusion: "seeded", Visibility: model.InvestigationVisibilityPersonal,
+		Evidence: &reviewed, CaptureToken: reviewed.CaptureToken,
+	})
+	if err != nil {
+		t.Fatalf("seed SaveInvestigation: %v", err)
+	}
+	saveBody, err := json.Marshal(model.SaveInvestigationRequest{
+		Deployment: receipt.EventID, Conclusion: "no budget draft", Visibility: model.InvestigationVisibilityPersonal,
+		Evidence: &reviewed, CaptureToken: reviewed.CaptureToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// All personal-token investigation routes fail closed with 502 query_backend_error when budget is nil.
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/resources/5/service-investigation", ""},
+		{http.MethodGet, "/resources/1/deployment-investigation", ""},
+		{http.MethodGet, "/me/investigations", ""},
+		{http.MethodGet, "/me/investigations/" + strconv.FormatUint(seeded.ID, 10), ""},
+		{http.MethodGet, "/investigations", ""},
+		{http.MethodGet, "/investigations/" + strconv.FormatUint(seeded.ID, 10), ""},
+		{http.MethodPost, "/resources/5/investigations", string(saveBody)},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"error":"query_backend_error"`) {
+			t.Fatalf("nil-budget personal %s %s = %d %s, want 502 query_backend_error", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Human session still works without personalBudget wired.
+	humanToken := mintToken(t, "test-secret", 7, "editor", now)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/investigations", nil)
+	req.Header.Set("Authorization", "Bearer "+humanToken)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("human /investigations without personalBudget = %d %s, want 200", rec.Code, rec.Body.String())
 	}
 }

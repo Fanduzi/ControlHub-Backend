@@ -485,7 +485,9 @@ type fakePersonalExplainAudit struct {
 		event     string
 		result    string
 	}
-	err error
+	approved    map[string]bool
+	approvedErr error
+	err         error
 }
 
 func (a *fakePersonalExplainAudit) InsertPersonalMetadataAudit(_ context.Context, machineID, targetID uint64, event, result string) error {
@@ -498,13 +500,43 @@ func (a *fakePersonalExplainAudit) InsertPersonalMetadataAudit(_ context.Context
 	return a.err
 }
 
+func (a *fakePersonalExplainAudit) ApprovedPersonalObjects(_ context.Context, _ uint64, database, schema string, objects []string) (map[string]bool, error) {
+	if a.approvedErr != nil {
+		return nil, a.approvedErr
+	}
+	out := make(map[string]bool, len(objects))
+	for _, obj := range objects {
+		if a.approved[database+"."+schema+"."+obj] || a.approved[obj] {
+			out[obj] = true
+		}
+	}
+	return out, nil
+}
+
+type sequenceTargetRepo struct {
+	seq   []model.QueryTarget
+	index int
+}
+
+func (s *sequenceTargetRepo) ListQueryTargets(_ context.Context, _ model.QueryTargetListQuery) ([]model.QueryTarget, int, error) {
+	if len(s.seq) == 0 {
+		return nil, 0, nil
+	}
+	idx := s.index
+	if idx >= len(s.seq) {
+		idx = len(s.seq) - 1
+	}
+	s.index++
+	return []model.QueryTarget{s.seq[idx]}, 1, nil
+}
+
 func TestExplainPersonalNonProdSuccessBudgetAndMachineAudit(t *testing.T) {
 	t.Parallel()
-	raw := ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"access_type": "ALL", "rows_examined_per_scan": 120000}}}`)}
+	raw := ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "access_type": "ALL", "rows_examined_per_scan": 120000}}}`)}
 	exec := &fakeExplainExecutor{raw: raw}
 	userAudit := &fakeAuditRecorder{}
 	budget := &fakeExplainPersonalBudget{}
-	machineAudit := &fakePersonalExplainAudit{}
+	machineAudit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
 	target := makeReadyMySQLTarget(t, 616)
 	target.EnvironmentSlug = "staging"
 	svc := newExplainService(t, exec, userAudit, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
@@ -530,6 +562,120 @@ func TestExplainPersonalNonProdSuccessBudgetAndMachineAudit(t *testing.T) {
 	if len(machineAudit.calls) != 1 || machineAudit.calls[0].machineID != 91 || machineAudit.calls[0].targetID != 616 || machineAudit.calls[0].event != "query.explain" || machineAudit.calls[0].result != "success" {
 		t.Fatalf("machine audit = %+v", machineAudit.calls)
 	}
+}
+
+func TestExplainPersonalMySQLStagingToProdTOCTOU(t *testing.T) {
+	t.Parallel()
+	staging := makeReadyMySQLTarget(t, 616)
+	staging.EnvironmentSlug = "staging"
+	prod := makeReadyMySQLTarget(t, 616)
+	prod.EnvironmentSlug = "prod"
+	prod.ConnectionContext.Environment = "production"
+
+	// Even with an all_environments credential, promoting the target from staging
+	// to production between ResolveTarget and access.Resolve must fail closed.
+	allEnvCred := readyMySQLCredential(t)
+	allEnvCred.EnvironmentPolicy = model.QueryEnvPolicyAllEnvironments
+
+	exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "access_type": "ALL"}}}`)}}
+	budget := &fakeExplainPersonalBudget{}
+	machineAudit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
+	access := NewTargetAccessResolver(
+		&sequenceTargetRepo{seq: []model.QueryTarget{staging, prod}},
+		&fakeExecRepo{credentials: map[uint64]model.QueryCredentialMetadata{616: allEnvCred}},
+		&fakeResolver{dsn: explainTestDSN},
+	)
+	svc := NewQueryExplainService(
+		NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
+		access, exec, NewExplainNormalizer(), &fakeClock{t: time.Now()}, nil,
+	).WithPersonalExplain(budget, machineAudit)
+
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+	if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big"}); !errors.Is(err, ErrQueryNotAllowed) {
+		t.Fatalf("MySQL TOCTOU staging->prod err = %v, want ErrQueryNotAllowed", err)
+	}
+	if exec.called {
+		t.Fatal("executor must NOT be called when bound target snapshot is production")
+	}
+	if budget.settleCalls != 1 || len(machineAudit.calls) != 1 || machineAudit.calls[0].result != "rejected" {
+		t.Fatalf("budget/audit = settle:%d audit:%+v", budget.settleCalls, machineAudit.calls)
+	}
+}
+
+func TestExplainPersonalMySQLDisclosureApproval(t *testing.T) {
+	t.Parallel()
+	target := makeReadyMySQLTarget(t, 616)
+	target.EnvironmentSlug = "staging"
+	identity := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorMachine, ID: 91, PersonalOwnerID: 7, CredentialID: 92}
+
+	t.Run("unapproved table blocked before DB execution", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_payroll", "key": "idx_ssn", "access_type": "ref"}}}`)}}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+
+		for _, stmt := range []string{
+			"select * from secret_payroll",
+			"select * from secret_payroll as big",
+			"with c as (select * from secret_payroll) select * from c",
+			"select * from information_schema.tables",
+		} {
+			audit.calls = nil
+			if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: stmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+				t.Fatalf("stmt %q: err = %v, want ErrQueryDisclosureBlocked", stmt, err)
+			}
+			if exec.called {
+				t.Fatalf("stmt %q: executor must NOT be called for unapproved relation", stmt)
+			}
+			if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+				t.Fatalf("stmt %q: audit = %+v, want rejected", stmt, audit.calls)
+			}
+		}
+	})
+
+	t.Run("view expansion exposing unapproved or unprovable underlying table in plan is blocked", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "secret_base_table", "key": "idx_secret", "access_type": "ref"}}}`)}}
+		budget := &fakeExplainPersonalBudget{}
+		// Even if "big" is approved in defaultDB, an expanded view plan returning
+		// "big" without AST reference has no DB provenance in MySQL EXPLAIN JSON
+		// (could be other_db.big) and must fail closed.
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..approved_view": true, "sandbox..big": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("audit = %+v, want rejected", audit.calls)
+		}
+
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "big", "key": "idx_other_db", "access_type": "ref"}}}`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from approved_view"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("unprovable cross-db view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("unprovable expansion audit = %+v, want rejected", audit.calls)
+		}
+	})
+
+	t.Run("approved aliased table and literal-only select succeed", func(t *testing.T) {
+		exec := &fakeExplainExecutor{raw: ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"table_name": "b", "access_type": "ALL"}}}`)}}
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"sandbox..big": true}}
+		svc := newExplainService(t, exec, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(budget, audit)
+
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select * from big as b"}); err != nil {
+			t.Fatalf("approved aliased select failed: %v", err)
+		}
+		exec.raw = ExplainRawPlan{tree: parseJSON(t, `{"query_block": {"table": {"access_type": "const"}}}`)}
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: "select 1"}); err != nil {
+			t.Fatalf("literal select failed: %v", err)
+		}
+	})
 }
 
 func TestExplainPersonalRejectsProductionTargetAndServicePrincipal(t *testing.T) {

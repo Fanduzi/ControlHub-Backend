@@ -69,8 +69,15 @@ func TestOperatorAccessBoundary(t *testing.T) {
 				return "/me/investigations/" + strconv.FormatUint(adminRunID, 10)
 			}
 			return "/me/investigations/" + strconv.FormatUint(editorRunID, 10)
+		case "/me/investigations/{runId}/rerun":
+			if userID == 1 {
+				return "/me/investigations/" + strconv.FormatUint(adminRunID, 10) + "/rerun"
+			}
+			return "/me/investigations/" + strconv.FormatUint(editorRunID, 10) + "/rerun"
 		case "/investigations/{runId}":
 			return "/investigations/" + strconv.FormatUint(sharedRunID, 10)
+		case "/investigations/{runId}/rerun":
+			return "/investigations/" + strconv.FormatUint(sharedRunID, 10) + "/rerun"
 		default:
 			return op.RequestPath
 		}
@@ -78,6 +85,9 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	requestBodyFor := func(op operatoraccess.Operation) string {
 		if op.Method == http.MethodPost && op.Path == "/resources/{id}/investigations" {
 			return boundarySaveBody
+		}
+		if op.Method == http.MethodPost && (op.Path == "/me/investigations/{runId}/rerun" || op.Path == "/investigations/{runId}/rerun") {
+			return `{"conclusion":"boundary rerun"}`
 		}
 		return boundaryBody(op)
 	}
@@ -426,9 +436,10 @@ func (r *boundaryDeploymentRepo) ListDeployments(_ context.Context, _ uint64, id
 }
 
 type memoryInvestigationRunRepo struct {
-	runs   []model.SavedInvestigationRun
-	owners map[uint64]uint64
-	nextID uint64
+	runs          []model.SavedInvestigationRun
+	owners        map[uint64]uint64
+	auditMachines map[uint64]uint64
+	nextID        uint64
 }
 
 func (m *memoryInvestigationRunRepo) InsertInvestigationRun(_ context.Context, owner uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
@@ -440,6 +451,18 @@ func (m *memoryInvestigationRunRepo) InsertInvestigationRun(_ context.Context, o
 	m.owners[run.ID] = owner
 	m.runs = append(m.runs, run)
 	return run, nil
+}
+
+func (m *memoryInvestigationRunRepo) InsertPersonalMachineInvestigationRun(ctx context.Context, owner, machinePrincipalID uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	saved, err := m.InsertInvestigationRun(ctx, owner, run, now)
+	if err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	if m.auditMachines == nil {
+		m.auditMachines = map[uint64]uint64{}
+	}
+	m.auditMachines[saved.ID] = machinePrincipalID
+	return saved, nil
 }
 
 func (m *memoryInvestigationRunRepo) ListInvestigationRuns(_ context.Context, owner uint64, limit int) ([]model.SavedInvestigationRun, error) {

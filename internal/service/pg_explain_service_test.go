@@ -276,15 +276,15 @@ func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
 
 	t.Run("gate open succeeds with budget and machine audit", func(t *testing.T) {
 		budget := &fakeExplainPersonalBudget{}
-		audit := &fakePersonalExplainAudit{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"labdb.e2e.orders": true}}
 		svc, runner := newPGExplainService(t,
 			[]model.QueryTarget{target},
 			map[uint64]model.QueryCredentialMetadata{105: readyPGCredential(105, "e2e")},
 			nil,
 		)
 		svc.WithPersonalExplain(budget, audit)
-		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Seq Scan","Plan Rows":100}}]`)}
-		resp, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select 1", Database: "labdb"})
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Plan Rows":100}}]`)}
+		resp, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"})
 		if err != nil {
 			t.Fatalf("ExplainPersonal PG error: %v", err)
 		}
@@ -293,6 +293,91 @@ func TestExplainPersonalPGNonProdAndGateClosed(t *testing.T) {
 		}
 		if budget.reserveCalls != 1 || budget.settleCalls != 1 || len(audit.calls) != 1 || audit.calls[0].result != "success" {
 			t.Fatalf("budget/audit mismatch: reserve=%d settle=%d audit=%+v", budget.reserveCalls, budget.settleCalls, audit.calls)
+		}
+	})
+
+	t.Run("staging to production TOCTOU rejected on bound target snapshot", func(t *testing.T) {
+		staging := makeReadyPGTarget(105)
+		staging.EnvironmentSlug = "staging"
+		prod := makeReadyPGTarget(105)
+		prod.EnvironmentSlug = "prod"
+		prod.ConnectionContext.Environment = "production"
+
+		allEnvCred := readyPGCredential(105, "e2e")
+		allEnvCred.EnvironmentPolicy = model.QueryEnvPolicyAllEnvironments
+
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"labdb.e2e.orders": true}}
+		runner := &fakePGExplainRunner{raw: ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders"}}]`)}}
+		access := NewTargetAccessResolver(
+			&sequenceTargetRepo{seq: []model.QueryTarget{staging, prod}},
+			&fakeExecRepo{credentials: map[uint64]model.QueryCredentialMetadata{105: allEnvCred}},
+			&fakeResolver{dsn: pgExplainTestDSN},
+		)
+		svc := NewQueryExplainService(
+			NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
+			access, &fakeExplainExecutor{}, NewExplainNormalizer(), &fakeClock{t: time.Now()}, nil,
+		).WithPGExplain(runner, NewPGExplainNormalizer()).WithPersonalExplain(budget, audit)
+
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from orders", Database: "labdb"}); !errors.Is(err, ErrQueryNotAllowed) {
+			t.Fatalf("PG TOCTOU staging->prod err = %v, want ErrQueryNotAllowed", err)
+		}
+		if runner.called {
+			t.Fatal("PG runner must NOT be called when bound target snapshot is production")
+		}
+		if budget.settleCalls != 1 || len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("budget/audit = settle:%d audit:%+v", budget.settleCalls, audit.calls)
+		}
+	})
+
+	t.Run("unapproved table and view expansion blocked with ErrQueryDisclosureBlocked", func(t *testing.T) {
+		budget := &fakeExplainPersonalBudget{}
+		audit := &fakePersonalExplainAudit{approved: map[string]bool{"labdb.e2e.orders": true, "labdb.e2e.approved_view": true}}
+		svc, runner := newPGExplainService(t,
+			[]model.QueryTarget{target},
+			map[uint64]model.QueryCredentialMetadata{105: readyPGCredential(105, "e2e")},
+			nil,
+		)
+		svc.WithPersonalExplain(budget, audit)
+
+		for _, stmt := range []string{
+			"select id from secret_payroll",
+			"select id from secret_payroll as orders",
+			"select relname from pg_catalog.pg_class",
+			"select id from other_schema.orders",
+		} {
+			audit.calls = nil
+			if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: stmt, Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+				t.Fatalf("PG stmt %q: err = %v, want ErrQueryDisclosureBlocked", stmt, err)
+			}
+			if runner.called {
+				t.Fatalf("PG stmt %q: runner must NOT be called for unapproved relation", stmt)
+			}
+			if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+				t.Fatalf("PG stmt %q: audit = %+v, want rejected", stmt, audit.calls)
+			}
+		}
+
+		// Approved view whose PG plan expands to an unapproved underlying table is blocked post-plan.
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Index Scan","Relation Name":"secret_base","Index Name":"idx_secret_ssn","Plan Rows":5}}]`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from approved_view", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("PG view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("PG view expansion audit = %+v, want rejected", audit.calls)
+		}
+
+		// Even if "orders" is approved in e2e, an expanded view plan returning
+		// "orders" without an explicit Schema has unprovable schema provenance
+		// (could be private.orders) and must fail closed.
+		runner.raw = ExplainRawPlan{tree: parseJSON(t, `[{"Plan":{"Node Type":"Seq Scan","Relation Name":"orders","Plan Rows":5}}]`)}
+		audit.calls = nil
+		if _, err := svc.ExplainPersonal(context.Background(), identity, 105, model.ExplainRequest{Statement: "select id from approved_view", Database: "labdb"}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("PG schemaless view expansion err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if len(audit.calls) != 1 || audit.calls[0].result != "rejected" {
+			t.Fatalf("PG schemaless view expansion audit = %+v, want rejected", audit.calls)
 		}
 	})
 

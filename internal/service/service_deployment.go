@@ -69,14 +69,14 @@ func (s *DeploymentService) WithPersonalQueryBudget(budget PersonalQueryBudget) 
 }
 
 // ChargePersonalCall enforces the per-owner PersonalQueryBudget (1 call
-// reserved, 0 business rows settled) for a personal-token investigation call
-// when a personal budget is wired.
+// reserved, 0 business rows settled) for a personal-token investigation call.
+// Fails closed with ErrQueryBackendFailure when no personal budget is wired.
 func (s *DeploymentService) ChargePersonalCall(ctx context.Context, ownerID uint64, fn func(context.Context) error) error {
 	if ownerID == 0 {
 		return ErrMachineScopeDenied
 	}
 	if s.personalBudget == nil {
-		return fn(ctx)
+		return ErrQueryBackendFailure
 	}
 	reservation, err := s.personalBudget.Reserve(ctx, ownerID, 1)
 	if err != nil {
