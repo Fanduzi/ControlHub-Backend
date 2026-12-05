@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1403,7 +1404,7 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
-		if err := h.interruptOnce(context.Background(), "rt_evicted_1"); !errors.Is(err, errNoActiveTurn) {
+		if err := h.interruptOnce(context.Background(), "rt_evicted_1", 0, ""); !errors.Is(err, errNoActiveTurn) {
 			t.Fatalf("interruptOnce(stale) = %v, want errNoActiveTurn", err)
 		}
 		if len(h.interrupts) != 0 {
@@ -2113,7 +2114,7 @@ func TestCodexRound10IsolatedMCPArgsBlockedCancelAndPreInstallWindow(t *testing.
 			interrupts:          make(map[string]*codexInterruptState),
 		}
 
-		apprCtx, cleanup, ok := h.registerApprovalCancel(context.Background(), "rt_blocked_1")
+		apprCtx, cleanup, ok := h.registerApprovalCancel(context.Background(), "rt_blocked_1", 0, "")
 		if !ok {
 			t.Fatal("registerApprovalCancel failed")
 		}
@@ -2257,21 +2258,21 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 			},
 		}
 
-		appr1Ctx, cleanup1, ok1 := h.registerApprovalCancel(context.Background(), "rt_turn_1")
+		appr1Ctx, cleanup1, ok1 := h.registerApprovalCancel(context.Background(), "rt_turn_1", 0, "pub_turn_1")
 		if !ok1 {
 			t.Fatal("registerApprovalCancel(rt_turn_1) failed")
 		}
 		defer cleanup1()
 
-		// Start turn 1's interruptOnce in a goroutine (blocks trying to enqueue onto full outCh).
+		// Start turn 1's interruptOnce in a goroutine (blocks trying to reserve a send slot on full outCh).
 		intDone := make(chan error, 1)
 		go func() {
 			intCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			intDone <- h.interruptOnce(intCtx, "rt_turn_1")
+			intDone <- h.interruptOnce(intCtx, "rt_turn_1", 0, "pub_turn_1")
 		}()
 
-		// Wait until interruptOnce registered h.interrupts["rt_turn_1"] and entered startCall.
+		// Wait until interruptOnce registered h.interrupts["rt_turn_1"] and blocked in ReserveSend.
 		waitReg := time.Now().Add(2 * time.Second)
 		for {
 			h.mu.Lock()
@@ -2291,44 +2292,42 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 		h.markTurnTerminalLocked("rt_turn_1")
 		h.activeTurnID = "rt_turn_2"
 		h.activePublicTurnID = "pub_turn_2"
+		h.activeTurnGen = 2
 		h.mu.Unlock()
 
-		appr2Ctx, cleanup2, ok2 := h.registerApprovalCancel(context.Background(), "rt_turn_2")
+		appr2Ctx, cleanup2, ok2 := h.registerApprovalCancel(context.Background(), "rt_turn_2", 2, "pub_turn_2")
 		if !ok2 {
 			t.Fatal("registerApprovalCancel(rt_turn_2) failed")
 		}
 		defer cleanup2()
 
-		// Drain dummy frame so turn 1's delayed interruptOnce enqueues turn/interrupt
-		// and executes h.cancelTurnApprovals("rt_turn_1")!
+		// Drain dummy frame and return its send slot so turn 1's delayed interruptOnce
+		// unblocks from ReserveSend, revalidates turnGen under h.mu, skips sending a
+		// stale turn/interrupt, and returns errNoActiveTurn!
 		<-rpc.outCh
-		// Read the enqueued turn/interrupt frame and deliver a valid RPC reply.
+		rpc.returnSendSlot()
+
+		if err := <-intDone; !errors.Is(err, errNoActiveTurn) {
+			t.Fatalf("delayed interruptOnce(rt_turn_1) after turn 2 started = %v, want errNoActiveTurn", err)
+		}
 		select {
 		case frame := <-rpc.outCh:
-			var sent struct {
-				ID json.RawMessage `json:"id"`
-			}
-			_ = json.Unmarshal(frame, &sent)
-			key, _ := canonicalRPCID(sent.ID)
-			rpc.mu.Lock()
-			ch := rpc.pending[key]
-			delete(rpc.pending, key)
-			rpc.mu.Unlock()
-			if ch != nil {
-				ch <- rpcCallResult{result: json.RawMessage(`{}`)}
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for delayed turn/interrupt frame")
-		}
-
-		if err := <-intDone; err != nil {
-			t.Fatalf("delayed interruptOnce(rt_turn_1) err = %v", err)
-		}
-		if appr1Ctx.Err() == nil {
-			t.Fatal("expected rt_turn_1 approval to be canceled by interruptOnce(rt_turn_1)")
+			t.Fatalf("stale delayed interruptOnce(rt_turn_1) must not enqueue frame: %s", string(frame))
+		default:
 		}
 		if appr2Ctx.Err() != nil {
 			t.Fatalf("SECURITY/ISOLATION BUG: delayed rt_turn_1 interrupt canceled successor rt_turn_2 approval: %v", appr2Ctx.Err())
+		}
+
+		// Also verify per-turn cancelTurnApprovals("rt_turn_1") cancels rt_turn_1's
+		// approval while leaving successor rt_turn_2's approval completely untouched,
+		// and fences late rt_turn_1 approval requests to "cancel" without RequestApproval!
+		h.cancelTurnApprovals("rt_turn_1")
+		if appr1Ctx.Err() == nil {
+			t.Fatal("expected rt_turn_1 approval to be canceled by cancelTurnApprovals(rt_turn_1)")
+		}
+		if appr2Ctx.Err() != nil {
+			t.Fatalf("SECURITY/ISOLATION BUG: cancelTurnApprovals(rt_turn_1) canceled successor rt_turn_2 approval: %v", appr2Ctx.Err())
 		}
 
 		// Fence check: late approval request arriving for canceled rt_turn_1 MUST return "cancel"
@@ -2440,7 +2439,11 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 			t.Fatal(err)
 		}
 
-		apprCtx, cleanup, ok := handleRef.registerApprovalCancel(context.Background(), "rt_mgr_blocked_1")
+		handleRef.mu.Lock()
+		curGen := handleRef.activeTurnGen
+		curPub := handleRef.activePublicTurnID
+		handleRef.mu.Unlock()
+		apprCtx, cleanup, ok := handleRef.registerApprovalCancel(context.Background(), "rt_mgr_blocked_1", curGen, curPub)
 		if !ok {
 			t.Fatal("registerApprovalCancel failed")
 		}
@@ -2506,20 +2509,9 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for mgr.CancelTurn to delegate into codex interruptOnce")
 		}
-		// Confirm startCall registered the pending turn/interrupt call and is blocked on outCh.
-		waitPending := time.Now().Add(2 * time.Second)
-		for {
-			rpc.mu.Lock()
-			n := len(rpc.pending)
-			rpc.mu.Unlock()
-			if n == 1 {
-				break
-			}
-			if time.Now().After(waitPending) {
-				t.Fatal("timed out waiting for startCall to block on saturated outCh")
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
+		// Give ReserveSend a brief moment to park on the saturated outCh (no
+		// pending entry is leaked while blocked pre-reservation!).
+		time.Sleep(15 * time.Millisecond)
 		cancel()
 
 		cancelRes := <-cancelResCh
@@ -7053,6 +7045,594 @@ func TestCodexRound23Hardening(t *testing.T) {
 		want := []string{"pub_reuse_1", "pub_reuse_2", "pub_reuse_3"}
 		if len(completed) != len(want) || completed[0] != want[0] || completed[1] != want[1] || completed[2] != want[2] {
 			t.Fatalf("completed turns = %v, want %v", completed, want)
+		}
+	})
+}
+
+func TestCodexRound24Hardening(t *testing.T) {
+	// Item 2: Even when readLoop is paused strictly PAST 50ms while stdout holds
+	// a buffered unsupported "jsonrpc": "1.0" reply and the leader exits first,
+	// Codex drains readDone before classifying and emits code: "protocol_error".
+	t.Run("paused_readLoop_past_50ms_with_buffered_invalid_jsonrpc_still_emits_protocol_error", func(t *testing.T) {
+		var eventsMu sync.Mutex
+		var events []BridgeEvent
+		goneCh := make(chan struct{}, 1)
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r24_read_drain",
+			threadID:             "thr_r24_read_drain",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					eventsMu.Lock()
+					events = append(events, ev)
+					eventsMu.Unlock()
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		stdoutR, stdoutW := io.Pipe()
+		readDone := make(chan struct{})
+		rpc := &stdioRPCClient{
+			stdoutRead:   stdoutR,
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			readDone:     readDone,
+			done:         make(chan struct{}),
+			maxLineBytes: maxJSONRPCLineBytes,
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+			onExit:       h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(context.Background(), TurnStartRequest{
+				TurnID: "pub_r24_read_drain",
+				Prompt: "buffered version",
+			})
+			startErrCh <- err
+		}()
+
+		var frame []byte
+		select {
+		case frame = <-rpc.outCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn/start frame")
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(frame, &req); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pause readLoop strictly PAST 50ms (90ms) while stdout holds the buffered
+		// unsupported-version reply, and fire leader exit FIRST!
+		readGate := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			defer func() { _ = stdoutR.Close() }()
+			<-readGate
+			rpc.readLoop(stdoutR)
+		}()
+		go func() {
+			_, _ = fmt.Fprintf(stdoutW, `{"jsonrpc":"1.0","id":%s,"result":{"turn":{"id":"rt_bad"}}}`+"\n", string(req.ID))
+			_ = stdoutW.Close()
+		}()
+
+		rpc.failTransport(errTransportClosed)
+		go rpc.teardown(context.Background(), false, errTransportClosed)
+
+		time.Sleep(90 * time.Millisecond)
+		close(readGate)
+
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, errSessionRetired) {
+				t.Fatalf("StartTurn err = %v, want errSessionRetired", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for StartTurn")
+		}
+		select {
+		case <-goneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnTransportClosed")
+		}
+
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		var gotCode string
+		for _, ev := range events {
+			if ev.Type == EventTurnFailed && ev.TurnID == "pub_r24_read_drain" {
+				var p struct {
+					Code string `json:"code"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				gotCode = p.Code
+			}
+		}
+		if gotCode != "protocol_error" {
+			t.Fatalf("EventTurnFailed code = %q, want protocol_error (events=%+v)", gotCode, events)
+		}
+	})
+
+	// Item 3: Canceling Turn 1 ("t1"), then starting Turn 2 and canceling Turn 2
+	// BEFORE turn/start ack when Turn 2 reuses runtime ID "t1" MUST evict Turn 1's
+	// cached interrupt state before the early-cancel branch and send a FRESH
+	// turn/interrupt RPC for Turn 2!
+	t.Run("early_canceled_successor_with_reused_runtime_turn_id_sends_fresh_interrupt", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r24_early_reuse",
+			threadID:             "thr_r24_early_reuse",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks:            CallbackFuncs{},
+		}
+		rpc := &stdioRPCClient{
+			outCh:          make(chan []byte, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			reqSem:         make(chan struct{}, 2),
+			allowOmitted:   true,
+			onNotification: h.handleNotification,
+			onExit:         h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		readReq := func() (method string, id json.RawMessage) {
+			t.Helper()
+			select {
+			case frame := <-rpc.outCh:
+				rpc.returnSendSlot()
+				var msg struct {
+					Method string          `json:"method"`
+					ID     json.RawMessage `json:"id"`
+				}
+				if err := json.Unmarshal(frame, &msg); err != nil {
+					t.Fatal(err)
+				}
+				return msg.Method, msg.ID
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for outbound RPC frame")
+				return "", nil
+			}
+		}
+
+		// Turn 1 binds "t1" and is canceled via CancelTurn.
+		t1Done := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_t1", Prompt: "turn 1"})
+			t1Done <- err
+		}()
+		method, id := readReq()
+		if method != "turn/start" {
+			t.Fatalf("turn 1 method = %q, want turn/start", method)
+		}
+		rpc.handleLine([]byte(fmt.Sprintf(`{"id":%s,"result":{"turn":{"id":"t1"}}}`, string(id))))
+		if err := <-t1Done; err != nil {
+			t.Fatalf("Turn 1 StartTurn: %v", err)
+		}
+
+		t1CancelDone := make(chan error, 1)
+		go func() {
+			t1CancelDone <- h.CancelTurn(context.Background(), "t1")
+		}()
+		method, id = readReq()
+		if method != "turn/interrupt" {
+			t.Fatalf("turn 1 cancel method = %q, want turn/interrupt", method)
+		}
+		rpc.handleLine([]byte(fmt.Sprintf(`{"id":%s,"result":{}}`, string(id))))
+		if err := <-t1CancelDone; err != nil {
+			t.Fatalf("Turn 1 CancelTurn: %v", err)
+		}
+		h.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr_r24_early_reuse","turn":{"id":"t1","status":"interrupted"}}`))
+
+		// Turn 2 starts, is canceled BEFORE turn/start ack, then binds reused "t1".
+		t2Done := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_t2", Prompt: "turn 2"})
+			t2Done <- err
+		}()
+		method, t2StartID := readReq()
+		if method != "turn/start" {
+			t.Fatalf("turn 2 method = %q, want turn/start", method)
+		}
+		if err := h.CancelTurn(context.Background(), "pub_t2"); err != nil {
+			t.Fatalf("Turn 2 pre-ack CancelTurn: %v", err)
+		}
+		rpc.handleLine([]byte(fmt.Sprintf(`{"id":%s,"result":{"turn":{"id":"t1"}}}`, string(t2StartID))))
+
+		// MUST receive a FRESH turn/interrupt RPC for Turn 2 (NOT reuse Turn 1's)!
+		method, t2IntID := readReq()
+		if method != "turn/interrupt" {
+			t.Fatalf("expected fresh turn/interrupt for Turn 2, got %q", method)
+		}
+		rpc.handleLine([]byte(fmt.Sprintf(`{"id":%s,"result":{}}`, string(t2IntID))))
+		select {
+		case err := <-t2Done:
+			if err != nil {
+				t.Fatalf("Turn 2 StartTurn returned err: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Turn 2 StartTurn")
+		}
+	})
+
+	// Item 4a: A delayed Turn 1 CancelTurn blocked on outboundSem MUST revalidate
+	// monotonic turnGen under h.mu before enqueueing turn/interrupt and MUST NOT
+	// interrupt Turn 2 even when Turn 2 binds the exact same runtime turn ID "t1".
+	t.Run("delayed_turn1_cancel_blocked_on_outboundSem_cannot_interrupt_turn2_reused_id", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r24_cancel_gen",
+			threadID:             "thr_r24_cancel_gen",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks:            CallbackFuncs{},
+		}
+		rpc := &stdioRPCClient{
+			outCh:          make(chan []byte, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			reqSem:         make(chan struct{}, 2),
+			allowOmitted:   true,
+			onNotification: h.handleNotification,
+			onExit:         h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		startAndBind := func(pubID, rtID string) {
+			t.Helper()
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: pubID, Prompt: pubID})
+				done <- err
+			}()
+			select {
+			case frame := <-rpc.outCh:
+				rpc.returnSendSlot()
+				var msg struct {
+					ID json.RawMessage `json:"id"`
+				}
+				_ = json.Unmarshal(frame, &msg)
+				rpc.handleLine([]byte(fmt.Sprintf(`{"id":%s,"result":{"turn":{"id":%q}}}`, string(msg.ID), rtID)))
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for %s turn/start", pubID)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("StartTurn(%s): %v", pubID, err)
+			}
+		}
+
+		// Turn 1 binds "t1" (turnGen=1).
+		startAndBind("pub_t1", "t1")
+
+		// Hold outboundSem so Turn 1's CancelTurn blocks right before enqueue!
+		h.outboundSem <- struct{}{}
+		t1CancelErrCh := make(chan error, 1)
+		go func() {
+			t1CancelErrCh <- h.CancelTurn(context.Background(), "t1")
+		}()
+
+		// Wait until Turn 1's interruptOnce registered its entry and blocked on outboundSem.
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for {
+			h.mu.Lock()
+			_, registered := h.interrupts["t1"]
+			h.mu.Unlock()
+			if registered {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatal("timed out waiting for Turn 1 CancelTurn to register interrupt state")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Complete Turn 1 cleanly and bind Turn 2 to the REUSED runtime ID "t1" (turnGen=2)!
+		h.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr_r24_cancel_gen","turn":{"id":"t1","status":"completed"}}`))
+		startAndBind("pub_t2", "t1")
+
+		// Release outboundSem so delayed Turn 1 cancel resumes!
+		<-h.outboundSem
+
+		select {
+		case err := <-t1CancelErrCh:
+			if !errors.Is(err, errNoActiveTurn) {
+				t.Fatalf("delayed Turn 1 CancelTurn err = %v, want errNoActiveTurn", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delayed Turn 1 CancelTurn")
+		}
+
+		// Verify ZERO turn/interrupt was enqueued on rpc.outCh!
+		select {
+		case frame := <-rpc.outCh:
+			t.Fatalf("unexpected outbound frame from stale Turn 1 cancel: %s", string(frame))
+		default:
+		}
+
+		// Also verify SessionManager-scoped CancelTurnScoped for Turn 1 ("t1", "pub_t1")
+		// rejects cleanly against active Turn 2 ("t1", "pub_t2")!
+		if err := h.CancelTurnScoped(context.Background(), "t1", "pub_t1"); !errors.Is(err, errNoActiveTurn) {
+			t.Fatalf("CancelTurnScoped(t1, pub_t1) against pub_t2 = %v, want errNoActiveTurn", err)
+		}
+		h.mu.Lock()
+		stillT2 := h.activeTurnID == "t1" && h.activePublicTurnID == "pub_t2" && !h.canceledTurns["t1"]
+		h.mu.Unlock()
+		if !stillT2 {
+			t.Fatal("Turn 2 should remain active and uncanceled after stale Turn 1 cancellations")
+		}
+	})
+
+	// Item 4b: A delayed Turn 1 approval reply MUST revalidate monotonic turnGen
+	// and publicTurnID under h.mu before SendReserved and downgrade to "decline"
+	// (NEVER "accept") if Turn 2 replaced Turn 1 reusing the same runtime ID "t1"!
+	t.Run("delayed_turn1_approval_reply_cannot_accept_after_turn2_reuses_runtime_turn_id", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		inApproval := make(chan struct{})
+		releaseApproval := make(chan struct{})
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r24_appr_gen",
+			threadID:             "thr_r24_appr_gen",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					close(inApproval)
+					<-releaseApproval
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:          make(chan []byte, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			reqSem:         make(chan struct{}, 2),
+			allowOmitted:   true,
+			onNotification: h.handleNotification,
+			onExit:         h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		startAndBind := func(pubID, rtID string) {
+			t.Helper()
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: pubID, Prompt: pubID})
+				done <- err
+			}()
+			select {
+			case frame := <-rpc.outCh:
+				rpc.returnSendSlot()
+				var msg struct {
+					ID json.RawMessage `json:"id"`
+				}
+				_ = json.Unmarshal(frame, &msg)
+				rpc.handleLine([]byte(fmt.Sprintf(`{"id":%s,"result":{"turn":{"id":%q}}}`, string(msg.ID), rtID)))
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for %s turn/start", pubID)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("StartTurn(%s): %v", pubID, err)
+			}
+		}
+
+		// Turn 1 binds "t1" (turnGen=1) and receives a command approval request.
+		startAndBind("pub_t1", "t1")
+		apprParams := json.RawMessage(`{"threadId":"thr_r24_appr_gen","turnId":"t1","itemId":"cmd_1","command":"echo hi","cwd":"/tmp"}`)
+		var replied atomic.Bool
+		replyHandle := &stdioRPCReplyHandle{client: rpc, rawID: json.RawMessage(`"srv_appr_1"`), replied: &replied}
+		reqCtx := context.WithValue(context.Background(), rpcReplyHandleKey{}, rpcReplyHandle(replyHandle))
+
+		apprResCh := make(chan any, 1)
+		go func() {
+			res, _ := h.handleServerRequest(reqCtx, "item/commandExecution/requestApproval", apprParams)
+			apprResCh <- res
+		}()
+		select {
+		case <-inApproval:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Turn 1 RequestApproval")
+		}
+
+		// Turn 1 completes cleanly and Turn 2 binds the REUSED runtime ID "t1" (turnGen=2)!
+		h.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr_r24_appr_gen","turn":{"id":"t1","status":"completed"}}`))
+		startAndBind("pub_t2", "t1")
+
+		// Release Turn 1's approval with ApprovalApprove -> MUST downgrade to "decline"!
+		close(releaseApproval)
+		select {
+		case res := <-apprResCh:
+			m := res.(map[string]any)
+			if m["decision"] != "decline" {
+				t.Fatalf("delayed Turn 1 approval decision = %#v, want decline", m["decision"])
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delayed Turn 1 approval reply")
+		}
+		select {
+		case frame := <-rpc.outCh:
+			if strings.Contains(string(frame), `"accept"`) || !strings.Contains(string(frame), `"decline"`) {
+				t.Fatalf("wire approval reply = %s, want decline (never accept)", string(frame))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected wire reply frame on rpc.outCh")
+		}
+	})
+
+	// Item 5: Codex detached start reconciliation worker releases h.turnWG BEFORE
+	// synchronous terminal Emit(EventTurnFailed) so calling handle.Close() inside
+	// Emit returns promptly with ZERO deadlock!
+	t.Run("detached_start_worker_terminal_emit_calling_Close_synchronously_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		closeDone := make(chan error, 1)
+		var h *codexSessionHandle
+		h = &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r24_det_emit",
+			threadID:             "thr_r24_det_emit",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnFailed {
+						closeDone <- h.Close(context.Background())
+					}
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+			onExit:       h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		callCtx, callCancel := context.WithCancel(context.Background())
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(callCtx, TurnStartRequest{
+				TurnID: "pub_r24_det_emit",
+				Prompt: "detach fatal emit",
+			})
+			startErrCh <- err
+		}()
+
+		var frame []byte
+		select {
+		case frame = <-rpc.outCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn/start frame")
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(frame, &req); err != nil {
+			t.Fatal(err)
+		}
+
+		// Disconnect caller ctx to spawn the detached start reconcile goroutine.
+		callCancel()
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("detached StartTurn err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for detached StartTurn return")
+		}
+
+		// Deliver invalid-version response so detached start worker runs
+		// bindAndFlushStart -> failTransportExitLocked -> Emit(EventTurnFailed)!
+		rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"1.0","id":%s,"result":{"turn":{"id":"rt_bad"}}}`, string(req.ID))))
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close inside Codex detached start Emit(EventTurnFailed) returned err: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside Codex detached start Emit(EventTurnFailed) did not return")
 		}
 	})
 }

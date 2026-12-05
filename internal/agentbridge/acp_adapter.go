@@ -399,7 +399,7 @@ type acpSessionHandle struct {
 	pendingTurnRetireWhy         string
 	transportClosedReady         bool
 	transportGoneFired           bool
-	postEnqueueFailDone          []chan struct{}
+	terminalEmitDone             []chan struct{}
 	beforePromptClose            func()       // Optional test hook invoked right before synchronous rpcToClose.Close.
 	beforePromptErrClassify      func()       // Optional test hook invoked right before atomic prompt-error userClosed check+detach.
 	beforePromptCompleteClassify func()       // Optional test hook invoked right before atomic prompt-completion classify+detach.
@@ -695,7 +695,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		var failDone chan struct{}
 		if !isUserClosed {
 			failDone = make(chan struct{})
-			h.postEnqueueFailDone = append(h.postEnqueueFailDone, failDone)
+			h.terminalEmitDone = append(h.terminalEmitDone, failDone)
 		}
 		h.mu.Unlock()
 		for _, fn := range cancels {
@@ -712,7 +712,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			h.turnWG.Done()
 		}
 		if !isUserClosed {
-			defer close(failDone)
+			defer h.finishTerminalEmit(failDone)
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
@@ -742,7 +742,14 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	// handle.Close() inside Emit(EventTurnStarted), sessionCtx cancels, this
 	// worker exits cleanly releasing turnWG, and Close() never deadlocks.
 	go func(myGen uint64) {
-		defer h.turnWG.Done()
+		wgReleased := false
+		releaseTurnWG := func() {
+			if !wgReleased {
+				wgReleased = true
+				h.turnWG.Done()
+			}
+		}
+		defer releaseTurnWG()
 		defer func() {
 			for _, fn := range h.clearActiveTurn(turnID, myGen) {
 				fn()
@@ -751,8 +758,12 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 
 		select {
 		case <-startedCh:
-		case <-h.sessionCtx.Done():
-			return
+		default:
+			select {
+			case <-startedCh:
+			case <-h.sessionCtx.Done():
+				return
+			}
 		}
 
 		var raw json.RawMessage
@@ -809,6 +820,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			}
 			notifyGone := false
 			var rpcToClose *stdioRPCClient
+			var emitDone chan struct{}
 			if !isDefinitiveRPCRejection {
 				h.mu.Lock()
 				if h.userClosed {
@@ -829,6 +841,8 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				}
 				notifyGone = !wasClosed
 				rpcToClose = h.rpc
+				emitDone = make(chan struct{})
+				h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
 				h.mu.Unlock()
 				for _, fn := range cancels {
 					fn()
@@ -850,6 +864,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				h.mu.Lock()
 				isUserClosed = h.userClosed
 				cancels := h.clearActiveTurnLocked(turnID, myGen)
+				if !isUserClosed {
+					emitDone = make(chan struct{})
+					h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+				}
 				h.mu.Unlock()
 				for _, fn := range cancels {
 					fn()
@@ -859,6 +877,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				}
 			}
 
+			// Release turnWG BEFORE synchronous Emit(EventTurnFailed) so a direct
+			// caller invoking handle.Close() inside Emit never self-deadlocks;
+			// handleProcessExit still waits on emitDone before OnTransportClosed.
+			releaseTurnWG()
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
@@ -873,6 +895,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					Message: msg,
 				}),
 			})
+			h.finishTerminalEmit(emitDone)
 			if notifyGone {
 				h.markTransportClosedReadyAndFire()
 			}
@@ -886,10 +909,15 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		if hook := h.beforePromptCompleteClassify; hook != nil {
 			hook()
 		}
+		var emitDone chan struct{}
 		h.mu.Lock()
 		isUserClosed = h.userClosed
 		retiringOrClosed := h.retiring || h.closed
 		cancels := h.clearActiveTurnLocked(turnID, myGen)
+		if !isUserClosed {
+			emitDone = make(chan struct{})
+			h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+		}
 		h.mu.Unlock()
 		for _, fn := range cancels {
 			fn()
@@ -897,6 +925,8 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		if isUserClosed {
 			return
 		}
+		releaseTurnWG()
+		defer h.finishTerminalEmit(emitDone)
 		if retiringOrClosed {
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
@@ -1216,6 +1246,34 @@ func (h *acpSessionHandle) cancelPendingApprovals() {
 	}
 }
 
+func (h *acpSessionHandle) finishTerminalEmit(emitDone chan struct{}) {
+	if emitDone == nil {
+		return
+	}
+	h.mu.Lock()
+	for i, ch := range h.terminalEmitDone {
+		if ch == emitDone {
+			h.terminalEmitDone = append(h.terminalEmitDone[:i], h.terminalEmitDone[i+1:]...)
+			break
+		}
+	}
+	h.mu.Unlock()
+	close(emitDone)
+}
+
+func (h *acpSessionHandle) waitTerminalEmits() {
+	for {
+		h.mu.Lock()
+		if len(h.terminalEmitDone) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		ch := h.terminalEmitDone[0]
+		h.mu.Unlock()
+		<-ch
+	}
+}
+
 func (h *acpSessionHandle) handleProcessExit(_ error) {
 	// Prevent any concurrent StartTurn from calling turnWG.Add(1) while Wait runs.
 	h.mu.Lock()
@@ -1230,21 +1288,7 @@ func (h *acpSessionHandle) handleProcessExit(_ error) {
 		hook()
 	}
 	h.turnWG.Wait()
-	for {
-		h.mu.Lock()
-		var waitChs []chan struct{}
-		if len(h.postEnqueueFailDone) > 0 {
-			waitChs = h.postEnqueueFailDone
-			h.postEnqueueFailDone = nil
-		}
-		h.mu.Unlock()
-		if len(waitChs) == 0 {
-			break
-		}
-		for _, ch := range waitChs {
-			<-ch
-		}
-	}
+	h.waitTerminalEmits()
 
 	h.mu.Lock()
 	h.closed = true
@@ -1627,8 +1671,12 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		}
 		select {
 		case <-startedCh:
-		case <-h.sessionCtx.Done():
-			return
+		default:
+			select {
+			case <-startedCh:
+			case <-h.sessionCtx.Done():
+				return
+			}
 		}
 		h.mu.Lock()
 		stillActive := !h.closed && !h.retiring && h.activeTurnID == turnID && h.turnGen == turnGen
@@ -2192,6 +2240,7 @@ func (h *acpSessionHandle) finishReplyEnqueueFailureRetirement(cancels []context
 			cancelClose()
 		}
 		h.turnWG.Wait()
+		h.waitTerminalEmits()
 		if notifyGone {
 			h.markTransportClosedReadyAndFire()
 		}

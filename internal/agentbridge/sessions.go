@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -39,6 +40,21 @@ type transportExitNotifier interface {
 
 type turnScopedTransportRetirer interface {
 	OnTurnTransportRetire(fn func(publicTurnID, reason string))
+}
+
+type publicTurnAwareCanceler interface {
+	CancelTurnScoped(ctx context.Context, runtimeTurnID, publicTurnID string) error
+}
+
+func cancelHandleTurn(ctx context.Context, handle SessionHandle, runtimeTurnID, publicTurnID string) error {
+	if scoped, ok := handle.(publicTurnAwareCanceler); ok {
+		return scoped.CancelTurnScoped(ctx, runtimeTurnID, publicTurnID)
+	}
+	target := runtimeTurnID
+	if target == "" {
+		target = publicTurnID
+	}
+	return handle.CancelTurn(ctx, target)
 }
 
 type managedSession struct {
@@ -145,6 +161,8 @@ type SessionManager struct {
 	workspaceCleanupErrors  int
 	lastWorkspaceCleanupErr string
 	onWorkspaceCleanupError func(error)
+	ephemeralPoolDir        string
+	ephemeralPoolRoot       *os.Root
 	inFlightCond            *sync.Cond
 }
 
@@ -296,7 +314,16 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		m.mu.Unlock()
 	}
 
-	wsDir, _, pinnedWS, err := m.workspaces.resolveSessionWorkspace(params.WorkspaceID)
+	var poolDir string
+	if params.WorkspaceID == "" {
+		var poolErr error
+		poolDir, poolErr = m.ensureEphemeralPoolDir()
+		if poolErr != nil {
+			releaseSlot()
+			return SessionInfo{}, poolErr
+		}
+	}
+	wsDir, _, pinnedWS, err := m.workspaces.resolveSessionWorkspace(params.WorkspaceID, poolDir)
 	if err != nil {
 		releaseSlot()
 		return SessionInfo{}, err
@@ -582,12 +609,52 @@ func removeSessionWorkspace(dir string) error {
 	return removePinnedSessionWorkspace(pinnedEphemeralWorkspace{dir: dir})
 }
 
+func (m *SessionManager) ensureEphemeralPoolDir() (string, error) {
+	m.mu.Lock()
+	if m.ephemeralPoolDir != "" && m.ephemeralPoolRoot != nil {
+		dir := m.ephemeralPoolDir
+		m.mu.Unlock()
+		return dir, nil
+	}
+	m.mu.Unlock()
+
+	rawDir, err := os.MkdirTemp("", "controlhub-agent-ws-pool-*")
+	if err != nil {
+		return "", fmt.Errorf("create ephemeral workspace pool dir: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(rawDir)
+	if err != nil {
+		_ = os.Remove(rawDir)
+		return "", fmt.Errorf("canonicalize ephemeral workspace pool dir: %w", err)
+	}
+	cleanDir := filepath.Clean(resolved)
+	poolRoot, err := os.OpenRoot(cleanDir)
+	if err != nil {
+		_ = os.Remove(cleanDir)
+		return "", fmt.Errorf("pin ephemeral workspace pool root: %w", err)
+	}
+
+	m.mu.Lock()
+	if m.ephemeralPoolDir != "" && m.ephemeralPoolRoot != nil {
+		existing := m.ephemeralPoolDir
+		m.mu.Unlock()
+		_ = poolRoot.Close()
+		_ = os.Remove(cleanDir)
+		return existing, nil
+	}
+	m.ephemeralPoolDir = cleanDir
+	m.ephemeralPoolRoot = poolRoot
+	m.mu.Unlock()
+	return cleanDir, nil
+}
+
 // removePinnedSessionWorkspace unlocks and empties an ephemeral workspace
-// strictly inside its pinned os.Root / directory FD (falling back to os.OpenRoot
-// only for direct path calls without a pinned handle), closes all directory
-// handles, and removes the empty workspace directory node via os.Remove.
+// strictly inside its pinned os.Root / directory FD, verifies that the directory
+// entry inside the pinned parent os.Root still refers to the exact same inode
+// (via os.SameFile) so a renamed/replaced path is NEVER unlinked, closes all
+// directory handles, and removes the verified empty workspace directory node.
 func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
-	closeHandles := func() {
+	closeChildHandles := func() {
 		if ws.dirFD != nil {
 			_ = ws.dirFD.Close()
 			ws.dirFD = nil
@@ -597,8 +664,15 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 			ws.root = nil
 		}
 	}
+	closeAllHandles := func() {
+		closeChildHandles()
+		if ws.parentRoot != nil {
+			_ = ws.parentRoot.Close()
+			ws.parentRoot = nil
+		}
+	}
 	if ws.dir == "" {
-		closeHandles()
+		closeAllHandles()
 		return nil
 	}
 
@@ -614,7 +688,7 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 	} else {
 		info, statErr := os.Lstat(ws.dir)
 		if errors.Is(statErr, os.ErrNotExist) {
-			closeHandles()
+			closeAllHandles()
 			return nil
 		}
 		if statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
@@ -631,8 +705,37 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 	if root != nil {
 		firstErr = clearConfinedWorkspaceRoot(root)
 	}
-	closeHandles()
 
+	// When pinned parentRoot + dirFD are available, verify inode identity via
+	// os.SameFile BEFORE unlinking baseName inside parentRoot so a workspace
+	// that was renamed and replaced can NEVER have its replacement deleted!
+	if ws.parentRoot != nil && ws.dirFD != nil && ws.baseName != "" {
+		pinnedStat, pinErr := ws.dirFD.Stat()
+		curStat, curErr := ws.parentRoot.Lstat(ws.baseName)
+		if errors.Is(curErr, os.ErrNotExist) {
+			closeAllHandles()
+			return firstErr
+		}
+		if pinErr != nil || curErr != nil || !os.SameFile(pinnedStat, curStat) {
+			closeAllHandles()
+			if firstErr != nil {
+				return firstErr
+			}
+			return errors.New("ephemeral workspace identity changed before removal: refusing to unlink replacement")
+		}
+		// Close child dirFD and workspace root BEFORE removing baseName
+		// (required on Windows where open handles block directory removal).
+		closeChildHandles()
+		if err := ws.parentRoot.Remove(ws.baseName); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		closeAllHandles()
+		return firstErr
+	}
+
+	closeAllHandles()
 	if err := os.Remove(ws.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		if firstErr == nil {
 			firstErr = err
@@ -747,7 +850,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 
 		if sameGen && !errors.Is(err, errTurnStartRejected) && (ctx.Err() != nil || sess.authCtx.Err() != nil || cancelRequested) {
 			cancelCtx, cancel := context.WithTimeout(context.Background(), turnDisconnectCancelTimeout)
-			cancelErr := sess.handle.CancelTurn(cancelCtx, cancelTarget)
+			cancelErr := cancelHandleTurn(cancelCtx, sess.handle, cancelTarget, publicTurnID)
 			cancel()
 			if cancelErr != nil && !errors.Is(cancelErr, errNoActiveTurn) {
 				if errors.Is(cancelErr, errSessionRetired) {
@@ -808,7 +911,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 
 	if needCancel {
 		cancelCtx, cancel := context.WithTimeout(context.Background(), turnDisconnectCancelTimeout)
-		cancelErr := sess.handle.CancelTurn(cancelCtx, runtimeTurnID)
+		cancelErr := cancelHandleTurn(cancelCtx, sess.handle, runtimeTurnID, publicTurnID)
 		cancel()
 		if cancelErr != nil && !errors.Is(cancelErr, errNoActiveTurn) && !errors.Is(cancelErr, errSessionRetired) {
 			// Retire ONLY if this turn generation still owns the session so a
@@ -846,9 +949,11 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 	gen := sess.turnGen
 	active := sess.turnActive
 	wasStarting := sess.turnStarting
-	cancelTarget := sess.activeRuntimeTurnID
+	cancelPublicTurnID := sess.activeTurnID
+	cancelRuntimeTurnID := sess.activeRuntimeTurnID
+	cancelTarget := cancelRuntimeTurnID
 	if cancelTarget == "" {
-		cancelTarget = sess.activeTurnID
+		cancelTarget = cancelPublicTurnID
 	}
 	handle := sess.handle
 	if !active || cancelTarget == "" {
@@ -858,7 +963,7 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 	}
 	sess.mu.Unlock()
 
-	cancelErr := handle.CancelTurn(ctx, cancelTarget)
+	cancelErr := cancelHandleTurn(ctx, handle, cancelRuntimeTurnID, cancelPublicTurnID)
 	if errors.Is(cancelErr, errNoActiveTurn) {
 		var retryTarget string
 		sess.mu.Lock()
@@ -888,7 +993,7 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 			return canceledApprovals > 0, nil
 		}
 		sess.mu.Unlock()
-		cancelErr = handle.CancelTurn(ctx, retryTarget)
+		cancelErr = cancelHandleTurn(ctx, handle, retryTarget, cancelPublicTurnID)
 	}
 
 	if cancelErr != nil {
@@ -1201,7 +1306,21 @@ func (m *SessionManager) CloseAll(ctx context.Context, reason string) {
 		if len(targets) == 0 {
 			if (m.inFlightTotal == 0 && m.closingTotal == 0) || ctx.Err() != nil {
 				m.clearAllClosedReplaysLocked()
+				var poolDir string
+				var poolRoot *os.Root
+				if m.inFlightTotal == 0 && m.closingTotal == 0 {
+					poolDir = m.ephemeralPoolDir
+					poolRoot = m.ephemeralPoolRoot
+					m.ephemeralPoolDir = ""
+					m.ephemeralPoolRoot = nil
+				}
 				m.mu.Unlock()
+				if poolRoot != nil {
+					_ = poolRoot.Close()
+				}
+				if poolDir != "" {
+					_ = os.Remove(poolDir)
+				}
 				return
 			}
 			m.inFlightCond.Wait()

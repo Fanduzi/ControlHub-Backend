@@ -102,9 +102,11 @@ func (r *WorkspaceRegistry) List() []WorkspaceInfo {
 }
 
 type pinnedEphemeralWorkspace struct {
-	dir   string
-	root  *os.Root
-	dirFD *os.File
+	dir        string
+	baseName   string
+	parentRoot *os.Root
+	root       *os.Root
+	dirFD      *os.File
 }
 
 // Resolve looks up an opaque workspaceId, re-verifies via EvalSymlinks that it
@@ -113,34 +115,53 @@ type pinnedEphemeralWorkspace struct {
 // a clean empty read-only (0o500) per-session temp directory and returns
 // ephemeral=true so the caller cleans it up when the session closes.
 func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral bool, err error) {
-	dir, ephemeral, pinned, err := r.resolveSessionWorkspace(workspaceID)
+	dir, ephemeral, pinned, err := r.resolveSessionWorkspace(workspaceID, "")
 	if pinned.dirFD != nil {
 		_ = pinned.dirFD.Close()
 	}
 	if pinned.root != nil {
 		_ = pinned.root.Close()
 	}
+	if pinned.parentRoot != nil {
+		_ = pinned.parentRoot.Close()
+	}
 	return dir, ephemeral, err
 }
 
 // resolveSessionWorkspace resolves workspaceID and, for ephemeral scratch
-// workspaces (workspaceID == ""), pins both an *os.File directory FD and an
-// *os.Root handle immediately after os.MkdirTemp before hardening permissions
-// to 0500 via the pinned handle (zero path-based os.Chmod).
-func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID string) (dir string, ephemeral bool, pinned pinnedEphemeralWorkspace, err error) {
+// workspaces (workspaceID == ""), pins the parent *os.Root, the directory FD,
+// and the workspace *os.Root immediately after os.MkdirTemp before hardening
+// permissions to 0500 via the pinned handle (zero path-based os.Chmod).
+func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID, ephemeralParentDir string) (dir string, ephemeral bool, pinned pinnedEphemeralWorkspace, err error) {
 	if workspaceID == "" {
-		tmpDir, mkErr := os.MkdirTemp("", "controlhub-agent-ws-*")
+		tmpDir, mkErr := os.MkdirTemp(ephemeralParentDir, "controlhub-agent-ws-*")
 		if mkErr != nil {
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("create ephemeral session workspace: %w", mkErr)
 		}
-		dirFD, openFDErr := os.Open(tmpDir)
+		resolved, symErr := filepath.EvalSymlinks(tmpDir)
+		if symErr != nil {
+			_ = os.Remove(tmpDir)
+			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("canonicalize ephemeral session workspace: %w", symErr)
+		}
+		tmpDir = filepath.Clean(resolved)
+		parentDir := filepath.Dir(tmpDir)
+		baseName := filepath.Base(tmpDir)
+
+		parentRoot, openParentErr := os.OpenRoot(parentDir)
+		if openParentErr != nil {
+			_ = os.Remove(tmpDir)
+			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral workspace parent root: %w", openParentErr)
+		}
+		dirFD, openFDErr := parentRoot.Open(baseName)
 		if openFDErr != nil {
+			_ = parentRoot.Close()
 			_ = os.Remove(tmpDir)
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace fd: %w", openFDErr)
 		}
-		root, openRootErr := os.OpenRoot(tmpDir)
+		root, openRootErr := parentRoot.OpenRoot(baseName)
 		if openRootErr != nil {
 			_ = dirFD.Close()
+			_ = parentRoot.Close()
 			_ = os.Remove(tmpDir)
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace root: %w", openRootErr)
 		}
@@ -148,17 +169,18 @@ func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID string) (dir str
 			if rootChmodErr := root.Chmod(".", 0o500); rootChmodErr != nil {
 				_ = dirFD.Close()
 				_ = root.Close()
-				_ = os.Remove(tmpDir)
+				_ = parentRoot.Remove(baseName)
+				_ = parentRoot.Close()
 				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
 			}
 		}
-		resolved, symErr := filepath.EvalSymlinks(tmpDir)
-		if symErr != nil {
-			_ = removePinnedSessionWorkspace(pinnedEphemeralWorkspace{dir: tmpDir, root: root, dirFD: dirFD})
-			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("canonicalize ephemeral session workspace: %w", symErr)
-		}
-		tmpDir = filepath.Clean(resolved)
-		return tmpDir, true, pinnedEphemeralWorkspace{dir: tmpDir, root: root, dirFD: dirFD}, nil
+		return tmpDir, true, pinnedEphemeralWorkspace{
+			dir:        tmpDir,
+			baseName:   baseName,
+			parentRoot: parentRoot,
+			root:       root,
+			dirFD:      dirFD,
+		}, nil
 	}
 	if r == nil {
 		return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("%w: unknown workspaceId %q", ErrBadRequest, workspaceID)

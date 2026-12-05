@@ -3364,6 +3364,7 @@ func TestACPRound14Hardening(t *testing.T) {
 			t.Fatalf("fast child failed: %v", err)
 		}
 		h.turnWG.Wait()
+		h.waitTerminalEmits()
 		rpc.reqWG.Wait()
 
 		orderMu.Lock()
@@ -3487,13 +3488,14 @@ func TestACPRound15Hardening(t *testing.T) {
 					toolNames:       make(map[string]string),
 					outboundSem:     make(chan struct{}, 1),
 				}
+				rpcCtx, rpcCancel := context.WithCancel(context.Background())
 				rpc := &stdioRPCClient{
 					outCh:            make(chan []byte, 2),
 					closingCh:        make(chan struct{}),
 					writerDone:       make(chan struct{}),
 					done:             make(chan struct{}),
-					clientCtx:        sessionCtx,
-					clientCancel:     sessionCancel,
+					clientCtx:        rpcCtx,
+					clientCancel:     rpcCancel,
 					redactor:         newSecretRedactor(),
 					pending:          make(map[string]chan rpcCallResult),
 					reqSem:           make(chan struct{}, 4),
@@ -3665,13 +3667,14 @@ func TestACPRound15Hardening(t *testing.T) {
 						toolNames:       make(map[string]string),
 						outboundSem:     make(chan struct{}, 1),
 					}
+					rpcCtx, rpcCancel := context.WithCancel(context.Background())
 					rpc := &stdioRPCClient{
 						outCh:            make(chan []byte, 8),
 						closingCh:        make(chan struct{}),
 						writerDone:       make(chan struct{}),
 						done:             make(chan struct{}),
-						clientCtx:        sessionCtx,
-						clientCancel:     sessionCancel,
+						clientCtx:        rpcCtx,
+						clientCancel:     rpcCancel,
 						redactor:         newSecretRedactor(),
 						pending:          make(map[string]chan rpcCallResult),
 						reqSem:           make(chan struct{}, 4),
@@ -3803,13 +3806,14 @@ func TestACPRound16Hardening(t *testing.T) {
 						time.Sleep(35 * time.Millisecond)
 					},
 				}
+				rpcCtx, rpcCancel := context.WithCancel(context.Background())
 				rpc := &stdioRPCClient{
 					outCh:            make(chan []byte, 2),
 					closingCh:        make(chan struct{}),
 					writerDone:       make(chan struct{}),
 					done:             make(chan struct{}),
-					clientCtx:        sessionCtx,
-					clientCancel:     sessionCancel,
+					clientCtx:        rpcCtx,
+					clientCancel:     rpcCancel,
 					redactor:         newSecretRedactor(),
 					pending:          make(map[string]chan rpcCallResult),
 					reqSem:           make(chan struct{}, 4),
@@ -4202,13 +4206,14 @@ func TestACPRound17Hardening(t *testing.T) {
 						<-releasePromptClose
 					},
 				}
+				rpcCtx, rpcCancel := context.WithCancel(context.Background())
 				rpc := &stdioRPCClient{
 					outCh:             make(chan []byte, 1),
 					closingCh:         make(chan struct{}),
 					writerDone:        make(chan struct{}),
 					done:              make(chan struct{}),
-					clientCtx:         sessionCtx,
-					clientCancel:      sessionCancel,
+					clientCtx:         rpcCtx,
+					clientCancel:      rpcCancel,
 					redactor:          newSecretRedactor(),
 					pending:           make(map[string]chan rpcCallResult),
 					reqSem:            make(chan struct{}, maxConcurrentServerRequests),
@@ -5453,6 +5458,7 @@ func TestACPRound19Hardening(t *testing.T) {
 			t.Fatal("timed out waiting for terminal event")
 		}
 		h.turnWG.Wait()
+		h.waitTerminalEmits()
 
 		eventsMu.Lock()
 		defer eventsMu.Unlock()
@@ -6467,4 +6473,103 @@ func TestACPRound23Hardening(t *testing.T) {
 			t.Fatal("DEADLOCK: Close() inside late ACP OnTransportClosed did not return")
 		}
 	})
+}
+
+func TestACPRound24Hardening(t *testing.T) {
+	// Item 5: Ordinary ACP prompt worker releases h.turnWG BEFORE synchronous
+	// terminal Emit(EventTurnCompleted / EventTurnFailed) so a direct caller
+	// invoking handle.Close() inside Emit returns immediately with zero deadlock.
+	for _, tc := range []struct {
+		name      string
+		replyJSON string
+		wantType  EventType
+	}{
+		{
+			name:      "close_inside_turn_completed",
+			replyJSON: `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`,
+			wantType:  EventTurnCompleted,
+		},
+		{
+			name:      "close_inside_turn_failed_invalid_stop_reason",
+			replyJSON: `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"bogus_reason"}}`,
+			wantType:  EventTurnFailed,
+		},
+		{
+			name:      "close_inside_turn_failed_rpc_error",
+			replyJSON: `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"boom"}}`,
+			wantType:  EventTurnFailed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			defer sessionCancel()
+			rpcCtx, rpcCancel := context.WithCancel(context.Background())
+			defer rpcCancel()
+
+			closeDone := make(chan error, 1)
+			var h *acpSessionHandle
+			h = &acpSessionHandle{
+				redactor:        newSecretRedactor(),
+				sessionID:       "sess_r24_acp_" + tc.name,
+				acpSessionID:    "acp_r24_" + tc.name,
+				sessionCtx:      sessionCtx,
+				sessionCancel:   sessionCancel,
+				approvalCancels: make(map[uint64]context.CancelFunc),
+				toolNames:       make(map[string]string),
+				toolCalls:       make(map[string]acpTrackedToolCall),
+				outboundSem:     make(chan struct{}, 1),
+				callbacks: CallbackFuncs{
+					EmitFunc: func(ev BridgeEvent) {
+						if ev.Type == tc.wantType {
+							closeDone <- h.Close(context.Background())
+						}
+					},
+				},
+			}
+			rpc := &stdioRPCClient{
+				outCh:        make(chan []byte, 4),
+				closingCh:    make(chan struct{}),
+				writerDone:   make(chan struct{}),
+				done:         make(chan struct{}),
+				clientCtx:    rpcCtx,
+				clientCancel: rpcCancel,
+				redactor:     newSecretRedactor(),
+				pending:      make(map[string]chan rpcCallResult),
+				reqSem:       make(chan struct{}, 2),
+				onExit:       h.handleProcessExit,
+			}
+			rpc.initSendSlots()
+			h.rpc = rpc
+
+			if _, err := h.StartTurn(context.Background(), TurnStartRequest{
+				TurnID: "pub_r24_" + tc.name,
+				Prompt: "trigger terminal emit",
+			}); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+
+			var frame []byte
+			select {
+			case frame = <-rpc.outCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for session/prompt frame")
+			}
+			var req struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if err := json.Unmarshal(frame, &req); err != nil {
+				t.Fatal(err)
+			}
+			rpc.handleLine([]byte(fmt.Sprintf(tc.replyJSON, string(req.ID))))
+
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("Close inside %s Emit(%s) returned err: %v", tc.name, tc.wantType, err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("DEADLOCK: Close() inside %s Emit(%s) did not return", tc.name, tc.wantType)
+			}
+		})
+	}
 }

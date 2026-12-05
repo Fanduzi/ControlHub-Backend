@@ -564,6 +564,29 @@ func (c *stdioRPCClient) TransportErr() error {
 	return nil
 }
 
+// WaitReadDone waits boundedly for readLoop to finish draining any buffered
+// stdout frames (such as an invalid-jsonrpc-version reply flushed right before
+// child exit) so terminal error classification does not overtake readLoop.
+func (c *stdioRPCClient) WaitReadDone(timeout time.Duration) {
+	if c == nil || c.readDone == nil {
+		return
+	}
+	select {
+	case <-c.readDone:
+		return
+	default:
+	}
+	if timeout <= 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-c.readDone:
+	case <-timer.C:
+	}
+}
+
 // startCall registers a pending call and enqueues its frame synchronously,
 // returning the response channel so callers can return before the reply arrives.
 func (c *stdioRPCClient) startCall(ctx context.Context, method string, params any) (string, <-chan rpcCallResult, error) {
@@ -606,6 +629,56 @@ func (c *stdioRPCClient) startCall(ctx context.Context, method string, params an
 	return key, resCh, nil
 }
 
+// startCallReserved registers a pending call and enqueues its JSON-RPC request
+// frame non-blockingly using a pre-reserved send slot from ReserveSend,
+// consuming/releasing res so callers can revalidate turn ownership and enqueue
+// atomically under their own mutex without blocking on a full outCh.
+func (c *stdioRPCClient) startCallReserved(res *rpcSendReservation, method string, params any) (string, <-chan rpcCallResult, error) {
+	defer res.Release()
+	id := c.nextID.Add(1)
+	key := "n:" + strconv.FormatInt(id, 10)
+	resCh := make(chan rpcCallResult, 1)
+
+	msg := struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      int64  `json:"id"`
+		Method  string `json:"method"`
+		Params  any    `json:"params,omitempty"`
+	}{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  method,
+		Params:  params,
+	}
+	encoded, err := json.Marshal(msg)
+	if err != nil {
+		return "", nil, fmt.Errorf("marshal json-rpc request: %w", err)
+	}
+	frame := append(encoded, '\n')
+
+	c.mu.Lock()
+	if c.closed || c.closing || c.transportFailed {
+		tErr := c.exitErr
+		if tErr == nil {
+			tErr = errTransportClosed
+		} else if !errors.Is(tErr, errTransportClosed) {
+			tErr = fmt.Errorf("%w: %w", errTransportClosed, tErr)
+		}
+		c.mu.Unlock()
+		return "", nil, tErr
+	}
+	c.pending[key] = resCh
+	c.mu.Unlock()
+
+	if err := c.EnqueueReserved(res, frame); err != nil {
+		c.mu.Lock()
+		delete(c.pending, key)
+		c.mu.Unlock()
+		return "", nil, err
+	}
+	return key, resCh, nil
+}
+
 func (c *stdioRPCClient) cancelPending(key string) {
 	if key == "" {
 		return
@@ -635,6 +708,8 @@ func (c *stdioRPCClient) failCorrelatedPendingAndTransport(rawID json.RawMessage
 			errors.Is(c.exitErr, errTransportClosed) {
 			delete(c.drainedPending, key)
 			c.exitErr = err
+			c.mu.Unlock()
+			return true
 		}
 		c.mu.Unlock()
 		return false

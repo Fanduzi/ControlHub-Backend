@@ -1852,3 +1852,94 @@ func TestEphemeralWorkspaceRecursiveCleanupAndErrorHandling(t *testing.T) {
 		t.Fatalf("external hard-linked file mode mutated to %#o, want untouched 0444", perm)
 	}
 }
+
+func TestEphemeralWorkspaceRefusesUnlinkingReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replaceFile bool
+	}{
+		{name: "replacement_directory", replaceFile: false},
+		{name: "replacement_file", replaceFile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var origWS string
+			var movedWS string
+			rt := &fakeRuntime{
+				id:          "fake_swap",
+				displayName: "FakeSwap",
+				available:   true,
+				onStart: func(req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+					origWS = req.WorkspaceDir
+					movedWS = req.WorkspaceDir + ".moved"
+					if err := os.Rename(origWS, movedWS); err != nil {
+						return nil, err
+					}
+					if tc.replaceFile {
+						if err := os.WriteFile(origWS, []byte("precious-replacement"), 0o600); err != nil {
+							return nil, err
+						}
+					} else {
+						if err := os.Mkdir(origWS, 0o700); err != nil {
+							return nil, err
+						}
+					}
+					return &fakeSessionHandle{}, nil
+				},
+			}
+			t.Cleanup(func() {
+				if origWS != "" {
+					_ = os.RemoveAll(origWS)
+				}
+				if movedWS != "" {
+					_ = os.Chmod(movedWS, 0o700)
+					_ = os.RemoveAll(movedWS)
+				}
+			})
+
+			mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.CloseAll(context.Background(), "done")
+
+			var hookCalled bool
+			mgr.mu.Lock()
+			mgr.onWorkspaceCleanupError = func(error) { hookCalled = true }
+			mgr.mu.Unlock()
+
+			sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_r24_swap",
+				AdapterID:     "fake_swap",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+
+			if err := mgr.DeleteSession(context.Background(), "auth_r24_swap", sess.SessionID); err != nil {
+				t.Fatalf("DeleteSession: %v", err)
+			}
+
+			// The replacement at the original pathname MUST remain untouched!
+			info, statErr := os.Lstat(origWS)
+			if statErr != nil {
+				t.Fatalf("expected replacement %q to remain untouched, Lstat err = %v", origWS, statErr)
+			}
+			if tc.replaceFile && !info.Mode().IsRegular() {
+				t.Fatalf("expected replacement file at %q, got mode %v", origWS, info.Mode())
+			}
+			if !tc.replaceFile && !info.IsDir() {
+				t.Fatalf("expected replacement dir at %q, got mode %v", origWS, info.Mode())
+			}
+
+			mgr.mu.Lock()
+			cleanupErrs := mgr.workspaceCleanupErrors
+			lastErr := mgr.lastWorkspaceCleanupErr
+			mgr.mu.Unlock()
+			if !hookCalled || cleanupErrs != 1 {
+				t.Fatalf("expected workspace cleanup error recorded once (hookCalled=%v count=%d lastErr=%q)", hookCalled, cleanupErrs, lastErr)
+			}
+		})
+	}
+}
