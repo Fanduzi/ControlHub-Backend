@@ -246,8 +246,14 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 			}
 		}
 		host := strings.ToLower(u.Hostname())
-		if strings.Contains(host, ":") {
-			host = "[" + host + "]"
+		if strings.HasPrefix(u.Host, "[") {
+			addr, addrErr := netip.ParseAddr(host)
+			if addrErr != nil || !addr.Is6() || addr.Zone() != "" {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
+			}
+			host = "[" + addr.String() + "]"
+		} else if strings.Contains(host, ":") {
+			return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
 		}
 		canonical := scheme + "://" + host + portSuffix
 		if _, exists := set[canonical]; !exists {

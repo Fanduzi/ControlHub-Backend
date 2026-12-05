@@ -1906,7 +1906,7 @@ func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
 			sessionCtx:           context.Background(),
 			turnTerminalEmitted:  make(map[string]bool),
 			streamedMessageItems: make(map[string]bool),
-			approvalCancels:      make(map[uint64]context.CancelFunc),
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			interrupts:           make(map[string]*codexInterruptState),
 			callbacks: CallbackFuncs{
 				EmitFunc: func(_ BridgeEvent) {
@@ -1984,7 +1984,7 @@ func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
 				sessionCtx:           context.Background(),
 				turnTerminalEmitted:  make(map[string]bool),
 				streamedMessageItems: make(map[string]bool),
-				approvalCancels:      make(map[uint64]context.CancelFunc),
+				approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 				interrupts:           make(map[string]*codexInterruptState),
 				onTransportGone: func() {
 					retired = true
@@ -2088,11 +2088,14 @@ func TestCodexRound10IsolatedMCPArgsBlockedCancelAndPreInstallWindow(t *testing.
 			activePublicTurnID:  "pub_blocked_1",
 			sessionCtx:          context.Background(),
 			turnTerminalEmitted: make(map[string]bool),
-			approvalCancels:     make(map[uint64]context.CancelFunc),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
 
-		apprCtx, cleanup := h.registerApprovalCancel(context.Background())
+		apprCtx, cleanup, ok := h.registerApprovalCancel(context.Background(), "rt_blocked_1")
+		if !ok {
+			t.Fatal("registerApprovalCancel failed")
+		}
 		defer cleanup()
 
 		cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
@@ -2192,6 +2195,295 @@ func TestCodexRound10IsolatedMCPArgsBlockedCancelAndPreInstallWindow(t *testing.
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for deferred CancelTurn once pre-install StartTurn bound")
+		}
+	})
+}
+
+func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testing.T) {
+	// 1. Delayed turn 1 interrupt resuming AFTER turn 1 completed and turn 2
+	//    opened an approval MUST NOT cancel turn 2's approval, and any late
+	//    approval arriving for canceled turn 1 MUST be fenced (replied "cancel").
+	t.Run("delayed_turn1_interrupt_does_not_cancel_turn2_approval_and_fences_late_turn1_approval", func(t *testing.T) {
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  context.Background(),
+			pending:    make(map[string]chan rpcCallResult),
+		}
+		// Fill outCh so turn 1's interruptOnce blocks inside startCall BEFORE enqueue.
+		rpc.outCh <- []byte("{}\n")
+
+		reqCalled := 0
+		h := &codexSessionHandle{
+			rpc:                 rpc,
+			redactor:            newSecretRedactor(),
+			sessionID:           "sess_r11_scoped",
+			threadID:            "thr_r11_1",
+			activeTurnID:        "rt_turn_1",
+			activePublicTurnID:  "pub_turn_1",
+			sessionCtx:          context.Background(),
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					reqCalled++
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+
+		appr1Ctx, cleanup1, ok1 := h.registerApprovalCancel(context.Background(), "rt_turn_1")
+		if !ok1 {
+			t.Fatal("registerApprovalCancel(rt_turn_1) failed")
+		}
+		defer cleanup1()
+
+		// Start turn 1's interruptOnce in a goroutine (blocks trying to enqueue onto full outCh).
+		intDone := make(chan error, 1)
+		go func() {
+			intCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			intDone <- h.interruptOnce(intCtx, "rt_turn_1")
+		}()
+
+		// Wait until interruptOnce registered h.interrupts["rt_turn_1"] and entered startCall.
+		waitReg := time.Now().Add(2 * time.Second)
+		for {
+			h.mu.Lock()
+			_, registered := h.interrupts["rt_turn_1"]
+			h.mu.Unlock()
+			if registered {
+				break
+			}
+			if time.Now().After(waitReg) {
+				t.Fatal("timed out waiting for interruptOnce to register rt_turn_1")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// Turn 1 now completes cleanly, turn 2 starts, and turn 2 registers an active approval!
+		h.mu.Lock()
+		h.markTurnTerminalLocked("rt_turn_1")
+		h.activeTurnID = "rt_turn_2"
+		h.activePublicTurnID = "pub_turn_2"
+		h.mu.Unlock()
+
+		appr2Ctx, cleanup2, ok2 := h.registerApprovalCancel(context.Background(), "rt_turn_2")
+		if !ok2 {
+			t.Fatal("registerApprovalCancel(rt_turn_2) failed")
+		}
+		defer cleanup2()
+
+		// Drain dummy frame so turn 1's delayed interruptOnce enqueues turn/interrupt
+		// and executes h.cancelTurnApprovals("rt_turn_1")!
+		<-rpc.outCh
+		// Read the enqueued turn/interrupt frame and deliver a valid RPC reply.
+		select {
+		case frame := <-rpc.outCh:
+			var sent struct {
+				ID json.RawMessage `json:"id"`
+			}
+			_ = json.Unmarshal(frame, &sent)
+			key, _ := canonicalRPCID(sent.ID)
+			rpc.mu.Lock()
+			ch := rpc.pending[key]
+			delete(rpc.pending, key)
+			rpc.mu.Unlock()
+			if ch != nil {
+				ch <- rpcCallResult{result: json.RawMessage(`{}`)}
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delayed turn/interrupt frame")
+		}
+
+		if err := <-intDone; err != nil {
+			t.Fatalf("delayed interruptOnce(rt_turn_1) err = %v", err)
+		}
+		if appr1Ctx.Err() == nil {
+			t.Fatal("expected rt_turn_1 approval to be canceled by interruptOnce(rt_turn_1)")
+		}
+		if appr2Ctx.Err() != nil {
+			t.Fatalf("SECURITY/ISOLATION BUG: delayed rt_turn_1 interrupt canceled successor rt_turn_2 approval: %v", appr2Ctx.Err())
+		}
+
+		// Fence check: late approval request arriving for canceled rt_turn_1 MUST return "cancel"
+		// without ever invoking RequestApproval!
+		lateParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r11_1",
+			"turnId":   "rt_turn_1",
+			"itemId":   "cmd_late",
+			"command":  "ls",
+		})
+		res, rpcErr := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", lateParams)
+		if rpcErr != nil {
+			t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+		}
+		if res.(map[string]any)["decision"] != "cancel" {
+			t.Fatalf("expected decision=cancel for fenced rt_turn_1 approval, got %#v", res)
+		}
+		if reqCalled != 0 {
+			t.Fatalf("expected 0 RequestApproval calls for fenced rt_turn_1, got %d", reqCalled)
+		}
+	})
+
+	// 2. BuildActionDeveloperInstructions injects exact per-session Codex MCP server name.
+	t.Run("codex_developer_instructions_reference_isolated_server_key", func(t *testing.T) {
+		srvKey := "controlhub_bridge_0123456789abcdef01234567"
+		for _, act := range []Action{ActionQueryAssist, ActionInvestigationDraft, ActionTopologyQA} {
+			instr := BuildActionDeveloperInstructions(act, srvKey)
+			if !strings.Contains(instr, "'"+srvKey+"'") {
+				t.Fatalf("BuildActionDeveloperInstructions(%s) missing %q: %s", act, srvKey, instr)
+			}
+			if strings.Contains(instr, "'controlhub'") {
+				t.Fatalf("BuildActionDeveloperInstructions(%s) erroneously referenced static 'controlhub': %s", act, instr)
+			}
+		}
+	})
+
+	// 3. Manager-level Codex post-delegation blocked-enqueue timeout preserves
+	//    pending approvals in BOTH Codex handle and SessionManager.
+	t.Run("manager_post_delegation_blocked_enqueue_cancel_preserves_approvals", func(t *testing.T) {
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  context.Background(),
+			pending:    make(map[string]chan rpcCallResult),
+		}
+		rpc.outCh <- []byte("{}\n")
+
+		var handleRef *codexSessionHandle
+		var cbRef SessionCallbacks
+		rt := &fakeRuntime{
+			id:          "codex",
+			displayName: "Codex Stub",
+			available:   true,
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+				cbRef = cb
+				handleRef = &codexSessionHandle{
+					rpc:                 rpc,
+					redactor:            newSecretRedactor(),
+					callbacks:           cb,
+					sessionID:           req.SessionID,
+					threadID:            "thr_mgr_blocked_1",
+					activeTurnID:        "rt_mgr_blocked_1",
+					sessionCtx:          context.Background(),
+					turnTerminalEmitted: make(map[string]bool),
+					canceledTurns:       make(map[string]bool),
+					approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+					interrupts:          make(map[string]*codexInterruptState),
+				}
+				return &fakeSessionHandle{
+					onStartTurn: func(_ context.Context, turnReq TurnStartRequest, _ SessionCallbacks) (string, error) {
+						handleRef.mu.Lock()
+						handleRef.activeTurnID = "rt_mgr_blocked_1"
+						handleRef.activePublicTurnID = turnReq.TurnID
+						handleRef.mu.Unlock()
+						return "rt_mgr_blocked_1", nil
+					},
+					onCancelTurn: func(ctx context.Context, turnID string, _ SessionCallbacks) error {
+						return handleRef.CancelTurn(ctx, turnID)
+					},
+				}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_codex_mgr_blocked",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_codex_mgr_blocked", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		turnID, err := mgr.StartTurn(context.Background(), "auth_codex_mgr_blocked", sess.SessionID, TurnStartRequest{Prompt: "blocked-q"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		apprCtx, cleanup, ok := handleRef.registerApprovalCancel(context.Background(), "rt_mgr_blocked_1")
+		if !ok {
+			t.Fatal("registerApprovalCancel failed")
+		}
+		defer cleanup()
+
+		apprResCh := make(chan struct {
+			dec ApprovalDecision
+			err error
+		}, 1)
+		go func() {
+			dec, aErr := cbRef.RequestApproval(apprCtx, ApprovalRequest{
+				TurnID:  turnID,
+				Kind:    ApprovalKindCommand,
+				Title:   "Run cmd",
+				Command: "ls",
+			})
+			apprResCh <- struct {
+				dec ApprovalDecision
+				err error
+			}{dec: dec, err: aErr}
+		}()
+
+		var approvalID string
+		deadline := time.After(2 * time.Second)
+		for approvalID == "" {
+			select {
+			case ev := <-sub.ch:
+				if ev.Type == EventApprovalRequested {
+					var p struct {
+						ApprovalID string `json:"approvalId"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					approvalID = p.ApprovalID
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for approval.requested")
+			}
+		}
+
+		// LIVE ctx with 50ms timeout passes SessionManager up-front ctx.Err() check
+		// and expires post-delegation while Codex startCall blocks on saturated outCh!
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		canceled, cancelErr := mgr.CancelTurn(cancelCtx, "auth_codex_mgr_blocked", sess.SessionID)
+		if canceled || !errors.Is(cancelErr, context.DeadlineExceeded) {
+			t.Fatalf("blocked-enqueue mgr.CancelTurn = (%v, %v), want (false, context.DeadlineExceeded)", canceled, cancelErr)
+		}
+		if apprCtx.Err() != nil {
+			t.Fatalf("Codex approval ctx erroneously canceled on blocked-enqueue timeout: %v", apprCtx.Err())
+		}
+
+		// Manager-owned pending approval MUST stay pending and resolvable!
+		if _, err := mgr.ResolveApproval("auth_codex_mgr_blocked", sess.SessionID, approvalID, ApprovalDecision{
+			Decision: ApprovalApprove,
+		}); err != nil {
+			t.Fatalf("ResolveApproval after Codex blocked-enqueue timeout failed: %v", err)
+		}
+		select {
+		case res := <-apprResCh:
+			if res.err != nil || res.dec.Decision != ApprovalApprove {
+				t.Fatalf("unexpected approval outcome: dec=%+v err=%v", res.dec, res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Codex approval outcome")
 		}
 	})
 }
@@ -2399,6 +2691,7 @@ func runCodexHelperMain() int {
 		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing -c notify=[] in %v\n", appArgs)
 		return 20
 	}
+	var expectedMCPServerName string
 	if expectMCP {
 		if strings.Contains(joinedArgs, "mcp_servers.controlhub.") {
 			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: static mcp_servers.controlhub.* key used instead of isolated per-session key: %v\n", appArgs)
@@ -2425,6 +2718,7 @@ func runCodexHelperMain() int {
 			return 12
 		}
 		srvName := "controlhub_bridge_" + suffix
+		expectedMCPServerName = srvName
 		tokenEnv := "CONTROLHUB_BRIDGE_TOKEN_" + suffix
 		urlEnv := "CONTROLHUB_BRIDGE_URL_" + suffix
 		wantExclude := fmt.Sprintf(`shell_environment_policy.exclude=["%s","%s","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`, tokenEnv, urlEnv)
@@ -2566,6 +2860,12 @@ func runCodexHelperMain() int {
 			if p.Sandbox != "read-only" || p.ApprovalPolicy != "on-request" || p.ApprovalsReviewer != "user" || !p.Ephemeral || p.Cwd == "" || p.DeveloperInstructions == "" {
 				fmt.Fprintf(os.Stderr, "invalid thread/start params: %+v\n", p)
 				return 23
+			}
+			if expectedMCPServerName != "" {
+				if !strings.Contains(p.DeveloperInstructions, "'"+expectedMCPServerName+"'") || strings.Contains(p.DeveloperInstructions, "'controlhub'") {
+					fmt.Fprintf(os.Stderr, "thread/start developerInstructions did not reference isolated MCP server %q: %s\n", expectedMCPServerName, p.DeveloperInstructions)
+					return 24
+				}
 			}
 			reviewer := "user"
 			if os.Getenv("CODEX_BAD_REVIEWER") == "1" {

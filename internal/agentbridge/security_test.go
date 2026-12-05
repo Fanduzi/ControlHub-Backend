@@ -132,6 +132,9 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://console.example.com",
 		"http://localhost:80",
 		"http://[::1]:80",
+		"http://[0:0:0:0:0:0:0:1]:3000",
+		"https://[0000::0001]:443",
+		"https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:8443",
 		"http://localhost:3100",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
@@ -145,6 +148,9 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://console.example.com",
 		"http://localhost",
 		"http://[::1]",
+		"http://[::1]:3000",
+		"https://[::1]",
+		"https://[2001:db8::1]:8443",
 		"http://localhost:3100",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
@@ -158,15 +164,26 @@ func TestParseAllowedOrigins(t *testing.T) {
 		}
 	}
 
-	// Verify middleware matches browser-serialized default-port Origin against :443 allowlist entry.
+	// Verify middleware matches browser-serialized default-port and compressed IPv6
+	// Origin headers against expanded/explicit-default-port allowlist entries.
 	srv, err := NewServer(Config{
-		AllowedOrigins: []string{"https://console.example.com:443", "http://localhost:80"},
-		PairingCode:    "CHB-DEFAULTPORTORIGIN123456",
+		AllowedOrigins: []string{
+			"https://console.example.com:443",
+			"http://localhost:80",
+			"http://[0:0:0:0:0:0:0:1]:3000",
+			"https://[0000::0001]:443",
+		},
+		PairingCode: "CHB-DEFAULTPORTORIGIN123456",
 	})
 	if err != nil {
-		t.Fatalf("NewServer default-port origins: %v", err)
+		t.Fatalf("NewServer default-port/IPv6 origins: %v", err)
 	}
-	for _, browserOrigin := range []string{"https://console.example.com", "http://localhost"} {
+	for _, browserOrigin := range []string{
+		"https://console.example.com",
+		"http://localhost",
+		"http://[::1]:3000",
+		"https://[::1]",
+	} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/health", nil)
 		req.Header.Set("Origin", browserOrigin)
 		rec := httptest.NewRecorder()
@@ -189,6 +206,8 @@ func TestParseAllowedOrigins(t *testing.T) {
 		{"ftp://localhost:3000"},
 		{"localhost:3000"},
 		{"http://localhost:"},
+		{"http://[localhost]:3000"},
+		{"http://[127.0.0.1]:3000"},
 	}
 	for _, list := range badLists {
 		if _, _, err := ParseAllowedOrigins(list); err == nil {

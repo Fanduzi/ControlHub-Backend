@@ -64,12 +64,23 @@ type rpcCallResult struct {
 }
 
 type rpcRequestMetaKey struct{}
+type rpcResponderKey struct{}
+
+type rpcRespondFunc func(result any, rErr *rpcError) error
 
 func rpcRequestMeta(ctx context.Context) any {
 	if ctx == nil {
 		return nil
 	}
 	return ctx.Value(rpcRequestMetaKey{})
+}
+
+func rpcResponder(ctx context.Context) rpcRespondFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(rpcResponderKey{}).(rpcRespondFunc)
+	return fn
 }
 
 type rpcRequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, *rpcError)
@@ -828,12 +839,21 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 				_ = c.replyError(rawID, -32601, "Method not found")
 				return
 			}
-			result, rErr := c.onRequest(reqCtx, method, rawParams)
-			if rErr != nil {
-				_ = c.replyError(rawID, rErr.Code, rErr.Message)
-				return
+			var replied atomic.Bool
+			respond := rpcRespondFunc(func(result any, rErr *rpcError) error {
+				if !replied.CompareAndSwap(false, true) {
+					return nil
+				}
+				if rErr != nil {
+					return c.replyError(rawID, rErr.Code, rErr.Message)
+				}
+				return c.replyResult(rawID, result)
+			})
+			callCtx := context.WithValue(reqCtx, rpcResponderKey{}, respond)
+			result, rErr := c.onRequest(callCtx, method, rawParams)
+			if !replied.Load() {
+				_ = respond(result, rErr)
 			}
-			_ = c.replyResult(rawID, result)
 		}()
 
 	case hasMethod && !hasID:

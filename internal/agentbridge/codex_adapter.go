@@ -176,8 +176,9 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		sessionCancel:        sessionCancel,
 		interrupts:           make(map[string]*codexInterruptState),
 		turnTerminalEmitted:  make(map[string]bool),
+		canceledTurns:        make(map[string]bool),
 		streamedMessageItems: make(map[string]bool),
-		approvalCancels:      make(map[uint64]context.CancelFunc),
+		approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 	}
 
 	args := a.buildSpawnArgs(req.MCPConfig, iso)
@@ -243,13 +244,19 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	}
 
 	// 3. thread/start (strictly read-only sandbox + explicit approval policy)
+	// When MCP is configured, steer Codex explicitly to the per-session isolated
+	// server key (`controlhub_bridge_<hex>`) rather than any saved `controlhub` entry.
+	devInstructions := req.DeveloperInstructions
+	if req.MCPConfig.Configured() {
+		devInstructions = BuildActionDeveloperInstructions(req.Action, iso.ServerName)
+	}
 	threadParams := map[string]any{
 		"cwd":                   immutableWorkspace,
 		"sandbox":               "read-only",
 		"approvalPolicy":        "on-request",
 		"approvalsReviewer":     "user",
 		"ephemeral":             true,
-		"developerInstructions": req.DeveloperInstructions,
+		"developerInstructions": devInstructions,
 	}
 	var threadResp codexThreadStartResponse
 	if err := rpc.Call(initCtx, "thread/start", threadParams, &threadResp); err != nil {
@@ -475,9 +482,11 @@ type codexSessionHandle struct {
 	interruptOrder       []string
 	turnTerminalEmitted  map[string]bool
 	turnTerminalOrder    []string
+	canceledTurns        map[string]bool
+	canceledTurnOrder    []string
 	streamedMessageItems map[string]bool
 	nextApprovalKey      uint64
-	approvalCancels      map[uint64]context.CancelFunc
+	approvalCancels      map[string]map[uint64]context.CancelFunc
 	onTransportGone      func()
 	onTurnRetire         func(publicTurnID, reason string)
 	pendingTurnRetireID  string
@@ -761,6 +770,9 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 	st.runtimeTurnID = turnID
 	st.starting = false
 	cancelEarly = st.cancelRequested
+	if cancelEarly {
+		h.markTurnCanceledLocked(turnID)
+	}
 	h.activeTurnID = turnID
 	h.activePublicTurnID = st.publicTurnID
 	// Preserve strict FIFO ordering across both matching turn notifications and
@@ -1292,7 +1304,8 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 			}
 		} else {
 			is.ambiguous = true
-			cancels = h.takeApprovalCancelsLocked()
+			h.markTurnCanceledLocked(turnID)
+			cancels = h.takeTurnApprovalCancelsLocked(turnID)
 		}
 		h.mu.Unlock()
 		for _, fn := range cancels {
@@ -1302,9 +1315,9 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 		return retErr
 	}
 
-	// turn/interrupt has been enqueued on the wire: now cancel pending Codex
-	// approvals so an open interactive approval cannot block turn interruption.
-	h.cancelPendingApprovals()
+	// turn/interrupt has been enqueued on the wire: fence and cancel ONLY
+	// approvals belonging to this interrupted turnID (never a successor turn!).
+	h.cancelTurnApprovals(turnID)
 
 	var retErr error
 	var ambiguous bool
@@ -1396,11 +1409,7 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 				return err
 			}
 			st.cancelRequested = true
-			cancels := h.takeApprovalCancelsLocked()
 			h.mu.Unlock()
-			for _, fn := range cancels {
-				fn()
-			}
 			return nil
 		}
 		if st.flushing && matchesStart && st.runtimeTurnID != "" {
@@ -1465,43 +1474,106 @@ func (h *codexSessionHandle) Close(ctx context.Context) error {
 	return err
 }
 
+func (h *codexSessionHandle) markTurnCanceledLocked(turnID string) {
+	if turnID == "" || h.canceledTurns[turnID] {
+		return
+	}
+	if h.canceledTurns == nil {
+		h.canceledTurns = make(map[string]bool)
+	}
+	if len(h.canceledTurnOrder) >= maxCodexTrackedTurns {
+		oldest := h.canceledTurnOrder[0]
+		h.canceledTurnOrder = h.canceledTurnOrder[1:]
+		delete(h.canceledTurns, oldest)
+	}
+	h.canceledTurns[turnID] = true
+	h.canceledTurnOrder = append(h.canceledTurnOrder, turnID)
+}
+
+func (h *codexSessionHandle) isTurnCanceled(turnID string) bool {
+	if turnID == "" {
+		return false
+	}
+	h.mu.Lock()
+	canceled := h.canceledTurns[turnID]
+	h.mu.Unlock()
+	return canceled
+}
+
 func (h *codexSessionHandle) takeApprovalCancelsLocked() []context.CancelFunc {
-	cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
-	for k, fn := range h.approvalCancels {
-		delete(h.approvalCancels, k)
-		cancels = append(cancels, fn)
+	var cancels []context.CancelFunc
+	for tid, byKey := range h.approvalCancels {
+		for _, fn := range byKey {
+			cancels = append(cancels, fn)
+		}
+		delete(h.approvalCancels, tid)
 	}
 	return cancels
 }
 
-func (h *codexSessionHandle) registerApprovalCancel(parent context.Context) (context.Context, func()) {
-	apprCtx, cancel := context.WithCancel(parent)
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		cancel()
-		return apprCtx, func() {}
+func (h *codexSessionHandle) takeTurnApprovalCancelsLocked(turnID string) []context.CancelFunc {
+	if turnID == "" || h.approvalCancels == nil {
+		return nil
 	}
+	byKey := h.approvalCancels[turnID]
+	if len(byKey) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(byKey))
+	for _, fn := range byKey {
+		cancels = append(cancels, fn)
+	}
+	delete(h.approvalCancels, turnID)
+	return cancels
+}
+
+func (h *codexSessionHandle) registerApprovalCancel(parent context.Context, turnID string) (context.Context, func(), bool) {
+	h.mu.Lock()
+	if h.closed || h.retiring || turnID == "" || h.activeTurnID != turnID || h.turnTerminalEmitted[turnID] || h.canceledTurns[turnID] {
+		h.mu.Unlock()
+		return nil, func() {}, false
+	}
+	apprCtx, cancel := context.WithCancel(parent)
 	h.nextApprovalKey++
 	key := h.nextApprovalKey
-	h.approvalCancels[key] = cancel
+	if h.approvalCancels == nil {
+		h.approvalCancels = make(map[string]map[uint64]context.CancelFunc)
+	}
+	byKey := h.approvalCancels[turnID]
+	if byKey == nil {
+		byKey = make(map[uint64]context.CancelFunc)
+		h.approvalCancels[turnID] = byKey
+	}
+	byKey[key] = cancel
 	h.mu.Unlock()
 
 	return apprCtx, func() {
 		cancel()
 		h.mu.Lock()
-		delete(h.approvalCancels, key)
+		if m := h.approvalCancels[turnID]; m != nil {
+			delete(m, key)
+			if len(m) == 0 {
+				delete(h.approvalCancels, turnID)
+			}
+		}
 		h.mu.Unlock()
+	}, true
+}
+
+func (h *codexSessionHandle) cancelTurnApprovals(turnID string) {
+	h.mu.Lock()
+	h.markTurnCanceledLocked(turnID)
+	cancels := h.takeTurnApprovalCancelsLocked(turnID)
+	h.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
 	}
 }
 
 func (h *codexSessionHandle) cancelPendingApprovals() {
 	h.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
-	for k, fn := range h.approvalCancels {
-		delete(h.approvalCancels, k)
-		cancels = append(cancels, fn)
-	}
+	cancels := h.takeApprovalCancelsLocked()
 	h.mu.Unlock()
 
 	for _, fn := range cancels {
@@ -1588,7 +1660,7 @@ func (h *codexSessionHandle) waitAndMatchActiveApproval(ctx context.Context, thr
 	if h.closed || h.threadID == "" || threadID != h.threadID {
 		return "", false
 	}
-	if h.activeTurnID == "" || turnID != h.activeTurnID || h.turnTerminalEmitted[turnID] {
+	if h.activeTurnID == "" || turnID != h.activeTurnID || h.turnTerminalEmitted[turnID] || h.canceledTurns[turnID] {
 		return "", false
 	}
 	return h.emitTurnIDLocked(), true
@@ -2095,6 +2167,9 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		}
 		emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
 		if !ok {
+			if h.isTurnCanceled(reqTurnID) {
+				return map[string]any{"decision": "cancel"}, nil
+			}
 			return map[string]any{"decision": "decline"}, nil
 		}
 		// Auto-decline non-command (stdin/subcommand) or network-policy escalation
@@ -2107,7 +2182,13 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if cmdText != "" {
 			title = "Run command: " + truncateText(cmdText, 80)
 		}
-		apprCtx, cleanup := h.registerApprovalCancel(ctx)
+		apprCtx, cleanup, regOK := h.registerApprovalCancel(ctx, reqTurnID)
+		if !regOK {
+			if h.isTurnCanceled(reqTurnID) {
+				return map[string]any{"decision": "cancel"}, nil
+			}
+			return map[string]any{"decision": "decline"}, nil
+		}
 		defer cleanup()
 
 		dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
@@ -2135,6 +2216,9 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		}
 		emitTurnID, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
 		if !ok {
+			if h.isTurnCanceled(reqTurnID) {
+				return map[string]any{"decision": "cancel"}, nil
+			}
 			return map[string]any{"decision": "decline"}, nil
 		}
 		detail := strings.TrimSpace(p.Reason)
@@ -2145,7 +2229,13 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 				detail = "Requested write root: " + root
 			}
 		}
-		apprCtx, cleanup := h.registerApprovalCancel(ctx)
+		apprCtx, cleanup, regOK := h.registerApprovalCancel(ctx, reqTurnID)
+		if !regOK {
+			if h.isTurnCanceled(reqTurnID) {
+				return map[string]any{"decision": "cancel"}, nil
+			}
+			return map[string]any{"decision": "decline"}, nil
+		}
 		defer cleanup()
 
 		dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{

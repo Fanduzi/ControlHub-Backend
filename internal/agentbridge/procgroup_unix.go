@@ -67,11 +67,14 @@ func terminateAndReapChild(ctx context.Context, cmd *exec.Cmd, grace time.Durati
 				for {
 					select {
 					case exited, ok := <-watchCh:
+						watchCh = nil
 						if ok && exited {
 							leaderExited = true
+							break waitGraceWatch
 						}
-						watchCh = nil
-						break waitGraceWatch
+						// Watcher failed (exited == false) rather than confirming
+						// leader exit: keep waiting for the remaining SIGTERM grace
+						// period while polling kill(-pgid, 0).
 					case <-deadline.C:
 						break waitGraceWatch
 					case <-ctx.Done():

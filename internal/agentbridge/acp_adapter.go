@@ -278,6 +278,12 @@ type acpSessionHandle struct {
 	sessionCancel context.CancelFunc
 	turnWG        sync.WaitGroup
 
+	// outboundMu serializes ACP permission-reply enqueue against session/cancel
+	// enqueue + h.turnCanceled mutation so a "selected" permission outcome can
+	// never be enqueued onto stdioRPCClient.outCh after a session/cancel frame.
+	// Lock hierarchy: outboundMu is ALWAYS acquired before mu (never mu -> outboundMu).
+	outboundMu sync.Mutex
+
 	mu                   sync.Mutex
 	closed               bool
 	retiring             bool
@@ -296,6 +302,7 @@ type acpSessionHandle struct {
 	pendingTurnRetireID  string
 	pendingTurnRetireWhy string
 	transportGoneFired   bool
+	beforePromptClose    func() // Optional test hook invoked right before synchronous rpcToClose.Close.
 }
 
 // prepareServerRequest runs synchronously inside the stdout reader goroutine
@@ -534,6 +541,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					fn()
 				}
 				if rpcToClose != nil {
+					if hook := h.beforePromptClose; hook != nil {
+						hook()
+					}
 					rpcToClose.failTransport(errTransportClosed)
 					closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = rpcToClose.Close(closeCtx)
@@ -605,9 +615,9 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 		defer cancelTimeout()
 	}
 
-	// Hold h.mu while validating the active turn AND enqueueing session/cancel so
-	// a successor StartTurn can never interleave session/prompt ahead of cancel.
-	// Close() cancels h.sessionCtx before locking h.mu, avoiding AB-BA deadlock.
+	// Fast pre-check under h.mu so invalid/closed/retiring/pre-canceled calls
+	// return immediately without contending on h.outboundMu.
+	reqTurnID := strings.TrimSpace(turnID)
 	h.mu.Lock()
 	if h.retiring {
 		h.mu.Unlock()
@@ -617,7 +627,34 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 		h.mu.Unlock()
 		return nil
 	}
-	reqTurnID := strings.TrimSpace(turnID)
+	if reqTurnID == "" || h.activeTurnID == "" || reqTurnID != h.activeTurnID {
+		h.mu.Unlock()
+		return errNoActiveTurn
+	}
+	if err := baseCtx.Err(); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.mu.Unlock()
+
+	// Hold h.outboundMu -> h.mu while re-validating the active turn, enqueueing
+	// session/cancel, and flipping h.turnCanceled so neither a successor
+	// StartTurn (session/prompt) nor a racing permission reply ("selected") can
+	// ever be enqueued after session/cancel on the outbound frame queue.
+	// Close() cancels h.sessionCtx and rpc.clientCtx without locking outboundMu
+	// or mu, preventing AB-BA deadlock.
+	h.outboundMu.Lock()
+	defer h.outboundMu.Unlock()
+
+	h.mu.Lock()
+	if h.retiring {
+		h.mu.Unlock()
+		return errSessionRetired
+	}
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
 	if reqTurnID == "" || h.activeTurnID == "" || reqTurnID != h.activeTurnID {
 		h.mu.Unlock()
 		return errNoActiveTurn
@@ -1280,13 +1317,25 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		Detail:  detail,
 		Options: options,
 	})
+	// Serialize final h.turnCanceled recheck + outbound reply enqueue under
+	// h.outboundMu so a "selected" response is either enqueued strictly BEFORE
+	// session/cancel, or CancelTurn enqueued session/cancel first and flipped
+	// h.turnCanceled=true so we reply "cancelled".
+	h.outboundMu.Lock()
 	h.mu.Lock()
 	canceledOrInactive := h.turnCanceled || h.closed || h.retiring || h.activeTurnID != snap.turnID || h.turnGen != snap.turnGen
 	h.mu.Unlock()
+	var outcome map[string]any
 	if canceledOrInactive {
-		return acpCancelledPermissionOutcome(), nil
+		outcome = acpCancelledPermissionOutcome()
+	} else {
+		outcome = mapACPPermissionOutcome(options, rawByPublic, dec, err)
 	}
-	return mapACPPermissionOutcome(options, rawByPublic, dec, err), nil
+	if respond := rpcResponder(ctx); respond != nil {
+		_ = respond(outcome, nil)
+	}
+	h.outboundMu.Unlock()
+	return outcome, nil
 }
 
 func isValidACPPermissionKind(kind string) bool {

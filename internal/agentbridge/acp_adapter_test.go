@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -836,15 +837,18 @@ func runACPHelperMain() int {
 				})
 
 			case strings.Contains(promptText, "malformed-prompt-reply-bogus-and-exit"):
-				// Send an ambiguous stopReason AND immediately exit so readLoop
-				// triggers teardown(false)->onExit concurrently with the ACP
-				// prompt worker's synchronous rpcToClose.Close(closeCtx)!
+				// Send an ambiguous stopReason and immediately close stdout/stderr
+				// before exiting so readLoop observes EOF immediately (even under
+				// Go -race TSAN atexit teardown) and triggers teardown(false)->onExit
+				// concurrently with ACP's synchronous rpcToClose.Close(closeCtx)!
 				sendJSON(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      rawID,
 					"result":  map[string]any{"stopReason": "bogus_reason"},
 				})
-				os.Exit(0)
+				_ = os.Stdout.Close()
+				_ = os.Stderr.Close()
+				return 0
 
 			case strings.Contains(promptText, "malformed-prompt-reply-bogus-stop"):
 				sendJSON(map[string]any{
@@ -1662,6 +1666,7 @@ func TestACPMalformedCorrelatedPromptRepliesFailImmediately(t *testing.T) {
 				Command:          os.Args[0],
 				Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
 				ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+				ShutdownGrace:    100 * time.Millisecond,
 				AllowUnsandboxed: true,
 			})
 			failedCh := make(chan BridgeEvent, 4)
@@ -1716,6 +1721,7 @@ func TestACPBrokenAndAmbiguousPromptRepliesRetireSessionBeforeSuccessor(t *testi
 				Command:          os.Args[0],
 				Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
 				ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+				ShutdownGrace:    100 * time.Millisecond,
 				AllowUnsandboxed: true,
 			})
 			mgr, err := NewSessionManager(SessionManagerConfig{
@@ -2150,15 +2156,17 @@ func TestACPRound9ManagerPreCancelAndStrictSessionID(t *testing.T) {
 }
 
 func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) {
-	// 1. Concurrent transport exit (triggering teardown->onExit->turnWG.Wait)
-	//    racing against ACP's ambiguous-prompt synchronous rpcToClose.Close MUST
-	//    complete cleanly in <2s under -race with both turn.failed and session.closed!
+	// 1. Deterministically force readLoop exit (teardown->onExit->turnWG.Wait)
+	//    to collide directly with ACP's ambiguous-prompt synchronous rpcToClose.Close
+	//    via ah.beforePromptClose waiting on <-ah.rpc.done, AND bound CloseAll on all
+	//    paths so any regression fails fast instead of hanging the suite.
 	t.Run("concurrent_transport_exit_and_ambiguous_prompt_close_no_deadlock", func(t *testing.T) {
 		for iter := 0; iter < 5; iter++ {
 			rt := NewACPRuntime(ACPRuntimeConfig{
 				Command:          os.Args[0],
 				Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
 				ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+				ShutdownGrace:    100 * time.Millisecond,
 				AllowUnsandboxed: true,
 			})
 			mgr, err := NewSessionManager(SessionManagerConfig{
@@ -2168,6 +2176,11 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			closeMgr := func(reason string) {
+				cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cCancel()
+				mgr.CloseAll(cCtx, reason)
+			}
 
 			sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
 				AuthSessionID: "auth_deadlock_r10",
@@ -2176,12 +2189,34 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
 			})
 			if err != nil {
-				mgr.CloseAll(context.Background(), "fail")
+				closeMgr("fail")
 				t.Fatalf("iter %d CreateSession: %v", iter, err)
 			}
+			// Install deterministic collision hook: wait for readLoop's teardown
+			// to close ah.rpc.done (and enter onExit->turnWG.Wait) BEFORE the
+			// prompt worker calls synchronous rpcToClose.Close(closeCtx)!
+			mgr.mu.Lock()
+			ms := mgr.sessions[sess.SessionID]
+			mgr.mu.Unlock()
+			ah := ms.handle.(*acpSessionHandle)
+			hookHit := make(chan bool, 1)
+			ah.beforePromptClose = func() {
+				closedBeforeTimeout := false
+				select {
+				case <-ah.rpc.done:
+					closedBeforeTimeout = true
+				case <-time.After(1 * time.Second):
+				}
+				time.Sleep(10 * time.Millisecond)
+				select {
+				case hookHit <- closedBeforeTimeout:
+				default:
+				}
+			}
+
 			_, sub, _, hub, err := mgr.SubscribeEvents("auth_deadlock_r10", sess.SessionID, 0)
 			if err != nil {
-				mgr.CloseAll(context.Background(), "fail")
+				closeMgr("fail")
 				t.Fatal(err)
 			}
 
@@ -2190,7 +2225,7 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 				Prompt: "malformed-prompt-reply-bogus-and-exit",
 			}); err != nil {
 				hub.Unsubscribe(sub)
-				mgr.CloseAll(context.Background(), "fail")
+				closeMgr("fail")
 				t.Fatalf("iter %d StartTurn: %v", iter, err)
 			}
 
@@ -2208,17 +2243,29 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 					}
 				case <-deadline:
 					hub.Unsubscribe(sub)
-					mgr.CloseAll(context.Background(), "timeout")
+					closeMgr("timeout")
 					t.Fatalf("iter %d deadlocked/timed out waiting for turn.failed (%v) and session.closed (%v)", iter, sawFailed, sawClosed)
 				}
 			}
+			select {
+			case closedBeforeTimeout := <-hookHit:
+				if !closedBeforeTimeout {
+					hub.Unsubscribe(sub)
+					closeMgr("timeout_hook")
+					t.Fatalf("iter %d ah.rpc.done did not close within 1s inside beforePromptClose", iter)
+				}
+			default:
+				hub.Unsubscribe(sub)
+				closeMgr("nohook")
+				t.Fatalf("iter %d expected deterministic beforePromptClose collision hook to run", iter)
+			}
 			if elapsed := time.Since(startedAt); elapsed >= 2*time.Second {
 				hub.Unsubscribe(sub)
-				mgr.CloseAll(context.Background(), "slow")
+				closeMgr("slow")
 				t.Fatalf("iter %d took %v (expected <2s)", iter, elapsed)
 			}
 			hub.Unsubscribe(sub)
-			mgr.CloseAll(context.Background(), "done")
+			closeMgr("done")
 		}
 	})
 
@@ -2449,6 +2496,121 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 		outcomeMap := resMap["outcome"].(map[string]any)
 		if outcomeMap["outcome"] != "cancelled" {
 			t.Fatalf("expected cancelled outcome after CancelTurn queued session/cancel, got %#v", outcomeMap)
+		}
+	})
+
+	// 4. Wire-level ordering invariant under h.outboundMu: capture EVERY outbound
+	//    JSON-RPC frame queued to agent stdin while ApprovalApprove races CancelTurn
+	//    across 30 iterations and assert NO "selected" permission reply EVER appears
+	//    after a "session/cancel" notification on the wire!
+	t.Run("wire_ordering_no_selected_permission_after_session_cancel", func(t *testing.T) {
+		for iter := 0; iter < 30; iter++ {
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			rpc := &stdioRPCClient{
+				outCh:      make(chan []byte, 8),
+				closingCh:  make(chan struct{}),
+				writerDone: make(chan struct{}),
+				done:       make(chan struct{}),
+				clientCtx:  context.Background(),
+				redactor:   newSecretRedactor(),
+				pending:    make(map[string]chan rpcCallResult),
+			}
+			inRequest := make(chan struct{})
+			startRace := make(chan struct{})
+			h := &acpSessionHandle{
+				rpc:             rpc,
+				redactor:        newSecretRedactor(),
+				sessionID:       "sess_wire_order",
+				acpSessionID:    "acp_wire_1",
+				activeTurnID:    "turn_wire_1",
+				turnGen:         1,
+				sessionCtx:      sessionCtx,
+				sessionCancel:   sessionCancel,
+				approvalCancels: make(map[uint64]context.CancelFunc),
+				callbacks: CallbackFuncs{
+					RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+						close(inRequest)
+						<-startRace
+						return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+					},
+				},
+			}
+
+			rawID := json.RawMessage(`"perm_wire_1"`)
+			var replied atomic.Bool
+			respond := rpcRespondFunc(func(result any, rErr *rpcError) error {
+				if !replied.CompareAndSwap(false, true) {
+					return nil
+				}
+				if rErr != nil {
+					return rpc.replyError(rawID, rErr.Code, rErr.Message)
+				}
+				return rpc.replyResult(rawID, result)
+			})
+			reqCtx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+				turnID:  "turn_wire_1",
+				turnGen: 1,
+				active:  true,
+			})
+			reqCtx = context.WithValue(reqCtx, rpcResponderKey{}, respond)
+			params, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_wire_1",
+				"toolCall":  map[string]any{"toolCallId": "tc_wire", "title": "Run", "kind": "execute"},
+				"options": []map[string]any{
+					{"optionId": "raw_allow_wire", "name": "Allow once", "kind": "allow_once"},
+				},
+			})
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				res, rErr := h.handleServerRequest(reqCtx, "session/request_permission", params)
+				if !replied.Load() {
+					_ = respond(res, rErr)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-startRace
+				_ = h.CancelTurn(context.Background(), "turn_wire_1")
+			}()
+
+			// Wait until RequestApproval is active, then release BOTH goroutines
+			// simultaneously to collide directly on h.outboundMu!
+			<-inRequest
+			close(startRace)
+			wg.Wait()
+			sessionCancel()
+
+			// Drain all frames in exact FIFO wire order from rpc.outCh.
+			sawCancelNotif := false
+			frameCount := 0
+			for len(rpc.outCh) > 0 {
+				frame := <-rpc.outCh
+				frameCount++
+				var msg struct {
+					Method string `json:"method"`
+					Result struct {
+						Outcome struct {
+							Outcome string `json:"outcome"`
+						} `json:"outcome"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal(frame, &msg); err != nil {
+					t.Fatalf("iter %d invalid outbound frame %s: %v", iter, string(frame), err)
+				}
+				if msg.Method == "session/cancel" {
+					sawCancelNotif = true
+					continue
+				}
+				if sawCancelNotif && msg.Result.Outcome.Outcome == "selected" {
+					t.Fatalf("iter %d WIRE ORDER VIOLATION: 'selected' permission response appeared AFTER session/cancel: %s", iter, string(frame))
+				}
+			}
+			if frameCount != 2 || !sawCancelNotif {
+				t.Fatalf("iter %d expected 2 outbound frames (permission reply + session/cancel), got %d (sawCancel=%v)", iter, frameCount, sawCancelNotif)
+			}
 		}
 	})
 }

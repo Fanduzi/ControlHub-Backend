@@ -231,19 +231,32 @@ func validateActionKind(action Action, kind ContextKind) error {
 }
 
 // DeveloperInstructionsForAction deterministically builds the scoped system /
-// developer instructions passed to local agent runtimes for each action.
+// developer instructions passed to local agent runtimes for each action,
+// referencing the default "controlhub" MCP server name when mcpConfigured is true.
 func DeveloperInstructionsForAction(action Action, mcpConfigured bool) string {
-	mcpNote := "No ControlHub MCP server is configured for this session; rely strictly on the provided AgentContextEnvelopeV1 context and authorized local workspace."
 	if mcpConfigured {
+		return BuildActionDeveloperInstructions(action, "controlhub")
+	}
+	return BuildActionDeveloperInstructions(action, "")
+}
+
+// BuildActionDeveloperInstructions deterministically builds the scoped system /
+// developer instructions passed to local agent runtimes for each action. When
+// mcpServerName is non-empty, instructions explicitly reference that exact
+// bridge-managed MCP server key (e.g. per-session "controlhub_bridge_<hex>" for
+// Codex or "controlhub" for ACP).
+func BuildActionDeveloperInstructions(action Action, mcpServerName string) string {
+	mcpNote := "No ControlHub MCP server is configured for this session; rely strictly on the provided AgentContextEnvelopeV1 context and authorized local workspace."
+	if server := strings.TrimSpace(mcpServerName); server != "" {
 		switch action {
 		case ActionQueryAssist:
-			mcpNote = "The governed 'controlhub' MCP server is configured with read-only schema, target, explain, and lock-evidence tools (no query execution or draft mutation tools)."
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with read-only schema, target, explain, and lock-evidence tools (no query execution or draft mutation tools).", server)
 		case ActionInvestigationDraft:
-			mcpNote = "The governed 'controlhub' MCP server is configured with read-only inventory, topology, explain, investigation, and personal draft tools (no query execution tools)."
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with read-only inventory, topology, explain, investigation, and personal draft tools (no query execution tools).", server)
 		case ActionTopologyQA:
-			mcpNote = "The governed 'controlhub' MCP server is configured with strictly read-only inventory, topology, and investigation lookup tools."
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with strictly read-only inventory, topology, and investigation lookup tools.", server)
 		default:
-			mcpNote = "The governed 'controlhub' MCP server is configured with action-scoped least-privilege tools."
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with action-scoped least-privilege tools.", server)
 		}
 	}
 
