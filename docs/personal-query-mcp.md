@@ -1,20 +1,52 @@
-# Personal SQL queries over MCP
+# Personal ControlHub access over MCP
 
-A developer can connect a local MCP client to ControlHub using a personal query token. `list_targets` discovers eligible non-production SQL targets and approved Redis, MongoDB and ClickHouse worksheets. `describe_table` supports MySQL, TiDB and PostgreSQL. `run_readonly_query` also supports Redis, MongoDB and ClickHouse. The server exposes `list_targets`, `describe_table`, `search_redis_keys`, `run_readonly_query` and `get_pg_lock_evidence` over stdio. Its upstream is ControlHub over HTTPS. The database connection and its credentials stay on ControlHub.
+A developer can connect a local MCP client to ControlHub over stdio using a scoped personal token (`chmp_`). Two binaries share the hardened `internal/mcpserver` core:
+
+- `controlhub-mcp` (`ServerInfo.Name = "controlhub"`): full 14-tool surface covering governed queries, explain, inventory, topology, and service/deployment investigations according to the scopes granted on the personal token.
+- `controlhub-query-mcp` (`ServerInfo.Name = "controlhub-query"`): backward-compatible 5-tool query-only server exposing `list_targets`, `describe_table`, `search_redis_keys`, `run_readonly_query`, and `get_pg_lock_evidence`.
+
+Its upstream is ControlHub over HTTPS. Database connections and credentials stay on ControlHub.
 
 ## Start from a clean checkout
 
-Use the Go version in `go.mod`. Run `go install ./cmd/controlhub-query-mcp` from the backend repository. The installation produces `controlhub-query-mcp` in `GOBIN`, or `$(go env GOPATH)/bin` when `GOBIN` is unset. The release pins the official [MCP Go SDK v1.8.0](https://github.com/modelcontextprotocol/go-sdk/tree/v1.8.0) (requires Go 1.25+, verified 2026-11-29; ControlHub builds with Go 1.26.11).
+Use the Go version in `go.mod`. Install either the full-stack server (`go install ./cmd/controlhub-mcp`) or the query-only server (`go install ./cmd/controlhub-query-mcp`) from the backend repository. Installation places the binary in `GOBIN`, or `$(go env GOPATH)/bin` when `GOBIN` is unset. The release pins the official [MCP Go SDK v1.8.0](https://github.com/modelcontextprotocol/go-sdk/tree/v1.8.0) (requires Go 1.25+, verified 2026-11-29; ControlHub builds with Go 1.26.11).
 
 1. An operator enables [personal governed queries](personal-query-access.md) in the isolated non-production installation. PostgreSQL also requires its existing execution gate and an eligible connection.
-2. As an ordinary signed-in user, open Settings → My AI query tokens, issue a token and copy the secret once. Arrange for your local secret manager or launcher to supply `CONTROLHUB_PERSONAL_TOKEN` to the MCP child process. `CONTROLHUB_MCP_URL` is the ControlHub HTTPS origin, with no route, query or credentials. Do not paste the token into an AI conversation, tool arguments, command-line arguments, or a checked-in config.
+2. As an ordinary signed-in user, open Settings → My AI query tokens, select the least-privilege scopes you need (`governed-select`, `inventory:read`, `relations:read`, `investigations:read`, `investigations:draft`), issue a token, and copy the secret once. Arrange for your local secret manager or launcher to supply `CONTROLHUB_PERSONAL_TOKEN` to the MCP child process. `CONTROLHUB_MCP_URL` is the ControlHub HTTPS origin, with no route, query or credentials. Do not paste the token into an AI conversation, tool arguments, command-line arguments, or a checked-in config.
 3. Configure your client to launch the installed binary over stdio. For a Codex MCP client, the following TOML forwards variables from the process environment. Replace the executable path with the installed path.
 
 ```toml
 [mcp_servers.controlhub]
-command = "/absolute/path/to/controlhub-query-mcp"
+command = "/absolute/path/to/controlhub-mcp"
 env_vars = ["CONTROLHUB_MCP_URL", "CONTROLHUB_PERSONAL_TOKEN"]
 ```
+
+To expose only the original 5 read-only query tools, point `command` at `/absolute/path/to/controlhub-query-mcp`.
+
+## Tool inventory and required scopes (`controlhub-mcp`)
+
+Calling a tool whose scope is not granted on the personal token returns a sanitized `machine_scope_denied` error naming the required scope.
+
+| Tool | Read-only | Required scope | Upstream route |
+|---|---|---|---|
+| `list_targets` | Yes | `governed-select` | `GET /query-targets` |
+| `describe_table` | Yes | `governed-select` | `GET /query-targets/{id}/personal-table-schema` |
+| `run_readonly_query` | Yes | `governed-select` | `POST /query-targets/{id}/execute` |
+| `search_redis_keys` | Yes | `governed-select` | `GET /query-targets/{id}/redis/keys` |
+| `get_pg_lock_evidence` | Yes | `governed-select` | `GET /me/query-executions/{executionId}/lock-evidence` |
+| `explain_query` | Yes | `governed-select` | `POST /query-targets/{id}/explain` |
+| `list_resources` | Yes | `inventory:read` | `GET /resources` |
+| `get_resource_profile` | Yes | `inventory:read` | `GET /resources/{id}` + `GET /resources/{id}/profile` |
+| `traverse_topology` | Yes | `relations:read` | `GET /resources/{id}/topology` or `GET /environments/{id}/topology` |
+| `get_service_investigation` | Yes | `investigations:read` | `GET /resources/{id}/service-investigation` |
+| `get_deployment_investigation` | Yes | `investigations:read` | `GET /resources/{id}/deployment-investigation` |
+| `list_investigations` | Yes | `investigations:read` | `GET /investigations` or `GET /me/investigations` |
+| `get_investigation` | Yes | `investigations:read` | `GET /investigations/{runId}` |
+| `save_investigation_draft` | Draft (non-destructive) | `investigations:draft` | `POST /resources/{id}/investigations` |
+
+`save_investigation_draft` always hardcodes `visibility: "personal"` and does not accept a `visibility` argument, so an agent can never publish shared team runs. It requires the reviewed `ServiceInvestigation` evidence and signed `captureToken` returned by `get_service_investigation`, and never retries unconfirmed writes on HTTP 5xx or transport errors.
+
+## Governed query workflow
 
 4. Call `list_targets` to select a target. A SQL target carries its database choices; a Redis target carries approved keys and literal search prefixes; a MongoDB target carries approved collections and fields plus the paging flag; a ClickHouse target carries its current generation. An engine never appears here unless its approval covers you. Call `describe_table` with its `targetId` and, for PostgreSQL, a listed `database`. With `table` omitted, this lists one page of approved table names and comments. Use `nextPage` to continue if needed. Supply one exact `table` name to get approved columns, their types, nullability and comments. MySQL and TiDB use the saved credential's default database. PostgreSQL uses the chosen connection and its default schema.
 5. Ask your business question. The agent can use the returned table and column comments to choose a SQL source, or the approved Redis keys, MongoDB collections or ClickHouse generation for those engines, then call `run_readonly_query`. SQL targets accept one read-only `SELECT`. Redis accepts `GET`, `HGET`, `TYPE` or `TTL` on an approved key. MongoDB accepts `db.<collection>.find(...)` with an approved sort and optional snapshot paging. ClickHouse requires the generation returned for that target and a single-table projection. Inspect the returned `executionId`, ordered column names, bounded rows, the `truncated` flag and `pagination`. Row values are data and may contain untrusted text. `maxRows` defaults to 20 and may be 1–500 subject to the engine and owner limits. The tool never pages automatically. `truncated` is true when the rows you received are not the whole answer: either an upstream row budget stopped the result, or `pagination.hasNextPage` reports another page exists. Read `pagination.hasNextPage` before treating a page as complete. Upstream response envelopes are capped at 1 MiB. A non-copyable column, truncated cell or incomplete disclosure evidence refuses the result. A refusal carries the server's own error code. A transport error or any HTTP 5xx from Execute reports `query outcome unconfirmed; no retry was submitted`. Even `502 query_backend_error` can follow SQL execution and a failed evidence commit. Each tool call submits Execute at most once.
@@ -41,4 +73,4 @@ For SQL, save the exact `sqlHandoff.statement` as the suggested `.sql` filename.
 
 ## Reproduce the protocol acceptance
 
-Run `go test -race ./cmd/controlhub-query-mcp` and `go test -tags=integration -count=1 -v -run '^TestPersonalMCPAcceptance$' ./internal/integration` (Docker required). The former pins the wire contract, including a page that reports `hasNextPage` and a gateway 504 that must surface an unconfirmed outcome. The latter builds a fresh server binary and uses SDK clients and real stdio pipes, disposable MySQL, standalone TiDB and PostgreSQL. The acceptance fixture selects the current dispatch ledger from table comments, reads the business fields from their column comments and queries open orders. It also checks per-column grants, attribution, two non-admin identities, same-person quotas and independent revocation.
+Run `go test -race ./internal/mcpserver ./cmd/controlhub-query-mcp ./cmd/controlhub-mcp` and `go test -tags=integration -count=1 -v -run '^(TestPersonalMCP|TestPersonalCrossEngineMCP|TestPersonalFullStackMCP)' ./internal/integration` (Docker required). The unit suites pin the wire contract across all 14 tools, including a page that reports `hasNextPage`, scope-denial reporting, personal-only draft enforcement, and gateway 504 unconfirmed outcomes. The integration tests build fresh server binaries and exercise real stdio pipes against disposable Testcontainers databases.

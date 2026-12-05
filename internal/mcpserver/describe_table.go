@@ -1,4 +1,4 @@
-package main
+package mcpserver
 
 import (
 	"context"
@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -19,9 +18,9 @@ type describeTableInput struct {
 	model.PersonalTableSchemaQuery
 }
 
-func (u *upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in describeTableInput) (*mcp.CallToolResult, model.PersonalTableSchemaResponse, error) {
+func (u *Upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in describeTableInput) (*mcp.CallToolResult, model.PersonalTableSchemaResponse, error) {
 	var empty model.PersonalTableSchemaResponse
-	if in.TargetID == 0 || in.Validate() != nil || strings.Contains(in.Table, u.token) || strings.Contains(in.Database, u.token) {
+	if in.TargetID == 0 || in.Validate() != nil || u.containsToken(in.Table, in.Database) {
 		return nil, empty, errors.New("invalid table schema selector")
 	}
 	q := make(url.Values)
@@ -39,7 +38,13 @@ func (u *upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in
 		path += "?" + q.Encode()
 	}
 	var out model.PersonalTableSchemaResponse
-	if err := u.request(ctx, http.MethodGet, path, nil, &out, true); err != nil {
+	if err := u.doRequest(ctx, requestOptions{
+		method:        http.MethodGet,
+		path:          path,
+		out:           &out,
+		strict:        true,
+		requiredScope: model.MachineScopeGovernedSelect,
+	}); err != nil {
 		return nil, empty, err
 	}
 	if !matchesTableSchema(in, out) {

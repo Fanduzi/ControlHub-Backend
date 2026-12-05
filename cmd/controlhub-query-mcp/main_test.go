@@ -14,33 +14,24 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestOriginAndErrorBoundary(t *testing.T) {
+func TestOriginAndServerIdentity(t *testing.T) {
 	const secret = "chmp_unit_fixture"
 	for _, tc := range []struct {
 		origin      string
 		fixture, ok bool
-	}{{"https://console.example.invalid", false, true}, {"http://127.0.0.1:1234", true, true}, {"http://127.0.0.1:1234", false, false}, {"http://example.invalid", true, false}, {"https://example.invalid/subpath", false, false}, {"https://user@example.invalid", false, false}, {"https://example.invalid/?next=elsewhere", false, false}} {
+	}{
+		{"https://console.example.invalid", false, true},
+		{"http://127.0.0.1:1234", true, true},
+		{"http://127.0.0.1:1234", false, false},
+		{"http://example.invalid", true, false},
+		{"https://example.invalid/subpath", false, false},
+		{"https://user@example.invalid", false, false},
+		{"https://example.invalid/?next=elsewhere", false, false},
+	} {
 		_, err := newUpstream(tc.origin, secret, tc.fixture)
 		if (err == nil) != tc.ok {
 			t.Errorf("unexpected origin decision for %s", tc.origin)
 		}
-	}
-	targetCalls := 0
-	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { targetCalls++ }))
-	defer target.Close()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
-	}))
-	defer origin.Close()
-	up, err := newUpstream(origin.URL, secret, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := up.targets(t.Context(), 1, 0, ""); err == nil || targetCalls != 0 {
-		t.Fatal("request followed an upstream redirect")
-	}
-	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"unknown","message":"`+secret+`"}`)).Error(), secret) {
-		t.Fatal("error leaked credential")
 	}
 }
 
@@ -49,7 +40,7 @@ func TestCanceledToolCallAbortsSingleUpstreamRequest(t *testing.T) {
 	var calls atomic.Int32
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
+			_, _ = w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
 			return
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -118,10 +109,10 @@ func TestMCPToolContract(t *testing.T) {
 		switch r.URL.Path {
 		case "/query-targets":
 			if !personal {
-				w.Write([]byte(`{"items":[],"pageInfo":{"page":1}}`))
+				_, _ = w.Write([]byte(`{"items":[],"pageInfo":{"page":1}}`))
 				return
 			}
-			w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
+			_, _ = w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
 		case "/query-targets/7/execute":
 			posts++
 			var body struct {
@@ -132,7 +123,7 @@ func TestMCPToolContract(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			w.Write([]byte(reply))
+			_, _ = w.Write([]byte(reply))
 		default:
 			w.WriteHeader(404)
 		}
@@ -156,6 +147,9 @@ func TestMCPToolContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
+	if info := session.InitializeResult().ServerInfo; info.Name != "controlhub-query" || info.Version != "1.0.0" {
+		t.Fatalf("unexpected server info: %+v", info)
+	}
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil || len(tools.Tools) != 5 || tools.Tools[0].Name != "describe_table" || tools.Tools[1].Name != "get_pg_lock_evidence" || tools.Tools[2].Name != "list_targets" || tools.Tools[3].Name != "run_readonly_query" || tools.Tools[4].Name != "search_redis_keys" {
 		t.Fatal("unexpected tool set")

@@ -1,11 +1,12 @@
-package main
+package mcpserver
 
 import (
 	"errors"
 	"regexp"
 
-	"github.com/fan/controlhub/internal/model"
 	"github.com/google/uuid"
+
+	"github.com/fan/controlhub/internal/model"
 )
 
 var mongoSnapshotPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$`)

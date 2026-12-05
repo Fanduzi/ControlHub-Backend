@@ -1,29 +1,26 @@
-package main
+package mcpserver
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/fan/controlhub/internal/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-)
 
-const maxResponseBytes = 1 << 20
+	"github.com/fan/controlhub/internal/model"
+)
 
 type listInput struct {
 	Search string `json:"search,omitempty" jsonschema:"Optional target display name filter"`
 	Page   int    `json:"page,omitempty" jsonschema:"One-based page number; defaults to 1"`
 }
+
 type queryInput struct {
 	TargetID             uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
 	Statement            string `json:"statement" jsonschema:"One governed read in the target engine's query language"`
@@ -35,89 +32,14 @@ type queryInput struct {
 	ClickHouseGeneration string `json:"clickHouseGeneration,omitempty" jsonschema:"ClickHouse generation returned by list_targets"`
 }
 
-// errOutcomeUnconfirmed marks an Execute whose fate the gateway never stated.
-// The request may have run, so the client must not read the failure as a
-// refusal and must not retry blindly.
-var errOutcomeUnconfirmed = errors.New("query outcome unconfirmed; no retry was submitted")
-
-// Only bounded error identifiers are displayed to clients.
-var controlledCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,63}$`)
-
-var generationPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
-
-func controlledHTTPError(status int, reader io.Reader) error {
-	var e struct {
-		Code string `json:"error"`
-	}
-	if json.NewDecoder(io.LimitReader(reader, 4096)).Decode(&e) == nil && controlledCodePattern.MatchString(e.Code) {
-		return errors.New(e.Code)
-	}
-	return fmt.Errorf("ControlHub request refused (HTTP %d)", status)
-}
-
-func (u *upstream) request(ctx context.Context, method, path string, body any, out any, strict bool) error {
-	var r io.Reader
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
-			return errors.New("invalid query request")
-		}
-		r = bytes.NewReader(data)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u.origin+path, r)
-	if err != nil {
-		return errors.New("invalid ControlHub request")
-	}
-	req.GetBody = nil
-	req.Header.Set("Authorization", "Bearer "+u.token)
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := u.http.Do(req)
-	if err != nil {
-		if method == http.MethodPost {
-			return errOutcomeUnconfirmed
-		}
-		return errors.New("ControlHub discovery unavailable")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		// A backend error can follow SQL execution and a rolled-back audit write.
-		if method == http.MethodPost && resp.StatusCode >= 500 {
-			return errOutcomeUnconfirmed
-		}
-		return controlledHTTPError(resp.StatusCode, resp.Body)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil && method == http.MethodPost {
-		return errOutcomeUnconfirmed
-	}
-	if err != nil || len(data) > maxResponseBytes {
-		return errors.New("incomplete or oversized ControlHub response")
-	}
-	if bytes.Contains(data, []byte(u.token)) {
-		return errors.New("unsafe upstream response")
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if strict {
-		dec.DisallowUnknownFields()
-	}
-	if dec.Decode(out) != nil || dec.Decode(new(any)) != io.EOF {
-		return errors.New("unexpected ControlHub response contract")
-	}
-	return nil
-}
-
-func (u *upstream) targets(ctx context.Context, page int, id uint64, search string) (model.PersonalTargetPage, error) {
+func (u *Upstream) targets(ctx context.Context, page int, id uint64, search string) (model.PersonalTargetPage, error) {
 	var out model.PersonalTargetPage
 	if page < 1 || page > model.MaxPage {
 		return out, errors.New("invalid page")
 	}
 	q := url.Values{"page": {strconv.Itoa(page)}, "pageSize": {"20"}}
 	if search != "" {
-		if len(search) > 128 || strings.Contains(search, u.token) {
+		if len(search) > 128 || u.containsToken(search) {
 			return out, errors.New("invalid target search")
 		}
 		q.Set("q", search)
@@ -128,7 +50,13 @@ func (u *upstream) targets(ctx context.Context, page int, id uint64, search stri
 	}
 	// The personal projection is distinctive. A human or service-principal
 	// response is rejected before its data can leave this process.
-	if err := u.request(ctx, http.MethodGet, "/query-targets?"+q.Encode(), nil, &out, true); err != nil {
+	if err := u.doRequest(ctx, requestOptions{
+		method:        http.MethodGet,
+		path:          "/query-targets?" + q.Encode(),
+		out:           &out,
+		strict:        true,
+		requiredScope: model.MachineScopeGovernedSelect,
+	}); err != nil {
 		return model.PersonalTargetPage{}, err
 	}
 	if out.Items == nil || len(out.Items) > 20 || (out.NextPage != nil && *out.NextPage != page+1) {
@@ -139,7 +67,7 @@ func (u *upstream) targets(ctx context.Context, page int, id uint64, search stri
 			return model.PersonalTargetPage{}, errors.New("invalid personal target")
 		}
 		for _, name := range item.SchemaPreview {
-			if name.Name == "" || name.Kind == "" || strings.Contains(name.Name, u.token) || strings.Contains(name.Parent, u.token) {
+			if name.Name == "" || name.Kind == "" || u.containsToken(name.Name, name.Parent) {
 				return model.PersonalTargetPage{}, errors.New("invalid personal schema preview")
 			}
 		}
@@ -172,7 +100,7 @@ func validPersonalTarget(target model.PersonalQueryTarget) bool {
 	return false
 }
 
-func (u *upstream) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, model.PersonalTargetPage, error) {
+func (u *Upstream) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, model.PersonalTargetPage, error) {
 	if in.Page == 0 {
 		in.Page = 1
 	}
@@ -228,7 +156,7 @@ type wireResult struct {
 	MongoSnapshot string          `json:"mongoSnapshot"`
 }
 
-func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in queryInput) (*mcp.CallToolResult, any, error) {
+func (u *Upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in queryInput) (*mcp.CallToolResult, any, error) {
 	if in.MaxRows == 0 {
 		in.MaxRows = 20
 	}
@@ -236,7 +164,7 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 		return nil, nil, errors.New("choose a listed target and a row cap between 1 and 500")
 	}
 	req := model.QueryExecuteRequest{Statement: in.Statement, MaxRows: in.MaxRows, Capabilities: []string{"cellTruncated"}}
-	if req.ValidateShape() != nil || strings.Contains(in.Statement, u.token) || strings.Contains(in.MongoSnapshot, u.token) || strings.Contains(in.Database, u.token) || strings.Contains(in.ClickHouseGeneration, u.token) {
+	if req.ValidateShape() != nil || u.containsToken(in.Statement, in.MongoSnapshot, in.Database, in.ClickHouseGeneration) {
 		return nil, nil, errors.New("invalid query request")
 	}
 	page, err := u.targets(ctx, 1, in.TargetID, "")
@@ -252,7 +180,15 @@ func (u *upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 	}
 	var res wireResult
 	strict := target.Engine == "redis" || target.Engine == "mongodb" || target.Engine == "clickhouse"
-	if err := u.request(ctx, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", in.TargetID), req, &res, strict); err != nil {
+	if err := u.doRequest(ctx, requestOptions{
+		method:         http.MethodPost,
+		path:           fmt.Sprintf("/query-targets/%d/execute", in.TargetID),
+		body:           req,
+		out:            &res,
+		strict:         strict,
+		requiredScope:  model.MachineScopeGovernedSelect,
+		unconfirmedErr: errOutcomeUnconfirmed,
+	}); err != nil {
 		return nil, nil, err
 	}
 	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > req.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
