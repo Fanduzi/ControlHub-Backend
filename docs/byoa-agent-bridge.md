@@ -23,7 +23,7 @@ Every security boundary fails closed:
 1. **Loopback-only listener**: `--listen` refuses any non-loopback address (`0.0.0.0`, `[::]`, or external IPs/hostnames) both before bind and post-bind against the OS-assigned socket address. Only `127.0.0.1`, `::1`, and `localhost` are permitted.
 2. **DNS-rebinding, Origin, CORS, and PNA defense**:
    - Every HTTP request must carry a loopback `Host` header (`127.0.0.1[:port]`, `[::1][:port]`, `localhost[:port]`). Bracketed non-IPv6 hosts (such as `[localhost]:4318`) are rejected.
-   - `--allow-origin` requires exact `scheme://host[:port]` entries and rejects wildcards (`*`). Default allowlist: `http://localhost:3000,http://localhost:3100`.
+   - `--allow-origin` requires exact `scheme://host[:port]` entries with ASCII hostnames or canonical IPv4/IPv6 literals and rejects wildcards (`*`) as well as internationalized/Punycode (`xn--`) origins fail-closed. Default allowlist: `http://localhost:3000,http://localhost:3100`.
    - All pairing and authenticated routes reject requests whose `Origin` is missing, duplicated (multiple `Origin` headers), or outside `--allow-origin` (`403`). `GET /v1/health` allows missing `Origin` for local CLI probes while still rejecting untrusted or duplicate `Origin` values.
    - Preflight `OPTIONS` requests enforce allowlisted `Origin`, allowed `Access-Control-Request-Method` (`GET`, `POST`, `DELETE`), and allowed `Access-Control-Request-Headers` (`Authorization`, `Content-Type`), echoing `Access-Control-Allow-Private-Network: true` when requested.
    - JSON `POST` routes enforce `Content-Type: application/json`, bounded body sizes, a 10-second body read deadline, unknown-field rejection, and exact/case-folded duplicate key rejection.
@@ -52,7 +52,7 @@ Every security boundary fails closed:
    - `query_assist`: drafts and diagnoses read-only SQL for explicit **"Insert into worksheet"** review — never automatically executes SQL.
    - `investigation_draft`: correlates telemetry and local code while respecting `executionRedacted` privacy boundaries and `investigations:draft` token scopes.
    - `topology_qa`: reasons over canonical numeric resource IDs and topology edges (`subject.displayName` is rejected).
-   - SSE event streams retain up to 512 events / 2 MiB per session and cap concurrent subscribers at 4 (`429 rate_limited`). Omitting `afterSeq` or passing `afterSeq=0` replays from the oldest retained event without `410`; positive `afterSeq > 0` returns HTTP `410 Gone` (`error: "replay_gap"`) only when an event after `afterSeq` was already evicted (`afterSeq < oldestRetainedSeq - 1`, whereas `afterSeq == oldestRetainedSeq - 1` still succeeds because no subsequent event was lost). Duplicate, malformed, or future `afterSeq` returns `400 bad_request`. Unexpected subprocess termination emits `turn.failed` (`code: "process_exited"`) and `session.closed`, releasing the session quota slot.
+   - SSE event streams retain up to 512 events / 2 MiB per session, and active live sessions cap concurrent subscribers at 4 (`429 rate_limited`). Closed sessions retain a bounded replay buffer for the owning auth session (up to 16 per auth session / 128 global / 5m TTL, purged immediately on auth expiry, revocation, or bridge shutdown) so disconnected clients can replay retained terminal events through `session.closed` cleanly without occupying active subscriber or concurrency quota slots; active-session mutations (`POST /turns`, `POST /cancel`, `POST /approvals/:id`, `DELETE /sessions/:id`) and cross-auth subscriptions on closed sessions still return `404`. Omitting `afterSeq` or passing `afterSeq=0` replays from the oldest retained event without `410`; positive `afterSeq > 0` returns HTTP `410 Gone` (`error: "replay_gap"`) only when an event after `afterSeq` was already evicted (`afterSeq < oldestRetainedSeq - 1`, whereas `afterSeq == oldestRetainedSeq - 1` still succeeds because no subsequent event was lost). Duplicate, malformed, or future `afterSeq` returns `400 bad_request`. Unexpected subprocess termination emits `turn.failed` (`code: "process_exited"`), completes transport/workspace teardown, releases the active concurrency quota slot (`MaxSessionsPerAuth`) atomically when transitioning into closed replay strictly before publishing `session.closed`, and closes the stream.
 
 ## Quickstart
 
@@ -113,7 +113,7 @@ Copy the one-time `CHB-...` pairing code printed on `stderr` into the ControlHub
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--listen` | `127.0.0.1:4318` | Loopback bind address (`127.0.0.1`, `::1`, or `localhost` only) |
-| `--allow-origin` | `http://localhost:3000,http://localhost:3100` | Allowlisted browser Console origins (repeatable or comma-separated; wildcards forbidden) |
+| `--allow-origin` | `http://localhost:3000,http://localhost:3100` | Allowlisted browser Console origins (repeatable or comma-separated; ASCII hostnames or IP literals only; wildcards and `xn--` Punycode forbidden) |
 | `--workspace` | *(none)* | Authorized local repository directory (repeatable) |
 | `--mcp-bin` | *(auto-discover `controlhub-mcp`)* | Explicit path to `controlhub-mcp` binary |
 | `--codex-bin` | `codex` | Binary name or path for Codex CLI |

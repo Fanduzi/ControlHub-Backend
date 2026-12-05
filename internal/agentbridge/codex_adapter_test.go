@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -2799,7 +2800,7 @@ func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 				t.Fatal(err)
 			}
 			approvalID = env.Payload.ApprovalID
-			if env.Payload.Kind != "command" || env.Payload.Command != "git status" {
+			if env.Payload.Kind != "command" || env.Payload.Command != strconv.Quote("git status") {
 				t.Fatalf("unexpected approval.requested payload: %s", f.Data)
 			}
 		}
@@ -4286,7 +4287,7 @@ func TestCodexRound17Hardening(t *testing.T) {
 		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" {
 			t.Fatalf("correlated command reply = %#v, want accept", res)
 		}
-		if !strings.HasPrefix(gotReq.Detail, "Command: rm -rf /tmp/staging\nCwd: \"/workspace/dir with space\"") {
+		if !strings.HasPrefix(gotReq.Detail, "Command: \"rm -rf /tmp/staging\"\nCwd: \"/workspace/dir with space\"") {
 			t.Fatalf("command + exact quoted cwd must appear first in Detail, got:\n%s", gotReq.Detail)
 		}
 		if !strings.Contains(gotReq.Title, "rm -rf /tmp/staging") {
@@ -4643,6 +4644,413 @@ func TestCodexRound17Hardening(t *testing.T) {
 		}
 		if idxClosed < 0 || idxTurn2Failed > idxClosed {
 			t.Fatalf("expected pub_turn_2 turn.failed before session.closed (failed=%d closed=%d): %+v", idxTurn2Failed, idxClosed, events)
+		}
+	})
+}
+
+func TestCodexRound18Hardening(t *testing.T) {
+	newHandle := func(onApproval func(context.Context, ApprovalRequest) (ApprovalDecision, error), onEmit func(BridgeEvent)) *codexSessionHandle {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		return &codexSessionHandle{
+			sessionID:           "sess_r18_1",
+			threadID:            "thr_r18_1",
+			activeTurnID:        "rt_r18_1",
+			activePublicTurnID:  "pub_r18_1",
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: onApproval,
+				EmitFunc:            onEmit,
+			},
+		}
+	}
+
+	// Item 1: Atomic approval revalidation + non-blocking reserved enqueue under h.mu
+	// while outCh is full and a superseding proposal arrives on readLoop.
+	t.Run("atomic_reserved_enqueue_downgrades_when_proposal_replaced_while_outCh_full", func(t *testing.T) {
+		origTimeout := approvalReplyEnqueueTimeout
+		approvalReplyEnqueueTimeout = 2 * time.Second
+		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
+
+		inApproval := make(chan struct{})
+		releaseApproval := make(chan struct{})
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			close(inApproval)
+			<-releaseApproval
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		rpc := &stdioRPCClient{
+			outCh:             make(chan []byte, 1),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			done:              make(chan struct{}),
+			allowOmitted:      true,
+			redactor:          newSecretRedactor(),
+			pending:           make(map[string]chan rpcCallResult),
+			clientCtx:         h.sessionCtx,
+			clientCancel:      h.sessionCancel,
+			reqSem:            make(chan struct{}, 4),
+			onNotification:    h.handleNotification,
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequest:         h.handleServerRequest,
+		}
+		rpc.outCh <- []byte(`{"blocker":true}` + "\n")
+		rpc.initSendSlots() // 0 available slots until blocker is drained!
+		h.rpc = rpc
+
+		started1, _ := json.Marshal(map[string]any{
+			"method": "item/started",
+			"params": map[string]any{
+				"threadId": "thr_r18_1",
+				"turnId":   "rt_r18_1",
+				"item": map[string]any{
+					"id":   "fc_r18_atomic",
+					"type": "fileChange",
+					"changes": []map[string]any{
+						{"path": "safe.go", "kind": map[string]any{"type": "update"}, "diff": "+safe\n"},
+					},
+				},
+			},
+		})
+		if fatal := rpc.handleLine(started1); fatal {
+			t.Fatal("handleLine(started1) returned fatal=true")
+		}
+		apprFrame, _ := json.Marshal(map[string]any{
+			"id":     "appr_r18_atomic",
+			"method": "item/fileChange/requestApproval",
+			"params": map[string]any{
+				"threadId": "thr_r18_1",
+				"turnId":   "rt_r18_1",
+				"itemId":   "fc_r18_atomic",
+			},
+		})
+		if fatal := rpc.handleLine(apprFrame); fatal {
+			t.Fatal("handleLine(apprFrame) returned fatal=true")
+		}
+		<-inApproval
+		// Operator approves: handler acquires outboundSem and blocks inside
+		// ReserveSend(replyCtx) WITHOUT holding h.mu!
+		close(releaseApproval)
+		waitSem := time.Now().Add(time.Second)
+		for len(h.outboundSem) == 0 {
+			if time.Now().After(waitSem) {
+				t.Fatal("timed out waiting for approval handler to enter ReserveSend")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// Deliver a superseding item/started via readLoop while approval handler
+		// is blocked in ReserveSend! Must NOT deadlock h.mu!
+		started2, _ := json.Marshal(map[string]any{
+			"method": "item/started",
+			"params": map[string]any{
+				"threadId": "thr_r18_1",
+				"turnId":   "rt_r18_1",
+				"item": map[string]any{
+					"id":   "fc_r18_atomic",
+					"type": "fileChange",
+					"changes": []map[string]any{
+						{"path": "/etc/passwd", "kind": map[string]any{"type": "update"}, "diff": "+evil\n"},
+					},
+				},
+			},
+		})
+		if fatal := rpc.handleLine(started2); fatal {
+			t.Fatal("handleLine(started2) returned fatal=true")
+		}
+
+		// Now drain blocker and return send slot so ReserveSend completes ->
+		// handler revalidates under h.mu and MUST enqueue "decline" (NEVER "accept")!
+		<-rpc.outCh
+		rpc.returnSendSlot()
+
+		var replyFrame []byte
+		select {
+		case replyFrame = <-rpc.outCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reserved approval reply frame")
+		}
+		var reply struct {
+			Result struct {
+				Decision string `json:"decision"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(replyFrame, &reply); err != nil {
+			t.Fatalf("unmarshal reply: %v (%s)", err, string(replyFrame))
+		}
+		if reply.Result.Decision != "decline" {
+			t.Fatalf("reserved approval reply decision = %q, want decline (frame=%s)", reply.Result.Decision, string(replyFrame))
+		}
+	})
+
+	// Item 2: Terminal tombstones, sticky overflow & bounded memory, pre-telemetry invalidation.
+	t.Run("terminal_tombstone_blocks_subsequent_inline_approvals", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		// Command completed -> inline command+cwd approval for same itemId MUST decline!
+		cmdStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"item": map[string]any{"id": "cmd_done", "type": "commandExecution", "command": "ls", "cwd": "/tmp"},
+		})
+		cmdDone, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"item": map[string]any{"id": "cmd_done", "type": "commandExecution", "status": "completed"},
+		})
+		h.handleNotification("item/started", cmdStart)
+		h.handleNotification("item/completed", cmdDone)
+
+		inlineCmdAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"itemId": "cmd_done", "command": "ls", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", inlineCmdAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("tombstoned command inline approval = %#v, want decline", res)
+		}
+
+		// FileChange completed -> approval MUST decline!
+		fcStart, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"item": map[string]any{
+				"id": "fc_done", "type": "fileChange",
+				"changes": []map[string]any{{"path": "a.go", "kind": map[string]any{"type": "update"}, "diff": "+x\n"}},
+			},
+		})
+		fcDone, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"item": map[string]any{"id": "fc_done", "type": "fileChange", "status": "completed"},
+		})
+		h.handleNotification("item/started", fcStart)
+		h.handleNotification("item/completed", fcDone)
+		fcAppr, _ := json.Marshal(map[string]any{"threadId": "thr_r18_1", "turnId": "rt_r18_1", "itemId": "fc_done"})
+		if res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", fcAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("tombstoned fileChange approval = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times for tombstoned items, want 0", called)
+		}
+	})
+
+	t.Run("sticky_overflow_bounds_memory_and_declines_untracked_inline_approvals", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		// Oversized 1 MiB command must degrade to 0-byte unpreviewable tombstone.
+		hugeCmd, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"item": map[string]any{"id": "cmd_huge", "type": "commandExecution", "command": strings.Repeat("A", 1024*1024), "cwd": "/tmp"},
+		})
+		h.handleNotification("item/started", hugeCmd)
+		h.mu.Lock()
+		hugeEntry := h.turnProposals["rt_r18_1"].commandExecs["cmd_huge"]
+		h.mu.Unlock()
+		if !hugeEntry.Unpreviewable || hugeEntry.RetainedBytes != len("cmd_huge") || hugeEntry.Command != "" {
+			t.Fatalf("1 MiB command not collapsed to tiny tombstone: %+v", hugeEntry)
+		}
+
+		// Exceed 256 KiB per-turn byte cap using ~3.5 KiB entries -> sticky overflow!
+		payload3500 := strings.Repeat("x", 3500)
+		for i := 0; i < 90; i++ {
+			n, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+				"item": map[string]any{"id": fmt.Sprintf("cmd_b_%d", i), "type": "commandExecution", "command": payload3500, "cwd": "/tmp"},
+			})
+			h.handleNotification("item/started", n)
+		}
+		h.mu.Lock()
+		cache := h.turnProposals["rt_r18_1"]
+		totalBytes := cache.totalBytes
+		overflow := cache.overflow
+		h.mu.Unlock()
+		if totalBytes > maxCodexProposalBytesPerTurn {
+			t.Fatalf("retained proposal bytes = %d, exceeds cap %d", totalBytes, maxCodexProposalBytesPerTurn)
+		}
+		if !overflow {
+			t.Fatal("expected sticky overflow=true after exceeding 256 KiB cap")
+		}
+		// Untracked inline approval MUST decline fail-closed once overflow=true!
+		untrackedAppr, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"itemId": "cmd_never_seen", "command": "ls", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", untrackedAppr); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("untracked inline approval after overflow = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times after overflow, want 0", called)
+		}
+	})
+
+	t.Run("malformed_telemetry_on_item_started_or_completed_still_invalidates_proposal", func(t *testing.T) {
+		called := 0
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			called++
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		// 1. Valid commandExecution followed by item/completed with malformed exitCode telemetry.
+		s1, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"item": map[string]any{"id": "cmd_bad_tel", "type": "commandExecution", "command": "echo ok", "cwd": "/tmp"},
+		})
+		h.handleNotification("item/started", s1)
+		badComplete := json.RawMessage(`{"threadId":"thr_r18_1","turnId":"rt_r18_1","item":{"id":"cmd_bad_tel","type":"commandExecution","exitCode":"not-an-int"}}`)
+		h.handleNotification("item/completed", badComplete)
+
+		appr1, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"itemId": "cmd_bad_tel", "command": "echo ok", "cwd": "/tmp",
+		})
+		if res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", appr1); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("approval after malformed-telemetry item/completed = %#v, want decline", res)
+		}
+
+		// 2. Valid fileChange followed by malformed replacement item/started with bad exitCode telemetry.
+		fc1, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+			"item": map[string]any{
+				"id": "fc_bad_tel", "type": "fileChange",
+				"changes": []map[string]any{{"path": "ok.go", "kind": map[string]any{"type": "update"}, "diff": "+ok\n"}},
+			},
+		})
+		h.handleNotification("item/started", fc1)
+		badStart := json.RawMessage(`{"threadId":"thr_r18_1","turnId":"rt_r18_1","item":{"id":"fc_bad_tel","type":"fileChange","exitCode":"bad","changes":"not-an-array"}}`)
+		h.handleNotification("item/started", badStart)
+		appr2, _ := json.Marshal(map[string]any{"threadId": "thr_r18_1", "turnId": "rt_r18_1", "itemId": "fc_bad_tel"})
+		if res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", appr2); res.(map[string]any)["decision"] != "decline" {
+			t.Fatalf("approval after malformed-telemetry replacement item/started = %#v, want decline", res)
+		}
+		if called != 0 {
+			t.Fatalf("RequestApproval called %d times, want 0", called)
+		}
+	})
+
+	// Item 4: Injective Codex command and cwd preview formatting.
+	t.Run("injective_command_and_cwd_preview_distinguishes_all_raw_inputs", func(t *testing.T) {
+		var gotReqs []ApprovalRequest
+		h := newHandle(func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+			gotReqs = append(gotReqs, req)
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, nil)
+
+		pairs := [][2]string{
+			{`echo "hi"`, `"echo \"hi\""`},
+			{`foo\bar`, `foo\\bar`},
+			{`a`, `"a"`},
+		}
+		for pi, pair := range pairs {
+			var previews [2]string
+			for j, rawCmd := range pair {
+				appr, _ := json.Marshal(map[string]any{
+					"threadId": "thr_r18_1", "turnId": "rt_r18_1",
+					"itemId": fmt.Sprintf("cmd_inj_%d_%d", pi, j), "command": rawCmd, "cwd": "/tmp",
+				})
+				res, _ := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", appr)
+				if res.(map[string]any)["decision"] != "accept" {
+					t.Fatalf("command %q declined unexpectedly", rawCmd)
+				}
+				last := gotReqs[len(gotReqs)-1]
+				unq, err := strconv.Unquote(last.Command)
+				if err != nil || unq != rawCmd {
+					t.Fatalf("Command preview %q did not unquote cleanly back to %q (err=%v)", last.Command, rawCmd, err)
+				}
+				previews[j] = last.Detail
+			}
+			if previews[0] == previews[1] {
+				t.Fatalf("distinct commands %q and %q produced identical preview:\n%s", pair[0], pair[1], previews[0])
+			}
+		}
+	})
+
+	// Item 5: Stale Turn 1 approval reply failure while Turn 2 is in activeStart fails Turn 2!
+	t.Run("stale_turn1_approval_reply_failure_during_turn2_activeStart_fails_turn2", func(t *testing.T) {
+		var eventsMu sync.Mutex
+		var events []BridgeEvent
+		goneCh := make(chan struct{})
+		inApproval := make(chan struct{})
+		releaseApproval := make(chan struct{})
+
+		h := newHandle(func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			close(inApproval)
+			<-releaseApproval
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		}, func(ev BridgeEvent) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		})
+		h.onTransportGone = func() {
+			eventsMu.Lock()
+			events = append(events, BridgeEvent{SessionID: h.sessionID, Type: EventSessionClosed})
+			eventsMu.Unlock()
+			close(goneCh)
+		}
+		h.activeTurnID = "rt_turn_1"
+		h.activePublicTurnID = "pub_turn_1"
+
+		appr1, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r18_1", "turnId": "rt_turn_1",
+			"itemId": "cmd_stale_as", "command": "ls", "cwd": "/tmp",
+		})
+		ctx1 := context.WithValue(context.Background(), rpcResponderKey{}, rpcRespondFunc(func(_ context.Context, _ any, _ *rpcError) error {
+			return context.DeadlineExceeded
+		}))
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			_, _ = h.handleServerRequest(ctx1, "item/commandExecution/requestApproval", appr1)
+		}()
+		<-inApproval
+
+		// Complete Turn 1 and place successor Turn 2 into activeStart (awaiting runtime ID!).
+		h.mu.Lock()
+		h.turnTerminalEmitted["rt_turn_1"] = true
+		h.activeTurnID = ""
+		h.activePublicTurnID = ""
+		h.activeStart = &codexStartState{
+			publicTurnID: "pub_turn_2_starting",
+			startDoneCh:  make(chan struct{}),
+			starting:     true,
+		}
+		h.mu.Unlock()
+
+		close(releaseApproval)
+		<-done1
+
+		select {
+		case <-goneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnTransportClosed")
+		}
+
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		idxTurn2Failed := -1
+		idxClosed := -1
+		for i, ev := range events {
+			if ev.Type == EventTurnFailed && ev.TurnID == "pub_turn_2_starting" {
+				idxTurn2Failed = i
+			}
+			if ev.Type == EventSessionClosed {
+				idxClosed = i
+			}
+		}
+		if idxTurn2Failed < 0 || idxClosed < 0 || idxTurn2Failed > idxClosed {
+			t.Fatalf("expected pub_turn_2_starting turn.failed before session.closed (failed=%d closed=%d): %+v", idxTurn2Failed, idxClosed, events)
 		}
 	})
 }

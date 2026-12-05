@@ -1472,28 +1472,7 @@ func TestClosedSessionSSEReplayAndAuthPurge(t *testing.T) {
 	})
 	h1.triggerTransportClosed()
 
-	// 2. Active concurrency quota slot (1/1) MUST be released immediately after exit!
-	quotaDeadline := time.Now().Add(2 * time.Second)
-	var sess2 SessionInfo
-	for {
-		resp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, tokenA, map[string]any{
-			"adapter": "fake",
-			"action":  "query_assist",
-			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
-		})
-		if resp.StatusCode == http.StatusCreated {
-			_ = json.NewDecoder(resp.Body).Decode(&sess2)
-			resp.Body.Close()
-			break
-		}
-		resp.Body.Close()
-		if time.Now().After(quotaDeadline) {
-			t.Fatal("active concurrency quota slot was not released immediately after transport exit")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// 3. Disconnected owning client reconnecting AFTER exit receives retained turn.failed + session.closed!
+	// 2. Disconnected owning client reconnecting AFTER exit receives retained turn.failed + session.closed!
 	replayCtx, cancelReplay := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelReplay()
 	replayReq, _ := http.NewRequestWithContext(replayCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sess1.SessionID+"/events?afterSeq=10", nil)
@@ -1521,6 +1500,23 @@ func TestClosedSessionSSEReplayAndAuthPurge(t *testing.T) {
 	}
 	if !sawTurnFailed || !sawSessionClosed {
 		t.Fatalf("closed-session SSE replay missing events (failed=%v closed=%v): %+v", sawTurnFailed, sawSessionClosed, frames)
+	}
+
+	// 3. Active concurrency quota slot (1/1) MUST ALREADY be released the instant
+	// session.closed is observed — NO retry loop! Very first POST MUST return 201!
+	resp2 := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, tokenA, map[string]any{
+		"adapter": "fake",
+		"action":  "query_assist",
+		"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+	})
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("first POST /v1/sessions immediately after observing session.closed status=%d body=%s, want 201 (atomic quota release)", resp2.StatusCode, string(body2))
+	}
+	var sess2 SessionInfo
+	if err := json.Unmarshal(body2, &sess2); err != nil {
+		t.Fatal(err)
 	}
 
 	// 4. Evicted cursor on closed session MUST return 410 replay_gap!

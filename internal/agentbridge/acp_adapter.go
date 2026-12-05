@@ -262,6 +262,8 @@ func acpMCPEnv(cfg MCPConfig) []acpEnvVar {
 
 const (
 	maxACPTrackedTools          = 256
+	maxACPTrackedBytesPerTurn   = 256 * 1024
+	maxACPTrackedEntryBytes     = 4096
 	maxACPToolLocations         = 64
 	maxACPPermissionTitleBytes  = 512
 	maxACPPermissionDetailBytes = 3072
@@ -274,19 +276,24 @@ type acpToolLocation struct {
 }
 
 type acpTrackedToolCall struct {
-	TurnGen      uint64
-	ToolCallID   string
-	Title        string
-	HasTitle     bool
-	Kind         string
-	HasKind      bool
-	RawInput     string
-	HasRawInput  bool
-	Locations    []acpToolLocation
-	HasLocations bool
-	Status       string
-	Invalid      bool
-	RecvSeq      uint64
+	TurnGen       uint64
+	ToolCallID    string
+	Title         string
+	HasTitle      bool
+	Kind          string
+	HasKind       bool
+	RawInput      string
+	HasRawInput   bool
+	Locations     []acpToolLocation
+	HasLocations  bool
+	Content       string
+	HasContent    bool
+	Status        string
+	Terminal      bool
+	Unpreviewable bool
+	Invalid       bool
+	RetainedBytes int
+	RecvSeq       uint64
 }
 
 type acpTurnSnapshot struct {
@@ -335,6 +342,8 @@ type acpSessionHandle struct {
 	approvalCancels       map[uint64]context.CancelFunc
 	toolNames             map[string]string
 	toolCalls             map[string]acpTrackedToolCall
+	toolCallsBytes        int
+	toolCallsOverflow     bool
 	onTransportGone       func()
 	onTurnRetire          func(publicTurnID, reason string)
 	pendingTurnRetireID   string
@@ -548,6 +557,8 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	h.turnCanceled = false
 	h.toolNames = make(map[string]string)
 	h.toolCalls = make(map[string]acpTrackedToolCall)
+	h.toolCallsBytes = 0
+	h.toolCallsOverflow = false
 	h.mu.Unlock()
 
 	// Commit h.turnCount strictly AFTER enqueue succeeds so a pre-dispatch cancel
@@ -565,6 +576,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		// Roll back activeTurnID / turnStartedCh under h.mu BEFORE releasing
 		// outboundSem so a waiting CancelTurn sees clean rolled-back state.
 		h.mu.Lock()
+		isRetiring := h.retiring
 		if h.startingTurnID == turnID {
 			h.turnStarting = false
 			h.startingTurnID = ""
@@ -575,10 +587,15 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			h.turnCanceled = false
 			h.toolNames = make(map[string]string)
 			h.toolCalls = make(map[string]acpTrackedToolCall)
+			h.toolCallsBytes = 0
+			h.toolCallsOverflow = false
 		}
 		h.mu.Unlock()
 		closeStarted()
 		h.releaseOutbound()
+		if isRetiring {
+			return "", errSessionRetired
+		}
 		if h.sessionCtx.Err() != nil {
 			return "", ErrSessionClosed
 		}
@@ -592,16 +609,22 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	h.turnStarting = false
 	h.startingTurnID = ""
 	if h.closed || h.retiring || h.exiting {
+		isRetiring := h.retiring
 		if h.turnGen == thisGen && h.activeTurnID == turnID {
 			h.activeTurnID = ""
 			h.turnStartedCh = nil
 			h.turnCanceled = false
 			h.toolNames = make(map[string]string)
 			h.toolCalls = make(map[string]acpTrackedToolCall)
+			h.toolCallsBytes = 0
+			h.toolCallsOverflow = false
 		}
 		h.mu.Unlock()
 		closeStarted()
 		h.releaseOutbound()
+		if isRetiring {
+			return "", errSessionRetired
+		}
 		return "", ErrSessionClosed
 	}
 	h.turnCount++
@@ -698,6 +721,8 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					h.turnCanceled = false
 					h.toolNames = make(map[string]string)
 					h.toolCalls = make(map[string]acpTrackedToolCall)
+					h.toolCallsBytes = 0
+					h.toolCallsOverflow = false
 				}
 				cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
 				for k, fn := range h.approvalCancels {
@@ -751,11 +776,35 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			return
 		}
 
-		// Clear active turn state BEFORE publishing EventTurnCompleted because
-		// SessionManager releases sess.turnActive inside Emit, allowing a client
-		// to launch a successor turn immediately before this goroutine's defer runs.
+		// Verify under h.mu BEFORE publishing EventTurnCompleted that a concurrent
+		// reply-enqueue/transport retirement has not already retired this session;
+		// if retiring/closed (and not userClosed), publish EventTurnFailed instead!
+		h.mu.Lock()
+		isUserClosed = h.userClosed
+		retiringOrClosed := h.retiring || h.closed
+		h.mu.Unlock()
 		for _, fn := range h.clearActiveTurn(turnID, myGen) {
 			fn()
+		}
+		if isUserClosed {
+			return
+		}
+		if retiringOrClosed {
+			h.callbacks.Emit(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    turnID,
+				Type:      EventTurnFailed,
+				Payload: mustMarshalPayload(struct {
+					TurnID  string `json:"turnId"`
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				}{
+					TurnID:  turnID,
+					Code:    "process_exited",
+					Message: "acp agent session retired due to transport failure",
+				}),
+			})
+			return
 		}
 		h.callbacks.Emit(BridgeEvent{
 			SessionID: h.sessionID,
@@ -954,6 +1003,8 @@ func (h *acpSessionHandle) Close(ctx context.Context) error {
 	h.activeTurnID = ""
 	h.toolNames = make(map[string]string)
 	h.toolCalls = make(map[string]acpTrackedToolCall)
+	h.toolCallsBytes = 0
+	h.toolCallsOverflow = false
 	h.mu.Unlock()
 
 	h.cancelPendingApprovals()
@@ -975,6 +1026,8 @@ func (h *acpSessionHandle) clearActiveTurn(turnID string, turnGen uint64) []cont
 		h.turnCanceled = false
 		h.toolNames = make(map[string]string)
 		h.toolCalls = make(map[string]acpTrackedToolCall)
+		h.toolCallsBytes = 0
+		h.toolCallsOverflow = false
 		if len(h.approvalCancels) > 0 {
 			cancels = make([]context.CancelFunc, 0, len(h.approvalCancels))
 			for k, fn := range h.approvalCancels {
@@ -1255,6 +1308,13 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		}
 	}
 
+	// Pre-telemetry tracking runs FIRST using only (sessionUpdate, toolCallId)
+	// so unrelated malformed telemetry fields (e.g. entries/name) can NEVER
+	// leave a tracked toolCall revision un-invalidated.
+	if metaUpd, metaTCID := extractACPToolUpdateMeta(updateRaw); metaUpd == "tool_call" || metaUpd == "tool_call_update" {
+		h.trackToolCallUpdate(turnGen, recvSeq, metaUpd, metaTCID, updateRaw)
+	}
+
 	var upd struct {
 		SessionUpdate string          `json:"sessionUpdate"`
 		Content       json.RawMessage `json:"content"`
@@ -1350,7 +1410,6 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		})
 
 	case "tool_call", "tool_call_update":
-		h.trackToolCallUpdate(turnGen, recvSeq, upd.SessionUpdate, upd.ToolCallID, updateRaw)
 		status := strings.ToLower(strings.TrimSpace(upd.Status))
 		title := h.redactor.scrubString(strings.TrimSpace(upd.Title))
 		// Always redact BEFORE truncating.
@@ -1460,7 +1519,7 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	if !hasToolCall || !hasOptions {
 		return acpCancelledPermissionOutcome(), nil
 	}
-	tcFields, err := decodeStrictJSONObjectFields(toolCallRaw, []string{"toolCallId", "title", "kind", "rawInput", "locations", "status"})
+	tcFields, err := decodeStrictJSONObjectFields(toolCallRaw, []string{"toolCallId", "title", "kind", "rawInput", "locations", "content", "status"})
 	if err != nil {
 		return acpCancelledPermissionOutcome(), nil
 	}
@@ -1473,15 +1532,17 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		return acpCancelledPermissionOutcome(), nil
 	}
 	var (
-		tcTitle     string
-		reqHasTitle bool
-		tcKind      string
-		reqHasKind  bool
-		tcRawInput  string
-		reqHasInput bool
-		tcLocations []acpToolLocation
-		reqHasLocs  bool
-		tcStatus    string
+		tcTitle       string
+		reqHasTitle   bool
+		tcKind        string
+		reqHasKind    bool
+		tcRawInput    string
+		reqHasInput   bool
+		tcLocations   []acpToolLocation
+		reqHasLocs    bool
+		tcContent     string
+		reqHasContent bool
+		tcStatus      string
 	)
 	if rawTitle, ok := tcFields["title"]; ok && hasNonNullJSON(rawTitle) {
 		s, sErr := decodeStrictJSONString(rawTitle)
@@ -1500,6 +1561,9 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		reqHasKind = true
 	}
 	if rawInput, ok := tcFields["rawInput"]; ok && hasNonNullJSON(rawInput) {
+		if len(bytes.TrimSpace(rawInput)) > maxACPTrackedEntryBytes {
+			return acpCancelledPermissionOutcome(), nil
+		}
 		canon, cErr := canonicalizeACPJSON(rawInput)
 		if cErr != nil {
 			return acpCancelledPermissionOutcome(), nil
@@ -1514,6 +1578,18 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		}
 		tcLocations = locs
 		reqHasLocs = true
+	}
+	if rawContent, ok := tcFields["content"]; ok && hasNonNullJSON(rawContent) {
+		trimmedContent := bytes.TrimSpace(rawContent)
+		if len(trimmedContent) == 0 || trimmedContent[0] != '[' || len(trimmedContent) > maxACPTrackedEntryBytes {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		var elems []json.RawMessage
+		if err := json.Unmarshal(trimmedContent, &elems); err != nil {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		tcContent = decodeACPToolCallContent(rawContent)
+		reqHasContent = true
 	}
 	if rawStatus, ok := tcFields["status"]; ok && hasNonNullJSON(rawStatus) {
 		s, sErr := decodeStrictJSONString(rawStatus)
@@ -1556,10 +1632,12 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	}
 
 	// Fail closed on a permission request for a missing or different ACP session,
-	// or a tracked toolCallId that is already invalid, terminal, or mutated at/after reqSeq.
+	// a tracked toolCallId that is already invalid/terminal/unpreviewable/mutated,
+	// or an untracked toolCallId after sticky per-turn tracking overflow.
 	h.mu.Lock()
 	expectedSession := h.acpSessionID
 	tracked, existsTracked := h.toolCalls[tcID]
+	overflow := h.toolCallsOverflow
 	h.mu.Unlock()
 	if expectedSession == "" || reqSessionID != expectedSession {
 		return acpCancelledPermissionOutcome(), nil
@@ -1567,11 +1645,13 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	hasTracked := false
 	var expectedRecvSeq uint64
 	if existsTracked && tracked.TurnGen == snap.turnGen {
-		if tracked.RecvSeq >= reqSeq || tracked.Invalid || isTerminalACPToolStatus(tracked.Status) {
+		if tracked.RecvSeq >= reqSeq || tracked.Invalid || tracked.Terminal || tracked.Unpreviewable || isTerminalACPToolStatus(tracked.Status) {
 			return acpCancelledPermissionOutcome(), nil
 		}
 		hasTracked = true
 		expectedRecvSeq = tracked.RecvSeq
+	} else if overflow {
+		return acpCancelledPermissionOutcome(), nil
 	}
 
 	title, detail, okDetails := h.resolveACPPermissionDetails(
@@ -1580,6 +1660,7 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		tcKind, reqHasKind,
 		tcRawInput, reqHasInput,
 		tcLocations, reqHasLocs,
+		tcContent, reqHasContent,
 		tracked, hasTracked,
 	)
 	if !okDetails {
@@ -1660,29 +1741,51 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
 		return outcome, nil
 	}
-	h.mu.Lock()
-	canceledOrInactive := h.turnCanceled || h.closed || h.retiring || h.activeTurnID != snap.turnID || h.turnGen != snap.turnGen
-	toolCallMutated := false
-	if !canceledOrInactive {
-		cur, exists := h.toolCalls[tcID]
-		if hasTracked {
-			if !exists || cur.TurnGen != snap.turnGen || cur.RecvSeq != expectedRecvSeq || cur.Invalid || isTerminalACPToolStatus(cur.Status) {
+	computeOutcomeLocked := func() map[string]any {
+		canceledOrInactive := h.turnCanceled || h.closed || h.retiring || h.activeTurnID != snap.turnID || h.turnGen != snap.turnGen
+		toolCallMutated := false
+		if !canceledOrInactive {
+			cur, exists := h.toolCalls[tcID]
+			if hasTracked {
+				if !exists || cur.TurnGen != snap.turnGen || cur.RecvSeq != expectedRecvSeq || cur.Invalid || cur.Terminal || cur.Unpreviewable || isTerminalACPToolStatus(cur.Status) {
+					toolCallMutated = true
+				}
+			} else if h.toolCallsOverflow || (exists && cur.TurnGen == snap.turnGen) {
 				toolCallMutated = true
 			}
-		} else if exists && cur.TurnGen == snap.turnGen {
-			toolCallMutated = true
 		}
+		if canceledOrInactive || toolCallMutated {
+			return acpCancelledPermissionOutcome()
+		}
+		return mapACPPermissionOutcome(options, rawByPublic, dec, err)
 	}
-	h.mu.Unlock()
+
 	var outcome map[string]any
-	if canceledOrInactive || toolCallMutated {
-		outcome = acpCancelledPermissionOutcome()
-	} else {
-		outcome = mapACPPermissionOutcome(options, rawByPublic, dec, err)
-	}
 	var respErr error
-	if respond := rpcResponder(ctx); respond != nil {
-		respErr = respond(replyCtx, outcome, nil)
+	if replyHandle := rpcReplyHandleFromCtx(ctx); replyHandle != nil {
+		// Step 1: Reserve send capacity BEFORE acquiring h.mu so readLoop can
+		// deliver superseding tool_call_update while outCh is full (zero deadlock).
+		res, resErr := replyHandle.Reserve(replyCtx)
+		if resErr != nil {
+			outcome = acpCancelledPermissionOutcome()
+			cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
+			h.releaseOutbound()
+			h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
+			return outcome, nil
+		}
+		// Step 2: Revalidate turn & exact toolCallId revision AND enqueue reply
+		// non-blockingly WHILE STILL HOLDING h.mu!
+		h.mu.Lock()
+		outcome = computeOutcomeLocked()
+		respErr = replyHandle.SendReserved(res, outcome, nil)
+		h.mu.Unlock()
+	} else {
+		h.mu.Lock()
+		outcome = computeOutcomeLocked()
+		h.mu.Unlock()
+		if respond := rpcResponder(ctx); respond != nil {
+			respErr = respond(replyCtx, outcome, nil)
+		}
 	}
 	if respErr != nil {
 		// Fence retirement (h.retiring/h.closed) and fail the transport
@@ -1711,6 +1814,8 @@ func (h *acpSessionHandle) beginReplyEnqueueFailureRetirement(_ string) ([]conte
 	h.turnCanceled = false
 	h.toolNames = make(map[string]string)
 	h.toolCalls = make(map[string]acpTrackedToolCall)
+	h.toolCallsBytes = 0
+	h.toolCallsOverflow = false
 	cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
 	for k, fn := range h.approvalCancels {
 		delete(h.approvalCancels, k)
@@ -1938,15 +2043,56 @@ func equalACPToolLocations(a, b []acpToolLocation) bool {
 	return true
 }
 
+func extractACPToolUpdateMeta(updateRaw json.RawMessage) (sessionUpdate, toolCallID string) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(updateRaw, &fields); err != nil {
+		return "", ""
+	}
+	if rawUpd, ok := fields["sessionUpdate"]; ok {
+		if s, err := decodeStrictJSONString(rawUpd); err == nil {
+			sessionUpdate = s
+		}
+	}
+	if rawID, ok := fields["toolCallId"]; ok {
+		if s, err := decodeStrictJSONString(rawID); err == nil {
+			toolCallID = s
+		}
+	}
+	return sessionUpdate, toolCallID
+}
+
+func acpToolCallRetainedBytes(rec acpTrackedToolCall) int {
+	if rec.Terminal || rec.Unpreviewable || rec.Invalid {
+		return len(rec.ToolCallID)
+	}
+	n := len(rec.ToolCallID) + len(rec.Title) + len(rec.Kind) + len(rec.RawInput) + len(rec.Content) + len(rec.Status)
+	for _, loc := range rec.Locations {
+		n += len(loc.Path) + 8
+	}
+	return n
+}
+
+func collapseACPToTombstone(rec acpTrackedToolCall, terminal bool) acpTrackedToolCall {
+	return acpTrackedToolCall{
+		TurnGen:       rec.TurnGen,
+		ToolCallID:    rec.ToolCallID,
+		RecvSeq:       rec.RecvSeq,
+		Terminal:      terminal,
+		Unpreviewable: !terminal,
+		RetainedBytes: len(rec.ToolCallID),
+	}
+}
+
 func (h *acpSessionHandle) trackToolCallUpdate(turnGen, recvSeq uint64, sessionUpdate, fallbackID string, updateRaw json.RawMessage) {
-	fields, err := decodeStrictJSONObjectFields(updateRaw, []string{"sessionUpdate", "toolCallId", "title", "kind", "rawInput", "locations", "status"})
+	fields, err := decodeStrictJSONObjectFields(updateRaw, []string{"sessionUpdate", "toolCallId", "title", "kind", "rawInput", "locations", "content", "status"})
 	if err != nil {
 		if strings.TrimSpace(fallbackID) != "" {
 			h.storeTrackedToolCall(turnGen, sessionUpdate, acpTrackedToolCall{
-				TurnGen:    turnGen,
-				ToolCallID: fallbackID,
-				Invalid:    true,
-				RecvSeq:    recvSeq,
+				TurnGen:       turnGen,
+				ToolCallID:    fallbackID,
+				Unpreviewable: true,
+				Invalid:       true,
+				RecvSeq:       recvSeq,
 			})
 		}
 		return
@@ -1964,9 +2110,23 @@ func (h *acpSessionHandle) trackToolCallUpdate(turnGen, recvSeq uint64, sessionU
 		ToolCallID: tcID,
 		RecvSeq:    recvSeq,
 	}
+	if rawStatus, ok := fields["status"]; ok && hasNonNullJSON(rawStatus) {
+		if s, sErr := decodeStrictJSONString(rawStatus); sErr != nil {
+			rec.Invalid = true
+		} else {
+			rec.Status = strings.ToLower(strings.TrimSpace(s))
+			if isTerminalACPToolStatus(rec.Status) {
+				// Terminal tombstones drop all variable payload bytes immediately.
+				h.storeTrackedToolCall(turnGen, sessionUpdate, collapseACPToTombstone(rec, true))
+				return
+			}
+		}
+	}
 	if rawTitle, ok := fields["title"]; ok && hasNonNullJSON(rawTitle) {
 		if s, sErr := decodeStrictJSONString(rawTitle); sErr != nil {
 			rec.Invalid = true
+		} else if len(s) > maxACPPermissionTitleBytes {
+			rec.Unpreviewable = true
 		} else {
 			rec.Title = s
 			rec.HasTitle = true
@@ -1975,33 +2135,55 @@ func (h *acpSessionHandle) trackToolCallUpdate(turnGen, recvSeq uint64, sessionU
 	if rawKind, ok := fields["kind"]; ok && hasNonNullJSON(rawKind) {
 		if s, sErr := decodeStrictJSONString(rawKind); sErr != nil {
 			rec.Invalid = true
+		} else if len(s) > maxACPPermissionTitleBytes {
+			rec.Unpreviewable = true
 		} else {
 			rec.Kind = s
 			rec.HasKind = true
 		}
 	}
 	if rawInput, ok := fields["rawInput"]; ok && hasNonNullJSON(rawInput) {
-		if canon, cErr := canonicalizeACPJSON(rawInput); cErr != nil {
+		if len(bytes.TrimSpace(rawInput)) > maxACPTrackedEntryBytes {
+			rec.Unpreviewable = true
+		} else if canon, cErr := canonicalizeACPJSON(rawInput); cErr != nil {
 			rec.Invalid = true
+		} else if len(canon) > maxACPTrackedEntryBytes {
+			rec.Unpreviewable = true
 		} else {
 			rec.RawInput = canon
 			rec.HasRawInput = true
 		}
 	}
 	if rawLocs, ok := fields["locations"]; ok && hasNonNullJSON(rawLocs) {
-		if locs, lErr := decodeACPToolLocations(rawLocs); lErr != nil {
+		if len(bytes.TrimSpace(rawLocs)) > maxACPTrackedEntryBytes {
+			rec.Unpreviewable = true
+		} else if locs, lErr := decodeACPToolLocations(rawLocs); lErr != nil {
 			rec.Invalid = true
 		} else {
 			rec.Locations = locs
 			rec.HasLocations = true
 		}
 	}
-	if rawStatus, ok := fields["status"]; ok && hasNonNullJSON(rawStatus) {
-		if s, sErr := decodeStrictJSONString(rawStatus); sErr != nil {
+	if rawContent, ok := fields["content"]; ok && hasNonNullJSON(rawContent) {
+		trimmed := bytes.TrimSpace(rawContent)
+		if len(trimmed) > maxACPTrackedEntryBytes {
+			rec.Unpreviewable = true
+		} else if len(trimmed) == 0 || trimmed[0] != '[' {
 			rec.Invalid = true
 		} else {
-			rec.Status = strings.ToLower(strings.TrimSpace(s))
+			var elems []json.RawMessage
+			if err := json.Unmarshal(trimmed, &elems); err != nil {
+				rec.Invalid = true
+			} else {
+				rec.Content = decodeACPToolCallContent(rawContent)
+				rec.HasContent = true
+			}
 		}
+	}
+	if rec.Invalid || rec.Unpreviewable || acpToolCallRetainedBytes(rec) > maxACPTrackedEntryBytes {
+		rec = collapseACPToTombstone(rec, false)
+	} else {
+		rec.RetainedBytes = acpToolCallRetainedBytes(rec)
 	}
 	h.storeTrackedToolCall(turnGen, sessionUpdate, rec)
 }
@@ -2015,46 +2197,75 @@ func (h *acpSessionHandle) storeTrackedToolCall(turnGen uint64, sessionUpdate st
 	if h.toolCalls == nil {
 		h.toolCalls = make(map[string]acpTrackedToolCall)
 	}
-	if sessionUpdate == "tool_call_update" {
-		if cur, exists := h.toolCalls[rec.ToolCallID]; exists && cur.TurnGen == turnGen {
-			if rec.HasTitle {
-				cur.Title = rec.Title
-				cur.HasTitle = true
+	if cur, exists := h.toolCalls[rec.ToolCallID]; exists && cur.TurnGen == turnGen {
+		var next acpTrackedToolCall
+		if sessionUpdate == "tool_call_update" {
+			if cur.Terminal || rec.Terminal {
+				next = collapseACPToTombstone(rec, true)
+			} else if cur.Invalid || cur.Unpreviewable || rec.Invalid || rec.Unpreviewable {
+				next = collapseACPToTombstone(rec, false)
+			} else {
+				next = cur
+				if rec.HasTitle {
+					next.Title = rec.Title
+					next.HasTitle = true
+				}
+				if rec.HasKind {
+					next.Kind = rec.Kind
+					next.HasKind = true
+				}
+				if rec.HasRawInput {
+					next.RawInput = rec.RawInput
+					next.HasRawInput = true
+				}
+				if rec.HasLocations {
+					next.Locations = rec.Locations
+					next.HasLocations = true
+				}
+				if rec.HasContent {
+					next.Content = rec.Content
+					next.HasContent = true
+				}
+				if rec.Status != "" {
+					next.Status = rec.Status
+				}
+				next.RecvSeq = rec.RecvSeq
+				if b := acpToolCallRetainedBytes(next); b > maxACPTrackedEntryBytes {
+					next = collapseACPToTombstone(next, false)
+				} else {
+					next.RetainedBytes = b
+				}
 			}
-			if rec.HasKind {
-				cur.Kind = rec.Kind
-				cur.HasKind = true
-			}
-			if rec.HasRawInput {
-				cur.RawInput = rec.RawInput
-				cur.HasRawInput = true
-			}
-			if rec.HasLocations {
-				cur.Locations = rec.Locations
-				cur.HasLocations = true
-			}
-			if rec.Status != "" {
-				cur.Status = rec.Status
-			}
-			cur.Invalid = cur.Invalid || rec.Invalid
-			cur.RecvSeq = rec.RecvSeq
-			h.toolCalls[rec.ToolCallID] = cur
-			return
+		} else {
+			next = rec
+			next.RetainedBytes = acpToolCallRetainedBytes(next)
 		}
+
+		delta := next.RetainedBytes - cur.RetainedBytes
+		if next.Terminal || next.Unpreviewable || next.Invalid || h.toolCallsBytes+delta <= maxACPTrackedBytesPerTurn {
+			h.toolCallsBytes += delta
+			h.toolCalls[rec.ToolCallID] = next
+		} else {
+			tomb := collapseACPToTombstone(next, false)
+			h.toolCallsBytes += tomb.RetainedBytes - cur.RetainedBytes
+			h.toolCalls[rec.ToolCallID] = tomb
+			h.toolCallsOverflow = true
+		}
+		return
 	}
-	if _, exists := h.toolCalls[rec.ToolCallID]; !exists && len(h.toolCalls) >= maxACPTrackedTools {
-		var oldestKey string
-		var oldestSeq uint64
-		for k, v := range h.toolCalls {
-			if oldestKey == "" || v.RecvSeq < oldestSeq {
-				oldestKey = k
-				oldestSeq = v.RecvSeq
-			}
-		}
-		if oldestKey != "" {
-			delete(h.toolCalls, oldestKey)
-		}
+
+	// Never retain oversized keys or exceed strict count/byte caps: enforce a
+	// sticky fail-closed per-turn overflow flag without evicting existing records.
+	if len(rec.ToolCallID) > maxACPTrackedEntryBytes {
+		h.toolCallsOverflow = true
+		return
 	}
+	rec.RetainedBytes = acpToolCallRetainedBytes(rec)
+	if len(h.toolCalls) >= maxACPTrackedTools || h.toolCallsBytes+rec.RetainedBytes > maxACPTrackedBytesPerTurn {
+		h.toolCallsOverflow = true
+		return
+	}
+	h.toolCallsBytes += rec.RetainedBytes
 	h.toolCalls[rec.ToolCallID] = rec
 }
 
@@ -2064,20 +2275,20 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 	reqKind string, reqHasKind bool,
 	reqRawInput string, reqHasInput bool,
 	reqLocations []acpToolLocation, reqHasLocs bool,
+	reqContent string, reqHasContent bool,
 	tracked acpTrackedToolCall, hasTracked bool,
 ) (string, string, bool) {
 	reqHasConcreteTitle := reqHasTitle && strings.TrimSpace(reqTitle) != ""
 	trackedHasConcreteTitle := hasTracked && tracked.HasTitle && strings.TrimSpace(tracked.Title) != ""
-	var effTitle, trackedAltTitle string
-	switch {
-	case reqHasConcreteTitle && trackedHasConcreteTitle:
+	// Reject conflicting titles fail-closed immediately (never display two
+	// contradictory titles and offer an Allow button).
+	if reqHasConcreteTitle && trackedHasConcreteTitle && reqTitle != tracked.Title {
+		return "", "", false
+	}
+	var effTitle string
+	if reqHasConcreteTitle {
 		effTitle = reqTitle
-		if reqTitle != tracked.Title {
-			trackedAltTitle = tracked.Title
-		}
-	case reqHasConcreteTitle:
-		effTitle = reqTitle
-	case trackedHasConcreteTitle:
+	} else if trackedHasConcreteTitle {
 		effTitle = tracked.Title
 	}
 
@@ -2117,9 +2328,21 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 		effLocations = tracked.Locations
 	}
 
-	// Never fall back to a generic "Permission request": require concrete
-	// operation identity (title, rawInput, or locations).
-	if effTitle == "" && effRawInput == "" && len(effLocations) == 0 {
+	reqConcreteContent := reqHasContent && strings.TrimSpace(reqContent) != ""
+	trackedConcreteContent := hasTracked && tracked.HasContent && strings.TrimSpace(tracked.Content) != ""
+	if trackedConcreteContent && reqHasContent && reqContent != tracked.Content {
+		return "", "", false
+	}
+	var effContent string
+	if reqConcreteContent {
+		effContent = reqContent
+	} else if trackedConcreteContent {
+		effContent = tracked.Content
+	}
+
+	// Require concrete, displayable operation details BEYOND a bare title:
+	// at least one of rawInput, locations, or content MUST be non-empty.
+	if effRawInput == "" && len(effLocations) == 0 && effContent == "" {
 		return "", "", false
 	}
 
@@ -2127,13 +2350,13 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 	if effTitle != "" && h.redactor.scrubString(effTitle) != effTitle {
 		return "", "", false
 	}
-	if trackedAltTitle != "" && h.redactor.scrubString(trackedAltTitle) != trackedAltTitle {
-		return "", "", false
-	}
 	if effKind != "" && h.redactor.scrubString(effKind) != effKind {
 		return "", "", false
 	}
 	if effRawInput != "" && h.redactor.scrubString(effRawInput) != effRawInput {
+		return "", "", false
+	}
+	if effContent != "" && h.redactor.scrubString(effContent) != effContent {
 		return "", "", false
 	}
 	for _, loc := range effLocations {
@@ -2161,9 +2384,6 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 	}
 
 	var detailLines []string
-	if trackedAltTitle != "" {
-		detailLines = append(detailLines, "Tool call: "+formatExactCommandText(trackedAltTitle))
-	}
 	if effKind != "" {
 		detailLines = append(detailLines, "Kind: "+formatExactCommandText(effKind))
 	}
@@ -2181,6 +2401,9 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 	}
 	if effRawInput != "" {
 		detailLines = append(detailLines, "Input: "+formatExactCommandText(effRawInput))
+	}
+	if effContent != "" {
+		detailLines = append(detailLines, "Content: "+formatExactCommandText(effContent))
 	}
 	detail := strings.Join(detailLines, "\n")
 	if len(detail) > maxACPPermissionDetailBytes {

@@ -55,6 +55,8 @@ type managedSession struct {
 	streams            *streamRedactor
 
 	mu                  sync.Mutex
+	closing             bool // guarded by manager.mu
+	suppressReplay      bool // guarded by manager.mu
 	closed              bool
 	turnActive          bool
 	turnStarting        bool
@@ -510,7 +512,17 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		}
 		sess.mu.Unlock()
 
-		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || errors.Is(err, errSessionRetired) || errors.Is(err, ErrSessionClosed) || (err == nil && runtimeTurnID == "")
+		if sameGen && errors.Is(err, errSessionRetired) {
+			// The runtime adapter has already claimed retirement and will emit
+			// turn.failed before invoking OnTransportClosed; do NOT close the
+			// managed session ahead of in-flight turn.failed.
+			if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
+				return "", ErrUnauthorized
+			}
+			return "", errSessionRetired
+		}
+
+		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || errors.Is(err, ErrSessionClosed) || (err == nil && runtimeTurnID == "")
 		if sameGen && ambiguousStart {
 			// Unusable/ambiguous start reply: retire the session fail-closed ONLY
 			// if this start generation still owns the active turn.
@@ -528,6 +540,12 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 			cancelErr := sess.handle.CancelTurn(cancelCtx, cancelTarget)
 			cancel()
 			if cancelErr != nil && !errors.Is(cancelErr, errNoActiveTurn) {
+				if errors.Is(cancelErr, errSessionRetired) {
+					if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
+						return "", ErrUnauthorized
+					}
+					return "", errSessionRetired
+				}
 				// Retire ONLY if this turn generation still owns the session
 				// (never closing a session after turn 1 completed and turn 2 started).
 				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -582,7 +600,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		cancelCtx, cancel := context.WithTimeout(context.Background(), turnDisconnectCancelTimeout)
 		cancelErr := sess.handle.CancelTurn(cancelCtx, runtimeTurnID)
 		cancel()
-		if cancelErr != nil && !errors.Is(cancelErr, errNoActiveTurn) {
+		if cancelErr != nil && !errors.Is(cancelErr, errNoActiveTurn) && !errors.Is(cancelErr, errSessionRetired) {
 			// Retire ONLY if this turn generation still owns the session so a
 			// late interrupt error cannot tear down a successor turn.
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -914,7 +932,11 @@ func (m *SessionManager) CloseByAuthSession(ctx context.Context, authSessionID, 
 		m.purgeClosedReplaysForAuthLocked(authSessionID)
 		var targets []*managedSession
 		for _, sess := range m.sessions {
-			if sess.ownerAuthSessionID == authSessionID {
+			if sess.ownerAuthSessionID != authSessionID {
+				continue
+			}
+			sess.suppressReplay = true
+			if !sess.closing {
 				targets = append(targets, sess)
 			}
 		}
@@ -961,7 +983,10 @@ func (m *SessionManager) CloseAll(ctx context.Context, reason string) {
 		m.clearAllClosedReplaysLocked()
 		targets := make([]*managedSession, 0, len(m.sessions))
 		for _, sess := range m.sessions {
-			targets = append(targets, sess)
+			sess.suppressReplay = true
+			if !sess.closing {
+				targets = append(targets, sess)
+			}
 		}
 		if len(targets) == 0 {
 			if (m.inFlightTotal == 0 && m.closingTotal == 0) || ctx.Err() != nil {
@@ -984,8 +1009,11 @@ func (m *SessionManager) CloseAll(ctx context.Context, reason string) {
 func (m *SessionManager) getOwnedSession(authSessionID, sessionID string) (*managedSession, error) {
 	m.mu.Lock()
 	sess, ok := m.sessions[sessionID]
+	if ok && (sess.ownerAuthSessionID != authSessionID || sess.closing) {
+		ok = false
+	}
 	m.mu.Unlock()
-	if !ok || sess.ownerAuthSessionID != authSessionID {
+	if !ok {
 		return nil, ErrSessionNotFound
 	}
 	return sess, nil
@@ -996,17 +1024,21 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 }
 
 func (m *SessionManager) closeSessionWithReplay(ctx context.Context, sess *managedSession, reason string, retainReplay bool) {
-	// Atomically remove sess from m.sessions and register it as closing BEFORE
-	// releasing quota or closing the handle so CloseByAuthSession and CloseAll
-	// join full handle + workspace cleanup and quota stays held until completion.
+	// Mark sess closing atomically under m.mu -> sess.mu so concurrent mutations
+	// fail fast and double-close is idempotent, while keeping sess in m.sessions
+	// (holding its active quota slot and allowing SSE subscription) until handle
+	// and workspace cleanup complete.
 	m.mu.Lock()
-	if cur, ok := m.sessions[sess.id]; !ok || cur != sess {
+	if cur, ok := m.sessions[sess.id]; !ok || cur != sess || sess.closing {
+		if ok && cur == sess && !retainReplay {
+			sess.suppressReplay = true
+		}
 		m.mu.Unlock()
 		return
 	}
-	delete(m.sessions, sess.id)
-	if retainReplay {
-		m.retainClosedReplayLocked(sess, m.now())
+	sess.closing = true
+	if !retainReplay {
+		sess.suppressReplay = true
 	}
 	m.closingTotal++
 	m.closingByAuth[sess.ownerAuthSessionID]++
@@ -1029,7 +1061,7 @@ func (m *SessionManager) closeSessionWithReplay(ctx context.Context, sess *manag
 	sess.mu.Unlock()
 	m.mu.Unlock()
 
-	m.finishCloseSession(ctx, sess, reason)
+	m.finishCloseSession(ctx, sess, reason, retainReplay)
 }
 
 // closeSessionIfTurnOwns atomically verifies under m.mu -> sess.mu that gen
@@ -1038,7 +1070,7 @@ func (m *SessionManager) closeSessionWithReplay(ctx context.Context, sess *manag
 // completed and a successor turn started.
 func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *managedSession, gen uint64, reason string) bool {
 	m.mu.Lock()
-	if cur, ok := m.sessions[sess.id]; !ok || cur != sess {
+	if cur, ok := m.sessions[sess.id]; !ok || cur != sess || sess.closing {
 		m.mu.Unlock()
 		return false
 	}
@@ -1048,8 +1080,7 @@ func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *manag
 		m.mu.Unlock()
 		return false
 	}
-	delete(m.sessions, sess.id)
-	m.retainClosedReplayLocked(sess, m.now())
+	sess.closing = true
 	m.closingTotal++
 	m.closingByAuth[sess.ownerAuthSessionID]++
 	dec := ApprovalDecision{Decision: ApprovalCancel}
@@ -1068,7 +1099,7 @@ func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *manag
 	sess.mu.Unlock()
 	m.mu.Unlock()
 
-	m.finishCloseSession(ctx, sess, reason)
+	m.finishCloseSession(ctx, sess, reason, true)
 	return true
 }
 
@@ -1082,7 +1113,7 @@ func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess 
 		return true
 	}
 	m.mu.Lock()
-	if cur, ok := m.sessions[sess.id]; !ok || cur != sess {
+	if cur, ok := m.sessions[sess.id]; !ok || cur != sess || sess.closing {
 		m.mu.Unlock()
 		return false
 	}
@@ -1094,8 +1125,7 @@ func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess 
 		m.mu.Unlock()
 		return false
 	}
-	delete(m.sessions, sess.id)
-	m.retainClosedReplayLocked(sess, m.now())
+	sess.closing = true
 	m.closingTotal++
 	m.closingByAuth[sess.ownerAuthSessionID]++
 	dec := ApprovalDecision{Decision: ApprovalCancel}
@@ -1114,24 +1144,33 @@ func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess 
 	sess.mu.Unlock()
 	m.mu.Unlock()
 
-	m.finishCloseSession(ctx, sess, reason)
+	m.finishCloseSession(ctx, sess, reason, true)
 	return true
 }
 
-func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSession, reason string) {
+func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSession, reason string, retainReplay bool) {
+	closedPayload, _ := json.Marshal(struct {
+		Reason string `json:"reason"`
+	}{
+		Reason: reason,
+	})
+
+	// Atomically transition out of m.sessions, release reservedByAuth quota,
+	// install bounded closedReplays, publish session.closed, and close the hub
+	// inside ONE m.mu critical section AFTER handle + workspace cleanup complete
+	// so any caller observing session.closed immediately sees the freed quota.
 	defer func() {
 		m.mu.Lock()
-		if entry, ok := m.closedReplays[sess.id]; ok {
-			if m.closed || (m.isAuthValid != nil && !m.isAuthValid(sess.ownerAuthSessionID)) || (sess.authCtx != nil && sess.authCtx.Err() != nil) {
-				delete(m.closedReplays, sess.id)
-			} else {
-				entry.closedAt = m.now()
-			}
+		if cur, ok := m.sessions[sess.id]; ok && cur == sess {
+			delete(m.sessions, sess.id)
 		}
 		if n := m.reservedByAuth[sess.ownerAuthSessionID]; n <= 1 {
 			delete(m.reservedByAuth, sess.ownerAuthSessionID)
 		} else {
 			m.reservedByAuth[sess.ownerAuthSessionID] = n - 1
+		}
+		if retainReplay && !sess.suppressReplay {
+			m.retainClosedReplayLocked(sess, m.now())
 		}
 		m.closingTotal--
 		if n := m.closingByAuth[sess.ownerAuthSessionID]; n <= 1 {
@@ -1140,26 +1179,19 @@ func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSe
 			m.closingByAuth[sess.ownerAuthSessionID] = n - 1
 		}
 		m.inFlightCond.Broadcast()
+		sess.emitInternal(BridgeEvent{
+			Timestamp: m.now().UTC(),
+			SessionID: sess.id,
+			Type:      EventSessionClosed,
+			Payload:   closedPayload,
+		})
+		sess.hub.Close()
 		m.mu.Unlock()
 	}()
 
 	if sess.handle != nil {
 		_ = sess.handle.Close(ctx)
 	}
-
-	closedPayload, _ := json.Marshal(struct {
-		Reason string `json:"reason"`
-	}{
-		Reason: reason,
-	})
-	sess.emitInternal(BridgeEvent{
-		Timestamp: m.now().UTC(),
-		SessionID: sess.id,
-		Type:      EventSessionClosed,
-		Payload:   closedPayload,
-	})
-	sess.hub.Close()
-
 	removeSessionWorkspace(sess.ephemeralDir)
 }
 

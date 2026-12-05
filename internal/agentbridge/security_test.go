@@ -153,9 +153,6 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://..",
 		"https://" + strings.Repeat("a", 70) + ".example",
 		"https://" + strings.Repeat(strings.Repeat("b", 50)+".", 6) + "example",
-		"https://xn--bcher-kva.example",
-		"https://xn--bcher-kva.example.",
-		"https://xn--ls8h.example",
 		"http://my_host.local:3000",
 		"https://a`b.example",
 		"https://a{b}.example",
@@ -192,9 +189,6 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://..",
 		"https://" + strings.Repeat("a", 70) + ".example",
 		"https://" + strings.Repeat(strings.Repeat("b", 50)+".", 6) + "example",
-		"https://xn--bcher-kva.example",
-		"https://xn--bcher-kva.example.",
-		"https://xn--ls8h.example",
 		"http://my_host.local:3000",
 		"https://a`b.example",
 		"https://a{b}.example",
@@ -851,32 +845,27 @@ func TestResolveMCPConfigValidation(t *testing.T) {
 	}
 }
 
-func TestIDNAPunycodeJoinerBidiAndDisallowedValidation(t *testing.T) {
+func TestASCIIOriginRejectsPunycodeFailClosed(t *testing.T) {
 	rejected := []struct {
 		name   string
 		origin string
 	}{
-		{"bare_zwnj", "https://xn--1ug.example"},
-		{"bare_zwj", "https://xn--0ug.example"},
-		{"latin_zwnj", "https://xn--ab-j1t.example"},
-		{"latin_zwj", "https://xn--ab-m1t.example"},
-		{"bare_combining_mark", "https://xn--msa.example"},
-		{"leading_combining_mark", "https://xn--a-wbb.example"},
-		{"rtl_with_ltr_suffix", "https://xn--a-ymc.example"},
-		{"ltr_with_rtl_suffix", "https://xn--a-zmc.example"},
-		{"rtl_starting_digit", "https://xn--1-zmc.example"},
-		{"rtl_mixing_en_and_an", "https://xn--1-ymc9o.example"},
-		{"rtl_ending_hyphen", "https://xn----ymc.example"},
-		{"soft_hyphen_cf", "https://xn--ab-5da.example"},
-		{"zwsp_cf", "https://xn--ab-g1t.example"},
-		{"bom_cf", "https://xn--ab-ot3n.example"},
-		{"lrm_cf", "https://xn--ab-p1t.example"},
-		{"variation_selector", "https://xn--a-n79h.example"},
+		{"bare_zwnj_punycode", "https://xn--1ug.example"},
+		{"bare_zwj_punycode", "https://xn--0ug.example"},
+		{"german_umlaut_punycode", "https://xn--bcher-kva.example"},
+		{"german_umlaut_trailing_dot", "https://xn--bcher-kva.example."},
+		{"uppercase_XN_punycode", "https://XN--BCHER-KVA.example"},
+		{"mixed_case_Xn_subdomain", "https://app.Xn--fsq.example"},
+		{"greek_punycode", "https://xn--nxasmq6b.example"},
+		{"emoji_punycode", "https://xn--ls8h.example"},
+		{"raw_unicode_hostname", "https://bücher.example"},
 	}
 	for _, tc := range rejected {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
 			if _, list, err := ParseAllowedOrigins([]string{tc.origin}); err == nil {
-				t.Fatalf("ParseAllowedOrigins(%q) = %v, want rejected", tc.origin, list)
+				t.Fatalf("ParseAllowedOrigins(%q) = %v, want fail-closed error", tc.origin, list)
+			} else if !strings.Contains(err.Error(), "internationalized/Punycode (xn--) origins are not supported") {
+				t.Fatalf("ParseAllowedOrigins(%q) err = %q, want clear Punycode unsupported message", tc.origin, err.Error())
 			}
 		})
 	}
@@ -884,24 +873,19 @@ func TestIDNAPunycodeJoinerBidiAndDisallowedValidation(t *testing.T) {
 	accepted := []struct {
 		name   string
 		origin string
+		want   string
 	}{
-		{"german_umlaut", "https://xn--bcher-kva.example"},
-		{"greek", "https://xn--nxasmq6b.example"},
-		{"cjk", "https://xn--fsq.example"},
-		{"persian_rtl", "https://xn--mgba3a4f16a.example"},
-		{"emoji", "https://xn--ls8h.example"},
-		{"devanagari", "https://xn--11b4c3d.example"},
-		{"valid_persian_zwnj", "https://xn--mgbb899q.example"},
-		{"valid_virama_zwnj", "https://xn--11b2ezcs70k.example"},
-		{"valid_virama_zwj", "https://xn--11b2ezcw70k.example"},
-		{"valid_rtl_with_en", "https://xn--1-ymc.example"},
-		{"valid_rtl_with_an", "https://xn--mgb0j.example"},
+		{"ascii_hostname", "https://console.example.internal", "https://console.example.internal"},
+		{"ascii_trailing_dot", "https://console.example.com.", "https://console.example.com."},
+		{"ascii_underscore_braces_backtick", "https://my_host.`a`{b}.example", "https://my_host.`a`{b}.example"},
+		{"ipv4_trailing_dot", "http://127.0.0.1.:3000", "http://127.0.0.1:3000"},
+		{"ipv6_default_port", "https://[0:0:0:0:0:0:0:1]:443", "https://[::1]"},
 	}
 	for _, tc := range accepted {
 		t.Run("accept_"+tc.name, func(t *testing.T) {
 			_, list, err := ParseAllowedOrigins([]string{tc.origin})
-			if err != nil || len(list) != 1 || list[0] != tc.origin {
-				t.Fatalf("ParseAllowedOrigins(%q) = (%v, %v), want ([%q], nil)", tc.origin, list, err, tc.origin)
+			if err != nil || len(list) != 1 || list[0] != tc.want {
+				t.Fatalf("ParseAllowedOrigins(%q) = (%v, %v), want ([%q], nil)", tc.origin, list, err, tc.want)
 			}
 		})
 	}

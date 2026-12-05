@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -235,7 +234,7 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 		for i := 0; i < len(authority); i++ {
 			b := authority[i]
 			if b <= 0x20 || b >= 0x7f {
-				return nil, nil, fmt.Errorf("invalid origin %q: hostname must be printable ASCII (use punycode xn--... for internationalized domains)", origin)
+				return nil, nil, fmt.Errorf("invalid origin %q: internationalized/Punycode (xn--) origins are not supported; configure an ASCII hostname or IP literal", origin)
 			}
 			switch b {
 			case '/', '?', '#', '@', '\\':
@@ -312,6 +311,8 @@ func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, er
 				return nil, nil, fmt.Errorf("invalid origin %q: IPv4 host must be canonical dotted-quad form", origin)
 			}
 			host = addr.String()
+		} else if hasPunycodeLabel(host) {
+			return nil, nil, fmt.Errorf("invalid origin %q: internationalized/Punycode (xn--) origins are not supported; configure an ASCII hostname or IP literal", origin)
 		} else if !isValidWHATWGASCIIDomain(host) {
 			return nil, nil, fmt.Errorf("invalid origin %q: invalid ASCII domain hostname", origin)
 		}
@@ -377,11 +378,23 @@ func isForbiddenWHATWGHostByte(b byte) bool {
 	}
 }
 
+// hasPunycodeLabel reports whether lowercase host contains any ACE/Punycode
+// ("xn--") label. The bridge fails closed on internationalized/Punycode origins
+// so --allow-origin only admits explicit ASCII hostnames and IP literals.
+func hasPunycodeLabel(host string) bool {
+	for _, label := range strings.Split(host, ".") {
+		if strings.HasPrefix(label, "xn--") {
+			return true
+		}
+	}
+	return false
+}
+
 // isValidWHATWGASCIIDomain validates a lowercase ASCII domain per WHATWG URL
-// Standard §3.5.3 non-strict host parsing (beStrict=false): preserves trailing
-// dots, empty labels, underscores '_', and labels/domains beyond DNS 63/253
-// limits while rejecting WHATWG forbidden host code points and validating every
-// xn-- Punycode label strictly per RFC 3492 + canonical round-trip.
+// Standard §3.5.3 non-strict ASCII host parsing (beStrict=false): preserves
+// trailing dots, empty labels, underscores '_', backticks, braces, and
+// labels/domains beyond DNS 63/253 limits while rejecting WHATWG forbidden
+// host code points and Punycode ("xn--") labels.
 func isValidWHATWGASCIIDomain(host string) bool {
 	if host == "" {
 		return false
@@ -391,207 +404,7 @@ func isValidWHATWGASCIIDomain(host string) bool {
 			return false
 		}
 	}
-	labels := strings.Split(host, ".")
-	for _, label := range labels {
-		if strings.HasPrefix(label, "xn--") && !isValidPunycodeLabel(label) {
-			return false
-		}
-	}
-	return true
-}
-
-const (
-	punyBase        = 36
-	punyTMin        = 1
-	punyTMax        = 26
-	punySkew        = 38
-	punyDamp        = 700
-	punyInitialBias = 72
-	punyInitialN    = 128
-)
-
-func punyAdapt(delta, numPoints int, firstTime bool) int {
-	if firstTime {
-		delta /= punyDamp
-	} else {
-		delta /= 2
-	}
-	delta += delta / numPoints
-	k := 0
-	for delta > ((punyBase-punyTMin)*punyTMax)/2 {
-		delta /= punyBase - punyTMin
-		k += punyBase
-	}
-	return k + ((punyBase-punyTMin+1)*delta)/(delta+punySkew)
-}
-
-func punyDecodeDigit(b byte) (int, bool) {
-	switch {
-	case b >= 'a' && b <= 'z':
-		return int(b - 'a'), true
-	case b >= '0' && b <= '9':
-		return int(b-'0') + 26, true
-	default:
-		return 0, false
-	}
-}
-
-func punyEncodeDigit(d int) byte {
-	if d < 26 {
-		return byte('a' + d)
-	}
-	return byte('0' + (d - 26))
-}
-
-// isValidPunycodeLabel validates a lowercase "xn--..." label via RFC 3492
-// Bootstring decoding, verifying valid non-ASCII Unicode output (rejecting
-// control/space/forbidden/noncharacter/non-lowercase runes such as U+0080 from
-// "xn--a") and canonical RFC 3492 re-encoding round-trip.
-func isValidPunycodeLabel(label string) bool {
-	encoded := strings.TrimPrefix(label, "xn--")
-	if encoded == "" {
-		return false
-	}
-	b := strings.LastIndexByte(encoded, '-')
-	var out []rune
-	idx := 0
-	if b >= 0 {
-		if b == 0 {
-			return false
-		}
-		out = make([]rune, 0, b+8)
-		for i := 0; i < b; i++ {
-			if encoded[i] >= 0x80 {
-				return false
-			}
-			out = append(out, rune(encoded[i]))
-		}
-		idx = b + 1
-		if idx >= len(encoded) {
-			return false
-		}
-	}
-
-	n := punyInitialN
-	i := 0
-	bias := punyInitialBias
-	inserted := false
-	for idx < len(encoded) {
-		oldi := i
-		w := 1
-		for k := punyBase; ; k += punyBase {
-			if idx >= len(encoded) {
-				return false
-			}
-			d, ok := punyDecodeDigit(encoded[idx])
-			if !ok {
-				return false
-			}
-			idx++
-			if d > (math.MaxInt32-i)/w {
-				return false
-			}
-			i += d * w
-			t := k - bias
-			if t < punyTMin {
-				t = punyTMin
-			} else if t > punyTMax {
-				t = punyTMax
-			}
-			if d < t {
-				break
-			}
-			if w > math.MaxInt32/(punyBase-t) {
-				return false
-			}
-			w *= punyBase - t
-		}
-		outLen := len(out) + 1
-		bias = punyAdapt(i-oldi, outLen, oldi == 0)
-		if i/outLen > math.MaxInt32-n {
-			return false
-		}
-		n += i / outLen
-		i %= outLen
-		r := rune(n)
-		if n < punyInitialN || n > utf8.MaxRune || !utf8.ValidRune(r) {
-			return false
-		}
-		out = append(out, 0)
-		copy(out[i+1:], out[i:])
-		out[i] = r
-		inserted = true
-		i++
-	}
-	if !inserted {
-		return false
-	}
-	if !validateIDNALabelRunes(out) {
-		return false
-	}
-	reencoded, ok := punycodeEncode(out)
-	return ok && reencoded == encoded
-}
-
-func punycodeEncode(runes []rune) (string, bool) {
-	var out strings.Builder
-	basic := 0
-	for _, r := range runes {
-		if r < 0x80 {
-			out.WriteByte(byte(r))
-			basic++
-		}
-	}
-	h := basic
-	if basic > 0 {
-		out.WriteByte('-')
-	}
-	n := punyInitialN
-	delta := 0
-	bias := punyInitialBias
-	for h < len(runes) {
-		m := math.MaxInt32
-		for _, r := range runes {
-			if int(r) >= n && int(r) < m {
-				m = int(r)
-			}
-		}
-		if m-n > (math.MaxInt32-delta)/(h+1) {
-			return "", false
-		}
-		delta += (m - n) * (h + 1)
-		n = m
-		for _, r := range runes {
-			if int(r) < n {
-				delta++
-				if delta < 0 {
-					return "", false
-				}
-			} else if int(r) == n {
-				q := delta
-				for k := punyBase; ; k += punyBase {
-					t := k - bias
-					if t < punyTMin {
-						t = punyTMin
-					} else if t > punyTMax {
-						t = punyTMax
-					}
-					if q < t {
-						break
-					}
-					out.WriteByte(punyEncodeDigit(t + (q-t)%(punyBase-t)))
-					q = (q - t) / (punyBase - t)
-				}
-				out.WriteByte(punyEncodeDigit(q))
-				bias = punyAdapt(delta, h+1, h == basic)
-				delta = 0
-				h++
-			}
-		}
-		delta++
-		n++
-	}
-	return out.String(), true
+	return !hasPunycodeLabel(host)
 }
 
 // formatWHATWGIPv6 serializes an IPv6 address strictly per WHATWG URL Standard
