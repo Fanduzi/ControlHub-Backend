@@ -395,7 +395,7 @@ func hashFileSHA256(path string) (string, error) {
 		return "", errors.New("not a regular file")
 	}
 
-	f, err := os.Open(path)
+	f, err := openFileForHashing(path)
 	if err != nil {
 		return "", err
 	}

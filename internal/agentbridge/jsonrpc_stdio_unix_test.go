@@ -187,6 +187,9 @@ func TestStdioRPCKillsStubbornGrandchildEvenWhenLeaderExitsEarly(t *testing.T) {
 }
 
 func TestStdioRPCDetectsUnexpectedLeaderExitWhileGrandchildHoldsStdoutOpen(t *testing.T) {
+	if !leaderExitWatcherAvailable {
+		t.Skip("platform does not support non-reaping leader-exit watcher")
+	}
 	tmpDir := t.TempDir()
 	pidFile := filepath.Join(tmpDir, "holder.pid")
 	exitCh := make(chan error, 1)
@@ -263,6 +266,36 @@ func TestHashFileSHA256AndResolveMCPRejectFIFOWithoutBlocking(t *testing.T) {
 		t.Fatal("hashFileSHA256 blocked opening a FIFO instead of rejecting non-regular file before open")
 	}
 
+	// Direct nonblocking openFileForHashing(fifoPath) MUST also return
+	// immediately without blocking (protecting against TOCTOU swap after Stat).
+	nonblockDone := make(chan error, 1)
+	go func() {
+		f, oErr := openFileForHashing(fifoPath)
+		if oErr != nil {
+			nonblockDone <- oErr
+			return
+		}
+		info, sErr := f.Stat()
+		_ = f.Close()
+		if sErr != nil {
+			nonblockDone <- sErr
+			return
+		}
+		if info.Mode().IsRegular() {
+			nonblockDone <- errors.New("FIFO unexpectedly reported as regular file")
+			return
+		}
+		nonblockDone <- nil
+	}()
+	select {
+	case err := <-nonblockDone:
+		if err != nil {
+			t.Fatalf("openFileForHashing(fifo): %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("openFileForHashing blocked opening a FIFO without O_NONBLOCK")
+	}
+
 	resolveDone := make(chan bool, 1)
 	go func() {
 		_, ok, _ := ResolveMCPConfigWithEnv(fifoPath, "https://controlhub.internal", "chmp_fifo_test", false)
@@ -275,6 +308,45 @@ func TestHashFileSHA256AndResolveMCPRejectFIFOWithoutBlocking(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("ResolveMCPConfigWithEnv blocked on FIFO")
+	}
+}
+
+func TestRunCapabilityProbeFallbackCleansUpDescendantsBeforeReap(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "probe_descendant.pid")
+	scriptPath := filepath.Join(tmpDir, "fake-mcp-probe.sh")
+	// Spawn a background descendant (closing stdout so readCh hits EOF!) and
+	// print valid capabilities JSON; the !supported fallback branch MUST kill
+	// the process group BEFORE reaping and returning success.
+	script := fmt.Sprintf("#!/bin/sh\n(sleep 30 >/dev/null 2>&1 </dev/null & echo $! > %q)\nprintf '{\"supportsAllowedTools\":true}\\n'\nexit 0\n", pidFile)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := runCapabilityProbeWithWatcher(ctx, scriptPath, os.Environ(), 4<<10, func(int) (<-chan bool, func(), bool) {
+		return nil, func() {}, false
+	})
+	if err != nil {
+		t.Fatalf("runCapabilityProbeWithWatcher fallback: %v", err)
+	}
+	if !strings.Contains(string(out), `"supportsAllowedTools":true`) {
+		t.Fatalf("unexpected probe output: %q", string(out))
+	}
+
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read descendant pid file: %v", err)
+	}
+	descPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || descPID <= 0 {
+		t.Fatalf("invalid descendant pid %q: %v", string(rawPID), err)
+	}
+	// Descendant MUST already be terminated before runCapabilityProbeWithWatcher returned!
+	if !errors.Is(syscall.Kill(descPID, 0), syscall.ESRCH) {
+		_ = syscall.Kill(descPID, syscall.SIGKILL)
+		t.Fatalf("fallback probe returned with live descendant pid %d", descPID)
 	}
 }
 

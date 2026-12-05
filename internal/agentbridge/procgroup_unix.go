@@ -94,6 +94,16 @@ func terminateAndReapChild(ctx context.Context, cmd *exec.Cmd, grace time.Durati
 // Unix process group with an explicit stdout os.Pipe so an inherited descendant
 // holding stdout open can never block past ctx's deadline.
 func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBytes int) ([]byte, error) {
+	return runCapabilityProbeWithWatcher(ctx, binPath, env, maxBytes, startLeaderExitWatcher)
+}
+
+func runCapabilityProbeWithWatcher(
+	ctx context.Context,
+	binPath string,
+	env []string,
+	maxBytes int,
+	watcherFn func(pid int) (exitedCh <-chan bool, stop func(), supported bool),
+) ([]byte, error) {
 	stdoutRead, stdoutWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -126,30 +136,33 @@ func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBy
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
-	watchCh, stopWatch, supported := startLeaderExitWatcher(pid)
+	watchCh, stopWatch, supported := watcherFn(pid)
 	if !supported {
 		// Fallback Unix without non-reaping leader exit watcher: wait for stdout
-		// EOF bounded by ctx, then wait for leader exit (killing -pgid on timeout).
+		// EOF bounded by ctx, then ALWAYS tear down the full process group BEFORE
+		// reaping the leader via cmd.Wait() (never returning success with live
+		// descendants and never signaling -pgid after reap).
 		select {
 		case res := <-readCh:
-			waitCh := make(chan error, 1)
-			go func() { waitCh <- cmd.Wait() }()
+			// Give a brief grace window (bounded by ctx) for a healthy leader
+			// that explicitly closed stdout just before exit(0) to finish exiting
+			// before SIGTERM/SIGKILL cleans up the process group and reaps it.
+			settle := time.NewTimer(25 * time.Millisecond)
 			select {
-			case waitErr := <-waitCh:
-				if waitErr != nil {
-					return nil, waitErr
-				}
-				if res.err != nil {
-					return nil, res.err
-				}
-				return res.data, nil
+			case <-settle.C:
 			case <-ctx.Done():
-				if pid > 0 {
-					_ = syscall.Kill(-pid, syscall.SIGKILL)
-				}
-				<-waitCh
+				settle.Stop()
+				_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
 				return nil, ctx.Err()
 			}
+			waitErr := terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			if res.err != nil {
+				return nil, res.err
+			}
+			return res.data, nil
 		case <-ctx.Done():
 			_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
 			_ = stdoutRead.Close()

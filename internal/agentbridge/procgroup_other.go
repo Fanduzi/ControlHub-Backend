@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const leaderExitWatcherAvailable = false
+
 // configureChildProcessGroup is a no-op where process groups are unavailable.
 func configureChildProcessGroup(_ *exec.Cmd) {}
 

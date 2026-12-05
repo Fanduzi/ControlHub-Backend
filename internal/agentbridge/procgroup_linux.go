@@ -9,7 +9,10 @@ import (
 	"unsafe"
 )
 
-const linuxPPIDType = 1 // P_PID
+const (
+	linuxPPIDType              = 1 // P_PID
+	leaderExitWatcherAvailable = true
+)
 
 // startLeaderExitWatcher monitors child pid on Linux via non-reaping
 // waitid(P_PID, pid, WEXITED|WNOWAIT|WNOHANG) until either the leader exits

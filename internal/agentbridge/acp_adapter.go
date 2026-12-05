@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const acpProtocolVersion = 1
@@ -148,8 +151,9 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 		toolNames:             make(map[string]string),
 	}
 
-	// Do not leak CONTROLHUB_PERSONAL_TOKEN into the ACP process's general env;
-	// pass it strictly scoped inside session/new.mcpServers[0].env over stdin.
+	// Allowlist child env strictly so host DB/backend secrets and
+	// CONTROLHUB_PERSONAL_TOKEN are never inherited by the ACP process; pass MCP
+	// credentials strictly scoped inside session/new.mcpServers[0].env over stdin.
 	env := buildChildEnv(os.Environ(), MCPConfig{}, false, a.extraEnv)
 
 	rpc, err := startStdioRPCClient(stdioRPCConfig{
@@ -255,9 +259,10 @@ func acpMCPEnv(cfg MCPConfig) []acpEnvVar {
 const maxACPTrackedTools = 256
 
 type acpTurnSnapshot struct {
-	turnID  string
-	turnGen uint64
-	active  bool
+	turnID    string
+	turnGen   uint64
+	active    bool
+	startedCh <-chan struct{}
 }
 
 type acpSessionHandle struct {
@@ -280,6 +285,7 @@ type acpSessionHandle struct {
 	turnCount          int
 	turnGen            uint64
 	activeTurnID       string
+	turnStartedCh      chan struct{}
 	turnCanceled       bool
 	nextApprovalKey    uint64
 	approvalCancels    map[uint64]context.CancelFunc
@@ -297,9 +303,10 @@ func (h *acpSessionHandle) prepareServerRequest(method string) any {
 	}
 	h.mu.Lock()
 	snap := acpTurnSnapshot{
-		turnID:  h.activeTurnID,
-		turnGen: h.turnGen,
-		active:  !h.closed && !h.turnCanceled && h.activeTurnID != "",
+		turnID:    h.activeTurnID,
+		turnGen:   h.turnGen,
+		active:    !h.closed && !h.turnCanceled && h.activeTurnID != "",
+		startedCh: h.turnStartedCh,
 	}
 	h.mu.Unlock()
 	return snap
@@ -382,8 +389,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		return "", errors.New("acp session/prompt failed")
 	}
 
+	startedCh := make(chan struct{})
 	h.turnGen++
 	h.activeTurnID = turnID
+	h.turnStartedCh = startedCh
 	h.turnCanceled = false
 	h.toolNames = make(map[string]string)
 	h.turnWG.Add(1)
@@ -397,6 +406,9 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			TurnID string `json:"turnId"`
 		}{TurnID: turnID}),
 	})
+	// Unblock inbound session/update and session/request_permission handlers
+	// strictly AFTER turn.started has been published.
+	close(startedCh)
 
 	go func() {
 		defer h.turnWG.Done()
@@ -565,6 +577,7 @@ func (h *acpSessionHandle) clearActiveTurn(turnID string) {
 	h.mu.Lock()
 	if h.activeTurnID == turnID {
 		h.activeTurnID = ""
+		h.turnStartedCh = nil
 		h.turnCanceled = false
 		h.toolNames = make(map[string]string)
 	}
@@ -706,11 +719,7 @@ func decodeACPToolCallContentEntry(raw json.RawMessage) string {
 			return ""
 		}
 		pathVal, err := decodeStrictJSONString(pathRaw)
-		if err != nil {
-			return ""
-		}
-		pathVal = strings.TrimSpace(pathVal)
-		if pathVal == "" || (!filepath.IsAbs(pathVal) && !strings.HasPrefix(pathVal, "/")) {
+		if err != nil || !isValidACPDiffPath(pathVal) {
 			return ""
 		}
 		if _, err := decodeStrictJSONString(newTextRaw); err != nil {
@@ -740,6 +749,46 @@ func decodeACPToolCallContentEntry(raw json.RawMessage) string {
 	}
 }
 
+func isValidACPDiffPath(path string) bool {
+	return isValidACPDiffPathForOS(runtime.GOOS, path)
+}
+
+func isValidACPDiffPathForOS(goos, path string) bool {
+	if path == "" || !utf8.ValidString(path) {
+		return false
+	}
+	for _, r := range path {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	// Reject leading whitespace without trimming so relative paths like
+	// " /etc/passwd" are rejected while trailing spaces like "/tmp/file " are
+	// preserved verbatim.
+	if first, _ := utf8.DecodeRuneInString(path); unicode.IsSpace(first) {
+		return false
+	}
+	if goos == "windows" {
+		return isWindowsAbsPath(path)
+	}
+	return strings.HasPrefix(path, "/")
+}
+
+func isWindowsAbsPath(path string) bool {
+	if len(path) >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+		path[1] == ':' && (path[2] == '\\' || path[2] == '/') {
+		return true
+	}
+	if len(path) >= 5 && path[0] == '\\' && path[1] == '\\' {
+		rest := path[2:]
+		sep := strings.IndexByte(rest, '\\')
+		if sep > 0 && sep+1 < len(rest) && rest[sep+1] != '\\' {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *acpSessionHandle) handleNotification(method string, params json.RawMessage) {
 	if method != "session/update" {
 		return
@@ -755,9 +804,20 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	h.mu.Lock()
 	expectedSession := h.acpSessionID
 	turnID := h.activeTurnID
+	startedCh := h.turnStartedCh
 	h.mu.Unlock()
 	if notif.SessionID != "" && expectedSession != "" && notif.SessionID != expectedSession {
 		return
+	}
+	if turnID == "" {
+		return
+	}
+	if startedCh != nil {
+		select {
+		case <-startedCh:
+		case <-h.sessionCtx.Done():
+			return
+		}
 	}
 
 	var upd struct {
@@ -1004,6 +1064,16 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	snap, hasSnap := rpcRequestMeta(ctx).(acpTurnSnapshot)
 	if !hasSnap || !snap.active {
 		return acpCancelledPermissionOutcome(), nil
+	}
+	// Guarantee turn.started is visible in SSE before any approval.requested.
+	if snap.startedCh != nil {
+		select {
+		case <-snap.startedCh:
+		case <-ctx.Done():
+			return acpCancelledPermissionOutcome(), nil
+		case <-h.sessionCtx.Done():
+			return acpCancelledPermissionOutcome(), nil
+		}
 	}
 
 	// Fail closed on a permission request for a different ACP session; never

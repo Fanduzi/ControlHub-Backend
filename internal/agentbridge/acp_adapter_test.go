@@ -604,10 +604,19 @@ func TestACPHelperProcess(t *testing.T) {
 }
 
 func runACPHelperMain() int {
-	// Ensure CONTROLHUB_PERSONAL_TOKEN was stripped from ACP process's general env!
-	if os.Getenv("CONTROLHUB_PERSONAL_TOKEN") != "" || os.Getenv("CONTROLHUB_MCP_URL") != "" {
-		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: CONTROLHUB_MCP_* leaked into ACP general process env\n")
-		return 10
+	// Ensure CONTROLHUB_PERSONAL_TOKEN and host/backend secrets were excluded from ACP process env!
+	for _, forbidden := range []string{
+		"CONTROLHUB_PERSONAL_TOKEN",
+		"CONTROLHUB_MCP_URL",
+		"CONTROLHUB_JWT_SECRET",
+		"DATABASE_DSN",
+		"PGPASSWORD",
+		"AWS_SECRET_ACCESS_KEY",
+	} {
+		if os.Getenv(forbidden) != "" {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: %s leaked into ACP general process env\n", forbidden)
+			return 10
+		}
 	}
 
 	protoVer := 1
@@ -804,6 +813,42 @@ func runACPHelperMain() int {
 			}
 
 			switch {
+			case strings.Contains(promptText, "fast-immediate-delta-and-permission"):
+				// Immediately emit a delta AND a permission request upon receiving
+				// session/prompt (zero delay!) to verify turn.started ALWAYS precedes both.
+				go func(reqID json.RawMessage) {
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sessionID,
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": "FAST_DELTA"},
+							},
+						},
+					})
+					permCh := registerAgentReq("s:fast_perm")
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "fast_perm",
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": sessionID,
+							"toolCall":  map[string]any{"toolCallId": "tc_fast", "title": "Fast op", "kind": "execute"},
+							"options": []map[string]any{
+								{"optionId": "fast_allow", "name": "Allow once", "kind": "allow_once"},
+							},
+						},
+					})
+					<-permCh
+					sendJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				}(rawID)
+
 			case strings.Contains(promptText, "stream-full"):
 				go func(reqID json.RawMessage) {
 					// First turn must include developer instructions and context!
@@ -1209,31 +1254,61 @@ func TestACPStrictToolCallContentAndVerbatimRawOptionID(t *testing.T) {
 		t.Fatalf("expected direct {type:text} ToolCallContent entry rejected, got %q", got)
 	}
 	// Mixed array: malformed siblings (number, null, direct text, relative diff path,
-	// malformed oldText, case-variant keys, duplicate keys) must be skipped
-	// independently WITHOUT discarding valid content/diff/terminal siblings!
+	// leading-space diff path, control-char diff path, malformed oldText,
+	// case-variant keys, duplicate keys) must be skipped independently WITHOUT
+	// discarding valid content/diff/terminal siblings (and trailing-space diff paths
+	// are preserved verbatim without TrimSpace!).
 	mixed := json.RawMessage(`[
 		123,
 		null,
 		{"type":"text","text":"REJECT_DIRECT_TEXT"},
 		{"type":"diff","path":"","newText":"missing path"},
 		{"type":"diff","path":"relative/a.go","newText":"relative rejected"},
+		{"type":"diff","path":" /etc/passwd","newText":"leading space rejected"},
+		{"type":"diff","path":"/tmp/ctrl\nchar","newText":"control char rejected"},
 		{"type":"diff","path":"/repo/bad_old.go","newText":"ok","oldText":123},
 		{"Type":"content","content":{"type":"text","text":"CASE_VARIANT_REJECTED"}},
 		{"type":"content","content":{"type":"text","text":"a","text":"DUP_REJECTED"}},
 		{"type":"content","content":{"type":"text","text":"Valid nested text"}},
 		{"type":"diff","path":"/repo/internal/a.go","newText":"package a","oldText":null},
 		{"type":"diff","path":"/repo/internal/b.go","newText":"package b","oldText":"old b"},
+		{"type":"diff","path":"/tmp/file ","newText":"trailing space verbatim"},
 		{"type":"terminal","terminalId":"term-7"}
 	]`)
 	gotMixed := decodeACPToolCallContent(mixed)
-	for _, forbidden := range []string{"REJECT_DIRECT_TEXT", "relative/a.go", "bad_old.go", "CASE_VARIANT_REJECTED", "DUP_REJECTED"} {
+	for _, forbidden := range []string{"REJECT_DIRECT_TEXT", "relative/a.go", "/etc/passwd", "ctrl", "bad_old.go", "CASE_VARIANT_REJECTED", "DUP_REJECTED"} {
 		if strings.Contains(gotMixed, forbidden) {
 			t.Fatalf("expected invalid ToolCallContent entry %q skipped, got: %q", forbidden, gotMixed)
 		}
 	}
-	for _, want := range []string{"Valid nested text", "diff: /repo/internal/a.go", "diff: /repo/internal/b.go", "terminal: term-7"} {
+	for _, want := range []string{"Valid nested text", "diff: /repo/internal/a.go", "diff: /repo/internal/b.go", "diff: /tmp/file \n", "terminal: term-7"} {
 		if !strings.Contains(gotMixed, want) {
 			t.Fatalf("expected valid ToolCallContent entry %q preserved, got: %q", want, gotMixed)
+		}
+	}
+
+	// Cross-OS diff path validation checks (including Windows drive-relative rejection).
+	for _, tc := range []struct {
+		goos string
+		path string
+		want bool
+	}{
+		{"linux", "/etc/hosts", true},
+		{"linux", "/tmp/file ", true},
+		{"linux", " /etc/passwd", false},
+		{"linux", "foo/bar", false},
+		{"linux", "/tmp/a\nb", false},
+		{"windows", `C:\repo\main.go`, true},
+		{"windows", `C:/repo/main.go`, true},
+		{"windows", `C:\tmp\file `, true},
+		{"windows", `\\server\share\file.go`, true},
+		{"windows", `/foo`, false},
+		{"windows", `\foo`, false},
+		{"windows", `C:foo`, false},
+		{"windows", ` C:\repo\main.go`, false},
+	} {
+		if got := isValidACPDiffPathForOS(tc.goos, tc.path); got != tc.want {
+			t.Errorf("isValidACPDiffPathForOS(%q, %q) = %v, want %v", tc.goos, tc.path, got, tc.want)
 		}
 	}
 
@@ -1299,5 +1374,141 @@ func TestACPStrictToolCallContentAndVerbatimRawOptionID(t *testing.T) {
 		if out != "cancelled" {
 			t.Fatalf("expected cancelled for malformed permission %s, got %#v", rawPerm, badRes)
 		}
+	}
+}
+
+func TestACPChildEnvExcludesHostSecretsWithAndWithoutMCP(t *testing.T) {
+	t.Setenv("DATABASE_DSN", "postgres://root:secret@db.internal:5432/prod")
+	t.Setenv("PGPASSWORD", "pg_super_secret")
+	t.Setenv("CONTROLHUB_JWT_SECRET", "jwt_super_secret")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_super_secret")
+
+	wsDir := canonicalTempDir(t)
+	mcpCfg := pinnedTestMCPConfig(t, "https://controlhub.internal", "chmp_acp_env_allowlist_test")
+	mcpCfg.AllowedTools = MCPToolsForAction(ActionTopologyQA)
+
+	for _, tc := range []struct {
+		name     string
+		mcpCfg   MCPConfig
+		extraEnv []string
+	}{
+		{
+			name:     "mcp_disabled",
+			mcpCfg:   MCPConfig{},
+			extraEnv: []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+		},
+		{
+			name:   "mcp_enabled",
+			mcpCfg: mcpCfg,
+			extraEnv: []string{
+				"GO_WANT_ACP_HELPER=1",
+				"ACP_EXPECT_MCP=1",
+				"ACP_EXPECT_TOKEN=chmp_acp_env_allowlist_test",
+				"ACP_EXPECT_ALLOWED_TOOLS=" + strings.Join(mcpCfg.AllowedTools, ","),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := NewACPRuntime(ACPRuntimeConfig{
+				Command:          os.Args[0],
+				Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+				ExtraEnv:         tc.extraEnv,
+				AllowUnsandboxed: true,
+			})
+			h, err := rt.StartSession(context.Background(), SessionStartRequest{
+				SessionID:    "sess_acp_env_" + tc.name,
+				WorkspaceDir: wsDir,
+				Action:       ActionTopologyQA,
+				Context:      json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"topology"}`),
+				MCPConfig:    tc.mcpCfg,
+			}, CallbackFuncs{})
+			if err != nil {
+				t.Fatalf("StartSession (%s) failed (host secrets may have leaked into child env): %v", tc.name, err)
+			}
+			_ = h.Close(context.Background())
+		})
+	}
+}
+
+func TestACPTurnStartedStrictlyPrecedesFastUpdatesAndPermissions(t *testing.T) {
+	wsDir := canonicalTempDir(t)
+	rt := NewACPRuntime(ACPRuntimeConfig{
+		Command:          os.Args[0],
+		Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+		ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+		AllowUnsandboxed: true,
+	})
+
+	var mu sync.Mutex
+	var order []EventType
+	doneCh := make(chan struct{}, 1)
+
+	h, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:    "sess_acp_fast_order",
+		WorkspaceDir: wsDir,
+		Action:       ActionQueryAssist,
+		Context:      json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	}, CallbackFuncs{
+		EmitFunc: func(ev BridgeEvent) {
+			if ev.Type == EventTurnStarted {
+				// Artificially widen the race window while turn.started is being
+				// emitted; fast inbound session/update & session/request_permission
+				// MUST still block behind startedCh until turn.started is committed!
+				time.Sleep(30 * time.Millisecond)
+			}
+			mu.Lock()
+			order = append(order, ev.Type)
+			mu.Unlock()
+			if ev.Type == EventTurnCompleted || ev.Type == EventTurnFailed {
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+		RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+			mu.Lock()
+			order = append(order, EventApprovalRequested)
+			mu.Unlock()
+			return ApprovalDecision{Decision: ApprovalApprove, OptionID: req.Options[0].OptionID}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer h.Close(context.Background())
+
+	if _, err := h.StartTurn(context.Background(), TurnStartRequest{
+		TurnID: "turn_fast_1",
+		Prompt: "fast-immediate-delta-and-permission",
+	}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for fast ACP turn completion")
+	}
+
+	mu.Lock()
+	got := append([]EventType(nil), order...)
+	mu.Unlock()
+	if len(got) < 4 || got[0] != EventTurnStarted {
+		t.Fatalf("expected turn.started strictly first, got event order: %v", got)
+	}
+	seenDelta, seenAppr, seenDone := false, false, false
+	for _, evType := range got[1:] {
+		switch evType {
+		case EventMessageDelta:
+			seenDelta = true
+		case EventApprovalRequested:
+			seenAppr = true
+		case EventTurnCompleted:
+			seenDone = true
+		}
+	}
+	if !seenDelta || !seenAppr || !seenDone {
+		t.Fatalf("missing expected post-start events in %v", got)
 	}
 }

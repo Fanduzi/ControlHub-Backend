@@ -2164,3 +2164,117 @@ func TestStaleStartFailureCannotCancelSuccessorTurn(t *testing.T) {
 		}
 	}
 }
+
+func TestLateTurn1InterruptFailureDoesNotKillSuccessorTurn2(t *testing.T) {
+	cancel1Entered := make(chan struct{})
+	cancel1Release := make(chan struct{})
+	turn1StartRelease := make(chan struct{})
+
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		h := &fakeSessionHandle{sessionID: req.SessionID, cb: cb}
+		h.onStartTurn = func(ctx context.Context, turnReq TurnStartRequest, cb SessionCallbacks) (string, error) {
+			if turnReq.Prompt == "turn-1" {
+				<-turn1StartRelease
+				return "rt_turn_1", nil
+			}
+			// Turn 2 completes cleanly shortly after starting.
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				cb.Emit(BridgeEvent{
+					Type:    EventTurnCompleted,
+					TurnID:  turnReq.TurnID,
+					Payload: json.RawMessage(`{"turnId":"` + turnReq.TurnID + `","stopReason":"end_turn"}`),
+				})
+			}()
+			return "rt_turn_2", nil
+		}
+		h.onCancelTurn = func(_ context.Context, turnID string, cb SessionCallbacks) error {
+			if turnID == "rt_turn_1" {
+				// Signal that turn 1's late interrupt RPC is in flight, then emit
+				// turn 1's completion so turn 2 can start BEFORE this late interrupt
+				// returns an error!
+				close(cancel1Entered)
+				<-cancel1Release
+				return errors.New("late turn-1 interrupt error")
+			}
+			return nil
+		}
+		return h, nil
+	}
+
+	mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.CloseAll(context.Background(), "done")
+
+	sessInfo, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_late",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sub, _, hub, err := mgr.SubscribeEvents("auth_late", sessInfo.SessionID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Unsubscribe(sub)
+
+	// Start turn 1 with a context that cancels right before StartTurn finishes so
+	// SessionManager enters its `needCancel` branch after StartTurn returns rt_turn_1.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	turn1Done := make(chan error, 1)
+	go func() {
+		_, err := mgr.StartTurn(ctx1, "auth_late", sessInfo.SessionID, TurnStartRequest{Prompt: "turn-1"})
+		turn1Done <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel1()
+	close(turn1StartRelease)
+
+	// Wait until turn 1's late CancelTurn("rt_turn_1") is in flight.
+	<-cancel1Entered
+
+	// Turn 1 finishes cleanly on the runtime, clearing turnActive!
+	mgr.mu.Lock()
+	ms := mgr.sessions[sessInfo.SessionID]
+	mgr.mu.Unlock()
+	if ms == nil {
+		t.Fatal("session disappeared before turn 2")
+	}
+	ms.emitFromRuntime(BridgeEvent{
+		Type:    EventTurnCompleted,
+		TurnID:  "rt_turn_1",
+		Payload: json.RawMessage(`{"turnId":"rt_turn_1","stopReason":"end_turn"}`),
+	})
+
+	// Turn 2 starts cleanly on the SAME session!
+	turn2PublicID, err := mgr.StartTurn(context.Background(), "auth_late", sessInfo.SessionID, TurnStartRequest{Prompt: "turn-2"})
+	if err != nil {
+		t.Fatalf("turn-2 StartTurn failed: %v", err)
+	}
+
+	// Now turn 1's late CancelTurn returns an error: it MUST NOT retire the
+	// session now owned by turn 2!
+	close(cancel1Release)
+	<-turn1Done
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-sub.ch:
+			if ev.Type == EventSessionClosed {
+				t.Fatalf("late turn-1 interrupt error closed session while turn 2 was active: %s", string(ev.Payload))
+			}
+			if ev.Type == EventTurnCompleted && ev.TurnID == turn2PublicID {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for successor turn 2 to complete")
+		}
+	}
+}

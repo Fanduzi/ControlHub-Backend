@@ -1,4 +1,4 @@
-//go:build darwin || freebsd || openbsd || netbsd
+//go:build darwin || dragonfly || freebsd || openbsd || netbsd
 
 package agentbridge
 
@@ -8,6 +8,8 @@ import (
 	"sync"
 	"syscall"
 )
+
+const leaderExitWatcherAvailable = true
 
 // startLeaderExitWatcher monitors child pid for exit (without reaping it)
 // using kqueue EVFILT_PROC/NOTE_EXIT and an O_CLOEXEC wakeup pipe.

@@ -477,10 +477,10 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 
 		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || (err == nil && strings.TrimSpace(runtimeTurnID) == "")
 		if sameGen && ambiguousStart {
-			// Unusable/ambiguous start reply: cannot prove no turn launched on the
-			// child, so retire the session fail-closed instead of releasing turnActive.
+			// Unusable/ambiguous start reply: retire the session fail-closed ONLY
+			// if this start generation still owns the active turn.
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			m.closeSession(closeCtx, sess, "turn_start_ambiguous")
+			m.closeSessionIfTurnOwns(closeCtx, sess, gen, "turn_start_ambiguous")
 			closeCancel()
 			if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
 				return "", ErrUnauthorized
@@ -493,8 +493,10 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 			cancelErr := sess.handle.CancelTurn(cancelCtx, cancelTarget)
 			cancel()
 			if cancelErr != nil && !errors.Is(cancelErr, errNoActiveTurn) {
+				// Retire ONLY if this turn generation still owns the session
+				// (never closing a session after turn 1 completed and turn 2 started).
 				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				m.closeSession(closeCtx, sess, "turn_cancel_failed")
+				m.closeSessionIfTurnOwns(closeCtx, sess, gen, "turn_cancel_failed")
 				closeCancel()
 				if sess.authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(authSessionID)) {
 					return "", ErrUnauthorized
@@ -539,8 +541,10 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		cancelErr := sess.handle.CancelTurn(cancelCtx, runtimeTurnID)
 		cancel()
 		if cancelErr != nil && !errors.Is(cancelErr, errNoActiveTurn) {
+			// Retire ONLY if this turn generation still owns the session so a
+			// late interrupt error cannot tear down a successor turn.
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			m.closeSession(closeCtx, sess, "turn_cancel_failed")
+			m.closeSessionIfTurnOwns(closeCtx, sess, gen, "turn_cancel_failed")
 			closeCancel()
 		}
 	}
@@ -844,25 +848,6 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 	delete(m.sessions, sess.id)
 	m.closingTotal++
 	m.closingByAuth[sess.ownerAuthSessionID]++
-	m.mu.Unlock()
-
-	defer func() {
-		m.mu.Lock()
-		if n := m.reservedByAuth[sess.ownerAuthSessionID]; n <= 1 {
-			delete(m.reservedByAuth, sess.ownerAuthSessionID)
-		} else {
-			m.reservedByAuth[sess.ownerAuthSessionID] = n - 1
-		}
-		m.closingTotal--
-		if n := m.closingByAuth[sess.ownerAuthSessionID]; n <= 1 {
-			delete(m.closingByAuth, sess.ownerAuthSessionID)
-		} else {
-			m.closingByAuth[sess.ownerAuthSessionID] = n - 1
-		}
-		m.inFlightCond.Broadcast()
-		m.mu.Unlock()
-	}()
-
 	dec := ApprovalDecision{Decision: ApprovalCancel}
 	sess.mu.Lock()
 	sess.closed = true
@@ -879,6 +864,66 @@ func (m *SessionManager) closeSession(ctx context.Context, sess *managedSession,
 		p.resCh <- approvalOutcome{dec: dec, err: ErrSessionClosed}
 	}
 	sess.mu.Unlock()
+	m.mu.Unlock()
+
+	m.finishCloseSession(ctx, sess, reason)
+}
+
+// closeSessionIfTurnOwns atomically verifies under m.mu -> sess.mu that gen
+// still owns the active turn on sess before retiring the session, preventing
+// late interrupt/reconcile failures from closing a session after the old turn
+// completed and a successor turn started.
+func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *managedSession, gen uint64, reason string) bool {
+	m.mu.Lock()
+	if cur, ok := m.sessions[sess.id]; !ok || cur != sess {
+		m.mu.Unlock()
+		return false
+	}
+	sess.mu.Lock()
+	if sess.closed || sess.turnGen != gen || !sess.turnActive {
+		sess.mu.Unlock()
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.sessions, sess.id)
+	m.closingTotal++
+	m.closingByAuth[sess.ownerAuthSessionID]++
+	dec := ApprovalDecision{Decision: ApprovalCancel}
+	sess.closed = true
+	sess.turnActive = false
+	sess.activeTurnID = ""
+	sess.activeRuntimeTurnID = ""
+	sess.turnCancelRequested = false
+	sess.turnCancelDelegated = false
+	for id, p := range sess.approvals {
+		delete(sess.approvals, id)
+		sess.emitApprovalResolved(p.id, p.turnID, dec)
+		p.resCh <- approvalOutcome{dec: dec, err: ErrSessionClosed}
+	}
+	sess.mu.Unlock()
+	m.mu.Unlock()
+
+	m.finishCloseSession(ctx, sess, reason)
+	return true
+}
+
+func (m *SessionManager) finishCloseSession(ctx context.Context, sess *managedSession, reason string) {
+	defer func() {
+		m.mu.Lock()
+		if n := m.reservedByAuth[sess.ownerAuthSessionID]; n <= 1 {
+			delete(m.reservedByAuth, sess.ownerAuthSessionID)
+		} else {
+			m.reservedByAuth[sess.ownerAuthSessionID] = n - 1
+		}
+		m.closingTotal--
+		if n := m.closingByAuth[sess.ownerAuthSessionID]; n <= 1 {
+			delete(m.closingByAuth, sess.ownerAuthSessionID)
+		} else {
+			m.closingByAuth[sess.ownerAuthSessionID] = n - 1
+		}
+		m.inFlightCond.Broadcast()
+		m.mu.Unlock()
+	}()
 
 	if sess.handle != nil {
 		_ = sess.handle.Close(ctx)

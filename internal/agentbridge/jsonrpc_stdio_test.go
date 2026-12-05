@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestParseRPCMessageVersionsAndIDValidation(t *testing.T) {
@@ -244,8 +245,18 @@ func TestRedactedTailBufferAcrossChunkBoundaries(t *testing.T) {
 	const secret = "chmp_split_boundary_token_987654321"
 	buf := newRedactedTailBuffer(64, newSecretRedactor(secret))
 
-	// Write secret split across two separate Write calls.
+	// 1. Live snapshot while stream is still open MUST return committed output
+	//    only — never flushing an undecided secret prefix!
 	_, _ = buf.Write([]byte("prefix error: token=" + secret[:12]))
+	liveSnap := buf.String()
+	if strings.Contains(liveSnap, secret[:6]) {
+		t.Fatalf("live stderr snapshot leaked held secret prefix: %q", liveSnap)
+	}
+	if liveSnap != "prefix error: token=" {
+		t.Fatalf("live stderr snapshot = %q, want %q", liveSnap, "prefix error: token=")
+	}
+
+	// Complete the secret across chunk boundary.
 	_, _ = buf.Write([]byte(secret[12:] + " trailing\n"))
 
 	got := buf.String()
@@ -256,14 +267,42 @@ func TestRedactedTailBufferAcrossChunkBoundaries(t *testing.T) {
 		t.Fatalf("unexpected redacted stderr: %q", got)
 	}
 
-	// Verify bounded tail truncation.
-	_, _ = buf.Write([]byte(strings.Repeat("Z", 128) + "TAIL_END"))
-	tail := buf.String()
+	// 2. Partial multi-byte UTF-8 rune held back in live snapshot MUST NOT leak
+	//    invalid UTF-8 bytes, and bounded truncation MUST advance to a rune boundary.
+	utf8Buf := newRedactedTailBuffer(10, newSecretRedactor("chmp_tok"))
+	runeBytes := []byte("世") // 3-byte UTF-8 rune
+	_, _ = utf8Buf.Write(append([]byte("ok:"), runeBytes[:2]...))
+	if live := utf8Buf.String(); live != "ok:" || !utf8.ValidString(live) {
+		t.Fatalf("live snapshot leaked partial UTF-8 rune: %q", live)
+	}
+	_, _ = utf8Buf.Write(runeBytes[2:])
+	_, _ = utf8Buf.Write([]byte(strings.Repeat("世", 12)))
+	utf8Buf.Close()
+	finalTail := utf8Buf.String()
+	if len(finalTail) > 10 {
+		t.Fatalf("final tail len=%d exceeds maxBytes=10", len(finalTail))
+	}
+	if !utf8.ValidString(finalTail) {
+		t.Fatalf("truncated UTF-8 tail is invalid UTF-8: %q", finalTail)
+	}
+	if finalTail != "世世世" {
+		t.Fatalf("expected 3 complete 3-byte runes (9 bytes), got %q (%d bytes)", finalTail, len(finalTail))
+	}
+
+	// 3. Verify bounded tail truncation on ASCII + Close flushing non-secret tail.
+	closeBuf := newRedactedTailBuffer(64, newSecretRedactor(secret))
+	_, _ = closeBuf.Write([]byte(strings.Repeat("Z", 128) + "TAIL_END"))
+	_, _ = closeBuf.Write([]byte("chmp_")) // proper prefix of secret, held while open
+	if strings.Contains(closeBuf.String(), "chmp_") {
+		t.Fatalf("held proper prefix should not appear before Close: %q", closeBuf.String())
+	}
+	closeBuf.Close()
+	tail := closeBuf.String()
 	if len(tail) > 64 {
 		t.Fatalf("tail len = %d, exceeds maxBytes=64", len(tail))
 	}
-	if !strings.HasSuffix(tail, "TAIL_END") {
-		t.Fatalf("tail did not retain most recent bytes: %q", tail)
+	if !strings.HasSuffix(tail, "TAIL_ENDchmp_") {
+		t.Fatalf("tail did not retain flushed non-secret bytes: %q", tail)
 	}
 }
 
@@ -312,14 +351,39 @@ func TestTOMLQuotingAndFormatTurnPrompt(t *testing.T) {
 func TestBuildChildEnvIsolation(t *testing.T) {
 	base := []string{
 		"PATH=/usr/bin",
+		"HOME=/tmp/home",
+		"LC_ALL=en_US.UTF-8",
+		"XDG_CONFIG_HOME=/tmp/xdg",
+		"HTTPS_PROXY=http://proxy.internal:8080",
+		"OPENAI_API_KEY=sk-allowed-openai",
+		"ANTHROPIC_API_KEY=sk-ant-allowed",
+		"GEMINI_API_KEY=gem-allowed",
+		"GOOGLE_API_KEY=goog-allowed",
+		"OPENCODE_CONFIG=/tmp/opencode.json",
+		// Host & backend secrets that MUST be excluded by strict allowlist:
 		"CONTROLHUB_MCP_URL=https://stale.example",
 		"ControlHub_Personal_Token=chmp_stale_parent_secret",
 		"CONTROLHUB_MCP_ALLOWED_TOOLS=run_readonly_query",
 		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1",
-		"HOME=/tmp/home",
+		"CONTROLHUB_JWT_SECRET=super-secret-jwt",
+		"DATABASE_DSN=postgres://admin:secret@db.internal:5432/prod",
+		"DB_PASSWORD=db-secret",
+		"PGPASSWORD=pg-secret",
+		"MYSQL_PWD=mysql-secret",
+		"REDIS_URL=redis://:secret@redis:6379",
+		"MONGO_URI=mongodb://user:pass@mongo:27017",
+		"CLICKHOUSE_PASSWORD=ch-secret",
+		"CREDENTIAL_ENCRYPTION_KEY=enc-secret",
+		"JWT_SIGNING_KEY=jwt-secret",
+		"SESSION_SECRET=sess-secret",
+		"AWS_SECRET_ACCESS_KEY=aws-secret",
+		"SSH_AUTH_SOCK=/tmp/ssh.sock",
+		"GITHUB_TOKEN=ghp_secret",
+		"GH_TOKEN=ghp_secret2",
+		"UNRELATED_HOST_SECRET=must-not-inherit",
 	}
 
-	// 1. When includeMCPEnv=false, all CONTROLHUB_MCP_* parent vars are stripped.
+	// 1. When includeMCPEnv=false, all forbidden & non-allowlisted vars are excluded.
 	stripped := buildChildEnv(base, MCPConfig{
 		Command:               "/bin/controlhub-mcp",
 		URL:                   "http://127.0.0.1:8080",
@@ -333,16 +397,47 @@ func TestBuildChildEnvIsolation(t *testing.T) {
 		"CONTROLHUB_MCP_URL",
 		"CONTROLHUB_MCP_ALLOWED_TOOLS",
 		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK",
+		"CONTROLHUB_JWT_SECRET",
+		"DATABASE_DSN",
+		"DB_PASSWORD",
+		"PGPASSWORD",
+		"MYSQL_PWD",
+		"REDIS_URL",
+		"MONGO_URI",
+		"CLICKHOUSE_PASSWORD",
+		"CREDENTIAL_ENCRYPTION_KEY",
+		"JWT_SIGNING_KEY",
+		"SESSION_SECRET",
+		"AWS_SECRET_ACCESS_KEY",
+		"SSH_AUTH_SOCK",
+		"GITHUB_TOKEN",
+		"GH_TOKEN",
+		"UNRELATED_HOST_SECRET",
 	} {
 		if strings.Contains(joined, forbidden) {
-			t.Fatalf("expected %s stripped when includeMCPEnv=false: %s", forbidden, joined)
+			t.Fatalf("expected %s excluded by allowlist when includeMCPEnv=false:\n%s", forbidden, joined)
 		}
 	}
-	if !strings.Contains(joined, "EXTRA=1") {
-		t.Fatalf("expected extraEnv present: %s", joined)
+	for _, allowed := range []string{
+		"PATH=/usr/bin",
+		"HOME=/tmp/home",
+		"LC_ALL=en_US.UTF-8",
+		"XDG_CONFIG_HOME=/tmp/xdg",
+		"HTTPS_PROXY=http://proxy.internal:8080",
+		"OPENAI_API_KEY=sk-allowed-openai",
+		"ANTHROPIC_API_KEY=sk-ant-allowed",
+		"GEMINI_API_KEY=gem-allowed",
+		"GOOGLE_API_KEY=goog-allowed",
+		"OPENCODE_CONFIG=/tmp/opencode.json",
+		"EXTRA=1",
+	} {
+		if !strings.Contains(joined, allowed) {
+			t.Fatalf("expected allowlisted env %q preserved:\n%s", allowed, joined)
+		}
 	}
 
-	// 2. When includeMCPEnv=true and Configured(), fresh values replace stale parent values.
+	// 2. When includeMCPEnv=true and Configured(), fresh MCP values are injected
+	//    while host secrets remain strictly excluded.
 	injected := buildChildEnv(base, MCPConfig{
 		Command:               "/bin/controlhub-mcp",
 		BinarySHA256:          strings.Repeat("a", 64),
@@ -352,8 +447,17 @@ func TestBuildChildEnvIsolation(t *testing.T) {
 		AllowInsecureLoopback: true,
 	}, true, nil)
 	joinedInj := strings.Join(injected, "\n")
-	if strings.Contains(joinedInj, "chmp_stale_parent_secret") || strings.Contains(joinedInj, "run_readonly_query") {
-		t.Fatalf("stale MCP env survived into child env: %s", joinedInj)
+	for _, forbidden := range []string{
+		"chmp_stale_parent_secret",
+		"run_readonly_query",
+		"DATABASE_DSN",
+		"PGPASSWORD",
+		"CONTROLHUB_JWT_SECRET",
+		"AWS_SECRET_ACCESS_KEY",
+	} {
+		if strings.Contains(joinedInj, forbidden) {
+			t.Fatalf("forbidden env %q survived into child env:\n%s", forbidden, joinedInj)
+		}
 	}
 	for _, want := range []string{
 		"CONTROLHUB_MCP_URL=http://127.0.0.1:8080",
@@ -365,4 +469,41 @@ func TestBuildChildEnvIsolation(t *testing.T) {
 			t.Fatalf("expected %q in child env: %s", want, joinedInj)
 		}
 	}
+}
+
+func TestStdioRPCImmediateChildExitNoRace(t *testing.T) {
+	// Spawning a child that exits immediately (exit 0) must never race
+	// teardown against watcher/WaitGroup initialization under -race.
+	for i := 0; i < 8; i++ {
+		exitCh := make(chan error, 1)
+		rpc, err := startStdioRPCClient(stdioRPCConfig{
+			Command:       os.Args[0],
+			Args:          []string{"-test.run=^TestImmediateExitHelperProcess$"},
+			Dir:           t.TempDir(),
+			Env:           append(os.Environ(), "GO_WANT_IMMEDIATE_EXIT_HELPER=1"),
+			ShutdownGrace: 200 * time.Millisecond,
+			OnExit: func(err error) {
+				exitCh <- err
+			},
+		})
+		if err != nil {
+			t.Fatalf("iter %d startStdioRPCClient: %v", i, err)
+		}
+		select {
+		case <-exitCh:
+		case <-time.After(3 * time.Second):
+			_ = rpc.Close(context.Background())
+			t.Fatalf("iter %d timed out waiting for immediate child exit OnExit", i)
+		}
+		if err := rpc.Close(context.Background()); err != nil {
+			t.Fatalf("iter %d Close: %v", i, err)
+		}
+	}
+}
+
+func TestImmediateExitHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_IMMEDIATE_EXIT_HELPER") != "1" {
+		return
+	}
+	os.Exit(0)
 }

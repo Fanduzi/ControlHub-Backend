@@ -31,6 +31,7 @@ const (
 var (
 	errLineTooLong           = errors.New("jsonrpc line exceeds maximum allowed size")
 	errInvalidJSONRPCVersion = errors.New("unsupported jsonrpc version")
+	errMalformedRPCResponse  = errors.New("malformed json-rpc response")
 	errTransportClosed       = errors.New("stdio json-rpc transport closed")
 	errWriteQueueFull        = errors.New("stdio json-rpc outbound queue is full")
 )
@@ -218,24 +219,29 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		done:             make(chan struct{}),
 	}
 
-	go func() {
-		defer close(c.stderrDone)
-		defer func() { _ = stderrRead.Close() }()
-		_, _ = io.Copy(c.stderrBuf, stderrRead)
-	}()
-
-	go func() {
-		defer close(c.readDone)
-		defer func() { _ = stdoutRead.Close() }()
-		c.readLoop(stdoutRead)
-	}()
-
+	// Complete ALL lifecycle bookkeeping (leader-exit watcher wiring and writer
+	// WaitGroup registration) BEFORE launching any worker goroutine that could
+	// observe an immediate child exit and invoke teardown().
 	pid := 0
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
 	watchCh, stopWatch, watchSupported := startLeaderExitWatcher(pid)
 	c.stopWatch = stopWatch
+	if !watchSupported || watchCh == nil {
+		close(c.watchDone)
+	}
+	c.writerWG.Add(1)
+
+	go c.writeLoop()
+
+	go func() {
+		defer close(c.stderrDone)
+		defer c.stderrBuf.Close()
+		defer func() { _ = stderrRead.Close() }()
+		_, _ = io.Copy(c.stderrBuf, stderrRead)
+	}()
+
 	if watchSupported && watchCh != nil {
 		go func() {
 			defer close(c.watchDone)
@@ -250,12 +256,13 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 			case <-c.closingCh:
 			}
 		}()
-	} else {
-		close(c.watchDone)
 	}
 
-	c.writerWG.Add(1)
-	go c.writeLoop()
+	go func() {
+		defer close(c.readDone)
+		defer func() { _ = stdoutRead.Close() }()
+		c.readLoop(stdoutRead)
+	}()
 
 	return c, nil
 }
@@ -395,6 +402,35 @@ func (c *stdioRPCClient) startCall(ctx context.Context, method string, params an
 		return "", nil, err
 	}
 	return key, resCh, nil
+}
+
+func (c *stdioRPCClient) cancelPending(key string) {
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.pending, key)
+	c.mu.Unlock()
+}
+
+func (c *stdioRPCClient) failCorrelatedPending(rawID json.RawMessage, err error) {
+	key, idErr := canonicalRPCID(rawID)
+	if idErr != nil {
+		return
+	}
+	c.mu.Lock()
+	ch, ok := c.pending[key]
+	if ok {
+		delete(c.pending, key)
+	}
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	select {
+	case ch <- rpcCallResult{err: err}:
+	default:
+	}
 }
 
 func (c *stdioRPCClient) Call(ctx context.Context, method string, params any, out any) error {
@@ -669,10 +705,16 @@ func (c *stdioRPCClient) failTransport(err error) {
 func (c *stdioRPCClient) handleLine(line []byte) {
 	msg, err := parseRPCMessage(line, c.allowOmitted)
 	if err != nil {
-		if errors.Is(err, errInvalidJSONRPCVersion) && msg != nil && hasRPCID(msg.ID) && msg.Method != "" {
-			if _, idErr := canonicalRPCID(msg.ID); idErr == nil {
-				c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version")
+		if errors.Is(err, errInvalidJSONRPCVersion) && msg != nil && hasRPCID(msg.ID) {
+			if msg.Method != "" {
+				if _, idErr := canonicalRPCID(msg.ID); idErr == nil {
+					c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version")
+				}
+			} else {
+				c.failCorrelatedPending(msg.ID, err)
 			}
+		} else if errors.Is(err, errMalformedRPCResponse) && msg != nil && hasRPCID(msg.ID) && msg.Method == "" {
+			c.failCorrelatedPending(msg.ID, err)
 		}
 		return
 	}
@@ -794,6 +836,9 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	seenKeys := make(map[string]struct{}, 6)
 	hasJSONRPC := false
 	hasIDField := false
+	hasResultField := false
+	hasErrorField := false
+	var errorObjErr error
 	envelopeKeys := []string{"jsonrpc", "id", "method", "params", "result", "error"}
 
 	for dec.More() {
@@ -838,13 +883,16 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 		case "params":
 			msg.Params = append(json.RawMessage(nil), val...)
 		case "result":
+			hasResultField = true
 			msg.Result = append(json.RawMessage(nil), val...)
 		case "error":
+			hasErrorField = true
 			rpcErr, err := parseRPCErrorObject(val)
 			if err != nil {
-				return nil, err
+				errorObjErr = err
+			} else {
+				msg.Error = rpcErr
 			}
-			msg.Error = rpcErr
 		}
 	}
 
@@ -863,6 +911,15 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 		if _, err := canonicalRPCID(msg.ID); err != nil {
 			return nil, err
 		}
+	}
+	if errorObjErr != nil {
+		if hasIDField && msg.Method == "" {
+			return &msg, fmt.Errorf("%w: %v", errMalformedRPCResponse, errorObjErr)
+		}
+		return nil, errorObjErr
+	}
+	if hasIDField && msg.Method == "" && hasResultField && hasErrorField {
+		return &msg, fmt.Errorf("%w: response has both result and error", errMalformedRPCResponse)
 	}
 	if !hasJSONRPC {
 		if !allowOmitted {
@@ -1067,12 +1124,13 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 
 // redactedTailBuffer captures at most maxBytes of recent stderr output while
 // scrubbing secrets cleanly across chunk boundaries without eagerly breaking
-// longer overlapping secrets.
+// longer overlapping secrets or leaking undecided prefixes into live snapshots.
 type redactedTailBuffer struct {
 	mu       sync.Mutex
 	maxBytes int
 	stream   *streamRedactor
 	buf      []byte
+	closed   bool
 }
 
 func newRedactedTailBuffer(maxBytes int, redactor secretRedactor) *redactedTailBuffer {
@@ -1085,6 +1143,19 @@ func newRedactedTailBuffer(maxBytes int, redactor secretRedactor) *redactedTailB
 	}
 }
 
+// trimTailUTF8 truncates buf to at most maxBytes from the end while advancing
+// past any leading UTF-8 continuation bytes so the retained slice is valid UTF-8.
+func trimTailUTF8(buf []byte, maxBytes int) []byte {
+	if len(buf) <= maxBytes {
+		return buf
+	}
+	start := len(buf) - maxBytes
+	for start < len(buf) && (buf[start]&0xC0) == 0x80 {
+		start++
+	}
+	return append([]byte(nil), buf[start:]...)
+}
+
 func (b *redactedTailBuffer) Write(p []byte) (int, error) {
 	origLen := len(p)
 	if origLen == 0 {
@@ -1093,60 +1164,192 @@ func (b *redactedTailBuffer) Write(p []byte) (int, error) {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return origLen, nil
+	}
 
 	if emit := b.stream.Delta("stderr", string(p)); emit != "" {
 		b.buf = append(b.buf, emit...)
-		if len(b.buf) > b.maxBytes {
-			b.buf = append([]byte(nil), b.buf[len(b.buf)-b.maxBytes:]...)
-		}
+		b.buf = trimTailUTF8(b.buf, b.maxBytes)
 	}
 	return origLen, nil
 }
 
+// Close finalizes the stream redactor, flushing any held non-secret tail bytes
+// into the committed buffer once stderr reaches EOF.
+func (b *redactedTailBuffer) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	if tail := b.stream.Flush("stderr"); tail != "" {
+		b.buf = append(b.buf, tail...)
+		b.buf = trimTailUTF8(b.buf, b.maxBytes)
+	}
+}
+
+// String returns only committed output while the stream is still open (never
+// flushing undecided secret prefixes or incomplete UTF-8 runes into live
+// snapshots) and includes the flushed final tail after Close.
 func (b *redactedTailBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	tail := b.stream.Peek("stderr")
-	if tail == "" {
-		return string(b.buf)
-	}
-	combined := make([]byte, 0, len(b.buf)+len(tail))
-	combined = append(combined, b.buf...)
-	combined = append(combined, tail...)
-	if len(combined) > b.maxBytes {
-		combined = combined[len(combined)-b.maxBytes:]
-	}
-	return string(combined)
+	return string(b.buf)
 }
 
-// buildChildEnv returns an environment slice copied from baseEnv with any
-// pre-existing CONTROLHUB_MCP_* variables stripped. When includeMCPEnv is true
-// and mcpCfg.Configured(), the MCP variables (including the action-scoped tool
-// allowlist) are appended strictly via cmd.Env, never argv.
-func buildChildEnv(baseEnv []string, mcpCfg MCPConfig, includeMCPEnv bool, extraEnv []string) []string {
-	mcpVars := []string{
-		"CONTROLHUB_MCP_URL",
-		"CONTROLHUB_PERSONAL_TOKEN",
-		"CONTROLHUB_MCP_ALLOWED_TOOLS",
-		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK",
+var allowedChildEnvExact = map[string]struct{}{
+	// Core POSIX / OS runtime & locale
+	"PATH":      {},
+	"HOME":      {},
+	"USER":      {},
+	"LOGNAME":   {},
+	"SHELL":     {},
+	"TERM":      {},
+	"COLORTERM": {},
+	"NO_COLOR":  {},
+	"TMPDIR":    {},
+	"TMP":       {},
+	"TEMP":      {},
+	"TZ":        {},
+	"LANG":      {},
+	"LANGUAGE":  {},
+	"PWD":       {},
+	"SHLVL":     {},
+	// Windows runtime essentials
+	"SYSTEMROOT":             {},
+	"WINDIR":                 {},
+	"COMSPEC":                {},
+	"PATHEXT":                {},
+	"USERPROFILE":            {},
+	"HOMEDRIVE":              {},
+	"HOMEPATH":               {},
+	"APPDATA":                {},
+	"LOCALAPPDATA":           {},
+	"PROGRAMDATA":            {},
+	"PROGRAMFILES":           {},
+	"PROGRAMFILES(X86)":      {},
+	"COMMONPROGRAMFILES":     {},
+	"NUMBER_OF_PROCESSORS":   {},
+	"PROCESSOR_ARCHITECTURE": {},
+	"OS":                     {},
+	"COMPUTERNAME":           {},
+	"USERNAME":               {},
+	// Network proxy & TLS CA bundles
+	"HTTP_PROXY":          {},
+	"HTTPS_PROXY":         {},
+	"NO_PROXY":            {},
+	"ALL_PROXY":           {},
+	"SSL_CERT_FILE":       {},
+	"SSL_CERT_DIR":        {},
+	"NODE_EXTRA_CA_CERTS": {},
+	"NODE_USE_SYSTEM_CA":  {},
+	"CURL_CA_BUNDLE":      {},
+	"REQUESTS_CA_BUNDLE":  {},
+	// Explicit BYOA LLM / model provider exact variables
+	"GOOGLE_API_KEY":               {},
+	"GOOGLE_GENERATIVE_AI_API_KEY": {},
+	"COHERE_API_KEY":               {},
+	"VOYAGE_API_KEY":               {},
+	"CEREBRAS_API_KEY":             {},
+	"PERPLEXITY_API_KEY":           {},
+	"HUGGINGFACE_API_KEY":          {},
+	"HF_TOKEN":                     {},
+	"VERTEX_PROJECT":               {},
+	"VERTEX_LOCATION":              {},
+}
+
+var allowedChildEnvPrefixes = []string{
+	"LC_",
+	"XDG_",
+	"OPENAI_",
+	"CODEX_",
+	"ANTHROPIC_",
+	"CLAUDE_",
+	"GEMINI_",
+	"OPENCODE_",
+	"OPENROUTER_",
+	"AZURE_OPENAI_",
+	"DEEPSEEK_",
+	"GROQ_",
+	"MISTRAL_",
+	"XAI_",
+	"OLLAMA_",
+	"TOGETHER_",
+	"FIREWORKS_",
+}
+
+var deniedChildEnvPrefixes = []string{
+	"CONTROLHUB_",
+	"DATABASE_",
+	"DB_",
+	"PG",
+	"MYSQL_",
+	"REDIS_",
+	"MONGO",
+	"CLICKHOUSE_",
+	"CREDENTIAL_",
+	"JWT_",
+	"SESSION_",
+	"AWS_",
+	"SSH_",
+	"GH_",
+	"GITHUB_",
+}
+
+func isAllowedChildEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
 	}
-	out := make([]string, 0, len(baseEnv)+len(extraEnv)+4)
+	for _, prefix := range deniedChildEnvPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return false
+		}
+	}
+	if _, ok := allowedChildEnvExact[upper]; ok {
+		return true
+	}
+	for _, prefix := range allowedChildEnvPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isControlHubMCPEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	switch upper {
+	case "CONTROLHUB_MCP_URL", "CONTROLHUB_PERSONAL_TOKEN", "CONTROLHUB_MCP_ALLOWED_TOOLS", "CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildChildEnv constructs a strict allowlisted environment slice from baseEnv
+// so backend database DSNs, JWT/session secrets, cloud credentials, and
+// unrelated host environment variables are never inherited by agent or probe
+// subprocesses. When includeMCPEnv is true and mcpCfg.Configured(), the exact
+// scoped ControlHub MCP variables are injected exclusively via cmd.Env.
+func buildChildEnv(baseEnv []string, mcpCfg MCPConfig, includeMCPEnv bool, extraEnv []string) []string {
+	out := make([]string, 0, len(extraEnv)+32)
 	for _, entry := range baseEnv {
 		envName, _, hasEq := strings.Cut(entry, "=")
-		drop := false
-		if hasEq {
-			for _, name := range mcpVars {
-				if strings.EqualFold(envName, name) {
-					drop = true
-					break
-				}
-			}
+		if !hasEq || !isAllowedChildEnvKey(envName) {
+			continue
 		}
-		if !drop {
-			out = append(out, entry)
-		}
+		out = append(out, entry)
 	}
-	out = append(out, extraEnv...)
+	for _, entry := range extraEnv {
+		envName, _, hasEq := strings.Cut(entry, "=")
+		if hasEq && isControlHubMCPEnvKey(envName) {
+			continue
+		}
+		out = append(out, entry)
+	}
 	if includeMCPEnv && mcpCfg.Configured() {
 		out = append(out,
 			"CONTROLHUB_MCP_URL="+mcpCfg.URL,

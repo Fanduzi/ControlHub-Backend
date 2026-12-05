@@ -785,19 +785,17 @@ func TestCodexRound4StartStateOverflowRejectionAndSingleInterrupt(t *testing.T) 
 	})
 
 	// 3. Synchronous unusable turn/start reply (empty turn.id) AND malformed
-	//    JSON-RPC error object ("error": {}) both retire the session fail-closed.
+	//    JSON-RPC error object ("error": {}) both fail IMMEDIATELY (without
+	//    waiting for caller timeout) and retire the session fail-closed.
 	t.Run("sync_unusable_and_malformed_error_retire_session", func(t *testing.T) {
-		origReconcileTimeout := codexReconcileStartTimeout
-		codexReconcileStartTimeout = 150 * time.Millisecond
-		defer func() { codexReconcileStartTimeout = origReconcileTimeout }()
-
 		for _, tc := range []struct {
-			name    string
-			prompt  string
-			timeout time.Duration
+			name   string
+			prompt string
 		}{
-			{name: "sync_empty_turn_id", prompt: "sync-unusable-reply", timeout: 2 * time.Second},
-			{name: "malformed_empty_error_obj", prompt: "malformed-error-reply", timeout: 120 * time.Millisecond},
+			{name: "sync_empty_turn_id", prompt: "sync-unusable-reply"},
+			{name: "malformed_empty_error_obj", prompt: "malformed-error-reply"},
+			{name: "case_variant_turn_id", prompt: "case-variant-turn-id"},
+			{name: "duplicate_turn_id", prompt: "duplicate-turn-id"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rt := NewCodexRuntime(CodexRuntimeConfig{
@@ -820,10 +818,16 @@ func TestCodexRound4StartStateOverflowRejectionAndSingleInterrupt(t *testing.T) 
 				if err != nil {
 					t.Fatalf("CreateSession: %v", err)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+				// Use a LONG 5s caller timeout to prove malformed replies correlate and
+				// fail immediately rather than waiting for caller timeout!
+				startedAt := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if _, err := mgr.StartTurn(ctx, "auth_r4_amb", sess.SessionID, TurnStartRequest{Prompt: tc.prompt}); err == nil {
 					t.Fatalf("%s: expected StartTurn error", tc.name)
+				}
+				if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
+					t.Fatalf("%s: expected prompt failure on malformed reply, took %v", tc.name, elapsed)
 				}
 				if _, err := mgr.StartTurn(context.Background(), "auth_r4_amb", sess.SessionID, TurnStartRequest{Prompt: "after-retire"}); !errors.Is(err, ErrSessionNotFound) {
 					t.Fatalf("%s: expected retired session to return ErrSessionNotFound, got %v", tc.name, err)
@@ -961,6 +965,248 @@ func TestCodexRound4StartStateOverflowRejectionAndSingleInterrupt(t *testing.T) 
 			time.Sleep(15 * time.Millisecond)
 		}
 		t.Fatal("expected session to be retired fail-closed after pre-ack overflow")
+	})
+}
+
+func TestCodexRound5EnvAllowlistTimeoutMalformedTerminalAndInterruptRetention(t *testing.T) {
+	// 1. Strict child env allowlist excludes host/backend secrets both with MCP
+	//    enabled and MCP disabled.
+	t.Run("child_env_excludes_host_secrets", func(t *testing.T) {
+		t.Setenv("DATABASE_DSN", "postgres://root:secret@db.internal:5432/prod")
+		t.Setenv("PGPASSWORD", "pg_super_secret")
+		t.Setenv("CONTROLHUB_JWT_SECRET", "jwt_super_secret")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_super_secret")
+
+		wsDir := canonicalTempDir(t)
+		mcpCfg := pinnedTestMCPConfig(t, "https://controlhub.internal", "chmp_codex_env_allowlist_test")
+		mcpCfg.AllowedTools = MCPToolsForAction(ActionQueryAssist)
+
+		for _, tc := range []struct {
+			name     string
+			mcpCfg   MCPConfig
+			extraEnv []string
+		}{
+			{
+				name:     "mcp_disabled",
+				mcpCfg:   MCPConfig{},
+				extraEnv: []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=0"},
+			},
+			{
+				name:   "mcp_enabled",
+				mcpCfg: mcpCfg,
+				extraEnv: []string{
+					"GO_WANT_CODEX_HELPER=1",
+					"CODEX_EXPECT_MCP=1",
+					"CODEX_EXPECT_TOKEN=chmp_codex_env_allowlist_test",
+					"CODEX_EXPECT_ALLOWED_TOOLS=" + strings.Join(mcpCfg.AllowedTools, ","),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rt := NewCodexRuntime(CodexRuntimeConfig{
+					Binary:    os.Args[0],
+					ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+					ExtraEnv:  tc.extraEnv,
+				})
+				h, err := rt.StartSession(context.Background(), SessionStartRequest{
+					SessionID:             "sess_codex_env_" + tc.name,
+					WorkspaceDir:          wsDir,
+					Action:                ActionQueryAssist,
+					Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+					DeveloperInstructions: "Read-only instructions",
+					MCPConfig:             tc.mcpCfg,
+				}, CallbackFuncs{})
+				if err != nil {
+					t.Fatalf("StartSession (%s) failed (host secrets may have leaked): %v", tc.name, err)
+				}
+				_ = h.Close(context.Background())
+			})
+		}
+	})
+
+	// 2. Bounded Codex turn/start RPC timeout prevents a silent runtime from
+	//    hanging a connected caller indefinitely and retires the session.
+	t.Run("bounded_turn_start_timeout_retires_session", func(t *testing.T) {
+		origTimeout := codexTurnStartTimeout
+		codexTurnStartTimeout = 120 * time.Millisecond
+		defer func() { codexTurnStartTimeout = origTimeout }()
+
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r5_to",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		startedAt := time.Now()
+		if _, err := mgr.StartTurn(context.Background(), "auth_r5_to", sess.SessionID, TurnStartRequest{Prompt: "silent-turn-start"}); err == nil {
+			t.Fatal("expected StartTurn timeout error on silent runtime")
+		}
+		if elapsed := time.Since(startedAt); elapsed > 2*time.Second {
+			t.Fatalf("StartTurn hung past bounded codexTurnStartTimeout: %v", elapsed)
+		}
+		if _, err := mgr.StartTurn(context.Background(), "auth_r5_to", sess.SessionID, TurnStartRequest{Prompt: "after-timeout"}); !errors.Is(err, ErrSessionNotFound) {
+			t.Fatalf("expected timed-out session retired fail-closed, got %v", err)
+		}
+	})
+
+	// 3. Validating terminal notifications in pre-ack/post-bind FIFO queue:
+	//    (a) malformed "error" frame does NOT discard a subsequent valid turn/completed;
+	//    (b) malformed "turn/completed" fails closed (emits turn.failed and retires session).
+	t.Run("malformed_error_keeps_queue_and_malformed_completed_fails_closed", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		// (a) Malformed "error" followed by valid turn/completed completes cleanly.
+		sessA, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r5_term",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, subA, _, hubA, err := mgr.SubscribeEvents("auth_r5_term", sessA.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hubA.Unsubscribe(subA)
+		if _, err := mgr.StartTurn(context.Background(), "auth_r5_term", sessA.SessionID, TurnStartRequest{Prompt: "pre-ack-malformed-error-then-complete"}); err != nil {
+			t.Fatalf("StartTurn(pre-ack-malformed-error-then-complete): %v", err)
+		}
+		deadlineA := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-subA.ch:
+				if ev.Type == EventTurnCompleted {
+					goto checkMalformedCompleted
+				}
+			case <-deadlineA:
+				t.Fatal("timed out waiting for valid turn.completed after malformed error notification")
+			}
+		}
+
+	checkMalformedCompleted:
+		// (b) Malformed turn/completed emits turn.failed(invalid_turn_completed) and retires session.
+		sessB, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r5_term",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, subB, _, hubB, err := mgr.SubscribeEvents("auth_r5_term", sessB.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hubB.Unsubscribe(subB)
+		if _, err := mgr.StartTurn(context.Background(), "auth_r5_term", sessB.SessionID, TurnStartRequest{Prompt: "pre-ack-malformed-completed"}); err != nil {
+			t.Fatalf("StartTurn(pre-ack-malformed-completed): %v", err)
+		}
+		sawInvalidCompleted := false
+		deadlineB := time.After(3 * time.Second)
+		for !sawInvalidCompleted {
+			select {
+			case ev := <-subB.ch:
+				if ev.Type == EventTurnFailed && strings.Contains(string(ev.Payload), "invalid_turn_completed") {
+					sawInvalidCompleted = true
+				}
+			case <-deadlineB:
+				t.Fatal("timed out waiting for invalid_turn_completed turn.failed")
+			}
+		}
+		retireDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(retireDeadline) {
+			if _, err := mgr.StartTurn(context.Background(), "auth_r5_term", sessB.SessionID, TurnStartRequest{Prompt: "after-malformed"}); errors.Is(err, ErrSessionNotFound) {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("expected session retired fail-closed after malformed turn/completed")
+	})
+
+	// 4. Retaining interruptOnce ownership after timeout: a timed-out
+	//    turn/interrupt MUST NOT allow a second turn/interrupt for the same turn ID.
+	t.Run("interrupt_timeout_retains_ownership_no_second_rpc", func(t *testing.T) {
+		wsDir := canonicalTempDir(t)
+		interruptLogPath := filepath.Join(t.TempDir(), "interrupt_timeout.log")
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv: []string{
+				"GO_WANT_CODEX_HELPER=1",
+				"CODEX_INTERRUPT_LOG=" + interruptLogPath,
+				"CODEX_SLOW_INTERRUPT_MS=250",
+			},
+		})
+		h, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:             "sess_r5_int_retain",
+			WorkspaceDir:          wsDir,
+			Action:                ActionQueryAssist,
+			Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			DeveloperInstructions: "Read-only instructions",
+		}, CallbackFuncs{})
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		defer h.Close(context.Background())
+
+		rtTurnID, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_int_retain", Prompt: "slow-turn-start"})
+		if err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+
+		// First CancelTurn times out at 50ms while helper takes 250ms to reply.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		err1 := h.CancelTurn(shortCtx, rtTurnID)
+		shortCancel()
+		if !errors.Is(err1, errTurnInterruptAmbiguous) {
+			t.Fatalf("first CancelTurn err = %v, want errTurnInterruptAmbiguous", err1)
+		}
+
+		// Second CancelTurn with fresh 2s context MUST join the retained ambiguous
+		// outcome and MUST NOT dispatch a second turn/interrupt RPC!
+		freshCtx, freshCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err2 := h.CancelTurn(freshCtx, rtTurnID)
+		freshCancel()
+		if !errors.Is(err2, errTurnInterruptAmbiguous) {
+			t.Fatalf("second CancelTurn err = %v, want errTurnInterruptAmbiguous", err2)
+		}
+
+		// Wait for helper's first delayed interrupt handler to finish and check log count.
+		time.Sleep(320 * time.Millisecond)
+		rawLog, err := os.ReadFile(interruptLogPath)
+		if err != nil {
+			t.Fatalf("read interrupt log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+		if len(lines) != 1 || lines[0] != rtTurnID {
+			t.Fatalf("expected exactly 1 turn/interrupt after timeout, got %d (%q)", len(lines), string(rawLog))
+		}
 	})
 }
 
@@ -1187,6 +1433,12 @@ func runCodexHelperMain() int {
 			return 15
 		}
 	}
+	for _, forbidden := range []string{"DATABASE_DSN", "PGPASSWORD", "CONTROLHUB_JWT_SECRET", "AWS_SECRET_ACCESS_KEY"} {
+		if os.Getenv(forbidden) != "" {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: host secret %s leaked into codex child env\n", forbidden)
+			return 18
+		}
+	}
 
 	var writeMu sync.Mutex
 	sendRaw := func(v any) {
@@ -1336,6 +1588,12 @@ func runCodexHelperMain() int {
 					_ = f.Close()
 				}
 			}
+			if slowMS := os.Getenv("CODEX_SLOW_INTERRUPT_MS"); slowMS != "" {
+				var ms int
+				if _, _ = fmt.Sscanf(slowMS, "%d", &ms); ms > 0 {
+					time.Sleep(time.Duration(ms) * time.Millisecond)
+				}
+			}
 			sendRaw(map[string]any{
 				"id":     msg.ID,
 				"result": map[string]any{},
@@ -1385,6 +1643,50 @@ func runCodexHelperMain() int {
 				sendRaw(map[string]any{
 					"id":    msg.ID,
 					"error": map[string]any{},
+				})
+				continue
+			}
+
+			if strings.Contains(promptText, "case-variant-turn-id") {
+				writeMu.Lock()
+				_, _ = fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"Turn":{"id":"%s"}}}`+"\n", string(msg.ID), turnID)
+				writeMu.Unlock()
+				continue
+			}
+
+			if strings.Contains(promptText, "duplicate-turn-id") {
+				writeMu.Lock()
+				_, _ = fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"turn":{"id":"%s","id":"dup"}}}`+"\n", string(msg.ID), turnID)
+				writeMu.Unlock()
+				continue
+			}
+
+			if strings.Contains(promptText, "silent-turn-start") {
+				// Deliberately never reply to turn/start so codexTurnStartTimeout fires.
+				continue
+			}
+
+			if strings.Contains(promptText, "pre-ack-malformed-error-then-complete") {
+				// Send a malformed "error" notification followed by a valid turn/completed BEFORE replying!
+				sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID}}})
+				sendRaw(map[string]any{"method": "error", "params": map[string]any{"threadId": threadID, "turnId": turnID, "willRetry": "not-a-bool"}})
+				sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID, "status": "completed"}}})
+				time.Sleep(25 * time.Millisecond)
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				continue
+			}
+
+			if strings.Contains(promptText, "pre-ack-malformed-completed") {
+				// Send a malformed turn/completed (non-string status) BEFORE replying!
+				sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID}}})
+				sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID, "status": 123}}})
+				time.Sleep(25 * time.Millisecond)
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
 				})
 				continue
 			}

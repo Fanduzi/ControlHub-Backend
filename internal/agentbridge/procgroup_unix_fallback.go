@@ -1,6 +1,8 @@
-//go:build unix && !linux && !darwin && !freebsd && !openbsd && !netbsd
+//go:build unix && !linux && !darwin && !dragonfly && !freebsd && !openbsd && !netbsd
 
 package agentbridge
+
+const leaderExitWatcherAvailable = false
 
 // startLeaderExitWatcher reports unsupported on Unix variants without kqueue
 // or Linux waitid so callers never block waiting on an unavailable watcher.

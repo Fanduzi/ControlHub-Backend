@@ -256,16 +256,6 @@ func (r *streamRedactor) Delta(key, chunk string) string {
 	return emit
 }
 
-// Peek returns the scrubbed view of any currently held-back tail for key
-// without mutating stream state.
-func (r *streamRedactor) Peek(key string) string {
-	buf := r.streams[key]
-	if buf == "" {
-		return ""
-	}
-	return r.redactor.scrubString(buf)
-}
-
 // Flush releases any withheld tail for key (call on turn/item completion).
 func (r *streamRedactor) Flush(key string) string {
 	buf := r.streams[key]
