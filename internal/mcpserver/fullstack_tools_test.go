@@ -3,10 +3,12 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
 )
 
 func connectInMemory(t *testing.T, server *mcp.Server) *mcp.ClientSession {
@@ -32,7 +35,7 @@ func connectInMemory(t *testing.T, server *mcp.Server) *mcp.ClientSession {
 	return cs
 }
 
-func callToolText(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) (string, bool) {
+func callToolText(t *testing.T, cs *mcp.ClientSession, name string, args any) (string, bool) {
 	t.Helper()
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
@@ -139,8 +142,9 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 
 func TestListResourcesTool(t *testing.T) {
 	const token = "chmp_list_resources_fixture"
-	var mode string
-	var lastQuery string
+	var mu sync.Mutex
+	mode := "ok"
+	lastQuery := ""
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+token {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -151,8 +155,11 @@ func TestListResourcesTool(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		mu.Lock()
 		lastQuery = r.URL.RawQuery
-		switch mode {
+		curMode := mode
+		mu.Unlock()
+		switch curMode {
 		case "ok":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []model.Resource{{
@@ -181,13 +188,24 @@ func TestListResourcesTool(t *testing.T) {
 	}))
 	defer fixture.Close()
 
+	setMode := func(m string) {
+		mu.Lock()
+		mode = m
+		mu.Unlock()
+	}
+	getLastQuery := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastQuery
+	}
+
 	up, err := NewUpstream(fixture.URL, token, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cs := connectInMemory(t, NewFullServer(up))
 
-	mode = "ok"
+	setMode("ok")
 	text, isErr := callToolText(t, cs, "list_resources", map[string]any{
 		"search":        "order",
 		"environmentId": 2,
@@ -198,8 +216,8 @@ func TestListResourcesTool(t *testing.T) {
 	if isErr {
 		t.Fatalf("list_resources failed: %s", text)
 	}
-	if lastQuery != "environmentId=2&page=1&pageSize=10&q=order&resourceType=service" {
-		t.Fatalf("unexpected query string: %q", lastQuery)
+	if q := getLastQuery(); q != "environmentId=2&page=1&pageSize=10&q=order&resourceType=service" {
+		t.Fatalf("unexpected query string: %q", q)
 	}
 	var out resourceListOutput
 	if err := json.Unmarshal([]byte(text), &out); err != nil || len(out.Items) != 1 || out.Items[0].ID != 11 || out.Items[0].Labels == nil {
@@ -220,12 +238,12 @@ func TestListResourcesTool(t *testing.T) {
 		}
 	}
 
-	mode = "scope_denied"
+	setMode("scope_denied")
 	if msg, isErr := callToolText(t, cs, "list_resources", map[string]any{}); !isErr || !strings.Contains(msg, "machine_scope_denied") || !strings.Contains(msg, "inventory:read") {
 		t.Fatalf("403 scope error = %q (isErr=%t), want machine_scope_denied naming inventory:read", msg, isErr)
 	}
 
-	mode = "rate_limited"
+	setMode("rate_limited")
 	if msg, isErr := callToolText(t, cs, "list_resources", map[string]any{}); !isErr || !strings.Contains(msg, "query_rate_limited") {
 		t.Fatalf("429 error = %q (isErr=%t), want query_rate_limited", msg, isErr)
 	}
@@ -239,7 +257,7 @@ func TestListResourcesTool(t *testing.T) {
 		{"oversized", "oversized"},
 		{"token_leak", "unsafe upstream response"},
 	} {
-		mode = tc.m
+		setMode(tc.m)
 		msg, isErr := callToolText(t, cs, "list_resources", map[string]any{})
 		if !isErr || !strings.Contains(msg, tc.want) || strings.Contains(msg, token) {
 			t.Fatalf("mode %s got %q (isErr=%t), want %q", tc.m, msg, isErr, tc.want)
@@ -249,13 +267,18 @@ func TestListResourcesTool(t *testing.T) {
 
 func TestGetResourceProfileTool(t *testing.T) {
 	const token = "chmp_profile_fixture"
+	var mu sync.Mutex
 	profileStatus := http.StatusOK
 	resourceStatus := http.StatusOK
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		pStatus := profileStatus
+		rStatus := resourceStatus
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/resources/15":
-			if resourceStatus != http.StatusOK {
-				w.WriteHeader(resourceStatus)
+			if rStatus != http.StatusOK {
+				w.WriteHeader(rStatus)
 				_, _ = w.Write([]byte(`{"error":"resource_not_found"}`))
 				return
 			}
@@ -268,12 +291,12 @@ func TestGetResourceProfileTool(t *testing.T) {
 				},
 			})
 		case "/resources/15/profile":
-			if profileStatus == http.StatusNotFound {
+			if pStatus == http.StatusNotFound {
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte(`{"error":"resource_not_found"}`))
 				return
 			}
-			if profileStatus == http.StatusForbidden {
+			if pStatus == http.StatusForbidden {
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"error":"machine_scope_denied"}`))
 				return
@@ -304,7 +327,9 @@ func TestGetResourceProfileTool(t *testing.T) {
 	}
 
 	// Graceful 404 on profile endpoint returns empty profile object.
+	mu.Lock()
 	profileStatus = http.StatusNotFound
+	mu.Unlock()
 	text, isErr = callToolText(t, cs, "get_resource_profile", map[string]any{"resourceId": 15})
 	if isErr {
 		t.Fatalf("404 profile should degrade gracefully, got: %s", text)
@@ -315,13 +340,17 @@ func TestGetResourceProfileTool(t *testing.T) {
 	}
 
 	// 403 on profile still fails closed and names inventory:read.
+	mu.Lock()
 	profileStatus = http.StatusForbidden
+	mu.Unlock()
 	if msg, isErr := callToolText(t, cs, "get_resource_profile", map[string]any{"resourceId": 15}); !isErr || !strings.Contains(msg, "machine_scope_denied") || !strings.Contains(msg, "inventory:read") {
 		t.Fatalf("profile 403 = %q (isErr=%t)", msg, isErr)
 	}
 
 	// 404 on resource itself fails.
+	mu.Lock()
 	resourceStatus = http.StatusNotFound
+	mu.Unlock()
 	if msg, isErr := callToolText(t, cs, "get_resource_profile", map[string]any{"resourceId": 15}); !isErr || !strings.Contains(msg, "resource_not_found") {
 		t.Fatalf("resource 404 = %q (isErr=%t)", msg, isErr)
 	}
@@ -334,11 +363,15 @@ func TestGetResourceProfileTool(t *testing.T) {
 
 func TestTraverseTopologyTool(t *testing.T) {
 	const token = "chmp_topology_fixture"
-	var lastPath string
+	var mu sync.Mutex
+	lastPath := ""
 	deny := false
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		lastPath = r.URL.RequestURI()
-		if deny {
+		isDenied := deny
+		mu.Unlock()
+		if isDenied {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":"machine_scope_denied"}`))
 			return
@@ -365,6 +398,12 @@ func TestTraverseTopologyTool(t *testing.T) {
 	}))
 	defer fixture.Close()
 
+	getLastPath := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastPath
+	}
+
 	up, err := NewUpstream(fixture.URL, token, true)
 	if err != nil {
 		t.Fatal(err)
@@ -380,8 +419,8 @@ func TestTraverseTopologyTool(t *testing.T) {
 	if isErr {
 		t.Fatalf("resource topology failed: %s", text)
 	}
-	if lastPath != "/resources/5/topology?depth=3&direction=downstream&relationType=depends_on" {
-		t.Fatalf("unexpected path: %q", lastPath)
+	if got := getLastPath(); got != "/resources/5/topology?depth=3&direction=downstream&relationType=depends_on" {
+		t.Fatalf("unexpected path: %q", got)
 	}
 	var out topologyOutput
 	if err := json.Unmarshal([]byte(text), &out); err != nil || !out.Truncated || len(out.Nodes) != 1 || len(out.Edges) != 1 || len(out.Problems) != 1 || out.ReviewPath != "/topology?resourceId=5" {
@@ -389,8 +428,8 @@ func TestTraverseTopologyTool(t *testing.T) {
 	}
 
 	text, isErr = callToolText(t, cs, "traverse_topology", map[string]any{"environmentId": 2, "depth": 2})
-	if isErr || lastPath != "/environments/2/topology?depth=2" {
-		t.Fatalf("env topology failed: path=%q err=%t text=%s", lastPath, isErr, text)
+	if isErr || getLastPath() != "/environments/2/topology?depth=2" {
+		t.Fatalf("env topology failed: path=%q err=%t text=%s", getLastPath(), isErr, text)
 	}
 	if err := json.Unmarshal([]byte(text), &out); err != nil || out.ReviewPath != "/topology?environmentId=2" {
 		t.Fatalf("unexpected env topology output: %s err=%v", text, err)
@@ -411,7 +450,9 @@ func TestTraverseTopologyTool(t *testing.T) {
 		}
 	}
 
+	mu.Lock()
 	deny = true
+	mu.Unlock()
 	if msg, isErr := callToolText(t, cs, "traverse_topology", map[string]any{"resourceId": 5}); !isErr || !strings.Contains(msg, "machine_scope_denied") || !strings.Contains(msg, "relations:read") {
 		t.Fatalf("403 topology = %q (isErr=%t)", msg, isErr)
 	}
@@ -420,23 +461,38 @@ func TestTraverseTopologyTool(t *testing.T) {
 func TestExplainQueryTool(t *testing.T) {
 	const token = "chmp_explain_fixture"
 	var calls atomic.Int32
+	var mu sync.Mutex
 	status := http.StatusOK
 	errCode := ""
 	var lastReq model.ExplainRequest
+	var lastRawBody string
+
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.Method != http.MethodPost || r.URL.Path != "/query-targets/9/explain" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if err := json.NewDecoder(r.Body).Decode(&lastReq); err != nil {
+		var req model.ExplainRequest
+		var raw json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if status != http.StatusOK {
-			w.WriteHeader(status)
-			if errCode != "" {
-				_, _ = w.Write([]byte(`{"error":"` + errCode + `"}`))
+		if err := json.Unmarshal(raw, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		lastReq = req
+		lastRawBody = string(raw)
+		curStatus := status
+		curCode := errCode
+		mu.Unlock()
+		if curStatus != http.StatusOK {
+			w.WriteHeader(curStatus)
+			if curCode != "" {
+				_, _ = w.Write([]byte(`{"error":"` + curCode + `"}`))
 			}
 			return
 		}
@@ -454,37 +510,52 @@ func TestExplainQueryTool(t *testing.T) {
 	}))
 	defer fixture.Close()
 
+	getLast := func() (model.ExplainRequest, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastReq, lastRawBody
+	}
+
 	up, err := NewUpstream(fixture.URL, token, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cs := connectInMemory(t, NewFullServer(up))
 
+	// PostgreSQL explain forwards both database and schema verbatim.
 	text, isErr := callToolText(t, cs, "explain_query", map[string]any{
 		"targetId":  9,
 		"statement": "SELECT id FROM orders",
 		"database":  "orders",
+		"schema":    "billing",
 	})
 	if isErr {
-		t.Fatalf("explain_query failed: %s", text)
+		t.Fatalf("explain_query(pg) failed: %s", text)
 	}
-	if lastReq.Statement != "SELECT id FROM orders" || lastReq.Database != "orders" {
-		t.Fatalf("unexpected explain request: %+v", lastReq)
+	gotReq, gotRaw := getLast()
+	if gotReq.Statement != "SELECT id FROM orders" || gotReq.Database != "orders" || gotReq.Schema != "billing" || gotReq.Pagination != nil {
+		t.Fatalf("unexpected PG explain request: %+v raw=%s", gotReq, gotRaw)
 	}
 	var out explainQueryOutput
 	if err := json.Unmarshal([]byte(text), &out); err != nil || out.TargetResourceID != 9 || len(out.Nodes) != 1 || len(out.Risks) != 1 || out.ReviewPath != "/query?targetId=9" {
 		t.Fatalf("unexpected explain output: %s err=%v", text, err)
 	}
 
-	// ClickHouse explain inputs pass validation.
+	// ClickHouse explain forwards generation, maxRows, and pagination{page, pageSize}.
 	text, isErr = callToolText(t, cs, "explain_query", map[string]any{
 		"targetId":             9,
 		"statement":            "SELECT status FROM events",
 		"clickHouseGeneration": fixtureGeneration,
 		"maxRows":              100,
+		"page":                 2,
+		"pageSize":             25,
 	})
-	if isErr || lastReq.ClickHouseGeneration != fixtureGeneration || lastReq.MaxRows != 100 {
-		t.Fatalf("clickhouse explain failed: text=%s req=%+v", text, lastReq)
+	if isErr {
+		t.Fatalf("explain_query(clickhouse) failed: %s", text)
+	}
+	gotReq, gotRaw = getLast()
+	if gotReq.ClickHouseGeneration != fixtureGeneration || gotReq.MaxRows != 100 || gotReq.Pagination == nil || gotReq.Pagination.Page != 2 || gotReq.Pagination.PageSize != 25 {
+		t.Fatalf("unexpected ClickHouse explain request: %+v raw=%s", gotReq, gotRaw)
 	}
 
 	// Local validation boundaries.
@@ -493,8 +564,11 @@ func TestExplainQueryTool(t *testing.T) {
 		{"targetId": 9, "statement": "   "},
 		{"targetId": 9, "statement": strings.Repeat("a", maxExplainStatementBytes+1)},
 		{"targetId": 9, "statement": "SELECT '" + token + "'"},
+		{"targetId": 9, "statement": "SELECT 1", "schema": "billing"},
 		{"targetId": 9, "statement": "SELECT 1", "clickHouseGeneration": "short"},
 		{"targetId": 9, "statement": "SELECT 1", "database": "orders", "clickHouseGeneration": fixtureGeneration},
+		{"targetId": 9, "statement": "SELECT 1", "database": "orders", "schema": "app", "page": 1, "pageSize": 10},
+		{"targetId": 9, "statement": "SELECT 1", "page": 1, "pageSize": 13},
 		{"targetId": 9, "statement": "SELECT 1", "maxRows": 501},
 	} {
 		if msg, isErr := callToolText(t, cs, "explain_query", bad); !isErr {
@@ -513,7 +587,9 @@ func TestExplainQueryTool(t *testing.T) {
 		{http.StatusBadGateway, "query_backend_error", "query_backend_error"},
 	} {
 		before := calls.Load()
+		mu.Lock()
 		status, errCode = tc.status, tc.code
+		mu.Unlock()
 		msg, isErr := callToolText(t, cs, "explain_query", map[string]any{"targetId": 9, "statement": "SELECT 1"})
 		if !isErr || !strings.Contains(msg, tc.want) || calls.Load()-before != 1 {
 			t.Fatalf("explain status=%d code=%s got %q (isErr=%t calls=%d)", tc.status, tc.code, msg, isErr, calls.Load()-before)
@@ -524,15 +600,20 @@ func TestExplainQueryTool(t *testing.T) {
 func TestInvestigationReadTools(t *testing.T) {
 	const token = "chmp_inv_read_fixture"
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
 	deny := false
 	rateLimited := false
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if deny {
+		mu.Lock()
+		isDenied := deny
+		isRateLimited := rateLimited
+		mu.Unlock()
+		if isDenied {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":"machine_scope_denied"}`))
 			return
 		}
-		if rateLimited {
+		if isRateLimited {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"error":"query_rate_limited"}`))
 			return
@@ -588,7 +669,6 @@ func TestInvestigationReadTools(t *testing.T) {
 	}
 	cs := connectInMemory(t, NewFullServer(up))
 
-	// get_service_investigation
 	text, isErr := callToolText(t, cs, "get_service_investigation", map[string]any{"serviceId": 5, "deployment": "deploy-1"})
 	if isErr {
 		t.Fatalf("get_service_investigation failed: %s", text)
@@ -598,7 +678,6 @@ func TestInvestigationReadTools(t *testing.T) {
 		t.Fatalf("unexpected service investigation: %s err=%v", text, err)
 	}
 
-	// get_deployment_investigation
 	text, isErr = callToolText(t, cs, "get_deployment_investigation", map[string]any{"resourceId": 3, "at": now.Format(time.RFC3339)})
 	if isErr {
 		t.Fatalf("get_deployment_investigation failed: %s", text)
@@ -611,7 +690,6 @@ func TestInvestigationReadTools(t *testing.T) {
 		t.Fatal("expected error for invalid at timestamp")
 	}
 
-	// list_investigations (default visible + explicit personal + invalid scope)
 	text, isErr = callToolText(t, cs, "list_investigations", map[string]any{})
 	if isErr || !strings.Contains(text, `"id":101`) {
 		t.Fatalf("list_investigations(visible) failed: %s", text)
@@ -624,7 +702,6 @@ func TestInvestigationReadTools(t *testing.T) {
 		t.Fatal("expected error for unsupported scope=shared")
 	}
 
-	// get_investigation preserves ownerOnlyRedacted and 404 isolation
 	text, isErr = callToolText(t, cs, "get_investigation", map[string]any{"runId": 101})
 	if isErr {
 		t.Fatalf("get_investigation(101) failed: %s", text)
@@ -637,8 +714,9 @@ func TestInvestigationReadTools(t *testing.T) {
 		t.Fatalf("foreign personal run 404 = %q (isErr=%t)", msg, isErr)
 	}
 
-	// Scope denial cleanly names investigations:read across all 4 read tools.
+	mu.Lock()
 	deny = true
+	mu.Unlock()
 	for _, tc := range []struct {
 		tool string
 		args map[string]any
@@ -654,8 +732,10 @@ func TestInvestigationReadTools(t *testing.T) {
 		}
 	}
 
+	mu.Lock()
 	deny = false
 	rateLimited = true
+	mu.Unlock()
 	if msg, isErr := callToolText(t, cs, "list_investigations", map[string]any{}); !isErr || !strings.Contains(msg, "query_rate_limited") {
 		t.Fatalf("429 = %q (isErr=%t)", msg, isErr)
 	}
@@ -665,6 +745,7 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 	const token = "chmp_draft_fixture"
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	var posts atomic.Int32
+	var mu sync.Mutex
 	var lastRawBody map[string]any
 	var lastReq model.SaveInvestigationRequest
 	mode := "ok"
@@ -676,25 +757,35 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 			return
 		}
 		var raw map[string]any
-		dec := json.NewDecoder(r.Body)
-		if err := dec.Decode(&raw); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		lastRawBody = raw
+		var parsed model.SaveInvestigationRequest
 		b, _ := json.Marshal(raw)
-		_ = json.Unmarshal(b, &lastReq)
+		_ = json.Unmarshal(b, &parsed)
 
-		switch mode {
+		mu.Lock()
+		lastRawBody = raw
+		lastReq = parsed
+		curMode := mode
+		mu.Unlock()
+
+		switch curMode {
 		case "ok":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 77, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: lastReq.Conclusion, Evidence: *lastReq.Evidence, CapturedAt: now,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
 			})
 		case "shared_response":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 78, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityShared,
-				OwnedByCaller: true, Conclusion: lastReq.Conclusion, CapturedAt: now,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, CapturedAt: now,
+			})
+		case "zero_id":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 0, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: parsed.Conclusion, CapturedAt: now,
 			})
 		case "scope_denied":
 			w.WriteHeader(http.StatusForbidden)
@@ -709,9 +800,21 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 			w.Header().Set("Content-Length", "256")
 			_, _ = w.Write([]byte(`{"id":77`))
 			w.(http.Flusher).Flush()
+		case "malformed":
+			_, _ = w.Write([]byte(`{"id":`))
+		case "trailing":
+			_, _ = w.Write([]byte(`{"id":77,"serviceId":5,"environmentId":1,"visibility":"personal","ownedByCaller":true,"conclusion":"ok","evidence":{"service":{"serviceId":5,"name":"Order API"},"environmentId":1,"windowStart":"2026-12-04T12:00:00Z","windowEnd":"2026-12-05T12:00:00Z","deployments":[],"selected":null,"dependencies":[],"topologyTruncated":false,"deploymentTruncated":false},"capturedAt":"2026-12-05T12:00:00Z"}{"extra":1}`))
+		case "oversized":
+			_, _ = w.Write([]byte(`{"conclusion":"` + strings.Repeat("a", maxResponseBytes+16) + `"}`))
 		}
 	}))
 	defer fixture.Close()
+
+	setMode := func(m string) {
+		mu.Lock()
+		mode = m
+		mu.Unlock()
+	}
 
 	up, err := NewUpstream(fixture.URL, token, true)
 	if err != nil {
@@ -751,10 +854,14 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 	if isErr {
 		t.Fatalf("save_investigation_draft failed: %s", text)
 	}
-	if lastReq.Visibility != model.InvestigationVisibilityPersonal || lastReq.Deployment != "deploy-1" || lastReq.CaptureToken != "v1.signed.capture" || lastReq.ExecutionID != "42" {
-		t.Fatalf("unexpected posted draft request: %+v", lastReq)
+	mu.Lock()
+	gotReq := lastReq
+	gotRaw := lastRawBody
+	mu.Unlock()
+	if gotReq.Visibility != model.InvestigationVisibilityPersonal || gotReq.Deployment != "deploy-1" || gotReq.CaptureToken != "v1.signed.capture" || gotReq.ExecutionID != "42" {
+		t.Fatalf("unexpected posted draft request: %+v", gotReq)
 	}
-	if evMap, ok := lastRawBody["evidence"].(map[string]any); ok {
+	if evMap, ok := gotRaw["evidence"].(map[string]any); ok {
 		if _, leaked := evMap["reviewPath"]; leaked {
 			t.Fatal("reviewPath must not be forwarded inside backend evidence payload")
 		}
@@ -764,7 +871,7 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		t.Fatalf("unexpected saved draft output: %s err=%v", text, err)
 	}
 
-	// Attempting to pass visibility="shared" is rejected before reaching backend.
+	// Attempting to pass visibility="shared" is rejected locally without posting.
 	before := posts.Load()
 	if _, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{
 		"serviceId":  5,
@@ -792,9 +899,11 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		}
 	}
 
-	// Never retries on 504 or interrupted body; reports unconfirmed outcome.
-	for _, m := range []string{"504", "short_body"} {
-		mode = m
+	// EVERY post-submit ambiguity (5xx, interrupted body, oversized, malformed JSON,
+	// trailing tokens, inconsistent response) MUST preserve unconfirmed-outcome signal
+	// and submit exactly 1 POST.
+	for _, m := range []string{"504", "short_body", "oversized", "malformed", "trailing", "shared_response", "zero_id"} {
+		setMode(m)
 		before := posts.Load()
 		msg, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{
 			"serviceId":  5,
@@ -807,18 +916,13 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 	}
 
 	// 403 scope error cleanly names investigations:draft; 429 surfaces query_rate_limited.
-	mode = "scope_denied"
+	setMode("scope_denied")
 	if msg, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{"serviceId": 5, "conclusion": "draft", "evidence": evidenceArg}); !isErr || !strings.Contains(msg, "machine_scope_denied") || !strings.Contains(msg, "investigations:draft") {
 		t.Fatalf("draft 403 = %q (isErr=%t)", msg, isErr)
 	}
-	mode = "rate_limited"
+	setMode("rate_limited")
 	if msg, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{"serviceId": 5, "conclusion": "draft", "evidence": evidenceArg}); !isErr || !strings.Contains(msg, "query_rate_limited") {
 		t.Fatalf("draft 429 = %q (isErr=%t)", msg, isErr)
-	}
-	// Fail-closed if backend unexpectedly reports non-personal visibility.
-	mode = "shared_response"
-	if _, isErr := callToolText(t, cs, "save_investigation_draft", map[string]any{"serviceId": 5, "conclusion": "draft", "evidence": evidenceArg}); !isErr {
-		t.Fatal("expected fail-closed error on non-personal response")
 	}
 
 	// Context cancellation also aborts without retry.
@@ -826,5 +930,359 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 	cancel()
 	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "save_investigation_draft", Arguments: map[string]any{"serviceId": 5, "conclusion": "draft", "evidence": evidenceArg}}); err == nil {
 		t.Fatal("expected canceled call error")
+	}
+}
+
+// TestEscapedTokenLeakFailClosed pins the P1 security boundary: JSON unicode
+// escapes like \u0063hmp_... inside nested metadata, JSON map keys, query result
+// cells, or outgoing draft evidence must fail closed and never emit the token.
+func TestEscapedTokenLeakFailClosed(t *testing.T) {
+	const token = "chmp_escaped_secret"
+	escapedToken := `\u0063` + token[1:]
+
+	var mu sync.Mutex
+	profileBody := ""
+	listBody := ""
+	executeBody := ""
+	var draftPosts atomic.Int32
+
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		pBody, lBody, eBody := profileBody, listBody, executeBody
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/resources":
+			_, _ = w.Write([]byte(lBody))
+		case "/resources/15":
+			_, _ = w.Write([]byte(`{"resource":{"id":15,"resourceType":"service","resourceSubtype":"api","name":"api","displayName":"API","environmentId":1,"ownerId":1,"lifecycleStatus":"running","healthStatus":"healthy","healthFreshness":"fresh","origin":"manual","aliases":[],"externalIdentifiers":[],"labels":{},"createdAt":"2026-12-05T00:00:00Z","updatedAt":"2026-12-05T00:00:00Z"}}`))
+		case "/resources/15/profile":
+			_, _ = w.Write([]byte(pBody))
+		case "/query-targets":
+			_, _ = w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
+		case "/query-targets/7/execute":
+			_, _ = w.Write([]byte(eBody))
+		case "/resources/5/investigations":
+			draftPosts.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fixture.Close()
+
+	up, err := NewUpstream(fixture.URL, token, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := connectInMemory(t, NewFullServer(up))
+
+	// 1. Escaped token inside nested resource metadata value.
+	mu.Lock()
+	listBody = `{"items":[{"id":15,"resourceType":"service","resourceSubtype":"api","name":"api","displayName":"note ` + escapedToken + `","environmentId":1,"ownerId":1,"lifecycleStatus":"running","healthStatus":"healthy","healthFreshness":"fresh","origin":"manual","aliases":[],"externalIdentifiers":[],"labels":{},"createdAt":"2026-12-05T00:00:00Z","updatedAt":"2026-12-05T00:00:00Z"}],"pageInfo":{"page":1,"pageSize":20,"totalItems":1,"totalPages":1,"hasNextPage":false,"hasPreviousPage":false}}`
+	mu.Unlock()
+	if msg, isErr := callToolText(t, cs, "list_resources", map[string]any{}); !isErr || !strings.Contains(msg, "unsafe upstream response") || strings.Contains(msg, token) {
+		t.Fatalf("escaped nested metadata leak not blocked: isErr=%t msg=%q", isErr, msg)
+	}
+
+	// 2. Escaped token inside a JSON map key in typed profile.
+	mu.Lock()
+	profileBody = `{"resourceId":15,"resourceType":"service","resourceSubtype":"api","profile":{"` + escapedToken + `":"value"}}`
+	mu.Unlock()
+	if msg, isErr := callToolText(t, cs, "get_resource_profile", map[string]any{"resourceId": 15}); !isErr || !strings.Contains(msg, "unsafe upstream response") || strings.Contains(msg, token) {
+		t.Fatalf("escaped JSON map key leak not blocked: isErr=%t msg=%q", isErr, msg)
+	}
+
+	// 3. Escaped token inside a query result cell.
+	mu.Lock()
+	executeBody = `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"note","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[["` + escapedToken + `"]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}`
+	mu.Unlock()
+	if msg, isErr := callToolText(t, cs, "run_readonly_query", map[string]any{"targetId": 7, "statement": "SELECT note FROM orders"}); !isErr || !strings.Contains(msg, "unsafe upstream response") || strings.Contains(msg, token) {
+		t.Fatalf("escaped query result cell leak not blocked: isErr=%t msg=%q", isErr, msg)
+	}
+
+	// 4. Escaped token inside outgoing save_investigation_draft evidence fails before POST.
+	rawArgs := json.RawMessage(`{"serviceId":5,"conclusion":"ok","evidence":{"service":{"serviceId":5,"name":"` + escapedToken + `"},"environmentId":1,"windowStart":"2026-12-04T12:00:00Z","windowEnd":"2026-12-05T12:00:00Z","deployments":[],"selected":{"eventId":"d1","serviceId":5,"environmentId":1,"deployedAt":"2026-12-05T11:55:00Z","sourceUrl":"https://github.com/Fanduzi/ControlHub-Backend/commit/` + strings.Repeat("a", 40) + `"},"dependencies":[],"topologyTruncated":false,"deploymentTruncated":false,"captureToken":"v1.tok"}}`)
+	if msg, isErr := callToolText(t, cs, "save_investigation_draft", rawArgs); !isErr || draftPosts.Load() != 0 || strings.Contains(msg, token) {
+		t.Fatalf("escaped outgoing evidence leak not blocked: isErr=%t posts=%d msg=%q", isErr, draftPosts.Load(), msg)
+	}
+}
+
+// TestRunQueryUnconfirmedOutcomesAndStrictSQL pins P2 findings #2 and #5:
+// once POST /execute is submitted, oversized/malformed/trailing/unknown-field/
+// inconsistent 200 responses all return the unconfirmed-outcome error with
+// exactly 1 POST sent, and full controlhub-mcp enforces strict SQL decoding.
+func TestRunQueryUnconfirmedOutcomesAndStrictSQL(t *testing.T) {
+	const token = "chmp_unconfirmed_sql"
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"504 gateway timeout", http.StatusGatewayTimeout, "gateway timeout"},
+		{"oversized 200 body", http.StatusOK, `{"executionId":1,"rows":[["` + strings.Repeat("a", maxResponseBytes+16) + `"]]}`},
+		{"malformed 200 JSON", http.StatusOK, `{"executionId":1,"rows":[`},
+		{"trailing JSON after valid SQL reply", http.StatusOK, `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}{"trailing":true}`},
+		{"unknown field on SQL reply in full server", http.StatusOK, `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]],"unexpectedExtra":"blocked"}`},
+		{"inconsistent targetResourceId", http.StatusOK, `{"executionId":91,"targetResourceId":999,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}`},
+		{"rowCount mismatch", http.StatusOK, `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[1]],"rowCount":2,"truncated":false,"cellTruncated":[[false]]}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					_, _ = w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
+					return
+				}
+				posts.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer fixture.Close()
+
+			up, err := NewUpstream(fixture.URL, token, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs := connectInMemory(t, NewFullServer(up))
+			msg, isErr := callToolText(t, cs, "run_readonly_query", map[string]any{"targetId": 7, "statement": "SELECT id FROM orders"})
+			if !isErr || !strings.Contains(msg, "query outcome unconfirmed; no retry was submitted") || posts.Load() != 1 {
+				t.Fatalf("got isErr=%t msg=%q posts=%d, want unconfirmed error and 1 POST", isErr, msg, posts.Load())
+			}
+		})
+	}
+}
+
+type bigIDFixedClock struct{ now time.Time }
+
+func (c bigIDFixedClock) Now() time.Time { return c.now }
+
+type bigIDTopoRepo struct {
+	service *model.Resource
+	dep     *model.Resource
+	rel     model.ResourceRelation
+}
+
+func (r *bigIDTopoRepo) GetResourceContext(_ context.Context, id uint64) (*model.Resource, error) {
+	if id == r.service.ID {
+		return r.service, nil
+	}
+	if id == r.dep.ID {
+		return r.dep, nil
+	}
+	return nil, service.ErrResourceNotFound
+}
+
+func (r *bigIDTopoRepo) GetResourcesByIDsContext(_ context.Context, ids []uint64) (map[uint64]*model.Resource, error) {
+	out := map[uint64]*model.Resource{}
+	for _, id := range ids {
+		if id == r.service.ID {
+			out[id] = r.service
+		}
+		if id == r.dep.ID {
+			out[id] = r.dep
+		}
+	}
+	return out, nil
+}
+
+func (r *bigIDTopoRepo) ListTopologyRelationsByResourceIDs(_ context.Context, _ []uint64, _ model.TopologyDirection, _ model.RelationType, _ int) ([]model.ResourceRelation, error) {
+	return []model.ResourceRelation{r.rel}, nil
+}
+
+func (r *bigIDTopoRepo) ListTopologyCandidates(_ context.Context, _ uint64, _ int) ([]model.Resource, error) {
+	return []model.Resource{*r.service, *r.dep}, nil
+}
+
+type bigIDDeploymentRepo struct {
+	receipt model.DeploymentReceipt
+}
+
+func (r *bigIDDeploymentRepo) RecordDeployment(_ context.Context, _ service.DeploymentActor, rec model.DeploymentReceipt, _ time.Time) (model.DeploymentReceipt, error) {
+	return rec, nil
+}
+
+func (r *bigIDDeploymentRepo) IsDeploymentEnvironment(_ context.Context, envID uint64) (bool, error) {
+	return envID == r.receipt.EnvironmentID, nil
+}
+
+func (r *bigIDDeploymentRepo) DeploymentServiceEvidence(_ context.Context, ids []uint64) (map[uint64]model.DeploymentServiceEvidence, error) {
+	out := make(map[uint64]model.DeploymentServiceEvidence, len(ids))
+	for _, id := range ids {
+		out[id] = model.DeploymentServiceEvidence{Owner: "Platform"}
+	}
+	return out, nil
+}
+
+func (r *bigIDDeploymentRepo) ListDeployments(_ context.Context, _ uint64, _ []uint64, _, _ time.Time, _ int) ([]model.DeploymentReceipt, error) {
+	return []model.DeploymentReceipt{r.receipt}, nil
+}
+
+type bigIDRunRepo struct {
+	mu   sync.Mutex
+	runs map[uint64]model.SavedInvestigationRun
+}
+
+func (r *bigIDRunRepo) InsertInvestigationRun(_ context.Context, _ uint64, run model.SavedInvestigationRun, now time.Time) (model.SavedInvestigationRun, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run.ID = 9007199254740997
+	run.CapturedAt = now
+	r.runs[run.ID] = run
+	return run, nil
+}
+
+func (r *bigIDRunRepo) ListInvestigationRuns(_ context.Context, _ uint64, _ int) ([]model.SavedInvestigationRun, error) {
+	return nil, nil
+}
+
+func (r *bigIDRunRepo) GetInvestigationRun(_ context.Context, _ uint64, id uint64) (model.SavedInvestigationRun, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.runs[id], nil
+}
+
+// TestLargeUint64PrecisionAndSignedEvidenceRoundTrip pins P2 finding #4:
+// uint64 values above 2^53 (9007199254740993) must survive MCP tool calls
+// without float64 rounding, including the signed get_service_investigation ->
+// save_investigation_draft HMAC capture-token verification round-trip.
+func TestLargeUint64PrecisionAndSignedEvidenceRoundTrip(t *testing.T) {
+	const (
+		bigServiceID uint64 = 9007199254740993 // 2^53 + 1
+		bigEnvID     uint64 = 9007199254740995 // 2^53 + 3
+		bigDepID     uint64 = 9007199254740999 // 2^53 + 7
+		bigRunID     uint64 = 9007199254740997 // 2^53 + 5
+		token               = "chmp_uint64_precision"
+	)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	svcRes := &model.Resource{
+		ID: bigServiceID, ResourceType: model.ResourceTypeService, ResourceSubtype: "api",
+		Name: "big-api", DisplayName: "Big API", EnvironmentID: bigEnvID, OwnerID: 1,
+		LifecycleStatus: "running", HealthStatus: "healthy", HealthFreshness: model.HealthFreshnessFresh,
+		Origin: model.ResourceOriginManual, Labels: map[string]string{}, Aliases: []string{}, ExternalIdentifiers: []model.ResourceExternalIdentifier{},
+	}
+	depRes := &model.Resource{
+		ID: bigDepID, ResourceType: model.ResourceTypeDatabaseInstance, ResourceSubtype: "postgresql",
+		Name: "big-db", DisplayName: "Big DB", EnvironmentID: bigEnvID, OwnerID: 1,
+		LifecycleStatus: "running", HealthStatus: "healthy", HealthFreshness: model.HealthFreshnessFresh,
+		Origin: model.ResourceOriginManual, Labels: map[string]string{}, Aliases: []string{}, ExternalIdentifiers: []model.ResourceExternalIdentifier{},
+	}
+	receipt := model.DeploymentReceipt{
+		EventID:       "deploy-big-1",
+		ServiceID:     bigServiceID,
+		EnvironmentID: bigEnvID,
+		DeployedAt:    now.Add(-5 * time.Minute),
+		SourceURL:     "https://github.com/Fanduzi/ControlHub-Backend/commit/" + strings.Repeat("e", 40),
+	}
+	topo := service.NewTopologyService(&bigIDTopoRepo{
+		service: svcRes,
+		dep:     depRes,
+		rel: model.ResourceRelation{
+			ID: 1, FromResourceID: bigServiceID, ToResourceID: bigDepID,
+			RelationType: model.RelationTypeDependsOn, CreatedAt: now.Add(-time.Hour),
+		},
+	})
+	runRepo := &bigIDRunRepo{runs: map[uint64]model.SavedInvestigationRun{}}
+	deployments := service.NewDeploymentService(&bigIDDeploymentRepo{receipt: receipt}, topo, bigIDFixedClock{now: now}).
+		WithCaptureKey([]byte("big-uint64-hmac-key")).
+		WithInvestigationRuns(runRepo)
+
+	var mu sync.Mutex
+	var seenPaths []string
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case fmt.Sprintf("/resources/%d", bigServiceID):
+			_ = json.NewEncoder(w).Encode(map[string]any{"resource": svcRes})
+		case fmt.Sprintf("/resources/%d/profile", bigServiceID):
+			_ = json.NewEncoder(w).Encode(model.ResourceProfileResponse{
+				ResourceID: bigServiceID, ResourceType: model.ResourceTypeService, ResourceSubtype: "api",
+				Profile: map[string]any{"systemName": "big-orders"},
+			})
+		case fmt.Sprintf("/resources/%d/service-investigation", bigServiceID):
+			inv, err := deployments.InvestigateService(r.Context(), bigServiceID, r.URL.Query().Get("deployment"))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"validation_failed"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(inv)
+		case fmt.Sprintf("/resources/%d/investigations", bigServiceID):
+			var req model.SaveInvestigationRequest
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"validation_failed"}`))
+				return
+			}
+			saved, err := deployments.SaveInvestigation(r.Context(), 7, bigServiceID, req)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"validation_failed"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(saved)
+		case fmt.Sprintf("/investigations/%d", bigRunID):
+			run, err := deployments.GetInvestigation(r.Context(), 7, bigRunID)
+			if err != nil || run.ID == 0 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"resource_not_found"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(run)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fixture.Close()
+
+	up, err := NewUpstream(fixture.URL, token, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := connectInMemory(t, NewFullServer(up))
+
+	// 1. Exact uint64 > 2^53 lookup on get_resource_profile.
+	profText, isErr := callToolText(t, cs, "get_resource_profile", json.RawMessage(fmt.Sprintf(`{"resourceId":%d}`, bigServiceID)))
+	if isErr || !strings.Contains(profText, fmt.Sprintf(`"id":%d`, bigServiceID)) || !strings.Contains(profText, fmt.Sprintf(`"/resources/%d"`, bigServiceID)) {
+		t.Fatalf("get_resource_profile lost uint64 precision: isErr=%t text=%s", isErr, profText)
+	}
+
+	// 2. Signed get_service_investigation -> save_investigation_draft round-trip with real HMAC verification!
+	invText, isErr := callToolText(t, cs, "get_service_investigation", json.RawMessage(fmt.Sprintf(`{"serviceId":%d,"deployment":"deploy-big-1"}`, bigServiceID)))
+	if isErr || !strings.Contains(invText, fmt.Sprintf(`"serviceId":%d`, bigServiceID)) || !strings.Contains(invText, fmt.Sprintf(`"environmentId":%d`, bigEnvID)) || !strings.Contains(invText, fmt.Sprintf(`"resourceId":%d`, bigDepID)) {
+		t.Fatalf("get_service_investigation lost uint64 precision: isErr=%t text=%s", isErr, invText)
+	}
+
+	saveArgs := json.RawMessage(fmt.Sprintf(`{"serviceId":%d,"conclusion":"Big uint64 HMAC verified","evidence":%s}`, bigServiceID, invText))
+	savedText, isErr := callToolText(t, cs, "save_investigation_draft", saveArgs)
+	if isErr || !strings.Contains(savedText, fmt.Sprintf(`"id":%d`, bigRunID)) || !strings.Contains(savedText, fmt.Sprintf(`"/investigations/%d"`, bigRunID)) {
+		t.Fatalf("save_investigation_draft failed HMAC or lost uint64 precision: isErr=%t text=%s", isErr, savedText)
+	}
+
+	// 3. Exact uint64 > 2^53 lookup on get_investigation.
+	getText, isErr := callToolText(t, cs, "get_investigation", json.RawMessage(fmt.Sprintf(`{"runId":%d}`, bigRunID)))
+	if isErr || !strings.Contains(getText, fmt.Sprintf(`"id":%d`, bigRunID)) || !strings.Contains(getText, fmt.Sprintf(`"serviceId":%d`, bigServiceID)) {
+		t.Fatalf("get_investigation lost uint64 precision: isErr=%t text=%s", isErr, getText)
+	}
+
+	mu.Lock()
+	paths := append([]string(nil), seenPaths...)
+	mu.Unlock()
+	for _, want := range []string{
+		fmt.Sprintf("GET /resources/%d", bigServiceID),
+		fmt.Sprintf("GET /resources/%d/profile", bigServiceID),
+		fmt.Sprintf("GET /resources/%d/service-investigation", bigServiceID),
+		fmt.Sprintf("POST /resources/%d/investigations", bigServiceID),
+		fmt.Sprintf("GET /investigations/%d", bigRunID),
+	} {
+		if !slices.Contains(paths, want) {
+			t.Fatalf("backend never received exact uint64 path %q; seen=%v", want, paths)
+		}
 	}
 }

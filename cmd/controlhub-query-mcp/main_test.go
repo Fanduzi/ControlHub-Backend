@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,37 @@ func TestOriginAndServerIdentity(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Errorf("unexpected origin decision for %s", tc.origin)
 		}
+	}
+}
+
+func TestLegacyQueryMCPErrorWordingCompatibility(t *testing.T) {
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"machine_scope_denied","message":"denied"}`))
+	}))
+	defer fixture.Close()
+	up, err := newUpstream(fixture.URL, "chmp_legacy_scope", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPipe, clientPipe := mcp.NewInMemoryTransports()
+	ss, err := newServer(up).Connect(t.Context(), serverPipe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "legacy-client", Version: "1"}, nil).Connect(t.Context(), clientPipe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_targets", Arguments: map[string]any{}})
+	if err != nil || res == nil || !res.IsError || len(res.Content) != 1 {
+		t.Fatalf("expected tool error, got res=%+v err=%v", res, err)
+	}
+	got := res.Content[0].(*mcp.TextContent).Text
+	if got != "machine_scope_denied" {
+		t.Fatalf("legacy controlhub-query-mcp error = %q, want exact %q", got, "machine_scope_denied")
 	}
 }
 
@@ -98,6 +130,7 @@ func TestCanceledToolCallAbortsSingleUpstreamRequest(t *testing.T) {
 }
 
 func TestMCPToolContract(t *testing.T) {
+	var mu sync.Mutex
 	var posts int
 	reply := `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[18446744073709551615]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}`
 	personal := true
@@ -106,15 +139,21 @@ func TestMCPToolContract(t *testing.T) {
 			w.WriteHeader(401)
 			return
 		}
+		mu.Lock()
+		isPersonal := personal
+		curReply := reply
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/query-targets":
-			if !personal {
+			if !isPersonal {
 				_, _ = w.Write([]byte(`{"items":[],"pageInfo":{"page":1}}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
 		case "/query-targets/7/execute":
+			mu.Lock()
 			posts++
+			mu.Unlock()
 			var body struct {
 				Key string `json:"clientExecutionId"`
 				Max int    `json:"maxRows"`
@@ -123,7 +162,7 @@ func TestMCPToolContract(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			_, _ = w.Write([]byte(reply))
+			_, _ = w.Write([]byte(curReply))
 		default:
 			w.WriteHeader(404)
 		}
@@ -158,20 +197,33 @@ func TestMCPToolContract(t *testing.T) {
 		return session.CallTool(ctx, &mcp.CallToolParams{Name: "run_readonly_query", Arguments: map[string]any{"targetId": 7, "statement": "SELECT id FROM orders"}})
 	}
 	answer, err := call()
-	if err != nil || answer.IsError || posts != 1 || len(answer.Content) != 1 {
+	mu.Lock()
+	gotPosts := posts
+	mu.Unlock()
+	if err != nil || answer.IsError || gotPosts != 1 || len(answer.Content) != 1 {
 		t.Fatal("missing valid answer")
 	}
 	if !strings.Contains(answer.Content[0].(*mcp.TextContent).Text, "18446744073709551615") {
 		t.Fatal("numeric precision lost")
 	}
+	mu.Lock()
 	reply = strings.Replace(reply, "[[false]]", "[[null]]", 1)
+	mu.Unlock()
 	answer, err = call()
-	if err != nil || !answer.IsError || posts != 2 {
+	mu.Lock()
+	gotPosts = posts
+	mu.Unlock()
+	if err != nil || !answer.IsError || gotPosts != 2 {
 		t.Fatal("missing disclosure flag was accepted")
 	}
+	mu.Lock()
 	personal = false
+	mu.Unlock()
 	answer, err = call()
-	if err != nil || !answer.IsError || posts != 2 {
+	mu.Lock()
+	gotPosts = posts
+	mu.Unlock()
+	if err != nil || !answer.IsError || gotPosts != 2 {
 		t.Fatal("service-principal target projection reached execute")
 	}
 }

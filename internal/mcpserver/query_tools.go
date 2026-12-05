@@ -11,35 +11,33 @@ import (
 	"strings"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/fan/controlhub/internal/model"
 )
 
 type listInput struct {
-	Search string `json:"search,omitempty" jsonschema:"Optional target display name filter"`
-	Page   int    `json:"page,omitempty" jsonschema:"One-based page number; defaults to 1"`
+	Search string `json:"search,omitempty"`
+	Page   int    `json:"page,omitempty"`
 }
 
 type queryInput struct {
-	TargetID             uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
-	Statement            string `json:"statement" jsonschema:"One governed read in the target engine's query language"`
-	Database             string `json:"database,omitempty" jsonschema:"For PostgreSQL, select a database from list_targets"`
-	MaxRows              int    `json:"maxRows,omitempty" jsonschema:"Overall row cap, default 20, maximum 500; upstream limits still apply"`
-	Page                 int    `json:"page,omitempty" jsonschema:"MongoDB or ClickHouse page, starting at 1; specify pageSize"`
-	PageSize             int    `json:"pageSize,omitempty" jsonschema:"MongoDB or ClickHouse rows per page"`
-	MongoSnapshot        string `json:"mongoSnapshot,omitempty" jsonschema:"MongoDB snapshot from the preceding page of the same query"`
-	ClickHouseGeneration string `json:"clickHouseGeneration,omitempty" jsonschema:"ClickHouse generation returned by list_targets"`
+	TargetID             uint64 `json:"targetId"`
+	Statement            string `json:"statement"`
+	Database             string `json:"database,omitempty"`
+	MaxRows              int    `json:"maxRows,omitempty"`
+	Page                 int    `json:"page,omitempty"`
+	PageSize             int    `json:"pageSize,omitempty"`
+	MongoSnapshot        string `json:"mongoSnapshot,omitempty"`
+	ClickHouseGeneration string `json:"clickHouseGeneration,omitempty"`
 }
 
-func (u *Upstream) targets(ctx context.Context, page int, id uint64, search string) (model.PersonalTargetPage, error) {
+func (c *client) targets(ctx context.Context, page int, id uint64, search string) (model.PersonalTargetPage, error) {
 	var out model.PersonalTargetPage
 	if page < 1 || page > model.MaxPage {
 		return out, errors.New("invalid page")
 	}
 	q := url.Values{"page": {strconv.Itoa(page)}, "pageSize": {"20"}}
 	if search != "" {
-		if len(search) > 128 || u.containsToken(search) {
+		if len(search) > 128 || c.containsToken(search) {
 			return out, errors.New("invalid target search")
 		}
 		q.Set("q", search)
@@ -50,7 +48,7 @@ func (u *Upstream) targets(ctx context.Context, page int, id uint64, search stri
 	}
 	// The personal projection is distinctive. A human or service-principal
 	// response is rejected before its data can leave this process.
-	if err := u.doRequest(ctx, requestOptions{
+	if err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodGet,
 		path:          "/query-targets?" + q.Encode(),
 		out:           &out,
@@ -67,7 +65,7 @@ func (u *Upstream) targets(ctx context.Context, page int, id uint64, search stri
 			return model.PersonalTargetPage{}, errors.New("invalid personal target")
 		}
 		for _, name := range item.SchemaPreview {
-			if name.Name == "" || name.Kind == "" || u.containsToken(name.Name, name.Parent) {
+			if name.Name == "" || name.Kind == "" || c.containsToken(name.Name, name.Parent) {
 				return model.PersonalTargetPage{}, errors.New("invalid personal schema preview")
 			}
 		}
@@ -100,12 +98,11 @@ func validPersonalTarget(target model.PersonalQueryTarget) bool {
 	return false
 }
 
-func (u *Upstream) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, model.PersonalTargetPage, error) {
+func (c *client) listTargets(ctx context.Context, in listInput) (any, error) {
 	if in.Page == 0 {
 		in.Page = 1
 	}
-	out, err := u.targets(ctx, in.Page, 0, strings.TrimSpace(in.Search))
-	return nil, out, err
+	return c.targets(ctx, in.Page, 0, strings.TrimSpace(in.Search))
 }
 
 type wirePagination struct {
@@ -156,31 +153,31 @@ type wireResult struct {
 	MongoSnapshot string          `json:"mongoSnapshot"`
 }
 
-func (u *Upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in queryInput) (*mcp.CallToolResult, any, error) {
+func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	if in.MaxRows == 0 {
 		in.MaxRows = 20
 	}
 	if in.TargetID == 0 || in.MaxRows < 1 || in.MaxRows > 500 {
-		return nil, nil, errors.New("choose a listed target and a row cap between 1 and 500")
+		return nil, errors.New("choose a listed target and a row cap between 1 and 500")
 	}
 	req := model.QueryExecuteRequest{Statement: in.Statement, MaxRows: in.MaxRows, Capabilities: []string{"cellTruncated"}}
-	if req.ValidateShape() != nil || u.containsToken(in.Statement, in.MongoSnapshot, in.Database, in.ClickHouseGeneration) {
-		return nil, nil, errors.New("invalid query request")
+	if req.ValidateShape() != nil || c.containsToken(in.Statement, in.MongoSnapshot, in.Database, in.ClickHouseGeneration) {
+		return nil, errors.New("invalid query request")
 	}
-	page, err := u.targets(ctx, 1, in.TargetID, "")
+	page, err := c.targets(ctx, 1, in.TargetID, "")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(page.Items) != 1 || page.Items[0].ResourceID != in.TargetID {
-		return nil, nil, errors.New("target unavailable")
+		return nil, errors.New("target unavailable")
 	}
 	target := page.Items[0]
 	if err := bindToolQuery(&req, in, target); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var res wireResult
-	strict := target.Engine == "redis" || target.Engine == "mongodb" || target.Engine == "clickhouse"
-	if err := u.doRequest(ctx, requestOptions{
+	strict := c.strictSQL || target.Engine == "redis" || target.Engine == "mongodb" || target.Engine == "clickhouse"
+	if err := c.doRequest(ctx, requestOptions{
 		method:         http.MethodPost,
 		path:           fmt.Sprintf("/query-targets/%d/execute", in.TargetID),
 		body:           req,
@@ -189,32 +186,32 @@ func (u *Upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 		requiredScope:  model.MachineScopeGovernedSelect,
 		unconfirmedErr: errOutcomeUnconfirmed,
 	}); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > req.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
-		return nil, nil, errors.New("query result unavailable")
+		return nil, errOutcomeUnconfirmed
 	}
 	if target.Engine == "postgresql" && (res.Context == nil || res.Context.Database != req.Database || res.Context.Schema != req.Schema) {
-		return nil, nil, errors.New("query connection mismatch")
+		return nil, errOutcomeUnconfirmed
 	}
 	if (target.Engine == "redis" && (len(res.Rows) != 1 || len(res.Columns) != 1 || *res.Truncated)) || !validToolPage(req, target.Engine, res) {
-		return nil, nil, errors.New("incomplete query result")
+		return nil, errOutcomeUnconfirmed
 	}
 	pagination := res.Pagination
 	names := make([]string, 0, len(res.Columns))
-	for _, c := range res.Columns {
-		if c.Name == "" || !c.CopyAllowed || c.DisplayMode != model.ResultDisclosureRawCopyAllowed {
-			return nil, nil, errors.New("query_result_disclosure_blocked")
+	for _, col := range res.Columns {
+		if col.Name == "" || !col.CopyAllowed || col.DisplayMode != model.ResultDisclosureRawCopyAllowed {
+			return nil, errors.New("query_result_disclosure_blocked")
 		}
-		names = append(names, c.Name)
+		names = append(names, col.Name)
 	}
 	for i, row := range res.Rows {
 		if len(row) != len(names) || len(res.Flags[i]) != len(names) {
-			return nil, nil, errors.New("incomplete query result")
+			return nil, errOutcomeUnconfirmed
 		}
 		for j, cell := range row {
 			if res.Flags[i][j] == nil || *res.Flags[i][j] || len(cell) == 0 || cell[0] == '{' || cell[0] == '[' {
-				return nil, nil, errors.New("query_result_disclosure_blocked")
+				return nil, errors.New("query_result_disclosure_blocked")
 			}
 		}
 	}
@@ -233,7 +230,7 @@ func (u *Upstream) runQuery(ctx context.Context, _ *mcp.CallToolRequest, in quer
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
-		return nil, nil, errors.New("query result unavailable")
+		return nil, errOutcomeUnconfirmed
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil, nil
+	return json.RawMessage(data), nil
 }

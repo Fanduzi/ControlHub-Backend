@@ -10,8 +10,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/fan/controlhub/internal/model"
 )
 
@@ -23,11 +21,11 @@ const (
 )
 
 type listResourcesInput struct {
-	Search        string `json:"search,omitempty" jsonschema:"Optional free-text filter over resource name, displayName, aliases, externalId, FQDN, IP, hostname, or endpoint (max 128 chars)"`
-	EnvironmentID uint64 `json:"environmentId,omitempty" jsonschema:"Optional environment ID filter"`
-	ResourceType  string `json:"resourceType,omitempty" jsonschema:"Optional resource type filter: host, database_instance, database_cluster, service, domain_name, virtual_ip, database_proxy, or control_plane_component"`
-	Page          int    `json:"page,omitempty" jsonschema:"One-based page number; defaults to 1"`
-	PageSize      int    `json:"pageSize,omitempty" jsonschema:"Items per page (1-50); defaults to 20"`
+	Search        string `json:"search,omitempty"`
+	EnvironmentID uint64 `json:"environmentId,omitempty"`
+	ResourceType  string `json:"resourceType,omitempty"`
+	Page          int    `json:"page,omitempty"`
+	PageSize      int    `json:"pageSize,omitempty"`
 }
 
 type resourceListOutput struct {
@@ -35,34 +33,33 @@ type resourceListOutput struct {
 	PageInfo *model.PageInfo  `json:"pageInfo"`
 }
 
-func (u *Upstream) listResources(ctx context.Context, _ *mcp.CallToolRequest, in listResourcesInput) (*mcp.CallToolResult, resourceListOutput, error) {
-	var empty resourceListOutput
+func (c *client) listResources(ctx context.Context, in listResourcesInput) (any, error) {
 	page := in.Page
 	if page == 0 {
 		page = 1
 	}
 	if page < 1 || page > model.MaxPage {
-		return nil, empty, errors.New("invalid page")
+		return nil, errors.New("invalid page")
 	}
 	pageSize := in.PageSize
 	if pageSize == 0 {
 		pageSize = defaultResourcePageSize
 	}
 	if pageSize < 1 || pageSize > maxResourcePageSize {
-		return nil, empty, errors.New("pageSize must be between 1 and 50")
+		return nil, errors.New("pageSize must be between 1 and 50")
 	}
 
 	search := strings.TrimSpace(in.Search)
 	if search != "" {
-		if len(search) > maxResourceSearchLength || utf8.RuneCountInString(search) > maxResourceSearchLength || !utf8.ValidString(search) || strings.IndexByte(search, 0) >= 0 || u.containsToken(search) {
-			return nil, empty, errors.New("invalid resource search")
+		if len(search) > maxResourceSearchLength || utf8.RuneCountInString(search) > maxResourceSearchLength || !utf8.ValidString(search) || strings.IndexByte(search, 0) >= 0 || c.containsToken(search) {
+			return nil, errors.New("invalid resource search")
 		}
 	}
 
 	resourceType := strings.TrimSpace(in.ResourceType)
 	if resourceType != "" {
-		if u.containsToken(resourceType) || model.ResourceType(resourceType).Validate() != nil {
-			return nil, empty, errors.New("invalid resourceType")
+		if c.containsToken(resourceType) || model.ResourceType(resourceType).Validate() != nil {
+			return nil, errors.New("invalid resourceType")
 		}
 	}
 
@@ -81,26 +78,26 @@ func (u *Upstream) listResources(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 
 	var out resourceListOutput
-	if err := u.doRequest(ctx, requestOptions{
+	if err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodGet,
 		path:          "/resources?" + q.Encode(),
 		out:           &out,
 		strict:        true,
 		requiredScope: model.MachineScopeInventoryRead,
 	}); err != nil {
-		return nil, empty, err
+		return nil, err
 	}
 	if out.Items == nil || out.PageInfo == nil || len(out.Items) > pageSize || out.PageInfo.Page != page || out.PageInfo.PageSize != pageSize {
-		return nil, empty, errors.New("unexpected resource list response")
+		return nil, errors.New("unexpected resource list response")
 	}
 	for i := range out.Items {
 		normalizeResourceForOutput(&out.Items[i])
 	}
-	return nil, out, nil
+	return out, nil
 }
 
 type resourceProfileInput struct {
-	ResourceID uint64 `json:"resourceId" jsonschema:"Positive resource ID to inspect"`
+	ResourceID uint64 `json:"resourceId"`
 }
 
 type resourceProfileOutput struct {
@@ -109,31 +106,30 @@ type resourceProfileOutput struct {
 	ReviewPath string         `json:"reviewPath"`
 }
 
-func (u *Upstream) getResourceProfile(ctx context.Context, _ *mcp.CallToolRequest, in resourceProfileInput) (*mcp.CallToolResult, resourceProfileOutput, error) {
-	var empty resourceProfileOutput
+func (c *client) getResourceProfile(ctx context.Context, in resourceProfileInput) (any, error) {
 	if in.ResourceID == 0 {
-		return nil, empty, errors.New("resourceId must be a positive integer")
+		return nil, errors.New("resourceId must be a positive integer")
 	}
 
 	var resourceWrap struct {
 		Resource *model.Resource `json:"resource"`
 	}
-	if err := u.doRequest(ctx, requestOptions{
+	if err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodGet,
 		path:          fmt.Sprintf("/resources/%d", in.ResourceID),
 		out:           &resourceWrap,
 		strict:        true,
 		requiredScope: model.MachineScopeInventoryRead,
 	}); err != nil {
-		return nil, empty, err
+		return nil, err
 	}
 	if resourceWrap.Resource == nil || resourceWrap.Resource.ID != in.ResourceID {
-		return nil, empty, errors.New("unexpected resource detail response")
+		return nil, errors.New("unexpected resource detail response")
 	}
 
 	var profileResp model.ResourceProfileResponse
 	profile := map[string]any{}
-	err := u.doRequest(ctx, requestOptions{
+	err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodGet,
 		path:          fmt.Sprintf("/resources/%d/profile", in.ResourceID),
 		out:           &profileResp,
@@ -143,11 +139,11 @@ func (u *Upstream) getResourceProfile(ctx context.Context, _ *mcp.CallToolReques
 	})
 	if err != nil {
 		if !errors.Is(err, errUpstreamNotFound) {
-			return nil, empty, err
+			return nil, err
 		}
 	} else {
 		if profileResp.ResourceID != in.ResourceID {
-			return nil, empty, errors.New("unexpected resource profile response")
+			return nil, errors.New("unexpected resource profile response")
 		}
 		if profileResp.Profile != nil {
 			profile = profileResp.Profile
@@ -156,7 +152,7 @@ func (u *Upstream) getResourceProfile(ctx context.Context, _ *mcp.CallToolReques
 
 	res := *resourceWrap.Resource
 	normalizeResourceForOutput(&res)
-	return nil, resourceProfileOutput{
+	return resourceProfileOutput{
 		Resource:   res,
 		Profile:    profile,
 		ReviewPath: fmt.Sprintf("/resources/%d", in.ResourceID),
@@ -176,11 +172,11 @@ func normalizeResourceForOutput(res *model.Resource) {
 }
 
 type traverseTopologyInput struct {
-	ResourceID    uint64 `json:"resourceId,omitempty" jsonschema:"Root resource ID to traverse from (provide exactly one of resourceId or environmentId)"`
-	EnvironmentID uint64 `json:"environmentId,omitempty" jsonschema:"Environment ID to inspect topology workspace (provide exactly one of resourceId or environmentId)"`
-	Depth         int    `json:"depth,omitempty" jsonschema:"Traversal depth (1-32); defaults to server default (2)"`
-	Direction     string `json:"direction,omitempty" jsonschema:"Traversal direction (resourceId only): both, upstream, or downstream"`
-	RelationType  string `json:"relationType,omitempty" jsonschema:"Optional relation type filter (resourceId only): depends_on, member_of, runs_on, points_to, fronts, manages, or replicates_to"`
+	ResourceID    uint64 `json:"resourceId,omitempty"`
+	EnvironmentID uint64 `json:"environmentId,omitempty"`
+	Depth         int    `json:"depth,omitempty"`
+	Direction     string `json:"direction,omitempty"`
+	RelationType  string `json:"relationType,omitempty"`
 }
 
 type topologyOutput struct {
@@ -188,33 +184,32 @@ type topologyOutput struct {
 	ReviewPath string `json:"reviewPath"`
 }
 
-func (u *Upstream) traverseTopology(ctx context.Context, _ *mcp.CallToolRequest, in traverseTopologyInput) (*mcp.CallToolResult, topologyOutput, error) {
-	var empty topologyOutput
+func (c *client) traverseTopology(ctx context.Context, in traverseTopologyInput) (any, error) {
 	if (in.ResourceID == 0) == (in.EnvironmentID == 0) {
-		return nil, empty, errors.New("specify exactly one of resourceId or environmentId")
+		return nil, errors.New("specify exactly one of resourceId or environmentId")
 	}
 	if in.Depth < 0 || in.Depth > maxTopologyDepth {
-		return nil, empty, errors.New("depth must be between 1 and 32")
+		return nil, errors.New("depth must be between 1 and 32")
 	}
 
 	direction := strings.TrimSpace(in.Direction)
 	relationType := strings.TrimSpace(in.RelationType)
-	if u.containsToken(direction, relationType) {
-		return nil, empty, errors.New("invalid topology request")
+	if c.containsToken(direction, relationType) {
+		return nil, errors.New("invalid topology request")
 	}
 	if in.EnvironmentID != 0 && (direction != "" || relationType != "") {
-		return nil, empty, errors.New("direction and relationType are only supported with resourceId")
+		return nil, errors.New("direction and relationType are only supported with resourceId")
 	}
 	if direction != "" {
 		switch model.TopologyDirection(direction) {
 		case model.TopologyDirectionBoth, model.TopologyDirectionUpstream, model.TopologyDirectionDownstream:
 		default:
-			return nil, empty, errors.New("direction must be both, upstream, or downstream")
+			return nil, errors.New("direction must be both, upstream, or downstream")
 		}
 	}
 	if relationType != "" {
 		if model.RelationType(relationType).Validate() != nil {
-			return nil, empty, errors.New("invalid relationType")
+			return nil, errors.New("invalid relationType")
 		}
 	}
 
@@ -242,22 +237,22 @@ func (u *Upstream) traverseTopology(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 
 	var resp model.TopologyResponse
-	if err := u.doRequest(ctx, requestOptions{
+	if err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodGet,
 		path:          path,
 		out:           &resp,
 		strict:        true,
 		requiredScope: model.MachineScopeRelationsRead,
 	}); err != nil {
-		return nil, empty, err
+		return nil, err
 	}
 	if resp.Nodes == nil || resp.Edges == nil || (in.ResourceID != 0 && resp.RootResourceID != in.ResourceID) {
-		return nil, empty, errors.New("unexpected topology response")
+		return nil, errors.New("unexpected topology response")
 	}
 	if resp.Groups == nil {
 		resp.Groups = []model.TopologyGroup{}
 	}
-	return nil, topologyOutput{
+	return topologyOutput{
 		TopologyResponse: resp,
 		ReviewPath:       reviewPath,
 	}, nil

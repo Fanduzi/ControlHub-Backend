@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,8 +41,26 @@ func TestOriginAndErrorBoundary(t *testing.T) {
 			t.Errorf("unexpected origin decision for %s", tc.origin)
 		}
 	}
-	targetCalls := 0
-	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { targetCalls++ }))
+
+	// Reject ASCII whitespace, Unicode whitespace, control characters, and invalid UTF-8 in token.
+	for _, badToken := range []string{
+		"chmp_null\x00byte",
+		"chmp_vtab\vchar",
+		"chmp_nbsp\u00a0char",
+		"chmp_del\x7fchar",
+		"chmp_space char",
+		"chmp_tab\tchar",
+		"chmp_cr\rchar",
+		"chmp_lf\nchar",
+		"chmp_\xffinvalidutf8",
+	} {
+		if _, err := NewUpstream("https://console.example.invalid", badToken, false); err == nil {
+			t.Errorf("expected rejection for token %q", badToken)
+		}
+	}
+
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { targetCalls.Add(1) }))
 	defer target.Close()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
@@ -51,14 +70,29 @@ func TestOriginAndErrorBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := up.targets(t.Context(), 1, 0, ""); err == nil || targetCalls != 0 {
+	if _, err := up.queryClient().targets(t.Context(), 1, 0, ""); err == nil || targetCalls.Load() != 0 {
 		t.Fatal("request followed an upstream redirect")
 	}
-	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"unknown","message":"`+secret+`"}`), model.MachineScopeGovernedSelect, secret).Error(), secret) {
+	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"unknown","message":"`+secret+`"}`), model.MachineScopeGovernedSelect, true, secret).Error(), secret) {
 		t.Fatal("error leaked credential from message")
 	}
-	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"`+secret+`"}`), model.MachineScopeGovernedSelect, secret).Error(), secret) {
+	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"`+secret+`"}`), model.MachineScopeGovernedSelect, true, secret).Error(), secret) {
 		t.Fatal("error leaked credential from error code")
+	}
+	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"\u0063hmp_unit_fixture"}`), model.MachineScopeGovernedSelect, true, secret).Error(), secret) {
+		t.Fatal("error leaked unicode-escaped credential from error code")
+	}
+	// Trailing JSON tokens on an error payload must be rejected (no controlled code echoed).
+	if got := controlledHTTPError(400, strings.NewReader(`{"error":"validation_failed"}{"trailing":1}`), model.MachineScopeGovernedSelect, true, secret).Error(); got != "ControlHub request refused (HTTP 400)" {
+		t.Fatalf("trailing error JSON got %q, want generic HTTP 400 refusal", got)
+	}
+	// Legacy query server keeps exact pre-M13 machine_scope_denied text without scope suffix.
+	if got := controlledHTTPError(403, strings.NewReader(`{"error":"machine_scope_denied"}`), model.MachineScopeGovernedSelect, false, secret).Error(); got != "machine_scope_denied" {
+		t.Fatalf("legacy query error = %q, want exact machine_scope_denied", got)
+	}
+	// Full server appends the required scope hint cleanly.
+	if got := controlledHTTPError(403, strings.NewReader(`{"error":"machine_scope_denied"}`), model.MachineScopeInventoryRead, true, secret).Error(); got != `machine_scope_denied: personal token requires scope "inventory:read"` {
+		t.Fatalf("full server scope error = %q", got)
 	}
 }
 
@@ -125,6 +159,7 @@ func TestCanceledToolCallAbortsSingleUpstreamRequest(t *testing.T) {
 }
 
 func TestMCPToolContract(t *testing.T) {
+	var mu sync.Mutex
 	var posts int
 	reply := `{"executionId":91,"targetResourceId":7,"engine":"mysql","status":"success","columns":[{"name":"id","displayMode":"raw_copy_allowed","copyAllowed":true}],"rows":[[18446744073709551615]],"rowCount":1,"truncated":false,"cellTruncated":[[false]]}`
 	personal := true
@@ -133,15 +168,21 @@ func TestMCPToolContract(t *testing.T) {
 			w.WriteHeader(401)
 			return
 		}
+		mu.Lock()
+		isPersonal := personal
+		curReply := reply
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/query-targets":
-			if !personal {
+			if !isPersonal {
 				_, _ = w.Write([]byte(`{"items":[],"pageInfo":{"page":1}}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"items":[{"resourceId":7,"displayName":"Orders","engine":"mysql"}]}`))
 		case "/query-targets/7/execute":
+			mu.Lock()
 			posts++
+			mu.Unlock()
 			var body struct {
 				Key string `json:"clientExecutionId"`
 				Max int    `json:"maxRows"`
@@ -150,7 +191,7 @@ func TestMCPToolContract(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			_, _ = w.Write([]byte(reply))
+			_, _ = w.Write([]byte(curReply))
 		default:
 			w.WriteHeader(404)
 		}
@@ -182,20 +223,33 @@ func TestMCPToolContract(t *testing.T) {
 		return session.CallTool(ctx, &mcp.CallToolParams{Name: "run_readonly_query", Arguments: map[string]any{"targetId": 7, "statement": "SELECT id FROM orders"}})
 	}
 	answer, err := call()
-	if err != nil || answer.IsError || posts != 1 || len(answer.Content) != 1 {
+	mu.Lock()
+	gotPosts := posts
+	mu.Unlock()
+	if err != nil || answer.IsError || gotPosts != 1 || len(answer.Content) != 1 {
 		t.Fatal("missing valid answer")
 	}
 	if !strings.Contains(answer.Content[0].(*mcp.TextContent).Text, "18446744073709551615") {
 		t.Fatal("numeric precision lost")
 	}
+	mu.Lock()
 	reply = strings.Replace(reply, "[[false]]", "[[null]]", 1)
+	mu.Unlock()
 	answer, err = call()
-	if err != nil || !answer.IsError || posts != 2 {
+	mu.Lock()
+	gotPosts = posts
+	mu.Unlock()
+	if err != nil || !answer.IsError || gotPosts != 2 {
 		t.Fatal("missing disclosure flag was accepted")
 	}
+	mu.Lock()
 	personal = false
+	mu.Unlock()
 	answer, err = call()
-	if err != nil || !answer.IsError || posts != 2 {
+	mu.Lock()
+	gotPosts = posts
+	mu.Unlock()
+	if err != nil || !answer.IsError || gotPosts != 2 {
 		t.Fatal("service-principal target projection reached execute")
 	}
 }
@@ -215,6 +269,7 @@ func TestCrossEngineTargetDiscovery(t *testing.T) {
 		},
 		{name: "unknown engine", body: `{"items":[{"resourceId":7,"displayName":"Odd","engine":"oracle"}]}`, wantErr: true},
 		{name: "credential in a name", body: `{"items":[{"resourceId":7,"displayName":"Cache","engine":"redis","schemaPreview":[{"kind":"redis_key","name":"chmp_cross_engine_fixture:order"}]}]}`, wantErr: true},
+		{name: "unicode escaped credential in a name", body: `{"items":[{"resourceId":7,"displayName":"Cache","engine":"redis","schemaPreview":[{"kind":"redis_key","name":"\u0063hmp_cross_engine_fixture:order"}]}]}`, wantErr: true},
 		{name: "malformed generation", body: `{"items":[{"resourceId":9,"displayName":"Events","engine":"clickhouse","clickHouseGeneration":"nope"}]}`, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -226,7 +281,7 @@ func TestCrossEngineTargetDiscovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = up.targets(t.Context(), 1, 0, "")
+			_, err = up.queryClient().targets(t.Context(), 1, 0, "")
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("targets() error = %v, wantErr %t", err, tc.wantErr)
 			}
@@ -255,9 +310,13 @@ func TestDescribeTableUsesExactMachineRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	query := model.PersonalTableSchemaQuery{Database: "orders", Table: "order history"}
-	_, out, err := up.describeTable(t.Context(), nil, describeTableInput{TargetID: 7, PersonalTableSchemaQuery: query})
-	if err != nil || !matchesTableSchema(describeTableInput{TargetID: 7, PersonalTableSchemaQuery: query}, out) || out.Tables[0].Columns[0].Comment != "Order identifier" {
-		t.Fatalf("wrong describe result: %+v, %v", out, err)
+	rawOut, err := up.queryClient().describeTable(t.Context(), describeTableInput{TargetID: 7, PersonalTableSchemaQuery: query})
+	if err != nil {
+		t.Fatalf("describeTable error: %v", err)
+	}
+	out := rawOut.(model.PersonalTableSchemaResponse)
+	if !matchesTableSchema(describeTableInput{TargetID: 7, PersonalTableSchemaQuery: query}, out) || out.Tables[0].Columns[0].Comment != "Order identifier" {
+		t.Fatalf("wrong describe result: %+v", out)
 	}
 	out.Database = "another"
 	if matchesTableSchema(describeTableInput{TargetID: 7, PersonalTableSchemaQuery: query}, out) {
@@ -290,7 +349,7 @@ func TestMCPRedisRejectsUnexpectedWireResults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, _, err := up.runQuery(t.Context(), nil, queryInput{TargetID: 7, Statement: "GET order:101"})
+			result, err := up.queryClient().runQuery(t.Context(), queryInput{TargetID: 7, Statement: "GET order:101"})
 			if (err == nil && result != nil) != tc.valid {
 				t.Fatalf("valid=%t: got %v", tc.valid, err)
 			}
@@ -322,7 +381,7 @@ func TestExecuteInterruptedResponseBody(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			result, _, err := up.runQuery(ctx, nil, queryInput{TargetID: 7, Statement: "SELECT id FROM orders"})
+			result, err := up.queryClient().runQuery(ctx, queryInput{TargetID: 7, Statement: "SELECT id FROM orders"})
 			if result != nil || err == nil || !strings.Contains(err.Error(), "query outcome unconfirmed; no retry was submitted") || posts.Load() != 1 {
 				t.Fatalf("interrupted body: result present=%t error=%v POST count=%d", result != nil, err, posts.Load())
 			}

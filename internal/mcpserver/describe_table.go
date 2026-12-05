@@ -8,20 +8,17 @@ import (
 	"net/url"
 	"strconv"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/fan/controlhub/internal/model"
 )
 
 type describeTableInput struct {
-	TargetID uint64 `json:"targetId" jsonschema:"Resource ID returned by list_targets"`
+	TargetID uint64 `json:"targetId"`
 	model.PersonalTableSchemaQuery
 }
 
-func (u *Upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in describeTableInput) (*mcp.CallToolResult, model.PersonalTableSchemaResponse, error) {
-	var empty model.PersonalTableSchemaResponse
-	if in.TargetID == 0 || in.Validate() != nil || u.containsToken(in.Table, in.Database) {
-		return nil, empty, errors.New("invalid table schema selector")
+func (c *client) describeTable(ctx context.Context, in describeTableInput) (any, error) {
+	if in.TargetID == 0 || in.Validate() != nil || c.containsToken(in.Table, in.Database) {
+		return nil, errors.New("invalid table schema selector")
 	}
 	q := make(url.Values)
 	if in.Database != "" {
@@ -38,19 +35,19 @@ func (u *Upstream) describeTable(ctx context.Context, _ *mcp.CallToolRequest, in
 		path += "?" + q.Encode()
 	}
 	var out model.PersonalTableSchemaResponse
-	if err := u.doRequest(ctx, requestOptions{
+	if err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodGet,
 		path:          path,
 		out:           &out,
 		strict:        true,
 		requiredScope: model.MachineScopeGovernedSelect,
 	}); err != nil {
-		return nil, empty, err
+		return nil, err
 	}
 	if !matchesTableSchema(in, out) {
-		return nil, empty, errors.New("unexpected table schema response")
+		return nil, errors.New("unexpected table schema response")
 	}
-	return nil, out, nil
+	return out, nil
 }
 
 func matchesTableSchema(in describeTableInput, out model.PersonalTableSchemaResponse) bool {
