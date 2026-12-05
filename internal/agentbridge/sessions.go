@@ -156,21 +156,23 @@ type SessionManager struct {
 	managerCtx         context.Context
 	managerCancel      context.CancelFunc
 
-	mu                      sync.Mutex
-	closed                  bool
-	sessions                map[string]*managedSession
-	closedReplays           map[string]*closedSessionReplay
-	closedReplayOrder       []string
-	reservedByAuth          map[string]int
-	inFlightTotal           int
-	inFlightByAuth          map[string]int
-	closingTotal            int
-	closingByAuth           map[string]int
-	workspaceCleanupErrors  int
-	lastWorkspaceCleanupErr string
-	onWorkspaceCleanupError func(error)
-	ephemeralPool           *ephemeralWorkspacePool
-	inFlightCond            *sync.Cond
+	mu                         sync.Mutex
+	closed                     bool
+	sessions                   map[string]*managedSession
+	closedReplays              map[string]*closedSessionReplay
+	closedReplayOrder          []string
+	reservedByAuth             map[string]int
+	inFlightTotal              int
+	inFlightByAuth             map[string]int
+	closingTotal               int
+	closingByAuth              map[string]int
+	workspaceCleanupErrors     int
+	lastWorkspaceCleanupErr    string
+	onWorkspaceCleanupError    func(error)
+	ephemeralPool              *ephemeralWorkspacePool
+	poolCleanupInFlight        bool
+	beforeCleanupEphemeralPool func() // Optional test hook invoked right before pool removal starts.
+	inFlightCond               *sync.Cond
 }
 
 // NewSessionManager constructs a SessionManager for the configured runtimes.
@@ -694,12 +696,25 @@ func (m *SessionManager) takeEphemeralPoolIfDrainedLocked() *ephemeralWorkspaceP
 	}
 	pool := m.ephemeralPool
 	m.ephemeralPool = nil
+	m.poolCleanupInFlight = true
 	return pool
 }
 
 func (m *SessionManager) cleanupEphemeralPool(pool *ephemeralWorkspacePool) {
 	if pool == nil {
 		return
+	}
+	defer func() {
+		m.mu.Lock()
+		m.poolCleanupInFlight = false
+		m.inFlightCond.Broadcast()
+		m.mu.Unlock()
+	}()
+	m.mu.Lock()
+	hook := m.beforeCleanupEphemeralPool
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	closeAll := func() {
 		if pool.dirFD != nil {
@@ -1404,7 +1419,7 @@ func (m *SessionManager) CloseAll(ctx context.Context, reason string) {
 			}
 		}
 		if len(targets) == 0 {
-			if (m.inFlightTotal == 0 && m.closingTotal == 0) || ctx.Err() != nil {
+			if (m.inFlightTotal == 0 && m.closingTotal == 0 && !m.poolCleanupInFlight) || ctx.Err() != nil {
 				m.clearAllClosedReplaysLocked()
 				pool := m.takeEphemeralPoolIfDrainedLocked()
 				m.mu.Unlock()

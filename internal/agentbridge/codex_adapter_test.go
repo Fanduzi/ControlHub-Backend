@@ -1388,6 +1388,7 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 			retiredReason = reason
 		})
 		h.retireTransportIfTurnOwns("rt_1", 0, "pub_1", "turn_cancel_failed")
+		h.emitter.WaitDrained()
 		if retiredPubID != "pub_1" || retiredReason != "turn_cancel_failed" {
 			t.Fatalf("OnTurnTransportRetire got (%q, %q), want (pub_1, turn_cancel_failed)", retiredPubID, retiredReason)
 		}
@@ -1429,7 +1430,7 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 		}
 		rpc.outCh <- []byte("{}\n") // saturate outbound queue
 
-		retired := false
+		var retired atomic.Bool
 		h := &codexSessionHandle{
 			rpc:                 rpc,
 			threadID:            "thr_1",
@@ -1437,7 +1438,7 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
-		h.OnTurnTransportRetire(func(_, _ string) { retired = true })
+		h.OnTurnTransportRetire(func(_, _ string) { retired.Store(true) })
 
 		startedAt := time.Now()
 		_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_stalled", Prompt: "hello"})
@@ -1447,7 +1448,8 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 		if elapsed := time.Since(startedAt); elapsed > 1*time.Second {
 			t.Fatalf("StartTurn hung past codexTurnStartTimeout on saturated queue: %v", elapsed)
 		}
-		if !retired {
+		h.emitter.WaitDrained()
+		if !retired.Load() {
 			t.Fatal("expected saturated turn/start timeout to claim transport retirement")
 		}
 	})
@@ -8716,8 +8718,481 @@ func TestCodexRound26Hardening(t *testing.T) {
 
 		// 3. Exact match on turnID, turnGen, AND expectedPublicTurnID -> DOES retire!
 		h.retireTransportIfTurnOwns("t1", 2, "pub_t2", "turn_cancel_failed")
+		h.emitter.WaitDrained()
 		if !h.retiring || !retired.Load() {
 			t.Fatal("expected exact match on turnID, turnGen, and expectedPublicTurnID to retire")
+		}
+	})
+}
+
+func TestCodexRound27Hardening(t *testing.T) {
+	// Item 1: Passing replyCtx into SendReserved -> EnqueueReserved MUST reject
+	// an expired Codex approval reply inside c.mu.Lock(), placing ZERO approval
+	// frame onto outCh and retiring the transport fail-closed.
+	t.Run("approval_reply_ctx_expires_while_rpc_mu_held_at_SendReserved_never_enqueues", func(t *testing.T) {
+		origTimeout := approvalReplyEnqueueTimeout
+		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		goneCh := make(chan struct{}, 1)
+		rpcMuLocked := make(chan struct{})
+		enqLockEntered := make(chan struct{})
+		rpcMuUnlocked := make(chan struct{})
+
+		var rpc *stdioRPCClient
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r27_appr_ctx",
+			threadID:             "thr_r27_appr_ctx",
+			activeTurnID:         "rt_r27_1",
+			activePublicTurnID:   "pub_r27_1",
+			activeTurnGen:        1,
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(BridgeEvent) {},
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		rpc = &stdioRPCClient{
+			outCh:             make(chan []byte, 4),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			done:              make(chan struct{}),
+			clientCtx:         clientCtx,
+			clientCancel:      clientCancel,
+			redactor:          newSecretRedactor(),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			allowOmitted:      true,
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequestPrepare:  h.prepareServerRequest,
+			onRequest:         h.handleServerRequest,
+			onExit:            h.handleProcessExit,
+			beforeEnqueueReservedLock: func() {
+				// Hold rpc.mu across the approvalReplyEnqueueTimeout (50ms) deadline
+				// right before EnqueueReserved acquires rpc.mu.Lock()!
+				go func() {
+					rpc.mu.Lock()
+					close(rpcMuLocked)
+					<-enqLockEntered
+					time.Sleep(80 * time.Millisecond)
+					rpc.mu.Unlock()
+					close(rpcMuUnlocked)
+				}()
+				<-rpcMuLocked
+				close(enqLockEntered)
+				<-rpcMuUnlocked
+			},
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		rpc.handleLine([]byte(`{"id":"appr_r27_1","method":"item/commandExecution/requestApproval","params":{"threadId":"thr_r27_appr_ctx","turnId":"rt_r27_1","itemId":"cmd_1","command":"echo hi","cwd":"/tmp"}}`))
+
+		select {
+		case <-goneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for fail-closed retirement after expired SendReserved")
+		}
+		rpc.reqWG.Wait()
+
+		select {
+		case frame := <-rpc.outCh:
+			t.Fatalf("expired SendReserved erroneously placed approval frame on outCh: %s", string(frame))
+		default:
+		}
+	})
+
+	// Item 2: Detached start with NO buffered pre-ack notifications ->
+	// ambiguous turn/interrupt observes stdout completion -> terminal Emit
+	// callback synchronously calls handle.Close() -> MUST complete promptly with
+	// ZERO deadlock on h.turnWG.Wait()!
+	t.Run("detached_start_no_buffered_notifs_interrupt_close_inside_terminal_emit_never_deadlocks", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		closeDone := make(chan error, 1)
+		emitEntered := make(chan struct{})
+		releaseCloseCall := make(chan struct{})
+		var emitOnce sync.Once
+		var h *codexSessionHandle
+		h = &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r27_det_int_close",
+			threadID:             "thr_r27_det_int_close",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnCompleted {
+						emitOnce.Do(func() {
+							close(emitEntered)
+							<-releaseCloseCall
+							closeDone <- h.Close(context.Background())
+						})
+					}
+				},
+			},
+		}
+
+		stdoutR, stdoutW := io.Pipe()
+		defer func() { _ = stdoutW.Close() }()
+		readDone := make(chan struct{})
+		rpc := &stdioRPCClient{
+			stdoutRead:        stdoutR,
+			outCh:             make(chan []byte, 8),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			readDone:          readDone,
+			done:              make(chan struct{}),
+			maxLineBytes:      maxJSONRPCLineBytes,
+			clientCtx:         clientCtx,
+			clientCancel:      clientCancel,
+			redactor:          newSecretRedactor(),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			allowOmitted:      true,
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onExit:            h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		go func() {
+			defer close(readDone)
+			defer func() { _ = stdoutR.Close() }()
+			rpc.readLoop(stdoutR)
+		}()
+
+		// Start and detach mid-flight with ZERO buffered pre-ack notifications.
+		callCtx, callCancel := context.WithCancel(context.Background())
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(callCtx, TurnStartRequest{TurnID: "pub_r27_det", Prompt: "detach"})
+			startErrCh <- err
+		}()
+
+		var startFrame []byte
+		select {
+		case startFrame = <-rpc.outCh:
+			rpc.returnSendSlot()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn/start")
+		}
+		callCancel()
+		if err := <-startErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("detached StartTurn err = %v, want context.Canceled", err)
+		}
+
+		h.mu.Lock()
+		recDone := h.activeStart.reconcileDone
+		h.mu.Unlock()
+
+		var startMsg struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(startFrame, &startMsg)
+		// Deliver turn/start ack with ZERO buffered pre-ack notifications so
+		// bindAndFlushStart takes the !st.flushing path and detached reconcile
+		// enters interruptOnceWithRelease while holding h.turnWG!
+		_, _ = fmt.Fprintf(stdoutW, `{"id":%s,"result":{"turn":{"id":"rt_r27_det"}}}`+"\n", string(startMsg.ID))
+
+		var intFrame []byte
+		select {
+		case intFrame = <-rpc.outCh:
+			rpc.returnSendSlot()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for detached turn/interrupt")
+		}
+		var intMsg struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(intFrame, &intMsg)
+
+		// Deliver turn/completed on stdout -> pauses inside Emit(EventTurnCompleted).
+		_, _ = fmt.Fprintln(stdoutW, `{"method":"turn/completed","params":{"threadId":"thr_r27_det_int_close","turn":{"id":"rt_r27_det","status":"completed"}}}`)
+		select {
+		case <-emitEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for EventTurnCompleted callback")
+		}
+
+		// Fail turn/interrupt with an RPC error so interruptOnceWithRelease enters
+		// the ambiguous -> already-completed -> waitEmit path while Emit is blocked!
+		_, _ = fmt.Fprintf(stdoutW, `{"id":%s,"error":{"code":-32600,"message":"already finished"}}`+"\n", string(intMsg.ID))
+		time.Sleep(25 * time.Millisecond)
+
+		// Release Emit(EventTurnCompleted) to synchronously invoke h.Close()!
+		close(releaseCloseCall)
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close inside terminal Emit during detached interruptOnce returned err: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside terminal Emit during detached interruptOnce did not return")
+		}
+		select {
+		case <-recDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("detached reconcileDone did not close promptly")
+		}
+	})
+
+	// Item 3: ALL 3 Codex scoped retirement paths (retireTransportIfTurnOwns,
+	// retireTransportIfStartOwns, and unusable start reply in bindAndFlushStart)
+	// MUST run strictly AFTER a pending prior turn's terminal callback finishes!
+	for _, pathName := range []string{"retire_if_turn_owns", "retire_if_start_owns", "unusable_start_reply"} {
+		t.Run("scoped_retirement_waits_for_prior_terminal_emit/"+pathName, func(t *testing.T) {
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			defer sessionCancel()
+
+			t1Entered := make(chan struct{})
+			releaseT1 := make(chan struct{})
+			retireDone := make(chan struct{}, 1)
+
+			var mu sync.Mutex
+			var order []string
+
+			h := &codexSessionHandle{
+				redactor:             newSecretRedactor(),
+				sessionID:            "sess_r27_ret_" + pathName,
+				threadID:             "thr_r27_ret_" + pathName,
+				activeTurnID:         "rt_1",
+				activePublicTurnID:   "pub_1",
+				activeTurnGen:        1,
+				sessionCtx:           sessionCtx,
+				sessionCancel:        sessionCancel,
+				approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+				canceledTurns:        make(map[string]bool),
+				interrupts:           make(map[string]*codexInterruptState),
+				turnTerminalEmitted:  make(map[[32]byte]struct{}),
+				streamedMessageItems: make(map[[32]byte]struct{}),
+				outboundSem:          make(chan struct{}, 1),
+				callbacks: CallbackFuncs{
+					EmitFunc: func(ev BridgeEvent) {
+						if ev.Type == EventTurnCompleted && ev.TurnID == "pub_1" {
+							close(t1Entered)
+							<-releaseT1
+						}
+						mu.Lock()
+						order = append(order, ev.TurnID+":"+string(ev.Type))
+						mu.Unlock()
+					},
+				},
+			}
+			h.OnTurnTransportRetire(func(pubID, reason string) {
+				mu.Lock()
+				order = append(order, "retire:"+pubID+":"+reason)
+				mu.Unlock()
+				select {
+				case retireDone <- struct{}{}:
+				default:
+				}
+			})
+
+			// 1. Trigger Turn 1 completion and stall inside its terminal Emit callback.
+			h.handleNotificationWithSeq(1, "turn/completed", json.RawMessage(
+				fmt.Sprintf(`{"threadId":"%s","turn":{"id":"rt_1","status":"completed"}}`, h.threadID),
+			))
+			select {
+			case <-t1Entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for Turn 1 terminal emit")
+			}
+
+			// 2. Trigger the scoped retirement path for Turn 2 while Turn 1 is stalled!
+			var wantRetireEntry string
+			switch pathName {
+			case "retire_if_turn_owns":
+				h.mu.Lock()
+				h.activeTurnID = "rt_2"
+				h.activePublicTurnID = "pub_2"
+				h.activeTurnGen = 2
+				h.mu.Unlock()
+				h.retireTransportIfTurnOwns("rt_2", 2, "pub_2", "turn_cancel_failed")
+				wantRetireEntry = "retire:pub_2:turn_cancel_failed"
+			case "retire_if_start_owns":
+				st := &codexStartState{publicTurnID: "pub_2", turnGen: 2, startDoneCh: make(chan struct{}), starting: true}
+				h.mu.Lock()
+				h.activeStart = st
+				h.mu.Unlock()
+				h.retireTransportIfStartOwns(st, "turn_start_timeout")
+				wantRetireEntry = "retire:pub_2:turn_start_timeout"
+			case "unusable_start_reply":
+				st := &codexStartState{publicTurnID: "pub_2", turnGen: 2, startDoneCh: make(chan struct{}), starting: true}
+				h.mu.Lock()
+				h.activeStart = st
+				h.mu.Unlock()
+				_, _, _ = h.bindAndFlushStart(st, rpcCallResult{result: json.RawMessage(`{"turn":{"id":""}}`)})
+				wantRetireEntry = "retire:pub_2:turn_start_ambiguous"
+			}
+
+			// 3. Scoped retirement MUST NOT overtake pending Turn 1 terminal emit!
+			select {
+			case <-retireDone:
+				close(releaseT1)
+				t.Fatalf("scoped retirement (%s) fired ahead of pending Turn 1 terminal emit", pathName)
+			case <-time.After(40 * time.Millisecond):
+			}
+
+			// 4. Release Turn 1 -> strict FIFO order: pub_1:turn.completed then retire!
+			close(releaseT1)
+			select {
+			case <-retireDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for scoped retirement (%s)", pathName)
+			}
+
+			mu.Lock()
+			got := append([]string(nil), order...)
+			mu.Unlock()
+			want := []string{"pub_1:turn.completed", wantRetireEntry}
+			if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+				t.Fatalf("order = %v, want %v", got, want)
+			}
+		})
+	}
+
+	// Item 4: During pre-ack flushing in bindAndFlushStart, each dequeued
+	// notification is enqueued onto h.emitter INSIDE h.mu so a concurrent
+	// readLoop overflow can NEVER enqueue EventTurnFailed ahead of an already-
+	// dequeued notification!
+	t.Run("pre_ack_flush_enqueue_under_mu_cannot_be_overtaken_by_overflow", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		startedEntered := make(chan struct{})
+		releaseStarted := make(chan struct{})
+		goneCh := make(chan struct{}, 1)
+
+		var mu sync.Mutex
+		var order []string
+		var overflowTriggered atomic.Bool
+
+		var h *codexSessionHandle
+		st := &codexStartState{
+			publicTurnID: "pub_r27_flush",
+			turnGen:      1,
+			startDoneCh:  make(chan struct{}),
+			starting:     true,
+			preAckNotifs: []codexBufferedNotif{
+				{
+					method:  "turn/started",
+					params:  json.RawMessage(`{"threadId":"thr_r27_flush","turn":{"id":"rt_flush"}}`),
+					turnID:  "rt_flush",
+					recvSeq: 1,
+				},
+				{
+					method:  "item/agentMessage/delta",
+					params:  json.RawMessage(`{"threadId":"thr_r27_flush","turnId":"rt_flush","itemId":"m1","delta":"second"}`),
+					turnID:  "rt_flush",
+					recvSeq: 2,
+				},
+			},
+			preAckCount: 2,
+		}
+
+		h = &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r27_flush",
+			threadID:             "thr_r27_flush",
+			activeStart:          st,
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnStarted {
+						close(startedEntered)
+						<-releaseStarted
+					}
+					mu.Lock()
+					order = append(order, string(ev.Type))
+					mu.Unlock()
+				},
+			},
+			afterFlushNotifEnqueued: func() {
+				// Trigger a post-bind queue overflow immediately after the first
+				// pre-ack notification (turn/started) is popped and enqueued under h.mu.
+				if overflowTriggered.CompareAndSwap(false, true) {
+					h.mu.Lock()
+					st.postBindBytes = maxCodexQueueBytes
+					h.mu.Unlock()
+					h.handleNotificationWithSeq(3, "item/agentMessage/delta",
+						json.RawMessage(`{"threadId":"thr_r27_flush","turnId":"rt_flush","itemId":"m2","delta":"boom"}`))
+				}
+			},
+		}
+		h.OnTransportClosed(func() {
+			mu.Lock()
+			order = append(order, "transport_closed")
+			mu.Unlock()
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		_, _, err := h.bindAndFlushStart(st, rpcCallResult{result: json.RawMessage(`{"turn":{"id":"rt_flush"}}`)})
+		if err != nil {
+			t.Fatalf("bindAndFlushStart: %v", err)
+		}
+
+		select {
+		case <-startedEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for flushed turn.started emit")
+		}
+		close(releaseStarted)
+
+		select {
+		case <-goneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for overflow OnTransportClosed")
+		}
+
+		mu.Lock()
+		got := append([]string(nil), order...)
+		mu.Unlock()
+		want := []string{"turn.started", "turn.failed", "transport_closed"}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+			t.Fatalf("flush+overflow order = %v, want %v", got, want)
 		}
 	})
 }

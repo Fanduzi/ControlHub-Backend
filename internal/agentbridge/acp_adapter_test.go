@@ -6783,3 +6783,266 @@ func TestACPRound26Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestACPRound27Hardening(t *testing.T) {
+	// Item 1: Passing replyCtx into SendReserved -> EnqueueReserved MUST reject
+	// an expired ACP permission reply inside c.mu.Lock(), placing ZERO permission
+	// reply frame onto outCh and retiring the transport fail-closed.
+	t.Run("permission_reply_ctx_expires_while_rpc_mu_held_at_SendReserved_never_enqueues", func(t *testing.T) {
+		origTimeout := approvalReplyEnqueueTimeout
+		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		goneCh := make(chan struct{}, 1)
+		rpcMuLocked := make(chan struct{})
+		enqLockEntered := make(chan struct{})
+		rpcMuUnlocked := make(chan struct{})
+
+		var rpc *stdioRPCClient
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r27_acp_perm_ctx",
+			acpSessionID:    "acp_r27_perm_ctx",
+			activeTurnID:    "pub_r27_acp_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(BridgeEvent) {},
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+
+		rpc = &stdioRPCClient{
+			outCh:             make(chan []byte, 4),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			done:              make(chan struct{}),
+			clientCtx:         rpcCtx,
+			clientCancel:      rpcCancel,
+			redactor:          newSecretRedactor(),
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 2),
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequestPrepare:  h.prepareServerRequest,
+			onRequest:         h.handleServerRequest,
+			onExit:            h.handleProcessExit,
+			beforeEnqueueReservedLock: func() {
+				go func() {
+					rpc.mu.Lock()
+					close(rpcMuLocked)
+					<-enqLockEntered
+					time.Sleep(80 * time.Millisecond)
+					rpc.mu.Unlock()
+					close(rpcMuUnlocked)
+				}()
+				<-rpcMuLocked
+				close(enqLockEntered)
+				<-rpcMuUnlocked
+			},
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		rpc.handleLine([]byte(`{"jsonrpc":"2.0","id":"perm_r27_1","method":"session/request_permission","params":{"sessionId":"acp_r27_perm_ctx","toolCall":{"toolCallId":"tc_r27","title":"Run ls","kind":"execute","rawInput":{"cmd":"ls"}},"options":[{"optionId":"raw_allow","name":"Allow once","kind":"allow_once"}]}}`))
+
+		select {
+		case <-goneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for fail-closed ACP retirement after expired SendReserved")
+		}
+		rpc.reqWG.Wait()
+
+		select {
+		case frame := <-rpc.outCh:
+			t.Fatalf("expired SendReserved erroneously placed ACP permission reply on outCh: %s", string(frame))
+		default:
+		}
+	})
+
+	// Item 5: ACP terminal emits (BOTH normal completion AND definitive RPC
+	// rejection) MUST be enqueued onto h.emitter INSIDE the exact same h.mu lock
+	// that clears h.activeTurnID so a concurrent direct StartTurn grabbing the
+	// newly released slot can NEVER enqueue turn2.started ahead of turn1's
+	// terminal event!
+	for _, tc := range []struct {
+		name         string
+		replyFmt     string
+		wantTerminal string
+	}{
+		{
+			name:         "normal_completion",
+			replyFmt:     `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`,
+			wantTerminal: "turn1:turn.completed",
+		},
+		{
+			name:         "definitive_rpc_rejection",
+			replyFmt:     `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"rejected"}}`,
+			wantTerminal: "turn1:turn.failed",
+		},
+	} {
+		t.Run("concurrent_direct_StartTurn_preserves_FIFO_order/"+tc.name, func(t *testing.T) {
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			defer sessionCancel()
+			rpcCtx, rpcCancel := context.WithCancel(context.Background())
+			defer rpcCancel()
+
+			deltaEntered := make(chan struct{})
+			releaseDelta := make(chan struct{})
+			turn2Done := make(chan struct{}, 1)
+
+			var mu sync.Mutex
+			var order []string
+
+			h := &acpSessionHandle{
+				redactor:        newSecretRedactor(),
+				sessionID:       "sess_r27_acp_order_" + tc.name,
+				acpSessionID:    "acp_r27_order_" + tc.name,
+				sessionCtx:      sessionCtx,
+				sessionCancel:   sessionCancel,
+				approvalCancels: make(map[uint64]context.CancelFunc),
+				toolNames:       make(map[string]string),
+				toolCalls:       make(map[string]acpTrackedToolCall),
+				outboundSem:     make(chan struct{}, 1),
+				callbacks: CallbackFuncs{
+					EmitFunc: func(ev BridgeEvent) {
+						if ev.TurnID == "turn1" && ev.Type == EventMessageDelta {
+							close(deltaEntered)
+							<-releaseDelta
+						}
+						mu.Lock()
+						order = append(order, ev.TurnID+":"+string(ev.Type))
+						mu.Unlock()
+						if ev.TurnID == "turn2" && ev.Type == EventTurnCompleted {
+							select {
+							case turn2Done <- struct{}{}:
+							default:
+							}
+						}
+					},
+				},
+			}
+
+			rpc := &stdioRPCClient{
+				outCh:             make(chan []byte, 8),
+				closingCh:         make(chan struct{}),
+				writerDone:        make(chan struct{}),
+				done:              make(chan struct{}),
+				clientCtx:         rpcCtx,
+				clientCancel:      rpcCancel,
+				redactor:          newSecretRedactor(),
+				pending:           make(map[string]chan rpcCallResult),
+				reqSem:            make(chan struct{}, 2),
+				onNotificationSeq: h.handleNotificationWithSeq,
+				onRequestPrepare:  h.prepareServerRequest,
+				onRequest:         h.handleServerRequest,
+				onExit:            h.handleProcessExit,
+			}
+			rpc.initSendSlots()
+			h.rpc = rpc
+
+			if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn1", Prompt: "t1"}); err != nil {
+				t.Fatalf("StartTurn(turn1): %v", err)
+			}
+			var p1Frame []byte
+			select {
+			case p1Frame = <-rpc.outCh:
+				rpc.returnSendSlot()
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for turn1 session/prompt")
+			}
+			var p1 struct {
+				ID json.RawMessage `json:"id"`
+			}
+			_ = json.Unmarshal(p1Frame, &p1)
+
+			// Stall the single emitter goroutine on turn1's streaming delta so any
+			// newly enqueued callbacks (turn1 terminal + turn2 turn.started) queue
+			// strictly in enqueue order!
+			rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hold"}}}}`, h.acpSessionID)))
+			select {
+			case <-deltaEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for turn1 delta callback")
+			}
+
+			// Deliver turn1's terminal reply -> prompt worker clears h.activeTurnID
+			// AND enqueues turn1's terminal emit atomically under h.mu!
+			rpc.handleLine([]byte(fmt.Sprintf(tc.replyFmt, string(p1.ID))))
+
+			// Immediately race direct StartTurn(turn2) until turn1 releases the slot
+			// (while h.emitter is STILL stalled on turn1's delta!).
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				_, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn2", Prompt: "t2"})
+				if err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					close(releaseDelta)
+					t.Fatalf("concurrent StartTurn(turn2) never admitted: %v", err)
+				}
+				time.Sleep(1 * time.Millisecond)
+			}
+			var p2Frame []byte
+			select {
+			case p2Frame = <-rpc.outCh:
+				rpc.returnSendSlot()
+			case <-time.After(2 * time.Second):
+				close(releaseDelta)
+				t.Fatal("timed out waiting for turn2 session/prompt")
+			}
+			var p2 struct {
+				ID json.RawMessage `json:"id"`
+			}
+			_ = json.Unmarshal(p2Frame, &p2)
+
+			// Unblock turn1's delta, then complete turn2 and verify strict FIFO order!
+			close(releaseDelta)
+			rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, string(p2.ID))))
+
+			select {
+			case <-turn2Done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for turn2.completed")
+			}
+			_ = h.Close(context.Background())
+
+			mu.Lock()
+			got := append([]string(nil), order...)
+			mu.Unlock()
+			want := []string{
+				"turn1:turn.started",
+				"turn1:message.delta",
+				tc.wantTerminal,
+				"turn2:turn.started",
+				"turn2:turn.completed",
+			}
+			if len(got) != len(want) {
+				t.Fatalf("ACP concurrent StartTurn order = %v, want %v", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("order[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+				}
+			}
+		})
+	}
+}

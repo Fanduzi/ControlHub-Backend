@@ -664,6 +664,7 @@ type codexSessionHandle struct {
 	beforeEarlyInterrupt    func() // Optional test hook invoked right before early interruptOnce.
 	onInterruptEnqueueEnter func() // Optional test hook invoked right before turn/interrupt startCall.
 	afterInterruptReserve   func() // Optional test hook invoked right after ReserveSend before h.mu.Lock in interruptOnce.
+	afterFlushNotifEnqueued func() // Optional test hook invoked after a pre-ack flushed notification is enqueued under h.mu.
 }
 
 func (h *codexSessionHandle) outboundSemChan() chan struct{} {
@@ -772,8 +773,14 @@ func (h *codexSessionHandle) finishTerminalEmit(emitDone chan struct{}) {
 	close(emitDone)
 }
 
-func (h *codexSessionHandle) emitAsync(ev BridgeEvent) {
-	h.emitter.Enqueue(func() {
+func (h *codexSessionHandle) emitStreaming(ev BridgeEvent) {
+	h.emitter.EnqueueStreaming(bridgeEventSize(ev), func() {
+		h.callbacks.Emit(ev)
+	})
+}
+
+func (h *codexSessionHandle) emitCritical(ev BridgeEvent) {
+	h.emitter.EnqueueCritical(func() {
 		h.callbacks.Emit(ev)
 	})
 }
@@ -800,13 +807,44 @@ func (h *codexSessionHandle) dispatchOrderedTerminalEmitLocked(fn func()) chan s
 	emitDone := make(chan struct{})
 	h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
 	h.lastTerminalEmitDone = emitDone
-	h.emitter.Enqueue(func() {
+	h.emitter.EnqueueCritical(func() {
 		defer h.finishTerminalEmit(emitDone)
 		if fn != nil {
 			fn()
 		}
 	})
 	return emitDone
+}
+
+// enqueueScopedRetireLocked marks the handle retiring and schedules any
+// registered scoped-retirement or transport-closed callback through
+// h.emitter.EnqueueCritical while holding h.mu so a successor's retirement can
+// NEVER overtake a pending prior turn's terminal callback on the single FIFO
+// emitter. Caller MUST hold h.mu.
+func (h *codexSessionHandle) enqueueScopedRetireLocked(pubID, reason string) {
+	h.retiring = true
+	if h.transportGoneFired {
+		return
+	}
+	if h.onTurnRetire != nil {
+		h.transportGoneFired = true
+		fireTurn := h.onTurnRetire
+		h.emitter.EnqueueCritical(func() {
+			fireTurn(pubID, reason)
+		})
+	} else if h.onTransportGone != nil {
+		h.transportGoneFired = true
+		fireGone := h.onTransportGone
+		h.emitter.EnqueueCritical(func() {
+			h.mu.Lock()
+			h.transportClosedReady = true
+			h.mu.Unlock()
+			go fireGone()
+		})
+	} else {
+		h.pendingTurnRetireID = pubID
+		h.pendingTurnRetireWhy = reason
+	}
 }
 
 func (h *codexSessionHandle) waitTerminalEmits() {
@@ -859,16 +897,15 @@ func resolveCodexTransportCause(rpc *stdioRPCClient, initial error) (code, msg s
 func (h *codexSessionHandle) OnTurnTransportRetire(fn func(publicTurnID, reason string)) {
 	h.mu.Lock()
 	h.onTurnRetire = fn
-	var fireID, fireWhy string
 	if h.retiring && h.pendingTurnRetireWhy != "" && !h.transportGoneFired && fn != nil {
 		h.transportGoneFired = true
-		fireID = h.pendingTurnRetireID
-		fireWhy = h.pendingTurnRetireWhy
+		fireID := h.pendingTurnRetireID
+		fireWhy := h.pendingTurnRetireWhy
+		h.emitter.EnqueueCritical(func() {
+			fn(fireID, fireWhy)
+		})
 	}
 	h.mu.Unlock()
-	if fireWhy != "" {
-		fn(fireID, fireWhy)
-	}
 }
 
 func decodeCodexTurnStart(res rpcCallResult) (string, error) {
@@ -1087,36 +1124,16 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 			h.mu.Unlock()
 			return "", false, errSessionRetired
 		}
-		var fireTurn func(string, string)
-		var fireGone func()
 		pubID := st.publicTurnID
 		h.mu.Lock()
 		owns := h.activeStart == st
 		alreadyRetiring := h.retiring
 		alreadyClosed := h.closed
 		if owns && !errors.Is(decErr, errTurnStartRejected) && !h.closed && !h.retiring {
-			h.retiring = true
-			if !h.transportGoneFired {
-				if h.onTurnRetire != nil {
-					h.transportGoneFired = true
-					fireTurn = h.onTurnRetire
-				} else if h.onTransportGone != nil {
-					h.transportClosedReady = true
-					h.transportGoneFired = true
-					fireGone = h.onTransportGone
-				} else {
-					h.pendingTurnRetireID = pubID
-					h.pendingTurnRetireWhy = "turn_start_ambiguous"
-				}
-			}
+			h.enqueueScopedRetireLocked(pubID, "turn_start_ambiguous")
 		}
 		h.clearStartLocked(st)
 		h.mu.Unlock()
-		if fireTurn != nil {
-			fireTurn(pubID, "turn_start_ambiguous")
-		} else if fireGone != nil {
-			go fireGone()
-		}
 		// If reply/exit retirement already claimed this successor turn, return
 		// errSessionRetired even on a definitive RPC rejection so SessionManager
 		// does not clear sess.turnActive and drop the retiring turn.failed event.
@@ -1225,7 +1242,7 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 				// StartTurn so buffered turn.started/tool.started strictly precede
 				// waiting approvals while synchronous StartTurn inside a prior turn's
 				// terminal Emit callback can never self-deadlock on h.emitter.
-				h.emitter.Enqueue(func() {
+				h.emitter.EnqueueCritical(func() {
 					st.closeStartDone()
 				})
 				h.mu.Unlock()
@@ -1261,7 +1278,7 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 						h.emitValidatedTerminalNotification(methodCopy, paramsCopy, emitTurnID)
 					})
 				} else {
-					h.emitter.Enqueue(func() {
+					h.emitter.EnqueueCritical(func() {
 						st.closeStartDone()
 					})
 				}
@@ -1275,12 +1292,19 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 				h.failMalformedTurnCompletedLocked(st, item.turnID, emitTurnID)
 				break
 			}
+			// Enqueue the dequeued non-terminal notification onto h.emitter WHILE
+			// STILL HOLDING h.mu so a concurrent readLoop overflow can NEVER
+			// enqueue turn.failed ahead of this already-dequeued notification!
+			h.dispatchNonTerminalNotificationLocked(item.method, item.params, item.turnID, emitTurnID, item.recvSeq)
+			hook := h.afterFlushNotifEnqueued
 			h.mu.Unlock()
 
 			if st.releaseWorkerWG != nil {
 				st.releaseWorkerWG()
 			}
-			h.dispatchNotification(item.method, item.params, item.turnID, emitTurnID, item.recvSeq)
+			if hook != nil {
+				hook()
+			}
 		}
 	}
 
@@ -1537,7 +1561,11 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 				if hook != nil {
 					hook()
 				}
-				if err := h.interruptOnce(context.Background(), turnID, st.turnGen, st.publicTurnID); err != nil {
+				earlyCtx := h.sessionCtx
+				if earlyCtx == nil {
+					earlyCtx = context.Background()
+				}
+				if err := h.interruptOnce(earlyCtx, turnID, st.turnGen, st.publicTurnID); err != nil {
 					if errors.Is(err, errNoActiveTurn) {
 						// Turn completed cleanly before interruptOnce acquired h.mu;
 						// cancel arrived too late for an already-completed turn.
@@ -1614,7 +1642,11 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 				if !stillActive {
 					return
 				}
-				if err := h.interruptOnce(context.Background(), turnID, st.turnGen, st.publicTurnID); err != nil {
+				reconcileCtx := h.sessionCtx
+				if reconcileCtx == nil {
+					reconcileCtx = context.Background()
+				}
+				if err := h.interruptOnceWithRelease(reconcileCtx, turnID, st.turnGen, st.publicTurnID, releaseTurnWG); err != nil {
 					if errors.Is(err, errNoActiveTurn) {
 						// Turn completed cleanly between stillActive check and interruptOnce.
 						return
@@ -1685,9 +1717,6 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 }
 
 func (h *codexSessionHandle) retireTransportIfTurnOwns(turnID string, expectedGen uint64, expectedPublicTurnID, reason string) {
-	var fireTurn func(string, string)
-	var fireGone func()
-	var pubID string
 	h.mu.Lock()
 	if !h.closed && !h.retiring &&
 		h.activeStart == nil &&
@@ -1695,58 +1724,17 @@ func (h *codexSessionHandle) retireTransportIfTurnOwns(turnID string, expectedGe
 		h.activeTurnGen == expectedGen &&
 		h.activePublicTurnID == expectedPublicTurnID &&
 		!h.isTurnTerminalLocked(turnID) {
-		h.retiring = true
-		pubID = h.activePublicTurnID
-		if !h.transportGoneFired {
-			if h.onTurnRetire != nil {
-				h.transportGoneFired = true
-				fireTurn = h.onTurnRetire
-			} else if h.onTransportGone != nil {
-				h.transportClosedReady = true
-				h.transportGoneFired = true
-				fireGone = h.onTransportGone
-			} else {
-				h.pendingTurnRetireID = pubID
-				h.pendingTurnRetireWhy = reason
-			}
-		}
+		h.enqueueScopedRetireLocked(h.activePublicTurnID, reason)
 	}
 	h.mu.Unlock()
-	if fireTurn != nil {
-		fireTurn(pubID, reason)
-	} else if fireGone != nil {
-		go fireGone()
-	}
 }
 
 func (h *codexSessionHandle) retireTransportIfStartOwns(st *codexStartState, reason string) {
-	var fireTurn func(string, string)
-	var fireGone func()
-	var pubID string
 	h.mu.Lock()
 	if !h.closed && !h.retiring && h.activeStart == st {
-		h.retiring = true
-		pubID = st.publicTurnID
-		if !h.transportGoneFired {
-			if h.onTurnRetire != nil {
-				h.transportGoneFired = true
-				fireTurn = h.onTurnRetire
-			} else if h.onTransportGone != nil {
-				h.transportClosedReady = true
-				h.transportGoneFired = true
-				fireGone = h.onTransportGone
-			} else {
-				h.pendingTurnRetireID = pubID
-				h.pendingTurnRetireWhy = reason
-			}
-		}
+		h.enqueueScopedRetireLocked(st.publicTurnID, reason)
 	}
 	h.mu.Unlock()
-	if fireTurn != nil {
-		fireTurn(pubID, reason)
-	} else if fireGone != nil {
-		go fireGone()
-	}
 }
 
 // interruptOnce sends at most one turn/interrupt RPC per exact runtimeTurnID.
@@ -1757,6 +1745,10 @@ func (h *codexSessionHandle) retireTransportIfStartOwns(st *codexStartState, rea
 // timeout or ambiguous error, ownership is retained (recorded as ambiguous) so
 // no second turn/interrupt RPC can ever be sent for the same turn ID.
 func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string, targetGen uint64, targetPublicTurnID string) error {
+	return h.interruptOnceWithRelease(ctx, turnID, targetGen, targetPublicTurnID, nil)
+}
+
+func (h *codexSessionHandle) interruptOnceWithRelease(ctx context.Context, turnID string, targetGen uint64, targetPublicTurnID string, releaseWG func()) error {
 	h.mu.Lock()
 	if existing, ok := h.interrupts[turnID]; ok && existing.turnGen == targetGen {
 		h.mu.Unlock()
@@ -1978,7 +1970,21 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string, t
 	}
 	h.mu.Unlock()
 
-	<-waitEmit
+	// Release any detached worker WaitGroup BEFORE waiting on waitEmit and
+	// select on h.sessionCtx.Done() so a terminal Emit callback synchronously
+	// invoking handle.Close() (which cancels sessionCtx and waits on h.turnWG)
+	// wakes interruptOnce immediately with zero deadlock.
+	if releaseWG != nil {
+		releaseWG()
+	}
+	if h.sessionCtx != nil {
+		select {
+		case <-waitEmit:
+		case <-h.sessionCtx.Done():
+		}
+	} else {
+		<-waitEmit
+	}
 
 	h.mu.Lock()
 	is.err = nil
@@ -2351,19 +2357,23 @@ func (h *codexSessionHandle) ensureTurnItemCacheLocked(turnID string) *codexTurn
 // oversized keys/payloads collapse fail-closed, and count/byte caps trigger a
 // sticky per-turn overflow flag without evicting existing records.
 func (h *codexSessionHandle) upsertTurnItem(turnID, itemID string, item codexTrackedItem) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.upsertTurnItemLocked(turnID, itemID, item)
+}
+
+func (h *codexSessionHandle) upsertTurnItemLocked(turnID, itemID string, item codexTrackedItem) {
 	if turnID == "" || itemID == "" {
 		return
 	}
 	itemID = strings.Clone(itemID)
 	if len(itemID) > maxCodexProposalEntryBytes {
-		h.mu.Lock()
 		if cache := h.ensureTurnItemCacheLocked(turnID); cache != nil {
 			cache.overflow = true
 			if item.Terminal {
 				cache.completionCorrupted = true
 			}
 		}
-		h.mu.Unlock()
 		return
 	}
 	if !item.Terminal && !item.Unpreviewable {
@@ -2396,8 +2406,6 @@ func (h *codexSessionHandle) upsertTurnItem(turnID, itemID string, item codexTra
 		item.RetainedBytes = len(itemID) + len(item.CommandExec.Command) + len(item.CommandExec.Cwd)
 	}
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	cache := h.ensureTurnItemCacheLocked(turnID)
 	if cache == nil {
 		return
@@ -2442,10 +2450,16 @@ func (h *codexSessionHandle) upsertTurnItem(turnID, itemID string, item codexTra
 }
 
 func (h *codexSessionHandle) markItemTerminal(turnID, itemID string, kind codexItemKind, recvSeq uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.markItemTerminalLocked(turnID, itemID, kind, recvSeq)
+}
+
+func (h *codexSessionHandle) markItemTerminalLocked(turnID, itemID string, kind codexItemKind, recvSeq uint64) {
 	if turnID == "" || itemID == "" {
 		return
 	}
-	h.upsertTurnItem(turnID, itemID, codexTrackedItem{
+	h.upsertTurnItemLocked(turnID, itemID, codexTrackedItem{
 		Kind:     kind,
 		RecvSeq:  recvSeq,
 		Terminal: true,
@@ -2453,15 +2467,19 @@ func (h *codexSessionHandle) markItemTerminal(turnID, itemID string, kind codexI
 }
 
 func (h *codexSessionHandle) markTurnCompletionCorrupted(turnID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.markTurnCompletionCorruptedLocked(turnID)
+}
+
+func (h *codexSessionHandle) markTurnCompletionCorruptedLocked(turnID string) {
 	if turnID == "" {
 		return
 	}
-	h.mu.Lock()
 	if cache := h.ensureTurnItemCacheLocked(turnID); cache != nil {
 		cache.overflow = true
 		cache.completionCorrupted = true
 	}
-	h.mu.Unlock()
 }
 
 func (h *codexSessionHandle) lookupCommandExecItem(turnID, itemID string, reqSeq uint64) (item codexTrackedItem, found bool, blocked bool) {
@@ -2978,15 +2996,57 @@ func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method st
 		return
 	}
 	emitTurnID := h.emitTurnIDLocked()
-	h.mu.Unlock()
-
-	h.dispatchNotification(method, params, turnID, emitTurnID, recvSeq)
+	switch method {
+	case "turn/completed":
+		if _, _, ok := parseCodexTurnCompleted(params); !ok {
+			// Malformed turn/completed notification: atomically claim retirement
+			// under h.mu BEFORE emitting EventTurnFailed so SessionManager cannot
+			// admit a successor turn onto a dying transport.
+			h.failMalformedTurnCompletedLocked(nil, turnID, emitTurnID)
+			return
+		}
+		if !h.markTurnTerminalLocked(turnID) {
+			h.mu.Unlock()
+			return
+		}
+		paramsCopy := append(json.RawMessage(nil), params...)
+		h.dispatchOrderedTerminalEmitLocked(func() {
+			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
+		})
+		h.mu.Unlock()
+		return
+	case "error":
+		willRetry, _, ok := parseCodexErrorNotification(params)
+		if !ok || willRetry {
+			h.mu.Unlock()
+			return
+		}
+		if !h.markTurnTerminalLocked(turnID) {
+			h.mu.Unlock()
+			return
+		}
+		paramsCopy := append(json.RawMessage(nil), params...)
+		h.dispatchOrderedTerminalEmitLocked(func() {
+			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
+		})
+		h.mu.Unlock()
+		return
+	default:
+		h.dispatchNonTerminalNotificationLocked(method, params, turnID, emitTurnID, recvSeq)
+		h.mu.Unlock()
+		return
+	}
 }
 
-func (h *codexSessionHandle) dispatchNotification(method string, params json.RawMessage, runtimeTurnID, emitTurnID string, recvSeq uint64) {
+// dispatchNonTerminalNotificationLocked updates per-turn item/stream state and
+// enqueues the corresponding BridgeEvent onto h.emitter WHILE STILL HOLDING
+// h.mu (non-blocking O(1) leaf lock) so neither pre-ack flushing nor live
+// notification handling can ever race with concurrent overflow/retirement.
+// Caller MUST hold h.mu.
+func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string, params json.RawMessage, runtimeTurnID, emitTurnID string, recvSeq uint64) {
 	switch method {
 	case "turn/started":
-		h.emitAsync(BridgeEvent{
+		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventTurnStarted,
@@ -3008,16 +3068,14 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		}
 		if p.ItemID != "" {
 			digest := sha256.Sum256([]byte(p.ItemID))
-			h.mu.Lock()
 			if h.streamedMessageItems == nil {
 				h.streamedMessageItems = make(map[[32]byte]struct{})
 			}
 			if len(h.streamedMessageItems) < maxCodexTrackedItems {
 				h.streamedMessageItems[digest] = struct{}{}
 			}
-			h.mu.Unlock()
 		}
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventMessageDelta,
@@ -3033,7 +3091,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil || p.Delta == "" {
 			return
 		}
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventReasoningDelta,
@@ -3056,13 +3114,13 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		switch metaKind {
 		case codexItemKindFileChange:
 			if itemID, summary, ok := decodeCodexFileChangeProposal(params, h.redactor); ok {
-				h.upsertTurnItem(runtimeTurnID, itemID, codexTrackedItem{
+				h.upsertTurnItemLocked(runtimeTurnID, itemID, codexTrackedItem{
 					Kind:       codexItemKindFileChange,
 					RecvSeq:    recvSeq,
 					FileChange: summary,
 				})
 			} else {
-				h.upsertTurnItem(runtimeTurnID, metaItemID, codexTrackedItem{
+				h.upsertTurnItemLocked(runtimeTurnID, metaItemID, codexTrackedItem{
 					Kind:          codexItemKindFileChange,
 					RecvSeq:       recvSeq,
 					Unpreviewable: true,
@@ -3070,20 +3128,20 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			}
 		case codexItemKindCommandExecution:
 			if itemID, summary, ok := decodeCodexCommandExecProposal(params); ok {
-				h.upsertTurnItem(runtimeTurnID, itemID, codexTrackedItem{
+				h.upsertTurnItemLocked(runtimeTurnID, itemID, codexTrackedItem{
 					Kind:        codexItemKindCommandExecution,
 					RecvSeq:     recvSeq,
 					CommandExec: summary,
 				})
 			} else {
-				h.upsertTurnItem(runtimeTurnID, metaItemID, codexTrackedItem{
+				h.upsertTurnItemLocked(runtimeTurnID, metaItemID, codexTrackedItem{
 					Kind:          codexItemKindCommandExecution,
 					RecvSeq:       recvSeq,
 					Unpreviewable: true,
 				})
 			}
 		default:
-			h.upsertTurnItem(runtimeTurnID, metaItemID, codexTrackedItem{
+			h.upsertTurnItemLocked(runtimeTurnID, metaItemID, codexTrackedItem{
 				Kind:          metaKind,
 				RecvSeq:       recvSeq,
 				Unpreviewable: true,
@@ -3102,7 +3160,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if !isTool {
 			return
 		}
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolStarted,
@@ -3127,7 +3185,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		if err := json.Unmarshal(params, &p); err != nil {
 			return
 		}
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolProgress,
@@ -3147,11 +3205,11 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		// the malformed telemetry.
 		metaItemID, metaItemType, idOK := extractStrictCodexItemIdentity(params)
 		if !idOK {
-			h.markTurnCompletionCorrupted(runtimeTurnID)
+			h.markTurnCompletionCorruptedLocked(runtimeTurnID)
 			return
 		}
 		// Pre-telemetry non-revivable terminal tombstoning runs FIRST under ONE h.mu lock.
-		h.markItemTerminal(runtimeTurnID, metaItemID, classifyCodexItemKind(metaItemType), recvSeq)
+		h.markItemTerminalLocked(runtimeTurnID, metaItemID, classifyCodexItemKind(metaItemType), recvSeq)
 
 		var p struct {
 			Item codexThreadItem `json:"item"`
@@ -3163,12 +3221,10 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		p.Item.Type = metaItemType
 		if p.Item.Type == "agentMessage" {
 			digest := sha256.Sum256([]byte(p.Item.ID))
-			h.mu.Lock()
 			_, alreadyStreamed := h.streamedMessageItems[digest]
 			delete(h.streamedMessageItems, digest)
-			h.mu.Unlock()
 			if !alreadyStreamed && p.Item.Text != "" {
-				h.emitAsync(BridgeEvent{
+				h.emitStreaming(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    emitTurnID,
 					Type:      EventMessageDelta,
@@ -3184,7 +3240,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			return
 		}
 		status, summary := h.codexToolCompletion(p.Item)
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
 			Type:      EventToolCompleted,
@@ -3200,49 +3256,6 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 				Summary:    summary,
 			}),
 		})
-
-	case "turn/completed":
-		if _, _, ok := parseCodexTurnCompleted(params); !ok {
-			// Malformed turn/completed notification: atomically claim retirement
-			// under h.mu BEFORE emitting EventTurnFailed so SessionManager cannot
-			// admit a successor turn onto a dying transport.
-			h.mu.Lock()
-			if !h.closed && !h.retiring {
-				h.failMalformedTurnCompletedLocked(nil, runtimeTurnID, emitTurnID)
-				return
-			}
-			h.mu.Unlock()
-			return
-		}
-		// Atomically mark terminal, clear active turn, and dispatch on the
-		// handle's single FIFO event emitter under h.mu so readLoop never calls
-		// Emit synchronously and strict ordering is preserved across turns.
-		h.mu.Lock()
-		if !h.markTurnTerminalLocked(runtimeTurnID) {
-			h.mu.Unlock()
-			return
-		}
-		paramsCopy := append(json.RawMessage(nil), params...)
-		h.dispatchOrderedTerminalEmitLocked(func() {
-			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
-		})
-		h.mu.Unlock()
-
-	case "error":
-		willRetry, _, ok := parseCodexErrorNotification(params)
-		if !ok || willRetry {
-			return
-		}
-		h.mu.Lock()
-		if !h.markTurnTerminalLocked(runtimeTurnID) {
-			h.mu.Unlock()
-			return
-		}
-		paramsCopy := append(json.RawMessage(nil), params...)
-		h.dispatchOrderedTerminalEmitLocked(func() {
-			h.emitValidatedTerminalNotification(method, paramsCopy, emitTurnID)
-		})
-		h.mu.Unlock()
 	}
 }
 
@@ -3513,7 +3526,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			_ = json.Unmarshal(params, &p)
 			if p.ItemID != "" {
 				if emitTurnID, _, _, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID); ok {
-					h.emitAsync(BridgeEvent{
+					h.emitStreaming(BridgeEvent{
 						SessionID: h.sessionID,
 						TurnID:    emitTurnID,
 						Type:      EventToolCompleted,
@@ -3639,7 +3652,7 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		// reply non-blockingly WHILE STILL HOLDING h.mu!
 		h.mu.Lock()
 		outcome = computeOutcomeLocked()
-		respErr = replyHandle.SendReserved(res, outcome, nil)
+		respErr = replyHandle.SendReserved(replyCtx, res, outcome, nil)
 		h.mu.Unlock()
 	} else {
 		h.mu.Lock()

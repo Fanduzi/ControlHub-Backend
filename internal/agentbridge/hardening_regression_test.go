@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2560,4 +2562,153 @@ func TestCreateSessionCanceledBeforePublishClosesChildAndReleasesQuota(t *testin
 	if sess2.SessionID == "" {
 		t.Fatal("expected valid successor sessionId")
 	}
+}
+
+func TestOrderedEventEmitterBoundsAndCriticalBypass(t *testing.T) {
+	// Item 6a: Flooding a stalled sink with >4 MiB of streaming payloads MUST
+	// cap queued streaming bytes strictly <= 4 MiB, drop excess streaming events,
+	// and STILL deliver a subsequent critical turn.completed callback cleanly!
+	t.Run("byte_cap_bounds_queued_streaming_bytes_while_critical_bypasses", func(t *testing.T) {
+		var e orderedEventEmitter
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+
+		var mu sync.Mutex
+		var delivered []string
+		e.EnqueueCritical(func() {
+			close(gateEntered)
+			<-releaseGate
+			mu.Lock()
+			delivered = append(delivered, "gate")
+			mu.Unlock()
+		})
+		select {
+		case <-gateEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for emitter gate")
+		}
+
+		const chunkSize = 512 * 1024 // 512 KiB each; 20 chunks = 10 MiB (> 4 MiB cap)
+		admitted := 0
+		dropped := 0
+		for i := 0; i < 20; i++ {
+			idx := i
+			_, ok := e.EnqueueStreaming(chunkSize, func() {
+				mu.Lock()
+				delivered = append(delivered, fmt.Sprintf("stream_%d", idx))
+				mu.Unlock()
+			})
+			if ok {
+				admitted++
+			} else {
+				dropped++
+			}
+			e.mu.Lock()
+			curBytes := e.streamingBytes
+			curItems := e.streamingItems
+			e.mu.Unlock()
+			if curBytes > defaultOrderedEmitterMaxStreamingBytes {
+				close(releaseGate)
+				t.Fatalf("iter %d: queued streamingBytes=%d exceeded 4 MiB cap (%d)", i, curBytes, defaultOrderedEmitterMaxStreamingBytes)
+			}
+			if curItems > defaultOrderedEmitterMaxStreamingItems {
+				close(releaseGate)
+				t.Fatalf("iter %d: queued streamingItems=%d exceeded cap (%d)", i, curItems, defaultOrderedEmitterMaxStreamingItems)
+			}
+		}
+		if admitted != 8 || dropped != 12 {
+			close(releaseGate)
+			t.Fatalf("expected 8 admitted (4 MiB) and 12 dropped, got admitted=%d dropped=%d", admitted, dropped)
+		}
+
+		// Critical terminal callback MUST bypass the full streaming cap!
+		critDone := e.EnqueueCritical(func() {
+			mu.Lock()
+			delivered = append(delivered, "turn.completed")
+			mu.Unlock()
+		})
+
+		close(releaseGate)
+		select {
+		case <-critDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for critical turn.completed callback")
+		}
+		e.WaitDrained()
+
+		e.mu.Lock()
+		finalBytes := e.streamingBytes
+		finalItems := e.streamingItems
+		finalDropped := e.droppedStreaming
+		e.mu.Unlock()
+		if finalBytes != 0 || finalItems != 0 || finalDropped != 12 {
+			t.Fatalf("post-drain stats: bytes=%d items=%d dropped=%d, want 0/0/12", finalBytes, finalItems, finalDropped)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(delivered) != 1+admitted+1 || delivered[0] != "gate" || delivered[len(delivered)-1] != "turn.completed" {
+			t.Fatalf("unexpected delivery sequence (len=%d): first=%q last=%q", len(delivered), delivered[0], delivered[len(delivered)-1])
+		}
+	})
+
+	// Item 6b: Flooding a stalled sink with >2048 tiny streaming callbacks MUST
+	// enforce the item-count cap while still delivering subsequent critical events!
+	t.Run("item_count_cap_bounds_queued_streaming_items_while_critical_bypasses", func(t *testing.T) {
+		var e orderedEventEmitter
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+
+		var streamExecuted atomic.Int64
+		var critExecuted atomic.Bool
+
+		e.EnqueueCritical(func() {
+			close(gateEntered)
+			<-releaseGate
+		})
+		select {
+		case <-gateEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for emitter gate")
+		}
+
+		const total = defaultOrderedEmitterMaxStreamingItems + 250
+		admitted := 0
+		dropped := 0
+		for i := 0; i < total; i++ {
+			_, ok := e.EnqueueStreaming(64, func() {
+				streamExecuted.Add(1)
+			})
+			if ok {
+				admitted++
+			} else {
+				dropped++
+			}
+			e.mu.Lock()
+			curItems := e.streamingItems
+			e.mu.Unlock()
+			if curItems > defaultOrderedEmitterMaxStreamingItems {
+				close(releaseGate)
+				t.Fatalf("queued streamingItems=%d exceeded cap %d", curItems, defaultOrderedEmitterMaxStreamingItems)
+			}
+		}
+		if admitted != defaultOrderedEmitterMaxStreamingItems || dropped != 250 {
+			close(releaseGate)
+			t.Fatalf("expected admitted=%d dropped=250, got admitted=%d dropped=%d",
+				defaultOrderedEmitterMaxStreamingItems, admitted, dropped)
+		}
+
+		e.EnqueueCritical(func() {
+			critExecuted.Store(true)
+		})
+		close(releaseGate)
+		e.WaitDrained()
+
+		if !critExecuted.Load() {
+			t.Fatal("critical callback was not executed after streaming item-cap flood")
+		}
+		if got := streamExecuted.Load(); got != int64(defaultOrderedEmitterMaxStreamingItems) {
+			t.Fatalf("streamExecuted = %d, want %d", got, defaultOrderedEmitterMaxStreamingItems)
+		}
+	})
 }

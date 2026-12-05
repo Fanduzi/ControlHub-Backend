@@ -693,28 +693,12 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	if h.closed || h.retiring || h.exiting {
 		isUserClosed := h.userClosed
 		cancels := h.clearActiveTurnLocked(turnID, thisGen)
-		var failDone chan struct{}
+		var qDone chan struct{}
 		if !isUserClosed {
-			failDone = make(chan struct{})
+			failDone := make(chan struct{})
 			h.terminalEmitDone = append(h.terminalEmitDone, failDone)
-		}
-		h.mu.Unlock()
-		for _, fn := range cancels {
-			fn()
-		}
-		closeStarted()
-		h.releaseOutbound()
-		// Release h.turnWG BEFORE calling synchronous Emit(EventTurnFailed) so a
-		// direct caller invoking handle.Close() synchronously inside Emit never
-		// self-deadlocks on h.turnWG.Wait(). handleProcessExit waits on failDone
-		// before firing OnTransportClosed so turn.failed still precedes session.closed.
-		if wgOwned {
-			wgOwned = false
-			h.turnWG.Done()
-		}
-		if !isUserClosed {
-			defer h.finishTerminalEmit(failDone)
-			qDone := h.emitter.Enqueue(func() {
+			qDone = h.emitter.EnqueueCritical(func() {
+				defer h.finishTerminalEmit(failDone)
 				h.callbacks.Emit(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
@@ -730,6 +714,22 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					}),
 				})
 			})
+		}
+		h.mu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
+		closeStarted()
+		h.releaseOutbound()
+		// Release h.turnWG BEFORE waiting on qDone so a direct caller invoking
+		// handle.Close() synchronously inside Emit never self-deadlocks on
+		// h.turnWG.Wait(). handleProcessExit waits on failDone + emitter before
+		// firing OnTransportClosed so turn.failed still precedes session.closed.
+		if wgOwned {
+			wgOwned = false
+			h.turnWG.Done()
+		}
+		if !isUserClosed {
 			<-qDone
 			return "", errSessionRetired
 		}
@@ -822,9 +822,24 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			if hook := h.beforePromptErrClassify; hook != nil {
 				hook()
 			}
+			failEvent := BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    turnID,
+				Type:      EventTurnFailed,
+				Payload: mustMarshalPayload(struct {
+					TurnID  string `json:"turnId"`
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				}{
+					TurnID:  turnID,
+					Code:    code,
+					Message: msg,
+				}),
+			}
 			notifyGone := false
 			var rpcToClose *stdioRPCClient
 			var emitDone chan struct{}
+			var qDone chan struct{}
 			if !isDefinitiveRPCRejection {
 				h.mu.Lock()
 				if h.userClosed {
@@ -860,33 +875,64 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					_ = rpcToClose.Close(closeCtx)
 					cancelClose()
 				}
-			} else {
-				// Definitive RPC rejection leaves the session healthy: sample
-				// h.userClosed and clear active turn atomically BEFORE publishing
-				// EventTurnFailed so a racing Close() suppresses turn.failed and
-				// a healthy successor turn succeeds cleanly.
-				h.mu.Lock()
-				isUserClosed = h.userClosed
-				cancels := h.clearActiveTurnLocked(turnID, myGen)
-				if !isUserClosed {
-					emitDone = make(chan struct{})
-					h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+				releaseTurnWG()
+				qDone = h.emitter.EnqueueCritical(func() {
+					defer h.finishTerminalEmit(emitDone)
+					h.callbacks.Emit(failEvent)
+				})
+				<-qDone
+				if notifyGone {
+					h.markTransportClosedReadyAndFire()
 				}
-				h.mu.Unlock()
-				for _, fn := range cancels {
-					fn()
-				}
-				if isUserClosed {
-					return
-				}
+				return
 			}
 
-			// Release turnWG BEFORE waiting on the ordered EventTurnFailed emit so a
-			// direct caller invoking handle.Close() inside Emit never self-deadlocks;
-			// handleProcessExit still waits on emitDone + emitter before OnTransportClosed.
+			// Definitive RPC rejection leaves the session healthy: sample
+			// h.userClosed, clear activeTurnID, AND enqueue EventTurnFailed
+			// atomically inside ONE h.mu lock so a concurrent direct StartTurn
+			// grabbing the newly released slot can NEVER enqueue successor
+			// turn.started ahead of this turn.failed event!
+			h.mu.Lock()
+			isUserClosed = h.userClosed
+			cancels := h.clearActiveTurnLocked(turnID, myGen)
+			if !isUserClosed {
+				emitDone = make(chan struct{})
+				h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+				qDone = h.emitter.EnqueueCritical(func() {
+					defer h.finishTerminalEmit(emitDone)
+					h.callbacks.Emit(failEvent)
+				})
+			}
+			h.mu.Unlock()
+			for _, fn := range cancels {
+				fn()
+			}
+			if isUserClosed {
+				return
+			}
+			// Release turnWG BEFORE waiting on qDone so a direct caller invoking
+			// handle.Close() inside Emit never self-deadlocks.
 			releaseTurnWG()
-			qDone := h.emitter.Enqueue(func() {
-				h.callbacks.Emit(BridgeEvent{
+			<-qDone
+			return
+		}
+
+		// Classify turn.completed vs turn.failed, detach activeTurnID/turnGen,
+		// AND enqueue the terminal emit atomically inside ONE h.mu critical
+		// section so neither reply-enqueue retirement nor a concurrent direct
+		// StartTurn can slip in ahead of this turn's terminal event!
+		if hook := h.beforePromptCompleteClassify; hook != nil {
+			hook()
+		}
+		var qDone chan struct{}
+		h.mu.Lock()
+		isUserClosed = h.userClosed
+		retiringOrClosed := h.retiring || h.closed
+		cancels := h.clearActiveTurnLocked(turnID, myGen)
+		if !isUserClosed {
+			var terminalEvent BridgeEvent
+			if retiringOrClosed {
+				terminalEvent = BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
 					Type:      EventTurnFailed,
@@ -896,34 +942,30 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 						Message string `json:"message"`
 					}{
 						TurnID:  turnID,
-						Code:    code,
-						Message: msg,
+						Code:    "process_exited",
+						Message: "acp agent session retired due to transport failure",
 					}),
-				})
-			})
-			<-qDone
-			h.finishTerminalEmit(emitDone)
-			if notifyGone {
-				h.markTransportClosedReadyAndFire()
+				}
+			} else {
+				terminalEvent = BridgeEvent{
+					SessionID: h.sessionID,
+					TurnID:    turnID,
+					Type:      EventTurnCompleted,
+					Payload: mustMarshalPayload(struct {
+						TurnID     string `json:"turnId"`
+						StopReason string `json:"stopReason"`
+					}{
+						TurnID:     turnID,
+						StopReason: stopReason,
+					}),
+				}
 			}
-			return
-		}
-
-		// Classify turn.completed vs turn.failed AND detach activeTurnID/turnGen
-		// atomically inside ONE h.mu critical section so reply-enqueue/transport
-		// retirement can NEVER slip in between sampling retirement and detaching
-		// the active turn.
-		if hook := h.beforePromptCompleteClassify; hook != nil {
-			hook()
-		}
-		var emitDone chan struct{}
-		h.mu.Lock()
-		isUserClosed = h.userClosed
-		retiringOrClosed := h.retiring || h.closed
-		cancels := h.clearActiveTurnLocked(turnID, myGen)
-		if !isUserClosed {
-			emitDone = make(chan struct{})
+			emitDone := make(chan struct{})
 			h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+			qDone = h.emitter.EnqueueCritical(func() {
+				defer h.finishTerminalEmit(emitDone)
+				h.callbacks.Emit(terminalEvent)
+			})
 		}
 		h.mu.Unlock()
 		for _, fn := range cancels {
@@ -933,40 +975,6 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			return
 		}
 		releaseTurnWG()
-		defer h.finishTerminalEmit(emitDone)
-		var terminalEvent BridgeEvent
-		if retiringOrClosed {
-			terminalEvent = BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventTurnFailed,
-				Payload: mustMarshalPayload(struct {
-					TurnID  string `json:"turnId"`
-					Code    string `json:"code"`
-					Message string `json:"message"`
-				}{
-					TurnID:  turnID,
-					Code:    "process_exited",
-					Message: "acp agent session retired due to transport failure",
-				}),
-			}
-		} else {
-			terminalEvent = BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventTurnCompleted,
-				Payload: mustMarshalPayload(struct {
-					TurnID     string `json:"turnId"`
-					StopReason string `json:"stopReason"`
-				}{
-					TurnID:     turnID,
-					StopReason: stopReason,
-				}),
-			}
-		}
-		qDone := h.emitter.Enqueue(func() {
-			h.callbacks.Emit(terminalEvent)
-		})
 		<-qDone
 	}(thisGen)
 
@@ -980,7 +988,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	//     prompt completion (all gated on startedCh), AND
 	//   - synchronously calling StartTurn from inside a prior turn's terminal Emit
 	//     callback never deadlocks on the single emitter goroutine.
-	h.emitter.Enqueue(func() {
+	h.emitter.EnqueueCritical(func() {
 		defer closeStarted()
 		h.callbacks.Emit(BridgeEvent{
 			SessionID: h.sessionID,
@@ -1280,8 +1288,8 @@ func (h *acpSessionHandle) finishTerminalEmit(emitDone chan struct{}) {
 	close(emitDone)
 }
 
-func (h *acpSessionHandle) emitAsync(ev BridgeEvent) {
-	h.emitter.Enqueue(func() {
+func (h *acpSessionHandle) emitStreaming(ev BridgeEvent) {
+	h.emitter.EnqueueStreaming(bridgeEventSize(ev), func() {
 		h.callbacks.Emit(ev)
 	})
 }
@@ -1795,7 +1803,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		if text == "" {
 			return
 		}
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    turnID,
 			Type:      EventMessageDelta,
@@ -1809,7 +1817,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		if text == "" {
 			return
 		}
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    turnID,
 			Type:      EventReasoningDelta,
@@ -1830,7 +1838,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		if plan == "" {
 			return
 		}
-		h.emitAsync(BridgeEvent{
+		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    turnID,
 			Type:      EventReasoningDelta,
@@ -1847,7 +1855,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		name := resolveToolName()
 
 		if upd.SessionUpdate == "tool_call" {
-			h.emitAsync(BridgeEvent{
+			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
 				Type:      EventToolStarted,
@@ -1867,7 +1875,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 
 		switch {
 		case status == "completed":
-			h.emitAsync(BridgeEvent{
+			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
 				Type:      EventToolCompleted,
@@ -1884,7 +1892,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 				}),
 			})
 		case status == "failed" || status == "cancelled" || status == "canceled" || status == "error":
-			h.emitAsync(BridgeEvent{
+			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
 				Type:      EventToolCompleted,
@@ -1908,7 +1916,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			if msg == "" {
 				msg = status
 			}
-			h.emitAsync(BridgeEvent{
+			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
 				Type:      EventToolProgress,
@@ -2216,7 +2224,7 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		// non-blockingly WHILE STILL HOLDING h.mu!
 		h.mu.Lock()
 		outcome = computeOutcomeLocked()
-		respErr = replyHandle.SendReserved(res, outcome, nil)
+		respErr = replyHandle.SendReserved(replyCtx, res, outcome, nil)
 		h.mu.Unlock()
 	} else {
 		h.mu.Lock()

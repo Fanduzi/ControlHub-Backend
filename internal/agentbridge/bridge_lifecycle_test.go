@@ -2276,3 +2276,132 @@ func TestEphemeralWorkspacePoolAutoCleanupAfterTimedOutCloseAll(t *testing.T) {
 		}
 	})
 }
+
+func TestEphemeralWorkspacePoolCloseAllWaitsForInFlightPoolCleanup(t *testing.T) {
+	// Item 7: When the final in-flight teardown worker takes ownership of
+	// ephemeralPool and runs cleanupEphemeralPool, CloseAll MUST wait until
+	// poolCleanupInFlight clears (pool removal completes) before returning!
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	poolCleanupEntered := make(chan struct{})
+	releasePoolCleanup := make(chan struct{})
+	var wsPath string
+
+	rt := &fakeRuntime{
+		id:          "fake_r27_pool_wait",
+		displayName: "FakeR27PoolWait",
+		available:   true,
+		onStart: func(req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+			wsPath = req.WorkspaceDir
+			return &fakeSessionHandle{
+				onClose: func(_ context.Context) error {
+					close(closeEntered)
+					<-releaseClose
+					return nil
+				},
+			}, nil
+		},
+	}
+
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes:           []Runtime{rt},
+		MaxSessionsPerAuth: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.beforeCleanupEphemeralPool = func() {
+		close(poolCleanupEntered)
+		<-releasePoolCleanup
+	}
+
+	sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_r27_pool_wait",
+		AdapterID:     "fake_r27_pool_wait",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	poolDir := filepath.Dir(wsPath)
+	t.Cleanup(func() { _ = os.RemoveAll(poolDir) })
+
+	// 1. Start DeleteSession so handle.Close is in flight.
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- mgr.DeleteSession(context.Background(), "auth_r27_pool_wait", sess.SessionID)
+	}()
+	select {
+	case <-closeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DeleteSession handle.Close")
+	}
+
+	// 2. Start CloseAll(context.Background()) concurrently; it marks m.closed=true
+	//    and waits for the in-flight teardown AND pool cleanup.
+	closeAllDone := make(chan struct{})
+	go func() {
+		defer close(closeAllDone)
+		mgr.CloseAll(context.Background(), "shutdown")
+	}()
+	// Wait until CloseAll has flipped m.closed=true so DeleteSession claims pool cleanup.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mgr.mu.Lock()
+		isClosed := mgr.closed
+		mgr.mu.Unlock()
+		if isClosed {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseClose)
+			close(releasePoolCleanup)
+			t.Fatal("timed out waiting for CloseAll to mark manager closed")
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+
+	// 3. Release handle.Close -> DeleteSession finishes closing, claims the pool
+	//    (setting poolCleanupInFlight=true), and pauses inside beforeCleanupEphemeralPool!
+	close(releaseClose)
+	select {
+	case <-poolCleanupEntered:
+	case <-time.After(2 * time.Second):
+		close(releasePoolCleanup)
+		t.Fatal("timed out waiting for DeleteSession worker to enter cleanupEphemeralPool")
+	}
+
+	// 4. CloseAll MUST NOT return while cleanupEphemeralPool is still in flight!
+	select {
+	case <-closeAllDone:
+		close(releasePoolCleanup)
+		t.Fatal("CloseAll returned prematurely while cleanupEphemeralPool was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if info, statErr := os.Lstat(poolDir); statErr != nil || !info.IsDir() {
+		close(releasePoolCleanup)
+		t.Fatalf("expected poolDir %q still present before releasePoolCleanup (statErr=%v)", poolDir, statErr)
+	}
+
+	// 5. Release pool cleanup -> CloseAll returns promptly AND poolDir is already gone!
+	close(releasePoolCleanup)
+	select {
+	case <-closeAllDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CloseAll after pool cleanup finished")
+	}
+	if err := <-delDone; err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, statErr := os.Lstat(poolDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected poolDir %q removed before CloseAll returned, got statErr=%v", poolDir, statErr)
+	}
+	mgr.mu.Lock()
+	inFlight := mgr.poolCleanupInFlight
+	cleanupErrs := mgr.workspaceCleanupErrors
+	mgr.mu.Unlock()
+	if inFlight || cleanupErrs != 0 {
+		t.Fatalf("unexpected post-CloseAll pool state: inFlight=%v cleanupErrs=%d", inFlight, cleanupErrs)
+	}
+}

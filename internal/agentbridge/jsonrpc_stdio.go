@@ -100,7 +100,7 @@ func (r *rpcSendReservation) Release() {
 
 type rpcReplyHandle interface {
 	Reserve(ctx context.Context) (*rpcSendReservation, error)
-	SendReserved(res *rpcSendReservation, result any, rErr *rpcError) error
+	SendReserved(ctx context.Context, res *rpcSendReservation, result any, rErr *rpcError) error
 	Send(ctx context.Context, result any, rErr *rpcError) error
 }
 
@@ -114,7 +114,7 @@ func (h *stdioRPCReplyHandle) Reserve(ctx context.Context) (*rpcSendReservation,
 	return h.client.ReserveSend(ctx)
 }
 
-func (h *stdioRPCReplyHandle) SendReserved(res *rpcSendReservation, result any, rErr *rpcError) error {
+func (h *stdioRPCReplyHandle) SendReserved(ctx context.Context, res *rpcSendReservation, result any, rErr *rpcError) error {
 	defer res.Release()
 	if !h.replied.CompareAndSwap(false, true) {
 		return nil
@@ -129,7 +129,7 @@ func (h *stdioRPCReplyHandle) SendReserved(res *rpcSendReservation, result any, 
 	if err != nil {
 		return err
 	}
-	return h.client.EnqueueReserved(nil, res, frame)
+	return h.client.EnqueueReserved(ctx, res, frame)
 }
 
 func (h *stdioRPCReplyHandle) Send(ctx context.Context, result any, rErr *rpcError) error {
@@ -248,6 +248,7 @@ type stdioRPCClient struct {
 	exitOnce                  sync.Once
 	writerWG                  sync.WaitGroup
 	beforeStartCallCommitLock func() // Optional test hook invoked right before c.mu.Lock in startCallReserved.
+	beforeEnqueueReservedLock func() // Optional test hook invoked right before c.mu.Lock in EnqueueReserved.
 }
 
 func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
@@ -1200,6 +1201,10 @@ func (c *stdioRPCClient) EnqueueReserved(ctx context.Context, res *rpcSendReserv
 			return
 		}
 		c.returnSendSlot()
+	}
+
+	if hook := c.beforeEnqueueReservedLock; hook != nil {
+		hook()
 	}
 
 	// Hold c.mu across ctx.Err(), closed-check, AND guaranteed non-blocking

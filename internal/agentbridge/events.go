@@ -281,9 +281,16 @@ func (r *streamRedactor) FlushPrefix(prefix string) map[string]string {
 	return out
 }
 
+const (
+	defaultOrderedEmitterMaxStreamingItems = 2048
+	defaultOrderedEmitterMaxStreamingBytes = 4 * 1024 * 1024 // 4 MiB
+)
+
 type orderedEmitItem struct {
-	fn   func()
-	done chan struct{}
+	fn          func()
+	done        chan struct{}
+	streaming   bool
+	approxBytes int
 }
 
 // orderedEventEmitter dispatches adapter EventSink callbacks in strict FIFO
@@ -293,19 +300,81 @@ type orderedEmitItem struct {
 // automatically when the queue empties, so zero-value handles never leak
 // goroutines.
 //
+// Non-terminal streaming callbacks (EnqueueStreaming) are strictly bounded by
+// both item count (default 2048) and aggregate queued payload bytes (default
+// 4 MiB) and drop cleanly once either cap is reached so a slow sink cannot
+// cause unbounded memory growth. Critical lifecycle/terminal callbacks
+// (EnqueueCritical: turn.started, approvals, turn.completed, turn.failed,
+// turn.cancelled, session.closed, retirement) always bypass the streaming drop
+// cap so causal ordering and terminal delivery are never lost.
+//
 // Lock hierarchy: e.mu is strictly a leaf lock (never invokes fn or acquires
 // any adapter mutex while held).
 type orderedEventEmitter struct {
-	mu      sync.Mutex
-	queue   []orderedEmitItem
-	running bool
-	lastCh  chan struct{}
+	mu                sync.Mutex
+	queue             []orderedEmitItem
+	streamingItems    int
+	streamingBytes    int
+	maxStreamingItems int // 0 => defaultOrderedEmitterMaxStreamingItems
+	maxStreamingBytes int // 0 => defaultOrderedEmitterMaxStreamingBytes
+	droppedStreaming  uint64
+	running           bool
+	lastCh            chan struct{}
 }
 
-// Enqueue appends fn to the FIFO queue and returns a channel closed once fn
-// finishes executing. Safe to invoke while holding an adapter mutex because it
-// never blocks or invokes fn synchronously.
-func (e *orderedEventEmitter) Enqueue(fn func()) chan struct{} {
+// EnqueueStreaming appends a non-terminal streaming callback bounded by item
+// and byte budgets. Returns (done, true) if queued, or (closedDone, false) if
+// dropped because either cap would be exceeded. Safe to invoke while holding an
+// adapter mutex because it never blocks or invokes fn synchronously.
+func (e *orderedEventEmitter) EnqueueStreaming(approxBytes int, fn func()) (chan struct{}, bool) {
+	done := make(chan struct{})
+	if fn == nil {
+		close(done)
+		return done, true
+	}
+	if approxBytes < 1 {
+		approxBytes = 1
+	}
+	e.mu.Lock()
+	maxItems := e.maxStreamingItems
+	if maxItems <= 0 {
+		maxItems = defaultOrderedEmitterMaxStreamingItems
+	}
+	maxBytes := e.maxStreamingBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultOrderedEmitterMaxStreamingBytes
+	}
+	if e.streamingItems+1 > maxItems || e.streamingBytes+approxBytes > maxBytes {
+		e.droppedStreaming++
+		e.mu.Unlock()
+		close(done)
+		return done, false
+	}
+	e.streamingItems++
+	e.streamingBytes += approxBytes
+	e.queue = append(e.queue, orderedEmitItem{
+		fn:          fn,
+		done:        done,
+		streaming:   true,
+		approxBytes: approxBytes,
+	})
+	e.lastCh = done
+	startWorker := !e.running
+	if startWorker {
+		e.running = true
+	}
+	e.mu.Unlock()
+	if startWorker {
+		go e.drain()
+	}
+	return done, true
+}
+
+// EnqueueCritical appends a critical lifecycle or terminal callback to the FIFO
+// queue, bypassing streaming drop caps so terminal/lifecycle events are never
+// dropped. Safe to invoke while holding an adapter mutex because it never
+// blocks or invokes fn synchronously.
+func (e *orderedEventEmitter) EnqueueCritical(fn func()) chan struct{} {
 	done := make(chan struct{})
 	if fn == nil {
 		close(done)
@@ -336,6 +405,16 @@ func (e *orderedEventEmitter) drain() {
 		item := e.queue[0]
 		e.queue[0] = orderedEmitItem{}
 		e.queue = e.queue[1:]
+		if item.streaming {
+			e.streamingItems--
+			e.streamingBytes -= item.approxBytes
+			if e.streamingItems < 0 {
+				e.streamingItems = 0
+			}
+			if e.streamingBytes < 0 {
+				e.streamingBytes = 0
+			}
+		}
 		if len(e.queue) == 0 {
 			e.queue = nil
 		} else if cap(e.queue) > 64 && len(e.queue)*4 < cap(e.queue) {
