@@ -1943,3 +1943,156 @@ func TestEphemeralWorkspaceRefusesUnlinkingReplacement(t *testing.T) {
 		})
 	}
 }
+
+func TestEphemeralWorkspacePoolPinningAndENOENT(t *testing.T) {
+	// Item 4a: Renaming a scratch directory away with NO replacement (ENOENT)
+	// MUST record a workspace cleanup error instead of returning nil silently.
+	t.Run("renamed_scratch_dir_without_replacement_records_error", func(t *testing.T) {
+		var origWS string
+		var movedWS string
+		rt := &fakeRuntime{
+			id:          "fake_enoent",
+			displayName: "FakeENOENT",
+			available:   true,
+			onStart: func(req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+				origWS = req.WorkspaceDir
+				movedWS = req.WorkspaceDir + ".moved"
+				if err := os.Rename(origWS, movedWS); err != nil {
+					return nil, err
+				}
+				return &fakeSessionHandle{}, nil
+			},
+		}
+		t.Cleanup(func() {
+			if movedWS != "" {
+				_ = os.Chmod(movedWS, 0o700)
+				_ = os.RemoveAll(movedWS)
+			}
+			if origWS != "" {
+				_ = os.RemoveAll(filepath.Dir(origWS))
+			}
+		})
+
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		var hookCalled bool
+		mgr.mu.Lock()
+		mgr.onWorkspaceCleanupError = func(error) { hookCalled = true }
+		mgr.mu.Unlock()
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r25_enoent",
+			AdapterID:     "fake_enoent",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if err := mgr.DeleteSession(context.Background(), "auth_r25_enoent", sess.SessionID); err != nil {
+			t.Fatalf("DeleteSession: %v", err)
+		}
+
+		mgr.mu.Lock()
+		cleanupErrs := mgr.workspaceCleanupErrors
+		lastErr := mgr.lastWorkspaceCleanupErr
+		mgr.mu.Unlock()
+		if !hookCalled || cleanupErrs != 1 {
+			t.Fatalf("expected ENOENT cleanup error recorded once (hookCalled=%v count=%d lastErr=%q)", hookCalled, cleanupErrs, lastErr)
+		}
+	})
+
+	// Item 4b: Session scratch workspaces are created directly through the
+	// already-pinned ephemeralPoolRoot even if the pool directory pathname is
+	// renamed and replaced, AND CloseAll refuses to unlink the pool replacement.
+	t.Run("pinned_pool_root_used_after_pool_rename_and_refuses_pool_replacement_unlink", func(t *testing.T) {
+		var wsPaths []string
+		rt := &fakeRuntime{
+			id:          "fake_pool",
+			displayName: "FakePool",
+			available:   true,
+			onStart: func(req SessionStartRequest, _ SessionCallbacks) (*fakeSessionHandle, error) {
+				wsPaths = append(wsPaths, req.WorkspaceDir)
+				return &fakeSessionHandle{}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s1, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r25_pool",
+			AdapterID:     "fake_pool",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession(1): %v", err)
+		}
+
+		poolDir := filepath.Dir(wsPaths[0])
+		movedPool := poolDir + ".moved"
+		t.Cleanup(func() {
+			_ = os.RemoveAll(poolDir)
+			_ = os.RemoveAll(movedPool)
+		})
+
+		// Rename the pool directory and place a replacement directory at poolDir!
+		if err := os.Rename(poolDir, movedPool); err != nil {
+			t.Fatalf("Rename poolDir: %v", err)
+		}
+		if err := os.Mkdir(poolDir, 0o700); err != nil {
+			t.Fatalf("Mkdir replacement poolDir: %v", err)
+		}
+
+		// Create Session 2: MUST create directly inside the pinned movedPool inode
+		// (NEVER inside the replacement directory at poolDir)!
+		s2, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r25_pool",
+			AdapterID:     "fake_pool",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession(2): %v", err)
+		}
+		ws2Base := filepath.Base(wsPaths[1])
+		if _, err := os.Lstat(filepath.Join(movedPool, ws2Base)); err != nil {
+			t.Fatalf("expected Session 2 scratch dir inside pinned movedPool: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(poolDir, ws2Base)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Session 2 scratch dir must NOT be created inside replacement poolDir (err=%v)", err)
+		}
+
+		if err := mgr.DeleteSession(context.Background(), "auth_r25_pool", s1.SessionID); err != nil {
+			t.Fatalf("DeleteSession(1): %v", err)
+		}
+		if err := mgr.DeleteSession(context.Background(), "auth_r25_pool", s2.SessionID); err != nil {
+			t.Fatalf("DeleteSession(2): %v", err)
+		}
+
+		// CloseAll MUST detect pool identity mismatch, refuse to delete the
+		// replacement directory at poolDir, and record a cleanup error!
+		mgr.CloseAll(context.Background(), "done")
+
+		if info, statErr := os.Lstat(poolDir); statErr != nil || !info.IsDir() {
+			t.Fatalf("expected replacement poolDir %q to remain untouched (statErr=%v)", poolDir, statErr)
+		}
+		mgr.mu.Lock()
+		cleanupErrs := mgr.workspaceCleanupErrors
+		lastErr := mgr.lastWorkspaceCleanupErr
+		mgr.mu.Unlock()
+		if cleanupErrs < 1 || !strings.Contains(lastErr, "pool identity changed") {
+			t.Fatalf("expected pool identity mismatch cleanup error, got count=%d lastErr=%q", cleanupErrs, lastErr)
+		}
+	})
+}

@@ -57,6 +57,14 @@ func cancelHandleTurn(ctx context.Context, handle SessionHandle, runtimeTurnID, 
 	return handle.CancelTurn(ctx, target)
 }
 
+type ephemeralWorkspacePool struct {
+	dir        string
+	baseName   string
+	parentRoot *os.Root
+	dirFD      *os.File
+	root       *os.Root
+}
+
 type managedSession struct {
 	authCtx            context.Context
 	id                 string
@@ -161,8 +169,7 @@ type SessionManager struct {
 	workspaceCleanupErrors  int
 	lastWorkspaceCleanupErr string
 	onWorkspaceCleanupError func(error)
-	ephemeralPoolDir        string
-	ephemeralPoolRoot       *os.Root
+	ephemeralPool           *ephemeralWorkspacePool
 	inFlightCond            *sync.Cond
 }
 
@@ -315,15 +322,16 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 	}
 
 	var poolDir string
+	var poolRoot *os.Root
 	if params.WorkspaceID == "" {
 		var poolErr error
-		poolDir, poolErr = m.ensureEphemeralPoolDir()
+		poolDir, poolRoot, poolErr = m.ensureEphemeralPool()
 		if poolErr != nil {
 			releaseSlot()
 			return SessionInfo{}, poolErr
 		}
 	}
-	wsDir, _, pinnedWS, err := m.workspaces.resolveSessionWorkspace(params.WorkspaceID, poolDir)
+	wsDir, _, pinnedWS, err := m.workspaces.resolveSessionWorkspace(params.WorkspaceID, poolDir, poolRoot)
 	if err != nil {
 		releaseSlot()
 		return SessionInfo{}, err
@@ -469,10 +477,9 @@ func (m *SessionManager) cleanupSessionWorkspace(dir string) error {
 	return m.cleanupPinnedSessionWorkspace(pinnedEphemeralWorkspace{dir: dir})
 }
 
-func (m *SessionManager) cleanupPinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
-	err := removePinnedSessionWorkspace(ws)
+func (m *SessionManager) recordWorkspaceCleanupError(err error) {
 	if err == nil {
-		return nil
+		return
 	}
 	scrubbed := m.redactor.scrubString(err.Error())
 	log.Printf("agentbridge: warning: failed to remove ephemeral workspace: %s", scrubbed)
@@ -484,6 +491,14 @@ func (m *SessionManager) cleanupPinnedSessionWorkspace(ws pinnedEphemeralWorkspa
 	if hook != nil {
 		hook(err)
 	}
+}
+
+func (m *SessionManager) cleanupPinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
+	err := removePinnedSessionWorkspace(ws)
+	if err == nil {
+		return nil
+	}
+	m.recordWorkspaceCleanupError(err)
 	return err
 }
 
@@ -609,50 +624,122 @@ func removeSessionWorkspace(dir string) error {
 	return removePinnedSessionWorkspace(pinnedEphemeralWorkspace{dir: dir})
 }
 
-func (m *SessionManager) ensureEphemeralPoolDir() (string, error) {
+func (m *SessionManager) ensureEphemeralPool() (string, *os.Root, error) {
 	m.mu.Lock()
-	if m.ephemeralPoolDir != "" && m.ephemeralPoolRoot != nil {
-		dir := m.ephemeralPoolDir
+	if m.ephemeralPool != nil && m.ephemeralPool.root != nil {
+		dir, root := m.ephemeralPool.dir, m.ephemeralPool.root
 		m.mu.Unlock()
-		return dir, nil
+		return dir, root, nil
 	}
 	m.mu.Unlock()
 
 	rawDir, err := os.MkdirTemp("", "controlhub-agent-ws-pool-*")
 	if err != nil {
-		return "", fmt.Errorf("create ephemeral workspace pool dir: %w", err)
+		return "", nil, fmt.Errorf("create ephemeral workspace pool dir: %w", err)
 	}
 	resolved, err := filepath.EvalSymlinks(rawDir)
 	if err != nil {
 		_ = os.Remove(rawDir)
-		return "", fmt.Errorf("canonicalize ephemeral workspace pool dir: %w", err)
+		return "", nil, fmt.Errorf("canonicalize ephemeral workspace pool dir: %w", err)
 	}
 	cleanDir := filepath.Clean(resolved)
-	poolRoot, err := os.OpenRoot(cleanDir)
+	parentRoot, err := os.OpenRoot(filepath.Dir(cleanDir))
 	if err != nil {
 		_ = os.Remove(cleanDir)
-		return "", fmt.Errorf("pin ephemeral workspace pool root: %w", err)
+		return "", nil, fmt.Errorf("pin ephemeral workspace pool parent root: %w", err)
+	}
+	baseName := filepath.Base(cleanDir)
+	dirFD, err := parentRoot.Open(baseName)
+	if err != nil {
+		_ = parentRoot.Close()
+		_ = os.Remove(cleanDir)
+		return "", nil, fmt.Errorf("pin ephemeral workspace pool fd: %w", err)
+	}
+	poolRoot, err := parentRoot.OpenRoot(baseName)
+	if err != nil {
+		_ = dirFD.Close()
+		_ = parentRoot.Close()
+		_ = os.Remove(cleanDir)
+		return "", nil, fmt.Errorf("pin ephemeral workspace pool root: %w", err)
+	}
+
+	pool := &ephemeralWorkspacePool{
+		dir:        cleanDir,
+		baseName:   baseName,
+		parentRoot: parentRoot,
+		dirFD:      dirFD,
+		root:       poolRoot,
 	}
 
 	m.mu.Lock()
-	if m.ephemeralPoolDir != "" && m.ephemeralPoolRoot != nil {
-		existing := m.ephemeralPoolDir
+	if m.ephemeralPool != nil && m.ephemeralPool.root != nil {
+		existingDir, existingRoot := m.ephemeralPool.dir, m.ephemeralPool.root
 		m.mu.Unlock()
+		_ = dirFD.Close()
 		_ = poolRoot.Close()
-		_ = os.Remove(cleanDir)
-		return existing, nil
+		_ = parentRoot.Remove(baseName)
+		_ = parentRoot.Close()
+		return existingDir, existingRoot, nil
 	}
-	m.ephemeralPoolDir = cleanDir
-	m.ephemeralPoolRoot = poolRoot
+	m.ephemeralPool = pool
 	m.mu.Unlock()
-	return cleanDir, nil
+	return cleanDir, poolRoot, nil
+}
+
+func (m *SessionManager) cleanupEphemeralPool(pool *ephemeralWorkspacePool) {
+	if pool == nil {
+		return
+	}
+	closeAll := func() {
+		if pool.dirFD != nil {
+			_ = pool.dirFD.Close()
+			pool.dirFD = nil
+		}
+		if pool.root != nil {
+			_ = pool.root.Close()
+			pool.root = nil
+		}
+		if pool.parentRoot != nil {
+			_ = pool.parentRoot.Close()
+			pool.parentRoot = nil
+		}
+	}
+	if pool.parentRoot == nil || pool.dirFD == nil || pool.baseName == "" {
+		closeAll()
+		return
+	}
+	pinnedStat, pinErr := pool.dirFD.Stat()
+	curStat, curErr := pool.parentRoot.Lstat(pool.baseName)
+	if pool.dirFD != nil {
+		_ = pool.dirFD.Close()
+		pool.dirFD = nil
+	}
+	if pool.root != nil {
+		_ = pool.root.Close()
+		pool.root = nil
+	}
+	if errors.Is(curErr, os.ErrNotExist) {
+		closeAll()
+		m.recordWorkspaceCleanupError(errors.New("ephemeral workspace pool missing before removal: directory was renamed or moved"))
+		return
+	}
+	if pinErr != nil || curErr != nil || !os.SameFile(pinnedStat, curStat) {
+		closeAll()
+		m.recordWorkspaceCleanupError(errors.New("ephemeral workspace pool identity changed before removal: refusing to unlink replacement"))
+		return
+	}
+	if rmErr := pool.parentRoot.Remove(pool.baseName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		m.recordWorkspaceCleanupError(rmErr)
+	}
+	closeAll()
 }
 
 // removePinnedSessionWorkspace unlocks and empties an ephemeral workspace
 // strictly inside its pinned os.Root / directory FD, verifies that the directory
 // entry inside the pinned parent os.Root still refers to the exact same inode
-// (via os.SameFile) so a renamed/replaced path is NEVER unlinked, closes all
-// directory handles, and removes the verified empty workspace directory node.
+// (via os.SameFile) right before parentRoot.Remove so a renamed/moved or replaced
+// path is never silently ignored or unlinked, closes child directory handles,
+// and removes the verified empty workspace directory node.
 func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 	closeChildHandles := func() {
 		if ws.dirFD != nil {
@@ -666,10 +753,10 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 	}
 	closeAllHandles := func() {
 		closeChildHandles()
-		if ws.parentRoot != nil {
+		if ws.ownsParent && ws.parentRoot != nil {
 			_ = ws.parentRoot.Close()
-			ws.parentRoot = nil
 		}
+		ws.parentRoot = nil
 	}
 	if ws.dir == "" {
 		closeAllHandles()
@@ -706,15 +793,17 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 		firstErr = clearConfinedWorkspaceRoot(root)
 	}
 
-	// When pinned parentRoot + dirFD are available, verify inode identity via
-	// os.SameFile BEFORE unlinking baseName inside parentRoot so a workspace
-	// that was renamed and replaced can NEVER have its replacement deleted!
+	// Empty-directory removal is confined inside the bridge-owned 0700 pool root
+	// with os.SameFile identity verification right before parentRoot.Remove.
 	if ws.parentRoot != nil && ws.dirFD != nil && ws.baseName != "" {
 		pinnedStat, pinErr := ws.dirFD.Stat()
 		curStat, curErr := ws.parentRoot.Lstat(ws.baseName)
 		if errors.Is(curErr, os.ErrNotExist) {
 			closeAllHandles()
-			return firstErr
+			if firstErr != nil {
+				return firstErr
+			}
+			return errors.New("ephemeral workspace entry missing before removal: directory was renamed or moved")
 		}
 		if pinErr != nil || curErr != nil || !os.SameFile(pinnedStat, curStat) {
 			closeAllHandles()
@@ -1306,21 +1395,13 @@ func (m *SessionManager) CloseAll(ctx context.Context, reason string) {
 		if len(targets) == 0 {
 			if (m.inFlightTotal == 0 && m.closingTotal == 0) || ctx.Err() != nil {
 				m.clearAllClosedReplaysLocked()
-				var poolDir string
-				var poolRoot *os.Root
+				var pool *ephemeralWorkspacePool
 				if m.inFlightTotal == 0 && m.closingTotal == 0 {
-					poolDir = m.ephemeralPoolDir
-					poolRoot = m.ephemeralPoolRoot
-					m.ephemeralPoolDir = ""
-					m.ephemeralPoolRoot = nil
+					pool = m.ephemeralPool
+					m.ephemeralPool = nil
 				}
 				m.mu.Unlock()
-				if poolRoot != nil {
-					_ = poolRoot.Close()
-				}
-				if poolDir != "" {
-					_ = os.Remove(poolDir)
-				}
+				m.cleanupEphemeralPool(pool)
 				return
 			}
 			m.inFlightCond.Wait()

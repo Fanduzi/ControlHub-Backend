@@ -208,6 +208,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		ShutdownGrace:     a.shutdownGrace,
 		AllowOmitted:      true, // Codex app-server frames may omit the "jsonrpc" key
 		OnNotificationSeq: handle.handleNotificationWithSeq,
+		OnRequestPrepare:  handle.prepareServerRequest,
 		OnRequest:         handle.handleServerRequest,
 		OnExit:            handle.handleProcessExit,
 	})
@@ -589,6 +590,16 @@ type codexTurnItemCache struct {
 	completionCorrupted bool // sticky per-turn malformed/dropped completion (blocks all approvals)
 }
 
+type codexApprovalPrepareSnapshot struct {
+	captured       bool
+	closed         bool
+	retiring       bool
+	activeStart    *codexStartState
+	activeTurnID   string
+	activeTurnGen  uint64
+	activePublicID string
+}
+
 type codexApprovalRevalidate struct {
 	kind                 codexItemKind
 	itemID               string
@@ -648,8 +659,10 @@ type codexSessionHandle struct {
 	transportClosedReady    bool
 	transportGoneFired      bool
 	terminalEmitDone        []chan struct{}
+	lastTerminalEmitDone    chan struct{}
 	beforeEarlyInterrupt    func() // Optional test hook invoked right before early interruptOnce.
 	onInterruptEnqueueEnter func() // Optional test hook invoked right before turn/interrupt startCall.
+	afterInterruptReserve   func() // Optional test hook invoked right after ReserveSend before h.mu.Lock in interruptOnce.
 }
 
 func (h *codexSessionHandle) outboundSemChan() chan struct{} {
@@ -1240,8 +1253,12 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 	h.clearStartLocked(st)
 	cancels := h.takeApprovalCancelsLocked()
 	rpc := h.rpc
+	var releaseWG func()
+	if st != nil {
+		releaseWG = st.releaseWorkerWG
+	}
 	var emitDone chan struct{}
-	if shouldEmit && st != nil && st.releaseWorkerWG != nil {
+	if shouldEmit {
 		emitDone = make(chan struct{})
 		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
 	}
@@ -1250,32 +1267,34 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 	for _, fn := range cancels {
 		fn()
 	}
-	if st != nil && st.releaseWorkerWG != nil {
-		st.releaseWorkerWG()
+	if releaseWG != nil {
+		releaseWG()
 	}
-	if shouldEmit {
-		h.callbacks.Emit(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    emitTurnID,
-			Type:      EventTurnFailed,
-			Payload: mustMarshalPayload(struct {
-				TurnID  string `json:"turnId"`
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			}{
-				TurnID:  emitTurnID,
-				Code:    "invalid_turn_completed",
-				Message: "codex returned an invalid turn completion notification",
-			}),
-		})
-	}
-	h.finishTerminalEmit(emitDone)
-	if rpc != nil {
-		go func() { _ = rpc.Close(context.Background()) }()
-	}
-	if !wasClosed {
-		h.markTransportClosedReadyAndFire()
-	}
+	go func() {
+		if shouldEmit {
+			h.callbacks.Emit(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    emitTurnID,
+				Type:      EventTurnFailed,
+				Payload: mustMarshalPayload(struct {
+					TurnID  string `json:"turnId"`
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				}{
+					TurnID:  emitTurnID,
+					Code:    "invalid_turn_completed",
+					Message: "codex returned an invalid turn completion notification",
+				}),
+			})
+		}
+		h.finishTerminalEmit(emitDone)
+		if rpc != nil {
+			_ = rpc.Close(context.Background())
+		}
+		if !wasClosed {
+			h.markTransportClosedReadyAndFire()
+		}
+	}()
 }
 
 // failOverflowLocked transitions the session to closed/retired fail-closed when
@@ -1284,6 +1303,7 @@ func (h *codexSessionHandle) failMalformedTurnCompletedLocked(st *codexStartStat
 // Caller MUST hold h.mu; this method unlocks h.mu before emitting/retiring.
 func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID string) {
 	wasClosed := h.closed
+	h.retiring = true
 	h.closed = true
 	turnID := h.activeTurnID
 	if emitTurnID == "" {
@@ -1298,8 +1318,13 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 	h.clearStartLocked(st)
 	cancels := h.takeApprovalCancelsLocked()
 	rpc := h.rpc
+	var releaseWG func()
+	if st != nil {
+		releaseWG = st.releaseWorkerWG
+	}
+	shouldEmit := !wasClosed && emitTurnID != ""
 	var emitDone chan struct{}
-	if !wasClosed && emitTurnID != "" && st != nil && st.releaseWorkerWG != nil {
+	if shouldEmit {
 		emitDone = make(chan struct{})
 		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
 	}
@@ -1308,32 +1333,34 @@ func (h *codexSessionHandle) failOverflowLocked(st *codexStartState, emitTurnID 
 	for _, fn := range cancels {
 		fn()
 	}
-	if st != nil && st.releaseWorkerWG != nil {
-		st.releaseWorkerWG()
+	if releaseWG != nil {
+		releaseWG()
 	}
-	if !wasClosed && emitTurnID != "" {
-		h.callbacks.Emit(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    emitTurnID,
-			Type:      EventTurnFailed,
-			Payload: mustMarshalPayload(struct {
-				TurnID  string `json:"turnId"`
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			}{
-				TurnID:  emitTurnID,
-				Code:    "notification_buffer_overflow",
-				Message: "codex notification buffer exceeded capacity",
-			}),
-		})
-	}
-	h.finishTerminalEmit(emitDone)
-	if rpc != nil {
-		go func() { _ = rpc.Close(context.Background()) }()
-	}
-	if !wasClosed {
-		h.markTransportClosedReadyAndFire()
-	}
+	go func() {
+		if shouldEmit {
+			h.callbacks.Emit(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    emitTurnID,
+				Type:      EventTurnFailed,
+				Payload: mustMarshalPayload(struct {
+					TurnID  string `json:"turnId"`
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				}{
+					TurnID:  emitTurnID,
+					Code:    "notification_buffer_overflow",
+					Message: "codex notification buffer exceeded capacity",
+				}),
+			})
+		}
+		h.finishTerminalEmit(emitDone)
+		if rpc != nil {
+			_ = rpc.Close(context.Background())
+		}
+		if !wasClosed {
+			h.markTransportClosedReadyAndFire()
+		}
+	}()
 }
 
 func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (string, error) {
@@ -1452,7 +1479,7 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 						// cancel arrived too late for an already-completed turn.
 						return turnID, nil
 					}
-					h.retireTransportIfTurnOwns(turnID, "turn_cancel_failed")
+					h.retireTransportIfTurnOwns(turnID, st.turnGen, st.publicTurnID, "turn_cancel_failed")
 					return turnID, err
 				}
 			}
@@ -1478,21 +1505,21 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 			}
 			return "", ctx.Err()
 		}
+		var releaseOnce sync.Once
+		releaseTurnWG := func() {
+			releaseOnce.Do(func() {
+				h.turnWG.Done()
+			})
+		}
 		st.cancelRequested = true
 		st.detached = true
 		st.reconcileDone = make(chan struct{})
+		st.releaseWorkerWG = releaseTurnWG
 		h.turnWG.Add(1)
 		h.mu.Unlock()
 
 		go func(st *codexStartState) {
-			var releaseOnce sync.Once
-			releaseTurnWG := func() {
-				releaseOnce.Do(func() {
-					h.turnWG.Done()
-				})
-			}
 			defer releaseTurnWG()
-			st.releaseWorkerWG = releaseTurnWG
 			var recErr error
 			defer func() {
 				h.mu.Lock()
@@ -1529,9 +1556,9 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 						return
 					}
 					recErr = err
-					// Retire transport ONLY if turnID still owns the session
-					// (never killing a successor turn after turnID completed cleanly).
-					h.retireTransportIfTurnOwns(turnID, "turn_cancel_failed")
+					// Retire transport ONLY if this exact (turnID, turnGen, publicTurnID)
+					// still owns the session (never killing a successor turn that reused turnID).
+					h.retireTransportIfTurnOwns(turnID, st.turnGen, st.publicTurnID, "turn_cancel_failed")
 					return
 				}
 			case <-h.sessionCtx.Done():
@@ -1593,13 +1620,17 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 	}
 }
 
-func (h *codexSessionHandle) retireTransportIfTurnOwns(turnID, reason string) {
+func (h *codexSessionHandle) retireTransportIfTurnOwns(turnID string, expectedGen uint64, expectedPublicTurnID, reason string) {
 	var fireTurn func(string, string)
 	var fireGone func()
 	var pubID string
 	h.mu.Lock()
 	if !h.closed && !h.retiring &&
-		h.activeStart == nil && h.activeTurnID == turnID && !h.isTurnTerminalLocked(turnID) {
+		h.activeStart == nil &&
+		h.activeTurnID == turnID &&
+		h.activeTurnGen == expectedGen &&
+		(expectedPublicTurnID == "" || h.activePublicTurnID == expectedPublicTurnID) &&
+		!h.isTurnTerminalLocked(turnID) {
 		h.retiring = true
 		pubID = h.activePublicTurnID
 		if !h.transportGoneFired {
@@ -1754,7 +1785,36 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string, t
 		return retErr
 	}
 
+	if hook := h.afterInterruptReserve; hook != nil {
+		hook()
+	}
+
 	h.mu.Lock()
+	// Recheck caller cancellation/deadline right under h.mu immediately before
+	// committing startCallReserved so an expired cancel request NEVER enqueues
+	// turn/interrupt or retires a healthy session as ambiguous.
+	if err := ctx.Err(); err != nil {
+		res.Release()
+		is.err = err
+		if h.interrupts[turnID] == is {
+			delete(h.interrupts, turnID)
+		}
+		h.mu.Unlock()
+		h.releaseOutbound()
+		close(is.done)
+		return err
+	}
+	if err := callCtx.Err(); err != nil {
+		res.Release()
+		is.err = err
+		if h.interrupts[turnID] == is {
+			delete(h.interrupts, turnID)
+		}
+		h.mu.Unlock()
+		h.releaseOutbound()
+		close(is.done)
+		return err
+	}
 	if h.closed || h.retiring || h.activeTurnID != turnID || h.activeTurnGen != targetGen ||
 		(targetPublicTurnID != "" && h.activePublicTurnID != targetPublicTurnID) || h.isTurnTerminalLocked(turnID) {
 		res.Release()
@@ -2428,14 +2488,102 @@ func (h *codexSessionHandle) isForeignThread(threadID string) bool {
 	return expected != "" && threadID != expected
 }
 
+// prepareServerRequest runs synchronously on the stdout reader goroutine in
+// exact wire receive order BEFORE any subsequent turn/completed or successor
+// turn/start can be processed, pinning each approval request to the exact turn
+// generation active (or starting) when it arrived on stdout.
+func (h *codexSessionHandle) prepareServerRequest(method string) any {
+	switch method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
+	default:
+		return nil
+	}
+	h.mu.Lock()
+	snap := codexApprovalPrepareSnapshot{
+		captured:       true,
+		closed:         h.closed,
+		retiring:       h.retiring,
+		activeStart:    h.activeStart,
+		activeTurnID:   h.activeTurnID,
+		activeTurnGen:  h.activeTurnGen,
+		activePublicID: h.activePublicTurnID,
+	}
+	h.mu.Unlock()
+	return snap
+}
+
+func (h *codexSessionHandle) isPreparedTurnCanceled(ctx context.Context, turnID string) bool {
+	if snap, hasSnap := rpcRequestMeta(ctx).(codexApprovalPrepareSnapshot); hasSnap && snap.captured {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if snap.activeStart != nil {
+			if h.activeTurnID == turnID && h.activeTurnGen == snap.activeStart.turnGen {
+				return h.canceledTurns[turnID]
+			}
+			return snap.activeStart.cancelRequested && h.activeTurnGen == snap.activeStart.turnGen
+		}
+		if snap.activeTurnID != "" {
+			if snap.activeTurnID == turnID && h.activeTurnID == turnID && h.activeTurnGen == snap.activeTurnGen {
+				return h.canceledTurns[turnID]
+			}
+			return false
+		}
+		return false
+	}
+	return h.isTurnCanceled(turnID)
+}
+
 // waitAndMatchActiveApproval waits while turn/start is awaiting its
 // authoritative result.turn.id or flushing buffered pre-ack notifications, then
-// verifies threadID and turnID strictly match the active Codex turn and returns
-// the turn ID to emit to callbacks.
+// verifies threadID, turnID, and (when captured synchronously on readLoop via
+// OnRequestPrepare) exact monotonic turn generation / publicTurnID ownership so
+// a stale Turn 1 approval can never bind to a successor Turn 2 that reused turnID.
 func (h *codexSessionHandle) waitAndMatchActiveApproval(ctx context.Context, threadID, turnID string) (emitTurnID string, turnGen uint64, publicTurnID string, ok bool) {
 	if turnID == "" {
 		return "", 0, "", false
 	}
+	if snap, hasSnap := rpcRequestMeta(ctx).(codexApprovalPrepareSnapshot); hasSnap && snap.captured {
+		if snap.closed || snap.retiring {
+			return "", 0, "", false
+		}
+		if snap.activeStart != nil {
+			select {
+			case <-snap.activeStart.startDoneCh:
+			case <-ctx.Done():
+				return "", 0, "", false
+			case <-h.sessionCtx.Done():
+				return "", 0, "", false
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.closed || h.retiring || h.threadID == "" || threadID != h.threadID {
+				return "", 0, "", false
+			}
+			if h.activeTurnID == "" || turnID != h.activeTurnID ||
+				h.activeTurnGen != snap.activeStart.turnGen ||
+				(snap.activeStart.publicTurnID != "" && h.activePublicTurnID != snap.activeStart.publicTurnID) ||
+				h.isTurnTerminalLocked(turnID) || h.canceledTurns[turnID] {
+				return "", 0, "", false
+			}
+			return h.emitTurnIDLocked(), h.activeTurnGen, h.activePublicTurnID, true
+		}
+		if snap.activeTurnID == "" || snap.activeTurnID != turnID {
+			return "", 0, "", false
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.closed || h.retiring || h.threadID == "" || threadID != h.threadID {
+			return "", 0, "", false
+		}
+		if h.activeTurnID == "" || turnID != h.activeTurnID ||
+			h.activeTurnGen != snap.activeTurnGen ||
+			(snap.activePublicID != "" && h.activePublicTurnID != snap.activePublicID) ||
+			h.isTurnTerminalLocked(turnID) || h.canceledTurns[turnID] {
+			return "", 0, "", false
+		}
+		return h.emitTurnIDLocked(), h.activeTurnGen, h.activePublicTurnID, true
+	}
+
 	h.mu.Lock()
 	var startDone chan struct{}
 	if st := h.activeStart; st != nil && (st.starting || st.flushing) {
@@ -2981,20 +3129,51 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 			h.mu.Unlock()
 			return
 		}
-		if !h.markTurnTerminal(runtimeTurnID) {
+		// Atomically mark terminal, clear active turn, and register terminalEmitDone
+		// under h.mu, then emit OFF readLoop so synchronous handle.Close() inside
+		// Emit(EventTurnCompleted/EventTurnFailed) never deadlocks on <-c.readDone!
+		h.mu.Lock()
+		if !h.markTurnTerminalLocked(runtimeTurnID) {
+			h.mu.Unlock()
 			return
 		}
-		h.emitValidatedTerminalNotification(method, params, emitTurnID)
+		prevEmit := h.lastTerminalEmitDone
+		emitDone := make(chan struct{})
+		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+		h.lastTerminalEmitDone = emitDone
+		h.mu.Unlock()
+		paramsCopy := append(json.RawMessage(nil), params...)
+		go func(prev, done chan struct{}, p json.RawMessage) {
+			if prev != nil {
+				<-prev
+			}
+			defer h.finishTerminalEmit(done)
+			h.emitValidatedTerminalNotification(method, p, emitTurnID)
+		}(prevEmit, emitDone, paramsCopy)
 
 	case "error":
 		willRetry, _, ok := parseCodexErrorNotification(params)
 		if !ok || willRetry {
 			return
 		}
-		if !h.markTurnTerminal(runtimeTurnID) {
+		h.mu.Lock()
+		if !h.markTurnTerminalLocked(runtimeTurnID) {
+			h.mu.Unlock()
 			return
 		}
-		h.emitValidatedTerminalNotification(method, params, emitTurnID)
+		prevEmit := h.lastTerminalEmitDone
+		emitDone := make(chan struct{})
+		h.terminalEmitDone = append(h.terminalEmitDone, emitDone)
+		h.lastTerminalEmitDone = emitDone
+		h.mu.Unlock()
+		paramsCopy := append(json.RawMessage(nil), params...)
+		go func(prev, done chan struct{}, p json.RawMessage) {
+			if prev != nil {
+				<-prev
+			}
+			defer h.finishTerminalEmit(done)
+			h.emitValidatedTerminalNotification(method, p, emitTurnID)
+		}(prevEmit, emitDone, paramsCopy)
 	}
 }
 
@@ -3093,7 +3272,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		}
 		emitTurnID, capturedGen, capturedPub, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
 		if !ok {
-			if h.isTurnCanceled(reqTurnID) {
+			if h.isPreparedTurnCanceled(ctx, reqTurnID) {
 				return map[string]any{"decision": "cancel"}, nil
 			}
 			return map[string]any{"decision": "decline"}, nil
@@ -3192,7 +3371,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		}
 		emitTurnID, capturedGen, capturedPub, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
 		if !ok {
-			if h.isTurnCanceled(reqTurnID) {
+			if h.isPreparedTurnCanceled(ctx, reqTurnID) {
 				return map[string]any{"decision": "cancel"}, nil
 			}
 			return map[string]any{"decision": "decline"}, nil

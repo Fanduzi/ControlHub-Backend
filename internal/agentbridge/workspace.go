@@ -105,6 +105,7 @@ type pinnedEphemeralWorkspace struct {
 	dir        string
 	baseName   string
 	parentRoot *os.Root
+	ownsParent bool
 	root       *os.Root
 	dirFD      *os.File
 }
@@ -115,26 +116,76 @@ type pinnedEphemeralWorkspace struct {
 // a clean empty read-only (0o500) per-session temp directory and returns
 // ephemeral=true so the caller cleans it up when the session closes.
 func (r *WorkspaceRegistry) Resolve(workspaceID string) (dir string, ephemeral bool, err error) {
-	dir, ephemeral, pinned, err := r.resolveSessionWorkspace(workspaceID, "")
+	dir, ephemeral, pinned, err := r.resolveSessionWorkspace(workspaceID, "", nil)
 	if pinned.dirFD != nil {
 		_ = pinned.dirFD.Close()
 	}
 	if pinned.root != nil {
 		_ = pinned.root.Close()
 	}
-	if pinned.parentRoot != nil {
+	if pinned.ownsParent && pinned.parentRoot != nil {
 		_ = pinned.parentRoot.Close()
 	}
 	return dir, ephemeral, err
 }
 
 // resolveSessionWorkspace resolves workspaceID and, for ephemeral scratch
-// workspaces (workspaceID == ""), pins the parent *os.Root, the directory FD,
-// and the workspace *os.Root immediately after os.MkdirTemp before hardening
-// permissions to 0500 via the pinned handle (zero path-based os.Chmod).
-func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID, ephemeralParentDir string) (dir string, ephemeral bool, pinned pinnedEphemeralWorkspace, err error) {
+// workspaces (workspaceID == ""), creates the directory directly inside the
+// already-pinned bridge poolRoot (when provided) via poolRoot.Mkdir/Open/
+// OpenRoot without reopening the pool by pathname, hardening permissions to
+// 0500 strictly via the pinned directory FD (zero path-based os.Chmod).
+func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID, poolDir string, poolRoot *os.Root) (dir string, ephemeral bool, pinned pinnedEphemeralWorkspace, err error) {
 	if workspaceID == "" {
-		tmpDir, mkErr := os.MkdirTemp(ephemeralParentDir, "controlhub-agent-ws-*")
+		if poolRoot != nil && poolDir != "" {
+			var baseName string
+			var mkErr error
+			for attempt := 0; attempt < 8; attempt++ {
+				baseName, mkErr = GenerateSessionID("controlhub-agent-ws-", 8)
+				if mkErr != nil {
+					return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("mint ephemeral workspace name: %w", mkErr)
+				}
+				mkErr = poolRoot.Mkdir(baseName, 0o700)
+				if mkErr == nil {
+					break
+				}
+				if !errors.Is(mkErr, os.ErrExist) {
+					return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("create ephemeral session workspace: %w", mkErr)
+				}
+			}
+			if mkErr != nil {
+				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("create ephemeral session workspace: %w", mkErr)
+			}
+			dirFD, openFDErr := poolRoot.Open(baseName)
+			if openFDErr != nil {
+				_ = poolRoot.Remove(baseName)
+				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace fd: %w", openFDErr)
+			}
+			root, openRootErr := poolRoot.OpenRoot(baseName)
+			if openRootErr != nil {
+				_ = dirFD.Close()
+				_ = poolRoot.Remove(baseName)
+				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace root: %w", openRootErr)
+			}
+			if chmodErr := dirFD.Chmod(0o500); chmodErr != nil {
+				if rootChmodErr := root.Chmod(".", 0o500); rootChmodErr != nil {
+					_ = dirFD.Close()
+					_ = root.Close()
+					_ = poolRoot.Remove(baseName)
+					return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
+				}
+			}
+			wsDir := filepath.Join(poolDir, baseName)
+			return wsDir, true, pinnedEphemeralWorkspace{
+				dir:        wsDir,
+				baseName:   baseName,
+				parentRoot: poolRoot,
+				ownsParent: false,
+				root:       root,
+				dirFD:      dirFD,
+			}, nil
+		}
+
+		tmpDir, mkErr := os.MkdirTemp("", "controlhub-agent-ws-*")
 		if mkErr != nil {
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("create ephemeral session workspace: %w", mkErr)
 		}
@@ -178,6 +229,7 @@ func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID, ephemeralParent
 			dir:        tmpDir,
 			baseName:   baseName,
 			parentRoot: parentRoot,
+			ownsParent: true,
 			root:       root,
 			dirFD:      dirFD,
 		}, nil

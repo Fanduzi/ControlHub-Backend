@@ -1185,9 +1185,12 @@ func (c *stdioRPCClient) EnqueueReserved(res *rpcSendReservation, frame []byte) 
 }
 
 // replyErrorNonBlocking enqueues a JSON-RPC error frame without ever blocking
-// the stdout reader loop when the child's stdin pipe is backpressured. If the
-// outbound queue is full, it fails the transport closed and triggers
-// non-explicit teardown so onExit always fires and reclaims the dead session.
+// the stdout reader loop when the child's stdin pipe is backpressured.
+// Returns false ONLY when marshaling fails or the outbound queue is full on a
+// live transport (fatal). When the transport is ALREADY closed/closing/failed
+// (e.g. during post-leader-exit buffered stdout drain), it returns true so
+// readLoop continues draining remaining buffered stdout lines (such as a
+// correlated invalid-jsonrpc-version reply) to EOF.
 func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, message string) bool {
 	frame, err := c.marshalReplyError(rawID, code, message)
 	if err != nil {
@@ -1199,7 +1202,7 @@ func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, 
 	c.mu.Lock()
 	if c.closed || c.closing || c.transportFailed {
 		c.mu.Unlock()
-		return false
+		return true
 	}
 	if c.sendSlots != nil {
 		select {
