@@ -1379,7 +1379,7 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 		h := &codexSessionHandle{
 			activeTurnID:        "rt_1",
 			activePublicTurnID:  "pub_1",
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
 		h.OnTurnTransportRetire(func(publicTurnID, reason string) {
@@ -1400,7 +1400,7 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 	t.Run("interrupt_once_rejects_stale_non_active_turn_id", func(t *testing.T) {
 		h := &codexSessionHandle{
 			activeTurnID:        "rt_current_2",
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
 		if err := h.interruptOnce(context.Background(), "rt_evicted_1"); !errors.Is(err, errNoActiveTurn) {
@@ -1433,7 +1433,7 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 			rpc:                 rpc,
 			threadID:            "thr_1",
 			sessionCtx:          context.Background(),
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
 		h.OnTurnTransportRetire(func(_, _ string) { retired = true })
@@ -1504,7 +1504,7 @@ func TestCodexRound7RetirementFIFOCancelEarlyCompleteAndByteBudget(t *testing.T)
 		// Retiring codexSessionHandle.CancelTurn MUST return errSessionRetired (not errNoActiveTurn).
 		ch := &codexSessionHandle{
 			retiring:            true,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
 		if err := ch.CancelTurn(context.Background(), "pub_1"); !errors.Is(err, errSessionRetired) {
@@ -1786,7 +1786,7 @@ func TestCodexRound8RetiringCancelForeignThreadIDAndFirstTurnPreCancel(t *testin
 		h := &codexSessionHandle{
 			retiring:            true,
 			closed:              true,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
 		if err := h.CancelTurn(context.Background(), "pub_1"); !errors.Is(err, errSessionRetired) {
@@ -1916,7 +1916,7 @@ func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
 			activeTurnID:         "rt_turn_1",
 			activePublicTurnID:   "pub_turn_1",
 			sessionCtx:           context.Background(),
-			turnTerminalEmitted:  make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
 			streamedMessageItems: make(map[[32]byte]struct{}),
 			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			interrupts:           make(map[string]*codexInterruptState),
@@ -1986,7 +1986,7 @@ func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var failedCode string
-			retired := false
+			retiredCh := make(chan struct{}, 1)
 			h := &codexSessionHandle{
 				redactor:             newSecretRedactor(),
 				sessionID:            "sess_strict_comp",
@@ -1994,12 +1994,15 @@ func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
 				activeTurnID:         "rt_turn_1",
 				activePublicTurnID:   "pub_turn_1",
 				sessionCtx:           context.Background(),
-				turnTerminalEmitted:  make(map[string]bool),
+				turnTerminalEmitted:  make(map[[32]byte]struct{}),
 				streamedMessageItems: make(map[[32]byte]struct{}),
 				approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 				interrupts:           make(map[string]*codexInterruptState),
 				onTransportGone: func() {
-					retired = true
+					select {
+					case retiredCh <- struct{}{}:
+					default:
+					}
 				},
 				callbacks: CallbackFuncs{
 					EmitFunc: func(ev BridgeEvent) {
@@ -2016,6 +2019,12 @@ func TestCodexRound9StrictThreadIDRequired(t *testing.T) {
 			h.handleNotification("turn/completed", json.RawMessage(tc.params))
 			if failedCode != "invalid_turn_completed" {
 				t.Fatalf("%s: failedCode = %q, want invalid_turn_completed", tc.name, failedCode)
+			}
+			retired := false
+			select {
+			case <-retiredCh:
+				retired = true
+			case <-time.After(2 * time.Second):
 			}
 			h.mu.Lock()
 			isRetiring := h.retiring
@@ -2099,7 +2108,7 @@ func TestCodexRound10IsolatedMCPArgsBlockedCancelAndPreInstallWindow(t *testing.
 			activeTurnID:        "rt_blocked_1",
 			activePublicTurnID:  "pub_blocked_1",
 			sessionCtx:          context.Background(),
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
 		}
@@ -2236,7 +2245,7 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 			activeTurnID:        "rt_turn_1",
 			activePublicTurnID:  "pub_turn_1",
 			sessionCtx:          context.Background(),
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -2385,7 +2394,7 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 					threadID:            "thr_mgr_blocked_1",
 					activeTurnID:        "rt_mgr_blocked_1",
 					sessionCtx:          context.Background(),
-					turnTerminalEmitted: make(map[string]bool),
+					turnTerminalEmitted: make(map[[32]byte]struct{}),
 					canceledTurns:       make(map[string]bool),
 					approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 					interrupts:          make(map[string]*codexInterruptState),
@@ -2560,7 +2569,7 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 				activePublicTurnID:  "pub_wire_1",
 				sessionCtx:          sessionCtx,
 				sessionCancel:       sessionCancel,
-				turnTerminalEmitted: make(map[string]bool),
+				turnTerminalEmitted: make(map[[32]byte]struct{}),
 				canceledTurns:       make(map[string]bool),
 				approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 				interrupts:          make(map[string]*codexInterruptState),
@@ -2876,7 +2885,7 @@ func TestCodexRound13Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(secretTok),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -3013,7 +3022,7 @@ func TestCodexRound13Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -3135,7 +3144,7 @@ func TestCodexRound13Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -3271,7 +3280,7 @@ func TestCodexRound14Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -3348,7 +3357,7 @@ func TestCodexRound14Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -3452,7 +3461,7 @@ func TestCodexRound14Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -3549,7 +3558,7 @@ func TestCodexRound14Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -3643,7 +3652,7 @@ func TestCodexRound14Hardening(t *testing.T) {
 					threadID:            "thr_succ_1",
 					sessionCtx:          sessionCtx,
 					sessionCancel:       sessionCancel,
-					turnTerminalEmitted: make(map[string]bool),
+					turnTerminalEmitted: make(map[[32]byte]struct{}),
 					canceledTurns:       make(map[string]bool),
 					approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 					interrupts:          make(map[string]*codexInterruptState),
@@ -3753,7 +3762,7 @@ func TestCodexRound15Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -4033,7 +4042,7 @@ func TestCodexRound16Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(secrets...),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -4214,7 +4223,7 @@ func TestCodexRound17Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(secret),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -4613,7 +4622,7 @@ func TestCodexRound17Hardening(t *testing.T) {
 
 		// Complete Turn 1 and start successor Turn 2 BEFORE Turn 1's approval goroutine finishes replying!
 		h.mu.Lock()
-		h.turnTerminalEmitted["rt_turn_1"] = true
+		h.turnTerminalEmitted[sha256.Sum256([]byte("rt_turn_1"))] = struct{}{}
 		h.activeTurnID = "rt_turn_2"
 		h.activePublicTurnID = "pub_turn_2"
 		h.mu.Unlock()
@@ -4661,7 +4670,7 @@ func TestCodexRound18Hardening(t *testing.T) {
 			redactor:            newSecretRedactor(),
 			sessionCtx:          sessionCtx,
 			sessionCancel:       sessionCancel,
-			turnTerminalEmitted: make(map[string]bool),
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
 			canceledTurns:       make(map[string]bool),
 			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
 			interrupts:          make(map[string]*codexInterruptState),
@@ -5019,7 +5028,7 @@ func TestCodexRound18Hardening(t *testing.T) {
 
 		// Complete Turn 1 and place successor Turn 2 into activeStart (awaiting runtime ID!).
 		h.mu.Lock()
-		h.turnTerminalEmitted["rt_turn_1"] = true
+		h.turnTerminalEmitted[sha256.Sum256([]byte("rt_turn_1"))] = struct{}{}
 		h.activeTurnID = ""
 		h.activePublicTurnID = ""
 		h.activeStart = &codexStartState{
@@ -5070,7 +5079,7 @@ func TestCodexRound19Hardening(t *testing.T) {
 			sessionCancel:        sessionCancel,
 			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			canceledTurns:        make(map[string]bool),
-			turnTerminalEmitted:  make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
 			streamedMessageItems: make(map[[32]byte]struct{}),
 			callbacks: CallbackFuncs{
 				EmitFunc:            onEmit,
@@ -5342,7 +5351,7 @@ func TestCodexRound19Hardening(t *testing.T) {
 			sessionCancel:        sessionCancel,
 			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			canceledTurns:        make(map[string]bool),
-			turnTerminalEmitted:  make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
 			streamedMessageItems: make(map[[32]byte]struct{}),
 			callbacks:            CallbackFuncs{},
 		}
@@ -5426,7 +5435,7 @@ func TestCodexRound19Hardening(t *testing.T) {
 					sessionCancel:        sessionCancel,
 					approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 					canceledTurns:        make(map[string]bool),
-					turnTerminalEmitted:  make(map[string]bool),
+					turnTerminalEmitted:  make(map[[32]byte]struct{}),
 					streamedMessageItems: make(map[[32]byte]struct{}),
 					outboundSem:          make(chan struct{}, 1),
 				}
@@ -5548,7 +5557,7 @@ func TestCodexRound20Hardening(t *testing.T) {
 			sessionCancel:        sessionCancel,
 			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			canceledTurns:        make(map[string]bool),
-			turnTerminalEmitted:  make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
 			streamedMessageItems: make(map[[32]byte]struct{}),
 			callbacks: CallbackFuncs{
 				RequestApprovalFunc: onAppr,
@@ -5729,6 +5738,7 @@ func TestCodexRound21Hardening(t *testing.T) {
 		_ = stdinR.Close()
 
 		var rpcRef *stdioRPCClient
+		var handleRef *codexSessionHandle
 		rt := &acpDirectHandleTestRuntime{
 			id: "codex",
 			onStart: func(req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
@@ -5742,7 +5752,7 @@ func TestCodexRound21Hardening(t *testing.T) {
 					sessionCancel:        sessionCancel,
 					approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 					canceledTurns:        make(map[string]bool),
-					turnTerminalEmitted:  make(map[string]bool),
+					turnTerminalEmitted:  make(map[[32]byte]struct{}),
 					streamedMessageItems: make(map[[32]byte]struct{}),
 					outboundSem:          make(chan struct{}, 1),
 				}
@@ -5771,6 +5781,7 @@ func TestCodexRound21Hardening(t *testing.T) {
 				rpc.initSendSlots()
 				h.rpc = rpc
 				rpcRef = rpc
+				handleRef = h
 				return h, nil
 			},
 		}
@@ -5799,11 +5810,39 @@ func TestCodexRound21Hardening(t *testing.T) {
 		}
 		defer hub.Unsubscribe(sub)
 
-		// Start writeLoop concurrently right as StartTurn enters startCall enqueue.
+		// Launch StartTurn FIRST so it deterministically registers activeStart and
+		// enters startCall enqueue (blocked in ReserveSend on the full outCh).
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := mgr.StartTurn(context.Background(), "auth_r21_enq", sess.SessionID, TurnStartRequest{Prompt: "enqueue race"})
+			startErrCh <- err
+		}()
+
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for {
+			handleRef.mu.Lock()
+			hasStart := handleRef.activeStart != nil
+			handleRef.mu.Unlock()
+			if hasStart && rpcRef.hasPending() {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				t.Fatal("timed out waiting for StartTurn to register activeStart and enter startCall enqueue")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Now start writeLoop so it pops the blocker frame, hits the closed stdin
+		// pipe, fails the transport, and wakes StartTurn's blocked enqueue!
 		rpcRef.writerWG.Add(1)
 		go rpcRef.writeLoop()
 
-		_, startErr := mgr.StartTurn(context.Background(), "auth_r21_enq", sess.SessionID, TurnStartRequest{Prompt: "enqueue race"})
+		var startErr error
+		select {
+		case startErr = <-startErrCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for StartTurn during broken-pipe enqueue")
+		}
 		if !errors.Is(startErr, errSessionRetired) {
 			t.Fatalf("StartTurn during broken-pipe enqueue err = %v, want errSessionRetired", startErr)
 		}
@@ -5842,6 +5881,7 @@ func TestCodexRound21Hardening(t *testing.T) {
 	t.Run("late_OnTransportClosed_during_turn_failed_fires_strictly_after_turn_failed", func(t *testing.T) {
 		var orderMu sync.Mutex
 		var order []string
+		goneCh := make(chan struct{}, 1)
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
 		defer sessionCancel()
 
@@ -5856,7 +5896,7 @@ func TestCodexRound21Hardening(t *testing.T) {
 			sessionCancel:        sessionCancel,
 			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			canceledTurns:        make(map[string]bool),
-			turnTerminalEmitted:  make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
 			streamedMessageItems: make(map[[32]byte]struct{}),
 			callbacks: CallbackFuncs{
 				EmitFunc: func(ev BridgeEvent) {
@@ -5869,6 +5909,10 @@ func TestCodexRound21Hardening(t *testing.T) {
 							orderMu.Lock()
 							order = append(order, "on_transport_closed")
 							orderMu.Unlock()
+							select {
+							case goneCh <- struct{}{}:
+							default:
+							}
 						})
 						orderMu.Lock()
 						order = append(order, "turn_failed_end")
@@ -5879,6 +5923,11 @@ func TestCodexRound21Hardening(t *testing.T) {
 		}
 
 		h.handleProcessExit(errors.New("child crashed"))
+		select {
+		case <-goneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for late OnTransportClosed")
+		}
 
 		orderMu.Lock()
 		defer orderMu.Unlock()
@@ -5903,7 +5952,7 @@ func TestCodexRound21Hardening(t *testing.T) {
 			sessionCancel:        sessionCancel,
 			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			canceledTurns:        make(map[string]bool),
-			turnTerminalEmitted:  make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
 			streamedMessageItems: make(map[[32]byte]struct{}),
 			callbacks: CallbackFuncs{
 				EmitFunc: func(ev BridgeEvent) {
@@ -5970,7 +6019,7 @@ func TestCodexRound21Hardening(t *testing.T) {
 			sessionCancel:        sessionCancel,
 			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
 			canceledTurns:        make(map[string]bool),
-			turnTerminalEmitted:  make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
 			streamedMessageItems: make(map[[32]byte]struct{}),
 			outboundSem:          make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6066,6 +6115,506 @@ func TestCodexRound21Hardening(t *testing.T) {
 		}
 		if gotCode != "protocol_error" {
 			t.Fatalf("EventTurnFailed code = %q, want %q (events=%+v)", gotCode, "protocol_error", events)
+		}
+	})
+}
+
+func TestCodexRound22Hardening(t *testing.T) {
+	// Item 1: If failTransport already recorded transport failure right at the
+	// start deadline boundary (before delivering on resCh), StartTurn checks
+	// rpc.TransportErr() and emits EventTurnFailed for activeStart.publicTurnID.
+	t.Run("start_deadline_checks_recorded_transport_failure_and_emits_turn_failed", func(t *testing.T) {
+		origTimeout := codexTurnStartTimeout
+		codexTurnStartTimeout = 40 * time.Millisecond
+		defer func() { codexTurnStartTimeout = origTimeout }()
+
+		var eventsMu sync.Mutex
+		var events []BridgeEvent
+		goneCh := make(chan struct{}, 1)
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r22_deadline",
+			threadID:             "thr_r22_deadline",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					eventsMu.Lock()
+					events = append(events, ev)
+					eventsMu.Unlock()
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+			onExit:       h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(context.Background(), TurnStartRequest{
+				TurnID: "pub_r22_deadline",
+				Prompt: "deadline race",
+			})
+			startErrCh <- err
+		}()
+
+		select {
+		case <-rpc.outCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn/start frame")
+		}
+
+		// Record transport failure on rpc WITHOUT delivering on resCh or closing
+		// rpc.done, simulating the exact window where failTransport recorded
+		// failure right as codexTurnStartTimeout expires.
+		rpc.mu.Lock()
+		rpc.transportFailed = true
+		rpc.exitErr = errTransportClosed
+		rpc.mu.Unlock()
+
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, errSessionRetired) {
+				t.Fatalf("StartTurn err = %v, want errSessionRetired", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartTurn after start deadline")
+		}
+		select {
+		case <-goneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected OnTransportClosed to fire after EventTurnFailed")
+		}
+
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		var gotFailed int
+		for _, ev := range events {
+			if ev.Type == EventTurnFailed && ev.TurnID == "pub_r22_deadline" {
+				gotFailed++
+			}
+		}
+		if gotFailed != 1 {
+			t.Fatalf("expected 1 EventTurnFailed for pub_r22_deadline, got %d (events=%+v)", gotFailed, events)
+		}
+	})
+
+	// Item 2: Atomic recording of invalid jsonrpc version under c.mu alongside
+	// pending-call removal ensures a racing leader-exit watcher can never
+	// overwrite the protocol cause with errTransportClosed, so BOTH StartTurn
+	// and handleProcessExit emit code: "protocol_error".
+	t.Run("concurrent_leader_exit_with_invalid_jsonrpc_version_preserves_protocol_error", func(t *testing.T) {
+		// Case A: handleLine records invalid jsonrpc version atomically with
+		// pending deletion, while concurrent leader-exit failTransport + teardown
+		// attempt to stamp errTransportClosed.
+		for iter := 0; iter < 5; iter++ {
+			var eventsMu sync.Mutex
+			var events []BridgeEvent
+			goneCh := make(chan struct{}, 1)
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+
+			h := &codexSessionHandle{
+				redactor:             newSecretRedactor(),
+				sessionID:            fmt.Sprintf("sess_r22_proto_%d", iter),
+				threadID:             "thr_r22_proto",
+				sessionCtx:           sessionCtx,
+				sessionCancel:        sessionCancel,
+				approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+				canceledTurns:        make(map[string]bool),
+				turnTerminalEmitted:  make(map[[32]byte]struct{}),
+				streamedMessageItems: make(map[[32]byte]struct{}),
+				outboundSem:          make(chan struct{}, 1),
+				callbacks: CallbackFuncs{
+					EmitFunc: func(ev BridgeEvent) {
+						eventsMu.Lock()
+						events = append(events, ev)
+						eventsMu.Unlock()
+					},
+				},
+			}
+			h.OnTransportClosed(func() {
+				select {
+				case goneCh <- struct{}{}:
+				default:
+				}
+			})
+			clientCtx, clientCancel := context.WithCancel(context.Background())
+			rpc := &stdioRPCClient{
+				outCh:        make(chan []byte, 4),
+				closingCh:    make(chan struct{}),
+				writerDone:   make(chan struct{}),
+				done:         make(chan struct{}),
+				clientCtx:    clientCtx,
+				clientCancel: clientCancel,
+				redactor:     newSecretRedactor(),
+				pending:      make(map[string]chan rpcCallResult),
+				reqSem:       make(chan struct{}, 2),
+				allowOmitted: true,
+				onExit:       h.handleProcessExit,
+			}
+			rpc.initSendSlots()
+			h.rpc = rpc
+
+			startErrCh := make(chan error, 1)
+			go func() {
+				_, err := h.StartTurn(context.Background(), TurnStartRequest{
+					TurnID: "pub_r22_proto",
+					Prompt: "bad version race",
+				})
+				startErrCh <- err
+			}()
+
+			var frame []byte
+			select {
+			case frame = <-rpc.outCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for turn/start frame")
+			}
+			var req struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if err := json.Unmarshal(frame, &req); err != nil {
+				t.Fatal(err)
+			}
+
+			protoErr := fmt.Errorf("%w: %w", errMalformedRPCResponse, errInvalidJSONRPCVersion)
+			if !rpc.failCorrelatedPendingAndTransport(req.ID, protoErr) {
+				t.Fatal("expected failCorrelatedPendingAndTransport to correlate pending turn/start")
+			}
+			// Simulate racing leader-exit watcher attempting to stamp errTransportClosed
+			// immediately alongside teardown!
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				rpc.failTransport(errTransportClosed)
+				rpc.teardown(context.Background(), false, errTransportClosed)
+			}()
+			go func() {
+				defer wg.Done()
+				rpc.teardown(context.Background(), false, protoErr)
+			}()
+			wg.Wait()
+
+			select {
+			case err := <-startErrCh:
+				if !errors.Is(err, errSessionRetired) || !errors.Is(err, errInvalidJSONRPCVersion) {
+					t.Fatalf("iter %d: StartTurn err = %v, want wrapped errSessionRetired + errInvalidJSONRPCVersion", iter, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("iter %d: timed out waiting for StartTurn", iter)
+			}
+			select {
+			case <-goneCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("iter %d: timed out waiting for OnTransportClosed", iter)
+			}
+
+			if !errors.Is(rpc.TransportErr(), errInvalidJSONRPCVersion) {
+				t.Fatalf("iter %d: rpc.TransportErr() = %v, want errInvalidJSONRPCVersion", iter, rpc.TransportErr())
+			}
+			eventsMu.Lock()
+			var gotCode string
+			for _, ev := range events {
+				if ev.Type == EventTurnFailed && ev.TurnID == "pub_r22_proto" {
+					var p struct {
+						Code string `json:"code"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					gotCode = p.Code
+				}
+			}
+			eventsMu.Unlock()
+			sessionCancel()
+			clientCancel()
+			if gotCode != "protocol_error" {
+				t.Fatalf("iter %d: EventTurnFailed code = %q, want protocol_error", iter, gotCode)
+			}
+		}
+
+		// Case B: Even when leader-exit watcher marks errTransportClosed just before
+		// readLoop finishes decoding a buffered invalid-version response frame while
+		// teardown waits on readDone, handleProcessExit still emits protocol_error.
+		var exitCode string
+		var exitMu sync.Mutex
+		goneCh := make(chan struct{}, 1)
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r22_proto_exit",
+			threadID:             "thr_r22_proto_exit",
+			activeTurnID:         "rt_r22_proto_exit",
+			activePublicTurnID:   "pub_r22_proto_exit",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnFailed {
+						var p struct {
+							Code string `json:"code"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						exitMu.Lock()
+						exitCode = p.Code
+						exitMu.Unlock()
+					}
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			select {
+			case goneCh <- struct{}{}:
+			default:
+			}
+		})
+		readDone := make(chan struct{})
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			readDone:     readDone,
+			done:         make(chan struct{}),
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      map[string]chan rpcCallResult{"n:1": make(chan rpcCallResult, 1)},
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+			onExit:       h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		// Leader-exit watcher fires first; teardown waits for readLoop (readDone).
+		rpc.failTransport(errTransportClosed)
+		go rpc.teardown(context.Background(), false, errTransportClosed)
+		// readLoop drains the buffered invalid-version frame, then closes readDone.
+		rpc.handleLine([]byte(`{"jsonrpc":"1.0","id":1,"result":{}}`))
+		close(readDone)
+
+		select {
+		case <-goneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnTransportClosed in Case B")
+		}
+		exitMu.Lock()
+		got := exitCode
+		exitMu.Unlock()
+		if got != "protocol_error" {
+			t.Fatalf("handleProcessExit EventTurnFailed code = %q, want protocol_error", got)
+		}
+	})
+
+	// Item 3: Codex OnTransportClosed callback synchronously invoking handle.Close()
+	// (including from a detached start reconcile worker holding turnWG) never deadlocks.
+	t.Run("onTransportClosed_calling_Close_synchronously_never_deadlocks", func(t *testing.T) {
+		origReconcile := codexReconcileStartTimeout
+		codexReconcileStartTimeout = 30 * time.Millisecond
+		defer func() { codexReconcileStartTimeout = origReconcile }()
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		var h *codexSessionHandle
+		closeDone := make(chan error, 1)
+		h = &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r22_close_cb",
+			threadID:             "thr_r22_close_cb",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks:            CallbackFuncs{},
+		}
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+			allowOmitted: true,
+			onExit:       h.handleProcessExit,
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		h.OnTransportClosed(func() {
+			closeDone <- h.Close(context.Background())
+		})
+
+		// Start a turn with a caller ctx that cancels immediately after enqueue,
+		// launching the detached reconcile goroutine holding h.turnWG. When
+		// codexReconcileStartTimeout fires, retireTransportIfStartOwns triggers
+		// OnTransportClosed asynchronously off the turnWG worker so Close() returns!
+		callCtx, callCancel := context.WithCancel(context.Background())
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := h.StartTurn(callCtx, TurnStartRequest{
+				TurnID: "pub_r22_close_cb",
+				Prompt: "detach reconcile",
+			})
+			startErrCh <- err
+		}()
+
+		select {
+		case <-rpc.outCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for turn/start frame")
+		}
+		callCancel()
+
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("detached StartTurn err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for detached StartTurn return")
+		}
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close inside Codex OnTransportClosed returned err: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside Codex OnTransportClosed did not return")
+		}
+	})
+
+	// Item 7: Terminal-turn deduplication cache stores bounded fixed 32-byte
+	// SHA-256 digests instead of unbounded raw runtime turn IDs.
+	t.Run("terminal_turn_cache_retains_fixed_32_byte_sha256_digests", func(t *testing.T) {
+		h := &codexSessionHandle{
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
+		}
+		total := maxCodexTrackedTurns + 5
+		ids := make([]string, total)
+		for i := 0; i < total; i++ {
+			ids[i] = fmt.Sprintf("rt_%04d_%s", i, strings.Repeat("T", 64*1024))
+			h.mu.Lock()
+			first := h.markTurnTerminalLocked(ids[i])
+			h.mu.Unlock()
+			if !first {
+				t.Fatalf("markTurnTerminalLocked(%d) = false on first insert", i)
+			}
+		}
+
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if len(h.turnTerminalEmitted) != maxCodexTrackedTurns || len(h.turnTerminalOrder) != maxCodexTrackedTurns {
+			t.Fatalf("cache size = (%d, %d), want (%d, %d)",
+				len(h.turnTerminalEmitted), len(h.turnTerminalOrder), maxCodexTrackedTurns, maxCodexTrackedTurns)
+		}
+		if h.isTurnTerminalLocked(ids[0]) {
+			t.Fatal("expected oldest terminal turn digest to be evicted")
+		}
+		latestDigest := sha256.Sum256([]byte(ids[total-1]))
+		if _, ok := h.turnTerminalEmitted[latestDigest]; !ok {
+			t.Fatal("expected latest terminal turn SHA-256 digest in turnTerminalEmitted")
+		}
+		if h.markTurnTerminalLocked(ids[total-1]) {
+			t.Fatal("expected duplicate markTurnTerminalLocked on latest turn to return false")
+		}
+	})
+
+	// Item 10: An empty item/agentMessage/delta MUST NOT record the item digest
+	// in streamedMessageItems so final assistant text on item/completed is still emitted.
+	t.Run("empty_agentMessage_delta_does_not_suppress_completed_text", func(t *testing.T) {
+		var deltas []string
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r22_empty_delta",
+			threadID:             "thr_r22_empty_delta",
+			activeTurnID:         "rt_r22_empty_delta",
+			activePublicTurnID:   "pub_r22_empty_delta",
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventMessageDelta {
+						var p struct {
+							Delta string `json:"delta"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						deltas = append(deltas, p.Delta)
+					}
+				},
+			},
+		}
+
+		emptyDeltaParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r22_empty_delta", "turnId": "rt_r22_empty_delta",
+			"itemId": "msg_empty_first", "delta": "",
+		})
+		h.handleNotification("item/agentMessage/delta", emptyDeltaParams)
+
+		h.mu.Lock()
+		recorded := len(h.streamedMessageItems)
+		h.mu.Unlock()
+		if recorded != 0 {
+			t.Fatalf("empty delta recorded %d entries in streamedMessageItems, want 0", recorded)
+		}
+
+		compParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r22_empty_delta", "turnId": "rt_r22_empty_delta",
+			"item": map[string]any{"id": "msg_empty_first", "type": "agentMessage", "text": "final assistant answer"},
+		})
+		h.handleNotification("item/completed", compParams)
+
+		if len(deltas) != 1 || deltas[0] != "final assistant answer" {
+			t.Fatalf("deltas = %v, want [\"final assistant answer\"]", deltas)
 		}
 	})
 }

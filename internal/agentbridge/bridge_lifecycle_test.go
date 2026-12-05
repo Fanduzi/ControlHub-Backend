@@ -1646,6 +1646,22 @@ func TestEphemeralWorkspaceRecursiveCleanupAndErrorHandling(t *testing.T) {
 			if err := os.Chmod(filepath.Join(req.WorkspaceDir, "sub"), 0o500); err != nil {
 				return nil, err
 			}
+			// Item 5: Also populate a completely unreadable/unsearchable 0000
+			// nested directory tree to prove os.OpenRoot cleanup unlocks and
+			// removes 0000 directories cleanly too!
+			zeroNested := filepath.Join(req.WorkspaceDir, "zero_sub", "zero_deep")
+			if err := os.MkdirAll(zeroNested, 0o700); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(zeroNested, "trapped.txt"), []byte("zero"), 0o400); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(zeroNested, 0o000); err != nil {
+				return nil, err
+			}
+			if err := os.Chmod(filepath.Join(req.WorkspaceDir, "zero_sub"), 0o000); err != nil {
+				return nil, err
+			}
 			if err := os.Chmod(req.WorkspaceDir, 0o500); err != nil {
 				return nil, err
 			}

@@ -390,7 +390,7 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		c.mu.Lock()
 		if !c.explicitClose {
 			c.transportFailed = true
-			if causeErr != nil && c.exitErr == nil {
+			if causeErr != nil && (c.exitErr == nil || (errors.Is(causeErr, errInvalidJSONRPCVersion) && errors.Is(c.exitErr, errTransportClosed))) {
 				c.exitErr = causeErr
 			}
 		}
@@ -525,6 +525,30 @@ func (c *stdioRPCClient) Stderr() string {
 	return c.stderrBuf.String()
 }
 
+// TransportErr returns the recorded transport/protocol error if the transport
+// has failed or closed unexpectedly (nil while healthy or after explicit user
+// Close without prior transport failure).
+func (c *stdioRPCClient) TransportErr() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.transportFailed {
+		if c.exitErr != nil {
+			return c.exitErr
+		}
+		return errTransportClosed
+	}
+	if c.closed && !c.explicitClose {
+		if c.exitErr != nil {
+			return c.exitErr
+		}
+		return errTransportClosed
+	}
+	return nil
+}
+
 // startCall registers a pending call and enqueues its frame synchronously,
 // returning the response channel so callers can return before the reply arrives.
 func (c *stdioRPCClient) startCall(ctx context.Context, method string, params any) (string, <-chan rpcCallResult, error) {
@@ -574,6 +598,51 @@ func (c *stdioRPCClient) cancelPending(key string) {
 	c.mu.Lock()
 	delete(c.pending, key)
 	c.mu.Unlock()
+}
+
+// failCorrelatedPendingAndTransport atomically removes the correlated pending
+// call AND records transportFailed + exitErr (along with failing remaining
+// pending calls) inside ONE c.mu critical section so a racing leader-exit
+// watcher can never overwrite a protocol error cause with errTransportClosed.
+func (c *stdioRPCClient) failCorrelatedPendingAndTransport(rawID json.RawMessage, err error) bool {
+	key, idErr := canonicalRPCID(rawID)
+	if idErr != nil {
+		return false
+	}
+	c.mu.Lock()
+	ch, ok := c.pending[key]
+	if !ok {
+		if errors.Is(err, errInvalidJSONRPCVersion) && c.transportFailed && !c.explicitClose && errors.Is(c.exitErr, errTransportClosed) {
+			c.exitErr = err
+		}
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.pending, key)
+	c.closed = true
+	if !c.explicitClose {
+		c.transportFailed = true
+	}
+	if c.exitErr == nil || (errors.Is(err, errInvalidJSONRPCVersion) && errors.Is(c.exitErr, errTransportClosed)) {
+		c.exitErr = err
+	}
+	restPending := c.pending
+	c.pending = make(map[string]chan rpcCallResult)
+	c.mu.Unlock()
+
+	c.signalClosing()
+	if c.clientCancel != nil {
+		c.clientCancel()
+	}
+	select {
+	case ch <- rpcCallResult{err: err}:
+	default:
+	}
+	failPending(restPending, err)
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
+	return true
 }
 
 func (c *stdioRPCClient) failCorrelatedPending(rawID json.RawMessage, err error) bool {
@@ -1220,7 +1289,7 @@ func (c *stdioRPCClient) failTransport(err error) {
 	}
 	pending := c.pending
 	c.pending = make(map[string]chan rpcCallResult)
-	if c.exitErr == nil {
+	if c.exitErr == nil || (errors.Is(err, errInvalidJSONRPCVersion) && errors.Is(c.exitErr, errTransportClosed)) {
 		c.exitErr = err
 	}
 	c.mu.Unlock()
@@ -1258,8 +1327,7 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			}
 			if hasRPCID(msg.ID) {
 				protoErr := fmt.Errorf("%w: %w", errMalformedRPCResponse, err)
-				if c.failCorrelatedPending(msg.ID, protoErr) {
-					c.failTransport(protoErr)
+				if c.failCorrelatedPendingAndTransport(msg.ID, protoErr) {
 					go c.teardown(context.Background(), false, protoErr)
 					return true
 				}
@@ -1267,8 +1335,7 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 		} else if errors.Is(err, errMalformedRPCResponse) && msg != nil {
 			if hasRPCID(msg.ID) {
 				protoErr := fmt.Errorf("%w: %w", errMalformedRPCResponse, err)
-				if c.failCorrelatedPending(msg.ID, protoErr) {
-					c.failTransport(protoErr)
+				if c.failCorrelatedPendingAndTransport(msg.ID, protoErr) {
 					go c.teardown(context.Background(), false, protoErr)
 					return true
 				}

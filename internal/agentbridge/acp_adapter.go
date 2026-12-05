@@ -180,7 +180,9 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 		sessionCancel()
 		return nil, errors.New("failed to launch acp agent")
 	}
+	handle.mu.Lock()
 	handle.rpc = rpc
+	handle.mu.Unlock()
 
 	initCtx, cancel := context.WithTimeout(ctx, a.initTimeout)
 	defer cancel()
@@ -401,6 +403,7 @@ type acpSessionHandle struct {
 	beforePromptErrClassify      func()       // Optional test hook invoked right before atomic prompt-error userClosed check+detach.
 	beforePromptCompleteClassify func()       // Optional test hook invoked right before atomic prompt-completion classify+detach.
 	beforeTurnStartedEmit        func()       // Optional test hook invoked right before Emit(EventTurnStarted).
+	afterPromptEnqueue           func()       // Optional test hook invoked right after session/prompt startCall succeeds before worker commit.
 	beforeOuterUpdateDecode      func()       // Optional test hook invoked after capturing active turnGen before decoding outer session/update routing.
 	onNotificationEntered        func(string) // Optional test hook invoked after handleNotification snapshots active turn before awaiting startedCh.
 	onExitEntered                func()       // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
@@ -487,7 +490,7 @@ func (h *acpSessionHandle) markTransportClosedReadyAndFire() {
 	}
 	h.mu.Unlock()
 	if fn != nil {
-		fn()
+		go fn()
 	}
 }
 
@@ -562,6 +565,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	}
 	var thisGen uint64
 	turnCommitted := false
+	wgOwned := false
 	defer func() {
 		if !turnCommitted {
 			h.mu.Lock()
@@ -577,6 +581,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			}
 			h.mu.Unlock()
 			closeStarted()
+			if wgOwned {
+				wgOwned = false
+				h.turnWG.Done()
+			}
 		}
 	}()
 
@@ -605,11 +613,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		return "", fmt.Errorf("%w: %w", errTurnStartRejected, callCtx.Err())
 	}
 
-	// Publish activeTurnID, turnGen, and unclosed turnStartedCh under h.mu
-	// BEFORE calling rpc.startCall("session/prompt") so an immediate child
-	// session/update or session/request_permission is never dropped, while still
-	// releasing h.mu BEFORE enqueuing onto rpc.outCh so concurrent CancelTurn
-	// calls never block on h.mu.
+	// Publish activeTurnID, turnGen, unclosed turnStartedCh, AND register on
+	// turnWG under h.mu BEFORE calling rpc.startCall("session/prompt") so an
+	// immediate child exit right after session/prompt enqueue waits for StartTurn
+	// to publish EventTurnFailed before handleProcessExit fires OnTransportClosed.
 	h.mu.Lock()
 	if h.closed || h.retiring || h.exiting {
 		h.turnStarting = false
@@ -618,17 +625,20 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		h.releaseOutbound()
 		return "", ErrSessionClosed
 	}
+	rpc := h.rpc
 	h.turnGen++
 	thisGen = h.turnGen
 	h.activeTurnID = turnID
 	h.turnStartedCh = startedCh
 	h.turnCanceled = false
 	h.resetTurnTrackingLocked()
+	h.turnWG.Add(1)
+	wgOwned = true
 	h.mu.Unlock()
 
 	// Commit h.turnCount strictly AFTER enqueue succeeds so a pre-dispatch cancel
 	// preserves first-turn developer instructions and initial context.
-	_, resCh, err := h.rpc.startCall(callCtx, "session/prompt", map[string]any{
+	_, resCh, err := rpc.startCall(callCtx, "session/prompt", map[string]any{
 		"sessionId": acpSessID,
 		"prompt": []map[string]any{
 			{
@@ -655,6 +665,10 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		h.mu.Unlock()
 		closeStarted()
 		h.releaseOutbound()
+		if wgOwned {
+			wgOwned = false
+			h.turnWG.Done()
+		}
 		if isRetiring {
 			return "", errSessionRetired
 		}
@@ -667,27 +681,54 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		return "", errors.New("acp session/prompt failed")
 	}
 
+	if hook := h.afterPromptEnqueue; hook != nil {
+		hook()
+	}
+
 	h.mu.Lock()
 	h.turnStarting = false
 	h.startingTurnID = ""
 	if h.closed || h.retiring || h.exiting {
-		isRetiring := h.retiring
-		if h.turnGen == thisGen && h.activeTurnID == turnID {
-			h.activeTurnID = ""
-			h.turnStartedCh = nil
-			h.turnCanceled = false
-			h.resetTurnTrackingLocked()
-		}
+		isUserClosed := h.userClosed
+		cancels := h.clearActiveTurnLocked(turnID, thisGen)
 		h.mu.Unlock()
+		for _, fn := range cancels {
+			fn()
+		}
 		closeStarted()
 		h.releaseOutbound()
-		if isRetiring {
+		if !isUserClosed {
+			// session/prompt was already enqueued before child exit/retirement:
+			// emit EventTurnFailed BEFORE releasing turnWG so handleProcessExit
+			// never fires OnTransportClosed ahead of turn.failed!
+			h.callbacks.Emit(BridgeEvent{
+				SessionID: h.sessionID,
+				TurnID:    turnID,
+				Type:      EventTurnFailed,
+				Payload: mustMarshalPayload(struct {
+					TurnID  string `json:"turnId"`
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				}{
+					TurnID:  turnID,
+					Code:    "process_exited",
+					Message: "acp agent subprocess exited unexpectedly",
+				}),
+			})
+			if wgOwned {
+				wgOwned = false
+				h.turnWG.Done()
+			}
 			return "", errSessionRetired
+		}
+		if wgOwned {
+			wgOwned = false
+			h.turnWG.Done()
 		}
 		return "", ErrSessionClosed
 	}
 	h.turnCount++
-	h.turnWG.Add(1)
+	wgOwned = false // Ownership of turnWG count transfers directly to prompt worker below.
 	turnCommitted = true
 	h.mu.Unlock()
 	h.releaseOutbound()
@@ -1009,7 +1050,8 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 	}
 	acpSessID := h.acpSessionID
 	targetGen := h.turnGen
-	// Release h.mu BEFORE calling h.rpc.Notify so a stalled outbound queue send
+	rpc := h.rpc
+	// Release h.mu BEFORE calling rpc.Notify so a stalled outbound queue send
 	// never holds h.mu and blocks concurrent CancelTurn fast-path checks or
 	// inbound stdout handlers. h.outboundSem remains held to serialize wire order.
 	h.mu.Unlock()
@@ -1019,7 +1061,7 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 		// ACP v1 session/cancel is a JSON-RPC notification (no id).
 		// Enqueue BEFORE flipping h.turnCanceled or canceling approvals so a
 		// definite pre-enqueue context cancel/deadline preserves active turn state.
-		notifyErr = h.rpc.Notify(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
+		notifyErr = rpc.Notify(sendCtx, "session/cancel", map[string]any{"sessionId": acpSessID})
 	}
 
 	h.mu.Lock()
@@ -1081,14 +1123,15 @@ func (h *acpSessionHandle) Close(ctx context.Context) error {
 	h.activeTurnID = ""
 	h.turnStartedCh = nil
 	h.resetTurnTrackingLocked()
+	rpc := h.rpc
 	h.mu.Unlock()
 
 	h.sessionCancel()
 	h.cancelPendingApprovals()
 
 	var err error
-	if h.rpc != nil {
-		err = h.rpc.Close(ctx)
+	if rpc != nil {
+		err = rpc.Close(ctx)
 	}
 	h.turnWG.Wait()
 	return err

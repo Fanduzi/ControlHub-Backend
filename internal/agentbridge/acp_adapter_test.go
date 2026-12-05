@@ -4376,6 +4376,8 @@ func TestACPRound17Hardening(t *testing.T) {
 			eventsMu.Unlock()
 			close(goneCh)
 		}
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
 		rpc := &stdioRPCClient{
 			outCh:        make(chan []byte, 4),
 			closingCh:    make(chan struct{}),
@@ -4383,8 +4385,8 @@ func TestACPRound17Hardening(t *testing.T) {
 			pending:      make(map[string]chan rpcCallResult),
 			done:         make(chan struct{}),
 			redactor:     newSecretRedactor(),
-			clientCtx:    sessionCtx,
-			clientCancel: sessionCancel,
+			clientCtx:    rpcCtx,
+			clientCancel: rpcCancel,
 			reqSem:       make(chan struct{}, maxConcurrentServerRequests),
 		}
 		h.rpc = rpc
@@ -6152,5 +6154,196 @@ func TestACPRound21Hardening(t *testing.T) {
 		if gotOutcome := res.(map[string]any)["outcome"].(map[string]any)["outcome"]; gotOutcome != "selected" {
 			t.Fatalf("Turn 2 permission outcome = %q, want selected", gotOutcome)
 		}
+	})
+}
+
+func TestACPRound22Hardening(t *testing.T) {
+	// Item 3: ACP OnTransportClosed callback synchronously invoking handle.Close()
+	// never self-deadlocks with the turnWG prompt worker!
+	t.Run("onTransportClosed_calling_Close_synchronously_never_deadlocks", func(t *testing.T) {
+		var orderMu sync.Mutex
+		var order []string
+		closeErrCh := make(chan error, 1)
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+		rpcCtx, rpcCancel := context.WithCancel(context.Background())
+		defer rpcCancel()
+
+		var h *acpSessionHandle
+		h = &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_r22_close_cb",
+			acpSessionID:    "acp_r22_close_cb",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventTurnFailed {
+						orderMu.Lock()
+						order = append(order, "turn_failed")
+						orderMu.Unlock()
+					}
+				},
+			},
+		}
+		h.OnTransportClosed(func() {
+			orderMu.Lock()
+			order = append(order, "on_transport_closed")
+			orderMu.Unlock()
+			closeErrCh <- h.Close(context.Background())
+		})
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    rpcCtx,
+			clientCancel: rpcCancel,
+			redactor:     newSecretRedactor(),
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 2),
+		}
+		rpc.initSendSlots()
+		h.rpc = rpc
+
+		if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_r22_cb", Prompt: "hi"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		frame := <-rpc.outCh
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(frame, &req)
+		rpc.handleLine([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"invalid_stop"}}`, string(req.ID))))
+
+		select {
+		case err := <-closeErrCh:
+			if err != nil {
+				t.Fatalf("Close inside ACP OnTransportClosed returned err: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DEADLOCK: Close() inside ACP OnTransportClosed did not return")
+		}
+
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		if len(order) != 2 || order[0] != "turn_failed" || order[1] != "on_transport_closed" {
+			t.Fatalf("callback order = %v, want [turn_failed on_transport_closed]", order)
+		}
+	})
+
+	// Item 6: ACP child exiting right after session/prompt enqueue and BEFORE
+	// worker commit emits EventTurnFailed strictly before EventSessionClosed!
+	t.Run("child_exit_after_prompt_enqueue_emits_turn_failed_before_session_closed", func(t *testing.T) {
+		var handleRef *acpSessionHandle
+		rt := &acpDirectHandleTestRuntime{
+			id: "acp",
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
+				sessionCtx, sessionCancel := context.WithCancel(context.Background())
+				rpcCtx, rpcCancel := context.WithCancel(context.Background())
+				h := &acpSessionHandle{
+					redactor:        newSecretRedactor(),
+					callbacks:       cb,
+					sessionID:       req.SessionID,
+					acpSessionID:    "acp_r22_enq_exit",
+					sessionCtx:      sessionCtx,
+					sessionCancel:   sessionCancel,
+					approvalCancels: make(map[uint64]context.CancelFunc),
+					toolNames:       make(map[string]string),
+					toolCalls:       make(map[string]acpTrackedToolCall),
+					outboundSem:     make(chan struct{}, 1),
+				}
+				rpc := &stdioRPCClient{
+					outCh:        make(chan []byte, 4),
+					closingCh:    make(chan struct{}),
+					writerDone:   make(chan struct{}),
+					done:         make(chan struct{}),
+					clientCtx:    rpcCtx,
+					clientCancel: rpcCancel,
+					redactor:     newSecretRedactor(),
+					pending:      make(map[string]chan rpcCallResult),
+					reqSem:       make(chan struct{}, 2),
+					onExit:       h.handleProcessExit,
+				}
+				rpc.initSendSlots()
+				h.rpc = rpc
+				// Right after session/prompt startCall succeeds and BEFORE StartTurn
+				// acquires h.mu to commit the worker, simulate immediate child exit!
+				h.afterPromptEnqueue = func() {
+					exitStarted := make(chan struct{})
+					h.onExitEntered = func() { close(exitStarted) }
+					go h.handleProcessExit(errTransportClosed)
+					<-exitStarted
+				}
+				handleRef = h
+				return h, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r22_acp_exit",
+			AdapterID:     "acp",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_r22_acp_exit", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		_, startErr := mgr.StartTurn(context.Background(), "auth_r22_acp_exit", sess.SessionID, TurnStartRequest{Prompt: "exit after enqueue"})
+		if !errors.Is(startErr, errSessionRetired) {
+			t.Fatalf("StartTurn err = %v, want errSessionRetired", startErr)
+		}
+
+		var failedCount int
+		var sawClosed bool
+		deadline := time.After(3 * time.Second)
+	drainACPExit:
+		for {
+			select {
+			case ev, ok := <-sub.ch:
+				if !ok {
+					break drainACPExit
+				}
+				if ev.Type == EventTurnFailed {
+					if sawClosed {
+						t.Fatal("EventTurnFailed arrived AFTER EventSessionClosed!")
+					}
+					if ev.TurnID == "" {
+						t.Fatal("EventTurnFailed missing TurnID")
+					}
+					failedCount++
+				}
+				if ev.Type == EventSessionClosed {
+					sawClosed = true
+					break drainACPExit
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn.failed (%d) and session.closed (%v)", failedCount, sawClosed)
+			}
+		}
+		if failedCount != 1 || !sawClosed {
+			t.Fatalf("expected 1 EventTurnFailed before EventSessionClosed, got failed=%d closed=%v", failedCount, sawClosed)
+		}
+		_ = handleRef
 	})
 }

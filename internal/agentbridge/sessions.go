@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -460,12 +458,65 @@ func (m *SessionManager) cleanupSessionWorkspace(dir string) error {
 	return err
 }
 
+const maxWorkspaceCleanupDepth = 128
+
+// unlockWorkspaceTree walks an opened os.Root (confined via kernel openat +
+// O_NOFOLLOW at every ancestor component) and restores 0700 on non-symlink
+// directories — including unreadable 0000 subdirectories — before descending.
+// On Unix, unlink(2) requires write+execute ONLY on parent directories, so
+// regular files, hard links, and special files are NEVER chmodded; on Windows
+// only, regular files clear read-only via 0600.
+func unlockWorkspaceTree(root *os.Root, depth int) {
+	if root == nil || depth > maxWorkspaceCleanupDepth {
+		return
+	}
+	if info, err := root.Stat("."); err == nil && info.IsDir() && info.Mode().Perm()&0o700 != 0o700 {
+		_ = root.Chmod(".", 0o700)
+	}
+	f, err := root.Open(".")
+	if err != nil {
+		return
+	}
+	entries, _ := f.ReadDir(-1)
+	_ = f.Close()
+
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		if ent.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		info, lErr := root.Lstat(name)
+		if lErr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.IsDir() {
+			subRoot, openErr := root.OpenRoot(name)
+			if openErr != nil {
+				// Unreadable/non-searchable nested directory (e.g. 0000): unlock
+				// confined to parent root FD first, then open sub-root to descend.
+				_ = root.Chmod(name, 0o700)
+				subRoot, openErr = root.OpenRoot(name)
+			}
+			if openErr == nil {
+				unlockWorkspaceTree(subRoot, depth+1)
+				_ = subRoot.Close()
+			}
+			continue
+		}
+		if runtime.GOOS == "windows" && info.Mode().IsRegular() {
+			_ = root.Chmod(name, 0o600)
+		}
+	}
+}
+
 // removeSessionWorkspace recursively restores owner permissions on non-symlink
-// directories (0700 before descending) inside an ephemeral session scratch
-// directory and removes the directory tree, returning any remaining OS removal
-// error (ignoring ErrNotExist). On Unix, unlink(2) requires write+execute ONLY
-// on parent directories, so regular files, hard links, and special files are
-// NEVER chmodded; on Windows only, regular files clear read-only via 0600.
+// directories (including 0500 and 0000 subdirectories) strictly confined inside
+// an ephemeral session scratch directory via os.OpenRoot, closes all directory
+// handles, and removes the directory tree, returning any remaining OS removal
+// error (ignoring ErrNotExist).
 func removeSessionWorkspace(dir string) error {
 	if dir == "" {
 		return nil
@@ -475,28 +526,19 @@ func removeSessionWorkspace(dir string) error {
 		return nil
 	}
 	if statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-		ensureDirWritableNoFollow(dir)
-		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
-			if d == nil {
-				return nil
+		root, openErr := os.OpenRoot(dir)
+		if openErr != nil {
+			// If the ephemeral scratch root itself became unreadable (0000),
+			// restore 0700 on the verified non-symlink root before opening.
+			if info.Mode().Perm()&0o700 != 0o700 {
+				_ = os.Chmod(dir, 0o700)
+				root, openErr = os.OpenRoot(dir)
 			}
-			typ := d.Type()
-			if typ&os.ModeSymlink != 0 {
-				return nil
-			}
-			if typ.IsDir() {
-				// Open strictly as a non-symlink directory (O_DIRECTORY|O_NOFOLLOW)
-				// and restore 0700 via fchmod BEFORE WalkDir reads/descends into
-				// children so populated 0500 nested directories are unlocked with
-				// zero path re-resolution TOCTOU.
-				ensureDirWritableNoFollow(path)
-				return nil
-			}
-			if runtime.GOOS == "windows" && typ.IsRegular() {
-				_ = os.Chmod(path, 0o600)
-			}
-			return nil
-		})
+		}
+		if openErr == nil {
+			unlockWorkspaceTree(root, 0)
+			_ = root.Close()
+		}
 	}
 	if err := os.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
