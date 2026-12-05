@@ -215,3 +215,47 @@ func TestRunEndToEndBannerNoSecretLeakAndGracefulShutdown(t *testing.T) {
 		t.Fatal("timed out waiting for graceful shutdown")
 	}
 }
+
+func TestBuildDefaultRuntimesWiresRealCodexAndACPAdapters(t *testing.T) {
+	tmp := t.TempDir()
+	fakeCodex := filepath.Join(tmp, "codex")
+	fakeACP := filepath.Join(tmp, "opencode")
+	for _, p := range []string{fakeCodex, fakeACP} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Default ACP unset -> codex available (fake), acp unavailable with clear hint.
+	rts := buildDefaultRuntimes(cliOptions{
+		codexBin: fakeCodex,
+	})
+	if len(rts) != 2 {
+		t.Fatalf("len(rts) = %d, want 2", len(rts))
+	}
+	if rts[0].ID() != "codex" || rts[0].DisplayName() != "Codex app-server" {
+		t.Fatalf("unexpected codex runtime: id=%q display=%q", rts[0].ID(), rts[0].DisplayName())
+	}
+	if avail, reason := rts[0].Available(); !avail || reason != "" {
+		t.Fatalf("expected codex available, got (%v, %q)", avail, reason)
+	}
+	if rts[1].ID() != "acp" || rts[1].DisplayName() != "ACP agent" {
+		t.Fatalf("unexpected acp runtime: id=%q display=%q", rts[1].ID(), rts[1].DisplayName())
+	}
+	if avail, reason := rts[1].Available(); avail || !strings.Contains(reason, "--acp-cmd") {
+		t.Fatalf("expected acp unavailable with --acp-cmd hint, got (%v, %q)", avail, reason)
+	}
+
+	// 2. Both configured with valid binaries -> both available and labeled cleanly.
+	rtsBoth := buildDefaultRuntimes(cliOptions{
+		codexBin: fakeCodex,
+		acpCmd:   fakeACP,
+		acpArgs:  []string{"acp"},
+	})
+	if rtsBoth[1].DisplayName() != "ACP agent (opencode)" {
+		t.Fatalf("acp displayName = %q, want %q", rtsBoth[1].DisplayName(), "ACP agent (opencode)")
+	}
+	if avail, reason := rtsBoth[1].Available(); !avail || reason != "" {
+		t.Fatalf("expected configured acp available, got (%v, %q)", avail, reason)
+	}
+}

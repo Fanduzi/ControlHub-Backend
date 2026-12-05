@@ -100,42 +100,21 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	return opts, nil
 }
 
-type placeholderRuntime struct {
-	id          string
-	displayName string
-	reason      string
-}
-
-func (r placeholderRuntime) ID() string          { return r.id }
-func (r placeholderRuntime) DisplayName() string { return r.displayName }
-func (r placeholderRuntime) Available() (bool, string) {
-	return false, r.reason
-}
-func (r placeholderRuntime) StartSession(_ context.Context, _ agentbridge.SessionStartRequest, _ agentbridge.SessionCallbacks) (agentbridge.SessionHandle, error) {
-	return nil, fmt.Errorf("%w: %s", agentbridge.ErrAdapterUnavailable, r.reason)
-}
-
 func buildDefaultRuntimes(opts cliOptions) []agentbridge.Runtime {
-	acpReason := "not configured"
-	if strings.TrimSpace(opts.acpCmd) != "" {
-		acpReason = "ACP runtime adapter not registered"
-	}
 	return []agentbridge.Runtime{
-		placeholderRuntime{
-			id:          "codex",
-			displayName: "Codex app-server",
-			reason:      "Codex runtime adapter not registered",
-		},
-		placeholderRuntime{
-			id:          "acp",
-			displayName: "ACP agent",
-			reason:      acpReason,
-		},
+		agentbridge.NewCodexRuntime(agentbridge.CodexRuntimeConfig{
+			Binary: opts.codexBin,
+		}),
+		agentbridge.NewACPRuntime(agentbridge.ACPRuntimeConfig{
+			Command: opts.acpCmd,
+			Args:    opts.acpArgs,
+		}),
 	}
 }
 
 func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.Server, pairingTTL time.Duration, mcpConfigured bool, mcpReason string) {
-	wsInfos := srv.Workspaces()
+	caps := srv.Capabilities()
+	wsInfos := caps.Workspaces
 	wsSummary := "none (clean ephemeral temp dir per session)"
 	if len(wsInfos) > 0 {
 		parts := make([]string, len(wsInfos))
@@ -143,6 +122,20 @@ func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.
 			parts[i] = fmt.Sprintf("%s=%s", ws.ID, ws.Label)
 		}
 		wsSummary = strings.Join(parts, ", ")
+	}
+	adapterParts := make([]string, len(caps.Adapters))
+	for i, ad := range caps.Adapters {
+		if ad.Available {
+			adapterParts[i] = fmt.Sprintf("%s (available)", ad.ID)
+		} else if ad.UnavailableReason != "" {
+			adapterParts[i] = fmt.Sprintf("%s (unavailable: %s)", ad.ID, ad.UnavailableReason)
+		} else {
+			adapterParts[i] = fmt.Sprintf("%s (unavailable)", ad.ID)
+		}
+	}
+	adapterSummary := "none"
+	if len(adapterParts) > 0 {
+		adapterSummary = strings.Join(adapterParts, ", ")
 	}
 	mcpSummary := "configured"
 	if !mcpConfigured {
@@ -156,6 +149,7 @@ func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.
 	fmt.Fprintf(w, "controlhub-agent-bridge %s (%s)\n", agentbridge.BridgeVersion, agentbridge.ProtocolVersion)
 	fmt.Fprintf(w, "  Listen URL:      %s://%s\n", scheme, boundAddr)
 	fmt.Fprintf(w, "  Allowed origins: %s\n", strings.Join(srv.AllowedOrigins(), ", "))
+	fmt.Fprintf(w, "  Adapters:        %s\n", adapterSummary)
 	fmt.Fprintf(w, "  Workspaces:      %s\n", wsSummary)
 	fmt.Fprintf(w, "  ControlHub MCP:  %s\n", mcpSummary)
 	fmt.Fprintf(w, "  Pairing code:    %s (one-time, expires in %s)\n", srv.PairingCode(), pairingTTL)

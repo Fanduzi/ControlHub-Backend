@@ -415,7 +415,7 @@ func (m *SessionManager) ResolveApproval(authSessionID, sessionID, approvalID st
 		sess.mu.Unlock()
 		return ApprovalDecision{}, ErrApprovalNotFound
 	}
-	if decision.Decision == ApprovalApprove {
+	if decision.Decision == ApprovalApprove || decision.Decision == ApprovalDecline {
 		if decision.OptionID != "" && len(pending.options) > 0 && !containsApprovalOption(pending.options, decision.OptionID) {
 			sess.mu.Unlock()
 			return ApprovalDecision{}, fmt.Errorf("%w: unknown optionId %q", ErrBadRequest, decision.OptionID)

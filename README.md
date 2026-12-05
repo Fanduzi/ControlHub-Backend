@@ -109,6 +109,10 @@ The query workbench can review personally owned AI executions by ID. SQL results
 
 To connect a local MCP client using a personal read-only query credential, see [installation, schema discovery and a reproducible query](docs/personal-query-mcp.md). Operators can find the non-production enablement and accounting rules in [personal query access](docs/personal-query-access.md).
 
+### Local BYOA agent bridge
+
+Developers can pair the ControlHub Console directly with local Codex (`codex app-server --stdio`) or ACP v1 (`opencode acp`, `gemini --acp`, `claude-code-acp`) runtimes via the loopback-only `controlhub-agent-bridge` daemon without hosting LLMs on `cmd/server`. See the [BYOA agent bridge guide](docs/byoa-agent-bridge.md) for security boundaries, MCP env wiring, and the browser mixed-content compatibility matrix.
+
 ### Local Query Workbench acceptance (cross-repo)
 
 Start the backend ready for local Query Workbench acceptance — Query E2E fixture
@@ -299,11 +303,13 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 | Module | Description | Doc |
 |--------|-------------|-----|
 | cmd/server | Application entry point, dependency wiring, graceful shutdown drain (Issue #37) | [README](cmd/server/README.md) |
+| cmd/controlhub-agent-bridge | Loopback-only BYOA agent bridge CLI connecting the Console to local Codex/ACP runtimes | [README](cmd/controlhub-agent-bridge/README.md) |
 | cmd/controlhub-mcp | Full-stack 14-tool ControlHub MCP stdio server (`controlhub`) | [README](cmd/controlhub-mcp/README.md) |
 | cmd/controlhub-query-mcp | Backward-compatible 5-tool personal query MCP stdio server (`controlhub-query`) | [README](cmd/controlhub-query-mcp/README.md) |
 | cmd/controlhub-catalog-sync | One-shot committed Git declaration collector for the Staging service | [README](cmd/controlhub-catalog-sync/README.md) |
 | cmd/e2e-fixture-bootstrap | TEST/CI-ONLY admin+editor fixture provisioning for isolated E2E runs; refuses the retired 0002 seed identities | [README](cmd/e2e-fixture-bootstrap/README.md) |
 | cmd/e2e-pg-server | TEST/CI-ONLY long-lived E2E listener: the shared production assembly plus the explicit PostgreSQL HTTP + connections[] gates; refuses non-disposable metadata DSNs | [README](cmd/e2e-pg-server/README.md) |
+| internal/agentbridge | Zero-trust loopback BYOA bridge core, SSE event hub, and Codex/ACP stdio JSON-RPC 2.0 adapters | [README](internal/agentbridge/README.md) |
 | internal/api | HTTP handlers, routing, CORS, test server | [README](internal/api/README.md) |
 | internal/mcpserver | Hardened shared MCP stdio client/server core and tool handlers | [README](internal/mcpserver/README.md) |
 | internal/service | Business logic, repository interfaces | [README](internal/service/README.md) |

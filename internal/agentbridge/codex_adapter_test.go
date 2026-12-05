@@ -1,0 +1,873 @@
+package agentbridge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestCodexAdapterAvailability(t *testing.T) {
+	tmp := t.TempDir()
+	execFile := filepath.Join(tmp, "fake-codex")
+	if err := os.WriteFile(execFile, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonExec := filepath.Join(tmp, "not-exec")
+	if err := os.WriteFile(nonExec, []byte("plain"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rtOK := NewCodexRuntime(CodexRuntimeConfig{Binary: execFile})
+	if rtOK.ID() != "codex" || rtOK.DisplayName() != "Codex app-server" {
+		t.Fatalf("unexpected identity: id=%q display=%q", rtOK.ID(), rtOK.DisplayName())
+	}
+	if avail, reason := rtOK.Available(); !avail || reason != "" {
+		t.Fatalf("expected available=true, got (%v, %q)", avail, reason)
+	}
+
+	rtNonExec := NewCodexRuntime(CodexRuntimeConfig{Binary: nonExec})
+	if avail, reason := rtNonExec.Available(); avail || reason == "" {
+		t.Fatalf("expected non-executable file unavailable, got (%v, %q)", avail, reason)
+	}
+
+	rtMissing := NewCodexRuntime(CodexRuntimeConfig{Binary: "controlhub-definitely-nonexistent-codex-bin"})
+	if avail, reason := rtMissing.Available(); avail || reason == "" {
+		t.Fatalf("expected missing binary unavailable, got (%v, %q)", avail, reason)
+	}
+	if _, err := rtMissing.StartSession(context.Background(), SessionStartRequest{}, nil); !errors.Is(err, ErrAdapterUnavailable) {
+		t.Fatalf("expected ErrAdapterUnavailable, got %v", err)
+	}
+}
+
+func TestCodexAdapterSpawnArgsAndSecretIsolation(t *testing.T) {
+	const token = "chmp_codex_secret_never_in_argv_999"
+	wsDir := t.TempDir()
+
+	// 1. With MCP configured: TOML-quoted -c flags, env injection, zero token in argv.
+	rt := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:    os.Args[0],
+		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=1", "CODEX_EXPECT_TOKEN=" + token},
+	})
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:             "sess_codex_args",
+		WorkspaceDir:          wsDir,
+		Action:                ActionQueryAssist,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		DeveloperInstructions: "Read-only query assist instructions",
+		MCPConfig: MCPConfig{
+			Command:       "/opt/controlhub/bin/controlhub-mcp",
+			Args:          []string{"--mode", "stdio"},
+			URL:           "https://controlhub.internal",
+			PersonalToken: token,
+		},
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("StartSession with MCP: %v", err)
+	}
+	if err := handle.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 2. Without MCP configured: NO -c mcp_servers.controlhub.* args and inherited
+	//    CONTROLHUB_PERSONAL_TOKEN must be stripped from child env.
+	t.Setenv("CONTROLHUB_PERSONAL_TOKEN", "chmp_parent_leaked_token_must_strip")
+	t.Setenv("CONTROLHUB_MCP_URL", "https://stale.example")
+
+	rtNoMCP := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:    os.Args[0],
+		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=0"},
+	})
+	handle2, err := rtNoMCP.StartSession(context.Background(), SessionStartRequest{
+		SessionID:             "sess_codex_nomcp",
+		WorkspaceDir:          wsDir,
+		Action:                ActionTopologyQA,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"topology"}`),
+		DeveloperInstructions: "Topology QA instructions",
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("StartSession without MCP: %v", err)
+	}
+	if err := handle2.Close(context.Background()); err != nil {
+		t.Fatalf("Close no-mcp handle: %v", err)
+	}
+}
+
+func TestCodexAdapterFullProtocolStreamingApprovalsAndCancel(t *testing.T) {
+	const token = "chmp_codex_stream_secret_55555"
+	wsDir := t.TempDir()
+
+	var eventsMu sync.Mutex
+	var events []BridgeEvent
+	eventCh := make(chan BridgeEvent, 128)
+
+	var apprMu sync.Mutex
+	apprCall := 0
+	var apprHandler func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
+
+	cb := CallbackFuncs{
+		EmitFunc: func(ev BridgeEvent) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+			eventCh <- ev
+		},
+		RequestApprovalFunc: func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+			apprMu.Lock()
+			fn := apprHandler
+			apprCall++
+			callNum := apprCall
+			apprMu.Unlock()
+			if fn != nil {
+				return fn(ctx, req)
+			}
+			t.Errorf("unexpected RequestApproval call #%d: %+v", callNum, req)
+			return ApprovalDecision{Decision: ApprovalDecline}, nil
+		},
+	}
+
+	rt := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:    os.Args[0],
+		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=1", "CODEX_EXPECT_TOKEN=" + token},
+	})
+	handle, err := rt.StartSession(context.Background(), SessionStartRequest{
+		SessionID:             "sess_codex_proto",
+		WorkspaceDir:          wsDir,
+		Action:                ActionQueryAssist,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		DeveloperInstructions: "Use read-only tools only.",
+		MCPConfig: MCPConfig{
+			Command:       "/usr/local/bin/controlhub-mcp",
+			URL:           "https://controlhub.internal",
+			PersonalToken: token,
+		},
+	}, cb)
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer handle.Close(context.Background())
+
+	waitEvent := func(want EventType) BridgeEvent {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-eventCh:
+				if strings.Contains(string(ev.Payload), token) {
+					t.Fatalf("event %s leaked token in payload: %s", ev.Type, string(ev.Payload))
+				}
+				if ev.Type == want {
+					return ev
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for event %s", want)
+			}
+		}
+	}
+
+	// --- Scenario 1: Full streaming, large 256 KiB delta, tool lifecycle, deduplication, fallback ---
+	turnID, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "stream-full"})
+	if err != nil {
+		t.Fatalf("StartTurn(stream-full): %v", err)
+	}
+	if turnID != "codex_turn_1" {
+		t.Fatalf("turnID = %q, want codex_turn_1", turnID)
+	}
+
+	var turn1Events []BridgeEvent
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-eventCh:
+			if strings.Contains(string(ev.Payload), token) {
+				t.Fatalf("stream-full event %s leaked token: %s", ev.Type, string(ev.Payload))
+			}
+			turn1Events = append(turn1Events, ev)
+			if ev.Type == EventTurnCompleted {
+				goto doneTurn1
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for stream-full turn.completed; got %d events", len(turn1Events))
+		}
+	}
+doneTurn1:
+
+	var msgText strings.Builder
+	var reasoningText strings.Builder
+	var sawToolStarted, sawToolProgressRedacted, sawToolCompletedOK, sawToolCompletedFailed bool
+	for _, ev := range turn1Events {
+		switch ev.Type {
+		case EventMessageDelta:
+			var p struct {
+				Delta string `json:"delta"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			msgText.WriteString(p.Delta)
+		case EventReasoningDelta:
+			var p struct {
+				Delta string `json:"delta"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			reasoningText.WriteString(p.Delta)
+		case EventToolStarted:
+			sawToolStarted = true
+		case EventToolProgress:
+			if strings.Contains(string(ev.Payload), "[REDACTED]") {
+				sawToolProgressRedacted = true
+			}
+		case EventToolCompleted:
+			var p struct {
+				Status string `json:"status"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			if p.Status == "completed" {
+				sawToolCompletedOK = true
+			}
+			if p.Status == "failed" {
+				sawToolCompletedFailed = true
+			}
+		}
+	}
+
+	if !sawToolStarted || !sawToolProgressRedacted || !sawToolCompletedOK || !sawToolCompletedFailed {
+		t.Fatalf("missing tool events: started=%v progressRedacted=%v ok=%v failed=%v",
+			sawToolStarted, sawToolProgressRedacted, sawToolCompletedOK, sawToolCompletedFailed)
+	}
+	if reasoningText.String() != "Plan step 1. Deep thought." {
+		t.Fatalf("reasoningText = %q", reasoningText.String())
+	}
+	// Verify streamed agentMessage was NOT duplicated on item/completed, large 256 KiB chunk arrived intact,
+	// and non-streaming agentMessage emitted its fallback delta.
+	gotMsg := msgText.String()
+	wantLarge := strings.Repeat("Q", 256*1024)
+	if !strings.HasPrefix(gotMsg, "Hello "+wantLarge) || !strings.HasSuffix(gotMsg, "Fallback summary.") {
+		t.Fatalf("unexpected message aggregation (len=%d, prefix=%q, suffix=%q)", len(gotMsg), gotMsg[:min(30, len(gotMsg))], gotMsg[max(0, len(gotMsg)-40):])
+	}
+	if strings.Count(gotMsg, "Hello ") != 1 {
+		t.Fatalf("streamed agentMessage was duplicated on item/completed!")
+	}
+
+	// --- Scenario 2: Bidirectional approvals (approve, decline, timeout fail-closed, file_change, auto-deny permissions, legacy deny, unknown -32601, bad jsonrpc -32600) ---
+	apprMu.Lock()
+	var seenKinds []ApprovalKind
+	apprHandler = func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+		seenKinds = append(seenKinds, req.Kind)
+		switch len(seenKinds) {
+		case 1:
+			// Command #1 -> approve
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		case 2:
+			// Command #2 -> decline
+			return ApprovalDecision{Decision: ApprovalDecline}, nil
+		case 3:
+			// Command #3 -> timeout -> must fail closed as "decline"
+			return ApprovalDecision{Decision: ApprovalDecline}, ErrApprovalTimeout
+		case 4:
+			// FileChange -> approve
+			return ApprovalDecision{Decision: ApprovalApprove}, nil
+		default:
+			return ApprovalDecision{Decision: ApprovalDecline}, nil
+		}
+	}
+	apprMu.Unlock()
+
+	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "approvals"}); err != nil {
+		t.Fatalf("StartTurn(approvals): %v", err)
+	}
+	completedAppr := waitEvent(EventTurnCompleted)
+	if completedAppr.TurnID != "codex_turn_2" {
+		t.Fatalf("approvals completed turnID = %q", completedAppr.TurnID)
+	}
+	// item/permissions/requestApproval MUST NOT have invoked RequestApproval (only 4 interactive approvals: 3 command + 1 file_change).
+	apprMu.Lock()
+	gotSeen := append([]ApprovalKind(nil), seenKinds...)
+	apprMu.Unlock()
+	if len(gotSeen) != 4 || gotSeen[0] != ApprovalKindCommand || gotSeen[1] != ApprovalKindCommand || gotSeen[2] != ApprovalKindCommand || gotSeen[3] != ApprovalKindFileChange {
+		t.Fatalf("unexpected approval kinds called: %+v", gotSeen)
+	}
+
+	// --- Scenario 3: CancelTurn interrupts pending approval AND sends turn/interrupt ---
+	apprBlocked := make(chan struct{}, 1)
+	apprMu.Lock()
+	apprHandler = func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+		apprBlocked <- struct{}{}
+		<-ctx.Done()
+		return ApprovalDecision{Decision: ApprovalCancel}, ctx.Err()
+	}
+	apprMu.Unlock()
+
+	cancelTurnID, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "cancel-while-approval"})
+	if err != nil {
+		t.Fatalf("StartTurn(cancel-while-approval): %v", err)
+	}
+	select {
+	case <-apprBlocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for pending approval before CancelTurn")
+	}
+
+	if err := handle.CancelTurn(context.Background(), cancelTurnID); err != nil {
+		t.Fatalf("CancelTurn: %v", err)
+	}
+	canceledEv := waitEvent(EventTurnCompleted)
+	var canceledPayload struct {
+		StopReason string `json:"stopReason"`
+	}
+	_ = json.Unmarshal(canceledEv.Payload, &canceledPayload)
+	if canceledPayload.StopReason != "interrupted" {
+		t.Fatalf("cancel stopReason = %q, want interrupted", canceledPayload.StopReason)
+	}
+
+	// --- Scenario 4: willRetry=true ignored, willRetry=false emits sanitized turn.failed ---
+	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "error-fatal"}); err != nil {
+		t.Fatalf("StartTurn(error-fatal): %v", err)
+	}
+	failedEv := waitEvent(EventTurnFailed)
+	var failPayload struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(failedEv.Payload, &failPayload)
+	if failPayload.Code != "contextWindowExceeded" || !strings.Contains(failPayload.Message, "[REDACTED]") {
+		t.Fatalf("unexpected error-fatal payload: %s", string(failedEv.Payload))
+	}
+
+	// --- Scenario 5: Subprocess crash mid-turn emits turn.failed with redacted stderr ---
+	if _, err := handle.StartTurn(context.Background(), TurnStartRequest{Prompt: "crash"}); err != nil {
+		t.Fatalf("StartTurn(crash): %v", err)
+	}
+	crashEv := waitEvent(EventTurnFailed)
+	var crashPayload struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(crashEv.Payload, &crashPayload)
+	if crashPayload.Code != "process_exited" || strings.Contains(crashPayload.Message, token) || !strings.Contains(crashPayload.Message, "[REDACTED]") {
+		t.Fatalf("unexpected crash payload: %s", string(crashEv.Payload))
+	}
+}
+
+func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
+	const (
+		origin      = "http://localhost:3000"
+		pairingCode = "CHB-CODEX-E2E-TEST-CODE"
+		tokenSecret = "chmp_codex_e2e_secret_777"
+	)
+	wsDir := t.TempDir()
+
+	codexRT := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:    os.Args[0],
+		ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+		ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1", "CODEX_EXPECT_MCP=1", "CODEX_EXPECT_TOKEN=" + tokenSecret},
+	})
+
+	srv, err := NewServer(Config{
+		AllowedOrigins:    []string{origin},
+		Workspaces:        []string{wsDir},
+		Runtimes:          []Runtime{codexRT},
+		PairingCode:       pairingCode,
+		KeepaliveInterval: 30 * time.Second,
+		MCPConfig: MCPConfig{
+			Command:       "/usr/local/bin/controlhub-mcp",
+			URL:           "https://controlhub.internal",
+			PersonalToken: tokenSecret,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close(context.Background())
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Pair
+	pairResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", origin, "", map[string]string{
+		"pairingCode": pairingCode,
+	})
+	pairBody, _ := io.ReadAll(pairResp.Body)
+	pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("pair status=%d body=%s", pairResp.StatusCode, string(pairBody))
+	}
+	var pairData struct {
+		SessionToken string             `json:"sessionToken"`
+		Capabilities BridgeCapabilities `json:"capabilities"`
+	}
+	if err := json.Unmarshal(pairBody, &pairData); err != nil {
+		t.Fatal(err)
+	}
+	if !pairData.Capabilities.MCPConfigured || len(pairData.Capabilities.Adapters) != 1 || !pairData.Capabilities.Adapters[0].Available {
+		t.Fatalf("unexpected capabilities: %+v", pairData.Capabilities)
+	}
+
+	// 2. Create codex session
+	sessResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, pairData.SessionToken, map[string]any{
+		"adapter":     "codex",
+		"workspaceId": "ws-1",
+		"action":      "query_assist",
+		"context":     json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error","targetId":12}`),
+	})
+	sessBody, _ := io.ReadAll(sessResp.Body)
+	sessResp.Body.Close()
+	if sessResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create session status=%d body=%s", sessResp.StatusCode, string(sessBody))
+	}
+	var sessInfo SessionInfo
+	if err := json.Unmarshal(sessBody, &sessInfo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Open SSE stream
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/events?afterSeq=0", nil)
+	sseReq.Header.Set("Origin", origin)
+	sseReq.Header.Set("Authorization", "Bearer "+pairData.SessionToken)
+	sseResp, err := ts.Client().Do(sseReq)
+	if err != nil {
+		t.Fatalf("open SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	// 4. Start turn that triggers interactive approval + streaming SQL suggestion
+	turnResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/turns", origin, pairData.SessionToken, map[string]any{
+		"prompt": "e2e-approval",
+	})
+	turnBody, _ := io.ReadAll(turnResp.Body)
+	turnResp.Body.Close()
+	if turnResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start turn status=%d body=%s", turnResp.StatusCode, string(turnBody))
+	}
+
+	// Read frames until approval.requested (session.ready, turn.started, tool.started, tool.progress, approval.requested)
+	framesBeforeAppr, _ := readSSEFrames(t, sseResp.Body, 5)
+	var approvalID string
+	for _, f := range framesBeforeAppr {
+		if strings.Contains(f.Data, tokenSecret) {
+			t.Fatalf("SSE frame leaked secret: %s", f.Data)
+		}
+		if f.Event == string(EventApprovalRequested) {
+			var env struct {
+				Payload struct {
+					ApprovalID string `json:"approvalId"`
+					Kind       string `json:"kind"`
+					Command    string `json:"command"`
+				} `json:"payload"`
+			}
+			if err := json.Unmarshal([]byte(f.Data), &env); err != nil {
+				t.Fatal(err)
+			}
+			approvalID = env.Payload.ApprovalID
+			if env.Payload.Kind != "command" || env.Payload.Command != "git status" {
+				t.Fatalf("unexpected approval.requested payload: %s", f.Data)
+			}
+		}
+	}
+	if approvalID == "" {
+		t.Fatalf("did not receive approval.requested in frames: %+v", framesBeforeAppr)
+	}
+
+	// 5. Approve via HTTP endpoint
+	apprResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions/"+sessInfo.SessionID+"/approvals/"+approvalID, origin, pairData.SessionToken, map[string]string{
+		"decision": "approve",
+	})
+	apprResp.Body.Close()
+	if apprResp.StatusCode != http.StatusOK {
+		t.Fatalf("resolve approval status=%d, want 200", apprResp.StatusCode)
+	}
+
+	// Read approval.resolved, tool.completed, message.delta, turn.completed
+	framesAfterAppr, _ := readSSEFrames(t, sseResp.Body, 4)
+	var sawDelta, sawCompleted bool
+	for _, f := range framesAfterAppr {
+		if strings.Contains(f.Data, tokenSecret) {
+			t.Fatalf("SSE frame leaked secret: %s", f.Data)
+		}
+		if f.Event == string(EventMessageDelta) && strings.Contains(f.Data, "SELECT 1") {
+			sawDelta = true
+		}
+		if f.Event == string(EventTurnCompleted) {
+			sawCompleted = true
+		}
+	}
+	if !sawDelta || !sawCompleted {
+		t.Fatalf("missing expected post-approval SSE frames: %+v", framesAfterAppr)
+	}
+
+	// 6. Delete session -> session.closed
+	delResp := doBridgeRequest(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/sessions/"+sessInfo.SessionID, origin, pairData.SessionToken, nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete session status=%d, want 204", delResp.StatusCode)
+	}
+	closeFrames, _ := readSSEFrames(t, sseResp.Body, 1)
+	if len(closeFrames) != 1 || closeFrames[0].Event != string(EventSessionClosed) {
+		t.Fatalf("expected session.closed frame, got %+v", closeFrames)
+	}
+}
+
+// TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
+// subprocess executed via os.Args[0] during Codex adapter tests.
+func TestCodexHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_CODEX_HELPER") != "1" {
+		return
+	}
+	os.Exit(runCodexHelperMain())
+}
+
+func runCodexHelperMain() int {
+	// Extract args after "--".
+	var appArgs []string
+	for i, a := range os.Args {
+		if a == "--" {
+			appArgs = os.Args[i+1:]
+			break
+		}
+	}
+
+	expectMCP := os.Getenv("CODEX_EXPECT_MCP") == "1"
+	expectToken := os.Getenv("CODEX_EXPECT_TOKEN")
+
+	// Verify base flags and secret isolation in os.Args & os.Environ.
+	if len(appArgs) < 2 || appArgs[0] != "app-server" || appArgs[1] != "--stdio" {
+		fmt.Fprintf(os.Stderr, "expected app-server --stdio, got %v\n", appArgs)
+		return 10
+	}
+	joinedArgs := strings.Join(appArgs, " ")
+	if expectToken != "" && strings.Contains(joinedArgs, expectToken) {
+		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: personal token found in argv!\n")
+		return 11
+	}
+	if expectMCP {
+		if !strings.Contains(joinedArgs, "mcp_servers.controlhub.command=") ||
+			!strings.Contains(joinedArgs, `mcp_servers.controlhub.env_vars=["CONTROLHUB_MCP_URL","CONTROLHUB_PERSONAL_TOKEN"]`) {
+			fmt.Fprintf(os.Stderr, "missing expected -c mcp_servers.controlhub.* flags in %v\n", appArgs)
+			return 12
+		}
+		if os.Getenv("CONTROLHUB_MCP_URL") != "https://controlhub.internal" || os.Getenv("CONTROLHUB_PERSONAL_TOKEN") != expectToken {
+			fmt.Fprintf(os.Stderr, "missing expected MCP env vars in child env\n")
+			return 13
+		}
+	} else {
+		if strings.Contains(joinedArgs, "mcp_servers.controlhub") {
+			fmt.Fprintf(os.Stderr, "unexpected mcp_servers.controlhub flag when MCP disabled: %v\n", appArgs)
+			return 14
+		}
+		if os.Getenv("CONTROLHUB_PERSONAL_TOKEN") != "" || os.Getenv("CONTROLHUB_MCP_URL") != "" {
+			fmt.Fprintf(os.Stderr, "CONTROLHUB_MCP_* env vars should be stripped when MCP disabled\n")
+			return 15
+		}
+	}
+
+	var writeMu sync.Mutex
+	sendRaw := func(v any) {
+		b, _ := json.Marshal(v)
+		b = append(b, '\n')
+		writeMu.Lock()
+		_, _ = os.Stdout.Write(b)
+		writeMu.Unlock()
+	}
+
+	var respMu sync.Mutex
+	serverRespCh := make(map[string]chan rpcWireMessage)
+	registerServerReq := func(id string) chan rpcWireMessage {
+		ch := make(chan rpcWireMessage, 1)
+		respMu.Lock()
+		serverRespCh[id] = ch
+		respMu.Unlock()
+		return ch
+	}
+
+	interruptCh := make(chan string, 4)
+
+	br := bufio.NewReaderSize(os.Stdin, 256*1024)
+	turnCounter := 0
+	initializedDone := false
+	threadID := "thr_codex_test_1"
+
+	for {
+		line, err := readBoundedLine(br, maxJSONRPCLineBytes)
+		if len(bytes.TrimSpace(line)) == 0 {
+			if err != nil {
+				return 0
+			}
+			continue
+		}
+
+		var msg rpcWireMessage
+		if uErr := json.Unmarshal(line, &msg); uErr != nil {
+			fmt.Fprintf(os.Stderr, "invalid json from client: %v\n", uErr)
+			return 20
+		}
+
+		// Outgoing messages from our bridge MUST always include jsonrpc: "2.0".
+		if msg.JSONRPC != "2.0" {
+			fmt.Fprintf(os.Stderr, "client omitted or wrong jsonrpc version: %q\n", msg.JSONRPC)
+			return 21
+		}
+
+		// Response to a server->client request.
+		if msg.Method == "" && hasRPCID(msg.ID) {
+			key, _ := canonicalRPCID(msg.ID)
+			respMu.Lock()
+			ch, ok := serverRespCh[key]
+			delete(serverRespCh, key)
+			respMu.Unlock()
+			if ok {
+				ch <- msg
+			}
+			continue
+		}
+
+		switch msg.Method {
+		case "initialize":
+			// Intentionally OMIT "jsonrpc" to verify Codex app-server compatibility!
+			sendRaw(map[string]any{
+				"id": msg.ID,
+				"result": map[string]any{
+					"userAgent": "codex-fake/0.174.0",
+				},
+			})
+
+		case "initialized":
+			initializedDone = true
+
+		case "thread/start":
+			if !initializedDone {
+				fmt.Fprintf(os.Stderr, "thread/start called before initialized notification\n")
+				return 22
+			}
+			var p struct {
+				Cwd                   string `json:"cwd"`
+				Sandbox               string `json:"sandbox"`
+				ApprovalPolicy        string `json:"approvalPolicy"`
+				Ephemeral             bool   `json:"ephemeral"`
+				DeveloperInstructions string `json:"developerInstructions"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			if p.Sandbox != "read-only" || p.ApprovalPolicy != "on-request" || !p.Ephemeral || p.Cwd == "" || p.DeveloperInstructions == "" {
+				fmt.Fprintf(os.Stderr, "invalid thread/start params: %+v\n", p)
+				return 23
+			}
+			// Omitted "jsonrpc" again.
+			sendRaw(map[string]any{
+				"id": msg.ID,
+				"result": map[string]any{
+					"thread": map[string]any{"id": threadID},
+				},
+			})
+
+		case "turn/interrupt":
+			var p struct {
+				ThreadID string `json:"threadId"`
+				TurnID   string `json:"turnId"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			sendRaw(map[string]any{
+				"id":     msg.ID,
+				"result": map[string]any{},
+			})
+			select {
+			case interruptCh <- p.TurnID:
+			default:
+			}
+
+		case "turn/start":
+			turnCounter++
+			turnID := fmt.Sprintf("codex_turn_%d", turnCounter)
+			var p struct {
+				ThreadID string `json:"threadId"`
+				Input    []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"input"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			promptText := ""
+			if len(p.Input) > 0 {
+				promptText = p.Input[0].Text
+			}
+
+			// Reply to turn/start first (omitting "jsonrpc").
+			sendRaw(map[string]any{
+				"id": msg.ID,
+				"result": map[string]any{
+					"turn": map[string]any{"id": turnID},
+				},
+			})
+
+			switch {
+			case strings.Contains(promptText, "stream-full"):
+				go func(tid string) {
+					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
+					sendRaw(map[string]any{"method": "item/reasoning/summaryTextDelta", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "r1", "summaryIndex": 0, "delta": "Plan step 1. "}})
+					sendRaw(map[string]any{"method": "item/reasoning/textDelta", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "r1", "contentIndex": 0, "delta": "Deep thought."}})
+					sendRaw(map[string]any{"method": "item/started", "params": map[string]any{"threadId": threadID, "turnId": tid, "startedAtMs": 1, "item": map[string]any{"id": "mcp1", "type": "mcpToolCall", "server": "controlhub", "tool": "describe_table", "status": "inProgress"}}})
+					sendRaw(map[string]any{"method": "item/mcpToolCall/progress", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "mcp1", "message": "loading schema with token " + expectToken}})
+					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 2, "item": map[string]any{"id": "mcp1", "type": "mcpToolCall", "server": "controlhub", "tool": "describe_table", "status": "completed"}}})
+					sendRaw(map[string]any{"method": "item/started", "params": map[string]any{"threadId": threadID, "turnId": tid, "startedAtMs": 3, "item": map[string]any{"id": "cmd1", "type": "commandExecution", "command": "ls /missing", "status": "inProgress"}}})
+					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 4, "item": map[string]any{"id": "cmd1", "type": "commandExecution", "command": "ls /missing", "status": "failed", "exitCode": 2}}})
+					// Streamed message including 256 KiB delta (exceeds bufio.Scanner 64 KiB cap!).
+					sendRaw(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "m1", "delta": "Hello "}})
+					sendRaw(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "m1", "delta": strings.Repeat("Q", 256*1024)}})
+					// Completed for already-streamed message must NOT duplicate!
+					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 5, "item": map[string]any{"id": "m1", "type": "agentMessage", "text": "Hello DUPLICATE"}}})
+					// Non-streaming agentMessage item -> fallback delta.
+					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 6, "item": map[string]any{"id": "m2", "type": "agentMessage", "text": "Fallback summary."}}})
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "completed"}}})
+				}(turnID)
+
+			case strings.Contains(promptText, "approvals"):
+				go func(tid string) {
+					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
+
+					callClient := func(id string, jsonrpcVer, method string, params any) rpcWireMessage {
+						ch := registerServerReq("s:" + id)
+						req := map[string]any{
+							"id":     id,
+							"method": method,
+							"params": params,
+						}
+						if jsonrpcVer != "" {
+							req["jsonrpc"] = jsonrpcVer
+						}
+						sendRaw(req)
+						return <-ch
+					}
+
+					checkDecision := func(resp rpcWireMessage, want string) bool {
+						var r struct {
+							Decision string `json:"decision"`
+						}
+						_ = json.Unmarshal(resp.Result, &r)
+						return r.Decision == want
+					}
+
+					// 1. Command approve -> accept
+					if !checkDecision(callClient("a1", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i1", "command": "echo hi", "cwd": "/tmp"}), "accept") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a1 mismatch"}}}})
+						return
+					}
+					// 2. Command decline -> decline
+					if !checkDecision(callClient("a2", "2.0", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i2", "command": "rm -rf /", "cwd": "/tmp"}), "decline") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a2 mismatch"}}}})
+						return
+					}
+					// 3. Command timeout -> decline (fail closed)
+					if !checkDecision(callClient("a3", "", "item/commandExecution/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i3", "command": "sleep 9"}), "decline") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a3 mismatch"}}}})
+						return
+					}
+					// 4. File change approve -> accept
+					if !checkDecision(callClient("a4", "", "item/fileChange/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i4", "reason": "patch file"}), "accept") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "a4 mismatch"}}}})
+						return
+					}
+					// 5. Permissions escalation -> MUST be auto-denied with {"permissions":{}}
+					permResp := callClient("a5", "", "item/permissions/requestApproval", map[string]any{"threadId": threadID, "turnId": tid, "itemId": "i5", "cwd": "/", "permissions": map[string]any{"network": map[string]any{"enabled": true}}})
+					var permObj struct {
+						Permissions map[string]any `json:"permissions"`
+					}
+					if err := json.Unmarshal(permResp.Result, &permObj); err != nil || permObj.Permissions == nil || len(permObj.Permissions) != 0 {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "permissions not denied"}}}})
+						return
+					}
+					// 6. Legacy approvals -> denied
+					if !checkDecision(callClient("a6", "", "execCommandApproval", map[string]any{}), "denied") ||
+						!checkDecision(callClient("a7", "", "applyPatchApproval", map[string]any{}), "denied") {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "legacy not denied"}}}})
+						return
+					}
+					// 7. Unknown server request -> -32601
+					unkResp := callClient("a8", "2.0", "item/tool/call", map[string]any{})
+					if unkResp.Error == nil || unkResp.Error.Code != -32601 {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "unknown request did not return -32601"}}}})
+						return
+					}
+					// 8. Unsupported jsonrpc "1.0" request -> -32600
+					badVerResp := callClient("a9", "1.0", "item/tool/call", map[string]any{})
+					if badVerResp.Error == nil || badVerResp.Error.Code != -32600 {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "bad jsonrpc version did not return -32600"}}}})
+						return
+					}
+
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "completed"}}})
+				}(turnID)
+
+			case strings.Contains(promptText, "cancel-while-approval"):
+				go func(tid string) {
+					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
+					ch := registerServerReq("s:cancel_appr")
+					sendRaw(map[string]any{
+						"id":     "cancel_appr",
+						"method": "item/commandExecution/requestApproval",
+						"params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "ic1", "command": "long-cmd"},
+					})
+					apprResp := <-ch
+					intTurn := <-interruptCh
+					var r struct {
+						Decision string `json:"decision"`
+					}
+					_ = json.Unmarshal(apprResp.Result, &r)
+					if r.Decision != "cancel" || intTurn != tid {
+						sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "failed", "error": map[string]any{"message": "cancel mismatch"}}}})
+						return
+					}
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "interrupted"}}})
+				}(turnID)
+
+			case strings.Contains(promptText, "error-fatal"):
+				go func(tid string) {
+					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
+					sendRaw(map[string]any{"method": "error", "params": map[string]any{"threadId": threadID, "turnId": tid, "willRetry": true, "error": map[string]any{"message": "transient retry"}}})
+					sendRaw(map[string]any{"method": "error", "params": map[string]any{"threadId": threadID, "turnId": tid, "willRetry": false, "error": map[string]any{"message": "boom with " + expectToken, "codexErrorInfo": "contextWindowExceeded"}}})
+				}(turnID)
+
+			case strings.Contains(promptText, "crash"):
+				sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID}}})
+				fmt.Fprintf(os.Stderr, "fatal crash exposing %s\n", expectToken)
+				return 42
+
+			case strings.Contains(promptText, "e2e-approval"):
+				go func(tid string) {
+					sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid}}})
+					sendRaw(map[string]any{"method": "item/started", "params": map[string]any{"threadId": threadID, "turnId": tid, "startedAtMs": 1, "item": map[string]any{"id": "t1", "type": "mcpToolCall", "server": "controlhub", "tool": "list_targets", "status": "inProgress"}}})
+					sendRaw(map[string]any{"method": "item/mcpToolCall/progress", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "t1", "message": "fetching targets"}})
+					ch := registerServerReq("s:e2e_cmd")
+					sendRaw(map[string]any{
+						"id":     "e2e_cmd",
+						"method": "item/commandExecution/requestApproval",
+						"params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "cmd_e2e", "command": "git status", "cwd": "/tmp"},
+					})
+					resp := <-ch
+					var r struct {
+						Decision string `json:"decision"`
+					}
+					_ = json.Unmarshal(resp.Result, &r)
+					sendRaw(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": tid, "completedAtMs": 2, "item": map[string]any{"id": "t1", "type": "mcpToolCall", "server": "controlhub", "tool": "list_targets", "status": "completed"}}})
+					sendRaw(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "turnId": tid, "itemId": "m_e2e", "delta": "Decision=" + r.Decision + "\n```sql\nSELECT 1;\n```"}})
+					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tid, "status": "completed"}}})
+				}(turnID)
+			}
+		}
+
+		if err != nil {
+			return 0
+		}
+	}
+}

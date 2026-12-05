@@ -1,0 +1,78 @@
+package agentbridge
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"testing"
+	"time"
+)
+
+// TestLiveCodexAppServerHandshakeSmoke verifies a real local `codex app-server --stdio`
+// handshake (initialize -> initialized -> thread/start -> Close) without issuing any LLM turn.
+// Opt-in via CONTROLHUB_BRIDGE_LIVE_SMOKE=1 so CI stays hermetic.
+func TestLiveCodexAppServerHandshakeSmoke(t *testing.T) {
+	if os.Getenv("CONTROLHUB_BRIDGE_LIVE_SMOKE") != "1" {
+		t.Skip("set CONTROLHUB_BRIDGE_LIVE_SMOKE=1 to run live codex app-server handshake smoke test")
+	}
+
+	rt := NewCodexRuntime(CodexRuntimeConfig{
+		Binary:      "codex",
+		InitTimeout: 20 * time.Second,
+	})
+	if avail, reason := rt.Available(); !avail {
+		t.Skipf("codex unavailable: %s", reason)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	handle, err := rt.StartSession(ctx, SessionStartRequest{
+		SessionID:             "sess_live_codex_smoke",
+		WorkspaceDir:          t.TempDir(),
+		Action:                ActionQueryAssist,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		DeveloperInstructions: DeveloperInstructionsForAction(ActionQueryAssist, false),
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("live codex StartSession handshake failed: %v", err)
+	}
+	if err := handle.Close(context.Background()); err != nil {
+		t.Fatalf("live codex Close failed: %v", err)
+	}
+}
+
+// TestLiveOpenCodeACPHandshakeSmoke verifies a real local `opencode acp`
+// handshake (initialize protocolVersion=1 -> session/new -> Close) without issuing any LLM turn.
+// Opt-in via CONTROLHUB_BRIDGE_LIVE_SMOKE=1 so CI stays hermetic.
+func TestLiveOpenCodeACPHandshakeSmoke(t *testing.T) {
+	if os.Getenv("CONTROLHUB_BRIDGE_LIVE_SMOKE") != "1" {
+		t.Skip("set CONTROLHUB_BRIDGE_LIVE_SMOKE=1 to run live opencode acp handshake smoke test")
+	}
+
+	rt := NewACPRuntime(ACPRuntimeConfig{
+		Command:     "opencode",
+		Args:        []string{"acp"},
+		InitTimeout: 20 * time.Second,
+	})
+	if avail, reason := rt.Available(); !avail {
+		t.Skipf("opencode unavailable: %s", reason)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	handle, err := rt.StartSession(ctx, SessionStartRequest{
+		SessionID:             "sess_live_acp_smoke",
+		WorkspaceDir:          t.TempDir(),
+		Action:                ActionTopologyQA,
+		Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"topology"}`),
+		DeveloperInstructions: DeveloperInstructionsForAction(ActionTopologyQA, false),
+	}, CallbackFuncs{})
+	if err != nil {
+		t.Fatalf("live opencode acp StartSession handshake failed: %v", err)
+	}
+	if err := handle.Close(context.Background()); err != nil {
+		t.Fatalf("live opencode acp Close failed: %v", err)
+	}
+}

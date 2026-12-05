@@ -1,6 +1,6 @@
 # Local BYOA Agent Bridge Core
 
-`internal/agentbridge` implements the zero-trust loopback daemon core for the ControlHub Bring Your Own Agent (BYOA) protocol (`controlhub.agent-bridge/v1`).
+`internal/agentbridge` implements the zero-trust loopback daemon core and stdio JSON-RPC 2.0 runtime adapters for the ControlHub Bring Your Own Agent (BYOA) protocol (`controlhub.agent-bridge/v1`).
 
 ## Key Components
 
@@ -11,3 +11,6 @@
 - `events.go`: bounded per-session ring buffer (512 events) and monotonically sequenced SSE fan-out hub with gap-free `afterSeq` replay.
 - `sessions.go`: `Runtime` and `SessionHandle` orchestration, per-auth concurrent session limit (default 4), single-active-turn enforcement (`409 turn_in_progress`), interactive approval round-trip with fail-closed timeout/cancel/close semantics, and lifecycle cleanup.
 - `server.go`: stdlib `net/http` `/v1` router, strict bounded JSON body decoding (`4 KiB` on `/v1/pair`, `64 KiB` on session/turn/approval bodies), SSE streaming with 15s keepalive heartbeats, and graceful shutdown.
+- `jsonrpc_stdio.go` & `procgroup_*.go`: direct no-shell subprocess launcher with Unix process-group (`Setpgid`) SIGTERM→SIGKILL termination, bounded 4 MiB NDJSON framing (accepting `"2.0"` or omitted `"jsonrpc"` on incoming Codex messages while rejecting other versions), ordered synchronous notification dispatch, bounded concurrent server-request dispatch, and 8 KiB chunk-boundary-safe redacted stderr capture.
+- `codex_adapter.go`: `CodexAppServerAdapter` (`codex app-server --stdio`) with read-only sandbox threads, TOML-quoted `-c mcp_servers.controlhub.*` args + env-only token forwarding, v2 notification mapping, interactive command/file-change approvals, fail-closed sandbox escalation denial (`{"permissions":{}}`), and `turn/interrupt`.
+- `acp_adapter.go`: `ACPAdapter` (ACP v1 stdio) with `protocolVersion: 1` handshake, non-null `mcpServers` array injection (stdio entry without `"type"`), asynchronous `session/prompt` turn streaming over `session/update`, option-validated `session/request_permission` handling, and `session/cancel` with pending-permission cancellation.
