@@ -910,5 +910,47 @@ func TestExplainPersonalMySQLRejectsSyntheticCTEDerivedNamesAndExcessScans(t *te
 		if execRec.called {
 			t.Fatal("WITH RECURSIVE must fail closed before executor runs")
 		}
+
+		// Nested WITH inside a subquery must also fail closed before reaching the executor.
+		execNested := &fakeExplainExecutor{}
+		svcNested := newExplainService(t, execNested, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		nestedStmt := "SELECT * FROM (WITH sub AS (SELECT id FROM orders) SELECT id FROM sub) AS d"
+		if _, err := svcNested.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: nestedStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("nested subquery WITH err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execNested.called {
+			t.Fatal("nested subquery WITH must fail closed before executor runs")
+		}
+
+		// Chained CTE dependency propagation: c2 references c1 twice -> orders cap is 2 (2 allowed, 3 rejected).
+		chainedStmt := "WITH c1 AS (SELECT id FROM orders), c2 AS (SELECT a.id FROM c1 a JOIN c1 b ON a.id = b.id) SELECT * FROM c2"
+		rawTwo := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		svcChainOK := newExplainService(t, &fakeExplainExecutor{raw: rawTwo}, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		if _, err := svcChainOK.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: chainedStmt}); err != nil {
+			t.Fatalf("chained CTE within exact 2-scan bound failed: %v", err)
+		}
+		rawThree := ExplainRawPlan{tree: parseJSON(t, `{
+			"query_block": {
+				"nested_loop": [
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}},
+					{"table": {"table_name": "orders", "access_type": "index", "key": "PRIMARY"}}
+				]
+			}
+		}`)}
+		svcChainExcess := newExplainService(t, &fakeExplainExecutor{raw: rawThree}, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		if _, err := svcChainExcess.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: chainedStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("chained CTE excess 3rd scan err = %v, want ErrQueryDisclosureBlocked", err)
+		}
 	})
 }

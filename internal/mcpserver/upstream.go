@@ -71,9 +71,11 @@ type wireErrorEnvelope struct {
 	Details json.RawMessage `json:"details,omitempty"`
 }
 
-// hasDuplicateJSONKeys streams raw JSON and returns true if any JSON object at
-// any depth defines duplicate member keys (or if the payload is malformed JSON).
-func hasDuplicateJSONKeys(raw []byte) bool {
+// validStrictErrorJSON streams raw JSON, ensuring the root is an object with
+// ONLY exact lowercase ErrorResponse keys ("error", "message", "details") and
+// NO duplicate keys at any depth (preventing Go's case-insensitive struct
+// decoder from silently accepting "Details" or overwriting earlier values).
+func validStrictErrorJSON(raw []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	type frame struct {
@@ -82,15 +84,25 @@ func hasDuplicateJSONKeys(raw []byte) bool {
 		keys      map[string]struct{}
 	}
 	var stack []frame
+	sawRoot := false
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
-			return len(stack) != 0
+			return sawRoot && len(stack) == 0
 		}
 		if err != nil {
-			return true
+			return false
 		}
-		if len(stack) > 0 && stack[len(stack)-1].isObject && stack[len(stack)-1].expectKey {
+		if len(stack) == 0 {
+			delim, ok := tok.(json.Delim)
+			if !ok || delim != '{' || sawRoot {
+				return false
+			}
+			sawRoot = true
+			stack = append(stack, frame{isObject: true, expectKey: true, keys: map[string]struct{}{}})
+			continue
+		}
+		if stack[len(stack)-1].isObject && stack[len(stack)-1].expectKey {
 			if delim, ok := tok.(json.Delim); ok && delim == '}' {
 				stack = stack[:len(stack)-1]
 				if len(stack) > 0 && stack[len(stack)-1].isObject {
@@ -100,10 +112,13 @@ func hasDuplicateJSONKeys(raw []byte) bool {
 			}
 			key, ok := tok.(string)
 			if !ok {
-				return true
+				return false
+			}
+			if len(stack) == 1 && key != "error" && key != "message" && key != "details" {
+				return false
 			}
 			if _, dup := stack[len(stack)-1].keys[key]; dup {
-				return true
+				return false
 			}
 			stack[len(stack)-1].keys[key] = struct{}{}
 			stack[len(stack)-1].expectKey = false
@@ -116,9 +131,6 @@ func hasDuplicateJSONKeys(raw []byte) bool {
 			case '[':
 				stack = append(stack, frame{isObject: false})
 			case '}', ']':
-				if len(stack) == 0 {
-					return true
-				}
 				stack = stack[:len(stack)-1]
 				if len(stack) > 0 && stack[len(stack)-1].isObject {
 					stack[len(stack)-1].expectKey = true
@@ -126,7 +138,7 @@ func hasDuplicateJSONKeys(raw []byte) bool {
 			}
 			continue
 		}
-		if len(stack) > 0 && stack[len(stack)-1].isObject {
+		if stack[len(stack)-1].isObject {
 			stack[len(stack)-1].expectKey = true
 		}
 	}
@@ -313,7 +325,7 @@ func decodeStrictHTTPError(
 	if containsTokenInJSONBytes(raw, token) {
 		return errors.New("unsafe upstream response"), false, true
 	}
-	if hasDuplicateJSONKeys(raw) {
+	if !validStrictErrorJSON(raw) {
 		return fallback, false, false
 	}
 	var e wireErrorEnvelope

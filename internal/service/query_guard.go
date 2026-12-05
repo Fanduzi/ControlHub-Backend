@@ -221,11 +221,11 @@ func (g *QueryGuard) GuardExplainSelectWithRelations(statement string) (GuardedQ
 		CTEDeps:        map[string]map[string]int{},
 		DerivedAliases: map[string]bool{},
 	}
-	collectMySQLExplainRelations(sel, nil, "", &rels)
+	collectMySQLExplainRelations(sel, nil, "", true, &rels)
 	return g.newGuardedQuery(trimmed, sqlparser.String(sel), 0, 0), rels, nil
 }
 
-func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bool, enclosingCTE string, out *ExplainMySQLRelations) {
+func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bool, enclosingCTE string, isRoot bool, out *ExplainMySQLRelations) {
 	if node == nil {
 		return
 	}
@@ -233,7 +233,7 @@ func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bo
 	case *sqlparser.Select:
 		scope := cloneCTEScope(cteScope)
 		if n.With != nil {
-			collectWithCTEs(n.With, scope, enclosingCTE, out)
+			collectWithCTEs(n.With, scope, enclosingCTE, isRoot, out)
 		}
 		walkExplainSubtree(n.SelectExprs, scope, enclosingCTE, out)
 		for _, te := range n.From {
@@ -249,10 +249,10 @@ func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bo
 	case *sqlparser.Union:
 		scope := cloneCTEScope(cteScope)
 		if n.With != nil {
-			collectWithCTEs(n.With, scope, enclosingCTE, out)
+			collectWithCTEs(n.With, scope, enclosingCTE, isRoot, out)
 		}
-		collectMySQLExplainRelations(n.Left, scope, enclosingCTE, out)
-		collectMySQLExplainRelations(n.Right, scope, enclosingCTE, out)
+		collectMySQLExplainRelations(n.Left, scope, enclosingCTE, false, out)
+		collectMySQLExplainRelations(n.Right, scope, enclosingCTE, false, out)
 		walkExplainSubtree(n.OrderBy, scope, enclosingCTE, out)
 		walkExplainSubtree(n.Limit, scope, enclosingCTE, out)
 		return
@@ -261,22 +261,20 @@ func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bo
 	}
 }
 
-func collectWithCTEs(with *sqlparser.With, scope map[string]bool, enclosingCTE string, out *ExplainMySQLRelations) {
-	if with.Recursive {
-		// Recursive CTEs have unbounded runtime expansion and cannot be proven
-		// against per-source scan multiplicity bounds; fail closed.
+func collectWithCTEs(with *sqlparser.With, scope map[string]bool, enclosingCTE string, isRoot bool, out *ExplainMySQLRelations) {
+	if !isRoot || with.Recursive {
+		// Only a single root non-recursive WITH block is admitted for exact
+		// per-CTE DAG expansion accounting; nested or recursive WITH fails closed.
 		out.Unverified = true
 		return
 	}
 	for _, cte := range with.CTEs {
 		name := strings.ToLower(cte.ID.String())
-		// Nested WITH inside another CTE or duplicate CTE names across sibling
-		// scopes would blur per-CTE expansion accounting; fail closed.
 		if enclosingCTE != "" || name == "" || out.CTENames[name] {
 			out.Unverified = true
 			return
 		}
-		collectMySQLExplainRelations(cte.Subquery, scope, name, out)
+		collectMySQLExplainRelations(cte.Subquery, scope, name, false, out)
 		scope[name] = true
 		out.CTENames[name] = true
 		out.CTEOrder = append(out.CTEOrder, name)
@@ -290,10 +288,10 @@ func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, enclosing
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
 		case *sqlparser.Select:
-			collectMySQLExplainRelations(n, scope, enclosingCTE, out)
+			collectMySQLExplainRelations(n, scope, enclosingCTE, false, out)
 			return false, nil
 		case *sqlparser.Union:
-			collectMySQLExplainRelations(n, scope, enclosingCTE, out)
+			collectMySQLExplainRelations(n, scope, enclosingCTE, false, out)
 			return false, nil
 		case *sqlparser.AliasedTableExpr:
 			switch expr := n.Expr.(type) {
@@ -328,7 +326,7 @@ func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, enclosing
 				if !n.As.IsEmpty() {
 					out.DerivedAliases[n.As.String()] = true
 				}
-				collectMySQLExplainRelations(expr.Select, scope, enclosingCTE, out)
+				collectMySQLExplainRelations(expr.Select, scope, enclosingCTE, false, out)
 				return false, nil
 			default:
 				out.Unverified = true

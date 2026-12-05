@@ -462,13 +462,22 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 		}, "", nil
 	}
 	// Compute exact per-CTE expansion count in reverse declaration order
-	// (acyclic DAG because WITH RECURSIVE fails closed above).
+	// (acyclic DAG because nested/recursive WITH fails closed above), rejecting
+	// exponential expansion graphs cleanly without int overflow.
+	const maxPersonalCTEExpansion = 10000
 	cteExpansions := make(map[string]int, len(rels.CTEOrder))
 	for i := len(rels.CTEOrder) - 1; i >= 0; i-- {
 		name := rels.CTEOrder[i]
 		total := rels.OuterCTERefs[name]
+		if total > maxPersonalCTEExpansion {
+			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		}
 		for parent, refCount := range rels.CTEDeps[name] {
-			total += refCount * cteExpansions[parent]
+			parentExp := cteExpansions[parent]
+			if refCount > 0 && parentExp > (maxPersonalCTEExpansion-total)/refCount {
+				return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
+			total += refCount * parentExp
 		}
 		cteExpansions[name] = total
 	}
@@ -497,8 +506,15 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 			unaliased[ref.Name] = true
 		}
 		if ref.CTEName != "" {
-			expectedCounts[label] += cteExpansions[ref.CTEName]
+			add := cteExpansions[ref.CTEName]
+			if add > maxPersonalCTEExpansion-expectedCounts[label] {
+				return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
+			expectedCounts[label] += add
 		} else {
+			if expectedCounts[label] >= maxPersonalCTEExpansion {
+				return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+			}
 			expectedCounts[label]++
 		}
 	}
