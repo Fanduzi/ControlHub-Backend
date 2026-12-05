@@ -65,6 +65,7 @@ type rpcCallResult struct {
 }
 
 type rpcRequestMetaKey struct{}
+type rpcRequestSeqKey struct{}
 type rpcResponderKey struct{}
 
 type rpcRespondFunc func(ctx context.Context, result any, rErr *rpcError) error
@@ -74,6 +75,14 @@ func rpcRequestMeta(ctx context.Context) any {
 		return nil
 	}
 	return ctx.Value(rpcRequestMetaKey{})
+}
+
+func rpcRequestSeq(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	seq, ok := ctx.Value(rpcRequestSeqKey{}).(uint64)
+	return seq, ok
 }
 
 func rpcResponder(ctx context.Context) rpcRespondFunc {
@@ -86,20 +95,22 @@ func rpcResponder(ctx context.Context) rpcRespondFunc {
 
 type rpcRequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, *rpcError)
 type rpcNotificationHandler func(method string, params json.RawMessage)
+type rpcNotificationSeqHandler func(seq uint64, method string, params json.RawMessage)
 
 type stdioRPCConfig struct {
-	Command          string
-	Args             []string
-	Dir              string
-	Env              []string
-	Redactor         secretRedactor
-	ShutdownGrace    time.Duration
-	MaxLineBytes     int
-	AllowOmitted     bool // Codex omits "jsonrpc" key; ACP requires strict "2.0".
-	OnNotification   rpcNotificationHandler
-	OnRequestPrepare func(method string) any // Runs synchronously in stdout reader before goroutine spawn.
-	OnRequest        rpcRequestHandler
-	OnExit           func(err error)
+	Command           string
+	Args              []string
+	Dir               string
+	Env               []string
+	Redactor          secretRedactor
+	ShutdownGrace     time.Duration
+	MaxLineBytes      int
+	AllowOmitted      bool // Codex omits "jsonrpc" key; ACP requires strict "2.0".
+	OnNotification    rpcNotificationHandler
+	OnNotificationSeq rpcNotificationSeqHandler // Optional receive-sequence-aware notification callback.
+	OnRequestPrepare  func(method string) any   // Runs synchronously in stdout reader before goroutine spawn.
+	OnRequest         rpcRequestHandler
+	OnExit            func(err error)
 }
 
 // stdioRPCClient manages a single direct child subprocess speaking NDJSON
@@ -117,15 +128,17 @@ type stdioRPCClient struct {
 	allowOmitted  bool
 	stderrBuf     *redactedTailBuffer
 
-	onNotification   rpcNotificationHandler
-	onRequestPrepare func(method string) any
-	onRequest        rpcRequestHandler
-	onExit           func(err error)
+	onNotification    rpcNotificationHandler
+	onNotificationSeq rpcNotificationSeqHandler
+	onRequestPrepare  func(method string) any
+	onRequest         rpcRequestHandler
+	onExit            func(err error)
 
 	outCh    chan []byte
 	writeErr error
 
-	nextID atomic.Int64
+	nextID  atomic.Int64
+	recvSeq atomic.Uint64
 
 	mu            sync.Mutex
 	closing       bool
@@ -206,30 +219,31 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 
 	clientCtx, clientCancel := context.WithCancel(context.Background())
 	c := &stdioRPCClient{
-		cmd:              cmd,
-		stdin:            stdinWrite,
-		stdoutRead:       stdoutRead,
-		stderrRead:       stderrRead,
-		redactor:         cfg.Redactor,
-		shutdownGrace:    grace,
-		maxLineBytes:     maxLine,
-		allowOmitted:     cfg.AllowOmitted,
-		stderrBuf:        newRedactedTailBuffer(maxStderrCaptureBytes, cfg.Redactor),
-		onNotification:   cfg.OnNotification,
-		onRequestPrepare: cfg.OnRequestPrepare,
-		onRequest:        cfg.OnRequest,
-		onExit:           cfg.OnExit,
-		outCh:            make(chan []byte, maxOutboundFrames),
-		pending:          make(map[string]chan rpcCallResult),
-		clientCtx:        clientCtx,
-		clientCancel:     clientCancel,
-		reqSem:           make(chan struct{}, maxConcurrentServerRequests),
-		closingCh:        make(chan struct{}),
-		writerDone:       make(chan struct{}),
-		readDone:         make(chan struct{}),
-		stderrDone:       make(chan struct{}),
-		watchDone:        make(chan struct{}),
-		done:             make(chan struct{}),
+		cmd:               cmd,
+		stdin:             stdinWrite,
+		stdoutRead:        stdoutRead,
+		stderrRead:        stderrRead,
+		redactor:          cfg.Redactor,
+		shutdownGrace:     grace,
+		maxLineBytes:      maxLine,
+		allowOmitted:      cfg.AllowOmitted,
+		stderrBuf:         newRedactedTailBuffer(maxStderrCaptureBytes, cfg.Redactor),
+		onNotification:    cfg.OnNotification,
+		onNotificationSeq: cfg.OnNotificationSeq,
+		onRequestPrepare:  cfg.OnRequestPrepare,
+		onRequest:         cfg.OnRequest,
+		onExit:            cfg.OnExit,
+		outCh:             make(chan []byte, maxOutboundFrames),
+		pending:           make(map[string]chan rpcCallResult),
+		clientCtx:         clientCtx,
+		clientCancel:      clientCancel,
+		reqSem:            make(chan struct{}, maxConcurrentServerRequests),
+		closingCh:         make(chan struct{}),
+		writerDone:        make(chan struct{}),
+		readDone:          make(chan struct{}),
+		stderrDone:        make(chan struct{}),
+		watchDone:         make(chan struct{}),
+		done:              make(chan struct{}),
 	}
 
 	// Complete ALL lifecycle bookkeeping (leader-exit watcher wiring and writer
@@ -633,8 +647,10 @@ func (c *stdioRPCClient) writeJSONLinked(ctx context.Context, v any) error {
 }
 
 // replyErrorNonBlocking enqueues a JSON-RPC error frame without ever blocking
-// the stdout reader loop when the child's stdin pipe is backpressured.
-func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, message string) {
+// the stdout reader loop when the child's stdin pipe is backpressured. If the
+// outbound queue is full, it fails the transport closed and triggers
+// non-explicit teardown so onExit always fires and reclaims the dead session.
+func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, message string) bool {
 	msg := struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
@@ -649,7 +665,9 @@ func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, 
 	}
 	encoded, err := json.Marshal(msg)
 	if err != nil {
-		return
+		c.failTransport(err)
+		go c.teardown(context.Background(), false, err)
+		return false
 	}
 	frame := append(encoded, '\n')
 
@@ -657,11 +675,15 @@ func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, 
 	closed := c.closed || c.closing
 	c.mu.Unlock()
 	if closed {
-		return
+		return false
 	}
 	select {
 	case c.outCh <- frame:
+		return true
 	default:
+		c.failTransport(errWriteQueueFull)
+		go c.teardown(context.Background(), false, errWriteQueueFull)
+		return false
 	}
 }
 
@@ -824,7 +846,9 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			if msg.Method != "" {
 				if hasRPCID(msg.ID) {
 					if _, idErr := canonicalRPCID(msg.ID); idErr == nil {
-						c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version")
+						if !c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version") {
+							return true
+						}
 					}
 				}
 				// Notifications with unsupported/missing jsonrpc version are ignored.
@@ -872,24 +896,31 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 		select {
 		case c.reqSem <- struct{}{}:
 		default:
-			c.replyErrorNonBlocking(rawID, -32000, "bridge busy handling concurrent server requests")
-			return
+			if !c.replyErrorNonBlocking(rawID, -32000, "bridge busy handling concurrent server requests") {
+				return true
+			}
+			return false
 		}
 
 		c.mu.Lock()
 		if c.closed || c.closing {
 			c.mu.Unlock()
 			<-c.reqSem
-			return
+			return false
 		}
 		c.reqWG.Add(1)
 		c.mu.Unlock()
 
+		seq := c.recvSeq.Add(1)
 		var reqMeta any
 		if c.onRequestPrepare != nil {
 			reqMeta = c.onRequestPrepare(method)
 		}
 		reqCtx := c.clientCtx
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
+		reqCtx = context.WithValue(reqCtx, rpcRequestSeqKey{}, seq)
 		if reqMeta != nil {
 			reqCtx = context.WithValue(reqCtx, rpcRequestMetaKey{}, reqMeta)
 		}
@@ -899,7 +930,17 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			defer func() { <-c.reqSem }()
 
 			if c.onRequest == nil {
-				_ = c.replyError(rawID, -32601, "Method not found")
+				replyCtx, cancelReply := context.WithTimeout(c.clientCtx, approvalReplyEnqueueTimeout)
+				err := c.replyErrorCtx(replyCtx, rawID, -32601, "Method not found")
+				cancelReply()
+				if err != nil {
+					c.failTransport(errTransportClosed)
+					go func() {
+						closeCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownGrace)
+						defer cancel()
+						c.teardown(closeCtx, false, errTransportClosed)
+					}()
+				}
 				return
 			}
 			var replied atomic.Bool
@@ -919,11 +960,14 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 				err := respond(replyCtx, result, rErr)
 				cancelReply()
 				if err != nil {
+					// Trigger non-explicit teardown (explicitClose=false) so onExit
+					// always fires and SessionManager closes the dead session and
+					// reclaims its quota slot.
 					c.failTransport(errTransportClosed)
 					go func() {
 						closeCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownGrace)
 						defer cancel()
-						_ = c.Close(closeCtx)
+						c.teardown(closeCtx, false, errTransportClosed)
 					}()
 				}
 			}
@@ -932,7 +976,10 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 	case hasMethod && !hasID:
 		// Notification: dispatch synchronously in arrival order so SSE events
 		// (message.delta -> tool.completed -> turn.completed) stay strictly ordered.
-		if c.onNotification != nil {
+		seq := c.recvSeq.Add(1)
+		if c.onNotificationSeq != nil {
+			c.onNotificationSeq(seq, msg.Method, msg.Params)
+		} else if c.onNotification != nil {
 			c.onNotification(msg.Method, msg.Params)
 		}
 

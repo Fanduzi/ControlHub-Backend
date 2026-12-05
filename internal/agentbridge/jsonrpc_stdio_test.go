@@ -699,3 +699,159 @@ func TestStdioRPCMixedMethodAndResponseEnvelopeRejectedAndCorrelated(t *testing.
 		})
 	}
 }
+
+func TestStdioRPCFailedFallbackAndConcurrencyLimitTriggerOnExitAndReclaimQuota(t *testing.T) {
+	newManagedRPC := func(t *testing.T, authID string) (*SessionManager, *stdioRPCClient, func()) {
+		t.Helper()
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+
+		var rpcRef *stdioRPCClient
+		var handleRef *acpSessionHandle
+		rt := &acpReplyFailureTestRuntime{
+			id: "acp",
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*acpReplyFailureHandleWrap, error) {
+				handleRef = &acpSessionHandle{
+					redactor:        newSecretRedactor(),
+					callbacks:       cb,
+					sessionID:       req.SessionID,
+					acpSessionID:    "acp_rpc_exit_1",
+					activeTurnID:    "turn_rpc_exit_1",
+					turnGen:         1,
+					sessionCtx:      sessionCtx,
+					sessionCancel:   sessionCancel,
+					approvalCancels: make(map[uint64]context.CancelFunc),
+					outboundSem:     make(chan struct{}, 1),
+				}
+				rpcRef = &stdioRPCClient{
+					outCh:            make(chan []byte, 1),
+					closingCh:        make(chan struct{}),
+					writerDone:       make(chan struct{}),
+					done:             make(chan struct{}),
+					clientCtx:        sessionCtx,
+					clientCancel:     sessionCancel,
+					redactor:         newSecretRedactor(),
+					pending:          make(map[string]chan rpcCallResult),
+					reqSem:           make(chan struct{}, 1),
+					onRequestPrepare: handleRef.prepareServerRequest,
+					onRequest:        handleRef.handleServerRequest,
+					onExit:           handleRef.handleProcessExit,
+				}
+				handleRef.rpc = rpcRef
+				return &acpReplyFailureHandleWrap{h: handleRef}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 1,
+		})
+		if err != nil {
+			sessionCancel()
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: authID,
+			AdapterID:     "acp",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		}); err != nil {
+			mgr.CloseAll(context.Background(), "cleanup")
+			sessionCancel()
+			t.Fatal(err)
+		}
+		// Quota slot is now full (1/1): creating another session MUST fail with ErrSessionLimitReached.
+		if _, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: authID,
+			AdapterID:     "acp",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		}); !errors.Is(err, ErrSessionLimitReached) {
+			mgr.CloseAll(context.Background(), "cleanup")
+			sessionCancel()
+			t.Fatalf("expected ErrSessionLimitReached before teardown, got %v", err)
+		}
+		return mgr, rpcRef, func() {
+			mgr.CloseAll(context.Background(), "done")
+			sessionCancel()
+		}
+	}
+
+	assertQuotaReclaimed := func(t *testing.T, mgr *SessionManager, authID string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			s2, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: authID,
+				AdapterID:     "acp",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if err == nil {
+				_ = mgr.DeleteSession(context.Background(), authID, s2.SessionID)
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("SessionManager did not fire onExit / reclaim session quota slot: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// 1. Fallback auto-decline reply (onRequest returns without calling respond)
+	//    failing to enqueue on saturated outCh MUST invoke non-explicit teardown
+	//    so onExit fires and SessionManager reclaims the session & quota slot!
+	t.Run("fallback_reply_enqueue_timeout_triggers_onExit_and_reclaims_quota", func(t *testing.T) {
+		origTimeout := approvalReplyEnqueueTimeout
+		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
+
+		mgr, rpc, cleanup := newManagedRPC(t, "auth_fallback_exit")
+		defer cleanup()
+
+		// Saturate outCh so the fallback auto-decline reply times out.
+		rpc.outCh <- []byte("{}\n")
+
+		// Malformed session/request_permission (empty options) returns
+		// acpCancelledPermissionOutcome() directly without calling respond,
+		// exercising jsonrpc_stdio.go's fallback !replied.Load() path.
+		rawReq, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "fallback_1",
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "acp_rpc_exit_1",
+				"toolCall":  map[string]any{"toolCallId": "tc1", "title": "Run", "kind": "execute"},
+				"options":   []any{},
+			},
+		})
+		if fatal := rpc.handleLine(rawReq); fatal {
+			t.Fatal("handleLine returned fatal=true unexpectedly")
+		}
+
+		assertQuotaReclaimed(t, mgr, "auth_fallback_exit")
+	})
+
+	// 2. Concurrency-limit rejection (-32000) failing to enqueue on saturated
+	//    outCh MUST fail the transport, return fatal=true, fire onExit, and
+	//    reclaim the session & quota slot!
+	t.Run("concurrency_limit_rejection_on_full_outCh_triggers_onExit_and_reclaims_quota", func(t *testing.T) {
+		mgr, rpc, cleanup := newManagedRPC(t, "auth_conclimit_exit")
+		defer cleanup()
+
+		// Saturate BOTH outCh and reqSem so concurrency-limit rejection cannot enqueue.
+		rpc.outCh <- []byte("{}\n")
+		rpc.reqSem <- struct{}{}
+
+		rawReq, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      "conclimit_1",
+			"method":  "session/request_permission",
+			"params":  map[string]any{},
+		})
+		if fatal := rpc.handleLine(rawReq); !fatal {
+			t.Fatal("expected handleLine to return fatal=true when concurrency-limit error cannot enqueue")
+		}
+
+		assertQuotaReclaimed(t, mgr, "auth_conclimit_exit")
+	})
+}

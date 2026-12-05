@@ -399,8 +399,12 @@ func TestCodexPolicyVerificationRejectsUnsafeResponses(t *testing.T) {
 		{"non-readOnly sandbox", "CODEX_BAD_SANDBOX_TYPE=1", "sandbox.type"},
 		{"sandbox networkAccess enabled", "CODEX_BAD_SANDBOX_NET=1", "networkAccess"},
 		{"sandbox networkAccess missing", "CODEX_BAD_SANDBOX_NET=missing", "networkAccess"},
+		{"sandbox networkAccess wrong case", "CODEX_BAD_THREAD_RAW=net_case", "sandbox"},
+		{"sandbox networkAccess duplicate conflicting", "CODEX_BAD_THREAD_RAW=net_dup", "sandbox"},
 		{"thread ephemeral false", "CODEX_BAD_EPHEMERAL=false", "thread.ephemeral"},
 		{"thread ephemeral missing", "CODEX_BAD_EPHEMERAL=missing", "thread.ephemeral"},
+		{"thread ephemeral wrong case", "CODEX_BAD_THREAD_RAW=ephemeral_case", "thread"},
+		{"thread ephemeral duplicate conflicting", "CODEX_BAD_THREAD_RAW=ephemeral_dup", "thread"},
 		{"unsafe approvalPolicy", "CODEX_BAD_POLICY=1", "approvalPolicy"},
 		{"mismatched cwd outside workspace", "CODEX_BAD_CWD=1", "cwd outside the authorized workspace"},
 	}
@@ -2568,26 +2572,42 @@ func TestCodexRound11TurnScopedApprovalsDevInstrAndManagerBlockedCancel(t *testi
 				},
 			}
 			rpc := &stdioRPCClient{
-				outCh:        make(chan []byte, 8),
-				closingCh:    make(chan struct{}),
-				writerDone:   make(chan struct{}),
-				done:         make(chan struct{}),
-				clientCtx:    context.Background(),
-				redactor:     newSecretRedactor(),
-				allowOmitted: true,
-				pending:      make(map[string]chan rpcCallResult),
-				reqSem:       make(chan struct{}, 4),
-				onRequest:    h.handleServerRequest,
+				outCh:             make(chan []byte, 8),
+				closingCh:         make(chan struct{}),
+				writerDone:        make(chan struct{}),
+				done:              make(chan struct{}),
+				clientCtx:         context.Background(),
+				redactor:          newSecretRedactor(),
+				allowOmitted:      true,
+				pending:           make(map[string]chan rpcCallResult),
+				reqSem:            make(chan struct{}, 4),
+				onNotificationSeq: h.handleNotificationWithSeq,
+				onRequest:         h.handleServerRequest,
 			}
 			h.rpc = rpc
 
 			method := "item/commandExecution/requestApproval"
 			params := map[string]any{"threadId": "thr_wire_1", "turnId": "rt_wire_1", "itemId": "c1", "command": "ls"}
 			if iter%2 == 1 {
-				h.storeFileChangeSummary("rt_wire_1", "f1", codexFileChangeSummary{
-					Title:  "Apply file changes: update patch.txt",
-					Detail: "Files:\n- update patch.txt\n\nDiff:\n--- patch.txt\n+ok",
+				itemFrame, _ := json.Marshal(map[string]any{
+					"method": "item/started",
+					"params": map[string]any{
+						"threadId": "thr_wire_1",
+						"turnId":   "rt_wire_1",
+						"item": map[string]any{
+							"id":     "f1",
+							"type":   "fileChange",
+							"status": "inProgress",
+							"changes": []map[string]any{
+								{"path": "patch.txt", "kind": map[string]any{"type": "update"}, "diff": "+ok\n"},
+							},
+						},
+					},
 				})
+				if fatal := rpc.handleLine(itemFrame); fatal {
+					sessionCancel()
+					t.Fatalf("iter %d item/started handleLine returned fatal=true", iter)
+				}
 				method = "item/fileChange/requestApproval"
 				params = map[string]any{"threadId": "thr_wire_1", "turnId": "rt_wire_1", "itemId": "f1", "reason": "patch"}
 			}
@@ -2981,10 +3001,7 @@ func TestCodexRound13Hardening(t *testing.T) {
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
 		defer sessionCancel()
 
-		retiredCh := make(chan struct {
-			turnID string
-			reason string
-		}, 1)
+		retiredCh := make(chan struct{}, 1)
 		eventsCh := make(chan BridgeEvent, 8)
 		h := &codexSessionHandle{
 			sessionID:           "sess_codex_reply_fail",
@@ -3008,11 +3025,8 @@ func TestCodexRound13Hardening(t *testing.T) {
 				},
 			},
 		}
-		h.OnTurnTransportRetire(func(publicTurnID, reason string) {
-			retiredCh <- struct {
-				turnID string
-				reason string
-			}{turnID: publicTurnID, reason: reason}
+		h.OnTransportClosed(func() {
+			retiredCh <- struct{}{}
 		})
 		rpc := &stdioRPCClient{
 			outCh:        make(chan []byte, 1),
@@ -3061,12 +3075,9 @@ func TestCodexRound13Hardening(t *testing.T) {
 		}
 
 		select {
-		case got := <-retiredCh:
-			if got.turnID != "pub_reply_fail_1" || got.reason != "codex_approval_reply_failed" {
-				t.Fatalf("unexpected retire callback payload: %+v", got)
-			}
+		case <-retiredCh:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for OnTurnTransportRetire after Codex approval reply timeout")
+			t.Fatal("timed out waiting for unconditional OnTransportClosed after Codex approval reply timeout")
 		}
 
 		var sawFailed bool
@@ -3239,6 +3250,491 @@ func TestCodexRound13Hardening(t *testing.T) {
 			t.Fatalf("approval did not observe correlated pre-ack fileChange: %+v", gotReq)
 		}
 	})
+}
+
+func TestCodexRound14Hardening(t *testing.T) {
+	// 1. A 5,000-byte reason (and large grantRoot) MUST NEVER hide or truncate
+	//    the proposed file paths/kinds/move paths or diff preview in Detail.
+	t.Run("long_reason_cannot_truncate_file_change_paths_or_diff", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var gotReq ApprovalRequest
+		h := &codexSessionHandle{
+			sessionID:           "sess_fc_budget",
+			threadID:            "thr_budget_1",
+			activeTurnID:        "rt_budget_1",
+			activePublicTurnID:  "pub_budget_1",
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					gotReq = req
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+
+		notifParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_budget_1",
+			"turnId":   "rt_budget_1",
+			"item": map[string]any{
+				"id":     "fc_multi_1",
+				"type":   "fileChange",
+				"status": "inProgress",
+				"changes": []map[string]any{
+					{"path": "pkg/alpha.go", "kind": map[string]any{"type": "update"}, "diff": "@@ -1 +1 @@\n-oldAlpha\n+newAlpha\n"},
+					{"path": "pkg/beta.go", "kind": map[string]any{"type": "add"}, "diff": "+package beta\n"},
+					{"path": "pkg/gamma.go", "kind": map[string]any{"type": "delete"}, "diff": "-removedGamma\n"},
+				},
+			},
+		})
+		h.handleNotification("item/started", notifParams)
+
+		longReason := strings.Repeat("R", 5000)
+		longRoot := "/" + strings.Repeat("dir/", 400)
+		apprParams, _ := json.Marshal(map[string]any{
+			"threadId":  "thr_budget_1",
+			"turnId":    "rt_budget_1",
+			"itemId":    "fc_multi_1",
+			"reason":    longReason,
+			"grantRoot": longRoot,
+		})
+		res, rErr := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", apprParams)
+		if rErr != nil {
+			t.Fatalf("unexpected rpcErr: %v", rErr)
+		}
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" {
+			t.Fatalf("reply = %#v, want decision=accept", res)
+		}
+		if !strings.HasPrefix(gotReq.Detail, "Files:\n") {
+			t.Fatalf("expected file-change proposal FIRST in Detail, got prefix %q", gotReq.Detail[:min(40, len(gotReq.Detail))])
+		}
+		for _, want := range []string{"update pkg/alpha.go", "add pkg/beta.go", "delete pkg/gamma.go", "+newAlpha", "+package beta", "-removedGamma", "Reason: "} {
+			if !strings.Contains(gotReq.Detail, want) {
+				t.Fatalf("Detail missing %q:\n%s", want, gotReq.Detail)
+			}
+		}
+		if len(gotReq.Detail) > maxCodexFileChangeSummaryBytes+2*maxCodexFileChangeMetaBytes+32 {
+			t.Fatalf("Detail exceeded combined bounded budget: len=%d", len(gotReq.Detail))
+		}
+	})
+
+	// 2. A fileChange/requestApproval received on stdout BEFORE its item/started
+	//    MUST decline fail-closed even when both pass through pre-ack flush!
+	t.Run("file_change_approval_before_item_started_declines_fail_closed", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var reqCount int
+		st := &codexStartState{
+			publicTurnID: "pub_seq_1",
+			starting:     true,
+			startDoneCh:  make(chan struct{}),
+		}
+		h := &codexSessionHandle{
+			sessionID:           "sess_fc_order",
+			threadID:            "thr_seq_1",
+			activeStart:         st,
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					reqCount++
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:             make(chan []byte, 4),
+			closingCh:         make(chan struct{}),
+			writerDone:        make(chan struct{}),
+			done:              make(chan struct{}),
+			clientCtx:         sessionCtx,
+			redactor:          newSecretRedactor(),
+			allowOmitted:      true,
+			pending:           make(map[string]chan rpcCallResult),
+			reqSem:            make(chan struct{}, 4),
+			onNotificationSeq: h.handleNotificationWithSeq,
+			onRequest:         h.handleServerRequest,
+		}
+		h.rpc = rpc
+
+		// Stdout wire order:
+		//   seq=1: turn/started
+		//   seq=2: item/fileChange/requestApproval (arrives BEFORE item/started!)
+		//   seq=3: item/started (arrives AFTER approval request while starting!)
+		turnStartedLine, _ := json.Marshal(map[string]any{
+			"method": "turn/started",
+			"params": map[string]any{"threadId": "thr_seq_1", "turn": map[string]any{"id": "rt_seq_1"}},
+		})
+		apprReqLine, _ := json.Marshal(map[string]any{
+			"id":     "appr_early_1",
+			"method": "item/fileChange/requestApproval",
+			"params": map[string]any{"threadId": "thr_seq_1", "turnId": "rt_seq_1", "itemId": "fc_late_1"},
+		})
+		itemStartedLine, _ := json.Marshal(map[string]any{
+			"method": "item/started",
+			"params": map[string]any{
+				"threadId": "thr_seq_1",
+				"turnId":   "rt_seq_1",
+				"item": map[string]any{
+					"id":     "fc_late_1",
+					"type":   "fileChange",
+					"status": "inProgress",
+					"changes": []map[string]any{
+						{"path": "late.go", "kind": map[string]any{"type": "update"}, "diff": "+late\n"},
+					},
+				},
+			},
+		})
+		if rpc.handleLine(turnStartedLine) || rpc.handleLine(apprReqLine) || rpc.handleLine(itemStartedLine) {
+			t.Fatal("unexpected fatal handleLine")
+		}
+
+		// Flush buffered pre-ack notifications -> stores fc_late_1 with recvSeq=3,
+		// wakes appr_early_1 (reqSeq=2) -> 3 < 2 is FALSE -> MUST decline fail-closed!
+		if _, _, err := h.bindAndFlushStart(st, rpcCallResult{
+			result: json.RawMessage(`{"turn":{"id":"rt_seq_1"}}`),
+		}); err != nil {
+			t.Fatalf("bindAndFlushStart: %v", err)
+		}
+		rpc.reqWG.Wait()
+
+		if reqCount != 0 {
+			t.Fatalf("expected 0 operator prompts when approval arrived before item/started, got %d", reqCount)
+		}
+		select {
+		case frame := <-rpc.outCh:
+			var reply struct {
+				Result struct {
+					Decision string `json:"decision"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(frame, &reply); err != nil {
+				t.Fatalf("invalid reply frame %s: %v", string(frame), err)
+			}
+			if reply.Result.Decision != "decline" {
+				t.Fatalf("reply decision = %q, want decline", reply.Result.Decision)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for auto-decline reply")
+		}
+	})
+
+	// 3. Opaque turnId and itemId MUST be compared verbatim (never strings.TrimSpace):
+	//    "turn-1" vs " turn-1 " and "item-1" vs " item-1 " MUST NOT match!
+	t.Run("opaque_turn_id_and_item_id_compared_verbatim", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var reqCount int
+		h := &codexSessionHandle{
+			sessionID:           "sess_verbatim",
+			threadID:            "thr_v_1",
+			activeTurnID:        "turn-1",
+			activePublicTurnID:  "pub-1",
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					reqCount++
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+
+		// Register valid item/started for exact ("turn-1", "item-1").
+		itemNotif, _ := json.Marshal(map[string]any{
+			"threadId": "thr_v_1",
+			"turnId":   "turn-1",
+			"item": map[string]any{
+				"id":     "item-1",
+				"type":   "fileChange",
+				"status": "inProgress",
+				"changes": []map[string]any{
+					{"path": "a.go", "kind": map[string]any{"type": "update"}, "diff": "+a\n"},
+				},
+			},
+		})
+		h.handleNotification("item/started", itemNotif)
+
+		// Whitespace-padded turnId MUST NOT match "turn-1".
+		paddedTurnParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_v_1",
+			"turnId":   " turn-1 ",
+			"itemId":   "item-1",
+		})
+		res, _ := h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", paddedTurnParams)
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "decline" {
+			t.Fatalf("padded turnId reply = %#v, want decline", res)
+		}
+
+		// Whitespace-padded itemId MUST NOT match "item-1".
+		paddedItemParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_v_1",
+			"turnId":   "turn-1",
+			"itemId":   " item-1 ",
+		})
+		res, _ = h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", paddedItemParams)
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "decline" {
+			t.Fatalf("padded itemId reply = %#v, want decline", res)
+		}
+
+		// CancelTurn with padded turnId MUST NOT match "turn-1".
+		if err := h.CancelTurn(context.Background(), " turn-1 "); !errors.Is(err, errNoActiveTurn) {
+			t.Fatalf("CancelTurn(\" turn-1 \") = %v, want errNoActiveTurn", err)
+		}
+		if reqCount != 0 {
+			t.Fatalf("mismatched whitespace-padded IDs triggered %d prompts, want 0", reqCount)
+		}
+
+		// Exact ("turn-1", "item-1") succeeds.
+		exactParams, _ := json.Marshal(map[string]any{
+			"threadId": "thr_v_1",
+			"turnId":   "turn-1",
+			"itemId":   "item-1",
+		})
+		res, _ = h.handleServerRequest(context.Background(), "item/fileChange/requestApproval", exactParams)
+		if resMap, ok := res.(map[string]any); !ok || resMap["decision"] != "accept" || reqCount != 1 {
+			t.Fatalf("exact IDs reply = %#v reqCount=%d, want accept/1", res, reqCount)
+		}
+	})
+
+	// 4. When Codex approval #1's reply enqueue fails, retiring/closed flags and
+	//    rpc.failTransport MUST run BEFORE releasing outboundSem so a second
+	//    waiting approval can NEVER enqueue "accept".
+	t.Run("second_approval_fenced_before_outboundSem_released_on_reply_failure", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 4),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    sessionCtx,
+			redactor:     newSecretRedactor(),
+			allowOmitted: true,
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 4),
+		}
+		h := &codexSessionHandle{
+			rpc:                 rpc,
+			sessionID:           "sess_codex_fence_r14",
+			threadID:            "thr_cf_1",
+			activeTurnID:        "rt_cf_1",
+			activePublicTurnID:  "pub_cf_1",
+			redactor:            newSecretRedactor(),
+			sessionCtx:          sessionCtx,
+			sessionCancel:       sessionCancel,
+			turnTerminalEmitted: make(map[string]bool),
+			canceledTurns:       make(map[string]bool),
+			approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+			interrupts:          make(map[string]*codexInterruptState),
+			outboundSem:         make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+
+		params, _ := json.Marshal(map[string]any{
+			"threadId": "thr_cf_1",
+			"turnId":   "rt_cf_1",
+			"itemId":   "c_cf_1",
+			"command":  "ls",
+		})
+		inRespond1 := make(chan struct{})
+		releaseRespond1 := make(chan struct{})
+		ctx1 := context.WithValue(sessionCtx, rpcResponderKey{}, rpcRespondFunc(func(_ context.Context, _ any, _ *rpcError) error {
+			close(inRespond1)
+			<-releaseRespond1
+			return context.DeadlineExceeded
+		}))
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			_, _ = h.handleServerRequest(ctx1, "item/commandExecution/requestApproval", params)
+		}()
+		<-inRespond1
+
+		var appr2Outcome map[string]any
+		ctx2 := context.WithValue(sessionCtx, rpcResponderKey{}, rpcRespondFunc(func(respCtx context.Context, result any, _ *rpcError) error {
+			if m, ok := result.(map[string]any); ok {
+				appr2Outcome = m
+			}
+			return rpc.replyResultCtx(respCtx, json.RawMessage(`"appr_2"`), result)
+		}))
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			_, _ = h.handleServerRequest(ctx2, "item/commandExecution/requestApproval", params)
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		close(releaseRespond1)
+		<-done1
+		<-done2
+
+		if len(rpc.outCh) != 0 {
+			frame := <-rpc.outCh
+			t.Fatalf("second waiting Codex approval erroneously enqueued frame after reply #1 failure: %s", string(frame))
+		}
+		if appr2Outcome != nil && appr2Outcome["decision"] == "accept" {
+			t.Fatalf("second waiting Codex approval produced 'accept' after reply #1 failure: %#v", appr2Outcome)
+		}
+	})
+
+	// 5. Codex reply-enqueue failure MUST notify SessionManager via unconditional
+	//    OnTransportClosed so the dead session is closed and quota slot freed
+	//    even if a successor turn replaced the failed reply's original turn.
+	t.Run("reply_enqueue_failure_closes_session_even_after_successor_turn", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:        make(chan []byte, 1),
+			closingCh:    make(chan struct{}),
+			writerDone:   make(chan struct{}),
+			done:         make(chan struct{}),
+			clientCtx:    sessionCtx,
+			redactor:     newSecretRedactor(),
+			allowOmitted: true,
+			pending:      make(map[string]chan rpcCallResult),
+			reqSem:       make(chan struct{}, 4),
+		}
+		rpc.outCh <- []byte("{}\n")
+
+		var handleRef *codexSessionHandle
+		var cbRef SessionCallbacks
+		rt := &codexReplyFailureTestRuntime{
+			id: "codex",
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*codexReplyFailureHandleWrap, error) {
+				cbRef = cb
+				handleRef = &codexSessionHandle{
+					rpc:                 rpc,
+					redactor:            newSecretRedactor(),
+					callbacks:           cb,
+					sessionID:           req.SessionID,
+					threadID:            "thr_succ_1",
+					sessionCtx:          sessionCtx,
+					sessionCancel:       sessionCancel,
+					turnTerminalEmitted: make(map[string]bool),
+					canceledTurns:       make(map[string]bool),
+					approvalCancels:     make(map[string]map[uint64]context.CancelFunc),
+					interrupts:          make(map[string]*codexInterruptState),
+					outboundSem:         make(chan struct{}, 1),
+				}
+				return &codexReplyFailureHandleWrap{h: handleRef}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_codex_succ",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		turn1, err := mgr.StartTurn(context.Background(), "auth_codex_succ", sess.SessionID, TurnStartRequest{Prompt: "turn 1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cbRef.Emit(BridgeEvent{
+			SessionID: sess.SessionID,
+			TurnID:    turn1,
+			Type:      EventTurnCompleted,
+			Payload: mustMarshalPayload(struct {
+				TurnID string `json:"turnId"`
+			}{TurnID: turn1}),
+		})
+		turn2, err := mgr.StartTurn(context.Background(), "auth_codex_succ", sess.SessionID, TurnStartRequest{Prompt: "turn 2"})
+		if err != nil {
+			t.Fatalf("StartTurn(turn 2): %v", err)
+		}
+		if turn2 == turn1 {
+			t.Fatal("expected distinct successor turn ID")
+		}
+
+		shouldEmit, finalEmit, cancels, rpcToClose, fireGone := handleRef.beginReplyEnqueueFailureRetirement("rt_old_1", turn1)
+		handleRef.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmit, cancels, rpcToClose, fireGone)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			s2, createErr := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_codex_succ",
+				AdapterID:     "codex",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if createErr == nil {
+				_ = mgr.DeleteSession(context.Background(), "auth_codex_succ", s2.SessionID)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("SessionManager did not reclaim quota slot after Codex reply-enqueue failure (successor turn active): %v", createErr)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+}
+
+type codexReplyFailureTestRuntime struct {
+	id      string
+	onStart func(req SessionStartRequest, cb SessionCallbacks) (*codexReplyFailureHandleWrap, error)
+}
+
+func (r *codexReplyFailureTestRuntime) ID() string                { return r.id }
+func (r *codexReplyFailureTestRuntime) DisplayName() string       { return "Codex Reply Failure Stub" }
+func (r *codexReplyFailureTestRuntime) Available() (bool, string) { return true, "" }
+func (r *codexReplyFailureTestRuntime) StartSession(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
+	return r.onStart(req, cb)
+}
+
+type codexReplyFailureHandleWrap struct {
+	h *codexSessionHandle
+}
+
+func (w *codexReplyFailureHandleWrap) StartTurn(_ context.Context, req TurnStartRequest) (string, error) {
+	return req.TurnID, nil
+}
+func (w *codexReplyFailureHandleWrap) CancelTurn(_ context.Context, _ string) error { return nil }
+func (w *codexReplyFailureHandleWrap) Close(ctx context.Context) error              { return w.h.Close(ctx) }
+func (w *codexReplyFailureHandleWrap) OnTransportClosed(fn func())                  { w.h.OnTransportClosed(fn) }
+func (w *codexReplyFailureHandleWrap) OnTurnTransportRetire(fn func(string, string)) {
+	w.h.OnTurnTransportRetire(fn)
 }
 
 // TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
@@ -3492,6 +3988,26 @@ func runCodexHelperMain() int {
 			respCwd := p.Cwd
 			if os.Getenv("CODEX_BAD_CWD") == "1" {
 				respCwd = os.TempDir()
+			}
+			if rawMode := os.Getenv("CODEX_BAD_THREAD_RAW"); rawMode != "" {
+				cwdJSON, _ := json.Marshal(respCwd)
+				var rawLine string
+				switch rawMode {
+				case "ephemeral_case":
+					rawLine = fmt.Sprintf(`{"id":%s,"result":{"thread":{"id":%q,"Ephemeral":true},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"cwd":%s}}`, string(msg.ID), threadID, string(cwdJSON))
+				case "ephemeral_dup":
+					rawLine = fmt.Sprintf(`{"id":%s,"result":{"thread":{"id":%q,"ephemeral":false,"ephemeral":true},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"cwd":%s}}`, string(msg.ID), threadID, string(cwdJSON))
+				case "net_case":
+					rawLine = fmt.Sprintf(`{"id":%s,"result":{"thread":{"id":%q,"ephemeral":true},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","NetworkAccess":false},"cwd":%s}}`, string(msg.ID), threadID, string(cwdJSON))
+				case "net_dup":
+					rawLine = fmt.Sprintf(`{"id":%s,"result":{"thread":{"id":%q,"ephemeral":true},"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":true,"networkAccess":false},"cwd":%s}}`, string(msg.ID), threadID, string(cwdJSON))
+				}
+				if rawLine != "" {
+					writeMu.Lock()
+					_, _ = os.Stdout.WriteString(rawLine + "\n")
+					writeMu.Unlock()
+					continue
+				}
 			}
 			// Omitted "jsonrpc" again, populated with full ThreadStartResponse schema fields.
 			sendRaw(map[string]any{

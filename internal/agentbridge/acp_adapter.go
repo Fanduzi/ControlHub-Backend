@@ -441,6 +441,15 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	h.startingTurnID = turnID
 	h.mu.Unlock()
 
+	startedCh := make(chan struct{})
+	startedClosed := false
+	closeStarted := func() {
+		if !startedClosed {
+			startedClosed = true
+			close(startedCh)
+		}
+	}
+	var thisGen uint64
 	turnCommitted := false
 	defer func() {
 		if !turnCommitted {
@@ -449,7 +458,14 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				h.turnStarting = false
 				h.startingTurnID = ""
 			}
+			if thisGen != 0 && h.turnGen == thisGen && h.activeTurnID == turnID {
+				h.activeTurnID = ""
+				h.turnStartedCh = nil
+				h.turnCanceled = false
+				h.toolNames = make(map[string]string)
+			}
 			h.mu.Unlock()
+			closeStarted()
 		}
 	}()
 
@@ -478,6 +494,27 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		return "", fmt.Errorf("%w: %w", errTurnStartRejected, callCtx.Err())
 	}
 
+	// Publish activeTurnID, turnGen, and unclosed turnStartedCh under h.mu
+	// BEFORE calling rpc.startCall("session/prompt") so an immediate child
+	// session/update or session/request_permission is never dropped, while still
+	// releasing h.mu BEFORE enqueuing onto rpc.outCh so concurrent CancelTurn
+	// calls never block on h.mu.
+	h.mu.Lock()
+	if h.closed || h.retiring || h.exiting {
+		h.turnStarting = false
+		h.startingTurnID = ""
+		h.mu.Unlock()
+		h.releaseOutbound()
+		return "", ErrSessionClosed
+	}
+	h.turnGen++
+	thisGen = h.turnGen
+	h.activeTurnID = turnID
+	h.turnStartedCh = startedCh
+	h.turnCanceled = false
+	h.toolNames = make(map[string]string)
+	h.mu.Unlock()
+
 	// Commit h.turnCount strictly AFTER enqueue succeeds so a pre-dispatch cancel
 	// preserves first-turn developer instructions and initial context.
 	_, resCh, err := h.rpc.startCall(callCtx, "session/prompt", map[string]any{
@@ -490,6 +527,21 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		},
 	})
 	if err != nil {
+		// Roll back activeTurnID / turnStartedCh under h.mu BEFORE releasing
+		// outboundSem so a waiting CancelTurn sees clean rolled-back state.
+		h.mu.Lock()
+		if h.startingTurnID == turnID {
+			h.turnStarting = false
+			h.startingTurnID = ""
+		}
+		if h.turnGen == thisGen && h.activeTurnID == turnID {
+			h.activeTurnID = ""
+			h.turnStartedCh = nil
+			h.turnCanceled = false
+			h.toolNames = make(map[string]string)
+		}
+		h.mu.Unlock()
+		closeStarted()
 		h.releaseOutbound()
 		if h.sessionCtx.Err() != nil {
 			return "", ErrSessionClosed
@@ -500,21 +552,22 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		return "", errors.New("acp session/prompt failed")
 	}
 
-	startedCh := make(chan struct{})
 	h.mu.Lock()
 	h.turnStarting = false
 	h.startingTurnID = ""
 	if h.closed || h.retiring || h.exiting {
+		if h.turnGen == thisGen && h.activeTurnID == turnID {
+			h.activeTurnID = ""
+			h.turnStartedCh = nil
+			h.turnCanceled = false
+			h.toolNames = make(map[string]string)
+		}
 		h.mu.Unlock()
+		closeStarted()
 		h.releaseOutbound()
 		return "", ErrSessionClosed
 	}
 	h.turnCount++
-	h.turnGen++
-	h.activeTurnID = turnID
-	h.turnStartedCh = startedCh
-	h.turnCanceled = false
-	h.toolNames = make(map[string]string)
 	h.turnWG.Add(1)
 	turnCommitted = true
 	h.mu.Unlock()
@@ -530,7 +583,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	})
 	// Unblock inbound session/update and session/request_permission handlers
 	// strictly AFTER turn.started has been published.
-	close(startedCh)
+	closeStarted()
 
 	go func() {
 		defer h.turnWG.Done()
@@ -1107,6 +1160,7 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	}
 	expectedSession := h.acpSessionID
 	turnID := h.activeTurnID
+	turnGen := h.turnGen
 	startedCh := h.turnStartedCh
 	h.mu.Unlock()
 	if expectedSession == "" || notifSessionID != expectedSession {
@@ -1119,6 +1173,12 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 		select {
 		case <-startedCh:
 		case <-h.sessionCtx.Done():
+			return
+		}
+		h.mu.Lock()
+		stillActive := !h.closed && !h.retiring && h.activeTurnID == turnID && h.turnGen == turnGen
+		h.mu.Unlock()
+		if !stillActive {
 			return
 		}
 	}
@@ -1464,7 +1524,8 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		if respond := rpcResponder(ctx); respond != nil {
 			_ = respond(replyCtx, outcome, nil)
 		}
-		h.retireOnReplyEnqueueFailure(snap.turnID, "acp_approval_reply_failed")
+		cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
+		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
 		return outcome, nil
 	}
 	h.mu.Lock()
@@ -1480,18 +1541,24 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	if respond := rpcResponder(ctx); respond != nil {
 		respErr = respond(replyCtx, outcome, nil)
 	}
-	h.releaseOutbound()
 	if respErr != nil {
-		h.retireOnReplyEnqueueFailure(snap.turnID, "acp_approval_reply_failed")
+		// Fence retirement (h.retiring/h.closed) and fail the transport
+		// synchronously BEFORE releasing h.outboundSem so a second waiting
+		// permission handler can never acquire outboundSem and enqueue "selected".
+		cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(snap.turnID)
+		h.releaseOutbound()
+		h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
+		return outcome, nil
 	}
+	h.releaseOutbound()
 	return outcome, nil
 }
 
-// retireOnReplyEnqueueFailure fails the ACP transport closed when a permission
-// reply cannot be enqueued within approvalReplyEnqueueTimeout (or encounters a
-// transport error), ensuring a stalled child can never resume later waiting
-// indefinitely on a dropped permission reply.
-func (h *acpSessionHandle) retireOnReplyEnqueueFailure(turnID, reason string) {
+// beginReplyEnqueueFailureRetirement synchronously marks the ACP handle
+// retiring/closed, claims the unconditional session-wide OnTransportClosed
+// callback (never turn-scoped retirement, because the entire child transport is
+// being destroyed), and fails the transport closed.
+func (h *acpSessionHandle) beginReplyEnqueueFailureRetirement(turnID string) ([]context.CancelFunc, *stdioRPCClient, func()) {
 	h.mu.Lock()
 	wasClosed := h.closed
 	h.retiring = true
@@ -1507,46 +1574,39 @@ func (h *acpSessionHandle) retireOnReplyEnqueueFailure(turnID, reason string) {
 		delete(h.approvalCancels, k)
 		cancels = append(cancels, fn)
 	}
-	var fireTurn func(string, string)
 	var fireGone func()
-	if !wasClosed && !h.userClosed && !h.transportGoneFired {
-		if h.onTurnRetire != nil {
-			h.transportGoneFired = true
-			fireTurn = h.onTurnRetire
-		} else if h.onTransportGone != nil {
-			h.transportGoneFired = true
-			fireGone = h.onTransportGone
-		} else {
-			h.pendingTurnRetireID = turnID
-			h.pendingTurnRetireWhy = reason
-		}
+	if !wasClosed && !h.userClosed && !h.transportGoneFired && h.onTransportGone != nil {
+		h.transportGoneFired = true
+		fireGone = h.onTransportGone
 	}
 	rpcToClose := h.rpc
 	h.mu.Unlock()
 
+	if rpcToClose != nil {
+		rpcToClose.failTransport(errTransportClosed)
+	}
+	return cancels, rpcToClose, fireGone
+}
+
+// finishReplyEnqueueFailureRetirement cancels pending approvals and closes the
+// failed transport + fires unconditional OnTransportClosed asynchronously so
+// the server-request goroutine can return and unblock stdioRPCClient.reqWG.
+func (h *acpSessionHandle) finishReplyEnqueueFailureRetirement(cancels []context.CancelFunc, rpcToClose *stdioRPCClient, fireGone func()) {
 	for _, fn := range cancels {
 		fn()
 	}
 	if rpcToClose != nil {
-		// Fail transport synchronously so no subsequent sends succeed, then close
-		// asynchronously so this server-request goroutine returns and unblocks
-		// stdioRPCClient.reqWG.Wait().
-		rpcToClose.failTransport(errTransportClosed)
 		go func() {
 			closeCtx, cancelClose := context.WithTimeout(context.Background(), defaultShutdownGrace)
 			defer cancelClose()
 			_ = rpcToClose.Close(closeCtx)
-			if fireTurn != nil {
-				fireTurn(turnID, reason)
-			} else if fireGone != nil {
+			if fireGone != nil {
 				fireGone()
 			}
 		}()
 		return
 	}
-	if fireTurn != nil {
-		go fireTurn(turnID, reason)
-	} else if fireGone != nil {
+	if fireGone != nil {
 		go fireGone()
 	}
 }

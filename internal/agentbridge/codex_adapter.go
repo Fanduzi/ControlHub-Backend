@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -197,16 +198,16 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	}
 
 	rpc, err := startStdioRPCClient(stdioRPCConfig{
-		Command:        resolvedBin,
-		Args:           args,
-		Dir:            immutableWorkspace,
-		Env:            env,
-		Redactor:       redactor,
-		ShutdownGrace:  a.shutdownGrace,
-		AllowOmitted:   true, // Codex app-server frames may omit the "jsonrpc" key
-		OnNotification: handle.handleNotification,
-		OnRequest:      handle.handleServerRequest,
-		OnExit:         handle.handleProcessExit,
+		Command:           resolvedBin,
+		Args:              args,
+		Dir:               immutableWorkspace,
+		Env:               env,
+		Redactor:          redactor,
+		ShutdownGrace:     a.shutdownGrace,
+		AllowOmitted:      true, // Codex app-server frames may omit the "jsonrpc" key
+		OnNotificationSeq: handle.handleNotificationWithSeq,
+		OnRequest:         handle.handleServerRequest,
+		OnExit:            handle.handleProcessExit,
 	})
 	if err != nil {
 		sessionCancel()
@@ -259,14 +260,14 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		"ephemeral":             true,
 		"developerInstructions": devInstructions,
 	}
-	var threadResp codexThreadStartResponse
-	if err := rpc.Call(initCtx, "thread/start", threadParams, &threadResp); err != nil {
+	var threadRaw json.RawMessage
+	if err := rpc.Call(initCtx, "thread/start", threadParams, &threadRaw); err != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
 		return nil, errors.New("codex thread/start failed")
 	}
 
-	threadID, verifyErr := verifyCodexThreadStart(threadResp, immutableWorkspace)
+	threadID, verifyErr := verifyCodexThreadStartRaw(threadRaw, immutableWorkspace)
 	if verifyErr != nil {
 		sessionCancel()
 		_ = rpc.Close(context.Background())
@@ -301,43 +302,99 @@ func verifyCodexInitialize(resp codexInitializeResponse) error {
 	return nil
 }
 
-// codexThreadStartResponse mirrors the app-server ThreadStartResponse fields the
-// bridge verifies before admitting a session.
-type codexThreadStartResponse struct {
-	Thread struct {
-		ID        string `json:"id"`
-		Ephemeral *bool  `json:"ephemeral"`
-	} `json:"thread"`
-	ApprovalsReviewer string `json:"approvalsReviewer"`
-	ApprovalPolicy    string `json:"approvalPolicy"`
-	Sandbox           struct {
-		Type          string `json:"type"`
-		NetworkAccess *bool  `json:"networkAccess"`
-	} `json:"sandbox"`
-	Cwd string `json:"cwd"`
+func decodeStrictJSONBool(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("true")) {
+		return true, nil
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		return false, nil
+	}
+	return false, errors.New("expected JSON boolean")
 }
 
-func verifyCodexThreadStart(resp codexThreadStartResponse, canonicalWorkspace string) (string, error) {
-	threadID := strings.TrimSpace(resp.Thread.ID)
-	if threadID == "" {
+// verifyCodexThreadStartRaw strictly decodes the Codex thread/start response
+// using exact-case duplicate-free field decoding so case-folded keys (e.g.
+// "Ephemeral", "NetworkAccess") or conflicting duplicate keys fail closed.
+func verifyCodexThreadStartRaw(raw json.RawMessage, canonicalWorkspace string) (string, error) {
+	topFields, err := decodeStrictJSONObjectFields(raw, []string{"thread", "approvalsReviewer", "approvalPolicy", "sandbox", "cwd"})
+	if err != nil {
+		return "", errors.New("codex thread/start returned invalid response object")
+	}
+	threadRaw, hasThread := topFields["thread"]
+	if !hasThread {
+		return "", errors.New("codex thread/start missing thread object")
+	}
+	threadFields, err := decodeStrictJSONObjectFields(threadRaw, []string{"id", "ephemeral"})
+	if err != nil {
+		return "", errors.New("codex thread/start returned invalid thread object")
+	}
+	idRaw, hasID := threadFields["id"]
+	if !hasID {
 		return "", errors.New("codex thread/start returned empty thread.id")
 	}
-	if resp.Thread.Ephemeral == nil || !*resp.Thread.Ephemeral {
+	threadID, err := decodeStrictJSONString(idRaw)
+	if err != nil || threadID == "" {
+		return "", errors.New("codex thread/start returned empty thread.id")
+	}
+	ephemeralRaw, hasEphemeral := threadFields["ephemeral"]
+	if !hasEphemeral {
 		return "", errors.New("codex thread/start did not confirm thread.ephemeral=true")
 	}
-	if resp.ApprovalsReviewer != "user" {
+	ephemeral, err := decodeStrictJSONBool(ephemeralRaw)
+	if err != nil || !ephemeral {
+		return "", errors.New("codex thread/start did not confirm thread.ephemeral=true")
+	}
+
+	reviewerRaw, hasReviewer := topFields["approvalsReviewer"]
+	if !hasReviewer {
 		return "", errors.New("codex thread/start returned unexpected approvalsReviewer (expected user)")
 	}
-	if resp.ApprovalPolicy != "on-request" && resp.ApprovalPolicy != "untrusted" {
+	reviewer, err := decodeStrictJSONString(reviewerRaw)
+	if err != nil || reviewer != "user" {
+		return "", errors.New("codex thread/start returned unexpected approvalsReviewer (expected user)")
+	}
+
+	policyRaw, hasPolicy := topFields["approvalPolicy"]
+	if !hasPolicy {
 		return "", errors.New("codex thread/start returned unexpected approvalPolicy (expected on-request or untrusted)")
 	}
-	if resp.Sandbox.Type != "readOnly" {
+	policy, err := decodeStrictJSONString(policyRaw)
+	if err != nil || (policy != "on-request" && policy != "untrusted") {
+		return "", errors.New("codex thread/start returned unexpected approvalPolicy (expected on-request or untrusted)")
+	}
+
+	sandboxRaw, hasSandbox := topFields["sandbox"]
+	if !hasSandbox {
+		return "", errors.New("codex thread/start missing sandbox object")
+	}
+	sandboxFields, err := decodeStrictJSONObjectFields(sandboxRaw, []string{"type", "networkAccess"})
+	if err != nil {
+		return "", errors.New("codex thread/start returned invalid sandbox object")
+	}
+	sandboxTypeRaw, hasSandboxType := sandboxFields["type"]
+	if !hasSandboxType {
 		return "", errors.New("codex thread/start returned unexpected sandbox.type (expected readOnly)")
 	}
-	if resp.Sandbox.NetworkAccess == nil || *resp.Sandbox.NetworkAccess {
+	sandboxType, err := decodeStrictJSONString(sandboxTypeRaw)
+	if err != nil || sandboxType != "readOnly" {
+		return "", errors.New("codex thread/start returned unexpected sandbox.type (expected readOnly)")
+	}
+	netAccessRaw, hasNetAccess := sandboxFields["networkAccess"]
+	if !hasNetAccess {
 		return "", errors.New("codex thread/start did not confirm sandbox.networkAccess=false")
 	}
-	if !matchesCanonicalWorkspace(resp.Cwd, canonicalWorkspace) {
+	netAccess, err := decodeStrictJSONBool(netAccessRaw)
+	if err != nil || netAccess {
+		return "", errors.New("codex thread/start did not confirm sandbox.networkAccess=false")
+	}
+
+	cwdRaw, hasCwd := topFields["cwd"]
+	if !hasCwd {
+		return "", errors.New("codex thread/start returned a cwd outside the authorized workspace")
+	}
+	cwd, err := decodeStrictJSONString(cwdRaw)
+	if err != nil || !matchesCanonicalWorkspace(cwd, canonicalWorkspace) {
 		return "", errors.New("codex thread/start returned a cwd outside the authorized workspace")
 	}
 	return threadID, nil
@@ -415,6 +472,7 @@ type codexBufferedNotif struct {
 	method              string
 	params              json.RawMessage
 	turnID              string
+	recvSeq             uint64
 	unreadableCompleted bool
 }
 
@@ -463,13 +521,15 @@ type codexInterruptState struct {
 }
 
 const (
-	maxCodexFileChangeEntries     = 64
-	maxCodexFileChangeDetailBytes = 4096
+	maxCodexFileChangeEntries      = 64
+	maxCodexFileChangeSummaryBytes = 3072
+	maxCodexFileChangeMetaBytes    = 512
 )
 
 type codexFileChangeSummary struct {
-	Title  string
-	Detail string
+	Title   string
+	Detail  string
+	RecvSeq uint64
 }
 
 type codexSessionHandle struct {
@@ -492,6 +552,7 @@ type codexSessionHandle struct {
 	// Lock hierarchy: outboundSem is ALWAYS acquired before mu (never mu -> outboundSem).
 	outboundSemOnce sync.Once
 	outboundSem     chan struct{}
+	synthRecvSeq    atomic.Uint64
 
 	mu                      sync.Mutex
 	closed                  bool
@@ -644,11 +705,10 @@ func decodeCodexTurnStart(res rpcCallResult) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: codex turn/start returned invalid turn.id", errTurnStartAmbiguous)
 	}
-	tid := strings.TrimSpace(tidRaw)
-	if tid == "" {
+	if tidRaw == "" {
 		return "", fmt.Errorf("%w: codex turn/start returned empty turn.id", errTurnStartAmbiguous)
 	}
-	return tid, nil
+	return tidRaw, nil
 }
 
 type codexTerminalKind int
@@ -927,7 +987,7 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 			}
 			h.mu.Unlock()
 
-			h.dispatchNotification(item.method, item.params, item.turnID, emitTurnID)
+			h.dispatchNotification(item.method, item.params, item.turnID, emitTurnID, item.recvSeq)
 		}
 	}
 
@@ -1452,8 +1512,8 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 		ctx = context.Background()
 	}
 	// Never accept an empty wildcard turnID: callers must identify the exact
-	// active runtime or public turn ID to cancel.
-	reqTurnID := strings.TrimSpace(turnID)
+	// active runtime or public turn ID to cancel (opaque IDs compared verbatim).
+	reqTurnID := turnID
 	if reqTurnID == "" {
 		return errNoActiveTurn
 	}
@@ -1736,8 +1796,8 @@ func (h *codexSessionHandle) deleteFileChangeSummary(turnID, itemID string) {
 	}
 }
 
-func (h *codexSessionHandle) lookupFileChangeSummary(turnID, itemID string) (codexFileChangeSummary, bool) {
-	if turnID == "" || itemID == "" {
+func (h *codexSessionHandle) lookupFileChangeSummary(turnID, itemID string, reqSeq uint64) (codexFileChangeSummary, bool) {
+	if turnID == "" || itemID == "" || reqSeq == 0 {
 		return codexFileChangeSummary{}, false
 	}
 	h.mu.Lock()
@@ -1747,7 +1807,10 @@ func (h *codexSessionHandle) lookupFileChangeSummary(turnID, itemID string) (cod
 		return codexFileChangeSummary{}, false
 	}
 	summary, ok := turnMap[itemID]
-	return summary, ok
+	if !ok || summary.RecvSeq == 0 || summary.RecvSeq >= reqSeq || strings.TrimSpace(summary.Detail) == "" {
+		return codexFileChangeSummary{}, false
+	}
+	return summary, true
 }
 
 func (h *codexSessionHandle) markTurnTerminal(turnID string) bool {
@@ -1869,7 +1932,7 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 			return "", "", false
 		}
 		tidThread, tErr := decodeStrictJSONString(rawThread)
-		if tErr != nil || strings.TrimSpace(tidThread) == "" {
+		if tErr != nil || tidThread == "" {
 			return "", "", false
 		}
 		threadID = tidThread
@@ -1886,10 +1949,10 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 			return threadID, "", false
 		}
 		tid, err := decodeStrictJSONString(idRaw)
-		if err != nil {
+		if err != nil || tid == "" {
 			return threadID, "", false
 		}
-		return threadID, strings.TrimSpace(tid), true
+		return threadID, tid, true
 	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 		"item/started", "item/mcpToolCall/progress", "item/completed", "error":
 		fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turnId"})
@@ -1901,7 +1964,7 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 			return "", "", false
 		}
 		tidThread, tErr := decodeStrictJSONString(rawThread)
-		if tErr != nil || strings.TrimSpace(tidThread) == "" {
+		if tErr != nil || tidThread == "" {
 			return "", "", false
 		}
 		threadID = tidThread
@@ -1910,16 +1973,20 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 			return threadID, "", false
 		}
 		tidTurn, tErr := decodeStrictJSONString(rawTurn)
-		if tErr != nil || strings.TrimSpace(tidTurn) == "" {
+		if tErr != nil || tidTurn == "" {
 			return threadID, "", false
 		}
-		return threadID, strings.TrimSpace(tidTurn), true
+		return threadID, tidTurn, true
 	default:
 		return "", "", false
 	}
 }
 
 func (h *codexSessionHandle) handleNotification(method string, params json.RawMessage) {
+	h.handleNotificationWithSeq(h.synthRecvSeq.Add(1), method, params)
+}
+
+func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method string, params json.RawMessage) {
 	threadID, turnID, ok := extractCodexNotificationMeta(method, params)
 	if !ok || turnID == "" || threadID == "" {
 		// If a turn/completed notification has missing/null/empty/duplicate/
@@ -1995,9 +2062,10 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 				return
 			}
 			st.preAckNotifs = append(st.preAckNotifs, codexBufferedNotif{
-				method: method,
-				params: append(json.RawMessage(nil), params...),
-				turnID: turnID,
+				method:  method,
+				params:  append(json.RawMessage(nil), params...),
+				turnID:  turnID,
+				recvSeq: recvSeq,
 			})
 			st.preAckCount++
 			st.preAckBytes += len(params)
@@ -2014,9 +2082,10 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 				return
 			}
 			st.postBindQueue = append(st.postBindQueue, codexBufferedNotif{
-				method: method,
-				params: append(json.RawMessage(nil), params...),
-				turnID: turnID,
+				method:  method,
+				params:  append(json.RawMessage(nil), params...),
+				turnID:  turnID,
+				recvSeq: recvSeq,
 			})
 			st.postBindBytes += len(params)
 			h.mu.Unlock()
@@ -2030,10 +2099,10 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 	emitTurnID := h.emitTurnIDLocked()
 	h.mu.Unlock()
 
-	h.dispatchNotification(method, params, turnID, emitTurnID)
+	h.dispatchNotification(method, params, turnID, emitTurnID, recvSeq)
 }
 
-func (h *codexSessionHandle) dispatchNotification(method string, params json.RawMessage, runtimeTurnID, emitTurnID string) {
+func (h *codexSessionHandle) dispatchNotification(method string, params json.RawMessage, runtimeTurnID, emitTurnID string, recvSeq uint64) {
 	switch method {
 	case "turn/started":
 		h.callbacks.Emit(BridgeEvent{
@@ -2097,6 +2166,7 @@ func (h *codexSessionHandle) dispatchNotification(method string, params json.Raw
 		}
 		if p.Item.Type == "fileChange" {
 			if itemID, summary, ok := decodeCodexFileChangeProposal(params, h.redactor); ok {
+				summary.RecvSeq = recvSeq
 				h.storeFileChangeSummary(runtimeTurnID, itemID, summary)
 			} else if p.Item.ID != "" {
 				h.deleteFileChangeSummary(runtimeTurnID, p.Item.ID)
@@ -2295,14 +2365,14 @@ func extractStrictCodexApprovalIDs(params json.RawMessage) (threadID, turnID str
 		return "", "", false
 	}
 	threadID, err = decodeStrictJSONString(rawThread)
-	if err != nil || strings.TrimSpace(threadID) == "" {
+	if err != nil || threadID == "" {
 		return "", "", false
 	}
 	turnID, err = decodeStrictJSONString(rawTurn)
-	if err != nil || strings.TrimSpace(turnID) == "" {
+	if err != nil || turnID == "" {
 		return "", "", false
 	}
-	return threadID, strings.TrimSpace(turnID), true
+	return threadID, turnID, true
 }
 
 func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method string, params json.RawMessage) (any, *rpcError) {
@@ -2376,23 +2446,27 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			return map[string]any{"decision": "decline"}, nil
 		}
 		// Fail closed unless item/started supplied validated, non-empty proposed
-		// file paths/kinds/diffs for this exact (turnID, itemID) — never ask the
-		// human operator to approve blind file writes.
-		summary, hasSummary := h.lookupFileChangeSummary(reqTurnID, reqItemID)
-		if !hasSummary {
+		// file paths/kinds/diffs for this exact (turnID, itemID) strictly BEFORE
+		// this approval request arrived on stdout — never prompt blind file writes.
+		reqSeq, hasSeq := rpcRequestSeq(ctx)
+		if !hasSeq {
+			reqSeq = h.synthRecvSeq.Add(1)
+		}
+		summary, hasSummary := h.lookupFileChangeSummary(reqTurnID, reqItemID, reqSeq)
+		if !hasSummary || strings.TrimSpace(summary.Detail) == "" {
 			return map[string]any{"decision": "decline"}, nil
 		}
-		var detailParts []string
+		// Place the file-change proposal (affected paths/kinds/move_path + diff
+		// preview, bounded within its dedicated 3072-byte budget) FIRST so long
+		// optional reason/grantRoot metadata can never hide or truncate it.
+		detailParts := []string{summary.Detail}
 		if reason := h.redactor.scrubString(strings.TrimSpace(reqReason)); reason != "" {
-			detailParts = append(detailParts, reason)
+			detailParts = append(detailParts, boundUTF8Bytes("Reason: "+reason, maxCodexFileChangeMetaBytes))
 		}
 		if root := h.redactor.scrubString(strings.TrimSpace(reqGrantRoot)); root != "" {
-			detailParts = append(detailParts, "Requested write root: "+root)
+			detailParts = append(detailParts, boundUTF8Bytes("Requested write root: "+root, maxCodexFileChangeMetaBytes))
 		}
-		if summary.Detail != "" {
-			detailParts = append(detailParts, summary.Detail)
-		}
-		detail := boundUTF8Bytes(strings.Join(detailParts, "\n\n"), maxCodexFileChangeDetailBytes)
+		detail := strings.Join(detailParts, "\n\n")
 		apprCtx, cleanup, regOK := h.registerApprovalCancel(ctx, reqTurnID)
 		if !regOK {
 			if h.isTurnCanceled(reqTurnID) {
@@ -2471,7 +2545,8 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 		if respond := rpcResponder(ctx); respond != nil {
 			_ = respond(replyCtx, outcome, nil)
 		}
-		h.retireOnReplyEnqueueFailure(turnID, emitTurnID, "codex_approval_reply_failed")
+		shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone)
 		return outcome
 	}
 	h.mu.Lock()
@@ -2487,18 +2562,24 @@ func (h *codexSessionHandle) sendApprovalDecision(ctx context.Context, turnID, e
 	if respond := rpcResponder(ctx); respond != nil {
 		respErr = respond(replyCtx, outcome, nil)
 	}
-	h.releaseOutbound()
 	if respErr != nil {
-		h.retireOnReplyEnqueueFailure(turnID, emitTurnID, "codex_approval_reply_failed")
+		// Fence retirement (h.retiring/h.closed) and fail transport synchronously
+		// BEFORE releasing h.outboundSem so a second waiting approval handler can
+		// never acquire outboundSem and enqueue "accept".
+		shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone := h.beginReplyEnqueueFailureRetirement(turnID, emitTurnID)
+		h.releaseOutbound()
+		h.finishReplyEnqueueFailureRetirement(shouldEmit, finalEmitTurnID, cancels, rpcToClose, fireGone)
+		return outcome
 	}
+	h.releaseOutbound()
 	return outcome
 }
 
-// retireOnReplyEnqueueFailure marks the Codex session retired and fails the
-// transport closed synchronously when an approval reply cannot be enqueued,
-// then closes the child process and invokes retirement callbacks asynchronously
-// so the server-request goroutine can return and unblock stdioRPCClient.reqWG.
-func (h *codexSessionHandle) retireOnReplyEnqueueFailure(runtimeTurnID, emitTurnID, reason string) {
+// beginReplyEnqueueFailureRetirement synchronously marks the Codex session
+// retiring/closed, claims the unconditional session-wide OnTransportClosed
+// callback (never turn-scoped retirement, because the entire child transport is
+// being destroyed), and fails the transport closed.
+func (h *codexSessionHandle) beginReplyEnqueueFailureRetirement(runtimeTurnID, emitTurnID string) (bool, string, []context.CancelFunc, *stdioRPCClient, func()) {
 	h.mu.Lock()
 	wasClosed := h.closed
 	h.retiring = true
@@ -2515,28 +2596,27 @@ func (h *codexSessionHandle) retireOnReplyEnqueueFailure(runtimeTurnID, emitTurn
 	}
 	h.clearStartLocked(h.activeStart)
 	cancels := h.takeApprovalCancelsLocked()
-	var fireTurn func(string, string)
 	var fireGone func()
-	if !wasClosed && !h.transportGoneFired {
-		if h.onTurnRetire != nil {
-			h.transportGoneFired = true
-			fireTurn = h.onTurnRetire
-		} else if h.onTransportGone != nil {
-			h.transportGoneFired = true
-			fireGone = h.onTransportGone
-		} else {
-			h.pendingTurnRetireID = emitTurnID
-			h.pendingTurnRetireWhy = reason
-		}
+	if !wasClosed && !h.transportGoneFired && h.onTransportGone != nil {
+		h.transportGoneFired = true
+		fireGone = h.onTransportGone
 	}
 	rpcToClose := h.rpc
 	h.mu.Unlock()
 
-	for _, fn := range cancels {
-		fn()
-	}
 	if rpcToClose != nil {
 		rpcToClose.failTransport(errTransportClosed)
+	}
+	return shouldEmit, emitTurnID, cancels, rpcToClose, fireGone
+}
+
+// finishReplyEnqueueFailureRetirement cancels pending approvals, emits
+// turn.failed when applicable, closes the child process, and invokes
+// unconditional OnTransportClosed asynchronously so the server-request
+// goroutine can return and unblock stdioRPCClient.reqWG.
+func (h *codexSessionHandle) finishReplyEnqueueFailureRetirement(shouldEmit bool, emitTurnID string, cancels []context.CancelFunc, rpcToClose *stdioRPCClient, fireGone func()) {
+	for _, fn := range cancels {
+		fn()
 	}
 	go func() {
 		if shouldEmit {
@@ -2560,9 +2640,7 @@ func (h *codexSessionHandle) retireOnReplyEnqueueFailure(runtimeTurnID, emitTurn
 			_ = rpcToClose.Close(closeCtx)
 			cancelClose()
 		}
-		if fireTurn != nil {
-			fireTurn(emitTurnID, reason)
-		} else if fireGone != nil {
+		if fireGone != nil {
 			fireGone()
 		}
 	}()
@@ -2580,7 +2658,7 @@ func decodeStrictCodexFileChangeApprovalParams(params json.RawMessage) (itemID, 
 		return "", "", "", false
 	}
 	itemID, err = decodeStrictJSONString(itemRaw)
-	if err != nil || strings.TrimSpace(itemID) == "" {
+	if err != nil || itemID == "" {
 		return "", "", "", false
 	}
 	if reasonRaw, hasReason := fields["reason"]; hasReason && hasNonNullJSON(reasonRaw) {
@@ -2625,7 +2703,7 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		return "", codexFileChangeSummary{}, false
 	}
 	itemID, err := decodeStrictJSONString(idRaw)
-	if err != nil || strings.TrimSpace(itemID) == "" {
+	if err != nil || itemID == "" {
 		return "", codexFileChangeSummary{}, false
 	}
 	trimmedChanges := bytes.TrimSpace(changesRaw)
@@ -2737,12 +2815,15 @@ func decodeCodexFileChangeProposal(params json.RawMessage, redactor secretRedact
 		if !strings.HasSuffix(e.diff, "\n") {
 			b.WriteByte('\n')
 		}
-		if b.Len() > maxCodexFileChangeDetailBytes {
+		if b.Len() > maxCodexFileChangeSummaryBytes {
 			break
 		}
 	}
 
-	detail := boundUTF8Bytes(strings.TrimRight(b.String(), "\n"), maxCodexFileChangeDetailBytes)
+	detail := boundUTF8Bytes(strings.TrimRight(b.String(), "\n"), maxCodexFileChangeSummaryBytes)
+	if strings.TrimSpace(detail) == "" {
+		return "", codexFileChangeSummary{}, false
+	}
 	return itemID, codexFileChangeSummary{
 		Title:  title,
 		Detail: detail,

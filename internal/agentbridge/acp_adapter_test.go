@@ -2727,10 +2727,7 @@ func TestACPRound13Hardening(t *testing.T) {
 		sessionCtx, sessionCancel := context.WithCancel(context.Background())
 		defer sessionCancel()
 
-		retiredCh := make(chan struct {
-			turnID string
-			reason string
-		}, 1)
+		retiredCh := make(chan struct{}, 1)
 		h := &acpSessionHandle{
 			redactor:        newSecretRedactor(),
 			sessionID:       "sess_acp_reply_fail",
@@ -2747,11 +2744,8 @@ func TestACPRound13Hardening(t *testing.T) {
 				},
 			},
 		}
-		h.OnTurnTransportRetire(func(publicTurnID, reason string) {
-			retiredCh <- struct {
-				turnID string
-				reason string
-			}{turnID: publicTurnID, reason: reason}
+		h.OnTransportClosed(func() {
+			retiredCh <- struct{}{}
 		})
 		rpc := &stdioRPCClient{
 			outCh:            make(chan []byte, 1),
@@ -2804,12 +2798,9 @@ func TestACPRound13Hardening(t *testing.T) {
 		}
 
 		select {
-		case got := <-retiredCh:
-			if got.turnID != "turn_reply_fail_1" || got.reason != "acp_approval_reply_failed" {
-				t.Fatalf("unexpected retire callback payload: %+v", got)
-			}
+		case <-retiredCh:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for OnTurnTransportRetire after ACP approval reply timeout")
+			t.Fatal("timed out waiting for unconditional OnTransportClosed after ACP approval reply timeout")
 		}
 
 		h.mu.Lock()
@@ -2994,4 +2985,433 @@ func TestACPRound13Hardening(t *testing.T) {
 			t.Fatal("timed out waiting for canceled CancelTurn #1 to return")
 		}
 	})
+}
+
+func TestACPRound14Hardening(t *testing.T) {
+	// 1. When approval #1's reply enqueue fails, retiring/closed flags and
+	//    rpc.failTransport MUST take effect BEFORE h.releaseOutbound() so a
+	//    second waiting approval can NEVER acquire outboundSem and enqueue "selected".
+	t.Run("second_approval_fenced_before_outboundSem_released_on_reply_failure", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 4),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  sessionCtx,
+			redactor:   newSecretRedactor(),
+			pending:    make(map[string]chan rpcCallResult),
+			reqSem:     make(chan struct{}, 4),
+		}
+		h := &acpSessionHandle{
+			rpc:             rpc,
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_fence_r14",
+			acpSessionID:    "acp_fence_1",
+			activeTurnID:    "turn_fence_1",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+
+		params, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_fence_1",
+			"toolCall":  map[string]any{"toolCallId": "tc_fence", "title": "Run", "kind": "execute"},
+			"options": []map[string]any{
+				{"optionId": "raw_allow_fence", "name": "Allow once", "kind": "allow_once"},
+			},
+		})
+		snap := acpTurnSnapshot{turnID: "turn_fence_1", turnGen: 1, active: true}
+
+		inRespond1 := make(chan struct{})
+		releaseRespond1 := make(chan struct{})
+		ctx1 := context.WithValue(sessionCtx, rpcRequestMetaKey{}, snap)
+		ctx1 = context.WithValue(ctx1, rpcResponderKey{}, rpcRespondFunc(func(_ context.Context, _ any, _ *rpcError) error {
+			close(inRespond1)
+			<-releaseRespond1
+			return context.DeadlineExceeded
+		}))
+
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			_, _ = h.handleServerRequest(ctx1, "session/request_permission", params)
+		}()
+		<-inRespond1
+
+		// Launch approval #2 while approval #1 holds outboundSem in failing respond.
+		var appr2Outcome map[string]any
+		ctx2 := context.WithValue(sessionCtx, rpcRequestMetaKey{}, snap)
+		ctx2 = context.WithValue(ctx2, rpcResponderKey{}, rpcRespondFunc(func(respCtx context.Context, result any, _ *rpcError) error {
+			if m, ok := result.(map[string]any); ok {
+				appr2Outcome = m
+			}
+			return rpc.replyResultCtx(respCtx, json.RawMessage(`"perm_2"`), result)
+		}))
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			_, _ = h.handleServerRequest(ctx2, "session/request_permission", params)
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		close(releaseRespond1)
+		<-done1
+		<-done2
+
+		// outCh had capacity 4 and was empty: if approval #2 wasn't fenced BEFORE
+		// releaseOutbound(), it would have enqueued "selected" onto outCh!
+		if len(rpc.outCh) != 0 {
+			frame := <-rpc.outCh
+			t.Fatalf("second waiting ACP approval erroneously enqueued frame after reply #1 failure: %s", string(frame))
+		}
+		if appr2Outcome != nil {
+			if om, ok := appr2Outcome["outcome"].(map[string]any); ok && om["outcome"] == "selected" {
+				t.Fatalf("second waiting ACP approval produced 'selected' outcome after reply #1 failure: %#v", appr2Outcome)
+			}
+		}
+	})
+
+	// 2. Reply-enqueue failure destroys the entire child transport, so it MUST
+	//    notify SessionManager unconditionally via OnTransportClosed (closing
+	//    the session and freeing its quota slot even if a successor turn replaced
+	//    the original turn!).
+	t.Run("reply_enqueue_failure_closes_session_even_after_successor_turn", func(t *testing.T) {
+		origTimeout := approvalReplyEnqueueTimeout
+		approvalReplyEnqueueTimeout = 50 * time.Millisecond
+		defer func() { approvalReplyEnqueueTimeout = origTimeout }()
+
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		rpc := &stdioRPCClient{
+			outCh:      make(chan []byte, 1),
+			closingCh:  make(chan struct{}),
+			writerDone: make(chan struct{}),
+			done:       make(chan struct{}),
+			clientCtx:  sessionCtx,
+			redactor:   newSecretRedactor(),
+			pending:    make(map[string]chan rpcCallResult),
+			reqSem:     make(chan struct{}, 4),
+		}
+		rpc.outCh <- []byte("{}\n") // Saturate outCh so reply enqueue fails!
+
+		var handleRef *acpSessionHandle
+		var cbRef SessionCallbacks
+		rt := &acpReplyFailureTestRuntime{
+			id: "acp",
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*acpReplyFailureHandleWrap, error) {
+				cbRef = cb
+				handleRef = &acpSessionHandle{
+					rpc:             rpc,
+					redactor:        newSecretRedactor(),
+					callbacks:       cb,
+					sessionID:       req.SessionID,
+					acpSessionID:    "acp_succ_1",
+					sessionCtx:      sessionCtx,
+					sessionCancel:   sessionCancel,
+					approvalCancels: make(map[uint64]context.CancelFunc),
+					outboundSem:     make(chan struct{}, 1),
+				}
+				return &acpReplyFailureHandleWrap{h: handleRef}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_acp_succ",
+			AdapterID:     "acp",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Start Turn 1, then complete it and start successor Turn 2!
+		turn1, err := mgr.StartTurn(context.Background(), "auth_acp_succ", sess.SessionID, TurnStartRequest{Prompt: "turn 1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cbRef.Emit(BridgeEvent{
+			SessionID: sess.SessionID,
+			TurnID:    turn1,
+			Type:      EventTurnCompleted,
+			Payload: mustMarshalPayload(struct {
+				TurnID string `json:"turnId"`
+			}{TurnID: turn1}),
+		})
+		turn2, err := mgr.StartTurn(context.Background(), "auth_acp_succ", sess.SessionID, TurnStartRequest{Prompt: "turn 2"})
+		if err != nil {
+			t.Fatalf("StartTurn(turn 2): %v", err)
+		}
+		if turn2 == turn1 {
+			t.Fatal("expected distinct successor turn ID")
+		}
+
+		// Trigger reply-enqueue failure referencing stale turn1!
+		cancels, rpcToClose, fireGone := handleRef.beginReplyEnqueueFailureRetirement(turn1)
+		handleRef.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, fireGone)
+
+		// SessionManager MUST unconditionally close the session and reclaim the
+		// quota slot (MaxSessionsPerAuth=1) even though turn2 replaced turn1!
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			s2, createErr := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_acp_succ",
+				AdapterID:     "acp",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if createErr == nil {
+				_ = mgr.DeleteSession(context.Background(), "auth_acp_succ", s2.SessionID)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("SessionManager did not reclaim quota slot after ACP reply-enqueue failure (successor turn active): %v", createErr)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	// 3. Immediate child session/update and session/request_permission emitted
+	//    the instant session/prompt hits outCh (before StartTurn emits turn.started)
+	//    MUST both be preserved and delivered strictly AFTER turn.started!
+	t.Run("immediate_child_update_and_permission_preserved_after_turn_started", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var orderMu sync.Mutex
+		var order []string
+		var gotDelta string
+		var gotPermReq ApprovalRequest
+		inTurnStarted := make(chan struct{})
+		releaseTurnStarted := make(chan struct{})
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_acp_fast_child",
+			acpSessionID:    "acp_fast_1",
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[string]string),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					orderMu.Lock()
+					order = append(order, string(ev.Type))
+					if ev.Type == EventMessageDelta {
+						var p struct {
+							Delta string `json:"delta"`
+						}
+						_ = json.Unmarshal(ev.Payload, &p)
+						gotDelta += p.Delta
+					}
+					orderMu.Unlock()
+					if ev.Type == EventTurnStarted {
+						close(inTurnStarted)
+						<-releaseTurnStarted
+					}
+				},
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					orderMu.Lock()
+					order = append(order, string(EventApprovalRequested))
+					gotPermReq = req
+					orderMu.Unlock()
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+		rpc := &stdioRPCClient{
+			outCh:            make(chan []byte, 8),
+			closingCh:        make(chan struct{}),
+			writerDone:       make(chan struct{}),
+			done:             make(chan struct{}),
+			clientCtx:        sessionCtx,
+			redactor:         newSecretRedactor(),
+			pending:          make(map[string]chan rpcCallResult),
+			reqSem:           make(chan struct{}, 4),
+			onNotification:   h.handleNotification,
+			onRequestPrepare: h.prepareServerRequest,
+			onRequest:        h.handleServerRequest,
+		}
+		h.rpc = rpc
+
+		// Simulated ultra-fast ACP child: the instant session/prompt hits outCh,
+		// immediately deliver session/update + session/request_permission into
+		// rpc.handleLine (concurrently while StartTurn is still in Emit(turn.started)!),
+		// then verify the permission reply and finish session/prompt.
+		childDone := make(chan error, 1)
+		go func() {
+			promptFrame := <-rpc.outCh
+			var promptMsg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if err := json.Unmarshal(promptFrame, &promptMsg); err != nil || promptMsg.Method != "session/prompt" {
+				childDone <- fmt.Errorf("expected session/prompt, got %s", string(promptFrame))
+				return
+			}
+			// Wait until StartTurn has entered Emit(turn.started) (startedCh still open!).
+			<-inTurnStarted
+
+			// Feed BOTH session/request_permission AND session/update while startedCh is unclosed!
+			permFrame, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      "perm_fast_1",
+				"method":  "session/request_permission",
+				"params": map[string]any{
+					"sessionId": "acp_fast_1",
+					"toolCall":  map[string]any{"toolCallId": "tc_fast", "title": "Fast run", "kind": "execute"},
+					"options": []map[string]any{
+						{"optionId": "raw_allow_fast", "name": "Allow once", "kind": "allow_once"},
+					},
+				},
+			})
+			updateFrame, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "acp_fast_1",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "instant-delta"},
+					},
+				},
+			})
+			// Dispatch permission first (spawns goroutine that blocks on startedCh),
+			// then release turn.started right as session/update enters handleNotification!
+			if fatal := rpc.handleLine(permFrame); fatal {
+				childDone <- errors.New("permFrame handleLine fatal")
+				return
+			}
+			go func() {
+				time.Sleep(25 * time.Millisecond)
+				close(releaseTurnStarted)
+			}()
+			if fatal := rpc.handleLine(updateFrame); fatal {
+				childDone <- errors.New("updateFrame handleLine fatal")
+				return
+			}
+
+			// Await permission reply frame on outCh.
+			select {
+			case replyFrame := <-rpc.outCh:
+				var rep struct {
+					Result struct {
+						Outcome struct {
+							Outcome  string `json:"outcome"`
+							OptionID string `json:"optionId"`
+						} `json:"outcome"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal(replyFrame, &rep); err != nil {
+					childDone <- err
+					return
+				}
+				if rep.Result.Outcome.Outcome != "selected" || rep.Result.Outcome.OptionID != "raw_allow_fast" {
+					childDone <- fmt.Errorf("unexpected permission reply: %s", string(replyFrame))
+					return
+				}
+			case <-time.After(2 * time.Second):
+				childDone <- errors.New("timed out waiting for permission reply")
+				return
+			}
+
+			// Complete session/prompt!
+			respFrame, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      promptMsg.ID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			})
+			_ = rpc.handleLine(respFrame)
+			childDone <- nil
+		}()
+
+		turnID, err := h.StartTurn(context.Background(), TurnStartRequest{
+			TurnID: "turn_fast_1",
+			Prompt: "go fast",
+		})
+		if err != nil || turnID != "turn_fast_1" {
+			t.Fatalf("StartTurn = (%q, %v)", turnID, err)
+		}
+		if err := <-childDone; err != nil {
+			t.Fatalf("fast child failed: %v", err)
+		}
+		h.turnWG.Wait()
+		rpc.reqWG.Wait()
+
+		orderMu.Lock()
+		gotOrder := append([]string(nil), order...)
+		delta := gotDelta
+		permReq := gotPermReq
+		orderMu.Unlock()
+
+		if delta != "instant-delta" {
+			t.Fatalf("message.delta = %q, want instant-delta (order=%v)", delta, gotOrder)
+		}
+		if permReq.Title != "Fast run" || permReq.TurnID != "turn_fast_1" {
+			t.Fatalf("unexpected permission request: %+v", permReq)
+		}
+		if len(gotOrder) < 4 || gotOrder[0] != string(EventTurnStarted) {
+			t.Fatalf("expected turn.started strictly first before update & approval, got order=%v", gotOrder)
+		}
+		sawDelta := false
+		sawAppr := false
+		for _, ev := range gotOrder[1:] {
+			if ev == string(EventMessageDelta) {
+				sawDelta = true
+			}
+			if ev == string(EventApprovalRequested) {
+				sawAppr = true
+			}
+		}
+		if !sawDelta || !sawAppr {
+			t.Fatalf("missing message.delta (%v) or approval.requested (%v) after turn.started; order=%v", sawDelta, sawAppr, gotOrder)
+		}
+	})
+}
+
+type acpReplyFailureTestRuntime struct {
+	id      string
+	onStart func(req SessionStartRequest, cb SessionCallbacks) (*acpReplyFailureHandleWrap, error)
+}
+
+func (r *acpReplyFailureTestRuntime) ID() string                { return r.id }
+func (r *acpReplyFailureTestRuntime) DisplayName() string       { return "ACP Reply Failure Stub" }
+func (r *acpReplyFailureTestRuntime) Available() (bool, string) { return true, "" }
+func (r *acpReplyFailureTestRuntime) StartSession(_ context.Context, req SessionStartRequest, cb SessionCallbacks) (SessionHandle, error) {
+	return r.onStart(req, cb)
+}
+
+type acpReplyFailureHandleWrap struct {
+	h *acpSessionHandle
+}
+
+func (w *acpReplyFailureHandleWrap) StartTurn(_ context.Context, req TurnStartRequest) (string, error) {
+	return req.TurnID, nil
+}
+func (w *acpReplyFailureHandleWrap) CancelTurn(_ context.Context, _ string) error { return nil }
+func (w *acpReplyFailureHandleWrap) Close(ctx context.Context) error              { return w.h.Close(ctx) }
+func (w *acpReplyFailureHandleWrap) OnTransportClosed(fn func())                  { w.h.OnTransportClosed(fn) }
+func (w *acpReplyFailureHandleWrap) OnTurnTransportRetire(fn func(string, string)) {
+	w.h.OnTurnTransportRetire(fn)
 }

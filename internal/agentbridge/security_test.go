@@ -143,6 +143,8 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"http://localhost:3100",
 		"http://127.0.0.1:3000",
 		"https://xn--bcher-kva.example",
+		"https://xn--ls8h.example",
+		"http://my_host.local:3000",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
 	})
@@ -165,6 +167,8 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"http://localhost:3100",
 		"http://127.0.0.1:3000",
 		"https://xn--bcher-kva.example",
+		"https://xn--ls8h.example",
+		"http://my_host.local:3000",
 		"https://console.example.com:80",
 		"http://console.example.com:443",
 	}
@@ -230,8 +234,16 @@ func TestParseAllowedOrigins(t *testing.T) {
 		{"http://2130706433:3000"},
 		{"http://127.0.0.1.:3000"},
 		{"https://bücher.example"},
-		{"http://-bad.example:3000"},
-		{"http://bad-.example:3000"},
+		{"https://xn--a.example"},
+		{"https://xn--.example"},
+		{"https://xn---.example"},
+		{"https://xn--abc-.example"},
+		{"https://xn--12345678901234567890.example"},
+		{"http://foo%2ebar.com:3000"},
+		{"http://127%2e0%2e0%2e1:3000"},
+		{"http://foo^bar.example:3000"},
+		{"http://.example:3000"},
+		{"http://example.:3000"},
 		{"http://a..b.example:3000"},
 	}
 	for _, list := range badLists {
