@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -951,6 +952,37 @@ func TestExplainPersonalMySQLRejectsSyntheticCTEDerivedNamesAndExcessScans(t *te
 			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
 		if _, err := svcChainExcess.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: chainedStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
 			t.Fatalf("chained CTE excess 3rd scan err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+
+		// Nested WITH on a VALUES query expression must fail closed via walkExplainSubtree(*sqlparser.With).
+		execValues := &fakeExplainExecutor{}
+		svcValues := newExplainService(t, execValues, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		valuesStmt := "SELECT * FROM (WITH sub AS (SELECT id FROM orders) VALUES ROW(1)) AS v"
+		if _, err := svcValues.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: valuesStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("nested WITH on VALUES err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execValues.called {
+			t.Fatal("nested WITH on VALUES must fail closed before executor runs")
+		}
+
+		// Exponential 15-level doubling CTE (2^14 = 16384 > maxPersonalCTEExpansion=10000)
+		// must fail closed cleanly before touching the executor without int overflow.
+		var parts []string
+		parts = append(parts, "c0 AS (SELECT id FROM orders)")
+		for i := 1; i <= 14; i++ {
+			prev := fmt.Sprintf("c%d", i-1)
+			parts = append(parts, fmt.Sprintf("c%d AS (SELECT a.id FROM %s a JOIN %s b ON a.id = b.id)", i, prev, prev))
+		}
+		expStmt := "WITH " + strings.Join(parts, ", ") + " SELECT * FROM c14"
+		execExp := &fakeExplainExecutor{}
+		svcExp := newExplainService(t, execExp, nil, []model.QueryTarget{target}, map[uint64]model.QueryCredentialMetadata{616: readyMySQLCredential(t)}, explainTestDSN).
+			WithPersonalExplain(&fakeExplainPersonalBudget{}, &fakePersonalExplainAudit{approved: map[string]bool{"orders": true}})
+		if _, err := svcExp.ExplainPersonal(context.Background(), identity, 616, model.ExplainRequest{Statement: expStmt}); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("exponential CTE cap err = %v, want ErrQueryDisclosureBlocked", err)
+		}
+		if execExp.called {
+			t.Fatal("exponential CTE exceeding cap must fail closed before executor runs")
 		}
 	})
 }

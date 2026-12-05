@@ -287,6 +287,11 @@ func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, enclosing
 	}
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
+		case *sqlparser.With:
+			// Any WITH encountered below the root query (including on nested
+			// VALUES/SELECT/UNION expressions) fails closed.
+			out.Unverified = true
+			return false, nil
 		case *sqlparser.Select:
 			collectMySQLExplainRelations(n, scope, enclosingCTE, false, out)
 			return false, nil
