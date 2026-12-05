@@ -877,6 +877,14 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		case "4xx_unknown_code":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"not_in_openapi_enum","message":"unknown"}`))
+		case "4xx_invalid_details_type":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":["not","an","object"]}`))
+		case "padded_conclusion":
+			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
+				ID: 90, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
+				OwnedByCaller: true, Conclusion: "  " + parsed.Conclusion + "  ", Evidence: *parsed.Evidence, CapturedAt: now,
+			})
 		case "4xx_token_leak_duplicate":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"\u0063` + token[1:] + `","message":"safe"}`))
@@ -977,12 +985,19 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		t.Fatalf("visibility parameter must be rejected locally without posting (posts delta=%d)", posts.Load()-before)
 	}
 
+	noEnvEvidence := map[string]any{}
+	for k, v := range evidenceArg {
+		noEnvEvidence[k] = v
+	}
+	noEnvEvidence["environmentId"] = 0
+
 	// Local validation checks.
 	for _, bad := range []map[string]any{
 		{"serviceId": 0, "conclusion": "ok", "evidence": evidenceArg},
 		{"serviceId": 5, "conclusion": "   ", "evidence": evidenceArg},
 		{"serviceId": 5, "conclusion": strings.Repeat("x", 2001), "evidence": evidenceArg},
 		{"serviceId": 5, "conclusion": "leaked " + token, "evidence": evidenceArg},
+		{"serviceId": 5, "conclusion": "ok", "evidence": noEnvEvidence},
 		{"serviceId": 5, "conclusion": "ok", "evidence": evidenceArg, "executionId": "0"},
 		{"serviceId": 5, "conclusion": "ok", "evidence": evidenceArg, "executionId": "01"},
 		{"serviceId": 5, "conclusion": "ok", "evidence": evidenceArg, "executionId": "abc"},
@@ -1014,6 +1029,7 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		{"4xx_oversized", ""},
 		{"4xx_missing_message", ""},
 		{"4xx_unknown_code", ""},
+		{"4xx_invalid_details_type", ""},
 		{"4xx_token_leak_duplicate", ""},
 		{"shared_response", ""},
 		{"zero_id", ""},
@@ -1024,6 +1040,7 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		{"null_owner_flag", ""},
 		{"not_owned_by_caller", ""},
 		{"mismatched_conclusion", ""},
+		{"padded_conclusion", ""},
 		{"mismatched_evidence_env", ""},
 		{"mismatched_selected_event", ""},
 		{"unexpected_execution_attached", ""},

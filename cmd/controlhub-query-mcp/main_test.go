@@ -69,8 +69,13 @@ func TestLegacyQueryMCPWireCompatibility(t *testing.T) {
 			case "extra_error_fields":
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"error":"query_not_allowed","message":"blocked","requestId":"req-legacy-123"}`))
+			case "padded_error_4k":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"query_not_allowed","message":"blocked"}` + strings.Repeat(" ", 4200)))
 			case "malformed_200":
 				_, _ = w.Write([]byte(`{"executionId":91,"rows":[`))
+			case "malformed_200_escaped_token":
+				_, _ = w.Write([]byte(`{"executionId":91,"note":"\u0063hmp_legacy_wire","rows":[`))
 			case "oversized_200":
 				_, _ = w.Write([]byte(`{"executionId":91,"rows":[["` + strings.Repeat("a", (1<<20)+16) + `"]]}`))
 			}
@@ -138,7 +143,9 @@ func TestLegacyQueryMCPWireCompatibility(t *testing.T) {
 	}{
 		{"mismatch", "query connection mismatch"},
 		{"extra_error_fields", "query_not_allowed"},
+		{"padded_error_4k", "query_not_allowed"},
 		{"malformed_200", "unexpected ControlHub response contract"},
+		{"malformed_200_escaped_token", "unexpected ControlHub response contract"},
 		{"oversized_200", "incomplete or oversized ControlHub response"},
 	} {
 		mu.Lock()

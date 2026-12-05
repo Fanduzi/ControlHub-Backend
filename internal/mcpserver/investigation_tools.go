@@ -285,6 +285,9 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 	if err != nil {
 		return nil, err
 	}
+	if parsedEvidence.EnvironmentID == 0 {
+		return nil, errors.New("evidence.environmentId must be a positive integer")
+	}
 	if parsedEvidence.Selected == nil || parsedEvidence.Selected.EventID == "" || len(parsedEvidence.Selected.EventID) > maxDeploymentEventLength {
 		return nil, errors.New("evidence.selected with a valid deployment eventId is required")
 	}
@@ -325,13 +328,13 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 	if wire.ID == 0 ||
 		wire.ServiceID != in.ServiceID ||
 		wire.Visibility != model.InvestigationVisibilityPersonal ||
-		wire.EnvironmentID == 0 ||
+		wire.EnvironmentID != parsedEvidence.EnvironmentID ||
 		wire.CapturedAt.IsZero() ||
 		wire.OwnedByCaller == nil ||
 		!*wire.OwnedByCaller ||
-		strings.TrimSpace(wire.Conclusion) != conclusion ||
+		wire.Conclusion != conclusion ||
 		wire.Evidence.Service.ServiceID != in.ServiceID ||
-		(parsedEvidence.EnvironmentID > 0 && (wire.EnvironmentID != parsedEvidence.EnvironmentID || wire.Evidence.EnvironmentID != parsedEvidence.EnvironmentID)) ||
+		wire.Evidence.EnvironmentID != parsedEvidence.EnvironmentID ||
 		(parsedEvidence.Selected != nil && (wire.Evidence.Selected == nil || wire.Evidence.Selected.EventID != parsedEvidence.Selected.EventID)) ||
 		(in.ExecutionID != "" && (wire.Execution == nil || wire.Execution.ExecutionID != in.ExecutionID)) ||
 		(in.ExecutionID == "" && wire.Execution != nil) {

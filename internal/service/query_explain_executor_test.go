@@ -2,8 +2,13 @@
 package service
 
 import (
+	"context"
+	"errors"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
 )
 
 // TestNewExplainStatementWrapsSelect proves the sealed ExplainStatement
@@ -76,5 +81,67 @@ func TestMaxExplainPlanBytesConstant(t *testing.T) {
 	t.Parallel()
 	if MaxExplainPlanBytes != 1<<20 {
 		t.Errorf("MaxExplainPlanBytes changed: expected %d, got %d", 1<<20, MaxExplainPlanBytes)
+	}
+}
+
+func TestMySQLExplainExecutorVerifiesBaseTablesInSameReadOnlyTxBeforeExplain(t *testing.T) {
+	t.Parallel()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(
+		`SELECT TABLE_NAME FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_TYPE = 'BASE TABLE' AND BINARY TABLE_NAME IN (?,?)`,
+	)).WithArgs("labdb", "orders", "customers").WillReturnRows(
+		sqlmock.NewRows([]string{"TABLE_NAME"}).AddRow("orders").AddRow("customers"),
+	)
+	stmt := NewExplainStatement("select o.id from orders o join customers c on o.cid = c.id")
+	mock.ExpectQuery(regexp.QuoteMeta(stmt.WrappedSQL())).WillReturnRows(
+		sqlmock.NewRows([]string{"EXPLAIN"}).AddRow(`{"query_block":{"select_id":1}}`),
+	)
+	mock.ExpectRollback()
+
+	exec := NewMySQLExplainExecutor()
+	plan, err := exec.explainDB(context.Background(), db, "labdb", []string{"orders", "customers"}, stmt, true)
+	if err != nil {
+		t.Fatalf("explainDB personal base tables: %v", err)
+	}
+	if plan.Tree() == nil {
+		t.Fatal("expected parsed plan tree")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations: %v", err)
+	}
+}
+
+func TestMySQLExplainExecutorRejectsViewBeforeRunningExplain(t *testing.T) {
+	t.Parallel()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	mock.ExpectBegin()
+	// orders is a BASE TABLE, secret_view is omitted by TABLE_TYPE = 'BASE TABLE'.
+	mock.ExpectQuery(regexp.QuoteMeta(
+		`SELECT TABLE_NAME FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND TABLE_TYPE = 'BASE TABLE' AND BINARY TABLE_NAME IN (?,?)`,
+	)).WithArgs("labdb", "orders", "secret_view").WillReturnRows(
+		sqlmock.NewRows([]string{"TABLE_NAME"}).AddRow("orders"),
+	)
+	// Crucially: NO EXPLAIN FORMAT=JSON query is expected; tx rolls back immediately.
+	mock.ExpectRollback()
+
+	exec := NewMySQLExplainExecutor()
+	stmt := NewExplainStatement("select * from orders join secret_view on orders.id = secret_view.id")
+	_, err = exec.explainDB(context.Background(), db, "labdb", []string{"orders", "secret_view"}, stmt, true)
+	if !errors.Is(err, ErrQueryDisclosureBlocked) {
+		t.Fatalf("expected ErrQueryDisclosureBlocked when referenced object is a VIEW, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations: %v", err)
 	}
 }

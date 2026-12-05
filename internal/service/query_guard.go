@@ -175,6 +175,7 @@ type ExplainMySQLTableRef struct {
 	Qualifier string
 	Name      string
 	Alias     string
+	InCTE     bool
 }
 
 // ExplainMySQLRelations captures all base table references, CTE names, and
@@ -215,11 +216,11 @@ func (g *QueryGuard) GuardExplainSelectWithRelations(statement string) (GuardedQ
 		CTENames:       map[string]bool{},
 		DerivedAliases: map[string]bool{},
 	}
-	collectMySQLExplainRelations(sel, nil, &rels)
+	collectMySQLExplainRelations(sel, nil, false, &rels)
 	return g.newGuardedQuery(trimmed, sqlparser.String(sel), 0, 0), rels, nil
 }
 
-func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bool, out *ExplainMySQLRelations) {
+func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bool, inCTE bool, out *ExplainMySQLRelations) {
 	if node == nil {
 		return
 	}
@@ -229,29 +230,29 @@ func collectMySQLExplainRelations(node sqlparser.SQLNode, cteScope map[string]bo
 		if n.With != nil {
 			collectWithCTEs(n.With, scope, out)
 		}
-		walkExplainSubtree(n.SelectExprs, scope, out)
+		walkExplainSubtree(n.SelectExprs, scope, inCTE, out)
 		for _, te := range n.From {
-			walkExplainSubtree(te, scope, out)
+			walkExplainSubtree(te, scope, inCTE, out)
 		}
-		walkExplainSubtree(n.Where, scope, out)
-		walkExplainSubtree(n.GroupBy, scope, out)
-		walkExplainSubtree(n.Having, scope, out)
-		walkExplainSubtree(n.Windows, scope, out)
-		walkExplainSubtree(n.OrderBy, scope, out)
-		walkExplainSubtree(n.Limit, scope, out)
+		walkExplainSubtree(n.Where, scope, inCTE, out)
+		walkExplainSubtree(n.GroupBy, scope, inCTE, out)
+		walkExplainSubtree(n.Having, scope, inCTE, out)
+		walkExplainSubtree(n.Windows, scope, inCTE, out)
+		walkExplainSubtree(n.OrderBy, scope, inCTE, out)
+		walkExplainSubtree(n.Limit, scope, inCTE, out)
 		return
 	case *sqlparser.Union:
 		scope := cloneCTEScope(cteScope)
 		if n.With != nil {
 			collectWithCTEs(n.With, scope, out)
 		}
-		collectMySQLExplainRelations(n.Left, scope, out)
-		collectMySQLExplainRelations(n.Right, scope, out)
-		walkExplainSubtree(n.OrderBy, scope, out)
-		walkExplainSubtree(n.Limit, scope, out)
+		collectMySQLExplainRelations(n.Left, scope, inCTE, out)
+		collectMySQLExplainRelations(n.Right, scope, inCTE, out)
+		walkExplainSubtree(n.OrderBy, scope, inCTE, out)
+		walkExplainSubtree(n.Limit, scope, inCTE, out)
 		return
 	default:
-		walkExplainSubtree(node, cloneCTEScope(cteScope), out)
+		walkExplainSubtree(node, cloneCTEScope(cteScope), inCTE, out)
 	}
 }
 
@@ -262,7 +263,7 @@ func collectWithCTEs(with *sqlparser.With, scope map[string]bool, out *ExplainMy
 			scope[name] = true
 			out.CTENames[name] = true
 		}
-		collectMySQLExplainRelations(cte.Subquery, scope, out)
+		collectMySQLExplainRelations(cte.Subquery, scope, true, out)
 		if name != "" {
 			scope[name] = true
 			out.CTENames[name] = true
@@ -270,17 +271,17 @@ func collectWithCTEs(with *sqlparser.With, scope map[string]bool, out *ExplainMy
 	}
 }
 
-func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, out *ExplainMySQLRelations) {
+func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, inCTE bool, out *ExplainMySQLRelations) {
 	if root == nil {
 		return
 	}
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
 		case *sqlparser.Select:
-			collectMySQLExplainRelations(n, scope, out)
+			collectMySQLExplainRelations(n, scope, inCTE, out)
 			return false, nil
 		case *sqlparser.Union:
-			collectMySQLExplainRelations(n, scope, out)
+			collectMySQLExplainRelations(n, scope, inCTE, out)
 			return false, nil
 		case *sqlparser.AliasedTableExpr:
 			switch expr := n.Expr.(type) {
@@ -297,13 +298,14 @@ func walkExplainSubtree(root sqlparser.SQLNode, scope map[string]bool, out *Expl
 					Qualifier: qual,
 					Name:      name,
 					Alias:     n.As.String(),
+					InCTE:     inCTE,
 				})
 				return false, nil
 			case *sqlparser.DerivedTable:
 				if !n.As.IsEmpty() {
 					out.DerivedAliases[n.As.String()] = true
 				}
-				collectMySQLExplainRelations(expr.Select, scope, out)
+				collectMySQLExplainRelations(expr.Select, scope, inCTE, out)
 				return false, nil
 			default:
 				out.Unverified = true

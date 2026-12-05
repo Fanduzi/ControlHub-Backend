@@ -107,7 +107,10 @@ func (e *MySQLExplainExecutor) explainTx(ctx context.Context, dsn, database stri
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
+	return e.explainDB(ctx, db, database, baseTables, stmt, verifyBaseTables)
+}
 
+func (e *MySQLExplainExecutor) explainDB(ctx context.Context, db *sql.DB, database string, baseTables []string, stmt ExplainStatement, verifyBaseTables bool) (ExplainRawPlan, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return ExplainRawPlan{}, err

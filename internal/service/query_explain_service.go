@@ -437,6 +437,7 @@ type mysqlExplainApproval struct {
 	aliasToBase    map[string]string
 	approved       map[string]bool
 	expectedCounts map[string]int
+	inCTELabels    map[string]bool
 }
 
 func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context, targetID uint64, defaultDB string, rels ExplainMySQLRelations) (mysqlExplainApproval, model.ExplainAuditOutcome, error) {
@@ -449,6 +450,7 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 			aliasToBase:    map[string]string{},
 			approved:       map[string]bool{},
 			expectedCounts: map[string]int{},
+			inCTELabels:    map[string]bool{},
 		}, "", nil
 	}
 	objects := make([]string, 0, len(rels.Tables))
@@ -456,8 +458,9 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 	unaliased := make(map[string]bool, len(rels.Tables))
 	aliasToBase := make(map[string]string, len(rels.Tables))
 	expectedCounts := make(map[string]int, len(rels.Tables))
+	inCTELabels := make(map[string]bool)
 	for _, ref := range rels.Tables {
-		if ref.Name == "" {
+		if ref.Name == "" || isMySQLSyntheticDerivedName(ref.Name) || (ref.Alias != "" && isMySQLSyntheticDerivedName(ref.Alias)) {
 			return mysqlExplainApproval{}, model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
 		// Require exact database-qualifier match against the bound DSN database.
@@ -468,12 +471,16 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 			seen[ref.Name] = true
 			objects = append(objects, ref.Name)
 		}
+		label := ref.Name
 		if ref.Alias != "" {
 			aliasToBase[ref.Alias] = ref.Name
-			expectedCounts[ref.Alias]++
+			label = ref.Alias
 		} else {
 			unaliased[ref.Name] = true
-			expectedCounts[ref.Name]++
+		}
+		expectedCounts[label]++
+		if ref.InCTE {
+			inCTELabels[label] = true
 		}
 	}
 	approved, err := s.personalAudit.ApprovedPersonalObjects(ctx, targetID, defaultDB, "", objects)
@@ -491,6 +498,7 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainAST(ctx context.Context,
 		aliasToBase:    aliasToBase,
 		approved:       approved,
 		expectedCounts: expectedCounts,
+		inCTELabels:    inCTELabels,
 	}, "", nil
 }
 
@@ -557,6 +565,9 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 			}
 			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
+		if isMySQLSyntheticDerivedName(tbl.name) {
+			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
+		}
 		// Non-materialized plan tables must map strictly to an approved AST base
 		// table or its explicit AST alias (never bare synthetic-looking names
 		// like `<derived1>` without materialized_from_subquery).
@@ -569,7 +580,7 @@ func (s *QueryExplainService) verifyMySQLPersonalExplainPlan(
 		if !admitted {
 			return model.ExplainAuditRejected, ErrQueryDisclosureBlocked
 		}
-		if len(rels.CTENames) == 0 {
+		if !approval.inCTELabels[tbl.name] {
 			seenNonMat[tbl.name]++
 			if seenNonMat[tbl.name] > approval.expectedCounts[tbl.name] {
 				return model.ExplainAuditRejected, ErrQueryDisclosureBlocked

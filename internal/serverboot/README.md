@@ -30,11 +30,12 @@ The ClickHouse gate also wires personal saved-query validation to the same contr
 `Build` wires Native ClickHouse worksheet Explain alongside the preview and its credential provisioning only when the explicit non-production configuration is present. [Controller and binding contract](../../docs/clickhouse-preview.md)
 
 - `Build` returns the production graph **default-closed**: the PostgreSQL
-  HTTP entries (`WithPGHTTPEntries`) and the connections[] read model
-  (`WithConnectionLister`) are construction-time capabilities left off.
+  HTTP entries (`WithPGHTTPEntries`), PostgreSQL Explain (`WithPGExplain`), and
+  the connections[] read model (`WithConnectionLister`) are construction-time
+  capabilities left off.
 - `CONTROLHUB_PG_HTTP_ENTRIES=on` (parsed into `Config.PGHTTPEntries` by
-  `internal/config`, exact-match, fail-closed) opens **both** capabilities
-  in a single `Build` branch — one flag flips the pair atomically, so no
+  `internal/config`, exact-match, fail-closed) opens **all three** capabilities
+  in a single `Build` branch — one flag flips them atomically, so no
   deployment can reach a half-enabled state. The flag never widens
   per-connection authorization (`enabled`/`environment_policy`/DSN binding
   still govern every request) and cannot be changed at runtime or by HTTP.

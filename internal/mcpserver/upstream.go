@@ -66,9 +66,9 @@ type client struct {
 }
 
 type wireErrorEnvelope struct {
-	Code    string          `json:"error"`
-	Message string          `json:"message,omitempty"`
-	Details json.RawMessage `json:"details,omitempty"`
+	Code    string            `json:"error"`
+	Message string            `json:"message,omitempty"`
+	Details map[string]string `json:"details,omitempty"`
 }
 
 func validPersonalToken(token string) bool {
@@ -192,21 +192,16 @@ func containsTokenInJSONBytes(data []byte, token string) bool {
 }
 
 // legacyControlledHTTPError preserves pre-M13 controlhub-query-mcp error
-// parsing (tolerates extra JSON fields on error envelopes and returns the raw
-// controlled code without scope hints) while still blocking token leaks and
-// trailing JSON tokens.
+// parsing (decodes the first JSON object within 4 KiB, tolerating extra JSON
+// fields and trailing whitespace beyond 4 KiB, returning the raw controlled
+// code without scope hints) while still blocking token leakage.
 func legacyControlledHTTPError(status int, reader io.Reader, token string) error {
 	fallback := fmt.Errorf("ControlHub request refused (HTTP %d)", status)
-	raw, err := io.ReadAll(io.LimitReader(reader, maxErrorResponseBytes+1))
-	if err != nil || len(raw) == 0 || len(raw) > maxErrorResponseBytes {
-		return fallback
-	}
 	var e struct {
 		Code string `json:"error"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if dec.Decode(&e) == nil && dec.Decode(new(any)) == io.EOF &&
+	dec := json.NewDecoder(io.LimitReader(reader, maxErrorResponseBytes))
+	if dec.Decode(&e) == nil &&
 		controlledCodePattern.MatchString(e.Code) &&
 		(token == "" || !strings.Contains(e.Code, token)) {
 		return errors.New(e.Code)
@@ -328,7 +323,7 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		if err != nil || len(data) > maxResponseBytes {
 			return errors.New("incomplete or oversized ControlHub response")
 		}
-		if containsTokenInJSONBytes(data, c.token) {
+		if c.token != "" && bytes.Contains(data, []byte(c.token)) {
 			return errors.New("unsafe upstream response")
 		}
 		dec := json.NewDecoder(bytes.NewReader(data))
@@ -338,6 +333,9 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		}
 		if dec.Decode(opts.out) != nil || dec.Decode(new(any)) != io.EOF {
 			return errors.New("unexpected ControlHub response contract")
+		}
+		if containsTokenInJSONBytes(data, c.token) {
+			return errors.New("unsafe upstream response")
 		}
 		return nil
 	}
