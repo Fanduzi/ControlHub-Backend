@@ -823,6 +823,18 @@ func runACPHelperMain() int {
 				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s}`+"\n", string(rawID))
 				writeMu.Unlock()
 
+			case strings.Contains(promptText, "malformed-prompt-reply-truncated"):
+				writeMu.Lock()
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_`+"\n", string(rawID))
+				writeMu.Unlock()
+
+			case strings.Contains(promptText, "malformed-prompt-reply-empty-stop"):
+				sendJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rawID,
+					"result":  map[string]any{"stopReason": ""},
+				})
+
 			case strings.Contains(promptText, "fast-immediate-delta-and-permission"):
 				// Immediately emit a delta AND a permission request upon receiving
 				// session/prompt (zero delay!) to verify turn.started ALWAYS precedes both.
@@ -1584,6 +1596,100 @@ func TestACPMalformedCorrelatedPromptRepliesFailImmediately(t *testing.T) {
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatalf("%s: timed out waiting for immediate EventTurnFailed on malformed ACP prompt reply", tc.name)
+			}
+		})
+	}
+}
+
+func TestACPBrokenAndAmbiguousPromptRepliesRetireSessionBeforeSuccessor(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prompt string
+	}{
+		{name: "truncated_json_prompt_reply", prompt: "malformed-prompt-reply-truncated"},
+		{name: "empty_stop_reason_ambiguous_reply", prompt: "malformed-prompt-reply-empty-stop"},
+		{name: "wrong_case_result_ambiguous_reply", prompt: "malformed-prompt-reply-wrong-case"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := NewACPRuntime(ACPRuntimeConfig{
+				Command:          os.Args[0],
+				Args:             []string{"-test.run=^TestACPHelperProcess$", "--"},
+				ExtraEnv:         []string{"GO_WANT_ACP_HELPER=1", "ACP_EXPECT_MCP=0"},
+				AllowUnsandboxed: true,
+			})
+			mgr, err := NewSessionManager(SessionManagerConfig{
+				Runtimes:           []Runtime{rt},
+				MaxSessionsPerAuth: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.CloseAll(context.Background(), "done")
+
+			sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+				AuthSessionID: "auth_acp_retire",
+				AdapterID:     "acp",
+				Action:        ActionQueryAssist,
+				Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			_, sub, _, hub, err := mgr.SubscribeEvents("auth_acp_retire", sess.SessionID, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hub.Unsubscribe(sub)
+
+			startedAt := time.Now()
+			if _, err := mgr.StartTurn(context.Background(), "auth_acp_retire", sess.SessionID, TurnStartRequest{Prompt: tc.prompt}); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+
+			// Wait for EventTurnFailed and verify handle ALREADY rejects successor turns
+			// immediately upon EventTurnFailed (retirement claimed BEFORE emit!) and
+			// SessionManager retires the session and frees the quota slot.
+			sawFailed := false
+			sawClosed := false
+			deadline := time.After(3 * time.Second)
+			for !sawFailed || !sawClosed {
+				select {
+				case ev := <-sub.ch:
+					if ev.Type == EventTurnFailed {
+						sawFailed = true
+						if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
+							t.Fatalf("%s: EventTurnFailed took too long: %v", tc.name, elapsed)
+						}
+						// Attempting a successor turn immediately after EventTurnFailed
+						// MUST fail (either ErrSessionClosed from retiring handle or
+						// ErrSessionNotFound if SessionManager already removed it).
+						if _, sErr := mgr.StartTurn(context.Background(), "auth_acp_retire", sess.SessionID, TurnStartRequest{Prompt: "stream-full"}); sErr == nil {
+							t.Fatalf("%s: successor StartTurn succeeded on retiring ACP session!", tc.name)
+						}
+					}
+					if ev.Type == EventSessionClosed {
+						sawClosed = true
+					}
+				case <-deadline:
+					t.Fatalf("%s: timed out waiting for turn.failed (%v) and session.closed (%v)", tc.name, sawFailed, sawClosed)
+				}
+			}
+
+			// Quota slot (MaxSessionsPerAuth=1) MUST be reclaimed cleanly once
+			// finishCloseSession completes workspace removal right after session.closed!
+			reclaimDeadline := time.Now().Add(2 * time.Second)
+			for {
+				if _, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+					AuthSessionID: "auth_acp_retire",
+					AdapterID:     "acp",
+					Action:        ActionQueryAssist,
+					Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+				}); err == nil {
+					return
+				} else if time.Now().After(reclaimDeadline) {
+					t.Fatalf("%s: quota slot was not reclaimed after ACP retirement: %v", tc.name, err)
+				}
+				time.Sleep(15 * time.Millisecond)
 			}
 		})
 	}

@@ -146,6 +146,17 @@ func runCapabilityProbeWithWatcher(
 		readCh <- readRes{data: data, err: rErr}
 	}()
 
+	// Keep reading the inherited ExtraFiles sentinel pipe for the full lifetime
+	// of the probe on BOTH supported and fallback platforms so an asynchronous
+	// watcher failure can seamlessly fall back to sentinel EOF within remaining
+	// ctx budget without prematurely SIGTERMing a healthy child.
+	sentinelDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, sentinelRead)
+		_ = sentinelRead.Close()
+		close(sentinelDone)
+	}()
+
 	pid := 0
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
@@ -157,13 +168,6 @@ func runCapabilityProbeWithWatcher(
 		// healthy post-stdout cleanup never hits a premature SIGTERM cliff,
 		// then ALWAYS run terminateAndReapChild so -pgid cleanup occurs strictly
 		// before cmd.Wait() reaps the leader.
-		sentinelDone := make(chan struct{})
-		go func() {
-			_, _ = io.Copy(io.Discard, sentinelRead)
-			_ = sentinelRead.Close()
-			close(sentinelDone)
-		}()
-
 		var out readRes
 		gotRead := false
 		gotSentinel := false
@@ -199,12 +203,16 @@ func runCapabilityProbeWithWatcher(
 		}
 		return out.data, nil
 	}
-	_ = sentinelRead.Close()
 
 	var out readRes
 	gotRead := false
 	gotExit := false
+	waitSentinel := false
 	for !gotRead || !gotExit {
+		var sentCh <-chan struct{}
+		if waitSentinel {
+			sentCh = sentinelDone
+		}
 		select {
 		case res := <-readCh:
 			out = res
@@ -215,15 +223,24 @@ func runCapabilityProbeWithWatcher(
 			if exited {
 				gotExit = true
 			} else {
-				// Runtime watcher fallback: do not deadlock; proceed once stdout hits EOF.
-				gotExit = true
+				// Asynchronous watcher failure: fall back seamlessly to waiting
+				// on ExtraFiles sentinel EOF within remaining ctx budget instead
+				// of prematurely SIGTERMing a healthy post-stdout cleanup child!
+				waitSentinel = true
 			}
+		case <-sentCh:
+			gotExit = true
+			sentinelDone = nil
 		case <-ctx.Done():
 			stopWatch()
 			_ = terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
 			_ = stdoutRead.Close()
+			_ = sentinelRead.Close()
 			if readCh != nil {
 				<-readCh
+			}
+			if sentinelDone != nil {
+				<-sentinelDone
 			}
 			return nil, ctx.Err()
 		}
@@ -231,6 +248,10 @@ func runCapabilityProbeWithWatcher(
 
 	stopWatch()
 	waitErr := terminateAndReapChild(context.Background(), cmd, 100*time.Millisecond)
+	_ = sentinelRead.Close()
+	if sentinelDone != nil {
+		<-sentinelDone
+	}
 	if waitErr != nil {
 		return nil, waitErr
 	}

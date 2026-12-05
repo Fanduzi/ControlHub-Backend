@@ -278,20 +278,24 @@ type acpSessionHandle struct {
 	sessionCancel context.CancelFunc
 	turnWG        sync.WaitGroup
 
-	mu                 sync.Mutex
-	closed             bool
-	userClosed         bool
-	acpSessionID       string
-	turnCount          int
-	turnGen            uint64
-	activeTurnID       string
-	turnStartedCh      chan struct{}
-	turnCanceled       bool
-	nextApprovalKey    uint64
-	approvalCancels    map[uint64]context.CancelFunc
-	toolNames          map[string]string
-	onTransportGone    func()
-	transportGoneFired bool
+	mu                   sync.Mutex
+	closed               bool
+	retiring             bool
+	userClosed           bool
+	acpSessionID         string
+	turnCount            int
+	turnGen              uint64
+	activeTurnID         string
+	turnStartedCh        chan struct{}
+	turnCanceled         bool
+	nextApprovalKey      uint64
+	approvalCancels      map[uint64]context.CancelFunc
+	toolNames            map[string]string
+	onTransportGone      func()
+	onTurnRetire         func(publicTurnID, reason string)
+	pendingTurnRetireID  string
+	pendingTurnRetireWhy string
+	transportGoneFired   bool
 }
 
 // prepareServerRequest runs synchronously inside the stdout reader goroutine
@@ -305,7 +309,7 @@ func (h *acpSessionHandle) prepareServerRequest(method string) any {
 	snap := acpTurnSnapshot{
 		turnID:    h.activeTurnID,
 		turnGen:   h.turnGen,
-		active:    !h.closed && !h.turnCanceled && h.activeTurnID != "",
+		active:    !h.closed && !h.retiring && !h.turnCanceled && h.activeTurnID != "",
 		startedCh: h.turnStartedCh,
 	}
 	h.mu.Unlock()
@@ -327,6 +331,24 @@ func (h *acpSessionHandle) OnTransportClosed(fn func()) {
 	}
 }
 
+// OnTurnTransportRetire registers a turn-scoped retirement callback invoked
+// when an ACP prompt yields an ambiguous/malformed result so SessionManager
+// retires the session before admitting any successor turn.
+func (h *acpSessionHandle) OnTurnTransportRetire(fn func(publicTurnID, reason string)) {
+	h.mu.Lock()
+	h.onTurnRetire = fn
+	var fireID, fireWhy string
+	if h.retiring && !h.userClosed && !h.transportGoneFired && fn != nil {
+		h.transportGoneFired = true
+		fireID = h.pendingTurnRetireID
+		fireWhy = h.pendingTurnRetireWhy
+	}
+	h.mu.Unlock()
+	if fireWhy != "" {
+		fn(fireID, fireWhy)
+	}
+}
+
 func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -339,7 +361,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 	}()
 
 	h.mu.Lock()
-	if h.closed {
+	if h.closed || h.retiring {
 		h.mu.Unlock()
 		return "", ErrSessionClosed
 	}
@@ -414,9 +436,6 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		defer h.turnWG.Done()
 		defer h.clearActiveTurn(turnID)
 
-		var resp struct {
-			StopReason string `json:"stopReason"`
-		}
 		var raw json.RawMessage
 		callErr := h.awaitCallResult(resCh, &raw)
 
@@ -428,16 +447,20 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 		}
 
 		invalidPromptResp := false
+		var stopReason string
 		if callErr == nil {
-			if len(bytes.TrimSpace(raw)) == 0 {
-				invalidPromptResp = true
-				callErr = errors.New("acp prompt response missing stopReason")
-			} else if err := json.Unmarshal(raw, &resp); err != nil {
+			fields, fErr := decodeStrictJSONObjectFields(raw, []string{"stopReason"})
+			if fErr != nil {
 				invalidPromptResp = true
 				callErr = errors.New("acp prompt response malformed")
-			} else if strings.TrimSpace(resp.StopReason) == "" {
+			} else if srRaw, ok := fields["stopReason"]; !ok {
 				invalidPromptResp = true
 				callErr = errors.New("acp prompt response missing stopReason")
+			} else if sr, srErr := decodeStrictJSONString(srRaw); srErr != nil || strings.TrimSpace(sr) == "" {
+				invalidPromptResp = true
+				callErr = errors.New("acp prompt response missing stopReason")
+			} else {
+				stopReason = strings.TrimSpace(sr)
 			}
 		}
 
@@ -446,7 +469,8 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 			code := "acp_prompt_failed"
 			msg := "acp agent turn failed"
 			var rErr *rpcError
-			if errors.As(callErr, &rErr) {
+			isDefinitiveRPCRejection := errors.As(callErr, &rErr)
+			if isDefinitiveRPCRejection {
 				code = fmt.Sprintf("rpc_%d", rErr.Code)
 				msg = "acp agent returned an error"
 			} else if errors.Is(callErr, errTransportClosed) {
@@ -456,6 +480,49 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				code = "invalid_prompt_response"
 				msg = "acp agent returned an invalid prompt response (missing stopReason)"
 			}
+
+			// On any ambiguous/malformed prompt result (not a definitive valid
+			// JSON-RPC 2.0 section 5.1 rejection), claim retirement BEFORE emitting
+			// EventTurnFailed so SessionManager cannot admit a successor turn onto
+			// a session whose old prompt may still emit late updates or approvals.
+			var fireTurn func(string, string)
+			var fireGone func()
+			var rpcToClose *stdioRPCClient
+			if !isDefinitiveRPCRejection {
+				h.mu.Lock()
+				wasClosed := h.closed
+				h.retiring = true
+				h.closed = true
+				if h.activeTurnID == turnID {
+					h.activeTurnID = ""
+					h.turnStartedCh = nil
+					h.turnCanceled = false
+					h.toolNames = make(map[string]string)
+				}
+				cancels := make([]context.CancelFunc, 0, len(h.approvalCancels))
+				for k, fn := range h.approvalCancels {
+					delete(h.approvalCancels, k)
+					cancels = append(cancels, fn)
+				}
+				if !wasClosed && !h.userClosed && !h.transportGoneFired {
+					if h.onTurnRetire != nil {
+						h.transportGoneFired = true
+						fireTurn = h.onTurnRetire
+					} else if h.onTransportGone != nil {
+						h.transportGoneFired = true
+						fireGone = h.onTransportGone
+					} else {
+						h.pendingTurnRetireID = turnID
+						h.pendingTurnRetireWhy = "acp_prompt_ambiguous"
+					}
+				}
+				rpcToClose = h.rpc
+				h.mu.Unlock()
+				for _, fn := range cancels {
+					fn()
+				}
+			}
+
 			h.callbacks.Emit(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
@@ -470,6 +537,14 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 					Message: msg,
 				}),
 			})
+			if rpcToClose != nil {
+				go func() { _ = rpcToClose.Close(context.Background()) }()
+			}
+			if fireTurn != nil {
+				fireTurn(turnID, "acp_prompt_ambiguous")
+			} else if fireGone != nil {
+				fireGone()
+			}
 			return
 		}
 
@@ -482,7 +557,7 @@ func (h *acpSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest) 
 				StopReason string `json:"stopReason"`
 			}{
 				TurnID:     turnID,
-				StopReason: strings.TrimSpace(resp.StopReason),
+				StopReason: stopReason,
 			}),
 		})
 	}()
@@ -522,6 +597,10 @@ func (h *acpSessionHandle) CancelTurn(ctx context.Context, turnID string) error 
 	if h.closed {
 		h.mu.Unlock()
 		return nil
+	}
+	if h.retiring {
+		h.mu.Unlock()
+		return errSessionRetired
 	}
 	reqTurnID := strings.TrimSpace(turnID)
 	if reqTurnID == "" || h.activeTurnID == "" || reqTurnID != h.activeTurnID {
@@ -593,7 +672,7 @@ func (h *acpSessionHandle) currentTurnID() string {
 func (h *acpSessionHandle) registerApprovalCancel(parent context.Context, wantTurnID string, wantGen uint64) (context.Context, func(), bool) {
 	apprCtx, cancel := context.WithCancel(parent)
 	h.mu.Lock()
-	if h.closed || h.turnCanceled || h.activeTurnID == "" || h.activeTurnID != wantTurnID || h.turnGen != wantGen {
+	if h.closed || h.retiring || h.turnCanceled || h.activeTurnID == "" || h.activeTurnID != wantTurnID || h.turnGen != wantGen {
 		h.mu.Unlock()
 		cancel()
 		return apprCtx, func() {}, false
@@ -802,6 +881,10 @@ func (h *acpSessionHandle) handleNotification(method string, params json.RawMess
 	}
 
 	h.mu.Lock()
+	if h.closed || h.retiring {
+		h.mu.Unlock()
+		return
+	}
 	expectedSession := h.acpSessionID
 	turnID := h.activeTurnID
 	startedCh := h.turnStartedCh

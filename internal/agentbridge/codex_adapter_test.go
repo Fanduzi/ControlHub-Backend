@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -37,9 +38,15 @@ func TestCodexAdapterAvailability(t *testing.T) {
 		t.Fatalf("expected available=true, got (%v, %q)", avail, reason)
 	}
 
-	rtNonExec := NewCodexRuntime(CodexRuntimeConfig{Binary: nonExec})
-	if avail, reason := rtNonExec.Available(); avail || reason == "" {
-		t.Fatalf("expected non-executable file unavailable, got (%v, %q)", avail, reason)
+	if runtime.GOOS != "windows" {
+		rtNonExec := NewCodexRuntime(CodexRuntimeConfig{Binary: nonExec})
+		if avail, reason := rtNonExec.Available(); avail || reason == "" {
+			t.Fatalf("expected non-executable file unavailable, got (%v, %q)", avail, reason)
+		}
+	}
+	rtDir := NewCodexRuntime(CodexRuntimeConfig{Binary: tmp})
+	if avail, reason := rtDir.Available(); avail || reason == "" {
+		t.Fatalf("expected directory path unavailable, got (%v, %q)", avail, reason)
 	}
 
 	rtMissing := NewCodexRuntime(CodexRuntimeConfig{Binary: "controlhub-definitely-nonexistent-codex-bin"})
@@ -1433,6 +1440,292 @@ func TestCodexRound6SchemasRetirementCancelAmbiguousAndStaleInterrupt(t *testing
 	})
 }
 
+func TestCodexRound7RetirementFIFOCancelEarlyCompleteAndByteBudget(t *testing.T) {
+	// 1. Detached retirement vs disconnect cleanup race: even if disconnect
+	//    cleanup already cleared sess.turnActive while lastPublicTurnID is still
+	//    pub1, closeSessionIfPublicTurnOwns MUST still reclaim the session & quota!
+	t.Run("detached_retirement_reclaims_session_after_turn_active_cleared", func(t *testing.T) {
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{&fakeRuntime{id: "fake", displayName: "Fake", available: true}},
+			MaxSessionsPerAuth: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sessInfo, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r7_race",
+			AdapterID:     "fake",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.mu.Lock()
+		ms := mgr.sessions[sessInfo.SessionID]
+		mgr.mu.Unlock()
+		ms.mu.Lock()
+		ms.turnActive = false
+		ms.activeTurnID = ""
+		ms.lastPublicTurnID = "pub_detached_1"
+		ms.mu.Unlock()
+
+		// A stale callback for a DIFFERENT turn ID must NOT close the session.
+		if closed := mgr.closeSessionIfPublicTurnOwns(context.Background(), ms, "pub_other_0", "stale"); closed {
+			t.Fatal("closeSessionIfPublicTurnOwns erroneously closed session for non-matching lastPublicTurnID")
+		}
+		// Callback matching lastPublicTurnID when no successor has started MUST close it and free quota!
+		if closed := mgr.closeSessionIfPublicTurnOwns(context.Background(), ms, "pub_detached_1", "turn_start_ambiguous"); !closed {
+			t.Fatal("expected closeSessionIfPublicTurnOwns to reclaim session matching lastPublicTurnID")
+		}
+		if _, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r7_race",
+			AdapterID:     "fake",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		}); err != nil {
+			t.Fatalf("quota slot not reclaimed after detached retirement: %v", err)
+		}
+
+		// Retiring codexSessionHandle.CancelTurn MUST return errSessionRetired (not errNoActiveTurn).
+		ch := &codexSessionHandle{
+			retiring:            true,
+			turnTerminalEmitted: make(map[string]bool),
+			interrupts:          make(map[string]*codexInterruptState),
+		}
+		if err := ch.CancelTurn(context.Background(), "pub_1"); !errors.Is(err, errSessionRetired) {
+			t.Fatalf("retiring CancelTurn = %v, want errSessionRetired", err)
+		}
+	})
+
+	// 2. FIFO ordering of unreadable/duplicate-ID turn/completed:
+	//    (a) Valid buffered turn/completed BEFORE malformed-ID turn/completed -> clean turn.completed wins!
+	//    (b) Duplicate-ID turn/completed -> flagged unreadable and fails closed instead of silently discarding!
+	t.Run("fifo_unreadable_and_duplicate_id_turn_completed", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		// (a) Valid buffered turn/completed followed by unreadable-ID turn/completed -> clean completion!
+		sessA, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r7_fifo",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, subA, _, hubA, err := mgr.SubscribeEvents("auth_r7_fifo", sessA.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hubA.Unsubscribe(subA)
+		if _, err := mgr.StartTurn(context.Background(), "auth_r7_fifo", sessA.SessionID, TurnStartRequest{Prompt: "pre-ack-valid-then-malformed-id"}); err != nil {
+			t.Fatalf("StartTurn(pre-ack-valid-then-malformed-id): %v", err)
+		}
+		deadlineA := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-subA.ch:
+				if ev.Type == EventTurnFailed {
+					t.Fatalf("valid buffered turn/completed should have won before later malformed-ID frame: %s", string(ev.Payload))
+				}
+				if ev.Type == EventTurnCompleted {
+					goto checkDupID
+				}
+			case <-deadlineA:
+				t.Fatal("timed out waiting for clean turn.completed before malformed-ID frame")
+			}
+		}
+
+	checkDupID:
+		// (b) Duplicate-ID turn/completed MUST be flagged unreadable and fail closed cleanly!
+		sessB, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r7_fifo",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, subB, _, hubB, err := mgr.SubscribeEvents("auth_r7_fifo", sessB.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hubB.Unsubscribe(subB)
+		if _, err := mgr.StartTurn(context.Background(), "auth_r7_fifo", sessB.SessionID, TurnStartRequest{Prompt: "live-duplicate-id-completed"}); err != nil {
+			t.Fatalf("StartTurn(live-duplicate-id-completed): %v", err)
+		}
+		sawInvalid := false
+		deadlineB := time.After(3 * time.Second)
+		for !sawInvalid {
+			select {
+			case ev := <-subB.ch:
+				if ev.Type == EventTurnFailed && strings.Contains(string(ev.Payload), "invalid_turn_completed") {
+					sawInvalid = true
+				}
+			case <-deadlineB:
+				t.Fatal("timed out waiting for invalid_turn_completed on duplicate-ID turn/completed")
+			}
+		}
+		retireDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(retireDeadline) {
+			if _, err := mgr.StartTurn(context.Background(), "auth_r7_fifo", sessB.SessionID, TurnStartRequest{Prompt: "after-dup"}); errors.Is(err, ErrSessionNotFound) {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("expected session retired fail-closed after duplicate-ID turn/completed")
+	})
+
+	// 3. Pre-canceled CancelTurn context strictly BEFORE enqueue MUST preserve
+	//    context.Canceled (NOT errTurnInterruptAmbiguous) and MUST NOT retire a healthy session!
+	t.Run("pre_canceled_cancel_turn_preserves_healthy_session", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r7_precan",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.StartTurn(context.Background(), "auth_r7_precan", sess.SessionID, TurnStartRequest{Prompt: "slow-turn-start"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+
+		preCanceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := mgr.CancelTurn(preCanceledCtx, "auth_r7_precan", sess.SessionID); err == nil {
+			t.Fatal("expected pre-canceled CancelTurn to return error")
+		}
+
+		// Session MUST still be alive — a fresh CancelTurn with valid ctx succeeds!
+		if ok, err := mgr.CancelTurn(context.Background(), "auth_r7_precan", sess.SessionID); err != nil || !ok {
+			t.Fatalf("fresh CancelTurn after pre-canceled attempt failed (session erroneously retired?): ok=%v err=%v", ok, err)
+		}
+	})
+
+	// 4. StartTurn early-cancel handoff where turn completes cleanly right before
+	//    interruptOnce runs (returning errNoActiveTurn) MUST succeed with (turnID, nil)!
+	t.Run("early_cancel_after_clean_completion_returns_success", func(t *testing.T) {
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		h, err := rt.StartSession(context.Background(), SessionStartRequest{
+			SessionID:             "sess_r7_early_done",
+			WorkspaceDir:          canonicalTempDir(t),
+			Action:                ActionQueryAssist,
+			Context:               json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+			DeveloperInstructions: "Read-only instructions",
+		}, CallbackFuncs{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close(context.Background())
+
+		startResCh := make(chan struct {
+			id  string
+			err error
+		}, 1)
+		go func() {
+			id, sErr := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "pub_early_done", Prompt: "pre-ack-slow-complete"})
+			startResCh <- struct {
+				id  string
+				err error
+			}{id: id, err: sErr}
+		}()
+		time.Sleep(25 * time.Millisecond)
+		// Mark cancelRequested while turn/start is in flight; pre-ack already
+		// carries valid turn/completed, so by the time completeStart finishes
+		// bindAndFlushStart, turn is already cleanly completed!
+		if err := h.CancelTurn(context.Background(), "pub_early_done"); err != nil {
+			t.Fatalf("mid-start CancelTurn: %v", err)
+		}
+		res := <-startResCh
+		if res.err != nil || res.id == "" {
+			t.Fatalf("expected clean StartTurn success when turn completed before early interrupt, got (%q, %v)", res.id, res.err)
+		}
+	})
+
+	// 5. Aggregate byte budget (default 4 MiB) triggers fail-closed overflow with
+	//    only a handful of large frames (far below 256-frame count cap).
+	t.Run("aggregate_byte_budget_overflow_fails_closed", func(t *testing.T) {
+		if maxCodexQueueBytes != 4*1024*1024 {
+			t.Fatalf("default maxCodexQueueBytes = %d, want 4 MiB", maxCodexQueueBytes)
+		}
+		origBytes := maxCodexQueueBytes
+		maxCodexQueueBytes = 512
+		defer func() { maxCodexQueueBytes = origBytes }()
+
+		rt := NewCodexRuntime(CodexRuntimeConfig{
+			Binary:    os.Args[0],
+			ExtraArgs: []string{"-test.run=^TestCodexHelperProcess$", "--"},
+			ExtraEnv:  []string{"GO_WANT_CODEX_HELPER=1"},
+		})
+		mgr, err := NewSessionManager(SessionManagerConfig{Runtimes: []Runtime{rt}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r7_bytes",
+			AdapterID:     "codex",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sub, _, hub, err := mgr.SubscribeEvents("auth_r7_bytes", sess.SessionID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.Unsubscribe(sub)
+
+		if _, err := mgr.StartTurn(context.Background(), "auth_r7_bytes", sess.SessionID, TurnStartRequest{Prompt: "pre-ack-byte-overflow"}); err == nil {
+			t.Fatal("expected pre-ack aggregate byte overflow to fail StartTurn")
+		}
+		sawOverflow := false
+		deadline := time.After(3 * time.Second)
+		for !sawOverflow {
+			select {
+			case ev := <-sub.ch:
+				if ev.Type == EventTurnFailed && strings.Contains(string(ev.Payload), "notification_buffer_overflow") {
+					sawOverflow = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for byte-budget notification_buffer_overflow turn.failed")
+			}
+		}
+	})
+}
+
 func TestCodexAdapterEndToEndHTTPAndSSE(t *testing.T) {
 	const (
 		origin      = "http://localhost:3000"
@@ -1631,6 +1924,10 @@ func runCodexHelperMain() int {
 	if !strings.Contains(joinedArgs, "features.hooks=false") {
 		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing -c features.hooks=false in %v\n", appArgs)
 		return 19
+	}
+	if !strings.Contains(joinedArgs, "notify=[]") {
+		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing -c notify=[] in %v\n", appArgs)
+		return 20
 	}
 	if !strings.Contains(joinedArgs, `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`) {
 		fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing shell_environment_policy.exclude in %v\n", appArgs)
@@ -1928,6 +2225,62 @@ func runCodexHelperMain() int {
 					// Missing turn.id on turn/completed while turn is active!
 					sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"status": "completed"}}})
 				}()
+				continue
+			}
+
+			if strings.Contains(promptText, "pre-ack-valid-then-malformed-id") {
+				// Emit valid turn/completed FIRST, then a malformed-ID turn/completed
+				// while turn/start is still in flight; FIFO order must complete cleanly!
+				sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID}}})
+				sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID, "status": "completed"}}})
+				sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"status": "completed"}}})
+				time.Sleep(25 * time.Millisecond)
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				continue
+			}
+
+			if strings.Contains(promptText, "live-duplicate-id-completed") {
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				go func(tid string) {
+					time.Sleep(15 * time.Millisecond)
+					// Duplicate "id" keys in turn/completed: strict extractor MUST flag unreadable!
+					writeMu.Lock()
+					_, _ = fmt.Fprintf(os.Stdout, `{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","id":"other_turn","status":"completed"}}}`+"\n", threadID, tid)
+					writeMu.Unlock()
+				}(turnID)
+				continue
+			}
+
+			if strings.Contains(promptText, "pre-ack-slow-complete") {
+				// Emit turn/started + valid turn/completed before replying after 90ms
+				// so CancelTurn arrives mid-start and turn is already done when completeStart runs.
+				sendRaw(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID}}})
+				sendRaw(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": turnID, "status": "completed"}}})
+				time.Sleep(90 * time.Millisecond)
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
+				continue
+			}
+
+			if strings.Contains(promptText, "pre-ack-byte-overflow") {
+				// Send only 3 frames (~300 bytes each = ~900 bytes > 512 byte test cap,
+				// well under the 256 frame count limit).
+				for i := 0; i < 3; i++ {
+					sendRaw(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "turnId": turnID, "itemId": "mbytes", "delta": strings.Repeat("B", 250)}})
+				}
+				time.Sleep(150 * time.Millisecond)
+				sendRaw(map[string]any{
+					"id":     msg.ID,
+					"result": map[string]any{"turn": map[string]any{"id": turnID}},
+				})
 				continue
 			}
 

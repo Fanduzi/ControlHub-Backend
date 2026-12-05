@@ -59,6 +59,7 @@ type managedSession struct {
 	turnActive          bool
 	turnGen             uint64
 	activeTurnID        string
+	lastPublicTurnID    string
 	activeRuntimeTurnID string
 	turnCancelRequested bool
 	turnCancelDelegated bool
@@ -347,11 +348,13 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		return SessionInfo{}, errors.New("failed to start agent session")
 	}
 
-	// Publish only if auth and manager are still open; otherwise close immediately
-	// with a fresh bounded teardown context so child process and temp dir clean up.
+	// Publish only if auth, manager, and caller request context are still valid;
+	// otherwise close immediately with a fresh bounded teardown context so child
+	// process and temp dir clean up and quota reservation is released.
 	m.mu.Lock()
 	authInvalid := authCtx.Err() != nil || (m.isAuthValid != nil && !m.isAuthValid(params.AuthSessionID))
-	if m.closed || authInvalid {
+	reqCanceled := ctx.Err() != nil
+	if m.closed || authInvalid || reqCanceled {
 		m.mu.Unlock()
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
 		closeUnpublishedSession(closeCtx, sess, handle, ephemeralDir)
@@ -360,7 +363,10 @@ func (m *SessionManager) CreateSession(ctx context.Context, params CreateSession
 		if authInvalid {
 			return SessionInfo{}, ErrUnauthorized
 		}
-		return SessionInfo{}, ErrSessionClosed
+		if m.closed {
+			return SessionInfo{}, ErrSessionClosed
+		}
+		return SessionInfo{}, ctx.Err()
 	}
 	sess.handle = handle
 	m.sessions[sessionID] = sess
@@ -456,6 +462,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	sess.turnGen++
 	gen := sess.turnGen
 	sess.activeTurnID = publicTurnID
+	sess.lastPublicTurnID = publicTurnID
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
 	sess.turnCancelDelegated = false
@@ -484,7 +491,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 		}
 		sess.mu.Unlock()
 
-		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || (err == nil && strings.TrimSpace(runtimeTurnID) == "")
+		ambiguousStart := errors.Is(err, errTurnStartAmbiguous) || errors.Is(err, errSessionRetired) || errors.Is(err, ErrSessionClosed) || (err == nil && strings.TrimSpace(runtimeTurnID) == "")
 		if sameGen && ambiguousStart {
 			// Unusable/ambiguous start reply: retire the session fail-closed ONLY
 			// if this start generation still owns the active turn.
@@ -599,10 +606,10 @@ func (m *SessionManager) CancelTurn(ctx context.Context, authSessionID, sessionI
 		if errors.Is(err, errNoActiveTurn) {
 			return canceledApprovals > 0, nil
 		}
-		if errors.Is(err, errTurnInterruptAmbiguous) {
-			// Ambiguous interrupt outcome (e.g. turn/interrupt timed out after
-			// dispatch): retire cleanly while this generation still owns the
-			// session so the session is not stranded permanently busy.
+		if errors.Is(err, errTurnInterruptAmbiguous) || errors.Is(err, errSessionRetired) {
+			// Ambiguous interrupt outcome or already-retiring transport: retire
+			// cleanly while this generation still owns the session so the session
+			// is never stranded permanently busy.
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			m.closeSessionIfTurnOwns(closeCtx, sess, gen, "turn_cancel_ambiguous")
 			closeCancel()
@@ -925,8 +932,9 @@ func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *manag
 }
 
 // closeSessionIfPublicTurnOwns atomically verifies under m.mu -> sess.mu that
-// publicTurnID still owns the active turn on sess before retiring the session,
-// closing any handoff race between adapter retirement and a successor turn.
+// publicTurnID still owns sess (either active OR the most recent turn with no
+// successor started yet) before retiring the session, eliminating both
+// successor-turn clobbering and detached-retirement vs disconnect-cleanup races.
 func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess *managedSession, publicTurnID, reason string) bool {
 	if publicTurnID == "" {
 		m.closeSession(ctx, sess, reason)
@@ -938,7 +946,9 @@ func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess 
 		return false
 	}
 	sess.mu.Lock()
-	if sess.closed || !sess.turnActive || sess.activeTurnID != publicTurnID {
+	owns := (sess.turnActive && sess.activeTurnID == publicTurnID) ||
+		(!sess.turnActive && sess.lastPublicTurnID == publicTurnID)
+	if sess.closed || !owns {
 		sess.mu.Unlock()
 		m.mu.Unlock()
 		return false

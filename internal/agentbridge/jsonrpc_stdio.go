@@ -570,6 +570,11 @@ func (c *stdioRPCClient) writeJSON(ctx context.Context, v any) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Honor already-canceled/expired contexts deterministically BEFORE select
+	// so Go's pseudo-random select cannot enqueue a frame on a pre-canceled ctx.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal json-rpc message: %w", err)
@@ -667,7 +672,9 @@ func (c *stdioRPCClient) readLoop(stdout io.Reader) {
 			return
 		}
 		if len(bytes.TrimSpace(line)) > 0 {
-			c.handleLine(line)
+			if c.handleLine(line) {
+				return
+			}
 		}
 		if err != nil {
 			readErr := errTransportClosed
@@ -698,22 +705,34 @@ func (c *stdioRPCClient) failTransport(err error) {
 	_ = c.stdin.Close()
 }
 
-func (c *stdioRPCClient) handleLine(line []byte) {
+func (c *stdioRPCClient) hasPending() bool {
+	c.mu.Lock()
+	n := len(c.pending)
+	c.mu.Unlock()
+	return n > 0
+}
+
+func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 	msg, err := parseRPCMessage(line, c.allowOmitted)
 	if err != nil {
-		if errors.Is(err, errInvalidJSONRPCVersion) && msg != nil && hasRPCID(msg.ID) {
+		if errors.Is(err, errInvalidJSONRPCVersion) && msg != nil {
 			if msg.Method != "" {
-				if _, idErr := canonicalRPCID(msg.ID); idErr == nil {
-					c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version")
+				if hasRPCID(msg.ID) {
+					if _, idErr := canonicalRPCID(msg.ID); idErr == nil {
+						c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version")
+					}
 				}
-			} else {
-				c.failCorrelatedPending(msg.ID, err)
+				// Notifications with unsupported/missing jsonrpc version are ignored.
+				return false
 			}
-			return
+			if hasRPCID(msg.ID) {
+				c.failCorrelatedPending(msg.ID, err)
+				return false
+			}
 		}
 		if errors.Is(err, errMalformedRPCResponse) && msg != nil && hasRPCID(msg.ID) && msg.Method == "" {
 			c.failCorrelatedPending(msg.ID, err)
-			return
+			return false
 		}
 		// Best-effort safe correlation for any malformed JSON-RPC response frame
 		// rejected early by strict envelope validation (e.g., duplicate or wrong-case
@@ -721,8 +740,17 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 		// single unambiguous exact-case "id" and no "method".
 		if rawID, ok := extractUniqueResponseIDBestEffort(line); ok {
 			c.failCorrelatedPending(rawID, fmt.Errorf("%w: %v", errMalformedRPCResponse, err))
+			return false
 		}
-		return
+		// Fail closed on syntactically broken or uncorrelatable damaged frames
+		// while pending RPC calls exist so callers never hang indefinitely.
+		if c.hasPending() {
+			malErr := fmt.Errorf("%w: %v", errMalformedRPCResponse, err)
+			c.failTransport(malErr)
+			go c.teardown(context.Background(), false, malErr)
+			return true
+		}
+		return false
 	}
 
 	hasID := hasRPCID(msg.ID)
@@ -814,6 +842,7 @@ func (c *stdioRPCClient) handleLine(line []byte) {
 		}
 		ch <- rpcCallResult{result: append(json.RawMessage(nil), msg.Result...)}
 	}
+	return false
 }
 
 // parseRPCMessage parses a single NDJSON JSON-RPC message strictly, rejecting

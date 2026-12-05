@@ -410,6 +410,31 @@ func TestRunCapabilityProbeFallbackCleansUpDescendantsBeforeReap(t *testing.T) {
 			t.Fatalf("fallback probe cancel left live descendant pid %d", descPID)
 		}
 	})
+
+	// 4. Asynchronous watcher failure (supported=true watcher returns exited=false)
+	//    MUST seamlessly fall back to waiting on ExtraFiles sentinel EOF within
+	//    remaining ctx budget so a healthy 150ms post-stdout cleanup child succeeds!
+	t.Run("async_watcher_error_falls_back_to_sentinel_and_succeeds", func(t *testing.T) {
+		scriptPath := filepath.Join(t.TempDir(), "slow-cleanup-watcher-fail.sh")
+		script := "#!/bin/sh\nprintf '{\"supportsAllowedTools\":true}\\n'\nexec 1>&-\nsleep 0.15\nexit 0\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		failingWatcher := func(int) (<-chan bool, func(), bool) {
+			ch := make(chan bool, 1)
+			ch <- false // simulate immediate asynchronous watcher failure
+			return ch, func() {}, true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := runCapabilityProbeWithWatcher(ctx, scriptPath, os.Environ(), 4<<10, failingWatcher)
+		if err != nil {
+			t.Fatalf("async watcher failure did not fall back to sentinel cleanly: %v", err)
+		}
+		if !strings.Contains(string(out), `"supportsAllowedTools":true`) {
+			t.Fatalf("unexpected probe output: %q", string(out))
+		}
+	})
 }
 
 func TestProcGroupHelperProcess(t *testing.T) {

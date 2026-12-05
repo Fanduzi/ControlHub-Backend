@@ -47,22 +47,49 @@ func TestLiveCodexAppServerHandshakeSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live codex StartSession handshake failed: %v", err)
 	}
-	// Verify `-c features.hooks=false` actually disabled Codex command hooks live!
+	// Verify `-c features.hooks=false` and `-c notify=[]` took effect live!
 	ch, ok := handle.(*codexSessionHandle)
 	if !ok || ch.rpc == nil {
 		_ = handle.Close(context.Background())
 		t.Fatal("expected *codexSessionHandle with active rpc client")
 	}
 	var hooksResp struct {
-		Hooks []json.RawMessage `json:"hooks"`
+		Data []struct {
+			Hooks []json.RawMessage `json:"hooks"`
+		} `json:"data"`
 	}
 	if err := ch.rpc.Call(ctx, "hooks/list", map[string]any{}, &hooksResp); err != nil {
 		_ = handle.Close(context.Background())
 		t.Fatalf("live codex hooks/list failed: %v", err)
 	}
-	if len(hooksResp.Hooks) != 0 {
+	if len(hooksResp.Data) == 0 {
 		_ = handle.Close(context.Background())
-		t.Fatalf("expected empty hooks list with -c features.hooks=false, got %d hooks", len(hooksResp.Hooks))
+		t.Fatal("expected non-empty hooks/list data[] response from codex app-server")
+	}
+	for i, entry := range hooksResp.Data {
+		if len(entry.Hooks) != 0 {
+			_ = handle.Close(context.Background())
+			t.Fatalf("expected empty hooks list in data[%d] with -c features.hooks=false, got %d hooks", i, len(entry.Hooks))
+		}
+	}
+
+	var cfgResp struct {
+		Config struct {
+			Notify   []json.RawMessage `json:"notify"`
+			Features map[string]any    `json:"features"`
+		} `json:"config"`
+	}
+	if err := ch.rpc.Call(ctx, "config/read", map[string]any{}, &cfgResp); err != nil {
+		_ = handle.Close(context.Background())
+		t.Fatalf("live codex config/read failed: %v", err)
+	}
+	if len(cfgResp.Config.Notify) != 0 {
+		_ = handle.Close(context.Background())
+		t.Fatalf("expected empty notify=[] in live codex config/read, got %d entries", len(cfgResp.Config.Notify))
+	}
+	if hooksFlag, exists := cfgResp.Config.Features["hooks"]; !exists || hooksFlag != false {
+		_ = handle.Close(context.Background())
+		t.Fatalf("expected features.hooks=false in live codex config/read, got %#v (exists=%v)", hooksFlag, exists)
 	}
 	if err := handle.Close(context.Background()); err != nil {
 		t.Fatalf("live codex Close failed: %v", err)

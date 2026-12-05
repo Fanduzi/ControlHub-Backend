@@ -209,10 +209,11 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 	}
 
 	httpSrv := &http.Server{
-		Handler:           s.handler,
-		TLSConfig:         tlsCfg,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		Handler:                      s.handler,
+		TLSConfig:                    tlsCfg,
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            10 * time.Second,
+		IdleTimeout:                  120 * time.Second,
 		// WriteTimeout MUST stay 0 so long-lived SSE streams are not killed.
 	}
 

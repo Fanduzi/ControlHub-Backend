@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -582,18 +583,9 @@ func TestValidationActionsContextsAndBodyLimits(t *testing.T) {
 
 func TestResolveMCPConfigValidation(t *testing.T) {
 	dir := t.TempDir()
-	fakeBin := filepath.Join(dir, "controlhub-mcp")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nif [ \"$1\" = \"--print-capabilities\" ]; then echo '{\"supportsAllowedTools\":true}'; exit 0; fi\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	oldBin := filepath.Join(dir, "old-controlhub-mcp")
-	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	nonCapBin := filepath.Join(dir, "nocap-controlhub-mcp")
-	if err := os.WriteFile(nonCapBin, []byte("#!/bin/sh\necho '{\"supportsAllowedTools\":false}'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	fakeBin := createPortableTestMCPBinary(t, dir, "controlhub-mcp")
+	oldBin := createPortableTestMCPBinary(t, dir, "old-controlhub-mcp")
+	nonCapBin := createPortableTestMCPBinary(t, dir, "nocap-controlhub-mcp")
 	nonExec := filepath.Join(dir, "nonexec")
 	if err := os.WriteFile(nonExec, []byte("plain"), 0o644); err != nil {
 		t.Fatal(err)
@@ -664,8 +656,15 @@ func TestResolveMCPConfigValidation(t *testing.T) {
 		t.Fatalf("error reason leaked token: %q", reason)
 	}
 
-	// Non-executable binary rejected.
-	if _, ok, _ := ResolveMCPConfig(nonExec, "https://controlhub.example.internal", "chmp_secret_123"); ok {
-		t.Fatal("expected non-executable mcp binary to be rejected")
+	// Non-executable binary rejected (POSIX execute-bit check on Unix;
+	// on Windows a plain text file still fails --print-capabilities exec/probe).
+	if runtime.GOOS != "windows" {
+		if _, ok, _ := ResolveMCPConfig(nonExec, "https://controlhub.example.internal", "chmp_secret_123"); ok {
+			t.Fatal("expected non-executable mcp binary to be rejected")
+		}
+	} else {
+		if _, ok, _ := ResolveMCPConfig(dir, "https://controlhub.example.internal", "chmp_secret_123"); ok {
+			t.Fatal("expected directory mcp path to be rejected")
+		}
 	}
 }

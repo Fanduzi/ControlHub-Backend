@@ -73,12 +73,14 @@ func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig) []string {
 	args := make([]string, 0, len(a.extraArgs)+12)
 	args = append(args, a.extraArgs...)
 	args = append(args, "app-server", "--stdio")
-	// Disable Codex command hooks AND exclude CONTROLHUB_* variables from Codex
-	// shell tool environments so neither hooks nor shell commands can inherit
+	// Disable Codex command hooks, clear legacy notify commands, AND exclude
+	// CONTROLHUB_* variables from Codex shell tool environments so neither
+	// hooks, notify handlers, nor shell commands can inherit
 	// CONTROLHUB_PERSONAL_TOKEN, while mcp_servers.controlhub.env_vars still
 	// passes them strictly to controlhub-mcp.
 	args = append(args,
 		"-c", "features.hooks=false",
+		"-c", "notify=[]",
 		"-c", `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`,
 	)
 
@@ -323,6 +325,7 @@ const (
 var (
 	maxCodexPreAckBuffered     = 256
 	maxCodexPostBindQueue      = 256
+	maxCodexQueueBytes         = 4 * 1024 * 1024 // 4 MiB aggregate pre-ack / post-bind byte budget
 	codexTurnStartTimeout      = 30 * time.Second
 	codexReconcileStartTimeout = 5 * time.Second
 	codexInterruptTimeout      = 5 * time.Second
@@ -337,12 +340,16 @@ var (
 	// runtime and timed out or failed ambiguously, so ownership is retained and
 	// no duplicate turn/interrupt RPC will be sent for the same runtime turn ID.
 	errTurnInterruptAmbiguous = errors.New("codex turn/interrupt outcome ambiguous")
+	// errSessionRetired indicates the runtime transport has already claimed
+	// fail-closed retirement so callers must retire rather than release turnActive.
+	errSessionRetired = errors.New("agent session is retiring")
 )
 
 type codexBufferedNotif struct {
-	method string
-	params json.RawMessage
-	turnID string
+	method              string
+	params              json.RawMessage
+	turnID              string
+	unreadableCompleted bool
 }
 
 // codexStartState encapsulates all mutable state for one turn/start lifecycle
@@ -362,9 +369,11 @@ type codexStartState struct {
 	detached        bool
 	cancelRequested bool
 
-	preAckNotifs  map[string][]codexBufferedNotif
+	preAckNotifs  []codexBufferedNotif
 	preAckCount   int
+	preAckBytes   int
 	postBindQueue []codexBufferedNotif
+	postBindBytes int
 }
 
 func (st *codexStartState) closeStartDone() {
@@ -437,7 +446,9 @@ func (h *codexSessionHandle) clearStartLocked(st *codexStartState) {
 	st.flushing = false
 	st.preAckNotifs = nil
 	st.preAckCount = 0
+	st.preAckBytes = 0
 	st.postBindQueue = nil
+	st.postBindBytes = 0
 	st.closeStartDone()
 	if h.activeStart == st {
 		h.activeStart = nil
@@ -697,15 +708,30 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 	cancelEarly = st.cancelRequested
 	h.activeTurnID = turnID
 	h.activePublicTurnID = st.publicTurnID
-	buffered := st.preAckNotifs[turnID]
+	// Preserve strict FIFO ordering across both matching turn notifications and
+	// any unreadable/duplicate-ID turn/completed notifications that arrived
+	// while turn/start was in flight.
+	var buffered []codexBufferedNotif
+	bufferedBytes := 0
+	for _, n := range st.preAckNotifs {
+		if n.turnID == turnID || n.unreadableCompleted {
+			if n.unreadableCompleted {
+				n.turnID = turnID
+			}
+			buffered = append(buffered, n)
+			bufferedBytes += len(n.params)
+		}
+	}
 	st.preAckNotifs = nil
 	st.preAckCount = 0
-	if len(buffered) > maxCodexPostBindQueue {
+	st.preAckBytes = 0
+	if len(buffered) > maxCodexPostBindQueue || bufferedBytes > maxCodexQueueBytes {
 		emitTurnID := h.emitTurnIDLocked()
 		h.failOverflowLocked(st, emitTurnID)
 		return "", false, fmt.Errorf("%w: codex notification buffer overflow", errTurnStartAmbiguous)
 	}
 	st.postBindQueue = buffered
+	st.postBindBytes = bufferedBytes
 	st.flushing = len(buffered) > 0
 	if !st.flushing {
 		if h.activeStart == st {
@@ -727,6 +753,7 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 			if h.closed || h.retiring || len(st.postBindQueue) == 0 {
 				st.flushing = false
 				st.postBindQueue = nil
+				st.postBindBytes = 0
 				if h.activeStart == st {
 					h.activeStart = nil
 				}
@@ -735,11 +762,19 @@ func (h *codexSessionHandle) bindAndFlushStart(st *codexStartState, res rpcCallR
 			}
 			item := st.postBindQueue[0]
 			st.postBindQueue = st.postBindQueue[1:]
-			termKind := classifyCodexTerminalNotification(item.method, item.params)
+			st.postBindBytes -= len(item.params)
+			if st.postBindBytes < 0 {
+				st.postBindBytes = 0
+			}
+			termKind := codexTerminalMalformed
+			if !item.unreadableCompleted {
+				termKind = classifyCodexTerminalNotification(item.method, item.params)
+			}
 			if termKind == codexTerminalValid {
 				shouldEmit := h.markTurnTerminalLocked(item.turnID)
 				st.flushing = false
 				st.postBindQueue = nil
+				st.postBindBytes = 0
 				if h.activeStart == st {
 					h.activeStart = nil
 				}
@@ -879,7 +914,6 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		publicTurnID: strings.TrimSpace(req.TurnID),
 		startDoneCh:  make(chan struct{}),
 		starting:     true,
-		preAckNotifs: make(map[string][]codexBufferedNotif),
 	}
 
 	h.mu.Lock()
@@ -953,6 +987,11 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 			h.mu.Unlock()
 			if stillActive {
 				if err := h.interruptOnce(context.Background(), turnID); err != nil {
+					if errors.Is(err, errNoActiveTurn) {
+						// Turn completed cleanly before interruptOnce acquired h.mu;
+						// cancel arrived too late for an already-completed turn.
+						return turnID, nil
+					}
 					h.retireTransportIfTurnOwns(turnID, "turn_cancel_failed")
 					return turnID, err
 				}
@@ -971,8 +1010,12 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 		// this start state `st` so it can never touch a successor turn start.
 		h.mu.Lock()
 		if h.closed || h.retiring || h.activeStart != st {
+			isRetiring := h.retiring
 			h.clearStartLocked(st)
 			h.mu.Unlock()
+			if isRetiring {
+				return "", fmt.Errorf("%w: codex session retiring", errTurnStartAmbiguous)
+			}
 			return "", ctx.Err()
 		}
 		st.cancelRequested = true
@@ -1014,6 +1057,10 @@ func (h *codexSessionHandle) StartTurn(ctx context.Context, req TurnStartRequest
 					return
 				}
 				if err := h.interruptOnce(context.Background(), turnID); err != nil {
+					if errors.Is(err, errNoActiveTurn) {
+						// Turn completed cleanly between stillActive check and interruptOnce.
+						return
+					}
 					recErr = err
 					// Retire transport ONLY if turnID still owns the session
 					// (never killing a successor turn after turnID completed cleanly).
@@ -1159,10 +1206,15 @@ func (h *codexSessionHandle) interruptOnce(ctx context.Context, turnID string) e
 
 	rpcKey, resCh, startErr := h.rpc.startCall(callCtx, "turn/interrupt", params)
 	if startErr != nil {
-		// Pre-dispatch cancellation never put turn/interrupt on the wire; safe
-		// to release ownership so a fresh context can retry.
+		// Pre-dispatch cancellation never put turn/interrupt on the wire:
+		// release ownership in h.interrupts and preserve the original context
+		// error (NOT errTurnInterruptAmbiguous) so a pre-canceled caller never
+		// retires a healthy session.
 		preDispatchCancel := errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded)
 		retErr := errTurnInterruptAmbiguous
+		if preDispatchCancel {
+			retErr = startErr
+		}
 		h.mu.Lock()
 		is.err = retErr
 		if preDispatchCancel {
@@ -1228,6 +1280,10 @@ func (h *codexSessionHandle) CancelTurn(ctx context.Context, turnID string) erro
 	if h.closed {
 		h.mu.Unlock()
 		return nil
+	}
+	if h.retiring {
+		h.mu.Unlock()
+		return errSessionRetired
 	}
 	if st := h.activeStart; st != nil {
 		matchesStart := (st.publicTurnID != "" && reqTurnID == st.publicTurnID) ||
@@ -1492,16 +1548,41 @@ func (h *codexSessionHandle) handleProcessExit(_ error) {
 func extractCodexNotificationMeta(method string, params json.RawMessage) (threadID, turnID string, ok bool) {
 	switch method {
 	case "turn/started", "turn/completed":
-		var p struct {
-			ThreadID string `json:"threadId"`
-			Turn     struct {
-				ID string `json:"id"`
-			} `json:"turn"`
+		// Use strict exact-case duplicate-free decoding so duplicate "id" or
+		// "turn" keys are flagged unreadable instead of silently picking the
+		// last duplicate key via json.Unmarshal.
+		fields, err := decodeStrictJSONObjectFields(params, []string{"threadId", "turn"})
+		if err != nil {
+			var threadProbe struct {
+				ThreadID string `json:"threadId"`
+			}
+			_ = json.Unmarshal(params, &threadProbe)
+			return threadProbe.ThreadID, "", false
 		}
-		if err := json.Unmarshal(params, &p); err != nil {
-			return "", "", false
+		if rawThread, hasThread := fields["threadId"]; hasThread {
+			if tid, tErr := decodeStrictJSONString(rawThread); tErr == nil {
+				threadID = tid
+			} else {
+				return "", "", false
+			}
 		}
-		return p.ThreadID, strings.TrimSpace(p.Turn.ID), true
+		turnRaw, hasTurn := fields["turn"]
+		if !hasTurn {
+			return threadID, "", false
+		}
+		turnFields, err := decodeStrictJSONObjectFields(turnRaw, []string{"id"})
+		if err != nil {
+			return threadID, "", false
+		}
+		idRaw, hasID := turnFields["id"]
+		if !hasID {
+			return threadID, "", false
+		}
+		tid, err := decodeStrictJSONString(idRaw)
+		if err != nil {
+			return threadID, "", false
+		}
+		return threadID, strings.TrimSpace(tid), true
 	case "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 		"item/started", "item/mcpToolCall/progress", "item/completed", "error":
 		var p struct {
@@ -1520,23 +1601,53 @@ func extractCodexNotificationMeta(method string, params json.RawMessage) (thread
 func (h *codexSessionHandle) handleNotification(method string, params json.RawMessage) {
 	threadID, turnID, ok := extractCodexNotificationMeta(method, params)
 	if !ok || turnID == "" {
-		// If a turn/completed notification has missing/unreadable/non-string
-		// turn.id while a turn is active (and is not explicitly for a different
-		// thread), fail closed cleanly instead of silently dropping it and
-		// stranding the active turn busy.
-		if method == "turn/completed" {
-			var threadProbe struct {
-				ThreadID string `json:"threadId"`
+		// If a turn/completed notification has missing/unreadable/duplicate
+		// turn.id (and is not explicitly for a different thread), route it in
+		// FIFO order through activeStart queues when buffering/flushing, or
+		// fail closed immediately if a live turn is active without an activeStart.
+		if method == "turn/completed" && h.matchesThread(threadID) {
+			h.mu.Lock()
+			if h.closed || h.retiring {
+				h.mu.Unlock()
+				return
 			}
-			_ = json.Unmarshal(params, &threadProbe)
-			if h.matchesThread(threadProbe.ThreadID) {
-				h.mu.Lock()
-				if !h.closed && !h.retiring && (h.activeTurnID != "" || h.activeStart != nil) {
-					h.failMalformedTurnCompletedLocked(h.activeStart, h.activeTurnID, h.emitTurnIDLocked())
+			if st := h.activeStart; st != nil {
+				if st.starting {
+					if st.preAckCount >= maxCodexPreAckBuffered || st.preAckBytes+len(params) > maxCodexQueueBytes {
+						h.failOverflowLocked(st, st.publicTurnID)
+						return
+					}
+					st.preAckNotifs = append(st.preAckNotifs, codexBufferedNotif{
+						method:              method,
+						params:              append(json.RawMessage(nil), params...),
+						unreadableCompleted: true,
+					})
+					st.preAckCount++
+					st.preAckBytes += len(params)
+					h.mu.Unlock()
 					return
 				}
-				h.mu.Unlock()
+				if st.flushing {
+					if len(st.postBindQueue) >= maxCodexPostBindQueue || st.postBindBytes+len(params) > maxCodexQueueBytes {
+						h.failOverflowLocked(st, h.emitTurnIDLocked())
+						return
+					}
+					st.postBindQueue = append(st.postBindQueue, codexBufferedNotif{
+						method:              method,
+						params:              append(json.RawMessage(nil), params...),
+						turnID:              h.activeTurnID,
+						unreadableCompleted: true,
+					})
+					st.postBindBytes += len(params)
+					h.mu.Unlock()
+					return
+				}
 			}
+			if h.activeTurnID != "" {
+				h.failMalformedTurnCompletedLocked(nil, h.activeTurnID, h.emitTurnIDLocked())
+				return
+			}
+			h.mu.Unlock()
 		}
 		return
 	}
@@ -1551,10 +1662,9 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 	}
 	if st := h.activeStart; st != nil {
 		if st.starting {
-			// Buffer pre-ack notifications keyed by turnId up to maxCodexPreAckBuffered.
-			// On overflow, fail closed by retiring the session cleanly so a terminal
-			// notification can never be silently dropped.
-			if st.preAckCount >= maxCodexPreAckBuffered {
+			// Buffer pre-ack notifications in strict FIFO order bounded by BOTH
+			// frame count (maxCodexPreAckBuffered) and aggregate bytes (maxCodexQueueBytes).
+			if st.preAckCount >= maxCodexPreAckBuffered || st.preAckBytes+len(params) > maxCodexQueueBytes {
 				emitTurnID := st.publicTurnID
 				if emitTurnID == "" {
 					emitTurnID = turnID
@@ -1562,12 +1672,13 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 				h.failOverflowLocked(st, emitTurnID)
 				return
 			}
-			st.preAckNotifs[turnID] = append(st.preAckNotifs[turnID], codexBufferedNotif{
+			st.preAckNotifs = append(st.preAckNotifs, codexBufferedNotif{
 				method: method,
 				params: append(json.RawMessage(nil), params...),
 				turnID: turnID,
 			})
 			st.preAckCount++
+			st.preAckBytes += len(params)
 			h.mu.Unlock()
 			return
 		}
@@ -1576,7 +1687,7 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 				h.mu.Unlock()
 				return
 			}
-			if len(st.postBindQueue) >= maxCodexPostBindQueue {
+			if len(st.postBindQueue) >= maxCodexPostBindQueue || st.postBindBytes+len(params) > maxCodexQueueBytes {
 				h.failOverflowLocked(st, h.emitTurnIDLocked())
 				return
 			}
@@ -1585,6 +1696,7 @@ func (h *codexSessionHandle) handleNotification(method string, params json.RawMe
 				params: append(json.RawMessage(nil), params...),
 				turnID: turnID,
 			})
+			st.postBindBytes += len(params)
 			h.mu.Unlock()
 			return
 		}

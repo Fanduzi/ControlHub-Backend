@@ -2432,3 +2432,132 @@ func TestListenAndServeInvalidTLSFailsBeforeBindingAndNeverCallsOnReady(t *testi
 		t.Fatal("onReady MUST NOT be called when TLS certificate/key fails to load")
 	}
 }
+
+func TestListenAndServeOptionsStarWithStalledBodyRejectedCleanly(t *testing.T) {
+	srv, err := NewServer(Config{
+		AllowedOrigins: []string{"http://localhost:3000"},
+		PairingCode:    "CHB-OPTIONS-STAR-1234",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.postReadDeadline = 150 * time.Millisecond
+
+	srvCtx, stopSrv := context.WithCancel(context.Background())
+	defer stopSrv()
+	readyCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ListenAndServe(srvCtx, "127.0.0.1:0", "", "", func(addr string) {
+			readyCh <- addr
+		})
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-readyCh:
+	case sErr := <-errCh:
+		t.Fatalf("ListenAndServe failed prematurely: %v", sErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ListenAndServe")
+	}
+	defer func() {
+		stopSrv()
+		<-errCh
+	}()
+
+	conn, err := net.DialTimeout("tcp", boundAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", boundAddr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	// Send raw HTTP/1 OPTIONS * with a stalled 100-byte body and untrusted Origin;
+	// DisableGeneralOptionsHandler: true must route it through securityMiddleware,
+	// reject it with 403 + Connection: close, and close the socket without hanging!
+	rawReq := "OPTIONS * HTTP/1.1\r\n" +
+		"Host: " + boundAddr + "\r\n" +
+		"Origin: http://evil.example\r\n" +
+		"Content-Length: 100\r\n" +
+		"\r\n"
+	if _, err := conn.Write([]byte(rawReq)); err != nil {
+		t.Fatalf("write OPTIONS *: %v", err)
+	}
+	rawResp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read OPTIONS * response: %v", err)
+	}
+	respStr := string(rawResp)
+	if !strings.Contains(respStr, "HTTP/1.1 403") {
+		t.Fatalf("expected HTTP/1.1 403 for OPTIONS *, got:\n%s", respStr)
+	}
+	if !strings.Contains(strings.ToLower(respStr), "connection: close") {
+		t.Fatalf("expected Connection: close for stalled OPTIONS *, got:\n%s", respStr)
+	}
+}
+
+func TestCreateSessionCanceledBeforePublishClosesChildAndReleasesQuota(t *testing.T) {
+	closedCh := make(chan struct{}, 1)
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+
+	rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+	rt.onStart = func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+		h := &fakeSessionHandle{
+			sessionID: req.SessionID,
+			cb:        cb,
+			onClose: func(context.Context) error {
+				select {
+				case closedCh <- struct{}{}:
+				default:
+				}
+				return nil
+			},
+		}
+		// Cancel caller ctx right as StartSession returns a healthy handle (before
+		// SessionManager acquires the final publication lock!).
+		if reqCtx.Err() == nil {
+			cancelReq()
+		}
+		return h, nil
+	}
+
+	mgr, err := NewSessionManager(SessionManagerConfig{
+		Runtimes:           []Runtime{rt},
+		MaxSessionsPerAuth: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.CloseAll(context.Background(), "done")
+
+	_, err = mgr.CreateSession(reqCtx, CreateSessionParams{
+		AuthSessionID: "auth_pub_cancel",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when ctx canceled before publish, got %v", err)
+	}
+
+	// Child handle MUST have been closed cleanly.
+	select {
+	case <-closedCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("unpublished handle.Close() was not called after pre-publish cancel")
+	}
+
+	// Quota slot (MaxSessionsPerAuth=1) MUST be free for a subsequent CreateSession!
+	sess2, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+		AuthSessionID: "auth_pub_cancel",
+		AdapterID:     "fake",
+		Action:        ActionQueryAssist,
+		Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+	})
+	if err != nil {
+		t.Fatalf("quota slot leaked after pre-publish cancel: %v", err)
+	}
+	if sess2.SessionID == "" {
+		t.Fatal("expected valid successor sessionId")
+	}
+}

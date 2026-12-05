@@ -583,3 +583,40 @@ func TestStdioRPCNotifyHonorsContextDeadlineWhenWriteQueueStalled(t *testing.T) 
 		t.Fatalf("Notify hung past ctx deadline: %v", elapsed)
 	}
 }
+
+func TestStdioRPCBrokenUncorrelatableFrameFailsTransportClosed(t *testing.T) {
+	cases := []struct {
+		name  string
+		reply string
+	}{
+		{name: "truncated_json_response", reply: `{"jsonrpc":"2.0","id":1,"result":{"ok":`},
+		{name: "duplicate_top_level_id", reply: `{"jsonrpc":"2.0","id":1,"id":2,"result":{"ok":true}}`},
+		{name: "non_json_garbage_stdout", reply: `BROKEN STDOUT GARBAGE`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc, err := startStdioRPCClient(stdioRPCConfig{
+				Command:       os.Args[0],
+				Args:          []string{"-test.run=^TestMalformedReplyHelperProcess$"},
+				Dir:           t.TempDir(),
+				Env:           append(os.Environ(), "GO_WANT_MALFORMED_REPLY_HELPER=1", "MALFORMED_REPLY_LINE="+tc.reply),
+				ShutdownGrace: 200 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("startStdioRPCClient: %v", err)
+			}
+			defer rpc.Close(context.Background())
+
+			startedAt := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = rpc.Call(ctx, "ping", map[string]any{}, nil)
+			if !errors.Is(err, errMalformedRPCResponse) {
+				t.Fatalf("%s: err = %v, want errMalformedRPCResponse", tc.name, err)
+			}
+			if elapsed := time.Since(startedAt); elapsed > 1500*time.Millisecond {
+				t.Fatalf("%s: expected prompt fail-closed on broken frame, took %v", tc.name, elapsed)
+			}
+		})
+	}
+}
