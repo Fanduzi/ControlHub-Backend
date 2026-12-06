@@ -73,25 +73,25 @@ func TestOriginAndErrorBoundary(t *testing.T) {
 	if _, err := up.queryClient().targets(t.Context(), 1, 0, ""); err == nil || targetCalls.Load() != 0 {
 		t.Fatal("request followed an upstream redirect")
 	}
-	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"unknown","message":"`+secret+`"}`), model.MachineScopeGovernedSelect, true, secret).Error(), secret) {
+	if strings.Contains(decodeHTTPError(403, strings.NewReader(`{"error":"unknown","message":"`+secret+`"}`), model.MachineScopeGovernedSelect, true, false, secret, nil).Error(), secret) {
 		t.Fatal("error leaked credential from message")
 	}
-	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"`+secret+`"}`), model.MachineScopeGovernedSelect, true, secret).Error(), secret) {
+	if strings.Contains(decodeHTTPError(403, strings.NewReader(`{"error":"`+secret+`"}`), model.MachineScopeGovernedSelect, true, false, secret, nil).Error(), secret) {
 		t.Fatal("error leaked credential from error code")
 	}
-	if strings.Contains(controlledHTTPError(403, strings.NewReader(`{"error":"\u0063hmp_unit_fixture"}`), model.MachineScopeGovernedSelect, true, secret).Error(), secret) {
+	if strings.Contains(decodeHTTPError(403, strings.NewReader(`{"error":"\u0063hmp_unit_fixture"}`), model.MachineScopeGovernedSelect, true, false, secret, nil).Error(), secret) {
 		t.Fatal("error leaked unicode-escaped credential from error code")
 	}
 	// Trailing JSON tokens on an error payload must be rejected (no controlled code echoed).
-	if got := controlledHTTPError(400, strings.NewReader(`{"error":"validation_failed"}{"trailing":1}`), model.MachineScopeGovernedSelect, true, secret).Error(); got != "ControlHub request refused (HTTP 400)" {
+	if got := decodeHTTPError(400, strings.NewReader(`{"error":"validation_failed"}{"trailing":1}`), model.MachineScopeGovernedSelect, true, false, secret, nil).Error(); got != "ControlHub request refused (HTTP 400)" {
 		t.Fatalf("trailing error JSON got %q, want generic HTTP 400 refusal", got)
 	}
 	// Legacy query server keeps exact pre-M13 machine_scope_denied text without scope suffix.
-	if got := controlledHTTPError(403, strings.NewReader(`{"error":"machine_scope_denied"}`), model.MachineScopeGovernedSelect, false, secret).Error(); got != "machine_scope_denied" {
+	if got := decodeHTTPError(403, strings.NewReader(`{"error":"machine_scope_denied"}`), model.MachineScopeGovernedSelect, false, true, secret, nil).Error(); got != "machine_scope_denied" {
 		t.Fatalf("legacy query error = %q, want exact machine_scope_denied", got)
 	}
 	// Full server appends the required scope hint cleanly.
-	if got := controlledHTTPError(403, strings.NewReader(`{"error":"machine_scope_denied"}`), model.MachineScopeInventoryRead, true, secret).Error(); got != `machine_scope_denied: personal token requires scope "inventory:read"` {
+	if got := decodeHTTPError(403, strings.NewReader(`{"error":"machine_scope_denied"}`), model.MachineScopeInventoryRead, true, false, secret, nil).Error(); got != `machine_scope_denied: personal token requires scope "inventory:read"` {
 		t.Fatalf("full server scope error = %q", got)
 	}
 }

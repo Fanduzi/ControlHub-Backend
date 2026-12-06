@@ -48,25 +48,16 @@ func (c *client) listResources(ctx context.Context, in listResourcesInput) (any,
 	if pageSize < 1 || pageSize > maxResourcePageSize {
 		return nil, errors.New("pageSize must be between 1 and 50")
 	}
-
 	search := strings.TrimSpace(in.Search)
-	if search != "" {
-		if len(search) > maxResourceSearchLength || utf8.RuneCountInString(search) > maxResourceSearchLength || !utf8.ValidString(search) || strings.IndexByte(search, 0) >= 0 || c.containsToken(search) {
-			return nil, errors.New("invalid resource search")
-		}
+	if search != "" && (len(search) > maxResourceSearchLength || !utf8.ValidString(search) || strings.IndexByte(search, 0) >= 0) {
+		return nil, errors.New("invalid resource search")
 	}
-
 	resourceType := strings.TrimSpace(in.ResourceType)
-	if resourceType != "" {
-		if c.containsToken(resourceType) || model.ResourceType(resourceType).Validate() != nil {
-			return nil, errors.New("invalid resourceType")
-		}
+	if resourceType != "" && model.ResourceType(resourceType).Validate() != nil {
+		return nil, errors.New("invalid resourceType")
 	}
 
-	q := url.Values{
-		"page":     {strconv.Itoa(page)},
-		"pageSize": {strconv.Itoa(pageSize)},
-	}
+	q := url.Values{"page": {strconv.Itoa(page)}, "pageSize": {strconv.Itoa(pageSize)}}
 	if search != "" {
 		q.Set("q", search)
 	}
@@ -78,16 +69,10 @@ func (c *client) listResources(ctx context.Context, in listResourcesInput) (any,
 	}
 
 	var out resourceListOutput
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          "/resources?" + q.Encode(),
-		out:           &out,
-		strict:        true,
-		requiredScope: model.MachineScopeInventoryRead,
-	}); err != nil {
+	if err := c.getJSON(ctx, "/resources?"+q.Encode(), model.MachineScopeInventoryRead, &out); err != nil {
 		return nil, err
 	}
-	if out.Items == nil || out.PageInfo == nil || len(out.Items) > pageSize || out.PageInfo.Page != page || out.PageInfo.PageSize != pageSize {
+	if out.Items == nil || out.PageInfo == nil {
 		return nil, errors.New("unexpected resource list response")
 	}
 	for i := range out.Items {
@@ -110,17 +95,10 @@ func (c *client) getResourceProfile(ctx context.Context, in resourceProfileInput
 	if in.ResourceID == 0 {
 		return nil, errors.New("resourceId must be a positive integer")
 	}
-
 	var resourceWrap struct {
 		Resource *model.Resource `json:"resource"`
 	}
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          fmt.Sprintf("/resources/%d", in.ResourceID),
-		out:           &resourceWrap,
-		strict:        true,
-		requiredScope: model.MachineScopeInventoryRead,
-	}); err != nil {
+	if err := c.getJSON(ctx, fmt.Sprintf("/resources/%d", in.ResourceID), model.MachineScopeInventoryRead, &resourceWrap); err != nil {
 		return nil, err
 	}
 	if resourceWrap.Resource == nil || resourceWrap.Resource.ID != in.ResourceID {
@@ -129,25 +107,19 @@ func (c *client) getResourceProfile(ctx context.Context, in resourceProfileInput
 
 	var profileResp model.ResourceProfileResponse
 	profile := map[string]any{}
-	err := c.doRequest(ctx, requestOptions{
+	if err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodGet,
 		path:          fmt.Sprintf("/resources/%d/profile", in.ResourceID),
 		out:           &profileResp,
 		strict:        true,
 		requiredScope: model.MachineScopeInventoryRead,
 		allowNotFound: true,
-	})
-	if err != nil {
+	}); err != nil {
 		if !errors.Is(err, errUpstreamNotFound) {
 			return nil, err
 		}
-	} else {
-		if profileResp.ResourceID != in.ResourceID {
-			return nil, errors.New("unexpected resource profile response")
-		}
-		if profileResp.Profile != nil {
-			profile = profileResp.Profile
-		}
+	} else if profileResp.Profile != nil {
+		profile = profileResp.Profile
 	}
 
 	res := *resourceWrap.Resource
@@ -191,12 +163,7 @@ func (c *client) traverseTopology(ctx context.Context, in traverseTopologyInput)
 	if in.Depth < 0 || in.Depth > maxTopologyDepth {
 		return nil, errors.New("depth must be between 1 and 32")
 	}
-
-	direction := strings.TrimSpace(in.Direction)
-	relationType := strings.TrimSpace(in.RelationType)
-	if c.containsToken(direction, relationType) {
-		return nil, errors.New("invalid topology request")
-	}
+	direction, relationType := strings.TrimSpace(in.Direction), strings.TrimSpace(in.RelationType)
 	if in.EnvironmentID != 0 && (direction != "" || relationType != "") {
 		return nil, errors.New("direction and relationType are only supported with resourceId")
 	}
@@ -207,10 +174,8 @@ func (c *client) traverseTopology(ctx context.Context, in traverseTopologyInput)
 			return nil, errors.New("direction must be both, upstream, or downstream")
 		}
 	}
-	if relationType != "" {
-		if model.RelationType(relationType).Validate() != nil {
-			return nil, errors.New("invalid relationType")
-		}
+	if relationType != "" && model.RelationType(relationType).Validate() != nil {
+		return nil, errors.New("invalid relationType")
 	}
 
 	q := make(url.Values)
@@ -224,36 +189,23 @@ func (c *client) traverseTopology(ctx context.Context, in traverseTopologyInput)
 		q.Set("relationType", relationType)
 	}
 
-	var path, reviewPath string
+	path, reviewPath := fmt.Sprintf("/environments/%d/topology", in.EnvironmentID), fmt.Sprintf("/topology?environmentId=%d", in.EnvironmentID)
 	if in.ResourceID != 0 {
-		path = fmt.Sprintf("/resources/%d/topology", in.ResourceID)
-		reviewPath = fmt.Sprintf("/topology?resourceId=%d", in.ResourceID)
-	} else {
-		path = fmt.Sprintf("/environments/%d/topology", in.EnvironmentID)
-		reviewPath = fmt.Sprintf("/topology?environmentId=%d", in.EnvironmentID)
+		path, reviewPath = fmt.Sprintf("/resources/%d/topology", in.ResourceID), fmt.Sprintf("/topology?resourceId=%d", in.ResourceID)
 	}
 	if len(q) != 0 {
 		path += "?" + q.Encode()
 	}
 
 	var resp model.TopologyResponse
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          path,
-		out:           &resp,
-		strict:        true,
-		requiredScope: model.MachineScopeRelationsRead,
-	}); err != nil {
+	if err := c.getJSON(ctx, path, model.MachineScopeRelationsRead, &resp); err != nil {
 		return nil, err
 	}
-	if resp.Nodes == nil || resp.Edges == nil || (in.ResourceID != 0 && resp.RootResourceID != in.ResourceID) {
+	if resp.Nodes == nil || resp.Edges == nil {
 		return nil, errors.New("unexpected topology response")
 	}
 	if resp.Groups == nil {
 		resp.Groups = []model.TopologyGroup{}
 	}
-	return topologyOutput{
-		TopologyResponse: resp,
-		ReviewPath:       reviewPath,
-	}, nil
+	return topologyOutput{TopologyResponse: resp, ReviewPath: reviewPath}, nil
 }

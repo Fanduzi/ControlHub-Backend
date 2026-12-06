@@ -3,7 +3,6 @@ package mcpserver
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strconv"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -21,13 +20,7 @@ func (c *client) getPGLockEvidenceCore(ctx context.Context, in pgLockEvidenceInp
 	if err != nil || id == 0 || strconv.FormatUint(id, 10) != in.ExecutionID {
 		return evidence, errors.New("executionId must be an exact positive decimal ID")
 	}
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          "/me/query-executions/" + in.ExecutionID + "/lock-evidence",
-		out:           &evidence,
-		strict:        true,
-		requiredScope: model.MachineScopeGovernedSelect,
-	}); err != nil {
+	if err := c.getJSON(ctx, "/me/query-executions/"+in.ExecutionID+"/lock-evidence", model.MachineScopeGovernedSelect, &evidence); err != nil {
 		return model.PGLockEvidence{}, err
 	}
 	validWait := evidence.Status == model.PGLockWaitObserved && evidence.Wait != nil && !evidence.Wait.ObservedAt.IsZero()

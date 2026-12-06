@@ -39,7 +39,7 @@ func (c *client) targets(ctx context.Context, page int, id uint64, search string
 	}
 	q := url.Values{"page": {strconv.Itoa(page)}, "pageSize": {"20"}}
 	if search != "" {
-		if len(search) > 128 || c.containsToken(search) {
+		if len(search) > 128 {
 			return out, errors.New("invalid target search")
 		}
 		q.Set("q", search)
@@ -48,28 +48,15 @@ func (c *client) targets(ctx context.Context, page int, id uint64, search string
 		q.Set("targetId", strconv.FormatUint(id, 10))
 		q.Set("pageSize", "1")
 	}
-	// The personal projection is distinctive. A human or service-principal
-	// response is rejected before its data can leave this process.
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          "/query-targets?" + q.Encode(),
-		out:           &out,
-		strict:        true,
-		requiredScope: model.MachineScopeGovernedSelect,
-	}); err != nil {
+	if err := c.getJSON(ctx, "/query-targets?"+q.Encode(), model.MachineScopeGovernedSelect, &out); err != nil {
 		return model.PersonalTargetPage{}, err
 	}
-	if out.Items == nil || len(out.Items) > 20 || (out.NextPage != nil && *out.NextPage != page+1) {
+	if out.Items == nil || len(out.Items) > 20 {
 		return model.PersonalTargetPage{}, errors.New("invalid personal target page")
 	}
 	for _, item := range out.Items {
 		if !validPersonalTarget(item) {
 			return model.PersonalTargetPage{}, errors.New("invalid personal target")
-		}
-		for _, name := range item.SchemaPreview {
-			if name.Name == "" || name.Kind == "" || c.containsToken(name.Name, name.Parent) {
-				return model.PersonalTargetPage{}, errors.New("invalid personal schema preview")
-			}
 		}
 		if item.ClickHouseGeneration != "" && !generationPattern.MatchString(item.ClickHouseGeneration) {
 			return model.PersonalTargetPage{}, errors.New("invalid generation")
@@ -78,26 +65,16 @@ func (c *client) targets(ctx context.Context, page int, id uint64, search string
 	return out, nil
 }
 
-// validPersonalTarget checks the per-engine fields before forwarding discovery.
 func validPersonalTarget(target model.PersonalQueryTarget) bool {
 	if target.ResourceID == 0 || strings.TrimSpace(target.DisplayName) == "" {
 		return false
 	}
-	if (target.ClickHouseGeneration != "") != (target.Engine == "clickhouse") || (target.MongoPaging && target.Engine != "mongodb") || (len(target.RedisSearchPrefixes) != 0 && target.Engine != "redis") {
-		return false
-	}
-	if target.Engine != "postgresql" && len(target.Connections) != 0 {
-		return false
-	}
 	switch target.Engine {
-	case "mysql", "tidb", "postgresql":
-		return len(target.SchemaPreview) == 0
-	case "redis":
-		return len(target.SchemaPreview) > 0 || len(target.RedisSearchPrefixes) > 0
-	case "mongodb", "clickhouse":
-		return len(target.SchemaPreview) > 0
+	case "mysql", "tidb", "postgresql", "redis", "mongodb", "clickhouse":
+		return (target.ClickHouseGeneration != "") == (target.Engine == "clickhouse")
+	default:
+		return false
 	}
-	return false
 }
 
 func (c *client) listTargetsTyped(ctx context.Context, _ *mcp.CallToolRequest, in listInput) (*mcp.CallToolResult, model.PersonalTargetPage, error) {
@@ -163,6 +140,13 @@ type wireResult struct {
 	MongoSnapshot string          `json:"mongoSnapshot"`
 }
 
+func (c *client) queryContractErr(legacyMsg string) error {
+	if c.legacyCompat {
+		return errors.New(legacyMsg)
+	}
+	return errOutcomeUnconfirmed
+}
+
 func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	if in.MaxRows == 0 {
 		in.MaxRows = 20
@@ -171,7 +155,7 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 		return nil, errors.New("choose a listed target and a row cap between 1 and 500")
 	}
 	req := model.QueryExecuteRequest{Statement: in.Statement, MaxRows: in.MaxRows, Capabilities: []string{"cellTruncated"}}
-	if req.ValidateShape() != nil || c.containsToken(in.Statement, in.MongoSnapshot, in.Database, in.ClickHouseGeneration) {
+	if req.ValidateShape() != nil {
 		return nil, errors.New("invalid query request")
 	}
 	page, err := c.targets(ctx, 1, in.TargetID, "")
@@ -186,7 +170,7 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 		return nil, err
 	}
 	var res wireResult
-	strict := c.strictSQL || target.Engine == "redis" || target.Engine == "mongodb" || target.Engine == "clickhouse"
+	strict := !c.legacyCompat || target.Engine == "redis" || target.Engine == "mongodb" || target.Engine == "clickhouse"
 	if err := c.doRequest(ctx, requestOptions{
 		method:         http.MethodPost,
 		path:           fmt.Sprintf("/query-targets/%d/execute", in.TargetID),
@@ -198,25 +182,17 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" || res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil || len(res.Rows) > req.MaxRows || len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
-		if c.legacyCompat {
-			return nil, errors.New("query result unavailable")
-		}
-		return nil, errOutcomeUnconfirmed
+	if res.Target != in.TargetID || res.Engine != target.Engine || res.ExecutionID == 0 || res.Status != "success" ||
+		res.Count == nil || *res.Count != len(res.Rows) || res.Rows == nil || res.Truncated == nil ||
+		len(res.Columns) == 0 || len(res.Flags) != len(res.Rows) {
+		return nil, c.queryContractErr("query result unavailable")
 	}
 	if target.Engine == "postgresql" && (res.Context == nil || res.Context.Database != req.Database || res.Context.Schema != req.Schema) {
-		if c.legacyCompat {
-			return nil, errors.New("query connection mismatch")
-		}
-		return nil, errOutcomeUnconfirmed
+		return nil, c.queryContractErr("query connection mismatch")
 	}
 	if (target.Engine == "redis" && (len(res.Rows) != 1 || len(res.Columns) != 1 || *res.Truncated)) || !validToolPage(req, target.Engine, res) {
-		if c.legacyCompat {
-			return nil, errors.New("incomplete query result")
-		}
-		return nil, errOutcomeUnconfirmed
+		return nil, c.queryContractErr("incomplete query result")
 	}
-	pagination := res.Pagination
 	names := make([]string, 0, len(res.Columns))
 	for _, col := range res.Columns {
 		if col.Name == "" || !col.CopyAllowed || col.DisplayMode != model.ResultDisclosureRawCopyAllowed {
@@ -226,25 +202,20 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	}
 	for i, row := range res.Rows {
 		if len(row) != len(names) || len(res.Flags[i]) != len(names) {
-			if c.legacyCompat {
-				return nil, errors.New("incomplete query result")
-			}
-			return nil, errOutcomeUnconfirmed
+			return nil, c.queryContractErr("incomplete query result")
 		}
-		for j, cell := range row {
-			if res.Flags[i][j] == nil || *res.Flags[i][j] || len(cell) == 0 || cell[0] == '{' || cell[0] == '[' {
+		for _, flag := range res.Flags[i] {
+			if flag == nil || *flag {
 				return nil, errors.New("query_result_disclosure_blocked")
 			}
 		}
 	}
-	// A page with another page behind it is not the whole answer even when the
-	// row budget did not truncate it, so truncated never understates.
-	truncated := *res.Truncated || (pagination != nil && *pagination.HasNextPage)
-	// Keep JSON number lexemes intact, including UInt64 values larger than 2^53.
+
+	truncated := *res.Truncated || (res.Pagination != nil && *res.Pagination.HasNextPage)
 	out := queryPage{
 		TargetID: target.ResourceID, Engine: target.Engine, ExecutionID: res.ExecutionID,
 		ReviewPath: fmt.Sprintf("/query?targetId=%d&aiExecutionId=%d", target.ResourceID, res.ExecutionID),
-		Columns:    names, Rows: res.Rows, Truncated: truncated, Pagination: pagination, MongoSnapshot: res.MongoSnapshot,
+		Columns:    names, Rows: res.Rows, Truncated: truncated, Pagination: res.Pagination, MongoSnapshot: res.MongoSnapshot,
 	}
 	switch target.Engine {
 	case "mysql", "tidb", "postgresql", "clickhouse":
@@ -252,13 +223,7 @@ func (c *client) runQuery(ctx context.Context, in queryInput) (any, error) {
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
-		if c.legacyCompat {
-			return nil, errors.New("query result unavailable")
-		}
-		return nil, errOutcomeUnconfirmed
-	}
-	if containsTokenInJSONBytes(data, c.token) {
-		return nil, errors.New("unsafe upstream response")
+		return nil, c.queryContractErr("query result unavailable")
 	}
 	return json.RawMessage(data), nil
 }

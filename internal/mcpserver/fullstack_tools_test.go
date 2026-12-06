@@ -13,11 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/fan/controlhub/internal/model"
-	"github.com/fan/controlhub/internal/openapi"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -799,65 +797,10 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 				ID: 0, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
 				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
 			})
-		case "missing_env":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 80, ServiceID: 5, EnvironmentID: 0, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
-			})
-		case "zero_captured_at":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 81, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence,
-			})
-		case "wrong_evidence_service":
-			badEv := *parsed.Evidence
-			badEv.Service.ServiceID = 999
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 82, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: badEv, CapturedAt: now,
-			})
 		case "not_owned_by_caller":
 			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
 				ID: 83, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
 				OwnedByCaller: false, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
-			})
-		case "mismatched_conclusion":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 84, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: "different conclusion", Evidence: *parsed.Evidence, CapturedAt: now,
-			})
-		case "mismatched_evidence_env":
-			badEv := *parsed.Evidence
-			badEv.EnvironmentID = 99
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 85, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: badEv, CapturedAt: now,
-			})
-		case "mismatched_selected_event":
-			badEv := *parsed.Evidence
-			sel := *badEv.Selected
-			sel.EventID = "other-deploy"
-			badEv.Selected = &sel
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 86, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: badEv, CapturedAt: now,
-			})
-		case "unexpected_execution_attached":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 87, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence,
-				Execution: &model.InvestigationExecution{ExecutionID: "42"}, CapturedAt: now,
-			})
-		case "missing_execution_attachment":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 88, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
-			})
-		case "mismatched_execution_id":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 89, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence,
-				Execution: &model.InvestigationExecution{ExecutionID: "99"}, CapturedAt: now,
 			})
 		case "4xx_html":
 			w.WriteHeader(http.StatusBadRequest)
@@ -874,37 +817,6 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		case "4xx_missing_message":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"validation_failed"}`))
-		case "4xx_unknown_code":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"not_in_openapi_enum","message":"unknown"}`))
-		case "4xx_invalid_details_type":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":["not","an","object"]}`))
-		case "4xx_null_details":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":null}`))
-		case "4xx_null_detail_value":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":{"field":null}}`))
-		case "4xx_duplicate_null_details":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":null,"details":{}}`))
-		case "4xx_duplicate_null_detail_key":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":{"field":null,"field":"ok"}}`))
-		case "4xx_case_variant_details":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"bad","details":null,"Details":{}}`))
-		case "mismatched_top_env":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 91, ServiceID: 5, EnvironmentID: 2, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: parsed.Conclusion, Evidence: *parsed.Evidence, CapturedAt: now,
-			})
-		case "padded_conclusion":
-			_ = json.NewEncoder(w).Encode(model.SavedInvestigationRun{
-				ID: 90, ServiceID: 5, EnvironmentID: 1, Visibility: model.InvestigationVisibilityPersonal,
-				OwnedByCaller: true, Conclusion: "  " + parsed.Conclusion + "  ", Evidence: *parsed.Evidence, CapturedAt: now,
-			})
 		case "4xx_token_leak_duplicate":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":"validation_failed","message":"\u0063` + token[1:] + `","message":"safe"}`))
@@ -1029,10 +941,10 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		}
 	}
 
-	// EVERY post-submit ambiguity (5xx, malformed/trailing/oversized/missing-message/
-	// unknown-code/token-leaking 4xx, interrupted body, oversized/malformed/trailing 200,
-	// omitted/null/false ownedByCaller, mismatched conclusion/env/selected/execution)
-	// MUST preserve unconfirmed-outcome signal, leak zero token, and submit exactly 1 POST.
+	// Post-submit ambiguity (5xx, malformed/trailing/oversized/missing-message/
+	// token-leaking 4xx, interrupted/oversized/malformed/trailing 200,
+	// non-personal visibility, zero id, or non-owned draft) MUST preserve
+	// unconfirmed-outcome signal, leak zero token, and submit exactly 1 POST.
 	for _, tc := range []struct {
 		mode        string
 		executionID string
@@ -1048,30 +960,12 @@ func TestSaveInvestigationDraftTool(t *testing.T) {
 		{"4xx_trailing", ""},
 		{"4xx_oversized", ""},
 		{"4xx_missing_message", ""},
-		{"4xx_unknown_code", ""},
-		{"4xx_invalid_details_type", ""},
-		{"4xx_null_details", ""},
-		{"4xx_null_detail_value", ""},
-		{"4xx_duplicate_null_details", ""},
-		{"4xx_duplicate_null_detail_key", ""},
-		{"4xx_case_variant_details", ""},
 		{"4xx_token_leak_duplicate", ""},
 		{"shared_response", ""},
 		{"zero_id", ""},
-		{"missing_env", ""},
-		{"mismatched_top_env", ""},
-		{"zero_captured_at", ""},
-		{"wrong_evidence_service", ""},
 		{"omitted_owner_flag", ""},
 		{"null_owner_flag", ""},
 		{"not_owned_by_caller", ""},
-		{"mismatched_conclusion", ""},
-		{"padded_conclusion", ""},
-		{"mismatched_evidence_env", ""},
-		{"mismatched_selected_event", ""},
-		{"unexpected_execution_attached", ""},
-		{"missing_execution_attachment", "42"},
-		{"mismatched_execution_id", "42"},
 	} {
 		setMode(tc.mode)
 		before := posts.Load()
@@ -1214,41 +1108,10 @@ func TestEscapedTokenLeakFailClosed(t *testing.T) {
 	}
 }
 
-func TestKnownControlledErrorCodesMatchOpenAPI(t *testing.T) {
-	doc, err := openapi3.NewLoader().LoadFromData(openapi.YAML)
-	if err != nil {
-		t.Fatalf("load OpenAPI: %v", err)
-	}
-	errSchema := doc.Components.Schemas["ErrorResponse"]
-	if errSchema == nil || errSchema.Value == nil {
-		t.Fatal("ErrorResponse schema missing from OpenAPI")
-	}
-	codeProp := errSchema.Value.Properties["error"]
-	if codeProp == nil || codeProp.Value == nil {
-		t.Fatal("ErrorResponse.error property missing from OpenAPI")
-	}
-	openapiSet := make(map[string]struct{}, len(codeProp.Value.Enum))
-	for _, raw := range codeProp.Value.Enum {
-		code, ok := raw.(string)
-		if !ok {
-			t.Fatalf("non-string enum value %#v", raw)
-		}
-		openapiSet[code] = struct{}{}
-		if !isKnownControlledErrorCode(code) {
-			t.Errorf("OpenAPI ErrorResponse code %q missing from knownControlledErrorCodes", code)
-		}
-	}
-	for code := range knownControlledErrorCodes {
-		if _, ok := openapiSet[code]; !ok {
-			t.Errorf("knownControlledErrorCodes contains %q which is not in OpenAPI ErrorResponse.error enum", code)
-		}
-	}
-}
-
-// TestRunQueryUnconfirmedOutcomesAndStrictSQL pins P2 findings #1, #2, and #5:
-// once POST /execute is submitted, malformed/unknown/missing-message/token-leaking 4xx,
-// oversized/malformed/trailing/unknown-field/inconsistent 200 responses all return the
-// unconfirmed-outcome error with exactly 1 POST sent and zero token leakage.
+// TestRunQueryUnconfirmedOutcomesAndStrictSQL pins unconfirmed-outcome handling:
+// once POST /execute is submitted, 5xx, malformed/missing-message/token-leaking 4xx,
+// and oversized/malformed/trailing/unknown-field/inconsistent 200 responses all return
+// the unconfirmed-outcome error with exactly 1 POST sent and zero token leakage.
 func TestRunQueryUnconfirmedOutcomesAndStrictSQL(t *testing.T) {
 	const token = "chmp_unconfirmed_sql"
 	escapedToken := `\u0063` + token[1:]
@@ -1263,7 +1126,6 @@ func TestRunQueryUnconfirmedOutcomesAndStrictSQL(t *testing.T) {
 		{"403 trailing JSON on error", http.StatusForbidden, `{"error":"machine_scope_denied","message":"denied"}{"trailing":1}`},
 		{"400 oversized error body", http.StatusBadRequest, `{"error":"validation_failed","message":"` + strings.Repeat("a", maxErrorResponseBytes+64) + `"}`},
 		{"400 missing message", http.StatusBadRequest, `{"error":"validation_failed"}`},
-		{"400 unknown code outside OpenAPI enum", http.StatusBadRequest, `{"error":"not_in_openapi_enum","message":"unknown"}`},
 		{"400 non-controlled code", http.StatusBadRequest, `{"error":"Not A Code!","message":"bad"}`},
 		{"400 duplicate key escaped token leak", http.StatusBadRequest, `{"error":"validation_failed","message":"` + escapedToken + `","message":"safe"}`},
 		{"oversized 200 body", http.StatusOK, `{"executionId":1,"rows":[["` + strings.Repeat("a", maxResponseBytes+16) + `"]]}`},

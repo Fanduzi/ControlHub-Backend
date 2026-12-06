@@ -19,10 +19,9 @@ func toolErrorResult(c *client, msg string) *mcp.CallToolResult {
 	}
 }
 
-// addRawJSONTool registers a tool via Server.AddTool rather than the generic
-// mcp.AddTool wrapper so arguments and results never pass through float64
-// remarshaling (preserving exact uint64 > 2^53 lexemes and signed evidence)
-// and every serialized tool reply passes a final token-leak check.
+// addRawJSONTool registers a tool via Server.AddTool so arguments and results
+// preserve exact uint64 > 2^53 lexemes (avoiding float64 remarshaling) and
+// every outbound tool reply passes a final boundary token-leak check.
 func addRawJSONTool[In any](
 	s *mcp.Server,
 	c *client,
@@ -73,42 +72,22 @@ func addRawJSONTool[In any](
 }
 
 func objectSchema(properties map[string]any, required ...string) map[string]any {
-	schema := map[string]any{
-		"type":                 "object",
-		"properties":           properties,
-		"additionalProperties": false,
-	}
+	schema := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
 	if len(required) > 0 {
 		schema["required"] = required
 	}
 	return schema
 }
 
-func stringProp(description string) map[string]any {
-	return map[string]any{
-		"type":        "string",
-		"description": description,
-	}
+func stringProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
 }
-
-func uint64Prop(description string) map[string]any {
-	return map[string]any{
-		"type":        "integer",
-		"minimum":     0,
-		"description": description,
-	}
+func uint64Prop(desc string) map[string]any {
+	return map[string]any{"type": "integer", "minimum": 0, "description": desc}
 }
-
-func intProp(description string) map[string]any {
-	return map[string]any{
-		"type":        "integer",
-		"description": description,
-	}
+func intProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
 }
-
-func openObjectProp(description string) map[string]any {
-	return map[string]any{
-		"type":        "object",
-		"description": description,
-	}
+func openObjectProp(desc string) map[string]any {
+	return map[string]any{"type": "object", "description": desc}
 }
