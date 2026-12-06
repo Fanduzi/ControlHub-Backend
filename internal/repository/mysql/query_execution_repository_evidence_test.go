@@ -196,3 +196,29 @@ func TestQueryEvidencePersistenceFailureLogIsFixedAndSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestInsertAuditEventWithChanges_StoresStructuredJSONChanges(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	repo := NewQueryExecutionRepository(db)
+	changes := []model.AuditChange{
+		{Field: "activeId", Operation: model.AuditChangeAdd, After: "aq_0123456789abcdef0123456789abcdef"},
+		{Field: "engine", Operation: model.AuditChangeAdd, After: "mysql"},
+		{Field: "reason", Operation: model.AuditChangeAdd, After: "operator stop"},
+	}
+
+	mock.ExpectExec(`insert into audit_events \(actor_user_id, target_resource_id, event_type, result, changes\)`).
+		WithArgs(uint64(1), uint64(22), "query_execution.killed", "cancel_requested", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
+	if err := repo.InsertAuditEventWithChanges(context.Background(), 1, 22, "query_execution.killed", "cancel_requested", changes); err != nil {
+		t.Fatalf("InsertAuditEventWithChanges: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}

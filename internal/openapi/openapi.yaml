@@ -2018,6 +2018,101 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /query-executions/active:
+    get:
+      summary: List live in-flight governed queries
+      operationId: listActiveQueries
+      description: >
+        Returns currently running governed queries visible to the fresh
+        authenticated operator session, ordered longest-running first.
+        Administrators see all in-flight queries across engines and principals;
+        other operators see only their own runs and runs issued by their
+        personally owned machine principals. Raw SQL text is never returned.
+        Machine credentials cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Active governed queries visible to the caller
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActiveQueryListResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credentials cannot access active query management
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query-executions/active/{activeId}/kill:
+    post:
+      summary: Cancel one live in-flight governed query
+      operationId: killActiveQuery
+      description: >
+        Requests cancellation of an in-flight governed query by its activeId.
+        An optional JSON body may include a short cancellation reason recorded
+        in the query_execution.killed audit event (without raw SQL). Foreign or
+        already-finished active query IDs resolve to the same 404 not_found
+        response. Machine credentials cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: activeId
+          in: path
+          required: true
+          description: Server-assigned active query identifier (aq_ followed by 32 lowercase hex characters).
+          schema:
+            type: string
+            pattern: '^aq_[0-9a-f]{32}$'
+            minLength: 35
+            maxLength: 35
+      requestBody:
+        required: false
+        description: Optional cancellation reason. An empty body is accepted.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KillActiveQueryRequest"
+      responses:
+        "200":
+          description: Cancellation requested for the active query
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KillActiveQueryResponse"
+        "400":
+          description: Invalid activeId format or request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credentials cannot cancel active queries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Active query not found or not accessible to the caller
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: not_found
+                message: active query not found
   /query-schema-search:
     get:
       summary: Search table and column names across non-production SQL targets
@@ -9542,6 +9637,114 @@ components:
         statement:
           type: string
           description: Full SQL for this owner-only successful execution.
+    ActiveQueryItem:
+      type: object
+      additionalProperties: false
+      required:
+        - activeId
+        - targetResourceId
+        - targetDisplayName
+        - engine
+        - database
+        - schema
+        - actorType
+        - actorUserId
+        - actorEmail
+        - actorMachinePrincipalId
+        - actorMachinePrincipalName
+        - ownerUserId
+        - startedAt
+        - elapsedMs
+        - cancelRequested
+        - canKill
+      properties:
+        activeId:
+          type: string
+          pattern: '^aq_[0-9a-f]{32}$'
+          description: Server-assigned active query identifier.
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetDisplayName:
+          type: string
+        engine:
+          type: string
+        database:
+          type: string
+        schema:
+          type: string
+          nullable: true
+        actorType:
+          type: string
+          enum: [operator, machine]
+        actorUserId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        actorEmail:
+          type: string
+          nullable: true
+        actorMachinePrincipalId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        actorMachinePrincipalName:
+          type: string
+          nullable: true
+        ownerUserId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        startedAt:
+          type: string
+          format: date-time
+        elapsedMs:
+          type: integer
+          format: int64
+          minimum: 0
+        cancelRequested:
+          type: boolean
+        canKill:
+          type: boolean
+    ActiveQueryListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActiveQueryItem"
+    KillActiveQueryRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 200
+          description: Optional operator cancellation reason recorded in the audit event (trimmed, max 200 characters).
+    KillActiveQueryResponse:
+      type: object
+      additionalProperties: false
+      required: [activeId, status, killedByUserId, killedAt]
+      properties:
+        activeId:
+          type: string
+          pattern: '^aq_[0-9a-f]{32}$'
+        status:
+          type: string
+          enum: [cancel_requested]
+        killedByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        killedAt:
+          type: string
+          format: date-time
     QueryExecutionActor:
       type: object
       required: [kind, displayName]

@@ -21,6 +21,10 @@ type actorContextKey struct{}
 // client-supplied claim alone.
 type actorRoleContextKey struct{}
 
+// actorEmailContextKey stores the authenticated actor's email from durable
+// server-owned user state.
+type actorEmailContextKey struct{}
+
 // MaxQueryTokenAge is the fixed eight-hour freshness bound for governed-query
 // bearer credentials. This is a backend contract (Issue #21): no deployment
 // setting may extend it.
@@ -62,6 +66,8 @@ func requireAuthenticatedActor(authService *service.AuthService, cfg QueryExecut
 			}
 			ctx := context.WithValue(r.Context(), actorContextKey{}, user.ID)
 			ctx = context.WithValue(ctx, actorRoleContextKey{}, user.Role)
+			ctx = context.WithValue(ctx, actorEmailContextKey{}, user.Email)
+			ctx = service.WithActiveQueryActorEmail(ctx, user.Email)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -144,6 +150,8 @@ func requireFreshQueryActor(authService *service.AuthService, cfg QueryExecution
 			}
 			ctx := context.WithValue(r.Context(), actorContextKey{}, user.ID)
 			ctx = context.WithValue(ctx, actorRoleContextKey{}, user.Role)
+			ctx = context.WithValue(ctx, actorEmailContextKey{}, user.Email)
+			ctx = service.WithActiveQueryActorEmail(ctx, user.Email)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -210,4 +218,9 @@ func actorUserIDFromContext(ctx context.Context) (uint64, bool) {
 func actorRoleFromContext(ctx context.Context) (string, bool) {
 	role, ok := ctx.Value(actorRoleContextKey{}).(string)
 	return role, ok
+}
+
+func actorEmailFromContext(ctx context.Context) string {
+	email, _ := ctx.Value(actorEmailContextKey{}).(string)
+	return email
 }

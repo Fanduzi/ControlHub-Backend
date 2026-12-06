@@ -130,6 +130,7 @@ func (s *AuthService) issueToken(user *model.UserCredential) string {
 type AuthenticatedUser struct {
 	ID       uint64
 	Role     string
+	Email    string
 	IssuedAt time.Time
 }
 
@@ -201,6 +202,7 @@ func (s *AuthService) VerifyToken(token string) (*AuthenticatedUser, error) {
 	return &AuthenticatedUser{
 		ID:       id,
 		Role:     current.RoleName,
+		Email:    current.Email,
 		IssuedAt: time.Unix(issuedAtUnix, 0),
 	}, nil
 }

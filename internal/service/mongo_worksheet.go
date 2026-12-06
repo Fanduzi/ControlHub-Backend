@@ -259,7 +259,7 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 		rec.ActorMachinePrincipalID = identity.ID
 	}
 	var page mongoResultPage
-	columns, rows, truncated, cellTruncated, limitApplied, err := s.read(attempt, identity, target, req, &rec, &page)
+	columns, rows, truncated, cellTruncated, limitApplied, err := s.read(attempt, cancel, identity, target, req, &rec, &page)
 	if attempt.Err() != nil {
 		err = attempt.Err()
 	}
@@ -294,7 +294,7 @@ func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	}, nil
 }
 
-func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord, page *mongoResultPage) ([]model.QueryResultColumn, [][]any, bool, [][]bool, int, error) {
+func (s *MongoWorksheet) read(ctx context.Context, cancel context.CancelFunc, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord, page *mongoResultPage) ([]model.QueryResultColumn, [][]any, bool, [][]bool, int, error) {
 	user, err := personalApprovalUser(identity)
 	if err != nil {
 		return nil, nil, false, nil, 0, err
@@ -334,7 +334,10 @@ func (s *MongoWorksheet) read(ctx context.Context, identity model.QueryExecution
 	if page.Request != nil {
 		limit = min(page.Request.PageSize, maxRows-page.Offset)
 	}
+	unregister := s.execution.registerActiveQuery(ctx, target, identity, a.Database, "", cancel)
+	defer unregister()
 	fields, truncated, err := s.runFind(ctx, a, cred, tlsConfig, query, limit, page, &rec.RemoteState)
+	unregister()
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}

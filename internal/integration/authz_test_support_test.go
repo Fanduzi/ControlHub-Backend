@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -156,6 +157,19 @@ func (boundaryExecStub) NavigateRelatedRecords(_ context.Context, _, _ uint64, _
 }
 
 func (boundaryExecStub) QueryEvidencePersistenceFailures() int64 { return 0 }
+
+func (boundaryExecStub) ListActiveQueries(_ context.Context, _ service.AuthenticatedUser) ([]model.ActiveQueryItem, error) {
+	return []model.ActiveQueryItem{}, nil
+}
+
+func (boundaryExecStub) KillActiveQuery(_ context.Context, caller service.AuthenticatedUser, activeID string, _ string) (model.KillActiveQueryResult, error) {
+	return model.KillActiveQueryResult{
+		ActiveID:       activeID,
+		Status:         model.ActiveQueryKillStatusCancelRequested,
+		KilledByUserID: caller.ID,
+		KilledAt:       time.Now().UTC(),
+	}, nil
+}
 
 type boundaryExplainStub struct{}
 

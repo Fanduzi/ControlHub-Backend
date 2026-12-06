@@ -4,6 +4,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"expvar"
 	"fmt"
@@ -38,10 +39,11 @@ const (
 		             credential_ref = values(credential_ref),
 		             enabled = values(enabled),
 		             environment_policy = values(environment_policy)`
-	deleteCredentialMetadataSQL = `delete from query_target_credentials where resource_id = ? and database_name = ?`
-	insertAuditEventSQL         = `insert into audit_events (actor_user_id, target_resource_id, event_type, result) values (?, ?, ?, ?)`
-	insertExecutionAuditSQL     = `insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result) values (?, ?, ?, ?, ?)`
-	insertExecutionSQL          = `insert into query_executions
+	deleteCredentialMetadataSQL    = `delete from query_target_credentials where resource_id = ? and database_name = ?`
+	insertAuditEventSQL            = `insert into audit_events (actor_user_id, target_resource_id, event_type, result) values (?, ?, ?, ?)`
+	insertAuditEventWithChangesSQL = `insert into audit_events (actor_user_id, target_resource_id, event_type, result, changes) values (?, ?, ?, ?, ?)`
+	insertExecutionAuditSQL        = `insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result) values (?, ?, ?, ?, ?)`
+	insertExecutionSQL             = `insert into query_executions
 	           (target_resource_id, actor_user_id, actor_machine_principal_id, engine, database_name, schema_name, statement_digest, statement_preview, full_statement, status, row_count, duration_ms, error_code, error_message, backend_pid, remote_state, client_execution_id, created_at)
 	           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`
 )
@@ -674,6 +676,28 @@ func (r *QueryExecutionRepository) ListExecutions(ctx context.Context, q model.Q
 // event record.
 func (r *QueryExecutionRepository) InsertAuditEvent(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string) error {
 	_, err := r.db.ExecContext(ctx, insertAuditEventSQL, actorUserID, targetResourceID, eventType, result)
+	if err != nil {
+		return fmt.Errorf("insert audit event: %w", err)
+	}
+	return nil
+}
+
+// InsertAuditEventWithChanges records an audit-only event along with
+// server-owned structured AuditChange entries.
+func (r *QueryExecutionRepository) InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
+	var rawChanges any
+	if len(changes) > 0 {
+		encoded, err := json.Marshal(changes)
+		if err != nil {
+			return fmt.Errorf("marshal audit changes: %w", err)
+		}
+		rawChanges = string(encoded)
+	}
+	var targetArg any
+	if targetResourceID != 0 {
+		targetArg = targetResourceID
+	}
+	_, err := r.db.ExecContext(ctx, insertAuditEventWithChangesSQL, actorUserID, targetArg, eventType, result, rawChanges)
 	if err != nil {
 		return fmt.Errorf("insert audit event: %w", err)
 	}

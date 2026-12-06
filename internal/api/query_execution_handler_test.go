@@ -48,6 +48,13 @@ type stubQueryExec struct {
 	templateReq    model.QuerySavedStatementExecuteRequest
 	templateStmt   uint64
 	templateCalled bool
+	activeItems    []model.ActiveQueryItem
+	activeListErr  error
+	killResp       model.KillActiveQueryResult
+	killErr        error
+	gotKillID      string
+	gotKillReason  string
+	gotActiveActor service.AuthenticatedUser
 }
 
 type stubQueryExecutionStatement struct {
@@ -121,6 +128,40 @@ func (s *stubQueryExec) ListHistory(_ context.Context, identity model.QueryExecu
 // QueryEvidencePersistenceFailures returns the stub counter (0); the live
 // counter path is covered by repository/integration tests.
 func (s *stubQueryExec) QueryEvidencePersistenceFailures() int64 { return 0 }
+
+func (s *stubQueryExec) ListActiveQueries(_ context.Context, caller service.AuthenticatedUser) ([]model.ActiveQueryItem, error) {
+	s.gotActiveActor = caller
+	if s.activeListErr != nil {
+		return nil, s.activeListErr
+	}
+	if s.activeItems == nil {
+		return []model.ActiveQueryItem{}, nil
+	}
+	return s.activeItems, nil
+}
+
+func (s *stubQueryExec) KillActiveQuery(_ context.Context, caller service.AuthenticatedUser, activeID string, reason string) (model.KillActiveQueryResult, error) {
+	s.gotActiveActor = caller
+	s.gotKillID = activeID
+	s.gotKillReason = reason
+	if s.killErr != nil {
+		return model.KillActiveQueryResult{}, s.killErr
+	}
+	resp := s.killResp
+	if resp.ActiveID == "" {
+		resp.ActiveID = activeID
+	}
+	if resp.Status == "" {
+		resp.Status = model.ActiveQueryKillStatusCancelRequested
+	}
+	if resp.KilledByUserID == 0 {
+		resp.KilledByUserID = caller.ID
+	}
+	if resp.KilledAt.IsZero() {
+		resp.KilledAt = qeTestNow
+	}
+	return resp, nil
+}
 
 // execItems projects persisted terminal rows into the mixed-history item
 // shape the handler serializes — the service performs this projection for

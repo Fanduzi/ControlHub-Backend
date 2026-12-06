@@ -111,6 +111,8 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/investigations/{runId}", "/investigations/1"},
 		{FreshAnyRole, "POST", "/investigations/{runId}/rerun", "/investigations/1/rerun"},
 		// Fresh-any-role query surfaces.
+		{FreshAnyRole, "GET", "/query-executions/active", "/query-executions/active"},
+		{FreshAnyRole, "POST", "/query-executions/active/{activeId}/kill", "/query-executions/active/aq_0123456789abcdef0123456789abcdef/kill"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/execute", "/query-targets/22/execute"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/explain", "/query-targets/22/explain"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/related-records", "/query-targets/22/related-records"},
