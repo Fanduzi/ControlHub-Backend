@@ -90,6 +90,8 @@ type ActiveQuerySnapshot struct {
 	OwnerUserID               *uint64
 	StartedAt                 time.Time
 	CancelRequested           bool
+	KilledByUserID            uint64
+	KilledAt                  time.Time
 }
 
 type activeQueryEntry struct {
@@ -107,6 +109,8 @@ type activeQueryEntry struct {
 	ownerUserID               *uint64
 	startedAt                 time.Time
 	cancelRequested           bool
+	killedByUserID            uint64
+	killedAt                  time.Time
 	cancel                    context.CancelFunc
 }
 
@@ -126,6 +130,8 @@ func (e *activeQueryEntry) snapshot() ActiveQuerySnapshot {
 		OwnerUserID:               cloneUint64Ptr(e.ownerUserID),
 		StartedAt:                 e.startedAt,
 		CancelRequested:           e.cancelRequested,
+		KilledByUserID:            e.killedByUserID,
+		KilledAt:                  e.killedAt,
 	}
 }
 
@@ -234,24 +240,37 @@ func (r *ActiveQueryRegistry) List(caller AuthenticatedUser, now time.Time) []mo
 }
 
 // Kill requests cancellation of activeID if it exists and is accessible to
-// caller. Foreign or unknown IDs both return (zero, false) for 404 isolation.
-// The stored cancel function is always invoked outside the registry mutex.
-func (r *ActiveQueryRegistry) Kill(caller AuthenticatedUser, activeID string) (ActiveQuerySnapshot, bool) {
+// caller. Foreign or unknown IDs both return (zero, false, false) for 404
+// isolation. Only the first kill call transitions cancelRequested, records
+// winning kill metadata, and invokes cancel() outside the registry mutex;
+// subsequent calls before unregister return (snap, false, true) idempotently.
+func (r *ActiveQueryRegistry) Kill(caller AuthenticatedUser, activeID string, now time.Time) (ActiveQuerySnapshot, bool, bool) {
+	nowUTC := now.UTC()
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+
 	r.mu.Lock()
 	entry, ok := r.entries[activeID]
 	if !ok || !canAccessActiveQuery(caller, entry) {
 		r.mu.Unlock()
-		return ActiveQuerySnapshot{}, false
+		return ActiveQuerySnapshot{}, false, false
 	}
-	entry.cancelRequested = true
+	firstCancel := !entry.cancelRequested
+	var cancel context.CancelFunc
+	if firstCancel {
+		entry.cancelRequested = true
+		entry.killedByUserID = caller.ID
+		entry.killedAt = nowUTC
+		cancel = entry.cancel
+	}
 	snap := entry.snapshot()
-	cancel := entry.cancel
 	r.mu.Unlock()
 
-	if cancel != nil {
+	if firstCancel && cancel != nil {
 		cancel()
 	}
-	return snap, true
+	return snap, firstCancel, true
 }
 
 func canAccessActiveQuery(caller AuthenticatedUser, entry *activeQueryEntry) bool {
@@ -342,20 +361,22 @@ func (s *QueryExecutionService) KillActiveQuery(ctx context.Context, caller Auth
 	if s.activeQueries == nil {
 		return model.KillActiveQueryResult{}, ErrActiveQueryNotFound
 	}
-	snap, ok := s.activeQueries.Kill(caller, activeID)
-	if !ok {
-		return model.KillActiveQueryResult{}, ErrActiveQueryNotFound
-	}
 	killedAt := time.Now().UTC()
 	if s.clock != nil {
 		killedAt = s.clock.Now().UTC()
 	}
-	s.recordActiveQueryKilledAudit(ctx, caller, snap, normalizedReason)
+	snap, firstCancel, ok := s.activeQueries.Kill(caller, activeID, killedAt)
+	if !ok {
+		return model.KillActiveQueryResult{}, ErrActiveQueryNotFound
+	}
+	if firstCancel {
+		s.recordActiveQueryKilledAudit(ctx, caller, snap, normalizedReason)
+	}
 	return model.KillActiveQueryResult{
 		ActiveID:       snap.ActiveID,
 		Status:         model.ActiveQueryKillStatusCancelRequested,
-		KilledByUserID: caller.ID,
-		KilledAt:       killedAt,
+		KilledByUserID: snap.KilledByUserID,
+		KilledAt:       snap.KilledAt,
 	}, nil
 }
 

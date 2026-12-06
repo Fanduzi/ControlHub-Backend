@@ -144,13 +144,13 @@ func TestActiveQueryRegistry_VisibilityAndKillIsolation(t *testing.T) {
 	}
 
 	// Editor cannot kill another user's run or a service machine run (404 isolation, cancel never invoked).
-	if _, ok := reg.Kill(editor, otherID); ok {
+	if _, _, ok := reg.Kill(editor, otherID, now); ok {
 		t.Fatal("editor must not be able to kill another operator's query")
 	}
 	if otherUserCanceled.Load() {
 		t.Fatal("other user's cancel func was invoked by foreign editor")
 	}
-	if _, ok := reg.Kill(editor, serviceID); ok {
+	if _, _, ok := reg.Kill(editor, serviceID, now); ok {
 		t.Fatal("editor must not be able to kill a service machine query")
 	}
 	if serviceMCPCanceled.Load() {
@@ -158,15 +158,15 @@ func TestActiveQueryRegistry_VisibilityAndKillIsolation(t *testing.T) {
 	}
 
 	// Editor CAN kill their own personal MCP run.
-	snap, ok := reg.Kill(editor, personalID)
-	if !ok || !snap.CancelRequested || !personalMCPCanceled.Load() {
-		t.Fatalf("editor failed to kill own personal MCP query: ok=%v snap=%+v canceled=%v", ok, snap, personalMCPCanceled.Load())
+	snap, firstCancel, ok := reg.Kill(editor, personalID, now)
+	if !ok || !firstCancel || !snap.CancelRequested || !personalMCPCanceled.Load() {
+		t.Fatalf("editor failed to kill own personal MCP query: ok=%v first=%v snap=%+v canceled=%v", ok, firstCancel, snap, personalMCPCanceled.Load())
 	}
 
 	// Admin CAN kill any run, and cancel executes outside the lock.
-	snap, ok = reg.Kill(admin, serviceID)
-	if !ok || !snap.CancelRequested || !serviceMCPCanceled.Load() || !lockCheckPassed.Load() {
-		t.Fatalf("admin failed to kill service machine query outside lock: ok=%v canceled=%v lockFree=%v", ok, serviceMCPCanceled.Load(), lockCheckPassed.Load())
+	snap, firstCancel, ok = reg.Kill(admin, serviceID, now)
+	if !ok || !firstCancel || !snap.CancelRequested || !serviceMCPCanceled.Load() || !lockCheckPassed.Load() {
+		t.Fatalf("admin failed to kill service machine query outside lock: ok=%v first=%v canceled=%v lockFree=%v", ok, firstCancel, serviceMCPCanceled.Load(), lockCheckPassed.Load())
 	}
 	if editorOwnCanceled.Load() {
 		t.Fatal("unrelated query was canceled")
@@ -517,12 +517,71 @@ func TestActiveQueryRegistry_ConcurrentAccess(t *testing.T) {
 			}, cancel)
 			defer unreg()
 			_ = reg.List(AuthenticatedUser{ID: uid, Role: "editor"}, now.Add(time.Second))
-			_, _ = reg.Kill(AuthenticatedUser{ID: 1, Role: "admin"}, id)
+			_, _, _ = reg.Kill(AuthenticatedUser{ID: 1, Role: "admin"}, id, now)
 			<-ctx.Done()
 		}(userID)
 	}
 	wg.Wait()
 	if items := reg.List(AuthenticatedUser{ID: 1, Role: "admin"}, now); len(items) != 0 {
 		t.Fatalf("expected 0 active queries after concurrent test, got %d", len(items))
+	}
+}
+
+func TestKillActiveQuery_IdempotentSingleAudit(t *testing.T) {
+	auditRepo := &activeQueryChangesAuditRepo{fakeExecRepo: &fakeExecRepo{}}
+	fixedNow := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+	svc := NewQueryExecutionService(
+		fakeTargetRepo{},
+		auditRepo,
+		&fakeResolver{},
+		nil,
+		NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
+		fixedClock{now: fixedNow},
+		nil,
+		nil,
+	)
+
+	var cancelCalls atomic.Int32
+	activeID, unregister := svc.activeQueries.Register(ActiveQueryMeta{
+		TargetResourceID:  77,
+		TargetDisplayName: "Prod MySQL",
+		Engine:            "mysql",
+		Database:          "orders",
+		ActorType:         model.ActiveQueryActorOperator,
+		ActorUserID:       u64Ptr(10),
+		OwnerUserID:       u64Ptr(10),
+		StartedAt:         fixedNow.Add(-2 * time.Second),
+	}, func() {
+		cancelCalls.Add(1)
+	})
+	defer unregister()
+
+	firstAdmin := AuthenticatedUser{ID: 1, Role: "admin"}
+	secondAdmin := AuthenticatedUser{ID: 2, Role: "admin"}
+
+	res1, err := svc.KillActiveQuery(context.Background(), firstAdmin, activeID, "first kill")
+	if err != nil {
+		t.Fatalf("first KillActiveQuery failed: %v", err)
+	}
+	res2, err := svc.KillActiveQuery(context.Background(), secondAdmin, activeID, "duplicate kill")
+	if err != nil {
+		t.Fatalf("second KillActiveQuery failed: %v", err)
+	}
+
+	if cancelCalls.Load() != 1 {
+		t.Fatalf("cancel invoked %d times, want 1", cancelCalls.Load())
+	}
+	if res1.KilledByUserID != firstAdmin.ID || res2.KilledByUserID != firstAdmin.ID {
+		t.Fatalf("expected winning killedByUserId=%d on both calls, got res1=%+v res2=%+v", firstAdmin.ID, res1, res2)
+	}
+	if !res1.KilledAt.Equal(fixedNow) || !res2.KilledAt.Equal(fixedNow) {
+		t.Fatalf("expected winning killedAt=%v on both calls, got res1=%v res2=%v", fixedNow, res1.KilledAt, res2.KilledAt)
+	}
+
+	auditRepo.mu.Lock()
+	auditCount := len(auditRepo.killAudits)
+	auditRepo.mu.Unlock()
+	if auditCount != 1 {
+		t.Fatalf("recorded %d kill audit events, want exactly 1", auditCount)
 	}
 }
