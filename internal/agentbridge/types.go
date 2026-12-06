@@ -12,11 +12,8 @@ import (
 )
 
 const (
-	// ProtocolVersion is the wire contract identifier exposed by the local bridge.
 	ProtocolVersion = "controlhub.agent-bridge/v1"
-	// BridgeVersion is the semantic version reported by health and capabilities.
-	BridgeVersion = "0.1.0"
-	// ContextSchemaV1 is the required schema identifier for AgentContextEnvelopeV1.
+	BridgeVersion   = "0.1.0"
 	ContextSchemaV1 = "controlhub.agent-context/v1"
 
 	DefaultListenAddr         = "127.0.0.1:4318"
@@ -33,15 +30,11 @@ const (
 	MaxSessionBodyBytes = 64 << 10 // 64 KiB
 )
 
-// DefaultAllowedOrigins lists the default local Console origins permitted to
-// talk to the loopback bridge.
 var DefaultAllowedOrigins = []string{
 	"http://localhost:3000",
 	"http://localhost:3100",
 }
 
-// Action identifies one of the three scoped control-plane actions supported by
-// the BYOA bridge.
 type Action string
 
 const (
@@ -50,7 +43,6 @@ const (
 	ActionTopologyQA         Action = "topology_qa"
 )
 
-// ContextKind identifies one of the allowed AgentContextEnvelopeV1 kinds.
 type ContextKind string
 
 const (
@@ -62,7 +54,6 @@ const (
 	ContextKindTopology             ContextKind = "topology"
 )
 
-// EventType enumerates normalized BridgeEvent types streamed over SSE.
 type EventType string
 
 const (
@@ -80,7 +71,6 @@ const (
 	EventSessionClosed     EventType = "session.closed"
 )
 
-// ApprovalKind identifies the type of interactive approval requested by an agent.
 type ApprovalKind string
 
 const (
@@ -89,7 +79,6 @@ const (
 	ApprovalKindPermission ApprovalKind = "permission"
 )
 
-// ApprovalDecisionKind identifies an operator's or fail-closed policy's verdict.
 type ApprovalDecisionKind string
 
 const (
@@ -98,14 +87,12 @@ const (
 	ApprovalCancel  ApprovalDecisionKind = "cancel"
 )
 
-// ApprovalOption describes a selectable permission choice (used by ACP v1).
 type ApprovalOption struct {
 	OptionID string `json:"optionId"`
 	Name     string `json:"name"`
 	Kind     string `json:"kind"`
 }
 
-// ApprovalRequest is issued by a Runtime adapter via SessionCallbacks.RequestApproval.
 type ApprovalRequest struct {
 	TurnID  string           `json:"turnId,omitempty"`
 	Kind    ApprovalKind     `json:"kind"`
@@ -116,13 +103,11 @@ type ApprovalRequest struct {
 	Options []ApprovalOption `json:"options,omitempty"`
 }
 
-// ApprovalDecision is returned to the waiting Runtime adapter once resolved.
 type ApprovalDecision struct {
 	Decision ApprovalDecisionKind `json:"decision"`
 	OptionID string               `json:"optionId,omitempty"`
 }
 
-// BridgeEvent is the normalized SSE event envelope emitted by the bridge.
 type BridgeEvent struct {
 	Seq          uint64          `json:"seq"`
 	Timestamp    time.Time       `json:"timestamp"`
@@ -137,17 +122,14 @@ type BridgeEvent struct {
 // PersonalToken stays strictly inside process memory and is never serialized.
 type MCPConfig struct {
 	Command               string   `json:"-"`
-	BinarySHA256          string   `json:"-"`
 	Args                  []string `json:"-"`
 	URL                   string   `json:"-"`
 	PersonalToken         string   `json:"-"`
 	AllowedTools          []string `json:"-"`
 	AllowInsecureLoopback bool     `json:"-"`
-	SupportsLifecycleSock bool     `json:"-"`
 }
 
-// MCPToolsForAction returns the least-privilege controlhub-mcp tool allowlist
-// bound to one BYOA action.
+// MCPToolsForAction returns the least-privilege controlhub-mcp tool allowlist for action.
 func MCPToolsForAction(action Action) []string {
 	switch action {
 	case ActionQueryAssist:
@@ -168,32 +150,23 @@ func MCPToolsForAction(action Action) []string {
 	}
 }
 
-// WithAllowedTools returns a copy scoped to the given tool allowlist,
-// attaching --allowed-tools=<csv> to Args so even a binary swap fails closed.
 func (c MCPConfig) WithAllowedTools(tools []string) MCPConfig {
 	c.AllowedTools = append([]string(nil), tools...)
 	c.Args = effectiveMCPArgs(c)
 	return c
 }
 
-// effectiveMCPArgs returns a non-nil copy of cfg.Args with any prior
-// --allowed-tools flag replaced by the authoritative --allowed-tools=<csv> flag
-// whenever cfg.AllowedTools is non-empty.
 func effectiveMCPArgs(cfg MCPConfig) []string {
 	args := make([]string, 0, len(cfg.Args)+1)
 	for i := 0; i < len(cfg.Args); i++ {
-		a := cfg.Args[i]
-		if a == "--allowed-tools" {
-			// Skip separate flag value if present.
-			if i+1 < len(cfg.Args) {
-				i++
-			}
+		if cfg.Args[i] == "--allowed-tools" {
+			i++
 			continue
 		}
-		if strings.HasPrefix(a, "--allowed-tools=") {
+		if strings.HasPrefix(cfg.Args[i], "--allowed-tools=") {
 			continue
 		}
-		args = append(args, a)
+		args = append(args, cfg.Args[i])
 	}
 	if len(cfg.AllowedTools) > 0 {
 		args = append(args, "--allowed-tools="+strings.Join(cfg.AllowedTools, ","))
@@ -201,24 +174,14 @@ func effectiveMCPArgs(cfg MCPConfig) []string {
 	return args
 }
 
-// Configured reports whether MCPConfig carries a complete, probed, and
-// SHA-256-pinned MCP configuration.
 func (c MCPConfig) Configured() bool {
-	return c.Command != "" && c.BinarySHA256 != "" && c.URL != "" && c.PersonalToken != ""
+	return c.Command != "" && c.URL != "" && c.PersonalToken != ""
 }
 
-// hasAnyMCPField reports whether any MCP launch parameter is partially populated
-// so adapters fail closed instead of silently dropping an unpinned MCP config.
-func (c MCPConfig) hasAnyMCPField() bool {
-	return c.Command != "" || c.BinarySHA256 != "" || c.URL != "" || c.PersonalToken != ""
-}
-
-// String implements fmt.Stringer without ever revealing PersonalToken.
 func (c MCPConfig) String() string {
 	return fmt.Sprintf("MCPConfig{Command:%q, URL:%q, Configured:%t}", c.Command, c.URL, c.Configured())
 }
 
-// SessionStartRequest provides the validated session launch inputs to a Runtime.
 type SessionStartRequest struct {
 	SessionID             string
 	WorkspaceDir          string
@@ -228,34 +191,28 @@ type SessionStartRequest struct {
 	MCPConfig             MCPConfig
 }
 
-// TurnStartRequest provides the validated turn inputs to a SessionHandle.
 type TurnStartRequest struct {
 	TurnID  string
 	Prompt  string
 	Context json.RawMessage
 }
 
-// SessionCallbacks connects a Runtime adapter back into the bridge event hub
-// and interactive approval state machine.
 type SessionCallbacks interface {
 	Emit(event BridgeEvent)
 	RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
 }
 
-// CallbackFuncs adapts plain functions to SessionCallbacks (useful in tests).
 type CallbackFuncs struct {
 	EmitFunc            func(event BridgeEvent)
 	RequestApprovalFunc func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
 }
 
-// Emit invokes EmitFunc if set.
 func (c CallbackFuncs) Emit(event BridgeEvent) {
 	if c.EmitFunc != nil {
 		c.EmitFunc(event)
 	}
 }
 
-// RequestApproval invokes RequestApprovalFunc if set, failing closed otherwise.
 func (c CallbackFuncs) RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
 	if c.RequestApprovalFunc != nil {
 		return c.RequestApprovalFunc(ctx, req)
@@ -263,10 +220,6 @@ func (c CallbackFuncs) RequestApproval(ctx context.Context, req ApprovalRequest)
 	return ApprovalDecision{Decision: ApprovalDecline}, errors.New("approval handler not configured")
 }
 
-// invokeApprovalCallback executes cb.RequestApproval on a child goroutine and
-// returns promptly if ctx is canceled, preventing deadlocks when a direct
-// approval callback calls SessionHandle.Close(ctx) synchronously while the
-// adapter's stdioRPCClient onRequest goroutine is counted by reqWG.
 func invokeApprovalCallback(ctx context.Context, cb SessionCallbacks, req ApprovalRequest) (ApprovalDecision, error) {
 	if cb == nil {
 		return ApprovalDecision{Decision: ApprovalDecline}, errors.New("approval handler not configured")
@@ -277,32 +230,29 @@ func invokeApprovalCallback(ctx context.Context, cb SessionCallbacks, req Approv
 	if err := ctx.Err(); err != nil {
 		return ApprovalDecision{Decision: ApprovalCancel}, err
 	}
-	type approvalResult struct {
+	type result struct {
 		dec ApprovalDecision
 		err error
 	}
-	resCh := make(chan approvalResult, 1)
+	ch := make(chan result, 1)
 	go func() {
 		dec, err := cb.RequestApproval(ctx, req)
-		resCh <- approvalResult{dec: dec, err: err}
+		ch <- result{dec: dec, err: err}
 	}()
 	select {
-	case res := <-resCh:
+	case res := <-ch:
 		return res.dec, res.err
 	case <-ctx.Done():
 		return ApprovalDecision{Decision: ApprovalCancel}, ctx.Err()
 	}
 }
 
-// SessionHandle represents a single live agent session managed by a Runtime.
 type SessionHandle interface {
 	StartTurn(ctx context.Context, req TurnStartRequest) (string, error)
 	CancelTurn(ctx context.Context, turnID string) error
 	Close(ctx context.Context) error
 }
 
-// Runtime represents an agent backend (e.g. Codex app-server or ACP v1 stdio)
-// that can create isolated local agent sessions.
 type Runtime interface {
 	ID() string
 	DisplayName() string
@@ -310,7 +260,6 @@ type Runtime interface {
 	StartSession(ctx context.Context, req SessionStartRequest, callbacks SessionCallbacks) (SessionHandle, error)
 }
 
-// AdapterInfo describes a registered runtime in GET /v1/capabilities.
 type AdapterInfo struct {
 	ID                string `json:"id"`
 	DisplayName       string `json:"displayName"`
@@ -318,13 +267,11 @@ type AdapterInfo struct {
 	UnavailableReason string `json:"unavailableReason,omitempty"`
 }
 
-// WorkspaceInfo exposes only an opaque workspace ID and basename label to the browser.
 type WorkspaceInfo struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
 }
 
-// BridgeCapabilities is returned by POST /v1/pair and GET /v1/capabilities.
 type BridgeCapabilities struct {
 	ProtocolVersion string          `json:"protocolVersion"`
 	BridgeVersion   string          `json:"bridgeVersion"`
@@ -333,13 +280,11 @@ type BridgeCapabilities struct {
 	Workspaces      []WorkspaceInfo `json:"workspaces"`
 }
 
-// ErrorResponse is the wire JSON error envelope returned by the bridge.
 type ErrorResponse struct {
 	Error   string `json:"error"`
 	Message string `json:"message"`
 }
 
-// Sentinel domain errors mapped to HTTP status codes by the router.
 var (
 	ErrUnauthorized        = errors.New("unauthorized")
 	ErrPairingRateLimited  = errors.New("pairing locked due to too many failed attempts")
@@ -351,7 +296,6 @@ var (
 	ErrApprovalTimeout     = errors.New("approval timed out")
 	ErrApprovalCanceled    = errors.New("approval canceled")
 	ErrRateLimited         = errors.New("too many concurrent event subscribers for this session")
-	errNoActiveTurn        = errors.New("no matching active turn")
 	ErrAdapterUnavailable  = errors.New("requested adapter is unavailable")
 	ErrReplayGap           = errors.New("requested afterSeq predates the retained event buffer")
 	ErrBadRequest          = errors.New("bad request")

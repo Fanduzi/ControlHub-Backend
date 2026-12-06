@@ -1,6 +1,7 @@
 package agentbridge
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -19,15 +20,12 @@ var pairingBase32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // AuthConfig configures one-time pairing and ephemeral bearer session behavior.
 type AuthConfig struct {
-	// PairingCode is a test-only override. Production callers must leave this
-	// empty so a random 128-bit code is generated via crypto/rand.
 	PairingCode       string
 	PairingTTL        time.Duration
 	MaxFailedAttempts int
 	SessionTTL        time.Duration
 	SessionIdleTTL    time.Duration
 	Now               func() time.Time
-	afterFunc         func(time.Duration, func()) func()
 }
 
 type authSession struct {
@@ -37,7 +35,7 @@ type authSession struct {
 	lastSeenAt time.Time
 	ctx        context.Context
 	cancel     context.CancelFunc
-	stopTimer  func()
+	timer      *time.Timer
 }
 
 // AuthManager enforces single-use pairing with failure lockout and manages
@@ -56,33 +54,14 @@ type AuthManager struct {
 	sessionIdleTTL    time.Duration
 	sessions          map[string]*authSession
 	closed            bool
-	afterFunc         func(time.Duration, func()) func()
 	onInvalidate      func(authID, reason string)
 }
 
-// NewAuthManager creates an AuthManager with a high-entropy one-time pairing code.
 func NewAuthManager(cfg AuthConfig) (*AuthManager, error) {
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	pairingTTL := cfg.PairingTTL
-	if pairingTTL <= 0 {
-		pairingTTL = DefaultPairingTTL
-	}
-	maxFailures := cfg.MaxFailedAttempts
-	if maxFailures <= 0 {
-		maxFailures = DefaultMaxPairingFailures
-	}
-	sessionTTL := cfg.SessionTTL
-	if sessionTTL <= 0 {
-		sessionTTL = DefaultSessionTTL
-	}
-	sessionIdleTTL := cfg.SessionIdleTTL
-	if sessionIdleTTL <= 0 {
-		sessionIdleTTL = DefaultSessionIdleTTL
-	}
-
 	code := cfg.PairingCode
 	if code == "" {
 		var err error
@@ -91,56 +70,37 @@ func NewAuthManager(cfg AuthConfig) (*AuthManager, error) {
 			return nil, fmt.Errorf("generate pairing code: %w", err)
 		}
 	}
-
-	afterFunc := cfg.afterFunc
-	if afterFunc == nil {
-		afterFunc = func(delay time.Duration, expire func()) func() {
-			timer := time.AfterFunc(delay, expire)
-			return func() { timer.Stop() }
-		}
-	}
 	now := nowFn().UTC()
 	return &AuthManager{
-		afterFunc:         afterFunc,
 		now:               nowFn,
 		pairingCode:       code,
 		pairingCodeHash:   sha256.Sum256([]byte(code)),
-		pairingExpiresAt:  now.Add(pairingTTL),
-		maxFailedAttempts: maxFailures,
-		sessionTTL:        sessionTTL,
-		sessionIdleTTL:    sessionIdleTTL,
+		pairingExpiresAt:  now.Add(cmp.Or(cfg.PairingTTL, DefaultPairingTTL)),
+		maxFailedAttempts: cmp.Or(cfg.MaxFailedAttempts, DefaultMaxPairingFailures),
+		sessionTTL:        cmp.Or(cfg.SessionTTL, DefaultSessionTTL),
+		sessionIdleTTL:    cmp.Or(cfg.SessionIdleTTL, DefaultSessionIdleTTL),
 		sessions:          make(map[string]*authSession),
 	}, nil
 }
 
-// PairingCode returns the initial pairing code while it has not yet been
-// consumed or locked out.
 func (a *AuthManager) PairingCode() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.pairingCode
 }
 
-// PairingAvailable reports whether pairing can still succeed.
 func (a *AuthManager) PairingAvailable() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed || a.pairingConsumed || a.pairingLocked || a.pairingCode == "" {
-		return false
-	}
-	return a.now().UTC().Before(a.pairingExpiresAt)
+	return !a.closed && !a.pairingConsumed && !a.pairingLocked && a.pairingCode != "" && a.now().UTC().Before(a.pairingExpiresAt)
 }
 
-// IsPairingLocked reports whether pairing is permanently locked after hitting
-// the maximum failed attempt threshold.
 func (a *AuthManager) IsPairingLocked() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.pairingLocked
 }
 
-// Pair validates the submitted one-time pairing code in constant time,
-// atomically consuming it on success and minting a 256-bit bearer token.
 func (a *AuthManager) Pair(submitted string) (sessionToken string, expiresAt time.Time, authSessionID string, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -175,7 +135,6 @@ func (a *AuthManager) Pair(submitted string) (sessionToken string, expiresAt tim
 		return "", time.Time{}, "", fmt.Errorf("mint auth session id: %w", err)
 	}
 
-	// Atomically consume and erase the pairing code.
 	a.pairingConsumed = true
 	a.pairingCode = ""
 	a.pairingCodeHash = [32]byte{}
@@ -195,14 +154,32 @@ func (a *AuthManager) Pair(submitted string) (sessionToken string, expiresAt tim
 	return token, exp, sessID, nil
 }
 
-// Authenticate validates an Authorization: Bearer <token> header in constant
-// time, enforces absolute and idle TTLs, and returns the owning authSessionID.
 func (a *AuthManager) Authenticate(authHeader string) (string, bool) {
 	sess := a.authenticate(authHeader)
 	if sess == nil {
 		return "", false
 	}
 	return sess.id, true
+}
+
+func (a *AuthManager) authenticateRequest(header string) (context.Context, string, bool) {
+	sess := a.authenticate(header)
+	if sess == nil {
+		return nil, "", false
+	}
+	return sess.ctx, sess.id, true
+}
+
+func (a *AuthManager) sessionContext(authSessionID string) context.Context {
+	a.mu.Lock()
+	sess := a.sessions[authSessionID]
+	a.mu.Unlock()
+	if sess == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	return sess.ctx
 }
 
 func (a *AuthManager) authenticate(authHeader string) *authSession {
@@ -240,15 +217,15 @@ func (a *AuthManager) authenticate(authHeader string) *authSession {
 }
 
 func (a *AuthManager) deadline(sess *authSession) time.Time {
-	idle := sess.lastSeenAt.Add(a.sessionIdleTTL)
-	if idle.Before(sess.expiresAt) {
+	if idle := sess.lastSeenAt.Add(a.sessionIdleTTL); idle.Before(sess.expiresAt) {
 		return idle
 	}
 	return sess.expiresAt
 }
 
 func (a *AuthManager) scheduleExpiryLocked(sess *authSession, now time.Time) {
-	sess.stopTimer = a.afterFunc(a.deadline(sess).Sub(now), func() {
+	delay := max(a.deadline(sess).Sub(now), 0)
+	sess.timer = time.AfterFunc(delay, func() {
 		a.mu.Lock()
 		if a.sessions[sess.id] != sess {
 			a.mu.Unlock()
@@ -269,7 +246,9 @@ func (a *AuthManager) scheduleExpiryLocked(sess *authSession, now time.Time) {
 func (a *AuthManager) invalidateLocked(sess *authSession) {
 	delete(a.sessions, sess.id)
 	sess.cancel()
-	sess.stopTimer()
+	if sess.timer != nil {
+		sess.timer.Stop()
+	}
 }
 
 func (a *AuthManager) notifyInvalidated(id, reason string) {
@@ -278,21 +257,13 @@ func (a *AuthManager) notifyInvalidated(id, reason string) {
 	}
 }
 
-// IsValid reports whether authSessionID is currently active and unexpired.
 func (a *AuthManager) IsValid(authSessionID string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed {
-		return false
-	}
 	sess := a.sessions[authSessionID]
-	if sess == nil {
-		return false
-	}
-	return a.now().UTC().Before(a.deadline(sess))
+	return !a.closed && sess != nil && a.now().UTC().Before(a.deadline(sess))
 }
 
-// Revoke invalidates the auth session so its bearer token is immediately rejected.
 func (a *AuthManager) Revoke(authSessionID string) {
 	a.mu.Lock()
 	sess := a.sessions[authSessionID]
@@ -305,23 +276,13 @@ func (a *AuthManager) Revoke(authSessionID string) {
 	}
 }
 
-// revokeNewAuth disables pairing and immediately rejects new authentication
-// lookups without canceling already-authenticated session contexts so live SSE
-// streams can finish flushing session.closed within their write deadline before
-// close() cancels auth contexts and stops expiry timers.
-func (a *AuthManager) revokeNewAuth() {
+func (a *AuthManager) close() {
 	a.mu.Lock()
 	a.closed = true
 	a.pairingConsumed = true
 	a.pairingCode = ""
 	a.pairingCodeHash = [32]byte{}
-	a.mu.Unlock()
-}
-
-func (a *AuthManager) close() {
-	a.mu.Lock()
-	a.closed = true
-	var ids []string
+	ids := make([]string, 0, len(a.sessions))
 	for id, sess := range a.sessions {
 		a.invalidateLocked(sess)
 		ids = append(ids, id)
@@ -333,19 +294,14 @@ func (a *AuthManager) close() {
 }
 
 func parseBearerHeader(header string) (string, bool) {
-	parts := strings.SplitN(header, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", false
-	}
-	token := parts[1]
-	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+	scheme, token, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" || strings.ContainsAny(token, " \t\r\n") {
 		return "", false
 	}
 	return token, true
 }
 
 func generatePairingCode() (string, error) {
-	// 16 bytes = 128 bits of cryptographic entropy -> 26 unpadded base32 chars.
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -354,7 +310,6 @@ func generatePairingCode() (string, error) {
 }
 
 func generateBearerToken() (string, error) {
-	// 32 bytes = 256 bits of cryptographic entropy.
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -362,7 +317,6 @@ func generateBearerToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
-// GenerateSessionID mints an opaque public control identifier with prefix.
 func GenerateSessionID(prefix string, numBytes int) (string, error) {
 	return randomPrefixedID(prefix, numBytes)
 }

@@ -38,32 +38,19 @@ func (c *client) getServiceInvestigation(ctx context.Context, in serviceInvestig
 		return nil, errors.New("serviceId must be a positive integer")
 	}
 	deployment := strings.TrimSpace(in.Deployment)
-	if deployment != "" {
-		if len(deployment) > maxDeploymentEventLength || !utf8.ValidString(deployment) || strings.IndexByte(deployment, 0) >= 0 || c.containsToken(deployment) {
-			return nil, errors.New("invalid deployment event selector")
-		}
+	if deployment != "" && (len(deployment) > maxDeploymentEventLength || !utf8.ValidString(deployment) || strings.IndexByte(deployment, 0) >= 0) {
+		return nil, errors.New("invalid deployment event selector")
 	}
-
 	path := fmt.Sprintf("/resources/%d/service-investigation", in.ServiceID)
 	if deployment != "" {
-		q := url.Values{"deployment": {deployment}}
-		path += "?" + q.Encode()
+		path += "?" + url.Values{"deployment": {deployment}}.Encode()
 	}
 
 	var out model.ServiceInvestigation
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          path,
-		out:           &out,
-		strict:        true,
-		requiredScope: model.MachineScopeInvestigationsRead,
-	}); err != nil {
+	if err := c.getJSON(ctx, path, model.MachineScopeInvestigationsRead, &out); err != nil {
 		return nil, err
 	}
-	if out.Service.ServiceID != in.ServiceID || out.EnvironmentID == 0 || out.WindowStart.IsZero() || out.WindowEnd.IsZero() {
-		return nil, errors.New("unexpected service investigation response")
-	}
-	if deployment != "" && (out.Selected == nil || out.Selected.EventID != deployment) {
+	if out.Service.ServiceID != in.ServiceID || out.EnvironmentID == 0 {
 		return nil, errors.New("unexpected service investigation response")
 	}
 	if out.Deployments == nil {
@@ -94,32 +81,21 @@ func (c *client) getDeploymentInvestigation(ctx context.Context, in deploymentIn
 	}
 	at := strings.TrimSpace(in.At)
 	if at != "" {
-		if len(at) > 64 || c.containsToken(at) {
-			return nil, errors.New("invalid symptom timestamp")
-		}
 		parsed, err := time.Parse(time.RFC3339Nano, at)
-		if err != nil || parsed.IsZero() {
+		if len(at) > 64 || err != nil || parsed.IsZero() {
 			return nil, errors.New("at must be a valid RFC3339 timestamp")
 		}
 	}
-
 	path := fmt.Sprintf("/resources/%d/deployment-investigation", in.ResourceID)
 	if at != "" {
-		q := url.Values{"at": {at}}
-		path += "?" + q.Encode()
+		path += "?" + url.Values{"at": {at}}.Encode()
 	}
 
 	var out model.DeploymentInvestigation
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          path,
-		out:           &out,
-		strict:        true,
-		requiredScope: model.MachineScopeInvestigationsRead,
-	}); err != nil {
+	if err := c.getJSON(ctx, path, model.MachineScopeInvestigationsRead, &out); err != nil {
 		return nil, err
 	}
-	if out.EnvironmentID == 0 || out.SymptomAt.IsZero() || out.WindowStart.IsZero() || out.Services == nil {
+	if out.EnvironmentID == 0 || out.Services == nil {
 		return nil, errors.New("unexpected deployment investigation response")
 	}
 	return deploymentInvestigationOutput{
@@ -133,13 +109,9 @@ type listInvestigationsInput struct {
 }
 
 func (c *client) listInvestigations(ctx context.Context, in listInvestigationsInput) (any, error) {
-	scope := strings.TrimSpace(in.Scope)
-	if scope == "" {
-		scope = "visible"
-	}
 	var path string
-	switch scope {
-	case "visible":
+	switch strings.TrimSpace(in.Scope) {
+	case "", "visible":
 		path = "/investigations"
 	case "personal":
 		path = "/me/investigations"
@@ -148,13 +120,7 @@ func (c *client) listInvestigations(ctx context.Context, in listInvestigationsIn
 	}
 
 	var out model.SavedInvestigationRunPage
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          path,
-		out:           &out,
-		strict:        true,
-		requiredScope: model.MachineScopeInvestigationsRead,
-	}); err != nil {
+	if err := c.getJSON(ctx, path, model.MachineScopeInvestigationsRead, &out); err != nil {
 		return nil, err
 	}
 	if out.Items == nil {
@@ -176,15 +142,8 @@ func (c *client) getInvestigation(ctx context.Context, in getInvestigationInput)
 	if in.RunID == 0 {
 		return nil, errors.New("runId must be a positive integer")
 	}
-
 	var out model.SavedInvestigationRun
-	if err := c.doRequest(ctx, requestOptions{
-		method:        http.MethodGet,
-		path:          fmt.Sprintf("/investigations/%d", in.RunID),
-		out:           &out,
-		strict:        true,
-		requiredScope: model.MachineScopeInvestigationsRead,
-	}); err != nil {
+	if err := c.getJSON(ctx, fmt.Sprintf("/investigations/%d", in.RunID), model.MachineScopeInvestigationsRead, &out); err != nil {
 		return nil, err
 	}
 	if out.ID != in.RunID || out.ServiceID == 0 {
@@ -212,23 +171,9 @@ type saveDraftWireRequest struct {
 	CaptureToken string          `json:"captureToken"`
 }
 
-type savedDraftWireResponse struct {
-	ID            uint64                        `json:"id"`
-	ServiceID     uint64                        `json:"serviceId"`
-	EnvironmentID uint64                        `json:"environmentId"`
-	Visibility    string                        `json:"visibility"`
-	OwnedByCaller *bool                         `json:"ownedByCaller"`
-	AuthorLabel   string                        `json:"authorLabel,omitempty"`
-	ParentRunID   *uint64                       `json:"parentRunId"`
-	Conclusion    string                        `json:"conclusion"`
-	Evidence      model.ServiceInvestigation    `json:"evidence"`
-	Execution     *model.InvestigationExecution `json:"execution,omitempty"`
-	CapturedAt    time.Time                     `json:"capturedAt"`
-}
-
 // prepareDraftEvidence strips an optional echoed reviewPath and extracts
-// captureToken without re-encoding nested numbers through float64, then
-// validates the resulting object strictly against model.ServiceInvestigation.
+// captureToken without re-encoding nested numbers through float64 (preserving
+// exact uint64 > 2^53 lexemes inside signed evidence).
 func (c *client) prepareDraftEvidence(raw json.RawMessage) (model.ServiceInvestigation, string, json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -238,23 +183,19 @@ func (c *client) prepareDraftEvidence(raw json.RawMessage) (model.ServiceInvesti
 		return model.ServiceInvestigation{}, "", nil, errors.New("invalid investigation evidence")
 	}
 	var fields map[string]json.RawMessage
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if dec.Decode(&fields) != nil || dec.Decode(new(any)) != io.EOF || fields == nil {
+	if json.Unmarshal(trimmed, &fields) != nil || fields == nil {
 		return model.ServiceInvestigation{}, "", nil, errors.New("evidence must be a ServiceInvestigation JSON object")
 	}
 	if rawReviewPath, ok := fields["reviewPath"]; ok {
 		var ignored string
-		rdec := json.NewDecoder(bytes.NewReader(rawReviewPath))
-		if rdec.Decode(&ignored) != nil || rdec.Decode(new(any)) != io.EOF {
+		if json.Unmarshal(rawReviewPath, &ignored) != nil {
 			return model.ServiceInvestigation{}, "", nil, errors.New("invalid evidence reviewPath")
 		}
 		delete(fields, "reviewPath")
 	}
 	var captureToken string
 	if rawToken, ok := fields["captureToken"]; ok {
-		tdec := json.NewDecoder(bytes.NewReader(rawToken))
-		if tdec.Decode(&captureToken) != nil || tdec.Decode(new(any)) != io.EOF {
+		if json.Unmarshal(rawToken, &captureToken) != nil {
 			return model.ServiceInvestigation{}, "", nil, errors.New("evidence.captureToken must be a string")
 		}
 		delete(fields, "captureToken")
@@ -264,10 +205,10 @@ func (c *client) prepareDraftEvidence(raw json.RawMessage) (model.ServiceInvesti
 		return model.ServiceInvestigation{}, "", nil, errors.New("invalid investigation evidence")
 	}
 	var parsed model.ServiceInvestigation
-	edec := json.NewDecoder(bytes.NewReader(cleanEvidence))
-	edec.UseNumber()
-	edec.DisallowUnknownFields()
-	if edec.Decode(&parsed) != nil || edec.Decode(new(any)) != io.EOF {
+	dec := json.NewDecoder(bytes.NewReader(cleanEvidence))
+	dec.UseNumber()
+	dec.DisallowUnknownFields()
+	if dec.Decode(&parsed) != nil || dec.Decode(new(any)) != io.EOF {
 		return model.ServiceInvestigation{}, "", nil, errors.New("evidence does not match ServiceInvestigation contract")
 	}
 	return parsed, strings.TrimSpace(captureToken), json.RawMessage(cleanEvidence), nil
@@ -278,7 +219,7 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 		return nil, errors.New("serviceId must be a positive integer")
 	}
 	conclusion := strings.TrimSpace(in.Conclusion)
-	if conclusion == "" || len(conclusion) > maxConclusionLength || !utf8.ValidString(in.Conclusion) || strings.IndexByte(in.Conclusion, 0) >= 0 || c.containsToken(in.Conclusion) {
+	if conclusion == "" || len(conclusion) > maxConclusionLength || !utf8.ValidString(in.Conclusion) || strings.IndexByte(in.Conclusion, 0) >= 0 {
 		return nil, errors.New("conclusion must be 1 to 2000 characters")
 	}
 	parsedEvidence, captureToken, cleanEvidence, err := c.prepareDraftEvidence(in.Evidence)
@@ -294,7 +235,7 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 	if parsedEvidence.Service.ServiceID != in.ServiceID || parsedEvidence.Selected.ServiceID != in.ServiceID {
 		return nil, errors.New("evidence serviceId must match serviceId")
 	}
-	if captureToken == "" || len(captureToken) > maxCaptureTokenLength || c.containsToken(captureToken) {
+	if captureToken == "" || len(captureToken) > maxCaptureTokenLength {
 		return nil, errors.New("evidence.captureToken is required")
 	}
 	if in.ExecutionID != "" {
@@ -313,45 +254,20 @@ func (c *client) saveInvestigationDraft(ctx context.Context, in saveInvestigatio
 		CaptureToken: captureToken,
 	}
 
-	var wire savedDraftWireResponse
+	var out model.SavedInvestigationRun
 	if err := c.doRequest(ctx, requestOptions{
 		method:         http.MethodPost,
 		path:           fmt.Sprintf("/resources/%d/investigations", in.ServiceID),
 		body:           req,
-		out:            &wire,
+		out:            &out,
 		strict:         true,
 		requiredScope:  model.MachineScopeInvestigationsDraft,
 		unconfirmedErr: errDraftOutcomeUnconfirmed,
 	}); err != nil {
 		return nil, err
 	}
-	if wire.ID == 0 ||
-		wire.ServiceID != in.ServiceID ||
-		wire.Visibility != model.InvestigationVisibilityPersonal ||
-		wire.EnvironmentID != parsedEvidence.EnvironmentID ||
-		wire.CapturedAt.IsZero() ||
-		wire.OwnedByCaller == nil ||
-		!*wire.OwnedByCaller ||
-		wire.Conclusion != conclusion ||
-		wire.Evidence.Service.ServiceID != in.ServiceID ||
-		wire.Evidence.EnvironmentID != parsedEvidence.EnvironmentID ||
-		(parsedEvidence.Selected != nil && (wire.Evidence.Selected == nil || wire.Evidence.Selected.EventID != parsedEvidence.Selected.EventID)) ||
-		(in.ExecutionID != "" && (wire.Execution == nil || wire.Execution.ExecutionID != in.ExecutionID)) ||
-		(in.ExecutionID == "" && wire.Execution != nil) {
+	if out.ID == 0 || out.ServiceID != in.ServiceID || out.Visibility != model.InvestigationVisibilityPersonal || !out.OwnedByCaller {
 		return nil, errDraftOutcomeUnconfirmed
-	}
-	out := model.SavedInvestigationRun{
-		ID:            wire.ID,
-		ServiceID:     wire.ServiceID,
-		EnvironmentID: wire.EnvironmentID,
-		Visibility:    wire.Visibility,
-		OwnedByCaller: *wire.OwnedByCaller,
-		AuthorLabel:   wire.AuthorLabel,
-		ParentRunID:   wire.ParentRunID,
-		Conclusion:    wire.Conclusion,
-		Evidence:      wire.Evidence,
-		Execution:     wire.Execution,
-		CapturedAt:    wire.CapturedAt,
 	}
 	return savedInvestigationOutput{
 		SavedInvestigationRun: out,

@@ -39,11 +39,10 @@ func (c *client) explainQuery(ctx context.Context, in explainQueryInput) (any, e
 	if strings.TrimSpace(in.Statement) == "" || len(in.Statement) > maxExplainStatementBytes || !utf8.ValidString(in.Statement) || strings.IndexByte(in.Statement, 0) >= 0 {
 		return nil, errors.New("statement must be a non-empty UTF-8 SELECT within 16 KiB")
 	}
-	if len(in.Database) > maxExplainIdentifierLen || !utf8.ValidString(in.Database) || strings.IndexByte(in.Database, 0) >= 0 {
-		return nil, errors.New("invalid database selector")
-	}
-	if len(in.Schema) > maxExplainIdentifierLen || !utf8.ValidString(in.Schema) || strings.IndexByte(in.Schema, 0) >= 0 {
-		return nil, errors.New("invalid schema selector")
+	if len(in.Database) > maxExplainIdentifierLen || len(in.Schema) > maxExplainIdentifierLen ||
+		!utf8.ValidString(in.Database) || !utf8.ValidString(in.Schema) ||
+		strings.IndexByte(in.Database, 0) >= 0 || strings.IndexByte(in.Schema, 0) >= 0 {
+		return nil, errors.New("invalid database or schema selector")
 	}
 	if in.Schema != "" && in.Database == "" {
 		return nil, errors.New("schema requires a PostgreSQL database")
@@ -67,19 +66,11 @@ func (c *client) explainQuery(ctx context.Context, in explainQueryInput) (any, e
 		}
 		pagination = &model.QueryExecutePaginationRequest{Page: in.Page, PageSize: in.PageSize}
 	}
-	if c.containsToken(in.Statement, in.Database, in.Schema, in.ClickHouseGeneration) {
-		return nil, errors.New("invalid explain request")
-	}
 
 	req := model.ExplainRequest{
-		Statement:            in.Statement,
-		Database:             in.Database,
-		Schema:               in.Schema,
-		ClickHouseGeneration: in.ClickHouseGeneration,
-		MaxRows:              in.MaxRows,
-		Pagination:           pagination,
+		Statement: in.Statement, Database: in.Database, Schema: in.Schema,
+		ClickHouseGeneration: in.ClickHouseGeneration, MaxRows: in.MaxRows, Pagination: pagination,
 	}
-
 	var out model.ExplainResponse
 	if err := c.doRequest(ctx, requestOptions{
 		method:        http.MethodPost,
@@ -100,8 +91,5 @@ func (c *client) explainQuery(ctx context.Context, in explainQueryInput) (any, e
 	if out.Risks == nil {
 		out.Risks = []model.ExplainRisk{}
 	}
-	return explainQueryOutput{
-		ExplainResponse: out,
-		ReviewPath:      fmt.Sprintf("/query?targetId=%d", in.TargetID),
-	}, nil
+	return explainQueryOutput{ExplainResponse: out, ReviewPath: fmt.Sprintf("/query?targetId=%d", in.TargetID)}, nil
 }
