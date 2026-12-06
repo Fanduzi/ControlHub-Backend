@@ -62,6 +62,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 
 	queryTargetRepo := mysql.NewQueryTargetRepository(db)
 	queryExecutionRepo := mysql.NewQueryExecutionRepository(db)
+	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
+	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, wallClock{})
 	queryWorkspaceSvc := service.NewQueryWorkspaceService(mysql.NewQueryWorkspaceRepository(db))
 	credentialResolver := service.NewEnvCredentialResolver()
 	queryExecutionSvc := service.NewQueryExecutionService(
@@ -125,6 +127,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 			queryTargetRepo,
 			service.NewQueryGuard(service.QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
 		),
+		QueryAccessRequestService: queryAccessSvc,
 		QueryDisclosureService: service.NewQueryDisclosureService(
 			mysql.NewQueryDisclosureRepository(db),
 			mysql.NewQueryDisclosureRepository(db),
@@ -166,6 +169,12 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/query-targets/1/personal-table-schema"},
 		{http.MethodGet, "/query-executions/active"},
 		{http.MethodPost, "/query-executions/active/aq_0123456789abcdef0123456789abcdef/kill"},
+		{http.MethodPost, "/query-access-requests"},
+		{http.MethodGet, "/query-access-requests"},
+		{http.MethodPost, "/query-access-requests/1/cancel"},
+		{http.MethodPost, "/query-access-requests/1/approve"},
+		{http.MethodPost, "/query-access-requests/1/reject"},
+		{http.MethodPost, "/query-access-requests/1/revoke"},
 		{http.MethodGet, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-credentials/1/rotate"},

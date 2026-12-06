@@ -56,14 +56,45 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	now := time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)
 	boundaryDeployments, boundarySaveBody, editorRunID, adminRunID, sharedRunID := newBoundaryDeploymentFixture(t, deps.TopologyService, now)
 	deps.DeploymentService = boundaryDeployments
+	accessSvc := service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, boundaryFixedClock{now: now})
+	deps.QueryAccessRequestService = accessSvc
 	router := NewRouter(deps)
 
 	editorToken := mintToken(t, "test-secret", 7, "editor", now)
 	adminToken := mintToken(t, "test-secret", 1, "admin", now)
 	viewerToken := mintToken(t, "test-secret", 43, "viewer", now)
 
+	seedPendingAccessReq := func(requesterID uint64, role string) uint64 {
+		created, err := accessSvc.Submit(context.Background(), service.AuthenticatedUser{ID: requesterID, Role: role}, model.QueryAccessRequestCreateInput{
+			Kind:                     model.QueryAccessRequestKindTargetAccess,
+			TargetResourceID:         22,
+			Reason:                   "boundary test access",
+			RequestedDurationMinutes: 60,
+		})
+		if err != nil {
+			t.Fatalf("seed pending access request: %v", err)
+		}
+		return created.ID
+	}
+
 	requestPathFor := func(op operatoraccess.Operation, userID uint64) string {
 		switch op.Path {
+		case "/query-access-requests/{id}/cancel":
+			role := "editor"
+			if userID == 1 {
+				role = "admin"
+			}
+			return "/query-access-requests/" + strconv.FormatUint(seedPendingAccessReq(userID, role), 10) + "/cancel"
+		case "/query-access-requests/{id}/approve":
+			return "/query-access-requests/" + strconv.FormatUint(seedPendingAccessReq(7, "editor"), 10) + "/approve"
+		case "/query-access-requests/{id}/reject":
+			return "/query-access-requests/" + strconv.FormatUint(seedPendingAccessReq(7, "editor"), 10) + "/reject"
+		case "/query-access-requests/{id}/revoke":
+			id := seedPendingAccessReq(7, "editor")
+			if _, err := accessSvc.Approve(context.Background(), service.AuthenticatedUser{ID: 1, Role: "admin"}, id, model.QueryAccessRequestApproveInput{}); err != nil {
+				t.Fatalf("seed active grant for revoke: %v", err)
+			}
+			return "/query-access-requests/" + strconv.FormatUint(id, 10) + "/revoke"
 		case "/me/investigations/{runId}":
 			if userID == 1 {
 				return "/me/investigations/" + strconv.FormatUint(adminRunID, 10)
@@ -317,6 +348,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"boundary-saved","statement":"select 1 as v","scope":"personal"}`
 	case "PUT /query-targets/{id}/saved-statements/{statementId}":
 		return `{"name":"boundary-saved","statement":"select 2 as v"}`
+	case "POST /query-access-requests":
+		return `{"kind":"target_access","targetResourceId":22,"reason":"boundary test","requestedDurationMinutes":60}`
+	case "POST /query-access-requests/{id}/reject":
+		return `{"decisionNote":"boundary rejection"}`
 	default:
 		return ""
 	}

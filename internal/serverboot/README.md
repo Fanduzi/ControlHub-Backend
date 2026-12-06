@@ -29,6 +29,8 @@ The ClickHouse gate also wires personal saved-query validation to the same contr
 
 `Build` wires Native ClickHouse worksheet Explain alongside the preview and its credential provisioning only when the explicit non-production configuration is present. [Controller and binding contract](../../docs/clickhouse-preview.md)
 
+`Build` wires `QueryAccessRequestService` backed by `QueryAccessRequestRepository` for both `cmd/server` and `cmd/e2e-pg-server`, mounting the six `/query-access-requests` routes and active-grant projection on `GET /query-targets`.
+
 - `Build` returns the production graph **default-closed**: the PostgreSQL
   HTTP entries (`WithPGHTTPEntries`), PostgreSQL Explain (`WithPGExplain`), and
   the connections[] read model (`WithConnectionLister`) are construction-time

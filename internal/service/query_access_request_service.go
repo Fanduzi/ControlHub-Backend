@@ -1,0 +1,454 @@
+// Package service provides business logic for controlled query access and export approval workflows.
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/fan/controlhub/internal/model"
+)
+
+var (
+	// ErrQueryAccessRequestNotFound is returned when a query access request does
+	// not exist or is hidden from the caller (404 isolation).
+	ErrQueryAccessRequestNotFound = errors.New("query access request not found")
+
+	// ErrQueryAccessRequestConflict is returned when a request cannot transition
+	// from its current durable or time-bounded state (including concurrent updates).
+	ErrQueryAccessRequestConflict = errors.New("query access request cannot transition from its current state")
+
+	// ErrQueryAccessSelfApprovalForbidden is returned when an administrator
+	// attempts to approve or reject a request they submitted themselves.
+	ErrQueryAccessSelfApprovalForbidden = errors.New("requester cannot approve or reject their own access request")
+
+	// ErrQueryAccessForbidden is returned when a non-admin attempts an
+	// administrator-only review or revocation action.
+	ErrQueryAccessForbidden = errors.New("admin role is required")
+)
+
+const (
+	auditEventQueryAccessSubmitted = "query_access_request.submitted"
+	auditEventQueryAccessApproved  = "query_access_request.approved"
+	auditEventQueryAccessRejected  = "query_access_request.rejected"
+	auditEventQueryAccessRevoked   = "query_access_request.revoked"
+	auditEventQueryAccessCanceled  = "query_access_request.canceled"
+)
+
+// QueryAccessRequestStore defines durable persistence for query access requests.
+type QueryAccessRequestStore interface {
+	HasQueryTarget(ctx context.Context, targetResourceID uint64) (bool, error)
+	Create(ctx context.Context, requesterUserID uint64, input model.QueryAccessRequestCreateInput, now time.Time) (model.QueryAccessRequest, error)
+	GetByID(ctx context.Context, id uint64) (model.QueryAccessRequest, error)
+	List(ctx context.Context, filter model.QueryAccessRequestListFilter, now time.Time) ([]model.QueryAccessRequest, error)
+	Cancel(ctx context.Context, id, requesterUserID uint64, now time.Time) (model.QueryAccessRequest, error)
+	Approve(ctx context.Context, id, reviewerUserID uint64, durationMinutes int, decisionNote string, approvedAt, expiresAt time.Time) (model.QueryAccessRequest, error)
+	Reject(ctx context.Context, id, reviewerUserID uint64, decisionNote string, now time.Time) (model.QueryAccessRequest, error)
+	Revoke(ctx context.Context, id, reviewerUserID uint64, decisionNote string, revokedAt time.Time) (model.QueryAccessRequest, error)
+	ListActiveGrantsForTargets(ctx context.Context, requesterUserID uint64, targetResourceIDs []uint64, now time.Time) (map[uint64][]model.QueryAccessGrantSummary, error)
+}
+
+// QueryAccessAuditWriter records immutable audit events with structured changes.
+type QueryAccessAuditWriter interface {
+	InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error
+}
+
+// QueryAccessRequestService orchestrates submission, listing, cancellation,
+// admin approval/rejection/revocation, active-grant projection, and auditing
+// for controlled query access and export exception requests.
+type QueryAccessRequestService struct {
+	store QueryAccessRequestStore
+	audit QueryAccessAuditWriter
+	clock Clock
+}
+
+// NewQueryAccessRequestService constructs a QueryAccessRequestService.
+func NewQueryAccessRequestService(store QueryAccessRequestStore, audit QueryAccessAuditWriter, clock Clock) *QueryAccessRequestService {
+	return &QueryAccessRequestService{
+		store: store,
+		audit: audit,
+		clock: clock,
+	}
+}
+
+func (s *QueryAccessRequestService) now() time.Time {
+	if s != nil && s.clock != nil {
+		return s.clock.Now().UTC().Truncate(time.Millisecond)
+	}
+	return time.Now().UTC().Truncate(time.Millisecond)
+}
+
+// Submit validates and creates a new pending query access or export exception request.
+func (s *QueryAccessRequestService) Submit(ctx context.Context, caller AuthenticatedUser, input model.QueryAccessRequestCreateInput) (model.QueryAccessRequest, error) {
+	if caller.ID == 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
+	}
+	if !input.Kind.Valid() {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: kind must be target_access or export_exception", ErrValidationFailed)
+	}
+	if input.TargetResourceID == 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: targetResourceId must be a positive integer", ErrValidationFailed)
+	}
+	databaseName, err := validateQueryAccessText(input.DatabaseName, "databaseName", model.QueryAccessMaxDatabaseNameRunes, false)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	reason, err := validateQueryAccessText(input.Reason, "reason", model.QueryAccessMaxReasonRunes, true)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if !model.IsAllowedQueryAccessDuration(input.RequestedDurationMinutes) {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: requestedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
+	}
+
+	exists, err := s.store.HasQueryTarget(ctx, input.TargetResourceID)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if !exists {
+		return model.QueryAccessRequest{}, ErrQueryTargetNotFound
+	}
+
+	normalized := model.QueryAccessRequestCreateInput{
+		Kind:                     input.Kind,
+		TargetResourceID:         input.TargetResourceID,
+		DatabaseName:             databaseName,
+		Reason:                   reason,
+		RequestedDurationMinutes: input.RequestedDurationMinutes,
+	}
+	now := s.now()
+	created, err := s.store.Create(ctx, caller.ID, normalized, now)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	created.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(created.Status, created.ExpiresAt, now)
+
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: created.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(created.Kind)},
+		{Field: "requestedDurationMinutes", Operation: model.AuditChangeAdd, After: created.RequestedDurationMinutes},
+		{Field: "status", Operation: model.AuditChangeAdd, After: string(created.Status)},
+	}
+	if created.DatabaseName != "" {
+		changes = append(changes, model.AuditChange{Field: "databaseName", Operation: model.AuditChangeAdd, After: created.DatabaseName})
+	}
+	if err := s.recordAudit(ctx, caller.ID, created.TargetResourceID, auditEventQueryAccessSubmitted, "submitted", changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return created, nil
+}
+
+// List returns query access requests visible to caller, applying RBAC scoping
+// and computing effectiveStatus against the current time.
+func (s *QueryAccessRequestService) List(ctx context.Context, caller AuthenticatedUser, filter model.QueryAccessRequestListFilter) ([]model.QueryAccessRequest, error) {
+	if caller.ID == 0 {
+		return nil, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
+	}
+	scope := strings.TrimSpace(filter.Scope)
+	if scope != "" && scope != "mine" && scope != "all" {
+		return nil, fmt.Errorf("%w: scope must be mine or all", ErrValidationFailed)
+	}
+	status := strings.TrimSpace(filter.Status)
+	if status != "" && !isValidQueryAccessStatusFilter(status) {
+		return nil, fmt.Errorf("%w: invalid status filter", ErrValidationFailed)
+	}
+	if filter.Kind != "" && !filter.Kind.Valid() {
+		return nil, fmt.Errorf("%w: invalid kind filter", ErrValidationFailed)
+	}
+	if filter.TargetResourceID != nil && *filter.TargetResourceID == 0 {
+		return nil, fmt.Errorf("%w: targetResourceId must be a positive integer", ErrValidationFailed)
+	}
+
+	resolved := model.QueryAccessRequestListFilter{
+		Scope:            scope,
+		Status:           status,
+		Kind:             filter.Kind,
+		TargetResourceID: filter.TargetResourceID,
+	}
+	// Non-admin callers are always restricted to their own requests regardless
+	// of the requested scope parameter.
+	if caller.Role != "admin" || scope == "mine" {
+		uid := caller.ID
+		resolved.RequesterUserID = &uid
+	}
+
+	now := s.now()
+	items, err := s.store.List(ctx, resolved, now)
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []model.QueryAccessRequest{}
+	}
+	for i := range items {
+		items[i].EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(items[i].Status, items[i].ExpiresAt, now)
+	}
+	return items, nil
+}
+
+// Cancel lets the submitting operator cancel their own pending request.
+// Foreign or missing request IDs resolve to the same ErrQueryAccessRequestNotFound.
+func (s *QueryAccessRequestService) Cancel(ctx context.Context, caller AuthenticatedUser, id uint64) (model.QueryAccessRequest, error) {
+	if caller.ID == 0 || id == 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid request id", ErrValidationFailed)
+	}
+	existing, err := s.store.GetByID(ctx, id)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if existing.RequesterUserID != caller.ID {
+		return model.QueryAccessRequest{}, ErrQueryAccessRequestNotFound
+	}
+	if existing.Status != model.QueryAccessRequestStatusPending {
+		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+	}
+
+	now := s.now()
+	updated, err := s.store.Cancel(ctx, id, caller.ID, now)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(updated.Status)},
+	}
+	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessCanceled, "canceled", changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return updated, nil
+}
+
+// Approve lets an administrator approve another operator's pending request
+// with a bounded duration (defaulting to requestedDurationMinutes).
+func (s *QueryAccessRequestService) Approve(ctx context.Context, caller AuthenticatedUser, id uint64, input model.QueryAccessRequestApproveInput) (model.QueryAccessRequest, error) {
+	if caller.ID == 0 || id == 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid request id", ErrValidationFailed)
+	}
+	if caller.Role != "admin" {
+		return model.QueryAccessRequest{}, ErrQueryAccessForbidden
+	}
+	decisionNote, err := validateQueryAccessText(input.DecisionNote, "decisionNote", model.QueryAccessMaxDecisionNoteRunes, false)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if input.ApprovedDurationMinutes != nil && !model.IsAllowedQueryAccessDuration(*input.ApprovedDurationMinutes) {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: approvedDurationMinutes must be 60, 240, or 1440", ErrValidationFailed)
+	}
+
+	existing, err := s.store.GetByID(ctx, id)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if existing.RequesterUserID == caller.ID {
+		return model.QueryAccessRequest{}, ErrQueryAccessSelfApprovalForbidden
+	}
+	if existing.Status != model.QueryAccessRequestStatusPending {
+		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+	}
+
+	duration := existing.RequestedDurationMinutes
+	if input.ApprovedDurationMinutes != nil {
+		duration = *input.ApprovedDurationMinutes
+	}
+	approvedAt := s.now()
+	expiresAt := approvedAt.Add(time.Duration(duration) * time.Minute)
+
+	updated, err := s.store.Approve(ctx, id, caller.ID, duration, decisionNote, approvedAt, expiresAt)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, approvedAt)
+
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
+		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: updated.RequesterUserID},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(updated.Status)},
+		{Field: "approvedDurationMinutes", Operation: model.AuditChangeAdd, After: duration},
+		{Field: "expiresAt", Operation: model.AuditChangeAdd, After: expiresAt.UTC().Format(time.RFC3339)},
+	}
+	if decisionNote != "" {
+		changes = append(changes, model.AuditChange{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote})
+	}
+	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessApproved, "approved", changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return updated, nil
+}
+
+// Reject lets an administrator reject another operator's pending request with
+// a mandatory decision note.
+func (s *QueryAccessRequestService) Reject(ctx context.Context, caller AuthenticatedUser, id uint64, input model.QueryAccessRequestRejectInput) (model.QueryAccessRequest, error) {
+	if caller.ID == 0 || id == 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid request id", ErrValidationFailed)
+	}
+	if caller.Role != "admin" {
+		return model.QueryAccessRequest{}, ErrQueryAccessForbidden
+	}
+	decisionNote, err := validateQueryAccessText(input.DecisionNote, "decisionNote", model.QueryAccessMaxDecisionNoteRunes, true)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+
+	existing, err := s.store.GetByID(ctx, id)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if existing.RequesterUserID == caller.ID {
+		return model.QueryAccessRequest{}, ErrQueryAccessSelfApprovalForbidden
+	}
+	if existing.Status != model.QueryAccessRequestStatusPending {
+		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+	}
+
+	now := s.now()
+	updated, err := s.store.Reject(ctx, id, caller.ID, decisionNote, now)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
+		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: updated.RequesterUserID},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(updated.Status)},
+		{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote},
+	}
+	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRejected, "rejected", changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return updated, nil
+}
+
+// Revoke lets an administrator revoke any currently active approved grant.
+func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller AuthenticatedUser, id uint64, input model.QueryAccessRequestRevokeInput) (model.QueryAccessRequest, error) {
+	if caller.ID == 0 || id == 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("%w: invalid request id", ErrValidationFailed)
+	}
+	if caller.Role != "admin" {
+		return model.QueryAccessRequest{}, ErrQueryAccessForbidden
+	}
+	decisionNote, err := validateQueryAccessText(input.DecisionNote, "decisionNote", model.QueryAccessMaxDecisionNoteRunes, false)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+
+	existing, err := s.store.GetByID(ctx, id)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	now := s.now()
+	if existing.Status != model.QueryAccessRequestStatusApproved || existing.ExpiresAt == nil || !existing.ExpiresAt.After(now) {
+		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
+	}
+
+	updated, err := s.store.Revoke(ctx, id, caller.ID, decisionNote, now)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
+		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: updated.RequesterUserID},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusApproved), After: string(updated.Status)},
+	}
+	if decisionNote != "" {
+		changes = append(changes, model.AuditChange{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote})
+	}
+	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRevoked, "revoked", changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return updated, nil
+}
+
+// ApplyActiveGrants annotates QueryTarget.Governance with the caller's live
+// target_access and export_exception grants in a single batched query. It never
+// modifies AvailableActions, read-only guards, or disclosure policy checks.
+func (s *QueryAccessRequestService) ApplyActiveGrants(ctx context.Context, items []model.QueryTarget, callerUserID uint64) {
+	if s == nil || s.store == nil || len(items) == 0 || callerUserID == 0 {
+		return
+	}
+	targetIDs := make([]uint64, 0, len(items))
+	for i := range items {
+		if items[i].ResourceID != 0 {
+			targetIDs = append(targetIDs, items[i].ResourceID)
+		}
+	}
+	if len(targetIDs) == 0 {
+		return
+	}
+	now := s.now()
+	grantsByTarget, err := s.store.ListActiveGrantsForTargets(ctx, callerUserID, targetIDs, now)
+	if err != nil || len(grantsByTarget) == 0 {
+		return
+	}
+	for i := range items {
+		grants := grantsByTarget[items[i].ResourceID]
+		for _, g := range grants {
+			if !g.ExpiresAt.After(now) {
+				continue
+			}
+			summary := g
+			switch g.Kind {
+			case model.QueryAccessRequestKindTargetAccess:
+				if items[i].Governance.ActiveAccessGrant == nil {
+					items[i].Governance.ActiveAccessGrant = &summary
+				}
+			case model.QueryAccessRequestKindExportException:
+				if items[i].Governance.ActiveExportGrant == nil {
+					items[i].Governance.ActiveExportGrant = &summary
+				}
+			}
+		}
+	}
+}
+
+func (s *QueryAccessRequestService) recordAudit(ctx context.Context, actorUserID, targetResourceID uint64, eventType, result string, changes []model.AuditChange) error {
+	if s.audit == nil {
+		return nil
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidencePersistenceWindow)
+	defer cancel()
+	return s.audit.InsertAuditEventWithChanges(auditCtx, actorUserID, targetResourceID, eventType, result, changes)
+}
+
+func validateQueryAccessText(value, field string, maxRunes int, required bool) (string, error) {
+	if !utf8.ValidString(value) {
+		return "", fmt.Errorf("%w: %s must be valid UTF-8", ErrValidationFailed, field)
+	}
+	if strings.ContainsRune(value, 0) {
+		return "", fmt.Errorf("%w: %s must not contain NUL bytes", ErrValidationFailed, field)
+	}
+	trimmed := strings.TrimSpace(value)
+	if required && trimmed == "" {
+		return "", fmt.Errorf("%w: %s is required", ErrValidationFailed, field)
+	}
+	if utf8.RuneCountInString(trimmed) > maxRunes {
+		return "", fmt.Errorf("%w: %s must not exceed %d characters", ErrValidationFailed, field, maxRunes)
+	}
+	return trimmed, nil
+}
+
+func isValidQueryAccessStatusFilter(status string) bool {
+	switch status {
+	case string(model.QueryAccessRequestStatusPending),
+		string(model.QueryAccessRequestStatusApproved),
+		string(model.QueryAccessRequestEffectiveStatusActive),
+		string(model.QueryAccessRequestEffectiveStatusExpired),
+		string(model.QueryAccessRequestStatusRejected),
+		string(model.QueryAccessRequestStatusRevoked),
+		string(model.QueryAccessRequestStatusCanceled):
+		return true
+	default:
+		return false
+	}
+}

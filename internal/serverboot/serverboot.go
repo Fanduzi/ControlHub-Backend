@@ -55,6 +55,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 
 	queryTargetRepo := mysql.NewQueryTargetRepository(db)
 	queryExecutionRepo := mysql.NewQueryExecutionRepository(db)
+	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
+	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, RealClock{})
 	queryWorkspaceSvc := service.NewQueryWorkspaceService(mysql.NewQueryWorkspaceRepository(db))
 	credentialResolver := service.NewEnvCredentialResolver()
 
@@ -237,6 +239,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			QueryExplainService:            queryExplainSvc,
 			QueryDisclosureService:         queryDisclosureSvc,
 			QuerySavedStatementService:     querySavedStatementSvc,
+			QueryAccessRequestService:      queryAccessSvc,
 			NamedInventoryViewService:      namedInventoryViewSvc,
 			MachinePrincipalService:        machinePrincipalSvc,
 			MachineCredentialService:       machinePrincipalSvc,

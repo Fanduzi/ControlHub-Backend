@@ -64,6 +64,7 @@ type Dependencies struct {
 	// *service.QuerySavedStatementService satisfies it. All four routes require
 	// a fresh bearer token (same freshness policy as query execution).
 	QuerySavedStatementService querySavedStatementAPI
+	QueryAccessRequestService  queryAccessRequestAPI
 	QueryWorkspaceService      queryWorkspaceAPI
 	NamedInventoryViewService  namedInventoryViewAPI
 	MachinePrincipalService    machinePrincipalAPI
@@ -122,7 +123,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	})
 	router.Group(func(r chi.Router) {
 		r.Use(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect, requireUser))
-		r.Get("/query-targets", handleListQueryTargets(deps.QueryTargetService, deps.CHPreview, deps.RedisWorksheet, deps.MongoWorksheet))
+		r.Get("/query-targets", handleListQueryTargets(deps.QueryTargetService, deps.CHPreview, deps.RedisWorksheet, deps.MongoWorksheet, deps.QueryAccessRequestService))
 	})
 	if deps.PGLockEvidenceService != nil && deps.MachineCredentialService != nil {
 		router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeGovernedSelect,
@@ -328,6 +329,20 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			if deps.QueryExecutionService != nil {
 				r.Post("/query-targets/{id}/saved-statements/{statementId}/execute", handleExecuteSavedStatement(deps.QueryExecutionService))
 			}
+		})
+	}
+	if deps.QueryAccessRequestService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Post("/query-access-requests", handleCreateQueryAccessRequest(deps.QueryAccessRequestService))
+			r.Get("/query-access-requests", handleListQueryAccessRequests(deps.QueryAccessRequestService))
+			r.Post("/query-access-requests/{id}/cancel", handleCancelQueryAccessRequest(deps.QueryAccessRequestService))
+			r.Group(func(r chi.Router) {
+				r.Use(requireAdminActor(emitter))
+				r.Post("/query-access-requests/{id}/approve", handleApproveQueryAccessRequest(deps.QueryAccessRequestService))
+				r.Post("/query-access-requests/{id}/reject", handleRejectQueryAccessRequest(deps.QueryAccessRequestService))
+				r.Post("/query-access-requests/{id}/revoke", handleRevokeQueryAccessRequest(deps.QueryAccessRequestService))
+			})
 		})
 	}
 	return router

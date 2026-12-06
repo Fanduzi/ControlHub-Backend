@@ -35,6 +35,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	dictRepo := mysql.NewDictionaryRepository(db)
 	authService := service.NewAuthService(mysql.NewUserRepository(db), authzIntegrationSecret)
 	qtRepo := mysql.NewQueryTargetRepository(db)
+	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
+	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, wallClock{})
 	machines := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db)).WithPersonalQueries()
 	topologySvc := service.NewTopologyService(relationRepo)
 	deploymentsSvc := service.NewDeploymentService(mysql.NewDeploymentRepository(db), topologySvc, wallClock{}).
@@ -71,6 +73,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 			qtRepo,
 			service.NewQueryGuard(service.QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}),
 		),
+		QueryAccessRequestService: queryAccessSvc,
 		QueryExecutionAuth: api.QueryExecutionAuthConfig{
 			Clock: time.Now,
 		},
@@ -97,10 +100,38 @@ func TestOperatorAccessBoundary(t *testing.T) {
 
 	invSaveBody, editorRunID, adminRunID, sharedRunID := seedBoundaryInvestigations(t, deploymentsSvc, stagingServiceID, editorID, adminID)
 
-	// The sample personal-revoke and investigation paths must name real
-	// resources and runs owned by the caller.
+	// The sample personal-revoke, investigation, and access-request paths must
+	// name real resources and rows owned by the appropriate actor.
+	seedPendingAccessReq := func(requesterID uint64, role string) uint64 {
+		created, err := queryAccessSvc.Submit(context.Background(), service.AuthenticatedUser{ID: requesterID, Role: role}, model.QueryAccessRequestCreateInput{
+			Kind:                     model.QueryAccessRequestKindTargetAccess,
+			TargetResourceID:         targetID,
+			Reason:                   "boundary access request",
+			RequestedDurationMinutes: 60,
+		})
+		if err != nil {
+			t.Fatalf("seed pending access request: %v", err)
+		}
+		return created.ID
+	}
 	pathForActor := func(op operatoraccess.Operation, userID uint64) string {
 		switch op.Path {
+		case "/query-access-requests/{id}/cancel":
+			role := "editor"
+			if userID == adminID {
+				role = "admin"
+			}
+			return fmt.Sprintf("/query-access-requests/%d/cancel", seedPendingAccessReq(userID, role))
+		case "/query-access-requests/{id}/approve":
+			return fmt.Sprintf("/query-access-requests/%d/approve", seedPendingAccessReq(editorID, "editor"))
+		case "/query-access-requests/{id}/reject":
+			return fmt.Sprintf("/query-access-requests/%d/reject", seedPendingAccessReq(editorID, "editor"))
+		case "/query-access-requests/{id}/revoke":
+			id := seedPendingAccessReq(editorID, "editor")
+			if _, err := queryAccessSvc.Approve(context.Background(), service.AuthenticatedUser{ID: adminID, Role: "admin"}, id, model.QueryAccessRequestApproveInput{}); err != nil {
+				t.Fatalf("seed active access grant: %v", err)
+			}
+			return fmt.Sprintf("/query-access-requests/%d/revoke", id)
 		case "/me/machine-credentials/{credentialId}/revoke":
 			issued, err := machines.CreateOwn(t.Context(), service.AuthenticatedUser{ID: userID}, model.PersonalMachinePrincipalCreateRequest{Name: "boundary revoke"})
 			if err != nil {
@@ -137,6 +168,12 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		}
 		if op.Method == http.MethodPost && (op.Path == "/me/investigations/{runId}/rerun" || op.Path == "/investigations/{runId}/rerun") {
 			return `{"conclusion":"boundary rerun"}`
+		}
+		if op.Method == http.MethodPost && op.Path == "/query-access-requests" {
+			return fmt.Sprintf(`{"kind":"target_access","targetResourceId":%d,"reason":"boundary test","requestedDurationMinutes":60}`, targetID)
+		}
+		if op.Method == http.MethodPost && op.Path == "/query-access-requests/{id}/reject" {
+			return `{"decisionNote":"boundary rejection"}`
 		}
 		return boundaryBody(op)
 	}

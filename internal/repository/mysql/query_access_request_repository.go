@@ -1,0 +1,424 @@
+// Package mysql provides MySQL-backed repository implementations.
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
+)
+
+const selectQueryAccessRequestSQL = `SELECT
+	qar.id,
+	qar.kind,
+	qar.target_resource_id,
+	COALESCE(r.display_name, ''),
+	COALESCE(NULLIF(p.engine, ''), COALESCE(r.resource_subtype, '')),
+	qar.database_name,
+	qar.requester_user_id,
+	COALESCE(req_u.email, ''),
+	qar.reason,
+	qar.requested_duration_minutes,
+	qar.status,
+	qar.reviewer_user_id,
+	rev_u.email,
+	qar.decision_note,
+	qar.approved_duration_minutes,
+	qar.approved_at,
+	qar.expires_at,
+	qar.revoked_at,
+	qar.created_at,
+	qar.updated_at
+FROM query_access_requests qar
+LEFT JOIN resources r ON r.id = qar.target_resource_id
+LEFT JOIN resource_profiles_database_instance p ON p.resource_id = qar.target_resource_id
+LEFT JOIN users req_u ON req_u.id = qar.requester_user_id
+LEFT JOIN users rev_u ON rev_u.id = qar.reviewer_user_id`
+
+// QueryAccessRequestRepository persists controlled query access and export
+// exception requests in MySQL and writes structured audit events.
+type QueryAccessRequestRepository struct {
+	db *sql.DB
+}
+
+// NewQueryAccessRequestRepository constructs a QueryAccessRequestRepository.
+func NewQueryAccessRequestRepository(db *sql.DB) *QueryAccessRequestRepository {
+	return &QueryAccessRequestRepository{db: db}
+}
+
+// HasQueryTarget reports whether targetResourceID refers to an active
+// database_instance resource, matching QueryTargetRepository's target domain.
+func (r *QueryAccessRequestRepository) HasQueryTarget(ctx context.Context, targetResourceID uint64) (bool, error) {
+	var exists int
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT 1 FROM resources WHERE id = ? AND resource_type = 'database_instance' AND archived_at IS NULL LIMIT 1`,
+		targetResourceID,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check query target existence: %w", err)
+	}
+	return true, nil
+}
+
+// Create inserts a pending query access request and returns the hydrated row.
+func (r *QueryAccessRequestRepository) Create(ctx context.Context, requesterUserID uint64, input model.QueryAccessRequestCreateInput, now time.Time) (model.QueryAccessRequest, error) {
+	ts := now.UTC().Truncate(time.Millisecond)
+	res, err := r.db.ExecContext(
+		ctx,
+		`INSERT INTO query_access_requests (
+			kind, target_resource_id, database_name, requester_user_id,
+			reason, requested_duration_minutes, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		string(input.Kind),
+		input.TargetResourceID,
+		input.DatabaseName,
+		requesterUserID,
+		input.Reason,
+		input.RequestedDurationMinutes,
+		ts,
+		ts,
+	)
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("create query access request: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil || id <= 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("create query access request id: %w", err)
+	}
+	return r.GetByID(ctx, uint64(id))
+}
+
+// GetByID loads a single query access request with target and user projections.
+func (r *QueryAccessRequestRepository) GetByID(ctx context.Context, id uint64) (model.QueryAccessRequest, error) {
+	row := r.db.QueryRowContext(ctx, selectQueryAccessRequestSQL+` WHERE qar.id = ?`, id)
+	item, err := scanQueryAccessRequest(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.QueryAccessRequest{}, service.ErrQueryAccessRequestNotFound
+	}
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("get query access request: %w", err)
+	}
+	return item, nil
+}
+
+// List returns up to 200 query access requests matching filter ordered newest first.
+func (r *QueryAccessRequestRepository) List(ctx context.Context, filter model.QueryAccessRequestListFilter, now time.Time) ([]model.QueryAccessRequest, error) {
+	var conds []string
+	var args []any
+	ts := now.UTC().Truncate(time.Millisecond)
+
+	if filter.RequesterUserID != nil {
+		conds = append(conds, "qar.requester_user_id = ?")
+		args = append(args, *filter.RequesterUserID)
+	}
+	switch filter.Status {
+	case "":
+	case string(model.QueryAccessRequestEffectiveStatusActive):
+		conds = append(conds, "qar.status = 'approved' AND qar.expires_at > ?")
+		args = append(args, ts)
+	case string(model.QueryAccessRequestEffectiveStatusExpired):
+		conds = append(conds, "qar.status = 'approved' AND (qar.expires_at IS NULL OR qar.expires_at <= ?)")
+		args = append(args, ts)
+	default:
+		conds = append(conds, "qar.status = ?")
+		args = append(args, filter.Status)
+	}
+	if filter.Kind != "" {
+		conds = append(conds, "qar.kind = ?")
+		args = append(args, string(filter.Kind))
+	}
+	if filter.TargetResourceID != nil {
+		conds = append(conds, "qar.target_resource_id = ?")
+		args = append(args, *filter.TargetResourceID)
+	}
+
+	query := selectQueryAccessRequestSQL
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += fmt.Sprintf(" ORDER BY qar.created_at DESC, qar.id DESC LIMIT %d", model.QueryAccessListLimit)
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list query access requests: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]model.QueryAccessRequest, 0)
+	for rows.Next() {
+		item, err := scanQueryAccessRequest(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan query access request: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate query access requests: %w", err)
+	}
+	return items, nil
+}
+
+// Cancel atomically cancels a pending request owned by requesterUserID.
+func (r *QueryAccessRequestRepository) Cancel(ctx context.Context, id, requesterUserID uint64, now time.Time) (model.QueryAccessRequest, error) {
+	ts := now.UTC().Truncate(time.Millisecond)
+	res, err := r.db.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'canceled', updated_at = ?
+		 WHERE id = ? AND requester_user_id = ? AND status = 'pending'`,
+		ts, id, requesterUserID,
+	)
+	if err := requireQueryAccessTransition(res, err, "cancel"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return r.GetByID(ctx, id)
+}
+
+// Approve atomically approves another operator's pending request.
+func (r *QueryAccessRequestRepository) Approve(ctx context.Context, id, reviewerUserID uint64, durationMinutes int, decisionNote string, approvedAt, expiresAt time.Time) (model.QueryAccessRequest, error) {
+	approvedTS := approvedAt.UTC().Truncate(time.Millisecond)
+	expiresTS := expiresAt.UTC().Truncate(time.Millisecond)
+	res, err := r.db.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'approved',
+		     reviewer_user_id = ?,
+		     decision_note = ?,
+		     approved_duration_minutes = ?,
+		     approved_at = ?,
+		     expires_at = ?,
+		     updated_at = ?
+		 WHERE id = ? AND status = 'pending' AND requester_user_id <> ?`,
+		reviewerUserID, decisionNote, durationMinutes, approvedTS, expiresTS, approvedTS,
+		id, reviewerUserID,
+	)
+	if err := requireQueryAccessTransition(res, err, "approve"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return r.GetByID(ctx, id)
+}
+
+// Reject atomically rejects another operator's pending request.
+func (r *QueryAccessRequestRepository) Reject(ctx context.Context, id, reviewerUserID uint64, decisionNote string, now time.Time) (model.QueryAccessRequest, error) {
+	ts := now.UTC().Truncate(time.Millisecond)
+	res, err := r.db.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'rejected',
+		     reviewer_user_id = ?,
+		     decision_note = ?,
+		     updated_at = ?
+		 WHERE id = ? AND status = 'pending' AND requester_user_id <> ?`,
+		reviewerUserID, decisionNote, ts,
+		id, reviewerUserID,
+	)
+	if err := requireQueryAccessTransition(res, err, "reject"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return r.GetByID(ctx, id)
+}
+
+// Revoke atomically revokes a currently active approved grant.
+func (r *QueryAccessRequestRepository) Revoke(ctx context.Context, id, reviewerUserID uint64, decisionNote string, revokedAt time.Time) (model.QueryAccessRequest, error) {
+	ts := revokedAt.UTC().Truncate(time.Millisecond)
+	res, err := r.db.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'revoked',
+		     reviewer_user_id = ?,
+		     decision_note = ?,
+		     revoked_at = ?,
+		     updated_at = ?
+		 WHERE id = ? AND status = 'approved' AND expires_at > ?`,
+		reviewerUserID, decisionNote, ts, ts,
+		id, ts,
+	)
+	if err := requireQueryAccessTransition(res, err, "revoke"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	return r.GetByID(ctx, id)
+}
+
+// ListActiveGrantsForTargets fetches the latest active grant per
+// (target_resource_id, kind) for requesterUserID in one batched query.
+func (r *QueryAccessRequestRepository) ListActiveGrantsForTargets(ctx context.Context, requesterUserID uint64, targetResourceIDs []uint64, now time.Time) (map[uint64][]model.QueryAccessGrantSummary, error) {
+	if requesterUserID == 0 || len(targetResourceIDs) == 0 {
+		return nil, nil
+	}
+	seenIDs := make(map[uint64]struct{}, len(targetResourceIDs))
+	uniqueIDs := make([]uint64, 0, len(targetResourceIDs))
+	for _, id := range targetResourceIDs {
+		if id == 0 {
+			continue
+		}
+		if _, dup := seenIDs[id]; !dup {
+			seenIDs[id] = struct{}{}
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return nil, nil
+	}
+
+	ts := now.UTC().Truncate(time.Millisecond)
+	args := make([]any, 0, len(uniqueIDs)+2)
+	args = append(args, requesterUserID)
+	for _, id := range uniqueIDs {
+		args = append(args, id)
+	}
+	args = append(args, ts)
+
+	query := `SELECT id, target_resource_id, kind, database_name, approved_at, expires_at
+FROM query_access_requests
+WHERE requester_user_id = ?
+  AND target_resource_id IN (` + buildInClause(len(uniqueIDs)) + `)
+  AND status = 'approved'
+  AND expires_at > ?
+ORDER BY expires_at DESC, approved_at DESC, id DESC`
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list active query access grants: %w", err)
+	}
+	defer rows.Close()
+
+	type targetKind struct {
+		targetID uint64
+		kind     model.QueryAccessRequestKind
+	}
+	seenKind := make(map[targetKind]struct{})
+	result := make(map[uint64][]model.QueryAccessGrantSummary)
+	for rows.Next() {
+		var (
+			id         uint64
+			targetID   uint64
+			kind       string
+			dbName     string
+			approvedAt sql.NullTime
+			expiresAt  sql.NullTime
+		)
+		if err := rows.Scan(&id, &targetID, &kind, &dbName, &approvedAt, &expiresAt); err != nil {
+			return nil, fmt.Errorf("scan active query access grant: %w", err)
+		}
+		if !approvedAt.Valid || !expiresAt.Valid {
+			continue
+		}
+		k := model.QueryAccessRequestKind(kind)
+		key := targetKind{targetID: targetID, kind: k}
+		if _, exists := seenKind[key]; exists {
+			continue
+		}
+		seenKind[key] = struct{}{}
+		result[targetID] = append(result[targetID], model.QueryAccessGrantSummary{
+			RequestID:    id,
+			Kind:         k,
+			DatabaseName: dbName,
+			ApprovedAt:   approvedAt.Time.UTC(),
+			ExpiresAt:    expiresAt.Time.UTC(),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active query access grants: %w", err)
+	}
+	return result, nil
+}
+
+// InsertAuditEventWithChanges writes a structured audit_events entry using the
+// shared MySQL audit helper.
+func (r *QueryAccessRequestRepository) InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
+	return insertAuditEventWithChanges(ctx, r.db, actorUserID, targetResourceID, eventType, result, changes)
+}
+
+type queryAccessRequestScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanQueryAccessRequest(row queryAccessRequestScanner) (model.QueryAccessRequest, error) {
+	var (
+		item                    model.QueryAccessRequest
+		kind                    string
+		status                  string
+		reviewerUserID          nullableUint64
+		reviewerEmail           sql.NullString
+		approvedDurationMinutes sql.NullInt64
+		approvedAt              sql.NullTime
+		expiresAt               sql.NullTime
+		revokedAt               sql.NullTime
+	)
+	if err := row.Scan(
+		&item.ID,
+		&kind,
+		&item.TargetResourceID,
+		&item.TargetDisplayName,
+		&item.TargetEngine,
+		&item.DatabaseName,
+		&item.RequesterUserID,
+		&item.RequesterEmail,
+		&item.Reason,
+		&item.RequestedDurationMinutes,
+		&status,
+		&reviewerUserID,
+		&reviewerEmail,
+		&item.DecisionNote,
+		&approvedDurationMinutes,
+		&approvedAt,
+		&expiresAt,
+		&revokedAt,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	item.Kind = model.QueryAccessRequestKind(kind)
+	item.Status = model.QueryAccessRequestStatus(status)
+	item.CreatedAt = item.CreatedAt.UTC()
+	item.UpdatedAt = item.UpdatedAt.UTC()
+	if reviewerUserID.Valid {
+		uid := reviewerUserID.Uint64
+		item.ReviewerUserID = &uid
+	}
+	if reviewerEmail.Valid && reviewerEmail.String != "" {
+		email := reviewerEmail.String
+		item.ReviewerEmail = &email
+	}
+	if approvedDurationMinutes.Valid {
+		mins := int(approvedDurationMinutes.Int64)
+		item.ApprovedDurationMinutes = &mins
+	}
+	if approvedAt.Valid {
+		t := approvedAt.Time.UTC()
+		item.ApprovedAt = &t
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time.UTC()
+		item.ExpiresAt = &t
+	}
+	if revokedAt.Valid {
+		t := revokedAt.Time.UTC()
+		item.RevokedAt = &t
+	}
+	return item, nil
+}
+
+func requireQueryAccessTransition(res sql.Result, err error, action string) error {
+	if err != nil {
+		return fmt.Errorf("%s query access request: %w", action, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%s query access request rows affected: %w", action, err)
+	}
+	if rows == 0 {
+		return service.ErrQueryAccessRequestConflict
+	}
+	return nil
+}

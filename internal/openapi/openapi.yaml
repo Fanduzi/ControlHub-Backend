@@ -2113,6 +2113,371 @@ paths:
               example:
                 error: not_found
                 message: active query not found
+  /query-access-requests:
+    post:
+      summary: Submit a controlled query access or export exception request
+      operationId: createQueryAccessRequest
+      description: >
+        Creates a pending time-bounded query access or export exception request
+        for an existing active database_instance target. Machine credentials
+        cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateQueryAccessRequestBody"
+      responses:
+        "201":
+          description: Created pending query access request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryAccessRequest"
+        "400":
+          description: Invalid JSON body or validation failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credentials cannot submit query access requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target database_instance resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    get:
+      summary: List controlled query access and export exception requests
+      operationId: listQueryAccessRequests
+      description: >
+        Returns up to 200 query access requests ordered newest first.
+        Non-admin operators always see only their own requests regardless of
+        the scope filter. Administrators see all requests by default or only
+        their own when scope=mine. Machine credentials cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Optional visibility scope (mine or all; non-admins always receive mine).
+          schema:
+            type: string
+            enum: [mine, all]
+        - name: status
+          in: query
+          required: false
+          description: Optional durable or derived effective status filter.
+          schema:
+            type: string
+            enum: [pending, approved, active, expired, rejected, revoked, canceled]
+        - name: kind
+          in: query
+          required: false
+          description: Optional request kind filter.
+          schema:
+            $ref: "#/components/schemas/QueryAccessRequestKind"
+        - name: targetResourceId
+          in: query
+          required: false
+          description: Optional target database_instance resource ID filter.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Matching query access requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryAccessRequestListResponse"
+        "400":
+          description: Invalid query filter parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credentials cannot list query access requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query-access-requests/{id}/cancel:
+    post:
+      summary: Cancel own pending query access request
+      operationId: cancelQueryAccessRequest
+      description: >
+        Cancels a pending query access request submitted by the authenticated
+        operator. Missing or foreign request IDs resolve to the same 404
+        not_found response. Machine credentials cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Query access request ID.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        description: Optional empty JSON object. An empty body is also accepted.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Canceled query access request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryAccessRequest"
+        "400":
+          description: Invalid request ID or payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credentials cannot cancel query access requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Query access request not found or not owned by the caller
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Query access request is no longer pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query-access-requests/{id}/approve:
+    post:
+      summary: Approve another operator's pending query access request
+      operationId: approveQueryAccessRequest
+      description: >
+        Approves another operator's pending query access request for a bounded
+        duration (60, 240, or 1440 minutes, defaulting to requestedDurationMinutes).
+        Requires a fresh administrator session and blocks self-approval with
+        403 self_approval_forbidden. Machine credentials cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Query access request ID.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        description: Optional approved duration override and decision note. An empty body is accepted.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApproveQueryAccessRequestBody"
+      responses:
+        "200":
+          description: Approved query access request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryAccessRequest"
+        "400":
+          description: Invalid request ID or payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Admin role required, machine credential denied, or requester attempted self-approval
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Query access request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Query access request is no longer pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query-access-requests/{id}/reject:
+    post:
+      summary: Reject another operator's pending query access request
+      operationId: rejectQueryAccessRequest
+      description: >
+        Rejects another operator's pending query access request with a mandatory
+        decision note. Requires a fresh administrator session and blocks
+        self-rejection with 403 self_approval_forbidden. Machine credentials
+        cannot call this endpoint.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Query access request ID.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RejectQueryAccessRequestBody"
+      responses:
+        "200":
+          description: Rejected query access request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryAccessRequest"
+        "400":
+          description: Invalid request ID or payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Admin role required, machine credential denied, or requester attempted self-rejection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Query access request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Query access request is no longer pending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query-access-requests/{id}/revoke:
+    post:
+      summary: Revoke an active approved query access grant
+      operationId: revokeQueryAccessRequest
+      description: >
+        Revokes a currently active approved grant before its expiry timestamp.
+        Requires a fresh administrator session. Machine credentials cannot call
+        this endpoint.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Query access request ID.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        description: Optional revocation note. An empty body is accepted.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeQueryAccessRequestBody"
+      responses:
+        "200":
+          description: Revoked query access request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryAccessRequest"
+        "400":
+          description: Invalid request ID or payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Admin role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Query access request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Query access grant is not currently active
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /query-schema-search:
     get:
       summary: Search table and column names across non-production SQL targets
@@ -6732,6 +7097,10 @@ components:
           type: array
           items:
             type: string
+        activeAccessGrant:
+          $ref: "#/components/schemas/QueryAccessGrantSummary"
+        activeExportGrant:
+          $ref: "#/components/schemas/QueryAccessGrantSummary"
     QueryTargetAvailableActions:
       type: object
       description: Locked/unlocked action flags. All false in Phase 36.
@@ -8967,6 +9336,7 @@ components:
             - schema_target_not_found
             - schema_timeout
             - schema_validation_failed
+            - self_approval_forbidden
             - service_unavailable
             - unauthorized
             - unsupported_limit_offset_form
@@ -9745,6 +10115,192 @@ components:
         killedAt:
           type: string
           format: date-time
+    QueryAccessRequestKind:
+      type: string
+      enum: [target_access, export_exception]
+    QueryAccessRequestStatus:
+      type: string
+      enum: [pending, approved, rejected, revoked, canceled]
+    QueryAccessRequestEffectiveStatus:
+      type: string
+      enum: [pending, active, expired, rejected, revoked, canceled]
+    QueryAccessNullableValue:
+      enum: [null]
+      nullable: true
+    QueryAccessGrantSummary:
+      type: object
+      additionalProperties: false
+      required: [requestId, kind, databaseName, approvedAt, expiresAt]
+      properties:
+        requestId:
+          type: integer
+          format: int64
+          minimum: 1
+        kind:
+          $ref: "#/components/schemas/QueryAccessRequestKind"
+        databaseName:
+          type: string
+          maxLength: 128
+        approvedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+    QueryAccessRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - targetResourceId
+        - targetDisplayName
+        - targetEngine
+        - databaseName
+        - requesterUserId
+        - requesterEmail
+        - reason
+        - requestedDurationMinutes
+        - status
+        - effectiveStatus
+        - reviewerUserId
+        - reviewerEmail
+        - decisionNote
+        - approvedDurationMinutes
+        - approvedAt
+        - expiresAt
+        - revokedAt
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        kind:
+          $ref: "#/components/schemas/QueryAccessRequestKind"
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetDisplayName:
+          type: string
+        targetEngine:
+          type: string
+        databaseName:
+          type: string
+          maxLength: 128
+        requesterUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        requesterEmail:
+          type: string
+        reason:
+          type: string
+          maxLength: 500
+        requestedDurationMinutes:
+          type: integer
+          enum: [60, 240, 1440]
+        status:
+          $ref: "#/components/schemas/QueryAccessRequestStatus"
+        effectiveStatus:
+          $ref: "#/components/schemas/QueryAccessRequestEffectiveStatus"
+        reviewerUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        reviewerEmail:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        decisionNote:
+          type: string
+          maxLength: 500
+        approvedDurationMinutes:
+          oneOf:
+            - type: integer
+              enum: [60, 240, 1440]
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        approvedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        expiresAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        revokedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    QueryAccessRequestListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryAccessRequest"
+    CreateQueryAccessRequestBody:
+      type: object
+      additionalProperties: false
+      required: [kind, targetResourceId, reason, requestedDurationMinutes]
+      properties:
+        kind:
+          $ref: "#/components/schemas/QueryAccessRequestKind"
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        databaseName:
+          type: string
+          maxLength: 128
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        requestedDurationMinutes:
+          type: integer
+          enum: [60, 240, 1440]
+    ApproveQueryAccessRequestBody:
+      type: object
+      additionalProperties: false
+      properties:
+        approvedDurationMinutes:
+          type: integer
+          enum: [60, 240, 1440]
+        decisionNote:
+          type: string
+          maxLength: 500
+    RejectQueryAccessRequestBody:
+      type: object
+      additionalProperties: false
+      required: [decisionNote]
+      properties:
+        decisionNote:
+          type: string
+          minLength: 1
+          maxLength: 500
+    RevokeQueryAccessRequestBody:
+      type: object
+      additionalProperties: false
+      properties:
+        decisionNote:
+          type: string
+          maxLength: 500
     QueryExecutionActor:
       type: object
       required: [kind, displayName]
