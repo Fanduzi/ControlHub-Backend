@@ -3514,7 +3514,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if !idsOK {
 			return map[string]any{"decision": "decline"}, nil
 		}
-		reqItemID, reqKind, reqCmd, hasReqCmd, reqCwd, hasReqCwd, reqReason, reqActions, hasNetEsc, fieldsOK := decodeStrictCodexCommandApprovalParams(params)
+		reqItemID, reqKind, reqCmd, hasReqCmd, reqCwd, hasReqCwd, reqReason, reqActions, hasNetEsc, hasSubcmdApprID, fieldsOK := decodeStrictCodexCommandApprovalParams(params)
 		if !fieldsOK {
 			return map[string]any{"decision": "decline"}, nil
 		}
@@ -3525,9 +3525,10 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			}
 			return map[string]any{"decision": "decline"}, nil
 		}
-		// Auto-decline non-command (stdin/subcommand) or network-policy escalation
+		// Auto-decline non-command (stdin/subcommand), Codex zsh exec-bridge
+		// subcommand callbacks (non-null approvalId), or network-policy escalation
 		// variants that the bridge UI cannot faithfully represent.
-		if (reqKind != "" && reqKind != "command") || hasNetEsc {
+		if (reqKind != "" && reqKind != "command") || hasNetEsc || hasSubcmdApprID {
 			return map[string]any{"decision": "decline"}, nil
 		}
 		reqSeq, hasSeq := rpcRequestSeq(ctx)
@@ -4315,44 +4316,44 @@ func decodeCodexCommandExecProposal(params json.RawMessage) (string, codexComman
 // requestApproval params, preserving exact verbatim itemId, command, and cwd.
 func decodeStrictCodexCommandApprovalParams(params json.RawMessage) (
 	itemID, kind, command string, hasCommand bool, cwd string, hasCwd bool,
-	reason, actions string, hasNetworkEscalation, ok bool,
+	reason, actions string, hasNetworkEscalation, hasSubcommandApprovalID, ok bool,
 ) {
-	fields, err := decodeStrictJSONObjectFields(params, []string{"itemId", "kind", "command", "cwd", "reason", "commandActions", "networkApprovalContext"})
+	fields, err := decodeStrictJSONObjectFields(params, []string{"itemId", "kind", "command", "cwd", "reason", "commandActions", "networkApprovalContext", "approvalId"})
 	if err != nil {
-		return "", "", "", false, "", false, "", "", false, false
+		return "", "", "", false, "", false, "", "", false, false, false
 	}
 	itemRaw, hasItem := fields["itemId"]
 	if !hasItem {
-		return "", "", "", false, "", false, "", "", false, false
+		return "", "", "", false, "", false, "", "", false, false, false
 	}
 	itemID, err = decodeStrictJSONString(itemRaw)
 	if err != nil || itemID == "" {
-		return "", "", "", false, "", false, "", "", false, false
+		return "", "", "", false, "", false, "", "", false, false, false
 	}
 	if kindRaw, hasKind := fields["kind"]; hasKind && hasNonNullJSON(kindRaw) {
 		kind, err = decodeStrictJSONString(kindRaw)
 		if err != nil {
-			return "", "", "", false, "", false, "", "", false, false
+			return "", "", "", false, "", false, "", "", false, false, false
 		}
 	}
 	if cmdRaw, okCmd := fields["command"]; okCmd && hasNonNullJSON(cmdRaw) {
 		command, err = decodeStrictJSONString(cmdRaw)
 		if err != nil {
-			return "", "", "", false, "", false, "", "", false, false
+			return "", "", "", false, "", false, "", "", false, false, false
 		}
 		hasCommand = true
 	}
 	if cwdRaw, okCwd := fields["cwd"]; okCwd && hasNonNullJSON(cwdRaw) {
 		cwd, err = decodeStrictJSONString(cwdRaw)
 		if err != nil {
-			return "", "", "", false, "", false, "", "", false, false
+			return "", "", "", false, "", false, "", "", false, false, false
 		}
 		hasCwd = true
 	}
 	if reasonRaw, okReason := fields["reason"]; okReason && hasNonNullJSON(reasonRaw) {
 		reason, err = decodeStrictJSONString(reasonRaw)
 		if err != nil {
-			return "", "", "", false, "", false, "", "", false, false
+			return "", "", "", false, "", false, "", "", false, false, false
 		}
 	}
 	if actRaw, okAct := fields["commandActions"]; okAct && hasNonNullJSON(actRaw) {
@@ -4364,7 +4365,10 @@ func decodeStrictCodexCommandApprovalParams(params json.RawMessage) (
 	if netRaw, okNet := fields["networkApprovalContext"]; okNet && hasNonNullJSON(netRaw) {
 		hasNetworkEscalation = true
 	}
-	return itemID, kind, command, hasCommand, cwd, hasCwd, reason, actions, hasNetworkEscalation, true
+	if apprIDRaw, okApprID := fields["approvalId"]; okApprID && hasNonNullJSON(apprIDRaw) {
+		hasSubcommandApprovalID = true
+	}
+	return itemID, kind, command, hasCommand, cwd, hasCwd, reason, actions, hasNetworkEscalation, hasSubcommandApprovalID, true
 }
 
 // formatExactFilePath preserves exact path identity without trimming whitespace;

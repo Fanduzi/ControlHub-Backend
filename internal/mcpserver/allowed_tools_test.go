@@ -78,6 +78,65 @@ func TestNewFullServerWithOptionsAllowedTools(t *testing.T) {
 			}
 		}
 	})
+
+	// Round-39 Item 8: Server Instructions MUST strictly match registered AllowedTools.
+	t.Run("scoped server instructions only mention registered tools", func(t *testing.T) {
+		// Unrestricted server keeps fullServerInstructions verbatim.
+		fullSrv, err := NewFullServerWithOptions(up, ServerOptions{})
+		if err != nil {
+			t.Fatalf("NewFullServerWithOptions unrestricted: %v", err)
+		}
+		fullCS := connectInMemory(t, fullSrv)
+		if got := fullCS.InitializeResult().Instructions; got != fullServerInstructions {
+			t.Fatalf("unrestricted instructions mismatch:\ngot:  %q\nwant: %q", got, fullServerInstructions)
+		}
+
+		// Topology-scoped server mentions inventory/topology/investigation and
+		// MUST NOT mention omitted SQL/explain/draft tools.
+		topoSrv, err := NewFullServerWithOptions(up, ServerOptions{
+			AllowedTools: []string{
+				"list_resources", "get_resource_profile", "traverse_topology",
+				"get_service_investigation", "get_deployment_investigation",
+				"list_investigations", "get_investigation",
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFullServerWithOptions topology: %v", err)
+		}
+		topoCS := connectInMemory(t, topoSrv)
+		topoInstr := topoCS.InitializeResult().Instructions
+		for _, want := range []string{"inventory", "topology", "investigation"} {
+			if !strings.Contains(topoInstr, want) {
+				t.Errorf("topology instructions missing %q: %q", want, topoInstr)
+			}
+		}
+		for _, forbid := range []string{"run_readonly_query", "explain_query", "list_targets", "describe_table", "save_investigation_draft", "sqlHandoff"} {
+			if strings.Contains(topoInstr, forbid) {
+				t.Errorf("topology instructions unexpectedly mention omitted tool %q: %q", forbid, topoInstr)
+			}
+		}
+
+		// Query-assist-scoped server mentions list_targets/describe_table/explain_query
+		// and MUST NOT mention run_readonly_query, save_investigation_draft, or topology.
+		qaSrv, err := NewFullServerWithOptions(up, ServerOptions{
+			AllowedTools: []string{"list_targets", "describe_table", "explain_query", "get_pg_lock_evidence"},
+		})
+		if err != nil {
+			t.Fatalf("NewFullServerWithOptions query_assist: %v", err)
+		}
+		qaCS := connectInMemory(t, qaSrv)
+		qaInstr := qaCS.InitializeResult().Instructions
+		for _, want := range []string{"explain", "governed query", "list_targets", "describe_table", "explain_query", "executionId"} {
+			if !strings.Contains(qaInstr, want) {
+				t.Errorf("query_assist instructions missing %q: %q", want, qaInstr)
+			}
+		}
+		for _, forbid := range []string{"run_readonly_query", "save_investigation_draft", "topology", "sqlHandoff"} {
+			if strings.Contains(qaInstr, forbid) {
+				t.Errorf("query_assist instructions unexpectedly mention omitted tool %q: %q", forbid, qaInstr)
+			}
+		}
+	})
 }
 
 func TestParseAllowedToolsEnv(t *testing.T) {

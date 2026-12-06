@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -211,19 +212,20 @@ type rpcNotificationHandler func(method string, params json.RawMessage)
 type rpcNotificationSeqHandler func(seq uint64, method string, params json.RawMessage)
 
 type stdioRPCConfig struct {
-	Command           string
-	Args              []string
-	Dir               string
-	Env               []string
-	Redactor          secretRedactor
-	ShutdownGrace     time.Duration
-	MaxLineBytes      int
-	AllowOmitted      bool // Codex omits "jsonrpc" key; ACP requires strict "2.0".
-	OnNotification    rpcNotificationHandler
-	OnNotificationSeq rpcNotificationSeqHandler // Optional receive-sequence-aware notification callback.
-	OnRequestPrepare  func(method string) any   // Runs synchronously in stdout reader before goroutine spawn.
-	OnRequest         rpcRequestHandler
-	OnExit            func(err error)
+	Command              string
+	Args                 []string
+	Dir                  string
+	Env                  []string
+	Redactor             secretRedactor
+	ShutdownGrace        time.Duration
+	MaxLineBytes         int
+	AllowOmitted         bool // Codex omits "jsonrpc" key; ACP requires strict "2.0".
+	OnNotification       rpcNotificationHandler
+	OnNotificationSeq    rpcNotificationSeqHandler // Optional receive-sequence-aware notification callback.
+	OnRequestPrepare     func(method string) any   // Runs synchronously in stdout reader before goroutine spawn.
+	OnRequest            rpcRequestHandler
+	OnExit               func(err error)
+	StartWatcherOverride func(pid int) (<-chan bool, func(), bool) // Optional test hook overriding startLeaderExitWatcher.
 }
 
 // stdioRPCClient manages a single direct child subprocess speaking NDJSON
@@ -280,6 +282,9 @@ type stdioRPCClient struct {
 	stderrDone                chan struct{}
 	stopWatch                 func()
 	watchDone                 chan struct{}
+	useFallbackWait           bool
+	fallbackWaitDone          chan struct{}
+	fallbackWaitErr           error
 	done                      chan struct{} // closed once teardown finishes reaping and draining
 	teardownOnce              sync.Once
 	exitOnce                  sync.Once
@@ -387,10 +392,16 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
-	watchCh, stopWatch, watchSupported := startLeaderExitWatcher(pid)
+	watcherFn := startLeaderExitWatcher
+	if cfg.StartWatcherOverride != nil {
+		watcherFn = cfg.StartWatcherOverride
+	}
+	watchCh, stopWatch, watchSupported := watcherFn(pid)
 	c.stopWatch = stopWatch
 	if !watchSupported || watchCh == nil {
 		close(c.watchDone)
+		c.useFallbackWait = true
+		c.fallbackWaitDone = make(chan struct{})
 	}
 	c.writerWG.Add(1)
 
@@ -426,6 +437,40 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 				}
 			case <-c.closingCh:
 			}
+		}()
+	} else if c.useFallbackWait {
+		// Single-owner fallback exit monitor when startLeaderExitWatcher is
+		// unavailable or failed: this goroutine exclusively owns cmd.Wait() so
+		// leader exit still triggers teardown even if a descendant holds stdout
+		// open, while teardown uses Go stdlib Process.Signal/Kill (internally
+		// serialized against cmd.Wait) and joins <-c.fallbackWaitDone.
+		go func() {
+			waitErr := c.cmd.Wait()
+			releaseChildProcessGroup(c.cmd)
+			c.mu.Lock()
+			c.fallbackWaitErr = waitErr
+			c.mu.Unlock()
+			close(c.fallbackWaitDone)
+
+			select {
+			case <-c.closingCh:
+				return
+			default:
+			}
+			drainTimer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-c.readDone:
+			case <-c.closingCh:
+			case <-drainTimer.C:
+			}
+			drainTimer.Stop()
+			select {
+			case <-c.closingCh:
+				return
+			default:
+			}
+			c.failTransport(errTransportClosed)
+			go c.teardown(context.Background(), false, errTransportClosed)
 		}()
 	}
 
@@ -504,8 +549,12 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		}
 		var waitErr error
 		if c.cmd != nil {
-			waitErr = terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
-			releaseChildProcessGroup(c.cmd)
+			if c.useFallbackWait {
+				waitErr = c.terminateFallbackWaitChild(ctx)
+			} else {
+				waitErr = terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
+				releaseChildProcessGroup(c.cmd)
+			}
 		}
 
 		drainWait := func(ch <-chan struct{}, closer io.Closer) {
@@ -615,6 +664,45 @@ func failPending(pending map[string]chan rpcCallResult, err error) {
 			// A response was already delivered; never block shutdown on it.
 		}
 	}
+}
+
+func (c *stdioRPCClient) terminateFallbackWaitChild(ctx context.Context) error {
+	select {
+	case <-c.fallbackWaitDone:
+		c.mu.Lock()
+		err := c.fallbackWaitErr
+		c.mu.Unlock()
+		return err
+	default:
+	}
+
+	if c.cmd != nil && c.cmd.Process != nil {
+		if runtime.GOOS != "windows" {
+			_ = c.cmd.Process.Signal(syscall.SIGTERM)
+			grace := c.shutdownGrace
+			if grace <= 0 {
+				grace = defaultShutdownGrace
+			}
+			timer := time.NewTimer(grace)
+			select {
+			case <-c.fallbackWaitDone:
+				timer.Stop()
+				c.mu.Lock()
+				err := c.fallbackWaitErr
+				c.mu.Unlock()
+				return err
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		_ = c.cmd.Process.Kill()
+	}
+	<-c.fallbackWaitDone
+	c.mu.Lock()
+	err := c.fallbackWaitErr
+	c.mu.Unlock()
+	return err
 }
 
 func (c *stdioRPCClient) buildExitError(waitErr error) error {
@@ -2916,6 +3004,56 @@ func isControlHubMCPEnvKey(key string) bool {
 	default:
 		return false
 	}
+}
+
+var minimalProbeEnvExact = map[string]struct{}{
+	"PATH":            {},
+	"HOME":            {},
+	"TMPDIR":          {},
+	"TMP":             {},
+	"TEMP":            {},
+	"SYSTEMROOT":      {},
+	"WINDIR":          {},
+	"COMSPEC":         {},
+	"LANG":            {},
+	"TZ":              {},
+	"LD_LIBRARY_PATH": {},
+}
+
+var minimalProbeEnvPrefixes = []string{
+	"LC_",
+	"DYLD_",
+}
+
+func isMinimalProbeEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	if _, ok := minimalProbeEnvExact[upper]; ok {
+		return true
+	}
+	for _, prefix := range minimalProbeEnvPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// minimalProbeEnv filters baseEnv down to the minimal OS execution variables
+// needed to run local binary probes (--print-capabilities), stripping ALL
+// provider API keys, ControlHub credentials, and unrelated host variables.
+func minimalProbeEnv(baseEnv []string) []string {
+	out := make([]string, 0, 16)
+	for _, entry := range baseEnv {
+		envName, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq || !isMinimalProbeEnvKey(envName) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // buildChildEnv constructs a strict allowlisted environment slice from baseEnv

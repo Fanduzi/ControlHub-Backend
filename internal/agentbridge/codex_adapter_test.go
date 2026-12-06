@@ -10391,6 +10391,89 @@ func TestDirectCloseFromApprovalCodex(t *testing.T) {
 	}
 }
 
+func TestCodexRound39DeclinesSubcommandApprovalID(t *testing.T) {
+	// Round-39 Item 1: Codex 0.174.0 zsh exec-bridge subcommand approval
+	// callbacks carry a non-null "approvalId" field and MUST be declined
+	// fail-closed immediately without prompting the user, while ordinary
+	// approvals with omitted or null "approvalId" prompt normally.
+	newHandle := func(promptCount *atomic.Int32) *codexSessionHandle {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		return &codexSessionHandle{
+			sessionID:            "sess_r39_appr_id",
+			threadID:             "thr_r39_appr_id",
+			activeTurnID:         "rt_r39_appr_id",
+			activePublicTurnID:   "pub_r39_appr_id",
+			activeTurnGen:        1,
+			sessionCtx:           sessionCtx,
+			sessionCancel:        sessionCancel,
+			redactor:             newSecretRedactor(),
+			approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+			canceledTurns:        make(map[string]bool),
+			interrupts:           make(map[string]*codexInterruptState),
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			outboundSem:          make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					promptCount.Add(1)
+					return ApprovalDecision{Decision: ApprovalApprove}, nil
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name         string
+		params       string
+		wantDecision string
+		wantPrompts  int32
+	}{
+		{
+			name:         "non_null_approvalId_declined_without_prompt",
+			params:       `{"threadId":"thr_r39_appr_id","turnId":"rt_r39_appr_id","itemId":"cmd_1","command":"git status","cwd":"/tmp","approvalId":"subcmd_appr_1"}`,
+			wantDecision: "decline",
+			wantPrompts:  0,
+		},
+		{
+			name:         "wrong_case_ApprovalId_declined_without_prompt",
+			params:       `{"threadId":"thr_r39_appr_id","turnId":"rt_r39_appr_id","itemId":"cmd_2","command":"git status","cwd":"/tmp","ApprovalId":"subcmd_appr_2"}`,
+			wantDecision: "decline",
+			wantPrompts:  0,
+		},
+		{
+			name:         "null_approvalId_prompts_normally",
+			params:       `{"threadId":"thr_r39_appr_id","turnId":"rt_r39_appr_id","itemId":"cmd_3","command":"git status","cwd":"/tmp","approvalId":null}`,
+			wantDecision: "accept",
+			wantPrompts:  1,
+		},
+		{
+			name:         "omitted_approvalId_prompts_normally",
+			params:       `{"threadId":"thr_r39_appr_id","turnId":"rt_r39_appr_id","itemId":"cmd_4","command":"git status","cwd":"/tmp"}`,
+			wantDecision: "accept",
+			wantPrompts:  1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var prompts atomic.Int32
+			h := newHandle(&prompts)
+			res, rpcErr := h.handleServerRequest(context.Background(), "item/commandExecution/requestApproval", json.RawMessage(tc.params))
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+			}
+			m, ok := res.(map[string]any)
+			if !ok || m["decision"] != tc.wantDecision {
+				t.Fatalf("decision = %#v, want %q", res, tc.wantDecision)
+			}
+			if got := prompts.Load(); got != tc.wantPrompts {
+				t.Fatalf("RequestApproval calls = %d, want %d", got, tc.wantPrompts)
+			}
+		})
+	}
+}
+
 // TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
 // subprocess executed via os.Args[0] during Codex adapter tests.
 func TestCodexHelperProcess(t *testing.T) {

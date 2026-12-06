@@ -56,6 +56,15 @@ func TestMain(m *testing.M) {
 			case strings.HasPrefix(base, "lifecyclesock-controlhub-mcp"):
 				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":true,"supportsLifecycleSock":true}`)
 				os.Exit(0)
+			case strings.HasPrefix(base, "envcheck-controlhub-mcp"):
+				for _, forbidden := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "CONTROLHUB_PERSONAL_TOKEN", "DATABASE_URL", "AWS_SECRET_ACCESS_KEY"} {
+					if os.Getenv(forbidden) != "" {
+						fmt.Fprintf(os.Stderr, "leaked forbidden probe env: %s\n", forbidden)
+						os.Exit(3)
+					}
+				}
+				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":true,"supportsLifecycleSock":true}`)
+				os.Exit(0)
 			default:
 				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":true}`)
 				os.Exit(0)

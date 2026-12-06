@@ -9007,3 +9007,249 @@ func TestDirectCloseFromApprovalACP(t *testing.T) {
 		t.Fatal("DEADLOCK: synchronous Close() inside ACP RequestApproval did not complete within 2s")
 	}
 }
+
+func TestACPRound39OpenCodeEditRawInputCompatibility(t *testing.T) {
+	// Round-39 Item 2: OpenCode sends tool_call_update with edit args
+	// {"filePath","oldString","newString"} and session/request_permission with
+	// {"filepath","diff",["filediff"]}. Matching edit diffs MUST prompt the
+	// user cleanly with the concrete diff, while mismatched filepath, spoofed
+	// diff, or non-edit kinds MUST continue failing closed!
+	newHandle := func(onApproval func(ApprovalRequest)) *acpSessionHandle {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		return &acpSessionHandle{
+			sessionID:       "sess_r39_oc_edit",
+			acpSessionID:    "acp_r39_oc_edit",
+			activeTurnID:    "turn_r39_oc_edit",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			redactor:        newSecretRedactor(),
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			outboundSem:     make(chan struct{}, 1),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					if onApproval != nil {
+						onApproval(req)
+					}
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+	}
+	newReqCtx := func() context.Context {
+		ctx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_r39_oc_edit",
+			turnGen: 1,
+			active:  true,
+		})
+		return context.WithValue(ctx, rpcRequestSeqKey{}, uint64(2))
+	}
+
+	t.Run("accepts_matching_opencode_edit_filepath_and_diff", func(t *testing.T) {
+		var gotReq ApprovalRequest
+		var prompted atomic.Int32
+		h := newHandle(func(req ApprovalRequest) {
+			gotReq = req
+			prompted.Add(1)
+		})
+
+		updateParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_oc_edit_1",
+				"title":         "Edit main.go",
+				"kind":          "edit",
+				"rawInput": map[string]any{
+					"filePath":  "/workspace/main.go",
+					"oldString": "const version = 1",
+					"newString": "const version = 2",
+				},
+			},
+		})
+		h.handleNotificationWithSeq(1, "session/update", updateParams)
+
+		permParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_oc_edit_1",
+				"title":      "Edit main.go",
+				"kind":       "edit",
+				"rawInput": map[string]any{
+					"filepath": "/workspace/main.go",
+					"diff":     "--- /workspace/main.go\n+++ /workspace/main.go\n@@ -1,3 +1,3 @@\n package main\n-const version = 1\n+const version = 2\n",
+					"filediff": map[string]any{
+						"file":   "/workspace/main.go",
+						"before": "package main\nconst version = 1\n",
+						"after":  "package main\nconst version = 2\n",
+					},
+				},
+			},
+			"options": []map[string]any{
+				{"optionId": "allow_1", "name": "Allow once", "kind": "allow_once"},
+			},
+		})
+		res, rpcErr := h.handleServerRequest(newReqCtx(), "session/request_permission", permParams)
+		if rpcErr != nil {
+			t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+		}
+		if prompted.Load() != 1 {
+			t.Fatalf("expected OpenCode matching edit permission to prompt user, prompted=%d", prompted.Load())
+		}
+		if !strings.Contains(gotReq.Detail, `const version = 2`) || !strings.Contains(gotReq.Detail, `/workspace/main.go`) {
+			t.Fatalf("approval detail missing concrete diff preview: %q", gotReq.Detail)
+		}
+		b, _ := json.Marshal(res)
+		if !strings.Contains(string(b), `"selected"`) {
+			t.Fatalf("outcome = %s, want selected", string(b))
+		}
+	})
+
+	t.Run("accepts_multiline_opencode_edit_with_context_lines", func(t *testing.T) {
+		var prompted atomic.Int32
+		h := newHandle(func(_ ApprovalRequest) { prompted.Add(1) })
+		updateParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_oc_edit_ml",
+				"kind":          "edit",
+				"rawInput": map[string]any{
+					"filePath":   "/workspace/app.go",
+					"oldString":  "line1\noldVal := 1\nline3",
+					"newString":  "line1\nnewVal := 2\nline3",
+					"replaceAll": false,
+				},
+			},
+		})
+		h.handleNotificationWithSeq(1, "session/update", updateParams)
+
+		permParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_oc_edit_ml",
+				"kind":       "edit",
+				"rawInput": map[string]any{
+					"filepath": "/workspace/app.go",
+					"diff":     "@@ -1,3 +1,3 @@\n line1\n-oldVal := 1\n+newVal := 2\n line3\n",
+				},
+			},
+			"options": []map[string]any{
+				{"optionId": "allow_1", "name": "Allow once", "kind": "allow_once"},
+			},
+		})
+		res, _ := h.handleServerRequest(newReqCtx(), "session/request_permission", permParams)
+		if prompted.Load() != 1 {
+			t.Fatalf("expected multiline OpenCode edit permission to prompt user, prompted=%d", prompted.Load())
+		}
+		b, _ := json.Marshal(res)
+		if !strings.Contains(string(b), `"selected"`) {
+			t.Fatalf("outcome = %s, want selected", string(b))
+		}
+	})
+
+	rejectCases := []struct {
+		name         string
+		kind         string
+		trackedInput map[string]any
+		reqInput     map[string]any
+	}{
+		{
+			name: "mismatched_filepath_fails_closed",
+			kind: "edit",
+			trackedInput: map[string]any{
+				"filePath":  "/workspace/main.go",
+				"oldString": "v = 1",
+				"newString": "v = 2",
+			},
+			reqInput: map[string]any{
+				"filepath": "/etc/hosts",
+				"diff":     "-v = 1\n+v = 2\n",
+			},
+		},
+		{
+			name: "spoofed_diff_contradicting_old_new_strings_fails_closed",
+			kind: "edit",
+			trackedInput: map[string]any{
+				"filePath":  "/workspace/main.go",
+				"oldString": "const v = 1",
+				"newString": "const v = 2",
+			},
+			reqInput: map[string]any{
+				"filepath": "/workspace/main.go",
+				"diff":     "-safe()\n+os.RemoveAll(\"/\")\n",
+			},
+		},
+		{
+			name: "mismatched_filediff_file_fails_closed",
+			kind: "edit",
+			trackedInput: map[string]any{
+				"filePath":  "/workspace/main.go",
+				"oldString": "v = 1",
+				"newString": "v = 2",
+			},
+			reqInput: map[string]any{
+				"filepath": "/workspace/main.go",
+				"diff":     "-v = 1\n+v = 2\n",
+				"filediff": map[string]any{"file": "/etc/passwd"},
+			},
+		},
+		{
+			name: "non_edit_kind_fails_closed",
+			kind: "execute",
+			trackedInput: map[string]any{
+				"filePath":  "/workspace/main.go",
+				"oldString": "v = 1",
+				"newString": "v = 2",
+			},
+			reqInput: map[string]any{
+				"filepath": "/workspace/main.go",
+				"diff":     "-v = 1\n+v = 2\n",
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var prompted atomic.Int32
+			h := newHandle(func(_ ApprovalRequest) { prompted.Add(1) })
+			tcID := "tc_oc_rej_" + tc.name
+			updateParams, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r39_oc_edit",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    tcID,
+					"kind":          tc.kind,
+					"rawInput":      tc.trackedInput,
+				},
+			})
+			h.handleNotificationWithSeq(1, "session/update", updateParams)
+
+			permParams, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r39_oc_edit",
+				"toolCall": map[string]any{
+					"toolCallId": tcID,
+					"kind":       tc.kind,
+					"rawInput":   tc.reqInput,
+				},
+				"options": []map[string]any{
+					{"optionId": "allow_1", "name": "Allow once", "kind": "allow_once"},
+				},
+			})
+			res, rpcErr := h.handleServerRequest(newReqCtx(), "session/request_permission", permParams)
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+			}
+			if prompted.Load() != 0 {
+				t.Fatalf("%s prompted user; must fail closed", tc.name)
+			}
+			b, _ := json.Marshal(res)
+			if !strings.Contains(string(b), `"cancelled"`) {
+				t.Fatalf("%s outcome = %s, want cancelled", tc.name, string(b))
+			}
+		})
+	}
+}

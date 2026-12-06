@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -3464,18 +3465,35 @@ func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Individual writes take 90ms (< 150ms sseWriteDeadline), while 4 writes
-		// take ~360ms (> 150ms sseWriteDeadline AND > 60ms httpShutdownTimeout).
-		srv.sseWriteDeadline = 150 * time.Millisecond
+		// Round-39 Item 7: Wrap the ResponseWriter (implementing Unwrap so
+		// http.NewResponseController still arms the real TCP write deadline!)
+		// to gate the first message.delta inside Write AFTER SetWriteDeadline
+		// has armed, then verify a concurrent GET /events returns 503 while the
+		// first slow stream is still actively draining!
+		srv.sseWriteDeadline = 250 * time.Millisecond
 		srv.httpShutdownTimeout = 60 * time.Millisecond
 		var prematureReturn atomic.Bool
 		serveErrCh := make(chan error, 1)
-		srv.beforeSSEWrite = func(ev BridgeEvent) {
-			if ev.Type == EventMessageDelta || ev.Type == EventSessionClosed {
-				time.Sleep(90 * time.Millisecond)
-				if len(serveErrCh) != 0 {
-					prematureReturn.Store(true)
-				}
+		firstDeltaEntered := make(chan struct{})
+		releaseFirstDelta := make(chan struct{})
+		var gateOnce sync.Once
+		srv.wrapSSEWriter = func(w http.ResponseWriter) http.ResponseWriter {
+			return &unwrappingSlowSSEWriter{
+				ResponseWriter: w,
+				onWrite: func(p []byte) {
+					if bytes.Contains(p, []byte("listen-chunk-1")) {
+						gateOnce.Do(func() {
+							close(firstDeltaEntered)
+							<-releaseFirstDelta
+						})
+					}
+					if bytes.Contains(p, []byte("event: message.delta")) || bytes.Contains(p, []byte("event: session.closed")) {
+						time.Sleep(90 * time.Millisecond)
+						if len(serveErrCh) != 0 {
+							prematureReturn.Store(true)
+						}
+					}
+				},
 			}
 		}
 
@@ -3545,7 +3563,7 @@ func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
 			t.Fatalf("first SSE frame = %+v, want session.ready", readyFrames)
 		}
 
-		// Enqueue 3 buffered message.delta events via POST /turns, then cancel ListenAndServe.
+		// Enqueue 3 buffered message.delta events via POST /turns.
 		turnResp := doBridgeRequest(t, httpClient, http.MethodPost, baseURL+"/v1/sessions/"+sessBody.SessionID+"/turns", origin, pairBody.SessionToken, map[string]any{
 			"prompt": "slow multi",
 		})
@@ -3554,7 +3572,48 @@ func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
 		}
 		turnResp.Body.Close()
 
+		// Wait until the SSE handler is actively inside ResponseWriter.Write
+		// (after SetWriteDeadline has armed!), then start shutdown!
+		select {
+		case <-firstDeltaEntered:
+		case <-time.After(2 * time.Second):
+			close(releaseFirstDelta)
+			t.Fatal("timed out waiting for first slow SSE write to enter")
+		}
+
 		cancelSrv()
+
+		// Wait until shutdown has closed SSE admission, then issue a REAL
+		// concurrent HTTP GET /events request while Stream #1 is still gated
+		// inside Write -> MUST receive HTTP 503 immediately!
+		admitDeadline := time.Now().Add(2 * time.Second)
+		for !srv.shuttingDown.Load() {
+			if time.Now().After(admitDeadline) {
+				close(releaseFirstDelta)
+				t.Fatal("timed out waiting for shuttingDown to become true")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		rejReq, err := http.NewRequest(http.MethodGet, baseURL+"/v1/sessions/"+sessBody.SessionID+"/events", nil)
+		if err != nil {
+			close(releaseFirstDelta)
+			t.Fatal(err)
+		}
+		rejReq.Header.Set("Origin", origin)
+		rejReq.Header.Set("Authorization", "Bearer "+pairBody.SessionToken)
+		rejResp, err := httpClient.Do(rejReq)
+		if err != nil {
+			close(releaseFirstDelta)
+			t.Fatalf("concurrent GET /events during SSE drain failed: %v", err)
+		}
+		rejResp.Body.Close()
+		if rejResp.StatusCode != http.StatusServiceUnavailable {
+			close(releaseFirstDelta)
+			t.Fatalf("concurrent GET /events during SSE drain status = %d, want 503", rejResp.StatusCode)
+		}
+
+		// Release Stream #1 so it drains all 3 chunks + session.closed!
+		close(releaseFirstDelta)
 
 		// ListenAndServe MUST stay alive while the client reads all 3 chunks + session.closed!
 		rest := readSSEFramesUntilEvent(t, sseResp.Body, string(EventSessionClosed))
@@ -3590,6 +3649,290 @@ func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
 			t.Fatal("enterSSE() returned true after shutdown closed SSE admission")
 		}
 	})
+
+	// Round-39 Item 4: Listener accept failure on ListenAndServe MUST also wait
+	// synchronously for live slow SSE streams to drain session.closed before
+	// returning the listener error!
+	t.Run("listener_error_drains_slow_sse_synchronously", func(t *testing.T) {
+		rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{origin},
+			Runtimes:       []Runtime{rt},
+			PairingCode:    "CHB-LISTEN-ERR-DRAIN",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAcceptErr := errors.New("simulated fatal listener error")
+		triggerListenerErr := make(chan struct{})
+		srv.wrapListener = func(inner net.Listener) net.Listener {
+			return &failOnDemandListener{
+				Listener: inner,
+				trigger:  triggerListenerErr,
+				err:      wantAcceptErr,
+			}
+		}
+		closedWriteEntered := make(chan struct{})
+		releaseClosedWrite := make(chan struct{})
+		var closedGateOnce sync.Once
+		var prematureReturn atomic.Bool
+		serveErrCh := make(chan error, 1)
+		srv.wrapSSEWriter = func(w http.ResponseWriter) http.ResponseWriter {
+			return &unwrappingSlowSSEWriter{
+				ResponseWriter: w,
+				onWrite: func(p []byte) {
+					if bytes.Contains(p, []byte("event: session.closed")) {
+						closedGateOnce.Do(func() {
+							close(closedWriteEntered)
+							<-releaseClosedWrite
+						})
+						if len(serveErrCh) != 0 {
+							prematureReturn.Store(true)
+						}
+					}
+				},
+			}
+		}
+
+		srvCtx, cancelSrv := context.WithCancel(context.Background())
+		defer cancelSrv()
+		readyCh := make(chan string, 1)
+		go func() {
+			serveErrCh <- srv.ListenAndServe(srvCtx, "127.0.0.1:0", "", "", func(addr string) {
+				readyCh <- addr
+			})
+		}()
+
+		var boundAddr string
+		select {
+		case boundAddr = <-readyCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ListenAndServe ready")
+		}
+		baseURL := "http://" + boundAddr
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+
+		pairResp := doBridgeRequest(t, httpClient, http.MethodPost, baseURL+"/v1/pair", origin, "", map[string]any{
+			"pairingCode": "CHB-LISTEN-ERR-DRAIN",
+		})
+		var pairBody struct {
+			SessionToken string `json:"sessionToken"`
+		}
+		_ = json.NewDecoder(pairResp.Body).Decode(&pairBody)
+		pairResp.Body.Close()
+
+		sessResp := doBridgeRequest(t, httpClient, http.MethodPost, baseURL+"/v1/sessions", origin, pairBody.SessionToken, map[string]any{
+			"adapter": "fake",
+			"action":  "query_assist",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+		})
+		var sessBody struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.NewDecoder(sessResp.Body).Decode(&sessBody)
+		sessResp.Body.Close()
+
+		sseReq, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/sessions/"+sessBody.SessionID+"/events", nil)
+		sseReq.Header.Set("Origin", origin)
+		sseReq.Header.Set("Authorization", "Bearer "+pairBody.SessionToken)
+		sseResp, err := (&http.Client{}).Do(sseReq)
+		if err != nil {
+			t.Fatalf("open SSE: %v", err)
+		}
+		defer sseResp.Body.Close()
+
+		readyFrames, _ := readSSEFrames(t, sseResp.Body, 1)
+		if len(readyFrames) != 1 || readyFrames[0].Event != string(EventSessionReady) {
+			t.Fatalf("first SSE frame = %+v, want session.ready", readyFrames)
+		}
+
+		// Trigger fatal listener Accept error while SSE stream is live!
+		close(triggerListenerErr)
+
+		// Wait until session.closed write is gated inside slow writer, verify
+		// ListenAndServe has NOT returned yet, then release!
+		select {
+		case <-closedWriteEntered:
+		case <-time.After(3 * time.Second):
+			close(releaseClosedWrite)
+			t.Fatal("timed out waiting for session.closed write after listener error")
+		}
+		select {
+		case err := <-serveErrCh:
+			close(releaseClosedWrite)
+			t.Fatalf("ListenAndServe returned prematurely before SSE drained on listener error: %v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+		close(releaseClosedWrite)
+
+		rest := readSSEFramesUntilEvent(t, sseResp.Body, string(EventSessionClosed))
+		foundClosed := false
+		for _, f := range rest {
+			if f.Event == string(EventSessionClosed) && strings.Contains(f.Data, `"server_shutdown"`) {
+				foundClosed = true
+			}
+		}
+		if !foundClosed {
+			t.Fatalf("SSE stream missing session.closed after listener error: %+v", rest)
+		}
+		if prematureReturn.Load() {
+			t.Fatal("ListenAndServe returned before session.closed write finished")
+		}
+		select {
+		case serveErr := <-serveErrCh:
+			if !errors.Is(serveErr, wantAcceptErr) {
+				t.Fatalf("ListenAndServe err = %v, want %v", serveErr, wantAcceptErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ListenAndServe to return after listener error drain")
+		}
+	})
+}
+
+func TestServerCloseReservedSlotForSessionClosedOnFullQueue(t *testing.T) {
+	// Round-39 Item 3: A non-evicted SSE subscriber at 100% item capacity OR
+	// 100% byte capacity MUST still receive terminal EventSessionClosed without
+	// being evicted or losing its queued backlog!
+	t.Run("item_full_queue_delivers_all_events_and_session_closed", func(t *testing.T) {
+		hub := NewEventHub(defaultSSESubscriberBatch)
+		_, sub, closed, err := hub.Subscribe(0)
+		if err != nil || closed || sub == nil {
+			t.Fatalf("Subscribe: err=%v closed=%v sub=%v", err, closed, sub)
+		}
+		defer hub.Unsubscribe(sub)
+
+		// Fill subscriber channel to 100% of its ordinary item budget (maxEvents).
+		for i := 1; i <= sub.maxEvents; i++ {
+			hub.Publish(BridgeEvent{
+				SessionID: "sess_full_items",
+				Type:      EventMessageDelta,
+				Payload:   json.RawMessage(fmt.Sprintf(`{"delta":"msg-%d"}`, i)),
+			})
+		}
+		if sub.evicted.Load() {
+			t.Fatal("subscriber unexpectedly evicted at exact maxEvents ordinary capacity")
+		}
+
+		// Publish terminal EventSessionClosed and close hub -> MUST NOT evict!
+		hub.Publish(BridgeEvent{
+			SessionID: "sess_full_items",
+			Type:      EventSessionClosed,
+			Payload:   json.RawMessage(`{"reason":"server_shutdown"}`),
+		})
+		hub.Close()
+
+		if sub.evicted.Load() {
+			t.Fatal("subscriber at 100% item capacity was evicted by terminal EventSessionClosed")
+		}
+
+		var got []BridgeEvent
+		for ev := range sub.ch {
+			got = append(got, ev)
+		}
+		if len(got) != sub.maxEvents+1 {
+			t.Fatalf("received %d events, want %d (all queued events + session.closed)", len(got), sub.maxEvents+1)
+		}
+		if got[len(got)-1].Type != EventSessionClosed {
+			t.Fatalf("final event type = %s, want %s", got[len(got)-1].Type, EventSessionClosed)
+		}
+	})
+
+	t.Run("byte_full_queue_delivers_all_events_and_session_closed", func(t *testing.T) {
+		hub := NewEventHub(64)
+		hub.maxBytes = 1024
+		_, sub, closed, err := hub.Subscribe(0)
+		if err != nil || closed || sub == nil {
+			t.Fatalf("Subscribe: err=%v closed=%v sub=%v", err, closed, sub)
+		}
+		defer hub.Unsubscribe(sub)
+
+		// Fill subscriber up to exact byte budget (leaving < bridgeEventSize(session.closed) headroom).
+		ev := BridgeEvent{
+			SessionID: "sess_full_bytes",
+			Type:      EventMessageDelta,
+			Payload:   json.RawMessage(`{"delta":"` + strings.Repeat("a", 850) + `"}`),
+		}
+		hub.Publish(ev)
+		if sub.evicted.Load() {
+			t.Fatal("subscriber unexpectedly evicted within byte budget")
+		}
+		if sub.queuedBytes+bridgeEventSize(BridgeEvent{SessionID: "sess_full_bytes", Type: EventSessionClosed, Payload: json.RawMessage(`{"reason":"server_shutdown"}`)}) <= hub.maxBytes {
+			t.Fatalf("test setup error: expected session.closed to exceed ordinary maxBytes (queued=%d max=%d)", sub.queuedBytes, hub.maxBytes)
+		}
+
+		// Terminal EventSessionClosed MUST still be delivered without eviction!
+		hub.Publish(BridgeEvent{
+			SessionID: "sess_full_bytes",
+			Type:      EventSessionClosed,
+			Payload:   json.RawMessage(`{"reason":"server_shutdown"}`),
+		})
+		hub.Close()
+
+		if sub.evicted.Load() {
+			t.Fatal("subscriber at byte budget limit was evicted by terminal EventSessionClosed")
+		}
+		var got []BridgeEvent
+		for e := range sub.ch {
+			got = append(got, e)
+		}
+		if len(got) != 2 || got[0].Type != EventMessageDelta || got[1].Type != EventSessionClosed {
+			t.Fatalf("received %+v, want [message.delta, session.closed]", got)
+		}
+	})
+}
+
+type unwrappingSlowSSEWriter struct {
+	http.ResponseWriter
+	onWrite func(p []byte)
+}
+
+func (w *unwrappingSlowSSEWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *unwrappingSlowSSEWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(p)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *unwrappingSlowSSEWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+type failOnDemandListener struct {
+	net.Listener
+	trigger chan struct{}
+	err     error
+	once    sync.Once
+}
+
+func (l *failOnDemandListener) Accept() (net.Conn, error) {
+	type acceptRes struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan acceptRes, 1)
+	go func() {
+		conn, err := l.Listener.Accept()
+		ch <- acceptRes{conn: conn, err: err}
+	}()
+	select {
+	case res := <-ch:
+		return res.conn, res.err
+	case <-l.trigger:
+		l.once.Do(func() {
+			_ = l.Listener.Close()
+		})
+		res := <-ch
+		if res.conn != nil {
+			_ = res.conn.Close()
+		}
+		return nil, l.err
+	}
 }
 
 type delayedMultiEventSSEResponseWriter struct {

@@ -57,7 +57,8 @@ type Server struct {
 	sseActive           int
 	sseDrained          chan struct{}
 	authCloseOnce       sync.Once
-	beforeSSEWrite      func(ev BridgeEvent) // Optional test hook invoked before writing each SSE event.
+	wrapListener        func(net.Listener) net.Listener               // Optional test hook wrapping ListenAndServe's TCP listener.
+	wrapSSEWriter       func(http.ResponseWriter) http.ResponseWriter // Optional test hook wrapping handleSessionEvents's ResponseWriter.
 }
 
 // NewServer validates configuration and wires the HTTP+SSE router and security
@@ -292,6 +293,38 @@ func (s *Server) Close(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) shutdownSynchronously(httpSrv *http.Server) error {
+	s.shuttingDown.Store(true)
+	s.closeSSEAdmission()
+	s.auth.revokeNewAuth()
+
+	// 1. Close active sessions FIRST using a dedicated budget (publishing
+	//    session.closed and closing every EventHub) so slow subprocess
+	//    teardown never starves SSE flushing or HTTP shutdown.
+	sessionCloseCtx, cancelSessionClose := context.WithTimeout(context.Background(), 10*time.Second)
+	s.sessions.CloseAll(sessionCloseCtx, "server_shutdown")
+	cancelSessionClose()
+
+	// 2. Wait synchronously until all already-admitted SSE streams finish
+	//    flushing their finite buffered events through session.closed
+	//    (each write bounded by sseWriteDeadline) BEFORE closing auth
+	//    contexts or shutting down httpSrv. Because SSE admission is
+	//    closed, sseActive == 0 is permanently final and ListenAndServe
+	//    never returns early while SSE streams are lawfully draining.
+	s.waitSSEDrainedAll()
+	s.auth.close()
+
+	// 3. Shut down the HTTP server cleanly for remaining non-SSE connections.
+	httpDrainTimeout := s.httpShutdownTimeout
+	if httpDrainTimeout <= 0 {
+		httpDrainTimeout = max(20*time.Second, s.effectiveSSEWriteDeadline()+5*time.Second)
+	}
+	httpShutdownCtx, cancelHTTPShutdown := context.WithTimeout(context.Background(), httpDrainTimeout)
+	shutdownErr := httpSrv.Shutdown(httpShutdownCtx)
+	cancelHTTPShutdown()
+	return shutdownErr
+}
+
 // ListenAndServe binds strictly to a loopback listenAddr, optionally enables TLS,
 // invokes onReady with the bound address, and serves until ctx is canceled.
 func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey string, onReady func(boundAddr string)) error {
@@ -323,6 +356,9 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 	if err := ValidateBoundListenerAddr(ln.Addr()); err != nil {
 		_ = ln.Close()
 		return err
+	}
+	if s.wrapListener != nil {
+		ln = s.wrapListener(ln)
 	}
 	if ctx.Err() != nil {
 		_ = ln.Close()
@@ -359,40 +395,10 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 
 	select {
 	case serveErr := <-errCh:
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = s.Close(shutdownCtx)
+		_ = s.shutdownSynchronously(httpSrv)
 		return serveErr
 	case <-ctx.Done():
-		s.shuttingDown.Store(true)
-		s.closeSSEAdmission()
-		s.auth.revokeNewAuth()
-
-		// 1. Close active sessions FIRST using a dedicated budget (publishing
-		//    session.closed and closing every EventHub) so slow subprocess
-		//    teardown never starves SSE flushing or HTTP shutdown.
-		sessionCloseCtx, cancelSessionClose := context.WithTimeout(context.Background(), 10*time.Second)
-		s.sessions.CloseAll(sessionCloseCtx, "server_shutdown")
-		cancelSessionClose()
-
-		// 2. Wait synchronously until all already-admitted SSE streams finish
-		//    flushing their finite buffered events through session.closed
-		//    (each write bounded by sseWriteDeadline) BEFORE closing auth
-		//    contexts or shutting down httpSrv. Because SSE admission is
-		//    closed, sseActive == 0 is permanently final and ListenAndServe
-		//    never returns early while SSE streams are lawfully draining.
-		s.waitSSEDrainedAll()
-		s.auth.close()
-
-		// 3. Shut down the HTTP server cleanly for remaining non-SSE connections.
-		httpDrainTimeout := s.httpShutdownTimeout
-		if httpDrainTimeout <= 0 {
-			httpDrainTimeout = max(20*time.Second, s.effectiveSSEWriteDeadline()+5*time.Second)
-		}
-		httpShutdownCtx, cancelHTTPShutdown := context.WithTimeout(context.Background(), httpDrainTimeout)
-		shutdownErr := httpSrv.Shutdown(httpShutdownCtx)
-		cancelHTTPShutdown()
-
+		shutdownErr := s.shutdownSynchronously(httpSrv)
 		serveErr := <-errCh
 		if shutdownErr != nil && !errors.Is(shutdownErr, context.Canceled) {
 			return shutdownErr
@@ -640,6 +646,9 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 		s.writeError(w, http.StatusInternalServerError, "internal_error", "streaming unsupported")
 		return
 	}
+	if s.wrapSSEWriter != nil {
+		w = s.wrapSSEWriter(w)
+	}
 	rc := http.NewResponseController(w)
 	writeDeadline := s.effectiveSSEWriteDeadline()
 
@@ -717,9 +726,6 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 			hub.AckRead(sub, ev)
 			if ev.Seq <= lastSeq {
 				continue
-			}
-			if hook := s.beforeSSEWrite; hook != nil {
-				hook(ev)
 			}
 			if err := writeWithDeadline(func() error { return writeSSEEvent(w, ev) }); err != nil {
 				return

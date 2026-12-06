@@ -3071,7 +3071,9 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 	reqConcreteInput := reqHasInput && isConcreteACPRawInput(reqRawInput)
 	trackedConcreteInput := hasTracked && tracked.HasRawInput && isConcreteACPRawInput(tracked.RawInput)
 	if trackedConcreteInput && reqHasInput && reqRawInput != tracked.RawInput {
-		return "", "", false
+		if !isCompatibleOpenCodeEditRawInput(effKind, tracked.RawInput, reqRawInput) {
+			return "", "", false
+		}
 	}
 	var effRawInput string
 	if reqConcreteInput {
@@ -3175,4 +3177,165 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 		return "", "", false
 	}
 	return title, detail, true
+}
+
+// isCompatibleOpenCodeEditRawInput reconciles OpenCode's standard edit
+// lifecycle where tool_call_update carries the edit tool arguments
+// {"filePath","oldString","newString",["replaceAll"]} while
+// session/request_permission carries permission metadata
+// {"filepath","diff",["filediff"]}. It strictly verifies matching file path
+// and unified diff hunk changes consistent with oldString/newString, failing
+// closed on any mismatch or extra unexpected keys.
+func isCompatibleOpenCodeEditRawInput(effKind, trackedRawInput, reqRawInput string) bool {
+	trimmedKind := strings.TrimSpace(effKind)
+	if trimmedKind != "" && !strings.EqualFold(trimmedKind, "edit") {
+		return false
+	}
+
+	trackedFields, err := decodeStrictJSONObjectFields(json.RawMessage(trackedRawInput), []string{"filePath", "oldString", "newString", "replaceAll"})
+	if err != nil {
+		return false
+	}
+	for k := range trackedFields {
+		switch k {
+		case "filePath", "oldString", "newString", "replaceAll":
+		default:
+			return false
+		}
+	}
+	filePathRaw, okFP := trackedFields["filePath"]
+	oldRaw, okOld := trackedFields["oldString"]
+	newRaw, okNew := trackedFields["newString"]
+	if !okFP || !okOld || !okNew {
+		return false
+	}
+	filePath, errFP := decodeStrictJSONString(filePathRaw)
+	oldStr, errOld := decodeStrictJSONString(oldRaw)
+	newStr, errNew := decodeStrictJSONString(newRaw)
+	if errFP != nil || errOld != nil || errNew != nil || strings.TrimSpace(filePath) == "" || oldStr == newStr {
+		return false
+	}
+	if raRaw, okRA := trackedFields["replaceAll"]; okRA && hasNonNullJSON(raRaw) {
+		if _, bErr := decodeStrictJSONBool(raRaw); bErr != nil {
+			return false
+		}
+	}
+
+	reqFields, err := decodeStrictJSONObjectFields(json.RawMessage(reqRawInput), []string{"filepath", "diff", "filediff"})
+	if err != nil {
+		return false
+	}
+	for k := range reqFields {
+		switch k {
+		case "filepath", "diff", "filediff":
+		default:
+			return false
+		}
+	}
+	reqFPRaw, okReqFP := reqFields["filepath"]
+	diffRaw, okDiff := reqFields["diff"]
+	if !okReqFP || !okDiff {
+		return false
+	}
+	reqFilepath, errReqFP := decodeStrictJSONString(reqFPRaw)
+	diffText, errDiff := decodeStrictJSONString(diffRaw)
+	if errReqFP != nil || errDiff != nil || reqFilepath != filePath || strings.TrimSpace(diffText) == "" {
+		return false
+	}
+
+	if fdRaw, okFD := reqFields["filediff"]; okFD && hasNonNullJSON(fdRaw) {
+		fdFields, fdErr := decodeStrictJSONObjectFields(fdRaw, []string{"file", "before", "after", "additions", "deletions"})
+		if fdErr != nil {
+			return false
+		}
+		if fRaw, okF := fdFields["file"]; okF && hasNonNullJSON(fRaw) {
+			fdFile, fErr := decodeStrictJSONString(fRaw)
+			if fErr != nil || fdFile != filePath {
+				return false
+			}
+		}
+		if bRaw, okB := fdFields["before"]; okB && hasNonNullJSON(bRaw) {
+			beforeStr, bErr := decodeStrictJSONString(bRaw)
+			if bErr != nil || (oldStr != "" && !strings.Contains(beforeStr, oldStr)) {
+				return false
+			}
+		}
+		if aRaw, okA := fdFields["after"]; okA && hasNonNullJSON(aRaw) {
+			afterStr, aErr := decodeStrictJSONString(aRaw)
+			if aErr != nil || (newStr != "" && !strings.Contains(afterStr, newStr)) {
+				return false
+			}
+		}
+	}
+
+	return unifiedDiffMatchesEditStrings(diffText, oldStr, newStr)
+}
+
+func unifiedDiffMatchesEditStrings(diffText, oldStr, newStr string) bool {
+	normDiff := strings.ReplaceAll(diffText, "\r\n", "\n")
+	var removedLines []string
+	var addedLines []string
+	for _, line := range strings.Split(normDiff, "\n") {
+		if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+			removedLines = append(removedLines, line[1:])
+		} else if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			addedLines = append(addedLines, line[1:])
+		}
+	}
+	if len(removedLines) == 0 && len(addedLines) == 0 {
+		return false
+	}
+
+	normOld := strings.ReplaceAll(oldStr, "\r\n", "\n")
+	normNew := strings.ReplaceAll(newStr, "\r\n", "\n")
+
+	var oldLines, newLines []string
+	if normOld != "" {
+		oldLines = strings.Split(normOld, "\n")
+	}
+	if normNew != "" {
+		newLines = strings.Split(normNew, "\n")
+	}
+
+	// For multi-line edits, strip identical leading/trailing context lines that
+	// unified diff legitimately emits as space-prefixed context rather than -/+.
+	for len(oldLines) > 1 && len(newLines) > 1 && oldLines[0] == newLines[0] {
+		oldLines = oldLines[1:]
+		newLines = newLines[1:]
+	}
+	for len(oldLines) > 1 && len(newLines) > 1 && oldLines[len(oldLines)-1] == newLines[len(newLines)-1] {
+		oldLines = oldLines[:len(oldLines)-1]
+		newLines = newLines[:len(newLines)-1]
+	}
+
+	removedBlock := strings.Join(removedLines, "\n")
+	addedBlock := strings.Join(addedLines, "\n")
+
+	if len(oldLines) > 0 {
+		if len(removedLines) == 0 {
+			return false
+		}
+		for _, wantLine := range oldLines {
+			if wantLine == "" && len(oldLines) > 1 {
+				continue
+			}
+			if !strings.Contains(removedBlock, wantLine) {
+				return false
+			}
+		}
+	}
+	if len(newLines) > 0 {
+		if len(addedLines) == 0 {
+			return false
+		}
+		for _, wantLine := range newLines {
+			if wantLine == "" && len(newLines) > 1 {
+				continue
+			}
+			if !strings.Contains(addedBlock, wantLine) {
+				return false
+			}
+		}
+	}
+	return true
 }

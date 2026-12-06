@@ -1128,3 +1128,52 @@ func TestStreamRedactorRound31OverlappingSpans(t *testing.T) {
 		}
 	})
 }
+
+func TestProbeMCPCapabilitiesMinimalEnvStripsProviderKeys(t *testing.T) {
+	// Round-39 Item 6: --print-capabilities probe subprocess MUST run with
+	// minimalProbeEnv (minimal OS execution vars ONLY) and NEVER inherit
+	// provider API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.) or host secrets.
+	filtered := minimalProbeEnv([]string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/Users/dev",
+		"TMPDIR=/tmp",
+		"LANG=en_US.UTF-8",
+		"LC_ALL=C.UTF-8",
+		"DYLD_LIBRARY_PATH=/opt/lib",
+		"OPENAI_API_KEY=sk-live-openai-secret",
+		"ANTHROPIC_API_KEY=sk-ant-secret",
+		"GEMINI_API_KEY=gemini-secret",
+		"CONTROLHUB_PERSONAL_TOKEN=chmp_secret_123",
+		"DATABASE_URL=postgres://secret",
+		"AWS_SECRET_ACCESS_KEY=aws-secret",
+	})
+	joined := strings.Join(filtered, "\n")
+	for _, want := range []string{"PATH=/usr/bin:/bin", "HOME=/Users/dev", "TMPDIR=/tmp", "LANG=en_US.UTF-8", "LC_ALL=C.UTF-8", "DYLD_LIBRARY_PATH=/opt/lib"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("minimalProbeEnv dropped required OS var %q: %v", want, filtered)
+		}
+	}
+	for _, forbid := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "CONTROLHUB_PERSONAL_TOKEN", "DATABASE_URL", "AWS_SECRET_ACCESS_KEY"} {
+		if strings.Contains(joined, forbid) {
+			t.Fatalf("minimalProbeEnv leaked forbidden var %q: %v", forbid, filtered)
+		}
+	}
+
+	// Execute a real --print-capabilities subprocess that fails with exit code 3
+	// if any provider API key or ControlHub/host secret is present in its env!
+	t.Setenv("OPENAI_API_KEY", "sk-probe-must-not-see-openai")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-probe-must-not-see-anthropic")
+	t.Setenv("GEMINI_API_KEY", "probe-must-not-see-gemini")
+	t.Setenv("CONTROLHUB_PERSONAL_TOKEN", "chmp_probe_must_not_see")
+	t.Setenv("DATABASE_URL", "postgres://probe-must-not-see")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-probe-must-not-see")
+
+	bin := createPortableTestMCPBinary(t, t.TempDir(), "envcheck-controlhub-mcp")
+	caps, err := probeMCPBinaryCapabilities(bin)
+	if err != nil {
+		t.Fatalf("probeMCPBinaryCapabilities leaked forbidden env var into probe subprocess: %v", err)
+	}
+	if !caps.SupportsAllowedTools || !caps.SupportsEnvVarFlags || !caps.SupportsLifecycleSock {
+		t.Fatalf("unexpected caps from envcheck probe: %+v", caps)
+	}
+}

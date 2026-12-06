@@ -24,6 +24,7 @@ type eventSubscription struct {
 	stopCh      chan struct{}
 	stopOnce    sync.Once
 	evicted     atomic.Bool
+	maxEvents   int
 	queuedBytes int
 }
 
@@ -91,16 +92,23 @@ func (h *EventHub) Publish(ev BridgeEvent) (BridgeEvent, bool) {
 	evSize := bridgeEventSize(ev)
 	h.storeLocked(ev)
 
+	isTerminalClose := ev.Type == EventSessionClosed
 	for sub := range h.subs {
 		if sub.evicted.Load() {
 			continue
 		}
-		if sub.queuedBytes+evSize > h.maxBytes {
-			// Slow consumer exceeded byte budget: signal immediate eviction without
-			// freeing its subscriber slot until the SSE handler's Unsubscribe runs.
-			sub.evicted.Store(true)
-			sub.closeStop()
-			continue
+		if !isTerminalClose {
+			// Enforce ordinary item and byte caps strictly on non-terminal
+			// events so the extra channel slot remains reserved for terminal
+			// EventSessionClosed without evicting a full subscriber's backlog.
+			if (sub.maxEvents > 0 && len(sub.ch) >= sub.maxEvents) || sub.queuedBytes+evSize > h.maxBytes {
+				// Slow consumer exceeded item or byte budget: signal immediate
+				// eviction without freeing its subscriber slot until the SSE
+				// handler's Unsubscribe runs.
+				sub.evicted.Store(true)
+				sub.closeStop()
+				continue
+			}
 		}
 		select {
 		case sub.ch <- ev:
@@ -199,8 +207,11 @@ func (h *EventHub) Subscribe(afterSeq uint64) (replay []BridgeEvent, sub *eventS
 		subBuf = defaultSSESubscriberBatch
 	}
 	sub = &eventSubscription{
-		ch:     make(chan BridgeEvent, subBuf),
-		stopCh: make(chan struct{}),
+		// Allocate subBuf + 1 slots: ordinary events enforce subBuf while the
+		// final slot is reserved strictly for terminal EventSessionClosed.
+		ch:        make(chan BridgeEvent, subBuf+1),
+		stopCh:    make(chan struct{}),
+		maxEvents: subBuf,
 	}
 	h.subs[sub] = struct{}{}
 	return replay, sub, false, nil

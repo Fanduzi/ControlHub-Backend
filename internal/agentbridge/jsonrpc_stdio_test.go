@@ -11,6 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2481,4 +2484,62 @@ func TestStdioRPCRound35BlockedFinalNewlinePreventsDuplicateDispatch(t *testing.
 			t.Fatalf("onRequest invoked %d times despite failed final newline write, want 1", got)
 		}
 	})
+}
+
+func TestStdioRPCRound39FallbackExitMonitor(t *testing.T) {
+	// Round-39 Item 5: When startLeaderExitWatcher returns supported == false
+	// (fallback OS or runtime watcher error), stdioRPCClient MUST run a
+	// single-owner fallback cmd.Wait() monitor so leader exit still triggers
+	// automatic teardown even while an idle descendant holds stdout open!
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sh descendant holding stdout open test")
+	}
+
+	tmp := t.TempDir()
+	childPIDFile := filepath.Join(tmp, "descendant.pid")
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(childPIDFile); err == nil {
+			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+				if proc, findErr := os.FindProcess(pid); findErr == nil {
+					_ = proc.Kill()
+				}
+			}
+		}
+	})
+
+	exitCh := make(chan error, 1)
+	c, err := startStdioRPCClient(stdioRPCConfig{
+		Command: "/bin/sh",
+		Args: []string{
+			"-c",
+			fmt.Sprintf("sleep 15 & echo $! > %q; exit 0", childPIDFile),
+		},
+		Redactor: newSecretRedactor(),
+		StartWatcherOverride: func(int) (<-chan bool, func(), bool) {
+			return nil, func() {}, false
+		},
+		OnExit: func(exitErr error) {
+			select {
+			case exitCh <- exitErr:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("startStdioRPCClient: %v", err)
+	}
+	defer func() { _ = c.Close(context.Background()) }()
+
+	// Leader exits immediately while descendant `sleep 15` still holds stdout
+	// open — fallback exit monitor MUST trigger teardown and onExit well before 15s!
+	select {
+	case <-exitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fallback exit monitor did not fire onExit while descendant held stdout open")
+	}
+	select {
+	case <-c.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fallback exit monitor did not complete teardown while descendant held stdout open")
+	}
 }

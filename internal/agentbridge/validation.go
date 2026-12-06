@@ -466,7 +466,7 @@ func probeMCPBinaryCapabilities(binPath string) (mcpBinaryCapabilities, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), mcpCapabilityProbeTimeout)
 	defer cancel()
 
-	env := buildChildEnv(os.Environ(), MCPConfig{}, false, nil)
+	env := minimalProbeEnv(os.Environ())
 	stdout, err := runCapabilityProbe(ctx, binPath, env, maxCapabilityProbeStdoutBytes)
 	if err != nil || len(stdout) > maxCapabilityProbeStdoutBytes {
 		return mcpBinaryCapabilities{}, errors.New("controlhub-mcp binary failed capability probe (--print-capabilities)")
