@@ -143,6 +143,7 @@ type MCPConfig struct {
 	PersonalToken         string   `json:"-"`
 	AllowedTools          []string `json:"-"`
 	AllowInsecureLoopback bool     `json:"-"`
+	SupportsLifecycleSock bool     `json:"-"`
 }
 
 // MCPToolsForAction returns the least-privilege controlhub-mcp tool allowlist

@@ -2734,7 +2734,7 @@ func TestProbeMCPCapabilitiesRejectsStdoutOverflow(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected runCapabilityProbe to fail on >%d byte stdout, got len=%d", maxCapabilityProbeStdoutBytes, len(out))
 	}
-	if err := probeMCPBinaryCapabilities(binPath); err == nil {
+	if _, err := probeMCPBinaryCapabilities(binPath); err == nil {
 		t.Fatal("expected probeMCPBinaryCapabilities to reject oversized stdout with valid JSON prefix")
 	}
 }

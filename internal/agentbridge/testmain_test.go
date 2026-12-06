@@ -3,14 +3,44 @@ package agentbridge
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("GO_WANT_DETACHED_MCP_HELPER") == "1" {
+		sockPath := os.Getenv("DETACHED_MCP_LIFECYCLE_SOCK")
+		connectedPath := os.Getenv("DETACHED_MCP_CONNECTED_FILE")
+		exitedPath := os.Getenv("DETACHED_MCP_EXITED_FILE")
+		conn, err := net.DialTimeout("unix", sockPath, 3*time.Second)
+		if err != nil {
+			os.Exit(11)
+		}
+		if connectedPath != "" {
+			_ = os.WriteFile(connectedPath, []byte("connected"), 0o600)
+		}
+		var buf [1]byte
+		for {
+			n, rErr := conn.Read(buf[:])
+			if rErr != nil || n == 0 {
+				break
+			}
+		}
+		// Simulate bounded shutdown cleanup work before exiting and closing
+		// the lifecycle socket so the test proves bridge teardown waits for
+		// actual peer exit rather than racing ahead.
+		time.Sleep(150 * time.Millisecond)
+		if exitedPath != "" {
+			_ = os.WriteFile(exitedPath, []byte("exited"), 0o600)
+		}
+		_ = conn.Close()
+		os.Exit(0)
+	}
 	for _, arg := range os.Args[1:] {
 		if arg == "--print-capabilities" {
 			base := strings.ToLower(filepath.Base(os.Args[0]))
@@ -22,6 +52,9 @@ func TestMain(m *testing.M) {
 				os.Exit(0)
 			case strings.HasPrefix(base, "noenvflag-controlhub-mcp"):
 				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":false}`)
+				os.Exit(0)
+			case strings.HasPrefix(base, "lifecyclesock-controlhub-mcp"):
+				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":true,"supportsLifecycleSock":true}`)
 				os.Exit(0)
 			default:
 				fmt.Println(`{"supportsAllowedTools":true,"supportsEnvVarFlags":true}`)

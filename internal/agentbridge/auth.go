@@ -213,6 +213,10 @@ func (a *AuthManager) authenticate(authHeader string) *authSession {
 	digest := sha256.Sum256([]byte(token))
 
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
 	now := a.now().UTC()
 	var matched *authSession
 	for _, sess := range a.sessions {
@@ -299,6 +303,19 @@ func (a *AuthManager) Revoke(authSessionID string) {
 	if sess != nil {
 		a.notifyInvalidated(sess.id, "auth_session_revoked")
 	}
+}
+
+// revokeNewAuth disables pairing and immediately rejects new authentication
+// lookups without canceling already-authenticated session contexts so live SSE
+// streams can finish flushing session.closed within their write deadline before
+// close() cancels auth contexts and stops expiry timers.
+func (a *AuthManager) revokeNewAuth() {
+	a.mu.Lock()
+	a.closed = true
+	a.pairingConsumed = true
+	a.pairingCode = ""
+	a.pairingCodeHash = [32]byte{}
+	a.mu.Unlock()
 }
 
 func (a *AuthManager) close() {

@@ -4017,7 +4017,7 @@ func TestACPRound17Hardening(t *testing.T) {
 		if gotReq.Title != "Edit config file" {
 			t.Fatalf("Title = %q, want %q", gotReq.Title, "Edit config file")
 		}
-		for _, want := range []string{"Kind: edit", "/etc/app/config.yaml:42", `"mode":"patch"`} {
+		for _, want := range []string{"Kind: edit", `"/etc/app/config.yaml" (line 42)`, `"mode":"patch"`} {
 			if !strings.Contains(gotReq.Detail, want) {
 				t.Fatalf("Detail missing %q:\n%s", want, gotReq.Detail)
 			}
@@ -8765,6 +8765,8 @@ func TestACPRound35StrictLocationValidation(t *testing.T) {
 		{name: "single_backslash_relative", locations: `[{"path":"\\relative\\a.go"}]`},
 		{name: "incomplete_unc_host_only", locations: `[{"path":"\\\\server"}]`},
 		{name: "incomplete_unc_empty_share", locations: `[{"path":"\\\\server\\"}]`},
+		{name: "incomplete_unc_empty_slash_share", locations: `[{"path":"\\\\server/"}]`},
+		{name: "unc_control_char", locations: `[{"path":"\\\\server\\share\\\u0007a.go"}]`},
 		{name: "leading_space_path", locations: `[{"path":" /workspace/main.go"}]`},
 		{name: "quoted_line_string", locations: `[{"path":"/workspace/main.go","line":"10"}]`},
 		{name: "line_zero", locations: `[{"path":"/workspace/main.go","line":0}]`},
@@ -8837,12 +8839,14 @@ func TestACPRound35StrictLocationValidation(t *testing.T) {
 		locations  string
 		wantSubstr string
 	}{
-		{name: "posix_with_line", locations: `[{"path":"/workspace/main.go","line":42}]`, wantSubstr: `/workspace/main.go:42`},
-		{name: "posix_max_uint32_line", locations: `[{"path":"/workspace/main.go","line":4294967295}]`, wantSubstr: `/workspace/main.go:4294967295`},
-		{name: "posix_null_line", locations: `[{"path":"/workspace/main.go","line":null}]`, wantSubstr: `/workspace/main.go`},
-		{name: "windows_drive_backslash", locations: `[{"path":"C:\\repo\\main.go","line":7}]`, wantSubstr: formatExactFilePath(`C:\repo\main.go`) + `:7`},
-		{name: "windows_drive_slash", locations: `[{"path":"d:/repo/main.go","line":1}]`, wantSubstr: `d:/repo/main.go:1`},
-		{name: "windows_unc_path", locations: `[{"path":"\\\\filesrv\\share\\src\\main.go"}]`, wantSubstr: formatExactFilePath(`\\filesrv\share\src\main.go`)},
+		{name: "posix_with_line", locations: `[{"path":"/workspace/main.go","line":42}]`, wantSubstr: `"/workspace/main.go" (line 42)`},
+		{name: "posix_max_uint32_line", locations: `[{"path":"/workspace/main.go","line":4294967295}]`, wantSubstr: `"/workspace/main.go" (line 4294967295)`},
+		{name: "posix_null_line", locations: `[{"path":"/workspace/main.go","line":null}]`, wantSubstr: `"/workspace/main.go"`},
+		{name: "windows_drive_backslash", locations: `[{"path":"C:\\repo\\main.go","line":7}]`, wantSubstr: `"C:\\repo\\main.go" (line 7)`},
+		{name: "windows_drive_slash", locations: `[{"path":"d:/repo/main.go","line":1}]`, wantSubstr: `"d:/repo/main.go" (line 1)`},
+		{name: "windows_unc_path", locations: `[{"path":"\\\\filesrv\\share\\src\\main.go"}]`, wantSubstr: `"\\\\filesrv\\share\\src\\main.go"`},
+		{name: "windows_unc_mixed_slash_share", locations: `[{"path":"\\\\server/share/file.go","line":9}]`, wantSubstr: `"\\\\server/share/file.go" (line 9)`},
+		{name: "windows_unc_mixed_subpath", locations: `[{"path":"\\\\server\\share/dir\\file.go"}]`, wantSubstr: `"\\\\server\\share/dir\\file.go"`},
 	}
 
 	for _, tc := range validCases {
@@ -8873,6 +8877,51 @@ func TestACPRound35StrictLocationValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// Round-36 Item 3: Injective ACP location preview formatting MUST keep
+	// `/tmp/foo:12` (no line), `/tmp/foo` (line 12), and `/tmp/foo (line 12)`
+	// (no line) strictly distinct in approval details.
+	t.Run("injective_location_preview_formatting", func(t *testing.T) {
+		render := func(tcID, locations string) string {
+			var gotDetail string
+			h := newTestACPHandle(func(req ApprovalRequest) {
+				gotDetail = req.Detail
+			})
+			params := json.RawMessage(fmt.Sprintf(
+				`{"sessionId":"acp_r35_loc","toolCall":{"toolCallId":%q,"title":"Read file","locations":%s},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}`,
+				tcID, locations,
+			))
+			res, rpcErr := h.handleServerRequest(newReqCtx(), "session/request_permission", params)
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+			}
+			b, _ := json.Marshal(res)
+			if !strings.Contains(string(b), `"selected"`) {
+				t.Fatalf("location %s unexpectedly rejected: %s", locations, string(b))
+			}
+			return gotDetail
+		}
+
+		dColonNoLine := render("tc_inj_1", `[{"path":"/tmp/foo:12"}]`)
+		dPathWithLine := render("tc_inj_2", `[{"path":"/tmp/foo","line":12}]`)
+		dParenNoLine := render("tc_inj_3", `[{"path":"/tmp/foo (line 12)"}]`)
+
+		if dColonNoLine == dPathWithLine {
+			t.Fatalf("collision between path ending in :12 and line 12: %q", dColonNoLine)
+		}
+		if dParenNoLine == dPathWithLine {
+			t.Fatalf("collision between path ending in ' (line 12)' and line 12: %q", dParenNoLine)
+		}
+		if !strings.Contains(dColonNoLine, `"/tmp/foo:12"`) {
+			t.Fatalf("expected quoted /tmp/foo:12, got %q", dColonNoLine)
+		}
+		if !strings.Contains(dPathWithLine, `"/tmp/foo" (line 12)`) {
+			t.Fatalf("expected quoted /tmp/foo (line 12), got %q", dPathWithLine)
+		}
+		if !strings.Contains(dParenNoLine, `"/tmp/foo (line 12)"`) {
+			t.Fatalf("expected quoted /tmp/foo (line 12) without line suffix, got %q", dParenNoLine)
+		}
+	})
 }
 
 func TestDirectCloseFromApprovalACP(t *testing.T) {

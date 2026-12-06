@@ -3,8 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -124,10 +130,11 @@ func TestControlHubMCPRunWithIOFlagsAndCapabilities(t *testing.T) {
 		t.Fatalf("--print-capabilities failed: %v", err)
 	}
 	var caps struct {
-		SupportsAllowedTools bool `json:"supportsAllowedTools"`
-		SupportsEnvVarFlags  bool `json:"supportsEnvVarFlags"`
+		SupportsAllowedTools  bool `json:"supportsAllowedTools"`
+		SupportsEnvVarFlags   bool `json:"supportsEnvVarFlags"`
+		SupportsLifecycleSock bool `json:"supportsLifecycleSock"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &caps); err != nil || !caps.SupportsAllowedTools || !caps.SupportsEnvVarFlags {
+	if err := json.Unmarshal(stdout.Bytes(), &caps); err != nil || !caps.SupportsAllowedTools || !caps.SupportsEnvVarFlags || !caps.SupportsLifecycleSock {
 		t.Fatalf("unexpected --print-capabilities output: %q (err=%v)", stdout.String(), err)
 	}
 
@@ -246,6 +253,7 @@ func TestControlHubMCPRunWithIOFlagsAndCapabilities(t *testing.T) {
 		{"--token-env=FOO=BAR"},
 		{"--url-env="},
 		{"--url-env=https://evil.example"},
+		{"--lifecycle-sock="},
 		{"extra-positional"},
 	} {
 		if err := runWithIO(badArgs, func(string) string { return "" }, &bytes.Buffer{}, &bytes.Buffer{}, func(mcpserver.StdioOptions, func(*mcpserver.Upstream) *mcp.Server) error {
@@ -254,5 +262,150 @@ func TestControlHubMCPRunWithIOFlagsAndCapabilities(t *testing.T) {
 		}); err == nil {
 			t.Errorf("expected error for args %v", badArgs)
 		}
+	}
+}
+
+func TestControlHubMCPHelpExitsZeroAndUnknownFlagErrors(t *testing.T) {
+	for _, helpArg := range []string{"--help", "-h"} {
+		t.Run(helpArg, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := runWithIO([]string{helpArg}, func(string) string { return "" }, &stdout, &stderr, func(mcpserver.StdioOptions, func(*mcpserver.Upstream) *mcp.Server) error {
+				t.Fatal("serve must not be invoked on help")
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithIO(%q) returned error %v, want nil (exit 0)", helpArg, err)
+			}
+			if !strings.Contains(stderr.String(), "Usage of controlhub-mcp") || !strings.Contains(stderr.String(), "-allowed-tools") {
+				t.Fatalf("runWithIO(%q) stderr missing usage: %q", helpArg, stderr.String())
+			}
+		})
+	}
+
+	t.Run("unknown_flag_errors", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runWithIO([]string{"--does-not-exist"}, func(string) string { return "" }, &stdout, &stderr, func(mcpserver.StdioOptions, func(*mcpserver.Upstream) *mcp.Server) error {
+			t.Fatal("serve must not be invoked on unknown flag")
+			return nil
+		})
+		if err == nil {
+			t.Fatal("runWithIO(--does-not-exist) returned nil, want non-nil error")
+		}
+	})
+}
+
+func TestControlHubMCPLifecycleSocketTeardown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain lifecycle socket test runs on unix")
+	}
+	dir, err := os.MkdirTemp("/tmp", "chbmcp-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	sockPath := filepath.Join(dir, "s")
+
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer ln.Close()
+
+	acceptedCh := make(chan *net.UnixConn, 1)
+	go func() {
+		conn, aErr := ln.AcceptUnix()
+		if aErr == nil {
+			acceptedCh <- conn
+		}
+	}()
+
+	serveEntered := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	releaseServeReturn := make(chan struct{})
+	runDone := make(chan error, 1)
+
+	go func() {
+		runDone <- runWithIO(
+			[]string{"--lifecycle-sock=" + sockPath},
+			func(k string) string {
+				switch k {
+				case "CONTROLHUB_MCP_URL":
+					return "https://controlhub.example"
+				case "CONTROLHUB_PERSONAL_TOKEN":
+					return "chmp_lifecycle_test"
+				default:
+					return ""
+				}
+			},
+			&bytes.Buffer{},
+			&bytes.Buffer{},
+			func(opts mcpserver.StdioOptions, _ func(*mcpserver.Upstream) *mcp.Server) error {
+				if opts.Context == nil {
+					t.Error("expected non-nil opts.Context")
+					return nil
+				}
+				close(serveEntered)
+				<-opts.Context.Done()
+				close(ctxCanceled)
+				<-releaseServeReturn
+				return nil
+			},
+		)
+	}()
+
+	var peer *net.UnixConn
+	select {
+	case peer = <-acceptedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for controlhub-mcp to dial --lifecycle-sock")
+	}
+	defer peer.Close()
+
+	peerEOF := make(chan struct{})
+	go func() {
+		defer close(peerEOF)
+		var buf [1]byte
+		_, _ = peer.Read(buf[:])
+	}()
+
+	select {
+	case <-serveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serve callback")
+	}
+
+	// Half-close write side from bridge -> controlhub-mcp MUST cancel opts.Context promptly!
+	if err := peer.CloseWrite(); err != nil {
+		t.Fatalf("peer.CloseWrite: %v", err)
+	}
+	select {
+	case <-ctxCanceled:
+	case <-time.After(2 * time.Second):
+		close(releaseServeReturn)
+		t.Fatal("opts.Context was not canceled after lifecycle socket CloseWrite")
+	}
+
+	// Peer EOF MUST NOT fire before serve actually returns!
+	select {
+	case <-peerEOF:
+		close(releaseServeReturn)
+		t.Fatal("controlhub-mcp closed lifecycle socket BEFORE serve() returned")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(releaseServeReturn)
+
+	select {
+	case <-peerEOF:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bridge did not observe peer EOF after serve() returned")
+	}
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("runWithIO returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runWithIO to return")
 	}
 }

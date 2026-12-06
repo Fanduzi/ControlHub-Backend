@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"unicode"
 	"unicode/utf8"
 )
@@ -157,21 +158,23 @@ func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID, poolDir string,
 			}
 			dirFD, openFDErr := poolRoot.Open(baseName)
 			if openFDErr != nil {
-				_ = poolRoot.Remove(baseName)
+				_ = removeConfinedDirEntry(poolRoot, baseName)
 				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace fd: %w", openFDErr)
 			}
 			root, openRootErr := poolRoot.OpenRoot(baseName)
 			if openRootErr != nil {
 				_ = dirFD.Close()
-				_ = poolRoot.Remove(baseName)
+				_ = removeConfinedDirEntry(poolRoot, baseName)
 				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace root: %w", openRootErr)
 			}
-			if chmodErr := dirFD.Chmod(0o500); chmodErr != nil {
-				if rootChmodErr := root.Chmod(".", 0o500); rootChmodErr != nil {
-					_ = dirFD.Close()
-					_ = root.Close()
-					_ = poolRoot.Remove(baseName)
-					return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
+			if runtime.GOOS != "windows" {
+				if chmodErr := dirFD.Chmod(0o500); chmodErr != nil {
+					if rootChmodErr := root.Chmod(".", 0o500); rootChmodErr != nil {
+						_ = dirFD.Close()
+						_ = root.Close()
+						_ = removeConfinedDirEntry(poolRoot, baseName)
+						return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
+					}
 				}
 			}
 			wsDir := filepath.Join(poolDir, baseName)
@@ -191,7 +194,7 @@ func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID, poolDir string,
 		}
 		resolved, symErr := filepath.EvalSymlinks(tmpDir)
 		if symErr != nil {
-			_ = os.Remove(tmpDir)
+			_ = removeEmptyDirConfinedOnWindows(tmpDir)
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("canonicalize ephemeral session workspace: %w", symErr)
 		}
 		tmpDir = filepath.Clean(resolved)
@@ -200,29 +203,31 @@ func (r *WorkspaceRegistry) resolveSessionWorkspace(workspaceID, poolDir string,
 
 		parentRoot, openParentErr := os.OpenRoot(parentDir)
 		if openParentErr != nil {
-			_ = os.Remove(tmpDir)
+			_ = removeEmptyDirConfinedOnWindows(tmpDir)
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral workspace parent root: %w", openParentErr)
 		}
 		dirFD, openFDErr := parentRoot.Open(baseName)
 		if openFDErr != nil {
+			_ = removeConfinedDirEntry(parentRoot, baseName)
 			_ = parentRoot.Close()
-			_ = os.Remove(tmpDir)
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace fd: %w", openFDErr)
 		}
 		root, openRootErr := parentRoot.OpenRoot(baseName)
 		if openRootErr != nil {
 			_ = dirFD.Close()
+			_ = removeConfinedDirEntry(parentRoot, baseName)
 			_ = parentRoot.Close()
-			_ = os.Remove(tmpDir)
 			return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("pin ephemeral session workspace root: %w", openRootErr)
 		}
-		if chmodErr := dirFD.Chmod(0o500); chmodErr != nil {
-			if rootChmodErr := root.Chmod(".", 0o500); rootChmodErr != nil {
-				_ = dirFD.Close()
-				_ = root.Close()
-				_ = parentRoot.Remove(baseName)
-				_ = parentRoot.Close()
-				return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
+		if runtime.GOOS != "windows" {
+			if chmodErr := dirFD.Chmod(0o500); chmodErr != nil {
+				if rootChmodErr := root.Chmod(".", 0o500); rootChmodErr != nil {
+					_ = dirFD.Close()
+					_ = root.Close()
+					_ = removeConfinedDirEntry(parentRoot, baseName)
+					_ = parentRoot.Close()
+					return "", false, pinnedEphemeralWorkspace{}, fmt.Errorf("harden ephemeral session workspace: %w", chmodErr)
+				}
 			}
 		}
 		return tmpDir, true, pinnedEphemeralWorkspace{

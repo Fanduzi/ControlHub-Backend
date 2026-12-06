@@ -75,9 +75,10 @@ func (a *CodexAppServerAdapter) Available() (bool, string) {
 }
 
 type codexMCPIsolation struct {
-	ServerName string
-	TokenEnv   string
-	URLEnv     string
+	ServerName    string
+	TokenEnv      string
+	URLEnv        string
+	LifecycleSock string
 }
 
 func newCodexMCPIsolation() (codexMCPIsolation, error) {
@@ -119,6 +120,9 @@ func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig, iso codexMCPIso
 		if mcpCfg.AllowInsecureLoopback {
 			mcpArgs = append(mcpArgs, "--allow-insecure-loopback")
 		}
+		if iso.LifecycleSock != "" {
+			mcpArgs = append(mcpArgs, "--lifecycle-sock="+iso.LifecycleSock)
+		}
 		prefix := "mcp_servers." + iso.ServerName + "."
 		args = append(args,
 			"-c", "shell_environment_policy.ignore_default_excludes=false",
@@ -151,16 +155,34 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	immutableWorkspace := req.WorkspaceDir
 
 	var iso codexMCPIsolation
+	var mcpLifecycle *mcpLifecycleCoordinator
 	if req.MCPConfig.Configured() {
 		var isoErr error
 		iso, isoErr = newCodexMCPIsolation()
 		if isoErr != nil {
 			return nil, errors.New("failed to initialize isolated codex mcp configuration")
 		}
+		if req.MCPConfig.SupportsLifecycleSock {
+			var lcErr error
+			mcpLifecycle, lcErr = startMCPLifecycleCoordinator()
+			if lcErr != nil {
+				return nil, errors.New("failed to initialize codex mcp lifecycle coordinator")
+			}
+			iso.LifecycleSock = mcpLifecycle.SocketPath()
+		}
 	}
 
 	redactor := newSecretRedactor(req.MCPConfig.PersonalToken, req.MCPConfig.URL)
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	cleanupStart := func(rpcClient *stdioRPCClient) {
+		sessionCancel()
+		if rpcClient != nil {
+			_ = rpcClient.Close(context.Background())
+		}
+		if mcpLifecycle != nil {
+			mcpLifecycle.Shutdown(defaultMCPLifecycleGrace)
+		}
+	}
 	handle := &codexSessionHandle{
 		redactor:             redactor,
 		callbacks:            callbacks,
@@ -170,6 +192,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		initialContext:       append(json.RawMessage(nil), req.Context...),
 		sessionCtx:           sessionCtx,
 		sessionCancel:        sessionCancel,
+		mcpLifecycle:         mcpLifecycle,
 		interrupts:           make(map[string]*codexInterruptState),
 		turnTerminalEmitted:  make(map[[32]byte]struct{}),
 		canceledTurns:        make(map[string]bool),
@@ -207,7 +230,7 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 		OnExit:            handle.handleProcessExit,
 	})
 	if err != nil {
-		sessionCancel()
+		cleanupStart(nil)
 		return nil, errors.New("failed to launch codex app-server")
 	}
 	handle.mu.Lock()
@@ -227,20 +250,17 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	}
 	var initResp codexInitializeResponse
 	if err := rpc.Call(initCtx, "initialize", initParams, &initResp); err != nil {
-		sessionCancel()
-		_ = rpc.Close(context.Background())
+		cleanupStart(rpc)
 		return nil, errors.New("codex initialize handshake failed")
 	}
 	if err := verifyCodexInitialize(initResp); err != nil {
-		sessionCancel()
-		_ = rpc.Close(context.Background())
+		cleanupStart(rpc)
 		return nil, err
 	}
 
 	// 2. initialized notification (bounded by initCtx so stalled stdin cannot hang handshake)
 	if err := rpc.Notify(initCtx, "initialized", map[string]any{}); err != nil {
-		sessionCancel()
-		_ = rpc.Close(context.Background())
+		cleanupStart(rpc)
 		return nil, errors.New("codex initialized notification failed")
 	}
 
@@ -261,15 +281,13 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	}
 	var threadRaw json.RawMessage
 	if err := rpc.Call(initCtx, "thread/start", threadParams, &threadRaw); err != nil {
-		sessionCancel()
-		_ = rpc.Close(context.Background())
+		cleanupStart(rpc)
 		return nil, errors.New("codex thread/start failed")
 	}
 
 	threadID, verifyErr := verifyCodexThreadStartRaw(threadRaw, immutableWorkspace)
 	if verifyErr != nil {
-		sessionCancel()
-		_ = rpc.Close(context.Background())
+		cleanupStart(rpc)
 		return nil, verifyErr
 	}
 
@@ -614,6 +632,7 @@ type codexSessionHandle struct {
 
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
+	mcpLifecycle  *mcpLifecycleCoordinator
 	turnWG        sync.WaitGroup
 
 	// outboundSem serializes Codex approval reply enqueue against turn/interrupt
@@ -2196,7 +2215,14 @@ func (h *codexSessionHandle) Close(ctx context.Context) error {
 		err = rpc.Close(ctx)
 	}
 	h.turnWG.Wait()
+	h.shutdownMCPLifecycle()
 	return err
+}
+
+func (h *codexSessionHandle) shutdownMCPLifecycle() {
+	if h.mcpLifecycle != nil {
+		h.mcpLifecycle.Shutdown(defaultMCPLifecycleGrace)
+	}
 }
 
 func (h *codexSessionHandle) markTurnCanceledLocked(turnID string) {
@@ -2862,6 +2888,7 @@ func (h *codexSessionHandle) failTransportExitLocked(expectStart *codexStartStat
 			rpc.failTransport(errMalformedRPCResponse)
 			_ = rpc.Close(context.Background())
 		}
+		h.shutdownMCPLifecycle()
 		if !wasClosed {
 			h.waitTerminalEmits()
 			h.markTransportClosedReadyAndFire()

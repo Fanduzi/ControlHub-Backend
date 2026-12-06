@@ -1885,9 +1885,10 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			var enqueued atomic.Bool
 			defer func() {
 				// Release idKey here ONLY if no outbound reply frame was enqueued
-				// onto writeCh (where writeLoop owns deleting idKey right before
-				// stdin.Write so backpressured duplicates stay fenced and immediate
-				// sequential peer reuse never races handler cleanup).
+				// onto writeCh (where writeLoop tracks the two-state inFlightReqEntry
+				// across body write -> flushing/flushedCh and deletes idKey strictly
+				// after the final '\n' write completes so stalled writes stay fenced
+				// while immediate sequential peer reuse never races handler cleanup).
 				if !enqueued.Load() {
 					c.mu.Lock()
 					if c.inFlightReqIDs[idKey] == entry {

@@ -379,7 +379,8 @@ func ResolveMCPConfigWithEnv(mcpBin, rawURL, personalToken string, allowInsecure
 	if err != nil {
 		return MCPConfig{}, false, "controlhub-mcp binary could not be read"
 	}
-	if err := probeMCPBinaryCapabilities(resolvedBin); err != nil {
+	caps, err := probeMCPBinaryCapabilities(resolvedBin)
+	if err != nil {
 		return MCPConfig{}, false, err.Error()
 	}
 	hashAfter, err := hashFileSHA256(resolvedBin)
@@ -392,6 +393,7 @@ func ResolveMCPConfigWithEnv(mcpBin, rawURL, personalToken string, allowInsecure
 		URL:                   normalizedURL,
 		PersonalToken:         personalToken,
 		AllowInsecureLoopback: isHTTP,
+		SupportsLifecycleSock: caps.SupportsLifecycleSock,
 	}, true, ""
 }
 
@@ -450,27 +452,30 @@ const maxCapabilityProbeStdoutBytes = 4 << 10
 
 var errCapabilityProbeOverflow = errors.New("capability probe stdout exceeded maximum size")
 
+type mcpBinaryCapabilities struct {
+	SupportsAllowedTools  bool `json:"supportsAllowedTools"`
+	SupportsEnvVarFlags   bool `json:"supportsEnvVarFlags"`
+	SupportsLifecycleSock bool `json:"supportsLifecycleSock"`
+}
+
 // probeMCPBinaryCapabilities runs `<mcpBin> --print-capabilities` with a
 // bounded timeout, explicit stdout pipe, process-group teardown on timeout, and
 // scrubbed environment, failing closed if an older binary does not advertise
 // both supportsAllowedTools=true and supportsEnvVarFlags=true or overflows stdout.
-func probeMCPBinaryCapabilities(binPath string) error {
+func probeMCPBinaryCapabilities(binPath string) (mcpBinaryCapabilities, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), mcpCapabilityProbeTimeout)
 	defer cancel()
 
 	env := buildChildEnv(os.Environ(), MCPConfig{}, false, nil)
 	stdout, err := runCapabilityProbe(ctx, binPath, env, maxCapabilityProbeStdoutBytes)
 	if err != nil || len(stdout) > maxCapabilityProbeStdoutBytes {
-		return errors.New("controlhub-mcp binary failed capability probe (--print-capabilities)")
+		return mcpBinaryCapabilities{}, errors.New("controlhub-mcp binary failed capability probe (--print-capabilities)")
 	}
-	var caps struct {
-		SupportsAllowedTools bool `json:"supportsAllowedTools"`
-		SupportsEnvVarFlags  bool `json:"supportsEnvVarFlags"`
-	}
+	var caps mcpBinaryCapabilities
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &caps); err != nil || !caps.SupportsAllowedTools || !caps.SupportsEnvVarFlags {
-		return errors.New("controlhub-mcp binary does not advertise required capabilities (supportsAllowedTools, supportsEnvVarFlags)")
+		return mcpBinaryCapabilities{}, errors.New("controlhub-mcp binary does not advertise required capabilities (supportsAllowedTools, supportsEnvVarFlags)")
 	}
-	return nil
+	return caps, nil
 }
 
 func siblingExecutableCandidates(goos, fallbackName string) []string {

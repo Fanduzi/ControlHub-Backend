@@ -54,6 +54,7 @@ type Server struct {
 	sseMu              sync.Mutex
 	sseActive          int
 	sseDrained         chan struct{}
+	authCloseOnce      sync.Once
 }
 
 // NewServer validates configuration and wires the HTTP+SSE router and security
@@ -186,11 +187,22 @@ func (s *Server) leaveSSE() {
 	s.sseMu.Unlock()
 }
 
-func (s *Server) waitSSEDrained(ctx context.Context) {
+func (s *Server) effectiveSSEWriteDeadline() time.Duration {
+	if s.sseWriteDeadline > 0 {
+		return s.sseWriteDeadline
+	}
+	return 15 * time.Second
+}
+
+// waitSSEDrained waits until all active SSE handlers exit (returning true) or
+// ctx expires (returning false). When ctx has no deadline, waiting is bounded
+// to effectiveSSEWriteDeadline() + 5s so draining SSE streams within their
+// write deadline are never cut off prematurely.
+func (s *Server) waitSSEDrained(ctx context.Context) bool {
 	s.sseMu.Lock()
 	if s.sseActive == 0 {
 		s.sseMu.Unlock()
-		return
+		return true
 	}
 	ch := s.sseDrained
 	if ch == nil {
@@ -202,25 +214,49 @@ func (s *Server) waitSSEDrained(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	drainCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		waitCtx, cancel = context.WithTimeout(ctx, s.effectiveSSEWriteDeadline()+5*time.Second)
+		defer cancel()
+	}
 	select {
 	case <-ch:
-	case <-drainCtx.Done():
+		return true
+	case <-waitCtx.Done():
+		return false
 	}
 }
 
-// Close terminates all active agent sessions (publishing session.closed to live
-// SSE streams before revoking auth tokens) and then closes all auth sessions
-// cleanly.
+func (s *Server) finishShutdownAuthClose(ctx context.Context) {
+	if s.waitSSEDrained(ctx) {
+		s.auth.close()
+		return
+	}
+	// Caller ctx expired while at least one SSE handler is still mid-flush
+	// within its bounded sseWriteDeadline. Defer auth context cancellation to
+	// a single bounded finalizer so the draining SSE stream finishes flushing
+	// session.closed cleanly, then close auth immediately once sseActive == 0.
+	s.authCloseOnce.Do(func() {
+		go func() {
+			_ = s.waitSSEDrained(context.Background())
+			s.auth.close()
+		}()
+	})
+}
+
+// Close rejects new pairing/auth/session requests immediately, closes all
+// active agent sessions (publishing session.closed to live SSE streams), waits
+// for active SSE handlers to drain without canceling their auth contexts early,
+// and then closes all auth sessions cleanly.
 func (s *Server) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	s.shuttingDown.Store(true)
+	s.auth.revokeNewAuth()
 	s.sessions.CloseAll(ctx, "server_shutdown")
-	s.waitSSEDrained(ctx)
-	s.auth.close()
+	s.finishShutdownAuthClose(ctx)
 	return nil
 }
 
@@ -296,15 +332,17 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 		_ = s.Close(shutdownCtx)
 		return serveErr
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownTimeout := max(20*time.Second, s.effectiveSSEWriteDeadline()+5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		s.shuttingDown.Store(true)
-		// Close active sessions FIRST (before revoking auth) so live SSE
-		// streams receive and flush session.closed cleanly during
-		// httpSrv.Shutdown, then close auth sessions once HTTP handlers drain.
+		s.auth.revokeNewAuth()
+		// Close active sessions FIRST (before canceling live auth contexts) so
+		// live SSE streams receive and flush session.closed cleanly during
+		// httpSrv.Shutdown, then finalize auth cleanup once SSE handlers drain.
 		s.sessions.CloseAll(shutdownCtx, "server_shutdown")
 		shutdownErr := httpSrv.Shutdown(shutdownCtx)
-		s.auth.close()
+		s.finishShutdownAuthClose(shutdownCtx)
 		serveErr := <-errCh
 		if shutdownErr != nil && !errors.Is(shutdownErr, context.Canceled) {
 			return shutdownErr
@@ -317,6 +355,11 @@ type authedHandler func(w http.ResponseWriter, r *http.Request, authSessionID st
 
 func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.shuttingDown.Load() {
+			markCloseUnreadBody(w, r)
+			s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge server is shutting down")
+			return
+		}
 		authCtx, authSessionID, ok := s.auth.authenticateRequest(r.Header.Get("Authorization"))
 		if !ok {
 			markCloseUnreadBody(w, r)
@@ -544,10 +587,7 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, aut
 		return
 	}
 	rc := http.NewResponseController(w)
-	writeDeadline := s.sseWriteDeadline
-	if writeDeadline <= 0 {
-		writeDeadline = 15 * time.Second
-	}
+	writeDeadline := s.effectiveSSEWriteDeadline()
 
 	replay, sub, closed, hub, err := s.sessions.SubscribeEvents(authSessionID, sessionID, afterSeq)
 	if err != nil {

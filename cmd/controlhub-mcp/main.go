@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -65,22 +68,27 @@ func runWithIO(
 	var allowedFlag string
 	var tokenEnvFlag string
 	var urlEnvFlag string
+	var lifecycleSockFlag string
 	var allowInsecureLoopbackFlag bool
 	var printCaps bool
 	fs.StringVar(&allowedFlag, "allowed-tools", "", "Optional comma-separated allowlist of MCP tools to register (overrides CONTROLHUB_MCP_ALLOWED_TOOLS)")
 	fs.StringVar(&tokenEnvFlag, "token-env", "CONTROLHUB_PERSONAL_TOKEN", "Environment variable name holding the ControlHub personal token (never pass token values on argv)")
 	fs.StringVar(&urlEnvFlag, "url-env", "CONTROLHUB_MCP_URL", "Environment variable name holding the ControlHub origin URL")
+	fs.StringVar(&lifecycleSockFlag, "lifecycle-sock", "", "Optional Unix domain socket path for coordinated teardown with controlhub-agent-bridge")
 	fs.BoolVar(&allowInsecureLoopbackFlag, "allow-insecure-loopback", false, "Allow http://127.0.0.1 or http://[::1] loopback URLs (also honored via CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1)")
 	fs.BoolVar(&printCaps, "print-capabilities", false, "Print supported CLI capabilities as JSON and exit")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 	}
 	if printCaps {
-		_, err := io.WriteString(stdout, "{\"supportsAllowedTools\":true,\"supportsEnvVarFlags\":true}\n")
+		_, err := io.WriteString(stdout, "{\"supportsAllowedTools\":true,\"supportsEnvVarFlags\":true,\"supportsLifecycleSock\":true}\n")
 		return err
 	}
 
@@ -92,9 +100,13 @@ func runWithIO(
 	}
 
 	allowedFlagSet := false
+	lifecycleSockFlagSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "allowed-tools" {
+		switch f.Name {
+		case "allowed-tools":
 			allowedFlagSet = true
+		case "lifecycle-sock":
+			lifecycleSockFlagSet = true
 		}
 	})
 
@@ -105,20 +117,49 @@ func runWithIO(
 		}
 		rawAllowed = allowedFlag
 	}
+	if lifecycleSockFlagSet && strings.TrimSpace(lifecycleSockFlag) == "" {
+		return errors.New("--lifecycle-sock must not be empty")
+	}
 
 	allowed, err := mcpserver.ParseAllowedToolsEnv(rawAllowed)
 	if err != nil {
 		return err
 	}
 
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+
+	var lifecycleConn net.Conn
+	var lifecycleWatchDone chan struct{}
+	if lifecycleSockFlag != "" {
+		conn, dialErr := net.DialTimeout("unix", lifecycleSockFlag, 5*time.Second)
+		if dialErr != nil {
+			return fmt.Errorf("connect lifecycle socket: %w", dialErr)
+		}
+		lifecycleConn = conn
+		lifecycleWatchDone = make(chan struct{})
+		go func() {
+			defer close(lifecycleWatchDone)
+			var buf [1]byte
+			for {
+				n, rErr := conn.Read(buf[:])
+				if rErr != nil || n == 0 {
+					cancelSrv()
+					return
+				}
+			}
+		}()
+	}
+
 	opts := mcpserver.StdioOptions{
+		Context:       srvCtx,
 		URL:           getenv(urlEnvFlag),
 		PersonalToken: getenv(tokenEnvFlag),
 		AllowInsecureLoopback: allowInsecureLoopbackFlag ||
 			getenv("CONTROLHUB_E2E_FIXTURE_MODE") == "1" ||
 			getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK") == "1",
 	}
-	return serve(opts, func(up *mcpserver.Upstream) *mcp.Server {
+	serveErr := serve(opts, func(up *mcpserver.Upstream) *mcp.Server {
 		srv, buildErr := mcpserver.NewFullServerWithOptions(up, mcpserver.ServerOptions{
 			AllowedTools: allowed,
 		})
@@ -127,6 +168,12 @@ func runWithIO(
 		}
 		return srv
 	})
+	cancelSrv()
+	if lifecycleConn != nil {
+		_ = lifecycleConn.Close()
+		<-lifecycleWatchDone
+	}
+	return serveErr
 }
 
 func run() error {

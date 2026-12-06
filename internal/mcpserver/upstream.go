@@ -218,6 +218,7 @@ func (u *Upstream) CloseIdleConnections() {
 
 // StdioOptions configures upstream connection parameters for RunStdioWithOptions.
 type StdioOptions struct {
+	Context               context.Context
 	URL                   string
 	PersonalToken         string
 	AllowInsecureLoopback bool
@@ -241,7 +242,11 @@ func RunStdioWithOptions(opts StdioOptions, build func(*Upstream) *mcp.Server) e
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	parentCtx := opts.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt)
 	defer stop()
 	defer up.CloseIdleConnections()
 	if err := build(up).Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {

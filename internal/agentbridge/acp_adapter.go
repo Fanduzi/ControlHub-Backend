@@ -2585,24 +2585,29 @@ func isAbsoluteACPLocationPath(p string) bool {
 	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
 		return true
 	}
-	// Windows UNC path (\\server\share or \\server\share\...).
+	// Windows UNC path (\\server\share, \\server/share, \\server\share/dir\file, ...).
 	if len(p) >= 5 && p[0] == '\\' && p[1] == '\\' {
+		for _, r := range p {
+			if unicode.IsControl(r) {
+				return false
+			}
+		}
 		rest := p[2:]
-		sep := strings.IndexByte(rest, '\\')
+		sep := strings.IndexAny(rest, `\/`)
 		if sep <= 0 {
 			return false
 		}
 		host := rest[:sep]
-		if host == "." || host == ".." || strings.ContainsAny(host, `/\`) {
+		if host == "." || host == ".." {
 			return false
 		}
 		afterHost := rest[sep+1:]
-		shareEnd := strings.IndexByte(afterHost, '\\')
+		shareEnd := strings.IndexAny(afterHost, `\/`)
 		share := afterHost
 		if shareEnd >= 0 {
 			share = afterHost[:shareEnd]
 		}
-		return share != "" && share != "." && share != ".." && !strings.ContainsAny(share, `/\`)
+		return share != "" && share != "." && share != ".."
 	}
 	return false
 }
@@ -3128,9 +3133,9 @@ func (h *acpSessionHandle) resolveACPPermissionDetails(
 		locBuf.WriteString("Locations:")
 		for _, loc := range effLocations {
 			locBuf.WriteString("\n  - ")
-			locBuf.WriteString(formatExactFilePath(loc.Path))
+			locBuf.WriteString(strconv.Quote(loc.Path))
 			if loc.HasLine {
-				fmt.Fprintf(&locBuf, ":%d", loc.Line)
+				fmt.Fprintf(&locBuf, " (line %d)", loc.Line)
 			}
 		}
 		detailLines = append(detailLines, locBuf.String())

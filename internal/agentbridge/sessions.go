@@ -647,27 +647,27 @@ func (m *SessionManager) ensureEphemeralPool() (string, *os.Root, error) {
 	}
 	resolved, err := filepath.EvalSymlinks(rawDir)
 	if err != nil {
-		_ = os.Remove(rawDir)
+		_ = removeEmptyDirConfinedOnWindows(rawDir)
 		return "", nil, fmt.Errorf("canonicalize ephemeral workspace pool dir: %w", err)
 	}
 	cleanDir := filepath.Clean(resolved)
 	parentRoot, err := os.OpenRoot(filepath.Dir(cleanDir))
 	if err != nil {
-		_ = os.Remove(cleanDir)
+		_ = removeEmptyDirConfinedOnWindows(cleanDir)
 		return "", nil, fmt.Errorf("pin ephemeral workspace pool parent root: %w", err)
 	}
 	baseName := filepath.Base(cleanDir)
 	dirFD, err := parentRoot.Open(baseName)
 	if err != nil {
+		_ = removeConfinedDirEntry(parentRoot, baseName)
 		_ = parentRoot.Close()
-		_ = os.Remove(cleanDir)
 		return "", nil, fmt.Errorf("pin ephemeral workspace pool fd: %w", err)
 	}
 	poolRoot, err := parentRoot.OpenRoot(baseName)
 	if err != nil {
 		_ = dirFD.Close()
+		_ = removeConfinedDirEntry(parentRoot, baseName)
 		_ = parentRoot.Close()
-		_ = os.Remove(cleanDir)
 		return "", nil, fmt.Errorf("pin ephemeral workspace pool root: %w", err)
 	}
 
@@ -685,7 +685,7 @@ func (m *SessionManager) ensureEphemeralPool() (string, *os.Root, error) {
 		m.mu.Unlock()
 		_ = dirFD.Close()
 		_ = poolRoot.Close()
-		_ = parentRoot.Remove(baseName)
+		_ = removeConfinedDirEntry(parentRoot, baseName)
 		_ = parentRoot.Close()
 		return existingDir, existingRoot, nil
 	}
@@ -764,12 +764,33 @@ func (m *SessionManager) cleanupEphemeralPool(pool *ephemeralWorkspacePool) {
 	closeAll()
 }
 
+// removeEmptyDirConfinedOnWindows removes an empty unpinned directory via
+// os.OpenRoot + removeConfinedDirEntry on Windows (never invoking Go's
+// attribute-clearing os.Remove/Root.Remove) and via os.Remove on non-Windows.
+func removeEmptyDirConfinedOnWindows(dir string) error {
+	if runtime.GOOS != "windows" {
+		return os.Remove(dir)
+	}
+	clean := filepath.Clean(dir)
+	parent := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if parent == "" || base == "" || base == "." || base == ".." || parent == clean {
+		return errors.New("invalid empty directory path for confined removal")
+	}
+	parentRoot, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return removeConfinedDirEntry(parentRoot, base)
+}
+
 // removePinnedSessionWorkspace unlocks and empties an ephemeral workspace
 // strictly inside its pinned os.Root / directory FD, verifies that the directory
 // entry inside the pinned parent os.Root still refers to the exact same inode
-// (via os.SameFile) right before parentRoot.Remove so a renamed/moved or replaced
-// path is never silently ignored or unlinked, closes child directory handles,
-// and removes the verified empty workspace directory node.
+// (via os.SameFile) right before removeConfinedDirEntry so a renamed/moved or
+// replaced path is never silently ignored or unlinked, closes child directory
+// handles, and removes the verified empty workspace directory node.
 func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 	closeChildHandles := func() {
 		if ws.dirFD != nil {
@@ -828,7 +849,7 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 	}
 
 	// Empty-directory removal is confined inside the bridge-owned 0700 pool root
-	// with os.SameFile identity verification right before parentRoot.Remove.
+	// with os.SameFile identity verification right before removeConfinedDirEntry.
 	if ws.parentRoot != nil && ws.dirFD != nil && ws.baseName != "" {
 		pinnedStat, pinErr := ws.dirFD.Stat()
 		curStat, curErr := ws.parentRoot.Lstat(ws.baseName)
@@ -859,7 +880,7 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 	}
 
 	closeAllHandles()
-	if err := os.Remove(ws.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeEmptyDirConfinedOnWindows(ws.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		if firstErr == nil {
 			firstErr = err
 		}

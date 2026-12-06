@@ -3184,4 +3184,177 @@ func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
 			t.Fatalf("/v1/sessions after Close status = %d, want 401 or 503", sessAfter.StatusCode)
 		}
 	})
+
+	// Round-36 Item 2: When Server.Close(ctx) is called with a short ctx while
+	// a slow SSE ResponseWriter is mid-flush delivering session.closed (still
+	// within sseWriteDeadline), Server.Close MUST NOT cancel the live SSE
+	// stream's authCtx early — the slow writer still completes session.closed
+	// cleanly while new requests are rejected immediately, and the bounded
+	// finalizer closes auth as soon as sseActive reaches 0.
+	t.Run("slow_sse_stream_finishes_session_closed_when_close_ctx_expires_early", func(t *testing.T) {
+		rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{origin},
+			Runtimes:       []Runtime{rt},
+			PairingCode:    "CHB-SHUTDOWN-SLOW-SSE",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _, authSessionID, err := srv.auth.Pair("CHB-SHUTDOWN-SLOW-SSE")
+		if err != nil {
+			t.Fatalf("Pair: %v", err)
+		}
+		authCtx := srv.auth.sessionContext(authSessionID)
+		sessInfo, err := srv.sessions.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: authSessionID,
+			AuthCtx:       authCtx,
+			AdapterID:     "fake",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+
+		readyFlushed := make(chan struct{})
+		closedWriteEntered := make(chan struct{})
+		releaseClosedWrite := make(chan struct{})
+		sw := &slowSSEResponseWriter{
+			header:             make(http.Header),
+			readyFlushed:       readyFlushed,
+			closedWriteEntered: closedWriteEntered,
+			releaseClosedWrite: releaseClosedWrite,
+		}
+
+		sseReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/sessions/"+sessInfo.SessionID+"/events", nil)
+		sseReq.Host = "127.0.0.1:4318"
+		sseReq.Header.Set("Origin", origin)
+		sseReq.Header.Set("Authorization", "Bearer "+token)
+
+		sseDone := make(chan struct{})
+		go func() {
+			defer close(sseDone)
+			srv.Handler().ServeHTTP(sw, sseReq)
+		}()
+
+		select {
+		case <-readyFlushed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for session.ready flush")
+		}
+
+		// Call Server.Close with a short 80ms ctx while slowSSEResponseWriter
+		// holds the session.closed write open.
+		shortCtx, cancelShort := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancelShort()
+		closeErr := srv.Close(shortCtx)
+		if closeErr != nil {
+			close(releaseClosedWrite)
+			t.Fatalf("srv.Close(shortCtx): %v", closeErr)
+		}
+
+		// Confirm the slow SSE handler actually entered writing session.closed
+		// AND its authCtx was NOT canceled when shortCtx expired!
+		select {
+		case <-closedWriteEntered:
+		case <-time.After(2 * time.Second):
+			close(releaseClosedWrite)
+			t.Fatal("timed out waiting for SSE handler to begin writing session.closed")
+		}
+		if authCtx.Err() != nil {
+			close(releaseClosedWrite)
+			t.Fatalf("authCtx was canceled prematurely while SSE stream was still flushing session.closed: %v", authCtx.Err())
+		}
+
+		// New requests MUST already be rejected immediately!
+		capRec := httptest.NewRecorder()
+		capReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/capabilities", nil)
+		capReq.Host = "127.0.0.1:4318"
+		capReq.Header.Set("Origin", origin)
+		capReq.Header.Set("Authorization", "Bearer "+token)
+		srv.Handler().ServeHTTP(capRec, capReq)
+		if capRec.Code != http.StatusServiceUnavailable {
+			close(releaseClosedWrite)
+			t.Fatalf("/v1/capabilities during shutdown status = %d, want 503", capRec.Code)
+		}
+		if srv.auth.IsValid(authSessionID) {
+			close(releaseClosedWrite)
+			t.Fatal("expected auth.IsValid to be false immediately after shutdown started")
+		}
+
+		// Now let the slow write complete after 200ms (past shortCtx, within sseWriteDeadline).
+		time.Sleep(150 * time.Millisecond)
+		close(releaseClosedWrite)
+
+		select {
+		case <-sseDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for slow SSE handler to finish")
+		}
+
+		body := sw.String()
+		if !strings.Contains(body, "event: session.closed") || !strings.Contains(body, `"server_shutdown"`) {
+			t.Fatalf("slow SSE response missing session.closed(server_shutdown): %q", body)
+		}
+
+		// Bounded finalizer MUST now close authCtx promptly once sseActive == 0.
+		select {
+		case <-authCtx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("authCtx was not closed after slow SSE stream finished draining")
+		}
+	})
+}
+
+type slowSSEResponseWriter struct {
+	mu                 sync.Mutex
+	header             http.Header
+	status             int
+	buf                bytes.Buffer
+	readyFlushed       chan struct{}
+	readyOnce          sync.Once
+	closedWriteEntered chan struct{}
+	closedOnce         sync.Once
+	releaseClosedWrite chan struct{}
+}
+
+func (w *slowSSEResponseWriter) Header() http.Header { return w.header }
+
+func (w *slowSSEResponseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = code
+	}
+	w.mu.Unlock()
+}
+
+func (w *slowSSEResponseWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("session.closed")) {
+		w.closedOnce.Do(func() {
+			close(w.closedWriteEntered)
+			<-w.releaseClosedWrite
+		})
+	}
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *slowSSEResponseWriter) Flush() {
+	w.mu.Lock()
+	hasReady := bytes.Contains(w.buf.Bytes(), []byte("session.ready"))
+	w.mu.Unlock()
+	if hasReady {
+		w.readyOnce.Do(func() {
+			close(w.readyFlushed)
+		})
+	}
+}
+
+func (w *slowSSEResponseWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
