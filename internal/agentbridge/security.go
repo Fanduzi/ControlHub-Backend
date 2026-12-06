@@ -665,21 +665,73 @@ func (r secretRedactor) empty() bool {
 	return len(r.patterns) == 0
 }
 
-// scanStream scans raw unredacted bytes left-to-right and commits longest-match
-// redactions only when no longer registered secret could start at or overlap
-// the candidate position with future bytes. When final is false, any trailing
-// prefix of a registered secret or incomplete UTF-8 rune is held in remainder.
-func (r secretRedactor) scanStream(buf string, final bool) (emit string, remainder string) {
+// extendOverlappingSpan transitively grows spanEnd across any pattern matching
+// at k in [startK, spanEnd) and reports whether any k in [startK, spanEnd)
+// remains a proper prefix of a registered pattern when !final.
+// Because r.patterns is sorted longest-first, the first matching pattern with
+// len(pat) <= len(sub) at any k is guaranteed to be the longest match at k.
+func (r secretRedactor) extendOverlappingSpan(buf string, startK, spanEnd int, final bool) (int, bool) {
+	pendingExt := false
+	for k := startK; k < spanEnd; k++ {
+		sub := buf[k:]
+		for _, pat := range r.patterns {
+			if len(sub) >= len(pat) {
+				if strings.HasPrefix(sub, pat) {
+					if k+len(pat) > spanEnd {
+						spanEnd = k + len(pat)
+					}
+					break
+				}
+			} else if !final && !pendingExt && strings.HasPrefix(pat, sub) {
+				pendingExt = true
+			}
+		}
+	}
+	return spanEnd, pendingExt
+}
+
+// scanStreamWithPrefix scans raw unredacted bytes left-to-right and redacts the
+// full transitive union span of overlapping secret matches as a single
+// "[REDACTED]" marker. redactedPrefix is the count of leading bytes in buf
+// already covered by an emitted "[REDACTED]" from an ongoing overlapping match
+// span (always < r.maxLen). When final is false, any undecided tail prefix or
+// incomplete UTF-8 rune is held in remainder with len(remainder) < r.maxLen
+// (for secret holdback) so memory stays strictly bounded even on infinite
+// repeating overlapping streams.
+func (r secretRedactor) scanStreamWithPrefix(buf string, redactedPrefix int, final bool) (emit string, remainder string, nextRedactedPrefix int) {
 	if len(r.patterns) == 0 || buf == "" {
 		if final || buf == "" {
-			return buf, ""
+			return buf, "", 0
 		}
 		safeEnd := trimIncompleteTrailingUTF8(buf)
-		return buf[:safeEnd], strings.Clone(buf[safeEnd:])
+		return buf[:safeEnd], strings.Clone(buf[safeEnd:]), 0
+	}
+
+	if redactedPrefix < 0 {
+		redactedPrefix = 0
+	}
+	if redactedPrefix > len(buf) {
+		redactedPrefix = len(buf)
 	}
 
 	var out strings.Builder
 	pos := 0
+
+	// Resume an in-progress overlapping redaction span whose leading
+	// redactedPrefix bytes were already covered by a previously emitted
+	// "[REDACTED]" marker.
+	if redactedPrefix > 0 {
+		spanEnd, pendingExt := r.extendOverlappingSpan(buf, 0, redactedPrefix, final)
+		if pendingExt {
+			keepFrom := len(buf) - (r.maxLen - 1)
+			if keepFrom < 0 {
+				keepFrom = 0
+			}
+			return "", strings.Clone(buf[keepFrom:]), spanEnd - keepFrom
+		}
+		pos = spanEnd
+	}
+
 	for pos < len(buf) {
 		rem := buf[pos:]
 		// 1. If future bytes may arrive and rem is a proper prefix of ANY pattern,
@@ -694,7 +746,7 @@ func (r secretRedactor) scanStream(buf string, final bool) (emit string, remaind
 				}
 			}
 			if needMore {
-				return out.String(), strings.Clone(buf[pos:])
+				return out.String(), strings.Clone(buf[pos:]), 0
 			}
 		}
 
@@ -708,43 +760,26 @@ func (r secretRedactor) scanStream(buf string, final bool) (emit string, remaind
 		}
 
 		if matchedLen > 0 {
-			// Check whether a strictly LONGER pattern starting inside (pos, pos+matchedLen)
-			// either already matches or could still complete with future bytes.
-			deferForLonger := false
-			longerAlreadyMatches := false
-			for k := pos + 1; k < pos+matchedLen; k++ {
-				sub := buf[k:]
-				for _, pat := range r.patterns {
-					if len(pat) <= matchedLen {
-						break
-					}
-					if len(sub) >= len(pat) && strings.HasPrefix(sub, pat) {
-						longerAlreadyMatches = true
-						break
-					}
-					if !final && len(sub) < len(pat) && strings.HasPrefix(pat, sub) {
-						deferForLonger = true
-						break
-					}
+			// Transitively merge the full union span of all overlapping secrets
+			// starting inside (pos, spanEnd) so zero bytes of any overlapping
+			// secret can leak before or after "[REDACTED]".
+			spanEnd, pendingExt := r.extendOverlappingSpan(buf, pos+1, pos+matchedLen, final)
+			out.WriteString("[REDACTED]")
+			if pendingExt {
+				keepFrom := len(buf) - (r.maxLen - 1)
+				if keepFrom < pos+1 {
+					keepFrom = pos + 1
 				}
-				if deferForLonger || longerAlreadyMatches {
-					break
-				}
+				return out.String(), strings.Clone(buf[keepFrom:]), spanEnd - keepFrom
 			}
-			if deferForLonger {
-				return out.String(), strings.Clone(buf[pos:])
-			}
-			if !longerAlreadyMatches {
-				out.WriteString("[REDACTED]")
-				pos += matchedLen
-				continue
-			}
+			pos = spanEnd
+			continue
 		}
 
 		// 3. No committed redaction at pos: emit one UTF-8 rune, holding back any
 		//    incomplete multi-byte rune at the buffer end when !final.
 		if !final && !utf8.FullRuneInString(rem) {
-			return out.String(), strings.Clone(buf[pos:])
+			return out.String(), strings.Clone(buf[pos:]), 0
 		}
 		_, size := utf8.DecodeRuneInString(rem)
 		if size <= 0 {
@@ -753,7 +788,15 @@ func (r secretRedactor) scanStream(buf string, final bool) (emit string, remaind
 		out.WriteString(rem[:size])
 		pos += size
 	}
-	return out.String(), ""
+	return out.String(), "", 0
+}
+
+// scanStream scans raw unredacted bytes left-to-right from a fresh stream
+// boundary. Streaming callers spanning chunks should use streamRedactor so
+// ongoing overlapping redaction spans are preserved across deltas.
+func (r secretRedactor) scanStream(buf string, final bool) (emit string, remainder string) {
+	emit, remainder, _ = r.scanStreamWithPrefix(buf, 0, final)
+	return emit, remainder
 }
 
 func trimIncompleteTrailingUTF8(s string) int {
@@ -776,7 +819,7 @@ func (r secretRedactor) scrubString(s string) string {
 	if len(r.patterns) == 0 || s == "" {
 		return s
 	}
-	out, _ := r.scanStream(s, true)
+	out, _, _ := r.scanStreamWithPrefix(s, 0, true)
 	return out
 }
 
@@ -784,6 +827,6 @@ func (r secretRedactor) scrubJSON(raw json.RawMessage) json.RawMessage {
 	if len(r.patterns) == 0 || len(raw) == 0 {
 		return raw
 	}
-	out, _ := r.scanStream(string(raw), true)
+	out, _, _ := r.scanStreamWithPrefix(string(raw), 0, true)
 	return json.RawMessage(out)
 }

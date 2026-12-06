@@ -1139,3 +1139,163 @@ func TestStdioRPCRound20IngressUTF8Hardening(t *testing.T) {
 		}
 	}
 }
+
+func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
+	// Subtest 1: Concurrent duplicate in-flight server request IDs (numeric,
+	// whitespace-equivalent numeric, and string) MUST NOT invoke onRequest twice,
+	// MUST NOT emit a colliding reply on the shared ID, and MUST fail the
+	// transport closed with errDuplicateRPCRequestID while cancelling the first
+	// in-flight handler's context.
+	dupCases := []struct {
+		name  string
+		line1 string
+		line2 string
+		cap   int
+	}{
+		{
+			name:  "duplicate_numeric_id",
+			line1: `{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"n":1}}`,
+			line2: `{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"n":2}}`,
+			cap:   4,
+		},
+		{
+			name:  "duplicate_string_id",
+			line1: `{"jsonrpc":"2.0","id":"req-1","method":"session/request_permission","params":{"n":1}}`,
+			line2: `{"jsonrpc":"2.0","id":"req-1","method":"session/request_permission","params":{"n":2}}`,
+			cap:   4,
+		},
+		{
+			name:  "duplicate_canonical_id_even_when_reqSem_full",
+			line1: `{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"n":1}}`,
+			line2: `{"jsonrpc":"2.0","id": 1 ,"method":"session/request_permission","params":{"n":2}}`,
+			cap:   1,
+		},
+	}
+
+	for _, tc := range dupCases {
+		t.Run(tc.name, func(t *testing.T) {
+			clientCtx, clientCancel := context.WithCancel(context.Background())
+			defer clientCancel()
+
+			reqEntered := make(chan struct{})
+			firstCtxCanceled := make(chan struct{})
+			exitCh := make(chan error, 1)
+			var calls atomic.Int32
+
+			c := &stdioRPCClient{
+				outCh:          make(chan []byte, 4),
+				closingCh:      make(chan struct{}),
+				writerDone:     make(chan struct{}),
+				done:           make(chan struct{}),
+				clientCtx:      clientCtx,
+				clientCancel:   clientCancel,
+				redactor:       newSecretRedactor(),
+				pending:        make(map[string]chan rpcCallResult),
+				inFlightReqIDs: make(map[string]struct{}),
+				reqSem:         make(chan struct{}, tc.cap),
+				onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+					if calls.Add(1) == 1 {
+						close(reqEntered)
+					}
+					<-ctx.Done()
+					close(firstCtxCanceled)
+					return nil, &rpcError{Code: -32000, Message: "canceled"}
+				},
+				onExit: func(err error) {
+					select {
+					case exitCh <- err:
+					default:
+					}
+				},
+			}
+			c.initSendSlots()
+			close(c.writerDone)
+
+			if fatal := c.handleLine([]byte(tc.line1)); fatal {
+				t.Fatal("first request unexpectedly marked fatal")
+			}
+			select {
+			case <-reqEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for first request handler")
+			}
+
+			// Second concurrent request with the same canonical ID MUST fail closed
+			// immediately without dispatching a second handler or sending a colliding reply.
+			if fatal := c.handleLine([]byte(tc.line2)); !fatal {
+				t.Fatal("duplicate in-flight server request ID was not rejected as fatal")
+			}
+			select {
+			case <-firstCtxCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for first in-flight handler context cancellation")
+			}
+			select {
+			case exitErr := <-exitCh:
+				if !errors.Is(exitErr, errDuplicateRPCRequestID) {
+					t.Fatalf("onExit err = %v, want %v", exitErr, errDuplicateRPCRequestID)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for onExit after duplicate in-flight request ID")
+			}
+			if gotCalls := calls.Load(); gotCalls != 1 {
+				t.Fatalf("onRequest invoked %d times for duplicate in-flight ID, want 1", gotCalls)
+			}
+			if !errors.Is(c.TransportErr(), errDuplicateRPCRequestID) {
+				t.Fatalf("TransportErr() = %v, want %v", c.TransportErr(), errDuplicateRPCRequestID)
+			}
+			select {
+			case frame := <-c.outCh:
+				t.Fatalf("unexpected colliding reply written to outCh on duplicate in-flight ID: %s", string(frame))
+			default:
+			}
+		})
+	}
+
+	// Subtest 2: Sequential reuse of the same RPC ID after the first request
+	// completes and replies MUST still succeed.
+	t.Run("sequential_id_reuse_after_completion_succeeds", func(t *testing.T) {
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		var calls atomic.Int32
+		c := &stdioRPCClient{
+			outCh:          make(chan []byte, 4),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			inFlightReqIDs: make(map[string]struct{}),
+			reqSem:         make(chan struct{}, 2),
+			onRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+				n := calls.Add(1)
+				return map[string]any{"ok": n}, nil
+			},
+		}
+		c.initSendSlots()
+
+		line := []byte(`{"jsonrpc":"2.0","id":"req-seq","method":"session/request_permission","params":{}}`)
+		for i := 1; i <= 2; i++ {
+			if fatal := c.handleLine(line); fatal {
+				t.Fatalf("sequential call %d unexpectedly failed as fatal", i)
+			}
+			select {
+			case frame := <-c.outCh:
+				c.returnSendSlot()
+				if !strings.Contains(string(frame), fmt.Sprintf(`"ok":%d`, i)) {
+					t.Fatalf("call %d reply = %s, want ok:%d", i, string(frame), i)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for sequential call %d reply", i)
+			}
+			// Wait for handler goroutine defer to release inFlightReqIDs cleanly.
+			c.reqWG.Wait()
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("sequential reuse calls = %d, want 2", got)
+		}
+	})
+}

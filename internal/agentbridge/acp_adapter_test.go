@@ -8301,12 +8301,275 @@ func TestACPRound30Hardening(t *testing.T) {
 		}
 		_ = json.Unmarshal(got[0].Payload, &startP)
 		_ = json.Unmarshal(got[1].Payload, &doneP)
-		wantCorr := correlateToolCallID(longID)
+		wantCorr := correlateToolCallID(h.redactor, longID)
 		if startP.ToolCallID != wantCorr || doneP.ToolCallID != wantCorr {
 			t.Fatalf("correlated toolCallId mismatch: start=%q done=%q want=%q", startP.ToolCallID, doneP.ToolCallID, wantCorr)
 		}
 		if startP.Name != "query_database" || doneP.Name != "query_database" {
 			t.Fatalf("sparse completion lost cached name for 512B ID: start=%q done=%q want=%q", startP.Name, doneP.Name, "query_database")
+		}
+	})
+}
+
+func TestACPRound31Hardening(t *testing.T) {
+	// Item 1: Short secret-bearing toolCallId MUST be hashed into tool_sha256:
+	// before leaving ACP across tool.started, tool.progress, and tool.completed,
+	// staying completely disjoint from a literal "call-[REDACTED]" toolCallId.
+	t.Run("secret_bearing_short_tool_id_hashed_disjoint_from_redacted_literal", func(t *testing.T) {
+		const secret = "chmp_ACP_ID_SECRET_88"
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(secret),
+			sessionID:       "sess_r31_acp_id",
+			acpSessionID:    "acp_r31_id",
+			activeTurnID:    "turn_r31_id",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					events = append(events, ev)
+					mu.Unlock()
+				},
+			},
+		}
+
+		secretID := "call-" + secret
+		literalID := "call-[REDACTED]"
+		emitLifecycle := func(rawID string) {
+			sJSON, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r31_id",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    rawID,
+					"name":          "query_database",
+				},
+			})
+			pJSON, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r31_id",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    rawID,
+					"status":        "in_progress",
+				},
+			})
+			cJSON, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r31_id",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    rawID,
+					"status":        "completed",
+				},
+			})
+			h.handleNotification("session/update", sJSON)
+			h.handleNotification("session/update", pJSON)
+			h.handleNotification("session/update", cJSON)
+		}
+
+		emitLifecycle(secretID)
+		emitLifecycle(literalID)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), events...)
+		mu.Unlock()
+		if len(got) != 6 {
+			t.Fatalf("expected 6 ACP lifecycle events, got %d", len(got))
+		}
+		wantSecretCorr := correlateToolCallID(h.redactor, secretID)
+		if !strings.HasPrefix(wantSecretCorr, toolCallIDHashPrefix) {
+			t.Fatalf("expected hashed correlation ID for secretID, got %q", wantSecretCorr)
+		}
+		for i, ev := range got {
+			if strings.Contains(string(ev.Payload), secret) {
+				t.Fatalf("ACP event[%d] (%s) leaked secret in adapter callback payload: %s", i, ev.Type, string(ev.Payload))
+			}
+			var p struct {
+				ToolCallID string `json:"toolCallId"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			if i < 3 {
+				if p.ToolCallID != wantSecretCorr {
+					t.Fatalf("ACP secret tool event[%d] (%s) toolCallId = %q, want %q", i, ev.Type, p.ToolCallID, wantSecretCorr)
+				}
+			} else {
+				if p.ToolCallID != literalID || p.ToolCallID == wantSecretCorr {
+					t.Fatalf("ACP literal tool event[%d] (%s) toolCallId = %q, want %q (disjoint from %q)", i, ev.Type, p.ToolCallID, literalID, wantSecretCorr)
+				}
+			}
+		}
+	})
+
+	// Item 2: Unadmitted progress-only tool_call_update notifications MUST NOT
+	// consume h.toolNames slots, so 300 progress-only updates cannot evict/block
+	// a later admitted long-ID tool from preserving its name on sparse completion.
+	t.Run("progress_only_updates_do_not_exhaust_toolNames_for_admitted_long_id_tool", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var mu sync.Mutex
+		var lifecycleEvents []BridgeEvent
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r31_acp_tn_admit",
+			acpSessionID:    "acp_r31_tn_admit",
+			activeTurnID:    "turn_r31_tn",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventToolStarted || ev.Type == EventToolCompleted {
+						mu.Lock()
+						lifecycleEvents = append(lifecycleEvents, ev)
+						mu.Unlock()
+					}
+				},
+			},
+		}
+
+		// Flood 300 progress-only tool_call_update frames with distinct unadmitted IDs.
+		for i := 0; i < 300; i++ {
+			progJSON, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r31_tn_admit",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    fmt.Sprintf("prog_only_%04d", i),
+					"name":          fmt.Sprintf("noise_tool_%04d", i),
+					"status":        "in_progress",
+				},
+			})
+			h.handleNotificationWithSeq(uint64(i+1), "session/update", progJSON)
+		}
+
+		h.mu.Lock()
+		cachedAfterFlood := len(h.toolNames)
+		h.mu.Unlock()
+		if cachedAfterFlood != 0 {
+			t.Fatalf("unadmitted progress-only updates populated %d h.toolNames entries, want 0", cachedAfterFlood)
+		}
+
+		// Now start a real tool_call with a 512-byte ID + name "query_database",
+		// followed by a sparse tool_call_update completion -> MUST preserve "query_database"!
+		longID := "tc_admitted_" + strings.Repeat("Q", 500)
+		startJSON, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r31_tn_admit",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    longID,
+				"name":          "query_database",
+			},
+		})
+		doneJSON, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r31_tn_admit",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    longID,
+				"status":        "completed",
+			},
+		})
+		h.handleNotification("session/update", startJSON)
+		h.handleNotification("session/update", doneJSON)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), lifecycleEvents...)
+		mu.Unlock()
+		if len(got) != 2 || got[0].Type != EventToolStarted || got[1].Type != EventToolCompleted {
+			t.Fatalf("expected [tool.started, tool.completed], got %+v", got)
+		}
+		var startP, doneP struct {
+			ToolCallID string `json:"toolCallId"`
+			Name       string `json:"name"`
+		}
+		_ = json.Unmarshal(got[0].Payload, &startP)
+		_ = json.Unmarshal(got[1].Payload, &doneP)
+		if startP.Name != "query_database" || doneP.Name != "query_database" || startP.ToolCallID != doneP.ToolCallID {
+			t.Fatalf("sparse completion after progress flood: start=%+v done=%+v, want query_database with matching ID", startP, doneP)
+		}
+	})
+
+	// Item 5: ACP 32 KiB aggregate option-name cap MUST enforce BOTH raw and
+	// scrubbed totals so raw option labels > 32 KiB fail closed even when
+	// redaction shrinks the scrubbed total below 32 KiB.
+	t.Run("raw_aggregate_option_labels_over_32k_fail_closed_even_if_redaction_shrinks", func(t *testing.T) {
+		longSecret := "chmp_" + strings.Repeat("S", 195) // 200 bytes -> shrinks to "[REDACTED]" (10 bytes)
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		approvalCalls := 0
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(longSecret),
+			sessionID:       "sess_r31_acp_rawopt",
+			acpSessionID:    "acp_r31_rawopt",
+			activeTurnID:    "turn_r31_rawopt",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					approvalCalls++
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+
+		// 10 options x 3600 raw bytes (18 copies of 200B secret) = 36,000 raw bytes (> 32 KiB),
+		// while each scrubbed label is only 180 bytes (1,800 scrubbed bytes total << 32 KiB).
+		opts := make([]map[string]any, 0, 10)
+		label := strings.Repeat(longSecret, 18) // 3600B <= 4096B per-option cap
+		for i := 0; i < 10; i++ {
+			opts = append(opts, map[string]any{
+				"optionId": fmt.Sprintf("opt_raw_%d", i),
+				"name":     label,
+				"kind":     "allow_once",
+			})
+		}
+		rawPerm, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r31_rawopt",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_rawopt_1",
+				"title":      "Run ls",
+				"kind":       "execute",
+				"rawInput":   map[string]any{"cmd": "ls"},
+			},
+			"options": opts,
+		})
+		reqCtx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_r31_rawopt",
+			turnGen: 1,
+			active:  true,
+		})
+
+		res, rpcErr := h.handleServerRequest(reqCtx, "session/request_permission", rawPerm)
+		if rpcErr != nil {
+			t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+		}
+		out, _ := res.(map[string]any)["outcome"].(map[string]any)["outcome"].(string)
+		if out != "cancelled" {
+			t.Fatalf("outcome = %q, want cancelled when raw aggregate option labels > 32 KiB", out)
+		}
+		if approvalCalls != 0 {
+			t.Fatalf("RequestApproval called %d times, want 0", approvalCalls)
 		}
 	})
 }

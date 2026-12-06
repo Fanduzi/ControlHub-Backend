@@ -2510,15 +2510,16 @@ func TestRound30Hardening(t *testing.T) {
 	// textual field strictly BEFORE truncating so secrets spanning byte caps can
 	// never leak as unredactable fragments.
 	t.Run("injective_tool_correlation_ids_and_scrub_before_truncate", func(t *testing.T) {
-		if got := correlateToolCallID(""); got != "" {
+		emptyRed := secretRedactor{}
+		if got := correlateToolCallID(emptyRed, ""); got != "" {
 			t.Fatalf("correlateToolCallID(\"\") = %q, want empty", got)
 		}
-		if got := correlateToolCallID("tc_short_123"); got != "tc_short_123" {
+		if got := correlateToolCallID(emptyRed, "tc_short_123"); got != "tc_short_123" {
 			t.Fatalf("correlateToolCallID(short) = %q, want verbatim", got)
 		}
 
 		bigID := "oversized_" + strings.Repeat("Z", 200)
-		hashedBig := correlateToolCallID(bigID)
+		hashedBig := correlateToolCallID(emptyRed, bigID)
 		if !strings.HasPrefix(hashedBig, toolCallIDHashPrefix) || len(hashedBig) != len(toolCallIDHashPrefix)+64 {
 			t.Fatalf("correlateToolCallID(big) = %q (len=%d), want %s<64hex>", hashedBig, len(hashedBig), toolCallIDHashPrefix)
 		}
@@ -2528,7 +2529,7 @@ func TestRound30Hardening(t *testing.T) {
 
 		// A short raw ID literally equal to hashedBig (76 bytes <= 128) MUST be
 		// re-hashed under the reserved prefix namespace and MUST NOT collide!
-		spoofed := correlateToolCallID(hashedBig)
+		spoofed := correlateToolCallID(emptyRed, hashedBig)
 		if !strings.HasPrefix(spoofed, toolCallIDHashPrefix) || len(spoofed) != len(toolCallIDHashPrefix)+64 {
 			t.Fatalf("correlateToolCallID(spoofed) = %q (len=%d), want hashed form", spoofed, len(spoofed))
 		}
@@ -2538,8 +2539,8 @@ func TestRound30Hardening(t *testing.T) {
 
 		// Arbitrary short IDs starting with the reserved prefix are also hashed
 		// and stay disjoint from each other and from unprefixed short IDs.
-		prefA := correlateToolCallID(toolCallIDHashPrefix + "alpha")
-		prefB := correlateToolCallID(toolCallIDHashPrefix + "beta")
+		prefA := correlateToolCallID(emptyRed, toolCallIDHashPrefix+"alpha")
+		prefB := correlateToolCallID(emptyRed, toolCallIDHashPrefix+"beta")
 		if prefA == prefB || prefA == toolCallIDHashPrefix+"alpha" || !strings.HasPrefix(prefA, toolCallIDHashPrefix) {
 			t.Fatalf("reserved-prefix IDs did not map injectively: prefA=%q prefB=%q", prefA, prefB)
 		}
@@ -2886,6 +2887,40 @@ func TestRound30Hardening(t *testing.T) {
 			if ev.Type == EventApprovalRequested || strings.Contains(string(ev.Payload), `"truncated":true`) {
 				t.Fatalf("oversized approval emitted forbidden event: type=%s payload=%s", ev.Type, string(ev.Payload))
 			}
+		}
+	})
+}
+
+func TestRound31Hardening(t *testing.T) {
+	// Item 1: Short raw toolCallIds containing a configured secret MUST be
+	// hashed into the reserved tool_sha256: namespace BEFORE leaving the adapter,
+	// so they never leak secret text and NEVER collide with a literal
+	// "[REDACTED]" toolCallId after downstream redaction.
+	t.Run("secret_bearing_short_tool_call_id_hashed_disjoint_from_redacted_literal", func(t *testing.T) {
+		const secret = "chmp_TOPSECRET_42"
+		red := newSecretRedactor(secret)
+
+		secretID := "call-" + secret
+		literalRedactedID := "call-[REDACTED]"
+
+		corrSecret := correlateToolCallID(red, secretID)
+		corrLiteral := correlateToolCallID(red, literalRedactedID)
+
+		if !strings.HasPrefix(corrSecret, toolCallIDHashPrefix) || len(corrSecret) != len(toolCallIDHashPrefix)+64 {
+			t.Fatalf("correlateToolCallID(secretID) = %q (len=%d), want %s<64hex>", corrSecret, len(corrSecret), toolCallIDHashPrefix)
+		}
+		if strings.Contains(corrSecret, secret) || strings.Contains(corrSecret, "TOPSECRET") {
+			t.Fatalf("correlateToolCallID(secretID) leaked secret: %q", corrSecret)
+		}
+		if corrLiteral != literalRedactedID {
+			t.Fatalf("correlateToolCallID(literalRedactedID) = %q, want verbatim %q", corrLiteral, literalRedactedID)
+		}
+		if corrSecret == corrLiteral {
+			t.Fatalf("secret-bearing toolCallId collided with literal [REDACTED] ID: %q", corrSecret)
+		}
+		// Downstream redaction in sessions.go MUST leave both correlation IDs unchanged.
+		if red.scrubString(corrSecret) != corrSecret || red.scrubString(corrLiteral) != corrLiteral {
+			t.Fatalf("downstream scrub altered correlated IDs: secret=%q literal=%q", corrSecret, corrLiteral)
 		}
 	})
 }

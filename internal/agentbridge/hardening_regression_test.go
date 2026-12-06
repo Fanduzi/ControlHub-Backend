@@ -1948,13 +1948,14 @@ func TestOverlappingMultiSecretStreamingAndStderrRedaction(t *testing.T) {
 	}
 
 	// 3. Internal overlap: shorter secret at pos 0 overlaps longer secret starting at pos 1.
+	//    The full transitive union span MUST be redacted as a single "[REDACTED]" with zero leaked bytes.
 	sr3 := newStreamRedactor(newSecretRedactor("abc", "bcdef"))
 	var out3 strings.Builder
 	out3.WriteString(sr3.Delta("s", "xabcd"))
 	out3.WriteString(sr3.Delta("s", "efy"))
 	out3.WriteString(sr3.Flush("s"))
-	if got := out3.String(); got != "xa[REDACTED]y" {
-		t.Fatalf("internally overlapping secrets leaked: got %q, want %q", got, "xa[REDACTED]y")
+	if got := out3.String(); got != "x[REDACTED]y" {
+		t.Fatalf("internally overlapping secrets leaked: got %q, want %q", got, "x[REDACTED]y")
 	}
 
 	// 4. Same prefix-overlapping secrets split across stderr redactedTailBuffer Writes.

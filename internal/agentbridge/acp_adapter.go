@@ -1847,9 +1847,6 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		if name == "" {
 			name = "tool"
 		}
-		if upd.ToolCallID != "" {
-			h.storeToolNameLocked(upd.ToolCallID, name)
-		}
 		return name
 	}
 
@@ -1948,11 +1945,14 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			h.mu.Unlock()
 			return
 		}
-		// Resolve and cache tool name strictly AFTER verifying turnGen ownership
-		// so a discarded Turn 1 update can never pollute Turn 2's h.toolNames cache.
+		// Resolve tool name strictly AFTER verifying turnGen ownership, and ONLY
+		// cache in h.toolNames for lifecycle-admitted tools (present in
+		// h.admittedTools) so unadmitted progress-only updates can never exhaust
+		// h.toolNames capacity for later admitted tools.
 		name := resolveToolNameLocked()
 		if upd.SessionUpdate == "tool_call" {
 			if admitToolStartLocked(&h.admittedTools, upd.ToolCallID) {
+				h.storeToolNameLocked(upd.ToolCallID, name)
 				sanitized := sanitizeToolLifecyclePayload(h.redactor, upd.ToolCallID, name, title, kindStr, "", "")
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
@@ -1976,6 +1976,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		switch {
 		case status == "completed":
 			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
+				h.storeToolNameLocked(upd.ToolCallID, name)
 				sanitized := sanitizeToolLifecyclePayload(h.redactor, upd.ToolCallID, name, "", "", "completed", summary)
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
@@ -1996,6 +1997,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			}
 		case status == "failed" || status == "cancelled" || status == "canceled" || status == "error":
 			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
+				h.storeToolNameLocked(upd.ToolCallID, name)
 				sanitized := sanitizeToolLifecyclePayload(h.redactor, upd.ToolCallID, name, "", "", "failed", summary)
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
@@ -2015,6 +2017,9 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 				})
 			}
 		case upd.SessionUpdate == "tool_call_update":
+			if isToolAdmittedLocked(h.admittedTools, upd.ToolCallID) {
+				h.storeToolNameLocked(upd.ToolCallID, name)
+			}
 			msg := summary
 			if msg == "" {
 				msg = title
@@ -2222,7 +2227,8 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	options := make([]ApprovalOption, 0, len(rawOptionElems))
 	rawByPublic := make(map[string]string, len(rawOptionElems))
 	seenRawIDs := make(map[string]struct{}, len(rawOptionElems))
-	totalOptionNameBytes := 0
+	rawTotalNameBytes := 0
+	scrubbedTotalNameBytes := 0
 	for _, optRaw := range rawOptionElems {
 		optFields, optErr := decodeStrictJSONObjectFields(optRaw, []string{"optionId", "name", "kind"})
 		if optErr != nil {
@@ -2246,12 +2252,16 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		if len(rawOptID) > maxACPPermissionOptionIDBytes || len(optName) > maxACPPermissionOptionNameBytes {
 			return acpCancelledPermissionOutcome(), nil
 		}
+		rawTotalNameBytes += len(optName)
+		if rawTotalNameBytes > maxACPPermissionOptionsTotalNameBytes {
+			return acpCancelledPermissionOutcome(), nil
+		}
 		scrubbedName := h.redactor.scrubString(optName)
 		if len(scrubbedName) > maxACPPermissionOptionNameBytes {
 			return acpCancelledPermissionOutcome(), nil
 		}
-		totalOptionNameBytes += len(scrubbedName)
-		if totalOptionNameBytes > maxACPPermissionOptionsTotalNameBytes {
+		scrubbedTotalNameBytes += len(scrubbedName)
+		if scrubbedTotalNameBytes > maxACPPermissionOptionsTotalNameBytes {
 			return acpCancelledPermissionOutcome(), nil
 		}
 		if _, dup := seenRawIDs[rawOptID]; dup {

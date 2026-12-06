@@ -913,6 +913,9 @@ func codexExitCodeAndMsg(err error) (code, msg string) {
 	if errors.Is(err, errMalformedRPCResponse) {
 		return "protocol_error", "codex app-server returned a malformed json-rpc response"
 	}
+	if errors.Is(err, errDuplicateRPCRequestID) {
+		return "protocol_error", "codex app-server sent a duplicate in-flight json-rpc request id"
+	}
 	return "process_exited", "codex app-server subprocess exited unexpectedly"
 }
 
@@ -3285,14 +3288,27 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		})
 
 	case "item/mcpToolCall/progress":
-		var p struct {
-			ItemID  string `json:"itemId"`
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil {
+		fields, err := decodeStrictJSONObjectEnvelope(params, []string{"itemId", "message"})
+		if err != nil {
 			return
 		}
-		sanitized := sanitizeToolLifecyclePayload(h.redactor, p.ItemID, "", "", "", "", p.Message)
+		itemIDRaw, hasItemID := fields["itemId"]
+		if !hasItemID {
+			return
+		}
+		itemID, err := decodeStrictJSONString(itemIDRaw)
+		if err != nil || strings.TrimSpace(itemID) == "" {
+			return
+		}
+		var message string
+		if msgRaw, hasMsg := fields["message"]; hasMsg && hasNonNullJSON(msgRaw) {
+			msgStr, mErr := decodeStrictJSONString(msgRaw)
+			if mErr != nil {
+				return
+			}
+			message = msgStr
+		}
+		sanitized := sanitizeToolLifecyclePayload(h.redactor, itemID, "", "", "", "", message)
 		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,

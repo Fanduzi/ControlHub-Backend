@@ -242,41 +242,54 @@ func (h *EventHub) Close() {
 	}
 }
 
+type streamRedactorState struct {
+	buf            string
+	redactedPrefix int
+}
+
 // streamRedactor redacts all configured secrets across delta chunk boundaries
-// by keeping raw unredacted bytes in per-stream buffers and only emitting text
-// once no longer registered secret could match or overlap at the tail.
+// by keeping bounded per-stream buffers (and any active overlapping redaction
+// prefix length) and emitting text once no overlapping secret could still extend.
 type streamRedactor struct {
 	redactor secretRedactor
-	streams  map[string]string
+	streams  map[string]streamRedactorState
 }
 
 func newStreamRedactor(redactor secretRedactor) *streamRedactor {
 	return &streamRedactor{
 		redactor: redactor,
-		streams:  make(map[string]string),
+		streams:  make(map[string]streamRedactorState),
 	}
 }
 
-// Delta returns redacted text safe to emit now without eagerly redacting a
-// shorter secret whose tail could still extend into a longer registered secret.
+// Delta returns redacted text safe to emit now while preserving bounded
+// holdback for partial secret prefixes and active overlapping redaction spans.
 func (r *streamRedactor) Delta(key, chunk string) string {
-	emit, rem := r.redactor.scanStream(r.streams[key]+chunk, false)
+	st := r.streams[key]
+	emit, rem, nextPrefix := r.redactor.scanStreamWithPrefix(st.buf+chunk, st.redactedPrefix, false)
 	if rem == "" {
 		delete(r.streams, key)
 	} else {
-		r.streams[key] = strings.Clone(rem)
+		r.streams[key] = streamRedactorState{
+			buf:            strings.Clone(rem),
+			redactedPrefix: nextPrefix,
+		}
 	}
 	return emit
 }
 
 // Flush releases any withheld tail for key (call on turn/item completion).
 func (r *streamRedactor) Flush(key string) string {
-	buf := r.streams[key]
-	delete(r.streams, key)
-	if buf == "" {
+	if r == nil {
 		return ""
 	}
-	return r.redactor.scrubString(buf)
+	st, ok := r.streams[key]
+	delete(r.streams, key)
+	if !ok || st.buf == "" {
+		return ""
+	}
+	emit, _, _ := r.redactor.scanStreamWithPrefix(st.buf, st.redactedPrefix, true)
+	return emit
 }
 
 type streamFlushEntry struct {
@@ -291,11 +304,11 @@ func (r *streamRedactor) FlushPrefix(prefix string) []streamFlushEntry {
 		return nil
 	}
 	var out []streamFlushEntry
-	for key, buf := range r.streams {
+	for key, st := range r.streams {
 		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
 			delete(r.streams, key)
-			if buf != "" {
-				if text := r.redactor.scrubString(buf); text != "" {
+			if st.buf != "" {
+				if text, _, _ := r.redactor.scanStreamWithPrefix(st.buf, st.redactedPrefix, true); text != "" {
 					out = append(out, streamFlushEntry{Key: key, Text: text})
 				}
 			}
@@ -339,17 +352,37 @@ type sanitizedToolLifecycle struct {
 	Summary    string
 }
 
+func containsSecretRawOrJSON(redactor secretRedactor, s string) bool {
+	if redactor.empty() || s == "" {
+		return false
+	}
+	if redactor.scrubString(s) != s {
+		return true
+	}
+	if b, err := json.Marshal(s); err == nil && len(b) >= 2 {
+		escaped := string(b[1 : len(b)-1])
+		if escaped != s && redactor.scrubString(escaped) != escaped {
+			return true
+		}
+	}
+	return false
+}
+
 // correlateToolCallID maps any raw runtime tool call ID injectively onto a
-// bounded (<= maxToolLifecycleIDBytes) SSE correlation ID. IDs within
-// maxToolLifecycleIDBytes that do NOT begin with toolCallIDHashPrefix are
-// preserved verbatim; both oversized IDs and IDs beginning with the reserved
-// prefix are mapped via full 32-byte SHA-256 ("tool_sha256:<64-hex>", 76 bytes),
-// keeping verbatim and hashed namespaces strictly disjoint.
-func correlateToolCallID(rawID string) string {
+// bounded (<= maxToolLifecycleIDBytes) SSE correlation ID without ever leaking
+// a configured secret. IDs within maxToolLifecycleIDBytes that do NOT begin
+// with toolCallIDHashPrefix and contain NO configured secret (raw or JSON-escaped)
+// are preserved verbatim; oversized IDs, IDs starting with the reserved prefix,
+// and any ID containing a configured secret are hashed via full 32-byte SHA-256
+// ("tool_sha256:<64-hex>", 76 bytes), keeping verbatim and hashed namespaces
+// strictly disjoint and preventing downstream "[REDACTED]" collisions.
+func correlateToolCallID(redactor secretRedactor, rawID string) string {
 	if rawID == "" {
 		return ""
 	}
-	if len(rawID) <= maxToolLifecycleIDBytes && !strings.HasPrefix(rawID, toolCallIDHashPrefix) {
+	if len(rawID) <= maxToolLifecycleIDBytes &&
+		!strings.HasPrefix(rawID, toolCallIDHashPrefix) &&
+		!containsSecretRawOrJSON(redactor, rawID) {
 		return strings.Clone(rawID)
 	}
 	sum := sha256.Sum256([]byte(rawID))
@@ -360,16 +393,25 @@ func correlateToolCallID(rawID string) string {
 // redactor strictly BEFORE truncating to its per-field UTF-8 byte cap, and maps
 // rawID injectively via correlateToolCallID BEFORE EnqueueCritical /
 // EnqueueStreaming so multi-MB fields can never inflate queues, trigger SSE
-// oversized-payload replacement, or slice a secret across a truncation boundary.
+// oversized-payload replacement, leak secrets in IDs, or slice a secret across
+// a truncation boundary.
 func sanitizeToolLifecyclePayload(redactor secretRedactor, rawID, name, title, kind, status, summary string) sanitizedToolLifecycle {
 	return sanitizedToolLifecycle{
-		ToolCallID: correlateToolCallID(rawID),
+		ToolCallID: correlateToolCallID(redactor, rawID),
 		Name:       truncateUTF8Bytes(redactor.scrubString(name), maxToolLifecycleNameBytes),
 		Title:      truncateUTF8Bytes(redactor.scrubString(title), maxToolLifecycleTitleBytes),
 		Kind:       truncateUTF8Bytes(redactor.scrubString(kind), maxToolLifecycleKindBytes),
 		Status:     truncateUTF8Bytes(redactor.scrubString(status), maxToolLifecycleStatusBytes),
 		Summary:    truncateUTF8Bytes(redactor.scrubString(summary), maxToolLifecycleSummaryBytes),
 	}
+}
+
+func isToolAdmittedLocked(m map[[32]byte]bool, toolCallID string) bool {
+	if toolCallID == "" || m == nil {
+		return false
+	}
+	_, exists := m[sha256.Sum256([]byte(toolCallID))]
+	return exists
 }
 
 // admitToolStartLocked bounds per-turn critical tool.started / tool.completed

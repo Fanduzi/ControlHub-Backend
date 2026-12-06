@@ -9996,7 +9996,7 @@ func TestCodexRound30Hardening(t *testing.T) {
 		}
 
 		bigID := "codex_big_" + strings.Repeat("B", 200)
-		expectedBigCorr := correlateToolCallID(bigID)
+		expectedBigCorr := correlateToolCallID(h.redactor, bigID)
 		boundaryMsg := strings.Repeat("p", maxToolLifecycleSummaryBytes-12) + secret + "_after"
 		boundaryTool := strings.Repeat("t", maxToolLifecycleNameBytes-12) + secret + "_after"
 
@@ -10061,6 +10061,173 @@ func TestCodexRound30Hardening(t *testing.T) {
 		}
 		if spoofStartID == "" || spoofStartID == bigStartID {
 			t.Fatalf("spoofed short ID matching big hash collided: big=%q spoof=%q", bigStartID, spoofStartID)
+		}
+	})
+}
+
+func TestCodexRound31Hardening(t *testing.T) {
+	// Item 1: Short secret-bearing toolCallId MUST be hashed into tool_sha256:
+	// before leaving Codex across tool.started, tool.progress, and tool.completed,
+	// staying completely disjoint from a literal "call-[REDACTED]" toolCallId.
+	t.Run("secret_bearing_short_tool_id_hashed_disjoint_from_redacted_literal", func(t *testing.T) {
+		const secret = "chmp_CODEX_ID_SECRET_99"
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(secret),
+			sessionID:            "sess_r31_codex_id",
+			threadID:             "thr_r31_codex_id",
+			activeTurnID:         "rt_r31_id",
+			activePublicTurnID:   "pub_r31_id",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					events = append(events, ev)
+					mu.Unlock()
+				},
+			},
+		}
+
+		secretID := "call-" + secret
+		literalID := "call-[REDACTED]"
+		emitLifecycle := func(rawID string) {
+			sJSON, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r31_codex_id",
+				"turnId":   "rt_r31_id",
+				"item": map[string]any{
+					"id":     rawID,
+					"type":   "mcpToolCall",
+					"server": "controlhub",
+					"tool":   "list_targets",
+				},
+			})
+			pJSON, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r31_codex_id",
+				"turnId":   "rt_r31_id",
+				"itemId":   rawID,
+				"message":  "running",
+			})
+			cJSON, _ := json.Marshal(map[string]any{
+				"threadId": "thr_r31_codex_id",
+				"turnId":   "rt_r31_id",
+				"item": map[string]any{
+					"id":     rawID,
+					"type":   "mcpToolCall",
+					"server": "controlhub",
+					"tool":   "list_targets",
+					"status": "completed",
+				},
+			})
+			h.handleNotification("item/started", sJSON)
+			h.handleNotification("item/mcpToolCall/progress", pJSON)
+			h.handleNotification("item/completed", cJSON)
+		}
+
+		emitLifecycle(secretID)
+		emitLifecycle(literalID)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), events...)
+		mu.Unlock()
+		if len(got) != 6 {
+			t.Fatalf("expected 6 lifecycle events, got %d", len(got))
+		}
+		wantSecretCorr := correlateToolCallID(h.redactor, secretID)
+		if !strings.HasPrefix(wantSecretCorr, toolCallIDHashPrefix) {
+			t.Fatalf("expected hashed correlation ID for secretID, got %q", wantSecretCorr)
+		}
+		for i, ev := range got {
+			if strings.Contains(string(ev.Payload), secret) {
+				t.Fatalf("event[%d] (%s) leaked secret in adapter callback payload: %s", i, ev.Type, string(ev.Payload))
+			}
+			var p struct {
+				ToolCallID string `json:"toolCallId"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			if i < 3 {
+				if p.ToolCallID != wantSecretCorr {
+					t.Fatalf("secret tool event[%d] (%s) toolCallId = %q, want %q", i, ev.Type, p.ToolCallID, wantSecretCorr)
+				}
+			} else {
+				if p.ToolCallID != literalID || p.ToolCallID == wantSecretCorr {
+					t.Fatalf("literal tool event[%d] (%s) toolCallId = %q, want %q (disjoint from %q)", i, ev.Type, p.ToolCallID, literalID, wantSecretCorr)
+				}
+			}
+		}
+	})
+
+	// Item 6: Codex item/mcpToolCall/progress MUST strictly validate exact-case
+	// duplicate-free UTF-8/no-surrogate itemId (and message if present), dropping
+	// malformed progress frames instead of emitting empty or corrupted toolCallIds.
+	t.Run("mcp_tool_call_progress_strict_identity_validation", func(t *testing.T) {
+		var mu sync.Mutex
+		var progressEvents []BridgeEvent
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(),
+			sessionID:            "sess_r31_codex_prog",
+			threadID:             "thr_r31_codex_prog",
+			activeTurnID:         "rt_r31_prog",
+			activePublicTurnID:   "pub_r31_prog",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventToolProgress {
+						mu.Lock()
+						progressEvents = append(progressEvents, ev)
+						mu.Unlock()
+					}
+				},
+			},
+		}
+
+		badFrames := []struct {
+			name string
+			raw  string
+		}{
+			{"missing_itemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","message":"hi"}`},
+			{"null_itemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":null,"message":"hi"}`},
+			{"empty_itemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"   ","message":"hi"}`},
+			{"case_variant_itemid", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemid":"tc_1","message":"hi"}`},
+			{"case_variant_ItemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","ItemId":"tc_1","message":"hi"}`},
+			{"duplicate_itemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","itemId":"tc_2","message":"hi"}`},
+			{"unpaired_surrogate_itemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_\uD800","message":"hi"}`},
+			{"unpaired_surrogate_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","message":"bad_\uD800"}`},
+			{"non_string_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","message":123}`},
+		}
+		for _, tc := range badFrames {
+			h.handleNotification("item/mcpToolCall/progress", json.RawMessage(tc.raw))
+		}
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		badCount := len(progressEvents)
+		mu.Unlock()
+		if badCount != 0 {
+			t.Fatalf("expected 0 tool.progress events for malformed frames, got %d: %+v", badCount, progressEvents)
+		}
+
+		// Valid exact-case progress frames (with string message or omitted/null message) MUST emit cleanly.
+		h.handleNotification("item/mcpToolCall/progress", json.RawMessage(
+			`{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_valid_1","message":"working"}`,
+		))
+		h.handleNotification("item/mcpToolCall/progress", json.RawMessage(
+			`{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_valid_2","message":null}`,
+		))
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), progressEvents...)
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("expected 2 valid tool.progress events, got %d", len(got))
 		}
 	})
 }

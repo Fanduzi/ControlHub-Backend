@@ -33,6 +33,7 @@ var (
 	errLineTooLong              = errors.New("jsonrpc line exceeds maximum allowed size")
 	errInvalidJSONRPCVersion    = errors.New("unsupported jsonrpc version")
 	errMalformedRPCResponse     = errors.New("malformed json-rpc response")
+	errDuplicateRPCRequestID    = errors.New("duplicate in-flight json-rpc server request id")
 	errTransportClosed          = errors.New("stdio json-rpc transport closed")
 	errWriteQueueFull           = errors.New("stdio json-rpc outbound queue is full")
 	approvalReplyEnqueueTimeout = 5 * time.Second
@@ -231,6 +232,7 @@ type stdioRPCClient struct {
 	exitErr         error
 	pending         map[string]chan rpcCallResult
 	drainedPending  map[string]struct{}
+	inFlightReqIDs  map[string]struct{}
 	clientCtx       context.Context
 	clientCancel    context.CancelFunc
 	reqSem          chan struct{}
@@ -323,6 +325,7 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		outCh:             make(chan []byte, maxOutboundFrames),
 		sendSlots:         makeSendSlots(maxOutboundFrames),
 		pending:           make(map[string]chan rpcCallResult),
+		inFlightReqIDs:    make(map[string]struct{}),
 		clientCtx:         clientCtx,
 		clientCancel:      clientCancel,
 		reqSem:            make(chan struct{}, maxConcurrentServerRequests),
@@ -393,7 +396,9 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 }
 
 func isProtocolCauseError(err error) bool {
-	return errors.Is(err, errInvalidJSONRPCVersion) || errors.Is(err, errMalformedRPCResponse)
+	return errors.Is(err, errInvalidJSONRPCVersion) ||
+		errors.Is(err, errMalformedRPCResponse) ||
+		errors.Is(err, errDuplicateRPCRequestID)
 }
 
 // teardown is the single sync.Once-guarded shutdown and reaping path. It kills
@@ -1546,22 +1551,41 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 		rawID := append(json.RawMessage(nil), bytes.TrimSpace(msg.ID)...)
 		rawParams := append(json.RawMessage(nil), msg.Params...)
 		method := msg.Method
+		idKey, idErr := canonicalRPCID(rawID)
+		if idErr != nil {
+			malErr := fmt.Errorf("%w: %v", errMalformedRPCResponse, idErr)
+			c.failTransport(malErr)
+			go c.teardown(context.Background(), false, malErr)
+			return true
+		}
 
+		// Reject duplicate in-flight server-request IDs strictly BEFORE dispatch
+		// or concurrency-busy replies so ambiguous concurrent requests on a
+		// shared JSON-RPC id can never spawn duplicate approvals or colliding replies.
+		c.mu.Lock()
+		if c.closed || c.closing {
+			c.mu.Unlock()
+			return false
+		}
+		if c.inFlightReqIDs == nil {
+			c.inFlightReqIDs = make(map[string]struct{})
+		}
+		if _, dup := c.inFlightReqIDs[idKey]; dup {
+			c.mu.Unlock()
+			c.failTransport(errDuplicateRPCRequestID)
+			go c.teardown(context.Background(), false, errDuplicateRPCRequestID)
+			return true
+		}
 		select {
 		case c.reqSem <- struct{}{}:
 		default:
+			c.mu.Unlock()
 			if !c.replyErrorNonBlocking(rawID, -32000, "bridge busy handling concurrent server requests") {
 				return true
 			}
 			return false
 		}
-
-		c.mu.Lock()
-		if c.closed || c.closing {
-			c.mu.Unlock()
-			<-c.reqSem
-			return false
-		}
+		c.inFlightReqIDs[idKey] = struct{}{}
 		c.reqWG.Add(1)
 		c.mu.Unlock()
 
@@ -1581,7 +1605,12 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 
 		go func() {
 			defer c.reqWG.Done()
-			defer func() { <-c.reqSem }()
+			defer func() {
+				c.mu.Lock()
+				delete(c.inFlightReqIDs, idKey)
+				c.mu.Unlock()
+				<-c.reqSem
+			}()
 
 			if c.onRequest == nil {
 				replyCtx, cancelReply := context.WithTimeout(c.clientCtx, approvalReplyEnqueueTimeout)

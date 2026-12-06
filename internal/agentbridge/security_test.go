@@ -904,7 +904,7 @@ func TestStreamRedactorClonesRetainedSuffix(t *testing.T) {
 	if len(emit) != 65536 {
 		t.Fatalf("emit len = %d, want 65536", len(emit))
 	}
-	rem := sr.streams["k1"]
+	rem := sr.streams["k1"].buf
 	if rem != "chmp_" {
 		t.Fatalf("retained remainder = %q, want %q", rem, "chmp_")
 	}
@@ -919,7 +919,7 @@ func TestStreamRedactorClonesRetainedSuffix(t *testing.T) {
 	srEmpty := newStreamRedactor(newSecretRedactor())
 	utf8Chunk := strings.Repeat("b", 65536) + "\xe4\xb8" // first 2 bytes of 3-byte '中'
 	_ = srEmpty.Delta("k2", utf8Chunk)
-	remUTF8 := srEmpty.streams["k2"]
+	remUTF8 := srEmpty.streams["k2"].buf
 	if remUTF8 != "\xe4\xb8" {
 		t.Fatalf("retained UTF-8 remainder = %q, want %q", remUTF8, "\xe4\xb8")
 	}
@@ -929,4 +929,202 @@ func TestStreamRedactorClonesRetainedSuffix(t *testing.T) {
 	if uRemPtr >= uBase && uRemPtr < uEnd {
 		t.Fatal("retained UTF-8 suffix still aliases large delta chunk backing array")
 	}
+}
+
+func TestSecretRedactorRound31OverlappingSpans(t *testing.T) {
+	cases := []struct {
+		name    string
+		secrets []string
+		input   string
+		want    string
+	}{
+		{
+			name:    "shorter_and_longer_overlap",
+			secrets: []string{"abcde", "bcdefg"},
+			input:   "abcdefg",
+			want:    "[REDACTED]",
+		},
+		{
+			name:    "shorter_and_longer_overlap_with_surrounding_text",
+			secrets: []string{"abcde", "bcdefg"},
+			input:   "pre_abcdefg_post",
+			want:    "pre_[REDACTED]_post",
+		},
+		{
+			name:    "equal_length_overlap",
+			secrets: []string{"abcde", "cdefg"},
+			input:   "abcdefg",
+			want:    "[REDACTED]",
+		},
+		{
+			name:    "transitive_three_secret_chain",
+			secrets: []string{"abcd", "cdef", "efgh"},
+			input:   "0abcdefgh9",
+			want:    "0[REDACTED]9",
+		},
+		{
+			name:    "adjacent_disjoint_matches_not_merged",
+			secrets: []string{"abc"},
+			input:   "abcabc",
+			want:    "[REDACTED][REDACTED]",
+		},
+		{
+			name:    "partial_non_matching_tail_preserved",
+			secrets: []string{"abc", "bcdef"},
+			input:   "xabcd",
+			want:    "x[REDACTED]d",
+		},
+		{
+			name:    "self_overlapping_pattern_exact",
+			secrets: []string{"aba"},
+			input:   "abababa",
+			want:    "[REDACTED]",
+		},
+		{
+			name:    "self_overlapping_pattern_with_non_secret_suffix",
+			secrets: []string{"aba"},
+			input:   "abababx",
+			want:    "[REDACTED]bx",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			red := newSecretRedactor(tc.secrets...)
+			if got := red.scrubString(tc.input); got != tc.want {
+				t.Fatalf("scrubString(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, sec := range tc.secrets {
+				if strings.Contains(tc.want, sec) {
+					t.Fatalf("test setup error: want %q contains secret %q", tc.want, sec)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamRedactorRound31OverlappingSpans(t *testing.T) {
+	cases := []struct {
+		name    string
+		secrets []string
+		input   string
+		want    string
+	}{
+		{
+			name:    "shorter_and_longer_overlap",
+			secrets: []string{"abcde", "bcdefg"},
+			input:   "xabcdefgy",
+			want:    "x[REDACTED]y",
+		},
+		{
+			name:    "equal_length_overlap",
+			secrets: []string{"abcde", "cdefg"},
+			input:   "xabcdefgy",
+			want:    "x[REDACTED]y",
+		},
+		{
+			name:    "transitive_three_secret_chain",
+			secrets: []string{"abcd", "cdef", "efgh"},
+			input:   "0abcdefgh9",
+			want:    "0[REDACTED]9",
+		},
+		{
+			name:    "short_plus_mid_plus_long_prefix",
+			secrets: []string{"abc", "bcd", "bcdef"},
+			input:   "abcdefg",
+			want:    "[REDACTED]g",
+		},
+		{
+			name:    "prefix_and_overlap_combo",
+			secrets: []string{"abcd", "abcdef", "cdefgh"},
+			input:   "1abcdefgh2",
+			want:    "1[REDACTED]2",
+		},
+		{
+			name:    "partial_overlap_ends_before_second_completes",
+			secrets: []string{"abc", "bcdef"},
+			input:   "xabcd",
+			want:    "x[REDACTED]d",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			red := newSecretRedactor(tc.secrets...)
+			// 1. Byte-by-byte streaming.
+			srByte := newStreamRedactor(red)
+			var byteOut strings.Builder
+			for i := 0; i < len(tc.input); i++ {
+				byteOut.WriteString(srByte.Delta("s", tc.input[i:i+1]))
+				if st, ok := srByte.streams["s"]; ok && len(st.buf) >= red.maxLen {
+					t.Fatalf("byte-by-byte holdback len=%d >= maxLen=%d (buf=%q)", len(st.buf), red.maxLen, st.buf)
+				}
+			}
+			byteOut.WriteString(srByte.Flush("s"))
+			if got := byteOut.String(); got != tc.want {
+				t.Fatalf("byte-by-byte stream = %q, want %q", got, tc.want)
+			}
+
+			// 2. Every possible 2-chunk split point.
+			for split := 1; split < len(tc.input); split++ {
+				sr := newStreamRedactor(red)
+				var out strings.Builder
+				out.WriteString(sr.Delta("s", tc.input[:split]))
+				if st, ok := sr.streams["s"]; ok && len(st.buf) >= red.maxLen {
+					t.Fatalf("split=%d holdback len=%d >= maxLen=%d (buf=%q)", split, len(st.buf), red.maxLen, st.buf)
+				}
+				out.WriteString(sr.Delta("s", tc.input[split:]))
+				out.WriteString(sr.Flush("s"))
+				if got := out.String(); got != tc.want {
+					t.Fatalf("2-chunk split=%d (%q | %q) = %q, want %q", split, tc.input[:split], tc.input[split:], got, tc.want)
+				}
+			}
+
+			// 3. Every possible 3-chunk split point.
+			for s1 := 1; s1 < len(tc.input)-1; s1++ {
+				for s2 := s1 + 1; s2 < len(tc.input); s2++ {
+					sr := newStreamRedactor(red)
+					var out strings.Builder
+					out.WriteString(sr.Delta("s", tc.input[:s1]))
+					out.WriteString(sr.Delta("s", tc.input[s1:s2]))
+					out.WriteString(sr.Delta("s", tc.input[s2:]))
+					out.WriteString(sr.Flush("s"))
+					if got := out.String(); got != tc.want {
+						t.Fatalf("3-chunk split=(%d,%d) = %q, want %q", s1, s2, got, tc.want)
+					}
+				}
+			}
+		})
+	}
+
+	// Repeating overlapping stream ("aba" over >10 KiB of "ab...a"): remainder
+	// MUST stay strictly < maxLen at every chunk and emit a single "[REDACTED]"
+	// with zero leaked secret bytes.
+	t.Run("repeating_overlap_stream_bounded_holdback", func(t *testing.T) {
+		red := newSecretRedactor("aba")
+		stream := strings.Repeat("ab", 5*1024) + "a" // 10,241 bytes, every byte covered by overlapping "aba"
+		for _, chunkSize := range []int{1, 2, 3, 7, 64} {
+			sr := newStreamRedactor(red)
+			var out strings.Builder
+			for off := 0; off < len(stream); off += chunkSize {
+				end := off + chunkSize
+				if end > len(stream) {
+					end = len(stream)
+				}
+				out.WriteString(sr.Delta("s", stream[off:end]))
+				if st, ok := sr.streams["s"]; ok {
+					if len(st.buf) >= red.maxLen {
+						t.Fatalf("chunkSize=%d off=%d: remainder len=%d >= maxLen=%d", chunkSize, off, len(st.buf), red.maxLen)
+					}
+					if st.redactedPrefix < 0 || st.redactedPrefix > len(st.buf) {
+						t.Fatalf("chunkSize=%d off=%d: invalid redactedPrefix=%d for len(buf)=%d", chunkSize, off, st.redactedPrefix, len(st.buf))
+					}
+				}
+			}
+			out.WriteString(sr.Flush("s"))
+			if got := out.String(); got != "[REDACTED]" {
+				t.Fatalf("chunkSize=%d repeating overlap stream = %q, want %q", chunkSize, got, "[REDACTED]")
+			}
+		}
+	})
 }
