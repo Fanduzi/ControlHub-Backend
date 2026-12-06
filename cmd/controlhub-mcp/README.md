@@ -8,7 +8,8 @@ Optional flags:
 - `--token-env <name>`: environment variable name holding the ControlHub personal token (default `CONTROLHUB_PERSONAL_TOKEN`; validated as `^[A-Za-z_][A-Za-z0-9_]*$`, never accepts token values on `argv`).
 - `--url-env <name>`: environment variable name holding the ControlHub origin URL (default `CONTROLHUB_MCP_URL`; validated as `^[A-Za-z_][A-Za-z0-9_]*$`).
 - `--allow-insecure-loopback`: allows numeric loopback `http://127.0.0.1` / `http://[::1]` origins (also honored via `CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK=1`).
-- `--print-capabilities`: prints `{"supportsAllowedTools":true,"supportsEnvVarFlags":true}` JSON and exits 0 (used by `controlhub-agent-bridge` to verify fail-closed tool scoping and env-var indirection support).
+- `--lifecycle-sock <path>`: optional Unix domain socket path used by `controlhub-agent-bridge` to coordinate clean teardown (half-closing the socket cancels active upstream HTTP calls and stdio serving, and `controlhub-mcp` closes its socket only after serving returns).
+- `--print-capabilities`: prints `{"supportsAllowedTools":true,"supportsEnvVarFlags":true,"supportsLifecycleSock":true}` JSON and exits 0 (used by `controlhub-agent-bridge` to verify fail-closed tool scoping, env-var indirection, and lifecycle-socket teardown support).
 
 It exposes all 14 governed personal-token tools across five scopes:
 

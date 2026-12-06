@@ -8766,6 +8766,13 @@ func TestACPRound35StrictLocationValidation(t *testing.T) {
 		{name: "incomplete_unc_host_only", locations: `[{"path":"\\\\server"}]`},
 		{name: "incomplete_unc_empty_share", locations: `[{"path":"\\\\server\\"}]`},
 		{name: "incomplete_unc_empty_slash_share", locations: `[{"path":"\\\\server/"}]`},
+		{name: "unc_double_slash_host_only", locations: `[{"path":"//server"}]`},
+		{name: "unc_double_slash_empty", locations: `[{"path":"//"}]`},
+		{name: "unc_mixed_prefix_empty_share", locations: `[{"path":"\\/server/"}]`},
+		{name: "unc_dotdot_subpath", locations: `[{"path":"\\\\server\\share\\a\\..\\b"}]`},
+		{name: "unc_dot_subpath", locations: `[{"path":"\\\\server\\share\\."}]`},
+		{name: "unc_empty_intermediate_sep", locations: `[{"path":"\\\\server\\\\share\\a.go"}]`},
+		{name: "unc_empty_intermediate_subpath_sep", locations: `[{"path":"\\\\server\\share\\a//b.go"}]`},
 		{name: "unc_control_char", locations: `[{"path":"\\\\server\\share\\\u0007a.go"}]`},
 		{name: "leading_space_path", locations: `[{"path":" /workspace/main.go"}]`},
 		{name: "quoted_line_string", locations: `[{"path":"/workspace/main.go","line":"10"}]`},
@@ -8847,6 +8854,9 @@ func TestACPRound35StrictLocationValidation(t *testing.T) {
 		{name: "windows_unc_path", locations: `[{"path":"\\\\filesrv\\share\\src\\main.go"}]`, wantSubstr: `"\\\\filesrv\\share\\src\\main.go"`},
 		{name: "windows_unc_mixed_slash_share", locations: `[{"path":"\\\\server/share/file.go","line":9}]`, wantSubstr: `"\\\\server/share/file.go" (line 9)`},
 		{name: "windows_unc_mixed_subpath", locations: `[{"path":"\\\\server\\share/dir\\file.go"}]`, wantSubstr: `"\\\\server\\share/dir\\file.go"`},
+		{name: "windows_unc_mixed_prefix_bs_fs", locations: `[{"path":"\\/server/share/file.go"}]`, wantSubstr: `"\\/server/share/file.go"`},
+		{name: "windows_unc_double_slash", locations: `[{"path":"//server/share/file.go"}]`, wantSubstr: `"//server/share/file.go"`},
+		{name: "windows_unc_mixed_prefix_fs_bs", locations: `[{"path":"/\\server\\share\\file.go"}]`, wantSubstr: `"/\\server\\share\\file.go"`},
 	}
 
 	for _, tc := range validCases {

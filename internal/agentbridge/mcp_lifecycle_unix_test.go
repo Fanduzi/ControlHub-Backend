@@ -4,10 +4,12 @@ package agentbridge
 
 import (
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -87,29 +89,44 @@ func TestCodexRound36MCPLifecycleSocketDetachedProcessGroup(t *testing.T) {
 			coord.Shutdown(time.Second)
 			t.Fatalf("start detached helper: %v", err)
 		}
+		var helperReaped atomic.Bool
 		helperDone := make(chan error, 1)
+		helperReapedCh := make(chan struct{})
 		go func() {
-			helperDone <- helperCmd.Wait()
+			waitErr := helperCmd.Wait()
+			helperReaped.Store(true)
+			helperDone <- waitErr
+			close(helperReapedCh)
 		}()
 		t.Cleanup(func() {
+			if helperReaped.Load() {
+				return
+			}
+			select {
+			case <-helperReapedCh:
+				return
+			default:
+			}
 			if helperCmd.Process != nil {
 				_ = syscall.Kill(-helperCmd.Process.Pid, syscall.SIGKILL)
 			}
 			select {
-			case <-helperDone:
+			case <-helperReapedCh:
 			case <-time.After(2 * time.Second):
 			}
 		})
 
-		// Wait until detached helper has dialed the lifecycle socket.
+		// Wait until detached helper has dialed AND acceptLoop has accepted and
+		// registered the peer (connect() on a Unix socket returns once queued in
+		// the kernel backlog, before AcceptUnix pops it).
 		deadline := time.Now().Add(3 * time.Second)
 		for {
-			if _, err := os.Stat(connectedFile); err == nil {
+			if _, err := os.Stat(connectedFile); err == nil && coord.peerCount() == 1 {
 				break
 			}
 			if time.Now().After(deadline) {
 				coord.Shutdown(time.Second)
-				t.Fatal("timed out waiting for detached helper to connect to lifecycle socket")
+				t.Fatal("timed out waiting for detached helper to connect and be accepted on lifecycle socket")
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -147,6 +164,79 @@ func TestCodexRound36MCPLifecycleSocketDetachedProcessGroup(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Dir(sockPath)); !os.IsNotExist(err) {
 			t.Fatalf("private lifecycle socket dir %q was not removed: %v", filepath.Dir(sockPath), err)
+		}
+	})
+
+	// Round-37 Item 2: A peer accepted concurrently with Shutdown() MUST still
+	// be registered, receive CloseWrite() EOF, and be awaited until it closes
+	// its side of the socket before Shutdown() returns.
+	t.Run("late_accept_concurrent_with_shutdown_is_still_signaled_and_awaited", func(t *testing.T) {
+		coord, err := startMCPLifecycleCoordinator()
+		if err != nil {
+			t.Fatalf("startMCPLifecycleCoordinator: %v", err)
+		}
+		acceptedGate := make(chan struct{})
+		releaseAccept := make(chan struct{})
+		coord.setOnAccepted(func() {
+			close(acceptedGate)
+			<-releaseAccept
+		})
+
+		peerConn, err := net.DialTimeout("unix", coord.SocketPath(), 2*time.Second)
+		if err != nil {
+			coord.Shutdown(time.Second)
+			t.Fatalf("dial lifecycle socket: %v", err)
+		}
+		defer peerConn.Close()
+
+		// Pause acceptLoop right after AcceptUnix() and BEFORE c.peers registration!
+		select {
+		case <-acceptedGate:
+		case <-time.After(2 * time.Second):
+			close(releaseAccept)
+			coord.Shutdown(time.Second)
+			t.Fatal("timed out waiting for AcceptUnix hook")
+		}
+
+		// Start Shutdown() concurrently while the late peer is not yet in c.peers.
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			coord.Shutdown(2 * time.Second)
+		}()
+
+		// Give Shutdown() a moment to close c.ln and block on <-c.doneCh.
+		time.Sleep(40 * time.Millisecond)
+
+		// Now release acceptLoop so it registers the late peer and exits.
+		close(releaseAccept)
+
+		// The late peer MUST receive EOF (from CloseWrite) from Shutdown()!
+		peerEOF := make(chan struct{})
+		go func() {
+			defer close(peerEOF)
+			var buf [1]byte
+			_, _ = peerConn.Read(buf[:])
+		}()
+		select {
+		case <-peerEOF:
+		case <-time.After(2 * time.Second):
+			t.Fatal("late-accepted peer did not receive CloseWrite EOF from Shutdown()")
+		}
+
+		// Shutdown() MUST still be waiting until the late peer closes its side!
+		select {
+		case <-shutdownDone:
+			t.Fatal("Shutdown() returned BEFORE late-accepted peer closed its socket")
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Closing the late peer's socket MUST let Shutdown() finish promptly!
+		_ = peerConn.Close()
+		select {
+		case <-shutdownDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Shutdown() did not return after late-accepted peer closed its socket")
 		}
 	})
 }

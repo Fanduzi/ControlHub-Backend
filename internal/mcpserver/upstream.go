@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -49,9 +50,11 @@ var generationPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 // Upstream holds the validated ControlHub origin, personal credential, and
 // hardened HTTP client used by MCP tool handlers.
 type Upstream struct {
-	origin string
-	token  string
-	http   *http.Client
+	origin      string
+	token       string
+	http        *http.Client
+	shutdownCtx context.Context
+	inFlightWG  sync.WaitGroup
 }
 
 // client pairs an immutable Upstream with server-profile behavior so
@@ -219,6 +222,7 @@ func (u *Upstream) CloseIdleConnections() {
 // StdioOptions configures upstream connection parameters for RunStdioWithOptions.
 type StdioOptions struct {
 	Context               context.Context
+	Transport             mcp.Transport // Optional transport override; defaults to &mcp.StdioTransport{}.
 	URL                   string
 	PersonalToken         string
 	AllowInsecureLoopback bool
@@ -248,8 +252,19 @@ func RunStdioWithOptions(opts StdioOptions, build func(*Upstream) *mcp.Server) e
 	}
 	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt)
 	defer stop()
+	up.shutdownCtx = ctx
 	defer up.CloseIdleConnections()
-	if err := build(up).Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+
+	transport := opts.Transport
+	if transport == nil {
+		transport = &mcp.StdioTransport{}
+	}
+	runErr := build(up).Run(ctx, transport)
+	// Ensure any active upstream HTTP tool calls aborted by ctx cancellation
+	// finish unwinding before RunStdioWithOptions returns (and before callers
+	// such as controlhub-mcp close their --lifecycle-sock).
+	up.inFlightWG.Wait()
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return errors.New("MCP stdio session ended with an error")
 	}
 	return nil
@@ -378,6 +393,9 @@ func controlledHTTPError(status int, reader io.Reader, requiredScope model.Machi
 }
 
 func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
+	c.inFlightWG.Add(1)
+	defer c.inFlightWG.Done()
+
 	var r io.Reader
 	if opts.body != nil {
 		data, err := json.Marshal(opts.body)
@@ -389,7 +407,18 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		}
 		r = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, opts.method, c.origin+opts.path, r)
+	reqCtx := ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	if c.shutdownCtx != nil {
+		var cancelReq context.CancelFunc
+		reqCtx, cancelReq = context.WithCancel(reqCtx)
+		defer cancelReq()
+		stopShutdown := context.AfterFunc(c.shutdownCtx, cancelReq)
+		defer stopShutdown()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, opts.method, c.origin+opts.path, r)
 	if err != nil {
 		return errors.New("invalid ControlHub request")
 	}

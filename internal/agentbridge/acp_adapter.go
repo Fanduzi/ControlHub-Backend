@@ -2573,41 +2573,65 @@ func isConcreteACPRawInput(canon string) bool {
 	}
 }
 
+func isACPLocationPathSep(c byte) bool {
+	return c == '/' || c == '\\'
+}
+
+func splitACPLocationPathSeps(s string) []string {
+	var segs []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if isACPLocationPathSep(s[i]) {
+			segs = append(segs, s[start:i])
+			start = i + 1
+		}
+	}
+	segs = append(segs, s[start:])
+	return segs
+}
+
 func isAbsoluteACPLocationPath(p string) bool {
 	if p == "" || strings.TrimSpace(p) == "" || strings.IndexByte(p, 0) >= 0 {
 		return false
 	}
-	// POSIX absolute path.
-	if p[0] == '/' {
-		return true
-	}
-	// Windows drive-letter absolute path (C:\... or C:/...).
-	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
-		return true
-	}
-	// Windows UNC path (\\server\share, \\server/share, \\server\share/dir\file, ...).
-	if len(p) >= 5 && p[0] == '\\' && p[1] == '\\' {
+	// Any two-separator prefix (\\, //, \/, /\) is validated strictly as a UNC
+	// path so //server/share and /\server\share never bypass UNC rules via the
+	// single-slash POSIX branch.
+	if len(p) >= 2 && isACPLocationPathSep(p[0]) && isACPLocationPathSep(p[1]) {
 		for _, r := range p {
 			if unicode.IsControl(r) {
 				return false
 			}
 		}
 		rest := p[2:]
-		sep := strings.IndexAny(rest, `\/`)
-		if sep <= 0 {
+		if rest == "" {
 			return false
 		}
-		host := rest[:sep]
-		if host == "." || host == ".." {
+		rawSegs := splitACPLocationPathSeps(rest)
+		if len(rawSegs) < 2 {
 			return false
 		}
-		afterHost := rest[sep+1:]
-		shareEnd := strings.IndexAny(afterHost, `\/`)
-		share := afterHost
-		if shareEnd >= 0 {
-			share = afterHost[:shareEnd]
+		// Allow at most a single trailing separator (e.g. \\server\share\).
+		if rawSegs[len(rawSegs)-1] == "" {
+			rawSegs = rawSegs[:len(rawSegs)-1]
 		}
-		return share != "" && share != "." && share != ".."
+		if len(rawSegs) < 2 {
+			return false
+		}
+		for _, seg := range rawSegs {
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+		}
+		return true
+	}
+	// Single-leading-slash POSIX absolute path.
+	if p[0] == '/' {
+		return true
+	}
+	// Windows drive-letter absolute path (C:\... or C:/...).
+	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && isACPLocationPathSep(p[2]) {
+		return true
 	}
 	return false
 }

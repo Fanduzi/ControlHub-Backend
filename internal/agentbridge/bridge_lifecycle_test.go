@@ -3305,6 +3305,186 @@ func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
 			t.Fatal("authCtx was not closed after slow SSE stream finished draining")
 		}
 	})
+
+	// Round-37 Item 1: Even when a live SSE stream flushes multiple buffered
+	// events across a slow writer whose aggregate duration exceeds
+	// sseWriteDeadline (while each individual write stays within
+	// sseWriteDeadline), authCtx MUST NOT be canceled until sseActive == 0 and
+	// the client MUST receive every event through session.closed.
+	t.Run("multi_event_slow_sse_exceeding_write_deadline_drains_before_auth_close", func(t *testing.T) {
+		rt := &fakeRuntime{
+			id:          "fake",
+			displayName: "Fake",
+			available:   true,
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+				return &fakeSessionHandle{
+					sessionID: req.SessionID,
+					cb:        cb,
+					onStartTurn: func(_ context.Context, treq TurnStartRequest, tcb SessionCallbacks) (string, error) {
+						tcb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: treq.TurnID, Payload: json.RawMessage(`{"turnId":"` + treq.TurnID + `"}`)})
+						for i := 1; i <= 3; i++ {
+							tcb.Emit(BridgeEvent{
+								Type:    EventMessageDelta,
+								TurnID:  treq.TurnID,
+								Payload: json.RawMessage(fmt.Sprintf(`{"delta":"chunk-%d"}`, i)),
+							})
+						}
+						return treq.TurnID, nil
+					},
+				}, nil
+			},
+		}
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{origin},
+			Runtimes:       []Runtime{rt},
+			PairingCode:    "CHB-SHUTDOWN-MULTI-SLOW",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Use a short per-write deadline in the test so multiple 90ms writes
+		// exceed sseWriteDeadline in aggregate while staying fast for CI.
+		srv.sseWriteDeadline = 150 * time.Millisecond
+
+		token, _, authSessionID, err := srv.auth.Pair("CHB-SHUTDOWN-MULTI-SLOW")
+		if err != nil {
+			t.Fatalf("Pair: %v", err)
+		}
+		authCtx := srv.auth.sessionContext(authSessionID)
+		sessInfo, err := srv.sessions.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: authSessionID,
+			AuthCtx:       authCtx,
+			AdapterID:     "fake",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+
+		readyFlushed := make(chan struct{})
+		sw := &delayedMultiEventSSEResponseWriter{
+			header:       make(http.Header),
+			readyFlushed: readyFlushed,
+			delayPerEv:   90 * time.Millisecond,
+			checkAuthCtx: authCtx,
+		}
+
+		sseReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4318/v1/sessions/"+sessInfo.SessionID+"/events", nil)
+		sseReq.Host = "127.0.0.1:4318"
+		sseReq.Header.Set("Origin", origin)
+		sseReq.Header.Set("Authorization", "Bearer "+token)
+
+		sseDone := make(chan struct{})
+		go func() {
+			defer close(sseDone)
+			srv.Handler().ServeHTTP(sw, sseReq)
+		}()
+
+		select {
+		case <-readyFlushed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for session.ready flush")
+		}
+
+		// Start a turn emitting 3 buffered message.delta events right before
+		// calling Close(shortCtx) so total drain time (4 writes * 90ms = 360ms)
+		// exceeds sseWriteDeadline (150ms) while each write stays under 150ms.
+		if _, err := srv.sessions.StartTurn(context.Background(), authSessionID, sessInfo.SessionID, TurnStartRequest{
+			Prompt: "stream multi",
+		}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+
+		shortCtx, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancelShort()
+		if err := srv.Close(shortCtx); err != nil {
+			t.Fatalf("srv.Close(shortCtx): %v", err)
+		}
+
+		select {
+		case <-sseDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for multi-event slow SSE handler to drain")
+		}
+
+		if sw.sawPrematureAuthCancel() {
+			t.Fatal("authCtx was canceled while sseActive > 0 during multi-event SSE drain")
+		}
+		body := sw.String()
+		for _, want := range []string{`chunk-1`, `chunk-2`, `chunk-3`, `event: session.closed`, `"server_shutdown"`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("SSE output missing %q: %q", want, body)
+			}
+		}
+
+		// Once sseActive == 0, finalizer MUST close authCtx promptly.
+		select {
+		case <-authCtx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("authCtx was not closed after multi-event slow SSE stream finished draining")
+		}
+	})
+}
+
+type delayedMultiEventSSEResponseWriter struct {
+	mu                   sync.Mutex
+	header               http.Header
+	status               int
+	buf                  bytes.Buffer
+	readyFlushed         chan struct{}
+	readyOnce            sync.Once
+	delayPerEv           time.Duration
+	checkAuthCtx         context.Context
+	prematureAuthCancels bool
+}
+
+func (w *delayedMultiEventSSEResponseWriter) Header() http.Header { return w.header }
+
+func (w *delayedMultiEventSSEResponseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = code
+	}
+	w.mu.Unlock()
+}
+
+func (w *delayedMultiEventSSEResponseWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("event: message.delta")) || bytes.Contains(p, []byte("event: session.closed")) {
+		time.Sleep(w.delayPerEv)
+		if w.checkAuthCtx != nil && w.checkAuthCtx.Err() != nil {
+			w.mu.Lock()
+			w.prematureAuthCancels = true
+			w.mu.Unlock()
+		}
+	}
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *delayedMultiEventSSEResponseWriter) Flush() {
+	w.mu.Lock()
+	hasReady := bytes.Contains(w.buf.Bytes(), []byte("session.ready"))
+	w.mu.Unlock()
+	if hasReady {
+		w.readyOnce.Do(func() {
+			close(w.readyFlushed)
+		})
+	}
+}
+
+func (w *delayedMultiEventSSEResponseWriter) sawPrematureAuthCancel() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.prematureAuthCancels
+}
+
+func (w *delayedMultiEventSSEResponseWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
 
 type slowSSEResponseWriter struct {

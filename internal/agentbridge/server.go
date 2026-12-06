@@ -194,37 +194,53 @@ func (s *Server) effectiveSSEWriteDeadline() time.Duration {
 	return 15 * time.Second
 }
 
-// waitSSEDrained waits until all active SSE handlers exit (returning true) or
-// ctx expires (returning false). When ctx has no deadline, waiting is bounded
-// to effectiveSSEWriteDeadline() + 5s so draining SSE streams within their
-// write deadline are never cut off prematurely.
-func (s *Server) waitSSEDrained(ctx context.Context) bool {
-	s.sseMu.Lock()
-	if s.sseActive == 0 {
+// waitSSEDrainedAll blocks until all currently active SSE handlers exit
+// (sseActive == 0). Safe without an internal timeout because CloseAll has
+// already closed every session EventHub (finite remaining buffered events)
+// and every individual SSE write is bounded by sseWriteDeadline.
+func (s *Server) waitSSEDrainedAll() {
+	for {
+		s.sseMu.Lock()
+		if s.sseActive == 0 {
+			s.sseMu.Unlock()
+			return
+		}
+		ch := s.sseDrained
+		if ch == nil {
+			ch = make(chan struct{})
+			s.sseDrained = ch
+		}
 		s.sseMu.Unlock()
-		return true
+		<-ch
 	}
-	ch := s.sseDrained
-	if ch == nil {
-		ch = make(chan struct{})
-		s.sseDrained = ch
-	}
-	s.sseMu.Unlock()
+}
 
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	waitCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		waitCtx, cancel = context.WithTimeout(ctx, s.effectiveSSEWriteDeadline()+5*time.Second)
-		defer cancel()
-	}
-	select {
-	case <-ch:
+// waitSSEDrained waits until all active SSE handlers exit (returning true) or
+// ctx expires (returning false). When ctx has no deadline/cancellation channel,
+// it waits until sseActive == 0 without imposing a premature internal timeout.
+func (s *Server) waitSSEDrained(ctx context.Context) bool {
+	if ctx == nil || ctx.Done() == nil {
+		s.waitSSEDrainedAll()
 		return true
-	case <-waitCtx.Done():
-		return false
+	}
+	for {
+		s.sseMu.Lock()
+		if s.sseActive == 0 {
+			s.sseMu.Unlock()
+			return true
+		}
+		ch := s.sseDrained
+		if ch == nil {
+			ch = make(chan struct{})
+			s.sseDrained = ch
+		}
+		s.sseMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 
@@ -233,13 +249,14 @@ func (s *Server) finishShutdownAuthClose(ctx context.Context) {
 		s.auth.close()
 		return
 	}
-	// Caller ctx expired while at least one SSE handler is still mid-flush
-	// within its bounded sseWriteDeadline. Defer auth context cancellation to
-	// a single bounded finalizer so the draining SSE stream finishes flushing
-	// session.closed cleanly, then close auth immediately once sseActive == 0.
+	// Caller ctx expired while at least one SSE handler is still draining
+	// buffered events / session.closed. Defer auth context cancellation to
+	// a single finalizer that waits strictly until sseActive == 0 before
+	// calling s.auth.close(), so a live draining SSE stream never has its
+	// authCtx canceled prematurely.
 	s.authCloseOnce.Do(func() {
 		go func() {
-			_ = s.waitSSEDrained(context.Background())
+			s.waitSSEDrainedAll()
 			s.auth.close()
 		}()
 	})
@@ -332,17 +349,27 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 		_ = s.Close(shutdownCtx)
 		return serveErr
 	case <-ctx.Done():
-		shutdownTimeout := max(20*time.Second, s.effectiveSSEWriteDeadline()+5*time.Second)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
 		s.shuttingDown.Store(true)
 		s.auth.revokeNewAuth()
-		// Close active sessions FIRST (before canceling live auth contexts) so
-		// live SSE streams receive and flush session.closed cleanly during
-		// httpSrv.Shutdown, then finalize auth cleanup once SSE handlers drain.
-		s.sessions.CloseAll(shutdownCtx, "server_shutdown")
-		shutdownErr := httpSrv.Shutdown(shutdownCtx)
-		s.finishShutdownAuthClose(shutdownCtx)
+		// Close active sessions FIRST using a dedicated budget so slow
+		// subprocess teardown never consumes httpSrv.Shutdown's SSE drain
+		// window. Live SSE streams keep their authCtx until sseActive == 0.
+		sessionCloseCtx, cancelSessionClose := context.WithTimeout(context.Background(), 10*time.Second)
+		s.sessions.CloseAll(sessionCloseCtx, "server_shutdown")
+		cancelSessionClose()
+
+		httpDrainTimeout := max(20*time.Second, s.effectiveSSEWriteDeadline()+5*time.Second)
+		httpShutdownCtx, cancelHTTPShutdown := context.WithTimeout(context.Background(), httpDrainTimeout)
+		shutdownErr := httpSrv.Shutdown(httpShutdownCtx)
+		cancelHTTPShutdown()
+
+		// Finalize auth cleanup strictly after sseActive == 0 (never canceling
+		// live draining SSE authCtx if httpShutdownCtx expired while a stream
+		// was still flushing multiple buffered events).
+		finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		s.finishShutdownAuthClose(finalizeCtx)
+		cancelFinalize()
+
 		serveErr := <-errCh
 		if shutdownErr != nil && !errors.Is(shutdownErr, context.Canceled) {
 			return shutdownErr

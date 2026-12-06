@@ -33,6 +33,8 @@ type mcpLifecycleCoordinator struct {
 	stopping  bool
 	peers     map[*net.UnixConn]chan struct{}
 	closeOnce sync.Once
+
+	onAccepted func() // Optional test hook invoked after AcceptUnix before registering peer.
 }
 
 func startMCPLifecycleCoordinator() (*mcpLifecycleCoordinator, error) {
@@ -79,6 +81,22 @@ func (c *mcpLifecycleCoordinator) SocketPath() string {
 	return c.sockPath
 }
 
+func (c *mcpLifecycleCoordinator) peerCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.peers)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *mcpLifecycleCoordinator) setOnAccepted(fn func()) {
+	c.mu.Lock()
+	c.onAccepted = fn
+	c.mu.Unlock()
+}
+
 func (c *mcpLifecycleCoordinator) acceptLoop() {
 	defer close(c.doneCh)
 	for {
@@ -87,13 +105,17 @@ func (c *mcpLifecycleCoordinator) acceptLoop() {
 			return
 		}
 		c.mu.Lock()
-		if c.stopping {
-			c.mu.Unlock()
-			_ = conn.CloseWrite()
-			_ = conn.Close()
-			continue
+		hook := c.onAccepted
+		c.mu.Unlock()
+		if hook != nil {
+			hook()
 		}
+		// Always register every accepted peer into c.peers so Shutdown()
+		// (which closes c.ln and waits for <-c.doneCh BEFORE snapshotting
+		// c.peers) can never drop a late-accepted helper without signaling
+		// CloseWrite and awaiting its read EOF.
 		eofCh := make(chan struct{})
+		c.mu.Lock()
 		c.peers[conn] = eofCh
 		c.mu.Unlock()
 
@@ -114,10 +136,12 @@ func (c *mcpLifecycleCoordinator) acceptLoop() {
 	}
 }
 
-// Shutdown closes the listener, half-closes (CloseWrite) every connected
-// controlhub-mcp peer so it cancels its stdio server immediately, waits up to
-// grace for every peer to hit read EOF (confirming exit), force-closes any
-// remaining peers, and removes the private socket directory.
+// Shutdown closes the listener first (rejecting new dials), waits for
+// acceptLoop to finish registering any already-accepted peer, half-closes
+// (CloseWrite) every connected controlhub-mcp peer so it cancels active
+// upstream calls and stdio serving immediately, waits up to grace for every
+// peer to close its socket (EOF), force-closes any remaining peers, and removes
+// the private socket directory.
 func (c *mcpLifecycleCoordinator) Shutdown(grace time.Duration) {
 	if c == nil {
 		return
@@ -126,14 +150,14 @@ func (c *mcpLifecycleCoordinator) Shutdown(grace time.Duration) {
 		grace = defaultMCPLifecycleGrace
 	}
 	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.stopping = true
-		c.mu.Unlock()
-
+		// 1. Close the listener FIRST so the kernel rejects all new dials.
 		_ = c.ln.Close()
+		// 2. Wait strictly for acceptLoop to finish registering any peer
+		//    already popped from the accept queue before snapshotting peers.
 		<-c.doneCh
 
 		c.mu.Lock()
+		c.stopping = true
 		type peerRef struct {
 			conn  *net.UnixConn
 			eofCh chan struct{}

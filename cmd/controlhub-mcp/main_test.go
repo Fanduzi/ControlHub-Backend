@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -408,4 +411,169 @@ func TestControlHubMCPLifecycleSocketTeardown(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for runWithIO to return")
 	}
+}
+
+func TestControlHubMCPLifecycleSocketCancelsActiveUpstreamToolCall(t *testing.T) {
+	// Round-37 Item 3: End-to-end production-server test using the REAL
+	// mcpserver.NewFullServerWithOptions + mcpserver.RunStdioWithOptions +
+	// blocking httptest.Server + Unix --lifecycle-sock. Half-closing the
+	// lifecycle socket while a real list_targets tool call is blocked in
+	// Upstream.doRequest MUST cancel the upstream HTTP request immediately and
+	// finish serving + close the lifecycle socket well inside the 2s wait!
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain lifecycle socket test runs on unix")
+	}
+
+	upstreamEntered := make(chan struct{}, 1)
+	upstreamCanceled := make(chan struct{}, 1)
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case upstreamEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case upstreamCanceled <- struct{}{}:
+			default:
+			}
+		case <-time.After(10 * time.Second):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"targets":[]}`))
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	dir, err := os.MkdirTemp("/tmp", "chbmcp-e2e-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	sockPath := filepath.Join(dir, "s")
+
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer ln.Close()
+
+	acceptedCh := make(chan *net.UnixConn, 1)
+	go func() {
+		conn, aErr := ln.AcceptUnix()
+		if aErr == nil {
+			acceptedCh <- conn
+		}
+	}()
+
+	// Use real OS pipes wrapped in mcp.IOTransport so server stdin/stdout reads
+	// mirror production stdio behavior without mutating process-global os.Stdin.
+	c2sR, c2sW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe c2s: %v", err)
+	}
+	defer c2sR.Close()
+	defer c2sW.Close()
+	s2cR, s2cW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe s2c: %v", err)
+	}
+	defer s2cR.Close()
+	defer s2cW.Close()
+
+	serverTransport := &mcp.IOTransport{Reader: c2sR, Writer: s2cW}
+	clientTransport := &mcp.IOTransport{Reader: s2cR, Writer: c2sW}
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runWithIO(
+			[]string{
+				"--lifecycle-sock=" + sockPath,
+				"--allowed-tools=list_targets",
+				"--allow-insecure-loopback",
+			},
+			func(k string) string {
+				switch k {
+				case "CONTROLHUB_MCP_URL":
+					return upstreamSrv.URL
+				case "CONTROLHUB_PERSONAL_TOKEN":
+					return "chmp_r37_live_cancel_test"
+				default:
+					return ""
+				}
+			},
+			&bytes.Buffer{},
+			&bytes.Buffer{},
+			func(opts mcpserver.StdioOptions, build func(*mcpserver.Upstream) *mcp.Server) error {
+				opts.Transport = serverTransport
+				return mcpserver.RunStdioWithOptions(opts, build)
+			},
+		)
+	}()
+
+	var peer *net.UnixConn
+	select {
+	case peer = <-acceptedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for controlhub-mcp to dial --lifecycle-sock")
+	}
+	defer peer.Close()
+
+	peerEOF := make(chan struct{})
+	go func() {
+		defer close(peerEOF)
+		var buf [1]byte
+		_, _ = peer.Read(buf[:])
+	}()
+
+	// Connect a real MCP client and invoke list_targets (blocks in upstreamSrv).
+	clientCtx, cancelClient := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelClient()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "r37-test-client", Version: "1"}, nil).Connect(clientCtx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("mcp client Connect: %v", err)
+	}
+	defer cs.Close()
+
+	toolDone := make(chan error, 1)
+	go func() {
+		_, callErr := cs.CallTool(clientCtx, &mcp.CallToolParams{Name: "list_targets"})
+		toolDone <- callErr
+	}()
+
+	select {
+	case <-upstreamEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for list_targets tool call to reach upstream HTTP server")
+	}
+
+	// Half-close the lifecycle socket while list_targets is actively blocked!
+	start := time.Now()
+	if err := peer.CloseWrite(); err != nil {
+		t.Fatalf("peer.CloseWrite: %v", err)
+	}
+
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(1 * time.Second):
+		t.Fatal("upstream HTTP request context was NOT canceled within 1s after lifecycle socket CloseWrite")
+	}
+
+	select {
+	case <-peerEOF:
+	case <-time.After(1 * time.Second):
+		t.Fatal("controlhub-mcp did not close lifecycle socket within 1s after CloseWrite")
+	}
+
+	select {
+	case runErr := <-runDone:
+		if runErr != nil {
+			t.Fatalf("runWithIO returned error: %v", runErr)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("runWithIO did not return within 1s after lifecycle socket CloseWrite")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("lifecycle teardown took %v, want < 1s", elapsed)
+	}
+	<-toolDone
 }
