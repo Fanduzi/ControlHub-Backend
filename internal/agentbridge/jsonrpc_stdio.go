@@ -320,7 +320,12 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		}
 		return nil, fmt.Errorf("start subprocess: %s", cfg.Redactor.scrubString(err.Error()))
 	}
-	attachChildProcessGroup(cmd)
+	if err := attachChildProcessGroup(cmd); err != nil {
+		for _, f := range []*os.File{stdinRead, stdinWrite, stdoutRead, stdoutWrite, stderrRead, stderrWrite} {
+			_ = f.Close()
+		}
+		return nil, fmt.Errorf("attach subprocess process group: %s", cfg.Redactor.scrubString(err.Error()))
+	}
 	_ = stdinRead.Close()
 	_ = stdoutWrite.Close()
 	_ = stderrWrite.Close()
@@ -1454,6 +1459,20 @@ func (c *stdioRPCClient) writeJSONWithRelease(ctx context.Context, v any, releas
 	}
 }
 
+func writeAll(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
 func (c *stdioRPCClient) writeLoop() {
 	defer close(c.writerDone)
 	defer c.writerWG.Done()
@@ -1483,16 +1502,29 @@ func (c *stdioRPCClient) writeLoop() {
 			return
 		default:
 		}
-		// Release the incoming server-request ID strictly AFTER writeCh
-		// backpressure wait and IMMEDIATELY BEFORE writing a single reply byte
-		// to c.stdin so backpressured duplicates are rejected while immediate
-		// peer sequential reuse never races handler goroutine cleanup.
-		if frame.releaseReqID != "" {
-			c.mu.Lock()
-			delete(c.inFlightReqIDs, frame.releaseReqID)
-			c.mu.Unlock()
+		var err error
+		if frame.releaseReqID != "" && len(frame.data) > 1 && frame.data[len(frame.data)-1] == '\n' {
+			// Write the complete NDJSON reply body WITHOUT the terminating '\n'
+			// while frame.releaseReqID stays reserved in c.inFlightReqIDs so a
+			// blocked stdin pipe still rejects duplicates. Release the ID right
+			// before writing the final '\n' byte so legitimate peer reuse upon
+			// reading the complete reply line never triggers a false duplicate.
+			err = writeAll(c.stdin, frame.data[:len(frame.data)-1])
+			if err == nil {
+				c.mu.Lock()
+				delete(c.inFlightReqIDs, frame.releaseReqID)
+				c.mu.Unlock()
+				err = writeAll(c.stdin, frame.data[len(frame.data)-1:])
+			}
+		} else {
+			if frame.releaseReqID != "" {
+				c.mu.Lock()
+				delete(c.inFlightReqIDs, frame.releaseReqID)
+				c.mu.Unlock()
+			}
+			err = writeAll(c.stdin, frame.data)
 		}
-		if _, err := c.stdin.Write(frame.data); err != nil {
+		if err != nil {
 			wErr := fmt.Errorf("%w: write json-rpc message: %w", errTransportClosed, err)
 			c.mu.Lock()
 			if c.writeErr == nil {
@@ -1609,8 +1641,8 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 	if err != nil {
 		if errors.Is(err, errInvalidJSONRPCVersion) && msg != nil {
 			if msg.Method != "" {
-				if hasRPCID(msg.ID) {
-					if idKey, idErr := canonicalRPCID(msg.ID); idErr == nil {
+				if hasExplicitRPCID(msg.ID) {
+					if idKey, idErr := canonicalRequestRPCID(msg.ID); idErr == nil {
 						if !c.replyErrorNonBlockingForRequest(msg.ID, idKey, -32600, "Invalid Request: unsupported jsonrpc version") {
 							return true
 						}
@@ -1655,17 +1687,18 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 		return false
 	}
 
-	hasID := hasRPCID(msg.ID)
+	hasReqID := hasExplicitRPCID(msg.ID)
+	hasRespID := hasRPCID(msg.ID)
 	hasMethod := msg.Method != ""
 
 	switch {
-	case hasMethod && hasID:
+	case hasMethod && hasReqID:
 		// Server/Agent Request: dispatch in a bounded goroutine so waiting on
 		// interactive approvals never blocks incoming notifications or cancels.
 		rawID := append(json.RawMessage(nil), bytes.TrimSpace(msg.ID)...)
 		rawParams := append(json.RawMessage(nil), msg.Params...)
 		method := msg.Method
-		idKey, idErr := canonicalRPCID(rawID)
+		idKey, idErr := canonicalRequestRPCID(rawID)
 		if idErr != nil {
 			malErr := fmt.Errorf("%w: %v", errMalformedRPCResponse, idErr)
 			c.failTransport(malErr)
@@ -1779,7 +1812,7 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			}
 		}()
 
-	case hasMethod && !hasID:
+	case hasMethod && !hasReqID:
 		// Notification: dispatch synchronously in arrival order so SSE events
 		// (message.delta -> tool.completed -> turn.completed) stay strictly ordered.
 		seq := c.recvSeq.Add(1)
@@ -1789,7 +1822,7 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 			c.onNotification(msg.Method, msg.Params)
 		}
 
-	case !hasMethod && hasID:
+	case !hasMethod && hasRespID:
 		// Response to an outbound Call.
 		key, keyErr := canonicalRPCID(msg.ID)
 		if keyErr != nil {
@@ -1923,8 +1956,14 @@ func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	}
 
 	if hasIDField {
-		if _, err := canonicalRPCID(msg.ID); err != nil {
-			return nil, err
+		if msg.Method != "" {
+			if _, err := canonicalRequestRPCID(msg.ID); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := canonicalRPCID(msg.ID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if msg.Method != "" && (hasResultField || hasErrorField) {
@@ -2394,9 +2433,28 @@ func decodeStrictJSONString(raw json.RawMessage) (string, error) {
 	return s, nil
 }
 
+func hasExplicitRPCID(raw json.RawMessage) bool {
+	return len(bytes.TrimSpace(raw)) > 0
+}
+
+func isNullRPCID(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
 func hasRPCID(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// canonicalRequestRPCID canonicalizes an incoming JSON-RPC request "id".
+// ACP v1 defines RequestId = string | integer | null, so explicit "id": null
+// maps to canonical key "null" (disjoint from "s:..." and "n:..." keys)
+// while omitted "id" remains a notification.
+func canonicalRequestRPCID(raw json.RawMessage) (string, error) {
+	if isNullRPCID(raw) {
+		return "null", nil
+	}
+	return canonicalRPCID(raw)
 }
 
 func canonicalRPCID(raw json.RawMessage) (string, error) {

@@ -23,8 +23,12 @@ func configureChildProcessGroup(cmd *exec.Cmd) {
 
 // attachChildProcessGroup and releaseChildProcessGroup are no-ops on Unix where
 // Setpgid establishes process-group isolation prior to exec.
-func attachChildProcessGroup(_ *exec.Cmd)  {}
-func releaseChildProcessGroup(_ *exec.Cmd) {}
+func attachChildProcessGroup(_ *exec.Cmd) error { return nil }
+func releaseChildProcessGroup(_ *exec.Cmd)      {}
+
+func removeConfinedRegularFile(curRoot *os.Root, name string) error {
+	return curRoot.Remove(name)
+}
 
 // isProcessGroupAlive reports whether any live process remains in -pid.
 // Because the parent has not yet called cmd.Wait(), POSIX prohibits PID/PGID

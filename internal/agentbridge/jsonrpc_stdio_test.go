@@ -79,9 +79,19 @@ func TestParseRPCMessageVersionsAndIDValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects id:null requests and non-string/non-number IDs", func(t *testing.T) {
+	t.Run("accepts explicit id:null requests and rejects id:null responses and non-string/non-number IDs", func(t *testing.T) {
+		nullReq, err := parseRPCMessage([]byte(`{"jsonrpc":"2.0","id":null,"method":"session/request_permission","params":{}}`), false)
+		if err != nil {
+			t.Fatalf("parseRPCMessage(id:null request) failed: %v", err)
+		}
+		if !hasExplicitRPCID(nullReq.ID) || !isNullRPCID(nullReq.ID) {
+			t.Fatalf("expected explicit null request ID, got %q", string(nullReq.ID))
+		}
+		if key, kErr := canonicalRequestRPCID(nullReq.ID); kErr != nil || key != "null" {
+			t.Fatalf("canonicalRequestRPCID(null) = (%q, %v), want (\"null\", nil)", key, kErr)
+		}
+
 		badFrames := []string{
-			`{"jsonrpc":"2.0","id":null,"method":"session/request_permission","params":{}}`,
 			`{"jsonrpc":"2.0","id":null,"result":{}}`,
 			`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
 			`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
@@ -1671,5 +1681,250 @@ func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
 				t.Fatal("timed out waiting for onExit")
 			}
 		})
+	})
+}
+
+func TestStdioRPCRound33BlockedOwnReplyWriteKeepsIDReserved(t *testing.T) {
+	// Round-33 Item 3: Even AFTER writeLoop pops a reply frame from writeCh,
+	// if c.stdin.Write blocks on the reply's OWN JSON body (before '\n'),
+	// the request ID MUST stay reserved in c.inFlightReqIDs so a duplicate
+	// request with the same ID fails the transport closed with
+	// errDuplicateRPCRequestID without invoking onRequest a second time!
+	clientCtx, clientCancel := context.WithCancel(context.Background())
+	defer clientCancel()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	ownReplyBlocked := make(chan struct{})
+	releaseOwnReply := make(chan struct{})
+	gw := &gatedPipeWriter{
+		blockMatch:   "own_reply_body_sentinel",
+		blockEntered: ownReplyBlocked,
+		releaseBlock: releaseOwnReply,
+		out:          pw,
+	}
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+
+	var calls atomic.Int32
+	exitCh := make(chan error, 1)
+	c := &stdioRPCClient{
+		stdin:          gw,
+		writeCh:        make(chan rpcWriteFrame, 8),
+		closingCh:      make(chan struct{}),
+		writerDone:     make(chan struct{}),
+		done:           make(chan struct{}),
+		clientCtx:      clientCtx,
+		clientCancel:   clientCancel,
+		redactor:       newSecretRedactor(),
+		pending:        make(map[string]chan rpcCallResult),
+		inFlightReqIDs: make(map[string]struct{}),
+		reqSem:         make(chan struct{}, 4),
+		onRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+			calls.Add(1)
+			return map[string]any{"marker": "own_reply_body_sentinel"}, nil
+		},
+		onExit: func(err error) {
+			select {
+			case exitCh <- err:
+			default:
+			}
+		},
+	}
+	c.initSendSlots()
+	c.writerWG.Add(1)
+	go c.writeLoop()
+
+	line := []byte(`{"jsonrpc":"2.0","id":"own-1","method":"session/request_permission","params":{}}`)
+	if fatal := c.handleLine(line); fatal {
+		close(releaseOwnReply)
+		t.Fatal("first request unexpectedly marked fatal")
+	}
+	// Wait until writeLoop has popped the reply frame from writeCh AND entered
+	// c.stdin.Write on the reply's OWN JSON body (before '\n').
+	select {
+	case <-ownReplyBlocked:
+	case <-time.After(2 * time.Second):
+		close(releaseOwnReply)
+		t.Fatal("timed out waiting for writeLoop to block inside reply's own stdin.Write")
+	}
+	// Confirm writeCh is empty (reply frame was already popped by writeLoop).
+	if len(c.writeCh) != 0 {
+		close(releaseOwnReply)
+		t.Fatalf("expected writeCh empty while blocked in own stdin.Write, got len=%d", len(c.writeCh))
+	}
+
+	// Duplicate request arriving while reply 1's OWN body write is blocked MUST
+	// be rejected as errDuplicateRPCRequestID!
+	fatal := c.handleLine(line)
+	close(releaseOwnReply)
+	if !fatal {
+		t.Fatal("duplicate request during blocked own-reply stdin.Write was NOT rejected")
+	}
+	select {
+	case exitErr := <-exitCh:
+		if !errors.Is(exitErr, errDuplicateRPCRequestID) {
+			t.Fatalf("onExit err = %v, want %v", exitErr, errDuplicateRPCRequestID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for onExit")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("onRequest invoked %d times during blocked own-reply write, want 1", got)
+	}
+}
+
+func TestStdioRPCRound33NullRequestID(t *testing.T) {
+	// Round-33 Item 5: Explicit "id": null on incoming requests (valid in ACP v1)
+	// MUST be dispatched as a request echoing "id": null without terminating an
+	// active pending outbound Call, while concurrent duplicate "id": null
+	// requests still fail closed with errDuplicateRPCRequestID.
+	t.Run("explicit_null_request_handled_without_breaking_pending_call", func(t *testing.T) {
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		defer pw.Close()
+
+		var reqCount atomic.Int32
+		c := &stdioRPCClient{
+			stdin:          pw,
+			writeCh:        make(chan rpcWriteFrame, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			inFlightReqIDs: make(map[string]struct{}),
+			reqSem:         make(chan struct{}, 4),
+			onRequest: func(_ context.Context, method string, _ json.RawMessage) (any, *rpcError) {
+				n := reqCount.Add(1)
+				return map[string]any{"method": method, "seq": n}, nil
+			},
+		}
+		c.initSendSlots()
+		c.writerWG.Add(1)
+		go c.writeLoop()
+		defer func() { _ = c.Close(context.Background()) }()
+
+		br := bufio.NewReader(pr)
+
+		// Register an active pending outbound call (simulating ACP session/prompt).
+		callKey, resCh, err := c.startCall(context.Background(), "session/prompt", map[string]any{"prompt": "hi"})
+		if err != nil {
+			t.Fatalf("startCall: %v", err)
+		}
+		promptWire, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read prompt wire: %v", err)
+		}
+		var promptFrame struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal([]byte(promptWire), &promptFrame)
+
+		// Send two sequential requests with explicit "id": null while prompt is pending.
+		for seq := 1; seq <= 2; seq++ {
+			if fatal := c.handleLine([]byte(`{"jsonrpc":"2.0","id":null,"method":"acp/ping","params":{}}`)); fatal {
+				t.Fatalf("explicit id:null request #%d unexpectedly killed transport (TransportErr=%v)", seq, c.TransportErr())
+			}
+			replyWire, rErr := br.ReadString('\n')
+			if rErr != nil {
+				t.Fatalf("read id:null reply #%d: %v", seq, rErr)
+			}
+			var resp struct {
+				ID     json.RawMessage `json:"id"`
+				Result struct {
+					Method string `json:"method"`
+					Seq    int    `json:"seq"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(replyWire), &resp); err != nil {
+				t.Fatalf("unmarshal id:null reply #%d (%q): %v", seq, replyWire, err)
+			}
+			if string(bytes.TrimSpace(resp.ID)) != "null" {
+				t.Fatalf("reply #%d id = %q, want literal null (wire=%q)", seq, string(resp.ID), replyWire)
+			}
+			if resp.Result.Method != "acp/ping" || resp.Result.Seq != seq {
+				t.Fatalf("reply #%d result = %+v, want acp/ping seq=%d", seq, resp.Result, seq)
+			}
+		}
+
+		// Verify the pending outbound call is STILL alive and completes cleanly!
+		promptReply, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      promptFrame.ID,
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		if fatal := c.handleLine(promptReply); fatal {
+			t.Fatalf("prompt completion unexpectedly fatal for key %s", callKey)
+		}
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				t.Fatalf("pending prompt failed after id:null requests: %v", res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for pending prompt result")
+		}
+	})
+
+	t.Run("duplicate_concurrent_null_request_ids_fail_closed", func(t *testing.T) {
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		reqEntered := make(chan struct{})
+		exitCh := make(chan error, 1)
+		var calls atomic.Int32
+		c := &stdioRPCClient{
+			writeCh:        make(chan rpcWriteFrame, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			inFlightReqIDs: make(map[string]struct{}),
+			reqSem:         make(chan struct{}, 4),
+			onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+				if calls.Add(1) == 1 {
+					close(reqEntered)
+				}
+				<-ctx.Done()
+				return nil, &rpcError{Code: -32000, Message: "canceled"}
+			},
+			onExit: func(err error) {
+				select {
+				case exitCh <- err:
+				default:
+				}
+			},
+		}
+		c.initSendSlots()
+		close(c.writerDone)
+
+		line := []byte(`{"jsonrpc":"2.0","id":null,"method":"session/request_permission","params":{}}`)
+		if fatal := c.handleLine(line); fatal {
+			t.Fatal("first id:null request unexpectedly fatal")
+		}
+		<-reqEntered
+
+		if fatal := c.handleLine(line); !fatal {
+			t.Fatal("duplicate concurrent id:null request was NOT rejected")
+		}
+		select {
+		case exitErr := <-exitCh:
+			if !errors.Is(exitErr, errDuplicateRPCRequestID) {
+				t.Fatalf("onExit err = %v, want %v", exitErr, errDuplicateRPCRequestID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for onExit")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("onRequest invoked %d times for duplicate id:null, want 1", got)
+		}
 	})
 }

@@ -605,10 +605,11 @@ func clearConfinedWorkspaceRoot(wsRoot *os.Root) error {
 				dirsToRemove = append(dirsToRemove, childRel)
 				continue
 			}
-			if runtime.GOOS == "windows" && info.Mode().IsRegular() {
-				_ = curRoot.Chmod(name, 0o600)
+			if info.Mode().IsRegular() {
+				recordErr(removeConfinedRegularFile(curRoot, name))
+			} else {
+				recordErr(curRoot.Remove(name))
 			}
-			recordErr(curRoot.Remove(name))
 		}
 
 		if closeCur {

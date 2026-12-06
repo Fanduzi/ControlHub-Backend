@@ -15,8 +15,12 @@ const leaderExitWatcherAvailable = false
 // configureChildProcessGroup is a no-op where process groups are unavailable.
 func configureChildProcessGroup(_ *exec.Cmd) {}
 
-func attachChildProcessGroup(_ *exec.Cmd)  {}
-func releaseChildProcessGroup(_ *exec.Cmd) {}
+func attachChildProcessGroup(_ *exec.Cmd) error { return nil }
+func releaseChildProcessGroup(_ *exec.Cmd)      {}
+
+func removeConfinedRegularFile(curRoot *os.Root, name string) error {
+	return curRoot.Remove(name)
+}
 
 // startLeaderExitWatcher reports unsupported on non-Unix platforms.
 func startLeaderExitWatcher(_ int) (exitedCh <-chan bool, stop func(), supported bool) {

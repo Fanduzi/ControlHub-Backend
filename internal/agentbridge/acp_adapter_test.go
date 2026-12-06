@@ -8573,3 +8573,148 @@ func TestACPRound31Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestACPRound33NullRequestIDPreservesActivePrompt(t *testing.T) {
+	// Round-33 Item 5: An incoming ACP v1 request with explicit "id": null
+	// (both unsupported methods -> -32601 AND session/request_permission) MUST
+	// echo "id": null in its reply without tearing down an active session/prompt!
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	defer sessionCancel()
+	rpcCtx, rpcCancel := context.WithCancel(context.Background())
+	defer rpcCancel()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	completedCh := make(chan struct{}, 1)
+	var approvalCalls atomic.Int32
+
+	h := &acpSessionHandle{
+		redactor:        newSecretRedactor(),
+		sessionID:       "sess_r33_acp_null_id",
+		acpSessionID:    "acp_r33_null_id",
+		sessionCtx:      sessionCtx,
+		sessionCancel:   sessionCancel,
+		approvalCancels: make(map[uint64]context.CancelFunc),
+		toolNames:       make(map[[32]byte]string),
+		toolCalls:       make(map[string]acpTrackedToolCall),
+		outboundSem:     make(chan struct{}, 1),
+		callbacks: CallbackFuncs{
+			EmitFunc: func(ev BridgeEvent) {
+				if ev.Type == EventTurnCompleted {
+					select {
+					case completedCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+			RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+				approvalCalls.Add(1)
+				return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+			},
+		},
+	}
+
+	rpc := &stdioRPCClient{
+		stdin:             pw,
+		writeCh:           make(chan rpcWriteFrame, 8),
+		closingCh:         make(chan struct{}),
+		writerDone:        make(chan struct{}),
+		done:              make(chan struct{}),
+		clientCtx:         rpcCtx,
+		clientCancel:      rpcCancel,
+		redactor:          newSecretRedactor(),
+		pending:           make(map[string]chan rpcCallResult),
+		inFlightReqIDs:    make(map[string]struct{}),
+		reqSem:            make(chan struct{}, 4),
+		onNotificationSeq: h.handleNotificationWithSeq,
+		onRequestPrepare:  h.prepareServerRequest,
+		onRequest:         h.handleServerRequest,
+		onExit:            h.handleProcessExit,
+	}
+	rpc.initSendSlots()
+	rpc.writerWG.Add(1)
+	go rpc.writeLoop()
+	h.rpc = rpc
+	defer func() { _ = h.Close(context.Background()) }()
+
+	br := bufio.NewReader(pr)
+
+	// 1. Start active ACP turn (leaves session/prompt pending in rpc.pending).
+	if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_r33_null", Prompt: "run"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	promptLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read session/prompt: %v", err)
+	}
+	var promptFrame struct {
+		ID json.RawMessage `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(promptLine), &promptFrame)
+
+	// 2. Incoming unknown ACP method with explicit "id": null -> replies -32601
+	//    with "id": null and keeps the active session/prompt alive!
+	if fatal := rpc.handleLine([]byte(`{"jsonrpc":"2.0","id":null,"method":"acp/unknown_ext","params":{}}`)); fatal {
+		t.Fatalf("unknown id:null ACP request killed transport (TransportErr=%v)", rpc.TransportErr())
+	}
+	errReplyLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read -32601 id:null reply: %v", err)
+	}
+	var errResp struct {
+		ID    json.RawMessage `json:"id"`
+		Error *rpcError       `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(errReplyLine), &errResp); err != nil {
+		t.Fatalf("unmarshal -32601 reply (%q): %v", errReplyLine, err)
+	}
+	if string(bytes.TrimSpace(errResp.ID)) != "null" || errResp.Error == nil || errResp.Error.Code != -32601 {
+		t.Fatalf("unexpected -32601 reply for id:null: %s", errReplyLine)
+	}
+
+	// 3. Incoming session/request_permission with explicit "id": null -> prompts
+	//    RequestApproval and echoes "id": null with outcome="selected"!
+	permLine := []byte(`{"jsonrpc":"2.0","id":null,"method":"session/request_permission","params":{"sessionId":"acp_r33_null_id","toolCall":{"toolCallId":"tc_null_1","title":"Run ls","kind":"execute","rawInput":{"cmd":"ls"}},"options":[{"optionId":"raw_allow","name":"Allow once","kind":"allow_once"}]}}`)
+	if fatal := rpc.handleLine(permLine); fatal {
+		t.Fatalf("id:null session/request_permission killed transport (TransportErr=%v)", rpc.TransportErr())
+	}
+	permReplyLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read permission id:null reply: %v", err)
+	}
+	var permResp struct {
+		ID     json.RawMessage `json:"id"`
+		Result struct {
+			Outcome struct {
+				Outcome  string `json:"outcome"`
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(permReplyLine), &permResp); err != nil {
+		t.Fatalf("unmarshal permission reply (%q): %v", permReplyLine, err)
+	}
+	if string(bytes.TrimSpace(permResp.ID)) != "null" || permResp.Result.Outcome.Outcome != "selected" || permResp.Result.Outcome.OptionID != "raw_allow" {
+		t.Fatalf("unexpected permission reply for id:null: %s", permReplyLine)
+	}
+	if approvalCalls.Load() != 1 {
+		t.Fatalf("approvalCalls = %d, want 1", approvalCalls.Load())
+	}
+
+	// 4. Active session/prompt MUST still complete normally with EventTurnCompleted!
+	promptDone, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      promptFrame.ID,
+		"result":  map[string]any{"stopReason": "end_turn"},
+	})
+	if fatal := rpc.handleLine(promptDone); fatal {
+		t.Fatalf("session/prompt completion unexpectedly fatal")
+	}
+	select {
+	case <-completedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for EventTurnCompleted after id:null requests")
+	}
+}
