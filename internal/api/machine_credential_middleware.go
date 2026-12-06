@@ -52,7 +52,9 @@ func requireMachineCredential(svc machineCredentialAPI, scope model.MachineScope
 				writeMachineCredentialError(w, err)
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), machinePrincipalContextKey{}, identity)))
+			ctx := context.WithValue(r.Context(), machinePrincipalContextKey{}, identity)
+			ctx = service.WithActiveQueryMachinePrincipalName(ctx, identity.Name)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
@@ -104,7 +106,9 @@ func requireUserOrPersonalCredential(svc machineCredentialAPI, scope model.Machi
 					writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 					return
 				}
-				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), machinePrincipalContextKey{}, identity)))
+				ctx := context.WithValue(r.Context(), machinePrincipalContextKey{}, identity)
+				ctx = service.WithActiveQueryMachinePrincipalName(ctx, identity.Name)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 			user.ServeHTTP(w, r)

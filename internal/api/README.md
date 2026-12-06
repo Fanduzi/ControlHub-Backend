@@ -24,6 +24,8 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | dictionary_handler.go | Dictionary list handlers (environments, owners, roles, resource-types, relation-types, lifecycle-statuses, health-statuses) |
 | redis_key_search_handler.go | Fresh-User Redis key discovery by approved prefix |
 | personal_execution_history_handler.go | Fresh-user review of terminal executions made by personally owned query principals |
+| active_query_handler.go | Fresh operator-session-only `GET /query-executions/active` and `POST /query-executions/active/{activeId}/kill` handlers with bounded strict optional JSON decoding (`reason` ≤ 200 runes) and closed controlled error codes |
+| active_query_handler_test.go | Real-router handler tests for active query list and kill (admin vs editor visibility, personal MCP ownership, machine-bearer 403, unauthenticated 401, invalid body/ID 400, unknown/foreign 404, and end-to-end live blocked query kill) |
 | personal_table_schema_handler.go (disclosure catalog) | Fresh-admin setup browse, independent of the personal principal route |
 | personal_table_schema_handler.go | Machine-authenticated, personal-token-only table directory and detail |
 | query_schema_handler.go | Schema metadata handlers, including bounded cross-target catalog search, PostgreSQL schema list and the unsupported table-definition response |
@@ -124,6 +126,8 @@ remain `query_not_allowed`.
 | POST | /query-targets/{id}/saved-statements/{statementId}/execute | Execute a saved statement (governed template execution) |
 | GET, PUT | /query-workspace | Read or OCC-replace the authenticated User's singular worksheet aggregate |
 | GET | /query-targets/{id}/executions/{executionId}/statement | Read one fresh User's exact owned successful statement |
+| GET | /query-executions/active | List live in-flight governed queries visible to the fresh operator session (admin sees all; non-admin sees own and own personal MCP runs; never raw SQL) |
+| POST | /query-executions/active/{activeId}/kill | Request cancellation of an accessible in-flight query with optional bounded `reason`, audited as `query_execution.killed` |
 
 ## Exports
 - `Dependencies` struct — all service dependencies

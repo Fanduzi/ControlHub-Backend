@@ -411,7 +411,9 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 	//    statement budget inside the remaining request context.
 	observeLock := s.pgLockEvidence && isNonProductionSQLTarget(target) &&
 		(p.identity.Kind == model.QueryExecutionActorUser || p.identity.PersonalOwnerID != 0)
-	res, ev, execErr := s.pgOutcomeFn(ctx, PGDisclosureInput{
+	execCtx, untrack := s.trackActiveQuery(ctx, target, p.identity, p.database, p.schema)
+	defer untrack()
+	res, ev, execErr := s.pgOutcomeFn(execCtx, PGDisclosureInput{
 		Execute: PGExecuteInput{
 			observeLockWait: observeLock,
 			ConnConfig:      p.access.pgConfig,
@@ -428,6 +430,7 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 		TargetResourceID: p.targetID,
 		Policies:         s.pgPolicies,
 	})
+	untrack()
 
 	// Consistency gate — before the one finalize, and only there. Success
 	// requires a delivered result, evidence, no error, and an evidence record

@@ -59,7 +59,10 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 				rec.StatementDigest = compiled.digest
 			}
 			wire := ch.Context(attempt, ch.WithParameters(compiled.params))
+			unregister := s.execution.registerActiveQuery(ctx, target, identity, a.Database, "", cancel)
+			defer unregister()
 			values, err := readCHProjection(wire, conn, compiled.sql, compiled.fetch, compiled.columns, &rec)
+			unregister()
 			if err != nil {
 				return err
 			}

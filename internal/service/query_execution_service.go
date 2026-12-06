@@ -215,6 +215,7 @@ type QueryExecutionService struct {
 	clickHouse     *CHPreview
 	redisWorksheet *RedisWorksheet
 	mongoWorksheet *MongoWorksheet
+	activeQueries  *ActiveQueryRegistry
 }
 
 // QueryEvidencePersistenceFailures exposes the dimensionless persistence-
@@ -238,17 +239,18 @@ func NewQueryExecutionService(
 	disclosure QueryDisclosurePlanner,
 ) *QueryExecutionService {
 	return &QueryExecutionService{
-		targets:      targets,
-		executions:   executions,
-		credentials:  credentials,
-		executor:     executor,
-		guard:        guard,
-		clock:        clock,
-		access:       NewTargetAccessResolver(targets, executions, credentials),
-		inspector:    inspector,
-		disclosure:   disclosure,
-		pgOutcomeFn:  ExecutePGGovernedDisclosedOutcome,
-		pgNavPrepare: preparePGNavigation,
+		targets:       targets,
+		executions:    executions,
+		credentials:   credentials,
+		executor:      executor,
+		guard:         guard,
+		clock:         clock,
+		access:        NewTargetAccessResolver(targets, executions, credentials),
+		inspector:     inspector,
+		disclosure:    disclosure,
+		pgOutcomeFn:   ExecutePGGovernedDisclosedOutcome,
+		pgNavPrepare:  preparePGNavigation,
+		activeQueries: NewActiveQueryRegistry(),
 	}
 }
 
@@ -484,7 +486,11 @@ func (s *QueryExecutionService) executeGuardedChain(
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	unregister := s.registerActiveQuery(ctx, target, attempt.identity, mysqlDatabaseName(dsn), "", cancel)
+	defer unregister()
+
 	result, err := run(execCtx, dsn)
+	unregister()
 	if err != nil {
 		return attempt.recordTerminalOutcome(ctx, guarded, err)
 	}
@@ -998,12 +1004,16 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	unregister := s.registerActiveQuery(ctx, target, identity, refSchema, "", cancel)
+	defer unregister()
+
 	// 9. Execute the bound query.
 	result, err := s.executor.QueryRelatedRecords(execCtx, access.dsn, RelatedRecordsQueryInput{
 		Statement: query,
 		Values:    values,
 		Limit:     limit,
 	})
+	unregister()
 	if err != nil {
 		return attempt.navTerminalOutcome(ctx, err)
 	}

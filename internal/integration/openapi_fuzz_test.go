@@ -164,6 +164,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/investigations/1"},
 		{http.MethodPost, "/investigations/1/rerun"},
 		{http.MethodGet, "/query-targets/1/personal-table-schema"},
+		{http.MethodGet, "/query-executions/active"},
+		{http.MethodPost, "/query-executions/active/aq_0123456789abcdef0123456789abcdef/kill"},
 		{http.MethodGet, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-credentials/1/rotate"},

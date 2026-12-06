@@ -264,6 +264,8 @@ func NewRouter(deps Dependencies) *chi.Mux {
 				r.Get("/me/ai-query-executions", handleOwnAIExecutions(deps.QueryExecutionService))
 				r.Get("/query-targets/{id}/executions", handleListQueryExecutions(deps.QueryExecutionService))
 				r.Post("/query-targets/{id}/related-records", handleNavigateRelatedRecords(deps.QueryExecutionService))
+				r.Get("/query-executions/active", handleListActiveQueries(deps.QueryExecutionService))
+				r.Post("/query-executions/active/{activeId}/kill", handleKillActiveQuery(deps.QueryExecutionService))
 			}
 			if deps.QueryExecutionStatementService != nil {
 				r.Get("/query-targets/{id}/executions/{executionId}/statement", handleGetQueryExecutionStatement(deps.QueryExecutionStatementService))

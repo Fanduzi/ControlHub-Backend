@@ -400,7 +400,10 @@ func (s *CHPreview) Preview(ctx context.Context, user, id uint64, req CHPreviewR
 					return ErrQueryValidationFailed
 				}
 				var err error
+				unregister := s.execution.registerActiveQuery(ctx, target, model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: user}, a.Database, "", cancel)
+				defer unregister()
 				payload, count, err = chDailyCounts(attempt, conn, a, c, req, s.execution.clock.Now().UTC(), &rec)
+				unregister()
 				return err
 			}
 			if req.Limit < 1 || req.Limit > 20 || len(req.Columns) == 0 || len(req.Columns) > 8 {
@@ -425,7 +428,10 @@ func (s *CHPreview) Preview(ctx context.Context, user, id uint64, req CHPreviewR
 				projection = append(projection, "`"+name+"`")
 			}
 			query := fmt.Sprintf("SELECT %s FROM `%s`.`%s` LIMIT %d", strings.Join(projection, ","), a.Database, req.Table, req.Limit)
+			unregister := s.execution.registerActiveQuery(ctx, target, model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: user}, a.Database, "", cancel)
+			defer unregister()
 			values, readErr := readCHProjection(attempt, conn, query, req.Limit, columns, &rec)
+			unregister()
 			if readErr != nil {
 				return readErr
 			}

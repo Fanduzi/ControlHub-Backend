@@ -236,7 +236,7 @@ func (s *RedisWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	} else {
 		rec.ActorMachinePrincipalID = identity.ID
 	}
-	columns, rows, err := s.read(attempt, identity, target, req, &rec)
+	columns, rows, err := s.read(attempt, cancel, identity, target, req, &rec)
 	if attempt.Err() != nil {
 		err = attempt.Err()
 	}
@@ -284,7 +284,7 @@ func redisStatementPreview(statement string) string {
 	return "Redis GET"
 }
 
-func (s *RedisWorksheet) read(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, error) {
+func (s *RedisWorksheet) read(ctx context.Context, cancel context.CancelFunc, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, error) {
 	user, err := personalApprovalUser(identity)
 	if err != nil {
 		return nil, nil, err
@@ -337,6 +337,8 @@ func (s *RedisWorksheet) read(ctx context.Context, identity model.QueryExecution
 		return nil, nil, ErrQueryRateLimited
 	}
 	defer release()
+	unregister := s.execution.registerActiveQuery(ctx, target, identity, "0", "", cancel)
+	defer unregister()
 	var value any
 	switch {
 	case metadataCommand != "":
@@ -346,6 +348,7 @@ func (s *RedisWorksheet) read(ctx context.Context, identity model.QueryExecution
 	default:
 		value, err = readRedisGET(ctx, a.Address, a.User, password, tlsConfig, key, &rec.RemoteState)
 	}
+	unregister()
 	if err != nil {
 		var networkError net.Error
 		if errors.As(err, &networkError) && networkError.Timeout() {
