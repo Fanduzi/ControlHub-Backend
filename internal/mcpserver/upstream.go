@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -49,9 +50,11 @@ var generationPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 // Upstream holds the validated ControlHub origin, personal credential, and
 // hardened HTTP client used by MCP tool handlers.
 type Upstream struct {
-	origin string
-	token  string
-	http   *http.Client
+	origin      string
+	token       string
+	http        *http.Client
+	shutdownCtx context.Context
+	inFlightWG  sync.WaitGroup
 }
 
 // client pairs an immutable Upstream with server-profile behavior so
@@ -216,21 +219,52 @@ func (u *Upstream) CloseIdleConnections() {
 	}
 }
 
-// RunStdio initializes an Upstream from process environment variables and serves
-// the MCP server constructed by build over stdio until interrupted.
+// StdioOptions configures upstream connection parameters for RunStdioWithOptions.
+type StdioOptions struct {
+	Context               context.Context
+	Transport             mcp.Transport // Optional transport override; defaults to &mcp.StdioTransport{}.
+	URL                   string
+	PersonalToken         string
+	AllowInsecureLoopback bool
+}
+
+// RunStdio initializes an Upstream from default process environment variables
+// and serves the MCP server constructed by build over stdio until interrupted.
 func RunStdio(build func(*Upstream) *mcp.Server) error {
-	up, err := NewUpstream(
-		os.Getenv("CONTROLHUB_MCP_URL"),
-		os.Getenv("CONTROLHUB_PERSONAL_TOKEN"),
-		os.Getenv("CONTROLHUB_E2E_FIXTURE_MODE") == "1",
-	)
+	return RunStdioWithOptions(StdioOptions{
+		URL:           os.Getenv("CONTROLHUB_MCP_URL"),
+		PersonalToken: os.Getenv("CONTROLHUB_PERSONAL_TOKEN"),
+		AllowInsecureLoopback: os.Getenv("CONTROLHUB_E2E_FIXTURE_MODE") == "1" ||
+			os.Getenv("CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK") == "1",
+	}, build)
+}
+
+// RunStdioWithOptions initializes an Upstream from explicit StdioOptions and
+// serves the MCP server constructed by build over stdio until interrupted.
+func RunStdioWithOptions(opts StdioOptions, build func(*Upstream) *mcp.Server) error {
+	up, err := NewUpstream(opts.URL, opts.PersonalToken, opts.AllowInsecureLoopback)
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	parentCtx := opts.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt)
 	defer stop()
+	up.shutdownCtx = ctx
 	defer up.CloseIdleConnections()
-	if err := build(up).Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+
+	transport := opts.Transport
+	if transport == nil {
+		transport = &mcp.StdioTransport{}
+	}
+	runErr := build(up).Run(ctx, transport)
+	// Ensure any active upstream HTTP tool calls aborted by ctx cancellation
+	// finish unwinding before RunStdioWithOptions returns (and before callers
+	// such as controlhub-mcp close their --lifecycle-sock).
+	up.inFlightWG.Wait()
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return errors.New("MCP stdio session ended with an error")
 	}
 	return nil
@@ -359,6 +393,9 @@ func controlledHTTPError(status int, reader io.Reader, requiredScope model.Machi
 }
 
 func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
+	c.inFlightWG.Add(1)
+	defer c.inFlightWG.Done()
+
 	var r io.Reader
 	if opts.body != nil {
 		data, err := json.Marshal(opts.body)
@@ -370,7 +407,18 @@ func (c *client) doRequest(ctx context.Context, opts requestOptions) error {
 		}
 		r = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, opts.method, c.origin+opts.path, r)
+	reqCtx := ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	if c.shutdownCtx != nil {
+		var cancelReq context.CancelFunc
+		reqCtx, cancelReq = context.WithCancel(reqCtx)
+		defer cancelReq()
+		stopShutdown := context.AfterFunc(c.shutdownCtx, cancelReq)
+		defer stopShutdown()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, opts.method, c.origin+opts.path, r)
 	if err != nil {
 		return errors.New("invalid ControlHub request")
 	}

@@ -1,0 +1,847 @@
+package agentbridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+)
+
+type closeUnreadBodyKey struct{}
+
+// eofTrackingBody wraps an HTTP/1 POST request body to record whether the
+// handler drained the request body to io.EOF.
+type eofTrackingBody struct {
+	io.ReadCloser
+	drained *atomic.Bool
+}
+
+func (b *eofTrackingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.drained.Store(true)
+	}
+	return n, err
+}
+
+// unreadBodyResponseGuard intercepts ANY HTTP/1 response (across all methods,
+// including ServeMux redirects, 403/404/405 rejections, or GET/OPTIONS/DELETE
+// requests carrying an unsolicited body) when the request body was not drained
+// to EOF, setting Connection: close BEFORE WriteHeader and signaling
+// securityMiddleware to expire the read deadline.
+type unreadBodyResponseGuard struct {
+	http.ResponseWriter
+	bodyDrained *atomic.Bool
+	closeUnread *atomic.Bool
+	wroteHeader bool
+}
+
+func (g *unreadBodyResponseGuard) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *unreadBodyResponseGuard) WriteHeader(status int) {
+	if !g.wroteHeader {
+		g.wroteHeader = true
+		if !g.bodyDrained.Load() {
+			g.Header().Set("Connection", "close")
+			g.closeUnread.Store(true)
+		}
+	}
+	g.ResponseWriter.WriteHeader(status)
+}
+
+func (g *unreadBodyResponseGuard) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+// ValidateLoopbackAddr verifies that addr is an explicit host:port binding
+// restricted to loopback (127.0.0.1, ::1, or localhost). Empty hosts (":4318"),
+// wildcards ("0.0.0.0", "[::]"), and non-loopback addresses are refused fail-closed.
+func ValidateLoopbackAddr(addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return errors.New("listen address must not be empty")
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: must be host:port on loopback", addr)
+	}
+	if !validPort(portStr, true) {
+		return fmt.Errorf("invalid listen port %q", portStr)
+	}
+	if strings.HasPrefix(addr, "[") {
+		if !isIPv6LoopbackToken(host) {
+			return fmt.Errorf("refusing bracketed non-IPv6 listen host %q: only [::1] may be bracketed", addr)
+		}
+		return nil
+	}
+	if !isNonIPv6LoopbackHostToken(host) {
+		return fmt.Errorf("refusing non-loopback listen host %q: only 127.0.0.1, ::1, or localhost are allowed", host)
+	}
+	return nil
+}
+
+// ValidateBoundListenerAddr performs a post-bind defense-in-depth check on the
+// OS-assigned net.Addr (e.g. guarding against a poisoned /etc/hosts entry for localhost).
+func ValidateBoundListenerAddr(addr net.Addr) error {
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok || tcpAddr == nil || tcpAddr.IP == nil {
+		return errors.New("listener did not bind to a TCP loopback address")
+	}
+	ip, ok := netip.AddrFromSlice(tcpAddr.IP)
+	if !ok {
+		return errors.New("listener IP could not be parsed")
+	}
+	ip = ip.Unmap()
+	if !ip.IsLoopback() {
+		return fmt.Errorf("listener bound to non-loopback IP %s", ip.String())
+	}
+	return nil
+}
+
+// ValidateLoopbackHost checks an HTTP Host header against DNS-rebinding attacks,
+// permitting only 127.0.0.1, [::1], or localhost (with optional numeric port).
+func ValidateLoopbackHost(rawHost string) bool {
+	if rawHost == "" {
+		return false
+	}
+	for i := 0; i < len(rawHost); i++ {
+		c := rawHost[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	if host, portStr, err := net.SplitHostPort(rawHost); err == nil {
+		if !validPort(portStr, false) {
+			return false
+		}
+		// Brackets are valid ONLY for IPv6 loopback ([::1]); reject bracketed
+		// hostnames or IPv4 addresses such as [localhost]:4318 or [127.0.0.1]:4318.
+		if strings.HasPrefix(rawHost, "[") {
+			return isIPv6LoopbackToken(host)
+		}
+		return isNonIPv6LoopbackHostToken(host)
+	}
+	// No port present.
+	if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+		return isIPv6LoopbackToken(rawHost[1 : len(rawHost)-1])
+	}
+	if strings.Contains(rawHost, ":") || strings.ContainsAny(rawHost, "[]") {
+		// Unbracketed IPv6 or malformed host:port.
+		return false
+	}
+	return isNonIPv6LoopbackHostToken(rawHost)
+}
+
+func isIPv6LoopbackToken(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Is6() || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	return ip == netip.MustParseAddr("::1")
+}
+
+func isNonIPv6LoopbackHostToken(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Is4() {
+		return false
+	}
+	return ip == netip.MustParseAddr("127.0.0.1")
+}
+
+func isNumericLoopbackIP(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	return ip.IsLoopback()
+}
+
+func validPort(portStr string, allowZero bool) bool {
+	if portStr == "" {
+		return false
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port > 65535 {
+		return false
+	}
+	if !allowZero && port == 0 {
+		return false
+	}
+	return port >= 0
+}
+
+// ParseAllowedOrigins validates and canonicalizes an explicit allowlist of
+// exact scheme://host[:port] origins (http/https only, no paths/queries/fragments,
+// no wildcards). At least one origin must be provided.
+func ParseAllowedOrigins(rawOrigins []string) (map[string]struct{}, []string, error) {
+	if len(rawOrigins) == 0 {
+		return nil, nil, errors.New("at least one allowed origin must be configured")
+	}
+	set := make(map[string]struct{}, len(rawOrigins))
+	ordered := make([]string, 0, len(rawOrigins))
+
+	for _, raw := range rawOrigins {
+		origin := strings.TrimSpace(raw)
+		if origin == "" {
+			return nil, nil, errors.New("allowed origin must not be empty")
+		}
+		if strings.Contains(origin, "*") {
+			return nil, nil, fmt.Errorf("wildcard origin %q is forbidden", origin)
+		}
+		if strings.Contains(origin, "%") {
+			return nil, nil, fmt.Errorf("invalid origin %q: percent-encoding is forbidden", origin)
+		}
+		// Direct exact-origin grammar: scheme "://" authority, with zero path,
+		// query, userinfo, fragment, backslash, whitespace, or control bytes.
+		sepIdx := strings.Index(origin, "://")
+		if sepIdx <= 0 {
+			return nil, nil, fmt.Errorf("invalid origin %q: must be exact scheme://host[:port]", origin)
+		}
+		scheme := strings.ToLower(origin[:sepIdx])
+		if scheme != "http" && scheme != "https" {
+			return nil, nil, fmt.Errorf("invalid origin %q: scheme must be http or https", origin)
+		}
+		authority := origin[sepIdx+3:]
+		if authority == "" {
+			return nil, nil, fmt.Errorf("invalid origin %q: host is required", origin)
+		}
+		for i := 0; i < len(authority); i++ {
+			b := authority[i]
+			if b <= 0x20 || b >= 0x7f {
+				return nil, nil, fmt.Errorf("invalid origin %q: internationalized/Punycode (xn--) origins are not supported; configure an ASCII hostname or IP literal", origin)
+			}
+			switch b {
+			case '/', '?', '#', '@', '\\':
+				return nil, nil, fmt.Errorf("invalid origin %q: must be exact scheme://host[:port] without path, query, userinfo, or fragment", origin)
+			}
+		}
+
+		var rawHost, port string
+		var isIPv6 bool
+		if strings.HasPrefix(authority, "[") {
+			closeIdx := strings.IndexByte(authority, ']')
+			if closeIdx < 0 {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
+			}
+			rawHost = authority[1:closeIdx]
+			rest := authority[closeIdx+1:]
+			if rest != "" {
+				if rest[0] != ':' || len(rest) == 1 {
+					return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+				}
+				port = rest[1:]
+			}
+			isIPv6 = true
+		} else {
+			if strings.ContainsAny(authority, "[]") {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid host", origin)
+			}
+			if colonIdx := strings.LastIndexByte(authority, ':'); colonIdx >= 0 {
+				if strings.IndexByte(authority, ':') != colonIdx {
+					return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
+				}
+				rawHost = authority[:colonIdx]
+				port = authority[colonIdx+1:]
+				if port == "" {
+					return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+				}
+			} else {
+				rawHost = authority
+			}
+		}
+		if rawHost == "" {
+			return nil, nil, fmt.Errorf("invalid origin %q: host is required", origin)
+		}
+
+		portSuffix := ""
+		if port != "" {
+			if !validPort(port, false) {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid port", origin)
+			}
+			portNum, _ := strconv.Atoi(port)
+			// Match WHATWG URL origin serialization by omitting default ports
+			// (:80 for http, :443 for https) while preserving non-default ports.
+			if !((scheme == "http" && portNum == 80) || (scheme == "https" && portNum == 443)) {
+				portSuffix = ":" + strconv.Itoa(portNum)
+			}
+		}
+
+		host := strings.ToLower(rawHost)
+		if isIPv6 {
+			addr, addrErr := netip.ParseAddr(host)
+			if addrErr != nil || !addr.Is6() || addr.Zone() != "" {
+				return nil, nil, fmt.Errorf("invalid origin %q: invalid IPv6 host", origin)
+			}
+			host = "[" + formatWHATWGIPv6(addr) + "]"
+		} else if endsInIPv4Number(host) {
+			// Per WHATWG URL §3.5.5, reject abbreviated, octal, hex, or integer
+			// IPv4 forms (e.g. 127.1, 0177.0.0.1, 0x7f.1, 2130706433) so allowlist
+			// entries always match canonical browser-serialized dotted-quad IPv4.
+			// Per WHATWG §3.5.5, a single trailing dot on canonical dotted-quad IPv4
+			// (e.g. 127.0.0.1.) is stripped to canonical dotted-quad (127.0.0.1).
+			trimmedIPv4 := strings.TrimSuffix(host, ".")
+			addr, addrErr := netip.ParseAddr(trimmedIPv4)
+			if addrErr != nil || !addr.Is4() || addr.String() != trimmedIPv4 {
+				return nil, nil, fmt.Errorf("invalid origin %q: IPv4 host must be canonical dotted-quad form", origin)
+			}
+			host = addr.String()
+		} else if hasPunycodeLabel(host) {
+			return nil, nil, fmt.Errorf("invalid origin %q: internationalized/Punycode (xn--) origins are not supported; configure an ASCII hostname or IP literal", origin)
+		} else if !isValidWHATWGASCIIDomain(host) {
+			return nil, nil, fmt.Errorf("invalid origin %q: invalid ASCII domain hostname", origin)
+		}
+		canonical := scheme + "://" + host + portSuffix
+		if _, exists := set[canonical]; !exists {
+			set[canonical] = struct{}{}
+			ordered = append(ordered, canonical)
+		}
+	}
+	return set, ordered, nil
+}
+
+// endsInIPv4Number reports whether host ends in a decimal or 0x-hex numeric
+// label per WHATWG URL Standard §3.5.5 ("ends in a number").
+func endsInIPv4Number(host string) bool {
+	if host == "" {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	if parts[len(parts)-1] == "" {
+		if len(parts) == 1 {
+			return false
+		}
+		parts = parts[:len(parts)-1]
+	}
+	last := parts[len(parts)-1]
+	if last == "" {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	if len(last) >= 2 && last[0] == '0' && (last[1] == 'x' || last[1] == 'X') {
+		for i := 2; i < len(last); i++ {
+			c := last[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// isForbiddenWHATWGHostByte reports whether b is a WHATWG URL Standard §3.5
+// forbidden host/domain byte (controls/space, DEL, non-ASCII, and #/:<>?@[\]^|%).
+func isForbiddenWHATWGHostByte(b byte) bool {
+	if b <= 0x20 || b >= 0x7f {
+		return true
+	}
+	switch b {
+	case '#', '/', ':', '<', '>', '?', '@', '[', '\\', ']', '^', '|', '%':
+		return true
+	default:
+		return false
+	}
+}
+
+// hasPunycodeLabel reports whether lowercase host contains any ACE/Punycode
+// ("xn--") label. The bridge fails closed on internationalized/Punycode origins
+// so --allow-origin only admits explicit ASCII hostnames and IP literals.
+func hasPunycodeLabel(host string) bool {
+	for _, label := range strings.Split(host, ".") {
+		if strings.HasPrefix(label, "xn--") {
+			return true
+		}
+	}
+	return false
+}
+
+// isValidWHATWGASCIIDomain validates a lowercase ASCII domain per WHATWG URL
+// Standard §3.5.3 non-strict ASCII host parsing (beStrict=false): preserves
+// trailing dots, empty labels, underscores '_', backticks, braces, and
+// labels/domains beyond DNS 63/253 limits while rejecting WHATWG forbidden
+// host code points and Punycode ("xn--") labels.
+func isValidWHATWGASCIIDomain(host string) bool {
+	if host == "" {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		if isForbiddenWHATWGHostByte(host[i]) {
+			return false
+		}
+	}
+	return !hasPunycodeLabel(host)
+}
+
+// formatWHATWGIPv6 serializes an IPv6 address strictly per WHATWG URL Standard
+// §3.5.4 (8 lowercase 16-bit hex pieces with the longest >1 zero run compressed
+// to "::", never emitting dotted IPv4-mapped notation like "::ffff:192.0.2.1").
+func formatWHATWGIPv6(addr netip.Addr) string {
+	raw := addr.As16()
+	var pieces [8]uint16
+	for i := 0; i < 8; i++ {
+		pieces[i] = uint16(raw[2*i])<<8 | uint16(raw[2*i+1])
+	}
+	compressStart := -1
+	compressLen := 0
+	for i := 0; i < 8; {
+		if pieces[i] != 0 {
+			i++
+			continue
+		}
+		j := i
+		for j < 8 && pieces[j] == 0 {
+			j++
+		}
+		if runLen := j - i; runLen > 1 && runLen > compressLen {
+			compressStart = i
+			compressLen = runLen
+		}
+		i = j
+	}
+	var b strings.Builder
+	for i := 0; i < 8; {
+		if i == compressStart {
+			b.WriteString("::")
+			i += compressLen
+			continue
+		}
+		b.WriteString(strconv.FormatUint(uint64(pieces[i]), 16))
+		if i < 7 && i+1 != compressStart {
+			b.WriteByte(':')
+		}
+		i++
+	}
+	return b.String()
+}
+
+// securityMiddleware enforces DNS-rebinding Host validation, strict Origin
+// allowlisting, CORS headers, and Chromium Private Network Access (PNA) preflight.
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network")
+
+		// Arm a bounded read deadline and unread-body guard at entry for EVERY
+		// POST request AND any HTTP/1 request carrying a body (Content-Length != 0
+		// or Transfer-Encoding set, across GET/OPTIONS/DELETE/POST/etc.) so early
+		// rejections, redirects, or unhandled bodies never hang draining a stalled
+		// HTTP/1 body. Normal bodyless SSE GET streams stay unaffected.
+		hasPossibleHTTP1Body := r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0)
+		if r.Method == http.MethodPost || hasPossibleHTTP1Body {
+			var closeUnread atomic.Bool
+			var bodyDrained atomic.Bool
+			r = r.WithContext(context.WithValue(r.Context(), closeUnreadBodyKey{}, &closeUnread))
+			if r.ProtoMajor == 1 {
+				if !hasPossibleHTTP1Body {
+					bodyDrained.Store(true)
+				} else {
+					r.Body = &eofTrackingBody{
+						ReadCloser: r.Body,
+						drained:    &bodyDrained,
+					}
+				}
+				w = &unreadBodyResponseGuard{
+					ResponseWriter: w,
+					bodyDrained:    &bodyDrained,
+					closeUnread:    &closeUnread,
+				}
+			}
+			rc := http.NewResponseController(w)
+			readDeadline := s.postReadDeadline
+			if readDeadline <= 0 {
+				readDeadline = 10 * time.Second
+			}
+			if err := rc.SetReadDeadline(time.Now().Add(readDeadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				markCloseUnreadBody(w, r)
+				s.writeError(w, http.StatusInternalServerError, "internal_error", "failed to arm request body read deadline")
+				return
+			}
+			defer func() {
+				if closeUnread.Load() || (hasPossibleHTTP1Body && !bodyDrained.Load()) {
+					// Expire the read deadline immediately so net/http's post-handler
+					// finishRequest -> reqBody.Close() never blocks draining an unread
+					// HTTP/1 body on a connection marked Connection: close.
+					_ = rc.SetReadDeadline(time.Now().Add(-time.Second))
+					return
+				}
+				_ = rc.SetReadDeadline(time.Time{})
+			}()
+		}
+
+		if !ValidateLoopbackHost(r.Host) {
+			markCloseUnreadBody(w, r)
+			s.writeError(w, http.StatusForbidden, "forbidden", "non-loopback Host header rejected")
+			return
+		}
+
+		originValues := r.Header.Values("Origin")
+		if len(originValues) > 1 {
+			markCloseUnreadBody(w, r)
+			s.writeError(w, http.StatusForbidden, "forbidden", "multiple Origin headers rejected")
+			return
+		}
+		hasOrigin := len(originValues) == 1
+		origin := ""
+		if hasOrigin {
+			origin = originValues[0]
+		}
+		_, originAllowed := s.allowedOrigins[origin]
+
+		if r.Method == http.MethodOptions {
+			if !hasOrigin || origin == "" || !originAllowed {
+				s.writeError(w, http.StatusForbidden, "forbidden", "origin not allowed")
+				return
+			}
+			reqMethods := r.Header.Values("Access-Control-Request-Method")
+			if len(reqMethods) != 1 || !isAllowedPreflightMethod(strings.TrimSpace(reqMethods[0])) {
+				s.writeError(w, http.StatusForbidden, "forbidden", "preflight request method not allowed")
+				return
+			}
+			if !areAllowedPreflightHeaders(r.Header.Values("Access-Control-Request-Headers")) {
+				s.writeError(w, http.StatusForbidden, "forbidden", "preflight request header not allowed")
+				return
+			}
+			pnaValues := r.Header.Values("Access-Control-Request-Private-Network")
+			if len(pnaValues) > 1 {
+				s.writeError(w, http.StatusForbidden, "forbidden", "invalid private network preflight header")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			if len(pnaValues) == 1 {
+				if !strings.EqualFold(strings.TrimSpace(pnaValues[0]), "true") {
+					s.writeError(w, http.StatusForbidden, "forbidden", "invalid private network preflight header")
+					return
+				}
+				w.Header().Set("Access-Control-Allow-Private-Network", "true")
+			}
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		isHealthProbe := r.Method == http.MethodGet && r.URL.Path == "/v1/health"
+		if !hasOrigin {
+			if !isHealthProbe {
+				markCloseUnreadBody(w, r)
+				s.writeError(w, http.StatusForbidden, "forbidden", "Origin header is required")
+				return
+			}
+		} else {
+			if origin == "" || !originAllowed {
+				markCloseUnreadBody(w, r)
+				s.writeError(w, http.StatusForbidden, "forbidden", "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// markCloseUnreadBody instructs Go's HTTP/1 server to close the connection and
+// signals securityMiddleware's defer to expire the read deadline so net/http's
+// finishRequest -> reqBody.Close() never stalls draining an unread POST body.
+func markCloseUnreadBody(w http.ResponseWriter, r *http.Request) {
+	if r != nil && r.Method == http.MethodPost && r.ProtoMajor == 1 {
+		w.Header().Set("Connection", "close")
+		if flag, ok := r.Context().Value(closeUnreadBodyKey{}).(*atomic.Bool); ok && flag != nil {
+			flag.Store(true)
+		}
+	}
+}
+
+func isAllowedPreflightMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func areAllowedPreflightHeaders(values []string) bool {
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			name := strings.ToLower(strings.TrimSpace(part))
+			if name == "" {
+				continue
+			}
+			switch name {
+			case "authorization", "content-type":
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// secretRedactor scrubs configured sensitive values (CONTROLHUB_PERSONAL_TOKEN
+// and CONTROLHUB_MCP_URL) from outgoing HTTP messages, SSE payloads, and child
+// stderr so credentials and private upstream URLs never leak.
+type secretRedactor struct {
+	patterns []string // unique raw & JSON-escaped forms sorted longest-first
+	maxLen   int
+}
+
+func newSecretRedactor(secrets ...string) secretRedactor {
+	seen := make(map[string]struct{}, len(secrets)*2)
+	patterns := make([]string, 0, len(secrets)*2)
+	maxLen := 0
+	addPattern := func(pat string) {
+		if pat == "" {
+			return
+		}
+		if _, dup := seen[pat]; dup {
+			return
+		}
+		seen[pat] = struct{}{}
+		if len(pat) > maxLen {
+			maxLen = len(pat)
+		}
+		patterns = append(patterns, pat)
+	}
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		addPattern(secret)
+		if b, err := json.Marshal(secret); err == nil && len(b) >= 2 {
+			addPattern(string(b[1 : len(b)-1]))
+		}
+	}
+	// Sort longest-first so longest matches win and overlapping prefix checks can stop early.
+	sort.Slice(patterns, func(i, j int) bool {
+		if len(patterns[i]) != len(patterns[j]) {
+			return len(patterns[i]) > len(patterns[j])
+		}
+		return patterns[i] < patterns[j]
+	})
+	return secretRedactor{
+		patterns: patterns,
+		maxLen:   maxLen,
+	}
+}
+
+func (r secretRedactor) empty() bool {
+	return len(r.patterns) == 0
+}
+
+// containsMatch reports whether s contains any configured secret pattern
+// (including patterns literally equal to "[REDACTED]", where comparing
+// scrubString(s) != s would miss the match).
+func (r secretRedactor) containsMatch(s string) bool {
+	if len(r.patterns) == 0 || s == "" {
+		return false
+	}
+	for _, pat := range r.patterns {
+		if strings.Contains(s, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// extendOverlappingSpan transitively grows spanEnd across any pattern matching
+// at k in [startK, spanEnd) and reports whether any k in [startK, spanEnd)
+// remains a proper prefix of a registered pattern when !final.
+// Because r.patterns is sorted longest-first, the first matching pattern with
+// len(pat) <= len(sub) at any k is guaranteed to be the longest match at k.
+func (r secretRedactor) extendOverlappingSpan(buf string, startK, spanEnd int, final bool) (int, bool) {
+	pendingExt := false
+	for k := startK; k < spanEnd; k++ {
+		sub := buf[k:]
+		for _, pat := range r.patterns {
+			if len(sub) >= len(pat) {
+				if strings.HasPrefix(sub, pat) {
+					if k+len(pat) > spanEnd {
+						spanEnd = k + len(pat)
+					}
+					break
+				}
+			} else if !final && !pendingExt && strings.HasPrefix(pat, sub) {
+				pendingExt = true
+			}
+		}
+	}
+	return spanEnd, pendingExt
+}
+
+// scanStreamWithPrefix scans raw unredacted bytes left-to-right and redacts the
+// full transitive union span of overlapping secret matches as a single
+// "[REDACTED]" marker. redactedPrefix is the count of leading bytes in buf
+// already covered by an emitted "[REDACTED]" from an ongoing overlapping match
+// span (always < r.maxLen). When final is false, any undecided tail prefix or
+// incomplete UTF-8 rune is held in remainder with len(remainder) < r.maxLen
+// (for secret holdback) so memory stays strictly bounded even on infinite
+// repeating overlapping streams.
+func (r secretRedactor) scanStreamWithPrefix(buf string, redactedPrefix int, final bool) (emit string, remainder string, nextRedactedPrefix int) {
+	if len(r.patterns) == 0 || buf == "" {
+		if final || buf == "" {
+			return buf, "", 0
+		}
+		safeEnd := trimIncompleteTrailingUTF8(buf)
+		return buf[:safeEnd], strings.Clone(buf[safeEnd:]), 0
+	}
+
+	if redactedPrefix < 0 {
+		redactedPrefix = 0
+	}
+	if redactedPrefix > len(buf) {
+		redactedPrefix = len(buf)
+	}
+
+	var out strings.Builder
+	pos := 0
+
+	// Resume an in-progress overlapping redaction span whose leading
+	// redactedPrefix bytes were already covered by a previously emitted
+	// "[REDACTED]" marker.
+	if redactedPrefix > 0 {
+		spanEnd, pendingExt := r.extendOverlappingSpan(buf, 0, redactedPrefix, final)
+		if pendingExt {
+			keepFrom := len(buf) - (r.maxLen - 1)
+			if keepFrom < 0 {
+				keepFrom = 0
+			}
+			return "", strings.Clone(buf[keepFrom:]), spanEnd - keepFrom
+		}
+		pos = spanEnd
+	}
+
+	for pos < len(buf) {
+		rem := buf[pos:]
+		// 1. If future bytes may arrive and rem is a proper prefix of ANY pattern,
+		//    hold back everything from pos so a shorter match never eagerly breaks
+		//    a longer secret spanning across chunks.
+		if !final {
+			needMore := false
+			for _, pat := range r.patterns {
+				if len(rem) < len(pat) && strings.HasPrefix(pat, rem) {
+					needMore = true
+					break
+				}
+			}
+			if needMore {
+				return out.String(), strings.Clone(buf[pos:]), 0
+			}
+		}
+
+		// 2. Find the longest pattern matching at pos (patterns are sorted longest-first).
+		matchedLen := 0
+		for _, pat := range r.patterns {
+			if len(rem) >= len(pat) && strings.HasPrefix(rem, pat) {
+				matchedLen = len(pat)
+				break
+			}
+		}
+
+		if matchedLen > 0 {
+			// Transitively merge the full union span of all overlapping secrets
+			// starting inside (pos, spanEnd) so zero bytes of any overlapping
+			// secret can leak before or after "[REDACTED]".
+			spanEnd, pendingExt := r.extendOverlappingSpan(buf, pos+1, pos+matchedLen, final)
+			out.WriteString("[REDACTED]")
+			if pendingExt {
+				keepFrom := len(buf) - (r.maxLen - 1)
+				if keepFrom < pos+1 {
+					keepFrom = pos + 1
+				}
+				return out.String(), strings.Clone(buf[keepFrom:]), spanEnd - keepFrom
+			}
+			pos = spanEnd
+			continue
+		}
+
+		// 3. No committed redaction at pos: emit one UTF-8 rune, holding back any
+		//    incomplete multi-byte rune at the buffer end when !final.
+		if !final && !utf8.FullRuneInString(rem) {
+			return out.String(), strings.Clone(buf[pos:]), 0
+		}
+		_, size := utf8.DecodeRuneInString(rem)
+		if size <= 0 {
+			size = 1
+		}
+		out.WriteString(rem[:size])
+		pos += size
+	}
+	return out.String(), "", 0
+}
+
+// scanStream scans raw unredacted bytes left-to-right from a fresh stream
+// boundary. Streaming callers spanning chunks should use streamRedactor so
+// ongoing overlapping redaction spans are preserved across deltas.
+func (r secretRedactor) scanStream(buf string, final bool) (emit string, remainder string) {
+	emit, remainder, _ = r.scanStreamWithPrefix(buf, 0, final)
+	return emit, remainder
+}
+
+func trimIncompleteTrailingUTF8(s string) int {
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	// Walk back at most utf8.UTFMax-1 bytes to find the start of the last rune.
+	start := n - 1
+	for start > 0 && n-start < utf8.UTFMax && !utf8.RuneStart(s[start]) {
+		start--
+	}
+	if utf8.FullRuneInString(s[start:]) {
+		return n
+	}
+	return start
+}
+
+func (r secretRedactor) scrubString(s string) string {
+	if len(r.patterns) == 0 || s == "" {
+		return s
+	}
+	out, _, _ := r.scanStreamWithPrefix(s, 0, true)
+	return out
+}
+
+func (r secretRedactor) scrubJSON(raw json.RawMessage) json.RawMessage {
+	if len(r.patterns) == 0 || len(raw) == 0 {
+		return raw
+	}
+	out, _, _ := r.scanStreamWithPrefix(string(raw), 0, true)
+	return json.RawMessage(out)
+}
