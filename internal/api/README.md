@@ -26,6 +26,8 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | personal_execution_history_handler.go | Fresh-user review of terminal executions made by personally owned query principals |
 | active_query_handler.go | Fresh operator-session-only `GET /query-executions/active` and `POST /query-executions/active/{activeId}/kill` handlers with bounded strict optional JSON decoding (`reason` ≤ 200 runes) and closed controlled error codes |
 | active_query_handler_test.go | Real-router handler tests for active query list and kill (admin vs editor visibility, personal MCP ownership, machine-bearer 403, unauthenticated 401, invalid body/ID 400, unknown/foreign 404, and end-to-end live blocked query kill) |
+| query_access_request_handler.go | Fresh operator-session-only handlers for `/query-access-requests` (`POST`/`GET`, `/cancel`, and admin-gated `/approve`, `/reject`, `/revoke`) with strict bounded JSON decoding (≤8 KiB) and closed controlled error mapping including `403 self_approval_forbidden` |
+| query_access_request_handler_test.go | Real-router handler tests for all 6 query access request routes, machine-bearer 403, non-admin 403, `self_approval_forbidden`, strict JSON/ID/query validation, and active grant attachment on `GET /query-targets` |
 | personal_table_schema_handler.go (disclosure catalog) | Fresh-admin setup browse, independent of the personal principal route |
 | personal_table_schema_handler.go | Machine-authenticated, personal-token-only table directory and detail |
 | query_schema_handler.go | Schema metadata handlers, including bounded cross-target catalog search, PostgreSQL schema list and the unsupported table-definition response |

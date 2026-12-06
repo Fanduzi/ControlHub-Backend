@@ -685,6 +685,10 @@ func (r *QueryExecutionRepository) InsertAuditEvent(ctx context.Context, actorUs
 // InsertAuditEventWithChanges records an audit-only event along with
 // server-owned structured AuditChange entries.
 func (r *QueryExecutionRepository) InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
+	return insertAuditEventWithChanges(ctx, r.db, actorUserID, targetResourceID, eventType, result, changes)
+}
+
+func insertAuditEventWithChanges(ctx context.Context, db *sql.DB, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
 	var rawChanges any
 	if len(changes) > 0 {
 		encoded, err := json.Marshal(changes)
@@ -697,7 +701,7 @@ func (r *QueryExecutionRepository) InsertAuditEventWithChanges(ctx context.Conte
 	if targetResourceID != 0 {
 		targetArg = targetResourceID
 	}
-	_, err := r.db.ExecContext(ctx, insertAuditEventWithChangesSQL, actorUserID, targetArg, eventType, result, rawChanges)
+	_, err := db.ExecContext(ctx, insertAuditEventWithChangesSQL, actorUserID, targetArg, eventType, result, rawChanges)
 	if err != nil {
 		return fmt.Errorf("insert audit event: %w", err)
 	}

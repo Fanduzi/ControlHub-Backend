@@ -113,6 +113,12 @@ func All() []Operation {
 		// Fresh-any-role query surfaces.
 		{FreshAnyRole, "GET", "/query-executions/active", "/query-executions/active"},
 		{FreshAnyRole, "POST", "/query-executions/active/{activeId}/kill", "/query-executions/active/aq_0123456789abcdef0123456789abcdef/kill"},
+		{FreshAnyRole, "POST", "/query-access-requests", "/query-access-requests"},
+		{FreshAnyRole, "GET", "/query-access-requests", "/query-access-requests"},
+		{FreshAnyRole, "POST", "/query-access-requests/{id}/cancel", "/query-access-requests/1/cancel"},
+		{RouterAdmin, "POST", "/query-access-requests/{id}/approve", "/query-access-requests/1/approve"},
+		{RouterAdmin, "POST", "/query-access-requests/{id}/reject", "/query-access-requests/1/reject"},
+		{RouterAdmin, "POST", "/query-access-requests/{id}/revoke", "/query-access-requests/1/revoke"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/execute", "/query-targets/22/execute"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/explain", "/query-targets/22/explain"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/related-records", "/query-targets/22/related-records"},

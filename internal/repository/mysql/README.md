@@ -27,6 +27,8 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | query_execution_statement_repository_test.go | Successful-user full-statement insert args, machine/non-success NULL binding, audit omission, owner-only retrieval predicates, and denial-as-no-row coverage |
 | query_workspace_repository.go | One JSON aggregate row per owner with missing-as-version-zero reads and optimistic insert/update conflict handling using the service-parity sentinel |
 | query_workspace_repository_test.go | Missing/owner-scoped reads, invalid/deleted target preservation, exact SQL args, controlled-error parity, duplicate conflict, and OCC race coverage |
+| query_access_request_repository.go | MySQL persistence for controlled query access and export exception requests, atomic guarded state transitions, batched active-grant lookups per `(target_resource_id, kind)`, and structured audit event writes |
+| query_access_request_repository_test.go | sqlmock coverage for atomic guarded transitions (`ErrQueryAccessRequestConflict` on 0 rows affected) and batched latest-per-kind active grant lookups |
 | query_target_repository.go | Personal discovery admits SQL engines only with an enabled credential row, and the approved workbook engines (Redis, MongoDB, ClickHouse) without one because their approval file is the credential. |
 | query_target_repository.go | Read-only query target read model — joins database_instance resources with profiles, environments, owners, and cluster membership |
 | personal_execution_history.go | Lists terminal metadata by immutable machine-principal ownership, including revoked credentials |
@@ -43,7 +45,7 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 ## Exports
 - `NewResourceRepository(db)`, `NewRelationRepository(db)`, `NewAuditRepository(db)`, `NewUserRepository(db)`, `NewDictionaryRepository(db)`, `NewAuthAuditEmitter(db)` — constructor functions
 - `ResourceRepository.UpsertHealthObservation` and `SetManualHealthOverrideWithAudit` — non-audited operational evidence and audited nullable override persistence
-- `NewQueryExecutionRepository(db)`, `NewQueryTargetRepository(db)`, `NewQueryDisclosureRepository(db)`, `NewQuerySavedStatementRepository(db)`, `NewQueryWorkspaceRepository(db)` — constructor functions
+- `NewQueryExecutionRepository(db)`, `NewQueryTargetRepository(db)`, `NewQueryDisclosureRepository(db)`, `NewQuerySavedStatementRepository(db)`, `NewQueryWorkspaceRepository(db)`, `NewQueryAccessRequestRepository(db)` — constructor functions
 - `NewNamedInventoryViewRepository(db)` — named inventory view persistence constructor
 - `NewMachinePrincipalRepository(db)` — machine-principal lifecycle and credential-authentication persistence constructor
 - `ClaimCollectorScan(ctx, tx, entry)` and `ApplyCollectorScanStates(ctx, tx, entry, seenResourceIDs)` — two-phase caller-owned primitive that serializes retry identity before ingestion, then applies at most 500 per-principal CI states after ingestion; `ApplyCollectorScan` composes both for callers without intervening writes

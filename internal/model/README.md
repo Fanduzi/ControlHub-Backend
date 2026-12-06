@@ -24,7 +24,8 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 | dictionary.go | DictionaryItem struct (shared by all dictionaries) |
 | taxonomy.go | All enum constants (8 resource types, 7 relation types, 5 lifecycle statuses, 4 health statuses), dictionary slices including service worker subtype, Validate() methods; Domain Name `dns` and Virtual IP `floating` subtypes |
 | taxonomy.go | All enum constants (8 resource types, 7 relation types, 5 lifecycle statuses, 4 health statuses), dictionary slices, Validate() methods. Database Proxy technology subtypes and Control Plane ha_monitor; ambiguous ha is rejected. |
-| query_target.go | QueryTarget read-model types incl. per-connection (resourceId, database) QueryTargetConnection entries with per-connection `runtime` status, query capability/readiness/safety enums, QueryTargetSafetyStateDictionary + Validate |
+| query_target.go | QueryTarget read-model types incl. per-connection (resourceId, database) QueryTargetConnection entries with per-connection `runtime` status, optional `activeAccessGrant`/`activeExportGrant` summaries on QueryTargetGovernance, query capability/readiness/safety enums, QueryTargetSafetyStateDictionary + Validate |
+| query_access_request.go | Controlled query access and export exception request enums (`target_access`/`export_exception`, stored and derived effective statuses), fixed durations (60/240/1440m), `QueryAccessRequest`, `QueryAccessGrantSummary`, and request input/filter structs |
 | query_execution.go | Personal workbook requests reuse the governed execute shape (`mongoSnapshot`, `clickHouseGeneration`, pagination); the Mongo snapshot binding includes the actor kind and authenticated credential ID. |
 | service_deployment.go | Commit-linked deployment receipts and bounded dependency investigation results |
 | pg_lock_evidence.go | Typed persisted observation time, blocker count and owner-visible lock evidence response |

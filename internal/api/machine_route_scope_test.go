@@ -110,6 +110,12 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"personal AI history requires human session", http.MethodGet, "/me/ai-query-executions", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"active queries stay operator session only", http.MethodGet, "/query-executions/active", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"kill active query stays operator session only", http.MethodPost, "/query-executions/active/aq_0123456789abcdef0123456789abcdef/kill", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"create query access request stays operator session only", http.MethodPost, "/query-access-requests", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"list query access requests stays operator session only", http.MethodGet, "/query-access-requests", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"cancel query access request stays operator session only", http.MethodPost, "/query-access-requests/1/cancel", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"approve query access request stays operator session only", http.MethodPost, "/query-access-requests/1/approve", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"reject query access request stays operator session only", http.MethodPost, "/query-access-requests/1/reject", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"revoke query access request stays operator session only", http.MethodPost, "/query-access-requests/1/revoke", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"execution history stays user only", http.MethodGet, "/query-targets/22/executions", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"related records stay user only", http.MethodPost, "/query-targets/22/related-records", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"explain stays user only", http.MethodPost, "/query-targets/22/explain", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
@@ -140,6 +146,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.NamedInventoryViewService = views
 			server.deps.QueryExecutionService = &stubQueryExec{}
 			server.deps.QueryExplainService = &stubExplainAPI{}
+			server.deps.QueryAccessRequestService = service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, nil)
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			req.Header.Set("Authorization", "Bearer chmp_route-test.secret")
 			rec := httptest.NewRecorder()

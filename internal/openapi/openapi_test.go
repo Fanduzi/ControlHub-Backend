@@ -703,6 +703,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"schema_target_not_found",
 		"schema_timeout",
 		"schema_validation_failed",
+		"self_approval_forbidden",
 		"service_unavailable",
 		"unauthorized",
 		"unsupported_limit_offset_form",

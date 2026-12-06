@@ -89,12 +89,14 @@ type QueryTargetCapability struct {
 // QueryTargetGovernance is the explicit, backend-owned governance state for a
 // target. Phase 36 always reports execution disabled.
 type QueryTargetGovernance struct {
-	ExecutionEnabled bool                   `json:"executionEnabled"`
-	CredentialState  string                 `json:"credentialState"`
-	AuditRequired    bool                   `json:"auditRequired"`
-	SafetyState      QueryTargetSafetyState `json:"safetyState"`
-	SafetyNote       string                 `json:"safetyNote"`
-	PolicyNotes      []string               `json:"policyNotes"`
+	ExecutionEnabled  bool                     `json:"executionEnabled"`
+	CredentialState   string                   `json:"credentialState"`
+	AuditRequired     bool                     `json:"auditRequired"`
+	SafetyState       QueryTargetSafetyState   `json:"safetyState"`
+	SafetyNote        string                   `json:"safetyNote"`
+	PolicyNotes       []string                 `json:"policyNotes"`
+	ActiveAccessGrant *QueryAccessGrantSummary `json:"activeAccessGrant,omitempty"`
+	ActiveExportGrant *QueryAccessGrantSummary `json:"activeExportGrant,omitempty"`
 }
 
 // QueryTargetAvailableActions are the locked/unlocked action flags for the
