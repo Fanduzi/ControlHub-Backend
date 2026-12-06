@@ -328,6 +328,12 @@ func terminateAndReleaseChildJob(cmd *exec.Cmd) {
 	}
 }
 
+func isFallbackDescendantAlive(_ int) bool { return false }
+
+func terminateFallbackChildGroup(cmd *exec.Cmd, _ time.Duration, _ bool) {
+	terminateAndReleaseChildJob(cmd)
+}
+
 // releaseChildProcessGroup closes any Job Object handle associated with cmd so
 // kernel handles never leak on normal exit paths (and KILL_ON_JOB_CLOSE cleans
 // up any remaining ordinary descendants).

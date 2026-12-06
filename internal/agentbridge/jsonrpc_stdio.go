@@ -666,9 +666,32 @@ func failPending(pending map[string]chan rpcCallResult, err error) {
 	}
 }
 
+func (c *stdioRPCClient) childPipesStillOpen() bool {
+	if c.readDone != nil {
+		select {
+		case <-c.readDone:
+		default:
+			return true
+		}
+	}
+	if c.stderrDone != nil {
+		select {
+		case <-c.stderrDone:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func (c *stdioRPCClient) terminateFallbackWaitChild(ctx context.Context) error {
+	grace := c.shutdownGrace
+	if grace <= 0 {
+		grace = defaultShutdownGrace
+	}
 	select {
 	case <-c.fallbackWaitDone:
+		terminateFallbackChildGroup(c.cmd, grace, c.childPipesStillOpen())
 		c.mu.Lock()
 		err := c.fallbackWaitErr
 		c.mu.Unlock()
@@ -679,14 +702,11 @@ func (c *stdioRPCClient) terminateFallbackWaitChild(ctx context.Context) error {
 	if c.cmd != nil && c.cmd.Process != nil {
 		if runtime.GOOS != "windows" {
 			_ = c.cmd.Process.Signal(syscall.SIGTERM)
-			grace := c.shutdownGrace
-			if grace <= 0 {
-				grace = defaultShutdownGrace
-			}
 			timer := time.NewTimer(grace)
 			select {
 			case <-c.fallbackWaitDone:
 				timer.Stop()
+				terminateFallbackChildGroup(c.cmd, grace, c.childPipesStillOpen())
 				c.mu.Lock()
 				err := c.fallbackWaitErr
 				c.mu.Unlock()
@@ -699,6 +719,7 @@ func (c *stdioRPCClient) terminateFallbackWaitChild(ctx context.Context) error {
 		_ = c.cmd.Process.Kill()
 	}
 	<-c.fallbackWaitDone
+	terminateFallbackChildGroup(c.cmd, grace, c.childPipesStillOpen())
 	c.mu.Lock()
 	err := c.fallbackWaitErr
 	c.mu.Unlock()

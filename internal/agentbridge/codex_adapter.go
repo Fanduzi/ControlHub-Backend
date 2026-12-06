@@ -3518,17 +3518,18 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 		if !fieldsOK {
 			return map[string]any{"decision": "decline"}, nil
 		}
+		// Auto-decline non-command (stdin/subcommand), Codex zsh exec-bridge
+		// subcommand callbacks (non-null approvalId), or network-policy escalation
+		// variants BEFORE awaiting turn ownership so unsupported callbacks always
+		// return decline immediately.
+		if (reqKind != "" && reqKind != "command") || hasNetEsc || hasSubcmdApprID {
+			return map[string]any{"decision": "decline"}, nil
+		}
 		emitTurnID, capturedGen, capturedPub, ok := h.waitAndMatchActiveApproval(ctx, reqThreadID, reqTurnID)
 		if !ok {
 			if h.isPreparedTurnCanceled(ctx, reqTurnID) {
 				return map[string]any{"decision": "cancel"}, nil
 			}
-			return map[string]any{"decision": "decline"}, nil
-		}
-		// Auto-decline non-command (stdin/subcommand), Codex zsh exec-bridge
-		// subcommand callbacks (non-null approvalId), or network-policy escalation
-		// variants that the bridge UI cannot faithfully represent.
-		if (reqKind != "" && reqKind != "command") || hasNetEsc || hasSubcmdApprID {
 			return map[string]any{"decision": "decline"}, nil
 		}
 		reqSeq, hasSeq := rpcRequestSeq(ctx)

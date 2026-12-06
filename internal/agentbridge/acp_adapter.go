@@ -3215,10 +3215,13 @@ func isCompatibleOpenCodeEditRawInput(effKind, trackedRawInput, reqRawInput stri
 	if errFP != nil || errOld != nil || errNew != nil || strings.TrimSpace(filePath) == "" || oldStr == newStr {
 		return false
 	}
+	replaceAll := false
 	if raRaw, okRA := trackedFields["replaceAll"]; okRA && hasNonNullJSON(raRaw) {
-		if _, bErr := decodeStrictJSONBool(raRaw); bErr != nil {
+		val, bErr := decodeStrictJSONBool(raRaw)
+		if bErr != nil {
 			return false
 		}
+		replaceAll = val
 	}
 
 	reqFields, err := decodeStrictJSONObjectFields(json.RawMessage(reqRawInput), []string{"filepath", "diff", "filediff"})
@@ -3248,93 +3251,137 @@ func isCompatibleOpenCodeEditRawInput(effKind, trackedRawInput, reqRawInput stri
 		if fdErr != nil {
 			return false
 		}
-		if fRaw, okF := fdFields["file"]; okF && hasNonNullJSON(fRaw) {
-			fdFile, fErr := decodeStrictJSONString(fRaw)
-			if fErr != nil || fdFile != filePath {
-				return false
-			}
+		fRaw, okF := fdFields["file"]
+		if !okF || !hasNonNullJSON(fRaw) {
+			return false
 		}
-		if bRaw, okB := fdFields["before"]; okB && hasNonNullJSON(bRaw) {
+		fdFile, fErr := decodeStrictJSONString(fRaw)
+		if fErr != nil || fdFile != filePath {
+			return false
+		}
+		bRaw, hasBefore := fdFields["before"]
+		aRaw, hasAfter := fdFields["after"]
+		hasBefore = hasBefore && hasNonNullJSON(bRaw)
+		hasAfter = hasAfter && hasNonNullJSON(aRaw)
+		if hasBefore != hasAfter {
+			return false
+		}
+		if hasBefore && hasAfter {
 			beforeStr, bErr := decodeStrictJSONString(bRaw)
-			if bErr != nil || (oldStr != "" && !strings.Contains(beforeStr, oldStr)) {
+			afterStr, aErr := decodeStrictJSONString(aRaw)
+			if bErr != nil || aErr != nil {
 				return false
 			}
-		}
-		if aRaw, okA := fdFields["after"]; okA && hasNonNullJSON(aRaw) {
-			afterStr, aErr := decodeStrictJSONString(aRaw)
-			if aErr != nil || (newStr != "" && !strings.Contains(afterStr, newStr)) {
+			normBefore := strings.ReplaceAll(beforeStr, "\r\n", "\n")
+			normAfter := strings.ReplaceAll(afterStr, "\r\n", "\n")
+			normOld := strings.ReplaceAll(oldStr, "\r\n", "\n")
+			normNew := strings.ReplaceAll(newStr, "\r\n", "\n")
+			if !editReplaceMatches(normBefore, normAfter, normOld, normNew, replaceAll) {
 				return false
 			}
 		}
 	}
 
-	return unifiedDiffMatchesEditStrings(diffText, oldStr, newStr)
+	return unifiedDiffMatchesEditStrings(diffText, oldStr, newStr, replaceAll)
 }
 
-func unifiedDiffMatchesEditStrings(diffText, oldStr, newStr string) bool {
-	normDiff := strings.ReplaceAll(diffText, "\r\n", "\n")
-	var removedLines []string
-	var addedLines []string
-	for _, line := range strings.Split(normDiff, "\n") {
-		if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
-			removedLines = append(removedLines, line[1:])
-		} else if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-			addedLines = append(addedLines, line[1:])
-		}
-	}
-	if len(removedLines) == 0 && len(addedLines) == 0 {
+// editReplaceMatches reports whether transforming before via oldStr -> newStr
+// (exact single occurrence when !replaceAll, or 1..N non-overlapping occurrences
+// when replaceAll) yields after byte-for-byte.
+func editReplaceMatches(before, after, oldStr, newStr string, replaceAll bool) bool {
+	if before == after {
 		return false
 	}
+	if oldStr == "" {
+		// Pure insertion into an empty target block.
+		return before == "" && after == newStr
+	}
+	if !replaceAll {
+		offset := 0
+		for {
+			idx := strings.Index(before[offset:], oldStr)
+			if idx < 0 {
+				return false
+			}
+			pos := offset + idx
+			if before[:pos]+newStr+before[pos+len(oldStr):] == after {
+				return true
+			}
+			offset = pos + 1
+		}
+	}
+	// replaceAll: every changed occurrence inside this hunk/document must map
+	// oldStr -> newStr with zero unrelated edits.
+	return strings.Contains(before, oldStr) && strings.ReplaceAll(before, oldStr, newStr) == after
+}
 
+func unifiedDiffMatchesEditStrings(diffText, oldStr, newStr string, replaceAll bool) bool {
+	normDiff := strings.ReplaceAll(diffText, "\r\n", "\n")
 	normOld := strings.ReplaceAll(oldStr, "\r\n", "\n")
 	normNew := strings.ReplaceAll(newStr, "\r\n", "\n")
 
-	var oldLines, newLines []string
-	if normOld != "" {
-		oldLines = strings.Split(normOld, "\n")
-	}
-	if normNew != "" {
-		newLines = strings.Split(normNew, "\n")
+	type diffHunk struct {
+		before     []string
+		after      []string
+		hasChanges bool
 	}
 
-	// For multi-line edits, strip identical leading/trailing context lines that
-	// unified diff legitimately emits as space-prefixed context rather than -/+.
-	for len(oldLines) > 1 && len(newLines) > 1 && oldLines[0] == newLines[0] {
-		oldLines = oldLines[1:]
-		newLines = newLines[1:]
-	}
-	for len(oldLines) > 1 && len(newLines) > 1 && oldLines[len(oldLines)-1] == newLines[len(newLines)-1] {
-		oldLines = oldLines[:len(oldLines)-1]
-		newLines = newLines[:len(newLines)-1]
-	}
-
-	removedBlock := strings.Join(removedLines, "\n")
-	addedBlock := strings.Join(addedLines, "\n")
-
-	if len(oldLines) > 0 {
-		if len(removedLines) == 0 {
-			return false
+	var hunks []diffHunk
+	var cur *diffHunk
+	inHunk := false
+	for _, line := range strings.Split(normDiff, "\n") {
+		if strings.HasPrefix(line, "@@") {
+			if cur != nil && cur.hasChanges {
+				hunks = append(hunks, *cur)
+			}
+			cur = &diffHunk{}
+			inHunk = true
+			continue
 		}
-		for _, wantLine := range oldLines {
-			if wantLine == "" && len(oldLines) > 1 {
+		if !inHunk {
+			// Accept unified diff headers (Index:, ===, ---, +++); reject raw stray +/- outside hunks.
+			if strings.HasPrefix(line, "Index:") || strings.HasPrefix(line, "=====") ||
+				strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") ||
+				strings.HasPrefix(line, "diff ") || line == "" {
 				continue
 			}
-			if !strings.Contains(removedBlock, wantLine) {
-				return false
-			}
-		}
-	}
-	if len(newLines) > 0 {
-		if len(addedLines) == 0 {
 			return false
 		}
-		for _, wantLine := range newLines {
-			if wantLine == "" && len(newLines) > 1 {
-				continue
-			}
-			if !strings.Contains(addedBlock, wantLine) {
-				return false
-			}
+		if strings.HasPrefix(line, "\\ No newline at end of file") {
+			continue
+		}
+		if line == "" {
+			// Trailing newline after final split element.
+			continue
+		}
+		switch line[0] {
+		case ' ':
+			cur.before = append(cur.before, line[1:])
+			cur.after = append(cur.after, line[1:])
+		case '-':
+			cur.before = append(cur.before, line[1:])
+			cur.hasChanges = true
+		case '+':
+			cur.after = append(cur.after, line[1:])
+			cur.hasChanges = true
+		default:
+			return false
+		}
+	}
+	if cur != nil && cur.hasChanges {
+		hunks = append(hunks, *cur)
+	}
+	if len(hunks) == 0 {
+		return false
+	}
+	if !replaceAll && len(hunks) != 1 {
+		return false
+	}
+	for _, h := range hunks {
+		beforeBlock := strings.Join(h.before, "\n")
+		afterBlock := strings.Join(h.after, "\n")
+		if !editReplaceMatches(beforeBlock, afterBlock, normOld, normNew, replaceAll) {
+			return false
 		}
 	}
 	return true

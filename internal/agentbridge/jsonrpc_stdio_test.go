@@ -2531,7 +2531,8 @@ func TestStdioRPCRound39FallbackExitMonitor(t *testing.T) {
 	defer func() { _ = c.Close(context.Background()) }()
 
 	// Leader exits immediately while descendant `sleep 15` still holds stdout
-	// open — fallback exit monitor MUST trigger teardown and onExit well before 15s!
+	// open — fallback exit monitor MUST trigger teardown, kill the surviving
+	// descendant in the Unix process group, and fire onExit well before 15s!
 	select {
 	case <-exitCh:
 	case <-time.After(3 * time.Second):
@@ -2541,5 +2542,12 @@ func TestStdioRPCRound39FallbackExitMonitor(t *testing.T) {
 	case <-c.done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("fallback exit monitor did not complete teardown while descendant held stdout open")
+	}
+	if raw, err := os.ReadFile(childPIDFile); err == nil {
+		if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+			if isFallbackDescendantAlive(pid) {
+				t.Fatalf("fallback teardown returned while descendant pid %d was still alive", pid)
+			}
+		}
 	}
 }

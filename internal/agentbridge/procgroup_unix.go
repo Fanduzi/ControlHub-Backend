@@ -26,6 +26,54 @@ func configureChildProcessGroup(cmd *exec.Cmd) {
 func attachChildProcessGroup(_ *exec.Cmd) error { return nil }
 func releaseChildProcessGroup(_ *exec.Cmd)      {}
 
+// terminateFallbackChildGroup terminates surviving descendants in the child's
+// Unix process group (-pid) on the fallback exit-monitor path ONLY when an
+// inherited child pipe (stdout/stderr) is still open, proving a descendant in
+// PGID pid is still alive so POSIX forbids PGID recycling.
+func terminateFallbackChildGroup(cmd *exec.Cmd, grace time.Duration, pipesStillOpen bool) {
+	if !pipesStillOpen || cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return
+	}
+	pid := cmd.Process.Pid
+	if !isProcessGroupAlive(pid) {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	if grace <= 0 {
+		grace = 150 * time.Millisecond
+	}
+	deadline := time.NewTimer(grace)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	for isProcessGroupAlive(pid) {
+		select {
+		case <-deadline.C:
+			goto forceKill
+		case <-ticker.C:
+		}
+	}
+	deadline.Stop()
+	ticker.Stop()
+	return
+
+forceKill:
+	deadline.Stop()
+	ticker.Stop()
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	killDeadline := time.NewTimer(1 * time.Second)
+	killTicker := time.NewTicker(10 * time.Millisecond)
+	for isProcessGroupAlive(pid) {
+		select {
+		case <-killDeadline.C:
+			killDeadline.Stop()
+			killTicker.Stop()
+			return
+		case <-killTicker.C:
+		}
+	}
+	killDeadline.Stop()
+	killTicker.Stop()
+}
+
 func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 	return curRoot.Remove(name)
 }
@@ -36,6 +84,13 @@ func removeConfinedNonDirEntry(curRoot *os.Root, name string) error {
 
 func removeConfinedDirEntry(wsRoot *os.Root, relPath string) error {
 	return wsRoot.Remove(relPath)
+}
+
+func isFallbackDescendantAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
 }
 
 // isProcessGroupAlive reports whether any live process remains in -pid.

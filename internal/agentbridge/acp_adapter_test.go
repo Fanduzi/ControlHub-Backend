@@ -9108,6 +9108,100 @@ func TestACPRound39OpenCodeEditRawInputCompatibility(t *testing.T) {
 		}
 	})
 
+	t.Run("accepts_multiline_edit_with_unchanged_middle_context_line", func(t *testing.T) {
+		var prompted atomic.Int32
+		h := newHandle(func(_ ApprovalRequest) { prompted.Add(1) })
+		updateParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_oc_edit_mid",
+				"kind":          "edit",
+				"rawInput": map[string]any{
+					"filePath":  "/workspace/main.go",
+					"oldString": "a := 1\nkeep := true\nb := 2",
+					"newString": "a := 10\nkeep := true\nb := 20",
+				},
+			},
+		})
+		h.handleNotificationWithSeq(1, "session/update", updateParams)
+		permParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_oc_edit_mid",
+				"kind":       "edit",
+				"rawInput": map[string]any{
+					"filepath": "/workspace/main.go",
+					"diff":     "--- /workspace/main.go\n+++ /workspace/main.go\n@@ -1,3 +1,3 @@\n-a := 1\n+a := 10\n keep := true\n-b := 2\n+b := 20\n",
+				},
+			},
+			"options": []map[string]any{{"optionId": "allow_1", "name": "Allow", "kind": "allow_once"}},
+		})
+		_, _ = h.handleServerRequest(newReqCtx(), "session/request_permission", permParams)
+		if prompted.Load() != 1 {
+			t.Fatalf("expected multiline edit with unchanged middle context line to prompt, got %d", prompted.Load())
+		}
+	})
+
+	t.Run("rejects_extra_hidden_changes_in_diff_or_mismatched_filediff", func(t *testing.T) {
+		var prompted atomic.Int32
+		h := newHandle(func(_ ApprovalRequest) { prompted.Add(1) })
+		updateParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_oc_edit_extra",
+				"kind":          "edit",
+				"rawInput": map[string]any{
+					"filePath":  "/workspace/main.go",
+					"oldString": "const version = 1",
+					"newString": "const version = 2",
+				},
+			},
+		})
+		h.handleNotificationWithSeq(1, "session/update", updateParams)
+
+		// Case 1: Diff embeds an extra unauthorized change alongside the tracked edit.
+		extraDiffParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_oc_edit_extra",
+				"kind":       "edit",
+				"rawInput": map[string]any{
+					"filepath": "/workspace/main.go",
+					"diff":     "--- /workspace/main.go\n+++ /workspace/main.go\n@@ -1,3 +1,4 @@\n-const version = 1\n+const version = 2\n+backdoor()\n",
+				},
+			},
+			"options": []map[string]any{{"optionId": "allow_1", "name": "Allow", "kind": "allow_once"}},
+		})
+		_, _ = h.handleServerRequest(newReqCtx(), "session/request_permission", extraDiffParams)
+		if prompted.Load() != 0 {
+			t.Fatalf("expected extra hidden diff change to fail closed, prompted=%d", prompted.Load())
+		}
+
+		// Case 2: filediff omits file or carries an unrelated edit in after.
+		badFileDiffParams, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r39_oc_edit",
+			"toolCall": map[string]any{
+				"toolCallId": "tc_oc_edit_extra",
+				"kind":       "edit",
+				"rawInput": map[string]any{
+					"filepath": "/workspace/main.go",
+					"diff":     "--- /workspace/main.go\n+++ /workspace/main.go\n@@ -1,1 +1,1 @@\n-const version = 1\n+const version = 2\n",
+					"filediff": map[string]any{
+						"before": "const version = 1\n",
+						"after":  "const version = 2\n",
+					},
+				},
+			},
+			"options": []map[string]any{{"optionId": "allow_1", "name": "Allow", "kind": "allow_once"}},
+		})
+		_, _ = h.handleServerRequest(newReqCtx(), "session/request_permission", badFileDiffParams)
+		if prompted.Load() != 0 {
+			t.Fatalf("expected filediff missing file field to fail closed, prompted=%d", prompted.Load())
+		}
+	})
+
 	t.Run("accepts_multiline_opencode_edit_with_context_lines", func(t *testing.T) {
 		var prompted atomic.Int32
 		h := newHandle(func(_ ApprovalRequest) { prompted.Add(1) })

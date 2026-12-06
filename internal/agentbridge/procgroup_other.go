@@ -17,6 +17,9 @@ func configureChildProcessGroup(_ *exec.Cmd) {}
 
 func attachChildProcessGroup(_ *exec.Cmd) error { return nil }
 func releaseChildProcessGroup(_ *exec.Cmd)      {}
+func isFallbackDescendantAlive(_ int) bool      { return false }
+func terminateFallbackChildGroup(_ *exec.Cmd, _ time.Duration, _ bool) {
+}
 
 func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 	return curRoot.Remove(name)
