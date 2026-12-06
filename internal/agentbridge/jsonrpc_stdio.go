@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -258,6 +259,8 @@ type stdioRPCClient struct {
 
 	closingCh                 chan struct{}
 	closingChOnce             sync.Once
+	stdinCloseOnce            sync.Once
+	stdinCloseDone            chan struct{}
 	writerDone                chan struct{}
 	readDone                  chan struct{}
 	stderrDone                chan struct{}
@@ -269,6 +272,7 @@ type stdioRPCClient struct {
 	writerWG                  sync.WaitGroup
 	beforeStartCallCommitLock func() // Optional test hook invoked right before c.mu.Lock in startCallReserved.
 	beforeEnqueueReservedLock func() // Optional test hook invoked right before c.mu.Lock in EnqueueReserved.
+	beforeTerminateChild      func() // Optional test hook invoked in teardown right before terminateAndReapChild.
 }
 
 func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
@@ -354,6 +358,7 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		clientCancel:      clientCancel,
 		reqSem:            make(chan struct{}, maxConcurrentServerRequests),
 		closingCh:         make(chan struct{}),
+		stdinCloseDone:    make(chan struct{}),
 		writerDone:        make(chan struct{}),
 		readDone:          make(chan struct{}),
 		stderrDone:        make(chan struct{}),
@@ -461,9 +466,16 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		if c.clientCancel != nil {
 			c.clientCancel()
 		}
-		// Close stdin first to unblock any writer goroutine waiting on a full pipe.
-		if c.stdin != nil {
-			_ = c.stdin.Close()
+		// Close stdin asynchronously so a stalled Windows anonymous pipe Close()
+		// (golang/go#64482) can never deadlock ahead of Job Object termination.
+		stdinDone := c.closeStdinNonBlocking()
+		if explicitClose {
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-stdinDone:
+				timer.Stop()
+			case <-timer.C:
+			}
 		}
 		// Stop and join the non-reaping leader watcher before reaping via cmd.Wait.
 		if c.stopWatch != nil {
@@ -473,6 +485,9 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 			<-c.watchDone
 		}
 
+		if hook := c.beforeTerminateChild; hook != nil {
+			hook()
+		}
 		var waitErr error
 		if c.cmd != nil {
 			waitErr = terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
@@ -514,6 +529,10 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 
 		c.reqWG.Wait()
 		c.writerWG.Wait()
+		select {
+		case <-stdinDone:
+		case <-time.After(200 * time.Millisecond):
+		}
 
 		failPending(pending, finalErr)
 		close(c.done)
@@ -548,6 +567,30 @@ func (c *stdioRPCClient) signalClosing() {
 	c.closingChOnce.Do(func() {
 		close(c.closingCh)
 	})
+}
+
+// closeStdinNonBlocking closes c.stdin at most once inside a dedicated
+// goroutine so a blocked Windows anonymous pipe WriteFile/Close (golang/go#64482)
+// can never deadlock failTransport or teardown ahead of Job Object termination.
+func (c *stdioRPCClient) closeStdinNonBlocking() <-chan struct{} {
+	c.mu.Lock()
+	if c.stdinCloseDone == nil {
+		c.stdinCloseDone = make(chan struct{})
+	}
+	done := c.stdinCloseDone
+	c.mu.Unlock()
+
+	c.stdinCloseOnce.Do(func() {
+		if c.stdin == nil {
+			close(done)
+			return
+		}
+		go func() {
+			defer close(done)
+			_ = c.stdin.Close()
+		}()
+	})
+	return done
 }
 
 func failPending(pending map[string]chan rpcCallResult, err error) {
@@ -816,9 +859,7 @@ func (c *stdioRPCClient) failCorrelatedPendingAndTransport(rawID json.RawMessage
 	default:
 	}
 	failPending(restPending, err)
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-	}
+	c.closeStdinNonBlocking()
 	return true
 }
 
@@ -1538,7 +1579,7 @@ func (c *stdioRPCClient) writeLoop() {
 				}
 			}
 			c.mu.Unlock()
-			_ = c.stdin.Close()
+			c.closeStdinNonBlocking()
 			if !closing {
 				c.failTransport(wErr)
 				go c.teardown(context.Background(), false, wErr)
@@ -1624,9 +1665,7 @@ func (c *stdioRPCClient) failTransport(err error) {
 		c.clientCancel()
 	}
 	failPending(pending, err)
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-	}
+	c.closeStdinNonBlocking()
 }
 
 func (c *stdioRPCClient) hasPending() bool {
@@ -1859,8 +1898,9 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 // duplicate or case-folded top-level envelope keys (e.g. "Method", "ID",
 // "JSONRPC"). When allowOmitted is true (Codex app-server), a key-absent
 // "jsonrpc" member is accepted while explicit "jsonrpc": null or "" are still
-// rejected; ACP frames must carry exactly "2.0". Any present "id" member must
-// be a non-null string or number.
+// rejected; ACP frames must carry exactly "2.0". Incoming requests accept a
+// string, number, or explicit null "id" (per ACP v1 RequestId); responses
+// require a non-null string or number "id".
 func parseRPCMessage(line []byte, allowOmitted bool) (*rpcWireMessage, error) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -2457,6 +2497,77 @@ func canonicalRequestRPCID(raw json.RawMessage) (string, error) {
 	return canonicalRPCID(raw)
 }
 
+const (
+	maxRPCNumericIDLen = 128
+	maxRPCNumericExp   = 1024
+)
+
+// canonicalizeJSONNumber validates strict RFC 8259 JSON number grammar with
+// bounded token length and exponent magnitude, then normalizes mathematically
+// equivalent spellings (e.g. 1, 1.0, 1e0 -> "1"; 100, 1e2 -> "100"; -0, 0.0 ->
+// "0"; 1.5, 15e-1 -> "3/2") using math/big.Rat.
+func canonicalizeJSONNumber(trimmed []byte) (string, error) {
+	if len(trimmed) == 0 || len(trimmed) > maxRPCNumericIDLen {
+		return "", errors.New("rpc numeric id exceeds maximum length")
+	}
+	i := 0
+	if trimmed[i] == '-' {
+		i++
+		if i >= len(trimmed) {
+			return "", errors.New("invalid rpc numeric id")
+		}
+	}
+	if trimmed[i] == '0' {
+		i++
+	} else if trimmed[i] >= '1' && trimmed[i] <= '9' {
+		i++
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			i++
+		}
+	} else {
+		return "", errors.New("invalid rpc numeric id")
+	}
+	if i < len(trimmed) && trimmed[i] == '.' {
+		i++
+		fracStart := i
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			i++
+		}
+		if i == fracStart {
+			return "", errors.New("invalid rpc numeric id fraction")
+		}
+	}
+	if i < len(trimmed) && (trimmed[i] == 'e' || trimmed[i] == 'E') {
+		i++
+		if i < len(trimmed) && (trimmed[i] == '+' || trimmed[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return "", errors.New("invalid rpc numeric id exponent")
+		}
+		expVal := 0
+		for _, ch := range trimmed[expStart:i] {
+			expVal = expVal*10 + int(ch-'0')
+			if expVal > maxRPCNumericExp {
+				return "", errors.New("rpc numeric id exponent exceeds maximum magnitude")
+			}
+		}
+	}
+	if i != len(trimmed) {
+		return "", errors.New("unexpected trailing characters in rpc numeric id")
+	}
+
+	r, ok := new(big.Rat).SetString(string(trimmed))
+	if !ok {
+		return "", errors.New("invalid rpc numeric id")
+	}
+	return r.RatString(), nil
+}
+
 func canonicalRPCID(raw json.RawMessage) (string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -2472,16 +2583,11 @@ func canonicalRPCID(raw json.RawMessage) (string, error) {
 	if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
 		return "", errors.New("rpc id must be a string or number")
 	}
-	var n json.Number
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&n); err != nil {
+	norm, err := canonicalizeJSONNumber(trimmed)
+	if err != nil {
 		return "", err
 	}
-	if i, err := n.Int64(); err == nil {
-		return "n:" + strconv.FormatInt(i, 10), nil
-	}
-	return "n:" + n.String(), nil
+	return "n:" + norm, nil
 }
 
 // readBoundedLine reads a single '\n'-terminated NDJSON line up to maxBytes

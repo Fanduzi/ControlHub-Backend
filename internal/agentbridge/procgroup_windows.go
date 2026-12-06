@@ -29,6 +29,7 @@ const (
 	processSetQuota                        = 0x0100
 	processTerminate                       = 0x0001
 
+	fileDispositionInfoClass               = 4
 	fileDispositionInfoExClass             = 21
 	fileDispositionDelete                  = 0x00000001
 	fileDispositionPosixSemantics          = 0x00000002
@@ -136,6 +137,11 @@ type ntIOStatusBlock struct {
 	Information uintptr
 }
 
+// Win32 FILE_DISPOSITION_INFO (winbase.h): 1 byte (BOOLEAN DeleteFile) on all architectures.
+type fileDispositionInfo struct {
+	DeleteFile uint8
+}
+
 // Win32 FILE_DISPOSITION_INFO_EX (winbase.h): 4 bytes on both 32-bit and 64-bit.
 type fileDispositionInfoEx struct {
 	Flags uint32
@@ -150,6 +156,7 @@ const (
 	expectedUnicodeStringSize     = 8 + ptrIs64*8
 	expectedObjectAttributesSize  = 24 + ptrIs64*24
 	expectedIOStatusBlockSize     = 8 + ptrIs64*8
+	expectedFileDispositionSize   = 1
 	expectedFileDispositionExSize = 4
 )
 
@@ -166,6 +173,8 @@ var (
 	_ [unsafe.Sizeof(ntObjectAttributes{}) - expectedObjectAttributesSize]byte
 	_ [expectedIOStatusBlockSize - unsafe.Sizeof(ntIOStatusBlock{})]byte
 	_ [unsafe.Sizeof(ntIOStatusBlock{}) - expectedIOStatusBlockSize]byte
+	_ [expectedFileDispositionSize - unsafe.Sizeof(fileDispositionInfo{})]byte
+	_ [unsafe.Sizeof(fileDispositionInfo{}) - expectedFileDispositionSize]byte
 	_ [expectedFileDispositionExSize - unsafe.Sizeof(fileDispositionInfoEx{})]byte
 	_ [unsafe.Sizeof(fileDispositionInfoEx{}) - expectedFileDispositionExSize]byte
 )
@@ -248,33 +257,42 @@ func resumeSuspendedProcessThreads(pid uint32) error {
 // attachChildProcessGroup assigns a newly started CREATE_SUSPENDED Windows
 // child process to a dedicated Job Object configured with
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE strictly BEFORE resuming its primary
-// thread, eliminating the launch-time race where a child could spawn
-// descendants outside the job. If restricted host OS policy rejects nested job
-// assignment, it closes the unused job handle and falls back gracefully to
-// direct process termination before resuming. If resuming fails, it kills and
-// reaps the suspended process immediately and returns an error.
+// thread, failing closed (killing and reaping the suspended process without
+// ever resuming it) if Job Object creation, configuration, process opening,
+// assignment, or thread resumption fails.
 func attachChildProcessGroup(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return errors.New("missing started child process")
 	}
 	pid := uint32(cmd.Process.Pid)
 
-	if job, err := createKillOnCloseJob(); err == nil {
-		procHandle, oErr := syscall.OpenProcess(processSetQuota|processTerminate, false, pid)
-		if oErr == nil {
-			r1, _, _ := procAssignProcessToJobObject.Call(uintptr(job), uintptr(procHandle))
-			_ = syscall.CloseHandle(procHandle)
-			if r1 != 0 {
-				winChildJobsMu.Lock()
-				winChildJobs[cmd] = job
-				winChildJobsMu.Unlock()
-			} else {
-				_ = syscall.CloseHandle(job)
-			}
-		} else {
+	failSuspended := func(job syscall.Handle, cause error) error {
+		if job != 0 {
+			_, _, _ = procTerminateJobObject.Call(uintptr(job), 1)
 			_ = syscall.CloseHandle(job)
 		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return cause
 	}
+
+	job, err := createKillOnCloseJob()
+	if err != nil {
+		return failSuspended(0, fmt.Errorf("create windows job object: %w", err))
+	}
+	procHandle, err := syscall.OpenProcess(processSetQuota|processTerminate, false, pid)
+	if err != nil {
+		return failSuspended(job, fmt.Errorf("open child process for job assignment: %w", err))
+	}
+	r1, _, assignErr := procAssignProcessToJobObject.Call(uintptr(job), uintptr(procHandle))
+	_ = syscall.CloseHandle(procHandle)
+	if r1 == 0 {
+		return failSuspended(job, fmt.Errorf("assign child process to job object: %w", assignErr))
+	}
+
+	winChildJobsMu.Lock()
+	winChildJobs[cmd] = job
+	winChildJobsMu.Unlock()
 
 	if err := resumeSuspendedProcessThreads(pid); err != nil {
 		terminateWindowsChild(cmd)
@@ -332,29 +350,34 @@ func terminateWindowsChild(cmd *exec.Cmd) {
 	}
 }
 
-// unlinkConfinedReadOnlyNTFS attempts directory-handle-confined unlink of a
-// single entry name inside curRoot via NtCreateFile(RootDirectory,
-// FILE_OPEN_REPARSE_POINT|FILE_NON_DIRECTORY_FILE) +
-// SetFileInformationByHandle(FileDispositionInfoEx, DELETE|POSIX_SEMANTICS|
-// IGNORE_READONLY_ATTRIBUTE), removing read-only files and NTFS hard links
-// without ever mutating FILE_ATTRIBUTE_READONLY on shared MFT records.
-func unlinkConfinedReadOnlyNTFS(curRoot *os.Root, name string) bool {
+// removeConfinedRegularFile unlinks a regular file strictly inside curRoot via
+// directory-handle-confined NtCreateFile(FILE_OPEN_REPARSE_POINT|
+// FILE_NON_DIRECTORY_FILE) WITHOUT ever invoking Go's os.Root.Remove (which
+// clears FILE_ATTRIBUTE_READONLY as a compatibility fallback) or curRoot.Chmod.
+// On NTFS/ReFS, FileDispositionInfoEx with IGNORE_READONLY_ATTRIBUTE unlinks
+// both writable and read-only files/hard-links without mutating shared MFT
+// attributes; on filesystems lacking FileDispositionInfoEx (e.g. FAT32),
+// standard FileDispositionInfo on the EXACT SAME open handle unlinks ordinary
+// writable files with zero TOCTOU and zero attribute mutation. If neither
+// attribute-preserving disposition succeeds, the cleanup error is returned
+// without mutating FILE_ATTRIBUTE_READONLY.
+func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 	if curRoot == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return false
+		return errors.New("invalid confined file name")
 	}
 	df, err := curRoot.Open(".")
 	if err != nil {
-		return false
+		return err
 	}
 	defer func() { _ = df.Close() }()
 
 	utf16Name, err := syscall.UTF16FromString(name)
 	if err != nil || len(utf16Name) < 2 {
-		return false
+		return errors.New("invalid confined UTF-16 file name")
 	}
 	byteLen := (len(utf16Name) - 1) * 2
 	if byteLen <= 0 || byteLen > 0xFFFE {
-		return false
+		return errors.New("confined file name exceeds NT UNICODE_STRING limit")
 	}
 	uName := ntUnicodeString{
 		Length:        uint16(byteLen),
@@ -387,53 +410,42 @@ func unlinkConfinedReadOnlyNTFS(curRoot *os.Root, name string) bool {
 	runtime.KeepAlive(&oa)
 	runtime.KeepAlive(df)
 	if int32(status) < 0 || h == 0 {
-		return false
+		return fmt.Errorf("open confined file for delete: ntstatus 0x%08x", uint32(status))
 	}
 	defer func() { _ = syscall.CloseHandle(h) }()
 
-	disp := fileDispositionInfoEx{
+	// 1. Extended disposition (NTFS/ReFS, Windows 10 1607+): unlinks writable
+	//    and read-only files/hard-links without mutating FILE_ATTRIBUTE_READONLY.
+	dispEx := fileDispositionInfoEx{
 		Flags: fileDispositionDelete | fileDispositionPosixSemantics | fileDispositionIgnoreReadonlyAttribute,
 	}
-	ok, _, _ := procSetFileInformationByHandle.Call(
+	ok, _, exErr := procSetFileInformationByHandle.Call(
 		uintptr(h),
 		uintptr(fileDispositionInfoExClass),
+		uintptr(unsafe.Pointer(&dispEx)),
+		unsafe.Sizeof(dispEx),
+	)
+	if ok != 0 {
+		return nil
+	}
+
+	// 2. Fallback on the EXACT SAME open handle h (e.g. FAT32/older FS lacking
+	//    FileDispositionInfoEx): unlinks writable files with zero TOCTOU and
+	//    zero attribute mutation. Never clear FILE_ATTRIBUTE_READONLY.
+	disp := fileDispositionInfo{DeleteFile: 1}
+	ok, _, stdErr := procSetFileInformationByHandle.Call(
+		uintptr(h),
+		uintptr(fileDispositionInfoClass),
 		uintptr(unsafe.Pointer(&disp)),
 		unsafe.Sizeof(disp),
 	)
-	return ok != 0
-}
-
-// removeConfinedRegularFile removes a regular file strictly inside curRoot
-// without ever clearing FILE_ATTRIBUTE_READONLY on NTFS hard links (which
-// would mutate the external target's shared MFT record).
-func removeConfinedRegularFile(curRoot *os.Root, name string) error {
-	removeErr := curRoot.Remove(name)
-	if removeErr == nil {
+	if ok != 0 {
 		return nil
 	}
-	if !errors.Is(removeErr, os.ErrPermission) && !errors.Is(removeErr, syscall.ERROR_ACCESS_DENIED) {
-		return removeErr
+	if stdErr != nil && stdErr != syscall.Errno(0) {
+		return stdErr
 	}
-	if unlinkConfinedReadOnlyNTFS(curRoot, name) {
-		return nil
-	}
-	// Fallback for filesystems that do not support FileDispositionInfoEx (e.g.
-	// FAT32): only clear FILE_ATTRIBUTE_READONLY when GetFileInformationByHandle
-	// confirms a single non-reparse link (NumberOfLinks == 1).
-	f, openErr := curRoot.Open(name)
-	if openErr != nil {
-		return removeErr
-	}
-	var fi syscall.ByHandleFileInformation
-	infoErr := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &fi)
-	_ = f.Close()
-	if infoErr != nil || fi.NumberOfLinks != 1 || (fi.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-		return removeErr
-	}
-	if chmodErr := curRoot.Chmod(name, 0o600); chmodErr != nil {
-		return removeErr
-	}
-	return curRoot.Remove(name)
+	return exErr
 }
 
 // startLeaderExitWatcher monitors child pid for exit (without reaping it) using
@@ -495,8 +507,7 @@ func startLeaderExitWatcher(pid int) (exitedCh <-chan bool, stop func(), support
 }
 
 // terminateAndReapChild terminates the child's Job Object (killing the direct
-// child and all ordinary descendants, falling back to Process.Kill() if job
-// assignment was unavailable) and reaps the direct child via cmd.Wait().
+// child and all ordinary descendants) and reaps the direct child via cmd.Wait().
 func terminateAndReapChild(_ context.Context, cmd *exec.Cmd, _ time.Duration) error {
 	if cmd == nil {
 		return nil
@@ -506,8 +517,9 @@ func terminateAndReapChild(_ context.Context, cmd *exec.Cmd, _ time.Duration) er
 }
 
 // runCapabilityProbe executes `<binPath> --print-capabilities` inside a Windows
-// Job Object (assigned while CREATE_SUSPENDED before resuming) with an explicit
-// stdout os.Pipe. As soon as the direct probe leader exits, the Job Object is
+// Job Object (assigned while CREATE_SUSPENDED before resuming; failing closed
+// if Job Object containment cannot be established) with an explicit stdout
+// os.Pipe. As soon as the direct probe leader exits, the Job Object is
 // terminated immediately so any descendant holding stdout open cannot stall EOF.
 func runCapabilityProbe(ctx context.Context, binPath string, env []string, maxBytes int) ([]byte, error) {
 	stdoutRead, stdoutWrite, err := os.Pipe()

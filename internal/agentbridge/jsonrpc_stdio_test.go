@@ -1928,3 +1928,318 @@ func TestStdioRPCRound33NullRequestID(t *testing.T) {
 		}
 	})
 }
+
+type blockingCloseWriteCloser struct {
+	writeEntered chan struct{}
+	closeEntered chan struct{}
+	unblockIO    chan struct{}
+	writeOnce    sync.Once
+	closeOnce    sync.Once
+}
+
+func (b *blockingCloseWriteCloser) Write(_ []byte) (int, error) {
+	b.writeOnce.Do(func() { close(b.writeEntered) })
+	<-b.unblockIO
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockingCloseWriteCloser) Close() error {
+	b.closeOnce.Do(func() { close(b.closeEntered) })
+	<-b.unblockIO
+	return nil
+}
+
+func TestStdioRPCRound34StalledStdinCloseDoesNotDeadlockTeardown(t *testing.T) {
+	// Round-34 Item 2: Simulate Go 1.26 Windows anonymous pipe behavior
+	// (golang/go#64482) where stdin.Close() blocks indefinitely while writeLoop
+	// is blocked inside stdin.Write() until child/Job Object termination closes
+	// the remote pipe end. Neither failTransport nor teardown may deadlock ahead
+	// of child termination!
+	for _, explicit := range []bool{false, true} {
+		name := "non_explicit_failTransport_and_teardown"
+		if explicit {
+			name = "explicit_close"
+		}
+		t.Run(name, func(t *testing.T) {
+			clientCtx, clientCancel := context.WithCancel(context.Background())
+			defer clientCancel()
+
+			mockStdin := &blockingCloseWriteCloser{
+				writeEntered: make(chan struct{}),
+				closeEntered: make(chan struct{}),
+				unblockIO:    make(chan struct{}),
+			}
+			terminateReached := make(chan struct{})
+			var termOnce sync.Once
+
+			c := &stdioRPCClient{
+				stdin:          mockStdin,
+				writeCh:        make(chan rpcWriteFrame, 4),
+				closingCh:      make(chan struct{}),
+				stdinCloseDone: make(chan struct{}),
+				writerDone:     make(chan struct{}),
+				done:           make(chan struct{}),
+				clientCtx:      clientCtx,
+				clientCancel:   clientCancel,
+				redactor:       newSecretRedactor(),
+				pending:        make(map[string]chan rpcCallResult),
+				inFlightReqIDs: make(map[string]struct{}),
+				reqSem:         make(chan struct{}, 2),
+				beforeTerminateChild: func() {
+					termOnce.Do(func() {
+						close(terminateReached)
+						// Simulate TerminateJobObject killing child and unblocking pipe I/O.
+						close(mockStdin.unblockIO)
+					})
+				},
+			}
+			c.initSendSlots()
+			c.writerWG.Add(1)
+			go c.writeLoop()
+
+			// Stall writeLoop inside mockStdin.Write.
+			if err := c.Notify(context.Background(), "stall", nil); err != nil {
+				t.Fatalf("Notify: %v", err)
+			}
+			select {
+			case <-mockStdin.writeEntered:
+			case <-time.After(2 * time.Second):
+				close(mockStdin.unblockIO)
+				t.Fatal("timed out waiting for writeLoop to block inside stdin.Write")
+			}
+
+			if !explicit {
+				// failTransport MUST return immediately without deadlocking on stdin.Close().
+				failDone := make(chan struct{})
+				go func() {
+					c.failTransport(errTransportClosed)
+					close(failDone)
+				}()
+				select {
+				case <-failDone:
+				case <-time.After(500 * time.Millisecond):
+					close(mockStdin.unblockIO)
+					t.Fatal("failTransport deadlocked on stalled stdin.Close()")
+				}
+				select {
+				case <-mockStdin.closeEntered:
+				case <-time.After(500 * time.Millisecond):
+					close(mockStdin.unblockIO)
+					t.Fatal("expected closeStdinNonBlocking goroutine to invoke stdin.Close()")
+				}
+
+				teardownDone := make(chan struct{})
+				go func() {
+					c.teardown(context.Background(), false, errTransportClosed)
+					close(teardownDone)
+				}()
+				select {
+				case <-terminateReached:
+				case <-time.After(500 * time.Millisecond):
+					close(mockStdin.unblockIO)
+					t.Fatal("teardown deadlocked on stalled stdin.Close() ahead of child termination")
+				}
+				select {
+				case <-teardownDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for teardown completion after child termination unblocked pipe")
+				}
+			} else {
+				closeDone := make(chan struct{})
+				go func() {
+					_ = c.Close(context.Background())
+					close(closeDone)
+				}()
+				select {
+				case <-terminateReached:
+				case <-time.After(1 * time.Second):
+					close(mockStdin.unblockIO)
+					t.Fatal("explicit Close deadlocked on stalled stdin.Close() ahead of child termination")
+				}
+				select {
+				case <-closeDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for Close completion after child termination unblocked pipe")
+				}
+			}
+
+			select {
+			case <-c.stdinCloseDone:
+			case <-time.After(1 * time.Second):
+				t.Fatal("expected stdinCloseDone closed after pipe unblocked")
+			}
+		})
+	}
+}
+
+func TestStdioRPCRound34NumericRPCIDCanonicalization(t *testing.T) {
+	t.Run("canonical_numeric_equivalences_and_dos_bounds", func(t *testing.T) {
+		groups := []struct {
+			want   string
+			inputs []string
+		}{
+			{"n:1", []string{`1`, `1.0`, `1e0`, `1E+0`, `1.00e0`, ` 1 `}},
+			{"n:100", []string{`100`, `100.0`, `1e2`, `1E+2`, `1000e-1`}},
+			{"n:0", []string{`0`, `-0`, `0.0`, `-0.0`, `-0e5`, `0e+10`}},
+			{"n:3/2", []string{`1.5`, `15e-1`, `1.500`, `0.15e1`}},
+			{"n:-42", []string{`-42`, `-42.0`, `-4.2e1`}},
+		}
+		for _, g := range groups {
+			for _, raw := range g.inputs {
+				got, err := canonicalRPCID(json.RawMessage(raw))
+				if err != nil || got != g.want {
+					t.Fatalf("canonicalRPCID(%s) = (%q, %v), want (%q, nil)", raw, got, err, g.want)
+				}
+			}
+		}
+
+		// Extreme exponents, oversized numeric tokens, and invalid RFC 8259 numbers
+		// MUST be rejected cleanly without big.Rat CPU/memory DoS.
+		badNums := []string{
+			`1e9999999`,
+			`1e1025`,
+			`1e-1025`,
+			`01`,
+			`+1`,
+			`1.`,
+			`.5`,
+			`1e`,
+			`1e+`,
+			strings.Repeat("9", maxRPCNumericIDLen+1),
+		}
+		for _, bad := range badNums {
+			if got, err := canonicalRPCID(json.RawMessage(bad)); err == nil {
+				t.Fatalf("canonicalRPCID(%q) unexpectedly succeeded with %q, want error", bad, got)
+			}
+		}
+	})
+
+	t.Run("equivalent_numeric_duplicate_in_flight_requests_rejected", func(t *testing.T) {
+		pairs := []struct {
+			name string
+			id1  string
+			id2  string
+		}{
+			{"1_vs_1.0", `1`, `1.0`},
+			{"1_vs_1e0", `1`, `1e0`},
+			{"100_vs_1e2", `100`, `1e2`},
+			{"0_vs_-0.0", `0`, `-0.0`},
+		}
+		for _, tc := range pairs {
+			t.Run(tc.name, func(t *testing.T) {
+				clientCtx, clientCancel := context.WithCancel(context.Background())
+				defer clientCancel()
+
+				reqEntered := make(chan struct{})
+				exitCh := make(chan error, 1)
+				var calls atomic.Int32
+
+				c := &stdioRPCClient{
+					writeCh:        make(chan rpcWriteFrame, 4),
+					closingCh:      make(chan struct{}),
+					writerDone:     make(chan struct{}),
+					done:           make(chan struct{}),
+					clientCtx:      clientCtx,
+					clientCancel:   clientCancel,
+					redactor:       newSecretRedactor(),
+					pending:        make(map[string]chan rpcCallResult),
+					inFlightReqIDs: make(map[string]struct{}),
+					reqSem:         make(chan struct{}, 4),
+					onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+						if calls.Add(1) == 1 {
+							close(reqEntered)
+						}
+						<-ctx.Done()
+						return nil, &rpcError{Code: -32000, Message: "canceled"}
+					},
+					onExit: func(err error) {
+						select {
+						case exitCh <- err:
+						default:
+						}
+					},
+				}
+				c.initSendSlots()
+				close(c.writerDone)
+
+				l1 := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"m","params":{}}`, tc.id1)
+				l2 := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"m","params":{}}`, tc.id2)
+				if fatal := c.handleLine([]byte(l1)); fatal {
+					t.Fatalf("first request (%s) unexpectedly fatal", tc.id1)
+				}
+				<-reqEntered
+				if fatal := c.handleLine([]byte(l2)); !fatal {
+					t.Fatalf("equivalent numeric duplicate (%s vs %s) was NOT rejected", tc.id1, tc.id2)
+				}
+				select {
+				case exitErr := <-exitCh:
+					if !errors.Is(exitErr, errDuplicateRPCRequestID) {
+						t.Fatalf("onExit err = %v, want %v", exitErr, errDuplicateRPCRequestID)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for onExit")
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("onRequest invoked %d times for equivalent numeric duplicate, want 1", got)
+				}
+			})
+		}
+	})
+
+	t.Run("equivalent_numeric_response_correlates_outbound_call", func(t *testing.T) {
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		c := &stdioRPCClient{
+			writeCh:        make(chan rpcWriteFrame, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			inFlightReqIDs: make(map[string]struct{}),
+			reqSem:         make(chan struct{}, 4),
+		}
+		c.initSendSlots()
+
+		// Outbound Call 1 -> id: 1, reply arrives with "id": 1.0.
+		_, resCh1, err := c.startCall(context.Background(), "ping", nil)
+		if err != nil {
+			t.Fatalf("startCall 1: %v", err)
+		}
+		<-c.writeCh
+		c.returnSendSlot()
+		if fatal := c.handleLine([]byte(`{"jsonrpc":"2.0","id":1.0,"result":{"pong":1}}`)); fatal {
+			t.Fatal("response with id:1.0 unexpectedly fatal")
+		}
+		select {
+		case res := <-resCh1:
+			if res.err != nil || !strings.Contains(string(res.result), `"pong":1`) {
+				t.Fatalf("call 1 result = (%s, %v), want pong:1", string(res.result), res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for call 1 response correlated via id:1.0")
+		}
+
+		// Outbound Call 2 -> id: 2, reply arrives with "id": 2e0.
+		_, resCh2, err := c.startCall(context.Background(), "ping", nil)
+		if err != nil {
+			t.Fatalf("startCall 2: %v", err)
+		}
+		<-c.writeCh
+		c.returnSendSlot()
+		if fatal := c.handleLine([]byte(`{"jsonrpc":"2.0","id":2e0,"result":{"pong":2}}`)); fatal {
+			t.Fatal("response with id:2e0 unexpectedly fatal")
+		}
+		select {
+		case res := <-resCh2:
+			if res.err != nil || !strings.Contains(string(res.result), `"pong":2`) {
+				t.Fatalf("call 2 result = (%s, %v), want pong:2", string(res.result), res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for call 2 response correlated via id:2e0")
+		}
+	})
+}
