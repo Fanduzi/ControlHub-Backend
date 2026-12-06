@@ -48,6 +48,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"machine_principal_credentials":    {"id", "machine_principal_id", "created_by_user_id", "rotated_from_credential_id"},
 		"collector_scan_ledger":            {"id", "machine_principal_id"},
 		"query_executions":                 {"id", "target_resource_id", "actor_user_id", "actor_machine_principal_id"},
+		"query_access_requests":            {"id", "target_resource_id", "requester_user_id", "reviewer_user_id"},
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
@@ -99,6 +100,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"git_service_catalog_dependencies",
 		"query_executions",
 		"query_execution_claims",
+		"query_access_requests",
 		"audit_events",
 	} {
 		assertNoForeignKeys(t, db, tableName)

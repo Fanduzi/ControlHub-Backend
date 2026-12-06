@@ -44,6 +44,9 @@ func TestQueryAccessRequestLifecycleAndAudit(t *testing.T) {
 	db := setupTestDB(t)
 	resourceRepo := mysql.NewResourceRepository(db)
 	targetID := createBoundaryQueryTarget(t, resourceRepo)
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM query_access_requests WHERE target_resource_id = ?`, targetID)
+	})
 
 	authSvc := service.NewAuthService(mysql.NewUserRepository(db), authzIntegrationSecret)
 	qtRepo := mysql.NewQueryTargetRepository(db)
