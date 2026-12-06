@@ -30,6 +30,14 @@ func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 	return curRoot.Remove(name)
 }
 
+func removeConfinedNonDirEntry(curRoot *os.Root, name string) error {
+	return curRoot.Remove(name)
+}
+
+func removeConfinedDirEntry(wsRoot *os.Root, relPath string) error {
+	return wsRoot.Remove(relPath)
+}
+
 // isProcessGroupAlive reports whether any live process remains in -pid.
 // Because the parent has not yet called cmd.Wait(), POSIX prohibits PID/PGID
 // reuse; ESRCH or EPERM (on Darwin when only a zombie leader remains in the

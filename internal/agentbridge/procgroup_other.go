@@ -22,6 +22,14 @@ func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 	return curRoot.Remove(name)
 }
 
+func removeConfinedNonDirEntry(curRoot *os.Root, name string) error {
+	return curRoot.Remove(name)
+}
+
+func removeConfinedDirEntry(wsRoot *os.Root, relPath string) error {
+	return wsRoot.Remove(relPath)
+}
+
 // startLeaderExitWatcher reports unsupported on non-Unix platforms.
 func startLeaderExitWatcher(_ int) (exitedCh <-chan bool, stop func(), supported bool) {
 	return nil, func() {}, false

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"runtime"
 	"strings"
 	"sync"
@@ -35,13 +36,16 @@ const (
 	fileDispositionPosixSemantics          = 0x00000002
 	fileDispositionIgnoreReadonlyAttribute = 0x00000010
 
-	ntDelete               = 0x00010000
-	ntSynchronize          = 0x00100000
-	ntFileShareAll         = 0x00000007
-	ntFileOpen             = 0x00000001
-	ntFileNonDirectoryFile = 0x00000040
-	ntFileOpenReparsePoint = 0x00200000
-	ntObjCaseInsensitive   = 0x00000040
+	ntDelete                   = 0x00010000
+	ntSynchronize              = 0x00100000
+	ntFileShareAll             = 0x00000007
+	ntFileOpen                 = 0x00000001
+	ntFileDirectoryFile        = 0x00000001
+	ntFileNonDirectoryFile     = 0x00000040
+	ntFileOpenReparsePoint     = 0x00200000
+	ntObjCaseInsensitive       = 0x00000040
+	ntStatusObjectNameNotFound = 0xC0000034
+	ntStatusObjectPathNotFound = 0xC000003A
 )
 
 var (
@@ -350,20 +354,20 @@ func terminateWindowsChild(cmd *exec.Cmd) {
 	}
 }
 
-// removeConfinedRegularFile unlinks a regular file strictly inside curRoot via
-// directory-handle-confined NtCreateFile(FILE_OPEN_REPARSE_POINT|
-// FILE_NON_DIRECTORY_FILE) WITHOUT ever invoking Go's os.Root.Remove (which
-// clears FILE_ATTRIBUTE_READONLY as a compatibility fallback) or curRoot.Chmod.
+// unlinkConfinedEntry unlinks one direct child entry strictly inside curRoot
+// via directory-handle-confined NtCreateFile(DELETE|SYNCHRONIZE, createOptions)
+// WITHOUT ever invoking Go's os.Root.Remove (which clears
+// FILE_ATTRIBUTE_READONLY as a compatibility fallback) or curRoot.Chmod.
 // On NTFS/ReFS, FileDispositionInfoEx with IGNORE_READONLY_ATTRIBUTE unlinks
-// both writable and read-only files/hard-links without mutating shared MFT
+// both writable and read-only entries/hard-links without mutating shared MFT
 // attributes; on filesystems lacking FileDispositionInfoEx (e.g. FAT32),
 // standard FileDispositionInfo on the EXACT SAME open handle unlinks ordinary
-// writable files with zero TOCTOU and zero attribute mutation. If neither
+// writable entries with zero TOCTOU and zero attribute mutation. If neither
 // attribute-preserving disposition succeeds, the cleanup error is returned
 // without mutating FILE_ATTRIBUTE_READONLY.
-func removeConfinedRegularFile(curRoot *os.Root, name string) error {
+func unlinkConfinedEntry(curRoot *os.Root, name string, createOptions uint32) error {
 	if curRoot == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return errors.New("invalid confined file name")
+		return errors.New("invalid confined entry name")
 	}
 	df, err := curRoot.Open(".")
 	if err != nil {
@@ -373,11 +377,11 @@ func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 
 	utf16Name, err := syscall.UTF16FromString(name)
 	if err != nil || len(utf16Name) < 2 {
-		return errors.New("invalid confined UTF-16 file name")
+		return errors.New("invalid confined UTF-16 entry name")
 	}
 	byteLen := (len(utf16Name) - 1) * 2
 	if byteLen <= 0 || byteLen > 0xFFFE {
-		return errors.New("confined file name exceeds NT UNICODE_STRING limit")
+		return errors.New("confined entry name exceeds NT UNICODE_STRING limit")
 	}
 	uName := ntUnicodeString{
 		Length:        uint16(byteLen),
@@ -401,7 +405,7 @@ func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 		0,
 		uintptr(ntFileShareAll),
 		uintptr(ntFileOpen),
-		uintptr(ntFileOpenReparsePoint|ntFileNonDirectoryFile),
+		uintptr(createOptions),
 		0,
 		0,
 	)
@@ -410,12 +414,16 @@ func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 	runtime.KeepAlive(&oa)
 	runtime.KeepAlive(df)
 	if int32(status) < 0 || h == 0 {
-		return fmt.Errorf("open confined file for delete: ntstatus 0x%08x", uint32(status))
+		ntStatus := uint32(status)
+		if ntStatus == ntStatusObjectNameNotFound || ntStatus == ntStatusObjectPathNotFound {
+			return fmt.Errorf("open confined entry for delete (ntstatus 0x%08x): %w", ntStatus, os.ErrNotExist)
+		}
+		return fmt.Errorf("open confined entry for delete: ntstatus 0x%08x", ntStatus)
 	}
 	defer func() { _ = syscall.CloseHandle(h) }()
 
 	// 1. Extended disposition (NTFS/ReFS, Windows 10 1607+): unlinks writable
-	//    and read-only files/hard-links without mutating FILE_ATTRIBUTE_READONLY.
+	//    and read-only entries/hard-links without mutating FILE_ATTRIBUTE_READONLY.
 	dispEx := fileDispositionInfoEx{
 		Flags: fileDispositionDelete | fileDispositionPosixSemantics | fileDispositionIgnoreReadonlyAttribute,
 	}
@@ -430,7 +438,7 @@ func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 	}
 
 	// 2. Fallback on the EXACT SAME open handle h (e.g. FAT32/older FS lacking
-	//    FileDispositionInfoEx): unlinks writable files with zero TOCTOU and
+	//    FileDispositionInfoEx): unlinks writable entries with zero TOCTOU and
 	//    zero attribute mutation. Never clear FILE_ATTRIBUTE_READONLY.
 	disp := fileDispositionInfo{DeleteFile: 1}
 	ok, _, stdErr := procSetFileInformationByHandle.Call(
@@ -446,6 +454,48 @@ func removeConfinedRegularFile(curRoot *os.Root, name string) error {
 		return stdErr
 	}
 	return exErr
+}
+
+// removeConfinedRegularFile unlinks a regular file strictly inside curRoot via
+// directory-handle-confined NtCreateFile(FILE_OPEN_REPARSE_POINT|
+// FILE_NON_DIRECTORY_FILE) without invoking Go's attribute-clearing
+// os.Root.Remove or curRoot.Chmod.
+func removeConfinedRegularFile(curRoot *os.Root, name string) error {
+	return unlinkConfinedEntry(curRoot, name, ntFileOpenReparsePoint|ntFileNonDirectoryFile)
+}
+
+// removeConfinedNonDirEntry unlinks a symlink, junction, or other non-directory
+// entry strictly inside curRoot via NtCreateFile(FILE_OPEN_REPARSE_POINT),
+// omitting FILE_NON_DIRECTORY_FILE so NTFS directory junctions/symlinks open
+// directly on the reparse point handle without following them.
+func removeConfinedNonDirEntry(curRoot *os.Root, name string) error {
+	return unlinkConfinedEntry(curRoot, name, ntFileOpenReparsePoint)
+}
+
+// removeConfinedDirEntry removes a directory strictly inside wsRoot via
+// directory-handle-confined NtCreateFile(FILE_OPEN_REPARSE_POINT|
+// FILE_DIRECTORY_FILE) so the kernel atomically enforces directory type on the
+// open handle and removes even read-only directories via FileDispositionInfoEx
+// without ever calling Go's attribute-clearing os.Root.Remove or Chmod.
+func removeConfinedDirEntry(wsRoot *os.Root, relPath string) error {
+	if wsRoot == nil || relPath == "" || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, `\`) {
+		return errors.New("invalid confined directory path")
+	}
+	parentRel := path.Dir(relPath)
+	base := path.Base(relPath)
+	if base == "" || base == "." || base == ".." {
+		return errors.New("invalid confined directory base name")
+	}
+	parentRoot := wsRoot
+	if parentRel != "." {
+		sub, err := wsRoot.OpenRoot(parentRel)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = sub.Close() }()
+		parentRoot = sub
+	}
+	return unlinkConfinedEntry(parentRoot, base, ntFileOpenReparsePoint|ntFileDirectoryFile)
 }
 
 // startLeaderExitWatcher monitors child pid for exit (without reaping it) using

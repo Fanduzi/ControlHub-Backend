@@ -313,7 +313,7 @@ const (
 
 type acpToolLocation struct {
 	Path    string
-	Line    int
+	Line    uint32
 	HasLine bool
 }
 
@@ -412,6 +412,7 @@ type acpSessionHandle struct {
 	beforeOuterUpdateDecode      func()       // Optional test hook invoked after capturing active turnGen before decoding outer session/update routing.
 	onNotificationEntered        func(string) // Optional test hook invoked after handleNotification snapshots active turn before awaiting startedCh.
 	onExitEntered                func()       // Optional test hook invoked in handleProcessExit right before turnWG.Wait.
+	beforeApprovalReply          func()       // Optional test hook invoked after RequestApproval returns before acquiring outboundSem for reply.
 }
 
 func (h *acpSessionHandle) outboundSemChan() chan struct{} {
@@ -2286,13 +2287,16 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		return acpCancelledPermissionOutcome(), nil
 	}
 
-	dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
+	dec, err := invokeApprovalCallback(apprCtx, h.callbacks, ApprovalRequest{
 		TurnID:  snap.turnID,
 		Kind:    ApprovalKindPermission,
 		Title:   title,
 		Detail:  detail,
 		Options: options,
 	})
+	if hook := h.beforeApprovalReply; hook != nil {
+		hook()
+	}
 	// Serialize final h.turnCanceled recheck + bounded outbound reply enqueue
 	// under h.outboundSem so a "selected" response is either enqueued strictly
 	// BEFORE session/cancel, or CancelTurn enqueued session/cancel first and
@@ -2569,6 +2573,57 @@ func isConcreteACPRawInput(canon string) bool {
 	}
 }
 
+func isAbsoluteACPLocationPath(p string) bool {
+	if p == "" || strings.TrimSpace(p) == "" || strings.IndexByte(p, 0) >= 0 {
+		return false
+	}
+	// POSIX absolute path.
+	if p[0] == '/' {
+		return true
+	}
+	// Windows drive-letter absolute path (C:\... or C:/...).
+	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		return true
+	}
+	// Windows UNC path (\\server\share or \\server\share\...).
+	if len(p) >= 5 && p[0] == '\\' && p[1] == '\\' {
+		rest := p[2:]
+		sep := strings.IndexByte(rest, '\\')
+		if sep <= 0 {
+			return false
+		}
+		host := rest[:sep]
+		if host == "." || host == ".." || strings.ContainsAny(host, `/\`) {
+			return false
+		}
+		afterHost := rest[sep+1:]
+		shareEnd := strings.IndexByte(afterHost, '\\')
+		share := afterHost
+		if shareEnd >= 0 {
+			share = afterHost[:shareEnd]
+		}
+		return share != "" && share != "." && share != ".." && !strings.ContainsAny(share, `/\`)
+	}
+	return false
+}
+
+func decodeStrictPositiveUint32JSON(raw json.RawMessage) (uint32, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] < '1' || trimmed[0] > '9' {
+		return 0, errors.New("location line must be an unquoted positive integer")
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return 0, errors.New("location line must be an unquoted positive integer")
+		}
+	}
+	n, err := strconv.ParseUint(string(trimmed), 10, 32)
+	if err != nil || n < 1 {
+		return 0, errors.New("location line must be an integer between 1 and 4294967295")
+	}
+	return uint32(n), nil
+}
+
 func decodeACPToolLocations(raw json.RawMessage) ([]acpToolLocation, error) {
 	if err := validateStrictJSONUTF8(raw); err != nil {
 		return nil, err
@@ -2595,22 +2650,16 @@ func decodeACPToolLocations(raw json.RawMessage) ([]acpToolLocation, error) {
 			return nil, errors.New("location missing path")
 		}
 		pathVal, err := decodeStrictJSONString(pathRaw)
-		if err != nil || strings.TrimSpace(pathVal) == "" {
-			return nil, errors.New("location has empty path")
+		if err != nil || !isAbsoluteACPLocationPath(pathVal) {
+			return nil, errors.New("location path must be an absolute path")
 		}
 		loc := acpToolLocation{Path: strings.Clone(pathVal)}
 		if lineRaw, hasLine := fields["line"]; hasLine && hasNonNullJSON(lineRaw) {
-			var num json.Number
-			dec := json.NewDecoder(bytes.NewReader(lineRaw))
-			dec.UseNumber()
-			if err := dec.Decode(&num); err != nil {
-				return nil, errors.New("location has invalid line")
+			n, err := decodeStrictPositiveUint32JSON(lineRaw)
+			if err != nil {
+				return nil, err
 			}
-			n, err := num.Int64()
-			if err != nil || n < 0 || n > int64(^uint(0)>>1) {
-				return nil, errors.New("location line must be a non-negative integer")
-			}
-			loc.Line = int(n)
+			loc.Line = n
 			loc.HasLine = true
 		}
 		out = append(out, loc)

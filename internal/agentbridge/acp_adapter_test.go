@@ -4369,11 +4369,14 @@ func TestACPRound17Hardening(t *testing.T) {
 					events = append(events, ev)
 					eventsMu.Unlock()
 				},
-				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+				RequestApprovalFunc: func(ctx context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
 					close(inApproval)
-					<-releaseApproval
-					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+					<-ctx.Done()
+					return ApprovalDecision{Decision: ApprovalCancel}, ctx.Err()
 				},
+			},
+			beforeApprovalReply: func() {
+				<-releaseApproval
 			},
 		}
 		h.onTransportGone = func() {
@@ -8626,7 +8629,7 @@ func TestACPRound33NullRequestIDPreservesActivePrompt(t *testing.T) {
 		clientCancel:      rpcCancel,
 		redactor:          newSecretRedactor(),
 		pending:           make(map[string]chan rpcCallResult),
-		inFlightReqIDs:    make(map[string]struct{}),
+		inFlightReqIDs:    make(map[string]*inFlightReqEntry),
 		reqSem:            make(chan struct{}, 4),
 		onNotificationSeq: h.handleNotificationWithSeq,
 		onRequestPrepare:  h.prepareServerRequest,
@@ -8716,5 +8719,232 @@ func TestACPRound33NullRequestIDPreservesActivePrompt(t *testing.T) {
 	case <-completedCh:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for EventTurnCompleted after id:null requests")
+	}
+}
+
+func TestACPRound35StrictLocationValidation(t *testing.T) {
+	// Round-35 Item 3: ACP v1 locations MUST require an absolute path (POSIX,
+	// Windows drive letter, or UNC) and an optional unquoted integer line in
+	// [1, math.MaxUint32]. Relative paths, quoted line numbers, 0, negative,
+	// float, or > MaxUint32 values MUST fail closed on both direct
+	// session/request_permission and prior session/update proposals.
+	newTestACPHandle := func(onApproval func(ApprovalRequest)) *acpSessionHandle {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		t.Cleanup(sessionCancel)
+		return &acpSessionHandle{
+			sessionID:       "sess_r35_loc",
+			acpSessionID:    "acp_r35_loc",
+			activeTurnID:    "turn_r35_loc",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			redactor:        newSecretRedactor(),
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			outboundSem:     make(chan struct{}, 1),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+					if onApproval != nil {
+						onApproval(req)
+					}
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+	}
+
+	invalidCases := []struct {
+		name      string
+		locations string
+	}{
+		{name: "relative_path", locations: `[{"path":"foo/bar.go"}]`},
+		{name: "dotdot_relative_path", locations: `[{"path":"../secret"}]`},
+		{name: "dotslash_relative_path", locations: `[{"path":"./main.go"}]`},
+		{name: "drive_relative_windows_path", locations: `[{"path":"C:relative.go"}]`},
+		{name: "single_backslash_relative", locations: `[{"path":"\\relative\\a.go"}]`},
+		{name: "incomplete_unc_host_only", locations: `[{"path":"\\\\server"}]`},
+		{name: "incomplete_unc_empty_share", locations: `[{"path":"\\\\server\\"}]`},
+		{name: "leading_space_path", locations: `[{"path":" /workspace/main.go"}]`},
+		{name: "quoted_line_string", locations: `[{"path":"/workspace/main.go","line":"10"}]`},
+		{name: "line_zero", locations: `[{"path":"/workspace/main.go","line":0}]`},
+		{name: "line_negative", locations: `[{"path":"/workspace/main.go","line":-1}]`},
+		{name: "line_above_uint32", locations: `[{"path":"/workspace/main.go","line":4294967296}]`},
+		{name: "line_float", locations: `[{"path":"/workspace/main.go","line":1.5}]`},
+		{name: "line_exponent", locations: `[{"path":"/workspace/main.go","line":1e2}]`},
+		{name: "line_bool", locations: `[{"path":"/workspace/main.go","line":true}]`},
+		{name: "line_object", locations: `[{"path":"/workspace/main.go","line":{}}]`},
+	}
+
+	newReqCtx := func() context.Context {
+		ctx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_r35_loc",
+			turnGen: 1,
+			active:  true,
+		})
+		return context.WithValue(ctx, rpcRequestSeqKey{}, uint64(2))
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("reject_direct_"+tc.name, func(t *testing.T) {
+			var prompted atomic.Int32
+			h := newTestACPHandle(func(_ ApprovalRequest) { prompted.Add(1) })
+			params := json.RawMessage(fmt.Sprintf(
+				`{"sessionId":"acp_r35_loc","toolCall":{"toolCallId":"tc_%s","title":"Edit file","locations":%s},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}`,
+				tc.name, tc.locations,
+			))
+			res, rpcErr := h.handleServerRequest(newReqCtx(), "session/request_permission", params)
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+			}
+			if prompted.Load() != 0 {
+				t.Fatalf("invalid location %s prompted user for approval; must fail closed", tc.locations)
+			}
+			b, _ := json.Marshal(res)
+			if !strings.Contains(string(b), `"cancelled"`) {
+				t.Fatalf("invalid location %s outcome = %s, want cancelled", tc.locations, string(b))
+			}
+		})
+
+		t.Run("reject_via_tool_call_update_"+tc.name, func(t *testing.T) {
+			var prompted atomic.Int32
+			h := newTestACPHandle(func(_ ApprovalRequest) { prompted.Add(1) })
+			update := json.RawMessage(fmt.Sprintf(
+				`{"sessionId":"acp_r35_loc","update":{"sessionUpdate":"tool_call","toolCallId":"tc_u_%s","title":"Edit file","locations":%s}}`,
+				tc.name, tc.locations,
+			))
+			h.handleNotificationWithSeq(1, "session/update", update)
+			params := json.RawMessage(fmt.Sprintf(
+				`{"sessionId":"acp_r35_loc","toolCall":{"toolCallId":"tc_u_%s"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}`,
+				tc.name,
+			))
+			res, rpcErr := h.handleServerRequest(newReqCtx(), "session/request_permission", params)
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+			}
+			if prompted.Load() != 0 {
+				t.Fatalf("invalid prior location %s prompted user for approval; must fail closed", tc.locations)
+			}
+			b, _ := json.Marshal(res)
+			if !strings.Contains(string(b), `"cancelled"`) {
+				t.Fatalf("invalid prior location %s outcome = %s, want cancelled", tc.locations, string(b))
+			}
+		})
+	}
+
+	validCases := []struct {
+		name       string
+		locations  string
+		wantSubstr string
+	}{
+		{name: "posix_with_line", locations: `[{"path":"/workspace/main.go","line":42}]`, wantSubstr: `/workspace/main.go:42`},
+		{name: "posix_max_uint32_line", locations: `[{"path":"/workspace/main.go","line":4294967295}]`, wantSubstr: `/workspace/main.go:4294967295`},
+		{name: "posix_null_line", locations: `[{"path":"/workspace/main.go","line":null}]`, wantSubstr: `/workspace/main.go`},
+		{name: "windows_drive_backslash", locations: `[{"path":"C:\\repo\\main.go","line":7}]`, wantSubstr: formatExactFilePath(`C:\repo\main.go`) + `:7`},
+		{name: "windows_drive_slash", locations: `[{"path":"d:/repo/main.go","line":1}]`, wantSubstr: `d:/repo/main.go:1`},
+		{name: "windows_unc_path", locations: `[{"path":"\\\\filesrv\\share\\src\\main.go"}]`, wantSubstr: formatExactFilePath(`\\filesrv\share\src\main.go`)},
+	}
+
+	for _, tc := range validCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			var gotReq ApprovalRequest
+			var prompted atomic.Int32
+			h := newTestACPHandle(func(req ApprovalRequest) {
+				gotReq = req
+				prompted.Add(1)
+			})
+			params := json.RawMessage(fmt.Sprintf(
+				`{"sessionId":"acp_r35_loc","toolCall":{"toolCallId":"tc_ok_%s","title":"Edit file","locations":%s},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}`,
+				tc.name, tc.locations,
+			))
+			res, rpcErr := h.handleServerRequest(newReqCtx(), "session/request_permission", params)
+			if rpcErr != nil {
+				t.Fatalf("unexpected rpcErr: %+v", rpcErr)
+			}
+			if prompted.Load() != 1 {
+				t.Fatalf("valid location %s was rejected (prompted=%d)", tc.locations, prompted.Load())
+			}
+			if !strings.Contains(gotReq.Detail, tc.wantSubstr) {
+				t.Fatalf("approval detail %q missing expected location %q", gotReq.Detail, tc.wantSubstr)
+			}
+			b, _ := json.Marshal(res)
+			if !strings.Contains(string(b), `"selected"`) {
+				t.Fatalf("valid location %s outcome = %s, want selected", tc.locations, string(b))
+			}
+		})
+	}
+}
+
+func TestDirectCloseFromApprovalACP(t *testing.T) {
+	// Round-35 Item 4: Calling handle.Close(ctx) synchronously from inside a
+	// direct ACP RequestApproval callback MUST NOT deadlock on stdioRPCClient
+	// reqWG.Wait().
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	defer sessionCancel()
+	rpcCtx, rpcCancel := context.WithCancel(context.Background())
+	defer rpcCancel()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+
+	closeDone := make(chan error, 1)
+	var h *acpSessionHandle
+	h = &acpSessionHandle{
+		sessionID:       "sess_r35_close_appr_acp",
+		acpSessionID:    "acp_r35_close_appr",
+		activeTurnID:    "turn_r35_close_appr",
+		turnGen:         1,
+		sessionCtx:      sessionCtx,
+		sessionCancel:   sessionCancel,
+		redactor:        newSecretRedactor(),
+		approvalCancels: make(map[uint64]context.CancelFunc),
+		outboundSem:     make(chan struct{}, 1),
+		toolNames:       make(map[[32]byte]string),
+		toolCalls:       make(map[string]acpTrackedToolCall),
+		callbacks: CallbackFuncs{
+			RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				closeDone <- h.Close(closeCtx)
+				return ApprovalDecision{Decision: ApprovalCancel}, context.Canceled
+			},
+		},
+	}
+
+	rpc := &stdioRPCClient{
+		stdin:             pw,
+		writeCh:           make(chan rpcWriteFrame, 8),
+		closingCh:         make(chan struct{}),
+		writerDone:        make(chan struct{}),
+		done:              make(chan struct{}),
+		clientCtx:         rpcCtx,
+		clientCancel:      rpcCancel,
+		redactor:          newSecretRedactor(),
+		pending:           make(map[string]chan rpcCallResult),
+		inFlightReqIDs:    make(map[string]*inFlightReqEntry),
+		reqSem:            make(chan struct{}, 4),
+		onNotificationSeq: h.handleNotificationWithSeq,
+		onRequestPrepare:  h.prepareServerRequest,
+		onRequest:         h.handleServerRequest,
+		onExit:            h.handleProcessExit,
+	}
+	rpc.initSendSlots()
+	rpc.writerWG.Add(1)
+	go rpc.writeLoop()
+	h.rpc = rpc
+
+	permLine := []byte(`{"jsonrpc":"2.0","id":"appr-close-1","method":"session/request_permission","params":{"sessionId":"acp_r35_close_appr","toolCall":{"toolCallId":"tc_close_1","title":"Run ls","kind":"execute","rawInput":{"cmd":"ls"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}`)
+	if fatal := rpc.handleLine(permLine); fatal {
+		t.Fatal("handleLine unexpectedly fatal")
+	}
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("synchronous Close() from ACP RequestApproval returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DEADLOCK: synchronous Close() inside ACP RequestApproval did not complete within 2s")
 	}
 }

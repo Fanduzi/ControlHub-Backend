@@ -111,6 +111,20 @@ type rpcWriteFrame struct {
 	releaseReqID string
 }
 
+type inFlightReqEntry struct {
+	flushing  bool
+	flushedCh chan struct{}
+	closeOnce sync.Once
+}
+
+func (e *inFlightReqEntry) closeFlushed() {
+	if e != nil && e.flushedCh != nil {
+		e.closeOnce.Do(func() {
+			close(e.flushedCh)
+		})
+	}
+}
+
 type stdioRPCReplyHandle struct {
 	client   *stdioRPCClient
 	rawID    json.RawMessage
@@ -251,7 +265,7 @@ type stdioRPCClient struct {
 	exitErr         error
 	pending         map[string]chan rpcCallResult
 	drainedPending  map[string]struct{}
-	inFlightReqIDs  map[string]struct{}
+	inFlightReqIDs  map[string]*inFlightReqEntry
 	clientCtx       context.Context
 	clientCancel    context.CancelFunc
 	reqSem          chan struct{}
@@ -353,7 +367,7 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		writeCh:           make(chan rpcWriteFrame, maxOutboundFrames),
 		sendSlots:         makeSendSlots(maxOutboundFrames),
 		pending:           make(map[string]chan rpcCallResult),
-		inFlightReqIDs:    make(map[string]struct{}),
+		inFlightReqIDs:    make(map[string]*inFlightReqEntry),
 		clientCtx:         clientCtx,
 		clientCancel:      clientCancel,
 		reqSem:            make(chan struct{}, maxConcurrentServerRequests),
@@ -524,7 +538,7 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		finalErr = c.exitErr
 		pending := c.pending
 		c.pending = make(map[string]chan rpcCallResult)
-		clear(c.inFlightReqIDs)
+		c.clearInFlightReqIDsLocked()
 		c.mu.Unlock()
 
 		c.reqWG.Wait()
@@ -1116,6 +1130,13 @@ func (c *stdioRPCClient) outboundLenCap() (int, int) {
 	return len(c.outCh), cap(c.outCh)
 }
 
+func (c *stdioRPCClient) clearInFlightReqIDsLocked() {
+	for _, entry := range c.inFlightReqIDs {
+		entry.closeFlushed()
+	}
+	clear(c.inFlightReqIDs)
+}
+
 func (c *stdioRPCClient) tryPushFrameLocked(frame []byte, releaseReqID string) bool {
 	if c.writeCh != nil {
 		select {
@@ -1128,7 +1149,10 @@ func (c *stdioRPCClient) tryPushFrameLocked(frame []byte, releaseReqID string) b
 	select {
 	case c.outCh <- frame:
 		if releaseReqID != "" {
-			delete(c.inFlightReqIDs, releaseReqID)
+			if entry := c.inFlightReqIDs[releaseReqID]; entry != nil {
+				delete(c.inFlightReqIDs, releaseReqID)
+				entry.closeFlushed()
+			}
 		}
 		return true
 	default:
@@ -1375,47 +1399,62 @@ func (c *stdioRPCClient) replyErrorNonBlockingForRequest(rawID json.RawMessage, 
 		return false
 	}
 
-	c.mu.Lock()
-	if c.closed || c.closing || c.transportFailed {
-		c.mu.Unlock()
-		return true
-	}
-	if idKey != "" {
-		if c.inFlightReqIDs == nil {
-			c.inFlightReqIDs = make(map[string]struct{})
-		}
-		if _, dup := c.inFlightReqIDs[idKey]; dup {
+	for {
+		c.mu.Lock()
+		if c.closed || c.closing || c.transportFailed {
 			c.mu.Unlock()
-			c.failTransport(errDuplicateRPCRequestID)
-			go c.teardown(context.Background(), false, errDuplicateRPCRequestID)
-			return false
+			return true
 		}
-	}
-	if c.sendSlots != nil {
-		select {
-		case <-c.sendSlots:
-		default:
+		if idKey != "" {
+			if c.inFlightReqIDs == nil {
+				c.inFlightReqIDs = make(map[string]*inFlightReqEntry)
+			}
+			if existing := c.inFlightReqIDs[idKey]; existing != nil {
+				if !existing.flushing {
+					c.mu.Unlock()
+					c.failTransport(errDuplicateRPCRequestID)
+					go c.teardown(context.Background(), false, errDuplicateRPCRequestID)
+					return false
+				}
+				waitCh := existing.flushedCh
+				c.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-c.closingCh:
+					return true
+				}
+			}
+		}
+		if c.sendSlots != nil {
+			select {
+			case <-c.sendSlots:
+			default:
+				c.mu.Unlock()
+				c.failTransport(errWriteQueueFull)
+				go c.teardown(context.Background(), false, errWriteQueueFull)
+				return false
+			}
+		}
+		var entry *inFlightReqEntry
+		if c.writeCh != nil && idKey != "" {
+			entry = &inFlightReqEntry{}
+			c.inFlightReqIDs[idKey] = entry
+		}
+		if !c.tryPushFrameLocked(frame, idKey) {
+			if entry != nil && c.inFlightReqIDs[idKey] == entry {
+				delete(c.inFlightReqIDs, idKey)
+				entry.closeFlushed()
+			}
 			c.mu.Unlock()
+			c.returnSendSlot()
 			c.failTransport(errWriteQueueFull)
 			go c.teardown(context.Background(), false, errWriteQueueFull)
 			return false
 		}
-	}
-	if c.writeCh != nil && idKey != "" {
-		c.inFlightReqIDs[idKey] = struct{}{}
-	}
-	if !c.tryPushFrameLocked(frame, idKey) {
-		if c.writeCh != nil && idKey != "" {
-			delete(c.inFlightReqIDs, idKey)
-		}
 		c.mu.Unlock()
-		c.returnSendSlot()
-		c.failTransport(errWriteQueueFull)
-		go c.teardown(context.Background(), false, errWriteQueueFull)
-		return false
+		return true
 	}
-	c.mu.Unlock()
-	return true
 }
 
 // writeJSON enqueues one frame for the dedicated writer goroutine. A stalled
@@ -1479,7 +1518,10 @@ func (c *stdioRPCClient) writeJSONWithRelease(ctx context.Context, v any, releas
 	case c.outCh <- frame:
 		if releaseReqID != "" {
 			c.mu.Lock()
-			delete(c.inFlightReqIDs, releaseReqID)
+			if entry := c.inFlightReqIDs[releaseReqID]; entry != nil {
+				delete(c.inFlightReqIDs, releaseReqID)
+				entry.closeFlushed()
+			}
 			c.mu.Unlock()
 		}
 		return nil
@@ -1544,26 +1586,50 @@ func (c *stdioRPCClient) writeLoop() {
 		default:
 		}
 		var err error
+		var flushingEntry *inFlightReqEntry
 		if frame.releaseReqID != "" && len(frame.data) > 1 && frame.data[len(frame.data)-1] == '\n' {
-			// Write the complete NDJSON reply body WITHOUT the terminating '\n'
-			// while frame.releaseReqID stays reserved in c.inFlightReqIDs so a
-			// blocked stdin pipe still rejects duplicates. Release the ID right
-			// before writing the final '\n' byte so legitimate peer reuse upon
-			// reading the complete reply line never triggers a false duplicate.
+			// Phase 1 (flushing == false): write the complete NDJSON reply body
+			// WITHOUT the terminating '\n'. Any incoming duplicate request with
+			// frame.releaseReqID sees flushing == false and fails closed
+			// immediately with errDuplicateRPCRequestID.
 			err = writeAll(c.stdin, frame.data[:len(frame.data)-1])
 			if err == nil {
+				// Phase 2 (flushing == true): mark the entry flushing BEFORE
+				// writing the final '\n'. A stalled '\n' write keeps flushedCh
+				// open so no duplicate request can dispatch while '\n' is
+				// unwritten, while legitimate immediate peer reuse after
+				// reading '\n' awaits flushedCh until writeAll("\n") completes
+				// and releases the ID cleanly.
 				c.mu.Lock()
-				delete(c.inFlightReqIDs, frame.releaseReqID)
+				flushingEntry = c.inFlightReqIDs[frame.releaseReqID]
+				if flushingEntry != nil {
+					flushingEntry.flushing = true
+					if flushingEntry.flushedCh == nil {
+						flushingEntry.flushedCh = make(chan struct{})
+					}
+				}
 				c.mu.Unlock()
+
 				err = writeAll(c.stdin, frame.data[len(frame.data)-1:])
+				if err == nil && flushingEntry != nil {
+					c.mu.Lock()
+					if c.inFlightReqIDs[frame.releaseReqID] == flushingEntry {
+						delete(c.inFlightReqIDs, frame.releaseReqID)
+					}
+					c.mu.Unlock()
+					flushingEntry.closeFlushed()
+				}
 			}
 		} else {
-			if frame.releaseReqID != "" {
+			err = writeAll(c.stdin, frame.data)
+			if err == nil && frame.releaseReqID != "" {
 				c.mu.Lock()
-				delete(c.inFlightReqIDs, frame.releaseReqID)
+				if entry := c.inFlightReqIDs[frame.releaseReqID]; entry != nil {
+					delete(c.inFlightReqIDs, frame.releaseReqID)
+					entry.closeFlushed()
+				}
 				c.mu.Unlock()
 			}
-			err = writeAll(c.stdin, frame.data)
 		}
 		if err != nil {
 			wErr := fmt.Errorf("%w: write json-rpc message: %w", errTransportClosed, err)
@@ -1577,6 +1643,12 @@ func (c *stdioRPCClient) writeLoop() {
 				if c.exitErr == nil {
 					c.exitErr = wErr
 				}
+			}
+			if flushingEntry != nil {
+				if c.inFlightReqIDs[frame.releaseReqID] == flushingEntry {
+					delete(c.inFlightReqIDs, frame.releaseReqID)
+				}
+				flushingEntry.closeFlushed()
 			}
 			c.mu.Unlock()
 			c.closeStdinNonBlocking()
@@ -1655,7 +1727,7 @@ func (c *stdioRPCClient) failTransport(err error) {
 		}
 	}
 	c.pending = make(map[string]chan rpcCallResult)
-	clear(c.inFlightReqIDs)
+	c.clearInFlightReqIDsLocked()
 	if c.exitErr == nil || (isProtocolCauseError(err) && errors.Is(c.exitErr, errTransportClosed)) {
 		c.exitErr = err
 	}
@@ -1748,32 +1820,51 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 		// Reject duplicate in-flight server-request IDs strictly BEFORE dispatch
 		// or concurrency-busy replies so ambiguous concurrent requests on a
 		// shared JSON-RPC id can never spawn duplicate approvals or colliding replies.
-		c.mu.Lock()
-		if c.closed || c.closing {
-			c.mu.Unlock()
-			return false
-		}
-		if c.inFlightReqIDs == nil {
-			c.inFlightReqIDs = make(map[string]struct{})
-		}
-		if _, dup := c.inFlightReqIDs[idKey]; dup {
-			c.mu.Unlock()
-			c.failTransport(errDuplicateRPCRequestID)
-			go c.teardown(context.Background(), false, errDuplicateRPCRequestID)
-			return true
-		}
-		select {
-		case c.reqSem <- struct{}{}:
-		default:
-			c.mu.Unlock()
-			if !c.replyErrorNonBlockingForRequest(rawID, idKey, -32000, "bridge busy handling concurrent server requests") {
+		var entry *inFlightReqEntry
+		for {
+			c.mu.Lock()
+			if c.transportFailed {
+				c.mu.Unlock()
 				return true
 			}
-			return false
+			if c.closed || c.closing {
+				c.mu.Unlock()
+				return false
+			}
+			if c.inFlightReqIDs == nil {
+				c.inFlightReqIDs = make(map[string]*inFlightReqEntry)
+			}
+			if existing := c.inFlightReqIDs[idKey]; existing != nil {
+				if !existing.flushing {
+					c.mu.Unlock()
+					c.failTransport(errDuplicateRPCRequestID)
+					go c.teardown(context.Background(), false, errDuplicateRPCRequestID)
+					return true
+				}
+				waitCh := existing.flushedCh
+				c.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-c.closingCh:
+					return true
+				}
+			}
+			select {
+			case c.reqSem <- struct{}{}:
+			default:
+				c.mu.Unlock()
+				if !c.replyErrorNonBlockingForRequest(rawID, idKey, -32000, "bridge busy handling concurrent server requests") {
+					return true
+				}
+				return false
+			}
+			entry = &inFlightReqEntry{}
+			c.inFlightReqIDs[idKey] = entry
+			c.reqWG.Add(1)
+			c.mu.Unlock()
+			break
 		}
-		c.inFlightReqIDs[idKey] = struct{}{}
-		c.reqWG.Add(1)
-		c.mu.Unlock()
 
 		seq := c.recvSeq.Add(1)
 		var reqMeta any
@@ -1799,7 +1890,10 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 				// sequential peer reuse never races handler cleanup).
 				if !enqueued.Load() {
 					c.mu.Lock()
-					delete(c.inFlightReqIDs, idKey)
+					if c.inFlightReqIDs[idKey] == entry {
+						delete(c.inFlightReqIDs, idKey)
+						entry.closeFlushed()
+					}
 					c.mu.Unlock()
 				}
 				<-c.reqSem

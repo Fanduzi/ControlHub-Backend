@@ -287,3 +287,41 @@ func TestBuildDefaultRuntimesWiresRealCodexAndACPAdapters(t *testing.T) {
 		t.Fatalf("expected configured acp with opt-in available, got (%v, %q)", avail, reason)
 	}
 }
+
+func TestRunHelpExitsZeroAndUnknownFlagErrors(t *testing.T) {
+	for _, helpArg := range []string{"--help", "-h"} {
+		t.Run(helpArg, func(t *testing.T) {
+			var stderr lockedBuffer
+			err := run(
+				context.Background(),
+				[]string{helpArg},
+				func(string) string { return "" },
+				&stderr,
+				nil,
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("run(%q) returned error %v, want nil (exit 0)", helpArg, err)
+			}
+			out := stderr.String()
+			if !strings.Contains(out, "Usage of controlhub-agent-bridge") || !strings.Contains(out, "-listen") {
+				t.Fatalf("run(%q) stderr missing usage output: %q", helpArg, out)
+			}
+		})
+	}
+
+	t.Run("unknown_flag_errors", func(t *testing.T) {
+		var stderr lockedBuffer
+		err := run(
+			context.Background(),
+			[]string{"--does-not-exist"},
+			func(string) string { return "" },
+			&stderr,
+			nil,
+			nil,
+		)
+		if err == nil {
+			t.Fatal("run(--does-not-exist) returned nil, want non-nil error")
+		}
+	})
+}

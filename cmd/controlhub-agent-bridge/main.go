@@ -161,6 +161,9 @@ func printStartupBanner(w io.Writer, scheme, boundAddr string, srv *agentbridge.
 func run(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer, runtimes []agentbridge.Runtime, onReady func(boundAddr string)) error {
 	opts, err := parseFlags(args, stderr)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if err := agentbridge.ValidateLoopbackAddr(opts.listenAddr); err != nil {

@@ -516,8 +516,12 @@ func (m *SessionManager) cleanupPinnedSessionWorkspace(ws pinnedEphemeralWorkspa
 // 0400, 0600) are unlocked via fchmod on an opened verified directory FD, and
 // unreadable directories (0000, 0100) fall back to confined curRoot.Chmod after
 // Lstat verifies a non-symlink directory; regular files, hard links, symlinks,
-// and special files are NEVER chmodded on Unix (on Windows only, regular files
-// clear read-only via 0600 before unlink).
+// and special files are NEVER chmodded on Unix. On Windows, directories require
+// no chmod for listing or removal, and every file, symlink/reparse point, and
+// directory is removed strictly via directory-handle-confined NtCreateFile +
+// FileDispositionInfoEx (IGNORE_READONLY_ATTRIBUTE) with same-handle
+// FileDispositionInfo fallback — never invoking Go's attribute-clearing
+// os.Root.Remove or Root.Chmod.
 func clearConfinedWorkspaceRoot(wsRoot *os.Root) error {
 	if wsRoot == nil {
 		return nil
@@ -568,7 +572,7 @@ func clearConfinedWorkspaceRoot(wsRoot *os.Root) error {
 				continue
 			}
 			if ent.Type()&os.ModeSymlink != 0 {
-				recordErr(curRoot.Remove(name))
+				recordErr(removeConfinedNonDirEntry(curRoot, name))
 				continue
 			}
 			info, lErr := curRoot.Lstat(name)
@@ -577,23 +581,19 @@ func clearConfinedWorkspaceRoot(wsRoot *os.Root) error {
 				continue
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				recordErr(curRoot.Remove(name))
+				recordErr(removeConfinedNonDirEntry(curRoot, name))
 				continue
 			}
 			if info.IsDir() {
-				if info.Mode().Perm()&0o700 != 0o700 {
-					if runtime.GOOS != "windows" {
-						if df, err := curRoot.Open(name); err == nil {
-							if fi, sErr := df.Stat(); sErr == nil && fi.IsDir() {
-								_ = df.Chmod(0o700)
-							}
-							_ = df.Close()
-						} else if errors.Is(err, os.ErrPermission) {
-							// Unreadable directory (e.g. 0000/0100) cannot be opened O_RDONLY;
-							// unlock strictly confined to curRoot after Lstat confirmed a dir.
-							_ = curRoot.Chmod(name, 0o700)
+				if runtime.GOOS != "windows" && info.Mode().Perm()&0o700 != 0o700 {
+					if df, err := curRoot.Open(name); err == nil {
+						if fi, sErr := df.Stat(); sErr == nil && fi.IsDir() {
+							_ = df.Chmod(0o700)
 						}
-					} else {
+						_ = df.Close()
+					} else if errors.Is(err, os.ErrPermission) {
+						// Unreadable directory (e.g. 0000/0100) cannot be opened O_RDONLY;
+						// unlock strictly confined to curRoot after Lstat confirmed a dir.
 						_ = curRoot.Chmod(name, 0o700)
 					}
 				}
@@ -608,7 +608,7 @@ func clearConfinedWorkspaceRoot(wsRoot *os.Root) error {
 			if info.Mode().IsRegular() {
 				recordErr(removeConfinedRegularFile(curRoot, name))
 			} else {
-				recordErr(curRoot.Remove(name))
+				recordErr(removeConfinedNonDirEntry(curRoot, name))
 			}
 		}
 
@@ -618,9 +618,10 @@ func clearConfinedWorkspaceRoot(wsRoot *os.Root) error {
 	}
 
 	// Remove unlocked subdirectories strictly bottom-up inside wsRoot so every
-	// directory is empty before unlinkat(AT_REMOVEDIR) with O(1) open FDs.
+	// directory is empty before unlinkat(AT_REMOVEDIR) / NT directory unlink
+	// with O(1) open FDs.
 	for i := len(dirsToRemove) - 1; i >= 0; i-- {
-		recordErr(wsRoot.Remove(dirsToRemove[i]))
+		recordErr(removeConfinedDirEntry(wsRoot, dirsToRemove[i]))
 	}
 	return firstErr
 }
@@ -757,7 +758,7 @@ func (m *SessionManager) cleanupEphemeralPool(pool *ephemeralWorkspacePool) {
 		m.recordWorkspaceCleanupError(errors.New("ephemeral workspace pool identity changed before removal: refusing to unlink replacement"))
 		return
 	}
-	if rmErr := pool.parentRoot.Remove(pool.baseName); rmErr != nil {
+	if rmErr := removeConfinedDirEntry(pool.parentRoot, pool.baseName); rmErr != nil {
 		m.recordWorkspaceCleanupError(rmErr)
 	}
 	closeAll()
@@ -794,12 +795,14 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 
 	root := ws.root
 	if root != nil {
-		if ws.dirFD != nil {
-			if err := ws.dirFD.Chmod(0o700); err != nil {
+		if runtime.GOOS != "windows" {
+			if ws.dirFD != nil {
+				if err := ws.dirFD.Chmod(0o700); err != nil {
+					_ = root.Chmod(".", 0o700)
+				}
+			} else {
 				_ = root.Chmod(".", 0o700)
 			}
-		} else {
-			_ = root.Chmod(".", 0o700)
 		}
 	} else {
 		info, statErr := os.Lstat(ws.dir)
@@ -812,7 +815,9 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 			if openErr == nil {
 				root = opened
 				ws.root = opened
-				_ = root.Chmod(".", 0o700)
+				if runtime.GOOS != "windows" {
+					_ = root.Chmod(".", 0o700)
+				}
 			}
 		}
 	}
@@ -844,7 +849,7 @@ func removePinnedSessionWorkspace(ws pinnedEphemeralWorkspace) error {
 		// Close child dirFD and workspace root BEFORE removing baseName
 		// (required on Windows where open handles block directory removal).
 		closeChildHandles()
-		if err := ws.parentRoot.Remove(ws.baseName); err != nil {
+		if err := removeConfinedDirEntry(ws.parentRoot, ws.baseName); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

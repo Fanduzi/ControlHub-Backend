@@ -262,6 +262,37 @@ func (c CallbackFuncs) RequestApproval(ctx context.Context, req ApprovalRequest)
 	return ApprovalDecision{Decision: ApprovalDecline}, errors.New("approval handler not configured")
 }
 
+// invokeApprovalCallback executes cb.RequestApproval on a child goroutine and
+// returns promptly if ctx is canceled, preventing deadlocks when a direct
+// approval callback calls SessionHandle.Close(ctx) synchronously while the
+// adapter's stdioRPCClient onRequest goroutine is counted by reqWG.
+func invokeApprovalCallback(ctx context.Context, cb SessionCallbacks, req ApprovalRequest) (ApprovalDecision, error) {
+	if cb == nil {
+		return ApprovalDecision{Decision: ApprovalDecline}, errors.New("approval handler not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ApprovalDecision{Decision: ApprovalCancel}, err
+	}
+	type approvalResult struct {
+		dec ApprovalDecision
+		err error
+	}
+	resCh := make(chan approvalResult, 1)
+	go func() {
+		dec, err := cb.RequestApproval(ctx, req)
+		resCh <- approvalResult{dec: dec, err: err}
+	}()
+	select {
+	case res := <-resCh:
+		return res.dec, res.err
+	case <-ctx.Done():
+		return ApprovalDecision{Decision: ApprovalCancel}, ctx.Err()
+	}
+}
+
 // SessionHandle represents a single live agent session managed by a Runtime.
 type SessionHandle interface {
 	StartTurn(ctx context.Context, req TurnStartRequest) (string, error)

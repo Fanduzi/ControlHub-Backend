@@ -2951,3 +2951,237 @@ func TestRound31Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
+	// Round-35 Item 5: Both ListenAndServe ctx cancellation AND direct
+	// Server.Close(ctx) MUST close active sessions and allow live SSE streams
+	// to receive session.closed BEFORE revoking auth contexts.
+	const origin = "http://localhost:3000"
+
+	t.Run("listen_and_serve_ctx_cancel_delivers_session_closed", func(t *testing.T) {
+		rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{origin},
+			Runtimes:       []Runtime{rt},
+			PairingCode:    "CHB-SHUTDOWN-LISTEN-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srvCtx, cancelSrv := context.WithCancel(context.Background())
+		defer cancelSrv()
+		readyCh := make(chan string, 1)
+		serveErrCh := make(chan error, 1)
+		go func() {
+			serveErrCh <- srv.ListenAndServe(srvCtx, "127.0.0.1:0", "", "", func(addr string) {
+				readyCh <- addr
+			})
+		}()
+
+		var boundAddr string
+		select {
+		case boundAddr = <-readyCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ListenAndServe ready")
+		}
+		baseURL := "http://" + boundAddr
+		client := &http.Client{Timeout: 5 * time.Second}
+
+		// Pair and create an active session.
+		pairResp := doBridgeRequest(t, client, http.MethodPost, baseURL+"/v1/pair", origin, "", map[string]any{
+			"pairingCode": "CHB-SHUTDOWN-LISTEN-1",
+		})
+		if pairResp.StatusCode != http.StatusOK {
+			t.Fatalf("pair status = %d", pairResp.StatusCode)
+		}
+		var pairBody struct {
+			SessionToken string `json:"sessionToken"`
+		}
+		if err := json.NewDecoder(pairResp.Body).Decode(&pairBody); err != nil {
+			t.Fatalf("decode pair: %v", err)
+		}
+		pairResp.Body.Close()
+
+		sessResp := doBridgeRequest(t, client, http.MethodPost, baseURL+"/v1/sessions", origin, pairBody.SessionToken, map[string]any{
+			"adapter": "fake",
+			"action":  "query_assist",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+		})
+		if sessResp.StatusCode != http.StatusCreated {
+			t.Fatalf("create session status = %d", sessResp.StatusCode)
+		}
+		var sessBody struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(sessResp.Body).Decode(&sessBody); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		sessResp.Body.Close()
+
+		// Open a live SSE stream and read the initial session.ready event.
+		sseClient := &http.Client{}
+		sseReq, err := http.NewRequest(http.MethodGet, baseURL+"/v1/sessions/"+sessBody.SessionID+"/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sseReq.Header.Set("Origin", origin)
+		sseReq.Header.Set("Authorization", "Bearer "+pairBody.SessionToken)
+		sseResp, err := sseClient.Do(sseReq)
+		if err != nil {
+			t.Fatalf("open SSE: %v", err)
+		}
+		defer sseResp.Body.Close()
+		if sseResp.StatusCode != http.StatusOK {
+			t.Fatalf("SSE status = %d", sseResp.StatusCode)
+		}
+
+		// Read initial session.ready before triggering shutdown so we know the
+		// SSE stream is actively subscribed.
+		br := bufio.NewReader(sseResp.Body)
+		readOneFrame := func() (sseFrame, error) {
+			var cur sseFrame
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return cur, err
+				}
+				line = strings.TrimRight(line, "\r\n")
+				if line == "" {
+					if cur.Event != "" || cur.Data != "" {
+						return cur, nil
+					}
+					continue
+				}
+				switch {
+				case strings.HasPrefix(line, "id:"):
+					cur.ID = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+				case strings.HasPrefix(line, "event:"):
+					cur.Event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+				case strings.HasPrefix(line, "data:"):
+					cur.Data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				}
+			}
+		}
+
+		readyFrame, err := readOneFrame()
+		if err != nil || readyFrame.Event != string(EventSessionReady) {
+			t.Fatalf("first SSE frame = (%+v, %v), want %s", readyFrame, err, EventSessionReady)
+		}
+
+		// Trigger graceful ListenAndServe shutdown.
+		cancelSrv()
+
+		closedFrame, err := readOneFrame()
+		if err != nil {
+			t.Fatalf("SSE stream ended before delivering session.closed: %v", err)
+		}
+		if closedFrame.Event != string(EventSessionClosed) || !strings.Contains(closedFrame.Data, `"server_shutdown"`) {
+			t.Fatalf("shutdown SSE frame = %+v, want event=%s reason=server_shutdown", closedFrame, EventSessionClosed)
+		}
+
+		select {
+		case serveErr := <-serveErrCh:
+			if serveErr != nil {
+				t.Fatalf("ListenAndServe returned error: %v", serveErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ListenAndServe to return")
+		}
+	})
+
+	t.Run("direct_server_close_delivers_session_closed_before_auth_revoke", func(t *testing.T) {
+		rt := &fakeRuntime{id: "fake", displayName: "Fake", available: true}
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{origin},
+			Runtimes:       []Runtime{rt},
+			PairingCode:    "CHB-SHUTDOWN-DIRECT-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		token := pairTestBridge(t, ts, origin, "CHB-SHUTDOWN-DIRECT-1")
+		sessResp := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+			"adapter": "fake",
+			"action":  "query_assist",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+		})
+		if sessResp.StatusCode != http.StatusCreated {
+			t.Fatalf("create session status = %d", sessResp.StatusCode)
+		}
+		var sessBody struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(sessResp.Body).Decode(&sessBody); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		sessResp.Body.Close()
+
+		sseReq, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/sessions/"+sessBody.SessionID+"/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sseReq.Header.Set("Origin", origin)
+		sseReq.Header.Set("Authorization", "Bearer "+token)
+		sseResp, err := ts.Client().Do(sseReq)
+		if err != nil {
+			t.Fatalf("open SSE: %v", err)
+		}
+		defer sseResp.Body.Close()
+
+		// Read initial session.ready frame first.
+		frames, _ := readSSEFrames(t, sseResp.Body, 1)
+		if len(frames) != 1 || frames[0].Event != string(EventSessionReady) {
+			t.Fatalf("expected session.ready first, got %+v", frames)
+		}
+
+		// Close server directly while SSE stream is live.
+		closeDone := make(chan error, 1)
+		go func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			closeDone <- srv.Close(closeCtx)
+		}()
+
+		rest := readSSEFramesUntilEvent(t, sseResp.Body, string(EventSessionClosed))
+		foundClosed := false
+		for _, f := range rest {
+			if f.Event == string(EventSessionClosed) && strings.Contains(f.Data, `"server_shutdown"`) {
+				foundClosed = true
+			}
+		}
+		if !foundClosed {
+			t.Fatalf("SSE stream did not receive session.closed(server_shutdown) on direct srv.Close: %+v", rest)
+		}
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("srv.Close: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for srv.Close")
+		}
+
+		// Subsequent /v1/pair and /v1/sessions MUST be rejected cleanly after Close.
+		pairAfter := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/pair", origin, "", map[string]any{
+			"pairingCode": "CHB-SHUTDOWN-DIRECT-1",
+		})
+		pairAfter.Body.Close()
+		if pairAfter.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("/v1/pair after Close status = %d, want 503", pairAfter.StatusCode)
+		}
+		sessAfter := doBridgeRequest(t, ts.Client(), http.MethodPost, ts.URL+"/v1/sessions", origin, token, map[string]any{
+			"adapter": "fake",
+			"action":  "query_assist",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+		})
+		sessAfter.Body.Close()
+		if sessAfter.StatusCode != http.StatusUnauthorized && sessAfter.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("/v1/sessions after Close status = %d, want 401 or 503", sessAfter.StatusCode)
+		}
+	})
+}

@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,6 +50,10 @@ type Server struct {
 	sseWriteDeadline   time.Duration
 	postReadDeadline   time.Duration
 	handler            http.Handler
+	shuttingDown       atomic.Bool
+	sseMu              sync.Mutex
+	sseActive          int
+	sseDrained         chan struct{}
 }
 
 // NewServer validates configuration and wires the HTTP+SSE router and security
@@ -164,10 +170,57 @@ func (s *Server) Capabilities() BridgeCapabilities {
 	}
 }
 
-// Close terminates all auth sessions and active agent sessions cleanly.
+func (s *Server) enterSSE() {
+	s.sseMu.Lock()
+	s.sseActive++
+	s.sseMu.Unlock()
+}
+
+func (s *Server) leaveSSE() {
+	s.sseMu.Lock()
+	s.sseActive--
+	if s.sseActive == 0 && s.sseDrained != nil {
+		close(s.sseDrained)
+		s.sseDrained = nil
+	}
+	s.sseMu.Unlock()
+}
+
+func (s *Server) waitSSEDrained(ctx context.Context) {
+	s.sseMu.Lock()
+	if s.sseActive == 0 {
+		s.sseMu.Unlock()
+		return
+	}
+	ch := s.sseDrained
+	if ch == nil {
+		ch = make(chan struct{})
+		s.sseDrained = ch
+	}
+	s.sseMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	select {
+	case <-ch:
+	case <-drainCtx.Done():
+	}
+}
+
+// Close terminates all active agent sessions (publishing session.closed to live
+// SSE streams before revoking auth tokens) and then closes all auth sessions
+// cleanly.
 func (s *Server) Close(ctx context.Context) error {
-	s.auth.close()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.shuttingDown.Store(true)
 	s.sessions.CloseAll(ctx, "server_shutdown")
+	s.waitSSEDrained(ctx)
+	s.auth.close()
 	return nil
 }
 
@@ -245,13 +298,18 @@ func (s *Server) ListenAndServe(ctx context.Context, listenAddr, tlsCert, tlsKey
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		// Close active sessions first so open SSE streams receive session.closed
-		// and terminate cleanly before httpSrv.Shutdown drains connections.
-		_ = s.Close(shutdownCtx)
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			return err
+		s.shuttingDown.Store(true)
+		// Close active sessions FIRST (before revoking auth) so live SSE
+		// streams receive and flush session.closed cleanly during
+		// httpSrv.Shutdown, then close auth sessions once HTTP handlers drain.
+		s.sessions.CloseAll(shutdownCtx, "server_shutdown")
+		shutdownErr := httpSrv.Shutdown(shutdownCtx)
+		s.auth.close()
+		serveErr := <-errCh
+		if shutdownErr != nil && !errors.Is(shutdownErr, context.Canceled) {
+			return shutdownErr
 		}
-		return <-errCh
+		return serveErr
 	}
 }
 
@@ -307,11 +365,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		OK:               true,
 		ProtocolVersion:  ProtocolVersion,
 		BridgeVersion:    BridgeVersion,
-		PairingAvailable: s.auth.PairingAvailable(),
+		PairingAvailable: !s.shuttingDown.Load() && s.auth.PairingAvailable(),
 	})
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		markCloseUnreadBody(w, r)
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge server is shutting down")
+		return
+	}
 	if s.auth.IsPairingLocked() {
 		markCloseUnreadBody(w, r)
 		s.writeError(w, http.StatusTooManyRequests, "rate_limited", ErrPairingRateLimited.Error())
@@ -366,6 +429,11 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request, _ st
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	if s.shuttingDown.Load() {
+		markCloseUnreadBody(w, r)
+		s.writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge server is shutting down")
+		return
+	}
 	var req struct {
 		Adapter     string          `json:"adapter"`
 		WorkspaceID string          `json:"workspaceId"`
@@ -442,6 +510,9 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request, authSes
 }
 
 func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, authSessionID string) {
+	s.enterSSE()
+	defer s.leaveSSE()
+
 	sessionID := r.PathValue("sessionId")
 
 	queryVals, qErr := url.ParseQuery(r.URL.RawQuery)

@@ -1234,7 +1234,7 @@ func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
 				clientCancel:   clientCancel,
 				redactor:       newSecretRedactor(),
 				pending:        make(map[string]chan rpcCallResult),
-				inFlightReqIDs: make(map[string]struct{}),
+				inFlightReqIDs: make(map[string]*inFlightReqEntry),
 				reqSem:         make(chan struct{}, tc.cap),
 				onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 					if calls.Add(1) == 1 {
@@ -1329,7 +1329,7 @@ func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
 			clientCancel:   clientCancel,
 			redactor:       newSecretRedactor(),
 			pending:        make(map[string]chan rpcCallResult),
-			inFlightReqIDs: make(map[string]struct{}),
+			inFlightReqIDs: make(map[string]*inFlightReqEntry),
 			reqSem:         make(chan struct{}, 4),
 			onRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 				calls.Add(1)
@@ -1416,7 +1416,7 @@ func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
 			clientCancel:   clientCancel,
 			redactor:       newSecretRedactor(),
 			pending:        make(map[string]chan rpcCallResult),
-			inFlightReqIDs: make(map[string]struct{}),
+			inFlightReqIDs: make(map[string]*inFlightReqEntry),
 			reqSem:         make(chan struct{}, 4),
 			onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 				n := calls.Add(1)
@@ -1505,7 +1505,7 @@ func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
 				clientCancel:   clientCancel,
 				redactor:       newSecretRedactor(),
 				pending:        make(map[string]chan rpcCallResult),
-				inFlightReqIDs: make(map[string]struct{}),
+				inFlightReqIDs: make(map[string]*inFlightReqEntry),
 				reqSem:         make(chan struct{}, 1), // cap=1 so second distinct ID hits -32000 busy
 				onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 					close(reqEntered)
@@ -1574,7 +1574,7 @@ func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
 				clientCancel:   clientCancel,
 				redactor:       newSecretRedactor(),
 				pending:        make(map[string]chan rpcCallResult),
-				inFlightReqIDs: make(map[string]struct{}),
+				inFlightReqIDs: make(map[string]*inFlightReqEntry),
 				reqSem:         make(chan struct{}, 4),
 				onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 					close(reqEntered)
@@ -1644,7 +1644,7 @@ func TestStdioRPCRound31DuplicateInFlightRequestID(t *testing.T) {
 				clientCancel:   clientCancel,
 				redactor:       newSecretRedactor(),
 				pending:        make(map[string]chan rpcCallResult),
-				inFlightReqIDs: make(map[string]struct{}),
+				inFlightReqIDs: make(map[string]*inFlightReqEntry),
 				reqSem:         make(chan struct{}, 4),
 				onExit: func(err error) {
 					select {
@@ -1717,7 +1717,7 @@ func TestStdioRPCRound33BlockedOwnReplyWriteKeepsIDReserved(t *testing.T) {
 		clientCancel:   clientCancel,
 		redactor:       newSecretRedactor(),
 		pending:        make(map[string]chan rpcCallResult),
-		inFlightReqIDs: make(map[string]struct{}),
+		inFlightReqIDs: make(map[string]*inFlightReqEntry),
 		reqSem:         make(chan struct{}, 4),
 		onRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 			calls.Add(1)
@@ -1797,7 +1797,7 @@ func TestStdioRPCRound33NullRequestID(t *testing.T) {
 			clientCancel:   clientCancel,
 			redactor:       newSecretRedactor(),
 			pending:        make(map[string]chan rpcCallResult),
-			inFlightReqIDs: make(map[string]struct{}),
+			inFlightReqIDs: make(map[string]*inFlightReqEntry),
 			reqSem:         make(chan struct{}, 4),
 			onRequest: func(_ context.Context, method string, _ json.RawMessage) (any, *rpcError) {
 				n := reqCount.Add(1)
@@ -1887,7 +1887,7 @@ func TestStdioRPCRound33NullRequestID(t *testing.T) {
 			clientCancel:   clientCancel,
 			redactor:       newSecretRedactor(),
 			pending:        make(map[string]chan rpcCallResult),
-			inFlightReqIDs: make(map[string]struct{}),
+			inFlightReqIDs: make(map[string]*inFlightReqEntry),
 			reqSem:         make(chan struct{}, 4),
 			onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 				if calls.Add(1) == 1 {
@@ -1983,7 +1983,7 @@ func TestStdioRPCRound34StalledStdinCloseDoesNotDeadlockTeardown(t *testing.T) {
 				clientCancel:   clientCancel,
 				redactor:       newSecretRedactor(),
 				pending:        make(map[string]chan rpcCallResult),
-				inFlightReqIDs: make(map[string]struct{}),
+				inFlightReqIDs: make(map[string]*inFlightReqEntry),
 				reqSem:         make(chan struct{}, 2),
 				beforeTerminateChild: func() {
 					termOnce.Do(func() {
@@ -2143,7 +2143,7 @@ func TestStdioRPCRound34NumericRPCIDCanonicalization(t *testing.T) {
 					clientCancel:   clientCancel,
 					redactor:       newSecretRedactor(),
 					pending:        make(map[string]chan rpcCallResult),
-					inFlightReqIDs: make(map[string]struct{}),
+					inFlightReqIDs: make(map[string]*inFlightReqEntry),
 					reqSem:         make(chan struct{}, 4),
 					onRequest: func(ctx context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
 						if calls.Add(1) == 1 {
@@ -2199,7 +2199,7 @@ func TestStdioRPCRound34NumericRPCIDCanonicalization(t *testing.T) {
 			clientCancel:   clientCancel,
 			redactor:       newSecretRedactor(),
 			pending:        make(map[string]chan rpcCallResult),
-			inFlightReqIDs: make(map[string]struct{}),
+			inFlightReqIDs: make(map[string]*inFlightReqEntry),
 			reqSem:         make(chan struct{}, 4),
 		}
 		c.initSendSlots()
@@ -2240,6 +2240,245 @@ func TestStdioRPCRound34NumericRPCIDCanonicalization(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for call 2 response correlated via id:2e0")
+		}
+	})
+}
+
+type newlineGatedPipeWriter struct {
+	mu             sync.Mutex
+	closed         bool
+	sawBody        bool
+	bodyMatch      string
+	newlineBlocked chan struct{}
+	releaseNewline chan struct{}
+	blockOnce      sync.Once
+	out            io.WriteCloser
+}
+
+func (g *newlineGatedPipeWriter) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	if g.bodyMatch != "" && strings.Contains(string(p), g.bodyMatch) {
+		g.sawBody = true
+	}
+	shouldBlock := g.sawBody && len(p) == 1 && p[0] == '\n'
+	g.mu.Unlock()
+
+	if shouldBlock {
+		g.blockOnce.Do(func() {
+			close(g.newlineBlocked)
+			<-g.releaseNewline
+		})
+	}
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	if closed {
+		return 0, io.ErrClosedPipe
+	}
+	return g.out.Write(p)
+}
+
+func (g *newlineGatedPipeWriter) Close() error {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	return g.out.Close()
+}
+
+func TestStdioRPCRound35BlockedFinalNewlinePreventsDuplicateDispatch(t *testing.T) {
+	// Round-35 Item 2: If writeLoop wrote the JSON body of Reply #1 and stalls
+	// specifically on the final 1-byte '\n', Request #2 with the same canonical
+	// ID MUST NOT dispatch while '\n' is unwritten. Once '\n' succeeds, Request
+	// #2 dispatches cleanly; if the transport fails/closes instead, Request #2
+	// is NEVER dispatched.
+	t.Run("dispatches_only_after_final_newline_completes", func(t *testing.T) {
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		nlBlocked := make(chan struct{})
+		releaseNL := make(chan struct{})
+		gw := &newlineGatedPipeWriter{
+			bodyMatch:      "nl_reply_1",
+			newlineBlocked: nlBlocked,
+			releaseNewline: releaseNL,
+			out:            pw,
+		}
+		replyLines := make(chan string, 4)
+		go func() {
+			br := bufio.NewReader(pr)
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				replyLines <- line
+			}
+		}()
+
+		var calls atomic.Int32
+		c := &stdioRPCClient{
+			stdin:          gw,
+			writeCh:        make(chan rpcWriteFrame, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			inFlightReqIDs: make(map[string]*inFlightReqEntry),
+			reqSem:         make(chan struct{}, 4),
+			onRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+				n := calls.Add(1)
+				return map[string]any{"seq": n, "marker": fmt.Sprintf("nl_reply_%d", n)}, nil
+			},
+		}
+		c.initSendSlots()
+		c.writerWG.Add(1)
+		go c.writeLoop()
+		defer func() {
+			_ = c.Close(context.Background())
+		}()
+
+		line := []byte(`{"jsonrpc":"2.0","id":"nl-same","method":"session/request_permission","params":{}}`)
+		if fatal := c.handleLine(line); fatal {
+			close(releaseNL)
+			t.Fatal("first request unexpectedly fatal")
+		}
+		select {
+		case <-nlBlocked:
+		case <-time.After(2 * time.Second):
+			close(releaseNL)
+			t.Fatal("timed out waiting for writeLoop to block on final newline")
+		}
+
+		// Send Request #2 with the SAME ID while Reply #1's final '\n' is stalled.
+		handle2Done := make(chan bool, 1)
+		go func() {
+			handle2Done <- c.handleLine(line)
+		}()
+
+		// Give goroutine time to reach the flushing wait; Request #2 MUST NOT run yet.
+		select {
+		case fatal := <-handle2Done:
+			close(releaseNL)
+			t.Fatalf("handleLine for duplicate ID returned early while '\\n' blocked (fatal=%v, calls=%d)", fatal, calls.Load())
+		case <-time.After(80 * time.Millisecond):
+		}
+		if got := calls.Load(); got != 1 {
+			close(releaseNL)
+			t.Fatalf("onRequest invoked %d times while Reply #1 '\\n' was blocked, want 1", got)
+		}
+
+		// Now unblock Reply #1's final '\n': Reply #1 completes, THEN Request #2 dispatches!
+		close(releaseNL)
+
+		select {
+		case fatal := <-handle2Done:
+			if fatal {
+				t.Fatal("second request unexpectedly fatal after Reply #1 newline completed")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second request to dispatch after newline unblocked")
+		}
+
+		var got1, got2 string
+		select {
+		case got1 = <-replyLines:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out reading reply 1")
+		}
+		select {
+		case got2 = <-replyLines:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out reading reply 2")
+		}
+		if !strings.Contains(got1, `"nl_reply_1"`) || !strings.Contains(got2, `"nl_reply_2"`) {
+			t.Fatalf("unexpected reply ordering: got1=%q got2=%q", got1, got2)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("onRequest calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("write_error_on_final_newline_never_dispatches_waiting_duplicate", func(t *testing.T) {
+		clientCtx, clientCancel := context.WithCancel(context.Background())
+		defer clientCancel()
+
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		nlBlocked := make(chan struct{})
+		releaseNL := make(chan struct{})
+		gw := &newlineGatedPipeWriter{
+			bodyMatch:      "nl_err_reply",
+			newlineBlocked: nlBlocked,
+			releaseNewline: releaseNL,
+			out:            pw,
+		}
+		go func() { _, _ = io.Copy(io.Discard, pr) }()
+
+		var calls atomic.Int32
+		c := &stdioRPCClient{
+			stdin:          gw,
+			writeCh:        make(chan rpcWriteFrame, 8),
+			closingCh:      make(chan struct{}),
+			writerDone:     make(chan struct{}),
+			done:           make(chan struct{}),
+			clientCtx:      clientCtx,
+			clientCancel:   clientCancel,
+			redactor:       newSecretRedactor(),
+			pending:        make(map[string]chan rpcCallResult),
+			inFlightReqIDs: make(map[string]*inFlightReqEntry),
+			reqSem:         make(chan struct{}, 4),
+			onRequest: func(_ context.Context, _ string, _ json.RawMessage) (any, *rpcError) {
+				calls.Add(1)
+				return map[string]any{"marker": "nl_err_reply"}, nil
+			},
+		}
+		c.initSendSlots()
+		c.writerWG.Add(1)
+		go c.writeLoop()
+		defer func() { _ = c.Close(context.Background()) }()
+
+		line := []byte(`{"jsonrpc":"2.0","id":"nl-fail","method":"session/request_permission","params":{}}`)
+		if fatal := c.handleLine(line); fatal {
+			close(releaseNL)
+			t.Fatal("first request unexpectedly fatal")
+		}
+		select {
+		case <-nlBlocked:
+		case <-time.After(2 * time.Second):
+			close(releaseNL)
+			t.Fatal("timed out waiting for final newline block")
+		}
+
+		handle2Done := make(chan bool, 1)
+		go func() {
+			handle2Done <- c.handleLine(line)
+		}()
+
+		select {
+		case <-handle2Done:
+			close(releaseNL)
+			t.Fatal("handleLine returned early while newline blocked")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Fail the final '\n' write with broken pipe!
+		_ = gw.Close()
+		close(releaseNL)
+
+		select {
+		case <-handle2Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for handleLine to exit after newline write error")
+		}
+		// Give any accidental goroutine a moment; calls MUST remain strictly 1!
+		time.Sleep(40 * time.Millisecond)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("onRequest invoked %d times despite failed final newline write, want 1", got)
 		}
 	})
 }

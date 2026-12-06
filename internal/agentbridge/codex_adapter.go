@@ -3569,7 +3569,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			return map[string]any{"decision": "decline"}, nil
 		}
 
-		dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
+		dec, err := invokeApprovalCallback(apprCtx, h.callbacks, ApprovalRequest{
 			TurnID:  emitTurnID,
 			Kind:    ApprovalKindCommand,
 			Title:   title,
@@ -3640,7 +3640,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 			return map[string]any{"decision": "decline"}, nil
 		}
 
-		dec, err := h.callbacks.RequestApproval(apprCtx, ApprovalRequest{
+		dec, err := invokeApprovalCallback(apprCtx, h.callbacks, ApprovalRequest{
 			TurnID: emitTurnID,
 			Kind:   ApprovalKindFileChange,
 			Title:  trackedFC.FileChange.Title,

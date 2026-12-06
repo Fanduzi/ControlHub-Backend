@@ -10289,6 +10289,108 @@ func TestCodexRound31Hardening(t *testing.T) {
 	})
 }
 
+func TestDirectCloseFromApprovalCodex(t *testing.T) {
+	// Round-35 Item 4: Calling handle.Close(ctx) synchronously from inside a
+	// direct Codex RequestApproval callback (both commandExecution and
+	// fileChange) MUST NOT deadlock on stdioRPCClient reqWG.Wait().
+	cases := []struct {
+		name    string
+		preLine string
+		reqLine string
+	}{
+		{
+			name:    "command_approval",
+			reqLine: `{"id":"codex-close-cmd","method":"item/commandExecution/requestApproval","params":{"threadId":"thr_r35_close","turnId":"rt_r35_close","itemId":"cmd_1","command":"git status","cwd":"/tmp"}}`,
+		},
+		{
+			name:    "file_change_approval",
+			preLine: `{"method":"item/started","params":{"threadId":"thr_r35_close","turnId":"rt_r35_close","item":{"id":"fc_1","type":"fileChange","status":"inProgress","changes":[{"path":"/workspace/main.go","kind":{"type":"update"},"diff":"-old\n+new"}]}}}`,
+			reqLine: `{"id":"codex-close-fc","method":"item/fileChange/requestApproval","params":{"threadId":"thr_r35_close","turnId":"rt_r35_close","itemId":"fc_1"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionCtx, sessionCancel := context.WithCancel(context.Background())
+			defer sessionCancel()
+			rpcCtx, rpcCancel := context.WithCancel(context.Background())
+			defer rpcCancel()
+
+			pr, pw := io.Pipe()
+			defer pr.Close()
+			go func() { _, _ = io.Copy(io.Discard, pr) }()
+
+			closeDone := make(chan error, 1)
+			var h *codexSessionHandle
+			h = &codexSessionHandle{
+				sessionID:            "sess_r35_close_" + tc.name,
+				threadID:             "thr_r35_close",
+				activeTurnID:         "rt_r35_close",
+				activePublicTurnID:   "pub_r35_close",
+				activeTurnGen:        1,
+				sessionCtx:           sessionCtx,
+				sessionCancel:        sessionCancel,
+				redactor:             newSecretRedactor(),
+				approvalCancels:      make(map[string]map[uint64]context.CancelFunc),
+				canceledTurns:        make(map[string]bool),
+				interrupts:           make(map[string]*codexInterruptState),
+				turnTerminalEmitted:  make(map[[32]byte]struct{}),
+				streamedMessageItems: make(map[[32]byte]struct{}),
+				outboundSem:          make(chan struct{}, 1),
+				callbacks: CallbackFuncs{
+					RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+						closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer cancel()
+						closeDone <- h.Close(closeCtx)
+						return ApprovalDecision{Decision: ApprovalCancel}, context.Canceled
+					},
+				},
+			}
+
+			rpc := &stdioRPCClient{
+				stdin:             pw,
+				writeCh:           make(chan rpcWriteFrame, 8),
+				closingCh:         make(chan struct{}),
+				writerDone:        make(chan struct{}),
+				done:              make(chan struct{}),
+				clientCtx:         rpcCtx,
+				clientCancel:      rpcCancel,
+				redactor:          newSecretRedactor(),
+				pending:           make(map[string]chan rpcCallResult),
+				inFlightReqIDs:    make(map[string]*inFlightReqEntry),
+				reqSem:            make(chan struct{}, 4),
+				allowOmitted:      true,
+				onNotificationSeq: h.handleNotificationWithSeq,
+				onRequestPrepare:  h.prepareServerRequest,
+				onRequest:         h.handleServerRequest,
+				onExit:            h.handleProcessExit,
+			}
+			rpc.initSendSlots()
+			rpc.writerWG.Add(1)
+			go rpc.writeLoop()
+			h.rpc = rpc
+
+			if tc.preLine != "" {
+				if fatal := rpc.handleLine([]byte(tc.preLine)); fatal {
+					t.Fatal("preLine unexpectedly fatal")
+				}
+			}
+			if fatal := rpc.handleLine([]byte(tc.reqLine)); fatal {
+				t.Fatal("reqLine unexpectedly fatal")
+			}
+
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("synchronous Close() from Codex RequestApproval returned error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("DEADLOCK: synchronous Close() inside Codex %s RequestApproval did not complete within 2s", tc.name)
+			}
+		})
+	}
+}
+
 // TestCodexHelperProcess is a deterministic stdio fake `codex app-server --stdio`
 // subprocess executed via os.Args[0] during Codex adapter tests.
 func TestCodexHelperProcess(t *testing.T) {
