@@ -21,6 +21,11 @@ func configureChildProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
+// attachChildProcessGroup and releaseChildProcessGroup are no-ops on Unix where
+// Setpgid establishes process-group isolation prior to exec.
+func attachChildProcessGroup(_ *exec.Cmd)  {}
+func releaseChildProcessGroup(_ *exec.Cmd) {}
+
 // isProcessGroupAlive reports whether any live process remains in -pid.
 // Because the parent has not yet called cmd.Wait(), POSIX prohibits PID/PGID
 // reuse; ESRCH or EPERM (on Darwin when only a zombie leader remains in the

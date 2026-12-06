@@ -665,6 +665,21 @@ func (r secretRedactor) empty() bool {
 	return len(r.patterns) == 0
 }
 
+// containsMatch reports whether s contains any configured secret pattern
+// (including patterns literally equal to "[REDACTED]", where comparing
+// scrubString(s) != s would miss the match).
+func (r secretRedactor) containsMatch(s string) bool {
+	if len(r.patterns) == 0 || s == "" {
+		return false
+	}
+	for _, pat := range r.patterns {
+		if strings.Contains(s, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 // extendOverlappingSpan transitively grows spanEnd across any pattern matching
 // at k in [startK, spanEnd) and reports whether any k in [startK, spanEnd)
 // remains a proper prefix of a registered pattern when !final.

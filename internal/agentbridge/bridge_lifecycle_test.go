@@ -1146,10 +1146,10 @@ func TestApprovalTimeoutAndCloseFailClosed(t *testing.T) {
 				return &fakeSessionHandle{
 					sessionID: req.SessionID,
 					cb:        cb,
-					onStartTurn: func(ctx context.Context, _ TurnStartRequest, cb SessionCallbacks) (string, error) {
+					onStartTurn: func(ctx context.Context, req TurnStartRequest, cb SessionCallbacks) (string, error) {
 						go func() {
 							dec, err := cb.RequestApproval(context.Background(), ApprovalRequest{
-								TurnID: "turn_timeout",
+								TurnID: req.TurnID,
 								Kind:   ApprovalKindFileChange,
 								Title:  "Modify file",
 							})
@@ -1218,14 +1218,10 @@ func TestApprovalTimeoutAndCloseFailClosed(t *testing.T) {
 				return &fakeSessionHandle{
 					sessionID: req.SessionID,
 					cb:        cb,
-					onStartTurn: func(ctx context.Context, _ TurnStartRequest, cb SessionCallbacks) (string, error) {
+					onStartTurn: func(ctx context.Context, req TurnStartRequest, cb SessionCallbacks) (string, error) {
 						go func() {
-							go func() {
-								time.Sleep(15 * time.Millisecond)
-								requestedCh <- struct{}{}
-							}()
 							dec, err := cb.RequestApproval(context.Background(), ApprovalRequest{
-								TurnID: "turn_close",
+								TurnID: req.TurnID,
 								Kind:   ApprovalKindCommand,
 								Title:  "Run command",
 							})
@@ -1273,7 +1269,27 @@ func TestApprovalTimeoutAndCloseFailClosed(t *testing.T) {
 		})
 		turnResp.Body.Close()
 
-		<-requestedCh
+		// Deterministically wait until the pending approval is registered before DELETE.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			srv.sessions.mu.Lock()
+			ms := srv.sessions.sessions[sess.SessionID]
+			srv.sessions.mu.Unlock()
+			pendingCount := 0
+			if ms != nil {
+				ms.mu.Lock()
+				pendingCount = len(ms.approvals)
+				ms.mu.Unlock()
+			}
+			if pendingCount > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for pending approval registration before DELETE")
+			}
+			time.Sleep(1 * time.Millisecond)
+		}
+		_ = requestedCh
 
 		delResp := doBridgeRequest(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/sessions/"+sess.SessionID, origin, p.SessionToken, nil)
 		delResp.Body.Close()
@@ -2921,6 +2937,17 @@ func TestRound31Hardening(t *testing.T) {
 		// Downstream redaction in sessions.go MUST leave both correlation IDs unchanged.
 		if red.scrubString(corrSecret) != corrSecret || red.scrubString(corrLiteral) != corrLiteral {
 			t.Fatalf("downstream scrub altered correlated IDs: secret=%q literal=%q", corrSecret, corrLiteral)
+		}
+
+		// Even if a configured secret literally equals "[REDACTED]", containsMatch
+		// MUST still detect it and hash any toolCallId containing "[REDACTED]".
+		redLiteralSecret := newSecretRedactor("[REDACTED]")
+		corrWhenSecretIsRedacted := correlateToolCallID(redLiteralSecret, "call-[REDACTED]")
+		if !strings.HasPrefix(corrWhenSecretIsRedacted, toolCallIDHashPrefix) || len(corrWhenSecretIsRedacted) != len(toolCallIDHashPrefix)+64 {
+			t.Fatalf("secret equal to [REDACTED] was not hashed: got %q", corrWhenSecretIsRedacted)
+		}
+		if corrWhenSecretIsRedacted == "call-[REDACTED]" {
+			t.Fatalf("secret equal to [REDACTED] leaked verbatim in toolCallId")
 		}
 	})
 }

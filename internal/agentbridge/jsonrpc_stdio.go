@@ -105,10 +105,17 @@ type rpcReplyHandle interface {
 	Send(ctx context.Context, result any, rErr *rpcError) error
 }
 
+type rpcWriteFrame struct {
+	data         []byte
+	releaseReqID string
+}
+
 type stdioRPCReplyHandle struct {
-	client  *stdioRPCClient
-	rawID   json.RawMessage
-	replied *atomic.Bool
+	client   *stdioRPCClient
+	rawID    json.RawMessage
+	idKey    string
+	replied  *atomic.Bool
+	enqueued *atomic.Bool
 }
 
 func (h *stdioRPCReplyHandle) Reserve(ctx context.Context) (*rpcSendReservation, error) {
@@ -130,17 +137,27 @@ func (h *stdioRPCReplyHandle) SendReserved(ctx context.Context, res *rpcSendRese
 	if err != nil {
 		return err
 	}
-	return h.client.EnqueueReserved(ctx, res, frame)
+	err = h.client.enqueueReservedWithRelease(ctx, res, frame, h.idKey)
+	if err == nil && h.enqueued != nil {
+		h.enqueued.Store(true)
+	}
+	return err
 }
 
 func (h *stdioRPCReplyHandle) Send(ctx context.Context, result any, rErr *rpcError) error {
 	if !h.replied.CompareAndSwap(false, true) {
 		return nil
 	}
+	var err error
 	if rErr != nil {
-		return h.client.replyErrorCtx(ctx, h.rawID, rErr.Code, rErr.Message)
+		err = h.client.replyErrorCtxWithRelease(ctx, h.rawID, h.idKey, rErr.Code, rErr.Message)
+	} else {
+		err = h.client.replyResultCtxWithRelease(ctx, h.rawID, h.idKey, result)
 	}
-	return h.client.replyResultCtx(ctx, h.rawID, result)
+	if err == nil && h.enqueued != nil {
+		h.enqueued.Store(true)
+	}
+	return err
 }
 
 func rpcReplyHandleFromCtx(ctx context.Context) rpcReplyHandle {
@@ -215,6 +232,7 @@ type stdioRPCClient struct {
 	onRequest         rpcRequestHandler
 	onExit            func(err error)
 
+	writeCh          chan rpcWriteFrame
 	outCh            chan []byte
 	sendSlots        chan struct{}
 	sendMu           sync.Mutex
@@ -302,6 +320,7 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		}
 		return nil, fmt.Errorf("start subprocess: %s", cfg.Redactor.scrubString(err.Error()))
 	}
+	attachChildProcessGroup(cmd)
 	_ = stdinRead.Close()
 	_ = stdoutWrite.Close()
 	_ = stderrWrite.Close()
@@ -322,7 +341,7 @@ func startStdioRPCClient(cfg stdioRPCConfig) (*stdioRPCClient, error) {
 		onRequestPrepare:  cfg.OnRequestPrepare,
 		onRequest:         cfg.OnRequest,
 		onExit:            cfg.OnExit,
-		outCh:             make(chan []byte, maxOutboundFrames),
+		writeCh:           make(chan rpcWriteFrame, maxOutboundFrames),
 		sendSlots:         makeSendSlots(maxOutboundFrames),
 		pending:           make(map[string]chan rpcCallResult),
 		inFlightReqIDs:    make(map[string]struct{}),
@@ -452,6 +471,7 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		var waitErr error
 		if c.cmd != nil {
 			waitErr = terminateAndReapChild(ctx, c.cmd, c.shutdownGrace)
+			releaseChildProcessGroup(c.cmd)
 		}
 
 		drainWait := func(ch <-chan struct{}, closer io.Closer) {
@@ -484,6 +504,7 @@ func (c *stdioRPCClient) teardown(ctx context.Context, explicitClose bool, cause
 		finalErr = c.exitErr
 		pending := c.pending
 		c.pending = make(map[string]chan rpcCallResult)
+		clear(c.inFlightReqIDs)
 		c.mu.Unlock()
 
 		c.reqWG.Wait()
@@ -713,29 +734,25 @@ func (c *stdioRPCClient) startCallReserved(ctx context.Context, res *rpcSendRese
 		if c.fallbackReserved > 0 {
 			c.fallbackReserved--
 		}
-		select {
-		case c.outCh <- frame:
+		if c.tryPushFrameLocked(frame, "") {
 			c.pending[key] = resCh
 			c.sendMu.Unlock()
 			c.mu.Unlock()
 			return key, resCh, nil
-		default:
-			c.sendMu.Unlock()
-			c.mu.Unlock()
-			return "", nil, errWriteQueueFull
 		}
+		c.sendMu.Unlock()
+		c.mu.Unlock()
+		return "", nil, errWriteQueueFull
 	}
 
-	select {
-	case c.outCh <- frame:
+	if c.tryPushFrameLocked(frame, "") {
 		c.pending[key] = resCh
 		c.mu.Unlock()
 		return key, resCh, nil
-	default:
-		c.mu.Unlock()
-		c.returnSendSlot()
-		return "", nil, errWriteQueueFull
 	}
+	c.mu.Unlock()
+	c.returnSendSlot()
+	return "", nil, errWriteQueueFull
 }
 
 func (c *stdioRPCClient) cancelPending(key string) {
@@ -912,6 +929,10 @@ func (c *stdioRPCClient) replyResult(rawID json.RawMessage, result any) error {
 }
 
 func (c *stdioRPCClient) replyResultCtx(ctx context.Context, rawID json.RawMessage, result any) error {
+	return c.replyResultCtxWithRelease(ctx, rawID, "", result)
+}
+
+func (c *stdioRPCClient) replyResultCtxWithRelease(ctx context.Context, rawID json.RawMessage, releaseReqID string, result any) error {
 	if result == nil {
 		result = map[string]any{}
 	}
@@ -924,7 +945,7 @@ func (c *stdioRPCClient) replyResultCtx(ctx context.Context, rawID json.RawMessa
 		ID:      rawID,
 		Result:  result,
 	}
-	return c.writeJSONLinked(ctx, msg)
+	return c.writeJSONLinkedWithRelease(ctx, msg, releaseReqID)
 }
 
 func (c *stdioRPCClient) replyError(rawID json.RawMessage, code int, message string) error {
@@ -932,6 +953,10 @@ func (c *stdioRPCClient) replyError(rawID json.RawMessage, code int, message str
 }
 
 func (c *stdioRPCClient) replyErrorCtx(ctx context.Context, rawID json.RawMessage, code int, message string) error {
+	return c.replyErrorCtxWithRelease(ctx, rawID, "", code, message)
+}
+
+func (c *stdioRPCClient) replyErrorCtxWithRelease(ctx context.Context, rawID json.RawMessage, releaseReqID string, code int, message string) error {
 	msg := struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
@@ -944,10 +969,14 @@ func (c *stdioRPCClient) replyErrorCtx(ctx context.Context, rawID json.RawMessag
 			Message: c.redactor.scrubString(message),
 		},
 	}
-	return c.writeJSONLinked(ctx, msg)
+	return c.writeJSONLinkedWithRelease(ctx, msg, releaseReqID)
 }
 
 func (c *stdioRPCClient) writeJSONLinked(ctx context.Context, v any) error {
+	return c.writeJSONLinkedWithRelease(ctx, v, "")
+}
+
+func (c *stdioRPCClient) writeJSONLinkedWithRelease(ctx context.Context, v any, releaseReqID string) error {
 	if ctx != nil && ctx != c.clientCtx {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -969,7 +998,7 @@ func (c *stdioRPCClient) writeJSONLinked(ctx context.Context, v any) error {
 			cancel()
 		}()
 	}
-	err := c.writeJSON(sendCtx, v)
+	err := c.writeJSONWithRelease(sendCtx, v, releaseReqID)
 	if err != nil {
 		if ctx != nil && ctx != c.clientCtx {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, context.Canceled) {
@@ -1034,13 +1063,40 @@ func makeSendSlots(n int) chan struct{} {
 	return slots
 }
 
+func (c *stdioRPCClient) outboundLenCap() (int, int) {
+	if c.writeCh != nil {
+		return len(c.writeCh), cap(c.writeCh)
+	}
+	return len(c.outCh), cap(c.outCh)
+}
+
+func (c *stdioRPCClient) tryPushFrameLocked(frame []byte, releaseReqID string) bool {
+	if c.writeCh != nil {
+		select {
+		case c.writeCh <- rpcWriteFrame{data: frame, releaseReqID: releaseReqID}:
+			return true
+		default:
+			return false
+		}
+	}
+	select {
+	case c.outCh <- frame:
+		if releaseReqID != "" {
+			delete(c.inFlightReqIDs, releaseReqID)
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *stdioRPCClient) initSendSlots() {
-	capOut := cap(c.outCh)
+	curLen, capOut := c.outboundLenCap()
 	if capOut <= 0 {
 		capOut = maxOutboundFrames
 	}
 	slots := make(chan struct{}, capOut)
-	avail := capOut - len(c.outCh)
+	avail := capOut - curLen
 	for i := 0; i < avail; i++ {
 		slots <- struct{}{}
 	}
@@ -1154,7 +1210,8 @@ func (c *stdioRPCClient) ReserveSend(ctx context.Context) (*rpcSendReservation, 
 			return nil, errTransportClosed
 		}
 		c.sendMu.Lock()
-		if len(c.outCh)+c.fallbackReserved < cap(c.outCh) {
+		curLen, capOut := c.outboundLenCap()
+		if curLen+c.fallbackReserved < capOut {
 			c.fallbackReserved++
 			c.sendMu.Unlock()
 			return &rpcSendReservation{client: c, fallback: true}, nil
@@ -1190,6 +1247,10 @@ func (c *stdioRPCClient) ReserveSend(ctx context.Context) (*rpcSendReservation, 
 // already canceled/expired when c.mu is acquired, the reservation is released
 // cleanly without placing frame on c.outCh.
 func (c *stdioRPCClient) EnqueueReserved(ctx context.Context, res *rpcSendReservation, frame []byte) error {
+	return c.enqueueReservedWithRelease(ctx, res, frame, "")
+}
+
+func (c *stdioRPCClient) enqueueReservedWithRelease(ctx context.Context, res *rpcSendReservation, frame []byte, releaseReqID string) error {
 	if res == nil || res.client != c {
 		return errors.New("missing rpc send reservation")
 	}
@@ -1213,8 +1274,8 @@ func (c *stdioRPCClient) EnqueueReserved(ctx context.Context, res *rpcSendReserv
 	}
 
 	// Hold c.mu across ctx.Err(), closed-check, AND guaranteed non-blocking
-	// outCh send so EnqueueReserved never sends on an expired ctx or returns nil
-	// after teardown marks c.closing=true.
+	// outbound send so EnqueueReserved never sends on an expired ctx or returns
+	// nil after teardown marks c.closing=true.
 	c.mu.Lock()
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1234,37 +1295,33 @@ func (c *stdioRPCClient) EnqueueReserved(ctx context.Context, res *rpcSendReserv
 		if c.fallbackReserved > 0 {
 			c.fallbackReserved--
 		}
-		select {
-		case c.outCh <- frame:
+		if c.tryPushFrameLocked(frame, releaseReqID) {
 			c.sendMu.Unlock()
 			c.mu.Unlock()
 			return nil
-		default:
-			c.sendMu.Unlock()
-			c.mu.Unlock()
-			return errWriteQueueFull
 		}
-	}
-
-	select {
-	case c.outCh <- frame:
+		c.sendMu.Unlock()
 		c.mu.Unlock()
-		return nil
-	default:
-		c.mu.Unlock()
-		c.returnSendSlot()
 		return errWriteQueueFull
 	}
+
+	if c.tryPushFrameLocked(frame, releaseReqID) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+	c.returnSendSlot()
+	return errWriteQueueFull
 }
 
-// replyErrorNonBlocking enqueues a JSON-RPC error frame without ever blocking
-// the stdout reader loop when the child's stdin pipe is backpressured.
-// Returns false ONLY when marshaling fails or the outbound queue is full on a
-// live transport (fatal). When the transport is ALREADY closed/closing/failed
-// (e.g. during post-leader-exit buffered stdout drain), it returns true so
-// readLoop continues draining remaining buffered stdout lines (such as a
-// correlated invalid-jsonrpc-version reply) to EOF.
-func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, message string) bool {
+// replyErrorNonBlockingForRequest validates that idKey is not already in flight
+// in c.inFlightReqIDs, reserves idKey across the outbound write-queue lifetime
+// (when writeCh is active), and enqueues a JSON-RPC error frame non-blockingly.
+// Returns false when a duplicate in-flight ID is detected, marshaling fails, or
+// the outbound queue is full on a live transport (fatal). When the transport is
+// ALREADY closed/closing/failed (e.g. during post-leader-exit buffered stdout
+// drain), it returns true so readLoop continues draining buffered stdout to EOF.
+func (c *stdioRPCClient) replyErrorNonBlockingForRequest(rawID json.RawMessage, idKey string, code int, message string) bool {
 	frame, err := c.marshalReplyError(rawID, code, message)
 	if err != nil {
 		c.failTransport(err)
@@ -1277,6 +1334,17 @@ func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, 
 		c.mu.Unlock()
 		return true
 	}
+	if idKey != "" {
+		if c.inFlightReqIDs == nil {
+			c.inFlightReqIDs = make(map[string]struct{})
+		}
+		if _, dup := c.inFlightReqIDs[idKey]; dup {
+			c.mu.Unlock()
+			c.failTransport(errDuplicateRPCRequestID)
+			go c.teardown(context.Background(), false, errDuplicateRPCRequestID)
+			return false
+		}
+	}
 	if c.sendSlots != nil {
 		select {
 		case <-c.sendSlots:
@@ -1286,33 +1354,31 @@ func (c *stdioRPCClient) replyErrorNonBlocking(rawID json.RawMessage, code int, 
 			go c.teardown(context.Background(), false, errWriteQueueFull)
 			return false
 		}
-		select {
-		case c.outCh <- frame:
-			c.mu.Unlock()
-			return true
-		default:
-			c.mu.Unlock()
-			c.returnSendSlot()
-			c.failTransport(errWriteQueueFull)
-			go c.teardown(context.Background(), false, errWriteQueueFull)
-			return false
-		}
 	}
-	select {
-	case c.outCh <- frame:
+	if c.writeCh != nil && idKey != "" {
+		c.inFlightReqIDs[idKey] = struct{}{}
+	}
+	if !c.tryPushFrameLocked(frame, idKey) {
+		if c.writeCh != nil && idKey != "" {
+			delete(c.inFlightReqIDs, idKey)
+		}
 		c.mu.Unlock()
-		return true
-	default:
-		c.mu.Unlock()
+		c.returnSendSlot()
 		c.failTransport(errWriteQueueFull)
 		go c.teardown(context.Background(), false, errWriteQueueFull)
 		return false
 	}
+	c.mu.Unlock()
+	return true
 }
 
 // writeJSON enqueues one frame for the dedicated writer goroutine. A stalled
 // child pipe can only block that goroutine, never Call/Notify/Close callers.
 func (c *stdioRPCClient) writeJSON(ctx context.Context, v any) error {
+	return c.writeJSONWithRelease(ctx, v, "")
+}
+
+func (c *stdioRPCClient) writeJSONWithRelease(ctx context.Context, v any, releaseReqID string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1332,7 +1398,7 @@ func (c *stdioRPCClient) writeJSON(ctx context.Context, v any) error {
 		if err != nil {
 			return err
 		}
-		return c.EnqueueReserved(ctx, res, frame)
+		return c.enqueueReservedWithRelease(ctx, res, frame, releaseReqID)
 	}
 
 	c.mu.Lock()
@@ -1342,8 +1408,34 @@ func (c *stdioRPCClient) writeJSON(ctx context.Context, v any) error {
 	}
 	c.mu.Unlock()
 
+	if c.writeCh != nil {
+		select {
+		case c.writeCh <- rpcWriteFrame{data: frame, releaseReqID: releaseReqID}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.closingCh:
+			return errTransportClosed
+		case <-c.writerDone:
+			c.mu.Lock()
+			wErr := c.writeErr
+			c.mu.Unlock()
+			if wErr != nil {
+				return wErr
+			}
+			return errTransportClosed
+		case <-c.done:
+			return errTransportClosed
+		}
+	}
+
 	select {
 	case c.outCh <- frame:
+		if releaseReqID != "" {
+			c.mu.Lock()
+			delete(c.inFlightReqIDs, releaseReqID)
+			c.mu.Unlock()
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1366,39 +1458,60 @@ func (c *stdioRPCClient) writeLoop() {
 	defer close(c.writerDone)
 	defer c.writerWG.Done()
 	for {
-		select {
-		case <-c.closingCh:
-			return
-		case <-c.done:
-			return
-		case frame := <-c.outCh:
-			c.returnSendSlot()
+		var frame rpcWriteFrame
+		if c.writeCh != nil {
 			select {
 			case <-c.closingCh:
 				return
-			default:
-			}
-			if _, err := c.stdin.Write(frame); err != nil {
-				wErr := fmt.Errorf("%w: write json-rpc message: %w", errTransportClosed, err)
-				c.mu.Lock()
-				if c.writeErr == nil {
-					c.writeErr = wErr
-				}
-				closing := c.closing
-				if !closing && !c.explicitClose {
-					c.transportFailed = true
-					if c.exitErr == nil {
-						c.exitErr = wErr
-					}
-				}
-				c.mu.Unlock()
-				_ = c.stdin.Close()
-				if !closing {
-					c.failTransport(wErr)
-					go c.teardown(context.Background(), false, wErr)
-				}
+			case <-c.done:
 				return
+			case frame = <-c.writeCh:
 			}
+		} else {
+			select {
+			case <-c.closingCh:
+				return
+			case <-c.done:
+				return
+			case data := <-c.outCh:
+				frame = rpcWriteFrame{data: data}
+			}
+		}
+		c.returnSendSlot()
+		select {
+		case <-c.closingCh:
+			return
+		default:
+		}
+		// Release the incoming server-request ID strictly AFTER writeCh
+		// backpressure wait and IMMEDIATELY BEFORE writing a single reply byte
+		// to c.stdin so backpressured duplicates are rejected while immediate
+		// peer sequential reuse never races handler goroutine cleanup.
+		if frame.releaseReqID != "" {
+			c.mu.Lock()
+			delete(c.inFlightReqIDs, frame.releaseReqID)
+			c.mu.Unlock()
+		}
+		if _, err := c.stdin.Write(frame.data); err != nil {
+			wErr := fmt.Errorf("%w: write json-rpc message: %w", errTransportClosed, err)
+			c.mu.Lock()
+			if c.writeErr == nil {
+				c.writeErr = wErr
+			}
+			closing := c.closing
+			if !closing && !c.explicitClose {
+				c.transportFailed = true
+				if c.exitErr == nil {
+					c.exitErr = wErr
+				}
+			}
+			c.mu.Unlock()
+			_ = c.stdin.Close()
+			if !closing {
+				c.failTransport(wErr)
+				go c.teardown(context.Background(), false, wErr)
+			}
+			return
 		}
 	}
 }
@@ -1469,6 +1582,7 @@ func (c *stdioRPCClient) failTransport(err error) {
 		}
 	}
 	c.pending = make(map[string]chan rpcCallResult)
+	clear(c.inFlightReqIDs)
 	if c.exitErr == nil || (isProtocolCauseError(err) && errors.Is(c.exitErr, errTransportClosed)) {
 		c.exitErr = err
 	}
@@ -1496,8 +1610,8 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 		if errors.Is(err, errInvalidJSONRPCVersion) && msg != nil {
 			if msg.Method != "" {
 				if hasRPCID(msg.ID) {
-					if _, idErr := canonicalRPCID(msg.ID); idErr == nil {
-						if !c.replyErrorNonBlocking(msg.ID, -32600, "Invalid Request: unsupported jsonrpc version") {
+					if idKey, idErr := canonicalRPCID(msg.ID); idErr == nil {
+						if !c.replyErrorNonBlockingForRequest(msg.ID, idKey, -32600, "Invalid Request: unsupported jsonrpc version") {
 							return true
 						}
 					}
@@ -1580,7 +1694,7 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 		case c.reqSem <- struct{}{}:
 		default:
 			c.mu.Unlock()
-			if !c.replyErrorNonBlocking(rawID, -32000, "bridge busy handling concurrent server requests") {
+			if !c.replyErrorNonBlockingForRequest(rawID, idKey, -32000, "bridge busy handling concurrent server requests") {
 				return true
 			}
 			return false
@@ -1605,32 +1719,43 @@ func (c *stdioRPCClient) handleLine(line []byte) (fatal bool) {
 
 		go func() {
 			defer c.reqWG.Done()
+			var enqueued atomic.Bool
 			defer func() {
-				c.mu.Lock()
-				delete(c.inFlightReqIDs, idKey)
-				c.mu.Unlock()
+				// Release idKey here ONLY if no outbound reply frame was enqueued
+				// onto writeCh (where writeLoop owns deleting idKey right before
+				// stdin.Write so backpressured duplicates stay fenced and immediate
+				// sequential peer reuse never races handler cleanup).
+				if !enqueued.Load() {
+					c.mu.Lock()
+					delete(c.inFlightReqIDs, idKey)
+					c.mu.Unlock()
+				}
 				<-c.reqSem
 			}()
 
 			if c.onRequest == nil {
 				replyCtx, cancelReply := context.WithTimeout(c.clientCtx, approvalReplyEnqueueTimeout)
-				err := c.replyErrorCtx(replyCtx, rawID, -32601, "Method not found")
+				err := c.replyErrorCtxWithRelease(replyCtx, rawID, idKey, -32601, "Method not found")
 				cancelReply()
-				if err != nil {
-					c.failTransport(errTransportClosed)
-					go func() {
-						closeCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownGrace)
-						defer cancel()
-						c.teardown(closeCtx, false, errTransportClosed)
-					}()
+				if err == nil {
+					enqueued.Store(true)
+					return
 				}
+				c.failTransport(errTransportClosed)
+				go func() {
+					closeCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownGrace)
+					defer cancel()
+					c.teardown(closeCtx, false, errTransportClosed)
+				}()
 				return
 			}
 			var replied atomic.Bool
 			replyHandle := &stdioRPCReplyHandle{
-				client:  c,
-				rawID:   rawID,
-				replied: &replied,
+				client:   c,
+				rawID:    rawID,
+				idKey:    idKey,
+				replied:  &replied,
+				enqueued: &enqueued,
 			}
 			respond := rpcRespondFunc(replyHandle.Send)
 			callCtx := context.WithValue(reqCtx, rpcResponderKey{}, respond)

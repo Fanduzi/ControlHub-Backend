@@ -356,12 +356,12 @@ func containsSecretRawOrJSON(redactor secretRedactor, s string) bool {
 	if redactor.empty() || s == "" {
 		return false
 	}
-	if redactor.scrubString(s) != s {
+	if redactor.containsMatch(s) {
 		return true
 	}
 	if b, err := json.Marshal(s); err == nil && len(b) >= 2 {
 		escaped := string(b[1 : len(b)-1])
-		if escaped != s && redactor.scrubString(escaped) != escaped {
+		if escaped != s && redactor.containsMatch(escaped) {
 			return true
 		}
 	}

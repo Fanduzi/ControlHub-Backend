@@ -89,7 +89,7 @@ func newCodexMCPIsolation() (codexMCPIsolation, error) {
 	return codexMCPIsolation{
 		ServerName: "controlhub_bridge_" + suffix,
 		TokenEnv:   "CONTROLHUB_BRIDGE_TOKEN_" + suffix,
-		URLEnv:     "CONTROLHUB_BRIDGE_URL_" + suffix,
+		URLEnv:     "CONTROLHUB_BRIDGE_SECRET_URL_" + suffix,
 	}, nil
 }
 
@@ -97,25 +97,17 @@ func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig, iso codexMCPIso
 	args := make([]string, 0, len(a.extraArgs)+16)
 	args = append(args, a.extraArgs...)
 	args = append(args, "app-server", "--stdio")
-	// Disable Codex command hooks, clear legacy notify commands, AND exclude
-	// both per-session random bridge env vars and standard CONTROLHUB_* vars
-	// from Codex shell tool environments so neither hooks, notify handlers, nor
-	// shell commands can inherit the personal token, while the per-session
-	// isolated mcp_servers.<serverName>.env_vars passes them strictly to
-	// controlhub-mcp without colliding with saved [mcp_servers.controlhub] config.
-	shellExclude := []string{
-		"CONTROLHUB_PERSONAL_TOKEN",
-		"CONTROLHUB_MCP_URL",
-		"CONTROLHUB_MCP_ALLOWED_TOOLS",
-		"CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK",
-	}
-	if mcpCfg.Configured() && iso.TokenEnv != "" && iso.URLEnv != "" {
-		shellExclude = append([]string{iso.TokenEnv, iso.URLEnv}, shellExclude...)
-	}
+	// Disable Codex command hooks and clear legacy notify commands.
+	// Never overwrite the operator's shell_environment_policy.exclude array:
+	// standard CONTROLHUB_* vars are already stripped from cmd.Env, and when
+	// MCP is configured both per-session env vars (CONTROLHUB_BRIDGE_TOKEN_*
+	// and CONTROLHUB_BRIDGE_SECRET_URL_*) match Codex's built-in default
+	// *KEY*/*SECRET*/*TOKEN* excludes, which we ensure stay enabled via
+	// shell_environment_policy.ignore_default_excludes=false while preserving
+	// all operator-configured shell_environment_policy keys.
 	args = append(args,
 		"-c", "features.hooks=false",
 		"-c", "notify=[]",
-		"-c", "shell_environment_policy.exclude="+tomlQuoteStringArray(shellExclude),
 	)
 
 	if mcpCfg.Configured() {
@@ -129,6 +121,7 @@ func (a *CodexAppServerAdapter) buildSpawnArgs(mcpCfg MCPConfig, iso codexMCPIso
 		}
 		prefix := "mcp_servers." + iso.ServerName + "."
 		args = append(args,
+			"-c", "shell_environment_policy.ignore_default_excludes=false",
 			"-c", prefix+"command="+tomlQuoteString(mcpCfg.Command),
 			"-c", prefix+"args="+tomlQuoteStringArray(mcpArgs),
 			"-c", prefix+"env_vars="+tomlQuoteStringArray([]string{iso.TokenEnv, iso.URLEnv}),
@@ -189,8 +182,9 @@ func (a *CodexAppServerAdapter) StartSession(ctx context.Context, req SessionSta
 	// Allowlist child env strictly so host DB/backend secrets AND standard
 	// CONTROLHUB_PERSONAL_TOKEN / CONTROLHUB_MCP_URL are NEVER present in
 	// Codex's environment. When MCP is configured, inject ONLY the unguessable
-	// per-session env vars referenced by --token-env / --url-env and excluded
-	// from Codex shell tools via shell_environment_policy.exclude.
+	// per-session env vars (CONTROLHUB_BRIDGE_TOKEN_* / CONTROLHUB_BRIDGE_SECRET_URL_*)
+	// referenced by --token-env / --url-env and kept excluded from Codex shell
+	// tools via Codex's built-in default *SECRET*/*TOKEN* excludes.
 	env := buildChildEnv(os.Environ(), MCPConfig{}, false, a.extraEnv)
 	if req.MCPConfig.Configured() {
 		env = append(env,
@@ -2593,6 +2587,27 @@ func (h *codexSessionHandle) lookupFileChangeItem(turnID, itemID string, reqSeq 
 // extractStrictCodexItemIdentity strictly decodes ONLY params.item.{id, type}
 // with exact-case, duplicate-free, valid-UTF-8/no-surrogate JSON checking,
 // ignoring optional telemetry fields (exitCode, success, status, error, etc.).
+func validateCodexMCPToolCallProgress(params json.RawMessage) (itemID, message string, ok bool) {
+	fields, err := decodeStrictJSONObjectEnvelope(params, []string{"itemId", "message"})
+	if err != nil {
+		return "", "", false
+	}
+	itemIDRaw, hasItemID := fields["itemId"]
+	msgRaw, hasMsg := fields["message"]
+	if !hasItemID || !hasMsg {
+		return "", "", false
+	}
+	itemID, err = decodeStrictJSONString(itemIDRaw)
+	if err != nil || strings.TrimSpace(itemID) == "" {
+		return "", "", false
+	}
+	message, err = decodeStrictJSONString(msgRaw)
+	if err != nil || strings.TrimSpace(message) == "" {
+		return "", "", false
+	}
+	return itemID, message, true
+}
+
 func extractStrictCodexItemIdentity(params json.RawMessage) (itemID, itemType string, ok bool) {
 	topFields, err := decodeStrictJSONObjectEnvelope(params, []string{"item"})
 	if err != nil {
@@ -3015,6 +3030,14 @@ func (h *codexSessionHandle) handleNotificationWithSeq(recvSeq uint64, method st
 	if !h.matchesThread(threadID) {
 		return
 	}
+	// Validate item/mcpToolCall/progress strictly BEFORE startup buffering so
+	// malformed progress frames (missing/null/blank/surrogate itemId or message)
+	// are dropped immediately and can never consume startup buffer slots.
+	if method == "item/mcpToolCall/progress" {
+		if _, _, ok := validateCodexMCPToolCallProgress(params); !ok {
+			return
+		}
+	}
 
 	h.mu.Lock()
 	if h.closed || h.retiring {
@@ -3288,25 +3311,9 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		})
 
 	case "item/mcpToolCall/progress":
-		fields, err := decodeStrictJSONObjectEnvelope(params, []string{"itemId", "message"})
-		if err != nil {
+		itemID, message, ok := validateCodexMCPToolCallProgress(params)
+		if !ok {
 			return
-		}
-		itemIDRaw, hasItemID := fields["itemId"]
-		if !hasItemID {
-			return
-		}
-		itemID, err := decodeStrictJSONString(itemIDRaw)
-		if err != nil || strings.TrimSpace(itemID) == "" {
-			return
-		}
-		var message string
-		if msgRaw, hasMsg := fields["message"]; hasMsg && hasNonNullJSON(msgRaw) {
-			msgStr, mErr := decodeStrictJSONString(msgRaw)
-			if mErr != nil {
-				return
-			}
-			message = msgStr
 		}
 		sanitized := sanitizeToolLifecyclePayload(h.redactor, itemID, "", "", "", "", message)
 		h.emitStreaming(BridgeEvent{

@@ -2066,6 +2066,9 @@ func TestCodexRound10IsolatedMCPArgsBlockedCancelAndPreInstallWindow(t *testing.
 		if !strings.HasPrefix(iso1.ServerName, "controlhub_bridge_") || len(iso1.ServerName) != len("controlhub_bridge_")+24 {
 			t.Fatalf("unexpected ServerName format: %q", iso1.ServerName)
 		}
+		if !strings.HasPrefix(iso1.TokenEnv, "CONTROLHUB_BRIDGE_TOKEN_") || !strings.HasPrefix(iso1.URLEnv, "CONTROLHUB_BRIDGE_SECRET_URL_") {
+			t.Fatalf("unexpected isolation env names (must contain TOKEN/SECRET for Codex default excludes): %+v", iso1)
+		}
 
 		adapter := NewCodexRuntime(CodexRuntimeConfig{Binary: "codex"})
 		secretTok := "chmp_never_on_argv_secret_999"
@@ -2084,16 +2087,28 @@ func TestCodexRound10IsolatedMCPArgsBlockedCancelAndPreInstallWindow(t *testing.
 		if strings.Contains(joined, "mcp_servers.controlhub.") {
 			t.Fatalf("static mcp_servers.controlhub.* key must never be used: %s", joined)
 		}
+		if strings.Contains(joined, "shell_environment_policy.exclude") {
+			t.Fatalf("must never overwrite operator shell_environment_policy.exclude: %s", joined)
+		}
 		for _, want := range []string{
+			"shell_environment_policy.ignore_default_excludes=false",
 			"mcp_servers." + iso1.ServerName + `.command="/opt/bin/controlhub-mcp"`,
 			"mcp_servers." + iso1.ServerName + `.args=["--allowed-tools=list_targets,describe_table","--token-env=` + iso1.TokenEnv + `","--url-env=` + iso1.URLEnv + `","--allow-insecure-loopback"]`,
 			"mcp_servers." + iso1.ServerName + `.env_vars=["` + iso1.TokenEnv + `","` + iso1.URLEnv + `"]`,
 			"mcp_servers." + iso1.ServerName + ".required=true",
-			`shell_environment_policy.exclude=["` + iso1.TokenEnv + `","` + iso1.URLEnv + `","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`,
 		} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("missing expected Codex spawn arg %q in:\n%s", want, joined)
 			}
+		}
+
+		// When MCP is disabled, ZERO shell_environment_policy.* flags may be passed
+		// so the operator's ~/.codex/config.toml shell_environment_policy table is
+		// preserved completely untouched.
+		argsNoMCP := adapter.buildSpawnArgs(MCPConfig{}, codexMCPIsolation{})
+		joinedNoMCP := strings.Join(argsNoMCP, " ")
+		if strings.Contains(joinedNoMCP, "shell_environment_policy") {
+			t.Fatalf("unexpected shell_environment_policy flag when MCP disabled: %s", joinedNoMCP)
 		}
 	})
 
@@ -10199,6 +10214,11 @@ func TestCodexRound31Hardening(t *testing.T) {
 			{"case_variant_ItemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","ItemId":"tc_1","message":"hi"}`},
 			{"duplicate_itemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","itemId":"tc_2","message":"hi"}`},
 			{"unpaired_surrogate_itemId", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_\uD800","message":"hi"}`},
+			{"missing_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1"}`},
+			{"null_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","message":null}`},
+			{"blank_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","message":"   "}`},
+			{"case_variant_Message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","Message":"hi"}`},
+			{"duplicate_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","message":"a","message":"b"}`},
 			{"unpaired_surrogate_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","message":"bad_\uD800"}`},
 			{"non_string_message", `{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_1","message":123}`},
 		}
@@ -10214,20 +10234,57 @@ func TestCodexRound31Hardening(t *testing.T) {
 			t.Fatalf("expected 0 tool.progress events for malformed frames, got %d: %+v", badCount, progressEvents)
 		}
 
-		// Valid exact-case progress frames (with string message or omitted/null message) MUST emit cleanly.
+		// Valid exact-case progress frame with non-blank string message MUST emit cleanly.
 		h.handleNotification("item/mcpToolCall/progress", json.RawMessage(
 			`{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_valid_1","message":"working"}`,
-		))
-		h.handleNotification("item/mcpToolCall/progress", json.RawMessage(
-			`{"threadId":"thr_r31_codex_prog","turnId":"rt_r31_prog","itemId":"tc_valid_2","message":null}`,
 		))
 		h.emitter.WaitDrained()
 
 		mu.Lock()
 		got := append([]BridgeEvent(nil), progressEvents...)
 		mu.Unlock()
-		if len(got) != 2 {
-			t.Fatalf("expected 2 valid tool.progress events, got %d", len(got))
+		if len(got) != 1 {
+			t.Fatalf("expected 1 valid tool.progress event, got %d", len(got))
+		}
+
+		// Malformed progress frames arriving during turn startup buffering MUST be
+		// dropped BEFORE consuming startup buffer slots (even 300 > maxCodexPreAckBuffered=256).
+		hBuf := &codexSessionHandle{
+			redactor:            newSecretRedactor(),
+			sessionID:           "sess_r32_prog_buf",
+			threadID:            "thr_r32_prog_buf",
+			turnTerminalEmitted: make(map[[32]byte]struct{}),
+			activeStart: &codexStartState{
+				starting:     true,
+				publicTurnID: "pub_r32_buf",
+			},
+			callbacks: CallbackFuncs{},
+		}
+		for i := 0; i < maxCodexPreAckBuffered+50; i++ {
+			hBuf.handleNotificationWithSeq(uint64(i+1), "item/mcpToolCall/progress", json.RawMessage(
+				`{"threadId":"thr_r32_prog_buf","turnId":"rt_new","itemId":"tc_bad","message":"   "}`,
+			))
+		}
+		hBuf.mu.Lock()
+		if hBuf.retiring || hBuf.closed || hBuf.activeStart == nil || hBuf.activeStart.preAckCount != 0 {
+			hBuf.mu.Unlock()
+			t.Fatalf("malformed progress frames consumed startup buffer or triggered overflow: retiring=%v closed=%v activeStart=%+v",
+				hBuf.retiring, hBuf.closed, hBuf.activeStart)
+		}
+		hBuf.mu.Unlock()
+
+		// A valid progress frame during startup buffering IS accepted cleanly.
+		hBuf.handleNotificationWithSeq(999, "item/mcpToolCall/progress", json.RawMessage(
+			`{"threadId":"thr_r32_prog_buf","turnId":"rt_new","itemId":"tc_ok","message":"querying"}`,
+		))
+		hBuf.mu.Lock()
+		gotBuffered := 0
+		if hBuf.activeStart != nil {
+			gotBuffered = hBuf.activeStart.preAckCount
+		}
+		hBuf.mu.Unlock()
+		if gotBuffered != 1 {
+			t.Fatalf("expected 1 valid buffered progress frame, got %d", gotBuffered)
 		}
 	})
 }
@@ -10301,10 +10358,13 @@ func runCodexHelperMain() int {
 		srvName := "controlhub_bridge_" + suffix
 		expectedMCPServerName = srvName
 		tokenEnv := "CONTROLHUB_BRIDGE_TOKEN_" + suffix
-		urlEnv := "CONTROLHUB_BRIDGE_URL_" + suffix
-		wantExclude := fmt.Sprintf(`shell_environment_policy.exclude=["%s","%s","CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`, tokenEnv, urlEnv)
-		if !strings.Contains(joinedArgs, wantExclude) {
-			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing per-session shell_environment_policy.exclude %s in %v\n", wantExclude, appArgs)
+		urlEnv := "CONTROLHUB_BRIDGE_SECRET_URL_" + suffix
+		if strings.Contains(joinedArgs, "shell_environment_policy.exclude") {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: unexpected shell_environment_policy.exclude overwriting operator config in %v\n", appArgs)
+			return 16
+		}
+		if !strings.Contains(joinedArgs, "shell_environment_policy.ignore_default_excludes=false") {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing shell_environment_policy.ignore_default_excludes=false in %v\n", appArgs)
 			return 16
 		}
 		wantEnvVars := fmt.Sprintf(`mcp_servers.%s.env_vars=["%s","%s"]`, srvName, tokenEnv, urlEnv)
@@ -10324,8 +10384,8 @@ func runCodexHelperMain() int {
 			return 13
 		}
 	} else {
-		if !strings.Contains(joinedArgs, `shell_environment_policy.exclude=["CONTROLHUB_PERSONAL_TOKEN","CONTROLHUB_MCP_URL","CONTROLHUB_MCP_ALLOWED_TOOLS","CONTROLHUB_MCP_ALLOW_INSECURE_LOOPBACK"]`) {
-			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: missing shell_environment_policy.exclude in %v\n", appArgs)
+		if strings.Contains(joinedArgs, "shell_environment_policy") {
+			fmt.Fprintf(os.Stderr, "SECURITY VIOLATION: unexpected shell_environment_policy flag when MCP disabled in %v\n", appArgs)
 			return 16
 		}
 		if strings.Contains(joinedArgs, "mcp_servers.controlhub") {
