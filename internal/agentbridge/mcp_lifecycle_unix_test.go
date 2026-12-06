@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -89,31 +88,24 @@ func TestCodexRound36MCPLifecycleSocketDetachedProcessGroup(t *testing.T) {
 			coord.Shutdown(time.Second)
 			t.Fatalf("start detached helper: %v", err)
 		}
-		var helperReaped atomic.Bool
-		helperDone := make(chan error, 1)
-		helperReapedCh := make(chan struct{})
-		go func() {
-			waitErr := helperCmd.Wait()
-			helperReaped.Store(true)
-			helperDone <- waitErr
-			close(helperReapedCh)
-		}()
-		t.Cleanup(func() {
-			if helperReaped.Load() {
-				return
+		// Single owner for signaling & reaping: observe process exit WITHOUT
+		// reaping via startLeaderExitWatcher so cmd.Wait() is NEVER called
+		// concurrently with syscall.Kill(-pid, SIGKILL).
+		watchCh, stopWatch, watchSupported := startLeaderExitWatcher(helperCmd.Process.Pid)
+		reaped := false
+		reapHelper := func(forceKill bool) error {
+			if reaped {
+				return nil
 			}
-			select {
-			case <-helperReapedCh:
-				return
-			default:
-			}
-			if helperCmd.Process != nil {
+			reaped = true
+			stopWatch()
+			if forceKill && helperCmd.Process != nil {
 				_ = syscall.Kill(-helperCmd.Process.Pid, syscall.SIGKILL)
 			}
-			select {
-			case <-helperReapedCh:
-			case <-time.After(2 * time.Second):
-			}
+			return helperCmd.Wait()
+		}
+		t.Cleanup(func() {
+			_ = reapHelper(true)
 		})
 
 		// Wait until detached helper has dialed AND acceptLoop has accepted and
@@ -154,22 +146,36 @@ func TestCodexRound36MCPLifecycleSocketDetachedProcessGroup(t *testing.T) {
 		if _, err := os.Stat(exitedFile); err != nil {
 			t.Fatalf("handle.Close returned BEFORE detached MCP helper completed exit cleanup: %v", err)
 		}
-		select {
-		case waitErr := <-helperDone:
-			if waitErr != nil {
-				t.Fatalf("detached helper exited with error: %v", waitErr)
+		if watchSupported && watchCh != nil {
+			select {
+			case exited, ok := <-watchCh:
+				if !ok || !exited {
+					t.Fatalf("leader exit watcher failed before confirming helper exit (ok=%v exited=%v)", ok, exited)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("detached helper did not exit after lifecycle socket shutdown")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("detached helper did not exit after lifecycle socket shutdown")
+		} else {
+			exitDeadline := time.Now().Add(2 * time.Second)
+			for isProcessGroupAlive(helperCmd.Process.Pid) {
+				if time.Now().After(exitDeadline) {
+					t.Fatal("detached helper did not exit after lifecycle socket shutdown")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		if waitErr := reapHelper(false); waitErr != nil {
+			t.Fatalf("detached helper exited with error: %v", waitErr)
 		}
 		if _, err := os.Stat(filepath.Dir(sockPath)); !os.IsNotExist(err) {
 			t.Fatalf("private lifecycle socket dir %q was not removed: %v", filepath.Dir(sockPath), err)
 		}
 	})
 
-	// Round-37 Item 2: A peer accepted concurrently with Shutdown() MUST still
-	// be registered, receive CloseWrite() EOF, and be awaited until it closes
-	// its side of the socket before Shutdown() returns.
+	// Round-37 Item 2 & Round-38 Item 4: A peer accepted concurrently with
+	// Shutdown() MUST still be registered, receive CloseWrite() EOF, and be
+	// awaited until it closes its side of the socket before Shutdown() returns,
+	// synchronized deterministically on listener closure (zero sleep).
 	t.Run("late_accept_concurrent_with_shutdown_is_still_signaled_and_awaited", func(t *testing.T) {
 		coord, err := startMCPLifecycleCoordinator()
 		if err != nil {
@@ -177,9 +183,13 @@ func TestCodexRound36MCPLifecycleSocketDetachedProcessGroup(t *testing.T) {
 		}
 		acceptedGate := make(chan struct{})
 		releaseAccept := make(chan struct{})
+		listenerClosed := make(chan struct{})
 		coord.setOnAccepted(func() {
 			close(acceptedGate)
 			<-releaseAccept
+		})
+		coord.setAfterListenerClose(func() {
+			close(listenerClosed)
 		})
 
 		peerConn, err := net.DialTimeout("unix", coord.SocketPath(), 2*time.Second)
@@ -205,8 +215,14 @@ func TestCodexRound36MCPLifecycleSocketDetachedProcessGroup(t *testing.T) {
 			coord.Shutdown(2 * time.Second)
 		}()
 
-		// Give Shutdown() a moment to close c.ln and block on <-c.doneCh.
-		time.Sleep(40 * time.Millisecond)
+		// Deterministically wait until Shutdown() has actually called ln.Close()
+		// and is about to wait on <-c.doneCh before releasing acceptLoop!
+		select {
+		case <-listenerClosed:
+		case <-time.After(2 * time.Second):
+			close(releaseAccept)
+			t.Fatal("timed out waiting for Shutdown() to close listener")
+		}
 
 		// Now release acceptLoop so it registers the late peer and exits.
 		close(releaseAccept)

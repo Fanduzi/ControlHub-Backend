@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -3423,6 +3424,170 @@ func TestServerClosePublishesSessionClosedBeforeAuthRevoke(t *testing.T) {
 		case <-authCtx.Done():
 		case <-time.After(2 * time.Second):
 			t.Fatal("authCtx was not closed after multi-event slow SSE stream finished draining")
+		}
+	})
+
+	// Round-38 Items 1 & 2: Production ListenAndServe with a multi-event slow
+	// SSE stream whose aggregate drain exceeds BOTH sseWriteDeadline AND a
+	// tight httpShutdownTimeout (while every individual write stays under
+	// sseWriteDeadline) MUST stay alive until the client receives every event
+	// through session.closed, reject new SSE/auth requests once sseClosed is
+	// set, and then return nil cleanly!
+	t.Run("listen_and_serve_stays_alive_until_slow_multi_event_sse_drains_and_returns_nil", func(t *testing.T) {
+		rt := &fakeRuntime{
+			id:          "fake",
+			displayName: "Fake",
+			available:   true,
+			onStart: func(req SessionStartRequest, cb SessionCallbacks) (*fakeSessionHandle, error) {
+				return &fakeSessionHandle{
+					sessionID: req.SessionID,
+					cb:        cb,
+					onStartTurn: func(_ context.Context, treq TurnStartRequest, tcb SessionCallbacks) (string, error) {
+						tcb.Emit(BridgeEvent{Type: EventTurnStarted, TurnID: treq.TurnID, Payload: json.RawMessage(`{"turnId":"` + treq.TurnID + `"}`)})
+						for i := 1; i <= 3; i++ {
+							tcb.Emit(BridgeEvent{
+								Type:    EventMessageDelta,
+								TurnID:  treq.TurnID,
+								Payload: json.RawMessage(fmt.Sprintf(`{"delta":"listen-chunk-%d"}`, i)),
+							})
+						}
+						return treq.TurnID, nil
+					},
+				}, nil
+			},
+		}
+		srv, err := NewServer(Config{
+			AllowedOrigins: []string{origin},
+			Runtimes:       []Runtime{rt},
+			PairingCode:    "CHB-LISTEN-SLOW-MULTI",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Individual writes take 90ms (< 150ms sseWriteDeadline), while 4 writes
+		// take ~360ms (> 150ms sseWriteDeadline AND > 60ms httpShutdownTimeout).
+		srv.sseWriteDeadline = 150 * time.Millisecond
+		srv.httpShutdownTimeout = 60 * time.Millisecond
+		var prematureReturn atomic.Bool
+		serveErrCh := make(chan error, 1)
+		srv.beforeSSEWrite = func(ev BridgeEvent) {
+			if ev.Type == EventMessageDelta || ev.Type == EventSessionClosed {
+				time.Sleep(90 * time.Millisecond)
+				if len(serveErrCh) != 0 {
+					prematureReturn.Store(true)
+				}
+			}
+		}
+
+		srvCtx, cancelSrv := context.WithCancel(context.Background())
+		defer cancelSrv()
+		readyCh := make(chan string, 1)
+		go func() {
+			serveErrCh <- srv.ListenAndServe(srvCtx, "127.0.0.1:0", "", "", func(addr string) {
+				readyCh <- addr
+			})
+		}()
+
+		var boundAddr string
+		select {
+		case boundAddr = <-readyCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ListenAndServe ready")
+		}
+		baseURL := "http://" + boundAddr
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+
+		pairResp := doBridgeRequest(t, httpClient, http.MethodPost, baseURL+"/v1/pair", origin, "", map[string]any{
+			"pairingCode": "CHB-LISTEN-SLOW-MULTI",
+		})
+		if pairResp.StatusCode != http.StatusOK {
+			t.Fatalf("pair status = %d", pairResp.StatusCode)
+		}
+		var pairBody struct {
+			SessionToken string `json:"sessionToken"`
+		}
+		if err := json.NewDecoder(pairResp.Body).Decode(&pairBody); err != nil {
+			t.Fatalf("decode pair: %v", err)
+		}
+		pairResp.Body.Close()
+
+		sessResp := doBridgeRequest(t, httpClient, http.MethodPost, baseURL+"/v1/sessions", origin, pairBody.SessionToken, map[string]any{
+			"adapter": "fake",
+			"action":  "query_assist",
+			"context": map[string]any{"schema": ContextSchemaV1, "kind": "query_error"},
+		})
+		if sessResp.StatusCode != http.StatusCreated {
+			t.Fatalf("create session status = %d", sessResp.StatusCode)
+		}
+		var sessBody struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(sessResp.Body).Decode(&sessBody); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		sessResp.Body.Close()
+
+		sseReq, err := http.NewRequest(http.MethodGet, baseURL+"/v1/sessions/"+sessBody.SessionID+"/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sseReq.Header.Set("Origin", origin)
+		sseReq.Header.Set("Authorization", "Bearer "+pairBody.SessionToken)
+		sseResp, err := (&http.Client{}).Do(sseReq)
+		if err != nil {
+			t.Fatalf("open SSE: %v", err)
+		}
+		defer sseResp.Body.Close()
+
+		// Read initial session.ready first so SSE is confirmed live.
+		readyFrames, _ := readSSEFrames(t, sseResp.Body, 1)
+		if len(readyFrames) != 1 || readyFrames[0].Event != string(EventSessionReady) {
+			t.Fatalf("first SSE frame = %+v, want session.ready", readyFrames)
+		}
+
+		// Enqueue 3 buffered message.delta events via POST /turns, then cancel ListenAndServe.
+		turnResp := doBridgeRequest(t, httpClient, http.MethodPost, baseURL+"/v1/sessions/"+sessBody.SessionID+"/turns", origin, pairBody.SessionToken, map[string]any{
+			"prompt": "slow multi",
+		})
+		if turnResp.StatusCode != http.StatusAccepted {
+			t.Fatalf("start turn status = %d", turnResp.StatusCode)
+		}
+		turnResp.Body.Close()
+
+		cancelSrv()
+
+		// ListenAndServe MUST stay alive while the client reads all 3 chunks + session.closed!
+		rest := readSSEFramesUntilEvent(t, sseResp.Body, string(EventSessionClosed))
+		var joined strings.Builder
+		for _, f := range rest {
+			joined.WriteString(f.Event)
+			joined.WriteByte(':')
+			joined.WriteString(f.Data)
+			joined.WriteByte('\n')
+		}
+		all := joined.String()
+		for _, want := range []string{`listen-chunk-1`, `listen-chunk-2`, `listen-chunk-3`, `session.closed`, `"server_shutdown"`} {
+			if !strings.Contains(all, want) {
+				t.Fatalf("ListenAndServe SSE stream missing %q: %s", want, all)
+			}
+		}
+
+		// ListenAndServe MUST NOT have returned while SSE was still writing!
+		if prematureReturn.Load() {
+			t.Fatal("ListenAndServe returned BEFORE slow multi-event SSE stream finished flushing session.closed")
+		}
+		// ListenAndServe MUST return nil cleanly once SSE drained!
+		select {
+		case serveErr := <-serveErrCh:
+			if serveErr != nil {
+				t.Fatalf("ListenAndServe returned error %v, want nil", serveErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ListenAndServe to return after SSE drain")
+		}
+		// Once SSE admission is closed, enterSSE() MUST permanently reject new streams.
+		if srv.enterSSE() {
+			t.Fatal("enterSSE() returned true after shutdown closed SSE admission")
 		}
 	})
 }

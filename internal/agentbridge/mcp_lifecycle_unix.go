@@ -34,7 +34,8 @@ type mcpLifecycleCoordinator struct {
 	peers     map[*net.UnixConn]chan struct{}
 	closeOnce sync.Once
 
-	onAccepted func() // Optional test hook invoked after AcceptUnix before registering peer.
+	onAccepted         func() // Optional test hook invoked after AcceptUnix before registering peer.
+	afterListenerClose func() // Optional test hook invoked in Shutdown after ln.Close before <-doneCh.
 }
 
 func startMCPLifecycleCoordinator() (*mcpLifecycleCoordinator, error) {
@@ -97,6 +98,12 @@ func (c *mcpLifecycleCoordinator) setOnAccepted(fn func()) {
 	c.mu.Unlock()
 }
 
+func (c *mcpLifecycleCoordinator) setAfterListenerClose(fn func()) {
+	c.mu.Lock()
+	c.afterListenerClose = fn
+	c.mu.Unlock()
+}
+
 func (c *mcpLifecycleCoordinator) acceptLoop() {
 	defer close(c.doneCh)
 	for {
@@ -152,6 +159,12 @@ func (c *mcpLifecycleCoordinator) Shutdown(grace time.Duration) {
 	c.closeOnce.Do(func() {
 		// 1. Close the listener FIRST so the kernel rejects all new dials.
 		_ = c.ln.Close()
+		c.mu.Lock()
+		afterClose := c.afterListenerClose
+		c.mu.Unlock()
+		if afterClose != nil {
+			afterClose()
+		}
 		// 2. Wait strictly for acceptLoop to finish registering any peer
 		//    already popped from the accept queue before snapshotting peers.
 		<-c.doneCh
