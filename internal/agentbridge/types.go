@@ -124,12 +124,13 @@ type ApprovalDecision struct {
 
 // BridgeEvent is the normalized SSE event envelope emitted by the bridge.
 type BridgeEvent struct {
-	Seq       uint64          `json:"seq"`
-	Timestamp time.Time       `json:"timestamp"`
-	SessionID string          `json:"sessionId"`
-	TurnID    string          `json:"turnId,omitempty"`
-	Type      EventType       `json:"type"`
-	Payload   json.RawMessage `json:"payload"`
+	Seq          uint64          `json:"seq"`
+	Timestamp    time.Time       `json:"timestamp"`
+	SessionID    string          `json:"sessionId"`
+	TurnID       string          `json:"turnId,omitempty"`
+	Type         EventType       `json:"type"`
+	Payload      json.RawMessage `json:"payload"`
+	StreamSource string          `json:"-"`
 }
 
 // MCPConfig holds validated local controlhub-mcp launch parameters.

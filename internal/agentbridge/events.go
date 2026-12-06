@@ -1,10 +1,12 @@
 package agentbridge
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +129,14 @@ func (h *EventHub) AckRead(sub *eventSubscription, ev BridgeEvent) {
 		}
 	}
 	h.mu.Unlock()
+}
+
+// MaxEventBytes reports the maximum serialized size of a single BridgeEvent
+// accepted by Publish before payload truncation would occur.
+func (h *EventHub) MaxEventBytes() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.maxBytes
 }
 
 // IsClosed reports whether the EventHub has been closed.
@@ -269,18 +279,41 @@ func (r *streamRedactor) Flush(key string) string {
 	return r.redactor.scrubString(buf)
 }
 
-// FlushPrefix releases every withheld tail whose key starts with prefix.
-func (r *streamRedactor) FlushPrefix(prefix string) map[string]string {
-	out := make(map[string]string)
+type streamFlushEntry struct {
+	Key  string
+	Text string
+}
+
+// FlushPrefix releases every withheld tail whose key starts with prefix in
+// deterministic key-sorted order.
+func (r *streamRedactor) FlushPrefix(prefix string) []streamFlushEntry {
+	if r == nil || len(r.streams) == 0 {
+		return nil
+	}
+	var out []streamFlushEntry
 	for key, buf := range r.streams {
 		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
 			delete(r.streams, key)
 			if buf != "" {
-				out[key] = r.redactor.scrubString(buf)
+				if text := r.redactor.scrubString(buf); text != "" {
+					out = append(out, streamFlushEntry{Key: key, Text: text})
+				}
 			}
 		}
 	}
+	slices.SortFunc(out, func(a, b streamFlushEntry) int {
+		return cmp.Compare(a.Key, b.Key)
+	})
 	return out
+}
+
+// Reset discards all buffered stream tails so keys cannot leak across turns or
+// after session close.
+func (r *streamRedactor) Reset() {
+	if r == nil {
+		return
+	}
+	clear(r.streams)
 }
 
 const (
@@ -288,6 +321,7 @@ const (
 	defaultOrderedEmitterMaxStreamingBytes = 4 * 1024 * 1024 // 4 MiB
 	maxAdmittedToolLifecyclePerTurn        = 256
 
+	toolCallIDHashPrefix         = "tool_sha256:"
 	maxToolLifecycleIDBytes      = 128
 	maxToolLifecycleNameBytes    = 128
 	maxToolLifecycleTitleBytes   = 256
@@ -305,28 +339,36 @@ type sanitizedToolLifecycle struct {
 	Summary    string
 }
 
-// sanitizeToolLifecyclePayload strictly bounds and clones every tool lifecycle
-// telemetry field BEFORE EnqueueCritical / EnqueueStreaming so multi-MB tool
-// IDs, names, titles, kinds, or summaries can never inflate the critical queue
-// or trigger SSE oversized-payload replacement. Tool IDs exceeding 128 bytes
-// map deterministically via SHA-256 to a stable 37-byte correlation ID
-// ("tool_<32-hex>") identical across tool.started, tool.progress, and
-// tool.completed.
-func sanitizeToolLifecyclePayload(rawID, name, title, kind, status, summary string) sanitizedToolLifecycle {
-	var safeID string
-	if len(rawID) <= maxToolLifecycleIDBytes {
-		safeID = strings.Clone(rawID)
-	} else {
-		sum := sha256.Sum256([]byte(rawID))
-		safeID = "tool_" + hex.EncodeToString(sum[:16])
+// correlateToolCallID maps any raw runtime tool call ID injectively onto a
+// bounded (<= maxToolLifecycleIDBytes) SSE correlation ID. IDs within
+// maxToolLifecycleIDBytes that do NOT begin with toolCallIDHashPrefix are
+// preserved verbatim; both oversized IDs and IDs beginning with the reserved
+// prefix are mapped via full 32-byte SHA-256 ("tool_sha256:<64-hex>", 76 bytes),
+// keeping verbatim and hashed namespaces strictly disjoint.
+func correlateToolCallID(rawID string) string {
+	if rawID == "" {
+		return ""
 	}
+	if len(rawID) <= maxToolLifecycleIDBytes && !strings.HasPrefix(rawID, toolCallIDHashPrefix) {
+		return strings.Clone(rawID)
+	}
+	sum := sha256.Sum256([]byte(rawID))
+	return toolCallIDHashPrefix + hex.EncodeToString(sum[:])
+}
+
+// sanitizeToolLifecyclePayload scrubs EVERY textual tool lifecycle field with
+// redactor strictly BEFORE truncating to its per-field UTF-8 byte cap, and maps
+// rawID injectively via correlateToolCallID BEFORE EnqueueCritical /
+// EnqueueStreaming so multi-MB fields can never inflate queues, trigger SSE
+// oversized-payload replacement, or slice a secret across a truncation boundary.
+func sanitizeToolLifecyclePayload(redactor secretRedactor, rawID, name, title, kind, status, summary string) sanitizedToolLifecycle {
 	return sanitizedToolLifecycle{
-		ToolCallID: safeID,
-		Name:       truncateUTF8Bytes(name, maxToolLifecycleNameBytes),
-		Title:      truncateUTF8Bytes(title, maxToolLifecycleTitleBytes),
-		Kind:       truncateUTF8Bytes(kind, maxToolLifecycleKindBytes),
-		Status:     truncateUTF8Bytes(status, maxToolLifecycleStatusBytes),
-		Summary:    truncateUTF8Bytes(summary, maxToolLifecycleSummaryBytes),
+		ToolCallID: correlateToolCallID(rawID),
+		Name:       truncateUTF8Bytes(redactor.scrubString(name), maxToolLifecycleNameBytes),
+		Title:      truncateUTF8Bytes(redactor.scrubString(title), maxToolLifecycleTitleBytes),
+		Kind:       truncateUTF8Bytes(redactor.scrubString(kind), maxToolLifecycleKindBytes),
+		Status:     truncateUTF8Bytes(redactor.scrubString(status), maxToolLifecycleStatusBytes),
+		Summary:    truncateUTF8Bytes(redactor.scrubString(summary), maxToolLifecycleSummaryBytes),
 	}
 }
 

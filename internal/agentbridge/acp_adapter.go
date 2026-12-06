@@ -152,7 +152,7 @@ func (a *ACPAdapter) StartSession(ctx context.Context, req SessionStartRequest, 
 		sessionCtx:            sessionCtx,
 		sessionCancel:         sessionCancel,
 		approvalCancels:       make(map[uint64]context.CancelFunc),
-		toolNames:             make(map[string]string),
+		toolNames:             make(map[[32]byte]string),
 		toolCalls:             make(map[string]acpTrackedToolCall),
 		outboundSem:           make(chan struct{}, 1),
 	}
@@ -297,16 +297,18 @@ func acpMCPEnv(cfg MCPConfig) []acpEnvVar {
 }
 
 const (
-	maxACPTrackedTools          = 256
-	maxACPTrackedBytesPerTurn   = 256 * 1024
-	maxACPTrackedEntryBytes     = 4096
-	maxACPToolNames             = 256
-	maxACPToolNameEntryBytes    = 256
-	maxACPToolNamesTotalBytes   = 64 * 1024
-	maxACPToolLocations         = 64
-	maxACPApprovalContentElems  = 64
-	maxACPPermissionTitleBytes  = 512
-	maxACPPermissionDetailBytes = 3072
+	maxACPTrackedTools                    = 256
+	maxACPTrackedBytesPerTurn             = 256 * 1024
+	maxACPTrackedEntryBytes               = 4096
+	maxACPToolNames                       = 256
+	maxACPToolLocations                   = 64
+	maxACPApprovalContentElems            = 64
+	maxACPPermissionTitleBytes            = 512
+	maxACPPermissionDetailBytes           = 3072
+	maxACPPermissionOptions               = 64
+	maxACPPermissionOptionIDBytes         = 4096
+	maxACPPermissionOptionNameBytes       = 4096
+	maxACPPermissionOptionsTotalNameBytes = 32 * 1024
 )
 
 type acpToolLocation struct {
@@ -388,8 +390,7 @@ type acpSessionHandle struct {
 	turnCanceled                 bool
 	nextApprovalKey              uint64
 	approvalCancels              map[uint64]context.CancelFunc
-	toolNames                    map[string]string
-	toolNamesBytes               int
+	toolNames                    map[[32]byte]string
 	toolCalls                    map[string]acpTrackedToolCall
 	toolCallsBytes               int
 	toolCallsOverflow            bool
@@ -1210,8 +1211,7 @@ func (h *acpSessionHandle) Close(ctx context.Context) error {
 }
 
 func (h *acpSessionHandle) resetTurnTrackingLocked() {
-	h.toolNames = make(map[string]string)
-	h.toolNamesBytes = 0
+	h.toolNames = make(map[[32]byte]string)
 	h.toolCalls = make(map[string]acpTrackedToolCall)
 	h.toolCallsBytes = 0
 	h.toolCallsOverflow = false
@@ -1329,10 +1329,11 @@ func (h *acpSessionHandle) flushStreamsLocked(turnID string) {
 	}
 	for _, key := range []string{"reasoning_thought", "reasoning_plan"} {
 		if tail := h.streams.Flush(key); tail != "" && turnID != "" {
-			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventReasoningDelta,
+			h.emitCritical(BridgeEvent{
+				SessionID:    h.sessionID,
+				TurnID:       turnID,
+				Type:         EventReasoningDelta,
+				StreamSource: key,
 				Payload: mustMarshalPayload(struct {
 					Delta string `json:"delta"`
 				}{Delta: tail}),
@@ -1340,10 +1341,11 @@ func (h *acpSessionHandle) flushStreamsLocked(turnID string) {
 		}
 	}
 	if tail := h.streams.Flush("message"); tail != "" && turnID != "" {
-		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    turnID,
-			Type:      EventMessageDelta,
+		h.emitCritical(BridgeEvent{
+			SessionID:    h.sessionID,
+			TurnID:       turnID,
+			Type:         EventMessageDelta,
+			StreamSource: "message",
 			Payload: mustMarshalPayload(struct {
 				Delta string `json:"delta"`
 			}{Delta: tail}),
@@ -1834,7 +1836,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 	resolveToolNameLocked := func() string {
 		name := h.redactor.scrubString(strings.TrimSpace(upd.Name))
 		if name == "" && upd.ToolCallID != "" {
-			name = h.toolNames[upd.ToolCallID]
+			name = h.lookupToolNameLocked(upd.ToolCallID)
 		}
 		if name == "" {
 			name = h.redactor.scrubString(strings.TrimSpace(upd.Title))
@@ -1868,9 +1870,10 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		safe := h.redactStreamDeltaLocked("message", text)
 		if safe != "" {
 			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventMessageDelta,
+				SessionID:    h.sessionID,
+				TurnID:       turnID,
+				Type:         EventMessageDelta,
+				StreamSource: "message",
 				Payload: mustMarshalPayload(struct {
 					Delta string `json:"delta"`
 				}{Delta: safe}),
@@ -1891,9 +1894,10 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		safe := h.redactStreamDeltaLocked("reasoning_thought", text)
 		if safe != "" {
 			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventReasoningDelta,
+				SessionID:    h.sessionID,
+				TurnID:       turnID,
+				Type:         EventReasoningDelta,
+				StreamSource: "reasoning_thought",
 				Payload: mustMarshalPayload(struct {
 					Delta string `json:"delta"`
 				}{Delta: safe}),
@@ -1921,9 +1925,10 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		safe := h.redactStreamDeltaLocked("reasoning_plan", "Plan: "+plan)
 		if safe != "" {
 			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    turnID,
-				Type:      EventReasoningDelta,
+				SessionID:    h.sessionID,
+				TurnID:       turnID,
+				Type:         EventReasoningDelta,
+				StreamSource: "reasoning_plan",
 				Payload: mustMarshalPayload(struct {
 					Delta string `json:"delta"`
 				}{Delta: safe}),
@@ -1948,7 +1953,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		name := resolveToolNameLocked()
 		if upd.SessionUpdate == "tool_call" {
 			if admitToolStartLocked(&h.admittedTools, upd.ToolCallID) {
-				sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, name, title, kindStr, "", "")
+				sanitized := sanitizeToolLifecyclePayload(h.redactor, upd.ToolCallID, name, title, kindStr, "", "")
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
@@ -1971,7 +1976,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 		switch {
 		case status == "completed":
 			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
-				sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, name, "", "", "completed", summary)
+				sanitized := sanitizeToolLifecyclePayload(h.redactor, upd.ToolCallID, name, "", "", "completed", summary)
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
@@ -1991,7 +1996,7 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 			}
 		case status == "failed" || status == "cancelled" || status == "canceled" || status == "error":
 			if admitToolCompleteLocked(&h.admittedTools, upd.ToolCallID) {
-				sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, name, "", "", "failed", summary)
+				sanitized := sanitizeToolLifecyclePayload(h.redactor, upd.ToolCallID, name, "", "", "failed", summary)
 				h.emitCritical(BridgeEvent{
 					SessionID: h.sessionID,
 					TurnID:    turnID,
@@ -2015,9 +2020,9 @@ func (h *acpSessionHandle) handleNotificationWithSeq(recvSeq uint64, method stri
 				msg = title
 			}
 			if msg == "" {
-				msg = status
+				msg = safeACPProgressStatus(status)
 			}
-			sanitized := sanitizeToolLifecyclePayload(upd.ToolCallID, "", "", "", "", msg)
+			sanitized := sanitizeToolLifecyclePayload(h.redactor, upd.ToolCallID, "", "", "", "", msg)
 			h.emitStreaming(BridgeEvent{
 				SessionID: h.sessionID,
 				TurnID:    turnID,
@@ -2147,7 +2152,7 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		return acpCancelledPermissionOutcome(), nil
 	}
 	var rawOptionElems []json.RawMessage
-	if err := json.Unmarshal(trimmedOpts, &rawOptionElems); err != nil || len(rawOptionElems) == 0 {
+	if err := json.Unmarshal(trimmedOpts, &rawOptionElems); err != nil || len(rawOptionElems) == 0 || len(rawOptionElems) > maxACPPermissionOptions {
 		return acpCancelledPermissionOutcome(), nil
 	}
 
@@ -2217,6 +2222,7 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 	options := make([]ApprovalOption, 0, len(rawOptionElems))
 	rawByPublic := make(map[string]string, len(rawOptionElems))
 	seenRawIDs := make(map[string]struct{}, len(rawOptionElems))
+	totalOptionNameBytes := 0
 	for _, optRaw := range rawOptionElems {
 		optFields, optErr := decodeStrictJSONObjectFields(optRaw, []string{"optionId", "name", "kind"})
 		if optErr != nil {
@@ -2237,6 +2243,17 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		if strings.TrimSpace(rawOptID) == "" || strings.TrimSpace(optName) == "" || !isValidACPPermissionKind(optKind) {
 			return acpCancelledPermissionOutcome(), nil
 		}
+		if len(rawOptID) > maxACPPermissionOptionIDBytes || len(optName) > maxACPPermissionOptionNameBytes {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		scrubbedName := h.redactor.scrubString(optName)
+		if len(scrubbedName) > maxACPPermissionOptionNameBytes {
+			return acpCancelledPermissionOutcome(), nil
+		}
+		totalOptionNameBytes += len(scrubbedName)
+		if totalOptionNameBytes > maxACPPermissionOptionsTotalNameBytes {
+			return acpCancelledPermissionOutcome(), nil
+		}
 		if _, dup := seenRawIDs[rawOptID]; dup {
 			return acpCancelledPermissionOutcome(), nil
 		}
@@ -2244,7 +2261,7 @@ func (h *acpSessionHandle) handleServerRequest(ctx context.Context, method strin
 		publicID := fmt.Sprintf("opt-%d", len(options)+1)
 		options = append(options, ApprovalOption{
 			OptionID: publicID,
-			Name:     h.redactor.scrubString(optName),
+			Name:     scrubbedName,
 			Kind:     optKind,
 		})
 		rawByPublic[publicID] = rawOptID
@@ -2678,33 +2695,38 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return strings.Clone(s[:n])
 }
 
+func safeACPProgressStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "pending", "in_progress", "running", "waiting", "queued":
+		return strings.ToLower(strings.TrimSpace(status))
+	default:
+		return ""
+	}
+}
+
+func (h *acpSessionHandle) lookupToolNameLocked(id string) string {
+	if id == "" || h.toolNames == nil {
+		return ""
+	}
+	return h.toolNames[sha256.Sum256([]byte(id))]
+}
+
 func (h *acpSessionHandle) storeToolNameLocked(id, name string) {
-	if id == "" || name == "" || len(id) >= maxACPToolNameEntryBytes {
+	if id == "" || name == "" {
 		return
 	}
-	id = strings.Clone(id)
-	name = truncateUTF8Bytes(name, maxACPToolNameEntryBytes-len(id))
+	name = truncateUTF8Bytes(h.redactor.scrubString(name), maxToolLifecycleNameBytes)
 	if name == "" {
 		return
 	}
+	digest := sha256.Sum256([]byte(id))
 	if h.toolNames == nil {
-		h.toolNames = make(map[string]string)
+		h.toolNames = make(map[[32]byte]string)
 	}
-	if old, exists := h.toolNames[id]; exists {
-		delta := len(name) - len(old)
-		if h.toolNamesBytes+delta > maxACPToolNamesTotalBytes {
-			return
-		}
-		h.toolNames[id] = name
-		h.toolNamesBytes += delta
+	if _, exists := h.toolNames[digest]; !exists && len(h.toolNames) >= maxACPToolNames {
 		return
 	}
-	entryBytes := len(id) + len(name)
-	if len(h.toolNames) >= maxACPToolNames || h.toolNamesBytes+entryBytes > maxACPToolNamesTotalBytes {
-		return
-	}
-	h.toolNames[id] = name
-	h.toolNamesBytes += entryBytes
+	h.toolNames[digest] = name
 }
 
 func acpToolCallRetainedBytes(rec acpTrackedToolCall) int {

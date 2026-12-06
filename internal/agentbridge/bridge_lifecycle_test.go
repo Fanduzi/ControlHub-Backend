@@ -2503,3 +2503,389 @@ func TestSessionReadyPrecedesImmediateTransportExit(t *testing.T) {
 		t.Fatalf("replay = %+v, want [session.ready, session.closed]", replay)
 	}
 }
+
+func TestRound30Hardening(t *testing.T) {
+	// Item 1 & Item 4: correlateToolCallID is injective across short, oversized,
+	// and prefix-spoofing raw IDs, and sanitizeToolLifecyclePayload scrubs EVERY
+	// textual field strictly BEFORE truncating so secrets spanning byte caps can
+	// never leak as unredactable fragments.
+	t.Run("injective_tool_correlation_ids_and_scrub_before_truncate", func(t *testing.T) {
+		if got := correlateToolCallID(""); got != "" {
+			t.Fatalf("correlateToolCallID(\"\") = %q, want empty", got)
+		}
+		if got := correlateToolCallID("tc_short_123"); got != "tc_short_123" {
+			t.Fatalf("correlateToolCallID(short) = %q, want verbatim", got)
+		}
+
+		bigID := "oversized_" + strings.Repeat("Z", 200)
+		hashedBig := correlateToolCallID(bigID)
+		if !strings.HasPrefix(hashedBig, toolCallIDHashPrefix) || len(hashedBig) != len(toolCallIDHashPrefix)+64 {
+			t.Fatalf("correlateToolCallID(big) = %q (len=%d), want %s<64hex>", hashedBig, len(hashedBig), toolCallIDHashPrefix)
+		}
+		if len(hashedBig) > maxToolLifecycleIDBytes {
+			t.Fatalf("hashedBig len=%d exceeds maxToolLifecycleIDBytes=%d", len(hashedBig), maxToolLifecycleIDBytes)
+		}
+
+		// A short raw ID literally equal to hashedBig (76 bytes <= 128) MUST be
+		// re-hashed under the reserved prefix namespace and MUST NOT collide!
+		spoofed := correlateToolCallID(hashedBig)
+		if !strings.HasPrefix(spoofed, toolCallIDHashPrefix) || len(spoofed) != len(toolCallIDHashPrefix)+64 {
+			t.Fatalf("correlateToolCallID(spoofed) = %q (len=%d), want hashed form", spoofed, len(spoofed))
+		}
+		if spoofed == hashedBig {
+			t.Fatalf("short spoofed raw ID collided with oversized ID in SSE correlation namespace: %q", spoofed)
+		}
+
+		// Arbitrary short IDs starting with the reserved prefix are also hashed
+		// and stay disjoint from each other and from unprefixed short IDs.
+		prefA := correlateToolCallID(toolCallIDHashPrefix + "alpha")
+		prefB := correlateToolCallID(toolCallIDHashPrefix + "beta")
+		if prefA == prefB || prefA == toolCallIDHashPrefix+"alpha" || !strings.HasPrefix(prefA, toolCallIDHashPrefix) {
+			t.Fatalf("reserved-prefix IDs did not map injectively: prefA=%q prefB=%q", prefA, prefB)
+		}
+
+		// Verify scrub-before-truncate across every textual tool lifecycle field.
+		const secret = "chmp_BOUNDARY_CRED_987654"
+		red := newSecretRedactor(secret)
+		atBoundary := func(limit int) string {
+			return strings.Repeat("x", limit-10) + secret + "_tail"
+		}
+		sanitized := sanitizeToolLifecyclePayload(
+			red,
+			bigID,
+			atBoundary(maxToolLifecycleNameBytes),
+			atBoundary(maxToolLifecycleTitleBytes),
+			atBoundary(maxToolLifecycleKindBytes),
+			atBoundary(maxToolLifecycleStatusBytes),
+			atBoundary(maxToolLifecycleSummaryBytes),
+		)
+		fields := map[string]string{
+			"name":    sanitized.Name,
+			"title":   sanitized.Title,
+			"kind":    sanitized.Kind,
+			"status":  sanitized.Status,
+			"summary": sanitized.Summary,
+		}
+		for fieldName, val := range fields {
+			if strings.Contains(val, "chmp_BOUNDARY") || strings.Contains(val, "CRED_987654") {
+				t.Fatalf("field %s leaked secret or truncated fragment across byte cap: %q", fieldName, val)
+			}
+			if !strings.Contains(val, "[REDACTED]") {
+				t.Fatalf("field %s missing [REDACTED] marker after scrub-before-truncate: %q", fieldName, val)
+			}
+		}
+	})
+
+	// Item 2: SessionManager.emitFromRuntime MUST keep independent reasoning
+	// StreamSources isolated (no cross-source false secret match), redact real
+	// split secrets within the same source, flush all separate tails in
+	// deterministic order ahead of turn.completed / turn.failed, and never
+	// serialize StreamSource onto the external SSE wire JSON.
+	t.Run("sessions_independent_reasoning_streams_and_sorted_flush", func(t *testing.T) {
+		const secret = "chmp_ABCDEFGH_123456"
+		var callbacksMu sync.Mutex
+		var cbs SessionCallbacks
+
+		rt := &fakeRuntime{
+			id:        "fake_r30_streams",
+			available: true,
+			onStart: func(req SessionStartRequest, callbacks SessionCallbacks) (*fakeSessionHandle, error) {
+				callbacksMu.Lock()
+				cbs = callbacks
+				callbacksMu.Unlock()
+				return &fakeSessionHandle{
+					sessionID: req.SessionID,
+					cb:        callbacks,
+					onStartTurn: func(_ context.Context, req TurnStartRequest, _ SessionCallbacks) (string, error) {
+						return req.TurnID, nil
+					},
+				}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 2,
+			MCPConfig:          pinnedTestMCPConfig(t, "https://mcp.example.internal", secret),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sess, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r30_streams",
+			AdapterID:     "fake_r30_streams",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+
+		// Turn 1: cross-source non-secret text split across reasoning_summary +
+		// reasoning_text MUST NOT merge into a false match; separate tails +
+		// message tail MUST flush in deterministic order before turn.completed.
+		turn1, err := mgr.StartTurn(context.Background(), "auth_r30_streams", sess.SessionID, TurnStartRequest{Prompt: "t1"})
+		if err != nil {
+			t.Fatalf("StartTurn 1: %v", err)
+		}
+		callbacksMu.Lock()
+		cb := cbs
+		callbacksMu.Unlock()
+
+		emitDelta := func(turnID string, typ EventType, source, delta string) {
+			cb.Emit(BridgeEvent{
+				TurnID:       turnID,
+				Type:         typ,
+				StreamSource: source,
+				Payload: mustMarshalPayload(struct {
+					Delta string `json:"delta"`
+				}{Delta: delta}),
+			})
+		}
+
+		// Cross-source: "chmp_ABCD" on reasoning_summary, then "EFGH_123456" on reasoning_text.
+		// If merged, "chmp_ABCD"+"EFGH_123456" would falsely match secret!
+		emitDelta(turn1, EventReasoningDelta, "reasoning_summary", "sum:chmp_ABCD")
+		emitDelta(turn1, EventReasoningDelta, "reasoning_text", "EFGH_123456:txt ")
+		// Also withhold a separate non-secret prefix tail on reasoning_text and message.
+		emitDelta(turn1, EventReasoningDelta, "reasoning_text", "tail_txt:chmp_A")
+		emitDelta(turn1, EventMessageDelta, "message", "msg:chmp_AB")
+		cb.Emit(BridgeEvent{
+			TurnID: turn1,
+			Type:   EventTurnCompleted,
+			Payload: mustMarshalPayload(struct {
+				TurnID string `json:"turnId"`
+			}{TurnID: turn1}),
+		})
+
+		replay1, sub1, _, hub1, err := mgr.SubscribeEvents("auth_r30_streams", sess.SessionID, 0)
+		if err != nil {
+			t.Fatalf("SubscribeEvents 1: %v", err)
+		}
+		if sub1 != nil && hub1 != nil {
+			hub1.Unsubscribe(sub1)
+		}
+
+		var turn1Reasoning []string
+		var turn1Order []string
+		var lastSeq uint64
+		for _, ev := range replay1 {
+			lastSeq = ev.Seq
+			// Verify StreamSource is wire-ignored (never present in marshaled JSON).
+			wireBytes, mErr := json.Marshal(ev)
+			if mErr != nil {
+				t.Fatalf("marshal event: %v", mErr)
+			}
+			if strings.Contains(string(wireBytes), "StreamSource") || strings.Contains(string(wireBytes), "streamSource") {
+				t.Fatalf("external SSE JSON leaked internal StreamSource field: %s", string(wireBytes))
+			}
+			if ev.TurnID != turn1 {
+				continue
+			}
+			switch ev.Type {
+			case EventReasoningDelta:
+				var p struct {
+					Delta string `json:"delta"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				turn1Reasoning = append(turn1Reasoning, p.Delta)
+				turn1Order = append(turn1Order, "reason:"+p.Delta)
+			case EventMessageDelta:
+				var p struct {
+					Delta string `json:"delta"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				turn1Order = append(turn1Order, "msg:"+p.Delta)
+			case EventTurnCompleted:
+				turn1Order = append(turn1Order, "turn.completed")
+			}
+		}
+		joinedReasoning := strings.Join(turn1Reasoning, "|")
+		if strings.Contains(joinedReasoning, "[REDACTED]") {
+			t.Fatalf("cross-source reasoning streams were falsely merged into a secret match: %q", joinedReasoning)
+		}
+		if !strings.Contains(joinedReasoning, "chmp_ABCD") || !strings.Contains(joinedReasoning, "EFGH_123456") || !strings.Contains(joinedReasoning, "chmp_A") {
+			t.Fatalf("expected all cross-source reasoning text and flushed tails intact, got %q", joinedReasoning)
+		}
+		// Deterministic flush order right before turn.completed:
+		// reasoning_summary tail ("chmp_ABCD"), reasoning_text tail ("chmp_A"), message tail ("chmp_AB"), turn.completed.
+		wantTailOrder := []string{"reason:chmp_ABCD", "reason:chmp_A", "msg:chmp_AB", "turn.completed"}
+		if len(turn1Order) < len(wantTailOrder) {
+			t.Fatalf("turn1Order too short: %v", turn1Order)
+		}
+		gotTail := turn1Order[len(turn1Order)-len(wantTailOrder):]
+		for i := range wantTailOrder {
+			if gotTail[i] != wantTailOrder[i] {
+				t.Fatalf("turn1 tail order = %v, want suffix %v (full=%v)", gotTail, wantTailOrder, turn1Order)
+			}
+		}
+
+		// Turn 2: real secret split across consecutive deltas of the SAME source
+		// (with an interleaved different source in between) MUST still be redacted,
+		// and tails flush cleanly ahead of EventTurnFailed!
+		turn2, err := mgr.StartTurn(context.Background(), "auth_r30_streams", sess.SessionID, TurnStartRequest{Prompt: "t2"})
+		if err != nil {
+			t.Fatalf("StartTurn 2: %v", err)
+		}
+		emitDelta(turn2, EventReasoningDelta, "reasoning_thought", "part1 chmp_ABCD")
+		emitDelta(turn2, EventReasoningDelta, "reasoning_plan", "Plan: keep chmp_AB")
+		emitDelta(turn2, EventReasoningDelta, "reasoning_thought", "EFGH_123456 part2")
+		cb.Emit(BridgeEvent{
+			TurnID: turn2,
+			Type:   EventTurnFailed,
+			Payload: mustMarshalPayload(struct {
+				TurnID  string `json:"turnId"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}{TurnID: turn2, Code: "turn_failed", Message: "boom"}),
+		})
+
+		replay2, sub2, _, hub2, err := mgr.SubscribeEvents("auth_r30_streams", sess.SessionID, lastSeq)
+		if err != nil {
+			t.Fatalf("SubscribeEvents 2: %v", err)
+		}
+		if sub2 != nil && hub2 != nil {
+			hub2.Unsubscribe(sub2)
+		}
+
+		var turn2Order []string
+		var turn2All strings.Builder
+		for _, ev := range replay2 {
+			if ev.TurnID != turn2 {
+				continue
+			}
+			switch ev.Type {
+			case EventReasoningDelta:
+				var p struct {
+					Delta string `json:"delta"`
+				}
+				_ = json.Unmarshal(ev.Payload, &p)
+				turn2All.WriteString(p.Delta)
+				turn2Order = append(turn2Order, "reason:"+p.Delta)
+			case EventTurnFailed:
+				turn2Order = append(turn2Order, "turn.failed")
+			}
+		}
+		if strings.Contains(turn2All.String(), "chmp_ABCD") || strings.Contains(turn2All.String(), "EFGH_123456") {
+			t.Fatalf("same-source split secret leaked across interleaved reasoning_plan: %q", turn2All.String())
+		}
+		if !strings.Contains(turn2All.String(), "[REDACTED]") || !strings.Contains(turn2All.String(), "chmp_AB") {
+			t.Fatalf("expected same-source redaction and independent reasoning_plan tail flush, got %q", turn2All.String())
+		}
+		if len(turn2Order) < 2 || turn2Order[len(turn2Order)-2] != "reason:chmp_AB" || turn2Order[len(turn2Order)-1] != "turn.failed" {
+			t.Fatalf("expected reasoning_plan tail flushed immediately before turn.failed, got %v", turn2Order)
+		}
+	})
+
+	// Item 5: SessionManager.requestApproval MUST reject any approval whose final
+	// scrubbed payload exceeds EventHub.MaxEventBytes() strictly BEFORE inserting
+	// into s.approvals or emitting approval.requested (never emitting {"truncated":true}).
+	t.Run("sessions_rejects_oversized_approval_before_registration", func(t *testing.T) {
+		var callbacksMu sync.Mutex
+		var cbs SessionCallbacks
+
+		rt := &fakeRuntime{
+			id:        "fake_r30_big_appr",
+			available: true,
+			onStart: func(req SessionStartRequest, callbacks SessionCallbacks) (*fakeSessionHandle, error) {
+				callbacksMu.Lock()
+				cbs = callbacks
+				callbacksMu.Unlock()
+				return &fakeSessionHandle{
+					sessionID: req.SessionID,
+					cb:        callbacks,
+					onStartTurn: func(_ context.Context, req TurnStartRequest, _ SessionCallbacks) (string, error) {
+						return req.TurnID, nil
+					},
+				}, nil
+			},
+		}
+
+		mgr, err := NewSessionManager(SessionManagerConfig{
+			Runtimes:           []Runtime{rt},
+			MaxSessionsPerAuth: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseAll(context.Background(), "done")
+
+		sessInfo, err := mgr.CreateSession(context.Background(), CreateSessionParams{
+			AuthSessionID: "auth_r30_big_appr",
+			AdapterID:     "fake_r30_big_appr",
+			Action:        ActionQueryAssist,
+			Context:       json.RawMessage(`{"schema":"controlhub.agent-context/v1","kind":"query_error"}`),
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		turnID, err := mgr.StartTurn(context.Background(), "auth_r30_big_appr", sessInfo.SessionID, TurnStartRequest{Prompt: "big appr"})
+		if err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+
+		callbacksMu.Lock()
+		cb := cbs
+		callbacksMu.Unlock()
+
+		oversizedCases := []struct {
+			name string
+			req  ApprovalRequest
+		}{
+			{
+				name: "oversized_detail",
+				req: ApprovalRequest{
+					TurnID: turnID,
+					Kind:   ApprovalKindCommand,
+					Title:  "Run command",
+					Detail: strings.Repeat("D", defaultEventRingBytes+1024),
+				},
+			},
+			{
+				name: "oversized_option_label",
+				req: ApprovalRequest{
+					TurnID: turnID,
+					Kind:   ApprovalKindPermission,
+					Title:  "Allow tool",
+					Options: []ApprovalOption{
+						{OptionID: "raw_1", Name: strings.Repeat("O", defaultEventRingBytes+1024), Kind: "allow_once"},
+					},
+				},
+			},
+		}
+
+		for _, tc := range oversizedCases {
+			dec, reqErr := cb.RequestApproval(context.Background(), tc.req)
+			if !errors.Is(reqErr, ErrApprovalCanceled) || dec.Decision != ApprovalCancel {
+				t.Fatalf("%s: RequestApproval = (%+v, %v), want (cancel, ErrApprovalCanceled)", tc.name, dec, reqErr)
+			}
+		}
+
+		// Verify ZERO approvals were registered in s.approvals.
+		mgr.mu.Lock()
+		ms := mgr.sessions[sessInfo.SessionID]
+		mgr.mu.Unlock()
+		ms.mu.Lock()
+		pendingCount := len(ms.approvals)
+		ms.mu.Unlock()
+		if pendingCount != 0 {
+			t.Fatalf("expected 0 pending approvals registered after oversized rejections, got %d", pendingCount)
+		}
+
+		// Verify ZERO approval.requested events and ZERO {"truncated":true} payloads in EventHub.
+		replay, sub, _, hub, err := mgr.SubscribeEvents("auth_r30_big_appr", sessInfo.SessionID, 0)
+		if err != nil {
+			t.Fatalf("SubscribeEvents: %v", err)
+		}
+		if sub != nil && hub != nil {
+			hub.Unsubscribe(sub)
+		}
+		for _, ev := range replay {
+			if ev.Type == EventApprovalRequested || strings.Contains(string(ev.Payload), `"truncated":true`) {
+				t.Fatalf("oversized approval emitted forbidden event: type=%s payload=%s", ev.Type, string(ev.Payload))
+			}
+		}
+	})
+}

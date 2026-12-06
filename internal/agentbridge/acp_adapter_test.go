@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2320,7 +2321,7 @@ func TestACPRound10TeardownDeadlockBlockedEnqueueAndCancelRecheck(t *testing.T) 
 					sessionCtx:      sessionCtx,
 					sessionCancel:   sessionCancel,
 					approvalCancels: make(map[uint64]context.CancelFunc),
-					toolNames:       make(map[string]string),
+					toolNames:       make(map[[32]byte]string),
 				}
 				return &fakeSessionHandle{
 					onStartTurn: func(_ context.Context, turnReq TurnStartRequest, _ SessionCallbacks) (string, error) {
@@ -2843,7 +2844,7 @@ func TestACPRound13Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			outboundSem:     make(chan struct{}, 1),
 		}
 
@@ -2936,7 +2937,7 @@ func TestACPRound13Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			outboundSem:     make(chan struct{}, 1),
 		}
 
@@ -3214,7 +3215,7 @@ func TestACPRound14Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			outboundSem:     make(chan struct{}, 1),
 			onNotificationEntered: func(method string) {
 				if method == "session/update" {
@@ -3485,7 +3486,7 @@ func TestACPRound15Hardening(t *testing.T) {
 					sessionCtx:      sessionCtx,
 					sessionCancel:   sessionCancel,
 					approvalCancels: make(map[uint64]context.CancelFunc),
-					toolNames:       make(map[string]string),
+					toolNames:       make(map[[32]byte]string),
 					outboundSem:     make(chan struct{}, 1),
 				}
 				rpcCtx, rpcCancel := context.WithCancel(context.Background())
@@ -3664,7 +3665,7 @@ func TestACPRound15Hardening(t *testing.T) {
 						sessionCtx:      sessionCtx,
 						sessionCancel:   sessionCancel,
 						approvalCancels: make(map[uint64]context.CancelFunc),
-						toolNames:       make(map[string]string),
+						toolNames:       make(map[[32]byte]string),
 						outboundSem:     make(chan struct{}, 1),
 					}
 					rpcCtx, rpcCancel := context.WithCancel(context.Background())
@@ -3797,7 +3798,7 @@ func TestACPRound16Hardening(t *testing.T) {
 					sessionCtx:      sessionCtx,
 					sessionCancel:   sessionCancel,
 					approvalCancels: make(map[uint64]context.CancelFunc),
-					toolNames:       make(map[string]string),
+					toolNames:       make(map[[32]byte]string),
 					outboundSem:     make(chan struct{}, 1),
 					beforePromptClose: func() {
 						// Delay the prompt worker slightly past rpcToClose.Close
@@ -3967,7 +3968,7 @@ func TestACPRound17Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -4037,7 +4038,7 @@ func TestACPRound17Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -4110,7 +4111,7 @@ func TestACPRound17Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -4194,7 +4195,7 @@ func TestACPRound17Hardening(t *testing.T) {
 					sessionCtx:      sessionCtx,
 					sessionCancel:   sessionCancel,
 					approvalCancels: make(map[uint64]context.CancelFunc),
-					toolNames:       make(map[string]string),
+					toolNames:       make(map[[32]byte]string),
 					toolCalls:       make(map[string]acpTrackedToolCall),
 					outboundSem:     make(chan struct{}, 1),
 					beforePromptClose: func() {
@@ -4359,7 +4360,7 @@ func TestACPRound17Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -4494,7 +4495,7 @@ func TestACPRound18Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -4621,7 +4622,7 @@ func TestACPRound18Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -4810,7 +4811,7 @@ func TestACPRound18Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -5007,7 +5008,7 @@ func TestACPRound19Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -5299,17 +5300,20 @@ func TestACPRound19Hardening(t *testing.T) {
 			t.Fatal("tracked Status still aliases original padded backing array instead of strings.Clone")
 		}
 
-		// Oversized toolCallId (> 256 bytes) MUST NOT be stored in h.toolNames.
+		// Oversized toolCallId (> 256 bytes) IS cached under its fixed 32-byte
+		// SHA-256 digest with a bounded name so sparse completions preserve the
+		// exact tool name without retaining unbounded key bytes.
 		hugeID := strings.Repeat("k", 512)
 		h.mu.Lock()
 		h.storeToolNameLocked(hugeID, "huge_name")
-		_, hugeStored := h.toolNames[hugeID]
+		gotHuge := h.lookupToolNameLocked(hugeID)
+		_, digestStored := h.toolNames[sha256.Sum256([]byte(hugeID))]
 		h.mu.Unlock()
-		if hugeStored {
-			t.Fatal("oversized toolCallId stored in h.toolNames")
+		if !digestStored || gotHuge != "huge_name" {
+			t.Fatalf("oversized toolCallId lookup = (%t, %q), want (true, %q)", digestStored, gotHuge, "huge_name")
 		}
 
-		// Flood 300 distinct toolNames with 200-byte names -> must stay within all 3 caps.
+		// Flood 300 distinct toolNames with 400-byte names -> must stay within entry count and per-value byte caps.
 		longTitle := strings.Repeat("n", 400)
 		for i := 0; i < 300; i++ {
 			id := fmt.Sprintf("tc_name_%04d", i)
@@ -5319,21 +5323,19 @@ func TestACPRound19Hardening(t *testing.T) {
 		}
 		h.mu.Lock()
 		count := len(h.toolNames)
-		totalBytes := h.toolNamesBytes
-		actualBytes := 0
-		for k, v := range h.toolNames {
-			if len(k)+len(v) > maxACPToolNameEntryBytes {
+		for _, v := range h.toolNames {
+			if len(v) > maxToolLifecycleNameBytes {
 				h.mu.Unlock()
-				t.Fatalf("toolNames entry (%d + %d) exceeds per-entry cap %d", len(k), len(v), maxACPToolNameEntryBytes)
+				t.Fatalf("toolNames value len=%d exceeds cap %d", len(v), maxToolLifecycleNameBytes)
 			}
-			actualBytes += len(k) + len(v)
+			if unsafe.StringData(v) == unsafe.StringData(longTitle) {
+				h.mu.Unlock()
+				t.Fatal("toolNames value aliases longTitle backing array instead of cloning")
+			}
 		}
 		h.mu.Unlock()
 		if count > maxACPToolNames {
 			t.Fatalf("len(toolNames) = %d, exceeds cap %d", count, maxACPToolNames)
-		}
-		if totalBytes > maxACPToolNamesTotalBytes || actualBytes != totalBytes {
-			t.Fatalf("toolNamesBytes=%d actual=%d exceeds cap %d", totalBytes, actualBytes, maxACPToolNamesTotalBytes)
 		}
 	})
 
@@ -5390,7 +5392,7 @@ func TestACPRound19Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -5489,7 +5491,7 @@ func TestACPRound20Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -5750,7 +5752,7 @@ func TestACPRound20Hardening(t *testing.T) {
 					sessionCtx:      sessionCtx,
 					sessionCancel:   sessionCancel,
 					approvalCancels: make(map[uint64]context.CancelFunc),
-					toolNames:       make(map[string]string),
+					toolNames:       make(map[[32]byte]string),
 					toolCalls:       make(map[string]acpTrackedToolCall),
 					outboundSem:     make(chan struct{}, 1),
 					callbacks: CallbackFuncs{
@@ -5843,7 +5845,7 @@ func TestACPRound21Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -5925,7 +5927,7 @@ func TestACPRound21Hardening(t *testing.T) {
 				sessionCtx:      sessionCtx,
 				sessionCancel:   sessionCancel,
 				approvalCancels: make(map[uint64]context.CancelFunc),
-				toolNames:       make(map[string]string),
+				toolNames:       make(map[[32]byte]string),
 				toolCalls:       make(map[string]acpTrackedToolCall),
 				outboundSem:     make(chan struct{}, 1),
 				callbacks: CallbackFuncs{
@@ -5988,7 +5990,7 @@ func TestACPRound21Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6042,7 +6044,7 @@ func TestACPRound21Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6116,7 +6118,7 @@ func TestACPRound21Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6184,7 +6186,7 @@ func TestACPRound22Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6260,7 +6262,7 @@ func TestACPRound22Hardening(t *testing.T) {
 					sessionCtx:      sessionCtx,
 					sessionCancel:   sessionCancel,
 					approvalCancels: make(map[uint64]context.CancelFunc),
-					toolNames:       make(map[string]string),
+					toolNames:       make(map[[32]byte]string),
 					toolCalls:       make(map[string]acpTrackedToolCall),
 					outboundSem:     make(chan struct{}, 1),
 				}
@@ -6372,7 +6374,7 @@ func TestACPRound23Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6515,7 +6517,7 @@ func TestACPRound24Hardening(t *testing.T) {
 				sessionCtx:      sessionCtx,
 				sessionCancel:   sessionCancel,
 				approvalCancels: make(map[uint64]context.CancelFunc),
-				toolNames:       make(map[string]string),
+				toolNames:       make(map[[32]byte]string),
 				toolCalls:       make(map[string]acpTrackedToolCall),
 				outboundSem:     make(chan struct{}, 1),
 				callbacks: CallbackFuncs{
@@ -6595,7 +6597,7 @@ func TestACPRound26Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6685,7 +6687,7 @@ func TestACPRound26Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6812,7 +6814,7 @@ func TestACPRound27Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -6930,7 +6932,7 @@ func TestACPRound27Hardening(t *testing.T) {
 				sessionCtx:      sessionCtx,
 				sessionCancel:   sessionCancel,
 				approvalCancels: make(map[uint64]context.CancelFunc),
-				toolNames:       make(map[string]string),
+				toolNames:       make(map[[32]byte]string),
 				toolCalls:       make(map[string]acpTrackedToolCall),
 				outboundSem:     make(chan struct{}, 1),
 				callbacks: CallbackFuncs{
@@ -7084,7 +7086,7 @@ func TestACPRound28Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			afterPromptEnqueue: func() {
@@ -7209,7 +7211,7 @@ func TestACPRound28Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			emitter: orderedEventEmitter{
@@ -7342,7 +7344,7 @@ func TestACPRound28Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			emitter: orderedEventEmitter{
@@ -7441,7 +7443,7 @@ func TestACPRound29Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -7518,8 +7520,8 @@ func TestACPRound29Hardening(t *testing.T) {
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
 				t.Fatalf("unmarshal ACP %s payload: %v", ev.Type, err)
 			}
-			if !strings.HasPrefix(p.ToolCallID, "tool_") || len(p.ToolCallID) != 37 {
-				t.Fatalf("ACP event %s toolCallId = %q (len=%d), want 37-byte tool_<32hex>", ev.Type, p.ToolCallID, len(p.ToolCallID))
+			if !strings.HasPrefix(p.ToolCallID, toolCallIDHashPrefix) || len(p.ToolCallID) != len(toolCallIDHashPrefix)+64 {
+				t.Fatalf("ACP event %s toolCallId = %q (len=%d), want %d-byte %s<64hex>", ev.Type, p.ToolCallID, len(p.ToolCallID), len(toolCallIDHashPrefix)+64, toolCallIDHashPrefix)
 			}
 			if len(p.Name) > maxToolLifecycleNameBytes || len(p.Title) > maxToolLifecycleTitleBytes || len(p.Kind) > maxToolLifecycleKindBytes || len(p.Message) > maxToolLifecycleSummaryBytes {
 				t.Fatalf("ACP event %s field exceeded byte cap: name=%d title=%d kind=%d msg=%d",
@@ -7558,7 +7560,7 @@ func TestACPRound29Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -7625,7 +7627,7 @@ func TestACPRound29Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			callbacks: CallbackFuncs{
@@ -7733,7 +7735,7 @@ func TestACPRound29Hardening(t *testing.T) {
 			sessionCtx:      sessionCtx,
 			sessionCancel:   sessionCancel,
 			approvalCancels: make(map[uint64]context.CancelFunc),
-			toolNames:       make(map[string]string),
+			toolNames:       make(map[[32]byte]string),
 			toolCalls:       make(map[string]acpTrackedToolCall),
 			outboundSem:     make(chan struct{}, 1),
 			beforeOuterUpdateDecode: func() {
@@ -7787,7 +7789,7 @@ func TestACPRound29Hardening(t *testing.T) {
 		}
 
 		h.mu.Lock()
-		polluted := h.toolNames["tc_shared"]
+		polluted := h.lookupToolNameLocked("tc_shared")
 		h.mu.Unlock()
 		if polluted != "" {
 			t.Fatalf("discarded Turn 1 update polluted Turn 2 h.toolNames[tc_shared] = %q, want empty", polluted)
@@ -7801,6 +7803,510 @@ func TestACPRound29Hardening(t *testing.T) {
 		defer mu.Unlock()
 		if len(turn2ToolNames) != 1 || turn2ToolNames[0] == "STALE_TURN1_TITLE" || turn2ToolNames[0] != "tool" {
 			t.Fatalf("Turn 2 tool names = %v, want [tool] (never STALE_TURN1_TITLE)", turn2ToolNames)
+		}
+	})
+}
+
+func TestACPRound30Hardening(t *testing.T) {
+	// Item 3: Under a saturated streaming queue, ACP flushStreamsLocked MUST
+	// emit bounded terminal stream-redactor tails via emitCritical strictly
+	// BEFORE turn.completed (normal completion) AND turn.failed (retirement).
+	t.Run("flush_streams_uses_critical_queue_under_saturated_streaming_queue", func(t *testing.T) {
+		const secret = "chmp_ACP_TAIL_SECRET_999"
+
+		for _, mode := range []string{"normal_completion", "reply_enqueue_retirement"} {
+			t.Run(mode, func(t *testing.T) {
+				sessionCtx, sessionCancel := context.WithCancel(context.Background())
+				defer sessionCancel()
+				rpcCtx, rpcCancel := context.WithCancel(context.Background())
+				defer rpcCancel()
+
+				gateEntered := make(chan struct{})
+				releaseGate := make(chan struct{})
+				var gateOnce sync.Once
+				terminalSeen := make(chan struct{}, 1)
+				goneCh := make(chan struct{}, 1)
+
+				var mu sync.Mutex
+				var events []BridgeEvent
+
+				h := &acpSessionHandle{
+					redactor:        newSecretRedactor(secret),
+					sessionID:       "sess_r30_acp_flush_" + mode,
+					acpSessionID:    "acp_r30_flush",
+					sessionCtx:      sessionCtx,
+					sessionCancel:   sessionCancel,
+					approvalCancels: make(map[uint64]context.CancelFunc),
+					toolNames:       make(map[[32]byte]string),
+					toolCalls:       make(map[string]acpTrackedToolCall),
+					outboundSem:     make(chan struct{}, 1),
+					emitter: orderedEventEmitter{
+						maxStreamingItems: 2,
+					},
+					callbacks: CallbackFuncs{
+						EmitFunc: func(ev BridgeEvent) {
+							if ev.Type == EventMessageDelta && strings.Contains(string(ev.Payload), "gate_hold") {
+								gateOnce.Do(func() {
+									close(gateEntered)
+									<-releaseGate
+								})
+							}
+							mu.Lock()
+							events = append(events, ev)
+							mu.Unlock()
+							if ev.Type == EventTurnCompleted || ev.Type == EventTurnFailed {
+								select {
+								case terminalSeen <- struct{}{}:
+								default:
+								}
+							}
+						},
+					},
+				}
+				h.OnTransportClosed(func() {
+					select {
+					case goneCh <- struct{}{}:
+					default:
+					}
+				})
+
+				rpc := &stdioRPCClient{
+					outCh:             make(chan []byte, 4),
+					closingCh:         make(chan struct{}),
+					writerDone:        make(chan struct{}),
+					done:              make(chan struct{}),
+					clientCtx:         rpcCtx,
+					clientCancel:      rpcCancel,
+					redactor:          newSecretRedactor(secret),
+					pending:           make(map[string]chan rpcCallResult),
+					reqSem:            make(chan struct{}, 2),
+					onNotificationSeq: h.handleNotificationWithSeq,
+					onRequestPrepare:  h.prepareServerRequest,
+					onRequest:         h.handleServerRequest,
+					onExit:            h.handleProcessExit,
+				}
+				rpc.initSendSlots()
+				h.rpc = rpc
+
+				if _, err := h.StartTurn(context.Background(), TurnStartRequest{TurnID: "turn_r30", Prompt: "go"}); err != nil {
+					t.Fatalf("StartTurn: %v", err)
+				}
+				var promptReq struct {
+					ID json.RawMessage `json:"id"`
+				}
+				select {
+				case frame := <-rpc.outCh:
+					rpc.returnSendSlot()
+					_ = json.Unmarshal(frame, &promptReq)
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for session/prompt")
+				}
+
+				// 1. Block emitter worker on gate_hold (use handleNotificationWithSeq
+				//    just like readLoop so calls do not synchronously WaitDrained).
+				h.handleNotificationWithSeq(1, "session/update", json.RawMessage(
+					`{"sessionId":"acp_r30_flush","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"gate_hold "}}}`,
+				))
+				select {
+				case <-gateEntered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for emitter worker to enter gate_hold")
+				}
+
+				// 2. Saturate streaming queue (cap=2) and verify a 3rd streaming delta is dropped.
+				h.handleNotificationWithSeq(2, "session/update", json.RawMessage(
+					`{"sessionId":"acp_r30_flush","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pad1 "}}}`,
+				))
+				h.handleNotificationWithSeq(3, "session/update", json.RawMessage(
+					`{"sessionId":"acp_r30_flush","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pad2 "}}}`,
+				))
+				h.handleNotificationWithSeq(4, "session/update", json.RawMessage(
+					`{"sessionId":"acp_r30_flush","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"dropped "}}}`,
+				))
+				h.emitter.mu.Lock()
+				dropped := h.emitter.droppedStreaming
+				h.emitter.mu.Unlock()
+				if dropped == 0 {
+					close(releaseGate)
+					t.Fatal("expected streaming queue saturation to drop 3rd streaming delta")
+				}
+
+				// 3. Feed proper-prefix trailing text withheld inside h.streams for BOTH
+				//    agent_thought_chunk and agent_message_chunk while streaming queue is full.
+				h.handleNotificationWithSeq(5, "session/update", json.RawMessage(
+					`{"sessionId":"acp_r30_flush","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"chmp_ACP"}}}`,
+				))
+				h.handleNotificationWithSeq(6, "session/update", json.RawMessage(
+					`{"sessionId":"acp_r30_flush","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"chmp_ACP_TAIL"}}}`,
+				))
+
+				// 4. Trigger terminalization while streaming queue is saturated!
+				wantTerminal := EventTurnCompleted
+				if mode == "normal_completion" {
+					respLine, _ := json.Marshal(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      promptReq.ID,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+					rpc.handleLine(respLine)
+				} else {
+					wantTerminal = EventTurnFailed
+					cancels, rpcToClose, notifyGone := h.beginReplyEnqueueFailureRetirement("turn_r30")
+					h.finishReplyEnqueueFailureRetirement(cancels, rpcToClose, notifyGone)
+				}
+
+				// Wait briefly for terminalization to enqueue flush + terminal event, then release gate.
+				// Note: for retirement, flushStreamsLocked already ran synchronously before beginReplyEnqueueFailureRetirement returned;
+				// for normal_completion, wait until h.activeTurnID clears so flush + turn.completed are already queued behind gate_hold!
+				if mode == "normal_completion" {
+					deadline := time.Now().Add(2 * time.Second)
+					for {
+						h.mu.Lock()
+						doneTurn := h.activeTurnID == ""
+						h.mu.Unlock()
+						if doneTurn {
+							break
+						}
+						if time.Now().After(deadline) {
+							close(releaseGate)
+							t.Fatal("timed out waiting for normal_completion to enqueue flush while gate held")
+						}
+						time.Sleep(1 * time.Millisecond)
+					}
+				}
+				close(releaseGate)
+
+				select {
+				case <-terminalSeen:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("timed out waiting for %s", wantTerminal)
+				}
+				if mode == "reply_enqueue_retirement" {
+					select {
+					case <-goneCh:
+					case <-time.After(3 * time.Second):
+						t.Fatal("timed out waiting for OnTransportClosed")
+					}
+				} else {
+					h.turnWG.Wait()
+					h.emitter.WaitDrained()
+				}
+
+				mu.Lock()
+				got := append([]BridgeEvent(nil), events...)
+				mu.Unlock()
+
+				reasonIdx, msgIdx, termIdx := -1, -1, -1
+				for i, ev := range got {
+					var p struct {
+						Delta string `json:"delta"`
+					}
+					_ = json.Unmarshal(ev.Payload, &p)
+					if ev.Type == EventReasoningDelta && p.Delta == "chmp_ACP" && ev.StreamSource == "reasoning_thought" {
+						reasonIdx = i
+					}
+					if ev.Type == EventMessageDelta && p.Delta == "chmp_ACP_TAIL" && ev.StreamSource == "message" {
+						msgIdx = i
+					}
+					if ev.Type == wantTerminal {
+						termIdx = i
+					}
+				}
+				if reasonIdx < 0 || msgIdx < 0 || termIdx < 0 {
+					t.Fatalf("%s: missing critical flushed tails under saturated queue: reasonIdx=%d msgIdx=%d termIdx=%d (events=%+v)",
+						mode, reasonIdx, msgIdx, termIdx, got)
+				}
+				if !(reasonIdx < termIdx && msgIdx < termIdx) {
+					t.Fatalf("%s: flushed tails must precede %s: reasonIdx=%d msgIdx=%d termIdx=%d",
+						mode, wantTerminal, reasonIdx, msgIdx, termIdx)
+				}
+			})
+		}
+	})
+
+	// Item 4: ACP tool_call_update MUST restrict progress status fallback to
+	// allowlisted safe statuses AND scrub every textual field strictly BEFORE
+	// truncating (so secrets spanning the 1024B boundary in status/title/summary
+	// can never leak or fragment).
+	t.Run("tool_call_update_scrubs_before_truncating_and_allowlists_progress_status", func(t *testing.T) {
+		const secret = "chmp_ACP_STATUS_SECRET_4321"
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(secret),
+			sessionID:       "sess_r30_acp_status",
+			acpSessionID:    "acp_r30_status",
+			activeTurnID:    "turn_r30_s",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					events = append(events, ev)
+					mu.Unlock()
+				},
+			},
+		}
+
+		// 1. Secret spanning the 1024B boundary inside arbitrary status (no title/summary).
+		boundaryStatus := strings.Repeat("s", maxToolLifecycleSummaryBytes-12) + secret + "_tail"
+		updBadStatus, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r30_status",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_status_1",
+				"status":        boundaryStatus,
+			},
+		})
+		// 2. Allowlisted safe ACP progress status ("in_progress") with no title/summary.
+		updSafeStatus, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r30_status",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_status_2",
+				"status":        "in_progress",
+			},
+		})
+		// 3. Secret spanning the 1024B boundary inside title (no summary).
+		boundaryTitle := strings.Repeat("t", maxToolLifecycleSummaryBytes-12) + secret + "_tail"
+		updBoundaryTitle, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r30_status",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_status_3",
+				"title":         boundaryTitle,
+				"status":        "running",
+			},
+		})
+		// 4. Secret spanning truncation boundary inside content (summary).
+		boundaryContent := strings.Repeat("c", 230) + secret + "_tail"
+		updBoundaryContent, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r30_status",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "tc_status_4",
+				"status":        "running",
+				"content": []map[string]any{
+					{"type": "content", "content": map[string]any{"type": "text", "text": boundaryContent}},
+				},
+			},
+		})
+
+		h.handleNotification("session/update", updBadStatus)
+		h.handleNotification("session/update", updSafeStatus)
+		h.handleNotification("session/update", updBoundaryTitle)
+		h.handleNotification("session/update", updBoundaryContent)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), events...)
+		mu.Unlock()
+		if len(got) != 4 {
+			t.Fatalf("expected 4 tool.progress events, got %d", len(got))
+		}
+
+		for i, ev := range got {
+			raw := string(ev.Payload)
+			if strings.Contains(raw, "chmp_ACP_STATUS") || strings.Contains(raw, "SECRET_4321") {
+				t.Fatalf("event[%d] leaked secret or truncated fragment: %s", i, raw)
+			}
+		}
+
+		var p0, p1 struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(got[0].Payload, &p0)
+		_ = json.Unmarshal(got[1].Payload, &p1)
+		if p0.Message != "" {
+			t.Fatalf("non-allowlisted status echoed into tool.progress message: %q", p0.Message)
+		}
+		if p1.Message != "in_progress" {
+			t.Fatalf("allowlisted status message = %q, want %q", p1.Message, "in_progress")
+		}
+	})
+
+	// Item 5: ACP permission requests with oversized option labels (>4096B per
+	// option, >32 KiB aggregate, >64 options, or multi-MB) MUST fail closed with
+	// cancelled BEFORE calling RequestApproval (zero pending approvals registered).
+	t.Run("oversized_permission_option_label_fails_closed_without_registering_approval", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		approvalCalls := 0
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r30_acp_opt",
+			acpSessionID:    "acp_r30_opt",
+			activeTurnID:    "turn_r30_opt",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				RequestApprovalFunc: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+					approvalCalls++
+					return ApprovalDecision{Decision: ApprovalApprove, OptionID: "opt-1"}, nil
+				},
+			},
+		}
+
+		reqCtx := context.WithValue(context.Background(), rpcRequestMetaKey{}, acpTurnSnapshot{
+			turnID:  "turn_r30_opt",
+			turnGen: 1,
+			active:  true,
+		})
+
+		makePerm := func(opts []map[string]any) json.RawMessage {
+			raw, _ := json.Marshal(map[string]any{
+				"sessionId": "acp_r30_opt",
+				"toolCall": map[string]any{
+					"toolCallId": "tc_opt_1",
+					"title":      "Run ls",
+					"kind":       "execute",
+					"rawInput":   map[string]any{"cmd": "ls"},
+				},
+				"options": opts,
+			})
+			return raw
+		}
+
+		// Case A: single option label > 4096 bytes.
+		tooLongSingle := makePerm([]map[string]any{
+			{"optionId": "allow_1", "name": strings.Repeat("A", maxACPPermissionOptionNameBytes+1), "kind": "allow_once"},
+		})
+		// Case B: aggregate option labels > 32 KiB (10 x 3500 bytes).
+		aggOpts := make([]map[string]any, 0, 10)
+		for i := 0; i < 10; i++ {
+			aggOpts = append(aggOpts, map[string]any{
+				"optionId": fmt.Sprintf("opt_agg_%d", i),
+				"name":     strings.Repeat("B", 3500),
+				"kind":     "allow_once",
+			})
+		}
+		tooLongAgg := makePerm(aggOpts)
+		// Case C: > 64 options.
+		manyOpts := make([]map[string]any, 0, maxACPPermissionOptions+1)
+		for i := 0; i < maxACPPermissionOptions+1; i++ {
+			manyOpts = append(manyOpts, map[string]any{
+				"optionId": fmt.Sprintf("opt_many_%d", i),
+				"name":     "Allow",
+				"kind":     "allow_once",
+			})
+		}
+		tooMany := makePerm(manyOpts)
+		// Case D: 2.5 MiB option label (fits inside 4 MiB RPC frame, exceeds 2 MiB SSE limit).
+		hugeLabel := makePerm([]map[string]any{
+			{"optionId": "allow_huge", "name": strings.Repeat("H", 2*1024*1024+512*1024), "kind": "allow_once"},
+		})
+
+		for name, raw := range map[string]json.RawMessage{
+			"single_over_4k": tooLongSingle,
+			"agg_over_32k":   tooLongAgg,
+			"over_64_opts":   tooMany,
+			"huge_2_5mb":     hugeLabel,
+		} {
+			res, rpcErr := h.handleServerRequest(reqCtx, "session/request_permission", raw)
+			if rpcErr != nil {
+				t.Fatalf("%s: unexpected rpcErr: %+v", name, rpcErr)
+			}
+			out, _ := res.(map[string]any)["outcome"].(map[string]any)["outcome"].(string)
+			if out != "cancelled" {
+				t.Fatalf("%s: outcome = %q, want cancelled", name, out)
+			}
+		}
+		if approvalCalls != 0 {
+			t.Fatalf("oversized ACP permission options invoked RequestApproval %d times, want 0", approvalCalls)
+		}
+	})
+
+	// Item 6 (& Item 1): Sparse completion for a 512-byte toolCallId MUST
+	// preserve the exact tool name shown at tool.started (never falling back to
+	// "tool") and carry the exact same injective correlated toolCallId!
+	t.Run("sparse_completion_preserves_cached_tool_name_for_long_tool_call_id", func(t *testing.T) {
+		sessionCtx, sessionCancel := context.WithCancel(context.Background())
+		defer sessionCancel()
+
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &acpSessionHandle{
+			redactor:        newSecretRedactor(),
+			sessionID:       "sess_r30_acp_longname",
+			acpSessionID:    "acp_r30_longname",
+			activeTurnID:    "turn_r30_ln",
+			turnGen:         1,
+			sessionCtx:      sessionCtx,
+			sessionCancel:   sessionCancel,
+			approvalCancels: make(map[uint64]context.CancelFunc),
+			toolNames:       make(map[[32]byte]string),
+			toolCalls:       make(map[string]acpTrackedToolCall),
+			outboundSem:     make(chan struct{}, 1),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					events = append(events, ev)
+					mu.Unlock()
+				},
+			},
+		}
+
+		longID := "tc_long_" + strings.Repeat("L", 504)
+		if len(longID) != 512 {
+			t.Fatalf("setup bug: len(longID) = %d, want 512", len(longID))
+		}
+		startJSON, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r30_longname",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    longID,
+				"name":          "query_database",
+			},
+		})
+		// Sparse completion carrying ONLY toolCallId + status (no name/title/kind).
+		doneJSON, _ := json.Marshal(map[string]any{
+			"sessionId": "acp_r30_longname",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    longID,
+				"status":        "completed",
+			},
+		})
+
+		h.handleNotification("session/update", startJSON)
+		h.handleNotification("session/update", doneJSON)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), events...)
+		mu.Unlock()
+		if len(got) != 2 || got[0].Type != EventToolStarted || got[1].Type != EventToolCompleted {
+			t.Fatalf("expected [tool.started, tool.completed], got %+v", got)
+		}
+		var startP, doneP struct {
+			ToolCallID string `json:"toolCallId"`
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+		}
+		_ = json.Unmarshal(got[0].Payload, &startP)
+		_ = json.Unmarshal(got[1].Payload, &doneP)
+		wantCorr := correlateToolCallID(longID)
+		if startP.ToolCallID != wantCorr || doneP.ToolCallID != wantCorr {
+			t.Fatalf("correlated toolCallId mismatch: start=%q done=%q want=%q", startP.ToolCallID, doneP.ToolCallID, wantCorr)
+		}
+		if startP.Name != "query_database" || doneP.Name != "query_database" {
+			t.Fatalf("sparse completion lost cached name for 512B ID: start=%q done=%q want=%q", startP.Name, doneP.Name, "query_database")
 		}
 	})
 }

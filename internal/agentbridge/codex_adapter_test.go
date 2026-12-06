@@ -9676,8 +9676,8 @@ func TestCodexRound29Hardening(t *testing.T) {
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
 				t.Fatalf("unmarshal %s payload: %v", ev.Type, err)
 			}
-			if !strings.HasPrefix(p.ToolCallID, "tool_") || len(p.ToolCallID) != 37 {
-				t.Fatalf("event %s toolCallId = %q (len=%d), want 37-byte tool_<32hex>", ev.Type, p.ToolCallID, len(p.ToolCallID))
+			if !strings.HasPrefix(p.ToolCallID, toolCallIDHashPrefix) || len(p.ToolCallID) != len(toolCallIDHashPrefix)+64 {
+				t.Fatalf("event %s toolCallId = %q (len=%d), want %d-byte %s<64hex>", ev.Type, p.ToolCallID, len(p.ToolCallID), len(toolCallIDHashPrefix)+64, toolCallIDHashPrefix)
 			}
 			if len(p.Name) > maxToolLifecycleNameBytes || len(p.Title) > maxToolLifecycleTitleBytes || len(p.Message) > maxToolLifecycleSummaryBytes {
 				t.Fatalf("event %s field exceeded byte cap: name=%d title=%d msg=%d", ev.Type, len(p.Name), len(p.Title), len(p.Message))
@@ -9846,6 +9846,221 @@ func TestCodexRound29Hardening(t *testing.T) {
 		}
 		if toolEvents[0].TurnID != "pub_t2" || toolEvents[1].TurnID != "pub_t2" || strings.Contains(string(toolEvents[1].Payload), "permissions") {
 			t.Fatalf("stale Turn 1 permission denial contaminated Turn 2 events: %+v", toolEvents)
+		}
+	})
+}
+
+func TestCodexRound30Hardening(t *testing.T) {
+	// Item 3: flushStreamsLocked MUST enqueue bounded terminal stream-redactor
+	// tails via emitCritical so ordinary trailing non-secret text is NEVER dropped
+	// even when the streaming queue is saturated at its item cap!
+	t.Run("flush_streams_uses_critical_queue_under_saturated_streaming_queue", func(t *testing.T) {
+		const secret = "chmp_CODEX_TAIL_SECRET_888"
+		gateEntered := make(chan struct{})
+		releaseGate := make(chan struct{})
+		var gateOnce sync.Once
+
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(secret),
+			sessionID:            "sess_r30_codex_flush",
+			threadID:             "thr_r30_codex_flush",
+			activeTurnID:         "rt_r30_flush",
+			activePublicTurnID:   "pub_r30_flush",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			emitter: orderedEventEmitter{
+				maxStreamingItems: 2,
+			},
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					if ev.Type == EventMessageDelta && strings.Contains(string(ev.Payload), "gate_hold") {
+						gateOnce.Do(func() {
+							close(gateEntered)
+							<-releaseGate
+						})
+					}
+					mu.Lock()
+					events = append(events, ev)
+					mu.Unlock()
+				},
+			},
+		}
+
+		// 1. Block emitter worker on gate_hold (use handleNotificationWithSeq
+		//    just like readLoop so calls do not synchronously WaitDrained).
+		h.handleNotificationWithSeq(1, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r30_codex_flush","turnId":"rt_r30_flush","itemId":"m1","delta":"gate_hold "}`,
+		))
+		select {
+		case <-gateEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for emitter worker to enter gate_hold")
+		}
+
+		// 2. Fill both streaming queue slots (cap=2) and confirm a 3rd streaming delta is dropped.
+		h.handleNotificationWithSeq(2, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r30_codex_flush","turnId":"rt_r30_flush","itemId":"m1","delta":"pad_slot_1 "}`,
+		))
+		h.handleNotificationWithSeq(3, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r30_codex_flush","turnId":"rt_r30_flush","itemId":"m1","delta":"pad_slot_2 "}`,
+		))
+		h.handleNotificationWithSeq(4, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r30_codex_flush","turnId":"rt_r30_flush","itemId":"m1","delta":"dropped_while_full "}`,
+		))
+		h.emitter.mu.Lock()
+		dropped := h.emitter.droppedStreaming
+		h.emitter.mu.Unlock()
+		if dropped == 0 {
+			close(releaseGate)
+			t.Fatal("expected streaming queue saturation to drop 3rd streaming delta")
+		}
+
+		// 3. Feed proper-prefix trailing text withheld inside h.streams for BOTH
+		//    reasoning_summary and message while the streaming queue is STILL full.
+		h.handleNotificationWithSeq(5, "item/reasoning/summaryTextDelta", json.RawMessage(
+			`{"threadId":"thr_r30_codex_flush","turnId":"rt_r30_flush","delta":"chmp_COD"}`,
+		))
+		h.handleNotificationWithSeq(6, "item/agentMessage/delta", json.RawMessage(
+			`{"threadId":"thr_r30_codex_flush","turnId":"rt_r30_flush","itemId":"m1","delta":"chmp_CODEX_"}`,
+		))
+
+		// 4. Complete the turn while streaming queue is saturated -> flushStreamsLocked
+		//    MUST emit both tails via emitCritical strictly BEFORE turn.completed!
+		h.handleNotificationWithSeq(7, "turn/completed", json.RawMessage(
+			`{"threadId":"thr_r30_codex_flush","turn":{"id":"rt_r30_flush","status":"completed"}}`,
+		))
+		close(releaseGate)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), events...)
+		mu.Unlock()
+
+		var sawReasonTail, sawMsgTail, sawCompleted bool
+		reasonIdx, msgIdx, completedIdx := -1, -1, -1
+		for i, ev := range got {
+			var p struct {
+				Delta string `json:"delta"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			if ev.Type == EventReasoningDelta && p.Delta == "chmp_COD" && ev.StreamSource == "reasoning_summary" {
+				sawReasonTail = true
+				reasonIdx = i
+			}
+			if ev.Type == EventMessageDelta && p.Delta == "chmp_CODEX_" && ev.StreamSource == "message" {
+				sawMsgTail = true
+				msgIdx = i
+			}
+			if ev.Type == EventTurnCompleted {
+				sawCompleted = true
+				completedIdx = i
+			}
+		}
+		if !sawReasonTail || !sawMsgTail || !sawCompleted {
+			t.Fatalf("missing critical flushed tails under saturated queue: reason=%v msg=%v completed=%v (events=%+v)",
+				sawReasonTail, sawMsgTail, sawCompleted, got)
+		}
+		if !(reasonIdx < completedIdx && msgIdx < completedIdx) {
+			t.Fatalf("flushed tails must precede turn.completed: reasonIdx=%d msgIdx=%d completedIdx=%d",
+				reasonIdx, msgIdx, completedIdx)
+		}
+	})
+
+	// Item 1 & Item 4: Codex tool lifecycle scrubs secrets strictly BEFORE
+	// truncating across byte boundaries and assigns injective SSE toolCallIds.
+	t.Run("codex_tool_lifecycle_scrubs_before_truncating_and_injective_ids", func(t *testing.T) {
+		const secret = "chmp_CODEX_TOOL_BOUNDARY_777"
+		var mu sync.Mutex
+		var events []BridgeEvent
+
+		h := &codexSessionHandle{
+			redactor:             newSecretRedactor(secret),
+			sessionID:            "sess_r30_codex_tool",
+			threadID:             "thr_r30_codex_tool",
+			activeTurnID:         "rt_r30_tool",
+			activePublicTurnID:   "pub_r30_tool",
+			activeTurnGen:        1,
+			turnTerminalEmitted:  make(map[[32]byte]struct{}),
+			streamedMessageItems: make(map[[32]byte]struct{}),
+			callbacks: CallbackFuncs{
+				EmitFunc: func(ev BridgeEvent) {
+					mu.Lock()
+					events = append(events, ev)
+					mu.Unlock()
+				},
+			},
+		}
+
+		bigID := "codex_big_" + strings.Repeat("B", 200)
+		expectedBigCorr := correlateToolCallID(bigID)
+		boundaryMsg := strings.Repeat("p", maxToolLifecycleSummaryBytes-12) + secret + "_after"
+		boundaryTool := strings.Repeat("t", maxToolLifecycleNameBytes-12) + secret + "_after"
+
+		startBig, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r30_codex_tool",
+			"turnId":   "rt_r30_tool",
+			"item": map[string]any{
+				"id":     bigID,
+				"type":   "mcpToolCall",
+				"server": "srv",
+				"tool":   boundaryTool,
+			},
+		})
+		progBig, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r30_codex_tool",
+			"turnId":   "rt_r30_tool",
+			"itemId":   bigID,
+			"message":  boundaryMsg,
+		})
+		// A second distinct tool whose raw ID literally equals expectedBigCorr!
+		startSpoof, _ := json.Marshal(map[string]any{
+			"threadId": "thr_r30_codex_tool",
+			"turnId":   "rt_r30_tool",
+			"item": map[string]any{
+				"id":     expectedBigCorr,
+				"type":   "mcpToolCall",
+				"server": "srv",
+				"tool":   "distinct_tool",
+			},
+		})
+
+		h.handleNotification("item/started", startBig)
+		h.handleNotification("item/mcpToolCall/progress", progBig)
+		h.handleNotification("item/started", startSpoof)
+		h.emitter.WaitDrained()
+
+		mu.Lock()
+		got := append([]BridgeEvent(nil), events...)
+		mu.Unlock()
+		if len(got) != 3 {
+			t.Fatalf("expected 3 tool events, got %d", len(got))
+		}
+		var bigStartID, spoofStartID string
+		for i, ev := range got {
+			raw := string(ev.Payload)
+			if strings.Contains(raw, "chmp_CODEX_TOOL") || strings.Contains(raw, "BOUNDARY_777") {
+				t.Fatalf("Codex event[%d] (%s) leaked boundary secret or fragment: %s", i, ev.Type, raw)
+			}
+			var p struct {
+				ToolCallID string `json:"toolCallId"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			if i == 0 {
+				bigStartID = p.ToolCallID
+			}
+			if i == 2 {
+				spoofStartID = p.ToolCallID
+			}
+		}
+		if bigStartID != expectedBigCorr {
+			t.Fatalf("bigStartID = %q, want %q", bigStartID, expectedBigCorr)
+		}
+		if spoofStartID == "" || spoofStartID == bigStartID {
+			t.Fatalf("spoofed short ID matching big hash collided: big=%q spoof=%q", bigStartID, spoofStartID)
 		}
 	})
 }

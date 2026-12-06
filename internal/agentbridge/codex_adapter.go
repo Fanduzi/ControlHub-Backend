@@ -805,10 +805,11 @@ func (h *codexSessionHandle) flushStreamsLocked(emitTurnID string) {
 	}
 	for _, key := range []string{"reasoning_summary", "reasoning_text"} {
 		if tail := h.streams.Flush(key); tail != "" && emitTurnID != "" {
-			h.emitStreaming(BridgeEvent{
-				SessionID: h.sessionID,
-				TurnID:    emitTurnID,
-				Type:      EventReasoningDelta,
+			h.emitCritical(BridgeEvent{
+				SessionID:    h.sessionID,
+				TurnID:       emitTurnID,
+				Type:         EventReasoningDelta,
+				StreamSource: key,
 				Payload: mustMarshalPayload(struct {
 					Delta string `json:"delta"`
 				}{Delta: tail}),
@@ -816,10 +817,11 @@ func (h *codexSessionHandle) flushStreamsLocked(emitTurnID string) {
 		}
 	}
 	if tail := h.streams.Flush("message"); tail != "" && emitTurnID != "" {
-		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    emitTurnID,
-			Type:      EventMessageDelta,
+		h.emitCritical(BridgeEvent{
+			SessionID:    h.sessionID,
+			TurnID:       emitTurnID,
+			Type:         EventMessageDelta,
+			StreamSource: "message",
 			Payload: mustMarshalPayload(struct {
 				Delta string `json:"delta"`
 			}{Delta: tail}),
@@ -3167,9 +3169,10 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 			return
 		}
 		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    emitTurnID,
-			Type:      EventMessageDelta,
+			SessionID:    h.sessionID,
+			TurnID:       emitTurnID,
+			Type:         EventMessageDelta,
+			StreamSource: "message",
 			Payload: mustMarshalPayload(struct {
 				Delta string `json:"delta"`
 			}{Delta: safe}),
@@ -3191,9 +3194,10 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 			return
 		}
 		h.emitStreaming(BridgeEvent{
-			SessionID: h.sessionID,
-			TurnID:    emitTurnID,
-			Type:      EventReasoningDelta,
+			SessionID:    h.sessionID,
+			TurnID:       emitTurnID,
+			Type:         EventReasoningDelta,
+			StreamSource: streamKey,
 			Payload: mustMarshalPayload(struct {
 				Delta string `json:"delta"`
 			}{Delta: safe}),
@@ -3262,7 +3266,7 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if !admitToolStartLocked(&h.admittedTools, p.Item.ID) {
 			return
 		}
-		sanitized := sanitizeToolLifecyclePayload(p.Item.ID, name, title, kind, "", "")
+		sanitized := sanitizeToolLifecyclePayload(h.redactor, p.Item.ID, name, title, kind, "", "")
 		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
@@ -3288,7 +3292,7 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 		if err := json.Unmarshal(params, &p); err != nil {
 			return
 		}
-		sanitized := sanitizeToolLifecyclePayload(p.ItemID, "", "", "", "", h.redactor.scrubString(p.Message))
+		sanitized := sanitizeToolLifecyclePayload(h.redactor, p.ItemID, "", "", "", "", p.Message)
 		h.emitStreaming(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
@@ -3331,9 +3335,10 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 				safe := h.redactStreamDeltaLocked("message", p.Item.Text)
 				if safe != "" {
 					h.emitStreaming(BridgeEvent{
-						SessionID: h.sessionID,
-						TurnID:    emitTurnID,
-						Type:      EventMessageDelta,
+						SessionID:    h.sessionID,
+						TurnID:       emitTurnID,
+						Type:         EventMessageDelta,
+						StreamSource: "message",
 						Payload: mustMarshalPayload(struct {
 							Delta string `json:"delta"`
 						}{Delta: safe}),
@@ -3350,7 +3355,7 @@ func (h *codexSessionHandle) dispatchNonTerminalNotificationLocked(method string
 			return
 		}
 		status, summary := h.codexToolCompletion(p.Item)
-		sanitized := sanitizeToolLifecyclePayload(p.Item.ID, name, "", "", status, summary)
+		sanitized := sanitizeToolLifecyclePayload(h.redactor, p.Item.ID, name, "", "", status, summary)
 		h.emitCritical(BridgeEvent{
 			SessionID: h.sessionID,
 			TurnID:    emitTurnID,
@@ -3647,6 +3652,7 @@ func (h *codexSessionHandle) handleServerRequest(ctx context.Context, method str
 						h.activePublicTurnID == matchedPub
 					if stillOwns && admitToolCompleteLocked(&h.admittedTools, p.ItemID) {
 						sanitized := sanitizeToolLifecyclePayload(
+							h.redactor,
 							p.ItemID,
 							"permissions",
 							"",

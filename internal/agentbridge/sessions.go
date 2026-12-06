@@ -905,6 +905,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
 	sess.turnCancelDelegated = false
+	sess.streams.Reset()
 	sess.mu.Unlock()
 
 	req.TurnID = publicTurnID
@@ -996,6 +997,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, authSessionID, sessionID
 			sess.activeRuntimeTurnID = ""
 			sess.turnCancelRequested = false
 			sess.turnCancelDelegated = false
+			sess.streams.Reset()
 			cancelDec := ApprovalDecision{Decision: ApprovalCancel}
 			for id, p := range sess.approvals {
 				if p.gen == gen {
@@ -1485,6 +1487,7 @@ func (m *SessionManager) closeSessionWithReplay(ctx context.Context, sess *manag
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
 	sess.turnCancelDelegated = false
+	sess.streams.Reset()
 	// Emit fail-closed approval resolutions while holding sess.mu before waking
 	// runtimes and before closing the handle/hub.
 	for id, p := range sess.approvals {
@@ -1525,6 +1528,7 @@ func (m *SessionManager) closeSessionIfTurnOwns(ctx context.Context, sess *manag
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
 	sess.turnCancelDelegated = false
+	sess.streams.Reset()
 	for id, p := range sess.approvals {
 		delete(sess.approvals, id)
 		sess.emitApprovalResolved(p.id, p.turnID, dec)
@@ -1570,6 +1574,7 @@ func (m *SessionManager) closeSessionIfPublicTurnOwns(ctx context.Context, sess 
 	sess.activeRuntimeTurnID = ""
 	sess.turnCancelRequested = false
 	sess.turnCancelDelegated = false
+	sess.streams.Reset()
 	for id, p := range sess.approvals {
 		delete(sess.approvals, id)
 		sess.emitApprovalResolved(p.id, p.turnID, dec)
@@ -1741,18 +1746,23 @@ func (m *SessionManager) clearAllClosedReplaysLocked() {
 	m.closedReplayOrder = nil
 }
 
-func (s *managedSession) emitInternal(ev BridgeEvent) {
+func (s *managedSession) prepareInternalEvent(ev BridgeEvent) BridgeEvent {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = s.manager.now().UTC()
 	}
 	ev.SessionID = s.id
 	ev.TurnID = s.manager.redactor.scrubString(ev.TurnID)
+	ev.StreamSource = ""
 	if len(ev.Payload) == 0 {
 		ev.Payload = json.RawMessage(`{}`)
 	} else {
 		ev.Payload = s.manager.redactor.scrubJSON(ev.Payload)
 	}
-	s.hub.Publish(ev)
+	return ev
+}
+
+func (s *managedSession) emitInternal(ev BridgeEvent) {
+	s.hub.Publish(s.prepareInternalEvent(ev))
 }
 
 type flushedDelta struct {
@@ -1813,15 +1823,19 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 
 		switch ev.Type {
 		case EventMessageDelta, EventReasoningDelta:
-			streamKind := "message"
+			streamKey := publicTurnID + "|message"
 			if ev.Type == EventReasoningDelta {
-				streamKind = "reasoning"
+				source := ev.StreamSource
+				if source == "" {
+					source = "default"
+				}
+				streamKey = publicTurnID + "|reasoning|" + source
 			}
 			var p struct {
 				Delta string `json:"delta"`
 			}
 			if err := json.Unmarshal(ev.Payload, &p); err == nil {
-				safe := s.streams.Delta(publicTurnID+"|"+streamKind, p.Delta)
+				safe := s.streams.Delta(streamKey, p.Delta)
 				if safe == "" {
 					s.mu.Unlock()
 					return
@@ -1832,12 +1846,13 @@ func (s *managedSession) emitFromRuntime(ev BridgeEvent) {
 			}
 
 		case EventTurnCompleted, EventTurnFailed:
-			if tail := s.streams.Flush(publicTurnID + "|reasoning"); tail != "" {
-				flushed = append(flushed, flushedDelta{kind: EventReasoningDelta, delta: tail})
+			for _, entry := range s.streams.FlushPrefix(publicTurnID + "|reasoning|") {
+				flushed = append(flushed, flushedDelta{kind: EventReasoningDelta, delta: entry.Text})
 			}
 			if tail := s.streams.Flush(publicTurnID + "|message"); tail != "" {
 				flushed = append(flushed, flushedDelta{kind: EventMessageDelta, delta: tail})
 			}
+			s.streams.Reset()
 			// Fail closed any pending approvals still open for this turn generation,
 			// emitting approval.resolved before waking waiters or publishing terminal turn event.
 			cancelDec := ApprovalDecision{Decision: ApprovalCancel}
@@ -1909,18 +1924,7 @@ func (s *managedSession) requestApproval(ctx context.Context, req ApprovalReques
 	}
 
 	now := s.manager.now().UTC()
-	pending := &pendingApproval{
-		id:           approvalID,
-		turnID:       turnID,
-		gen:          gen,
-		deadline:     now.Add(s.manager.approvalTimeout),
-		options:      opts,
-		rawOptionIDs: rawOptionIDs,
-		resCh:        make(chan approvalOutcome, 1),
-	}
-	s.approvals[approvalID] = pending
-
-	payload, _ := json.Marshal(struct {
+	payload, marshalErr := json.Marshal(struct {
 		ApprovalID string           `json:"approvalId"`
 		Kind       ApprovalKind     `json:"kind"`
 		Title      string           `json:"title"`
@@ -1937,15 +1941,39 @@ func (s *managedSession) requestApproval(ctx context.Context, req ApprovalReques
 		Cwd:        req.Cwd,
 		Options:    opts,
 	})
-	// Publish approval.requested BEFORE releasing s.mu (hub.mu is strictly below
-	// s.mu in lock order) so approval.requested always precedes approval.resolved.
-	s.emitInternal(BridgeEvent{
+	if marshalErr != nil {
+		s.mu.Unlock()
+		return ApprovalDecision{Decision: ApprovalCancel}, ErrApprovalCanceled
+	}
+	approvalEvent := s.prepareInternalEvent(BridgeEvent{
 		Timestamp: now,
 		SessionID: s.id,
 		TurnID:    turnID,
 		Type:      EventApprovalRequested,
 		Payload:   payload,
 	})
+	// Fail closed BEFORE registering in s.approvals or emitting approval.requested
+	// if the final scrubbed event would exceed EventHub's single-event limit and
+	// get replaced with {"truncated":true} (leaving the approval unresolvable).
+	if bridgeEventSize(approvalEvent) > s.hub.MaxEventBytes() {
+		s.mu.Unlock()
+		return ApprovalDecision{Decision: ApprovalCancel}, ErrApprovalCanceled
+	}
+
+	pending := &pendingApproval{
+		id:           approvalID,
+		turnID:       turnID,
+		gen:          gen,
+		deadline:     now.Add(s.manager.approvalTimeout),
+		options:      opts,
+		rawOptionIDs: rawOptionIDs,
+		resCh:        make(chan approvalOutcome, 1),
+	}
+	s.approvals[approvalID] = pending
+
+	// Publish approval.requested BEFORE releasing s.mu (hub.mu is strictly below
+	// s.mu in lock order) so approval.requested always precedes approval.resolved.
+	s.hub.Publish(approvalEvent)
 	s.mu.Unlock()
 
 	timer := time.NewTimer(s.manager.approvalTimeout)
