@@ -30,5 +30,14 @@ func (s *AuditService) List(ctx context.Context, q model.AuditListQuery) ([]mode
 }
 
 func (s *AuditService) ListByResourceID(resourceID uint64) ([]model.AuditEvent, error) {
+	return s.ListByResourceIDContext(context.Background(), resourceID)
+}
+
+func (s *AuditService) ListByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.AuditEvent, error) {
+	if r, ok := s.repo.(interface {
+		ListByResourceIDContext(context.Context, uint64) ([]model.AuditEvent, error)
+	}); ok {
+		return r.ListByResourceIDContext(ctx, resourceID)
+	}
 	return s.repo.ListByResourceID(resourceID)
 }

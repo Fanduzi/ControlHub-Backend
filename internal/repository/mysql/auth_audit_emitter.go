@@ -4,15 +4,15 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"expvar"
 	"log"
+
+	"github.com/fan/controlhub/internal/service"
 )
 
-// AuthAuditPersistenceFailures is the fixed-category operational counter for
-// auth audit persistence failures. It is published under a stable key so
-// operational tooling can scrape it. The counter is fail-open: it never
-// blocks or changes a security decision.
-var AuthAuditPersistenceFailures = expvar.NewInt("auth_audit_emit_fail")
+// AuthAuditPersistenceFailures aliases the service-owned operational counter so
+// callers in repository tests continue to read the same expvar without
+// requiring the API layer to import internal/repository/mysql.
+var AuthAuditPersistenceFailures = service.AuthAuditPersistenceFailures
 
 // AuthAuditEmitter writes authentication and authorization audit events to MySQL.
 // Every method is fail-open: persistence errors are logged at a fixed category

@@ -150,7 +150,13 @@ func handleCreateResource(resourceService *service.ResourceService) http.Handler
 			return
 		}
 
-		created, err := resourceService.Create(r.Context(), input)
+		actorUserID, ok := actorUserIDFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+
+		created, err := resourceService.CreateInventory(r.Context(), actorUserID, input)
 		if err != nil {
 			writeServiceError(w, err)
 			return
@@ -283,7 +289,12 @@ func handleArchiveResource(resourceService *service.ResourceService) http.Handle
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		archived, err := resourceService.Archive(r.Context(), id, req)
+		actorUserID, ok := actorUserIDFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		archived, err := resourceService.ArchiveInventory(r.Context(), actorUserID, id, req)
 		if err != nil {
 			writeServiceError(w, err)
 			return
@@ -300,7 +311,12 @@ func handleUnarchiveResource(resourceService *service.ResourceService) http.Hand
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		unarchived, err := resourceService.Unarchive(r.Context(), id)
+		actorUserID, ok := actorUserIDFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		unarchived, err := resourceService.UnarchiveInventory(r.Context(), actorUserID, id)
 		if err != nil {
 			writeServiceError(w, err)
 			return

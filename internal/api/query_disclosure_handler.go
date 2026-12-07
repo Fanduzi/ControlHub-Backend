@@ -21,6 +21,12 @@ type queryDisclosureAPI interface {
 	DeletePolicy(ctx context.Context, targetResourceID uint64, database, schema, object, column string) error
 }
 
+type queryDisclosureAuditedAPI interface {
+	CreatePolicyWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error)
+	UpdatePolicyWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) error
+	DeletePolicyWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema, object, column string) error
+}
+
 // handleListPolicies handles GET /query-disclosure-policies. It returns all
 // disclosure policies for a given query target. Admin-only — policy scope
 // and mode metadata is governance-sensitive.
@@ -75,7 +81,15 @@ func handleCreatePolicy(svc queryDisclosureAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		id, err := svc.CreatePolicy(r.Context(), req)
+		var (
+			id  uint64
+			err error
+		)
+		if audited, ok := svc.(queryDisclosureAuditedAPI); ok {
+			id, err = audited.CreatePolicyWithAudit(r.Context(), actor.ID, req)
+		} else {
+			id, err = svc.CreatePolicy(r.Context(), req)
+		}
 		if err != nil {
 			writeDisclosureError(w, err)
 			return
@@ -115,7 +129,13 @@ func handleUpdatePolicy(svc queryDisclosureAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		if err := svc.UpdatePolicy(r.Context(), req); err != nil {
+		var err error
+		if audited, ok := svc.(queryDisclosureAuditedAPI); ok {
+			err = audited.UpdatePolicyWithAudit(r.Context(), actor.ID, req)
+		} else {
+			err = svc.UpdatePolicy(r.Context(), req)
+		}
+		if err != nil {
 			writeDisclosureError(w, err)
 			return
 		}
@@ -152,8 +172,14 @@ func handleDeletePolicy(svc queryDisclosureAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", "databaseName, objectName, and columnName are required")
 			return
 		}
-		if err := svc.DeletePolicy(r.Context(), targetResourceID, database, schema, object, column); err != nil {
-			writeDisclosureError(w, err)
+		var errDelete error
+		if audited, ok := svc.(queryDisclosureAuditedAPI); ok {
+			errDelete = audited.DeletePolicyWithAudit(r.Context(), actor.ID, targetResourceID, database, schema, object, column)
+		} else {
+			errDelete = svc.DeletePolicy(r.Context(), targetResourceID, database, schema, object, column)
+		}
+		if errDelete != nil {
+			writeDisclosureError(w, errDelete)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

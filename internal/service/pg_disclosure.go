@@ -143,7 +143,9 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 		return nil, fmt.Errorf("%w: disclosure preflight input missing", pgsql.ErrEvidenceUnavailable)
 	}
 	plan := &pgDisclosurePlan{columns: make([]pgColumnDecision, 0, len(rw.PublicProofs))}
-	cache := map[pgPolicyKey]model.ResultDisclosureMode{}
+	columnKeys := make([][]pgPolicyKey, len(rw.PublicProofs))
+	uniqueScopes := make([]DisclosurePolicyScope, 0)
+	seenScope := make(map[DisclosurePolicyScope]struct{})
 	for i, proof := range rw.PublicProofs {
 		if proof.Resolution != pgsql.ProofComplete {
 			return nil, fmt.Errorf("%w: public proof %d is incomplete", pgsql.ErrEvidenceUnavailable, i)
@@ -169,10 +171,16 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 						return nil, fmt.Errorf("%w: public proof %d source %d column ordinal %d outside attribute map",
 							pgsql.ErrEvidenceUnavailable, i, dep.Occurrence, ord)
 					}
-					keys = append(keys, pgPolicyKey{
+					k := pgPolicyKey{
 						database: database, schema: bound.Schema,
 						object: bound.CatalogName, column: bound.Columns[ord].Name,
-					})
+					}
+					keys = append(keys, k)
+					sc := DisclosurePolicyScope{Database: k.database, Schema: k.schema, Object: k.object, Column: k.column}
+					if _, dup := seenScope[sc]; !dup {
+						seenScope[sc] = struct{}{}
+						uniqueScopes = append(uniqueScopes, sc)
+					}
 				case pgsql.SourceSlotWholeRow:
 					// A whole-row reference carries every column of the
 					// locked attribute map — expand it into the real column
@@ -182,10 +190,16 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 							pgsql.ErrEvidenceUnavailable, i, dep.Occurrence)
 					}
 					for _, col := range bound.Columns {
-						keys = append(keys, pgPolicyKey{
+						k := pgPolicyKey{
 							database: database, schema: bound.Schema,
 							object: bound.CatalogName, column: col.Name,
-						})
+						}
+						keys = append(keys, k)
+						sc := DisclosurePolicyScope{Database: k.database, Schema: k.schema, Object: k.object, Column: k.column}
+						if _, dup := seenScope[sc]; !dup {
+							seenScope[sc] = struct{}{}
+							uniqueScopes = append(uniqueScopes, sc)
+						}
 					}
 				default:
 					return nil, fmt.Errorf("%w: public proof %d source %d has unknown slot kind %d",
@@ -200,6 +214,30 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 					pgsql.ErrEvidenceUnavailable, i, occ.Kind, dep.Occurrence)
 			}
 		}
+		columnKeys[i] = keys
+	}
+
+	var batchPolicies map[DisclosurePolicyScope]model.ResultDisclosurePolicy
+	haveBatch := false
+	if len(uniqueScopes) > 0 {
+		if batchReader, ok := reader.(QueryDisclosureBatchReader); ok {
+			loaded, err := batchReader.GetByScopes(ctx, target, uniqueScopes)
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return nil, context.Canceled
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					return nil, context.DeadlineExceeded
+				}
+				return nil, ErrQueryDisclosureBackendFailure
+			}
+			batchPolicies = loaded
+			haveBatch = true
+		}
+	}
+
+	cache := map[pgPolicyKey]model.ResultDisclosureMode{}
+	for _, keys := range columnKeys {
 		if len(keys) == 0 {
 			plan.columns = append(plan.columns, pgColumnDecision{
 				mode:        model.ResultDisclosureRawCopyAllowed,
@@ -212,7 +250,20 @@ func resolvePGDisclosurePlan(ctx context.Context, reader QueryDisclosureReader, 
 		for _, key := range keys {
 			mode, ok := cache[key]
 			if !ok {
-				policy, err := reader.GetByScope(ctx, target, key.database, key.schema, key.object, key.column)
+				var (
+					policy model.ResultDisclosurePolicy
+					err    error
+				)
+				if haveBatch {
+					sc := DisclosurePolicyScope{Database: key.database, Schema: key.schema, Object: key.object, Column: key.column}
+					var found bool
+					policy, found = batchPolicies[sc]
+					if !found {
+						err = sql.ErrNoRows
+					}
+				} else {
+					policy, err = reader.GetByScope(ctx, target, key.database, key.schema, key.object, key.column)
+				}
 				if err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						return nil, fmt.Errorf("%w: no policy for %s.%s.%s.%s",

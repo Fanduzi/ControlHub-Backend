@@ -23,13 +23,17 @@ func NewRelationRepository(db *sql.DB) *RelationRepository {
 }
 
 func (r *RelationRepository) ListByResourceID(resourceID uint64) ([]model.ResourceRelation, error) {
+	return r.ListByResourceIDContext(context.Background(), resourceID)
+}
+
+func (r *RelationRepository) ListByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.ResourceRelation, error) {
 	query := `
 	select id, from_resource_id, to_resource_id, relation_type, created_at
 	from resource_relations
 	where from_resource_id = ? or to_resource_id = ?
 	order by created_at desc`
 
-	rows, err := r.db.QueryContext(context.Background(), query, resourceID, resourceID)
+	rows, err := r.db.QueryContext(ctx, query, resourceID, resourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -54,6 +58,10 @@ func (r *RelationRepository) ListByResourceID(resourceID uint64) ([]model.Resour
 }
 
 func (r *RelationRepository) ListRelationViewsByResourceID(resourceID uint64) ([]model.ResourceRelationView, error) {
+	return r.ListRelationViewsByResourceIDContext(context.Background(), resourceID)
+}
+
+func (r *RelationRepository) ListRelationViewsByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.ResourceRelationView, error) {
 	query := `
 	select rr.id, rr.from_resource_id, rr.to_resource_id, rr.relation_type, rr.created_at,
 	       rel.id, rel.name, rel.display_name, rel.resource_type, rel.resource_subtype,
@@ -66,7 +74,7 @@ func (r *RelationRepository) ListRelationViewsByResourceID(resourceID uint64) ([
 	where rr.from_resource_id = ? or rr.to_resource_id = ?
 	order by rr.created_at desc`
 
-	rows, err := r.db.QueryContext(context.Background(), query, resourceID, resourceID, resourceID)
+	rows, err := r.db.QueryContext(ctx, query, resourceID, resourceID, resourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +118,7 @@ func (r *RelationRepository) ListRelationViewsByResourceID(resourceID uint64) ([
 		return nil, err
 	}
 	rows.Close()
-	if err := NewResourceRepository(r.db).attachHealthObservations(context.Background(), healthResources); err != nil {
+	if err := NewResourceRepository(r.db).attachHealthObservations(ctx, healthResources); err != nil {
 		return nil, err
 	}
 	for i := range items {
@@ -120,6 +128,10 @@ func (r *RelationRepository) ListRelationViewsByResourceID(resourceID uint64) ([
 }
 
 func (r *RelationRepository) ListClusterMembers(clusterID uint64) ([]model.ClusterMemberView, error) {
+	return r.ListClusterMembersContext(context.Background(), clusterID)
+}
+
+func (r *RelationRepository) ListClusterMembersContext(ctx context.Context, clusterID uint64) ([]model.ClusterMemberView, error) {
 	query := `
 	select m.id, m.name, m.display_name, m.resource_type, m.resource_subtype,
 	       m.lifecycle_status, m.health_status
@@ -128,7 +140,7 @@ func (r *RelationRepository) ListClusterMembers(clusterID uint64) ([]model.Clust
 	where rr.to_resource_id = ? and rr.relation_type = 'member_of'
 	order by m.name`
 
-	rows, err := r.db.QueryContext(context.Background(), query, clusterID)
+	rows, err := r.db.QueryContext(ctx, query, clusterID)
 	if err != nil {
 		return nil, err
 	}
@@ -162,60 +174,100 @@ func (r *RelationRepository) ListClusterMembers(clusterID uint64) ([]model.Clust
 		return nil, err
 	}
 	rows.Close()
-	if err := NewResourceRepository(r.db).attachHealthObservations(context.Background(), healthResources); err != nil {
+	if err := NewResourceRepository(r.db).attachHealthObservations(ctx, healthResources); err != nil {
 		return nil, err
 	}
+	var instanceIDs, hostIDs []uint64
 	for i := range items {
 		items[i].HealthStatus = healthResources[i].HealthStatus
-		items[i].ProfileSummary = r.fetchMemberProfileSummary(items[i].ResourceID, items[i].ResourceType)
+		switch items[i].ResourceType {
+		case "database_instance":
+			instanceIDs = append(instanceIDs, items[i].ResourceID)
+		case "host":
+			hostIDs = append(hostIDs, items[i].ResourceID)
+		}
+	}
+	summaries := make(map[uint64]*model.ProfileSummary, len(instanceIDs)+len(hostIDs))
+	if len(instanceIDs) > 0 {
+		if err := r.batchFetchInstanceProfileSummaries(ctx, instanceIDs, summaries); err != nil {
+			return nil, err
+		}
+	}
+	if len(hostIDs) > 0 {
+		if err := r.batchFetchHostProfileSummaries(ctx, hostIDs, summaries); err != nil {
+			return nil, err
+		}
+	}
+	for i := range items {
+		items[i].ProfileSummary = summaries[items[i].ResourceID]
 	}
 	return items, nil
 }
 
-func (r *RelationRepository) fetchMemberProfileSummary(resourceID uint64, resourceType string) *model.ProfileSummary {
-	ctx := context.Background()
-	switch resourceType {
-	case "database_instance":
-		return r.fetchInstanceProfileSummary(ctx, resourceID)
-	case "host":
-		return r.fetchHostProfileSummary(ctx, resourceID)
-	default:
-		return nil
+func (r *RelationRepository) batchFetchInstanceProfileSummaries(ctx context.Context, ids []uint64, out map[uint64]*model.ProfileSummary) error {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
 	}
+	rows, err := r.db.QueryContext(ctx,
+		`select resource_id, engine, version, host, port, role
+		 from resource_profiles_database_instance
+		 where resource_id in (`+buildInClause(len(ids))+`)`,
+		args...,
+	)
+	if err != nil {
+		return fmt.Errorf("batch load cluster member instance profiles: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id                          uint64
+			engine, version, host, role string
+			port                        int
+		)
+		if err := rows.Scan(&id, &engine, &version, &host, &port, &role); err != nil {
+			return fmt.Errorf("scan cluster member instance profile: %w", err)
+		}
+		out[id] = &model.ProfileSummary{
+			Engine:   engine,
+			Version:  version,
+			Hostname: host,
+			Port:     port,
+			Role:     role,
+		}
+	}
+	return rows.Err()
 }
 
-func (r *RelationRepository) fetchInstanceProfileSummary(ctx context.Context, id uint64) *model.ProfileSummary {
-	var engine, version, host, role string
-	var port int
-	err := r.db.QueryRowContext(ctx,
-		`select engine, version, host, port, role from resource_profiles_database_instance where resource_id = ?`,
-		id,
-	).Scan(&engine, &version, &host, &port, &role)
+func (r *RelationRepository) batchFetchHostProfileSummaries(ctx context.Context, ids []uint64, out map[uint64]*model.ProfileSummary) error {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`select resource_id, hostname, ip_address
+		 from resource_profiles_host
+		 where resource_id in (`+buildInClause(len(ids))+`)`,
+		args...,
+	)
 	if err != nil {
-		return nil
+		return fmt.Errorf("batch load cluster member host profiles: %w", err)
 	}
-	return &model.ProfileSummary{
-		Engine:   engine,
-		Version:  version,
-		Hostname: host,
-		Port:     port,
-		Role:     role,
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id                  uint64
+			hostname, ipAddress string
+		)
+		if err := rows.Scan(&id, &hostname, &ipAddress); err != nil {
+			return fmt.Errorf("scan cluster member host profile: %w", err)
+		}
+		out[id] = &model.ProfileSummary{
+			Hostname: hostname,
+			IP:       ipAddress,
+		}
 	}
-}
-
-func (r *RelationRepository) fetchHostProfileSummary(ctx context.Context, id uint64) *model.ProfileSummary {
-	var hostname, ipAddress string
-	err := r.db.QueryRowContext(ctx,
-		`select hostname, ip_address from resource_profiles_host where resource_id = ?`,
-		id,
-	).Scan(&hostname, &ipAddress)
-	if err != nil {
-		return nil
-	}
-	return &model.ProfileSummary{
-		Hostname: hostname,
-		IP:       ipAddress,
-	}
+	return rows.Err()
 }
 
 func (r *RelationRepository) GetResource(id uint64) (*model.Resource, error) {
@@ -390,6 +442,10 @@ func (r *RelationRepository) getRelation(ctx context.Context, relationID uint64)
 }
 
 func (r *RelationRepository) ListRelationsByResourceIDs(ids []uint64) ([]model.ResourceRelation, error) {
+	return r.ListRelationsByResourceIDsContext(context.Background(), ids)
+}
+
+func (r *RelationRepository) ListRelationsByResourceIDsContext(ctx context.Context, ids []uint64) ([]model.ResourceRelation, error) {
 	if len(ids) == 0 {
 		return []model.ResourceRelation{}, nil
 	}
@@ -411,7 +467,7 @@ func (r *RelationRepository) ListRelationsByResourceIDs(ids []uint64) ([]model.R
 		strings.Join(placeholders, ", "),
 	)
 
-	rows, err := r.db.QueryContext(context.Background(), query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

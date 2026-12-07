@@ -148,8 +148,17 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 43 {
-		t.Fatalf("migration version = %d, want 43", maxVersion)
+	if maxVersion != 44 {
+		t.Fatalf("migration version = %d, want 44", maxVersion)
+	}
+	for _, idx := range []struct{ table, name string }{
+		{"audit_events", "idx_audit_created"},
+		{"audit_events", "idx_audit_target_created"},
+		{"query_execution_claims", "idx_claims_target_exec_claimed"},
+	} {
+		if !indexExists(t, db, idx.table, idx.name) {
+			t.Fatalf("expected index %s.%s after migration 00044", idx.table, idx.name)
+		}
 	}
 
 	expectedTables := []string{

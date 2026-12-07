@@ -30,6 +30,18 @@ func (NoopEmitter) EmitAuthAudit(_, _ string, _ *uint64, _ *uint64) error { retu
 // window per process. It is deliberately not configurable (ADR 2026-08-15).
 const BoundedBearerRejectedLimit = 60
 
+// AuthAuditPersistenceFailures is the fixed-category operational counter for
+// auth audit persistence failures. It is published under a stable key so
+// operational tooling can scrape it. The counter is fail-open: it never
+// blocks or changes a security decision.
+var AuthAuditPersistenceFailures = expvar.NewInt("auth_audit_emit_fail")
+
+// QueryEvidencePersistenceFailures is the dimensionless operational counter for
+// atomic Execution Evidence Pair persistence failures (Issue #34). It is owned
+// by the service package so operational counters are registered without forcing
+// the API layer to import internal/repository/mysql.
+var QueryEvidencePersistenceFailures = expvar.NewInt("query_evidence_persistence_failures")
+
 // AuthAuditSuppressedRejections is the fixed-category operational counter for
 // untrusted Bearer rejection events skipped by the bounded-audit budget. It is
 // published under a stable key and exposed only through the administrator-only

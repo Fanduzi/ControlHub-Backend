@@ -217,7 +217,9 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Delete("/resource-relations/{id}", handleDeleteResourceRelation(deps.RelationService))
 			r.Get("/admin/legacy-hash-count", handleGetLegacyHashCount(deps.AuthService))
 			r.Get("/ops/auth-audit-metrics", handleAuthAuditMetrics())
-			r.Get("/ops/query-evidence-metrics", handleQueryEvidenceMetrics(deps.QueryExecutionService))
+			if deps.QueryExecutionService != nil {
+				r.Get("/ops/query-evidence-metrics", handleQueryEvidenceMetrics(deps.QueryExecutionService))
+			}
 			if deps.MachinePrincipalService != nil {
 				r.Get("/admin/machine-principals", handleListMachinePrincipals(deps.MachinePrincipalService))
 				r.Post("/admin/machine-principals", handleCreateMachinePrincipal(deps.MachinePrincipalService))
@@ -310,11 +312,11 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	}
 	// Query disclosure policy routes (Phase 38Q). All four require a fresh
-	// bearer token (same freshness policy as query execution). All four,
-	// including GET, enforce the admin role inside the handler.
+	// bearer token and the admin role (emitting unified authz.denied audits).
 	if deps.QueryDisclosureService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
 			r.Get("/query-disclosure-policies", handleListPolicies(deps.QueryDisclosureService))
 			r.Post("/query-disclosure-policies", handleCreatePolicy(deps.QueryDisclosureService))
 			r.Put("/query-disclosure-policies", handleUpdatePolicy(deps.QueryDisclosureService))

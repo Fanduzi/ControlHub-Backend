@@ -1,7 +1,11 @@
 // Package service provides thin service for environment dictionary listing.
 package service
 
-import "github.com/fan/controlhub/internal/model"
+import (
+	"context"
+
+	"github.com/fan/controlhub/internal/model"
+)
 
 type EnvironmentRepository interface {
 	ListEnvironments() ([]model.Environment, error)
@@ -16,5 +20,14 @@ func NewEnvironmentService(repo EnvironmentRepository) *EnvironmentService {
 }
 
 func (s *EnvironmentService) List() ([]model.Environment, error) {
+	return s.ListContext(context.Background())
+}
+
+func (s *EnvironmentService) ListContext(ctx context.Context) ([]model.Environment, error) {
+	if r, ok := s.repo.(interface {
+		ListEnvironmentsContext(context.Context) ([]model.Environment, error)
+	}); ok {
+		return r.ListEnvironmentsContext(ctx)
+	}
 	return s.repo.ListEnvironments()
 }

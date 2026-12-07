@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -19,7 +18,7 @@ func handleAuthAuditMetrics() http.HandlerFunc {
 			AuthAuditPersistenceFailures  int64 `json:"authAuditPersistenceFailures"`
 			AuthAuditSuppressedRejections int64 `json:"authAuditSuppressedRejections"`
 		}{
-			AuthAuditPersistenceFailures:  mysql.AuthAuditPersistenceFailures.Value(),
+			AuthAuditPersistenceFailures:  service.AuthAuditPersistenceFailures.Value(),
 			AuthAuditSuppressedRejections: service.AuthAuditSuppressedRejections.Value(),
 		})
 	}

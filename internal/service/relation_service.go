@@ -37,14 +37,41 @@ func NewRelationService(repo RelationRepository) *RelationService {
 }
 
 func (s *RelationService) ListByResourceID(resourceID uint64) ([]model.ResourceRelation, error) {
+	return s.ListByResourceIDContext(context.Background(), resourceID)
+}
+
+func (s *RelationService) ListByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.ResourceRelation, error) {
+	if r, ok := s.repo.(interface {
+		ListByResourceIDContext(context.Context, uint64) ([]model.ResourceRelation, error)
+	}); ok {
+		return r.ListByResourceIDContext(ctx, resourceID)
+	}
 	return s.repo.ListByResourceID(resourceID)
 }
 
 func (s *RelationService) ListRelationViewsByResourceID(resourceID uint64) ([]model.ResourceRelationView, error) {
+	return s.ListRelationViewsByResourceIDContext(context.Background(), resourceID)
+}
+
+func (s *RelationService) ListRelationViewsByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.ResourceRelationView, error) {
+	if r, ok := s.repo.(interface {
+		ListRelationViewsByResourceIDContext(context.Context, uint64) ([]model.ResourceRelationView, error)
+	}); ok {
+		return r.ListRelationViewsByResourceIDContext(ctx, resourceID)
+	}
 	return s.repo.ListRelationViewsByResourceID(resourceID)
 }
 
 func (s *RelationService) ListClusterMembers(clusterID uint64) ([]model.ClusterMemberView, error) {
+	return s.ListClusterMembersContext(context.Background(), clusterID)
+}
+
+func (s *RelationService) ListClusterMembersContext(ctx context.Context, clusterID uint64) ([]model.ClusterMemberView, error) {
+	if r, ok := s.repo.(interface {
+		ListClusterMembersContext(context.Context, uint64) ([]model.ClusterMemberView, error)
+	}); ok {
+		return r.ListClusterMembersContext(ctx, clusterID)
+	}
 	return s.repo.ListClusterMembers(clusterID)
 }
 

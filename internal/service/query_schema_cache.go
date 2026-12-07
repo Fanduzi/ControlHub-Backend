@@ -4,6 +4,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"time"
@@ -13,10 +14,11 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
-// TTLs for schema metadata cache entries.
+// TTLs and singleflight upper bound for schema metadata cache entries.
 const (
-	schemaCachePositiveTTL = 5 * time.Minute
-	schemaCacheNegativeTTL = 30 * time.Second
+	schemaCachePositiveTTL    = 5 * time.Minute
+	schemaCacheNegativeTTL    = 30 * time.Second
+	schemaSingleflightTimeout = 30 * time.Second
 )
 
 // schemaCacheKey uniquely identifies a schema metadata request. It includes
@@ -101,8 +103,22 @@ func (c *QuerySchemaCache) Get(key schemaCacheKey) (any, bool) {
 		ttl = schemaCacheNegativeTTL
 	}
 	if now.Sub(entry.insertedAt) >= ttl {
-		// Expired — remove lazily.
+		// Expired — re-verify under write lock so a concurrent Set is not evicted.
 		c.mu.Lock()
+		current, exists := c.entries[key]
+		if !exists {
+			c.mu.Unlock()
+			return nil, false
+		}
+		currentTTL := schemaCachePositiveTTL
+		if current.isEmpty {
+			currentTTL = schemaCacheNegativeTTL
+		}
+		if c.clock.Now().Sub(current.insertedAt) < currentTTL {
+			val := current.value
+			c.mu.Unlock()
+			return val, true
+		}
 		c.removeKey(key)
 		c.mu.Unlock()
 		return nil, false
@@ -171,6 +187,33 @@ func (c *QuerySchemaCache) Do(key schemaCacheKey, fn func() (any, error)) (any, 
 	return val, ferr, shared
 }
 
+// DoContext coalesces concurrent calls for the same key while decoupling the
+// shared backend call from any individual caller's cancellation. The shared
+// execution runs under a bounded detached context so one disconnected client
+// never poisons concurrent waiters, while each waiter still unblocks
+// immediately when its own ctx is canceled.
+func (c *QuerySchemaCache) DoContext(
+	ctx context.Context,
+	key schemaCacheKey,
+	fn func(context.Context) (any, error),
+) (any, error, bool) {
+	k, err := schemaSingleflightKey(key)
+	if err != nil {
+		return nil, err, false
+	}
+	ch := c.group.DoChan(k, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), schemaSingleflightTimeout)
+		defer cancel()
+		return fn(sfCtx)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err(), false
+	case res := <-ch:
+		return res.Val, res.Err, res.Shared
+	}
+}
+
 // removeKey removes a key from the entries map and order slice. Caller must
 // hold c.mu.
 func (c *QuerySchemaCache) removeKey(key schemaCacheKey) {
@@ -193,6 +236,8 @@ func (c *QuerySchemaCache) isEmptyResult(value any) bool {
 	case []model.SchemaCatalogMatch:
 		return len(v) == 0
 	case model.DatabaseListResponse:
+		return len(v.Items) == 0
+	case model.SchemaListResponse:
 		return len(v.Items) == 0
 	case model.ObjectListResponse:
 		return len(v.Items) == 0

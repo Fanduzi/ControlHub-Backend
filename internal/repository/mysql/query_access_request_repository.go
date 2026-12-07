@@ -338,6 +338,212 @@ func (r *QueryAccessRequestRepository) InsertAuditEventWithChanges(ctx context.C
 	return insertAuditEventWithChanges(ctx, r.db, actorUserID, targetResourceID, eventType, result, changes)
 }
 
+// CreateWithAudit creates a pending request and records its audit event in one transaction.
+func (r *QueryAccessRequestRepository) CreateWithAudit(
+	ctx context.Context,
+	requesterUserID uint64,
+	input model.QueryAccessRequestCreateInput,
+	now time.Time,
+	eventType, result string,
+	changes []model.AuditChange,
+) (model.QueryAccessRequest, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("begin create query access request tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	ts := now.UTC().Truncate(time.Millisecond)
+	res, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO query_access_requests (
+			kind, target_resource_id, database_name, requester_user_id,
+			reason, requested_duration_minutes, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		string(input.Kind),
+		input.TargetResourceID,
+		input.DatabaseName,
+		requesterUserID,
+		input.Reason,
+		input.RequestedDurationMinutes,
+		ts,
+		ts,
+	)
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("create query access request: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil || id <= 0 {
+		return model.QueryAccessRequest{}, fmt.Errorf("create query access request id: %w", err)
+	}
+	requestID := uint64(id)
+	auditChanges := append([]model.AuditChange{{Field: "requestId", Operation: model.AuditChangeAdd, After: requestID}}, changes...)
+	if err := insertAuditEventWithChanges(ctx, tx, requesterUserID, input.TargetResourceID, eventType, result, auditChanges); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("commit create query access request tx: %w", err)
+	}
+	return r.GetByID(ctx, requestID)
+}
+
+// CancelWithAudit atomically cancels a pending request and records its audit event in one transaction.
+func (r *QueryAccessRequestRepository) CancelWithAudit(
+	ctx context.Context,
+	id, requesterUserID, targetResourceID uint64,
+	now time.Time,
+	eventType, result string,
+	changes []model.AuditChange,
+) (model.QueryAccessRequest, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("begin cancel query access request tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	ts := now.UTC().Truncate(time.Millisecond)
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'canceled', updated_at = ?
+		 WHERE id = ? AND requester_user_id = ? AND status = 'pending'`,
+		ts, id, requesterUserID,
+	)
+	if err := requireQueryAccessTransition(res, err, "cancel"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, requesterUserID, targetResourceID, eventType, result, changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("commit cancel query access request tx: %w", err)
+	}
+	return r.GetByID(ctx, id)
+}
+
+// ApproveWithAudit atomically approves another operator's pending request and records its audit event in one transaction.
+func (r *QueryAccessRequestRepository) ApproveWithAudit(
+	ctx context.Context,
+	id, reviewerUserID, targetResourceID uint64,
+	durationMinutes int,
+	decisionNote string,
+	approvedAt, expiresAt time.Time,
+	eventType, result string,
+	changes []model.AuditChange,
+) (model.QueryAccessRequest, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("begin approve query access request tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	approvedTS := approvedAt.UTC().Truncate(time.Millisecond)
+	expiresTS := expiresAt.UTC().Truncate(time.Millisecond)
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'approved',
+		     reviewer_user_id = ?,
+		     decision_note = ?,
+		     approved_duration_minutes = ?,
+		     approved_at = ?,
+		     expires_at = ?,
+		     updated_at = ?
+		 WHERE id = ? AND status = 'pending' AND requester_user_id <> ?`,
+		reviewerUserID, decisionNote, durationMinutes, approvedTS, expiresTS, approvedTS,
+		id, reviewerUserID,
+	)
+	if err := requireQueryAccessTransition(res, err, "approve"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, reviewerUserID, targetResourceID, eventType, result, changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("commit approve query access request tx: %w", err)
+	}
+	return r.GetByID(ctx, id)
+}
+
+// RejectWithAudit atomically rejects another operator's pending request and records its audit event in one transaction.
+func (r *QueryAccessRequestRepository) RejectWithAudit(
+	ctx context.Context,
+	id, reviewerUserID, targetResourceID uint64,
+	decisionNote string,
+	now time.Time,
+	eventType, result string,
+	changes []model.AuditChange,
+) (model.QueryAccessRequest, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("begin reject query access request tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	ts := now.UTC().Truncate(time.Millisecond)
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'rejected',
+		     reviewer_user_id = ?,
+		     decision_note = ?,
+		     updated_at = ?
+		 WHERE id = ? AND status = 'pending' AND requester_user_id <> ?`,
+		reviewerUserID, decisionNote, ts,
+		id, reviewerUserID,
+	)
+	if err := requireQueryAccessTransition(res, err, "reject"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, reviewerUserID, targetResourceID, eventType, result, changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("commit reject query access request tx: %w", err)
+	}
+	return r.GetByID(ctx, id)
+}
+
+// RevokeWithAudit atomically revokes a currently active approved grant and records its audit event in one transaction.
+func (r *QueryAccessRequestRepository) RevokeWithAudit(
+	ctx context.Context,
+	id, reviewerUserID, targetResourceID uint64,
+	decisionNote string,
+	revokedAt time.Time,
+	eventType, result string,
+	changes []model.AuditChange,
+) (model.QueryAccessRequest, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("begin revoke query access request tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	ts := revokedAt.UTC().Truncate(time.Millisecond)
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE query_access_requests
+		 SET status = 'revoked',
+		     reviewer_user_id = ?,
+		     decision_note = ?,
+		     revoked_at = ?,
+		     updated_at = ?
+		 WHERE id = ? AND status = 'approved' AND expires_at > ?`,
+		reviewerUserID, decisionNote, ts, ts,
+		id, ts,
+	)
+	if err := requireQueryAccessTransition(res, err, "revoke"); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, reviewerUserID, targetResourceID, eventType, result, changes); err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.QueryAccessRequest{}, fmt.Errorf("commit revoke query access request tx: %w", err)
+	}
+	return r.GetByID(ctx, id)
+}
+
 type queryAccessRequestScanner interface {
 	Scan(dest ...any) error
 }

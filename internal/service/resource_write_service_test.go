@@ -168,6 +168,14 @@ func (f *fakeResourceWriteRepo) UpdateResource(_ context.Context, id uint64, inp
 	return &copy, nil
 }
 
+func (f *fakeResourceWriteRepo) EnvironmentExists(_ context.Context, id uint64) (bool, error) {
+	return id >= 1 && id <= 3, nil
+}
+
+func (f *fakeResourceWriteRepo) OwnerExists(_ context.Context, id uint64) (bool, error) {
+	return id >= 1 && id <= 5, nil
+}
+
 func (f *fakeResourceWriteRepo) ArchiveResource(_ context.Context, id uint64, reason string) (*model.Resource, error) {
 	item, ok := f.resources[id]
 	if !ok {

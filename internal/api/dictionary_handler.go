@@ -10,7 +10,7 @@ import (
 
 func handleListEnvironments(envService *service.EnvironmentService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		items, err := envService.List()
+		items, err := envService.ListContext(r.Context())
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 			return
@@ -24,7 +24,7 @@ func handleListEnvironments(envService *service.EnvironmentService) http.Handler
 
 func handleListOwners(ownerService *service.OwnerService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		items, err := ownerService.List()
+		items, err := ownerService.ListContext(r.Context())
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 			return
@@ -38,7 +38,7 @@ func handleListOwners(ownerService *service.OwnerService) http.HandlerFunc {
 
 func handleListRoles(roleService *service.RoleService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		items, err := roleService.List()
+		items, err := roleService.ListContext(r.Context())
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 			return

@@ -645,6 +645,21 @@ func fakeBulkResourceSnapshot(resource model.Resource) service.ResourceMutationS
 	return service.ResourceMutationSnapshot{ID: resource.ID, Version: resource.UpdatedAt.UTC().Format(time.RFC3339Nano), Fields: map[string]any{"name": resource.Name, "resourceSubtype": resource.ResourceSubtype, "displayName": resource.DisplayName, "environmentId": resource.EnvironmentID, "ownerId": resource.OwnerID, "lifecycleStatus": resource.LifecycleStatus, "healthStatus": resource.HealthStatus, "externalId": resource.ExternalID}, Labels: cloneLabels(resource.Labels)}
 }
 
+func (f *fakeResourceRepo) EnvironmentExists(_ context.Context, id uint64) (bool, error) {
+	return id >= 1 && id <= 3, nil
+}
+
+func (f *fakeResourceRepo) OwnerExists(_ context.Context, id uint64) (bool, error) {
+	return id >= 1 && id <= 5, nil
+}
+
+func (f *fakeResourceRepo) CreateResourceWithAudit(ctx context.Context, input model.ResourceCreateInput, profile map[string]any, _ uint64, _ string) (*model.Resource, error) {
+	if profile != nil {
+		return f.CreateResourceWithProfile(ctx, input, profile)
+	}
+	return f.CreateResource(ctx, input)
+}
+
 func (f *fakeResourceRepo) ArchiveResource(_ context.Context, id uint64, reason string) (*model.Resource, error) {
 	res, ok := f.resources[id]
 	if !ok {
@@ -658,6 +673,18 @@ func (f *fakeResourceRepo) ArchiveResource(_ context.Context, id uint64, reason 
 	return &cloned, nil
 }
 
+func (f *fakeResourceRepo) ArchiveResourceWithAudit(ctx context.Context, id uint64, reason string, actorUserID uint64, _ string) (*model.Resource, error) {
+	archived, err := f.ArchiveResource(ctx, id, reason)
+	if err != nil {
+		return nil, err
+	}
+	res := f.resources[id]
+	res.ArchivedBy = &actorUserID
+	f.resources[id] = res
+	archived.ArchivedBy = &actorUserID
+	return archived, nil
+}
+
 func (f *fakeResourceRepo) UnarchiveResource(_ context.Context, id uint64) (*model.Resource, error) {
 	res, ok := f.resources[id]
 	if !ok {
@@ -669,6 +696,10 @@ func (f *fakeResourceRepo) UnarchiveResource(_ context.Context, id uint64) (*mod
 	f.resources[id] = res
 	cloned := cloneResource(res)
 	return &cloned, nil
+}
+
+func (f *fakeResourceRepo) UnarchiveResourceWithAudit(ctx context.Context, id uint64, _ uint64, _ string) (*model.Resource, error) {
+	return f.UnarchiveResource(ctx, id)
 }
 
 type fakeRelationRepo struct {

@@ -7,6 +7,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 | File | Responsibility |
 |------|---------------|
 | 00043_query_access_requests.sql | Stores time-bounded controlled query access and export exception approval requests with target/user FKs, closed kind/status/duration CHECK constraints, and requester/active-grant/status indexes. |
+| 00044_audit_and_claim_indexes.sql | Adds composite ordering/filtering indexes on `audit_events(created_at, id)`, `audit_events(target_resource_id, created_at, id)`, and `query_execution_claims(target_resource_id, execution_id, claimed_at)`. |
 | 00040_exact_service_investigation_evidence.sql | Keeps validated investigation JSON as UTF-8 text to preserve each reviewed latency sample. Removes temporary review tokens from historical rows. |
 | 00039_service_investigation_runs.sql | Stores immutable owner-scoped service investigations and links a rerun to its prior capture. Downgrade guards saved evidence. |
 | 00038_service_deployments.sql | Stores immutable non-production service deployment receipts keyed by release event ID and indexed by environment, service and completion time. Downgrade guards recorded receipts. |
@@ -54,7 +55,8 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00043.
+- Upstream: MySQL 8.0 schema state through migration 00044.
+- Migration `00044_audit_and_claim_indexes.sql` adds composite indexes on `audit_events` and `query_execution_claims` to accelerate ordered audit queries and unlinked claim history lookups.
 - Migration `00043_query_access_requests.sql` adds `query_access_requests` for controlled query access (`target_access`) and export exception (`export_exception`) approvals with fixed duration options (`60`, `240`, `1440` minutes).
 - Migration `00042_shared_investigations_and_query_citation.sql` adds `visibility` (`personal` default / `shared`) with `chk_service_investigation_visibility` and `ix_investigation_visibility` to `service_investigation_runs`; downgrade fails with SQLSTATE `45000` while any `shared` run exists.
 - Migration `00041_deployment_machine_actor_and_catalog_deps.sql` widens `chk_machine_principal_credentials_scopes` to allow up to 8 combinable scopes, adds `actor_machine_principal_id` (mutually exclusive with `actor_user_id` via `chk_service_deployment_actor`) to `service_deployments`, and creates `git_service_catalog_dependencies` backfilled from `git_service_catalog`; downgrade fails with SQLSTATE `45000` while 8-scope credentials, machine-attributed deployments, or multi-dependency catalog rows exist.
