@@ -12,6 +12,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/testsupport/memoryuser"
 )
 
 type apiTestAccessClock struct{ now time.Time }
@@ -218,7 +219,7 @@ func TestQueryAccessRequestHandlers_AuthRBACAndLifecycle(t *testing.T) {
 	store := newAPITestAccessStore()
 	accessSvc := service.NewQueryAccessRequestService(store, nil, clock)
 	machine := &scopeMatrixMachineService{granted: model.MachineScopeGovernedSelect, personalOwnerID: 7}
-	authSvc := service.NewAuthService(service.NewMemoryUserStore(
+	authSvc := service.NewAuthService(memoryuser.New(
 		model.UserCredential{ID: 1, Email: "admin@example.com", RoleName: "admin", IsActive: true, AuthorizationVersion: 1},
 		model.UserCredential{ID: 7, Email: "editor@example.com", RoleName: "editor", IsActive: true, AuthorizationVersion: 1},
 		model.UserCredential{ID: 42, Email: "admin2@example.com", RoleName: "admin", IsActive: true, AuthorizationVersion: 1},

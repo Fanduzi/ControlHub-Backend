@@ -90,6 +90,12 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	emitter = service.NewBoundedAuthAuditEmitter(emitter, service.ProcessBearerRejectBudget)
 
 	router := chi.NewRouter()
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			next.ServeHTTP(w, r)
+		})
+	})
 	router.Get("/health", handleHealth)
 	router.Post("/auth/login", handleLogin(deps.AuthService, emitter, newLoginRateLimiter(time.Now)))
 	router.Get("/openapi.yaml", handleOpenAPIYAML)

@@ -19,6 +19,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   release-local-gates:
     name: release-local-gates
@@ -48,6 +52,7 @@ jobs:
 
   release-docker-gates:
     name: release-docker-gates
+    if: github.event_name != 'workflow_dispatch' || inputs.run_docker_gates == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

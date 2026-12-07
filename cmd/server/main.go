@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 
@@ -36,6 +38,17 @@ func main() {
 		log.Fatal(err)
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(10)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetConnMaxIdleTime(2 * time.Minute)
+
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := db.PingContext(pingCtx); err != nil {
+		pingCancel()
+		log.Fatalf("database ping: %v", err)
+	}
+	pingCancel()
 
 	deps, _ := serverboot.Build(db, cfg)
 
@@ -52,5 +65,10 @@ func main() {
 	}
 
 	log.Printf("ControlHub starting on %s", cfg.HTTPAddress())
-	os.Exit(runServer(&http.Server{Handler: api.NewRouter(deps)}, ln, sigCh, 0, log.Printf))
+	srv := &http.Server{
+		Handler:           api.NewRouter(deps),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	os.Exit(runServer(srv, ln, sigCh, 0, log.Printf))
 }

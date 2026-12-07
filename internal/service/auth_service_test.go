@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/testsupport/memoryuser"
 )
 
 // SHA-256 hex of the well-known local seed password (same value as migration 0002).
@@ -30,14 +31,14 @@ func activeAdmin(id uint64) model.UserCredential {
 }
 
 func newAuthServiceAt(secret string, now time.Time, users ...model.UserCredential) *AuthService {
-	store := NewMemoryUserStore(users...)
+	store := memoryuser.New(users...)
 	svc := NewAuthService(store, secret)
 	svc.nowProvider = func() time.Time { return now }
 	return svc
 }
 
 func TestAuthServiceLogin(t *testing.T) {
-	svc := NewAuthService(NewMemoryUserStore(activeAdmin(1)), "test-secret")
+	svc := NewAuthService(memoryuser.New(activeAdmin(1)), "test-secret")
 
 	resp, err := svc.Login("admin@example.com", "secret123")
 	if err != nil {
@@ -54,7 +55,7 @@ func TestAuthServiceLogin(t *testing.T) {
 }
 
 func TestAuthServiceLoginInvalidPassword(t *testing.T) {
-	svc := NewAuthService(NewMemoryUserStore(activeAdmin(1)), "test-secret")
+	svc := NewAuthService(memoryuser.New(activeAdmin(1)), "test-secret")
 
 	_, err := svc.Login("admin@example.com", "wrong-password")
 	if !errors.Is(err, ErrInvalidCredentials) {
@@ -68,7 +69,7 @@ func TestAuthServiceLoginInvalidPassword(t *testing.T) {
 func TestAuthServiceLoginRejectsDisabledUser(t *testing.T) {
 	u := activeAdmin(1)
 	u.IsActive = false
-	svc := NewAuthService(NewMemoryUserStore(u), "test-secret")
+	svc := NewAuthService(memoryuser.New(u), "test-secret")
 
 	_, err := svc.Login("admin@example.com", "secret123")
 	if !errors.Is(err, ErrInvalidCredentials) {
@@ -166,7 +167,7 @@ func TestVerifyTokenUsesCurrentRoleNotEmbeddedClaim(t *testing.T) {
 	u := activeAdmin(9)
 	u.RoleName = "editor"
 	u.Email = "editor@example.com"
-	store := NewMemoryUserStore(u)
+	store := memoryuser.New(u)
 	svc := NewAuthService(store, "test-secret")
 	svc.nowProvider = func() time.Time { return now }
 
@@ -193,7 +194,7 @@ func TestVerifyTokenUsesCurrentRoleNotEmbeddedClaim(t *testing.T) {
 // credential is rejected after Authorization Version advances.
 func TestVerifyTokenRejectsAuthorizationVersionMismatch(t *testing.T) {
 	now := time.Date(2026, 6, 21, 8, 0, 0, 0, time.UTC)
-	store := NewMemoryUserStore(activeAdmin(5))
+	store := memoryuser.New(activeAdmin(5))
 	svc := NewAuthService(store, "test-secret")
 	svc.nowProvider = func() time.Time { return now }
 
@@ -214,7 +215,7 @@ func TestVerifyTokenRejectsAuthorizationVersionMismatch(t *testing.T) {
 // TestRoleChangeInvalidatesPriorCredential is the explicit role-demotion cause.
 func TestRoleChangeInvalidatesPriorCredential(t *testing.T) {
 	now := time.Date(2026, 8, 9, 8, 0, 0, 0, time.UTC)
-	store := NewMemoryUserStore(activeAdmin(11))
+	store := memoryuser.New(activeAdmin(11))
 	svc := NewAuthService(store, "test-secret")
 	svc.nowProvider = func() time.Time { return now }
 
@@ -244,7 +245,7 @@ func TestRoleChangeInvalidatesPriorCredential(t *testing.T) {
 // TestDisablementInvalidatesPriorCredential covers user disablement.
 func TestDisablementInvalidatesPriorCredential(t *testing.T) {
 	now := time.Date(2026, 8, 9, 8, 0, 0, 0, time.UTC)
-	store := NewMemoryUserStore(activeAdmin(12))
+	store := memoryuser.New(activeAdmin(12))
 	svc := NewAuthService(store, "test-secret")
 	svc.nowProvider = func() time.Time { return now }
 
@@ -260,7 +261,7 @@ func TestDisablementInvalidatesPriorCredential(t *testing.T) {
 // TestPasswordResetInvalidatesPriorCredential covers password reset.
 func TestPasswordResetInvalidatesPriorCredential(t *testing.T) {
 	now := time.Date(2026, 8, 9, 8, 0, 0, 0, time.UTC)
-	store := NewMemoryUserStore(activeAdmin(13))
+	store := memoryuser.New(activeAdmin(13))
 	svc := NewAuthService(store, "test-secret")
 	svc.nowProvider = func() time.Time { return now }
 
@@ -290,7 +291,7 @@ func TestPasswordResetInvalidatesPriorCredential(t *testing.T) {
 // and never embed Authorization Version, passwords, or raw causes in the error text.
 func TestInvalidTokenErrorsAreGeneric(t *testing.T) {
 	now := time.Date(2026, 8, 9, 8, 0, 0, 0, time.UTC)
-	store := NewMemoryUserStore(activeAdmin(14))
+	store := memoryuser.New(activeAdmin(14))
 	svc := NewAuthService(store, "test-secret")
 	svc.nowProvider = func() time.Time { return now }
 
@@ -336,7 +337,7 @@ func TestInvalidTokenErrorsAreGeneric(t *testing.T) {
 // legacy SHA-256 hash atomically upgrades the stored representation to
 // Argon2id. WHY: transparent migration without user disruption.
 func TestLoginLegacySHA256UpgradesToArgon2id(t *testing.T) {
-	store := NewMemoryUserStore(activeAdmin(20))
+	store := memoryuser.New(activeAdmin(20))
 	svc := NewAuthService(store, "test-secret")
 
 	// Precondition: stored hash is legacy SHA-256.
@@ -366,7 +367,7 @@ func TestLoginLegacySHA256UpgradesToArgon2id(t *testing.T) {
 // TestLoginFailedDoesNotUpgradeHash proves a failed login never touches the
 // stored hash. WHY: the hash must remain stable on failure.
 func TestLoginFailedDoesNotUpgradeHash(t *testing.T) {
-	store := NewMemoryUserStore(activeAdmin(21))
+	store := memoryuser.New(activeAdmin(21))
 	svc := NewAuthService(store, "test-secret")
 
 	originalHash := testPasswordHash
@@ -386,7 +387,7 @@ func TestLoginFailedDoesNotUpgradeHash(t *testing.T) {
 // TestResetUserPasswordWritesArgon2id proves password reset always writes
 // Argon2id, even when the original hash was legacy SHA-256.
 func TestResetUserPasswordWritesArgon2id(t *testing.T) {
-	store := NewMemoryUserStore(activeAdmin(22))
+	store := memoryuser.New(activeAdmin(22))
 	svc := NewAuthService(store, "test-secret")
 
 	if err := svc.ResetUserPassword(22, "new-password-reset"); err != nil {
@@ -415,7 +416,7 @@ func TestLoginArgon2idPasswordWorks(t *testing.T) {
 	argonHash := HashPasswordArgon2id("argon-password")
 	u := activeAdmin(23)
 	u.PasswordHash = argonHash
-	store := NewMemoryUserStore(u)
+	store := memoryuser.New(u)
 	svc := NewAuthService(store, "test-secret")
 
 	resp, err := svc.Login("admin@example.com", "argon-password")
@@ -440,7 +441,7 @@ func TestLegacyHashCountReturnsNonIdentityCount(t *testing.T) {
 	u30 := activeAdmin(30) // legacy SHA-256 (testPasswordHash)
 	u31 := activeAdmin(31)
 	u31.PasswordHash = HashPasswordArgon2id("pw")
-	store := NewMemoryUserStore(u30, u31)
+	store := memoryuser.New(u30, u31)
 	svc := NewAuthService(store, "test-secret")
 
 	count, err := svc.LegacyHashCount()
@@ -459,7 +460,7 @@ func TestLegacyHashCountReturnsNonIdentityCount(t *testing.T) {
 // must fail too.
 func TestLoginUpgradeFailureRejectsLogin(t *testing.T) {
 	// Use a failing repo that returns an error on UpgradePasswordHash.
-	base := NewMemoryUserStore(activeAdmin(32))
+	base := memoryuser.New(activeAdmin(32))
 	failRepo := &failingUpgradeRepo{UserCredentialRepository: base}
 	svc := NewAuthService(failRepo, "test-secret")
 
@@ -498,7 +499,7 @@ func (r *failingUpgradeRepo) UpgradePasswordHash(uint64, string, string) error {
 // 2. Admin resets User A's password (hash changes to Argon2id)
 // 3. User A's stale CAS upgrade fails (old hash no longer matches)
 func TestLoginCASRejectsStaleUpgrade(t *testing.T) {
-	store := NewMemoryUserStore(activeAdmin(40))
+	store := memoryuser.New(activeAdmin(40))
 	svc := NewAuthService(store, "test-secret")
 
 	// Precondition: legacy hash.

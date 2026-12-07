@@ -3,7 +3,11 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"sort"
@@ -12,6 +16,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/testsupport/memoryuser"
 )
 
 type TestServer struct {
@@ -1356,7 +1361,7 @@ func NewTestServer() *TestServer {
 		RelationService: service.NewRelationService(relationRepo),
 		TopologyService: service.NewTopologyService(topologyRepo),
 		AuditService:    service.NewAuditService(fakeAuditRepo{}),
-		AuthService: service.NewAuthService(service.NewMemoryUserStore(
+		AuthService: service.NewAuthService(memoryuser.New(
 			model.UserCredential{
 				ID: 1, Email: "admin@example.com", RoleName: "admin",
 				PasswordHash: "fcf730b6d95236ecd3c9fc2d92d7b6b2bb061514961aec041d6c7a7192f592e4",
@@ -1385,11 +1390,19 @@ func NewTestServer() *TestServer {
 		},
 	}
 
-	login, err := deps.AuthService.Login("admin@example.com", "secret123")
-	if err != nil {
-		panic(fmt.Sprintf("test server admin login: %v", err))
-	}
-	return &TestServer{Router: authenticatedTestRouter(NewRouter(deps), login.Token), deps: deps, resourceRepo: resourceRepo}
+	// Mint the test admin bearer credential directly instead of running
+	// 64 MiB Argon2id password migration inside every NewTestServer() setup;
+	// auth_handler_test.go and auth_service_test.go still exercise Login().
+	token := signTestBearerToken("test-secret", 1, 1, time.Now())
+	return &TestServer{Router: authenticatedTestRouter(NewRouter(deps), token), deps: deps, resourceRepo: resourceRepo}
+}
+
+func signTestBearerToken(secret string, userID, authzVersion uint64, issuedAt time.Time) string {
+	payload := fmt.Sprintf("%d:%d:%d", userID, authzVersion, issuedAt.Unix())
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(payload))
+	signature := hex.EncodeToString(mac.Sum(nil))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload + ":" + signature))
 }
 
 func authenticatedTestRouter(next http.Handler, token string) http.Handler {

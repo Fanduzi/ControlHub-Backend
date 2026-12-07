@@ -15,19 +15,24 @@ const scalarHTML = `<!DOCTYPE html>
 </head>
 <body>
   <script id="api-reference" data-url="/openapi.yaml"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.126"></script>
 </body>
 </html>
 `
 
 func handleOpenAPIYAML(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
-	w.Write(openapi.YAML)
+	_, _ = w.Write(openapi.YAML)
 }
 
 func handleDocs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(scalarHTML))
+	_, _ = w.Write([]byte(scalarHTML))
 }

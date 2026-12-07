@@ -292,6 +292,29 @@ func (s *QueryDisclosureService) Apply(
 // marked raw_copy_allowed without a policy lookup.
 func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, targetResourceID uint64, projection ProjectionPlan) (DisclosurePlan, error) {
 	plan := DisclosurePlan{Columns: make([]ColumnDisclosure, 0, len(projection.Columns))}
+	resolvedModes := make(map[string]model.ResultDisclosureMode, len(projection.Columns))
+	lookupMode := func(col ColumnProvenance) (model.ResultDisclosureMode, error) {
+		key := col.SourceDatabase + "\x00" + col.SourceSchema + "\x00" + col.SourceObject + "\x00" + col.SourceColumn
+		if mode, ok := resolvedModes[key]; ok {
+			return mode, nil
+		}
+		policy, err := s.policies.GetByScope(ctx, targetResourceID, col.SourceDatabase, col.SourceSchema, col.SourceObject, col.SourceColumn)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", fmt.Errorf("%w: no policy for %s.%s.%s", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn)
+			}
+			// Policy-read infrastructure failure: not a policy refusal, so the
+			// execution service records it as a terminal failed attempt instead of
+			// a rejected one (Issue #35 AC 4).
+			return "", fmt.Errorf("%w: %w", ErrQueryDisclosureBackendFailure, err)
+		}
+		if err := policy.Mode.Validate(); err != nil {
+			return "", fmt.Errorf("%w: invalid stored mode for %s.%s.%s: %v", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn, err)
+		}
+		resolvedModes[key] = policy.Mode
+		return policy.Mode, nil
+	}
+
 	for _, col := range projection.Columns {
 		if col.SourceDatabase == "" && col.SourceObject == "" && col.SourceColumn == "" {
 			// Literal-only column: no table data to govern.
@@ -302,24 +325,24 @@ func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, target
 			})
 			continue
 		}
-		policy, err := s.policies.GetByScope(ctx, targetResourceID, col.SourceDatabase, col.SourceSchema, col.SourceObject, col.SourceColumn)
+		mode, err := lookupMode(col)
 		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return DisclosurePlan{}, fmt.Errorf("%w: no policy for %s.%s.%s", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn)
-			}
-			// Policy-read infrastructure failure: not a policy refusal, so the
-			// execution service records it as a terminal failed attempt instead of
-			// a rejected one (Issue #35 AC 4).
-			return DisclosurePlan{}, fmt.Errorf("%w: %w", ErrQueryDisclosureBackendFailure, err)
-		}
-		if err := policy.Mode.Validate(); err != nil {
-			return DisclosurePlan{}, fmt.Errorf("%w: invalid stored mode for %s.%s.%s: %v", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn, err)
+			return DisclosurePlan{}, err
 		}
 		plan.Columns = append(plan.Columns, ColumnDisclosure{
 			Provenance:  col,
-			Mode:        policy.Mode,
-			CopyAllowed: policy.Mode == model.ResultDisclosureRawCopyAllowed,
+			Mode:        mode,
+			CopyAllowed: mode == model.ResultDisclosureRawCopyAllowed,
 		})
+	}
+	for _, col := range projection.ClauseColumns {
+		mode, err := lookupMode(col)
+		if err != nil {
+			return DisclosurePlan{}, err
+		}
+		if mode != model.ResultDisclosureRawCopyAllowed {
+			return DisclosurePlan{}, fmt.Errorf("%w: clause column %s.%s.%s is not raw_copy_allowed", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn)
+		}
 	}
 	return plan, nil
 }

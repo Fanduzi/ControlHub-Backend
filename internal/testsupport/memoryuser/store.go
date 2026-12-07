@@ -1,5 +1,5 @@
-// Package service provides an in-memory UserCredentialRepository for tests.
-package service
+// Package memoryuser provides a concurrency-safe in-memory UserCredentialRepository for tests.
+package memoryuser
 
 import (
 	"fmt"
@@ -9,20 +9,22 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
-// MemoryUserStore is a concurrency-safe in-memory UserCredentialRepository.
-// Production uses the MySQL implementation; this store backs unit tests and
-// handler fakes so VerifyToken exercises current-state checks without a DB.
-type MemoryUserStore struct {
+const (
+	legacySHA256HexLen = 64
+	hexDigits          = "0123456789abcdefABCDEF"
+)
+
+// Store is a concurrency-safe in-memory UserCredentialRepository for tests.
+type Store struct {
 	mu    sync.Mutex
 	byID  map[uint64]*model.UserCredential
 	roles map[string]struct{} // known role names for ChangeRole validation
 }
 
-// NewMemoryUserStore returns a store seeded with copies of the given users.
-// Zero AuthorizationVersion becomes 1. Callers must set IsActive explicitly
-// (Go zero value is inactive).
-func NewMemoryUserStore(users ...model.UserCredential) *MemoryUserStore {
-	s := &MemoryUserStore{
+// New returns a store seeded with copies of the given users.
+// Zero AuthorizationVersion becomes 1. Callers must set IsActive explicitly.
+func New(users ...model.UserCredential) *Store {
+	s := &Store{
 		byID:  make(map[uint64]*model.UserCredential, len(users)),
 		roles: map[string]struct{}{"admin": {}, "editor": {}, "viewer": {}},
 	}
@@ -33,15 +35,14 @@ func NewMemoryUserStore(users ...model.UserCredential) *MemoryUserStore {
 }
 
 // SeedActor inserts or replaces an active actor at Authorization Version 1.
-// Intended for test setup (mintToken helpers), not production invalidation paths.
-func (s *MemoryUserStore) SeedActor(id uint64, role string) {
+func (s *Store) SeedActor(id uint64, role string) {
 	s.SeedActorVersion(id, role, 1)
 }
 
-// SeedActorVersion sets role/active/version for mintToken helpers and returns
+// SeedActorVersion sets role/active/version for test token helpers and returns
 // the version embedded in the credential. Existing email and password hash are
 // preserved so login tests keep working against the same store.
-func (s *MemoryUserStore) SeedActorVersion(id uint64, role string, version uint64) uint64 {
+func (s *Store) SeedActorVersion(id uint64, role string, version uint64) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if version == 0 {
@@ -62,13 +63,13 @@ func (s *MemoryUserStore) SeedActorVersion(id uint64, role string, version uint6
 }
 
 // Put replaces the full credential record (test helper).
-func (s *MemoryUserStore) Put(u model.UserCredential) {
+func (s *Store) Put(u model.UserCredential) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.putLocked(cloneUser(u))
 }
 
-func (s *MemoryUserStore) putLocked(u *model.UserCredential) {
+func (s *Store) putLocked(u *model.UserCredential) {
 	if u.AuthorizationVersion == 0 {
 		u.AuthorizationVersion = 1
 	}
@@ -78,7 +79,7 @@ func (s *MemoryUserStore) putLocked(u *model.UserCredential) {
 	}
 }
 
-func (s *MemoryUserStore) FindByEmail(email string) (*model.UserCredential, error) {
+func (s *Store) FindByEmail(email string) (*model.UserCredential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	want := strings.ToLower(strings.TrimSpace(email))
@@ -90,7 +91,7 @@ func (s *MemoryUserStore) FindByEmail(email string) (*model.UserCredential, erro
 	return nil, nil
 }
 
-func (s *MemoryUserStore) FindByID(id uint64) (*model.UserCredential, error) {
+func (s *Store) FindByID(id uint64) (*model.UserCredential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, ok := s.byID[id]
@@ -100,7 +101,7 @@ func (s *MemoryUserStore) FindByID(id uint64) (*model.UserCredential, error) {
 	return cloneUser(*u), nil
 }
 
-func (s *MemoryUserStore) ChangeRole(userID uint64, roleName string) error {
+func (s *Store) ChangeRole(userID uint64, roleName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, ok := s.byID[userID]
@@ -115,7 +116,7 @@ func (s *MemoryUserStore) ChangeRole(userID uint64, roleName string) error {
 	return nil
 }
 
-func (s *MemoryUserStore) SetActive(userID uint64, active bool) error {
+func (s *Store) SetActive(userID uint64, active bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, ok := s.byID[userID]
@@ -127,7 +128,7 @@ func (s *MemoryUserStore) SetActive(userID uint64, active bool) error {
 	return nil
 }
 
-func (s *MemoryUserStore) UpdatePasswordHash(userID uint64, passwordHash string) error {
+func (s *Store) UpdatePasswordHash(userID uint64, passwordHash string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, ok := s.byID[userID]
@@ -140,9 +141,8 @@ func (s *MemoryUserStore) UpdatePasswordHash(userID uint64, passwordHash string)
 }
 
 // UpgradePasswordHash atomically replaces the password hash without bumping
-// authorization_version, but only if the current hash matches
-// expectedOldHash (compare-and-swap).
-func (s *MemoryUserStore) UpgradePasswordHash(userID uint64, expectedOldHash, newPasswordHash string) error {
+// authorization_version, but only if the current hash matches expectedOldHash.
+func (s *Store) UpgradePasswordHash(userID uint64, expectedOldHash, newPasswordHash string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, ok := s.byID[userID]
@@ -157,17 +157,29 @@ func (s *MemoryUserStore) UpgradePasswordHash(userID uint64, expectedOldHash, ne
 }
 
 // CountLegacyHashUsers returns the number of users whose password hash is
-// not Argon2id (i.e. legacy SHA-256).
-func (s *MemoryUserStore) CountLegacyHashUsers() (int64, error) {
+// a legacy 64-char SHA-256 hex digest.
+func (s *Store) CountLegacyHashUsers() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var count int64
 	for _, u := range s.byID {
-		if IsLegacyHash(u.PasswordHash) {
+		if isLegacySHA256Hash(u.PasswordHash) {
 			count++
 		}
 	}
 	return count, nil
+}
+
+func isLegacySHA256Hash(storedHash string) bool {
+	if len(storedHash) != legacySHA256HexLen {
+		return false
+	}
+	for i := 0; i < legacySHA256HexLen; i++ {
+		if !strings.ContainsRune(hexDigits, rune(storedHash[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneUser(u model.UserCredential) *model.UserCredential {

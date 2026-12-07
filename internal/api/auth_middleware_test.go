@@ -18,6 +18,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/testsupport/memoryuser"
 )
 
 // mintToken issues a versioned Backend Bearer Credential for tests.
@@ -41,7 +42,7 @@ func mintVersionedToken(t *testing.T, secret string, userID uint64, authzVersion
 
 // testAuthUsers backs all package api handler/middleware tests so VerifyToken
 // performs real current-state checks without MySQL.
-var testAuthUsers = service.NewMemoryUserStore(
+var testAuthUsers = memoryuser.New(
 	model.UserCredential{ID: 1, Email: "admin@example.com", RoleName: "admin", IsActive: true, AuthorizationVersion: 1, PasswordHash: "fcf730b6d95236ecd3c9fc2d92d7b6b2bb061514961aec041d6c7a7192f592e4"},
 	model.UserCredential{ID: 7, RoleName: "editor", IsActive: true, AuthorizationVersion: 1},
 	model.UserCredential{ID: 42, RoleName: "admin", IsActive: true, AuthorizationVersion: 1},
@@ -388,7 +389,7 @@ func TestFreshQueryActorStoresCurrentRole(t *testing.T) {
 // TestFreshQueryActorRejectsStaleAuthorizationVersion covers version mismatch
 // at the router seam with the same generic 401 as missing/malformed tokens.
 func TestFreshQueryActorRejectsStaleAuthorizationVersion(t *testing.T) {
-	store := service.NewMemoryUserStore(model.UserCredential{
+	store := memoryuser.New(model.UserCredential{
 		ID: 100, RoleName: "admin", IsActive: true, AuthorizationVersion: 1,
 	})
 	svc := service.NewAuthService(store, "test-secret")
@@ -416,7 +417,7 @@ func TestFreshQueryActorRejectsStaleAuthorizationVersion(t *testing.T) {
 
 // TestFreshQueryActorRejectsDisabledUser covers disablement → generic 401.
 func TestFreshQueryActorRejectsDisabledUser(t *testing.T) {
-	store := service.NewMemoryUserStore(model.UserCredential{
+	store := memoryuser.New(model.UserCredential{
 		ID: 101, RoleName: "admin", IsActive: true, AuthorizationVersion: 1,
 	})
 	svc := service.NewAuthService(store, "test-secret")
@@ -445,7 +446,7 @@ func TestFreshQueryActorRejectsDisabledUser(t *testing.T) {
 // TestGeneric401EquivalenceAcrossAuthFailures proves missing/malformed/expired/
 // version-mismatched credentials share one controlled 401 body shape.
 func TestGeneric401EquivalenceAcrossAuthFailures(t *testing.T) {
-	store := service.NewMemoryUserStore(model.UserCredential{
+	store := memoryuser.New(model.UserCredential{
 		ID: 102, RoleName: "admin", IsActive: true, AuthorizationVersion: 1,
 	})
 	svc := service.NewAuthService(store, "test-secret")
