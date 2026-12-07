@@ -453,37 +453,6 @@ func seedKeyedMatrixTables(t *testing.T, db *sql.DB) {
 	mustExec(t, db, bulk.String())
 }
 
-// kmKillStragglers KILLs any server-side query still chewing on km_bulk rows
-// after a timeout case. A CPU-bound join does not notice a dead client socket
-// until it tries to write, so the timed-out attempt may keep churning in the
-// background; explicit cleanup frees its locks and container CPU before the
-// next fixture reseeds.
-func kmKillStragglers(t *testing.T, db *sql.DB) {
-	t.Helper()
-	rows, err := db.Query(`SELECT ID FROM information_schema.PROCESSLIST
-		WHERE COMMAND = 'Query' AND INFO LIKE '%km_bulk%' AND ID <> CONNECTION_ID()`)
-	if err != nil {
-		t.Fatalf("straggler processlist read: %v", err)
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			t.Fatalf("straggler processlist scan: %v", err)
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("straggler processlist: %v", err)
-	}
-	for _, id := range ids {
-		if _, err := db.Exec(fmt.Sprintf("KILL QUERY %d", id)); err != nil {
-			t.Fatalf("kill straggler %d: %v", id, err)
-		}
-	}
-}
-
 // seedKeyedMatrixPolicies installs the exact disclosure policies the fixture
 // statements need: every projected column is governed. km_cells.free and the
 // km_bulk columns deliberately have none — they power the blocked cases.
@@ -754,16 +723,32 @@ type kmDigestGolden struct {
 // controls alongside prove the claim column only moves for keyed requests.
 // ---------------------------------------------------------------------------
 
-// kmSlowSubquery is the deterministic over-budget statement used for timeout
-// cases: a WHERE scalar subquery summing a row expression over a 4-way self
-// product of km_bulk (~2.6e10 row evaluations). Unlike COUNT(*) — which MySQL
-// resolves from per-table counts — an expression aggregate forces the full
-// join iteration with no temp table, so the subquery performs real work and
-// dies at the frozen 5-second attempt deadline. No SLEEP/BENCHMARK, so it
-// passes the guard; disclosure sees only the governed km_cells.id projection.
-const kmSlowSubquery = `select id from query_e2e_aux.km_cells where id <= (
-	select sum(a.id + b.id + c.id + d.id)
-	from query_e2e_aux.km_bulk a, query_e2e_aux.km_bulk b, query_e2e_aux.km_bulk c, query_e2e_aux.km_bulk d)`
+// kmWithCellsWriteLock holds an exclusive MySQL table WRITE lock on
+// query_e2e_aux.km_cells for the duration of fn so a governed single-table
+// SELECT deterministically blocks until the frozen 5-second attempt deadline
+// expires without needing an ungoverned clause subquery.
+func kmWithCellsWriteLock(t *testing.T, db *sql.DB, fn func()) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("lock conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "LOCK TABLES query_e2e_aux.km_cells WRITE"); err != nil {
+		t.Fatalf("lock km_cells: %v", err)
+	}
+	defer func() {
+		if _, err := conn.ExecContext(ctx, "UNLOCK TABLES"); err != nil {
+			t.Fatalf("unlock km_cells: %v", err)
+		}
+	}()
+	fn()
+}
+
+// kmTimeoutStatement is a governed single-table SELECT used under
+// kmWithCellsWriteLock to trigger a deterministic 5-second attempt timeout.
+const kmTimeoutStatement = `select id from query_e2e_aux.km_cells where id = 9`
 
 func TestMySQLKeyedMatrixA_KeylessOrdinary(t *testing.T) {
 	fx := setupKeyedMatrixFixture(t, keyedMatrixOpts{auxTwo: true})
@@ -820,14 +805,14 @@ func TestMySQLKeyedMatrixA_KeylessOrdinary(t *testing.T) {
 	}
 	fx.kmExpectCounts(t, mysqlKeyedScopeCounts{Executions: 6, Audits: 6})
 
-	// Timeout: the bulk-product subquery outlives the frozen 5s budget and is
-	// recorded as one terminal timeout pair. The server-side straggler is
-	// killed explicitly — a CPU-bound join never notices the dead socket.
-	rec = post(fmt.Sprintf(`{"statement":%q}`, kmSlowSubquery))
+	// Timeout: a table WRITE lock holds the governed SELECT past the frozen 5s
+	// budget so it is recorded as one terminal timeout pair.
+	kmWithCellsWriteLock(t, fx.db, func() {
+		rec = post(fmt.Sprintf(`{"statement":%q}`, kmTimeoutStatement))
+	})
 	if rec.Code != http.StatusRequestTimeout || kmErrorCode(t, rec) != "query_timeout" {
 		t.Fatalf("keyless timeout = %d %q", rec.Code, kmErrorCode(t, rec))
 	}
-	kmKillStragglers(t, fx.db)
 	var lastStatus, lastCode string
 	if err := fx.db.QueryRow(`SELECT status, error_code FROM query_executions WHERE target_resource_id = ? ORDER BY id DESC LIMIT 1`, fx.targetID).Scan(&lastStatus, &lastCode); err != nil {
 		t.Fatalf("last row read: %v", err)
@@ -885,7 +870,7 @@ func TestMySQLKeyedMatrixA_KeylessSaved(t *testing.T) {
 	blockedID := fx.kmCreateSaved(t,
 		`{"name":"km-blocked-a","statement":"select free from query_e2e_aux.km_cells where id = 1","scope":"personal"}`)
 	slowID := fx.kmCreateSaved(t,
-		`{"name":"km-slow-a","statement":`+strconv.Quote(kmSlowSubquery)+`,"scope":"personal"}`)
+		`{"name":"km-slow-a","statement":`+strconv.Quote(kmTimeoutStatement)+`,"scope":"personal"}`)
 	post := func(id uint64, body string) *httptest.ResponseRecorder {
 		return fx.kmPost(t, fx.kmSavedExecPath(id), body)
 	}
@@ -911,11 +896,12 @@ func TestMySQLKeyedMatrixA_KeylessSaved(t *testing.T) {
 	fx.kmExpectCounts(t, mysqlKeyedScopeCounts{Executions: 4, Audits: 4})
 
 	// Timeout: the same real server-side deadline, through the saved entry.
-	rec = post(slowID, `{}`)
+	kmWithCellsWriteLock(t, fx.db, func() {
+		rec = post(slowID, `{}`)
+	})
 	if rec.Code != http.StatusRequestTimeout || kmErrorCode(t, rec) != "query_timeout" {
 		t.Fatalf("keyless saved timeout = %d %q", rec.Code, kmErrorCode(t, rec))
 	}
-	kmKillStragglers(t, fx.db)
 	fx.kmExpectCounts(t, mysqlKeyedScopeCounts{Executions: 5, Audits: 5})
 	if got := kmLastStatus(t, fx); got != string(model.QueryExecutionTimeout) {
 		t.Fatalf("saved timeout evidence = %s", got)
@@ -1400,9 +1386,9 @@ func TestMySQLKeyedMatrixD_PostClaimOutcomes(t *testing.T) {
 		t.Fatalf("disclosure evidence = %s/%s linked=%v", status, code, linked)
 	}
 
-	// Post-claim driver failure: a subquery cardinality error passes guard and
-	// disclosure, fails at MySQL → keyed failed row, query_backend_error.
-	rec = post(`{"statement":"select id from query_e2e_aux.km_cells where id = (select 'x' union select 'y')","clientExecutionId":"km-d-driver"}`)
+	// Post-claim driver failure: an invalid JSON literal in JSON_EXTRACT passes
+	// guard and disclosure, fails at MySQL → keyed failed row, query_backend_error.
+	rec = post(`{"statement":"select id from query_e2e_aux.km_cells where id = 9 and json_extract('{', '$') = 1","clientExecutionId":"km-d-driver"}`)
 	if rec.Code != http.StatusBadGateway || kmErrorCode(t, rec) != "query_backend_error" {
 		t.Fatalf("keyed driver failure = %d %q", rec.Code, kmErrorCode(t, rec))
 	}
@@ -1411,13 +1397,14 @@ func TestMySQLKeyedMatrixD_PostClaimOutcomes(t *testing.T) {
 		t.Fatalf("driver evidence = %s/%s linked=%v", status, code, linked)
 	}
 
-	// Post-claim timeout: the bulk subquery dies at the frozen deadline →
-	// keyed timeout row. The server-side straggler is killed explicitly.
-	rec = post(fmt.Sprintf(`{"statement":%q,"clientExecutionId":"km-d-timeout"}`, kmSlowSubquery))
+	// Post-claim timeout: the WRITE lock holds the governed SELECT past the
+	// frozen deadline → keyed timeout row.
+	kmWithCellsWriteLock(t, fx.db, func() {
+		rec = post(fmt.Sprintf(`{"statement":%q,"clientExecutionId":"km-d-timeout"}`, kmTimeoutStatement))
+	})
 	if rec.Code != http.StatusRequestTimeout || kmErrorCode(t, rec) != "query_timeout" {
 		t.Fatalf("keyed timeout = %d %q", rec.Code, kmErrorCode(t, rec))
 	}
-	kmKillStragglers(t, fx.db)
 	status, code, linked = keyedRow("km-d-timeout")
 	if status != string(model.QueryExecutionTimeout) || code != "query_timeout" || !linked {
 		t.Fatalf("timeout evidence = %s/%s linked=%v", status, code, linked)
