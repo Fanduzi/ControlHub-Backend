@@ -206,6 +206,12 @@ func TestPreviewBulkResourceMutationUsesNormalUpdateValidation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
+			if envID, ok := tc.fieldPatch["environmentId"].(uint64); ok {
+				mock.ExpectQuery(regexp.QuoteMeta(`select 1 from environments where id = ?`)).WithArgs(envID).WillReturnError(sql.ErrNoRows)
+			}
+			if ownerID, ok := tc.fieldPatch["ownerId"].(uint64); ok {
+				mock.ExpectQuery(regexp.QuoteMeta(`select 1 from owners where id = ?`)).WithArgs(ownerID).WillReturnError(sql.ErrNoRows)
+			}
 			expectBulkResourceRead(mock, updatedAt, tc.archivedAt)
 
 			preview, err := NewResourceRepository(db).PreviewBulkResourceMutation(context.Background(), service.BulkResourceMutationRequest{

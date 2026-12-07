@@ -2,6 +2,7 @@
 package service
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -72,7 +73,22 @@ func (s *AuthService) WithClock(clock func() time.Time) *AuthService {
 }
 
 func (s *AuthService) Login(email string, password string) (*model.LoginResponse, error) {
-	user, err := s.repo.FindByEmail(strings.TrimSpace(strings.ToLower(email)))
+	return s.LoginContext(context.Background(), email, password)
+}
+
+func (s *AuthService) LoginContext(ctx context.Context, email string, password string) (*model.LoginResponse, error) {
+	normalizedEmail := strings.TrimSpace(strings.ToLower(email))
+	var (
+		user *model.UserCredential
+		err  error
+	)
+	if ctxRepo, ok := s.repo.(interface {
+		FindByEmailContext(context.Context, string) (*model.UserCredential, error)
+	}); ok {
+		user, err = ctxRepo.FindByEmailContext(ctx, normalizedEmail)
+	} else {
+		user, err = s.repo.FindByEmail(normalizedEmail)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +112,15 @@ func (s *AuthService) Login(email string, password string) (*model.LoginResponse
 	if IsLegacyHash(user.PasswordHash) {
 		newHash := HashPasswordArgon2id(password)
 		oldHash := user.PasswordHash
-		if err := s.repo.UpgradePasswordHash(user.ID, oldHash, newHash); err != nil {
+		var upgradeErr error
+		if ctxRepo, ok := s.repo.(interface {
+			UpgradePasswordHashContext(context.Context, uint64, string, string) error
+		}); ok {
+			upgradeErr = ctxRepo.UpgradePasswordHashContext(ctx, user.ID, oldHash, newHash)
+		} else {
+			upgradeErr = s.repo.UpgradePasswordHash(user.ID, oldHash, newHash)
+		}
+		if upgradeErr != nil {
 			// CAS failure means the hash changed between our read and write
 			// (password reset, concurrent login, etc.). The login itself was
 			// valid but the migration atomicity contract requires all-or-nothing.
@@ -147,6 +171,10 @@ var ErrInvalidToken = errors.New("invalid token")
 // fixed eight-hour query freshness bound remains enforced solely by the query
 // execution middleware.
 func (s *AuthService) VerifyToken(token string) (*AuthenticatedUser, error) {
+	return s.VerifyTokenContext(context.Background(), token)
+}
+
+func (s *AuthService) VerifyTokenContext(ctx context.Context, token string) (*AuthenticatedUser, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return nil, ErrInvalidToken
@@ -189,7 +217,14 @@ func (s *AuthService) VerifyToken(token string) (*AuthenticatedUser, error) {
 	if s.repo == nil {
 		return nil, ErrInvalidToken
 	}
-	current, err := s.repo.FindByID(id)
+	var current *model.UserCredential
+	if ctxRepo, ok := s.repo.(interface {
+		FindByIDContext(context.Context, uint64) (*model.UserCredential, error)
+	}); ok {
+		current, err = ctxRepo.FindByIDContext(ctx, id)
+	} else {
+		current, err = s.repo.FindByID(id)
+	}
 	if err != nil {
 		return nil, err
 	}

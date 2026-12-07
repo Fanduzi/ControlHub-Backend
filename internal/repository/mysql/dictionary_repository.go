@@ -17,12 +17,16 @@ func NewDictionaryRepository(db *sql.DB) *DictionaryRepository {
 }
 
 func (r *DictionaryRepository) ListEnvironments() ([]model.Environment, error) {
+	return r.ListEnvironmentsContext(context.Background())
+}
+
+func (r *DictionaryRepository) ListEnvironmentsContext(ctx context.Context) ([]model.Environment, error) {
 	query := `
 	select id, name, slug, description, created_at
 	from environments
 	order by name`
 
-	rows, err := r.db.QueryContext(context.Background(), query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -41,12 +45,16 @@ func (r *DictionaryRepository) ListEnvironments() ([]model.Environment, error) {
 }
 
 func (r *DictionaryRepository) ListOwners() ([]model.Owner, error) {
+	return r.ListOwnersContext(context.Background())
+}
+
+func (r *DictionaryRepository) ListOwnersContext(ctx context.Context) ([]model.Owner, error) {
 	query := `
 	select id, name, email, created_at
 	from owners
 	order by name`
 
-	rows, err := r.db.QueryContext(context.Background(), query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -65,12 +73,16 @@ func (r *DictionaryRepository) ListOwners() ([]model.Owner, error) {
 }
 
 func (r *DictionaryRepository) ListRoles() ([]model.Role, error) {
+	return r.ListRolesContext(context.Background())
+}
+
+func (r *DictionaryRepository) ListRolesContext(ctx context.Context) ([]model.Role, error) {
 	query := `
 	select id, name, description, created_at
 	from roles
 	order by name`
 
-	rows, err := r.db.QueryContext(context.Background(), query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

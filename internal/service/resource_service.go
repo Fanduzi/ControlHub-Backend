@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -44,6 +43,8 @@ type ResourceRepository interface {
 	UpdateResource(ctx context.Context, id uint64, input model.ResourceUpdateInput) (*model.Resource, error)
 	ArchiveResource(ctx context.Context, id uint64, reason string) (*model.Resource, error)
 	UnarchiveResource(ctx context.Context, id uint64) (*model.Resource, error)
+	EnvironmentExists(ctx context.Context, id uint64) (bool, error)
+	OwnerExists(ctx context.Context, id uint64) (bool, error)
 }
 
 type ResourceService struct {
@@ -56,7 +57,10 @@ type completenessRelationReader interface {
 }
 
 type inventoryAuditResourceRepository interface {
+	CreateResourceWithAudit(ctx context.Context, input model.ResourceCreateInput, profile map[string]any, actorUserID uint64, eventType string) (*model.Resource, error)
 	UpdateResourceWithAudit(ctx context.Context, id uint64, input model.ResourceUpdateInput, actorUserID uint64, eventType string) (*model.Resource, error)
+	ArchiveResourceWithAudit(ctx context.Context, id uint64, reason string, actorUserID uint64, eventType string) (*model.Resource, error)
+	UnarchiveResourceWithAudit(ctx context.Context, id uint64, actorUserID uint64, eventType string) (*model.Resource, error)
 }
 
 type healthObservationRepository interface {
@@ -135,7 +139,14 @@ func (s *ResourceService) attachCompleteness(ctx context.Context, items []model.
 		return err
 	}
 	relationsByResourceID := make(map[uint64][]model.ResourceRelationView, len(items))
-	relations, err := s.relationReader.ListRelationsByResourceIDs(ids)
+	var relations []model.ResourceRelation
+	if ctxReader, ok := s.relationReader.(interface {
+		ListRelationsByResourceIDsContext(context.Context, []uint64) ([]model.ResourceRelation, error)
+	}); ok {
+		relations, err = ctxReader.ListRelationsByResourceIDsContext(ctx, ids)
+	} else {
+		relations, err = s.relationReader.ListRelationsByResourceIDs(ids)
+	}
 	if err != nil {
 		return err
 	}
@@ -193,34 +204,50 @@ func (s *ResourceService) ClearManualOverride(ctx context.Context, actorUserID, 
 	return repo.ClearManualOverrideWithAudit(ctx, id, field, expectedVersion, actorUserID)
 }
 
-func (s *ResourceService) Create(ctx context.Context, input model.ResourceCreateInput) (*model.Resource, error) {
+func (s *ResourceService) prepareCreate(ctx context.Context, input model.ResourceCreateInput) (model.ResourceCreateInput, error) {
 	input = normalizeResourceCreateInput(input)
 	if err := validateResourceCreateInput(input); err != nil {
-		return nil, err
+		return model.ResourceCreateInput{}, err
 	}
-	if err := validateReferenceIDs(input.EnvironmentID, input.OwnerID); err != nil {
-		return nil, err
+	if err := s.validateReferenceIDs(ctx, input.EnvironmentID, input.OwnerID); err != nil {
+		return model.ResourceCreateInput{}, err
 	}
-	var (
-		created *model.Resource
-		err     error
-	)
-	// A submitted profile object (even an empty one) is a profile write
-	// request: route it through the atomic path so unsupported resource types
-	// are rejected instead of silently dropping the profile.
-	if input.Profile != nil {
-		created, err = s.repo.CreateResourceWithProfile(ctx, input, input.Profile)
-	} else {
-		created, err = s.repo.CreateResource(ctx, input)
-	}
+	return input, nil
+}
+
+func (s *ResourceService) Create(ctx context.Context, input model.ResourceCreateInput) (*model.Resource, error) {
+	prepared, err := s.prepareCreate(ctx, input)
 	if err != nil {
 		return nil, err
 	}
-	return created, nil
+	// A submitted profile object (even an empty one) is a profile write
+	// request: route it through the atomic path so unsupported resource types
+	// are rejected instead of silently dropping the profile.
+	if prepared.Profile != nil {
+		return s.repo.CreateResourceWithProfile(ctx, prepared, prepared.Profile)
+	}
+	return s.repo.CreateResource(ctx, prepared)
+}
+
+// CreateInventory validates an authenticated HTTP resource creation and writes
+// the resource, optional profile, and inventory audit record in one transaction.
+func (s *ResourceService) CreateInventory(ctx context.Context, actorUserID uint64, input model.ResourceCreateInput) (*model.Resource, error) {
+	if actorUserID == 0 {
+		return nil, errors.New("inventory audit actor is required")
+	}
+	prepared, err := s.prepareCreate(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	repo, ok := s.repo.(inventoryAuditResourceRepository)
+	if !ok {
+		return nil, errors.New("inventory audit repository is required")
+	}
+	return repo.CreateResourceWithAudit(ctx, prepared, prepared.Profile, actorUserID, "inventory.resource.created")
 }
 
 func (s *ResourceService) Update(ctx context.Context, id uint64, patch model.ResourcePatchRequest) (*model.Resource, error) {
-	input, err := s.validateUpdate(id, patch)
+	input, err := s.validateUpdate(ctx, id, patch)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +260,7 @@ func (s *ResourceService) UpdateInventory(ctx context.Context, actorUserID, id u
 	if actorUserID == 0 {
 		return nil, errors.New("inventory audit actor is required")
 	}
-	input, err := s.validateUpdate(id, patch)
+	input, err := s.validateUpdate(ctx, id, patch)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +305,7 @@ func (s *ResourceService) ObserveHealth(ctx context.Context, id uint64, observat
 	return repo.UpsertHealthObservation(ctx, id, observation)
 }
 
-func (s *ResourceService) validateUpdate(id uint64, patch model.ResourcePatchRequest) (model.ResourceUpdateInput, error) {
+func (s *ResourceService) validateUpdate(ctx context.Context, id uint64, patch model.ResourcePatchRequest) (model.ResourceUpdateInput, error) {
 	if id == 0 {
 		return model.ResourceUpdateInput{}, wrapValidation("resource id is required")
 	}
@@ -286,7 +313,24 @@ func (s *ResourceService) validateUpdate(id uint64, patch model.ResourcePatchReq
 	if err != nil {
 		return model.ResourceUpdateInput{}, err
 	}
-	return ValidateResourceUpdate(*existing, patch)
+	input, err := ValidateResourceUpdate(*existing, patch)
+	if err != nil {
+		return model.ResourceUpdateInput{}, err
+	}
+	if patch.EnvironmentID != nil || patch.OwnerID != nil {
+		environmentID := existing.EnvironmentID
+		ownerID := existing.OwnerID
+		if patch.EnvironmentID != nil {
+			environmentID = *patch.EnvironmentID
+		}
+		if patch.OwnerID != nil {
+			ownerID = *patch.OwnerID
+		}
+		if err := s.validateReferenceIDs(ctx, environmentID, ownerID); err != nil {
+			return model.ResourceUpdateInput{}, err
+		}
+	}
+	return input, nil
 }
 
 // ValidateResourceUpdate applies the normal resource update rules to a
@@ -371,47 +415,62 @@ func ValidateResourceUpdate(existing model.Resource, patch model.ResourcePatchRe
 		patch.ExternalIdentifiers = &next
 		patch.ExternalID = nil
 	}
-	if patch.EnvironmentID != nil || patch.OwnerID != nil {
-		environmentID := existing.EnvironmentID
-		ownerID := existing.OwnerID
-		if patch.EnvironmentID != nil {
-			environmentID = *patch.EnvironmentID
-		}
-		if patch.OwnerID != nil {
-			ownerID = *patch.OwnerID
-		}
-		if err := validateReferenceIDs(environmentID, ownerID); err != nil {
-			return model.ResourceUpdateInput{}, err
-		}
-	}
 	return patch.ToUpdateInput(), nil
 }
 
-func (s *ResourceService) Archive(ctx context.Context, id uint64, req model.ArchiveRequest) (*model.Resource, error) {
+func (s *ResourceService) validateArchive(id uint64, req model.ArchiveRequest) (*model.Resource, string, error) {
 	if id == 0 {
-		return nil, wrapValidation("resource id is required")
+		return nil, "", wrapValidation("resource id is required")
 	}
 	if req.Reason != nil {
 		trimmed := strings.TrimSpace(*req.Reason)
 		if trimmed == "" {
-			return nil, wrapValidation("reason must be non-empty")
+			return nil, "", wrapValidation("reason must be non-empty")
 		}
 		if len(trimmed) > model.MaxArchiveReasonLength {
-			return nil, wrapValidation(fmt.Sprintf("reason must be at most %d characters", model.MaxArchiveReasonLength))
+			return nil, "", wrapValidation(fmt.Sprintf("reason must be at most %d characters", model.MaxArchiveReasonLength))
 		}
 	}
 	existing, err := s.Get(id)
+	if err != nil {
+		return nil, "", err
+	}
+	reason := ""
+	if req.Reason != nil {
+		reason = *req.Reason
+	}
+	return existing, reason, nil
+}
+
+func (s *ResourceService) Archive(ctx context.Context, id uint64, req model.ArchiveRequest) (*model.Resource, error) {
+	existing, reason, err := s.validateArchive(id, req)
 	if err != nil {
 		return nil, err
 	}
 	if existing.IsArchived() {
 		return existing, nil
 	}
-	reason := ""
-	if req.Reason != nil {
-		reason = *req.Reason
-	}
 	return s.repo.ArchiveResource(ctx, id, reason)
+}
+
+// ArchiveInventory archives a resource with actor attribution (archived_by) and
+// a same-transaction inventory audit event.
+func (s *ResourceService) ArchiveInventory(ctx context.Context, actorUserID, id uint64, req model.ArchiveRequest) (*model.Resource, error) {
+	if actorUserID == 0 {
+		return nil, errors.New("inventory audit actor is required")
+	}
+	existing, reason, err := s.validateArchive(id, req)
+	if err != nil {
+		return nil, err
+	}
+	if existing.IsArchived() {
+		return existing, nil
+	}
+	repo, ok := s.repo.(inventoryAuditResourceRepository)
+	if !ok {
+		return nil, errors.New("inventory audit repository is required")
+	}
+	return repo.ArchiveResourceWithAudit(ctx, id, reason, actorUserID, "inventory.resource.archived")
 }
 
 func (s *ResourceService) Unarchive(ctx context.Context, id uint64) (*model.Resource, error) {
@@ -426,6 +485,29 @@ func (s *ResourceService) Unarchive(ctx context.Context, id uint64) (*model.Reso
 		return existing, nil
 	}
 	return s.repo.UnarchiveResource(ctx, id)
+}
+
+// UnarchiveInventory restores an archived resource and records a
+// same-transaction inventory audit event.
+func (s *ResourceService) UnarchiveInventory(ctx context.Context, actorUserID, id uint64) (*model.Resource, error) {
+	if actorUserID == 0 {
+		return nil, errors.New("inventory audit actor is required")
+	}
+	if id == 0 {
+		return nil, wrapValidation("resource id is required")
+	}
+	existing, err := s.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if !existing.IsArchived() {
+		return existing, nil
+	}
+	repo, ok := s.repo.(inventoryAuditResourceRepository)
+	if !ok {
+		return nil, errors.New("inventory audit repository is required")
+	}
+	return repo.UnarchiveResourceWithAudit(ctx, id, actorUserID, "inventory.resource.unarchived")
 }
 
 func validateResourceCreateInput(input model.ResourceCreateInput) error {
@@ -565,13 +647,19 @@ func profileRequiresIdentity(resourceType model.ResourceType) bool {
 	return false
 }
 
-func validateReferenceIDs(environmentID, ownerID uint64) error {
-	validEnvironmentIDs := []uint64{1, 2, 3}
-	if !slices.Contains(validEnvironmentIDs, environmentID) {
+func (s *ResourceService) validateReferenceIDs(ctx context.Context, environmentID, ownerID uint64) error {
+	envExists, err := s.repo.EnvironmentExists(ctx, environmentID)
+	if err != nil {
+		return err
+	}
+	if !envExists {
 		return ErrEnvironmentNotFound
 	}
-	validOwnerIDs := []uint64{1, 2, 3, 4, 5}
-	if !slices.Contains(validOwnerIDs, ownerID) {
+	ownerExists, err := s.repo.OwnerExists(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	if !ownerExists {
 		return ErrOwnerNotFound
 	}
 	return nil
@@ -580,8 +668,12 @@ func validateReferenceIDs(environmentID, ownerID uint64) error {
 func normalizeResourceCreateInput(input model.ResourceCreateInput) model.ResourceCreateInput {
 	input.ApplyLegacyCreateFields()
 	input.Source = string(input.Origin)
-	input.Aliases, _ = normalizeAliases(input.Aliases)
-	input.ExternalIdentifiers, _ = normalizeExternalIdentifiers(input.ExternalIdentifiers)
+	if normalized, err := normalizeAliases(input.Aliases); err == nil {
+		input.Aliases = normalized
+	}
+	if normalized, err := normalizeExternalIdentifiers(input.ExternalIdentifiers); err == nil {
+		input.ExternalIdentifiers = normalized
+	}
 	return input
 }
 

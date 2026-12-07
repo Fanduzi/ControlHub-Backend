@@ -56,6 +56,16 @@ type QueryAccessAuditWriter interface {
 	InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error
 }
 
+// transactionalQueryAccessRequestStore commits each state transition and its
+// structured audit event in a single database transaction.
+type transactionalQueryAccessRequestStore interface {
+	CreateWithAudit(ctx context.Context, requesterUserID uint64, input model.QueryAccessRequestCreateInput, now time.Time, eventType, result string, changes []model.AuditChange) (model.QueryAccessRequest, error)
+	CancelWithAudit(ctx context.Context, id, requesterUserID, targetResourceID uint64, now time.Time, eventType, result string, changes []model.AuditChange) (model.QueryAccessRequest, error)
+	ApproveWithAudit(ctx context.Context, id, reviewerUserID, targetResourceID uint64, durationMinutes int, decisionNote string, approvedAt, expiresAt time.Time, eventType, result string, changes []model.AuditChange) (model.QueryAccessRequest, error)
+	RejectWithAudit(ctx context.Context, id, reviewerUserID, targetResourceID uint64, decisionNote string, now time.Time, eventType, result string, changes []model.AuditChange) (model.QueryAccessRequest, error)
+	RevokeWithAudit(ctx context.Context, id, reviewerUserID, targetResourceID uint64, decisionNote string, revokedAt time.Time, eventType, result string, changes []model.AuditChange) (model.QueryAccessRequest, error)
+}
+
 // QueryAccessRequestService orchestrates submission, listing, cancellation,
 // admin approval/rejection/revocation, active-grant projection, and auditing
 // for controlled query access and export exception requests.
@@ -120,21 +130,30 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 		RequestedDurationMinutes: input.RequestedDurationMinutes,
 	}
 	now := s.now()
+	baseChanges := []model.AuditChange{
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(normalized.Kind)},
+		{Field: "requestedDurationMinutes", Operation: model.AuditChangeAdd, After: normalized.RequestedDurationMinutes},
+		{Field: "status", Operation: model.AuditChangeAdd, After: string(model.QueryAccessRequestStatusPending)},
+	}
+	if normalized.DatabaseName != "" {
+		baseChanges = append(baseChanges, model.AuditChange{Field: "databaseName", Operation: model.AuditChangeAdd, After: normalized.DatabaseName})
+	}
+	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
+		created, err := txStore.CreateWithAudit(ctx, caller.ID, normalized, now, auditEventQueryAccessSubmitted, "submitted", baseChanges)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		created.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(created.Status, created.ExpiresAt, now)
+		return created, nil
+	}
+
 	created, err := s.store.Create(ctx, caller.ID, normalized, now)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
 	}
 	created.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(created.Status, created.ExpiresAt, now)
 
-	changes := []model.AuditChange{
-		{Field: "requestId", Operation: model.AuditChangeAdd, After: created.ID},
-		{Field: "kind", Operation: model.AuditChangeAdd, After: string(created.Kind)},
-		{Field: "requestedDurationMinutes", Operation: model.AuditChangeAdd, After: created.RequestedDurationMinutes},
-		{Field: "status", Operation: model.AuditChangeAdd, After: string(created.Status)},
-	}
-	if created.DatabaseName != "" {
-		changes = append(changes, model.AuditChange{Field: "databaseName", Operation: model.AuditChangeAdd, After: created.DatabaseName})
-	}
+	changes := append([]model.AuditChange{{Field: "requestId", Operation: model.AuditChangeAdd, After: created.ID}}, baseChanges...)
 	if err := s.recordAudit(ctx, caller.ID, created.TargetResourceID, auditEventQueryAccessSubmitted, "submitted", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
@@ -207,17 +226,26 @@ func (s *QueryAccessRequestService) Cancel(ctx context.Context, caller Authentic
 	}
 
 	now := s.now()
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: existing.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(existing.Kind)},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusCanceled)},
+	}
+	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
+		updated, err := txStore.CancelWithAudit(ctx, id, caller.ID, existing.TargetResourceID, now, auditEventQueryAccessCanceled, "canceled", changes)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+		return updated, nil
+	}
+
 	updated, err := s.store.Cancel(ctx, id, caller.ID, now)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
 	}
 	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
 
-	changes := []model.AuditChange{
-		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
-		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
-		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(updated.Status)},
-	}
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessCanceled, "canceled", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
@@ -259,23 +287,32 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 	approvedAt := s.now()
 	expiresAt := approvedAt.Add(time.Duration(duration) * time.Minute)
 
-	updated, err := s.store.Approve(ctx, id, caller.ID, duration, decisionNote, approvedAt, expiresAt)
-	if err != nil {
-		return model.QueryAccessRequest{}, err
-	}
-	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, approvedAt)
-
 	changes := []model.AuditChange{
-		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
-		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
-		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: updated.RequesterUserID},
-		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(updated.Status)},
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: existing.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(existing.Kind)},
+		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: existing.RequesterUserID},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusApproved)},
 		{Field: "approvedDurationMinutes", Operation: model.AuditChangeAdd, After: duration},
 		{Field: "expiresAt", Operation: model.AuditChangeAdd, After: expiresAt.UTC().Format(time.RFC3339)},
 	}
 	if decisionNote != "" {
 		changes = append(changes, model.AuditChange{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote})
 	}
+	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
+		updated, err := txStore.ApproveWithAudit(ctx, id, caller.ID, existing.TargetResourceID, duration, decisionNote, approvedAt, expiresAt, auditEventQueryAccessApproved, "approved", changes)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, approvedAt)
+		return updated, nil
+	}
+
+	updated, err := s.store.Approve(ctx, id, caller.ID, duration, decisionNote, approvedAt, expiresAt)
+	if err != nil {
+		return model.QueryAccessRequest{}, err
+	}
+	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, approvedAt)
+
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessApproved, "approved", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
@@ -308,19 +345,28 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 	}
 
 	now := s.now()
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: existing.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(existing.Kind)},
+		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: existing.RequesterUserID},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusRejected)},
+		{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote},
+	}
+	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
+		updated, err := txStore.RejectWithAudit(ctx, id, caller.ID, existing.TargetResourceID, decisionNote, now, auditEventQueryAccessRejected, "rejected", changes)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+		return updated, nil
+	}
+
 	updated, err := s.store.Reject(ctx, id, caller.ID, decisionNote, now)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
 	}
 	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
 
-	changes := []model.AuditChange{
-		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
-		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
-		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: updated.RequesterUserID},
-		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(updated.Status)},
-		{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote},
-	}
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRejected, "rejected", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
@@ -349,21 +395,30 @@ func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller Authentic
 		return model.QueryAccessRequest{}, ErrQueryAccessRequestConflict
 	}
 
+	changes := []model.AuditChange{
+		{Field: "requestId", Operation: model.AuditChangeAdd, After: existing.ID},
+		{Field: "kind", Operation: model.AuditChangeAdd, After: string(existing.Kind)},
+		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: existing.RequesterUserID},
+		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusApproved), After: string(model.QueryAccessRequestStatusRevoked)},
+	}
+	if decisionNote != "" {
+		changes = append(changes, model.AuditChange{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote})
+	}
+	if txStore, ok := s.store.(transactionalQueryAccessRequestStore); ok && s.audit != nil {
+		updated, err := txStore.RevokeWithAudit(ctx, id, caller.ID, existing.TargetResourceID, decisionNote, now, auditEventQueryAccessRevoked, "revoked", changes)
+		if err != nil {
+			return model.QueryAccessRequest{}, err
+		}
+		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+		return updated, nil
+	}
+
 	updated, err := s.store.Revoke(ctx, id, caller.ID, decisionNote, now)
 	if err != nil {
 		return model.QueryAccessRequest{}, err
 	}
 	updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
 
-	changes := []model.AuditChange{
-		{Field: "requestId", Operation: model.AuditChangeAdd, After: updated.ID},
-		{Field: "kind", Operation: model.AuditChangeAdd, After: string(updated.Kind)},
-		{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: updated.RequesterUserID},
-		{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusApproved), After: string(updated.Status)},
-	}
-	if decisionNote != "" {
-		changes = append(changes, model.AuditChange{Field: "decisionNote", Operation: model.AuditChangeAdd, After: decisionNote})
-	}
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRevoked, "revoked", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}

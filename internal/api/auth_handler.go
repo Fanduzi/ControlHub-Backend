@@ -24,7 +24,7 @@ func handleLogin(authService *service.AuthService, emitter service.AuthAuditEmit
 			return
 		}
 
-		resp, err := authService.Login(req.Email, req.Password)
+		resp, err := authService.LoginContext(r.Context(), req.Email, req.Password)
 		if err != nil {
 			if errors.Is(err, service.ErrInvalidCredentials) {
 				emitter.EmitAuthAudit("auth.login", "rejected", nil, nil)

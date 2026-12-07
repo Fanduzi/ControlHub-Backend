@@ -20,7 +20,7 @@ func handleListResourceRelations(relationService *service.RelationService) http.
 
 		view := r.URL.Query().Get("view")
 		if view == "resolved" {
-			items, err := relationService.ListRelationViewsByResourceID(id)
+			items, err := relationService.ListRelationViewsByResourceIDContext(r.Context(), id)
 			if err != nil {
 				writeServiceError(w, err)
 				return
@@ -31,7 +31,7 @@ func handleListResourceRelations(relationService *service.RelationService) http.
 			return
 		}
 
-		items, err := relationService.ListByResourceID(id)
+		items, err := relationService.ListByResourceIDContext(r.Context(), id)
 		if err != nil {
 			writeServiceError(w, err)
 			return
@@ -50,7 +50,7 @@ func handleGetResourceMembers(relationService *service.RelationService) http.Han
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		members, err := relationService.ListClusterMembers(id)
+		members, err := relationService.ListClusterMembersContext(r.Context(), id)
 		if err != nil {
 			writeServiceError(w, err)
 			return

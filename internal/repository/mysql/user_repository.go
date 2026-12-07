@@ -20,6 +20,10 @@ func NewUserRepository(db *sql.DB) *UserRepository {
 }
 
 func (r *UserRepository) FindByEmail(email string) (*model.UserCredential, error) {
+	return r.FindByEmailContext(context.Background(), email)
+}
+
+func (r *UserRepository) FindByEmailContext(ctx context.Context, email string) (*model.UserCredential, error) {
 	query := `
 	select users.id, users.email, roles.name, users.password_hash,
 	       users.is_active, users.authorization_version
@@ -29,7 +33,7 @@ func (r *UserRepository) FindByEmail(email string) (*model.UserCredential, error
 
 	var item model.UserCredential
 	var active int
-	err := r.db.QueryRowContext(context.Background(), query, email).Scan(
+	err := r.db.QueryRowContext(ctx, query, email).Scan(
 		&item.ID,
 		&item.Email,
 		&item.RoleName,
@@ -48,6 +52,10 @@ func (r *UserRepository) FindByEmail(email string) (*model.UserCredential, error
 }
 
 func (r *UserRepository) FindByID(id uint64) (*model.UserCredential, error) {
+	return r.FindByIDContext(context.Background(), id)
+}
+
+func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model.UserCredential, error) {
 	query := `
 	select users.id, users.email, roles.name, users.password_hash,
 	       users.is_active, users.authorization_version
@@ -57,7 +65,7 @@ func (r *UserRepository) FindByID(id uint64) (*model.UserCredential, error) {
 
 	var item model.UserCredential
 	var active int
-	err := r.db.QueryRowContext(context.Background(), query, id).Scan(
+	err := r.db.QueryRowContext(ctx, query, id).Scan(
 		&item.ID,
 		&item.Email,
 		&item.RoleName,
@@ -155,7 +163,11 @@ func (r *UserRepository) UpdatePasswordHash(userID uint64, passwordHash string) 
 // overwriting a password reset or concurrent change. Zero rows affected
 // returns an error; callers treat this as a failed upgrade.
 func (r *UserRepository) UpgradePasswordHash(userID uint64, expectedOldHash, newPasswordHash string) error {
-	res, err := r.db.ExecContext(context.Background(), `
+	return r.UpgradePasswordHashContext(context.Background(), userID, expectedOldHash, newPasswordHash)
+}
+
+func (r *UserRepository) UpgradePasswordHashContext(ctx context.Context, userID uint64, expectedOldHash, newPasswordHash string) error {
+	res, err := r.db.ExecContext(ctx, `
 		update users
 		set password_hash = ?
 		where id = ?
@@ -181,8 +193,12 @@ func (r *UserRepository) UpgradePasswordHash(userID uint64, expectedOldHash, new
 // unknown, or Argon2id hashes are excluded. The query carries no
 // identity-bearing information beyond the integer count.
 func (r *UserRepository) CountLegacyHashUsers() (int64, error) {
+	return r.CountLegacyHashUsersContext(context.Background())
+}
+
+func (r *UserRepository) CountLegacyHashUsersContext(ctx context.Context) (int64, error) {
 	var count int64
-	err := r.db.QueryRowContext(context.Background(),
+	err := r.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM users WHERE password_hash COLLATE utf8mb4_bin REGEXP '^[0-9a-f]{64}$'`).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count legacy hash users: %w", err)

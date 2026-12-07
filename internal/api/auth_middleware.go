@@ -195,7 +195,7 @@ func verifyBearer(authService *service.AuthService, emitter service.AuthAuditEmi
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
 		return nil, false
 	}
-	user, err := authService.VerifyToken(token)
+	user, err := authService.VerifyTokenContext(r.Context(), token)
 	if err != nil {
 		emitter.EmitAuthAudit("auth.bearer", "rejected", nil, nil)
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)

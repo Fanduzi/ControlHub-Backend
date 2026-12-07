@@ -40,7 +40,7 @@ func handleListResourceAuditEvents(auditService *service.AuditService) http.Hand
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		items, err := auditService.ListByResourceID(id)
+		items, err := auditService.ListByResourceIDContext(r.Context(), id)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 			return

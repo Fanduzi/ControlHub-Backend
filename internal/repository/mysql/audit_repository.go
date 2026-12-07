@@ -83,7 +83,13 @@ func (r *AuditRepository) ListAuditEvents(ctx context.Context, q model.AuditList
 	return scanAuditEventsRows(rows, total)
 }
 
+const maxResourceAuditEvents = 500
+
 func (r *AuditRepository) ListByResourceID(resourceID uint64) ([]model.AuditEvent, error) {
+	return r.ListByResourceIDContext(context.Background(), resourceID)
+}
+
+func (r *AuditRepository) ListByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.AuditEvent, error) {
 	query := `
 	select audit_events.id, audit_events.actor_user_id, audit_events.actor_machine_principal_id, audit_events.target_resource_id,
 		audit_events.event_type, audit_events.result, audit_events.changes, audit_events.created_at, u.display_name, u.email, mp.name
@@ -91,9 +97,10 @@ func (r *AuditRepository) ListByResourceID(resourceID uint64) ([]model.AuditEven
 	left join users u on u.id = audit_events.actor_user_id
 	left join machine_principals mp on mp.id = audit_events.actor_machine_principal_id
 	where audit_events.target_resource_id = ?
-	order by audit_events.created_at desc`
+	order by audit_events.created_at desc, audit_events.id desc
+	limit ?`
 
-	rows, err := r.db.QueryContext(context.Background(), query, resourceID)
+	rows, err := r.db.QueryContext(ctx, query, resourceID, maxResourceAuditEvents)
 	if err != nil {
 		return nil, err
 	}

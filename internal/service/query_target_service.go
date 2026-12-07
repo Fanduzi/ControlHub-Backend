@@ -43,6 +43,12 @@ type QueryConnectionLister interface {
 	ListCredentials(ctx context.Context, resourceID uint64) ([]model.QueryCredentialMetadata, error)
 }
 
+// QueryCredentialBatchReader optionally loads credential rows for an entire
+// page of query targets in one batched query instead of N per-target queries.
+type QueryCredentialBatchReader interface {
+	ListCredentialsByResourceIDs(ctx context.Context, resourceIDs []uint64) (map[uint64][]model.QueryCredentialMetadata, map[uint64]bool, error)
+}
+
 // QueryTargetService assembles the query target read model: it sources raw
 // database_instance targets from the repository and derives the full workbench
 // context (capability, readiness, governance, locked actions) for each.
@@ -120,10 +126,42 @@ func (s *QueryTargetService) List(ctx context.Context, q model.QueryTargetListQu
 	if err != nil {
 		return nil, nil, err
 	}
+	var (
+		batchCreds   map[uint64][]model.QueryCredentialMetadata
+		batchInvalid map[uint64]bool
+		haveBatch    bool
+	)
+	if len(targets) > 0 && (s.credentials != nil || s.connections != nil) {
+		var batchReader QueryCredentialBatchReader
+		if br, ok := s.credentials.(QueryCredentialBatchReader); ok {
+			batchReader = br
+		} else if br, ok := s.connections.(QueryCredentialBatchReader); ok {
+			batchReader = br
+		}
+		if batchReader != nil {
+			ids := make([]uint64, len(targets))
+			for i := range targets {
+				ids[i] = targets[i].ResourceID
+			}
+			batchCreds, batchInvalid, err = batchReader.ListCredentialsByResourceIDs(ctx, ids)
+			if err != nil {
+				return nil, nil, err
+			}
+			haveBatch = true
+		}
+	}
 	for i := range targets {
-		cred, readErr := s.readTargetCredential(ctx, targets[i].ResourceID)
-		if readErr != nil {
-			return nil, nil, readErr
+		var (
+			cred    *model.QueryCredentialMetadata
+			readErr error
+		)
+		if haveBatch && s.credentials != nil {
+			cred = s.extractLegacyCredentialFromBatch(batchCreds[targets[i].ResourceID], batchInvalid[targets[i].ResourceID])
+		} else {
+			cred, readErr = s.readTargetCredential(ctx, targets[i].ResourceID)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
 		}
 		if s.resolver != nil {
 			runtime := InspectCredentialRuntime(ctx, s.resolver, targets[i], cred)
@@ -132,7 +170,12 @@ func (s *QueryTargetService) List(ctx context.Context, q model.QueryTargetListQu
 			targets[i] = completeQueryTarget(targets[i], cred)
 		}
 		if s.connections != nil {
-			if err := s.populateConnections(ctx, &targets[i]); err != nil {
+			if haveBatch {
+				if batchInvalid[targets[i].ResourceID] {
+					return nil, nil, model.ErrInvalidCredentialMetadata
+				}
+				s.applyConnections(ctx, &targets[i], batchCreds[targets[i].ResourceID])
+			} else if err := s.populateConnections(ctx, &targets[i]); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -251,11 +294,35 @@ func flattenPersonalSchema(nodes []model.QueryTargetSchemaPreviewNode, parent st
 // resolver-verified gains the same read-model CSV affordance in this
 // fixture-only path — cmd/server never wires the connections lister, so
 // production targets still report export=false.
+func (s *QueryTargetService) extractLegacyCredentialFromBatch(rows []model.QueryCredentialMetadata, hasInvalid bool) *model.QueryCredentialMetadata {
+	for i := range rows {
+		if rows[i].DatabaseName != "" {
+			continue
+		}
+		c := rows[i]
+		if hasInvalid || model.ValidateCredentialRef(c.CredentialRef) != nil || c.EnvironmentPolicy.Validate() != nil {
+			if s.resolver == nil {
+				return nil
+			}
+			c.CredentialRef = ""
+			c.EnvironmentPolicy = model.QueryEnvPolicyDisabled
+			return &c
+		}
+		return &c
+	}
+	return nil
+}
+
 func (s *QueryTargetService) populateConnections(ctx context.Context, target *model.QueryTarget) error {
 	rows, err := s.connections.ListCredentials(ctx, target.ResourceID)
 	if err != nil {
 		return err
 	}
+	s.applyConnections(ctx, target, rows)
+	return nil
+}
+
+func (s *QueryTargetService) applyConnections(ctx context.Context, target *model.QueryTarget, rows []model.QueryCredentialMetadata) {
 	conns := make([]model.QueryTargetConnection, 0, len(rows))
 	pgResolved := false
 	resolved := false
@@ -283,23 +350,12 @@ func (s *QueryTargetService) populateConnections(ctx context.Context, target *mo
 		applyPGConnectionReadiness(target, conns)
 	}
 	if pgResolved {
-		// A resolver-verified PG connection makes the run and CSV affordances
-		// available in the fixture assembly; the aggregate above derives
-		// readiness from the same per-connection runtimes. The POST path
-		// still re-checks binding and per-connection policy — this is a
-		// read-model capability, not an execution grant.
 		target.AvailableActions.Run = true
 		target.AvailableActions.Export = true
 		target.AvailableActions.Explain = true
 	} else if resolved && target.AvailableActions.Run {
-		// mysql/tidb with its own resolver-verified ''-row credential: the CSV
-		// affordance is granted only here (the test-only connections lister is
-		// never wired by cmd/server), so production targets still report
-		// export=false. Run is already derived from the same ''-row runtime —
-		// export is never granted to a locked target.
 		target.AvailableActions.Export = true
 	}
-	return nil
 }
 
 // applyPGConnectionReadiness derives a composite PostgreSQL target's

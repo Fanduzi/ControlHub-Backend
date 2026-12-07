@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"expvar"
 	"fmt"
 	"log"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
 )
 
 // QueryExecutionRepository reads credential metadata and writes/lists query
@@ -48,11 +48,9 @@ const (
 	           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`
 )
 
-// QueryEvidencePersistenceFailures is the dimensionless operational counter for
-// atomic Execution Evidence Pair persistence failures (Issue #34). It carries
-// no dimensions and is published under a stable key so operational tooling can
-// scrape it without touching the admin-only metrics endpoint.
-var QueryEvidencePersistenceFailures = expvar.NewInt("query_evidence_persistence_failures")
+// QueryEvidencePersistenceFailures aliases the service-owned operational
+// counter for atomic Execution Evidence Pair persistence failures (Issue #34).
+var QueryEvidencePersistenceFailures = service.QueryEvidencePersistenceFailures
 
 // recordQueryEvidencePersistenceFailure increments the dimensionless counter
 // exactly once and emits the ONE fixed safe log category. Neither surface may
@@ -156,6 +154,65 @@ func (r *QueryExecutionRepository) ListCredentials(ctx context.Context, resource
 		return nil, fmt.Errorf("list query credentials rows: %w", err)
 	}
 	return out, nil
+}
+
+// ListCredentialsByResourceIDs loads credential rows for multiple resources in
+// one batched query, ordered by (resource_id, database_name). Validation
+// failures are captured per row via Invalid instead of aborting sibling
+// resources so callers can preserve exact per-target classification semantics.
+func (r *QueryExecutionRepository) ListCredentialsByResourceIDs(ctx context.Context, resourceIDs []uint64) (map[uint64][]model.QueryCredentialMetadata, map[uint64]bool, error) {
+	out := make(map[uint64][]model.QueryCredentialMetadata, len(resourceIDs))
+	invalid := make(map[uint64]bool)
+	if len(resourceIDs) == 0 {
+		return out, invalid, nil
+	}
+	seen := make(map[uint64]struct{}, len(resourceIDs))
+	args := make([]any, 0, len(resourceIDs))
+	for _, id := range resourceIDs {
+		if id == 0 {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			args = append(args, id)
+		}
+	}
+	if len(args) == 0 {
+		return out, invalid, nil
+	}
+
+	q := `select id, resource_id, database_name, default_schema, engine, credential_ref, enabled, environment_policy
+	      from query_target_credentials where resource_id in (` + buildInClause(len(args)) + `)
+	      order by resource_id, database_name`
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list query credentials batch: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			meta      model.QueryCredentialMetadata
+			enabled   bool
+			policyStr string
+		)
+		if err := rows.Scan(
+			&meta.ID, &meta.ResourceID, &meta.DatabaseName, &meta.DefaultSchema,
+			&meta.Engine, &meta.CredentialRef, &enabled, &policyStr,
+		); err != nil {
+			return nil, nil, fmt.Errorf("list query credentials batch scan: %w", err)
+		}
+		meta.Enabled = enabled
+		meta.EnvironmentPolicy = model.QueryEnvironmentPolicy(policyStr)
+		if model.ValidateCredentialRef(meta.CredentialRef) != nil || meta.EnvironmentPolicy.Validate() != nil {
+			invalid[meta.ResourceID] = true
+		}
+		out[meta.ResourceID] = append(out[meta.ResourceID], meta)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("list query credentials batch rows: %w", err)
+	}
+	return out, invalid, nil
 }
 
 // UpsertCredentialMetadata writes or replaces a target's credential metadata. It
@@ -498,7 +555,7 @@ func (r *QueryExecutionRepository) ListExecutions(ctx context.Context, q model.Q
 	// The claim arm returns only unlinked claims and claims whose link is
 	// provably broken: a claim whose execution row exists AND matches every
 	// occupancy identity stays out — its terminal row is already listed.
-	claimArm := `SELECT 1 AS kind, c.claimed_at AS activity_at, NULL AS ref_num, c.client_execution_id AS ref_str,
+	const claimArmPrefix = `SELECT 1 AS kind, c.claimed_at AS activity_at, NULL AS ref_num, c.client_execution_id AS ref_str,
 		c.target_resource_id, c.actor_user_id, c.actor_machine_principal_id, NULL AS engine,
 		c.database_name, c.schema_name, NULL AS statement_digest, NULL AS statement_preview,
 		NULL AS has_full,
@@ -510,7 +567,9 @@ func (r *QueryExecutionRepository) ListExecutions(ctx context.Context, q model.Q
 		LEFT JOIN query_executions le ON le.id = c.execution_id
 		LEFT JOIN users u ON u.id = c.actor_user_id
 		LEFT JOIN machine_principals mp ON mp.id = c.actor_machine_principal_id
-		WHERE ` + claimWhere + `
+		WHERE `
+
+	claimBaseWhere := claimWhere + `
 		  AND (c.execution_id IS NULL
 		       OR le.id IS NULL
 		       OR NOT (le.target_resource_id <=> c.target_resource_id)
@@ -520,24 +579,29 @@ func (r *QueryExecutionRepository) ListExecutions(ctx context.Context, q model.Q
 		       OR le.schema_name <> c.schema_name
 		       OR NOT (le.client_execution_id <=> c.client_execution_id))`
 
-	union := execArm + execWhere
-	args := execArgs
-	if q.Status == nil {
-		union += ` UNION ALL ` + claimArm
-		args = append(args, claimArgs...)
-	}
-
 	cursorMode := q.Mode == model.PaginationModeCursor
 	var total int
 
 	if !cursorMode {
-		countSQL := `SELECT count(*) FROM (` + union + `) u`
-		if err := r.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+		countUnion := execArm + execWhere
+		countArgs := append([]any{}, execArgs...)
+		if q.Status == nil {
+			countUnion += ` UNION ALL ` + claimArmPrefix + claimBaseWhere
+			countArgs = append(countArgs, claimArgs...)
+		}
+		countSQL := `SELECT count(*) FROM (` + countUnion + `) u`
+		if err := r.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&total); err != nil {
 			return nil, 0, fmt.Errorf("count query executions: %w", err)
 		}
 	}
 
-	listSQL := `SELECT * FROM (` + union + `) u`
+	listExecWhere := execWhere
+	listClaimWhere := claimBaseWhere
+	listExecArgs := append([]any{}, execArgs...)
+	listClaimArgs := append([]any{}, claimArgs...)
+	var outerCursorClause string
+	var outerCursorArgs []any
+
 	if cursorMode && q.Cursor != nil {
 		payload, err := model.DecodeCursor(*q.Cursor)
 		if err != nil {
@@ -545,26 +609,52 @@ func (r *QueryExecutionRepository) ListExecutions(ctx context.Context, q model.Q
 		}
 		switch payload.Kind {
 		case "e":
-			listSQL += ` WHERE (u.activity_at < ? OR (u.activity_at = ? AND u.kind > 0)
-				OR (u.activity_at = ? AND u.kind = 0 AND u.ref_num < ?))`
 			cursorID, err := strconv.ParseUint(payload.Ref, 10, 64)
 			if err != nil {
 				return nil, 0, fmt.Errorf("invalid cursor ref: %w", err)
 			}
-			args = append(args, payload.CreatedAt, payload.CreatedAt, payload.CreatedAt, cursorID)
+			// Push cursor bounds into both UNION ALL arms so each index scan stops early.
+			listExecWhere += ` AND (qe.created_at < ? OR (qe.created_at = ? AND qe.id < ?))`
+			listExecArgs = append(listExecArgs, payload.CreatedAt, payload.CreatedAt, cursorID)
+			listClaimWhere += ` AND c.claimed_at <= ?`
+			listClaimArgs = append(listClaimArgs, payload.CreatedAt)
+			outerCursorClause = ` WHERE (u.activity_at < ? OR (u.activity_at = ? AND u.kind > 0)
+				OR (u.activity_at = ? AND u.kind = 0 AND u.ref_num < ?))`
+			outerCursorArgs = []any{payload.CreatedAt, payload.CreatedAt, payload.CreatedAt, cursorID}
 		case "c":
-			listSQL += ` WHERE (u.activity_at < ?
+			listExecWhere += ` AND qe.created_at < ?`
+			listExecArgs = append(listExecArgs, payload.CreatedAt)
+			listClaimWhere += ` AND (c.claimed_at < ? OR (c.claimed_at = ? AND c.client_execution_id < ?))`
+			listClaimArgs = append(listClaimArgs, payload.CreatedAt, payload.CreatedAt, payload.Ref)
+			outerCursorClause = ` WHERE (u.activity_at < ?
 				OR (u.activity_at = ? AND u.kind = 1 AND u.ref_str < ?))`
-			args = append(args, payload.CreatedAt, payload.CreatedAt, payload.Ref)
+			outerCursorArgs = []any{payload.CreatedAt, payload.CreatedAt, payload.Ref}
 		}
 	}
-	listSQL += ` ORDER BY u.activity_at DESC, u.kind ASC, u.ref_num DESC, u.ref_str DESC LIMIT ?`
 
-	listArgs := append([]any{}, args...)
+	armLimit := q.PageSize
+	offset := 0
+	if !cursorMode {
+		offset = (q.Page - 1) * q.PageSize
+		armLimit = offset + q.PageSize
+	}
+
+	execArmBounded := `(` + execArm + listExecWhere + ` ORDER BY qe.created_at DESC, qe.id DESC LIMIT ?)`
+	listArgs := append(listExecArgs, armLimit)
+	unionBounded := execArmBounded
+	if q.Status == nil {
+		claimArmBounded := `(` + claimArmPrefix + listClaimWhere + ` ORDER BY c.claimed_at DESC, c.client_execution_id DESC LIMIT ?)`
+		unionBounded += ` UNION ALL ` + claimArmBounded
+		listArgs = append(listArgs, listClaimArgs...)
+		listArgs = append(listArgs, armLimit)
+	}
+
+	listSQL := `SELECT * FROM (` + unionBounded + `) u` + outerCursorClause
+	listArgs = append(listArgs, outerCursorArgs...)
+	listSQL += ` ORDER BY u.activity_at DESC, u.kind ASC, u.ref_num DESC, u.ref_str DESC LIMIT ?`
 	if cursorMode {
 		listArgs = append(listArgs, q.PageSize)
 	} else {
-		offset := (q.Page - 1) * q.PageSize
 		listArgs = append(listArgs, q.PageSize, offset)
 		listSQL += ` OFFSET ?`
 	}
@@ -688,7 +778,7 @@ func (r *QueryExecutionRepository) InsertAuditEventWithChanges(ctx context.Conte
 	return insertAuditEventWithChanges(ctx, r.db, actorUserID, targetResourceID, eventType, result, changes)
 }
 
-func insertAuditEventWithChanges(ctx context.Context, db *sql.DB, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
+func insertAuditEventWithChanges(ctx context.Context, db sqlExecer, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error {
 	var rawChanges any
 	if len(changes) > 0 {
 		encoded, err := json.Marshal(changes)

@@ -184,6 +184,65 @@ func (r *MySQLQueryDisclosureRepository) GetByScope(ctx context.Context, targetR
 	return p, nil
 }
 
+// GetByScopes fetches multiple canonical disclosure policy scopes for one
+// target in a single batched query (chunked for safety on wide projections).
+func (r *MySQLQueryDisclosureRepository) GetByScopes(
+	ctx context.Context,
+	targetResourceID uint64,
+	scopes []service.DisclosurePolicyScope,
+) (map[service.DisclosurePolicyScope]model.ResultDisclosurePolicy, error) {
+	result := make(map[service.DisclosurePolicyScope]model.ResultDisclosurePolicy, len(scopes))
+	if len(scopes) == 0 {
+		return result, nil
+	}
+	const chunkSize = 200
+	for start := 0; start < len(scopes); start += chunkSize {
+		end := start + chunkSize
+		if end > len(scopes) {
+			end = len(scopes)
+		}
+		chunk := scopes[start:end]
+		args := make([]any, 0, 1+len(chunk)*4)
+		args = append(args, targetResourceID)
+		for _, s := range chunk {
+			args = append(args, s.Database, s.Schema, s.Object, s.Column)
+		}
+		tuples := strings.TrimSuffix(strings.Repeat("(?,?,?,?),", len(chunk)), ",")
+		q := `select id, target_resource_id, database_name, schema_name, object_name, column_name, mode, created_at, updated_at
+		      from query_result_disclosure_policies
+		      where target_resource_id = ? and (database_name, schema_name, object_name, column_name) in (` + tuples + `)`
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("get disclosure policies batch: %w", err)
+		}
+		for rows.Next() {
+			var p model.ResultDisclosurePolicy
+			var mode string
+			if err := rows.Scan(
+				&p.ID, &p.TargetResourceID, &p.DatabaseName, &p.SchemaName, &p.ObjectName, &p.ColumnName,
+				&mode, &p.CreatedAt, &p.UpdatedAt,
+			); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan disclosure policy batch: %w", err)
+			}
+			p.Mode = model.ResultDisclosureMode(mode)
+			key := service.DisclosurePolicyScope{
+				Database: p.DatabaseName,
+				Schema:   p.SchemaName,
+				Object:   p.ObjectName,
+				Column:   p.ColumnName,
+			}
+			result[key] = p
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("iterate disclosure policy batch: %w", err)
+		}
+		rows.Close()
+	}
+	return result, nil
+}
+
 // Insert creates a new disclosure policy. Returns the new row ID. Returns
 // service.ErrQueryDisclosurePolicyConflict if a policy with the same canonical
 // scope already exists (UNIQUE constraint on target_resource_id,
@@ -239,6 +298,122 @@ func (r *MySQLQueryDisclosureRepository) Delete(ctx context.Context, targetResou
 	           where target_resource_id = ? and database_name = ? and schema_name = ? and object_name = ? and column_name = ?`
 	if _, err := r.db.ExecContext(ctx, q, targetResourceID, database, schema, object, column); err != nil {
 		return fmt.Errorf("delete disclosure policy: %w", err)
+	}
+	return nil
+}
+
+func disclosurePolicyAuditChanges(database, schema, object, column string, mode model.ResultDisclosureMode, op model.AuditChangeOperation) []model.AuditChange {
+	changes := []model.AuditChange{
+		{Field: "databaseName", Operation: op, After: database},
+		{Field: "objectName", Operation: op, After: object},
+		{Field: "columnName", Operation: op, After: column},
+	}
+	if schema != "" {
+		changes = append(changes, model.AuditChange{Field: "schemaName", Operation: op, After: schema})
+	}
+	if mode != "" {
+		changes = append(changes, model.AuditChange{Field: "mode", Operation: op, After: string(mode)})
+	}
+	return changes
+}
+
+// InsertWithAudit creates a disclosure policy and records its structured audit
+// event in one database transaction.
+func (r *MySQLQueryDisclosureRepository) InsertWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin insert disclosure policy tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	const q = `insert into query_result_disclosure_policies
+	           (target_resource_id, database_name, schema_name, object_name, column_name, mode)
+	           values (?, ?, ?, ?, ?, ?)`
+	res, err := tx.ExecContext(ctx, q,
+		req.TargetResourceID, req.DatabaseName, req.SchemaName, req.ObjectName, req.ColumnName, string(req.Mode),
+	)
+	if err != nil {
+		if isDuplicateKey(err) {
+			return 0, service.ErrQueryDisclosurePolicyConflict
+		}
+		return 0, fmt.Errorf("insert disclosure policy: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("disclosure policy last insert id: %w", err)
+	}
+	changes := disclosurePolicyAuditChanges(req.DatabaseName, req.SchemaName, req.ObjectName, req.ColumnName, req.Mode, model.AuditChangeAdd)
+	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, req.TargetResourceID, "query.disclosure_policy.created", "success", changes); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit insert disclosure policy tx: %w", err)
+	}
+	return uint64(id), nil
+}
+
+// UpdateWithAudit modifies a disclosure policy and records its structured audit
+// event in one database transaction.
+func (r *MySQLQueryDisclosureRepository) UpdateWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update disclosure policy tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	const q = `update query_result_disclosure_policies
+	           set mode = ?
+	           where target_resource_id = ? and database_name = ? and schema_name = ? and object_name = ? and column_name = ?`
+	res, err := tx.ExecContext(ctx, q,
+		string(req.Mode), req.TargetResourceID, req.DatabaseName, req.SchemaName, req.ObjectName, req.ColumnName,
+	)
+	if err != nil {
+		return fmt.Errorf("update disclosure policy: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update disclosure policy rows affected: %w", err)
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	changes := disclosurePolicyAuditChanges(req.DatabaseName, req.SchemaName, req.ObjectName, req.ColumnName, req.Mode, model.AuditChangeUpdate)
+	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, req.TargetResourceID, "query.disclosure_policy.updated", "success", changes); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update disclosure policy tx: %w", err)
+	}
+	return nil
+}
+
+// DeleteWithAudit removes a disclosure policy and records its structured audit
+// event in one database transaction when a row was actually deleted.
+func (r *MySQLQueryDisclosureRepository) DeleteWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema, object, column string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete disclosure policy tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	const q = `delete from query_result_disclosure_policies
+	           where target_resource_id = ? and database_name = ? and schema_name = ? and object_name = ? and column_name = ?`
+	res, err := tx.ExecContext(ctx, q, targetResourceID, database, schema, object, column)
+	if err != nil {
+		return fmt.Errorf("delete disclosure policy: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete disclosure policy rows affected: %w", err)
+	}
+	if n > 0 {
+		changes := disclosurePolicyAuditChanges(database, schema, object, column, "", model.AuditChangeRemove)
+		if err := insertAuditEventWithChanges(ctx, tx, actorUserID, targetResourceID, "query.disclosure_policy.deleted", "success", changes); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete disclosure policy tx: %w", err)
 	}
 	return nil
 }

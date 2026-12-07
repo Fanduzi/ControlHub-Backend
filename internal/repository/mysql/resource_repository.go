@@ -191,12 +191,66 @@ func (r *ResourceRepository) ClearManualOverrideWithAudit(ctx context.Context, r
 	return tx.Commit()
 }
 
+type resourceRowQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func rowExistsByID(ctx context.Context, q resourceRowQueryer, query string, id uint64) (bool, error) {
+	if id == 0 {
+		return false, nil
+	}
+	var one int
+	err := q.QueryRowContext(ctx, query, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *ResourceRepository) EnvironmentExists(ctx context.Context, id uint64) (bool, error) {
+	return rowExistsByID(ctx, r.db, `select 1 from environments where id = ?`, id)
+}
+
+func (r *ResourceRepository) OwnerExists(ctx context.Context, id uint64) (bool, error) {
+	return rowExistsByID(ctx, r.db, `select 1 from owners where id = ?`, id)
+}
+
+func validateBulkReferenceIDs(ctx context.Context, q resourceRowQueryer, patch model.ResourcePatchRequest) error {
+	if patch.EnvironmentID != nil {
+		exists, err := rowExistsByID(ctx, q, `select 1 from environments where id = ?`, *patch.EnvironmentID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return service.ErrEnvironmentNotFound
+		}
+	}
+	if patch.OwnerID != nil {
+		exists, err := rowExistsByID(ctx, q, `select 1 from owners where id = ?`, *patch.OwnerID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return service.ErrOwnerNotFound
+		}
+	}
+	return nil
+}
+
 // PreviewBulkResourceMutation reads the current governed resource state without writing or auditing.
 func (r *ResourceRepository) PreviewBulkResourceMutation(ctx context.Context, request service.BulkResourceMutationRequest) (service.BulkResourcePreview, error) {
 	if err := validateBulkResourceMutation(request); err != nil {
 		return service.BulkResourcePreview{}, err
 	}
 	patch, _ := bulkResourcePatch(request.FieldPatch)
+	refErr := validateBulkReferenceIDs(ctx, r.db, patch)
+	if refErr != nil && !errors.Is(refErr, service.ErrEnvironmentNotFound) && !errors.Is(refErr, service.ErrOwnerNotFound) {
+		return service.BulkResourcePreview{}, refErr
+	}
 	snapshots := make([]service.ResourceMutationSnapshot, 0, len(request.Targets))
 	validationErrors := make(map[uint64]string, len(request.Targets))
 	for _, target := range request.Targets {
@@ -210,6 +264,8 @@ func (r *ResourceRepository) PreviewBulkResourceMutation(ctx context.Context, re
 		snapshots = append(snapshots, bulkResourceSnapshot(*resource))
 		if _, err := validatedBulkResourceUpdate(*resource, patch, request.Labels); err != nil {
 			validationErrors[resource.ID] = err.Error()
+		} else if refErr != nil {
+			validationErrors[resource.ID] = refErr.Error()
 		}
 	}
 	preview, err := service.PreviewBulkResourceMutation(request, snapshots)
@@ -230,6 +286,10 @@ func (r *ResourceRepository) ConfirmBulkResourceMutation(ctx context.Context, re
 	defer tx.Rollback()
 
 	patch, _ := bulkResourcePatch(request.FieldPatch)
+	refErr := validateBulkReferenceIDs(ctx, tx, patch)
+	if refErr != nil && !errors.Is(refErr, service.ErrEnvironmentNotFound) && !errors.Is(refErr, service.ErrOwnerNotFound) {
+		return service.BulkResourcePreview{}, refErr
+	}
 	ids := make([]uint64, len(request.Targets))
 	for i, target := range request.Targets {
 		ids[i] = target.ResourceID
@@ -250,13 +310,15 @@ func (r *ResourceRepository) ConfirmBulkResourceMutation(ctx context.Context, re
 		}
 		resources[id] = *resource
 		current := []model.Resource{*resource}
-		if err := r.attachHealthObservations(ctx, current); err != nil {
+		if err := r.attachHealthObservationsWith(ctx, tx, current); err != nil {
 			return service.BulkResourcePreview{}, err
 		}
 		snapshots = append(snapshots, bulkResourceSnapshot(current[0]))
 		input, err := validatedBulkResourceUpdate(*resource, patch, request.Labels)
 		if err != nil {
 			validationErrors[id] = err.Error()
+		} else if refErr != nil {
+			validationErrors[id] = refErr.Error()
 		} else {
 			inputs[id] = input
 		}
@@ -1264,7 +1326,7 @@ const insertResourceSQL = `insert into resources
 	values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`
 
 func (r *ResourceRepository) CreateResource(ctx context.Context, input model.ResourceCreateInput) (*model.Resource, error) {
-	return r.createResource(ctx, input, nil)
+	return r.createResource(ctx, input, nil, 0, "")
 }
 
 // CreateResourceWithProfile inserts the resource and its initial typed profile
@@ -1274,10 +1336,17 @@ func (r *ResourceRepository) CreateResource(ctx context.Context, input model.Res
 // ProfileService.writeProfile in internal/service/profile_service.go; keep the
 // two mappings in sync when profile fields change.
 func (r *ResourceRepository) CreateResourceWithProfile(ctx context.Context, input model.ResourceCreateInput, profile map[string]any) (*model.Resource, error) {
-	return r.createResource(ctx, input, profile)
+	return r.createResource(ctx, input, profile, 0, "")
 }
 
-func (r *ResourceRepository) createResource(ctx context.Context, input model.ResourceCreateInput, profile map[string]any) (*model.Resource, error) {
+func (r *ResourceRepository) CreateResourceWithAudit(ctx context.Context, input model.ResourceCreateInput, profile map[string]any, actorUserID uint64, eventType string) (*model.Resource, error) {
+	if actorUserID == 0 || eventType == "" {
+		return nil, errors.New("inventory audit actor and event type are required")
+	}
+	return r.createResource(ctx, input, profile, actorUserID, eventType)
+}
+
+func (r *ResourceRepository) createResource(ctx context.Context, input model.ResourceCreateInput, profile map[string]any, actorUserID uint64, eventType string) (*model.Resource, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin create resource transaction: %w", err)
@@ -1288,11 +1357,22 @@ func (r *ResourceRepository) createResource(ctx context.Context, input model.Res
 	if err != nil {
 		return nil, err
 	}
+	if actorUserID != 0 && eventType != "" {
+		changes := []model.AuditChange{
+			{Field: "name", Operation: model.AuditChangeAdd, After: input.Name},
+			{Field: "resourceType", Operation: model.AuditChangeAdd, After: string(input.ResourceType)},
+			{Field: "environmentId", Operation: model.AuditChangeAdd, After: input.EnvironmentID},
+			{Field: "ownerId", Operation: model.AuditChangeAdd, After: input.OwnerID},
+		}
+		if err := insertInventoryAuditTx(ctx, tx, actorUserID, resourceID, eventType, changes); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit create resource transaction: %w", err)
 	}
 
-	return r.GetResource(resourceID)
+	return r.GetResourceContext(ctx, resourceID)
 }
 
 func createResourceTx(ctx context.Context, tx *sql.Tx, input model.ResourceCreateInput, profile map[string]any) (uint64, error) {
@@ -1404,16 +1484,16 @@ func collectorIngestionPayloadHash(rows []service.IngestionRow, reviewedFingerpr
 }
 
 func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []service.IngestionRow, reviewedFingerprint string, actorUserID, actorMachinePrincipalID uint64, collectorEntry *model.CollectorScanLedgerEntry) (*service.IngestionPreview, error) {
-	ids, err := findIngestionCandidateIDs(ctx, r.db, rows)
-	if err != nil {
-		return nil, err
-	}
-	candidateIDs := sortedIDSet(ids)
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin ingestion confirmation transaction: %w", err)
 	}
 	defer tx.Rollback()
+	ids, err := findIngestionCandidateIDs(ctx, tx, rows)
+	if err != nil {
+		return nil, err
+	}
+	candidateIDs := sortedIDSet(ids)
 	if collectorEntry != nil {
 		if _, claimed, err := ClaimCollectorScan(ctx, tx, *collectorEntry); err != nil {
 			return nil, mapCollectorScanError(err)
@@ -2613,7 +2693,42 @@ func (r *ResourceRepository) ArchiveResource(ctx context.Context, id uint64, rea
 		return nil, fmt.Errorf("archive resource %d: %w", id, err)
 	}
 
-	return r.GetResource(id)
+	return r.GetResourceContext(ctx, id)
+}
+
+func (r *ResourceRepository) ArchiveResourceWithAudit(ctx context.Context, id uint64, reason string, actorUserID uint64, eventType string) (*model.Resource, error) {
+	if actorUserID == 0 || eventType == "" {
+		return nil, errors.New("inventory audit actor and event type are required")
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin archive resource transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `update resources set archived_at = NOW(6), archived_by = ?, archive_reason = ? where id = ? and archived_at is null`, actorUserID, reason, id)
+	if err != nil {
+		return nil, fmt.Errorf("archive resource %d: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("archive resource %d rows affected: %w", id, err)
+	}
+	if affected > 0 {
+		changes := []model.AuditChange{
+			{Field: "archived", Operation: model.AuditChangeUpdate, Before: false, After: true},
+		}
+		if reason != "" {
+			changes = append(changes, model.AuditChange{Field: "archiveReason", Operation: model.AuditChangeAdd, After: reason})
+		}
+		if err := insertInventoryAuditTx(ctx, tx, actorUserID, id, eventType, changes); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit archive resource transaction: %w", err)
+	}
+	return r.GetResourceContext(ctx, id)
 }
 
 func (r *ResourceRepository) UnarchiveResource(ctx context.Context, id uint64) (*model.Resource, error) {
@@ -2623,7 +2738,39 @@ func (r *ResourceRepository) UnarchiveResource(ctx context.Context, id uint64) (
 		return nil, fmt.Errorf("unarchive resource %d: %w", id, err)
 	}
 
-	return r.GetResource(id)
+	return r.GetResourceContext(ctx, id)
+}
+
+func (r *ResourceRepository) UnarchiveResourceWithAudit(ctx context.Context, id uint64, actorUserID uint64, eventType string) (*model.Resource, error) {
+	if actorUserID == 0 || eventType == "" {
+		return nil, errors.New("inventory audit actor and event type are required")
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin unarchive resource transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `update resources set archived_at = NULL, archived_by = NULL, archive_reason = NULL where id = ? and archived_at is not null`, id)
+	if err != nil {
+		return nil, fmt.Errorf("unarchive resource %d: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("unarchive resource %d rows affected: %w", id, err)
+	}
+	if affected > 0 {
+		changes := []model.AuditChange{
+			{Field: "archived", Operation: model.AuditChangeUpdate, Before: true, After: false},
+		}
+		if err := insertInventoryAuditTx(ctx, tx, actorUserID, id, eventType, changes); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit unarchive resource transaction: %w", err)
+	}
+	return r.GetResourceContext(ctx, id)
 }
 
 type resourceScanner interface {
@@ -2696,6 +2843,10 @@ func setManualHealthOverride(resource *model.Resource, value sql.NullString) {
 }
 
 func (r *ResourceRepository) attachHealthObservations(ctx context.Context, resources []model.Resource) error {
+	return r.attachHealthObservationsWith(ctx, r.db, resources)
+}
+
+func (r *ResourceRepository) attachHealthObservationsWith(ctx context.Context, q resourceRowQueryer, resources []model.Resource) error {
 	if len(resources) == 0 {
 		return nil
 	}
@@ -2706,7 +2857,7 @@ func (r *ResourceRepository) attachHealthObservations(ctx context.Context, resou
 		ids[i] = resources[i].ID
 		args[i] = resources[i].ID
 	}
-	rows, err := r.db.QueryContext(ctx, `select resource_id, health_status, observed_at, observer
+	rows, err := q.QueryContext(ctx, `select resource_id, health_status, observed_at, observer
 		from resource_health_observations where resource_id in (`+buildInClause(len(ids))+`)`, args...)
 	if err != nil {
 		return fmt.Errorf("list health observations: %w", err)

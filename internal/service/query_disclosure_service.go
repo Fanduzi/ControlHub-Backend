@@ -40,6 +40,21 @@ var ErrQueryDisclosurePolicyNotFound = errors.New("disclosure policy not found")
 // service consume. There is no fallback: a scope with no row is fail-closed
 // "no policy", and lookup never borrows a same-named policy from another
 // schema or database.
+// DisclosurePolicyScope identifies one exact five-part column scope (under a
+// fixed targetResourceID).
+type DisclosurePolicyScope struct {
+	Database string
+	Schema   string
+	Object   string
+	Column   string
+}
+
+// QueryDisclosureBatchReader optionally resolves multiple exact column scopes
+// for one target in a single batched query.
+type QueryDisclosureBatchReader interface {
+	GetByScopes(ctx context.Context, targetResourceID uint64, scopes []DisclosurePolicyScope) (map[DisclosurePolicyScope]model.ResultDisclosurePolicy, error)
+}
+
 type QueryDisclosureReader interface {
 	ListByTarget(ctx context.Context, targetResourceID uint64) ([]model.ResultDisclosurePolicy, error)
 	GetByScope(ctx context.Context, targetResourceID uint64, database, schema, object, column string) (model.ResultDisclosurePolicy, error)
@@ -50,6 +65,14 @@ type QueryDisclosureWriter interface {
 	Insert(ctx context.Context, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error)
 	Update(ctx context.Context, req model.ResultDisclosurePolicyUpsertRequest) error
 	Delete(ctx context.Context, targetResourceID uint64, database, schema, object, column string) error
+}
+
+// QueryDisclosureAuditWriter optionally persists disclosure policy mutations
+// and their audit events in a single database transaction.
+type QueryDisclosureAuditWriter interface {
+	InsertWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error)
+	UpdateWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) error
+	DeleteWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema, object, column string) error
 }
 
 // DisclosurePlan is the resolved disclosure decision for a query's columns.
@@ -99,6 +122,16 @@ func (s *QueryDisclosureService) ListPolicies(ctx context.Context, targetResourc
 // CreatePolicy inserts a new disclosure policy. Validates target existence,
 // request fields, and the engine-conditional scope contract first.
 func (s *QueryDisclosureService) CreatePolicy(ctx context.Context, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error) {
+	return s.createPolicy(ctx, 0, req)
+}
+
+// CreatePolicyWithAudit inserts a new disclosure policy and writes a
+// same-transaction audit event attributed to actorUserID when supported.
+func (s *QueryDisclosureService) CreatePolicyWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error) {
+	return s.createPolicy(ctx, actorUserID, req)
+}
+
+func (s *QueryDisclosureService) createPolicy(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) (uint64, error) {
 	if err := req.Validate(); err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}
@@ -109,12 +142,27 @@ func (s *QueryDisclosureService) CreatePolicy(ctx context.Context, req model.Res
 	if err := validatePolicyScope(target, req.SchemaName, req.DatabaseName, req.ObjectName, req.ColumnName); err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}
+	if actorUserID != 0 {
+		if audited, ok := s.writer.(QueryDisclosureAuditWriter); ok {
+			return audited.InsertWithAudit(ctx, actorUserID, req)
+		}
+	}
 	return s.writer.Insert(ctx, req)
 }
 
 // UpdatePolicy modifies an existing disclosure policy. Validates target
 // existence, request fields, and the engine-conditional scope contract first.
 func (s *QueryDisclosureService) UpdatePolicy(ctx context.Context, req model.ResultDisclosurePolicyUpsertRequest) error {
+	return s.updatePolicy(ctx, 0, req)
+}
+
+// UpdatePolicyWithAudit modifies a disclosure policy and writes a
+// same-transaction audit event attributed to actorUserID when supported.
+func (s *QueryDisclosureService) UpdatePolicyWithAudit(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) error {
+	return s.updatePolicy(ctx, actorUserID, req)
+}
+
+func (s *QueryDisclosureService) updatePolicy(ctx context.Context, actorUserID uint64, req model.ResultDisclosurePolicyUpsertRequest) error {
 	if err := req.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}
@@ -125,11 +173,21 @@ func (s *QueryDisclosureService) UpdatePolicy(ctx context.Context, req model.Res
 	if err := validatePolicyScope(target, req.SchemaName, req.DatabaseName, req.ObjectName, req.ColumnName); err != nil {
 		return fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}
-	if err := s.writer.Update(ctx, req); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	var errWrite error
+	if actorUserID != 0 {
+		if audited, ok := s.writer.(QueryDisclosureAuditWriter); ok {
+			errWrite = audited.UpdateWithAudit(ctx, actorUserID, req)
+		} else {
+			errWrite = s.writer.Update(ctx, req)
+		}
+	} else {
+		errWrite = s.writer.Update(ctx, req)
+	}
+	if errWrite != nil {
+		if errors.Is(errWrite, sql.ErrNoRows) {
 			return ErrQueryDisclosurePolicyNotFound
 		}
-		return err
+		return errWrite
 	}
 	return nil
 }
@@ -139,12 +197,27 @@ func (s *QueryDisclosureService) UpdatePolicy(ctx context.Context, req model.Res
 // PostgreSQL scopes require an explicit schema, other engines keep the
 // empty-schema identity.
 func (s *QueryDisclosureService) DeletePolicy(ctx context.Context, targetResourceID uint64, database, schema, object, column string) error {
+	return s.deletePolicy(ctx, 0, targetResourceID, database, schema, object, column)
+}
+
+// DeletePolicyWithAudit removes a disclosure policy and writes a
+// same-transaction audit event attributed to actorUserID when supported.
+func (s *QueryDisclosureService) DeletePolicyWithAudit(ctx context.Context, actorUserID, targetResourceID uint64, database, schema, object, column string) error {
+	return s.deletePolicy(ctx, actorUserID, targetResourceID, database, schema, object, column)
+}
+
+func (s *QueryDisclosureService) deletePolicy(ctx context.Context, actorUserID, targetResourceID uint64, database, schema, object, column string) error {
 	target, err := s.lookupTarget(ctx, targetResourceID)
 	if err != nil {
 		return err
 	}
 	if err := validatePolicyScope(target, schema, database, object, column); err != nil {
 		return fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
+	}
+	if actorUserID != 0 {
+		if audited, ok := s.writer.(QueryDisclosureAuditWriter); ok {
+			return audited.DeleteWithAudit(ctx, actorUserID, targetResourceID, database, schema, object, column)
+		}
 	}
 	return s.writer.Delete(ctx, targetResourceID, database, schema, object, column)
 }
@@ -292,13 +365,67 @@ func (s *QueryDisclosureService) Apply(
 // marked raw_copy_allowed without a policy lookup.
 func (s *QueryDisclosureService) buildDisclosurePlan(ctx context.Context, targetResourceID uint64, projection ProjectionPlan) (DisclosurePlan, error) {
 	plan := DisclosurePlan{Columns: make([]ColumnDisclosure, 0, len(projection.Columns))}
-	resolvedModes := make(map[string]model.ResultDisclosureMode, len(projection.Columns))
+	resolvedModes := make(map[DisclosurePolicyScope]model.ResultDisclosureMode, len(projection.Columns)+len(projection.ClauseColumns))
+
+	var batchPolicies map[DisclosurePolicyScope]model.ResultDisclosurePolicy
+	haveBatch := false
+	if batchReader, ok := s.policies.(QueryDisclosureBatchReader); ok {
+		seenScopes := make(map[DisclosurePolicyScope]struct{}, len(projection.Columns)+len(projection.ClauseColumns))
+		scopes := make([]DisclosurePolicyScope, 0, len(projection.Columns)+len(projection.ClauseColumns))
+		addScope := func(col ColumnProvenance) {
+			if col.SourceDatabase == "" && col.SourceObject == "" && col.SourceColumn == "" {
+				return
+			}
+			sc := DisclosurePolicyScope{
+				Database: col.SourceDatabase,
+				Schema:   col.SourceSchema,
+				Object:   col.SourceObject,
+				Column:   col.SourceColumn,
+			}
+			if _, dup := seenScopes[sc]; !dup {
+				seenScopes[sc] = struct{}{}
+				scopes = append(scopes, sc)
+			}
+		}
+		for _, col := range projection.Columns {
+			addScope(col)
+		}
+		for _, col := range projection.ClauseColumns {
+			addScope(col)
+		}
+		if len(scopes) > 0 {
+			loaded, err := batchReader.GetByScopes(ctx, targetResourceID, scopes)
+			if err != nil {
+				return DisclosurePlan{}, fmt.Errorf("%w: %w", ErrQueryDisclosureBackendFailure, err)
+			}
+			batchPolicies = loaded
+			haveBatch = true
+		}
+	}
+
 	lookupMode := func(col ColumnProvenance) (model.ResultDisclosureMode, error) {
-		key := col.SourceDatabase + "\x00" + col.SourceSchema + "\x00" + col.SourceObject + "\x00" + col.SourceColumn
+		key := DisclosurePolicyScope{
+			Database: col.SourceDatabase,
+			Schema:   col.SourceSchema,
+			Object:   col.SourceObject,
+			Column:   col.SourceColumn,
+		}
 		if mode, ok := resolvedModes[key]; ok {
 			return mode, nil
 		}
-		policy, err := s.policies.GetByScope(ctx, targetResourceID, col.SourceDatabase, col.SourceSchema, col.SourceObject, col.SourceColumn)
+		var (
+			policy model.ResultDisclosurePolicy
+			err    error
+		)
+		if haveBatch {
+			var found bool
+			policy, found = batchPolicies[key]
+			if !found {
+				err = sql.ErrNoRows
+			}
+		} else {
+			policy, err = s.policies.GetByScope(ctx, targetResourceID, col.SourceDatabase, col.SourceSchema, col.SourceObject, col.SourceColumn)
+		}
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return "", fmt.Errorf("%w: no policy for %s.%s.%s", ErrQueryDisclosureBlocked, col.SourceDatabase, col.SourceObject, col.SourceColumn)

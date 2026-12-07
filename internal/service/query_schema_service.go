@@ -110,8 +110,8 @@ func (s *QuerySchemaService) ListDatabases(
 
 	// 3. Call inspector (with singleflight coalescing).
 	var resp model.DatabaseListResponse
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		items, pageInfo, iErr := s.inspector.ListDatabases(ctx, bound.dsn, q, includeSystem, page, pageSize)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		items, pageInfo, iErr := s.inspector.ListDatabases(sfCtx, bound.dsn, q, includeSystem, page, pageSize)
 		if iErr != nil {
 			return nil, iErr
 		}
@@ -211,8 +211,8 @@ func (s *QuerySchemaService) ListObjects(
 
 	// 3. Call inspector (with singleflight coalescing).
 	var resp model.ObjectListResponse
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		items, pageInfo, iErr := s.inspector.ListObjects(ctx, bound.dsn, database, kind, q, page, pageSize)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		items, pageInfo, iErr := s.inspector.ListObjects(sfCtx, bound.dsn, database, kind, q, page, pageSize)
 		if iErr != nil {
 			return nil, iErr
 		}
@@ -286,8 +286,8 @@ func (s *QuerySchemaService) GetObjectDetails(
 
 	// 3. Call inspector (with singleflight coalescing).
 	var resp model.ObjectDetailResponse
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		detail, iErr := s.inspector.GetObjectDetails(ctx, bound.dsn, database, name, kind)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		detail, iErr := s.inspector.GetObjectDetails(sfCtx, bound.dsn, database, name, kind)
 		if iErr != nil {
 			return nil, iErr
 		}
@@ -356,8 +356,8 @@ func (s *QuerySchemaService) GetRelationshipMap(
 
 	// 4. Call inspector (with singleflight coalescing).
 	var resp model.RelationshipMapResponse
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		result, iErr := s.inspector.GetRelationshipMap(ctx, bound.dsn, database, name)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		result, iErr := s.inspector.GetRelationshipMap(sfCtx, bound.dsn, database, name)
 		if iErr != nil {
 			return nil, iErr
 		}
@@ -648,8 +648,8 @@ func (s *QuerySchemaService) listPGDatabases(
 			return cached.(model.DatabaseListResponse), nil
 		}
 	}
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		items, pageInfo, err := s.postgresCatalog().ListFixedDatabase(ctx, bound.pgConfig, bound.Credential.DatabaseName, q, page, pageSize)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		items, pageInfo, err := s.postgresCatalog().ListFixedDatabase(sfCtx, bound.pgConfig, bound.Credential.DatabaseName, q, page, pageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -695,8 +695,8 @@ func (s *QuerySchemaService) listPGSchemas(
 			return cached.(model.SchemaListResponse), nil
 		}
 	}
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		items, pageInfo, err := s.postgresCatalog().ListSchemas(ctx, bound.pgConfig, bound.Credential.DatabaseName, q, page, pageSize)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		items, pageInfo, err := s.postgresCatalog().ListSchemas(sfCtx, bound.pgConfig, bound.Credential.DatabaseName, q, page, pageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -748,8 +748,8 @@ func (s *QuerySchemaService) listPGObjects(
 			return cached.(model.ObjectListResponse), nil
 		}
 	}
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		pinned, items, pageInfo, err := s.postgresCatalog().ListObjects(ctx, bound.pgConfig, bound.Credential.DatabaseName, schemaName, bound.Credential.DefaultSchema, kind, q, page, pageSize)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		pinned, items, pageInfo, err := s.postgresCatalog().ListObjects(sfCtx, bound.pgConfig, bound.Credential.DatabaseName, schemaName, bound.Credential.DefaultSchema, kind, q, page, pageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -798,8 +798,8 @@ func (s *QuerySchemaService) getPGObjectDetails(
 			return cached.(model.ObjectDetailResponse), nil
 		}
 	}
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		resp, err := s.postgresCatalog().GetObjectDetails(ctx, bound.pgConfig, bound.Credential.DatabaseName, schemaName, bound.Credential.DefaultSchema, name, kind)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		resp, err := s.postgresCatalog().GetObjectDetails(sfCtx, bound.pgConfig, bound.Credential.DatabaseName, schemaName, bound.Credential.DefaultSchema, name, kind)
 		if err != nil {
 			return nil, err
 		}
@@ -841,8 +841,8 @@ func (s *QuerySchemaService) getPGRelationshipMap(
 			return cached.(model.RelationshipMapResponse), nil
 		}
 	}
-	val, sfErr, _ := s.cache.Do(key, func() (any, error) {
-		resp, err := s.postgresCatalog().GetRelationshipMap(ctx, bound.pgConfig, bound.Credential.DatabaseName, schemaName, bound.Credential.DefaultSchema, name)
+	val, sfErr, _ := s.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		resp, err := s.postgresCatalog().GetRelationshipMap(sfCtx, bound.pgConfig, bound.Credential.DatabaseName, schemaName, bound.Credential.DefaultSchema, name)
 		if err != nil {
 			return nil, err
 		}

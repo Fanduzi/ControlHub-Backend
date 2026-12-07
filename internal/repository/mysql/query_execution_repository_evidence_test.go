@@ -86,10 +86,10 @@ func TestListExecutionsProjectsMachinePrincipalIdentity(t *testing.T) {
 	defer db.Close()
 
 	createdAt := time.Date(2026, 8, 30, 6, 0, 0, 0, time.UTC)
-	// The mixed history read is one consistent UNION: the execution arm plus
-	// the claim arm (unlinked/broken-link occupancy rows), ordered by activity.
-	mock.ExpectQuery(`SELECT \* FROM \(SELECT 0 AS kind, qe\.created_at AS activity_at.*UNION ALL SELECT 1 AS kind, c\.claimed_at AS activity_at.*LEFT JOIN machine_principals mp ON mp\.id = c\.actor_machine_principal_id.*ORDER BY u\.activity_at DESC, u\.kind ASC, u\.ref_num DESC, u\.ref_str DESC LIMIT \?`).
-		WithArgs(uint64(22), uint64(22), 20).
+	// The mixed history read is one consistent bounded UNION: the execution arm plus
+	// the claim arm (unlinked/broken-link occupancy rows), each pre-bounded and ordered by activity.
+	mock.ExpectQuery(`SELECT \* FROM \(\(SELECT 0 AS kind, qe\.created_at AS activity_at.*ORDER BY qe\.created_at DESC, qe\.id DESC LIMIT \?\) UNION ALL \(SELECT 1 AS kind, c\.claimed_at AS activity_at.*LEFT JOIN machine_principals mp ON mp\.id = c\.actor_machine_principal_id.*ORDER BY c\.claimed_at DESC, c\.client_execution_id DESC LIMIT \?\)\) u ORDER BY u\.activity_at DESC, u\.kind ASC, u\.ref_num DESC, u\.ref_str DESC LIMIT \?`).
+		WithArgs(uint64(22), 20, uint64(22), 20, 20).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"kind", "activity_at", "ref_num", "ref_str",
 			"target_resource_id", "actor_user_id", "actor_machine_principal_id", "engine",
