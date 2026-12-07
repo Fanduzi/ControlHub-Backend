@@ -626,22 +626,44 @@ const statementPreviewMax = 512
 // (SLEEP, BENCHMARK) or read server files (LOAD_FILE). Named-lock advisory
 // functions are rejected separately via the *LockingFunc node.
 var forbiddenFunctions = map[string]struct{}{
-	"SLEEP":     {},
-	"BENCHMARK": {},
-	"LOAD_FILE": {},
+	"SLEEP":                      {},
+	"BENCHMARK":                  {},
+	"LOAD_FILE":                  {},
+	"WAIT_FOR_EXECUTED_GTID_SET": {},
+	"SOURCE_POS_WAIT":            {},
+	"MASTER_POS_WAIT":            {},
 }
 
 // rejectForbiddenNodes walks the SELECT and returns a wrapped
 // ErrQueryStatementNotAllowed on the first forbidden construct. It inspects
-// *FuncExpr (resource/file functions), *LockingFunc (advisory named locks:
-// GET_LOCK/RELEASE_LOCK/IS_FREE_LOCK/IS_USED_LOCK), and *AssignmentExpr
-// (@var := ... user-variable assignment).
+// nested *Select/*Union nodes (Into / Lock), *FuncExpr (resource/wait/file
+// functions), *GTIDFuncExpr (GTID wait functions), *LockingFunc (advisory
+// named locks), and *AssignmentExpr (@var := ...).
 func (g *QueryGuard) rejectForbiddenNodes(sel *sqlparser.Select) error {
 	err := sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
+		case *sqlparser.Select:
+			if n.Into != nil {
+				return false, fmt.Errorf("%w: INTO clause is not allowed", ErrQueryStatementNotAllowed)
+			}
+			if n.Lock != sqlparser.NoLock {
+				return false, fmt.Errorf("%w: locking clause is not allowed", ErrQueryStatementNotAllowed)
+			}
+		case *sqlparser.Union:
+			if n.Into != nil {
+				return false, fmt.Errorf("%w: INTO clause is not allowed", ErrQueryStatementNotAllowed)
+			}
+			if n.Lock != sqlparser.NoLock {
+				return false, fmt.Errorf("%w: locking clause is not allowed", ErrQueryStatementNotAllowed)
+			}
 		case *sqlparser.FuncExpr:
 			if _, bad := forbiddenFunctions[strings.ToUpper(n.Name.String())]; bad {
 				return false, fmt.Errorf("%w: function %s is not allowed", ErrQueryStatementNotAllowed, n.Name.String())
+			}
+		case *sqlparser.GTIDFuncExpr:
+			switch n.Type {
+			case sqlparser.WaitForExecutedGTIDSetType, sqlparser.WaitUntilSQLThreadAfterGTIDSType:
+				return false, fmt.Errorf("%w: function %s is not allowed", ErrQueryStatementNotAllowed, n.Type.ToString())
 			}
 		case *sqlparser.LockingFunc:
 			return false, fmt.Errorf("%w: advisory named-lock function is not allowed", ErrQueryStatementNotAllowed)

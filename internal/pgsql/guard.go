@@ -47,9 +47,11 @@ var (
 // advance sequences, allocate xids, or open remote connections. Compared on
 // the unqualified final name, lowercased.
 var forbiddenFunctions = map[string]struct{}{
-	"pg_sleep":   {},
-	"set_config": {}, // session mutation equivalent of SET
-	"nextval":    {}, "setval": {}, "currval": {},
+	"pg_sleep":       {},
+	"pg_sleep_for":   {},
+	"pg_sleep_until": {},
+	"set_config":     {}, // session mutation equivalent of SET
+	"nextval":        {}, "setval": {}, "currval": {},
 	"pg_terminate_backend": {}, "pg_cancel_backend": {},
 	"pg_reload_conf": {}, "pg_rotate_logfile": {}, "pg_create_restore_point": {},
 	"pg_switch_wal": {}, "pg_backup_start": {}, "pg_backup_stop": {}, "pg_promote": {},

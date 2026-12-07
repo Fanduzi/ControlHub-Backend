@@ -8,8 +8,10 @@ import (
 	"net/http"
 )
 
+const defaultMaxJSONBodyBytes int64 = 1 << 20 // 1 MiB
+
 func decodeJSONBody(r *http.Request, target any) error {
-	return decodeJSON(r.Body, target)
+	return decodeJSON(http.MaxBytesReader(nil, r.Body, defaultMaxJSONBodyBytes), target)
 }
 
 func decodeJSON(body io.Reader, target any) error {

@@ -16,3 +16,5 @@
 /.argon2id-budget/
 /.review-screenshots/
 /advisor-plans/
+/server
+/cutover-local

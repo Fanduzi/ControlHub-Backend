@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"vitess.io/vitess/go/vt/sqlparser"
@@ -21,9 +22,12 @@ type ColumnProvenance struct {
 	SourceColumn   string
 }
 
-// ProjectionPlan is the resolved list of column provenances from a SELECT.
+// ProjectionPlan is the resolved list of column provenances from a SELECT,
+// along with any columns referenced in non-projection clauses (WHERE, GROUP BY,
+// HAVING, ORDER BY) that must carry a raw_copy_allowed disclosure policy.
 type ProjectionPlan struct {
-	Columns []ColumnProvenance
+	Columns       []ColumnProvenance
+	ClauseColumns []ColumnProvenance
 }
 
 type projectionSource struct {
@@ -85,6 +89,7 @@ func resolveExecuteProjection(ctx context.Context, inspector QuerySchemaInspecto
 	}
 
 	columns := projectionColumnNames(detail.Columns)
+	aliasToColumns := make(map[string][]string, len(selectStatement.SelectExprs.Exprs))
 	plan := ProjectionPlan{Columns: make([]ColumnProvenance, 0, len(selectStatement.SelectExprs.Exprs))}
 	for _, expression := range selectStatement.SelectExprs.Exprs {
 		switch expr := expression.(type) {
@@ -107,13 +112,126 @@ func resolveExecuteProjection(ctx context.Context, inspector QuerySchemaInspecto
 			outputName := column.Name.String()
 			if !expr.As.IsEmpty() {
 				outputName = expr.As.String()
+				lowerAlias := strings.ToLower(outputName)
+				aliasToColumns[lowerAlias] = append(aliasToColumns[lowerAlias], sourceColumn)
 			}
 			plan.Columns = append(plan.Columns, source.provenance(outputName, sourceColumn))
 		default:
 			return ProjectionPlan{}, fmt.Errorf("%w: %s", errProjectionUnsupported, sqlparser.String(expression))
 		}
 	}
+	clauseCols, err := collectClauseColumns(selectStatement, source, columns, aliasToColumns, plan.Columns)
+	if err != nil {
+		return ProjectionPlan{}, err
+	}
+	plan.ClauseColumns = clauseCols
 	return plan, nil
+}
+
+func collectClauseColumns(
+	stmt *sqlparser.Select,
+	source projectionSource,
+	columns map[string]string,
+	aliasToColumns map[string][]string,
+	projected []ColumnProvenance,
+) ([]ColumnProvenance, error) {
+	seen := make(map[string]struct{})
+	var refs []ColumnProvenance
+	record := func(sourceColumn string) {
+		key := strings.ToLower(sourceColumn)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		refs = append(refs, source.provenance(sourceColumn, sourceColumn))
+	}
+
+	walkClause := func(node sqlparser.SQLNode, allowAlias bool) error {
+		if node == nil {
+			return nil
+		}
+		return sqlparser.Walk(func(n sqlparser.SQLNode) (bool, error) {
+			switch v := n.(type) {
+			case *sqlparser.Subquery:
+				return false, fmt.Errorf("%w: subquery in clause is not supported", errProjectionUnsupported)
+			case *sqlparser.ColName:
+				if !matchesProjectionSource(v.Qualifier, source) {
+					return false, fmt.Errorf("%w: unqualified or foreign clause column %s", errProjectionUnsupported, sqlparser.String(v))
+				}
+				lower := strings.ToLower(v.Name.String())
+				matched := false
+				if sourceColumn, ok := columns[lower]; ok {
+					record(sourceColumn)
+					matched = true
+				}
+				if allowAlias && v.Qualifier.IsEmpty() {
+					if aliasedCols, ok := aliasToColumns[lower]; ok {
+						for _, sourceColumn := range aliasedCols {
+							record(sourceColumn)
+						}
+						matched = true
+					}
+				}
+				if matched {
+					return true, nil
+				}
+				return false, fmt.Errorf("%w: unknown clause column %s", errProjectionUnsupported, sqlparser.String(v))
+			}
+			return true, nil
+		}, node)
+	}
+
+	recordOrdinal := func(expr sqlparser.Expr) error {
+		lit, ok := expr.(*sqlparser.Literal)
+		if !ok || lit.Type != sqlparser.IntVal {
+			return nil
+		}
+		idx, err := strconv.Atoi(lit.Val)
+		if err != nil || idx < 1 || idx > len(projected) {
+			return fmt.Errorf("%w: invalid ordinal position %s", errProjectionUnsupported, lit.Val)
+		}
+		if col := projected[idx-1]; col.SourceColumn != "" {
+			record(col.SourceColumn)
+		}
+		return nil
+	}
+
+	if stmt.Where != nil {
+		if err := walkClause(stmt.Where, false); err != nil {
+			return nil, err
+		}
+	}
+	if stmt.GroupBy != nil {
+		for _, expr := range stmt.GroupBy.Exprs {
+			if err := recordOrdinal(expr); err != nil {
+				return nil, err
+			}
+		}
+		if err := walkClause(stmt.GroupBy, true); err != nil {
+			return nil, err
+		}
+	}
+	if stmt.Having != nil {
+		if err := walkClause(stmt.Having, true); err != nil {
+			return nil, err
+		}
+	}
+	if len(stmt.OrderBy) > 0 {
+		for _, order := range stmt.OrderBy {
+			if err := recordOrdinal(order.Expr); err != nil {
+				return nil, err
+			}
+		}
+		if err := walkClause(stmt.OrderBy, true); err != nil {
+			return nil, err
+		}
+	}
+	if len(stmt.Windows) > 0 {
+		if err := walkClause(stmt.Windows, false); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
 }
 
 // resolveRelatedRecordProjection resolves the server-generated SELECT * for a
