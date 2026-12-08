@@ -76,7 +76,9 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 		t.Fatalf("authB.VerifyTokenContext = %v", err)
 	}
 
-	// 2. Machine credential issuance + immediate revocation linearizability.
+	// 2. Machine credential issuance + immediate revocation AND external raw SQL
+	// owner deactivation (0 ms staleness — mirrors cmd/bootstrap-admin and
+	// e2e/personal-token-reactivation.spec.ts).
 	issue, err := machineSvcA.Create(ctx, *uA, model.MachinePrincipalCreateRequest{
 		Name:   "phase3-lin-machine",
 		Scopes: []model.MachineScope{model.MachineScopeInventoryRead},
@@ -92,6 +94,39 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 	}
 	if _, err := machineSvcA.Authenticate(ctx, issue.Secret, model.MachineScopeInventoryRead); !errors.Is(err, service.ErrMachineCredentialRevoked) {
 		t.Fatalf("post-revoke Authenticate err = %v, want ErrMachineCredentialRevoked", err)
+	}
+
+	personalIssue, err := machineSvcA.CreateOwn(ctx, *uA, model.PersonalMachinePrincipalCreateRequest{
+		Name: "phase3-lin-personal",
+	})
+	if err != nil {
+		t.Fatalf("machineSvcA.CreateOwned: %v", err)
+	}
+	if _, err := machineSvcA.Authenticate(ctx, personalIssue.Secret, model.MachineScopeGovernedSelect); err != nil {
+		t.Fatalf("personal Authenticate before SQL deactivation: %v", err)
+	}
+	// Simulate an external process (e.g. cmd/bootstrap-admin or mysql CLI)
+	// deactivating the owner directly in MySQL without notifying Go memory.
+	if _, err := db.ExecContext(ctx, `UPDATE users SET is_active = 0, authorization_version = authorization_version + 1 WHERE id = ?`, admin.ID); err != nil {
+		t.Fatalf("external SQL deactivate: %v", err)
+	}
+	if _, err := authA.VerifyTokenContext(ctx, loginResp.Token); !errors.Is(err, service.ErrInvalidToken) {
+		t.Fatalf("VerifyToken after external SQL deactivate = %v, want ErrInvalidToken", err)
+	}
+	if _, err := machineSvcA.Authenticate(ctx, personalIssue.Secret, model.MachineScopeGovernedSelect); !errors.Is(err, service.ErrMachineCredentialRevoked) {
+		t.Fatalf("personal Authenticate after external SQL deactivate = %v, want ErrMachineCredentialRevoked", err)
+	}
+	// Reactivating via external SQL bumps authorization_version again: the old
+	// personal token MUST remain revoked!
+	if _, err := db.ExecContext(ctx, `UPDATE users SET is_active = 1, authorization_version = authorization_version + 1 WHERE id = ?`, admin.ID); err != nil {
+		t.Fatalf("external SQL reactivate: %v", err)
+	}
+	if _, err := machineSvcA.Authenticate(ctx, personalIssue.Secret, model.MachineScopeGovernedSelect); !errors.Is(err, service.ErrMachineCredentialRevoked) {
+		t.Fatalf("personal Authenticate after external SQL reactivate = %v, want ErrMachineCredentialRevoked", err)
+	}
+	loginResp, err = authA.LoginContext(ctx, "phase3-lin@example.com", "phase3-pass-123")
+	if err != nil {
+		t.Fatalf("re-login after external SQL reactivate: %v", err)
 	}
 
 	// 3. Separate repository instance (constructed without WithReadModel, e.g.
@@ -112,7 +147,7 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 		t.Fatalf("re-login after role restore: %v", err)
 	}
 
-	// 4. Resource create -> CMDB in-memory search -> archive linearizability.
+	// 4. Resource create -> CMDB in-memory search -> Replica B SyncEpoch -> archive linearizability.
 	var envID, ownerID uint64
 	if err := db.QueryRowContext(ctx, `SELECT id FROM environments LIMIT 1`).Scan(&envID); err != nil {
 		t.Fatalf("select env: %v", err)
@@ -120,6 +155,7 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 	if err := db.QueryRowContext(ctx, `SELECT id FROM owners LIMIT 1`).Scan(&ownerID); err != nil {
 		t.Fatalf("select owner: %v", err)
 	}
+	resRepoB := mysql.NewResourceRepository(db).WithReadModel(storeB)
 	created, err := resRepoA.CreateResource(ctx, model.ResourceCreateInput{
 		ResourceType:    model.ResourceTypeService,
 		Name:            "phase3-rcu-search-needle",
@@ -137,6 +173,13 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 	if err != nil || total != 1 || len(found) != 1 || found[0].ID != created.ID {
 		t.Fatalf("ListResources search after create = (%v, total=%d, err=%v)", found, total, err)
 	}
+	if err := storeB.SyncEpoch(ctx); err != nil {
+		t.Fatalf("storeB.SyncEpoch after create: %v", err)
+	}
+	foundB, totalB, err := resRepoB.ListResources(ctx, model.ResourceListQuery{Query: "rcu-search-needle", Page: 1, PageSize: 20})
+	if err != nil || totalB != 1 || len(foundB) != 1 || foundB[0].ID != created.ID {
+		t.Fatalf("Replica B ListResources search after SyncEpoch = (%v, total=%d, err=%v)", foundB, totalB, err)
+	}
 	if _, err := resRepoA.ArchiveResource(ctx, created.ID, "done"); err != nil {
 		t.Fatalf("ArchiveResource: %v", err)
 	}
@@ -145,19 +188,16 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 		t.Fatalf("ListResources search after archive = (%v, total=%d, err=%v)", foundAfterArchive, totalAfterArchive, err)
 	}
 
-	// 5. User deactivation on Replica A immediately invalidates on Replica A AND
-	// propagates to Replica B via SyncEpoch!
+	// 5. User deactivation immediately invalidates on BOTH Replica A and Replica B
+	// with 0 ms lag (even before SyncEpoch).
 	if err := authA.SetUserActive(admin.ID, false); err != nil {
 		t.Fatalf("authA.SetUserActive(false): %v", err)
 	}
 	if _, err := authA.VerifyTokenContext(ctx, loginResp.Token); !errors.Is(err, service.ErrInvalidToken) {
 		t.Fatalf("Replica A post-deactivate VerifyToken = %v, want ErrInvalidToken", err)
 	}
-	if err := storeB.SyncEpoch(ctx); err != nil {
-		t.Fatalf("storeB.SyncEpoch: %v", err)
-	}
 	if _, err := authB.VerifyTokenContext(ctx, loginResp.Token); !errors.Is(err, service.ErrInvalidToken) {
-		t.Fatalf("Replica B post-SyncEpoch VerifyToken = %v, want ErrInvalidToken", err)
+		t.Fatalf("Replica B post-deactivate VerifyToken = %v, want ErrInvalidToken", err)
 	}
 }
 
@@ -296,7 +336,7 @@ func TestPhase3_EmpiricalBenchmarks(t *testing.T) {
 		t.Fatalf("initial store refresh: %v", err)
 	}
 
-	// 1. Auth VerifyToken: Live MySQL vs RCU ReadModel
+	// 1. Auth VerifyToken: JOIN+hash vs PK-only + RCU Role lookup (0 ms lag durable auth)
 	rawUserRepo := mysql.NewUserRepository(db)
 	rcuUserRepo := mysql.NewUserRepository(db).WithReadModel(store)
 	rawAuth := service.NewAuthService(rawUserRepo, "bench-secret")
@@ -315,15 +355,14 @@ func TestPhase3_EmpiricalBenchmarks(t *testing.T) {
 	}
 	rawAuthAvg := time.Since(t0) / authN
 
-	const rcuAuthN = 20000
 	t0 = time.Now()
-	for range rcuAuthN {
+	for range authN {
 		if _, err := rcuAuth.VerifyTokenContext(ctx, loginResp.Token); err != nil {
 			t.Fatal(err)
 		}
 	}
-	rcuAuthAvg := time.Since(t0) / rcuAuthN
-	t.Logf("BENCH Auth.VerifyToken: live_mysql=%v/op vs rcu=%v/op (speedup=%.1fx)", rawAuthAvg, rcuAuthAvg, float64(rawAuthAvg)/float64(rcuAuthAvg))
+	rcuAuthAvg := time.Since(t0) / authN
+	t.Logf("BENCH Auth.VerifyToken (live durable): join_with_hash=%v/op vs pk_rcu_role=%v/op (speedup=%.2fx)", rawAuthAvg, rcuAuthAvg, float64(rawAuthAvg)/float64(rcuAuthAvg))
 
 	// 2. Overview Summary: Live MySQL vs Epoch-Cached RCU Overview
 	rawRelRepo := mysql.NewRelationRepository(db)

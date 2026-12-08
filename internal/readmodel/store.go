@@ -1,6 +1,7 @@
 // Package readmodel maintains an immutable, lock-free RCU snapshot of hot
-// ControlHub control-plane state (users, machine credentials, dictionaries,
-// query target credential metadata, and CMDB search corpus).
+// ControlHub control-plane state (dictionaries & role lookup table, query
+// target credential metadata, and the 10-table CMDB search corpus) together
+// with process-local MarkUsed write debouncing.
 //
 // Reads traverse an atomic.Pointer[Snapshot] with zero database round-trips.
 // Every control-plane write calls BumpAndRefresh (or NotifyDB when a caller
@@ -10,15 +11,18 @@
 // staleness). A lightweight background poller observes epoch advances from peer
 // replicas.
 //
-// Per-column result disclosure policies (query_result_disclosure_policies) and
-// single-target execution credentials (GetCredential) are intentionally NOT
-// cached here: they stay on live indexed SQL so fail-closed policy tightening
-// takes effect with 0 ms lag even across replicas or direct DBA SQL updates.
+// Security-critical authorization checks — durable user status/version
+// (users.is_active, users.authorization_version), machine/personal credential
+// revocation/owner state (FindCredential), per-column result disclosure
+// policies (query_result_disclosure_policies), and single-target execution
+// credentials (GetCredential) — intentionally stay on live PK/unique-index SQL
+// so external CLI tools (cmd/bootstrap-admin), emergency SQL revocations, and
+// multi-replica updates take effect on the very next protected request with
+// 0 ms staleness.
 package readmodel
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"strings"
 	"sync"
@@ -133,14 +137,6 @@ func NotifyDB(ctx context.Context, db *sql.DB) error {
 	return firstErr
 }
 
-// MachineCredentialRecord holds the immutable authentication state for one
-// machine or personal credential lookup_id.
-type MachineCredentialRecord struct {
-	Principal  model.MachinePrincipal
-	Credential model.MachineCredential
-	SecretHash [sha256.Size]byte
-}
-
 // ResourceSearchDoc holds pre-lowercased searchable text for one resource,
 // matching the exact 10-table LIKE predicate of ResourceRepository.ListResources.
 type ResourceSearchDoc struct {
@@ -154,12 +150,10 @@ type ResourceSearchDoc struct {
 type Snapshot struct {
 	Epoch                      uint64
 	LoadedAt                   time.Time
-	UsersByID                  map[uint64]model.UserCredential
-	MachineCredsByLookupID     map[string]MachineCredentialRecord
-	MachineCredLastUsed        map[uint64]*time.Time
 	Environments               []model.Environment
 	Owners                     []model.Owner
 	Roles                      []model.Role
+	RolesByID                  map[uint64]string
 	CredentialsByResource      map[uint64][]model.QueryCredentialMetadata
 	InvalidCredentialResources map[uint64]bool
 	SearchDocs                 []ResourceSearchDoc
@@ -423,48 +417,22 @@ func (s *Store) SyncEpoch(ctx context.Context) error {
 	return err
 }
 
-// GetUserByID returns a copy of the cached user credential state for id.
-func (s *Store) GetUserByID(ctx context.Context, id uint64) (*model.UserCredential, bool, error) {
+// GetRoleNameByID resolves role_id -> role name from the lock-free snapshot so
+// UserRepository.FindByIDContext can read live durable user rows by primary key
+// without JOINing roles on every authenticated request.
+func (s *Store) GetRoleNameByID(ctx context.Context, roleID uint64) (string, bool, error) {
 	snap, err := s.Snapshot(ctx)
 	if err != nil || snap == nil {
-		return nil, false, err
+		return "", false, err
 	}
-	u, ok := snap.UsersByID[id]
-	if !ok {
-		return nil, false, nil
-	}
-	cp := u
-	return &cp, true, nil
-}
-
-// GetMachineCredential returns a copy of the cached machine/personal credential
-// state together with LIVE owner active & authorization_version fields resolved
-// from the same immutable Snapshot's UsersByID table.
-func (s *Store) GetMachineCredential(ctx context.Context, lookupID string) (MachineCredentialRecord, bool, uint64, bool, error) {
-	snap, err := s.Snapshot(ctx)
-	if err != nil || snap == nil {
-		return MachineCredentialRecord{}, false, 0, false, err
-	}
-	rec, ok := snap.MachineCredsByLookupID[lookupID]
-	if !ok {
-		return MachineCredentialRecord{}, false, 0, false, nil
-	}
-	cp := cloneMachineCredentialRecord(rec)
-	var ownerActive bool
-	var ownerCurrentVersion uint64
-	if cp.Principal.OwnerUserID != nil {
-		if owner, exists := snap.UsersByID[*cp.Principal.OwnerUserID]; exists {
-			ownerActive = owner.IsActive
-			ownerCurrentVersion = owner.AuthorizationVersion
-		}
-	}
-	return cp, ownerActive, ownerCurrentVersion, true, nil
+	name, ok := snap.RolesByID[roleID]
+	return name, ok, nil
 }
 
 // ShouldPersistMarkUsed returns true when last_used_at should be persisted to
-// MySQL for credentialID: always true on the first observed use (when
-// last_used_at is nil in both process memory and the loaded Snapshot) or once
-// markUsedDebounce has elapsed since the previous persisted timestamp.
+// MySQL for credentialID: always true on the first observed use in this
+// process, or once markUsedDebounce has elapsed since the previous persisted
+// timestamp.
 func (s *Store) ShouldPersistMarkUsed(credentialID uint64, now time.Time) bool {
 	if s == nil {
 		return true
@@ -473,12 +441,7 @@ func (s *Store) ShouldPersistMarkUsed(credentialID uint64, now time.Time) bool {
 	defer s.markUsedMu.Unlock()
 	last, seen := s.lastMarkUsed[credentialID]
 	if !seen {
-		snap := s.snap.Load()
-		if snap == nil || snap.MachineCredLastUsed[credentialID] == nil {
-			return true
-		}
-		last = *snap.MachineCredLastUsed[credentialID]
-		s.lastMarkUsed[credentialID] = last
+		return true
 	}
 	return now.Sub(last) >= s.markUsedDebounce
 }
@@ -574,32 +537,4 @@ func (s *Store) SearchResourceIDs(ctx context.Context, query string) ([]uint64, 
 		}
 	}
 	return matched, nil
-}
-
-func cloneMachineCredentialRecord(rec MachineCredentialRecord) MachineCredentialRecord {
-	cp := rec
-	if rec.Principal.OwnerUserID != nil {
-		v := *rec.Principal.OwnerUserID
-		cp.Principal.OwnerUserID = &v
-	}
-	if rec.Principal.OwnerAuthorizationVersion != nil {
-		v := *rec.Principal.OwnerAuthorizationVersion
-		cp.Principal.OwnerAuthorizationVersion = &v
-	}
-	if rec.Credential.Scopes != nil {
-		cp.Credential.Scopes = append([]model.MachineScope(nil), rec.Credential.Scopes...)
-	}
-	if rec.Credential.LastUsedAt != nil {
-		t := *rec.Credential.LastUsedAt
-		cp.Credential.LastUsedAt = &t
-	}
-	if rec.Credential.RevokedAt != nil {
-		t := *rec.Credential.RevokedAt
-		cp.Credential.RevokedAt = &t
-	}
-	if rec.Credential.RotatedFromCredentialID != nil {
-		v := *rec.Credential.RotatedFromCredentialID
-		cp.Credential.RotatedFromCredentialID = &v
-	}
-	return cp
 }
