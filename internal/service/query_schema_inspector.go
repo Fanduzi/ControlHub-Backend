@@ -146,11 +146,31 @@ type QuerySchemaInspector interface {
 // MySQLSchemaInspector implements QuerySchemaInspector using parameterized
 // information_schema queries. It opens a per-request connection with
 // MaxOpenConns=1 and uses a read-only transaction.
-type MySQLSchemaInspector struct{}
+type MySQLSchemaInspector struct {
+	poolCache *TargetPoolCache
+}
 
 // NewMySQLSchemaInspector constructs a MySQLSchemaInspector.
 func NewMySQLSchemaInspector() *MySQLSchemaInspector {
 	return &MySQLSchemaInspector{}
+}
+
+// WithTargetPoolCache enables bounded target connection pool reuse for schema reads.
+func (s *MySQLSchemaInspector) WithTargetPoolCache(cache *TargetPoolCache) *MySQLSchemaInspector {
+	s.poolCache = cache
+	return s
+}
+
+func (s *MySQLSchemaInspector) openTarget(dsn string) (*sql.DB, func(), error) {
+	if s.poolCache != nil {
+		return s.poolCache.AcquireMySQL(dsn)
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return db, func() { _ = db.Close() }, nil
 }
 
 // EscapeSchemaSearch escapes LIKE-special characters (%, _, \) in a user search
@@ -168,12 +188,11 @@ func (s *MySQLSchemaInspector) ListDatabases(ctx context.Context, dsn string, q 
 	page, pageSize = model.NormalizePagination(page, pageSize)
 	offset := (page - 1) * pageSize
 
-	db, err := sql.Open("mysql", dsn)
+	db, release, err := s.openTarget(dsn)
 	if err != nil {
 		return nil, model.PageInfo{}, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -235,12 +254,11 @@ func (s *MySQLSchemaInspector) ListObjects(ctx context.Context, dsn string, data
 	page, pageSize = model.NormalizePagination(page, pageSize)
 	offset := (page - 1) * pageSize
 
-	db, err := sql.Open("mysql", dsn)
+	db, release, err := s.openTarget(dsn)
 	if err != nil {
 		return nil, model.PageInfo{}, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -302,12 +320,11 @@ func (s *MySQLSchemaInspector) ListObjects(ctx context.Context, dsn string, data
 // single table or view. Response caps set truncated=true instead of silently
 // growing payloads.
 func (s *MySQLSchemaInspector) GetObjectDetails(ctx context.Context, dsn string, database, name, kind string) (*ObjectDetail, error) {
-	db, err := sql.Open("mysql", dsn)
+	db, release, err := s.openTarget(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -341,12 +358,11 @@ func (s *MySQLSchemaInspector) GetObjectDetails(ctx context.Context, dsn string,
 // GetTableDefinition returns the bounded SHOW CREATE TABLE output for a
 // verified base table.
 func (s *MySQLSchemaInspector) GetTableDefinition(ctx context.Context, dsn string, database, name string) (*TableDefinition, error) {
-	db, err := sql.Open("mysql", dsn)
+	db, release, err := s.openTarget(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -424,12 +440,11 @@ type constraintColumn struct {
 // The algorithm caps on distinct constraints (not KCU rows) so that composite
 // FKs are never split across the limit boundary.
 func (s *MySQLSchemaInspector) GetRelationshipMap(ctx context.Context, dsn string, database, name string) (*RelationshipMapResult, error) {
-	db, err := sql.Open("mysql", dsn)
+	db, release, err := s.openTarget(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

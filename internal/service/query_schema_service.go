@@ -54,8 +54,16 @@ type QuerySchemaService struct {
 	cache     *QuerySchemaCache
 	audit     QueryExecutionRepository
 	clock     Clock
+	poolCache *TargetPoolCache
 	// pgCatalog is nil in production. Tests set it to avoid a live pool.
 	pgCatalog pgSchemaCatalog
+}
+
+// WithTargetPoolCache enables bounded target connection pool reuse for
+// PostgreSQL schema browsing and cross-target catalog search.
+func (s *QuerySchemaService) WithTargetPoolCache(cache *TargetPoolCache) *QuerySchemaService {
+	s.poolCache = cache
+	return s
 }
 
 // NewQuerySchemaService wires the service with its dependencies.
@@ -624,7 +632,7 @@ func (s *QuerySchemaService) postgresCatalog() pgSchemaCatalog {
 	if s.pgCatalog != nil {
 		return s.pgCatalog
 	}
-	return livePGSchemaCatalog{}
+	return livePGSchemaCatalog{poolCache: s.poolCache}
 }
 
 func (s *QuerySchemaService) listPGDatabases(

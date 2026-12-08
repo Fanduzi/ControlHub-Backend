@@ -109,6 +109,7 @@ func main() {
 	defer db.Close()
 
 	deps, parts := serverboot.Build(db, cfg)
+	defer parts.Close()
 
 	// The two fixture-only capability flips. Both are construction-time gates
 	// on the REAL production services — this binary changes no handler, claim,

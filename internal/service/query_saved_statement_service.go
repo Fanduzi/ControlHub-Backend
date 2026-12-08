@@ -50,6 +50,7 @@ type QuerySavedStatementService struct {
 	credentials QueryCredentialReader
 	access      *TargetAccessResolver
 	pgCatalog   pgSchemaCatalog
+	poolCache   *TargetPoolCache
 	clickHouse  *CHPreview
 }
 
@@ -82,12 +83,19 @@ func (s *QuerySavedStatementService) WithPGContext(credentials QueryCredentialRe
 // WithCHContext hooks saved queries into the governed ClickHouse controller.
 func (s *QuerySavedStatementService) WithCHContext(preview *CHPreview) { s.clickHouse = preview }
 
+// WithTargetPoolCache enables bounded target connection pool reuse for
+// PostgreSQL saved-statement context validation and restore checks.
+func (s *QuerySavedStatementService) WithTargetPoolCache(cache *TargetPoolCache) *QuerySavedStatementService {
+	s.poolCache = cache
+	return s
+}
+
 // pgRestoreCatalog returns the configured catalog or the live implementation.
 func (s *QuerySavedStatementService) pgRestoreCatalog() pgSchemaCatalog {
 	if s.pgCatalog != nil {
 		return s.pgCatalog
 	}
-	return livePGSchemaCatalog{}
+	return livePGSchemaCatalog{poolCache: s.poolCache}
 }
 
 // List returns saved statements visible to the actor for a target.

@@ -33,8 +33,9 @@ type QueryExecutorCaps struct {
 // and total-response caps and returns ErrQueryResultTooLarge when the column cap
 // is exceeded (a controlled failure, not a 500).
 type MySQLQueryExecutor struct {
-	caps   QueryExecutorCaps
-	openDB func(string) (*sql.DB, error)
+	caps      QueryExecutorCaps
+	openDB    func(string) (*sql.DB, error)
+	poolCache *TargetPoolCache
 }
 
 // NewMySQLQueryExecutor builds an executor, filling zero caps with defaults.
@@ -49,9 +50,14 @@ func NewMySQLQueryExecutor(caps QueryExecutorCaps) *MySQLQueryExecutor {
 		caps.MaxResponseBytes = defaultMaxResponseBytes
 	}
 	return &MySQLQueryExecutor{
-		caps:   caps,
-		openDB: func(dsn string) (*sql.DB, error) { return sql.Open("mysql", dsn) },
+		caps: caps,
 	}
+}
+
+// WithTargetPoolCache enables bounded target connection pool reuse for this executor.
+func (e *MySQLQueryExecutor) WithTargetPoolCache(cache *TargetPoolCache) *MySQLQueryExecutor {
+	e.poolCache = cache
+	return e
 }
 
 // Query executes the guarded SELECT and returns the bounded result. The DSN is
@@ -67,12 +73,11 @@ func (e *MySQLQueryExecutor) QueryTemplate(ctx context.Context, dsn string, stat
 }
 
 func (e *MySQLQueryExecutor) queryGuarded(ctx context.Context, dsn string, guarded GuardedQuery, args ...any) (QueryDatabaseResult, error) {
-	db, err := e.openTarget(dsn)
+	db, release, err := e.acquireTarget(dsn)
 	if err != nil {
 		return QueryDatabaseResult{}, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 
 	// Read-only transaction as defense in depth behind the SQL guard.
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -99,12 +104,11 @@ func (e *MySQLQueryExecutor) queryGuarded(ctx context.Context, dsn string, guard
 // the service-supplied values, and enforces the same column/cell/payload caps as
 // Query. This method is not a generic parameterized-query API.
 func (e *MySQLQueryExecutor) QueryRelatedRecords(ctx context.Context, dsn string, input RelatedRecordsQueryInput) (QueryDatabaseResult, error) {
-	db, err := e.openTarget(dsn)
+	db, release, err := e.acquireTarget(dsn)
 	if err != nil {
 		return QueryDatabaseResult{}, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -121,11 +125,24 @@ func (e *MySQLQueryExecutor) QueryRelatedRecords(ctx context.Context, dsn string
 	return e.scanBoundedRows(rows, input.Limit, false)
 }
 
-func (e *MySQLQueryExecutor) openTarget(dsn string) (*sql.DB, error) {
+func (e *MySQLQueryExecutor) acquireTarget(dsn string) (*sql.DB, func(), error) {
 	if e.openDB != nil {
-		return e.openDB(dsn)
+		db, err := e.openDB(dsn)
+		if err != nil {
+			return nil, nil, err
+		}
+		db.SetMaxOpenConns(1)
+		return db, func() { _ = db.Close() }, nil
 	}
-	return sql.Open("mysql", dsn)
+	if e.poolCache != nil {
+		return e.poolCache.AcquireMySQL(dsn)
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return db, func() { _ = db.Close() }, nil
 }
 
 // scanBoundedRows reads rows into a bounded QueryDatabaseResult, enforcing

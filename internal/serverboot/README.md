@@ -7,7 +7,7 @@ The single dependency-injection seam that builds the production
 
 | File | Responsibility |
 |------|---------------|
-| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), plus `Parts` (the concrete services a test-only assembly may additionally gate) and `RealClock` |
+| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, and ClickHouse query/explain/schema services, plus `Parts` (exposing `Close()` for graceful pool shutdown and test-only assembly gates) and `RealClock` |
 
 ## Contract
 

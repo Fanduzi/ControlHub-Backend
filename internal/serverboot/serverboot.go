@@ -34,6 +34,17 @@ type Parts struct {
 	// QueryConnectionLister a fixture assembly may wire onto the target read
 	// model.
 	QueryExecutions *mysql.QueryExecutionRepository
+	// TargetPools owns bounded read-only target connection pools shared across
+	// query execution, explain, and schema services. Callers should call Close
+	// on graceful shutdown after HTTP draining finishes.
+	TargetPools *service.TargetPoolCache
+}
+
+// Close releases process-level resources owned by the assembled services.
+func (p Parts) Close() {
+	if p.TargetPools != nil {
+		p.TargetPools.Close()
+	}
 }
 
 // RealClock implements service.Clock with the wall clock.
@@ -71,13 +82,18 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	// for MySQL/TiDB query targets — metadata only, never a DSN.
 	queryCredentialSvc := service.NewQueryCredentialService(queryTargetRepo, queryExecutionRepo, credentialResolver)
 
+	// Bounded read-only target connection pool cache shared across MySQL/TiDB,
+	// PostgreSQL, and ClickHouse query, explain, and schema services.
+	targetPools := service.NewTargetPoolCache(service.TargetPoolCacheConfig{Clock: RealClock{}})
+	mysqlSchemaInspector := service.NewMySQLSchemaInspector().WithTargetPoolCache(targetPools)
+
 	// Query disclosure policy service (Phase 38Q) manages per-column result
 	// disclosure policies for query targets.
 	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
 	queryDisclosureSvc := service.NewQueryDisclosureService(
 		queryDisclosureRepo,
 		queryDisclosureRepo,
-		service.NewMySQLSchemaInspector(),
+		mysqlSchemaInspector,
 		queryTargetRepo,
 	)
 
@@ -91,17 +107,18 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		queryTargetRepo,
 		queryExecutionRepo,
 		credentialResolver,
-		service.NewMySQLQueryExecutor(service.QueryExecutorCaps{}),
+		service.NewMySQLQueryExecutor(service.QueryExecutorCaps{}).WithTargetPoolCache(targetPools),
 		queryGuard,
 		RealClock{},
-		service.NewMySQLSchemaInspector(),
+		mysqlSchemaInspector,
 		queryDisclosureSvc,
 	).WithTemplateExecution(querySavedStatementRepo, service.NewTemplateStatementCompiler()).
 		// T10-C: the internal keyed PG entry shares the same five-part
 		// disclosure policy store its provenance preflight consults. No HTTP
 		// route exposes it — PG POST execution stays closed.
 		WithPGClaimOrchestration(queryDisclosureRepo).
-		WithPersonalTableSchema(queryDisclosureRepo)
+		WithPersonalTableSchema(queryDisclosureRepo).
+		WithTargetPoolCache(targetPools)
 
 	// The wazero-backed pg_query compiler loads lazily on the first GuardPG
 	// call — a multi-second, process-wide cost that would otherwise be paid
@@ -114,11 +131,11 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	accessResolver := service.NewTargetAccessResolver(queryTargetRepo, queryExecutionRepo, credentialResolver)
 	querySchemaSvc := service.NewQuerySchemaService(
 		accessResolver,
-		service.NewMySQLSchemaInspector(),
+		mysqlSchemaInspector,
 		service.NewQuerySchemaCache(256, RealClock{}),
 		queryExecutionRepo,
 		RealClock{},
-	)
+	).WithTargetPoolCache(targetPools)
 
 	// Query saved statement service (Phase 38R) manages governed saved statements
 	// with personal and shared_template scopes. The PG context wiring (T11)
@@ -129,7 +146,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		querySavedStatementRepo,
 		queryTargetRepo,
 		queryGuard, // reuse the shared guard
-	).WithPGContext(queryExecutionRepo, accessResolver)
+	).WithPGContext(queryExecutionRepo, accessResolver).
+		WithTargetPoolCache(targetPools)
 	namedInventoryViewSvc := service.NewNamedInventoryViewService(mysql.NewNamedInventoryViewRepository(db))
 	machinePrincipalSvc := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
@@ -144,7 +162,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	queryExplainSvc := service.NewQueryExplainService(
 		queryGuard,
 		accessResolver,
-		service.NewMySQLExplainExecutor(),
+		service.NewMySQLExplainExecutor().WithTargetPoolCache(targetPools),
 		service.NewExplainNormalizer(),
 		RealClock{},
 		service.NewExplainAuditRecorder(queryExecutionRepo),
@@ -165,12 +183,12 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			queryExecutionSvc.WithPGLockEvidence()
 		}
 		queryTargetSvc = queryTargetSvc.WithConnectionLister(queryExecutionRepo)
-		queryExplainSvc.WithPGExplain(service.NewPGExplainRunner(), service.NewPGExplainNormalizer())
+		queryExplainSvc.WithPGExplain(service.NewPGExplainRunner().WithTargetPoolCache(targetPools), service.NewPGExplainNormalizer())
 	}
 
 	var preview *service.CHPreview
 	if cfg.CHPreviewDir != "" {
-		preview = service.NewCHPreview(cfg.CHPreviewDir, queryExecutionSvc, queryDisclosureRepo)
+		preview = service.NewCHPreview(cfg.CHPreviewDir, queryExecutionSvc, queryDisclosureRepo).WithTargetPoolCache(targetPools)
 		queryExplainSvc.WithCHExplain(preview)
 		querySavedStatementSvc.WithCHContext(preview)
 		queryCredentialSvc.EnableCHPreviewCredentials()
@@ -252,5 +270,6 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			QueryExecutionService: queryExecutionSvc,
 			QueryTargetService:    queryTargetSvc,
 			QueryExecutions:       queryExecutionRepo,
+			TargetPools:           targetPools,
 		}
 }

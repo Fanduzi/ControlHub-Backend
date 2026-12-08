@@ -72,6 +72,9 @@ type PGExecuteInput struct {
 	// incidental reference. The ordinary entry leaves this unset.
 	requirePinnedSchema bool
 	observeLockWait     bool
+	// PoolCache enables bounded target pool reuse when provided by serverboot.
+	// Nil preserves per-attempt OpenPostgresPool isolation for direct callers.
+	PoolCache *TargetPoolCache
 }
 
 // PGResultColumn is one delivered public column: G7 type identity plus the
@@ -120,9 +123,11 @@ type pgExecAttempt struct {
 	database string
 	pinned   string
 
-	execPool *pgxpool.Pool
-	execConn *pgxpool.Conn
-	tx       pgx.Tx
+	execPool    *pgxpool.Pool
+	poolCache   *TargetPoolCache
+	poolRelease func()
+	execConn    *pgxpool.Conn
+	tx          pgx.Tx
 
 	backendPID   int32
 	backendStart time.Time // this backend session's start — disambiguates pid reuse
@@ -255,7 +260,7 @@ func runPGGovernedAttempt(ctx context.Context, in PGExecuteInput, disc *pgDisclo
 	if in.ConnConfig == nil || in.Database == "" || in.PinnedSchema == "" || in.Timeout <= 0 {
 		return nil, &PGAttemptEvidence{Stage: PGStageInput, Status: pgAttemptStatus(ErrQueryValidationFailed)}, ErrQueryValidationFailed
 	}
-	a := &pgExecAttempt{ctx: ctx, cfg: in.ConnConfig, database: in.Database, pinned: in.PinnedSchema, stage: PGStageInput}
+	a := &pgExecAttempt{ctx: ctx, cfg: in.ConnConfig, database: in.Database, pinned: in.PinnedSchema, poolCache: in.PoolCache, stage: PGStageInput}
 	defer func() {
 		// A cleanup failure can never hide behind a successful result, and a
 		// known primary failure is never masked by it either. Execution locks
@@ -483,7 +488,15 @@ func runPGGovernedAttempt(ctx context.Context, in PGExecuteInput, disc *pgDisclo
 // never a spliced search_path fragment), UTC, then the first armed
 // statement_timeout from the remaining budget.
 func (a *pgExecAttempt) openExecution() error {
-	pool, err := OpenPostgresPool(a.ctx, a.cfg)
+	var (
+		pool *pgxpool.Pool
+		err  error
+	)
+	if a.poolCache != nil {
+		pool, a.poolRelease, err = a.poolCache.AcquirePG(a.ctx, a.cfg)
+	} else {
+		pool, err = OpenPostgresPool(a.ctx, a.cfg)
+	}
 	if err != nil {
 		return err
 	}
@@ -760,6 +773,12 @@ func (a *pgExecAttempt) releaseExecution() error {
 		a.tx = nil
 	}
 	if a.execConn != nil {
+		// On cancellation, timeout, rollback failure, or indeterminate remote
+		// fate, close the underlying physical PG backend before releasing back
+		// to a shared pool so post-cancel/timeout PID death stays deterministic.
+		if a.poolRelease != nil && (first != nil || a.ctx.Err() != nil || a.stmtFate == pgStmtIndeterminate) {
+			_ = a.execConn.Conn().Close(cleanup)
+		}
 		a.execConn.Release()
 		a.execConn = nil
 	}
@@ -773,7 +792,11 @@ func (a *pgExecAttempt) releaseExecution() error {
 // probe therefore overlaps the dead connection's drain instead of queuing
 // behind it.
 func (a *pgExecAttempt) releasePools() {
-	if a.execPool != nil {
+	if a.poolRelease != nil {
+		a.poolRelease()
+		a.poolRelease = nil
+		a.execPool = nil
+	} else if a.execPool != nil {
 		a.execPool.Close()
 		a.execPool = nil
 	}

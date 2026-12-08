@@ -35,12 +35,19 @@ type PGExplainExecutor interface {
 // opened per request from the T2-validated ConnConfig — the same discipline
 // OpenPostgresPool applies to governed execution — and closed on return.
 type PGExplainRunner struct {
-	openPool func(ctx context.Context, cfg *pgx.ConnConfig) (*pgxpool.Pool, error)
+	openPool  func(ctx context.Context, cfg *pgx.ConnConfig) (*pgxpool.Pool, error)
+	poolCache *TargetPoolCache
 }
 
 // NewPGExplainRunner builds the runner with the production pool factory.
 func NewPGExplainRunner() *PGExplainRunner {
-	return &PGExplainRunner{openPool: OpenPostgresPool}
+	return &PGExplainRunner{}
+}
+
+// WithTargetPoolCache enables bounded target connection pool reuse for PG Explain.
+func (r *PGExplainRunner) WithTargetPoolCache(cache *TargetPoolCache) *PGExplainRunner {
+	r.poolCache = cache
+	return r
 }
 
 // Explain wraps the guarded SELECT in EXPLAIN (FORMAT JSON) and returns the
@@ -74,23 +81,56 @@ func (r *PGExplainRunner) explain(ctx context.Context, cfg *pgx.ConnConfig, pinn
 		return ExplainRawPlan{}, ErrQueryExplainNotSupported
 	}
 
-	pool, err := r.openPool(ctx, cfg)
+	var (
+		pool    *pgxpool.Pool
+		release func()
+		err     error
+	)
+	switch {
+	case r.openPool != nil:
+		pool, err = r.openPool(ctx, cfg)
+		if err == nil {
+			release = pool.Close
+		}
+	case r.poolCache != nil:
+		pool, release, err = r.poolCache.AcquirePG(ctx, cfg)
+	default:
+		pool, err = OpenPostgresPool(ctx, cfg)
+		if err == nil {
+			release = pool.Close
+		}
+	}
 	if err != nil {
 		return ExplainRawPlan{}, classifyExplainDriverError(err)
 	}
-	defer pool.Close()
+	defer release()
 
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return ExplainRawPlan{}, classifyExplainDriverError(err)
 	}
-	defer conn.Release()
+	destroyConn := false
+	defer func() {
+		if destroyConn && r.poolCache != nil && r.openPool == nil {
+			cleanup, cleanupCancel := context.WithTimeout(context.Background(), pgExecCleanupWindow)
+			_ = conn.Conn().Close(cleanup)
+			cleanupCancel()
+		}
+		conn.Release()
+	}()
 
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
+		destroyConn = true
 		return ExplainRawPlan{}, classifyExplainDriverError(err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		cleanup, cleanupCancel := context.WithTimeout(context.Background(), pgExecCleanupWindow)
+		defer cleanupCancel()
+		if rbErr := tx.Rollback(cleanup); rbErr != nil || ctx.Err() != nil {
+			destroyConn = true
+		}
+	}()
 
 	// Frozen session contract, same shape as governed execution: pinned
 	// search_path bound as a value, UTC, then the statement budget armed

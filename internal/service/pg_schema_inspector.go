@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -41,7 +42,9 @@ type pgSchemaCatalog interface {
 
 // livePGSchemaCatalog is the production catalog. It has no fields: every call
 // borrows a pool from OpenPostgresPool and closes it before returning.
-type livePGSchemaCatalog struct{}
+type livePGSchemaCatalog struct {
+	poolCache *TargetPoolCache
+}
 
 const (
 	pgSchemaCountSQL = `
@@ -88,32 +91,65 @@ func pgExcludedSchemas() []string {
 // Release runs before Close. Rollback runs before Release. fn's sentinel
 // errors pass through; driver text does not.
 func withPGSchema(ctx context.Context, cfg *pgx.ConnConfig, database string, fn func(context.Context, pgx.Tx) error) error {
+	return withPGSchemaPooled(ctx, nil, cfg, database, fn)
+}
+
+func withPGSchemaPooled(ctx context.Context, poolCache *TargetPoolCache, cfg *pgx.ConnConfig, database string, fn func(context.Context, pgx.Tx) error) error {
 	if cfg == nil || database == "" {
 		return ErrSchemaBackendError
 	}
 	ctx, cancel := context.WithTimeout(ctx, pgSchemaBudget)
 	defer cancel()
 
-	pool, err := OpenPostgresPool(ctx, cfg)
+	var (
+		pool    *pgxpool.Pool
+		release func()
+		err     error
+	)
+	if poolCache != nil {
+		pool, release, err = poolCache.AcquirePG(ctx, cfg)
+	} else {
+		pool, err = OpenPostgresPool(ctx, cfg)
+		if err == nil {
+			release = pool.Close
+		}
+	}
 	if err != nil {
 		return mapPGOpenError(err)
 	}
-	defer pool.Close()
+	defer release()
 
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return mapPGOpenError(err)
 	}
-	defer conn.Release()
+	destroyConn := false
+	defer func() {
+		if destroyConn && poolCache != nil {
+			cleanup, cleanupCancel := context.WithTimeout(context.Background(), pgExecCleanupWindow)
+			_ = conn.Conn().Close(cleanup)
+			cleanupCancel()
+		}
+		conn.Release()
+	}()
 
-	if _, err := conn.Exec(ctx, `SELECT pg_catalog.set_config('statement_timeout', $1, false)`, pgSchemaStatementTimeout); err != nil {
-		return mapPGQueryError(err)
-	}
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
+		destroyConn = true
 		return mapPGQueryError(err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		cleanup, cleanupCancel := context.WithTimeout(context.Background(), pgExecCleanupWindow)
+		defer cleanupCancel()
+		if rbErr := tx.Rollback(cleanup); rbErr != nil || ctx.Err() != nil {
+			destroyConn = true
+		}
+	}()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('statement_timeout', $1, true)`, pgSchemaStatementTimeout); err != nil {
+		destroyConn = true
+		return mapPGQueryError(err)
+	}
 
 	var current string
 	if err := tx.QueryRow(ctx, `SELECT pg_catalog.current_database()`).Scan(&current); err != nil {
@@ -176,8 +212,8 @@ func mapPGSchemaError(err error) error {
 	return mapPGQueryError(err)
 }
 
-func (livePGSchemaCatalog) ListFixedDatabase(ctx context.Context, cfg *pgx.ConnConfig, database, q string, page, pageSize int) ([]model.DatabaseSummary, model.PageInfo, error) {
-	if err := withPGSchema(ctx, cfg, database, func(context.Context, pgx.Tx) error { return nil }); err != nil {
+func (c livePGSchemaCatalog) ListFixedDatabase(ctx context.Context, cfg *pgx.ConnConfig, database, q string, page, pageSize int) ([]model.DatabaseSummary, model.PageInfo, error) {
+	if err := withPGSchemaPooled(ctx, c.poolCache, cfg, database, func(context.Context, pgx.Tx) error { return nil }); err != nil {
 		return nil, model.PageInfo{}, err
 	}
 	items, pageInfo := pageFixedDatabase(database, q, page, pageSize)
@@ -198,13 +234,13 @@ func pageFixedDatabase(name, q string, page, pageSize int) ([]model.DatabaseSumm
 	return items, model.NewPageInfo(page, pageSize, total)
 }
 
-func (livePGSchemaCatalog) ListSchemas(ctx context.Context, cfg *pgx.ConnConfig, database, q string, page, pageSize int) ([]model.SchemaSummary, model.PageInfo, error) {
+func (c livePGSchemaCatalog) ListSchemas(ctx context.Context, cfg *pgx.ConnConfig, database, q string, page, pageSize int) ([]model.SchemaSummary, model.PageInfo, error) {
 	page, pageSize, offset := pgPage(page, pageSize)
 	var (
 		items []model.SchemaSummary
 		total int
 	)
-	err := withPGSchema(ctx, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
+	err := withPGSchemaPooled(ctx, c.poolCache, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
 		items, total, err = pgListSchemas(ctx, tx, q, pageSize, offset)
 		return err
@@ -255,7 +291,7 @@ func (c livePGSchemaCatalog) ListObjects(ctx context.Context, cfg *pgx.ConnConfi
 		items  []ObjectSummary
 		total  int
 	)
-	err = withPGSchema(ctx, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
+	err = withPGSchemaPooled(ctx, c.poolCache, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
 		pinned, err = pgResolveSchema(ctx, tx, schema, defaultSchema)
 		if err != nil {
@@ -302,13 +338,13 @@ func pgListObjects(ctx context.Context, tx pgx.Tx, schema string, kinds []string
 	return items, total, nil
 }
 
-func (livePGSchemaCatalog) GetObjectDetails(ctx context.Context, cfg *pgx.ConnConfig, database, schema, defaultSchema, name, kind string) (model.ObjectDetailResponse, error) {
+func (c livePGSchemaCatalog) GetObjectDetails(ctx context.Context, cfg *pgx.ConnConfig, database, schema, defaultSchema, name, kind string) (model.ObjectDetailResponse, error) {
 	kinds, err := pgRelkinds(kind)
 	if err != nil {
 		return model.ObjectDetailResponse{}, err
 	}
 	var resp model.ObjectDetailResponse
-	err = withPGSchema(ctx, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
+	err = withPGSchemaPooled(ctx, c.poolCache, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
 		pinned, err := pgResolveSchema(ctx, tx, schema, defaultSchema)
 		if err != nil {
 			return err
@@ -331,9 +367,9 @@ func (livePGSchemaCatalog) GetObjectDetails(ctx context.Context, cfg *pgx.ConnCo
 	return resp, nil
 }
 
-func (livePGSchemaCatalog) GetRelationshipMap(ctx context.Context, cfg *pgx.ConnConfig, database, schema, defaultSchema, name string) (model.RelationshipMapResponse, error) {
+func (c livePGSchemaCatalog) GetRelationshipMap(ctx context.Context, cfg *pgx.ConnConfig, database, schema, defaultSchema, name string) (model.RelationshipMapResponse, error) {
 	var resp model.RelationshipMapResponse
-	err := withPGSchema(ctx, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
+	err := withPGSchemaPooled(ctx, c.poolCache, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
 		pinned, err := pgResolveSchema(ctx, tx, schema, defaultSchema)
 		if err != nil {
 			return err
@@ -362,8 +398,8 @@ func (livePGSchemaCatalog) GetRelationshipMap(ctx context.Context, cfg *pgx.Conn
 	return resp, nil
 }
 
-func (livePGSchemaCatalog) ProbeDefinition(ctx context.Context, cfg *pgx.ConnConfig, database, schema, defaultSchema string) error {
-	return withPGSchema(ctx, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
+func (c livePGSchemaCatalog) ProbeDefinition(ctx context.Context, cfg *pgx.ConnConfig, database, schema, defaultSchema string) error {
+	return withPGSchemaPooled(ctx, c.poolCache, cfg, database, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := pgResolveSchema(ctx, tx, schema, defaultSchema)
 		return err
 	})

@@ -7,7 +7,12 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 `query_saved_statement_repository.go` supports owner-only listing for ClickHouse personal saves, along with the existing atomic write and audit paths.
 | File | Responsibility |
 |------|---------------|
-| resource_repository.go | Resource CRUD, governed identity and batched typed-profile/per-principal collector-presence reads, batched list identity/profile summaries, GetResourcesByIDs, key-presence/exact-value label filters, latest-per-observer health evidence, effective-health derivation, fail-closed cluster member operational summaries, per-source observed/effective values, validated previews, audited mutations, User/collector ingestion confirmation, shared isDuplicateKey, and ApplyLegacyCreateFields on create |
+| resource_repository.go | Core ResourceRepository struct, CRUD reads/writes (`ListResources`, `GetResource*`, `CreateResource*`, `UpdateResource*`, `UpsertHealthObservation`, `Archive*`/`Unarchive*`), collector-presence and health-observation loaders, and resource audit helpers |
+| resource_repository_bulk.go | Observed/effective value overrides (`PutObservedValues`, `GetEffectiveValues`, manual overrides) and bulk resource mutation preview/confirm with reference validation |
+| resource_repository_identity.go | Row locking (`getResourceForUpdate`, `lockResourceRows`) and governed resource identity/alias/external-identifier loaders and mutators |
+| resource_repository_ingestion.go | User and collector ingestion preview/confirm, collector scan ledger mapping, ingestion snapshot loaders, and ingestion audit helpers |
+| resource_repository_operational_summary.go | Fail-closed batched cluster member operational summaries (`attachDatabaseOperationalSummaries`, `fetchDatabaseOperationalSummaries`, `buildDatabaseOperationalSummary`) |
+| resource_repository_profiles.go | Typed resource profile CRUD, audited profile mutations, and batched/single profile summary builders |
 | resource_repository_list_batch_test.go | SQL-level coverage that ListResources and GetResourcesByIDs load aliases, external identifiers, and profile summaries with one IN query per table |
 | resource_repository_operational_summary_test.go | SQL-level fail-closed coverage for cluster member rollup query/scan errors so ListResources/GetResource cannot omit member counts as an empty success |
 | bulk_resource_mutation_test.go | SQL-level bulk coverage for transaction commit/rollback, externalId persistence, locked archived-CI rejection, current resource/governed-identity lock queries, normal update validation parity, and audit-failure rollback |

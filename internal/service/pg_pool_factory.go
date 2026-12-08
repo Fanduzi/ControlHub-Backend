@@ -90,6 +90,18 @@ func openPostgresPool(ctx context.Context, cfg *pgx.ConnConfig, readVersion pgVe
 }
 
 func openPostgresPoolWithShell(ctx context.Context, cfg *pgx.ConnConfig, readVersion pgVersionReader, shell pgPoolShellFunc) (*pgxpool.Pool, error) {
+	return openPostgresPoolWithLimits(ctx, cfg, postgresPoolMaxConns, 30*time.Minute, time.Hour, readVersion, shell)
+}
+
+func openPostgresPoolWithLimits(
+	ctx context.Context,
+	cfg *pgx.ConnConfig,
+	maxConns int32,
+	maxIdleTime time.Duration,
+	maxLifetime time.Duration,
+	readVersion pgVersionReader,
+	shell pgPoolShellFunc,
+) (*pgxpool.Pool, error) {
 	if cfg == nil {
 		return nil, ErrPGConnectFailed
 	}
@@ -99,6 +111,15 @@ func openPostgresPoolWithShell(ctx context.Context, cfg *pgx.ConnConfig, readVer
 	poolCfg, err := postgresPoolConfigFrom(cfg, shell)
 	if err != nil {
 		return nil, err
+	}
+	if maxConns > 0 {
+		poolCfg.MaxConns = maxConns
+	}
+	if maxIdleTime > 0 {
+		poolCfg.MaxConnIdleTime = maxIdleTime
+	}
+	if maxLifetime > 0 {
+		poolCfg.MaxConnLifetime = maxLifetime
 	}
 	poolCfg.AfterConnect = func(dialCtx context.Context, conn *pgx.Conn) error {
 		// dialCtx is the pool constructor context. It stays alive after the
