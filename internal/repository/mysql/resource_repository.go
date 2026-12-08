@@ -41,6 +41,13 @@ func (r *ResourceRepository) ListResources(ctx context.Context, q model.Resource
 	var conds []string
 	var args []any
 
+	if len(q.IDs) > 0 {
+		ph := buildInClause(len(q.IDs))
+		conds = append(conds, "r.id in ("+ph+")")
+		for _, v := range q.IDs {
+			args = append(args, v)
+		}
+	}
 	if len(q.ResourceTypes) > 0 {
 		ph := buildInClause(len(q.ResourceTypes))
 		conds = append(conds, "r.resource_type in ("+ph+")")
@@ -121,10 +128,7 @@ func (r *ResourceRepository) ListResources(ctx context.Context, q model.Resource
 	dataQuery := `select r.id, r.resource_type, r.resource_subtype, r.name, r.display_name,
        r.environment_id, r.owner_id, r.lifecycle_status, r.health_status,
        r.origin, r.labels, r.created_at, r.updated_at,
-       r.archived_at, r.archived_by, r.archive_reason,
-       (select rr.to_resource_id from resource_relations rr
-        where rr.from_resource_id = r.id and rr.relation_type = 'member_of'
-        limit 1) as cluster_id
+       r.archived_at, r.archived_by, r.archive_reason
 from resources r ` + where + " order by r.name"
 
 	dataArgs := args
@@ -142,13 +146,6 @@ from resources r ` + where + " order by r.name"
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := attachResourceIdentities(ctx, r.db, items); err != nil {
-		return nil, 0, err
-	}
-	if err := r.attachProfileSummaries(ctx, items); err != nil {
-		return nil, 0, err
-	}
-
 	if err := r.attachHealthObservations(ctx, items); err != nil {
 		return nil, 0, err
 	}
@@ -168,6 +165,15 @@ from resources r ` + where + " order by r.name"
 			end := min(offset+q.PageSize, total)
 			items = filtered[offset:end]
 		}
+	}
+	if err := attachClusterIDs(ctx, r.db, items); err != nil {
+		return nil, 0, err
+	}
+	if err := attachResourceIdentities(ctx, r.db, items); err != nil {
+		return nil, 0, err
+	}
+	if err := r.attachProfileSummaries(ctx, items); err != nil {
+		return nil, 0, err
 	}
 	if err := r.attachCollectorPresence(ctx, items); err != nil {
 		return nil, 0, err
@@ -242,10 +248,7 @@ func (r *ResourceRepository) GetResourcesByIDsContext(ctx context.Context, ids [
 	query := `select r.id, r.resource_type, r.resource_subtype, r.name, r.display_name,
        r.environment_id, r.owner_id, r.lifecycle_status, r.health_status,
        r.origin, r.labels, r.created_at, r.updated_at,
-       r.archived_at, r.archived_by, r.archive_reason,
-       (select rr.to_resource_id from resource_relations rr
-        where rr.from_resource_id = r.id and rr.relation_type = 'member_of'
-        limit 1) as cluster_id
+       r.archived_at, r.archived_by, r.archive_reason
 from resources r where r.id in (` + buildInClause(len(ids)) + `)`
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -256,13 +259,16 @@ from resources r where r.id in (` + buildInClause(len(ids)) + `)`
 	if err != nil {
 		return nil, err
 	}
+	if err := r.attachHealthObservations(ctx, items); err != nil {
+		return nil, err
+	}
+	if err := attachClusterIDs(ctx, r.db, items); err != nil {
+		return nil, err
+	}
 	if err := attachResourceIdentities(ctx, r.db, items); err != nil {
 		return nil, err
 	}
 	if err := r.attachProfileSummaries(ctx, items); err != nil {
-		return nil, err
-	}
-	if err := r.attachHealthObservations(ctx, items); err != nil {
 		return nil, err
 	}
 	if err := r.attachCollectorPresence(ctx, items); err != nil {
@@ -625,57 +631,38 @@ func scanListedResources(rows *sql.Rows) ([]model.Resource, error) {
 }
 
 func scanListedResource(rows *sql.Rows) (model.Resource, error) {
-	var (
-		item          model.Resource
-		rawLabels     string
-		manualHealth  sql.NullString
-		archivedAt    sql.NullTime
-		archivedBy    sql.NullInt64
-		archiveReason sql.NullString
-		clusterId     sql.NullInt64
-	)
-	if err := rows.Scan(
-		&item.ID,
-		&item.ResourceType,
-		&item.ResourceSubtype,
-		&item.Name,
-		&item.DisplayName,
-		&item.EnvironmentID,
-		&item.OwnerID,
-		&item.LifecycleStatus,
-		&manualHealth,
-		&item.Origin,
-		&rawLabels,
-		&item.CreatedAt,
-		&item.UpdatedAt,
-		&archivedAt,
-		&archivedBy,
-		&archiveReason,
-		&clusterId,
-	); err != nil {
-		return model.Resource{}, err
+	return scanResource(rows)
+}
+
+func attachClusterIDs(ctx context.Context, q resourceRowQueryer, items []model.Resource) error {
+	if len(items) == 0 {
+		return nil
 	}
-	if archivedAt.Valid {
-		item.ArchivedAt = &archivedAt.Time
+	byID := make(map[uint64]int, len(items))
+	args := make([]any, len(items))
+	for i := range items {
+		byID[items[i].ID] = i
+		args[i] = items[i].ID
 	}
-	if archivedBy.Valid {
-		v := uint64(archivedBy.Int64)
-		item.ArchivedBy = &v
+	rows, err := q.QueryContext(ctx, `select from_resource_id, min(to_resource_id)
+		from resource_relations
+		where relation_type = 'member_of' and from_resource_id in (`+buildInClause(len(items))+`)
+		group by from_resource_id`, args...)
+	if err != nil {
+		return fmt.Errorf("attach cluster ids: %w", err)
 	}
-	if archiveReason.Valid {
-		item.ArchiveReason = &archiveReason.String
+	defer rows.Close()
+	for rows.Next() {
+		var fromID, clusterID uint64
+		if err := rows.Scan(&fromID, &clusterID); err != nil {
+			return fmt.Errorf("scan cluster id: %w", err)
+		}
+		if i, ok := byID[fromID]; ok {
+			cid := clusterID
+			items[i].ClusterId = &cid
+		}
 	}
-	if clusterId.Valid {
-		v := uint64(clusterId.Int64)
-		item.ClusterId = &v
-	}
-	setManualHealthOverride(&item, manualHealth)
-	if rawLabels == "" || rawLabels == "null" {
-		item.Labels = map[string]string{}
-	} else if err := json.Unmarshal([]byte(rawLabels), &item.Labels); err != nil {
-		return model.Resource{}, err
-	}
-	return item, nil
+	return rows.Err()
 }
 
 func isDuplicateKey(err error) bool {

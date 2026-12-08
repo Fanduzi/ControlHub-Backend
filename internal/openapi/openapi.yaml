@@ -1377,6 +1377,60 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /query-targets/credentials:
+    get:
+      summary: Batch-fetch query credential metadata statuses for multiple query targets
+      operationId: listQueryTargetCredentialsBatch
+      description: >
+        Returns metadata-only credential statuses for up to 100 query targets in
+        a single request. Carries opaque credential refs, enabled flags,
+        environment policies, and runtime statuses — NEVER DSNs, passwords,
+        hosts, or ports. Unknown target IDs are omitted. Requires a fresh Bearer
+        token.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: targetId
+          in: query
+          required: true
+          style: form
+          explode: true
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 100
+            items:
+              type: integer
+              format: int64
+              minimum: 1
+          description: >-
+            Query target resource IDs to inspect (repeated: ?targetId=22&targetId=23,
+            max 100 unique positive IDs).
+      responses:
+        "200":
+          description: Batched credential metadata statuses
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialBatchStatusResponse"
+        "400":
+          description: Missing, invalid, or excessive targetId query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token (or token older than the TTL)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected credential storage failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /query-targets/{id}/credential:
     get:
       summary: Get query credential metadata status for a query target
@@ -5045,6 +5099,46 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /overview/summary:
+    get:
+      summary: Get aggregated overview posture summary and attention queue
+      operationId: getOverviewSummary
+      description: >
+        Returns server-aggregated posture metrics (total, critical, warning,
+        pending), missing collector health observation guidance, actionable
+        attention resources, and environment/owner dictionaries in one request.
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: inventory:read
+      parameters:
+        - in: query
+          name: environmentId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Optional environment ID scope filter.
+      responses:
+        "200":
+          description: Aggregated overview summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OverviewSummary"
+        "400":
+          description: Invalid environmentId parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /resources:
     get:
       summary: List resources
@@ -5054,6 +5148,20 @@ paths:
         - machineCredential: []
       x-machine-scope: inventory:read
       parameters:
+        - in: query
+          name: id
+          schema:
+            type: array
+            maxItems: 200
+            items:
+              type: integer
+              format: int64
+              minimum: 1
+          style: form
+          explode: true
+          description: >-
+            Filter by exact resource ID (repeated for OR: ?id=1&id=2, max 200 unique IDs).
+            Across filter families = AND.
         - in: query
           name: resourceType
           schema:
@@ -7165,6 +7273,18 @@ components:
         - secret_resolved
         - unsupported_target
         - incomplete_connection
+    QueryCredentialBatchStatusResponse:
+      type: object
+      description: >-
+        Metadata-only credential status list returned by GET /query-targets/credentials.
+        Never carries DSNs, passwords, hosts, or ports.
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryCredentialStatusResponse"
     QueryCredentialStatusResponse:
       type: object
       description: >-
@@ -8203,6 +8323,44 @@ components:
           type: string
           format: date-time
           description: Omitted until the third consecutive complete omission. Cleared on rediscovery.
+    OverviewMetrics:
+      type: object
+      required: [total, critical, warning, pending]
+      additionalProperties: false
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        critical:
+          type: integer
+          minimum: 0
+        warning:
+          type: integer
+          minimum: 0
+        pending:
+          type: integer
+          minimum: 0
+    OverviewSummary:
+      type: object
+      required: [metrics, hasMissingHealthObservation, attentionResources, environments, owners]
+      additionalProperties: false
+      properties:
+        metrics:
+          $ref: "#/components/schemas/OverviewMetrics"
+        hasMissingHealthObservation:
+          type: boolean
+        attentionResources:
+          type: array
+          items:
+            $ref: "#/components/schemas/Resource"
+        environments:
+          type: array
+          items:
+            $ref: "#/components/schemas/Environment"
+        owners:
+          type: array
+          items:
+            $ref: "#/components/schemas/Owner"
     Resource:
       type: object
       required:

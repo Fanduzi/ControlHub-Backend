@@ -183,6 +183,7 @@ type QueryTargetListQuery struct {
 	EnvironmentID        uint64
 	Q                    string
 	TargetID             uint64
+	TargetIDs            []uint64
 	Page                 int
 	PageSize             int
 }

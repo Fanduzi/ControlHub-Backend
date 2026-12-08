@@ -5,7 +5,7 @@ Business logic layer with interface-based repository dependencies. Each service 
 ## Files
 | File | Responsibility |
 |------|---------------|
-| resource_service.go | Resource reads/writes, list/detail server-derived completeness from governed identity, one typed-profile batch, one required relation batch, shared current-resource update validation, governed-identity validation, minimum manual typed-profile identity, health observation ingestion, explicit conflicts, and fail-closed audited inventory updates |
+| resource_service.go | Resource reads/writes, server-aggregated overview summary (`GetOverviewSummary`), list/detail server-derived completeness from governed identity, one typed-profile batch, one required relation batch, shared current-resource update validation, governed-identity validation, minimum manual typed-profile identity, health observation ingestion, explicit conflicts, and fail-closed audited inventory updates |
 | resource_write_service_test.go | Resource/relation write-flow tests, including identity normalization/immutability, sensitive-label rejection, profile validation, and the manual-identity rule matrix |
 | bulk_resource_preview.go | Pure bulk resource mutation preview contract: ordered per-target version checks, field/label diffs, validation, and SHA-256 drift fingerprinting |
 | bulk_resource_preview_test.go | Bulk resource mutation preview contract tests: label semantics, invalid targets/operations, input purity, ordering, composite fields, and fingerprint drift |
@@ -44,7 +44,8 @@ Business logic layer with interface-based repository dependencies. Each service 
 | personal_engine_metadata.go | Shared personal metadata admission: one owner call, zero business rows, a machine-attributed audit before delivery |
 | disclosure_catalog.go | Fresh-admin setup catalog in the personal MCP connection scope. Reads bounded selectable structure before a policy exists |
 | personal_table_schema.go | Reads live selectable names, checks raw-copy policy in batches, then retrieves comments for matched tables and columns in declaration order |
-| query_schema_catalog_search.go | Bounded non-production MySQL, TiDB and PostgreSQL table and column search. Revalidates access before using the schema cache and records an audit for every checked target |
+| query_schema_catalog_search.go | Bounded concurrent (6-worker) non-production MySQL, TiDB and PostgreSQL table and column search with batched PG connection pre-fetch, deterministic ordering, cache access revalidation, and per-target audit |
+| phase1a_credential_catalog_test.go | Service tests covering batched credential status lookup (`GetStatusesBatch`) and concurrent deterministic `SearchCatalog` |
 | query_schema_service.go | QuerySchemaService metadata for MySQL/TiDB and PostgreSQL. PostgreSQL uses (resource, database) and ListSchemas; an omitted schema is resolved before the cache key. Table definition stays unsupported. ObjectDetails remains actor+target Schema Inspection without a caller DSN. User SQL execution is unaffected by this service — the T12 HTTP capability is a QueryExecutionService construction-time gate |
 | query_guard.go | AST-backed read-only validation for execute, paginated results, explain (including lexically-scoped table relation extraction for personal disclosure checks), and saved-query entry points |
 | query_template_compiler.go | Server-owned AST placeholder compiler and guarded positional binding seam |

@@ -75,7 +75,9 @@ Embeds and validates the OpenAPI contract served by the API documentation route.
 - `GET /resources/{id}/relation-rules`: source-specific relation types, target resource types, and same-environment constraints consumed by the console; writes revalidate the same server matrix.
 - `GET /resources/{id}/topology` and `GET /environments/{id}/topology`: authenticated topology reads with default depth 2, hop-count safety cap 32, optional environment-scoped root selection, output caps, and required `truncated`.
 - `GET /audit-events?q=...&environmentId=...`: optional search and positive target-resource environment filtering, combined with the existing filters; targetless events do not match an environment.
-- `GET /resources?q=...&ownerId=...&label=key`: inventory identifier search, exact owner filtering, and repeatable key-presence or exact-value labels combined with AND.
+- `GET /overview/summary?environmentId=...`: server-aggregated overview posture counts, missing collector health observation guidance, actionable attention queue, and environment/owner dictionaries under `inventory:read` / authenticated user access.
+- `GET /query-targets/credentials?targetId=...`: fresh-User batched metadata-only credential status lookup for up to 100 targets (never returns DSNs, passwords, hosts, or ports).
+- `GET /resources?id=...&q=...&ownerId=...&label=key`: exact multi-`id` batch lookup (up to 200 unique positive IDs), inventory identifier search, exact owner filtering, and repeatable key-presence or exact-value labels combined with AND.
 
 ## Dependencies
 - Upstream: `github.com/getkin/kin-openapi` for validation tests

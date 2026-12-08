@@ -73,6 +73,10 @@ type effectiveValueRepository interface {
 	ClearManualOverrideWithAudit(ctx context.Context, resourceID uint64, field string, expectedVersion, actorUserID uint64) error
 }
 
+type overviewSummaryRepository interface {
+	GetOverviewSummary(ctx context.Context, environmentID *uint64) (*model.OverviewSummary, error)
+}
+
 func NewResourceService(repo ResourceRepository, relationReader completenessRelationReader) *ResourceService {
 	return &ResourceService{repo: repo, relationReader: relationReader}
 }
@@ -107,6 +111,70 @@ func (s *ResourceService) List(ctx context.Context, q model.ResourceListQuery) (
 	}
 	pageInfo := model.NewPageInfo(q.Page, q.PageSize, total)
 	return items, &pageInfo, nil
+}
+
+// GetOverviewSummary returns server-aggregated overview posture metrics,
+// missing collector health guidance, and actionable attention resources.
+func (s *ResourceService) GetOverviewSummary(ctx context.Context, environmentID *uint64) (*model.OverviewSummary, error) {
+	if repo, ok := s.repo.(overviewSummaryRepository); ok {
+		summary, err := repo.GetOverviewSummary(ctx, environmentID)
+		if err != nil {
+			return nil, err
+		}
+		if summary.AttentionResources == nil {
+			summary.AttentionResources = []model.Resource{}
+		}
+		if err := s.attachCompleteness(ctx, summary.AttentionResources); err != nil {
+			return nil, err
+		}
+		return summary, nil
+	}
+
+	// Fallback for lightweight in-memory test repositories that only implement
+	// ResourceRepository.ListResources.
+	q := model.ResourceListQuery{Page: 1, PageSize: model.MaxPageSize}
+	if environmentID != nil {
+		q.EnvironmentIDs = []uint64{*environmentID}
+	}
+	metrics := model.OverviewMetrics{}
+	hasMissingHealth := false
+	attention := make([]model.Resource, 0)
+	for {
+		items, total, err := s.repo.ListResources(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		metrics.Total = total
+		for _, item := range items {
+			switch item.HealthStatus {
+			case string(model.HealthStatusCritical):
+				metrics.Critical++
+			case string(model.HealthStatusWarning):
+				metrics.Warning++
+			}
+			if !hasMissingHealth && model.IsMissingCollectorHealthObservation(item.HealthStatus, item.LifecycleStatus) {
+				hasMissingHealth = true
+			}
+			if model.IsActionableOverviewResource(item) {
+				attention = append(attention, item)
+			}
+		}
+		if len(items) == 0 || q.Page*q.PageSize >= total {
+			break
+		}
+		q.Page++
+	}
+	if err := s.attachCompleteness(ctx, attention); err != nil {
+		return nil, err
+	}
+	metrics.Pending = len(attention)
+	return &model.OverviewSummary{
+		Metrics:                     metrics,
+		HasMissingHealthObservation: hasMissingHealth,
+		AttentionResources:          attention,
+		Environments:                []model.Environment{},
+		Owners:                      []model.Owner{},
+	}, nil
 }
 
 func (s *ResourceService) Get(id uint64) (*model.Resource, error) {
