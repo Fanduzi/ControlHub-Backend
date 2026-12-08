@@ -111,8 +111,11 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	schemaCache := service.NewQuerySchemaCache(1024, RealClock{})
 
 	// Query disclosure policy service (Phase 38Q) manages per-column result
-	// disclosure policies for query targets.
-	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db).WithReadModel(cpStore)
+	// disclosure policies for query targets. Policies intentionally read live
+	// indexed MySQL rows (batched via uq_disclosure_policy_scope) rather than
+	// cpStore so fail-closed tightening takes effect with 0 ms lag across
+	// replicas and emergency SQL updates.
+	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
 	queryDisclosureSvc := service.NewQueryDisclosureService(
 		queryDisclosureRepo,
 		queryDisclosureRepo,

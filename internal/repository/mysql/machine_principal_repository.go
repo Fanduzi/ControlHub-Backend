@@ -159,9 +159,7 @@ func (r *MachinePrincipalRepository) create(ctx context.Context, actorID uint64,
 	if err := tx.Commit(); err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("commit machine principal create: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	principal := model.MachinePrincipal{ID: uint64(principalID), Name: name, CreatedByUserID: actorID, OwnerUserID: ownerUserID, CreatedAt: credential.CreatedAt}
 	if ownerVersionArg != nil {
 		version := ownerVersionArg.(uint64)
@@ -218,9 +216,7 @@ func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCre
 	if err := tx.Commit(); err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("commit machine credential rotation: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return principal, stored, nil
 }
 
@@ -270,9 +266,7 @@ func (r *MachinePrincipalRepository) applyRevoke(ctx context.Context, tx *sql.Tx
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit machine credential revoke: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 

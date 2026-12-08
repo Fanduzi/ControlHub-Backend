@@ -50,10 +50,6 @@ func (s *Store) loadFromDB(ctx context.Context) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	discByTarget, discByScope, err := s.loadDisclosurePolicies(ctx)
-	if err != nil {
-		return nil, err
-	}
 	credsByRes, invalidCreds, err := s.loadQueryCredentials(ctx)
 	if err != nil {
 		return nil, err
@@ -72,8 +68,6 @@ func (s *Store) loadFromDB(ctx context.Context) (*Snapshot, error) {
 		Environments:               envs,
 		Owners:                     owners,
 		Roles:                      roles,
-		DisclosureByTarget:         discByTarget,
-		DisclosureByScope:          discByScope,
 		CredentialsByResource:      credsByRes,
 		InvalidCredentialResources: invalidCreds,
 		SearchDocs:                 searchDocs,
@@ -209,44 +203,6 @@ func (s *Store) loadRoles(ctx context.Context) ([]model.Role, error) {
 		out = append(out, item)
 	}
 	return out, rows.Err()
-}
-
-func (s *Store) loadDisclosurePolicies(ctx context.Context) (
-	map[uint64][]model.ResultDisclosurePolicy,
-	map[DisclosureScopeKey]model.ResultDisclosurePolicy,
-	error,
-) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, target_resource_id, database_name, schema_name, object_name, column_name, mode, created_at, updated_at
-		FROM query_result_disclosure_policies
-		ORDER BY target_resource_id, database_name, schema_name, object_name, column_name`)
-	if err != nil {
-		return nil, nil, fmt.Errorf("readmodel load disclosure policies: %w", err)
-	}
-	defer rows.Close()
-
-	byTarget := make(map[uint64][]model.ResultDisclosurePolicy)
-	byScope := make(map[DisclosureScopeKey]model.ResultDisclosurePolicy)
-	for rows.Next() {
-		var p model.ResultDisclosurePolicy
-		var mode string
-		if err := rows.Scan(
-			&p.ID, &p.TargetResourceID, &p.DatabaseName, &p.SchemaName, &p.ObjectName, &p.ColumnName,
-			&mode, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
-			return nil, nil, fmt.Errorf("readmodel scan disclosure policy: %w", err)
-		}
-		p.Mode = model.ResultDisclosureMode(mode)
-		byTarget[p.TargetResourceID] = append(byTarget[p.TargetResourceID], p)
-		byScope[DisclosureScopeKey{
-			TargetResourceID: p.TargetResourceID,
-			DatabaseName:     p.DatabaseName,
-			SchemaName:       p.SchemaName,
-			ObjectName:       p.ObjectName,
-			ColumnName:       p.ColumnName,
-		}] = p
-	}
-	return byTarget, byScope, rows.Err()
 }
 
 func (s *Store) loadQueryCredentials(ctx context.Context) (

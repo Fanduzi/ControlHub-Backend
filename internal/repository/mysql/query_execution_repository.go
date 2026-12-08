@@ -260,9 +260,7 @@ func (r *QueryExecutionRepository) UpsertCredentialMetadata(ctx context.Context,
 	); err != nil {
 		return fmt.Errorf("upsert query credential metadata: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 
@@ -293,8 +291,8 @@ func (r *QueryExecutionRepository) UpsertCredentialMetadataWithAudit(ctx context
 		}
 		return nil
 	})
-	if err == nil && r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
+	if err == nil {
+		notifyReadModel(ctx, r.db, r.readModel)
 	}
 	return err
 }
@@ -313,8 +311,8 @@ func (r *QueryExecutionRepository) DeleteCredentialMetadataWithAudit(ctx context
 		}
 		return nil
 	})
-	if err == nil && r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
+	if err == nil {
+		notifyReadModel(ctx, r.db, r.readModel)
 	}
 	return err
 }
@@ -347,9 +345,7 @@ func (r *QueryExecutionRepository) DeleteCredential(ctx context.Context, resourc
 	if _, err := r.db.ExecContext(ctx, deleteCredentialMetadataSQL, resourceID, databaseName); err != nil {
 		return fmt.Errorf("delete query credential metadata: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 

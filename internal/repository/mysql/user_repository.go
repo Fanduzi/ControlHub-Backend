@@ -125,9 +125,7 @@ func (r *UserRepository) ChangeRole(userID uint64, roleName string) error {
 	if n == 0 {
 		return fmt.Errorf("change role: user or role not found")
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(context.Background())
-	}
+	notifyReadModel(context.Background(), r.db, r.readModel)
 	return nil
 }
 
@@ -154,9 +152,7 @@ func (r *UserRepository) SetActive(userID uint64, active bool) error {
 	if n == 0 {
 		return fmt.Errorf("set active: user not found")
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(context.Background())
-	}
+	notifyReadModel(context.Background(), r.db, r.readModel)
 	return nil
 }
 
@@ -180,9 +176,7 @@ func (r *UserRepository) UpdatePasswordHash(userID uint64, passwordHash string) 
 	if n == 0 {
 		return fmt.Errorf("update password hash: user not found")
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(context.Background())
-	}
+	notifyReadModel(context.Background(), r.db, r.readModel)
 	return nil
 }
 

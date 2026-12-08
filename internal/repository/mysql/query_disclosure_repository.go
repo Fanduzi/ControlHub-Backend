@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
-	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -30,8 +29,7 @@ type QueryDisclosureWriter interface {
 // QueryDisclosureWriter against the query_result_disclosure_policies table. It
 // never stores raw result values, DSNs, credentials, or actor data.
 type MySQLQueryDisclosureRepository struct {
-	db        *sql.DB
-	readModel *readmodel.Store
+	db *sql.DB
 }
 
 // NewQueryDisclosureRepository constructs a MySQLQueryDisclosureRepository.
@@ -39,19 +37,9 @@ func NewQueryDisclosureRepository(db *sql.DB) *MySQLQueryDisclosureRepository {
 	return &MySQLQueryDisclosureRepository{db: db}
 }
 
-// WithReadModel attaches the RCU control-plane store for lock-free disclosure
-// policy lookups and synchronous write-through invalidation on CRUD writes.
-func (r *MySQLQueryDisclosureRepository) WithReadModel(store *readmodel.Store) *MySQLQueryDisclosureRepository {
-	r.readModel = store
-	return r
-}
-
 // ListByTarget returns all disclosure policies for a target, ordered by the
 // canonical key segments: database_name, schema_name, object_name, column_name.
 func (r *MySQLQueryDisclosureRepository) ListByTarget(ctx context.Context, targetResourceID uint64) ([]model.ResultDisclosurePolicy, error) {
-	if r.readModel != nil {
-		return r.readModel.ListDisclosureByTarget(ctx, targetResourceID)
-	}
 	const q = `select id, target_resource_id, database_name, schema_name, object_name, column_name, mode, created_at, updated_at
 	           from query_result_disclosure_policies
 	           where target_resource_id = ?
@@ -177,16 +165,6 @@ func (r *MySQLQueryDisclosureRepository) InsertPersonalMetadataAudit(ctx context
 // silently hit a schema-scoped sibling row, and vice versa.
 // Returns sql.ErrNoRows when no matching policy exists (caller treats as blocked).
 func (r *MySQLQueryDisclosureRepository) GetByScope(ctx context.Context, targetResourceID uint64, database, schema, object, column string) (model.ResultDisclosurePolicy, error) {
-	if r.readModel != nil {
-		p, ok, err := r.readModel.GetDisclosureByScope(ctx, targetResourceID, database, schema, object, column)
-		if err != nil {
-			return model.ResultDisclosurePolicy{}, err
-		}
-		if !ok {
-			return model.ResultDisclosurePolicy{}, sql.ErrNoRows
-		}
-		return p, nil
-	}
 	const q = `select id, target_resource_id, database_name, schema_name, object_name, column_name, mode, created_at, updated_at
 	           from query_result_disclosure_policies
 	           where target_resource_id = ? and database_name = ? and schema_name = ? and object_name = ? and column_name = ?`
@@ -216,27 +194,6 @@ func (r *MySQLQueryDisclosureRepository) GetByScopes(
 	result := make(map[service.DisclosurePolicyScope]model.ResultDisclosurePolicy, len(scopes))
 	if len(scopes) == 0 {
 		return result, nil
-	}
-	if r.readModel != nil {
-		snap, err := r.readModel.Snapshot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if snap != nil {
-			for _, sc := range scopes {
-				key := readmodel.DisclosureScopeKey{
-					TargetResourceID: targetResourceID,
-					DatabaseName:     sc.Database,
-					SchemaName:       sc.Schema,
-					ObjectName:       sc.Object,
-					ColumnName:       sc.Column,
-				}
-				if p, ok := snap.DisclosureByScope[key]; ok {
-					result[sc] = p
-				}
-			}
-			return result, nil
-		}
 	}
 	const chunkSize = 200
 	for start := 0; start < len(scopes); start += chunkSize {
@@ -307,9 +264,6 @@ func (r *MySQLQueryDisclosureRepository) Insert(ctx context.Context, req model.R
 	if err != nil {
 		return 0, fmt.Errorf("disclosure policy last insert id: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
 	return uint64(id), nil
 }
 
@@ -333,9 +287,6 @@ func (r *MySQLQueryDisclosureRepository) Update(ctx context.Context, req model.R
 	if n == 0 {
 		return sql.ErrNoRows
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
 	return nil
 }
 
@@ -347,9 +298,6 @@ func (r *MySQLQueryDisclosureRepository) Delete(ctx context.Context, targetResou
 	           where target_resource_id = ? and database_name = ? and schema_name = ? and object_name = ? and column_name = ?`
 	if _, err := r.db.ExecContext(ctx, q, targetResourceID, database, schema, object, column); err != nil {
 		return fmt.Errorf("delete disclosure policy: %w", err)
-	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
 	}
 	return nil
 }
@@ -401,9 +349,6 @@ func (r *MySQLQueryDisclosureRepository) InsertWithAudit(ctx context.Context, ac
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit insert disclosure policy tx: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
 	return uint64(id), nil
 }
 
@@ -439,9 +384,6 @@ func (r *MySQLQueryDisclosureRepository) UpdateWithAudit(ctx context.Context, ac
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit update disclosure policy tx: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
 	return nil
 }
 
@@ -472,9 +414,6 @@ func (r *MySQLQueryDisclosureRepository) DeleteWithAudit(ctx context.Context, ac
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit delete disclosure policy tx: %w", err)
-	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
 	}
 	return nil
 }

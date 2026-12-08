@@ -307,9 +307,7 @@ func (r *RelationRepository) CreateRelation(ctx context.Context, input model.Rel
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit relationship transaction: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return created, nil
 }
 
@@ -368,9 +366,7 @@ func (r *RelationRepository) CreateRelationWithAudit(ctx context.Context, input 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit inventory relationship transaction: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return created, nil
 }
 
@@ -398,9 +394,7 @@ func (r *RelationRepository) DeleteRelation(ctx context.Context, relationID uint
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit relationship transaction: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 
@@ -441,9 +435,7 @@ func (r *RelationRepository) DeleteRelationWithAudit(ctx context.Context, relati
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit inventory relationship transaction: %w", err)
 	}
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
-	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 

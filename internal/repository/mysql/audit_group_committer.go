@@ -57,11 +57,11 @@ type AuditGroupCommitter struct {
 	autoIncOnce     sync.Once
 	canMultiRowExec atomic.Bool
 
-	mu        sync.Mutex
-	started   bool
-	closed    bool
-	queue     chan auditGroupCommitItem
-	done      chan struct{}
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	queue   chan auditGroupCommitItem
+	done    chan struct{}
 }
 
 // NewAuditGroupCommitter creates a synchronous group committer backed by db.

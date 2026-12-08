@@ -47,10 +47,16 @@ func (r *ResourceRepository) WithReadModel(store *readmodel.Store) *ResourceRepo
 	return r
 }
 
-func (r *ResourceRepository) notifyReadModel(ctx context.Context) {
-	if r.readModel != nil {
-		_ = r.readModel.BumpAndRefresh(ctx)
+func notifyReadModel(ctx context.Context, db *sql.DB, store *readmodel.Store) {
+	if store != nil {
+		_ = store.BumpAndRefresh(ctx)
+		return
 	}
+	_ = readmodel.NotifyDB(ctx, db)
+}
+
+func (r *ResourceRepository) notifyReadModel(ctx context.Context) {
+	notifyReadModel(ctx, r.db, r.readModel)
 }
 
 const resourceColumns = `id, resource_type, resource_subtype, name, display_name,

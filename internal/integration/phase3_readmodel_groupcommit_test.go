@@ -4,7 +4,6 @@ package integration
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -35,7 +34,6 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 	machineRepoA := mysql.NewMachinePrincipalRepository(db).WithReadModel(storeA)
 	machineSvcA := service.NewMachinePrincipalService(machineRepoA).WithPersonalQueries()
 
-	discRepoA := mysql.NewQueryDisclosureRepository(db).WithReadModel(storeA)
 	resRepoA := mysql.NewResourceRepository(db).WithReadModel(storeA)
 
 	// Load initial snapshots on both replicas.
@@ -96,22 +94,22 @@ func TestPhase3_ControlPlaneReadModel_LinearizabilityAndReplicaEpochSync(t *test
 		t.Fatalf("post-revoke Authenticate err = %v, want ErrMachineCredentialRevoked", err)
 	}
 
-	// 3. Disclosure policy create -> update -> delete linearizability.
-	if _, err := discRepoA.Insert(ctx, model.ResultDisclosurePolicyUpsertRequest{
-		TargetResourceID: 999001, DatabaseName: "appdb", SchemaName: "public", ObjectName: "orders", ColumnName: "id",
-		Mode: model.ResultDisclosureRawCopyAllowed,
-	}); err != nil {
-		t.Fatalf("discRepoA.Insert: %v", err)
+	// 3. Separate repository instance (constructed without WithReadModel, e.g.
+	// admin CLI or direct helper on the same *sql.DB) immediately notifies all
+	// registered stores synchronously via readmodel.NotifyDB.
+	standaloneUsers := mysql.NewUserRepository(db)
+	if err := standaloneUsers.ChangeRole(admin.ID, "editor"); err != nil {
+		t.Fatalf("standaloneUsers.ChangeRole: %v", err)
 	}
-	p, err := discRepoA.GetByScope(ctx, 999001, "appdb", "public", "orders", "id")
-	if err != nil || p.Mode != model.ResultDisclosureRawCopyAllowed {
-		t.Fatalf("post-insert GetByScope = (%+v, %v)", p, err)
+	if _, err := authA.VerifyTokenContext(ctx, loginResp.Token); !errors.Is(err, service.ErrInvalidToken) {
+		t.Fatalf("post-standalone ChangeRole VerifyToken = %v, want ErrInvalidToken", err)
 	}
-	if err := discRepoA.Delete(ctx, 999001, "appdb", "public", "orders", "id"); err != nil {
-		t.Fatalf("discRepoA.Delete: %v", err)
+	if err := standaloneUsers.ChangeRole(admin.ID, "admin"); err != nil {
+		t.Fatalf("standaloneUsers.ChangeRole restore: %v", err)
 	}
-	if _, err := discRepoA.GetByScope(ctx, 999001, "appdb", "public", "orders", "id"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("post-delete GetByScope err = %v, want sql.ErrNoRows", err)
+	loginResp, err = authA.LoginContext(ctx, "phase3-lin@example.com", "phase3-pass-123")
+	if err != nil {
+		t.Fatalf("re-login after role restore: %v", err)
 	}
 
 	// 4. Resource create -> CMDB in-memory search -> archive linearizability.
@@ -434,4 +432,3 @@ func TestPhase3_EmpiricalBenchmarks(t *testing.T) {
 	t.Logf("BENCH Execution+Audit Commit (32c x 10 = 320 commits): direct=%v (%.0f commits/s) vs group_commit=%v (%.0f commits/s, speedup=%.1fx)",
 		directDur, directOPS, groupedDur, groupedOPS, groupedOPS/directOPS)
 }
-

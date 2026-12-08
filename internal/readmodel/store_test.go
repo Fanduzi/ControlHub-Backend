@@ -42,14 +42,6 @@ func TestStore_StaticGettersReturnDefensiveCopiesAndLiveOwnerState(t *testing.T)
 		Environments: []model.Environment{{ID: 1, Name: "Staging", Slug: "staging"}},
 		Owners:       []model.Owner{{ID: 2, Name: "Platform"}},
 		Roles:        []model.Role{{ID: 3, Name: "admin"}},
-		DisclosureByTarget: map[uint64][]model.ResultDisclosurePolicy{
-			7: {{ID: 1, TargetResourceID: 7, DatabaseName: "appdb", SchemaName: "public", ObjectName: "orders", ColumnName: "id", Mode: model.ResultDisclosureRawCopyAllowed}},
-		},
-		DisclosureByScope: map[DisclosureScopeKey]model.ResultDisclosurePolicy{
-			{TargetResourceID: 7, DatabaseName: "appdb", SchemaName: "public", ObjectName: "orders", ColumnName: "id"}: {
-				ID: 1, TargetResourceID: 7, DatabaseName: "appdb", SchemaName: "public", ObjectName: "orders", ColumnName: "id", Mode: model.ResultDisclosureRawCopyAllowed,
-			},
-		},
 		CredentialsByResource: map[uint64][]model.QueryCredentialMetadata{
 			7: {{ID: 1, ResourceID: 7, Engine: "mysql", CredentialRef: "CONTROLHUB_Q_1", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly}},
 		},
@@ -96,15 +88,6 @@ func TestStore_StaticGettersReturnDefensiveCopiesAndLiveOwnerState(t *testing.T)
 	envs2, _ := store.ListEnvironments(ctx)
 	if envs2[0].Slug != "staging" {
 		t.Fatalf("caller env mutation leaked: %+v", envs2)
-	}
-
-	// Five-part canonical disclosure lookup (exact case/trailing-space safe).
-	p, ok, err := store.GetDisclosureByScope(ctx, 7, "appdb", "public", "orders", "id")
-	if err != nil || !ok || p.Mode != model.ResultDisclosureRawCopyAllowed {
-		t.Fatalf("GetDisclosureByScope = (%+v, %v, %v)", p, ok, err)
-	}
-	if _, ok, _ := store.GetDisclosureByScope(ctx, 7, "appdb", "public", "orders ", "id"); ok {
-		t.Fatal("trailing-space key must not match canonical key")
 	}
 
 	// Credentials batch preserves invalid marker.
@@ -225,26 +208,12 @@ func BenchmarkStore_GetUserByID(b *testing.B) {
 	})
 }
 
-func BenchmarkStore_GetDisclosureByScope(b *testing.B) {
-	store := NewStaticStore(&Snapshot{
-		Epoch: 1,
-		DisclosureByScope: map[DisclosureScopeKey]model.ResultDisclosurePolicy{
-			{TargetResourceID: 7, DatabaseName: "appdb", SchemaName: "public", ObjectName: "orders", ColumnName: "id"}: {
-				ID: 1, TargetResourceID: 7, DatabaseName: "appdb", SchemaName: "public", ObjectName: "orders", ColumnName: "id", Mode: model.ResultDisclosureRawCopyAllowed,
-			},
-		},
-	})
-	defer store.Close()
-	ctx := context.Background()
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			p, ok, err := store.GetDisclosureByScope(ctx, 7, "appdb", "public", "orders", "id")
-			if err != nil || !ok || p.Mode != model.ResultDisclosureRawCopyAllowed {
-				b.Fatal("unexpected disclosure lookup failure")
-			}
-		}
-	})
+func TestNotifyDB_NoOpWithoutRegisteredStore(t *testing.T) {
+	t.Parallel()
+	// Calling NotifyDB on a nil or unregistered *sql.DB must never touch SQL.
+	if err := NotifyDB(context.Background(), nil); err != nil {
+		t.Fatalf("NotifyDB(nil) = %v, want nil", err)
+	}
 }
 
 func BenchmarkStore_SearchResourceIDs_1000Resources(b *testing.B) {

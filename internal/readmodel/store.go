@@ -1,12 +1,19 @@
 // Package readmodel maintains an immutable, lock-free RCU snapshot of hot
 // ControlHub control-plane state (users, machine credentials, dictionaries,
-// disclosure policies, query target credentials, and CMDB search corpus).
+// query target credential metadata, and CMDB search corpus).
 //
 // Reads traverse an atomic.Pointer[Snapshot] with zero database round-trips.
-// Every control-plane write calls BumpAndRefresh to atomically increment the
-// durable control_plane_epoch counter and swap in a fresh immutable Snapshot
-// synchronously before the write returns (zero local staleness). A lightweight
-// background poller observes epoch advances from peer replicas.
+// Every control-plane write calls BumpAndRefresh (or NotifyDB when a caller
+// writes through a repository instance constructed without WithReadModel) to
+// atomically increment the durable control_plane_epoch counter and swap in a
+// fresh immutable Snapshot synchronously before the write returns (zero local
+// staleness). A lightweight background poller observes epoch advances from peer
+// replicas.
+//
+// Per-column result disclosure policies (query_result_disclosure_policies) and
+// single-target execution credentials (GetCredential) are intentionally NOT
+// cached here: they stay on live indexed SQL so fail-closed policy tightening
+// takes effect with 0 ms lag even across replicas or direct DBA SQL updates.
 package readmodel
 
 import (
@@ -17,23 +24,113 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/fan/controlhub/internal/model"
 )
 
 const (
-	defaultPollInterval       = 250 * time.Millisecond
-	defaultMarkUsedDebounce   = 30 * time.Second
-	defaultRefreshTimeout     = 5 * time.Second
+	defaultPollInterval     = 250 * time.Millisecond
+	defaultMarkUsedDebounce = 30 * time.Second
+	defaultRefreshTimeout   = 5 * time.Second
 )
 
-// DisclosureScopeKey is the canonical five-part byte-exact disclosure policy key.
-type DisclosureScopeKey struct {
-	TargetResourceID uint64
-	DatabaseName     string
-	SchemaName       string
-	ObjectName       string
-	ColumnName       string
+var (
+	dbRegistryMu sync.Mutex
+	dbRegistry   = make(map[*sql.DB][]weak.Pointer[Store])
+)
+
+func registerStore(db *sql.DB, s *Store) {
+	if db == nil || s == nil {
+		return
+	}
+	dbRegistryMu.Lock()
+	defer dbRegistryMu.Unlock()
+	prev := dbRegistry[db]
+	next := make([]weak.Pointer[Store], 0, len(prev)+1)
+	for _, wp := range prev {
+		if existing := wp.Value(); existing != nil && existing != s {
+			next = append(next, wp)
+		}
+	}
+	next = append(next, weak.Make(s))
+	dbRegistry[db] = next
+}
+
+func unregisterStore(db *sql.DB, s *Store) {
+	if db == nil || s == nil {
+		return
+	}
+	dbRegistryMu.Lock()
+	defer dbRegistryMu.Unlock()
+	prev := dbRegistry[db]
+	if len(prev) == 0 {
+		return
+	}
+	next := prev[:0]
+	for _, wp := range prev {
+		if existing := wp.Value(); existing != nil && existing != s {
+			next = append(next, wp)
+		}
+	}
+	if len(next) == 0 {
+		delete(dbRegistry, db)
+	} else {
+		dbRegistry[db] = next
+	}
+}
+
+func lookupStoresForDB(db *sql.DB) []*Store {
+	if db == nil {
+		return nil
+	}
+	dbRegistryMu.Lock()
+	defer dbRegistryMu.Unlock()
+	prev := dbRegistry[db]
+	if len(prev) == 0 {
+		return nil
+	}
+	live := make([]*Store, 0, len(prev))
+	kept := prev[:0]
+	for _, wp := range prev {
+		if s := wp.Value(); s != nil && !s.closed.Load() {
+			live = append(live, s)
+			kept = append(kept, wp)
+		}
+	}
+	if len(kept) == 0 {
+		delete(dbRegistry, db)
+	} else {
+		dbRegistry[db] = kept
+	}
+	return live
+}
+
+// NotifyDB notifies all active in-process Store instances attached to db after
+// a control-plane write performed through a repository that was constructed
+// without WithReadModel. When no Store is attached to db (e.g. sqlmock unit
+// tests), NotifyDB is a zero-SQL no-op.
+func NotifyDB(ctx context.Context, db *sql.DB) error {
+	stores := lookupStoresForDB(db)
+	if len(stores) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRefreshTimeout)
+	defer cancel()
+
+	// Best-effort single bump of control_plane_epoch for peer replicas.
+	_, _ = db.ExecContext(refreshCtx, `UPDATE control_plane_epoch SET epoch = epoch + 1 WHERE id = 1`)
+
+	var firstErr error
+	for _, st := range stores {
+		if err := st.refreshAfterExternalBump(refreshCtx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // MachineCredentialRecord holds the immutable authentication state for one
@@ -63,8 +160,6 @@ type Snapshot struct {
 	Environments               []model.Environment
 	Owners                     []model.Owner
 	Roles                      []model.Role
-	DisclosureByTarget         map[uint64][]model.ResultDisclosurePolicy
-	DisclosureByScope          map[DisclosureScopeKey]model.ResultDisclosurePolicy
 	CredentialsByResource      map[uint64][]model.QueryCredentialMetadata
 	InvalidCredentialResources map[uint64]bool
 	SearchDocs                 []ResourceSearchDoc
@@ -139,6 +234,7 @@ func NewStore(db *sql.DB, opts ...Option) *Store {
 			opt(s)
 		}
 	}
+	registerStore(db, s)
 	return s
 }
 
@@ -160,6 +256,7 @@ func (s *Store) Close() {
 	}
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		unregisterStore(s.db, s)
 		close(s.stopCh)
 		if s.pollInterval > 0 && s.db != nil {
 			// Only wait if poll loop was actually started; if not started,
@@ -277,6 +374,28 @@ func (s *Store) BumpAndRefresh(ctx context.Context) error {
 	if err != nil {
 		// Fail closed on refresh error: drop the stale snapshot so the next
 		// read forces a fresh reload rather than serving obsolete state.
+		s.snap.Store(nil)
+		s.localVersion.Add(1)
+		return err
+	}
+	s.snap.Store(next)
+	s.localVersion.Add(1)
+	return nil
+}
+
+func (s *Store) refreshAfterExternalBump(refreshCtx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
+	if s.snap.Load() == nil {
+		s.localVersion.Add(1)
+		return nil
+	}
+	next, err := s.loadFromDB(refreshCtx)
+	if err != nil {
 		s.snap.Store(nil)
 		s.localVersion.Add(1)
 		return err
@@ -405,36 +524,6 @@ func (s *Store) ListRoles(ctx context.Context) ([]model.Role, error) {
 	out := make([]model.Role, len(snap.Roles))
 	copy(out, snap.Roles)
 	return out, nil
-}
-
-// ListDisclosureByTarget returns a defensive copy of all disclosure policies
-// for targetResourceID in canonical order.
-func (s *Store) ListDisclosureByTarget(ctx context.Context, targetResourceID uint64) ([]model.ResultDisclosurePolicy, error) {
-	snap, err := s.Snapshot(ctx)
-	if err != nil || snap == nil {
-		return nil, err
-	}
-	items := snap.DisclosureByTarget[targetResourceID]
-	out := make([]model.ResultDisclosurePolicy, len(items))
-	copy(out, items)
-	return out, nil
-}
-
-// GetDisclosureByScope looks up a single disclosure policy by canonical 5-tuple.
-func (s *Store) GetDisclosureByScope(ctx context.Context, targetResourceID uint64, database, schema, object, column string) (model.ResultDisclosurePolicy, bool, error) {
-	snap, err := s.Snapshot(ctx)
-	if err != nil || snap == nil {
-		return model.ResultDisclosurePolicy{}, false, err
-	}
-	key := DisclosureScopeKey{
-		TargetResourceID: targetResourceID,
-		DatabaseName:     database,
-		SchemaName:       schema,
-		ObjectName:       object,
-		ColumnName:       column,
-	}
-	p, ok := snap.DisclosureByScope[key]
-	return p, ok, nil
 }
 
 // ListCredentialsByResourceIDs returns cached credential metadata rows and
