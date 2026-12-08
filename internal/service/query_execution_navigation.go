@@ -212,6 +212,9 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 
 	columns, rows, applyErr := s.disclosure.Apply(plan, result.Columns, result.Rows)
 	if applyErr != nil {
+		if inv, ok := s.disclosure.(interface{ InvalidateTargetSchemaCache(uint64) }); ok {
+			inv.InvalidateTargetSchemaCache(target.ResourceID)
+		}
 		return attempt.navTerminalOutcome(ctx, applyErr)
 	}
 	result.Columns = columns

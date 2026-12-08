@@ -91,19 +91,35 @@ func (s *RedisWorksheet) searchKeys(ctx context.Context, user uint64, target mod
 		return empty, ErrQueryRateLimited
 	}
 	defer release()
-	return searchRedisKeyNames(ctx, a.Address, a.User, password, tlsConfig, prefix)
+	return searchRedisKeyNamesPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, prefix)
 }
 
 func searchRedisKeyNames(ctx context.Context, address, user, password string, config *tls.Config, prefix string) (RedisKeySearchResult, error) {
-	wire, cleanup, err := dialRedisWorksheet(ctx, address, user, password, config)
+	return searchRedisKeyNamesPooled(ctx, nil, address, user, password, nil, config, prefix)
+}
+
+func searchRedisKeyNamesPooled(ctx context.Context, poolCache *TargetPoolCache, address, user, password string, caPEM []byte, config *tls.Config, prefix string) (RedisKeySearchResult, error) {
+	res, err := withRedisWire(ctx, poolCache, address, user, password, caPEM, config, nil, func(wire redisWorksheetWire) (RedisKeySearchResult, bool, bool, error) {
+		result, scanErr := wire.scanKeyNames(prefix)
+		if scanErr != nil {
+			// If SCAN failed on the very first round before receiving any valid
+			// reply, allow withRedisWire to retry once on a fresh socket when
+			// pooled (scanErr is ErrQueryBackendFailure on dead idle EOF).
+			receivedAny := errors.Is(scanErr, ErrQueryNotAllowed)
+			return RedisKeySearchResult{}, false, receivedAny, scanErr
+		}
+		// Truncated SCAN stops reading mid-reply to enforce the frame/key
+		// budget; never recycle a socket that may still have unread bytes.
+		reusable := !result.Truncated && wire.reader != nil && wire.reader.Buffered() == 0
+		return result, reusable, true, nil
+	})
 	if err != nil {
 		if errors.Is(err, ErrQueryNotAllowed) {
 			return RedisKeySearchResult{}, err
 		}
 		return RedisKeySearchResult{}, ErrQueryBackendFailure
 	}
-	defer cleanup()
-	return wire.scanKeyNames(prefix)
+	return res, nil
 }
 
 func (w redisWorksheetWire) scanKeyNames(prefix string) (RedisKeySearchResult, error) {

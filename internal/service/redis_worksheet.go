@@ -41,12 +41,21 @@ type RedisWorksheet struct {
 	path      string
 	execution *QueryExecutionService
 	limiter   *worksheetRunLimiter
+	poolCache *TargetPoolCache
 }
 
 func NewRedisWorksheet(path string, execution *QueryExecutionService) *RedisWorksheet {
 	worksheet := &RedisWorksheet{path: path, execution: execution, limiter: newWorksheetRunLimiter(time.Now)}
 	execution.redisWorksheet = worksheet
 	return worksheet
+}
+
+// WithTargetPoolCache enables bounded TLS RESP2 connection reuse for Redis
+// worksheet operations while keeping credential/CA isolation and fail-closed
+// discard on protocol/cancellation anomalies.
+func (s *RedisWorksheet) WithTargetPoolCache(cache *TargetPoolCache) *RedisWorksheet {
+	s.poolCache = cache
+	return s
 }
 
 type redisApproval struct {
@@ -342,11 +351,11 @@ func (s *RedisWorksheet) read(ctx context.Context, cancel context.CancelFunc, id
 	var value any
 	switch {
 	case metadataCommand != "":
-		value, err = readRedisMetadata(ctx, a.Address, a.User, password, tlsConfig, metadataCommand, key, &rec.RemoteState)
+		value, err = readRedisMetadataPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, metadataCommand, key, &rec.RemoteState)
 	case field != "":
-		value, err = readRedisHGET(ctx, a.Address, a.User, password, tlsConfig, key, field, &rec.RemoteState)
+		value, err = readRedisHGETPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, key, field, &rec.RemoteState)
 	default:
-		value, err = readRedisGET(ctx, a.Address, a.User, password, tlsConfig, key, &rec.RemoteState)
+		value, err = readRedisGETPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, key, &rec.RemoteState)
 	}
 	unregister()
 	if err != nil {

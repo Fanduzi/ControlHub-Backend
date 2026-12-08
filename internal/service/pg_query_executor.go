@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -520,16 +521,20 @@ func (a *pgExecAttempt) openExecution() error {
 		return err
 	}
 	a.tx = tx
-	if _, err := tx.Exec(a.ctx,
-		`SELECT pg_catalog.set_config('search_path', $1, true)`,
-		pgQuoteIdent(a.pinned)+",pg_catalog"); err != nil {
-		return err
+	ms, ok := pgRemainingStatementTimeoutMs(a.budget.deadline, time.Now())
+	if !ok {
+		return ErrQueryTimeout
 	}
 	if _, err := tx.Exec(a.ctx,
-		`SELECT pg_catalog.set_config('TimeZone', 'UTC', true)`); err != nil {
+		`SELECT pg_catalog.set_config('search_path', $1, true),
+		        pg_catalog.set_config('TimeZone', 'UTC', true),
+		        pg_catalog.set_config('statement_timeout', $2, true)`,
+		pgQuoteIdent(a.pinned)+",pg_catalog",
+		strconv.FormatInt(ms, 10)+"ms",
+	); err != nil {
 		return err
 	}
-	return a.budget.arm(a.ctx, tx)
+	return nil
 }
 
 // readTransactionIdentity records this backend's pid, this transaction's
@@ -544,13 +549,22 @@ func (a *pgExecAttempt) openExecution() error {
 // pg_stat_activity view: a view reference would hold an AccessShareLock the
 // lock audit cannot explain.
 func (a *pgExecAttempt) readTransactionIdentity() error {
-	if err := a.budget.arm(a.ctx, a.tx); err != nil {
-		return err
+	ms, ok := pgRemainingStatementTimeoutMs(a.budget.deadline, time.Now())
+	if !ok {
+		return ErrQueryTimeout
 	}
 	if pgExecPreIdentityHook != nil {
 		pgExecPreIdentityHook(a.ctx)
 	}
-	rows, err := a.tx.Query(a.ctx,
+	if err := a.ctx.Err(); err != nil {
+		return err
+	}
+	// Pipeline re-arming statement_timeout with the identity SELECT in a single
+	// round-trip so the timeout update takes effect before the identity probe
+	// executes without adding an extra network RTT.
+	var batch pgx.Batch
+	batch.Queue(`SELECT pg_catalog.set_config('statement_timeout', $1, true)`, strconv.FormatInt(ms, 10)+"ms")
+	batch.Queue(
 		`SELECT pg_catalog.pg_backend_pid(), l.virtualtransaction,
 		        pg_catalog.pg_stat_get_backend_start((
 		          SELECT s.id FROM pg_catalog.pg_stat_get_backend_idset() s(id)
@@ -560,6 +574,13 @@ func (a *pgExecAttempt) readTransactionIdentity() error {
 		    AND l.locktype = 'virtualxid'
 		    AND l.mode = 'ExclusiveLock'
 		    AND l.granted`)
+	br := a.tx.SendBatch(a.ctx, &batch)
+	defer br.Close()
+
+	if _, err := br.Exec(); err != nil {
+		return err
+	}
+	rows, err := br.Query()
 	if err != nil {
 		return err
 	}
@@ -581,6 +602,9 @@ func (a *pgExecAttempt) readTransactionIdentity() error {
 		return err
 	}
 	rows.Close()
+	if err := br.Close(); err != nil {
+		return err
+	}
 	if n != 1 || pid == 0 || vxid == "" || backendStart == nil || backendStart.IsZero() {
 		return fmt.Errorf("%w: attempt transaction identity absent", pgsql.ErrEvidenceUnavailable)
 	}

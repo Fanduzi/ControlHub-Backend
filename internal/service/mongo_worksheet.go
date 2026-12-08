@@ -53,12 +53,20 @@ type MongoWorksheet struct {
 	execution   *QueryExecutionService
 	limiter     *worksheetRunLimiter
 	snapshotKey []byte
+	poolCache   *TargetPoolCache
 }
 
 func NewMongoWorksheet(path string, execution *QueryExecutionService, snapshotKey string) *MongoWorksheet {
 	worksheet := &MongoWorksheet{path: path, execution: execution, limiter: newWorksheetRunLimiter(time.Now), snapshotKey: []byte(snapshotKey)}
 	execution.mongoWorksheet = worksheet
 	return worksheet
+}
+
+// WithTargetPoolCache enables bounded TLS SCRAM-SHA-256 *mongo.Client reuse
+// keyed by endpoint, database, credentials, authSource, serverName, and CA PEM.
+func (s *MongoWorksheet) WithTargetPoolCache(cache *TargetPoolCache) *MongoWorksheet {
+	s.poolCache = cache
+	return s
 }
 
 type mongoApproval struct {
@@ -380,36 +388,54 @@ func (s *MongoWorksheet) read(ctx context.Context, cancel context.CancelFunc, id
 	return columns, rows, truncated, cellTruncated, maxRows, err
 }
 
-// runFind connects, proves the plan is index-backed, then runs the capped find.
-// The connection lives for exactly one attempt: no pooling, no reuse.
+// runFind acquires a target-scoped MongoDB client (reused when poolCache is
+// configured, or short-lived per attempt when nil), proves the plan is
+// index-backed, then runs the capped find.
 func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mongoCredential, tlsConfig *tls.Config, query mongoFindQuery, maxRows int, page *mongoResultPage, remote *model.QueryExecutionRemoteState) ([]map[string]mongoCell, bool, error) {
-	opts := options.Client().
-		SetHosts([]string{a.Address}).
-		SetDirect(true).
-		SetAuth(options.Credential{AuthMechanism: "SCRAM-SHA-256", Username: cred.username, Password: cred.password, AuthSource: cred.authSource}).
-		SetTLSConfig(tlsConfig).
-		SetReadPreference(readpref.SecondaryPreferred()).
-		SetMaxPoolSize(1).
-		SetRetryReads(false).
-		SetRetryWrites(false).
-		SetAppName(mongoComment)
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+	var client *mongo.Client
+	if s.poolCache != nil {
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
 			return nil, false, context.DeadlineExceeded
 		}
-		opts.SetServerSelectionTimeout(remaining).SetConnectTimeout(remaining)
+		leased, release, err := s.poolCache.AcquireMongo(ctx, a.Address, a.Database, cred.username, cred.password, cred.authSource, []byte(a.CAPEM), tlsConfig)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return nil, false, err
+			}
+			return nil, false, ErrQueryBackendFailure
+		}
+		defer release()
+		client = leased
+	} else {
+		opts := options.Client().
+			SetHosts([]string{a.Address}).
+			SetDirect(true).
+			SetAuth(options.Credential{AuthMechanism: "SCRAM-SHA-256", Username: cred.username, Password: cred.password, AuthSource: cred.authSource}).
+			SetTLSConfig(tlsConfig).
+			SetReadPreference(readpref.SecondaryPreferred()).
+			SetMaxPoolSize(1).
+			SetRetryReads(false).
+			SetRetryWrites(false).
+			SetAppName(mongoComment)
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, false, context.DeadlineExceeded
+			}
+			opts.SetServerSelectionTimeout(remaining).SetConnectTimeout(remaining)
+		}
+		ephemeral, err := mongo.Connect(opts)
+		if err != nil {
+			return nil, false, ErrQueryBackendFailure
+		}
+		defer func() {
+			// A wedged server must not hold the goroutine or the limiter slots.
+			disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), time.Second)
+			defer disconnectCancel()
+			_ = ephemeral.Disconnect(disconnectCtx)
+		}()
+		client = ephemeral
 	}
-	client, err := mongo.Connect(opts)
-	if err != nil {
-		return nil, false, ErrQueryBackendFailure
-	}
-	defer func() {
-		// A wedged server must not hold the goroutine or the limiter slots.
-		disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), time.Second)
-		defer disconnectCancel()
-		_ = client.Disconnect(disconnectCtx)
-	}()
 	db := client.Database(a.Database)
 
 	// The explain is the first server command; past this point a disconnect

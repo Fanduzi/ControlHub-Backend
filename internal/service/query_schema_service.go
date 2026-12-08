@@ -282,6 +282,9 @@ func (s *QuerySchemaService) GetObjectDetails(
 	}
 
 	// 2. Check cache (unless refresh).
+	if refresh {
+		s.cache.InvalidateTarget(targetID)
+	}
 	key := cacheKey("object_details", targetID, bound.Credential.CredentialRef, database, "", kind, name, 0, 0, false)
 	if !refresh {
 		if cached, ok := s.cache.Get(key); ok {
@@ -796,6 +799,9 @@ func (s *QuerySchemaService) getPGObjectDetails(
 	schemaName, schemaErr := pgEffectiveSchema(schema, bound.Credential.DefaultSchema)
 	if schemaErr != nil {
 		return model.ObjectDetailResponse{}, s.auditSchema(ctx, actorID, targetID, auditSchemaObjectRead, schemaErr)
+	}
+	if refresh {
+		s.cache.InvalidateTarget(targetID)
 	}
 	key := cacheKey("object_details", targetID, bound.Credential.CredentialRef, bound.Credential.DatabaseName, schemaName, kind, name, 0, 0, false)
 	if !refresh {
