@@ -122,6 +122,17 @@ func (authzCredStub) GetStatus(_ context.Context, _ uint64, _ string) (model.Que
 	}, nil
 }
 
+func (authzCredStub) GetStatusesBatch(_ context.Context, _ []uint64) (model.QueryCredentialBatchStatusResponse, error) {
+	return model.QueryCredentialBatchStatusResponse{
+		Items: []model.QueryCredentialStatusResponse{{
+			ResourceID:        1,
+			Configured:        false,
+			ExecutionEligible: false,
+			Message:           "No read-only credential reference is configured.",
+		}},
+	}, nil
+}
+
 func (authzCredStub) Upsert(_ context.Context, _ service.AuthenticatedUser, _ uint64, _ string, _ model.QueryCredentialUpsertRequest) (model.QueryCredentialStatusResponse, error) {
 	return model.QueryCredentialStatusResponse{}, nil
 }

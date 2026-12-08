@@ -43,6 +43,14 @@ func (s *stubQueryCredential) GetStatus(_ context.Context, _ uint64, databaseNam
 	return s.statusResp, s.statusErr
 }
 
+func (s *stubQueryCredential) GetStatusesBatch(_ context.Context, _ []uint64) (model.QueryCredentialBatchStatusResponse, error) {
+	s.getCalled = true
+	if s.statusErr != nil {
+		return model.QueryCredentialBatchStatusResponse{}, s.statusErr
+	}
+	return model.QueryCredentialBatchStatusResponse{Items: []model.QueryCredentialStatusResponse{s.statusResp}}, nil
+}
+
 func (s *stubQueryCredential) Upsert(_ context.Context, actor service.AuthenticatedUser, targetID uint64, databaseName string, req model.QueryCredentialUpsertRequest) (model.QueryCredentialStatusResponse, error) {
 	s.upsertCalled = true
 	s.gotActor = actor

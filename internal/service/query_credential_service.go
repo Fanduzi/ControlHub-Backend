@@ -213,6 +213,139 @@ func (s *QueryCredentialService) GetStatus(ctx context.Context, targetID uint64,
 	}
 }
 
+// GetStatusesBatch returns metadata-only credential statuses for up to
+// MaxQueryCredentialBatchTargets target resources in two batched queries
+// (targets + credentials), never returning DSNs or secrets. Unknown target IDs
+// are omitted rather than failing the batch; corrupt rows fail closed as
+// invalid_ref with the raw ref suppressed.
+func (s *QueryCredentialService) GetStatusesBatch(ctx context.Context, targetIDs []uint64) (model.QueryCredentialBatchStatusResponse, error) {
+	if len(targetIDs) == 0 {
+		return model.QueryCredentialBatchStatusResponse{}, fmt.Errorf("%w: targetId is required", ErrQueryCredentialValidation)
+	}
+	uniqueIDs := make([]uint64, 0, len(targetIDs))
+	seen := make(map[uint64]struct{}, len(targetIDs))
+	for _, id := range targetIDs {
+		if id == 0 {
+			return model.QueryCredentialBatchStatusResponse{}, fmt.Errorf("%w: targetId must be a positive integer", ErrQueryCredentialValidation)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) > model.MaxQueryCredentialBatchTargets {
+		return model.QueryCredentialBatchStatusResponse{}, fmt.Errorf("%w: at most %d targetId values are allowed", ErrQueryCredentialValidation, model.MaxQueryCredentialBatchTargets)
+	}
+
+	targets, _, err := s.targets.ListQueryTargets(ctx, model.QueryTargetListQuery{TargetIDs: uniqueIDs})
+	if err != nil {
+		return model.QueryCredentialBatchStatusResponse{}, err
+	}
+	targetByID := make(map[uint64]model.QueryTarget, len(targets))
+	for _, t := range targets {
+		targetByID[t.ResourceID] = t
+	}
+	foundIDs := make([]uint64, 0, len(targets))
+	for _, id := range uniqueIDs {
+		if _, ok := targetByID[id]; ok {
+			foundIDs = append(foundIDs, id)
+		}
+	}
+	if len(foundIDs) == 0 {
+		return model.QueryCredentialBatchStatusResponse{Items: []model.QueryCredentialStatusResponse{}}, nil
+	}
+
+	var (
+		batchCreds map[uint64][]model.QueryCredentialMetadata
+		haveBatch  bool
+	)
+	if batchReader, ok := s.store.(QueryCredentialBatchReader); ok {
+		batchCreds, _, err = batchReader.ListCredentialsByResourceIDs(ctx, foundIDs)
+		if err != nil {
+			return model.QueryCredentialBatchStatusResponse{}, err
+		}
+		haveBatch = true
+	}
+
+	items := make([]model.QueryCredentialStatusResponse, 0, len(foundIDs))
+	for _, id := range foundIDs {
+		target := targetByID[id]
+		managedNonProduction := s.managesNonProductionEngine(target.ConnectionContext.Engine)
+		if isPGEngine(target.ConnectionContext.Engine) {
+			var rows []model.QueryCredentialMetadata
+			if haveBatch {
+				rows = batchCreds[id]
+			} else if lister, ok := s.store.(QueryConnectionLister); ok {
+				rows, err = lister.ListCredentials(ctx, id)
+				if err != nil {
+					if errors.Is(err, model.ErrInvalidCredentialMetadata) {
+						items = append(items, sanitizeCorruptCredentialStatus(target, model.QueryCredentialMetadata{ResourceID: id}))
+						continue
+					}
+					return model.QueryCredentialBatchStatusResponse{}, err
+				}
+			}
+			for _, c := range rows {
+				items = append(items, s.evaluateBatchCredentialRow(ctx, target, c, managedNonProduction))
+			}
+			continue
+		}
+
+		if haveBatch {
+			var legacy *model.QueryCredentialMetadata
+			for i := range batchCreds[id] {
+				if batchCreds[id][i].DatabaseName == "" {
+					c := batchCreds[id][i]
+					legacy = &c
+					break
+				}
+			}
+			if legacy == nil {
+				runtime := inspectCredentialRuntime(ctx, s.resolver, target, nil, managedNonProduction)
+				items = append(items, buildCredentialStatusResponse(target, nil, runtime))
+			} else {
+				items = append(items, s.evaluateBatchCredentialRow(ctx, target, *legacy, managedNonProduction))
+			}
+			continue
+		}
+
+		// Fallback for single-row stores in unit tests.
+		c, readErr := s.store.GetCredential(ctx, id, "")
+		switch {
+		case readErr == nil:
+			runtime := inspectCredentialRuntime(ctx, s.resolver, target, &c, managedNonProduction)
+			items = append(items, buildCredentialStatusResponse(target, &c, runtime))
+		case errors.Is(readErr, sql.ErrNoRows):
+			runtime := inspectCredentialRuntime(ctx, s.resolver, target, nil, managedNonProduction)
+			items = append(items, buildCredentialStatusResponse(target, nil, runtime))
+		case errors.Is(readErr, model.ErrInvalidCredentialMetadata):
+			items = append(items, sanitizeCorruptCredentialStatus(target, c))
+		default:
+			return model.QueryCredentialBatchStatusResponse{}, readErr
+		}
+	}
+
+	return model.QueryCredentialBatchStatusResponse{Items: items}, nil
+}
+
+func (s *QueryCredentialService) evaluateBatchCredentialRow(ctx context.Context, target model.QueryTarget, c model.QueryCredentialMetadata, managedNonProduction bool) model.QueryCredentialStatusResponse {
+	if model.ValidateCredentialRef(c.CredentialRef) != nil || c.EnvironmentPolicy.Validate() != nil || c.ValidateConnectionIdentity() != nil {
+		return sanitizeCorruptCredentialStatus(target, c)
+	}
+	runtime := inspectCredentialRuntime(ctx, s.resolver, target, &c, managedNonProduction)
+	return buildCredentialStatusResponse(target, &c, runtime)
+}
+
+func sanitizeCorruptCredentialStatus(target model.QueryTarget, c model.QueryCredentialMetadata) model.QueryCredentialStatusResponse {
+	invalid := c
+	invalid.CredentialRef = ""
+	if pErr := invalid.EnvironmentPolicy.Validate(); pErr != nil {
+		invalid.EnvironmentPolicy = model.QueryEnvPolicyDisabled
+	}
+	return buildCredentialStatusResponse(target, &invalid, model.QueryCredentialRuntimeInvalidRef)
+}
+
 // Upsert validates the request, derives the engine from the target, then
 // atomically persists metadata AND records a query.credential.updated audit
 // event (the store owns the transaction, so a failed audit rolls back the

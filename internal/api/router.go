@@ -96,6 +96,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			next.ServeHTTP(w, r)
 		})
 	})
+	router.Use(gzipMiddleware)
 	router.Get("/health", handleHealth)
 	router.Post("/auth/login", handleLogin(deps.AuthService, emitter, newLoginRateLimiter(time.Now)))
 	router.Get("/openapi.yaml", handleOpenAPIYAML)
@@ -106,6 +107,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	}
 	router.Group(func(r chi.Router) {
 		r.Use(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeInventoryRead, requireUser))
+		r.Get("/overview/summary", handleGetOverviewSummary(deps.ResourceService, deps.EnvironmentService, deps.OwnerService))
 		r.Get("/resources", handleListResources(deps.ResourceService))
 		r.Get("/resources/{id}", handleGetResource(deps.ResourceService))
 		r.Get("/resources/{id}/profile", handleGetResourceProfile(deps.ResourceService))
@@ -288,6 +290,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	if deps.QueryCredentialService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Get("/query-targets/credentials", handleGetQueryCredentialsBatch(deps.QueryCredentialService))
 			r.Get("/query-targets/{id}/credential", handleGetQueryCredential(deps.QueryCredentialService))
 			r.Group(func(r chi.Router) {
 				r.Use(requireAdminActor(emitter))

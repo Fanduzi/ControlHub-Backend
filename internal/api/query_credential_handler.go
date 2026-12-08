@@ -21,6 +21,7 @@ import (
 type queryCredentialAPI interface {
 	TestConnection(ctx context.Context, actor service.AuthenticatedUser, targetID uint64, databaseName string) (model.QueryConnectionTestResult, error)
 	GetStatus(ctx context.Context, targetID uint64, databaseName string) (model.QueryCredentialStatusResponse, error)
+	GetStatusesBatch(ctx context.Context, targetIDs []uint64) (model.QueryCredentialBatchStatusResponse, error)
 	Upsert(ctx context.Context, actor service.AuthenticatedUser, targetID uint64, databaseName string, req model.QueryCredentialUpsertRequest) (model.QueryCredentialStatusResponse, error)
 	Delete(ctx context.Context, actor service.AuthenticatedUser, targetID uint64, databaseName string) error
 }
@@ -41,6 +42,34 @@ func handleGetQueryCredential(svc queryCredentialAPI) http.HandlerFunc {
 			return
 		}
 		resp, err := svc.GetStatus(r.Context(), targetID, r.URL.Query().Get("database"))
+		if err != nil {
+			writeQueryCredentialError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+// handleGetQueryCredentialsBatch handles GET /query-targets/credentials?targetId=...
+// returning metadata-only credential statuses for up to MaxQueryCredentialBatchTargets
+// targets in a single request (never returning a DSN, password, host, or port).
+func handleGetQueryCredentialsBatch(svc queryCredentialAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		targetIDs, err := parseUint64QueryValues(q["targetId"], "targetId")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		if len(targetIDs) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "targetId is required")
+			return
+		}
+		if len(targetIDs) > model.MaxQueryCredentialBatchTargets {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "at most 100 targetId values are allowed")
+			return
+		}
+		resp, err := svc.GetStatusesBatch(r.Context(), targetIDs)
 		if err != nil {
 			writeQueryCredentialError(w, err)
 			return

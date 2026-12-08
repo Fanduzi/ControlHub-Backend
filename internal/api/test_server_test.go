@@ -332,6 +332,9 @@ func (f *fakeResourceRepo) ListResources(_ context.Context, q model.ResourceList
 		if !ok {
 			continue
 		}
+		if len(q.IDs) > 0 && !containsUint64(q.IDs, item.ID) {
+			continue
+		}
 		if len(q.ResourceTypes) > 0 && !containsString(q.ResourceTypes, string(item.ResourceType)) {
 			continue
 		}
@@ -1087,6 +1090,9 @@ func (f fakeQueryTargetRepo) ListQueryTargets(_ context.Context, q model.QueryTa
 	out := make([]model.QueryTarget, 0, len(f.targets))
 	for _, row := range f.targets {
 		if q.TargetID != 0 && row.target.ResourceID != q.TargetID {
+			continue
+		}
+		if len(q.TargetIDs) > 0 && !containsUint64(q.TargetIDs, row.target.ResourceID) {
 			continue
 		}
 		if q.Engine != "" && !strings.EqualFold(row.target.ConnectionContext.Engine, q.Engine) {

@@ -53,6 +53,12 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		where += " and r.id = ?"
 		args = append(args, q.TargetID)
 	}
+	if len(q.TargetIDs) > 0 {
+		where += " and r.id in (" + buildInClause(len(q.TargetIDs)) + ")"
+		for _, id := range q.TargetIDs {
+			args = append(args, id)
+		}
+	}
 	if q.Engine != "" {
 		where += " and lower(" + resolvedEngine + ") = ?"
 		args = append(args, q.Engine)
@@ -93,12 +99,7 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	dataQuery := `select
 		r.id, r.name, r.display_name,
 		e.name, e.slug, o.name,
-		` + resolvedEngine + `, p.host, p.port,
-		(select rr.to_resource_id from resource_relations rr
-		 where rr.from_resource_id = r.id and rr.relation_type = 'member_of' limit 1) as cluster_id,
-		(select c.display_name from resource_relations rr
-		 join resources c on c.id = rr.to_resource_id
-		 where rr.from_resource_id = r.id and rr.relation_type = 'member_of' limit 1) as cluster_name
+		` + resolvedEngine + `, p.host, p.port
 	from resources r
 	left join resource_profiles_database_instance p on p.resource_id = r.id
 	left join environments e on e.id = r.environment_id
@@ -134,14 +135,11 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 			engine                           sql.NullString
 			host                             sql.NullString
 			port                             sql.NullInt64
-			clusterID                        sql.NullInt64
-			clusterName                      sql.NullString
 		)
 		if err := rows.Scan(
 			&id, &name, &displayName,
 			&environmentName, &environmentSlug, &ownerName,
 			&engine, &host, &port,
-			&clusterID, &clusterName,
 		); err != nil {
 			return nil, 0, fmt.Errorf("scan query target: %w", err)
 		}
@@ -160,16 +158,48 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 				Port:        int(port.Int64),
 			},
 		}
-		if clusterID.Valid {
-			target.ConnectionContext.ClusterID = uint64(clusterID.Int64)
-			target.ConnectionContext.ClusterName = clusterName.String
-		}
 		items = append(items, target)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, fmt.Errorf("iterate query targets: %w", err)
 	}
+	if err := r.attachQueryTargetClusters(ctx, items); err != nil {
+		return nil, 0, err
+	}
 	return items, total, nil
+}
+
+func (r *QueryTargetRepository) attachQueryTargetClusters(ctx context.Context, items []model.QueryTarget) error {
+	if len(items) == 0 {
+		return nil
+	}
+	byID := make(map[uint64]int, len(items))
+	args := make([]any, len(items))
+	for i := range items {
+		byID[items[i].ResourceID] = i
+		args[i] = items[i].ResourceID
+	}
+	rows, err := r.db.QueryContext(ctx, `select rr.from_resource_id, rr.to_resource_id, c.display_name
+		from resource_relations rr
+		join resources c on c.id = rr.to_resource_id
+		where rr.relation_type = 'member_of' and rr.from_resource_id in (`+buildInClause(len(items))+`)
+		order by rr.from_resource_id, rr.to_resource_id`, args...)
+	if err != nil {
+		return fmt.Errorf("attach query target clusters: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fromID, clusterID uint64
+		var clusterName string
+		if err := rows.Scan(&fromID, &clusterID, &clusterName); err != nil {
+			return fmt.Errorf("scan query target cluster: %w", err)
+		}
+		if i, ok := byID[fromID]; ok && items[i].ConnectionContext.ClusterID == 0 {
+			items[i].ConnectionContext.ClusterID = clusterID
+			items[i].ConnectionContext.ClusterName = clusterName
+		}
+	}
+	return rows.Err()
 }
 
 func escapeLike(s string) string {

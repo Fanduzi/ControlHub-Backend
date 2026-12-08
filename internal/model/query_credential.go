@@ -56,6 +56,15 @@ func (s QueryCredentialRuntimeStatus) Validate() error {
 	return fmt.Errorf("invalid query credential runtime status: %s", s)
 }
 
+// MaxQueryCredentialBatchTargets bounds GET /query-targets/credentials?targetId=...
+const MaxQueryCredentialBatchTargets = 100
+
+// QueryCredentialBatchStatusResponse is the body of GET /query-targets/credentials.
+// It carries metadata-only status items for the requested targets (never a DSN).
+type QueryCredentialBatchStatusResponse struct {
+	Items []QueryCredentialStatusResponse `json:"items"`
+}
+
 // QueryCredentialStatusResponse is the body of GET /query-targets/{id}/credential.
 // It is metadata only: it never carries a DSN, password, host, port, or actor.
 // Database and DefaultSchema echo the addressed connection row's composite

@@ -54,14 +54,24 @@ func (f fakeTargetRepo) ListQueryTargets(_ context.Context, q model.QueryTargetL
 	if f.queries != nil {
 		*f.queries = append(*f.queries, q)
 	}
-	if q.TargetID == 0 {
+	if q.TargetID == 0 && len(q.TargetIDs) == 0 {
 		return f.targets, len(f.targets), nil
 	}
-	filtered := make([]model.QueryTarget, 0, 1)
+	idSet := make(map[uint64]struct{}, len(q.TargetIDs))
+	for _, id := range q.TargetIDs {
+		idSet[id] = struct{}{}
+	}
+	filtered := make([]model.QueryTarget, 0, len(f.targets))
 	for _, target := range f.targets {
-		if target.ResourceID == q.TargetID {
-			filtered = append(filtered, target)
+		if q.TargetID != 0 && target.ResourceID != q.TargetID {
+			continue
 		}
+		if len(idSet) > 0 {
+			if _, ok := idSet[target.ResourceID]; !ok {
+				continue
+			}
+		}
+		filtered = append(filtered, target)
 	}
 	return filtered, len(filtered), nil
 }

@@ -52,6 +52,56 @@ func handleListResources(resourceService *service.ResourceService) http.HandlerF
 	}
 }
 
+func handleGetOverviewSummary(resourceService *service.ResourceService, envService *service.EnvironmentService, ownerService *service.OwnerService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		envIDs, err := parseUint64QueryValues(q["environmentId"], "environmentId")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		if len(envIDs) > 1 {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "environmentId must be specified once")
+			return
+		}
+		var envID *uint64
+		if len(envIDs) == 1 {
+			envID = &envIDs[0]
+		}
+		summary, err := resourceService.GetOverviewSummary(r.Context(), envID)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		if envService != nil {
+			envs, err := envService.ListContext(r.Context())
+			if err != nil {
+				writeServiceError(w, err)
+				return
+			}
+			summary.Environments = envs
+		}
+		if ownerService != nil {
+			owners, err := ownerService.ListContext(r.Context())
+			if err != nil {
+				writeServiceError(w, err)
+				return
+			}
+			summary.Owners = owners
+		}
+		if summary.AttentionResources == nil {
+			summary.AttentionResources = []model.Resource{}
+		}
+		if summary.Environments == nil {
+			summary.Environments = []model.Environment{}
+		}
+		if summary.Owners == nil {
+			summary.Owners = []model.Owner{}
+		}
+		writeJSON(w, http.StatusOK, summary)
+	}
+}
+
 func handleGetResource(resourceService *service.ResourceService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
@@ -332,6 +382,13 @@ func parseResourceListQuery(r *http.Request) (model.ResourceListQuery, error) {
 		parseIntDefault(q.Get("page"), model.DefaultPage),
 		parseIntDefault(q.Get("pageSize"), model.DefaultPageSize),
 	)
+	ids, err := parseUint64QueryValues(q["id"], "id")
+	if err != nil {
+		return model.ResourceListQuery{}, err
+	}
+	if len(ids) > model.MaxResourceIDFilterCount {
+		return model.ResourceListQuery{}, fmt.Errorf("at most %d id filters are allowed", model.MaxResourceIDFilterCount)
+	}
 	environmentIDs, err := parseUint64QueryValues(q["environmentId"], "environmentId")
 	if err != nil {
 		return model.ResourceListQuery{}, err
@@ -359,6 +416,7 @@ func parseResourceListQuery(r *http.Request) (model.ResourceListQuery, error) {
 		labels = append(labels, model.ResourceLabelFilter{Key: key, Value: value})
 	}
 	return model.ResourceListQuery{
+		IDs:              ids,
 		ResourceTypes:    model.DedupStrings(q["resourceType"]),
 		ResourceSubtypes: model.DedupStrings(q["resourceSubtype"]),
 		EnvironmentIDs:   environmentIDs,

@@ -25,6 +25,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	routes := []struct {
 		path, method, scope string
 	}{
+		{"/overview/summary", "GET", "inventory:read"},
 		{"/resources", "GET", "inventory:read"},
 		{"/resources/{id}", "GET", "inventory:read"},
 		{"/resources/{id}/profile", "GET", "inventory:read"},

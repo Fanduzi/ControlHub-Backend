@@ -2,9 +2,10 @@
 package model
 
 const (
-	DefaultPage     = 1
-	DefaultPageSize = 20
-	MaxPageSize     = 500
+	DefaultPage              = 1
+	DefaultPageSize          = 20
+	MaxPageSize              = 500
+	MaxResourceIDFilterCount = 200
 )
 
 // PageInfo carries pagination metadata in list responses.
@@ -36,6 +37,7 @@ func NewPageInfo(page, pageSize, totalItems int) PageInfo {
 // Repeated query parameters are collected into slices for multi-select filtering.
 // Within a filter family, values combine with logical OR. Across families, filters combine with AND.
 type ResourceListQuery struct {
+	IDs              []uint64 // repeated ?id= values (bounded by MaxResourceIDFilterCount)
 	ResourceTypes    []string // repeated ?resourceType= values
 	ResourceSubtypes []string // repeated ?resourceSubtype= values
 	EnvironmentIDs   []uint64 // repeated ?environmentId= values

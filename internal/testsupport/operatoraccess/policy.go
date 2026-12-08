@@ -54,6 +54,7 @@ func (c Class) RequiredOpenAPIResponses() []string {
 func All() []Operation {
 	return []Operation{
 		// Authenticated inventory reads.
+		{AuthenticatedRead, "GET", "/overview/summary", "/overview/summary"},
 		{AuthenticatedRead, "GET", "/resources", "/resources"},
 		{AuthenticatedRead, "GET", "/resources/{id}", "/resources/1"},
 		{AuthenticatedRead, "GET", "/resources/{id}/profile", "/resources/1/profile"},
@@ -131,6 +132,7 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/object-details", "/query-targets/22/schema/object-details?database=orders&name=users&kind=table"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/table-definition", "/query-targets/22/schema/table-definition?database=orders&name=users"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/schema/relationship-map", "/query-targets/22/schema/relationship-map?database=orders&name=users"},
+		{FreshAnyRole, "GET", "/query-targets/credentials", "/query-targets/credentials?targetId=22"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/credential", "/query-targets/22/credential"},
 		{FreshAnyRole, "GET", "/query-targets/{id}/saved-statements", "/query-targets/22/saved-statements"},
 		{FreshAnyRole, "POST", "/query-targets/{id}/saved-statements/{statementId}/execute", "/query-targets/22/saved-statements/1/execute"},

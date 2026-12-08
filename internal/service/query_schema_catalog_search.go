@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,10 +18,30 @@ const (
 	catalogTargetLimit     = 20
 	catalogConnectionLimit = 24
 	catalogRowLimit        = 100
+	catalogSearchWorkers   = 6
 	catalogBudget          = 8 * time.Second
 	catalogConnectionTime  = 1500 * time.Millisecond
 	auditSchemaCatalog     = "query.schema.catalog.searched"
 )
+
+type catalogProbe struct {
+	database   string
+	rows       []model.SchemaCatalogMatch
+	skipReason string
+}
+
+type catalogTargetPlan struct {
+	target model.QueryTarget
+	skips  []model.SchemaCatalogSkip
+	probes []catalogProbe
+}
+
+type catalogProbeJob struct {
+	planIdx  int
+	probeIdx int
+	targetID uint64
+	database string
+}
 
 // SearchCatalog searches schema identifiers via the same credentials used by
 // target-local schema browsing. The target read model keeps PostgreSQL
@@ -43,92 +64,191 @@ func (s *QuerySchemaService) SearchCatalog(ctx context.Context, actorID uint64, 
 	}
 	out := model.SchemaCatalogSearchResponse{Items: []model.SchemaCatalogMatch{}, Skipped: []model.SchemaCatalogSkip{}, TargetLimit: catalogTargetLimit}
 	out.Truncated = total > len(list)
-	var connectionsChecked int
+	if len(list) == 0 {
+		return out, nil
+	}
+
+	// Pre-fetch PostgreSQL connection metadata in one batched query when supported.
+	var (
+		batchPGCreds   map[uint64][]model.QueryCredentialMetadata
+		batchPGInvalid map[uint64]bool
+		batchPGErr     error
+		haveBatchPG    bool
+	)
+	if targets.connections != nil {
+		if batchReader, ok := targets.connections.(QueryCredentialBatchReader); ok {
+			pgIDs := make([]uint64, 0, len(list))
+			for _, target := range list {
+				if isPGEngine(target.ConnectionContext.Engine) {
+					pgIDs = append(pgIDs, target.ResourceID)
+				}
+			}
+			if len(pgIDs) > 0 {
+				batchPGCreds, batchPGInvalid, batchPGErr = batchReader.ListCredentialsByResourceIDs(searchCtx, pgIDs)
+				haveBatchPG = true
+			}
+		}
+	}
+
+	plans := make([]catalogTargetPlan, 0, len(list))
+	jobs := make([]catalogProbeJob, 0, min(len(list), catalogConnectionLimit))
+	connectionsPlanned := 0
+
 	for _, target := range list {
-		if searchCtx.Err() != nil || connectionsChecked == catalogConnectionLimit || len(out.Items) == catalogRowLimit {
+		if searchCtx.Err() != nil || connectionsPlanned >= catalogConnectionLimit {
 			out.Truncated = true
 			break
 		}
+		plan := catalogTargetPlan{target: target}
+		addSkip := func(database, reason string) {
+			plan.skips = append(plan.skips, model.SchemaCatalogSkip{
+				TargetID:    target.ResourceID,
+				DisplayName: target.DisplayName,
+				Database:    database,
+				Reason:      reason,
+			})
+		}
+
+		if !isPGEngine(target.ConnectionContext.Engine) {
+			connectionsPlanned++
+			plan.probes = append(plan.probes, catalogProbe{database: ""})
+		} else if targets.connections == nil {
+			addSkip("", "credential_unavailable")
+		} else {
+			var (
+				connections []model.QueryCredentialMetadata
+				listErr     error
+			)
+			if haveBatchPG {
+				listErr = batchPGErr
+				if listErr == nil && batchPGInvalid[target.ResourceID] {
+					listErr = model.ErrInvalidCredentialMetadata
+				}
+				if listErr == nil {
+					connections = batchPGCreds[target.ResourceID]
+				}
+			} else {
+				connections, listErr = targets.connections.ListCredentials(searchCtx, target.ResourceID)
+			}
+			switch {
+			case searchCtx.Err() != nil:
+				addSkip("", "timeout")
+			case listErr != nil:
+				addSkip("", "unavailable")
+			case len(connections) == 0:
+				addSkip("", "credential_unavailable")
+			default:
+				for _, connection := range connections {
+					if connectionsPlanned >= catalogConnectionLimit || searchCtx.Err() != nil {
+						out.Truncated = true
+						break
+					}
+					connectionsPlanned++
+					if connection.DatabaseName == "" || !connection.Enabled {
+						addSkip(connection.DatabaseName, "credential_unavailable")
+						continue
+					}
+					plan.probes = append(plan.probes, catalogProbe{database: connection.DatabaseName})
+				}
+			}
+		}
+
+		planIdx := len(plans)
+		for probeIdx, probe := range plan.probes {
+			jobs = append(jobs, catalogProbeJob{
+				planIdx:  planIdx,
+				probeIdx: probeIdx,
+				targetID: target.ResourceID,
+				database: probe.database,
+			})
+		}
+		plans = append(plans, plan)
+	}
+
+	if len(jobs) > 0 {
+		workerCount := min(catalogSearchWorkers, len(jobs))
+		jobCh := make(chan catalogProbeJob, len(jobs))
+		for _, job := range jobs {
+			jobCh <- job
+		}
+		close(jobCh)
+
+		var wg sync.WaitGroup
+		wg.Add(workerCount)
+		for range workerCount {
+			go func() {
+				defer wg.Done()
+				for job := range jobCh {
+					connCtx, connCancel := context.WithTimeout(searchCtx, catalogConnectionTime)
+					rows, probeErr := s.searchCatalogConnection(connCtx, actorID, job.targetID, job.database, term)
+					timedOut := connCtx.Err() != nil
+					connCancel()
+					slot := &plans[job.planIdx].probes[job.probeIdx]
+					if probeErr != nil {
+						switch {
+						case errors.Is(probeErr, ErrSchemaNotAllowed):
+							slot.skipReason = "credential_unavailable"
+						case errors.Is(probeErr, ErrSchemaTimeout), timedOut:
+							slot.skipReason = "timeout"
+						default:
+							slot.skipReason = "unavailable"
+						}
+					} else {
+						slot.rows = rows
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for _, plan := range plans {
 		out.TargetsChecked++
-		if err := s.searchCatalogTarget(requestCtx, searchCtx, actorID, target, targets.connections, term, &connectionsChecked, &out); err != nil {
-			return model.SchemaCatalogSearchResponse{}, err
+		failed := len(plan.skips) > 0
+		out.Skipped = append(out.Skipped, plan.skips...)
+		for _, probe := range plan.probes {
+			if probe.skipReason != "" {
+				failed = true
+				out.Skipped = append(out.Skipped, model.SchemaCatalogSkip{
+					TargetID:    plan.target.ResourceID,
+					DisplayName: plan.target.DisplayName,
+					Database:    probe.database,
+					Reason:      probe.skipReason,
+				})
+				continue
+			}
+			if len(probe.rows) == 0 {
+				continue
+			}
+			remaining := catalogRowLimit - len(out.Items)
+			if remaining <= 0 {
+				out.Truncated = true
+				continue
+			}
+			rows := probe.rows
+			if len(rows) > remaining {
+				out.Truncated = true
+				rows = rows[:remaining]
+			}
+			for _, row := range rows {
+				row.TargetID = plan.target.ResourceID
+				row.DisplayName = plan.target.DisplayName
+				row.Engine = plan.target.ConnectionContext.Engine
+				row.Environment = plan.target.ConnectionContext.Environment
+				row.Readiness = string(model.ReadinessReady)
+				out.Items = append(out.Items, row)
+			}
+		}
+
+		result := "success"
+		if failed {
+			result = "failed"
+		}
+		if err := s.audit.InsertAuditEvent(requestCtx, actorID, plan.target.ResourceID, auditSchemaCatalog, result); err != nil {
+			return model.SchemaCatalogSearchResponse{}, ErrSchemaBackendError
 		}
 	}
 	return out, nil
-}
-
-func (s *QuerySchemaService) searchCatalogTarget(ctx, searchCtx context.Context, actorID uint64, target model.QueryTarget, lister QueryConnectionLister, term string, checked *int, out *model.SchemaCatalogSearchResponse) error {
-	failed := false
-	skip := func(database, reason string) {
-		failed = true
-		out.Skipped = append(out.Skipped, model.SchemaCatalogSkip{TargetID: target.ResourceID, DisplayName: target.DisplayName, Database: database, Reason: reason})
-	}
-	search := func(database string) {
-		*checked += 1
-		connCtx, cancel := context.WithTimeout(searchCtx, catalogConnectionTime)
-		defer cancel()
-		rows, err := s.searchCatalogConnection(connCtx, actorID, target.ResourceID, database, term)
-		if err != nil {
-			switch {
-			case errors.Is(err, ErrSchemaNotAllowed):
-				skip(database, "credential_unavailable")
-			case errors.Is(err, ErrSchemaTimeout), connCtx.Err() != nil:
-				skip(database, "timeout")
-			default:
-				skip(database, "unavailable")
-			}
-			return
-		}
-		if remaining := catalogRowLimit - len(out.Items); len(rows) > remaining {
-			out.Truncated = true
-			rows = rows[:remaining]
-		}
-		for _, row := range rows {
-			row.TargetID = target.ResourceID
-			row.DisplayName = target.DisplayName
-			row.Engine = target.ConnectionContext.Engine
-			row.Environment = target.ConnectionContext.Environment
-			row.Readiness = string(model.ReadinessReady)
-			out.Items = append(out.Items, row)
-		}
-	}
-
-	if !isPGEngine(target.ConnectionContext.Engine) {
-		search("")
-	} else if lister == nil {
-		skip("", "credential_unavailable")
-	} else {
-		connections, err := lister.ListCredentials(searchCtx, target.ResourceID)
-		switch {
-		case searchCtx.Err() != nil:
-			skip("", "timeout")
-		case err != nil:
-			skip("", "unavailable")
-		case len(connections) == 0:
-			skip("", "credential_unavailable")
-		}
-		for _, connection := range connections {
-			if *checked == catalogConnectionLimit || len(out.Items) == catalogRowLimit || searchCtx.Err() != nil {
-				out.Truncated = true
-				break
-			}
-			if connection.DatabaseName == "" || !connection.Enabled {
-				*checked += 1
-				skip(connection.DatabaseName, "credential_unavailable")
-				continue
-			}
-			search(connection.DatabaseName)
-		}
-	}
-
-	result := "success"
-	if failed {
-		result = "failed"
-	}
-	if err := s.audit.InsertAuditEvent(ctx, actorID, target.ResourceID, auditSchemaCatalog, result); err != nil {
-		return ErrSchemaBackendError
-	}
-	return nil
 }
 
 func (s *QuerySchemaService) searchCatalogConnection(ctx context.Context, actorID, targetID uint64, database, term string) ([]model.SchemaCatalogMatch, error) {
@@ -140,8 +260,10 @@ func (s *QuerySchemaService) searchCatalogConnection(ctx context.Context, actorI
 		return nil, ErrSchemaNotAllowed
 	}
 	key := cacheKey("catalog-search", targetID, bound.Credential.CredentialRef, database, "", "", term, 1, catalogRowLimit+1, false)
-	if cached, ok := s.cache.Get(key); ok {
-		return cached.([]model.SchemaCatalogMatch), nil
+	if s.cache != nil {
+		if cached, ok := s.cache.Get(key); ok {
+			return cached.([]model.SchemaCatalogMatch), nil
+		}
 	}
 	var rows []model.SchemaCatalogMatch
 	if bound.pgConfig != nil {
@@ -149,7 +271,7 @@ func (s *QuerySchemaService) searchCatalogConnection(ctx context.Context, actorI
 	} else {
 		rows, err = searchMySQLCatalog(ctx, s.poolCache, bound.dsn, term)
 	}
-	if err == nil {
+	if err == nil && s.cache != nil {
 		s.cache.Set(key, rows)
 	}
 	return rows, err
