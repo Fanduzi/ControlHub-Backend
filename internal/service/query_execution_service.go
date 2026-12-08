@@ -518,6 +518,9 @@ func (s *QueryExecutionService) executeGuardedChain(
 
 	columns, rows, applyErr := s.disclosure.Apply(plan, result.Columns, result.Rows)
 	if applyErr != nil {
+		if inv, ok := s.disclosure.(interface{ InvalidateTargetSchemaCache(uint64) }); ok {
+			inv.InvalidateTargetSchemaCache(target.ResourceID)
+		}
 		return attempt.recordTerminalOutcome(ctx, guarded, applyErr)
 	}
 	result.Columns = columns

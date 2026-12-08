@@ -17,13 +17,24 @@ import (
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 const (
 	defaultMaxMySQLPools      = 64
 	defaultMaxPGPools         = 32
 	defaultMaxClickHousePools = 16
+	defaultMaxRedisPools      = 16
+	defaultMaxMongoPools      = 16
 	defaultPoolIdleTTL        = 5 * time.Minute
+
+	defaultTargetRedisMaxIdleConns    = 4
+	defaultTargetRedisConnMaxIdleTime = 60 * time.Second
+
+	defaultTargetMongoMaxPoolSize     = uint64(4)
+	defaultTargetMongoConnMaxIdleTime = 2 * time.Minute
 
 	defaultTargetMySQLMaxOpenConns    = 4
 	defaultTargetMySQLMaxIdleConns    = 2
@@ -48,6 +59,8 @@ type TargetPoolCacheConfig struct {
 	MaxMySQLPools        int
 	MaxPGPools           int
 	MaxClickHousePools   int
+	MaxRedisPools        int
+	MaxMongoPools        int
 	IdleTTL              time.Duration
 	MySQLMaxOpenConns    int
 	MySQLMaxIdleConns    int
@@ -62,6 +75,8 @@ type TargetPoolCacheConfig struct {
 	openMySQL      func(dsn string) (*sql.DB, error)
 	openPG         func(ctx context.Context, cfg *pgx.ConnConfig) (*pgxpool.Pool, error)
 	openClickHouse func(addr, database, user, password, serverName string, caPEM []byte) (ch.Conn, error)
+	openMongo      func(address, database, user, password, authSource string, tlsConfig *tls.Config) (*mongo.Client, error)
+	dialRedis      func(ctx context.Context, address, user, password string, tlsConfig *tls.Config) (redisWorksheetWire, func(), error)
 }
 
 type wallClock struct{}
@@ -280,6 +295,8 @@ type TargetPoolCache struct {
 	mysql      *poolBucket[*sql.DB]
 	pg         *poolBucket[*pgxpool.Pool]
 	clickhouse *poolBucket[ch.Conn]
+	redis      *poolBucket[*redisConnPool]
+	mongo      *poolBucket[*mongo.Client]
 }
 
 // NewTargetPoolCache builds a TargetPoolCache with conservative defaults.
@@ -292,6 +309,12 @@ func NewTargetPoolCache(cfg TargetPoolCacheConfig) *TargetPoolCache {
 	}
 	if cfg.MaxClickHousePools <= 0 {
 		cfg.MaxClickHousePools = defaultMaxClickHousePools
+	}
+	if cfg.MaxRedisPools <= 0 {
+		cfg.MaxRedisPools = defaultMaxRedisPools
+	}
+	if cfg.MaxMongoPools <= 0 {
+		cfg.MaxMongoPools = defaultMaxMongoPools
 	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = defaultPoolIdleTTL
@@ -335,6 +358,18 @@ func NewTargetPoolCache(cfg TargetPoolCacheConfig) *TargetPoolCache {
 	c.clickhouse = newPoolBucket(cfg.MaxClickHousePools, cfg.IdleTTL, cfg.Clock, func(conn ch.Conn) {
 		if conn != nil {
 			_ = conn.Close()
+		}
+	})
+	c.redis = newPoolBucket(cfg.MaxRedisPools, cfg.IdleTTL, cfg.Clock, func(pool *redisConnPool) {
+		if pool != nil {
+			pool.close()
+		}
+	})
+	c.mongo = newPoolBucket(cfg.MaxMongoPools, cfg.IdleTTL, cfg.Clock, func(client *mongo.Client) {
+		if client != nil {
+			disconnectCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = client.Disconnect(disconnectCtx)
 		}
 	})
 	return c
@@ -429,6 +464,201 @@ func (c *TargetPoolCache) EvictClickHouse(addr, database, user, password, server
 	c.clickhouse.evict(clickHousePoolFingerprint(addr, database, user, password, serverName, caPEM))
 }
 
+type idleRedisWire struct {
+	wire      redisWorksheetWire
+	idleSince time.Time
+}
+
+type redisConnPool struct {
+	mu      sync.Mutex
+	closed  bool
+	maxIdle int
+	idleTTL time.Duration
+	clock   Clock
+	idle    []idleRedisWire
+}
+
+func newRedisConnPool(maxIdle int, idleTTL time.Duration, clock Clock) *redisConnPool {
+	return &redisConnPool{
+		maxIdle: maxIdle,
+		idleTTL: idleTTL,
+		clock:   clock,
+		idle:    make([]idleRedisWire, 0, maxIdle),
+	}
+}
+
+func (p *redisConnPool) now() time.Time {
+	if p.clock != nil {
+		return p.clock.Now()
+	}
+	return time.Now()
+}
+
+func (p *redisConnPool) popIdle() (redisWorksheetWire, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return redisWorksheetWire{}, false
+	}
+	now := p.now()
+	for len(p.idle) > 0 {
+		last := p.idle[len(p.idle)-1]
+		p.idle = p.idle[:len(p.idle)-1]
+		if p.idleTTL > 0 && now.Sub(last.idleSince) >= p.idleTTL {
+			_ = last.wire.Close()
+			continue
+		}
+		return last.wire, true
+	}
+	return redisWorksheetWire{}, false
+}
+
+func (p *redisConnPool) putIdle(wire redisWorksheetWire) {
+	p.mu.Lock()
+	if p.closed || len(p.idle) >= p.maxIdle {
+		p.mu.Unlock()
+		_ = wire.Close()
+		return
+	}
+	p.idle = append(p.idle, idleRedisWire{wire: wire, idleSince: p.now()})
+	p.mu.Unlock()
+}
+
+func (p *redisConnPool) close() {
+	p.mu.Lock()
+	p.closed = true
+	toClose := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	for _, entry := range toClose {
+		_ = entry.wire.Close()
+	}
+}
+
+// AcquireRedis borrows an authenticated TLS RESP2 connection from the bounded
+// idle pool for (address, user, password, serverName, caPEM), or dials a fresh
+// one. Callers must invoke release(reusable) when done; setting reusable=false
+// (or non-empty buffered unread bytes / canceled ctx) closes the socket instead
+// of returning it to the pool.
+func (c *TargetPoolCache) AcquireRedis(
+	ctx context.Context,
+	address, user, password string,
+	caPEM []byte,
+	tlsConfig *tls.Config,
+	forceFresh bool,
+) (redisWorksheetWire, bool, func(reusable bool), error) {
+	serverName := ""
+	if tlsConfig != nil {
+		serverName = tlsConfig.ServerName
+	}
+	key := redisPoolFingerprint(address, user, password, serverName, caPEM)
+	pool, releaseBucket, err := c.redis.acquire(ctx, key, func(context.Context) (*redisConnPool, error) {
+		return newRedisConnPool(defaultTargetRedisMaxIdleConns, defaultTargetRedisConnMaxIdleTime, c.cfg.Clock), nil
+	})
+	if err != nil {
+		return redisWorksheetWire{}, false, nil, err
+	}
+
+	if !forceFresh {
+		if wire, ok := pool.popIdle(); ok {
+			stop := context.AfterFunc(ctx, func() { _ = wire.Close() })
+			deadline, _ := ctx.Deadline()
+			if err := wire.SetDeadline(deadline); err == nil {
+				var once sync.Once
+				finish := func(reusable bool) {
+					once.Do(func() {
+						stop()
+						if reusable && ctx.Err() == nil && wire.reader != nil && wire.reader.Buffered() == 0 && wire.SetDeadline(time.Time{}) == nil {
+							pool.putIdle(wire)
+						} else {
+							_ = wire.Close()
+						}
+						releaseBucket()
+					})
+				}
+				return wire, true, finish, nil
+			}
+			stop()
+			_ = wire.Close()
+		}
+	}
+
+	if c.cfg.dialRedis != nil {
+		wire, cleanup, err := c.cfg.dialRedis(ctx, address, user, password, tlsConfig)
+		if err != nil {
+			releaseBucket()
+			return redisWorksheetWire{}, false, nil, err
+		}
+		// Custom test dialer controls its own cleanup; return reusable directly
+		// when clean without closing unless !reusable.
+		var once sync.Once
+		finish := func(reusable bool) {
+			once.Do(func() {
+				if reusable && ctx.Err() == nil && (wire.reader == nil || wire.reader.Buffered() == 0) {
+					pool.putIdle(wire)
+				} else {
+					cleanup()
+				}
+				releaseBucket()
+			})
+		}
+		return wire, false, finish, nil
+	}
+
+	wire, stopWatcher, err := dialRedisWorksheetReusable(ctx, address, user, password, tlsConfig)
+	if err != nil {
+		releaseBucket()
+		return redisWorksheetWire{}, false, nil, err
+	}
+	var once sync.Once
+	finish := func(reusable bool) {
+		once.Do(func() {
+			stopWatcher()
+			if reusable && ctx.Err() == nil && wire.reader != nil && wire.reader.Buffered() == 0 && wire.SetDeadline(time.Time{}) == nil {
+				pool.putIdle(wire)
+			} else {
+				_ = wire.Close()
+			}
+			releaseBucket()
+		})
+	}
+	return wire, false, finish, nil
+}
+
+// AcquireMongo returns a leased *mongo.Client pooled by endpoint, database,
+// SCRAM credentials, authSource, TLS server name, and CA bundle fingerprint.
+func (c *TargetPoolCache) AcquireMongo(
+	ctx context.Context,
+	address, database, user, password, authSource string,
+	caPEM []byte,
+	tlsConfig *tls.Config,
+) (*mongo.Client, func(), error) {
+	serverName := ""
+	if tlsConfig != nil {
+		serverName = tlsConfig.ServerName
+	}
+	key := mongoPoolFingerprint(address, database, user, password, authSource, serverName, caPEM)
+	return c.mongo.acquire(ctx, key, func(context.Context) (*mongo.Client, error) {
+		if c.cfg.openMongo != nil {
+			return c.cfg.openMongo(address, database, user, password, authSource, tlsConfig)
+		}
+		opts := options.Client().
+			SetHosts([]string{address}).
+			SetDirect(true).
+			SetAuth(options.Credential{AuthMechanism: "SCRAM-SHA-256", Username: user, Password: password, AuthSource: authSource}).
+			SetTLSConfig(tlsConfig).
+			SetReadPreference(readpref.SecondaryPreferred()).
+			SetMaxPoolSize(defaultTargetMongoMaxPoolSize).
+			SetMaxConnIdleTime(defaultTargetMongoConnMaxIdleTime).
+			SetConnectTimeout(mongoWorksheetTimeout).
+			SetServerSelectionTimeout(mongoWorksheetTimeout).
+			SetRetryReads(false).
+			SetRetryWrites(false).
+			SetAppName(mongoComment)
+		return mongo.Connect(opts)
+	})
+}
+
 // EvictIdle evicts all idle entries that exceeded IdleTTL across all engines.
 func (c *TargetPoolCache) EvictIdle() {
 	if c == nil {
@@ -437,6 +667,8 @@ func (c *TargetPoolCache) EvictIdle() {
 	c.mysql.evictIdle()
 	c.pg.evictIdle()
 	c.clickhouse.evictIdle()
+	c.redis.evictIdle()
+	c.mongo.evictIdle()
 }
 
 // Close closes all cached target pools and prevents new entries from being stored.
@@ -447,6 +679,8 @@ func (c *TargetPoolCache) Close() {
 	c.mysql.closeAll()
 	c.pg.closeAll()
 	c.clickhouse.closeAll()
+	c.redis.closeAll()
+	c.mongo.closeAll()
 }
 
 func writeHashBytes(h *sha256HashWriter, b []byte) {
@@ -563,6 +797,28 @@ func clickHousePoolFingerprint(addr, database, user, password, serverName string
 	writeHashString(w, database)
 	writeHashString(w, user)
 	writeHashString(w, password)
+	writeHashString(w, serverName)
+	writeHashBytes(w, caPEM)
+	return w.finalize()
+}
+
+func redisPoolFingerprint(addr, user, password, serverName string, caPEM []byte) [32]byte {
+	w := newHashWriter("redis")
+	writeHashString(w, addr)
+	writeHashString(w, user)
+	writeHashString(w, password)
+	writeHashString(w, serverName)
+	writeHashBytes(w, caPEM)
+	return w.finalize()
+}
+
+func mongoPoolFingerprint(addr, database, user, password, authSource, serverName string, caPEM []byte) [32]byte {
+	w := newHashWriter("mongo")
+	writeHashString(w, addr)
+	writeHashString(w, database)
+	writeHashString(w, user)
+	writeHashString(w, password)
+	writeHashString(w, authSource)
 	writeHashString(w, serverName)
 	writeHashBytes(w, caPEM)
 	return w.finalize()

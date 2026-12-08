@@ -7,7 +7,7 @@ The single dependency-injection seam that builds the production
 
 | File | Responsibility |
 |------|---------------|
-| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, and ClickHouse query/explain/schema services, plus `Parts` (exposing `Close()` for graceful pool shutdown and test-only assembly gates) and `RealClock` |
+| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, ClickHouse, Redis, and MongoDB query/explain/schema services, a shared 1024-entry `QuerySchemaCache` for schema browsing and disclosure preflight, parallel `pgsql.Prewarm(4)` startup warm-up, plus `Parts` (exposing `Close()` for graceful pool shutdown and test-only assembly gates) and `RealClock` |
 
 ## Contract
 
@@ -47,8 +47,9 @@ The ClickHouse gate also wires personal saved-query validation to the same contr
   construction-time gates on the returned concrete services. Any behavior
   change to the governed surface belongs in `Build` exactly once so the
   fixture can never silently diverge from production.
-- `Build` performs the `pgsql.GuardPG` warm-up (the wazero WASM compile) so
-  no governed attempt loses its frozen statement budget to the compile.
+- `Build` performs parallel `pgsql.Prewarm(4)` warm-up (wazero WASM compile and
+  instance pool priming) so no governed attempt loses its frozen statement
+  budget to cold compilation or lock contention.
 
 ## Feature Rollback
 

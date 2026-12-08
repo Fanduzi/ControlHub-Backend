@@ -91,6 +91,9 @@ func GuardPG(statement string) (*GuardResult, error) {
 	if strings.TrimSpace(statement) == "" {
 		return nil, &RejectError{Code: "query_not_allowed", Message: "statement is empty"}
 	}
+	if cached, ok := defaultGuardCache.get(statement); ok {
+		return cached, nil
+	}
 	// Parse the statement verbatim — recorded RangeVar offsets index into the
 	// caller's exact bytes for the canonical rewrite; trimming here would
 	// shift every offset.
@@ -124,7 +127,9 @@ func GuardPG(statement string) (*GuardResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &GuardResult{Tree: tree, Stmt: sel, Refs: refs, statement: statement, fingerprint: fingerprint}, nil
+	result := &GuardResult{Tree: tree, Stmt: sel, Refs: refs, statement: statement, fingerprint: fingerprint}
+	defaultGuardCache.put(result)
+	return result, nil
 }
 
 // guardFingerprint binds a GuardResult to both its exact source bytes and

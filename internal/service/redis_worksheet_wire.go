@@ -26,57 +26,119 @@ type redisWorksheetWire struct {
 // shared by the fixed worksheet commands. The returned cleanup stops
 // the cancellation watcher and closes the socket, in that order.
 func dialRedisWorksheet(ctx context.Context, address, user, password string, config *tls.Config) (redisWorksheetWire, func(), error) {
+	wire, stop, err := dialRedisWorksheetReusable(ctx, address, user, password, config)
+	if err != nil {
+		return redisWorksheetWire{}, nil, err
+	}
+	cleanup := func() {
+		stop()
+		_ = wire.Close()
+	}
+	return wire, cleanup, nil
+}
+
+// dialRedisWorksheetReusable opens an authenticated TLS RESP2 connection whose
+// caller owns socket lifetime (either closing it or returning it to an idle
+// pool after invoking stopWatcher and clearing the deadline).
+func dialRedisWorksheetReusable(ctx context.Context, address, user, password string, config *tls.Config) (redisWorksheetWire, func(), error) {
 	var dialer net.Dialer
 	raw, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return redisWorksheetWire{}, nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
-	cleanup := func() {
+	closeAll := func() {
 		stop()
 		_ = raw.Close()
 	}
 	deadline, _ := ctx.Deadline()
 	if err := raw.SetDeadline(deadline); err != nil {
-		cleanup()
+		closeAll()
 		return redisWorksheetWire{}, nil, err
 	}
 	conn := tls.Client(raw, config)
 	if err := conn.HandshakeContext(ctx); err != nil {
-		cleanup()
+		closeAll()
 		return redisWorksheetWire{}, nil, err
 	}
 	wire := redisWorksheetWire{Conn: conn, reader: bufio.NewReaderSize(conn, 2048)}
 	if err := wire.expect("+OK", "AUTH", user, password); err != nil {
-		cleanup()
+		closeAll()
 		return redisWorksheetWire{}, nil, err
 	}
-	return wire, cleanup, nil
+	return wire, func() { stop() }, nil
+}
+
+// withRedisWire runs fn over either a pooled TLS RESP2 connection (when
+// poolCache != nil) or a fresh connection. If a reused idle socket fails before
+// delivering any RESP reply and ctx is still live, it discards the stale socket
+// and retries once on a freshly dialed connection.
+func withRedisWire[T any](
+	ctx context.Context,
+	poolCache *TargetPoolCache,
+	address, user, password string,
+	caPEM []byte,
+	config *tls.Config,
+	remote *model.QueryExecutionRemoteState,
+	fn func(wire redisWorksheetWire) (result T, reusable bool, receivedAny bool, err error),
+) (T, error) {
+	var zero T
+	if poolCache == nil {
+		wire, cleanup, err := dialRedisWorksheet(ctx, address, user, password, config)
+		if err != nil {
+			return zero, err
+		}
+		defer cleanup()
+		res, _, _, err := fn(wire)
+		return res, err
+	}
+	var initialRemote model.QueryExecutionRemoteState
+	if remote != nil {
+		initialRemote = *remote
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		forceFresh := attempt > 0
+		wire, fromPool, release, err := poolCache.AcquireRedis(ctx, address, user, password, caPEM, config, forceFresh)
+		if err != nil {
+			return zero, err
+		}
+		res, reusable, receivedAny, runErr := fn(wire)
+		release(reusable && runErr == nil && ctx.Err() == nil)
+		if runErr == nil || !fromPool || receivedAny || ctx.Err() != nil {
+			return res, runErr
+		}
+		if remote != nil {
+			*remote = initialRemote
+		}
+	}
+	return zero, ErrQueryBackendFailure
 }
 
 // This connection speaks only the RESP2 frames for the fixed GET transaction.
 // Bounds are checked before allocating payloads, including on malformed replies.
 func readRedisGET(ctx context.Context, address, user, password string, config *tls.Config, key string, remote *model.QueryExecutionRemoteState) (any, error) {
-	wire, cleanup, err := dialRedisWorksheet(ctx, address, user, password, config)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	if err := wire.expect("+OK", "MULTI"); err != nil {
-		return nil, err
-	}
-	if err := wire.expect("+QUEUED", "EXISTS", key); err != nil {
-		return nil, err
-	}
-	// The inclusive upper offset probes one byte past the allowed value.
-	if err := wire.expect("+QUEUED", "GETRANGE", key, "0", strconv.Itoa(redisWorksheetValueLimit)); err != nil {
-		return nil, err
-	}
-	*remote = model.QueryExecutionRemoteUnknown
-	if err := wire.expect("*2", "EXEC"); err != nil {
-		return nil, err
-	}
-	return wire.getReply(remote)
+	return readRedisGETPooled(ctx, nil, address, user, password, nil, config, key, remote)
+}
+
+func readRedisGETPooled(ctx context.Context, poolCache *TargetPoolCache, address, user, password string, caPEM []byte, config *tls.Config, key string, remote *model.QueryExecutionRemoteState) (any, error) {
+	return withRedisWire(ctx, poolCache, address, user, password, caPEM, config, remote, func(wire redisWorksheetWire) (any, bool, bool, error) {
+		if err := wire.expect("+OK", "MULTI"); err != nil {
+			return nil, false, false, err
+		}
+		if err := wire.expect("+QUEUED", "EXISTS", key); err != nil {
+			return nil, false, true, err
+		}
+		// The inclusive upper offset probes one byte past the allowed value.
+		if err := wire.expect("+QUEUED", "GETRANGE", key, "0", strconv.Itoa(redisWorksheetValueLimit)); err != nil {
+			return nil, false, true, err
+		}
+		*remote = model.QueryExecutionRemoteUnknown
+		if err := wire.expect("*2", "EXEC"); err != nil {
+			return nil, false, true, err
+		}
+		val, err := wire.getReply(remote)
+		return val, err == nil, true, err
+	})
 }
 
 // This connection speaks only the RESP2 frames for the fixed HGET transaction.
@@ -84,87 +146,91 @@ func readRedisGET(ctx context.Context, address, user, password string, config *t
 // field can never be transferred: the size probe runs outside MULTI and EXEC
 // returns a nil array instead of executing the queued HGET.
 func readRedisHGET(ctx context.Context, address, user, password string, config *tls.Config, key, field string, remote *model.QueryExecutionRemoteState) (any, error) {
-	wire, cleanup, err := dialRedisWorksheet(ctx, address, user, password, config)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	// WATCH and HSTRLEN are real commands outside the transaction, so a
-	// disconnect can no longer prove the server saw nothing.
-	*remote = model.QueryExecutionRemoteUnknown
-	if err := wire.expect("+OK", "WATCH", key); err != nil {
-		return nil, err
-	}
-	if err := wire.send("HSTRLEN", key, field); err != nil {
-		return nil, err
-	}
-	header, err := wire.line()
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case strings.HasPrefix(header, "-WRONGTYPE "):
-		*remote = model.QueryExecutionRemoteCompleted
-		return nil, ErrQueryValidationFailed
-	case strings.HasPrefix(header, "-NOPERM "):
-		*remote = model.QueryExecutionRemoteCompleted
-		return nil, ErrQueryNotAllowed
-	}
-	size, ok := strings.CutPrefix(header, ":")
-	length, err := strconv.Atoi(size)
-	if !ok || err != nil || length < 0 || strconv.Itoa(length) != size {
-		return nil, ErrQueryBackendFailure
-	}
-	if length > redisWorksheetValueLimit {
-		*remote = model.QueryExecutionRemoteCompleted
-		return nil, ErrQueryResultTooLarge
-	}
-	if err := wire.expect("+OK", "MULTI"); err != nil {
-		return nil, err
-	}
-	if err := wire.expect("+QUEUED", "HGET", key, field); err != nil {
-		return nil, err
-	}
-	if err := wire.send("EXEC"); err != nil {
-		return nil, err
-	}
-	reply, err := wire.line()
-	if err != nil {
-		return nil, err
-	}
-	switch reply {
-	case "*-1":
-		// A watched key changed since HSTRLEN: EXEC aborted and HGET never ran.
-		*remote = model.QueryExecutionRemoteCompleted
-		return nil, ErrQueryBackendFailure
-	case "*1":
-		return wire.hgetReply(remote)
-	default:
-		return nil, ErrQueryBackendFailure
-	}
+	return readRedisHGETPooled(ctx, nil, address, user, password, nil, config, key, field, remote)
+}
+
+func readRedisHGETPooled(ctx context.Context, poolCache *TargetPoolCache, address, user, password string, caPEM []byte, config *tls.Config, key, field string, remote *model.QueryExecutionRemoteState) (any, error) {
+	return withRedisWire(ctx, poolCache, address, user, password, caPEM, config, remote, func(wire redisWorksheetWire) (any, bool, bool, error) {
+		// WATCH and HSTRLEN are real commands outside the transaction, so a
+		// disconnect can no longer prove the server saw nothing.
+		*remote = model.QueryExecutionRemoteUnknown
+		if err := wire.expect("+OK", "WATCH", key); err != nil {
+			return nil, false, false, err
+		}
+		if err := wire.send("HSTRLEN", key, field); err != nil {
+			return nil, false, true, err
+		}
+		header, err := wire.line()
+		if err != nil {
+			return nil, false, true, err
+		}
+		switch {
+		case strings.HasPrefix(header, "-WRONGTYPE "):
+			*remote = model.QueryExecutionRemoteCompleted
+			return nil, false, true, ErrQueryValidationFailed
+		case strings.HasPrefix(header, "-NOPERM "):
+			*remote = model.QueryExecutionRemoteCompleted
+			return nil, false, true, ErrQueryNotAllowed
+		}
+		size, ok := strings.CutPrefix(header, ":")
+		length, err := strconv.Atoi(size)
+		if !ok || err != nil || length < 0 || strconv.Itoa(length) != size {
+			return nil, false, true, ErrQueryBackendFailure
+		}
+		if length > redisWorksheetValueLimit {
+			*remote = model.QueryExecutionRemoteCompleted
+			return nil, false, true, ErrQueryResultTooLarge
+		}
+		if err := wire.expect("+OK", "MULTI"); err != nil {
+			return nil, false, true, err
+		}
+		if err := wire.expect("+QUEUED", "HGET", key, field); err != nil {
+			return nil, false, true, err
+		}
+		if err := wire.send("EXEC"); err != nil {
+			return nil, false, true, err
+		}
+		reply, err := wire.line()
+		if err != nil {
+			return nil, false, true, err
+		}
+		switch reply {
+		case "*-1":
+			// A watched key changed since HSTRLEN: EXEC aborted and HGET never ran.
+			*remote = model.QueryExecutionRemoteCompleted
+			return nil, false, true, ErrQueryBackendFailure
+		case "*1":
+			val, err := wire.hgetReply(remote)
+			return val, err == nil, true, err
+		default:
+			return nil, false, true, ErrQueryBackendFailure
+		}
+	})
 }
 
 // readRedisMetadata runs one static O(1) TYPE or TTL command after AUTH. No
 // value payload is ever transferred — the reply is a status word or an
 // integer line, both bounded by the shared line reader.
 func readRedisMetadata(ctx context.Context, address, user, password string, config *tls.Config, command, key string, remote *model.QueryExecutionRemoteState) (any, error) {
+	return readRedisMetadataPooled(ctx, nil, address, user, password, nil, config, command, key, remote)
+}
+
+func readRedisMetadataPooled(ctx context.Context, poolCache *TargetPoolCache, address, user, password string, caPEM []byte, config *tls.Config, command, key string, remote *model.QueryExecutionRemoteState) (any, error) {
 	if command != "TYPE" && command != "TTL" {
 		return nil, ErrQueryValidationFailed
 	}
-	wire, cleanup, err := dialRedisWorksheet(ctx, address, user, password, config)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	*remote = model.QueryExecutionRemoteUnknown
-	if err := wire.send(command, key); err != nil {
-		return nil, err
-	}
-	line, err := wire.line()
-	if err != nil {
-		return nil, err
-	}
-	return redisMetadataReply(command, line, remote)
+	return withRedisWire(ctx, poolCache, address, user, password, caPEM, config, remote, func(wire redisWorksheetWire) (any, bool, bool, error) {
+		*remote = model.QueryExecutionRemoteUnknown
+		if err := wire.send(command, key); err != nil {
+			return nil, false, false, err
+		}
+		line, err := wire.line()
+		if err != nil {
+			return nil, false, false, err
+		}
+		val, err := redisMetadataReply(command, line, remote)
+		return val, err == nil, true, err
+	})
 }
 
 // redisMetadataReply decodes the single reply line of a TYPE or TTL command.

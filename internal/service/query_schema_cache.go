@@ -214,6 +214,24 @@ func (c *QuerySchemaCache) DoContext(
 	}
 }
 
+// InvalidateTarget removes all cached entries belonging to targetID.
+func (c *QuerySchemaCache) InvalidateTarget(targetID uint64) {
+	if c == nil || targetID == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if k.TargetID == targetID {
+			delete(c.entries, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	c.order = kept
+}
+
 // removeKey removes a key from the entries map and order slice. Caller must
 // hold c.mu.
 func (c *QuerySchemaCache) removeKey(key schemaCacheKey) {

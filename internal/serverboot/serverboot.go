@@ -87,6 +87,11 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	targetPools := service.NewTargetPoolCache(service.TargetPoolCacheConfig{Clock: RealClock{}})
 	mysqlSchemaInspector := service.NewMySQLSchemaInspector().WithTargetPoolCache(targetPools)
 
+	// Shared bounded schema cache for both schema browsing and disclosure
+	// preflight metadata inspection (fail-closed drift invalidation refreshes
+	// target entries immediately on any column-count/type mismatch).
+	schemaCache := service.NewQuerySchemaCache(1024, RealClock{})
+
 	// Query disclosure policy service (Phase 38Q) manages per-column result
 	// disclosure policies for query targets.
 	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
@@ -95,7 +100,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		queryDisclosureRepo,
 		mysqlSchemaInspector,
 		queryTargetRepo,
-	)
+	).WithSchemaCache(schemaCache)
 
 	queryGuard := service.NewQueryGuard(service.QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500})
 
@@ -122,9 +127,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 
 	// The wazero-backed pg_query compiler loads lazily on the first GuardPG
 	// call — a multi-second, process-wide cost that would otherwise be paid
-	// inside the first real attempt's frozen statement budget. Warm it at
-	// startup so no governed attempt loses its budget to the compile.
-	if _, err := pgsql.GuardPG("select 1"); err != nil {
+	// inside the first real attempt's frozen statement budget. Prewarm a small
+	// pool of WASM instances in parallel at startup so concurrent PG requests
+	// hit hot instances without queueing on cold compilation.
+	if err := pgsql.Prewarm(4); err != nil {
 		log.Fatalf("pg guard warm-up: %v", err)
 	}
 
@@ -132,7 +138,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	querySchemaSvc := service.NewQuerySchemaService(
 		accessResolver,
 		mysqlSchemaInspector,
-		service.NewQuerySchemaCache(256, RealClock{}),
+		schemaCache,
 		queryExecutionRepo,
 		RealClock{},
 	).WithTargetPoolCache(targetPools)
@@ -195,12 +201,12 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	}
 	var redisWorksheet *service.RedisWorksheet
 	if cfg.RedisWorksheetPath != "" {
-		redisWorksheet = service.NewRedisWorksheet(cfg.RedisWorksheetPath, queryExecutionSvc)
+		redisWorksheet = service.NewRedisWorksheet(cfg.RedisWorksheetPath, queryExecutionSvc).WithTargetPoolCache(targetPools)
 		queryCredentialSvc.EnableRedisWorksheetCredentials()
 	}
 	var mongoWorksheet *service.MongoWorksheet
 	if cfg.MongoWorksheetPath != "" {
-		mongoWorksheet = service.NewMongoWorksheet(cfg.MongoWorksheetPath, queryExecutionSvc, cfg.JWTSecret)
+		mongoWorksheet = service.NewMongoWorksheet(cfg.MongoWorksheetPath, queryExecutionSvc, cfg.JWTSecret).WithTargetPoolCache(targetPools)
 		queryCredentialSvc.EnableMongoWorksheetCredentials()
 	}
 	// Personal tokens discover only the names their owner's approval already

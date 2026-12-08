@@ -3,7 +3,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -89,10 +91,27 @@ type ColumnDisclosure struct {
 
 // QueryDisclosureService evaluates and applies result-disclosure policies.
 type QueryDisclosureService struct {
-	policies  QueryDisclosureReader
-	writer    QueryDisclosureWriter
-	inspector QuerySchemaInspector
-	targets   QueryTargetRepository
+	policies    QueryDisclosureReader
+	writer      QueryDisclosureWriter
+	inspector   QuerySchemaInspector
+	targets     QueryTargetRepository
+	schemaCache *QuerySchemaCache
+}
+
+// WithSchemaCache enables bounded TTL caching of target table/column metadata
+// during disclosure preflight, keyed by target ID + DSN fingerprint (never
+// storing raw DSNs). Callers invalidate on fail-closed column-count drift.
+func (s *QueryDisclosureService) WithSchemaCache(cache *QuerySchemaCache) *QueryDisclosureService {
+	s.schemaCache = cache
+	return s
+}
+
+// InvalidateTargetSchemaCache evicts cached schema metadata for targetResourceID.
+func (s *QueryDisclosureService) InvalidateTargetSchemaCache(targetResourceID uint64) {
+	if s == nil || s.schemaCache == nil {
+		return
+	}
+	s.schemaCache.InvalidateTarget(targetResourceID)
 }
 
 // NewQueryDisclosureService constructs a QueryDisclosureService.
@@ -237,7 +256,8 @@ func (s *QueryDisclosureService) Preflight(
 		return DisclosurePlan{}, fmt.Errorf("%w: %w", ErrQueryDisclosureBackendFailure, err)
 	}
 
-	projection, err := resolveExecuteProjection(ctx, s.inspector, executeProjectionInput{
+	inspector := s.inspectorForPreflight(targetResourceID)
+	projection, err := resolveExecuteProjection(ctx, inspector, executeProjectionInput{
 		dsn:      dsn,
 		database: cfg.DBName,
 		guarded:  guarded,
@@ -271,7 +291,8 @@ func (s *QueryDisclosureService) PreflightRelatedRecords(
 	referencedDatabase string,
 	referencedTable string,
 ) (DisclosurePlan, error) {
-	detail, err := s.inspector.GetObjectDetails(ctx, dsn, referencedDatabase, referencedTable, "table")
+	inspector := s.inspectorForPreflight(targetResourceID)
+	detail, err := inspector.GetObjectDetails(ctx, dsn, referencedDatabase, referencedTable, "table")
 	if err != nil {
 		// Inspector/read infrastructure failure is disclosure machinery
 		// failure, not a policy refusal: wrap it in the backend sentinel so the
@@ -518,6 +539,64 @@ func validatePolicyScope(target model.QueryTarget, schema, database, object, col
 		}
 	}
 	return nil
+}
+
+func (s *QueryDisclosureService) inspectorForPreflight(targetResourceID uint64) QuerySchemaInspector {
+	if s.schemaCache == nil || s.inspector == nil || targetResourceID == 0 {
+		return s.inspector
+	}
+	return &cachedDisclosureInspector{
+		inner:    s.inspector,
+		cache:    s.schemaCache,
+		targetID: targetResourceID,
+	}
+}
+
+type cachedDisclosureInspector struct {
+	inner    QuerySchemaInspector
+	cache    *QuerySchemaCache
+	targetID uint64
+}
+
+func (c *cachedDisclosureInspector) ListDatabases(ctx context.Context, dsn, q string, includeSystem bool, page, pageSize int) ([]DatabaseSummary, model.PageInfo, error) {
+	return c.inner.ListDatabases(ctx, dsn, q, includeSystem, page, pageSize)
+}
+
+func (c *cachedDisclosureInspector) ListObjects(ctx context.Context, dsn, database, kind, q string, page, pageSize int) ([]ObjectSummary, model.PageInfo, error) {
+	return c.inner.ListObjects(ctx, dsn, database, kind, q, page, pageSize)
+}
+
+func (c *cachedDisclosureInspector) GetTableDefinition(ctx context.Context, dsn, database, name string) (*TableDefinition, error) {
+	return c.inner.GetTableDefinition(ctx, dsn, database, name)
+}
+
+func (c *cachedDisclosureInspector) GetRelationshipMap(ctx context.Context, dsn, database, name string) (*RelationshipMapResult, error) {
+	return c.inner.GetRelationshipMap(ctx, dsn, database, name)
+}
+
+func (c *cachedDisclosureInspector) GetObjectDetails(ctx context.Context, dsn, database, name, kind string) (*ObjectDetail, error) {
+	sum := sha256.Sum256([]byte(dsn))
+	key := cacheKey("disclosure-object", c.targetID, hex.EncodeToString(sum[:16]), database, "", kind, name, 0, 0, false)
+	if cached, ok := c.cache.Get(key); ok {
+		if detail, valid := cached.(*ObjectDetail); valid {
+			return detail, nil
+		}
+	}
+	val, err, _ := c.cache.DoContext(ctx, key, func(sfCtx context.Context) (any, error) {
+		detail, err := c.inner.GetObjectDetails(sfCtx, dsn, database, name, kind)
+		if err != nil {
+			return nil, err
+		}
+		if detail != nil {
+			c.cache.Set(key, detail)
+		}
+		return detail, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	detail, _ := val.(*ObjectDetail)
+	return detail, nil
 }
 
 // lookupTarget returns the target resource from the query target read model.

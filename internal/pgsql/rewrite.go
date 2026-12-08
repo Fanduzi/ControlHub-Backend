@@ -10,6 +10,7 @@ import (
 
 	pg "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
+	"google.golang.org/protobuf/proto"
 )
 
 // RewriteResult is the full pipeline output.
@@ -57,6 +58,22 @@ func rewriteFromGuard(statement, pinnedSchema string, gr *GuardResult, res Colum
 	if err := validateGuardResult(statement, gr); err != nil {
 		return nil, PageWindow{}, err
 	}
+	activeRes, recorder, hasMetaRes := wrapResolverForRecording(res)
+	cacheKey := rewritePlanKey{
+		statement:    statement,
+		pinnedSchema: pinnedSchema,
+		hasMetaRes:   hasMetaRes,
+	}
+	if opts != nil {
+		cacheKey.hasOpts = true
+		cacheKey.page = opts.Page
+		cacheKey.pageSize = opts.PageSize
+		cacheKey.maxRows = opts.MaxRows
+	}
+	if cachedRes, cachedWin, ok := defaultRewriteCache.get(cacheKey, res); ok {
+		return cachedRes, cachedWin, nil
+	}
+
 	// The statement's ParamRef number set is pipeline invariant: every stage
 	// below must preserve it exactly — duplicated reference nodes are legal,
 	// an appeared or vanished number never is.
@@ -65,11 +82,12 @@ func rewriteFromGuard(statement, pinnedSchema string, gr *GuardResult, res Colum
 	if err != nil {
 		return nil, PageWindow{}, err
 	}
-	// Reparse the qualified text — the byte rewrite must produce compilable
-	// SQL as written, and injection operates on its fresh tree.
-	reTree, err := pgquery.Parse(qualified)
-	if err != nil {
-		return nil, PageWindow{}, &RejectError{Code: "query_not_allowed", Message: "pgsql: qualified rewrite failed to reparse"}
+	// Qualify entity RangeVars in-place on a private clone of the validated AST
+	// instead of incurring a redundant pgquery.Parse(qualified) WASM call; the
+	// deparsed transport SQL is still verified via pgquery.Parse(deparsed) below.
+	reTree := proto.Clone(gr.Tree).(*pg.ParseResult)
+	if err := qualifyASTInPlace(reTree, gr.Refs, pinnedSchema); err != nil {
+		return nil, PageWindow{}, err
 	}
 	if err := requireSameParamSet(params, reTree); err != nil {
 		return nil, PageWindow{}, err
@@ -85,7 +103,7 @@ func rewriteFromGuard(statement, pinnedSchema string, gr *GuardResult, res Colum
 			return nil, PageWindow{}, err
 		}
 	}
-	inj, err := injectWitnesses(reTree, res, gr.Refs, byNode)
+	inj, err := injectWitnesses(reTree, activeRes, gr.Refs, byNode)
 	if err != nil {
 		return nil, PageWindow{}, err
 	}
@@ -107,7 +125,7 @@ func rewriteFromGuard(statement, pinnedSchema string, gr *GuardResult, res Colum
 	if err := requireSameParamSet(params, verify); err != nil {
 		return nil, PageWindow{}, err
 	}
-	return &RewriteResult{
+	out := &RewriteResult{
 		SQL:              deparsed,
 		Witnesses:        inj.Witnesses,
 		WitnessPositions: inj.WitnessPositions,
@@ -116,7 +134,36 @@ func rewriteFromGuard(statement, pinnedSchema string, gr *GuardResult, res Colum
 		SourceCatalog:    inj.SourceCatalog,
 		Refs:             gr.Refs,
 		Qualified:        qualified,
-	}, win, nil
+	}
+	defaultRewriteCache.put(cacheKey, recorder.snap, out, win)
+	return out, win, nil
+}
+
+// qualifyASTInPlace sets RangeVar.Schemaname = pinnedSchema on every RefEntity
+// node in the cloned AST, matching by RefPath so CTEs and already-qualified
+// references stay untouched.
+func qualifyASTInPlace(tree *pg.ParseResult, original []RangeVarRef, pinnedSchema string) error {
+	collected, byNode, err := collectRangeVarRefs(tree)
+	if err != nil {
+		return err
+	}
+	if len(collected) != len(original) {
+		return fmt.Errorf("%w: cloned AST has %d RangeVars for %d original refs", ErrEvidenceUnavailable, len(collected), len(original))
+	}
+	origByPath := make(map[string]RangeVarRef, len(original))
+	for _, o := range original {
+		origByPath[refPathKey(o.Path)] = o
+	}
+	for node, id := range byNode {
+		orig, ok := origByPath[refPathKey(collected[id].Path)]
+		if !ok {
+			return fmt.Errorf("%w: cloned RangeVar %d missing original structural path", ErrEvidenceUnavailable, id)
+		}
+		if orig.Kind == RefEntity {
+			node.Schemaname = pinnedSchema
+		}
+	}
+	return nil
 }
 
 // validateGuardResult rejects a GuardResult that was not produced by GuardPG
