@@ -24,9 +24,10 @@ func NewMachinePrincipalRepository(db *sql.DB) *MachinePrincipalRepository {
 	return &MachinePrincipalRepository{db: db}
 }
 
-// WithReadModel attaches the RCU control-plane store for lock-free credential
-// authentication reads, debounced MarkUsed writes, and synchronous
-// write-through invalidation on create/rotate/revoke.
+// WithReadModel attaches the RCU control-plane store for MarkUsed write
+// debouncing (avoiding per-request InnoDB write locks on last_used_at).
+// FindCredential intentionally reads live unique-index SQL so external CLI/SQL
+// owner deactivation or cross-replica revocation fails closed with 0 ms lag.
 func (r *MachinePrincipalRepository) WithReadModel(store *readmodel.Store) *MachinePrincipalRepository {
 	r.readModel = store
 	return r
@@ -271,17 +272,6 @@ func (r *MachinePrincipalRepository) applyRevoke(ctx context.Context, tx *sql.Tx
 }
 
 func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupID string) (service.MachineCredentialAuthentication, error) {
-	if r.readModel != nil {
-		if rec, ownerActive, ownerCurVer, ok, err := r.readModel.GetMachineCredential(ctx, lookupID); err == nil && ok {
-			return service.MachineCredentialAuthentication{
-				Principal:                        rec.Principal,
-				Credential:                       rec.Credential,
-				SecretHash:                       rec.SecretHash,
-				OwnerActive:                      ownerActive,
-				OwnerCurrentAuthorizationVersion: ownerCurVer,
-			}, nil
-		}
-	}
 	var auth service.MachineCredentialAuthentication
 	var scopes, hash []byte
 	var ownerID, ownerVersion, ownerCurrentVersion sql.Null[uint64]
@@ -325,9 +315,6 @@ func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupI
 	auth.Credential.Scopes, err = model.NormalizeMachineScopes(auth.Credential.Scopes)
 	if err != nil {
 		return service.MachineCredentialAuthentication{}, fmt.Errorf("validate stored machine credential scopes: %w", err)
-	}
-	if r.readModel != nil {
-		_, _ = r.readModel.Refresh(ctx)
 	}
 	return auth, nil
 }
@@ -375,9 +362,6 @@ func (r *MachinePrincipalRepository) MarkUsed(ctx context.Context, credentialID 
 		return err
 	}
 	if !active {
-		if r.readModel != nil {
-			_, _ = r.readModel.Refresh(ctx)
-		}
 		return sql.ErrNoRows
 	}
 	if r.readModel != nil {

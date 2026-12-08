@@ -21,9 +21,10 @@ func NewUserRepository(db *sql.DB) *UserRepository {
 	return &UserRepository{db: db}
 }
 
-// WithReadModel attaches the RCU control-plane store for lock-free FindByID
-// reads and synchronous write-through invalidation on role/active/password
-// mutations.
+// WithReadModel attaches the RCU control-plane store so FindByIDContext avoids
+// JOINing roles on every request (resolving role_id in memory while reading
+// live durable users.is_active and users.authorization_version by primary key
+// with 0 ms staleness).
 func (r *UserRepository) WithReadModel(store *readmodel.Store) *UserRepository {
 	r.readModel = store
 	return r
@@ -67,8 +68,33 @@ func (r *UserRepository) FindByID(id uint64) (*model.UserCredential, error) {
 
 func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model.UserCredential, error) {
 	if r.readModel != nil {
-		if item, ok, err := r.readModel.GetUserByID(ctx, id); err == nil && ok {
-			return item, nil
+		// Single-row PK lookup without JOIN roles or shipping Argon2id
+		// password_hash: guarantees 0 ms staleness against external CLI
+		// (cmd/bootstrap-admin) or SQL disablement/role changes while avoiding
+		// the JOIN on every authenticated request.
+		var item model.UserCredential
+		var roleID uint64
+		var active int
+		err := r.db.QueryRowContext(ctx, `
+			select id, email, role_id, is_active, authorization_version
+			from users
+			where id = ?`, id).Scan(
+			&item.ID,
+			&item.Email,
+			&roleID,
+			&active,
+			&item.AuthorizationVersion,
+		)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		item.IsActive = active != 0
+		if roleName, ok, rErr := r.readModel.GetRoleNameByID(ctx, roleID); rErr == nil && ok {
+			item.RoleName = roleName
+			return &item, nil
 		}
 	}
 	query := `
@@ -95,11 +121,6 @@ func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model
 		return nil, err
 	}
 	item.IsActive = active != 0
-	if r.readModel != nil {
-		// Cache-miss read-through found a newly inserted user (e.g. direct SQL
-		// fixture or CLI bootstrap); refresh the snapshot cleanly.
-		_, _ = r.readModel.Refresh(ctx)
-	}
 	return &item, nil
 }
 

@@ -2,13 +2,10 @@ package readmodel
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -30,14 +27,6 @@ func (s *Store) readEpoch(ctx context.Context) (uint64, error) {
 func (s *Store) loadFromDB(ctx context.Context) (*Snapshot, error) {
 	epoch, _ := s.readEpoch(ctx)
 
-	users, err := s.loadUsers(ctx)
-	if err != nil {
-		return nil, err
-	}
-	machineCreds, machineLastUsed, err := s.loadMachineCredentials(ctx)
-	if err != nil {
-		return nil, err
-	}
 	envs, err := s.loadEnvironments(ctx)
 	if err != nil {
 		return nil, err
@@ -46,7 +35,7 @@ func (s *Store) loadFromDB(ctx context.Context) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	roles, err := s.loadRoles(ctx)
+	roles, rolesByID, err := s.loadRoles(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -62,96 +51,14 @@ func (s *Store) loadFromDB(ctx context.Context) (*Snapshot, error) {
 	return &Snapshot{
 		Epoch:                      epoch,
 		LoadedAt:                   s.clock(),
-		UsersByID:                  users,
-		MachineCredsByLookupID:     machineCreds,
-		MachineCredLastUsed:        machineLastUsed,
 		Environments:               envs,
 		Owners:                     owners,
 		Roles:                      roles,
+		RolesByID:                  rolesByID,
 		CredentialsByResource:      credsByRes,
 		InvalidCredentialResources: invalidCreds,
 		SearchDocs:                 searchDocs,
 	}, nil
-}
-
-func (s *Store) loadUsers(ctx context.Context) (map[uint64]model.UserCredential, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT users.id, users.email, roles.name, users.is_active, users.authorization_version
-		FROM users
-		JOIN roles ON roles.id = users.role_id`)
-	if err != nil {
-		return nil, fmt.Errorf("readmodel load users: %w", err)
-	}
-	defer rows.Close()
-
-	out := make(map[uint64]model.UserCredential)
-	for rows.Next() {
-		var u model.UserCredential
-		var active int
-		if err := rows.Scan(&u.ID, &u.Email, &u.RoleName, &active, &u.AuthorizationVersion); err != nil {
-			return nil, fmt.Errorf("readmodel scan user: %w", err)
-		}
-		u.IsActive = active != 0
-		out[u.ID] = u
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) loadMachineCredentials(ctx context.Context) (map[string]MachineCredentialRecord, map[uint64]*time.Time, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT p.id, p.name, p.created_by_user_id, p.created_at,
-		       p.owner_user_id, p.owner_authorization_version,
-		       c.id, c.machine_principal_id, c.lookup_id, c.scopes, c.expires_at,
-		       c.last_used_at, c.revoked_at, c.rotated_from_credential_id, c.created_at, c.secret_hash
-		FROM machine_principal_credentials c
-		JOIN machine_principals p ON p.id = c.machine_principal_id`)
-	if err != nil {
-		return nil, nil, fmt.Errorf("readmodel load machine credentials: %w", err)
-	}
-	defer rows.Close()
-
-	out := make(map[string]MachineCredentialRecord)
-	lastUsed := make(map[uint64]*time.Time)
-	for rows.Next() {
-		var rec MachineCredentialRecord
-		var scopesRaw, hash []byte
-		var ownerID, ownerVersion sql.Null[uint64]
-		if err := rows.Scan(
-			&rec.Principal.ID, &rec.Principal.Name, &rec.Principal.CreatedByUserID, &rec.Principal.CreatedAt,
-			&ownerID, &ownerVersion,
-			&rec.Credential.ID, &rec.Credential.MachinePrincipalID, &rec.Credential.LookupID, &scopesRaw, &rec.Credential.ExpiresAt,
-			&rec.Credential.LastUsedAt, &rec.Credential.RevokedAt, &rec.Credential.RotatedFromCredentialID, &rec.Credential.CreatedAt, &hash,
-		); err != nil {
-			return nil, nil, fmt.Errorf("readmodel scan machine credential: %w", err)
-		}
-		if ownerID.Valid {
-			v := ownerID.V
-			rec.Principal.OwnerUserID = &v
-			if ownerVersion.Valid {
-				ver := ownerVersion.V
-				rec.Principal.OwnerAuthorizationVersion = &ver
-			}
-		}
-		if len(hash) != sha256.Size {
-			// Skip corrupt row so live DB lookup surfaces the exact error.
-			continue
-		}
-		copy(rec.SecretHash[:], hash)
-		if err := json.Unmarshal(scopesRaw, &rec.Credential.Scopes); err != nil {
-			continue
-		}
-		normScopes, err := model.NormalizeMachineScopes(rec.Credential.Scopes)
-		if err != nil {
-			continue
-		}
-		rec.Credential.Scopes = normScopes
-		out[rec.Credential.LookupID] = rec
-		if rec.Credential.LastUsedAt != nil {
-			t := *rec.Credential.LastUsedAt
-			lastUsed[rec.Credential.ID] = &t
-		}
-	}
-	return out, lastUsed, rows.Err()
 }
 
 func (s *Store) loadEnvironments(ctx context.Context) ([]model.Environment, error) {
@@ -188,21 +95,23 @@ func (s *Store) loadOwners(ctx context.Context) ([]model.Owner, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) loadRoles(ctx context.Context) ([]model.Role, error) {
+func (s *Store) loadRoles(ctx context.Context) ([]model.Role, map[uint64]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, name, description, created_at FROM roles ORDER BY name`)
 	if err != nil {
-		return nil, fmt.Errorf("readmodel load roles: %w", err)
+		return nil, nil, fmt.Errorf("readmodel load roles: %w", err)
 	}
 	defer rows.Close()
 	out := make([]model.Role, 0)
+	byID := make(map[uint64]string)
 	for rows.Next() {
 		var item model.Role
 		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.CreatedAt); err != nil {
-			return nil, fmt.Errorf("readmodel scan role: %w", err)
+			return nil, nil, fmt.Errorf("readmodel scan role: %w", err)
 		}
 		out = append(out, item)
+		byID[item.ID] = item.Name
 	}
-	return out, rows.Err()
+	return out, byID, rows.Err()
 }
 
 func (s *Store) loadQueryCredentials(ctx context.Context) (

@@ -2,7 +2,6 @@ package readmodel
 
 import (
 	"context"
-	"crypto/sha256"
 	"sync"
 	"testing"
 	"time"
@@ -10,38 +9,16 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
-func TestStore_StaticGettersReturnDefensiveCopiesAndLiveOwnerState(t *testing.T) {
+func TestStore_StaticGettersReturnDefensiveCopies(t *testing.T) {
 	t.Parallel()
 
-	ownerID := uint64(42)
-	ownerVer := uint64(3)
-	hash := sha256.Sum256([]byte("secret-material"))
-
 	snap := &Snapshot{
-		Epoch:    5,
-		LoadedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
-		UsersByID: map[uint64]model.UserCredential{
-			42: {ID: 42, Email: "alice@example.com", RoleName: "admin", IsActive: true, AuthorizationVersion: 3},
-		},
-		MachineCredsByLookupID: map[string]MachineCredentialRecord{
-			"lookup-1": {
-				Principal: model.MachinePrincipal{
-					ID:                        10,
-					Name:                      "alice-mcp",
-					OwnerUserID:               &ownerID,
-					OwnerAuthorizationVersion: &ownerVer,
-				},
-				Credential: model.MachineCredential{
-					ID:       99,
-					LookupID: "lookup-1",
-					Scopes:   []model.MachineScope{model.MachineScopeGovernedSelect},
-				},
-				SecretHash: hash,
-			},
-		},
+		Epoch:        5,
+		LoadedAt:     time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
 		Environments: []model.Environment{{ID: 1, Name: "Staging", Slug: "staging"}},
 		Owners:       []model.Owner{{ID: 2, Name: "Platform"}},
 		Roles:        []model.Role{{ID: 3, Name: "admin"}},
+		RolesByID:    map[uint64]string{3: "admin"},
 		CredentialsByResource: map[uint64][]model.QueryCredentialMetadata{
 			7: {{ID: 1, ResourceID: 7, Engine: "mysql", CredentialRef: "CONTROLHUB_Q_1", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly}},
 		},
@@ -57,26 +34,13 @@ func TestStore_StaticGettersReturnDefensiveCopiesAndLiveOwnerState(t *testing.T)
 
 	ctx := context.Background()
 
-	// User getter returns defensive copy.
-	u, ok, err := store.GetUserByID(ctx, 42)
-	if err != nil || !ok || u.RoleName != "admin" || !u.IsActive || u.AuthorizationVersion != 3 {
-		t.Fatalf("GetUserByID = (%+v, %v, %v)", u, ok, err)
+	// Role lookup resolves ID -> name lock-free.
+	roleName, ok, err := store.GetRoleNameByID(ctx, 3)
+	if err != nil || !ok || roleName != "admin" {
+		t.Fatalf("GetRoleNameByID(3) = (%q, %v, %v)", roleName, ok, err)
 	}
-	u.RoleName = "viewer"
-	u2, ok, _ := store.GetUserByID(ctx, 42)
-	if !ok || u2.RoleName != "admin" {
-		t.Fatalf("caller mutation leaked into snapshot: %+v", u2)
-	}
-
-	// Machine credential resolves live owner active + authorization_version.
-	rec, ownerActive, ownerCurVer, ok, err := store.GetMachineCredential(ctx, "lookup-1")
-	if err != nil || !ok || !ownerActive || ownerCurVer != 3 || rec.Credential.ID != 99 {
-		t.Fatalf("GetMachineCredential = (%+v, active=%v, ver=%d, ok=%v, err=%v)", rec, ownerActive, ownerCurVer, ok, err)
-	}
-	rec.Credential.Scopes[0] = model.MachineScopeInventoryRead
-	rec2, _, _, _, _ := store.GetMachineCredential(ctx, "lookup-1")
-	if rec2.Credential.Scopes[0] != model.MachineScopeGovernedSelect {
-		t.Fatalf("caller scope mutation leaked into snapshot: %+v", rec2.Credential.Scopes)
+	if _, ok, _ := store.GetRoleNameByID(ctx, 999); ok {
+		t.Fatal("unknown role ID should not resolve")
 	}
 
 	// Dictionaries return defensive copies.
@@ -138,10 +102,8 @@ func TestStore_ConcurrentSwapAndReadLinearizable(t *testing.T) {
 	t.Parallel()
 
 	s1 := &Snapshot{
-		Epoch: 1,
-		UsersByID: map[uint64]model.UserCredential{
-			1: {ID: 1, RoleName: "admin", IsActive: true, AuthorizationVersion: 1},
-		},
+		Epoch:     1,
+		RolesByID: map[uint64]string{1: "admin"},
 	}
 	store := NewStaticStore(s1)
 	defer store.Close()
@@ -158,9 +120,9 @@ func TestStore_ConcurrentSwapAndReadLinearizable(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					u, ok, err := store.GetUserByID(ctx, 1)
-					if err != nil || !ok {
-						t.Errorf("GetUserByID = (%+v, %v, %v)", u, ok, err)
+					name, ok, err := store.GetRoleNameByID(ctx, 1)
+					if err != nil || !ok || name == "" {
+						t.Errorf("GetRoleNameByID = (%q, %v, %v)", name, ok, err)
 						return
 					}
 				}
@@ -168,41 +130,37 @@ func TestStore_ConcurrentSwapAndReadLinearizable(t *testing.T) {
 		}()
 	}
 
-	// Publish deactivated user snapshot atomically (RCU swap).
+	// Publish updated snapshot atomically (RCU swap).
 	s2 := &Snapshot{
-		Epoch: 2,
-		UsersByID: map[uint64]model.UserCredential{
-			1: {ID: 1, RoleName: "admin", IsActive: false, AuthorizationVersion: 2},
-		},
+		Epoch:     2,
+		RolesByID: map[uint64]string{1: "editor"},
 	}
 	store.snap.Store(s2)
 	store.localVersion.Add(1)
 
-	// Immediately after swap, reader MUST observe IsActive=false and version=2.
-	u, ok, err := store.GetUserByID(context.Background(), 1)
-	if err != nil || !ok || u.IsActive || u.AuthorizationVersion != 2 {
-		t.Fatalf("post-swap read stale: (%+v, %v, %v)", u, ok, err)
+	// Immediately after swap, reader MUST observe updated role name.
+	name, ok, err := store.GetRoleNameByID(context.Background(), 1)
+	if err != nil || !ok || name != "editor" {
+		t.Fatalf("post-swap read stale: (%q, %v, %v)", name, ok, err)
 	}
 
 	close(stop)
 	wg.Wait()
 }
 
-func BenchmarkStore_GetUserByID(b *testing.B) {
+func BenchmarkStore_GetRoleNameByID(b *testing.B) {
 	store := NewStaticStore(&Snapshot{
-		Epoch: 1,
-		UsersByID: map[uint64]model.UserCredential{
-			1: {ID: 1, Email: "admin@example.com", RoleName: "admin", IsActive: true, AuthorizationVersion: 1},
-		},
+		Epoch:     1,
+		RolesByID: map[uint64]string{1: "admin"},
 	})
 	defer store.Close()
 	ctx := context.Background()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			u, ok, err := store.GetUserByID(ctx, 1)
-			if err != nil || !ok || !u.IsActive {
-				b.Fatal("unexpected user lookup failure")
+			name, ok, err := store.GetRoleNameByID(ctx, 1)
+			if err != nil || !ok || name != "admin" {
+				b.Fatal("unexpected role lookup failure")
 			}
 		}
 	})
