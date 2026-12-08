@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -20,11 +21,29 @@ import (
 // execution history and audit events for the read-only query sandbox. It never
 // stores or returns a DSN/password — only the opaque, validated credential_ref.
 type QueryExecutionRepository struct {
-	db *sql.DB
+	db             *sql.DB
+	readModel      *readmodel.Store
+	groupCommitter *AuditGroupCommitter
 }
 
 func NewQueryExecutionRepository(db *sql.DB) *QueryExecutionRepository {
 	return &QueryExecutionRepository{db: db}
+}
+
+// WithReadModel attaches the RCU control-plane store for batched credential
+// metadata lookups and synchronous write-through invalidation on credential
+// upserts/deletes. Single-connection GetCredential remains live SQL so direct
+// runtime execution gating stays fail-closed even across external DB changes.
+func (r *QueryExecutionRepository) WithReadModel(store *readmodel.Store) *QueryExecutionRepository {
+	r.readModel = store
+	return r
+}
+
+// WithAuditGroupCommitter enables synchronous group commit for keyless,
+// non-reservation InsertExecutionWithAudit evidence pairs.
+func (r *QueryExecutionRepository) WithAuditGroupCommitter(committer *AuditGroupCommitter) *QueryExecutionRepository {
+	r.groupCommitter = committer
+	return r
 }
 
 // Shared SQL for credential metadata + audit. The standalone and transactional
@@ -161,6 +180,9 @@ func (r *QueryExecutionRepository) ListCredentials(ctx context.Context, resource
 // failures are captured per row via Invalid instead of aborting sibling
 // resources so callers can preserve exact per-target classification semantics.
 func (r *QueryExecutionRepository) ListCredentialsByResourceIDs(ctx context.Context, resourceIDs []uint64) (map[uint64][]model.QueryCredentialMetadata, map[uint64]bool, error) {
+	if r.readModel != nil {
+		return r.readModel.ListCredentialsByResourceIDs(ctx, resourceIDs)
+	}
 	out := make(map[uint64][]model.QueryCredentialMetadata, len(resourceIDs))
 	invalid := make(map[uint64]bool)
 	if len(resourceIDs) == 0 {
@@ -238,6 +260,7 @@ func (r *QueryExecutionRepository) UpsertCredentialMetadata(ctx context.Context,
 	); err != nil {
 		return fmt.Errorf("upsert query credential metadata: %w", err)
 	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 
@@ -257,7 +280,7 @@ func (r *QueryExecutionRepository) UpsertCredentialMetadataWithAudit(ctx context
 	if err := meta.ValidateConnectionIdentity(); err != nil {
 		return fmt.Errorf("upsert query credential metadata: %w", err)
 	}
-	return r.inTx(ctx, func(tx *sql.Tx) error {
+	err := r.inTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, upsertCredentialMetadataSQL,
 			meta.ResourceID, meta.DatabaseName, meta.DefaultSchema, meta.Engine, meta.CredentialRef, meta.Enabled, string(meta.EnvironmentPolicy),
 		); err != nil {
@@ -268,6 +291,10 @@ func (r *QueryExecutionRepository) UpsertCredentialMetadataWithAudit(ctx context
 		}
 		return nil
 	})
+	if err == nil {
+		notifyReadModel(ctx, r.db, r.readModel)
+	}
+	return err
 }
 
 // DeleteCredentialMetadataWithAudit removes a target's credential metadata AND
@@ -275,7 +302,7 @@ func (r *QueryExecutionRepository) UpsertCredentialMetadataWithAudit(ctx context
 // delete is rolled back so the original metadata remains (no unattributed
 // removal). The audit row records actor, target, event type, and result only.
 func (r *QueryExecutionRepository) DeleteCredentialMetadataWithAudit(ctx context.Context, resourceID uint64, databaseName string, actorUserID uint64, eventType, result string) error {
-	return r.inTx(ctx, func(tx *sql.Tx) error {
+	err := r.inTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, deleteCredentialMetadataSQL, resourceID, databaseName); err != nil {
 			return fmt.Errorf("delete query credential metadata: %w", err)
 		}
@@ -284,6 +311,10 @@ func (r *QueryExecutionRepository) DeleteCredentialMetadataWithAudit(ctx context
 		}
 		return nil
 	})
+	if err == nil {
+		notifyReadModel(ctx, r.db, r.readModel)
+	}
+	return err
 }
 
 // inTx runs fn inside a database transaction, rolling back on any error and
@@ -314,6 +345,7 @@ func (r *QueryExecutionRepository) DeleteCredential(ctx context.Context, resourc
 	if _, err := r.db.ExecContext(ctx, deleteCredentialMetadataSQL, resourceID, databaseName); err != nil {
 		return fmt.Errorf("delete query credential metadata: %w", err)
 	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 
@@ -402,6 +434,9 @@ func executionActorArgs(rec model.QueryExecutionRecord) (any, any, error) {
 func (r *QueryExecutionRepository) InsertExecutionWithAudit(ctx context.Context, rec model.QueryExecutionRecord, eventType, result string) (uint64, error) {
 	if rec.ClientExecutionID != nil && *rec.ClientExecutionID != "" {
 		return 0, fmt.Errorf("%w: keyed executions must finalize through the claim link", ErrQueryExecutionClaimInvalid)
+	}
+	if r.groupCommitter != nil && rec.ReservationID == 0 {
+		return r.groupCommitter.InsertExecutionWithAudit(ctx, rec, eventType, result)
 	}
 	args, err := executionRecordArgs(rec)
 	if err != nil {

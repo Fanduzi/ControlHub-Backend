@@ -11,13 +11,25 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/service"
 )
 
-type MachinePrincipalRepository struct{ db *sql.DB }
+type MachinePrincipalRepository struct {
+	db        *sql.DB
+	readModel *readmodel.Store
+}
 
 func NewMachinePrincipalRepository(db *sql.DB) *MachinePrincipalRepository {
 	return &MachinePrincipalRepository{db: db}
+}
+
+// WithReadModel attaches the RCU control-plane store for lock-free credential
+// authentication reads, debounced MarkUsed writes, and synchronous
+// write-through invalidation on create/rotate/revoke.
+func (r *MachinePrincipalRepository) WithReadModel(store *readmodel.Store) *MachinePrincipalRepository {
+	r.readModel = store
+	return r
 }
 
 func (r *MachinePrincipalRepository) List(ctx context.Context) ([]model.MachinePrincipalListItem, error) {
@@ -147,6 +159,7 @@ func (r *MachinePrincipalRepository) create(ctx context.Context, actorID uint64,
 	if err := tx.Commit(); err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("commit machine principal create: %w", err)
 	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	principal := model.MachinePrincipal{ID: uint64(principalID), Name: name, CreatedByUserID: actorID, OwnerUserID: ownerUserID, CreatedAt: credential.CreatedAt}
 	if ownerVersionArg != nil {
 		version := ownerVersionArg.(uint64)
@@ -203,6 +216,7 @@ func (r *MachinePrincipalRepository) Rotate(ctx context.Context, actorID, oldCre
 	if err := tx.Commit(); err != nil {
 		return model.MachinePrincipal{}, model.MachineCredential{}, fmt.Errorf("commit machine credential rotation: %w", err)
 	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return principal, stored, nil
 }
 
@@ -252,10 +266,22 @@ func (r *MachinePrincipalRepository) applyRevoke(ctx context.Context, tx *sql.Tx
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit machine credential revoke: %w", err)
 	}
+	notifyReadModel(ctx, r.db, r.readModel)
 	return nil
 }
 
 func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupID string) (service.MachineCredentialAuthentication, error) {
+	if r.readModel != nil {
+		if rec, ownerActive, ownerCurVer, ok, err := r.readModel.GetMachineCredential(ctx, lookupID); err == nil && ok {
+			return service.MachineCredentialAuthentication{
+				Principal:                        rec.Principal,
+				Credential:                       rec.Credential,
+				SecretHash:                       rec.SecretHash,
+				OwnerActive:                      ownerActive,
+				OwnerCurrentAuthorizationVersion: ownerCurVer,
+			}, nil
+		}
+	}
 	var auth service.MachineCredentialAuthentication
 	var scopes, hash []byte
 	var ownerID, ownerVersion, ownerCurrentVersion sql.Null[uint64]
@@ -300,6 +326,9 @@ func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupI
 	if err != nil {
 		return service.MachineCredentialAuthentication{}, fmt.Errorf("validate stored machine credential scopes: %w", err)
 	}
+	if r.readModel != nil {
+		_, _ = r.readModel.Refresh(ctx)
+	}
 	return auth, nil
 }
 
@@ -321,14 +350,23 @@ func (r *MachinePrincipalRepository) OwnerOfCredential(ctx context.Context, cred
 }
 
 func (r *MachinePrincipalRepository) MarkUsed(ctx context.Context, credentialID uint64, usedAt time.Time) error {
+	if r.readModel != nil && !r.readModel.ShouldPersistMarkUsed(credentialID, usedAt) {
+		return nil
+	}
 	result, err := r.db.ExecContext(ctx, `UPDATE machine_principal_credentials SET last_used_at = ?
 		WHERE id = ? AND revoked_at IS NULL AND expires_at > ?`, usedAt, credentialID, usedAt)
 	if err != nil {
 		return err
 	}
 	rows, err := result.RowsAffected()
-	if err != nil || rows != 0 {
+	if err != nil {
 		return err
+	}
+	if rows != 0 {
+		if r.readModel != nil {
+			r.readModel.RecordMarkUsed(credentialID, usedAt)
+		}
+		return nil
 	}
 	var active bool
 	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(
@@ -337,7 +375,13 @@ func (r *MachinePrincipalRepository) MarkUsed(ctx context.Context, credentialID 
 		return err
 	}
 	if !active {
+		if r.readModel != nil {
+			_, _ = r.readModel.Refresh(ctx)
+		}
 		return sql.ErrNoRows
+	}
+	if r.readModel != nil {
+		r.readModel.RecordMarkUsed(credentialID, usedAt)
 	}
 	return nil
 }

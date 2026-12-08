@@ -10,12 +10,56 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
-const overviewAttentionFetchChunk = 500
+const (
+	overviewAttentionFetchChunk = 500
+	overviewCacheMaxTTL         = 5 * time.Second
+)
+
+type cachedOverviewSummary struct {
+	summary    *model.OverviewSummary
+	validUntil time.Time
+}
+
+func cloneOverviewSummary(src *model.OverviewSummary) *model.OverviewSummary {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.AttentionResources = make([]model.Resource, len(src.AttentionResources))
+	copy(cp.AttentionResources, src.AttentionResources)
+	cp.Environments = make([]model.Environment, len(src.Environments))
+	copy(cp.Environments, src.Environments)
+	cp.Owners = make([]model.Owner, len(src.Owners))
+	copy(cp.Owners, src.Owners)
+	return &cp
+}
 
 // GetOverviewSummary aggregates overview posture counts, missing health
 // observation guidance, and the actionable attention queue in bounded queries.
 // Heavy identity/profile/collector attachments run only for the actionable subset.
+// When a readModel is attached, results are cached per (readModel.Version, envID)
+// with a bounded freshness TTL so repeated reads serve in sub-microsecond RAM
+// while any inventory/health/relation mutation invalidates immediately.
 func (r *ResourceRepository) GetOverviewSummary(ctx context.Context, environmentID *uint64) (*model.OverviewSummary, error) {
+	var envKey uint64
+	if environmentID != nil {
+		envKey = *environmentID
+	}
+	var currentVer uint64
+	if r.readModel != nil {
+		// Ensure lazy snapshot initialization has occurred so Version() is synced.
+		_, _ = r.readModel.Snapshot(ctx)
+		currentVer = r.readModel.Version()
+		r.overviewMu.RLock()
+		if r.overviewVersion == currentVer {
+			if entry, ok := r.overviewCache[envKey]; ok && time.Now().Before(entry.validUntil) {
+				cp := cloneOverviewSummary(entry.summary)
+				r.overviewMu.RUnlock()
+				return cp, nil
+			}
+		}
+		r.overviewMu.RUnlock()
+	}
 	baseQuery := `select id, resource_type, lifecycle_status, health_status
 		from resources where archived_at is null`
 	obsQuery := `select o.resource_id, o.health_status, o.observed_at, o.observer
@@ -154,11 +198,24 @@ func (r *ResourceRepository) GetOverviewSummary(ctx context.Context, environment
 	})
 	metrics.Pending = len(attentionResources)
 
-	return &model.OverviewSummary{
+	out := &model.OverviewSummary{
 		Metrics:                     metrics,
 		HasMissingHealthObservation: hasMissingHealth,
 		AttentionResources:          attentionResources,
 		Environments:                []model.Environment{},
 		Owners:                      []model.Owner{},
-	}, nil
+	}
+	if r.readModel != nil && r.readModel.Version() == currentVer {
+		r.overviewMu.Lock()
+		if r.overviewVersion != currentVer || r.overviewCache == nil {
+			r.overviewVersion = currentVer
+			r.overviewCache = make(map[uint64]cachedOverviewSummary)
+		}
+		r.overviewCache[envKey] = cachedOverviewSummary{
+			summary:    cloneOverviewSummary(out),
+			validUntil: time.Now().Add(overviewCacheMaxTTL),
+		}
+		r.overviewMu.Unlock()
+	}
+	return out, nil
 }

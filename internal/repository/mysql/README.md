@@ -7,8 +7,8 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 `query_saved_statement_repository.go` supports owner-only listing for ClickHouse personal saves, along with the existing atomic write and audit paths.
 | File | Responsibility |
 |------|---------------|
-| resource_repository.go | Core ResourceRepository struct, CRUD reads/writes (`ListResources` with multi-`id` filter, batched `attachClusterIDs`, and post-slice heavy attachments, `GetResource*`, `CreateResource*`, `UpdateResource*`, `UpsertHealthObservation`, `Archive*`/`Unarchive*`), collector-presence and health-observation loaders, and resource audit helpers |
-| resource_repository_overview.go | Server-aggregated overview posture summary (`GetOverviewSummary`) scanning lightweight columns and fetching full resource rows only for actionable attention IDs |
+| resource_repository.go | Core ResourceRepository struct, CRUD reads/writes (`ListResources` with multi-`id` filter, optional in-memory RCU `SearchResourceIDs` replacing 12-way `LIKE`, batched `attachClusterIDs`, and post-slice heavy attachments, `GetResource*`, `CreateResource*`, `UpdateResource*`, `UpsertHealthObservation`, `Archive*`/`Unarchive*`), synchronous write-through `readmodel.Store` invalidation, collector-presence and health-observation loaders, and resource audit helpers |
+| resource_repository_overview.go | Server-aggregated overview posture summary (`GetOverviewSummary`) scanning lightweight columns, fetching full resource rows only for actionable attention IDs, and caching per `(readModel.Version, envID)` with bounded freshness TTL |
 | resource_repository_overview_test.go | SQL-level coverage proving `GetOverviewSummary` loads full rows only for actionable attention resources |
 | resource_repository_bulk.go | Observed/effective value overrides (`PutObservedValues`, `GetEffectiveValues`, manual overrides) and bulk resource mutation preview/confirm with reference validation |
 | resource_repository_identity.go | Row locking (`getResourceForUpdate`, `lockResourceRows`) and governed resource identity/alias/external-identifier loaders and mutators |
@@ -48,6 +48,8 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | collector_scan_repository.go | Locked exact/conflicting retry lookup plus caller-transaction completed-scan ledger and deterministic state application capped at the 500-entry complete-scan contract |
 | collector_scan_repository_test.go | SQL ledger, state ceiling, bounded presence, rediscovery, third-omission, non-complete no-op, deterministic-order, and caller-owned rollback coverage with sqlmock |
 | auth_audit_emitter.go | MySQL-backed AuthAuditEmitter — fail-open INSERT for auth/authz audit events; AuthAuditPersistenceFailures fixed-category counter |
+| audit_group_committer.go | Synchronous execution+audit batch committer (`AuditGroupCommitter`): coalesces concurrent keyless `InsertExecutionWithAudit` calls (200 µs window, max batch 32) into one MySQL transaction (`auto_increment_increment == 1` multi-row INSERT + single `COMMIT` fsync), isolates per-row failures via individual retry, preserves Issue #34 fail-closed counters, and drains cleanly on `Close()` |
+| audit_group_committer_test.go | sqlmock `-race` unit tests for synchronous group commit coalescing, exact ID assignment, poisoned-row failure isolation, and fail-closed counter accounting |
 
 ## Exports
 - `NewResourceRepository(db)`, `NewRelationRepository(db)`, `NewAuditRepository(db)`, `NewUserRepository(db)`, `NewDictionaryRepository(db)`, `NewAuthAuditEmitter(db)` — constructor functions

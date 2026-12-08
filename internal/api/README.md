@@ -19,7 +19,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | relation_handler.go | Resource relation reads, source-specific rule discovery, and token-derived atomic audited create/delete handlers |
 | topology_handler.go | Resource-rooted and environment-scoped topology workspace read handlers |
 | audit_handler.go | Audit event list handlers (global and per-resource), including privacy-safe actor labels, pagination, target-resource/environment filters, search, and inventory field changes |
-| auth_handler.go | POST /auth/login handler: 16 KiB body cap, then the per-process fixed-window limiter (120/IP + 30/account per 60 s, RemoteAddr only — forwarding headers never trusted) before any hashing or repository work; refusals answer `login_rate_limited` + `Retry-After: 60` |
+| auth_handler.go | POST /auth/login handler: 16 KiB body cap, per-process fixed-window limiter (120/IP + 30/account per 60 s, RemoteAddr only — forwarding headers never trusted), and Argon2id concurrency-semaphore backpressure (`ErrLoginConcurrencyLimited`); refusals answer `login_rate_limited` + `Retry-After: 60` |
 | login_rate_limiter.go | Mutex-guarded fixed-window login limiter with injected clock; one namespaced map checks both quotas and the 10 000-key bound before any counter or key is written, so only admitted credential-verification attempts consume quota |
 | auth_middleware.go | User Bearer, role, Authorization Version, and query-freshness middleware; machine-prefixed credentials are rejected without User/session fallback |
 | machine_credential_middleware.go | Independent opaque machine authentication, shared user-or-machine scope guard, and personal-only `requireUserOrPersonalCredential` scope guard |

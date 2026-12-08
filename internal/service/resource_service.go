@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -47,9 +48,54 @@ type ResourceRepository interface {
 	OwnerExists(ctx context.Context, id uint64) (bool, error)
 }
 
+type cachedServiceOverview struct {
+	summary    *model.OverviewSummary
+	validUntil time.Time
+}
+
+type cachedServiceList struct {
+	items      []model.Resource
+	total      int
+	validUntil time.Time
+}
+
+const (
+	serviceOverviewCacheTTL = 5 * time.Second
+	serviceListCacheMaxSize = 64
+)
+
 type ResourceService struct {
 	repo           ResourceRepository
 	relationReader completenessRelationReader
+
+	readModelVersion func() uint64
+	overviewMu       sync.RWMutex
+	overviewVersion  uint64
+	overviewCache    map[uint64]cachedServiceOverview
+	listVersion      uint64
+	listCache        map[string]cachedServiceList
+}
+
+// WithReadModelVersion enables epoch-invalidated caching of the post-completeness
+// OverviewSummary response. Any read-model mutation advances the version and
+// invalidates cached entries immediately.
+func (s *ResourceService) WithReadModelVersion(versionFn func() uint64) *ResourceService {
+	s.readModelVersion = versionFn
+	return s
+}
+
+func cloneServiceOverview(src *model.OverviewSummary) *model.OverviewSummary {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.AttentionResources = make([]model.Resource, len(src.AttentionResources))
+	copy(cp.AttentionResources, src.AttentionResources)
+	cp.Environments = make([]model.Environment, len(src.Environments))
+	copy(cp.Environments, src.Environments)
+	cp.Owners = make([]model.Owner, len(src.Owners))
+	copy(cp.Owners, src.Owners)
+	return &cp
 }
 
 type completenessRelationReader interface {
@@ -101,7 +147,60 @@ func (s *ResourceService) ConfirmBulkResourceMutation(ctx context.Context, reque
 	return repo.ConfirmBulkResourceMutation(ctx, request, reviewedFingerprint, actorUserID)
 }
 
+func resourceListCacheKey(q model.ResourceListQuery) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "p=%d&ps=%d&q=%s&arch=%t&aonly=%t", q.Page, q.PageSize, q.Query, q.IncludeArchived, q.ArchivedOnly)
+	if q.OwnerID != nil {
+		fmt.Fprintf(&b, "&o=%d", *q.OwnerID)
+	}
+	for _, id := range q.IDs {
+		fmt.Fprintf(&b, "&id=%d", id)
+	}
+	for _, v := range q.ResourceTypes {
+		fmt.Fprintf(&b, "&rt=%s", v)
+	}
+	for _, v := range q.ResourceSubtypes {
+		fmt.Fprintf(&b, "&rs=%s", v)
+	}
+	for _, v := range q.EnvironmentIDs {
+		fmt.Fprintf(&b, "&e=%d", v)
+	}
+	for _, v := range q.LifecycleStatus {
+		fmt.Fprintf(&b, "&ls=%s", v)
+	}
+	for _, v := range q.HealthStatuses {
+		fmt.Fprintf(&b, "&hs=%s", v)
+	}
+	for _, lf := range q.LabelFilters {
+		fmt.Fprintf(&b, "&l=%s=%s", lf.Key, lf.Value)
+	}
+	return b.String()
+}
+
 func (s *ResourceService) List(ctx context.Context, q model.ResourceListQuery) ([]model.Resource, *model.PageInfo, error) {
+	var (
+		cacheKey string
+		curVer   uint64
+	)
+	if s.readModelVersion != nil {
+		curVer = s.readModelVersion()
+		if curVer > 0 {
+			cacheKey = resourceListCacheKey(q)
+			s.overviewMu.RLock()
+			if s.listVersion == curVer {
+				if entry, ok := s.listCache[cacheKey]; ok && time.Now().Before(entry.validUntil) {
+					items := make([]model.Resource, len(entry.items))
+					copy(items, entry.items)
+					total := entry.total
+					s.overviewMu.RUnlock()
+					pageInfo := model.NewPageInfo(q.Page, q.PageSize, total)
+					return items, &pageInfo, nil
+				}
+			}
+			s.overviewMu.RUnlock()
+		}
+	}
+
 	items, total, err := s.repo.ListResources(ctx, q)
 	if err != nil {
 		return nil, nil, err
@@ -109,6 +208,33 @@ func (s *ResourceService) List(ctx context.Context, q model.ResourceListQuery) (
 	if err := s.attachCompleteness(ctx, items); err != nil {
 		return nil, nil, err
 	}
+
+	if s.readModelVersion != nil {
+		afterVer := s.readModelVersion()
+		if afterVer > 0 && (curVer == 0 || afterVer == curVer) {
+			if cacheKey == "" {
+				cacheKey = resourceListCacheKey(q)
+			}
+			cp := make([]model.Resource, len(items))
+			copy(cp, items)
+			s.overviewMu.Lock()
+			if s.listVersion != afterVer || s.listCache == nil {
+				s.listVersion = afterVer
+				s.listCache = make(map[string]cachedServiceList)
+			}
+			if len(s.listCache) >= serviceListCacheMaxSize {
+				// Bound memory simply by resetting when full; hot working set refills in 1 call.
+				s.listCache = make(map[string]cachedServiceList)
+			}
+			s.listCache[cacheKey] = cachedServiceList{
+				items:      cp,
+				total:      total,
+				validUntil: time.Now().Add(serviceOverviewCacheTTL),
+			}
+			s.overviewMu.Unlock()
+		}
+	}
+
 	pageInfo := model.NewPageInfo(q.Page, q.PageSize, total)
 	return items, &pageInfo, nil
 }
@@ -116,6 +242,26 @@ func (s *ResourceService) List(ctx context.Context, q model.ResourceListQuery) (
 // GetOverviewSummary returns server-aggregated overview posture metrics,
 // missing collector health guidance, and actionable attention resources.
 func (s *ResourceService) GetOverviewSummary(ctx context.Context, environmentID *uint64) (*model.OverviewSummary, error) {
+	var envKey uint64
+	if environmentID != nil {
+		envKey = *environmentID
+	}
+	var curVer uint64
+	if s.readModelVersion != nil {
+		curVer = s.readModelVersion()
+		if curVer > 0 {
+			s.overviewMu.RLock()
+			if s.overviewVersion == curVer {
+				if entry, ok := s.overviewCache[envKey]; ok && time.Now().Before(entry.validUntil) {
+					cp := cloneServiceOverview(entry.summary)
+					s.overviewMu.RUnlock()
+					return cp, nil
+				}
+			}
+			s.overviewMu.RUnlock()
+		}
+	}
+
 	if repo, ok := s.repo.(overviewSummaryRepository); ok {
 		summary, err := repo.GetOverviewSummary(ctx, environmentID)
 		if err != nil {
@@ -126,6 +272,21 @@ func (s *ResourceService) GetOverviewSummary(ctx context.Context, environmentID 
 		}
 		if err := s.attachCompleteness(ctx, summary.AttentionResources); err != nil {
 			return nil, err
+		}
+		if s.readModelVersion != nil {
+			afterVer := s.readModelVersion()
+			if afterVer > 0 && (curVer == 0 || afterVer == curVer) {
+				s.overviewMu.Lock()
+				if s.overviewVersion != afterVer || s.overviewCache == nil {
+					s.overviewVersion = afterVer
+					s.overviewCache = make(map[uint64]cachedServiceOverview)
+				}
+				s.overviewCache[envKey] = cachedServiceOverview{
+					summary:    cloneServiceOverview(summary),
+					validUntil: time.Now().Add(serviceOverviewCacheTTL),
+				}
+				s.overviewMu.Unlock()
+			}
 		}
 		return summary, nil
 	}

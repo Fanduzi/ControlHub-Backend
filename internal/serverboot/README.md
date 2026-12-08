@@ -7,7 +7,7 @@ The single dependency-injection seam that builds the production
 
 | File | Responsibility |
 |------|---------------|
-| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, ClickHouse, Redis, and MongoDB query/explain/schema services, a shared 1024-entry `QuerySchemaCache` for schema browsing and disclosure preflight, parallel `pgsql.Prewarm(4)` startup warm-up, plus `Parts` (exposing `Close()` for graceful pool shutdown and test-only assembly gates) and `RealClock` |
+| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, ClickHouse, Redis, and MongoDB query/explain/schema services, one shared lock-free RCU `readmodel.Store` with write-through epoch sync, one synchronous `AuditGroupCommitter`, a shared 1024-entry `QuerySchemaCache`, parallel `pgsql.Prewarm(4)` startup warm-up, plus `Parts` (exposing `Close()` for graceful shutdown and test-only assembly gates) and `RealClock` |
 
 ## Contract
 
@@ -67,4 +67,4 @@ structural schema downgrade is a separate high-risk change requiring its own
 assessment and authorization.
 
 Dependency flow: `serverboot` → `api`, `service`, `repository/mysql`,
-`config`, `pgsql`. Nothing imports `serverboot` except `cmd/*` entry points.
+`readmodel`, `config`, `pgsql`. Nothing imports `serverboot` except `cmd/*` entry points.

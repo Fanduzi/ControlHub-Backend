@@ -6,14 +6,23 @@ import (
 	"database/sql"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/readmodel"
 )
 
 type DictionaryRepository struct {
-	db *sql.DB
+	db        *sql.DB
+	readModel *readmodel.Store
 }
 
 func NewDictionaryRepository(db *sql.DB) *DictionaryRepository {
 	return &DictionaryRepository{db: db}
+}
+
+// WithReadModel serves environment, owner, and role dictionaries from the
+// lock-free RCU control-plane snapshot.
+func (r *DictionaryRepository) WithReadModel(store *readmodel.Store) *DictionaryRepository {
+	r.readModel = store
+	return r
 }
 
 func (r *DictionaryRepository) ListEnvironments() ([]model.Environment, error) {
@@ -21,6 +30,9 @@ func (r *DictionaryRepository) ListEnvironments() ([]model.Environment, error) {
 }
 
 func (r *DictionaryRepository) ListEnvironmentsContext(ctx context.Context) ([]model.Environment, error) {
+	if r.readModel != nil {
+		return r.readModel.ListEnvironments(ctx)
+	}
 	query := `
 	select id, name, slug, description, created_at
 	from environments
@@ -49,6 +61,9 @@ func (r *DictionaryRepository) ListOwners() ([]model.Owner, error) {
 }
 
 func (r *DictionaryRepository) ListOwnersContext(ctx context.Context) ([]model.Owner, error) {
+	if r.readModel != nil {
+		return r.readModel.ListOwners(ctx)
+	}
 	query := `
 	select id, name, email, created_at
 	from owners
@@ -77,6 +92,9 @@ func (r *DictionaryRepository) ListRoles() ([]model.Role, error) {
 }
 
 func (r *DictionaryRepository) ListRolesContext(ctx context.Context) ([]model.Role, error) {
+	if r.readModel != nil {
+		return r.readModel.ListRoles(ctx)
+	}
 	query := `
 	select id, name, description, created_at
 	from roles
