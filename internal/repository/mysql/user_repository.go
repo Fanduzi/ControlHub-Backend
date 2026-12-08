@@ -9,14 +9,24 @@ import (
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/readmodel"
 )
 
 type UserRepository struct {
-	db *sql.DB
+	db        *sql.DB
+	readModel *readmodel.Store
 }
 
 func NewUserRepository(db *sql.DB) *UserRepository {
 	return &UserRepository{db: db}
+}
+
+// WithReadModel attaches the RCU control-plane store for lock-free FindByID
+// reads and synchronous write-through invalidation on role/active/password
+// mutations.
+func (r *UserRepository) WithReadModel(store *readmodel.Store) *UserRepository {
+	r.readModel = store
+	return r
 }
 
 func (r *UserRepository) FindByEmail(email string) (*model.UserCredential, error) {
@@ -56,6 +66,11 @@ func (r *UserRepository) FindByID(id uint64) (*model.UserCredential, error) {
 }
 
 func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model.UserCredential, error) {
+	if r.readModel != nil {
+		if item, ok, err := r.readModel.GetUserByID(ctx, id); err == nil && ok {
+			return item, nil
+		}
+	}
 	query := `
 	select users.id, users.email, roles.name, users.password_hash,
 	       users.is_active, users.authorization_version
@@ -80,6 +95,11 @@ func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model
 		return nil, err
 	}
 	item.IsActive = active != 0
+	if r.readModel != nil {
+		// Cache-miss read-through found a newly inserted user (e.g. direct SQL
+		// fixture or CLI bootstrap); refresh the snapshot cleanly.
+		_, _ = r.readModel.Refresh(ctx)
+	}
 	return &item, nil
 }
 
@@ -104,6 +124,9 @@ func (r *UserRepository) ChangeRole(userID uint64, roleName string) error {
 	}
 	if n == 0 {
 		return fmt.Errorf("change role: user or role not found")
+	}
+	if r.readModel != nil {
+		_ = r.readModel.BumpAndRefresh(context.Background())
 	}
 	return nil
 }
@@ -131,6 +154,9 @@ func (r *UserRepository) SetActive(userID uint64, active bool) error {
 	if n == 0 {
 		return fmt.Errorf("set active: user not found")
 	}
+	if r.readModel != nil {
+		_ = r.readModel.BumpAndRefresh(context.Background())
+	}
 	return nil
 }
 
@@ -153,6 +179,9 @@ func (r *UserRepository) UpdatePasswordHash(userID uint64, passwordHash string) 
 	}
 	if n == 0 {
 		return fmt.Errorf("update password hash: user not found")
+	}
+	if r.readModel != nil {
+		_ = r.readModel.BumpAndRefresh(context.Background())
 	}
 	return nil
 }

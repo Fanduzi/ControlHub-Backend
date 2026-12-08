@@ -331,7 +331,11 @@ type sqlExecer interface {
 }
 
 func (r *ResourceRepository) PatchProfile(ctx context.Context, resourceID uint64, resourceType model.ResourceType, fields map[string]any) error {
-	return patchProfile(ctx, r.db, resourceID, resourceType, fields)
+	if err := patchProfile(ctx, r.db, resourceID, resourceType, fields); err != nil {
+		return err
+	}
+	r.notifyReadModel(ctx)
+	return nil
 }
 
 func patchProfile(ctx context.Context, execer sqlExecer, resourceID uint64, resourceType model.ResourceType, fields map[string]any) error {
@@ -392,46 +396,74 @@ func patchProfile(ctx context.Context, execer sqlExecer, resourceID uint64, reso
 
 func (r *ResourceRepository) UpsertHostProfile(ctx context.Context, resourceID uint64, hostname, ipAddress, osName string) error {
 	_, err := r.db.ExecContext(ctx, upsertHostProfileSQL, resourceID, hostname, ipAddress, osName)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) UpsertDatabaseInstanceProfile(ctx context.Context, resourceID uint64, engine, version, host string, port int, role string) error {
 	_, err := r.db.ExecContext(ctx, upsertDatabaseInstanceProfileSQL, resourceID, engine, version, host, port, role)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) UpsertDatabaseClusterProfile(ctx context.Context, resourceID uint64, engine, topologyMode, primaryEndpoint string) error {
 	_, err := r.db.ExecContext(ctx, upsertDatabaseClusterProfileSQL, resourceID, engine, topologyMode, primaryEndpoint)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) UpsertServiceProfile(ctx context.Context, resourceID uint64, systemName, repositoryUrl, runtimeEnv string) error {
 	_, err := r.db.ExecContext(ctx, upsertServiceProfileSQL, resourceID, systemName, repositoryUrl, runtimeEnv)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) UpsertDomainNameProfile(ctx context.Context, resourceID uint64, fqdn string) error {
 	_, err := r.db.ExecContext(ctx, upsertDomainNameProfileSQL, resourceID, fqdn)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) UpsertDatabaseProxyProfile(ctx context.Context, resourceID uint64, technologySubtype, host string, port int, role, version string) error {
 	_, err := r.db.ExecContext(ctx, upsertDatabaseProxyProfileSQL, resourceID, technologySubtype, host, port, role, version)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) UpsertVirtualIPProfile(ctx context.Context, resourceID uint64, ipAddress string) error {
 	_, err := r.db.ExecContext(ctx, upsertVirtualIPProfileSQL, resourceID, ipAddress)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) UpsertControlPlaneComponentProfile(ctx context.Context, resourceID uint64, componentSubtype, endpoint, version, role string) error {
 	_, err := r.db.ExecContext(ctx, upsertControlPlaneComponentProfileSQL, resourceID, componentSubtype, endpoint, version, role)
+	if err == nil {
+		r.notifyReadModel(ctx)
+	}
 	return err
 }
 
 func (r *ResourceRepository) DeleteProfile(ctx context.Context, resourceID uint64, resourceType string) error {
-	return deleteProfile(ctx, r.db, resourceID, resourceType)
+	if err := deleteProfile(ctx, r.db, resourceID, resourceType); err != nil {
+		return err
+	}
+	r.notifyReadModel(ctx)
+	return nil
 }
 
 func deleteProfile(ctx context.Context, execer sqlExecer, resourceID uint64, resourceType string) error {
@@ -501,6 +533,7 @@ func (r *ResourceRepository) mutateProfileWithAudit(ctx context.Context, resourc
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit inventory profile transaction: %w", err)
 	}
+	r.notifyReadModel(ctx)
 	return nil
 }
 

@@ -26,6 +26,10 @@ func handleLogin(authService *service.AuthService, emitter service.AuthAuditEmit
 
 		resp, err := authService.LoginContext(r.Context(), req.Email, req.Password)
 		if err != nil {
+			if errors.Is(err, service.ErrLoginConcurrencyLimited) {
+				writeLoginRateLimited(w)
+				return
+			}
 			if errors.Is(err, service.ErrInvalidCredentials) {
 				emitter.EmitAuthAudit("auth.login", "rejected", nil, nil)
 				writeJSONError(w, http.StatusUnauthorized, "invalid_credentials", err.Error())

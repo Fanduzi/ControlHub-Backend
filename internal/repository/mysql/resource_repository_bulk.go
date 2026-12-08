@@ -58,7 +58,11 @@ func (r *ResourceRepository) PutObservedValues(ctx context.Context, resourceID u
 			return fmt.Errorf("write observed %s: %w", field, err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	r.notifyReadModel(ctx)
+	return nil
 }
 
 func (r *ResourceRepository) GetEffectiveValues(ctx context.Context, resourceID uint64) (map[string]model.EffectiveValue, error) {
@@ -135,6 +139,7 @@ func (r *ResourceRepository) SetManualOverrideWithAudit(ctx context.Context, res
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	r.notifyReadModel(ctx)
 	return next, nil
 }
 
@@ -169,7 +174,11 @@ func (r *ResourceRepository) ClearManualOverrideWithAudit(ctx context.Context, r
 	if err := insertInventoryAuditTx(ctx, tx, actorUserID, resourceID, "inventory.override.cleared", []model.AuditChange{{Field: "override." + field, Operation: model.AuditChangeRemove, Before: before}}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	r.notifyReadModel(ctx)
+	return nil
 }
 
 type resourceRowQueryer interface {
@@ -334,6 +343,7 @@ func (r *ResourceRepository) ConfirmBulkResourceMutation(ctx context.Context, re
 	if err := tx.Commit(); err != nil {
 		return preview, err
 	}
+	r.notifyReadModel(ctx)
 	return preview, nil
 }
 

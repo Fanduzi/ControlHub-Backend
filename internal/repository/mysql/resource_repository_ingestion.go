@@ -176,6 +176,7 @@ func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []servic
 	if err := tx.Commit(); err != nil {
 		return &preview, fmt.Errorf("commit ingestion confirmation transaction: %w", err)
 	}
+	r.notifyReadModel(ctx)
 	return &preview, nil
 }
 

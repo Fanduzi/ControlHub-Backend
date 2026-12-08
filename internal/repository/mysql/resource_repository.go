@@ -11,17 +11,24 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/service"
 )
 
 type ResourceRepository struct {
 	db               *sql.DB
 	healthThresholds model.HealthFreshnessThresholds
+	readModel        *readmodel.Store
+
+	overviewMu      sync.RWMutex
+	overviewVersion uint64
+	overviewCache   map[uint64]cachedOverviewSummary
 }
 
 func NewResourceRepository(db *sql.DB, thresholds ...model.HealthFreshnessThresholds) *ResourceRepository {
@@ -30,6 +37,20 @@ func NewResourceRepository(db *sql.DB, thresholds ...model.HealthFreshnessThresh
 		repo.healthThresholds = thresholds[0]
 	}
 	return repo
+}
+
+// WithReadModel attaches the RCU control-plane store for in-memory CMDB text
+// search, epoch-invalidated overview caching, and synchronous write-through
+// refresh on every resource, profile, health, override, and ingestion mutation.
+func (r *ResourceRepository) WithReadModel(store *readmodel.Store) *ResourceRepository {
+	r.readModel = store
+	return r
+}
+
+func (r *ResourceRepository) notifyReadModel(ctx context.Context) {
+	if r.readModel != nil {
+		_ = r.readModel.BumpAndRefresh(ctx)
+	}
 }
 
 const resourceColumns = `id, resource_type, resource_subtype, name, display_name,
@@ -90,8 +111,23 @@ func (r *ResourceRepository) ListResources(ctx context.Context, q model.Resource
 		args = append(args, label.Key, label.Value)
 	}
 	if q.Query != "" {
-		pattern := "%" + escapeLike(q.Query) + "%"
-		conds = append(conds, `(r.name like ? or r.display_name like ?
+		usedReadModelSearch := false
+		if r.readModel != nil {
+			if matchedIDs, err := r.readModel.SearchResourceIDs(ctx, q.Query); err == nil {
+				usedReadModelSearch = true
+				if len(matchedIDs) == 0 {
+					return []model.Resource{}, 0, nil
+				}
+				ph := buildInClause(len(matchedIDs))
+				conds = append(conds, "r.id in ("+ph+")")
+				for _, v := range matchedIDs {
+					args = append(args, v)
+				}
+			}
+		}
+		if !usedReadModelSearch {
+			pattern := "%" + escapeLike(q.Query) + "%"
+			conds = append(conds, `(r.name like ? or r.display_name like ?
 			or exists (select 1 from resource_aliases ra where ra.resource_id = r.id and ra.alias like ? escape '\\')
 			or exists (select 1 from resource_external_identifiers rei where rei.resource_id = r.id and rei.external_value like ? escape '\\')
 			or exists (select 1 from resource_profiles_host p where p.resource_id = r.id and (p.hostname like ? escape '\\' or p.ip_address like ? escape '\\'))
@@ -101,7 +137,8 @@ func (r *ResourceRepository) ListResources(ctx context.Context, q model.Resource
 			or exists (select 1 from resource_profiles_virtual_ip p where p.resource_id = r.id and p.ip_address like ? escape '\\')
 			or exists (select 1 from resource_profiles_database_proxy p where p.resource_id = r.id and p.host like ? escape '\\')
 			or exists (select 1 from resource_profiles_control_plane_component p where p.resource_id = r.id and p.endpoint like ? escape '\\'))`)
-		args = append(args, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
+			args = append(args, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
+		}
 	}
 
 	if q.ArchivedOnly {
@@ -479,6 +516,7 @@ func (r *ResourceRepository) createResource(ctx context.Context, input model.Res
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit create resource transaction: %w", err)
 	}
+	r.notifyReadModel(ctx)
 
 	return r.GetResourceContext(ctx, resourceID)
 }
@@ -536,6 +574,7 @@ func (r *ResourceRepository) UpdateResource(ctx context.Context, id uint64, inpu
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit resource update transaction: %w", err)
 	}
+	r.notifyReadModel(ctx)
 	return r.GetResource(id)
 }
 
@@ -559,6 +598,7 @@ func (r *ResourceRepository) UpdateResourceWithAudit(ctx context.Context, id uin
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit inventory update transaction: %w", err)
 	}
+	r.notifyReadModel(ctx)
 	return r.GetResource(id)
 }
 
@@ -612,6 +652,7 @@ func (r *ResourceRepository) UpsertHealthObservation(ctx context.Context, resour
 	if err != nil {
 		return fmt.Errorf("upsert health observation: %w", err)
 	}
+	r.notifyReadModel(ctx)
 	return nil
 }
 
@@ -850,6 +891,7 @@ func (r *ResourceRepository) ArchiveResource(ctx context.Context, id uint64, rea
 	if err != nil {
 		return nil, fmt.Errorf("archive resource %d: %w", id, err)
 	}
+	r.notifyReadModel(ctx)
 
 	return r.GetResourceContext(ctx, id)
 }
@@ -886,6 +928,7 @@ func (r *ResourceRepository) ArchiveResourceWithAudit(ctx context.Context, id ui
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit archive resource transaction: %w", err)
 	}
+	r.notifyReadModel(ctx)
 	return r.GetResourceContext(ctx, id)
 }
 
@@ -895,6 +938,7 @@ func (r *ResourceRepository) UnarchiveResource(ctx context.Context, id uint64) (
 	if err != nil {
 		return nil, fmt.Errorf("unarchive resource %d: %w", id, err)
 	}
+	r.notifyReadModel(ctx)
 
 	return r.GetResourceContext(ctx, id)
 }
@@ -928,6 +972,7 @@ func (r *ResourceRepository) UnarchiveResourceWithAudit(ctx context.Context, id 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit unarchive resource transaction: %w", err)
 	}
+	r.notifyReadModel(ctx)
 	return r.GetResourceContext(ctx, id)
 }
 

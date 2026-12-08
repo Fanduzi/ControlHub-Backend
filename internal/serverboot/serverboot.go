@@ -10,6 +10,7 @@ import (
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/pgsql"
+	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
 )
@@ -38,10 +39,22 @@ type Parts struct {
 	// query execution, explain, and schema services. Callers should call Close
 	// on graceful shutdown after HTTP draining finishes.
 	TargetPools *service.TargetPoolCache
+	// ControlPlaneStore owns the lock-free RCU control-plane snapshot and its
+	// background epoch poller. Stopped cleanly by Close().
+	ControlPlaneStore *readmodel.Store
+	// AuditGroupCommitter owns the synchronous execution+audit batch committer.
+	// Drained and stopped cleanly by Close().
+	AuditGroupCommitter *mysql.AuditGroupCommitter
 }
 
 // Close releases process-level resources owned by the assembled services.
 func (p Parts) Close() {
+	if p.AuditGroupCommitter != nil {
+		p.AuditGroupCommitter.Close()
+	}
+	if p.ControlPlaneStore != nil {
+		p.ControlPlaneStore.Close()
+	}
 	if p.TargetPools != nil {
 		p.TargetPools.Close()
 	}
@@ -59,13 +72,18 @@ func (RealClock) Now() time.Time { return time.Now() }
 // which case Build opens both construction-time capabilities in one branch;
 // a test-only assembly may instead flip them itself through Parts.
 func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
-	dictRepo := mysql.NewDictionaryRepository(db)
-	relationRepo := mysql.NewRelationRepository(db)
-	resourceRepo := mysql.NewResourceRepository(db)
+	cpStore := readmodel.NewStore(db, readmodel.WithClock(RealClock{}.Now))
+	auditCommitter := mysql.NewAuditGroupCommitter(db)
+
+	dictRepo := mysql.NewDictionaryRepository(db).WithReadModel(cpStore)
+	relationRepo := mysql.NewRelationRepository(db).WithReadModel(cpStore)
+	resourceRepo := mysql.NewResourceRepository(db).WithReadModel(cpStore)
 	profileSvc := service.NewProfileService(resourceRepo, resourceRepo)
 
 	queryTargetRepo := mysql.NewQueryTargetRepository(db)
-	queryExecutionRepo := mysql.NewQueryExecutionRepository(db)
+	queryExecutionRepo := mysql.NewQueryExecutionRepository(db).
+		WithReadModel(cpStore).
+		WithAuditGroupCommitter(auditCommitter)
 	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
 	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, RealClock{})
 	queryWorkspaceSvc := service.NewQueryWorkspaceService(mysql.NewQueryWorkspaceRepository(db))
@@ -94,7 +112,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 
 	// Query disclosure policy service (Phase 38Q) manages per-column result
 	// disclosure policies for query targets.
-	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
+	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db).WithReadModel(cpStore)
 	queryDisclosureSvc := service.NewQueryDisclosureService(
 		queryDisclosureRepo,
 		queryDisclosureRepo,
@@ -155,7 +173,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	).WithPGContext(queryExecutionRepo, accessResolver).
 		WithTargetPoolCache(targetPools)
 	namedInventoryViewSvc := service.NewNamedInventoryViewService(mysql.NewNamedInventoryViewRepository(db))
-	machinePrincipalSvc := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
+	machineRepo := mysql.NewMachinePrincipalRepository(db).WithReadModel(cpStore)
+	machinePrincipalSvc := service.NewMachinePrincipalService(machineRepo)
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	queryExecutionSvc.WithPersonalQueryBudget(personalBudget)
 	if cfg.PersonalQueryTokens {
@@ -236,12 +255,12 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			RedisWorksheet:                 redisWorksheet,
 			MongoWorksheet:                 mongoWorksheet,
 			CHPreview:                      preview,
-			ResourceService:                service.NewResourceService(resourceRepo, relationRepo),
+			ResourceService:                service.NewResourceService(resourceRepo, relationRepo).WithReadModelVersion(cpStore.Version),
 			RelationService:                service.NewRelationService(relationRepo),
 			TopologyService:                topology,
 			DeploymentService:              deployments,
 			AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
-			AuthService:                    service.NewAuthService(mysql.NewUserRepository(db), cfg.JWTSecret),
+			AuthService:                    service.NewAuthService(mysql.NewUserRepository(db).WithReadModel(cpStore), cfg.JWTSecret),
 			AuthAuditEmitter:               mysql.NewAuthAuditEmitter(db),
 			EnvironmentService:             service.NewEnvironmentService(dictRepo),
 			OwnerService:                   service.NewOwnerService(dictRepo),
@@ -277,5 +296,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			QueryTargetService:    queryTargetSvc,
 			QueryExecutions:       queryExecutionRepo,
 			TargetPools:           targetPools,
+			ControlPlaneStore:     cpStore,
+			AuditGroupCommitter:   auditCommitter,
 		}
 }

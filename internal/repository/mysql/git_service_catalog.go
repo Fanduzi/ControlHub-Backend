@@ -141,7 +141,11 @@ func (r *ResourceRepository) SyncGitServiceCatalog(ctx context.Context, principa
 			}
 		}
 	}
-	return entry.Result, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	r.notifyReadModel(ctx)
+	return entry.Result, nil
 }
 
 func applyGitServiceDeclaration(ctx context.Context, tx *sql.Tx, principalID uint64, state *gitCatalogState, scan model.GitServiceScan) error {

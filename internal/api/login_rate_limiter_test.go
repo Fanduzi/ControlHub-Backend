@@ -5,8 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/testsupport/memoryuser"
 )
 
 func fakeClock(start time.Time) (func() time.Time, func(d time.Duration)) {
@@ -147,5 +153,54 @@ func TestRouterNoLongerAnswersGlobalCORS(t *testing.T) {
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("unexpected Access-Control-Allow-Origin %q", got)
+	}
+}
+
+func TestHandleLogin_ArgonConcurrencyLimitReturns429WithRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	hash := service.HashPasswordArgon2id("test-pass-1234")
+	repo := memoryuser.New(model.UserCredential{
+		ID:                   1,
+		Email:                "burst@example.com",
+		RoleName:             "admin",
+		PasswordHash:         hash,
+		IsActive:             true,
+		AuthorizationVersion: 1,
+	})
+	authSvc := service.NewAuthService(repo, "test-secret").WithArgonConcurrency(1, 1*time.Millisecond)
+	handler := handleLogin(authSvc, service.NoopEmitter{}, newLoginRateLimiter(time.Now))
+
+	const n = 6
+	var got200, got429 int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := range n {
+		go func(idx int) {
+			defer wg.Done()
+			body := `{"email":"burst@example.com","password":"test-pass-1234"}`
+			req := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(body))
+			req.RemoteAddr = fmt.Sprintf("10.0.0.%d:12345", idx+1)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			mu.Lock()
+			defer mu.Unlock()
+			switch rec.Code {
+			case http.StatusOK:
+				got200++
+			case http.StatusTooManyRequests:
+				got429++
+				if rec.Header().Get("Retry-After") != "60" {
+					t.Errorf("429 missing Retry-After: 60, got %q", rec.Header().Get("Retry-After"))
+				}
+			default:
+				t.Errorf("unexpected status %d: %s", rec.Code, rec.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got200 < 1 || got429 < 1 {
+		t.Fatalf("expected mix of 200 and 429 under Argon2id burst: got200=%d got429=%d", got200, got429)
 	}
 }

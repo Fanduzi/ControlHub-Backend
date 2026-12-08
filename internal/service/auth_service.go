@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,11 @@ import (
 )
 
 var ErrInvalidCredentials = errors.New("invalid credentials")
+
+// ErrLoginConcurrencyLimited is returned when all bounded Argon2id verification
+// slots are occupied past the wait budget, protecting the process from OOM
+// spikes under concurrent login bursts (each Argon2id verify uses ~64 MiB).
+var ErrLoginConcurrencyLimited = errors.New("login verification concurrency limit reached")
 
 // ErrInvalidAuthorizationMutation is returned when an internal authorization-state
 // mutator receives unusable arguments (zero user id, empty role/password). It is
@@ -49,10 +55,22 @@ type UserCredentialRepository interface {
 	CountLegacyHashUsers() (int64, error)
 }
 
+const defaultArgonWaitTimeout = 250 * time.Millisecond
+
 type AuthService struct {
 	repo        UserCredentialRepository
 	signingKey  []byte
 	nowProvider func() time.Time
+	argonSem    chan struct{}
+	argonWait   time.Duration
+}
+
+func defaultArgonConcurrency() int {
+	n := runtime.NumCPU() / 2
+	if n < 2 {
+		n = 2
+	}
+	return n
 }
 
 func NewAuthService(repo UserCredentialRepository, signingSecret string) *AuthService {
@@ -60,6 +78,43 @@ func NewAuthService(repo UserCredentialRepository, signingSecret string) *AuthSe
 		repo:        repo,
 		signingKey:  []byte(signingSecret),
 		nowProvider: time.Now,
+		argonSem:    make(chan struct{}, defaultArgonConcurrency()),
+		argonWait:   defaultArgonWaitTimeout,
+	}
+}
+
+// WithArgonConcurrency overrides the bounded Argon2id concurrency semaphore and
+// wait timeout. Used by tests and deployments with custom memory ceilings.
+func (s *AuthService) WithArgonConcurrency(maxConcurrent int, wait time.Duration) *AuthService {
+	if maxConcurrent < 1 {
+		maxConcurrent = 1
+	}
+	if wait <= 0 {
+		wait = defaultArgonWaitTimeout
+	}
+	s.argonSem = make(chan struct{}, maxConcurrent)
+	s.argonWait = wait
+	return s
+}
+
+func (s *AuthService) acquireArgonSlot(ctx context.Context) (func(), error) {
+	if s.argonSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.argonSem <- struct{}{}:
+		return func() { <-s.argonSem }, nil
+	default:
+	}
+	timer := time.NewTimer(s.argonWait)
+	defer timer.Stop()
+	select {
+	case s.argonSem <- struct{}{}:
+		return func() { <-s.argonSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, ErrLoginConcurrencyLimited
 	}
 }
 
@@ -98,7 +153,18 @@ func (s *AuthService) LoginContext(ctx context.Context, email string, password s
 		return nil, ErrInvalidCredentials
 	}
 
-	if !VerifyPassword(password, user.PasswordHash) {
+	var verified bool
+	if IsLegacyHash(user.PasswordHash) {
+		verified = VerifyPassword(password, user.PasswordHash)
+	} else {
+		release, slotErr := s.acquireArgonSlot(ctx)
+		if slotErr != nil {
+			return nil, slotErr
+		}
+		verified = VerifyPassword(password, user.PasswordHash)
+		release()
+	}
+	if !verified {
 		return nil, ErrInvalidCredentials
 	}
 
@@ -110,7 +176,12 @@ func (s *AuthService) LoginContext(ctx context.Context, email string, password s
 	// the existing hash is never replaced. This ensures the migration contract
 	// is all-or-nothing.
 	if IsLegacyHash(user.PasswordHash) {
+		release, slotErr := s.acquireArgonSlot(ctx)
+		if slotErr != nil {
+			return nil, slotErr
+		}
 		newHash := HashPasswordArgon2id(password)
+		release()
 		oldHash := user.PasswordHash
 		var upgradeErr error
 		if ctxRepo, ok := s.repo.(interface {

@@ -1,0 +1,11 @@
+-- +goose Up
+CREATE TABLE IF NOT EXISTS control_plane_epoch (
+    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+    epoch BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+INSERT IGNORE INTO control_plane_epoch (id, epoch) VALUES (1, 1);
+
+-- +goose Down
+DROP TABLE IF EXISTS control_plane_epoch;
