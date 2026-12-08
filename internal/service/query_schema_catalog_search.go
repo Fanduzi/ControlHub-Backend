@@ -145,9 +145,9 @@ func (s *QuerySchemaService) searchCatalogConnection(ctx context.Context, actorI
 	}
 	var rows []model.SchemaCatalogMatch
 	if bound.pgConfig != nil {
-		rows, err = searchPGCatalog(ctx, bound, term)
+		rows, err = searchPGCatalog(ctx, s.poolCache, bound, term)
 	} else {
-		rows, err = searchMySQLCatalog(ctx, bound.dsn, term)
+		rows, err = searchMySQLCatalog(ctx, s.poolCache, bound.dsn, term)
 	}
 	if err == nil {
 		s.cache.Set(key, rows)
@@ -170,12 +170,24 @@ WHERE c.TABLE_SCHEMA NOT IN (?, ?, ?, ?)
 ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, matched_column
 LIMIT ?`
 
-func searchMySQLCatalog(ctx context.Context, dsn, term string) ([]model.SchemaCatalogMatch, error) {
-	db, err := sql.Open("mysql", dsn)
+func searchMySQLCatalog(ctx context.Context, poolCache *TargetPoolCache, dsn, term string) ([]model.SchemaCatalogMatch, error) {
+	var (
+		db      *sql.DB
+		release func()
+		err     error
+	)
+	if poolCache != nil {
+		db, release, err = poolCache.AcquireMySQL(dsn)
+	} else {
+		db, err = sql.Open("mysql", dsn)
+		if err == nil {
+			release = func() { _ = db.Close() }
+		}
+	}
 	if err != nil {
 		return nil, ErrSchemaBackendError
 	}
-	defer db.Close()
+	defer release()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, ErrSchemaBackendError
@@ -215,9 +227,9 @@ WHERE n.nspname <> ALL($2::text[]) AND left(n.nspname, 3) <> 'pg_'
 ORDER BY n.nspname, c.relname, matched_column
 LIMIT $3`
 
-func searchPGCatalog(ctx context.Context, bound BoundTargetAccess, term string) ([]model.SchemaCatalogMatch, error) {
+func searchPGCatalog(ctx context.Context, poolCache *TargetPoolCache, bound BoundTargetAccess, term string) ([]model.SchemaCatalogMatch, error) {
 	var matches []model.SchemaCatalogMatch
-	err := withPGSchema(ctx, bound.pgConfig, bound.Credential.DatabaseName, func(ctx context.Context, tx pgx.Tx) error {
+	err := withPGSchemaPooled(ctx, poolCache, bound.pgConfig, bound.Credential.DatabaseName, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, pgCatalogSearchSQL, term, pgExcludedSchemas(), catalogRowLimit+1)
 		if err != nil {
 			return err

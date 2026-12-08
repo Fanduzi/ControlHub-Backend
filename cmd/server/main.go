@@ -50,7 +50,7 @@ func main() {
 	}
 	pingCancel()
 
-	deps, _ := serverboot.Build(db, cfg)
+	deps, parts := serverboot.Build(db, cfg)
 
 	// Issue #37: SIGTERM/SIGINT begin a bounded graceful drain instead of
 	// killing the process mid-query, so in-flight governed queries can finish
@@ -70,5 +70,8 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	os.Exit(runServer(srv, ln, sigCh, 0, log.Printf))
+	exitCode := runServer(srv, ln, sigCh, 0, log.Printf)
+	parts.Close()
+	_ = db.Close()
+	os.Exit(exitCode)
 }

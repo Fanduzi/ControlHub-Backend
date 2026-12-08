@@ -130,11 +130,23 @@ const mysqlPersonalCatalog = ` FROM information_schema.COLUMNS c JOIN informatio
  AND FIND_IN_SET('select',c.PRIVILEGES)>0 AND `
 
 func (s *QueryExecutionService) readMySQLPersonalSchema(ctx context.Context, dsn, table string, names []string, out *model.PersonalTableSchemaResponse) error {
-	db, err := sql.Open("mysql", dsn)
+	var (
+		db      *sql.DB
+		release func()
+		err     error
+	)
+	if s.poolCache != nil {
+		db, release, err = s.poolCache.AcquireMySQL(dsn)
+	} else {
+		db, err = sql.Open("mysql", dsn)
+		if err == nil {
+			release = func() { _ = db.Close() }
+		}
+	}
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer release()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -180,7 +192,7 @@ const pgPersonalCatalog = ` FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namesp
  AND pg_catalog.has_schema_privilege(n.oid,'USAGE') AND pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT') AND `
 
 func (s *QueryExecutionService) readPGPersonalSchema(ctx context.Context, bound BoundTargetAccess, table string, names []string, out *model.PersonalTableSchemaResponse) error {
-	return withPGSchema(ctx, bound.pgConfig, out.Database, func(ctx context.Context, tx pgx.Tx) error {
+	return withPGSchemaPooled(ctx, s.poolCache, bound.pgConfig, out.Database, func(ctx context.Context, tx pgx.Tx) error {
 		const order = ` ORDER BY c.relname COLLATE "C",a.attnum`
 		query := `SELECT c.relname,a.attname` + pgPersonalCatalog + `c.relname::text COLLATE "C"=ANY($2::text[])` + order
 		rows, err := tx.Query(ctx, query, out.Schema, names)

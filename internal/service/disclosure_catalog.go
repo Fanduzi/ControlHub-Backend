@@ -36,9 +36,9 @@ func (s *QueryExecutionService) BrowseDisclosureCatalog(ctx context.Context, act
 	}
 	page := max(q.Page, 1)
 	if bound.pgConfig == nil {
-		err = readMySQLDisclosureCatalog(attempt, bound.dsn, q.Table, page, &out)
+		err = readMySQLDisclosureCatalog(attempt, s.poolCache, bound.dsn, q.Table, page, &out)
 	} else {
-		err = readPGDisclosureCatalog(attempt, bound, q.Table, page, &out)
+		err = readPGDisclosureCatalog(attempt, s.poolCache, bound, q.Table, page, &out)
 	}
 	if errors.Is(err, ErrSchemaTimeout) || attempt.Err() != nil {
 		return empty, ErrQueryTimeout
@@ -58,12 +58,24 @@ func (s *QueryExecutionService) BrowseDisclosureCatalog(ctx context.Context, act
 	return out, nil
 }
 
-func readMySQLDisclosureCatalog(ctx context.Context, dsn, table string, page int, out *model.PersonalTableSchemaResponse) error {
-	db, err := sql.Open("mysql", dsn)
+func readMySQLDisclosureCatalog(ctx context.Context, poolCache *TargetPoolCache, dsn, table string, page int, out *model.PersonalTableSchemaResponse) error {
+	var (
+		db      *sql.DB
+		release func()
+		err     error
+	)
+	if poolCache != nil {
+		db, release, err = poolCache.AcquireMySQL(dsn)
+	} else {
+		db, err = sql.Open("mysql", dsn)
+		if err == nil {
+			release = func() { _ = db.Close() }
+		}
+	}
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer release()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -83,8 +95,8 @@ func readMySQLDisclosureCatalog(ctx context.Context, dsn, table string, page int
 	return scanPersonalSchema(rows, table, out)
 }
 
-func readPGDisclosureCatalog(ctx context.Context, bound BoundTargetAccess, table string, page int, out *model.PersonalTableSchemaResponse) error {
-	return withPGSchema(ctx, bound.pgConfig, out.Database, func(ctx context.Context, tx pgx.Tx) error {
+func readPGDisclosureCatalog(ctx context.Context, poolCache *TargetPoolCache, bound BoundTargetAccess, table string, page int, out *model.PersonalTableSchemaResponse) error {
+	return withPGSchemaPooled(ctx, poolCache, bound.pgConfig, out.Database, func(ctx context.Context, tx pgx.Tx) error {
 		// The governed PostgreSQL binding gate verifies the complete relation
 		// shape before it executes a projection.
 		const bindable = `pg_catalog.has_table_privilege(c.oid,'SELECT') AND `

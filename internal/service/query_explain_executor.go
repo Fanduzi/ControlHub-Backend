@@ -79,11 +79,19 @@ type MySQLPersonalExplainExecutor interface {
 // JSON cell into a []byte first, rejects oversize input before unmarshalling,
 // and rolls back the transaction (never commits). It never calls tx.Exec and
 // never runs the bare guarded SELECT.
-type MySQLExplainExecutor struct{}
+type MySQLExplainExecutor struct {
+	poolCache *TargetPoolCache
+}
 
 // NewMySQLExplainExecutor builds the MySQL Explain executor.
 func NewMySQLExplainExecutor() *MySQLExplainExecutor {
 	return &MySQLExplainExecutor{}
+}
+
+// WithTargetPoolCache enables bounded target connection pool reuse for Explain.
+func (e *MySQLExplainExecutor) WithTargetPoolCache(cache *TargetPoolCache) *MySQLExplainExecutor {
+	e.poolCache = cache
+	return e
 }
 
 // Explain runs EXPLAIN FORMAT=JSON <guarded select> against the target DB.
@@ -101,12 +109,24 @@ func (e *MySQLExplainExecutor) ExplainPersonalBaseTables(ctx context.Context, ds
 }
 
 func (e *MySQLExplainExecutor) explainTx(ctx context.Context, dsn, database string, baseTables []string, stmt ExplainStatement, verifyBaseTables bool) (ExplainRawPlan, error) {
-	db, err := sql.Open("mysql", dsn)
+	var (
+		db      *sql.DB
+		release func()
+		err     error
+	)
+	if e.poolCache != nil {
+		db, release, err = e.poolCache.AcquireMySQL(dsn)
+	} else {
+		db, err = sql.Open("mysql", dsn)
+		if err == nil {
+			db.SetMaxOpenConns(1)
+			release = func() { _ = db.Close() }
+		}
+	}
 	if err != nil {
 		return ExplainRawPlan{}, fmt.Errorf("open target database: %w", err)
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer release()
 	return e.explainDB(ctx, db, database, baseTables, stmt, verifyBaseTables)
 }
 

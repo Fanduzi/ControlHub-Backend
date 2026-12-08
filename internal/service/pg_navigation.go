@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/pgsql"
@@ -201,24 +202,49 @@ type pgNavPrepareFunc func(ctx context.Context, cfg *pgx.ConnConfig, database st
 // classified onto the entry's taxonomy: context.Canceled, ErrQueryTimeout,
 // errPGNavNoSource, or the internal machinery sentinel.
 func preparePGNavigation(ctx context.Context, cfg *pgx.ConnConfig, database string, source model.RelatedRecordNavigationSource, timeout time.Duration) (_ *pgNavigationBinding, err error) {
+	return preparePGNavigationPooled(ctx, nil, cfg, database, source, timeout)
+}
+
+func preparePGNavigationPooled(ctx context.Context, poolCache *TargetPoolCache, cfg *pgx.ConnConfig, database string, source model.RelatedRecordNavigationSource, timeout time.Duration) (_ *pgNavigationBinding, err error) {
 	prepCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	budget, berr := pgAttemptBudgetFromContext(prepCtx)
 	if berr != nil {
 		return nil, navPrepFail(berr)
 	}
-	pool, err := OpenPostgresPool(prepCtx, cfg)
-	if err != nil {
-		return nil, navPrepFail(err)
+	var (
+		pool    *pgxpool.Pool
+		release func()
+		openErr error
+	)
+	if poolCache != nil {
+		pool, release, openErr = poolCache.AcquirePG(prepCtx, cfg)
+	} else {
+		pool, openErr = OpenPostgresPool(prepCtx, cfg)
+		if openErr == nil {
+			release = pool.Close
+		}
 	}
-	defer pool.Close()
+	if openErr != nil {
+		return nil, navPrepFail(openErr)
+	}
+	defer release()
 	conn, err := pool.Acquire(prepCtx)
 	if err != nil {
 		return nil, navPrepFail(err)
 	}
-	defer conn.Release()
+	destroyConn := false
+	defer func() {
+		if destroyConn && poolCache != nil {
+			cleanup, cleanupCancel := context.WithTimeout(context.Background(), pgExecCleanupWindow)
+			_ = conn.Conn().Close(cleanup)
+			cleanupCancel()
+		}
+		conn.Release()
+	}()
 	tx, err := conn.BeginTx(prepCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
+		destroyConn = true
 		return nil, navPrepFail(err)
 	}
 	// Every exit rolls back under an independent bounded context — a canceled
@@ -226,8 +252,13 @@ func preparePGNavigation(ctx context.Context, cfg *pgx.ConnConfig, database stri
 	defer func() {
 		cleanup, cleanupCancel := context.WithTimeout(context.WithoutCancel(prepCtx), pgExecCleanupWindow)
 		defer cleanupCancel()
-		if rbErr := tx.Rollback(cleanup); rbErr != nil && err == nil {
-			err = errPGNavMetaInternal
+		if rbErr := tx.Rollback(cleanup); rbErr != nil {
+			destroyConn = true
+			if err == nil {
+				err = errPGNavMetaInternal
+			}
+		} else if prepCtx.Err() != nil {
+			destroyConn = true
 		}
 	}()
 	if err := budget.arm(prepCtx, tx); err != nil {

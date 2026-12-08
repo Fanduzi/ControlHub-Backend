@@ -35,12 +35,20 @@ type CHPreview struct {
 	dir       string
 	execution *QueryExecutionService
 	policies  QueryDisclosureReader
+	poolCache *TargetPoolCache
 }
 
 func NewCHPreview(dir string, execution *QueryExecutionService, policies QueryDisclosureReader) *CHPreview {
-	preview := &CHPreview{dir, execution, policies}
+	preview := &CHPreview{dir: dir, execution: execution, policies: policies}
 	execution.clickHouse = preview
 	return preview
+}
+
+// WithTargetPoolCache enables bounded ClickHouse connection pool reuse keyed
+// by endpoint, credential, TLS server name, and CA bundle fingerprint.
+func (s *CHPreview) WithTargetPoolCache(cache *TargetPoolCache) *CHPreview {
+	s.poolCache = cache
+	return s
 }
 
 type CHPreviewRequest struct {
@@ -254,11 +262,26 @@ func (s *CHPreview) session(ctx context.Context, target model.QueryTarget, user 
 		return ErrQueryNotAllowed
 	}
 	a.generation = chGeneration(a, ca)
-	conn, err := ch.Open(&ch.Options{Addr: []string{a.Address}, Auth: ch.Auth{Database: a.Database, Username: a.User, Password: password}, TLS: &tls.Config{RootCAs: roots, ServerName: t.Host, MinVersion: tls.VersionTLS12}, MaxOpenConns: 1, MaxIdleConns: 1, DialTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, BlockBufferSize: 1, MaxCompressionBuffer: 1 << 20})
-	if err != nil {
-		return ErrQueryBackendFailure
+	var (
+		conn    ch.Conn
+		release func()
+	)
+	if s.poolCache != nil {
+		conn, release, err = s.poolCache.AcquireClickHouse(a.Address, a.Database, a.User, password, t.Host, ca)
+		if err != nil {
+			if errors.Is(err, ErrQueryNotAllowed) {
+				return ErrQueryNotAllowed
+			}
+			return ErrQueryBackendFailure
+		}
+	} else {
+		conn, err = ch.Open(&ch.Options{Addr: []string{a.Address}, Auth: ch.Auth{Database: a.Database, Username: a.User, Password: password}, TLS: &tls.Config{RootCAs: roots, ServerName: t.Host, MinVersion: tls.VersionTLS12}, MaxOpenConns: 1, MaxIdleConns: 1, DialTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, BlockBufferSize: 1, MaxCompressionBuffer: 1 << 20})
+		if err != nil {
+			return ErrQueryBackendFailure
+		}
+		release = func() { _ = conn.Close() }
 	}
-	defer conn.Close()
+	defer release()
 	wire := chQueryContext{ctx}
 	var ready uint8
 	// Refuse accounts without server-side query budgets before reading any table data.
@@ -269,6 +292,9 @@ func (s *CHPreview) session(ctx context.Context, target model.QueryTarget, user 
         AND getSetting('result_overflow_mode') = 'throw' AND getSetting('read_overflow_mode') = 'throw'
         AND getSetting('timeout_overflow_mode') = 'throw')`, a.User, a.Database).Scan(&ready)
 	if err != nil {
+		if s.poolCache != nil {
+			s.poolCache.EvictClickHouse(a.Address, a.Database, a.User, password, t.Host, ca)
+		}
 		return ErrQueryBackendFailure
 	}
 	if ready != 1 {

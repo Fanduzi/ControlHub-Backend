@@ -426,6 +426,7 @@ func (s *QueryExecutionService) executePGClaimedPrepared(ctx context.Context, p 
 			parameters:          p.parameters,
 			requirePinnedSchema: p.requirePinnedSchema,
 			navigation:          p.navigation,
+			PoolCache:           s.poolCache,
 		},
 		TargetResourceID: p.targetID,
 		Policies:         s.pgPolicies,
