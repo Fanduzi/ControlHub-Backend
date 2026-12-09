@@ -53,7 +53,7 @@ server {
 - **Docker Compose (`FROM scratch`)**: use the built-in CLI probe without `curl`:
   ```yaml
   healthcheck:
-    test: ["CMD", "/usr/local/bin/controlhub", "healthcheck"]
+    test: ["CMD", "/controlhub", "healthcheck"]
     interval: 10s
     timeout: 3s
     retries: 10
