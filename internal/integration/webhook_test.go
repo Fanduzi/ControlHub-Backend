@@ -29,8 +29,9 @@ func TestGovernanceWebhooks_RealMySQL_LifecycleHMACAndSSRF(t *testing.T) {
 	db := setupTestDB(t)
 	assertSchemaChainBaseline(t, db)
 
-	// 1. Verify migration 00046 down and re-up cleanly on real MySQL.
+	// 1. Verify migration down and re-up cleanly on real MySQL.
 	goose.SetBaseFS(migrations.FS)
+	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}

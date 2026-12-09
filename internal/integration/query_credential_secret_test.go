@@ -33,6 +33,7 @@ func TestQueryCredentialSecret_RealMySQL_ManagedLifecycleRotationAndFallback(t *
 	// 1. Verify migration 00047 rolls down and re-ups cleanly on real MySQL,
 	// with table and column comments intact.
 	goose.SetBaseFS(migrations.FS)
+	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
