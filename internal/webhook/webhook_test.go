@@ -2,11 +2,13 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -124,9 +126,11 @@ func TestSafeHTTPClient_BlocksRedirectsAndDialTimeLoopback(t *testing.T) {
 }
 
 type memoryTargetStore struct {
-	mu      sync.Mutex
-	records []model.GovernanceWebhookRecord
-	updates []string
+	mu         sync.Mutex
+	records    []model.GovernanceWebhookRecord
+	updates    []string
+	deliveries []model.GovernanceWebhookDelivery
+	nextID     uint64
 }
 
 func (s *memoryTargetStore) ListActiveByEventType(_ context.Context, eventType string) ([]model.GovernanceWebhookRecord, error) {
@@ -152,6 +156,29 @@ func (s *memoryTargetStore) UpdateDeliveryStatus(_ context.Context, _ uint64, _ 
 	defer s.mu.Unlock()
 	s.updates = append(s.updates, status)
 	return nil
+}
+
+func (s *memoryTargetStore) RecordDelivery(_ context.Context, rec DeliveryRecordInput) (model.GovernanceWebhookDelivery, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextID++
+	d := model.GovernanceWebhookDelivery{
+		ID:             s.nextID,
+		WebhookID:      rec.WebhookID,
+		DeliveryUUID:   rec.DeliveryUUID,
+		EventType:      rec.EventType,
+		PayloadFormat:  rec.PayloadFormat,
+		Status:         rec.Status,
+		HTTPStatus:     rec.HTTPStatus,
+		Attempts:       rec.Attempts,
+		ErrorSummary:   rec.ErrorSummary,
+		PayloadJSON:    rec.PayloadJSON,
+		ReplayedFromID: rec.ReplayedFromID,
+		CreatedAt:      rec.CreatedAt,
+		CompletedAt:    rec.CompletedAt,
+	}
+	s.deliveries = append(s.deliveries, d)
+	return d, nil
 }
 
 func TestDispatcher_AsyncDeliveryHMACAndRetries(t *testing.T) {
@@ -238,5 +265,119 @@ func TestDispatcher_AsyncDeliveryHMACAndRetries(t *testing.T) {
 	}
 	if d.DeliveredCount() != 1 || d.FailedCount() != 0 {
 		t.Fatalf("counts delivered=%d failed=%d, want 1/0", d.DeliveredCount(), d.FailedCount())
+	}
+	if len(store.deliveries) != 1 || store.deliveries[0].Attempts != 2 || store.deliveries[0].Status != "succeeded" || store.deliveries[0].PayloadFormat != model.WebhookPayloadFormatControlHub {
+		t.Fatalf("unexpected persisted deliveries: %+v", store.deliveries)
+	}
+}
+
+func TestFormatPayload_AllSupportedFormatsAndReplayHMAC(t *testing.T) {
+	actorID := uint64(7)
+	targetID := uint64(22)
+	ev := model.GovernanceWebhookEvent{
+		EventType:        model.WebhookEventQueryAccessApproved,
+		OccurredAt:       time.Date(2026, 12, 9, 21, 0, 0, 0, time.UTC),
+		ActorUserID:      &actorID,
+		TargetResourceID: &targetID,
+		Summary: map[string]any{
+			"requestId": 19,
+			"duration":  60,
+		},
+	}
+
+	// 1. ControlHub default format.
+	chBytes, err := FormatPayload(model.WebhookPayloadFormatControlHub, "whd_1", ev)
+	if err != nil {
+		t.Fatalf("format controlhub: %v", err)
+	}
+	var chObj map[string]any
+	if err := json.Unmarshal(chBytes, &chObj); err != nil {
+		t.Fatalf("unmarshal controlhub: %v", err)
+	}
+	if chObj["deliveryId"] != "whd_1" || chObj["eventType"] != model.WebhookEventQueryAccessApproved {
+		t.Fatalf("unexpected controlhub payload: %s", string(chBytes))
+	}
+
+	// 2. Slack Block Kit format.
+	slackBytes, err := FormatPayload(model.WebhookPayloadFormatSlack, "whd_2", ev)
+	if err != nil {
+		t.Fatalf("format slack: %v", err)
+	}
+	var slackObj struct {
+		Text   string           `json:"text"`
+		Blocks []map[string]any `json:"blocks"`
+	}
+	if err := json.Unmarshal(slackBytes, &slackObj); err != nil {
+		t.Fatalf("unmarshal slack: %v", err)
+	}
+	if !strings.Contains(slackObj.Text, model.WebhookEventQueryAccessApproved) || len(slackObj.Blocks) < 3 {
+		t.Fatalf("unexpected slack payload: %s", string(slackBytes))
+	}
+
+	// 3. Feishu interactive card format.
+	feishuBytes, err := FormatPayload(model.WebhookPayloadFormatFeishu, "whd_3", ev)
+	if err != nil {
+		t.Fatalf("format feishu: %v", err)
+	}
+	var feishuObj struct {
+		MsgType string         `json:"msg_type"`
+		Card    map[string]any `json:"card"`
+	}
+	if err := json.Unmarshal(feishuBytes, &feishuObj); err != nil {
+		t.Fatalf("unmarshal feishu: %v", err)
+	}
+	if feishuObj.MsgType != "interactive" || feishuObj.Card["header"] == nil || feishuObj.Card["elements"] == nil {
+		t.Fatalf("unexpected feishu payload: %s", string(feishuBytes))
+	}
+
+	// 4. DingTalk markdown format.
+	dtBytes, err := FormatPayload(model.WebhookPayloadFormatDingTalk, "whd_4", ev)
+	if err != nil {
+		t.Fatalf("format dingtalk: %v", err)
+	}
+	var dtObj struct {
+		MsgType  string `json:"msgtype"`
+		Markdown struct {
+			Title string `json:"title"`
+			Text  string `json:"text"`
+		} `json:"markdown"`
+	}
+	if err := json.Unmarshal(dtBytes, &dtObj); err != nil {
+		t.Fatalf("unmarshal dingtalk: %v", err)
+	}
+	if dtObj.MsgType != "markdown" || !strings.Contains(dtObj.Markdown.Title, model.WebhookEventQueryAccessApproved) || !strings.Contains(dtObj.Markdown.Text, "whd_4") {
+		t.Fatalf("unexpected dingtalk payload: %s", string(dtBytes))
+	}
+
+	// 5. Unsupported format rejected.
+	if _, err := FormatPayload("unknown", "whd_5", ev); err == nil {
+		t.Fatal("expected error for unsupported format")
+	}
+
+	// 6. SendReplay transmits stored payload with fresh delivery ID & verified HMAC.
+	const signingSecret = "whsec_replay_verify_1234567890"
+	var gotSig, gotTS, gotDelivery, gotDeliveryAlias, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotSig = r.Header.Get("X-ControlHub-Signature-256")
+		gotTS = r.Header.Get("X-ControlHub-Timestamp")
+		gotDelivery = r.Header.Get("X-ControlHub-Delivery-Id")
+		gotDeliveryAlias = r.Header.Get("X-ControlHub-Delivery")
+		gotBody = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	d := NewDispatcher(&memoryTargetStore{}, nil, DispatcherOptions{AllowPrivate: true})
+	defer d.Close()
+	out := d.SendReplay(context.Background(), srv.URL, signingSecret, model.WebhookEventQueryAccessApproved, slackBytes)
+	if out.Status != "succeeded" || out.HTTPStatus == nil || *out.HTTPStatus != http.StatusOK || out.DeliveryUUID == "" {
+		t.Fatalf("unexpected replay outcome: %+v", out)
+	}
+	if gotDelivery != out.DeliveryUUID || gotDeliveryAlias != out.DeliveryUUID {
+		t.Fatalf("delivery headers mismatch: id=%q alias=%q want=%q", gotDelivery, gotDeliveryAlias, out.DeliveryUUID)
+	}
+	if wantSig := SignPayload(signingSecret, gotTS, []byte(gotBody)); gotSig != wantSig {
+		t.Fatalf("replay signature = %q, want %q", gotSig, wantSig)
 	}
 }

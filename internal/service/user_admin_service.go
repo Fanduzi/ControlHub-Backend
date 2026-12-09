@@ -329,8 +329,8 @@ func normalizeUserListFilter(filter model.ManagedUserListFilter) (model.ManagedU
 		return model.ManagedUserListFilter{}, fmt.Errorf("%w: q must not contain control characters", ErrValidationFailed)
 	}
 	role := strings.TrimSpace(strings.ToLower(filter.Role))
-	if role != "" && role != "admin" && role != "editor" {
-		return model.ManagedUserListFilter{}, fmt.Errorf("%w: role must be admin or editor", ErrValidationFailed)
+	if role != "" && role != "admin" && role != "editor" && role != "viewer" {
+		return model.ManagedUserListFilter{}, fmt.Errorf("%w: role must be admin, editor, or viewer", ErrValidationFailed)
 	}
 	status := strings.TrimSpace(strings.ToLower(filter.Status))
 	if status != "" && status != "all" && status != "active" && status != "disabled" {
@@ -387,8 +387,8 @@ func hasControlChar(s string) bool {
 
 func validateManagedRole(raw string) (string, error) {
 	role := strings.TrimSpace(strings.ToLower(raw))
-	if role != "admin" && role != "editor" {
-		return "", fmt.Errorf("%w: role must be admin or editor", ErrValidationFailed)
+	if role != "admin" && role != "editor" && role != "viewer" {
+		return "", fmt.Errorf("%w: role must be admin, editor, or viewer", ErrValidationFailed)
 	}
 	return role, nil
 }

@@ -1,0 +1,262 @@
+package opscli
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/oasdiff/yaml"
+
+	"github.com/fan/controlhub/internal/metrics"
+)
+
+type stubDeployDBStats struct{}
+
+func (stubDeployDBStats) Stats() sql.DBStats {
+	return sql.DBStats{
+		OpenConnections: 5,
+		InUse:           2,
+		Idle:            3,
+		WaitCount:       1,
+		WaitDuration:    5 * time.Millisecond,
+	}
+}
+
+func repoRootDir(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot resolve caller path")
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+}
+
+// exportedControlHubMetrics instantiates the real metrics.Registry with all
+// providers wired and extracts every controlhub_* metric name from actual
+// Prometheus exposition output so observability rules/dashboards can never drift.
+func exportedControlHubMetrics(t *testing.T) map[string]struct{} {
+	t.Helper()
+	zero := func() int64 { return 0 }
+	reg := metrics.NewRegistry("0.8.0").
+		WithDBStats(stubDeployDBStats{}).
+		WithAuditCounters(zero, zero, zero).
+		WithWebhookCounters(zero, zero, zero)
+	reg.ObserveHTTP("GET", "/resources", 200, 15*time.Millisecond)
+
+	var buf bytes.Buffer
+	reg.WritePrometheus(&buf)
+
+	re := regexp.MustCompile(`(?m)^(controlhub_[a-zA-Z0-9_]+)(?:\{|\s)`)
+	exported := make(map[string]struct{})
+	for _, match := range re.FindAllStringSubmatch(buf.String(), -1) {
+		exported[match[1]] = struct{}{}
+	}
+	if len(exported) < 10 {
+		t.Fatalf("expected >= 10 exported controlhub_* metrics, got %d (%v)", len(exported), exported)
+	}
+	return exported
+}
+
+func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
+	root := repoRootDir(t)
+	chartDir := filepath.Join(root, "charts", "controlhub")
+
+	// 1. Chart.yaml must be valid YAML v2 matching version 0.8.0.
+	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
+	if err != nil {
+		t.Fatalf("read Chart.yaml: %v", err)
+	}
+	var chartMeta struct {
+		APIVersion string `yaml:"apiVersion"`
+		Name       string `yaml:"name"`
+		Type       string `yaml:"type"`
+		Version    string `yaml:"version"`
+		AppVersion string `yaml:"appVersion"`
+	}
+	if err := yaml.Unmarshal(chartBytes, &chartMeta); err != nil {
+		t.Fatalf("parse Chart.yaml: %v", err)
+	}
+	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
+		chartMeta.Version != "0.8.0" || chartMeta.AppVersion != "0.8.0" {
+		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
+	}
+
+	// 2. values.yaml must parse cleanly and encode secure defaults.
+	valuesBytes, err := os.ReadFile(filepath.Join(chartDir, "values.yaml"))
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	var values struct {
+		ReplicaCount int `yaml:"replicaCount"`
+		Image        struct {
+			Repository string `yaml:"repository"`
+		} `yaml:"image"`
+		SecurityContext struct {
+			AllowPrivilegeEscalation *bool `yaml:"allowPrivilegeEscalation"`
+			ReadOnlyRootFilesystem   *bool `yaml:"readOnlyRootFilesystem"`
+			RunAsNonRoot             *bool `yaml:"runAsNonRoot"`
+		} `yaml:"securityContext"`
+		Probes struct {
+			Liveness  struct{ Path string } `yaml:"liveness"`
+			Readiness struct{ Path string } `yaml:"readiness"`
+		} `yaml:"probes"`
+		MigrationJob struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"migrationJob"`
+	}
+	if err := yaml.Unmarshal(valuesBytes, &values); err != nil {
+		t.Fatalf("parse values.yaml: %v", err)
+	}
+	if values.Image.Repository != "ghcr.io/fanduzi/controlhub" || values.ReplicaCount < 2 {
+		t.Fatalf("unexpected image/replicas defaults: repo=%q replicas=%d", values.Image.Repository, values.ReplicaCount)
+	}
+	if values.SecurityContext.AllowPrivilegeEscalation == nil || *values.SecurityContext.AllowPrivilegeEscalation {
+		t.Fatal("values.yaml must default allowPrivilegeEscalation to false")
+	}
+	if values.SecurityContext.ReadOnlyRootFilesystem == nil || !*values.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatal("values.yaml must default readOnlyRootFilesystem to true")
+	}
+	if values.SecurityContext.RunAsNonRoot == nil || !*values.SecurityContext.RunAsNonRoot {
+		t.Fatal("values.yaml must default runAsNonRoot to true")
+	}
+	if values.Probes.Liveness.Path != "/health" || values.Probes.Readiness.Path != "/readyz" {
+		t.Fatalf("unexpected probe paths: liveness=%q readiness=%q", values.Probes.Liveness.Path, values.Probes.Readiness.Path)
+	}
+	if values.MigrationJob.Enabled == nil || !*values.MigrationJob.Enabled {
+		t.Fatal("values.yaml must enable migrationJob by default")
+	}
+
+	// 3. Required templates must exist, have balanced Helm delimiters, and enforce security/probe/hook contracts.
+	requiredTemplates := []string{
+		"_helpers.tpl",
+		"deployment.yaml",
+		"migration-job.yaml",
+		"service.yaml",
+		"ingress.yaml",
+		"hpa.yaml",
+		"pdb.yaml",
+		"serviceaccount.yaml",
+		"servicemonitor.yaml",
+		"NOTES.txt",
+	}
+	for _, name := range requiredTemplates {
+		raw, err := os.ReadFile(filepath.Join(chartDir, "templates", name))
+		if err != nil {
+			t.Fatalf("read template %s: %v", name, err)
+		}
+		text := string(raw)
+		if strings.TrimSpace(text) == "" {
+			t.Fatalf("template %s is empty", name)
+		}
+		if opens, closes := strings.Count(text, "{{"), strings.Count(text, "}}"); opens != closes {
+			t.Fatalf("template %s has unbalanced Helm delimiters: {{=%d }}=%d", name, opens, closes)
+		}
+	}
+
+	deployBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "deployment.yaml"))
+	deployText := string(deployBytes)
+	for _, want := range []string{"/health", "/readyz", "readOnlyRootFilesystem", "allowPrivilegeEscalation", "runAsNonRoot"} {
+		if !strings.Contains(deployText, want) {
+			t.Fatalf("deployment.yaml missing required clause %q", want)
+		}
+	}
+
+	migBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "migration-job.yaml"))
+	migText := string(migBytes)
+	for _, want := range []string{"pre-install,pre-upgrade", "before-hook-creation", `"migrate"`, `"up"`} {
+		if !strings.Contains(migText, want) {
+			t.Fatalf("migration-job.yaml missing required clause %q", want)
+		}
+	}
+}
+
+func TestObservabilityPackValidAndMetricsMatchRegistry(t *testing.T) {
+	root := repoRootDir(t)
+	exported := exportedControlHubMetrics(t)
+	metricRefRe := regexp.MustCompile(`\bcontrolhub_[a-zA-Z0-9_]+\b`)
+
+	// 1. Validate prometheus-alerts.yaml structure and metric names.
+	alertsBytes, err := os.ReadFile(filepath.Join(root, "deploy", "observability", "prometheus-alerts.yaml"))
+	if err != nil {
+		t.Fatalf("read prometheus-alerts.yaml: %v", err)
+	}
+	var promRule struct {
+		APIVersion string `yaml:"apiVersion"`
+		Kind       string `yaml:"kind"`
+		Spec       struct {
+			Groups []struct {
+				Name  string `yaml:"name"`
+				Rules []struct {
+					Alert string `yaml:"alert"`
+					Expr  string `yaml:"expr"`
+				} `yaml:"rules"`
+			} `yaml:"groups"`
+		} `yaml:"spec"`
+	}
+	if err := yaml.Unmarshal(alertsBytes, &promRule); err != nil {
+		t.Fatalf("parse prometheus-alerts.yaml: %v", err)
+	}
+	if promRule.Kind != "PrometheusRule" || len(promRule.Spec.Groups) == 0 {
+		t.Fatalf("unexpected PrometheusRule: kind=%q groups=%d", promRule.Kind, len(promRule.Spec.Groups))
+	}
+	alertCount := 0
+	for _, g := range promRule.Spec.Groups {
+		for _, r := range g.Rules {
+			if r.Alert == "" || strings.TrimSpace(r.Expr) == "" {
+				t.Fatalf("group %q contains incomplete alert rule: %+v", g.Name, r)
+			}
+			alertCount++
+			for _, m := range metricRefRe.FindAllString(r.Expr, -1) {
+				if _, ok := exported[m]; !ok {
+					t.Fatalf("prometheus alert %q references unknown metric %q (not exported by internal/metrics)", r.Alert, m)
+				}
+			}
+		}
+	}
+	if alertCount < 5 {
+		t.Fatalf("expected >= 5 alert rules, got %d", alertCount)
+	}
+
+	// 2. Validate grafana-dashboard.json structure and metric names.
+	dashBytes, err := os.ReadFile(filepath.Join(root, "deploy", "observability", "grafana-dashboard.json"))
+	if err != nil {
+		t.Fatalf("read grafana-dashboard.json: %v", err)
+	}
+	var dashboard struct {
+		Title  string `json:"title"`
+		Panels []struct {
+			Title   string `json:"title"`
+			Targets []struct {
+				Expr string `json:"expr"`
+			} `json:"targets"`
+		} `json:"panels"`
+	}
+	if err := json.Unmarshal(dashBytes, &dashboard); err != nil {
+		t.Fatalf("parse grafana-dashboard.json: %v", err)
+	}
+	if dashboard.Title == "" || len(dashboard.Panels) < 5 {
+		t.Fatalf("unexpected Grafana dashboard: title=%q panels=%d", dashboard.Title, len(dashboard.Panels))
+	}
+	for _, p := range dashboard.Panels {
+		if p.Title == "" || len(p.Targets) == 0 {
+			t.Fatalf("Grafana panel missing title or targets: %+v", p)
+		}
+		for _, tgt := range p.Targets {
+			if strings.TrimSpace(tgt.Expr) == "" {
+				t.Fatalf("Grafana panel %q has empty PromQL expr", p.Title)
+			}
+			for _, m := range metricRefRe.FindAllString(tgt.Expr, -1) {
+				if _, ok := exported[m]; !ok {
+					t.Fatalf("Grafana panel %q references unknown metric %q (not exported by internal/metrics)", p.Title, m)
+				}
+			}
+		}
+	}
+}

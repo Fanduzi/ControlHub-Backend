@@ -1,0 +1,151 @@
+# Default values for ControlHub.
+# Provide runtime secrets (DATABASE_DSN, JWT_SECRET, CONTROLHUB_BFF_SESSION_KEY,
+# and optional CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY, CONTROLHUB_METRICS_TOKEN,
+# CONTROLHUB_OIDC_CLIENT_SECRET) via an external Kubernetes Secret referenced by
+# existingSecret.
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/fanduzi/controlhub
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: controlhub.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 75
+  targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+terminationGracePeriodSeconds: 35
+
+probes:
+  liveness:
+    path: /health
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+migrationJob:
+  enabled: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# Name of an existing Kubernetes Secret providing required environment variables:
+#   DATABASE_DSN
+#   JWT_SECRET
+#   CONTROLHUB_BFF_SESSION_KEY
+# Optional secret keys:
+#   CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY
+#   CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS
+#   CONTROLHUB_METRICS_TOKEN
+#   CONTROLHUB_OIDC_CLIENT_SECRET
+existingSecret: ""
+
+env:
+  APP_PORT: "8080"
+  CONTROLHUB_BFF_CONSOLE_ORIGIN: "https://controlhub.example.com"
+  CONTROLHUB_BFF_SECURE_COOKIES: "true"
+
+extraEnv: []
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    bearerTokenSecret:
+      name: ""
+      key: CONTROLHUB_METRICS_TOKEN
+
+oidc:
+  enabled: false
+  issuer: ""
+  clientId: ""
+  displayName: "SSO"
+  scopes: "openid email profile"
+  # Optional IdP group-to-role sync (disabled by default when groupsClaim is empty).
+  groupsClaim: ""
+  adminGroups: ""
+  editorGroups: ""
+  viewerGroups: ""
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

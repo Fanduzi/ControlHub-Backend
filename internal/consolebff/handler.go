@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fan/controlhub/internal/oidc"
 )
 
 const (
@@ -85,6 +87,8 @@ type handler struct {
 	oidcProvider            OIDCProvider
 	oidcIssuer              OIDCSessionIssuer
 	oidcAuditor             OIDCAuthAuditor
+	oidcRoleMapping         oidc.GroupRoleMapping
+	oidcRoleSyncer          OIDCRoleSyncer
 }
 
 // NewHandler wraps apiHandler with the Go-embedded Console BFF endpoints

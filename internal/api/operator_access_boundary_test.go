@@ -252,6 +252,123 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	})
 }
 
+// TestViewerReadOnlyBoundary proves the read-only viewer role may read
+// inventory, topology, query-targets, saved statements, investigations, and
+// named inventory views (plus execute governed read-only queries and submit
+// access requests), while receiving 403 forbidden on personal/shared platform
+// state mutations and all admin endpoints.
+func TestViewerReadOnlyBoundary(t *testing.T) {
+	server := NewTestServer()
+	deps := server.deps
+	deps.AuthService = newMiddlewareAuthService("test-secret")
+	targetRepo := fakeQueryTargetRepo{targets: []fakeQueryTargetRow{{
+		environmentID: 1,
+		target: model.QueryTarget{
+			ResourceID: 22, ResourceName: "boundary-mysql-prod", DisplayName: "Boundary MySQL Prod", ResourceType: model.ResourceTypeDatabaseInstance,
+			ConnectionContext: model.QueryTargetConnectionContext{Environment: "Production", Owner: "DBA Team", Engine: "mysql", Host: "boundary-mysql.internal", Port: 3306},
+		},
+	}}}
+	savedStore := &memorySavedStatementStore{statements: map[uint64]model.QuerySavedStatement{}, nextID: 1}
+	deps.QuerySavedStatementService = service.NewQuerySavedStatementService(savedStore, savedStore, targetRepo, boundaryGuard{})
+	deps.QueryCredentialService = service.NewQueryCredentialService(targetRepo, &fakeCredentialMetadataStore{}, service.NewEnvCredentialResolver())
+	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
+	deps.UserAdminService = &stubUserAdminAPI{}
+	deps.WebhookService = &stubWebhookBoundaryAPI{}
+	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
+	deps.QueryExecutionService = &stubQueryExec{}
+	deps.PersonalTableSchemaService = &stubQueryExec{}
+	deps.QueryExplainService = &stubExplainAPI{}
+	deps.NamedInventoryViewService = &stubViewerNamedViewAPI{}
+
+	now := time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)
+	boundaryDeployments, boundarySaveBody, editorRunID, _, sharedRunID := newBoundaryDeploymentFixture(t, deps.TopologyService, now)
+	deps.DeploymentService = boundaryDeployments
+	deps.QueryAccessRequestService = service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, boundaryFixedClock{now: now})
+	router := NewRouter(deps)
+
+	viewerToken := mintToken(t, "test-secret", 43, "viewer", now)
+
+	allowedReads := []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/overview/summary", ""},
+		{http.MethodGet, "/resources", ""},
+		{http.MethodGet, "/resources/1", ""},
+		{http.MethodGet, "/resources/1/topology", ""},
+		{http.MethodGet, "/environments/1/topology", ""},
+		{http.MethodGet, "/roles", ""},
+		{http.MethodGet, "/query-targets", ""},
+		{http.MethodGet, "/query-targets/22/saved-statements", ""},
+		{http.MethodGet, "/resources/5/service-investigation", ""},
+		{http.MethodGet, "/resources/1/deployment-investigation", ""},
+		{http.MethodGet, "/me/investigations", ""},
+		{http.MethodGet, "/investigations", ""},
+		{http.MethodGet, "/investigations/" + strconv.FormatUint(sharedRunID, 10), ""},
+		{http.MethodGet, "/inventory/views", ""},
+		{http.MethodGet, "/me/machine-principals", ""},
+		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
+		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
+	}
+	for _, tc := range allowedReads {
+		t.Run("viewer allows "+tc.method+" "+tc.path, func(t *testing.T) {
+			got, body := doBoundaryRequest(t, router, tc.method, tc.path, tc.body, viewerToken)
+			if got < 200 || got >= 300 {
+				t.Fatalf("status = %d, want 2xx; body=%s", got, body)
+			}
+		})
+	}
+
+	blockedMutations := []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/me/machine-principals", `{"name":"viewer-token"}`},
+		{http.MethodPost, "/inventory/views", `{"name":"viewer-view","scope":"personal","filters":{}}`},
+		{http.MethodPut, "/inventory/views/1", `{"name":"updated","filters":{}}`},
+		{http.MethodDelete, "/inventory/views/1", ""},
+		{http.MethodPost, "/resources/5/investigations", boundarySaveBody},
+		{http.MethodPost, "/me/investigations/" + strconv.FormatUint(editorRunID, 10) + "/rerun", `{"conclusion":"viewer rerun"}`},
+		{http.MethodPost, "/investigations/" + strconv.FormatUint(sharedRunID, 10) + "/rerun", `{"conclusion":"viewer rerun"}`},
+		{http.MethodPost, "/query-targets/22/saved-statements", `{"name":"viewer-saved","statement":"select 1 as v","scope":"personal"}`},
+	}
+	for _, tc := range blockedMutations {
+		t.Run("viewer blocks "+tc.method+" "+tc.path, func(t *testing.T) {
+			got, body := doBoundaryRequest(t, router, tc.method, tc.path, tc.body, viewerToken)
+			if got != http.StatusForbidden || !strings.Contains(body, `"error":"forbidden"`) {
+				t.Fatalf("status = %d body=%s, want 403 forbidden", got, body)
+			}
+		})
+	}
+
+	// Viewer must also be rejected with 403 on every RouterAdmin and HandlerAdmin operation.
+	for _, op := range operatoraccess.All() {
+		if op.Class != operatoraccess.RouterAdmin && op.Class != operatoraccess.HandlerAdmin {
+			continue
+		}
+		op := op
+		t.Run("viewer admin-denied "+op.Method+" "+op.Path, func(t *testing.T) {
+			got, body := doBoundaryRequest(t, router, op.Method, op.RequestPath, boundaryBody(op), viewerToken)
+			if got != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403; body=%s", got, body)
+			}
+		})
+	}
+}
+
+type stubViewerNamedViewAPI struct{}
+
+func (*stubViewerNamedViewAPI) List(context.Context, service.AuthenticatedUser) ([]model.NamedInventoryView, error) {
+	return []model.NamedInventoryView{}, nil
+}
+func (*stubViewerNamedViewAPI) Create(context.Context, service.AuthenticatedUser, model.NamedInventoryViewCreateRequest) (model.NamedInventoryView, error) {
+	return model.NamedInventoryView{}, nil
+}
+func (*stubViewerNamedViewAPI) Update(context.Context, service.AuthenticatedUser, uint64, model.NamedInventoryViewUpdateRequest) error {
+	return nil
+}
+func (*stubViewerNamedViewAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
 // doBoundaryRequest issues one request against the boundary router and returns
 // the recorded status and body. Token is empty for anonymous requests.
 func doBoundaryRequest(t *testing.T, router http.Handler, method, path, body, token string) (int, string) {

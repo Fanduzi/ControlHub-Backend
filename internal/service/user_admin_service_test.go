@@ -334,7 +334,7 @@ func TestUserAdminServiceValidation(t *testing.T) {
 		t.Fatalf("invalid email err = %v, want ErrValidationFailed", err)
 	}
 	if _, err := svc.CreateUser(context.Background(), admin, model.CreateUserRequest{
-		Email: "valid@example.com", DisplayName: "Valid", Role: "viewer", Password: "longenoughpassword",
+		Email: "valid@example.com", DisplayName: "Valid", Role: "superadmin", Password: "longenoughpassword",
 	}); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("unsupported role err = %v, want ErrValidationFailed", err)
 	}
@@ -345,5 +345,46 @@ func TestUserAdminServiceValidation(t *testing.T) {
 	}
 	if _, err := svc.UpdateUser(context.Background(), admin, 2, model.UpdateUserRequest{}); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("empty update err = %v, want ErrValidationFailed", err)
+	}
+}
+
+func TestUserAdminServiceViewerRoleLifecycle(t *testing.T) {
+	svc, repo, _ := newTestUserAdminService(t)
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+
+	created, err := svc.CreateUser(context.Background(), admin, model.CreateUserRequest{
+		Email:       "observer@example.com",
+		DisplayName: "Read Only Observer",
+		Role:        "viewer",
+		Password:    "ObserverPass123!",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	if created.Role != "viewer" || !created.IsActive {
+		t.Fatalf("unexpected viewer user: %+v", created)
+	}
+
+	listed, err := svc.ListUsers(context.Background(), model.ManagedUserListFilter{Role: "viewer"})
+	if err != nil {
+		t.Fatalf("ListUsers viewer: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != created.ID || listed[0].Role != "viewer" {
+		t.Fatalf("ListUsers viewer = %+v", listed)
+	}
+
+	// Promote viewer -> editor, then demote editor -> viewer.
+	editorRole := "editor"
+	promoted, err := svc.UpdateUser(context.Background(), admin, created.ID, model.UpdateUserRequest{Role: &editorRole})
+	if err != nil || promoted.Role != "editor" {
+		t.Fatalf("promote viewer -> editor: got=%+v err=%v", promoted, err)
+	}
+	viewerRole := "viewer"
+	demoted, err := svc.UpdateUser(context.Background(), admin, created.ID, model.UpdateUserRequest{Role: &viewerRole})
+	if err != nil || demoted.Role != "viewer" {
+		t.Fatalf("demote editor -> viewer: got=%+v err=%v", demoted, err)
+	}
+	if repo.authzVer[created.ID] < 3 {
+		t.Fatalf("expected authorization_version bumps on role transitions, got %d", repo.authzVer[created.ID])
 	}
 }

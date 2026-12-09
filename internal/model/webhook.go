@@ -51,6 +51,39 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 	}
 }
 
+// Supported outbound governance webhook payload formats (closed allowlist).
+const (
+	WebhookPayloadFormatControlHub = "controlhub"
+	WebhookPayloadFormatSlack      = "slack"
+	WebhookPayloadFormatFeishu     = "feishu"
+	WebhookPayloadFormatDingTalk   = "dingtalk"
+)
+
+// SupportedGovernanceWebhookPayloadFormats returns the ordered closed allowlist
+// of outbound governance webhook payload formats.
+func SupportedGovernanceWebhookPayloadFormats() []string {
+	return []string{
+		WebhookPayloadFormatControlHub,
+		WebhookPayloadFormatSlack,
+		WebhookPayloadFormatFeishu,
+		WebhookPayloadFormatDingTalk,
+	}
+}
+
+// IsSupportedGovernanceWebhookPayloadFormat reports whether format is in the
+// closed payload-format allowlist.
+func IsSupportedGovernanceWebhookPayloadFormat(format string) bool {
+	switch format {
+	case WebhookPayloadFormatControlHub,
+		WebhookPayloadFormatSlack,
+		WebhookPayloadFormatFeishu,
+		WebhookPayloadFormatDingTalk:
+		return true
+	default:
+		return false
+	}
+}
+
 // GovernanceWebhook is the non-secret API representation of a configured
 // outbound governance webhook. Signing secrets are never returned by any API.
 type GovernanceWebhook struct {
@@ -59,6 +92,7 @@ type GovernanceWebhook struct {
 	URL                string     `json:"url"`
 	HasSigningSecret   bool       `json:"hasSigningSecret"`
 	EventTypes         []string   `json:"eventTypes"`
+	PayloadFormat      string     `json:"payloadFormat"`
 	IsActive           bool       `json:"isActive"`
 	CreatedByUserID    uint64     `json:"createdByUserId"`
 	CreatedAt          time.Time  `json:"createdAt"`
@@ -81,6 +115,7 @@ type GovernanceWebhookCreateInput struct {
 	URL           string   `json:"url"`
 	SigningSecret string   `json:"signingSecret"`
 	EventTypes    []string `json:"eventTypes"`
+	PayloadFormat *string  `json:"payloadFormat,omitempty"`
 	IsActive      *bool    `json:"isActive,omitempty"`
 }
 
@@ -90,7 +125,32 @@ type GovernanceWebhookUpdateInput struct {
 	URL           *string   `json:"url,omitempty"`
 	SigningSecret *string   `json:"signingSecret,omitempty"`
 	EventTypes    *[]string `json:"eventTypes,omitempty"`
+	PayloadFormat *string   `json:"payloadFormat,omitempty"`
 	IsActive      *bool     `json:"isActive,omitempty"`
+}
+
+// GovernanceWebhookDelivery records one terminal outbound delivery or manual
+// replay outcome for a governance webhook. PayloadJSON contains only the
+// sanitized outbound JSON payload and never signing secrets, DSNs, or tokens.
+type GovernanceWebhookDelivery struct {
+	ID             uint64    `json:"id"`
+	WebhookID      uint64    `json:"webhookId"`
+	DeliveryUUID   string    `json:"deliveryUuid"`
+	EventType      string    `json:"eventType"`
+	PayloadFormat  string    `json:"payloadFormat"`
+	Status         string    `json:"status"`
+	HTTPStatus     *int      `json:"httpStatus"`
+	Attempts       int       `json:"attempts"`
+	ErrorSummary   string    `json:"errorSummary"`
+	PayloadJSON    string    `json:"payloadJson"`
+	ReplayedFromID *uint64   `json:"replayedFromId"`
+	CreatedAt      time.Time `json:"createdAt"`
+	CompletedAt    time.Time `json:"completedAt"`
+}
+
+// GovernanceWebhookDeliveryListResponse wraps paginated webhook delivery logs.
+type GovernanceWebhookDeliveryListResponse struct {
+	Items []GovernanceWebhookDelivery `json:"items"`
 }
 
 // GovernanceWebhookTestResult reports the outcome of POST /admin/webhooks/{id}/test.

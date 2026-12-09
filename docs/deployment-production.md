@@ -76,6 +76,21 @@ CONTROLHUB_OIDC_DISPLAY_NAME="Okta SSO"
 
 Operators must be pre-provisioned in ControlHub (`/settings/users` or `controlhub bootstrap-admin`) with `is_active = 1` and a verified email (`email_verified: true`) matching their IdP claim. Local email/password sign-in remains available as break-glass fallback.
 
+### Optional OIDC Group-to-Role Sync (Default OFF)
+
+To synchronize pre-provisioned operator roles (`admin`, `editor`, `viewer`) from verified IdP group claims on sign-in, configure the claim name and at least one comma-separated group list:
+
+```bash
+CONTROLHUB_OIDC_GROUPS_CLAIM=groups
+CONTROLHUB_OIDC_ADMIN_GROUPS=controlhub-admins,sre-leads
+CONTROLHUB_OIDC_EDITOR_GROUPS=platform-engineers
+CONTROLHUB_OIDC_VIEWER_GROUPS=auditors,read-only
+```
+
+- **Default OFF**: leaving `CONTROLHUB_OIDC_GROUPS_CLAIM` unset keeps v0.7.0 behavior unchanged.
+- **Precedence**: highest-privilege matching role wins (`admin` > `editor` > `viewer`).
+- **Fail-safe**: unknown emails are never auto-provisioned; if no configured group matches, the user keeps their existing role; the last active administrator is never demoted (`auth.oidc.role_synced` audit records both applied updates and blocked last-admin demotions).
+
 ## 5. Optional Prometheus Metrics
 
 Enable `/metrics` explicitly and guard it with a static scrape Bearer token:
@@ -96,7 +111,24 @@ scrape_configs:
       - targets: ["controlhub.example.com"]
 ```
 
-## 6. Explicit Upgrade & Backup Procedure
+Pre-built Prometheus alerting rules and a Grafana dashboard targeting ControlHub's exported metrics are provided in `deploy/observability/`:
+- `deploy/observability/prometheus-alerts.yaml` (`PrometheusRule` for availability, 5xx ratio, P95 latency, DB pool saturation, audit/evidence persistence failures, and webhook queue drops/failures)
+- `deploy/observability/grafana-dashboard.json` (Grafana dashboard `controlhub-ops`)
+
+## 6. Kubernetes Helm Chart
+
+Deploy ControlHub on Kubernetes using the chart in `charts/controlhub/` (non-root read-only container, `/health` and `/readyz` probes, `PodDisruptionBudget`, optional `HorizontalPodAutoscaler` and `ServiceMonitor`, and a `pre-install,pre-upgrade` Helm hook Job running `/controlhub migrate up`):
+
+```bash
+helm upgrade --install controlhub ./charts/controlhub \
+  --namespace controlhub --create-namespace \
+  --set existingSecret=controlhub-secrets \
+  --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
+```
+
+See `charts/controlhub/README.md` for the full values reference and Secret keys.
+
+## 7. Explicit Upgrade & Backup Procedure
 
 1. Take a consistent logical/snapshot backup of the ControlHub metadata MySQL database.
 2. Check pending migrations: `controlhub migrate status`.

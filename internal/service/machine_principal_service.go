@@ -78,7 +78,7 @@ func (s *MachinePrincipalService) ListOwn(ctx context.Context, actor Authenticat
 // omitted it defaults to governed-select for backward compatibility; otherwise
 // it enforces the closed personal-token allowlist.
 func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor AuthenticatedUser, req model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
-	if actor.ID == 0 {
+	if actor.ID == 0 || actor.Role == "viewer" {
 		return model.MachineCredentialIssue{}, ErrMachinePrincipalForbidden
 	}
 	if !s.personalQueries {

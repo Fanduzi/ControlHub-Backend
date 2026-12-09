@@ -138,6 +138,9 @@ func (s *QuerySavedStatementService) List(ctx context.Context, actor Authenticat
 // Create creates a new saved statement. Personal statements can be created
 // by any authenticated actor. Shared templates can only be created by admins.
 func (s *QuerySavedStatementService) Create(ctx context.Context, actor AuthenticatedUser, targetResourceID uint64, req model.QuerySavedStatementCreateRequest) (model.QuerySavedStatement, error) {
+	if actor.Role == "viewer" {
+		return model.QuerySavedStatement{}, ErrQueryForbidden
+	}
 	if err := req.Validate(); err != nil {
 		return model.QuerySavedStatement{}, fmt.Errorf("%w: %v", ErrQueryValidationFailed, err)
 	}

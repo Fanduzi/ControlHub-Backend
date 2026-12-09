@@ -41,6 +41,9 @@ func (s *NamedInventoryViewService) ListShared(ctx context.Context) ([]model.Nam
 }
 
 func (s *NamedInventoryViewService) Create(ctx context.Context, actor AuthenticatedUser, req model.NamedInventoryViewCreateRequest) (model.NamedInventoryView, error) {
+	if actor.Role == "viewer" {
+		return model.NamedInventoryView{}, ErrNamedInventoryViewForbidden
+	}
 	if err := req.Validate(); err != nil {
 		return model.NamedInventoryView{}, fmt.Errorf("%w: %v", ErrNamedInventoryViewValidation, err)
 	}
@@ -52,6 +55,9 @@ func (s *NamedInventoryViewService) Create(ctx context.Context, actor Authentica
 }
 
 func (s *NamedInventoryViewService) Update(ctx context.Context, actor AuthenticatedUser, id uint64, req model.NamedInventoryViewUpdateRequest) error {
+	if actor.Role == "viewer" {
+		return ErrNamedInventoryViewForbidden
+	}
 	if err := req.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrNamedInventoryViewValidation, err)
 	}
@@ -77,6 +83,9 @@ func (s *NamedInventoryViewService) Update(ctx context.Context, actor Authentica
 }
 
 func (s *NamedInventoryViewService) Delete(ctx context.Context, actor AuthenticatedUser, id uint64) error {
+	if actor.Role == "viewer" {
+		return ErrNamedInventoryViewForbidden
+	}
 	view, err := s.repo.Get(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNamedInventoryViewNotFound

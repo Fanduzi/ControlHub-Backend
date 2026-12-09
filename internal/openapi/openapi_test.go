@@ -712,6 +712,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"unsupported_limit_offset_form",
 		"user_email_conflict",
 		"validation_failed",
+		"webhook_delivery_not_found",
 		"webhook_not_found",
 		"webhook_url_forbidden",
 	}
@@ -801,6 +802,63 @@ func TestOpenAPIQueryCredentialSecretContract(t *testing.T) {
 		}
 		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
 			t.Fatalf("%s %s must not declare x-machine-scope", route.method, route.path)
+		}
+	}
+}
+
+func TestOpenAPIWebhookPayloadFormatDeliveriesAndReplayContract(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromData(openapi.YAML)
+	if err != nil {
+		t.Fatalf("load openapi.yaml: %v", err)
+	}
+
+	wantFormats := []any{"controlhub", "slack", "feishu", "dingtalk"}
+	for _, schemaName := range []string{"GovernanceWebhook", "GovernanceWebhookCreateInput", "GovernanceWebhookUpdateInput", "GovernanceWebhookDelivery"} {
+		schema := doc.Components.Schemas[schemaName]
+		if schema == nil || schema.Value == nil || schema.Value.Properties["payloadFormat"] == nil {
+			t.Fatalf("%s.payloadFormat missing", schemaName)
+		}
+		if got := schema.Value.Properties["payloadFormat"].Value.Enum; !slices.Equal(got, wantFormats) {
+			t.Fatalf("%s.payloadFormat enum = %v, want %v", schemaName, got, wantFormats)
+		}
+	}
+
+	delivery := doc.Components.Schemas["GovernanceWebhookDelivery"].Value
+	for _, field := range []string{"httpStatus", "replayedFromId"} {
+		prop := delivery.Properties[field]
+		if prop == nil || prop.Value == nil || !prop.Value.Nullable {
+			t.Fatalf("GovernanceWebhookDelivery.%s must be nullable", field)
+		}
+	}
+
+	for _, route := range []struct{ path, method string }{
+		{"/admin/webhooks/{id}/deliveries", "GET"},
+		{"/admin/webhooks/{id}/deliveries/{deliveryId}/replay", "POST"},
+	} {
+		pathItem := doc.Paths.Value(route.path)
+		if pathItem == nil {
+			t.Fatalf("path %s missing", route.path)
+		}
+		var op *openapi3.Operation
+		if route.method == "GET" {
+			op = pathItem.Get
+		} else {
+			op = pathItem.Post
+		}
+		if op == nil {
+			t.Fatalf("operation %s %s missing", route.method, route.path)
+		}
+		if op.Security == nil || len(*op.Security) != 1 {
+			t.Fatalf("%s %s must require bearerAuth only", route.method, route.path)
+		}
+		if _, ok := (*op.Security)[0]["machineCredential"]; ok {
+			t.Fatalf("%s %s must not accept machineCredential", route.method, route.path)
+		}
+		for _, status := range []string{"200", "400", "401", "403", "404"} {
+			if op.Responses.Value(status) == nil {
+				t.Fatalf("%s %s missing response %s", route.method, route.path, status)
+			}
 		}
 	}
 }

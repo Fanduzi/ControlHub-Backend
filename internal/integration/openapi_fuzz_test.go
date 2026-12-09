@@ -217,6 +217,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/admin/query-credential-secrets"},
 		{http.MethodPut, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		{http.MethodDelete, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
+		{http.MethodGet, "/admin/webhooks/1/deliveries"},
+		{http.MethodPost, "/admin/webhooks/1/deliveries/1/replay"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

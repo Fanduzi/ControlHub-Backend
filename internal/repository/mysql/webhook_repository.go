@@ -11,7 +11,10 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/webhook"
 )
+
+const maxRetainedDeliveriesPerWebhook = 200
 
 // WebhookRepository persists governed outbound webhooks and atomic mutation audits.
 type WebhookRepository struct {
@@ -25,7 +28,7 @@ func NewWebhookRepository(db *sql.DB) *WebhookRepository {
 
 func (r *WebhookRepository) ListWebhooks(ctx context.Context) ([]model.GovernanceWebhook, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		select id, name, url, event_types, is_active, created_by_user_id,
+		select id, name, url, event_types, payload_format, is_active, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		order by id desc
@@ -51,7 +54,7 @@ func (r *WebhookRepository) ListWebhooks(ctx context.Context) ([]model.Governanc
 
 func (r *WebhookRepository) GetWebhookByID(ctx context.Context, id uint64) (*model.GovernanceWebhookRecord, error) {
 	row := r.db.QueryRowContext(ctx, `
-		select id, name, url, signing_secret_ciphertext, event_types, is_active, created_by_user_id,
+		select id, name, url, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where id = ?
@@ -68,7 +71,7 @@ func (r *WebhookRepository) GetWebhookByID(ctx context.Context, id uint64) (*mod
 
 func (r *WebhookRepository) ListActiveByEventType(ctx context.Context, eventType string) ([]model.GovernanceWebhookRecord, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		select id, name, url, signing_secret_ciphertext, event_types, is_active, created_by_user_id,
+		select id, name, url, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where is_active = 1
@@ -100,12 +103,16 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 	actorUserID uint64,
 	name, url, signingSecretCiphertext string,
 	eventTypes []string,
+	payloadFormat string,
 	isActive bool,
 	changes []model.AuditChange,
 ) (model.GovernanceWebhook, error) {
 	eventsJSON, err := json.Marshal(eventTypes)
 	if err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("marshal webhook event_types: %w", err)
+	}
+	if !model.IsSupportedGovernanceWebhookPayloadFormat(payloadFormat) {
+		payloadFormat = model.WebhookPayloadFormatControlHub
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -114,9 +121,9 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx, `
-		insert into governance_webhooks (name, url, signing_secret_ciphertext, event_types, is_active, created_by_user_id)
-		values (?, ?, ?, ?, ?, ?)
-	`, name, url, signingSecretCiphertext, string(eventsJSON), isActive, actorUserID)
+		insert into governance_webhooks (name, url, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id)
+		values (?, ?, ?, ?, ?, ?, ?)
+	`, name, url, signingSecretCiphertext, string(eventsJSON), payloadFormat, isActive, actorUserID)
 	if err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("insert governance webhook: %w", err)
 	}
@@ -133,7 +140,7 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 	}
 
 	row := tx.QueryRowContext(ctx, `
-		select id, name, url, event_types, is_active, created_by_user_id,
+		select id, name, url, event_types, payload_format, is_active, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where id = ?
@@ -161,14 +168,14 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var currentName, currentURL, currentCiphertext, currentEventsRaw string
+	var currentName, currentURL, currentCiphertext, currentEventsRaw, currentPayloadFormat string
 	var currentActive bool
 	err = tx.QueryRowContext(ctx, `
-		select name, url, signing_secret_ciphertext, event_types, is_active
+		select name, url, signing_secret_ciphertext, event_types, payload_format, is_active
 		from governance_webhooks
 		where id = ?
 		for update
-	`, id).Scan(&currentName, &currentURL, &currentCiphertext, &currentEventsRaw, &currentActive)
+	`, id).Scan(&currentName, &currentURL, &currentCiphertext, &currentEventsRaw, &currentPayloadFormat, &currentActive)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.GovernanceWebhook{}, service.ErrWebhookNotFound
@@ -192,15 +199,18 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 		}
 		currentEventsRaw = string(raw)
 	}
+	if patch.PayloadFormat != nil {
+		currentPayloadFormat = *patch.PayloadFormat
+	}
 	if patch.IsActive != nil {
 		currentActive = *patch.IsActive
 	}
 
 	if _, err := tx.ExecContext(ctx, `
 		update governance_webhooks
-		set name = ?, url = ?, signing_secret_ciphertext = ?, event_types = ?, is_active = ?
+		set name = ?, url = ?, signing_secret_ciphertext = ?, event_types = ?, payload_format = ?, is_active = ?
 		where id = ?
-	`, currentName, currentURL, currentCiphertext, currentEventsRaw, currentActive, id); err != nil {
+	`, currentName, currentURL, currentCiphertext, currentEventsRaw, currentPayloadFormat, currentActive, id); err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("update governance webhook: %w", err)
 	}
 
@@ -212,7 +222,7 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 	}
 
 	row := tx.QueryRowContext(ctx, `
-		select id, name, url, event_types, is_active, created_by_user_id,
+		select id, name, url, event_types, payload_format, is_active, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where id = ?
@@ -250,6 +260,9 @@ func (r *WebhookRepository) DeleteWebhookWithAudit(
 	if affected == 0 {
 		return service.ErrWebhookNotFound
 	}
+	if _, err := tx.ExecContext(ctx, `delete from governance_webhook_deliveries where webhook_id = ?`, id); err != nil {
+		return fmt.Errorf("delete governance webhook deliveries: %w", err)
+	}
 
 	auditChanges := append([]model.AuditChange{
 		{Field: "webhookId", Operation: model.AuditChangeRemove, Before: id},
@@ -274,6 +287,225 @@ func (r *WebhookRepository) UpdateDeliveryStatus(ctx context.Context, id uint64,
 		where id = ?
 	`, deliveredAt.UTC(), status, codeArg, id)
 	return err
+}
+
+func (r *WebhookRepository) RecordDelivery(ctx context.Context, rec webhook.DeliveryRecordInput) (model.GovernanceWebhookDelivery, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.GovernanceWebhookDelivery{}, fmt.Errorf("begin record delivery tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	created, err := insertDeliveryTx(ctx, tx, rec)
+	if err != nil {
+		return model.GovernanceWebhookDelivery{}, err
+	}
+	if err := pruneOldDeliveriesTx(ctx, tx, rec.WebhookID); err != nil {
+		return model.GovernanceWebhookDelivery{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.GovernanceWebhookDelivery{}, fmt.Errorf("commit record delivery tx: %w", err)
+	}
+	return created, nil
+}
+
+func (r *WebhookRepository) RecordReplayDeliveryWithAudit(
+	ctx context.Context,
+	actorUserID uint64,
+	rec webhook.DeliveryRecordInput,
+	changes []model.AuditChange,
+) (model.GovernanceWebhookDelivery, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.GovernanceWebhookDelivery{}, fmt.Errorf("begin replay delivery tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	created, err := insertDeliveryTx(ctx, tx, rec)
+	if err != nil {
+		return model.GovernanceWebhookDelivery{}, err
+	}
+	if err := pruneOldDeliveriesTx(ctx, tx, rec.WebhookID); err != nil {
+		return model.GovernanceWebhookDelivery{}, err
+	}
+
+	var codeArg any
+	if rec.HTTPStatus != nil {
+		codeArg = *rec.HTTPStatus
+	}
+	if _, err := tx.ExecContext(ctx, `
+		update governance_webhooks
+		set last_delivery_at = ?, last_delivery_status = ?, last_delivery_code = ?
+		where id = ?
+	`, rec.CompletedAt.UTC(), rec.Status, codeArg, rec.WebhookID); err != nil {
+		return model.GovernanceWebhookDelivery{}, fmt.Errorf("update webhook last delivery after replay: %w", err)
+	}
+
+	if err := insertWebhookAuditTx(ctx, tx, actorUserID, "webhook.delivery_replayed", changes); err != nil {
+		return model.GovernanceWebhookDelivery{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.GovernanceWebhookDelivery{}, fmt.Errorf("commit replay delivery tx: %w", err)
+	}
+	return created, nil
+}
+
+func (r *WebhookRepository) ListDeliveries(ctx context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		select id, webhook_id, delivery_uuid, event_type, payload_format, status,
+		       http_status, attempts, error_summary, payload_json, replayed_from_id,
+		       created_at, completed_at
+		from governance_webhook_deliveries
+		where webhook_id = ?
+		order by id desc
+		limit ?
+	`, webhookID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list governance webhook deliveries: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]model.GovernanceWebhookDelivery, 0)
+	for rows.Next() {
+		item, err := scanGovernanceWebhookDelivery(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (r *WebhookRepository) GetDeliveryByID(ctx context.Context, webhookID, deliveryID uint64) (*model.GovernanceWebhookDelivery, error) {
+	row := r.db.QueryRowContext(ctx, `
+		select id, webhook_id, delivery_uuid, event_type, payload_format, status,
+		       http_status, attempts, error_summary, payload_json, replayed_from_id,
+		       created_at, completed_at
+		from governance_webhook_deliveries
+		where webhook_id = ? and id = ?
+	`, webhookID, deliveryID)
+	item, err := scanGovernanceWebhookDelivery(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, service.ErrWebhookDeliveryNotFound
+		}
+		return nil, err
+	}
+	return &item, nil
+}
+
+func insertDeliveryTx(ctx context.Context, tx *sql.Tx, rec webhook.DeliveryRecordInput) (model.GovernanceWebhookDelivery, error) {
+	var httpStatusArg any
+	if rec.HTTPStatus != nil {
+		httpStatusArg = *rec.HTTPStatus
+	}
+	var replayedFromArg any
+	if rec.ReplayedFromID != nil {
+		replayedFromArg = *rec.ReplayedFromID
+	}
+	createdAt := rec.CreatedAt.UTC()
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	completedAt := rec.CompletedAt.UTC()
+	if completedAt.IsZero() {
+		completedAt = createdAt
+	}
+	attempts := rec.Attempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	format := rec.PayloadFormat
+	if !model.IsSupportedGovernanceWebhookPayloadFormat(format) {
+		format = model.WebhookPayloadFormatControlHub
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		insert into governance_webhook_deliveries (
+			webhook_id, delivery_uuid, event_type, payload_format, status,
+			http_status, attempts, error_summary, payload_json, replayed_from_id,
+			created_at, completed_at
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, rec.WebhookID, rec.DeliveryUUID, rec.EventType, format, rec.Status,
+		httpStatusArg, attempts, rec.ErrorSummary, rec.PayloadJSON, replayedFromArg,
+		createdAt, completedAt)
+	if err != nil {
+		return model.GovernanceWebhookDelivery{}, fmt.Errorf("insert governance webhook delivery: %w", err)
+	}
+	insertedID, err := res.LastInsertId()
+	if err != nil {
+		return model.GovernanceWebhookDelivery{}, fmt.Errorf("last insert webhook delivery id: %w", err)
+	}
+
+	row := tx.QueryRowContext(ctx, `
+		select id, webhook_id, delivery_uuid, event_type, payload_format, status,
+		       http_status, attempts, error_summary, payload_json, replayed_from_id,
+		       created_at, completed_at
+		from governance_webhook_deliveries
+		where id = ?
+	`, insertedID)
+	return scanGovernanceWebhookDelivery(row)
+}
+
+func pruneOldDeliveriesTx(ctx context.Context, tx *sql.Tx, webhookID uint64) error {
+	var cutoffID uint64
+	err := tx.QueryRowContext(ctx, `
+		select id
+		from governance_webhook_deliveries
+		where webhook_id = ?
+		order by id desc
+		limit 1 offset ?
+	`, webhookID, maxRetainedDeliveriesPerWebhook-1).Scan(&cutoffID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("find delivery retention cutoff: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		delete from governance_webhook_deliveries
+		where webhook_id = ? and id < ?
+	`, webhookID, cutoffID); err != nil {
+		return fmt.Errorf("prune old governance webhook deliveries: %w", err)
+	}
+	return nil
+}
+
+func scanGovernanceWebhookDelivery(s webhookRowScanner) (model.GovernanceWebhookDelivery, error) {
+	var item model.GovernanceWebhookDelivery
+	var httpStatus sql.NullInt64
+	var replayedFrom sql.NullInt64
+	if err := s.Scan(
+		&item.ID,
+		&item.WebhookID,
+		&item.DeliveryUUID,
+		&item.EventType,
+		&item.PayloadFormat,
+		&item.Status,
+		&httpStatus,
+		&item.Attempts,
+		&item.ErrorSummary,
+		&item.PayloadJSON,
+		&replayedFrom,
+		&item.CreatedAt,
+		&item.CompletedAt,
+	); err != nil {
+		return model.GovernanceWebhookDelivery{}, err
+	}
+	if httpStatus.Valid {
+		code := int(httpStatus.Int64)
+		item.HTTPStatus = &code
+	}
+	if replayedFrom.Valid {
+		id := uint64(replayedFrom.Int64)
+		item.ReplayedFromID = &id
+	}
+	item.CreatedAt = item.CreatedAt.UTC()
+	item.CompletedAt = item.CompletedAt.UTC()
+	return item, nil
 }
 
 func insertWebhookAuditTx(ctx context.Context, tx *sql.Tx, actorUserID uint64, eventType string, changes []model.AuditChange) error {
@@ -310,6 +542,7 @@ func scanGovernanceWebhook(s webhookRowScanner) (model.GovernanceWebhook, error)
 		&item.Name,
 		&item.URL,
 		&rawEvents,
+		&item.PayloadFormat,
 		&item.IsActive,
 		&item.CreatedByUserID,
 		&item.CreatedAt,
@@ -319,6 +552,9 @@ func scanGovernanceWebhook(s webhookRowScanner) (model.GovernanceWebhook, error)
 		&lastCode,
 	); err != nil {
 		return model.GovernanceWebhook{}, err
+	}
+	if !model.IsSupportedGovernanceWebhookPayloadFormat(item.PayloadFormat) {
+		item.PayloadFormat = model.WebhookPayloadFormatControlHub
 	}
 	if err := json.Unmarshal([]byte(rawEvents), &item.EventTypes); err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("decode webhook event_types: %w", err)
@@ -354,6 +590,7 @@ func scanGovernanceWebhookRecord(s webhookRowScanner) (model.GovernanceWebhookRe
 		&rec.URL,
 		&rec.SigningSecretCiphertext,
 		&rawEvents,
+		&rec.PayloadFormat,
 		&rec.IsActive,
 		&rec.CreatedByUserID,
 		&rec.CreatedAt,
@@ -363,6 +600,9 @@ func scanGovernanceWebhookRecord(s webhookRowScanner) (model.GovernanceWebhookRe
 		&lastCode,
 	); err != nil {
 		return model.GovernanceWebhookRecord{}, err
+	}
+	if !model.IsSupportedGovernanceWebhookPayloadFormat(rec.PayloadFormat) {
+		rec.PayloadFormat = model.WebhookPayloadFormatControlHub
 	}
 	if err := json.Unmarshal([]byte(rawEvents), &rec.EventTypes); err != nil {
 		return model.GovernanceWebhookRecord{}, fmt.Errorf("decode webhook event_types: %w", err)

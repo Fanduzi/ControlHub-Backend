@@ -78,7 +78,7 @@ func TestOpenAPIUserAdminAndReadinessContract(t *testing.T) {
 	if _, leaked := userSchema.Properties["passwordHash"]; leaked {
 		t.Fatal("ManagedUser schema must never expose passwordHash")
 	}
-	if got := userSchema.Properties["role"].Value.Enum; !slices.Equal(got, []any{"admin", "editor"}) {
-		t.Fatalf("ManagedUser.role enum = %v, want [admin editor]", got)
+	if got := userSchema.Properties["role"].Value.Enum; !slices.Equal(got, []any{"admin", "editor", "viewer"}) {
+		t.Fatalf("ManagedUser.role enum = %v, want [admin editor viewer]", got)
 	}
 }

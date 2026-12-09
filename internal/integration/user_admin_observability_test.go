@@ -109,6 +109,25 @@ func TestUserAdminLifecycleSelfSecurityAndObservability(t *testing.T) {
 		t.Fatalf("unexpected filtered users: %+v", listResp.Items)
 	}
 
+	// 2b. Admin creates and filters a read-only viewer account.
+	viewerRec := doJSON(http.MethodPost, "/admin/users", admin1Token,
+		`{"email":"v080-viewer@example.com","displayName":"V080 Viewer","role":"viewer","password":"ViewerPass99!"}`)
+	if viewerRec.Code != http.StatusCreated {
+		t.Fatalf("POST /admin/users viewer = %d; body=%s", viewerRec.Code, viewerRec.Body.String())
+	}
+	var viewerUser model.ManagedUser
+	if err := json.Unmarshal(viewerRec.Body.Bytes(), &viewerUser); err != nil {
+		t.Fatalf("decode viewer user: %v", err)
+	}
+	createdUserIDs = append(createdUserIDs, viewerUser.ID)
+	if viewerUser.Role != "viewer" || !viewerUser.IsActive {
+		t.Fatalf("unexpected viewer user: %+v", viewerUser)
+	}
+	viewerListRec := doJSON(http.MethodGet, "/admin/users?role=viewer&status=active", admin1Token, "")
+	if viewerListRec.Code != http.StatusOK || !strings.Contains(viewerListRec.Body.String(), `"v080-viewer@example.com"`) {
+		t.Fatalf("GET /admin/users?role=viewer = %d; body=%s", viewerListRec.Code, viewerListRec.Body.String())
+	}
+
 	// 3. Created member logs in; wrong currentPassword returns 403 invalid_credentials without invalidating the active session.
 	memberToken1 := mustLogin(t, router, "v060-member@example.com", initialMemberPass)
 	const rotatedMemberPass = "MemberRotatedPass88!"

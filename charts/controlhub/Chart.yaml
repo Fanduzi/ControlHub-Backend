@@ -1,0 +1,17 @@
+apiVersion: v2
+name: controlhub
+description: Governed Infrastructure Control Plane & Read-Only Query Workbench
+type: application
+version: 0.8.0
+appVersion: "0.8.0"
+home: https://github.com/Fanduzi/ControlHub-Backend
+sources:
+  - https://github.com/Fanduzi/ControlHub-Backend
+keywords:
+  - controlhub
+  - cmdb
+  - query-workbench
+  - governance
+  - observability
+maintainers:
+  - name: ControlHub Maintainers

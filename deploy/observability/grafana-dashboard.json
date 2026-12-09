@@ -1,0 +1,253 @@
+{
+  "uid": "controlhub-ops",
+  "title": "ControlHub Operations & Governance",
+  "description": "Operational telemetry for ControlHub control-plane API, MySQL pool health, outbound governance webhooks, and audit/evidence durability.",
+  "tags": ["controlhub", "governance", "prometheus"],
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {
+          "text": "Prometheus",
+          "value": "Prometheus"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Build Info & Active Instances",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (version) (controlhub_build_info)",
+          "legendFormat": "v{{version}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "HTTP 5xx Error Ratio (5m)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(controlhub_http_requests_total{status_class=\"5xx\"}[5m])) / clamp_min(sum(rate(controlhub_http_requests_total[5m])), 1e-9)",
+          "legendFormat": "5xx ratio"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Audit & Evidence Failures (1h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(controlhub_auth_audit_persistence_failures_total[1h])) + sum(increase(controlhub_query_evidence_persistence_failures_total[1h]))",
+          "legendFormat": "Persistence failures"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Dropped Webhook Events (1h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(controlhub_webhook_dropped_total[1h]))",
+          "legendFormat": "Dropped"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "HTTP Request Rate (RPS) by Status Class",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status_class) (rate(controlhub_http_requests_total[5m]))",
+          "legendFormat": "{{status_class}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "HTTP Latency (P50 / P95 / P99)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(controlhub_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(controlhub_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(controlhub_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P99"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Control-Plane DB Connection Pool",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "controlhub_db_open_connections",
+          "legendFormat": "Open ({{instance}})"
+        },
+        {
+          "refId": "B",
+          "expr": "controlhub_db_in_use_connections",
+          "legendFormat": "In Use ({{instance}})"
+        },
+        {
+          "refId": "C",
+          "expr": "controlhub_db_idle_connections",
+          "legendFormat": "Idle ({{instance}})"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Control-Plane DB Pool Waits & Wait Duration",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(controlhub_db_wait_count_total[5m])",
+          "legendFormat": "Wait count/s ({{instance}})"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(controlhub_db_wait_duration_seconds_total[5m])",
+          "legendFormat": "Wait seconds/s ({{instance}})"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Governance Webhook Deliveries & Queue Drops",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (rate(controlhub_webhook_deliveries_total[5m]))",
+          "legendFormat": "Deliveries ({{result}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(controlhub_webhook_dropped_total[5m]))",
+          "legendFormat": "Queue dropped/s"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Audit & Query Evidence Persistence Counters",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(controlhub_auth_audit_persistence_failures_total[5m]))",
+          "legendFormat": "Auth audit failures (5m)"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(controlhub_auth_audit_suppressed_rejections_total[5m]))",
+          "legendFormat": "Suppressed untrusted bearer audits (5m)"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(controlhub_query_evidence_persistence_failures_total[5m]))",
+          "legendFormat": "Query evidence failures (5m)"
+        }
+      ]
+    }
+  ]
+}

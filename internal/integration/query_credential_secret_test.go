@@ -37,14 +37,14 @@ func TestQueryCredentialSecret_RealMySQL_ManagedLifecycleRotationAndFallback(t *
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
-	if err := goose.Down(db, "."); err != nil {
-		t.Fatalf("goose down 00047: %v", err)
+	if err := goose.DownTo(db, ".", 46); err != nil {
+		t.Fatalf("goose down to 46: %v", err)
 	}
 	if tableExists(t, db, "query_credential_secrets") {
 		t.Fatal("query_credential_secrets must be dropped after migration 00047 down")
 	}
 	if err := goose.Up(db, "."); err != nil {
-		t.Fatalf("goose up 00047: %v", err)
+		t.Fatalf("goose up: %v", err)
 	}
 	if !tableExists(t, db, "query_credential_secrets") {
 		t.Fatal("query_credential_secrets missing after migration 00047 up")
