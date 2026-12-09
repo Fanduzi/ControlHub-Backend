@@ -10,6 +10,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 | 00043_query_access_requests.sql | Stores time-bounded controlled query access and export exception approval requests with target/user FKs, closed kind/status/duration CHECK constraints, and requester/active-grant/status indexes. |
 | 00044_audit_and_claim_indexes.sql | Adds composite ordering/filtering indexes on `audit_events(created_at, id)`, `audit_events(target_resource_id, created_at, id)`, and `query_execution_claims(target_resource_id, execution_id, claimed_at)`. |
 | 00045_control_plane_epoch.sql | Adds single-row monotonic `control_plane_epoch(id, epoch, updated_at)` counter (seeded at `(1, 1)`) for cross-replica RCU control-plane snapshot invalidation and linearizability. |
+| 00046_governance_webhooks.sql | Stores admin-managed outbound governance webhooks with AES-256-GCM encrypted signing secret ciphertext, JSON event allowlist, active flag, and last-delivery metadata (no foreign keys). |
 | 00040_exact_service_investigation_evidence.sql | Keeps validated investigation JSON as UTF-8 text to preserve each reviewed latency sample. Removes temporary review tokens from historical rows. |
 | 00039_service_investigation_runs.sql | Stores immutable owner-scoped service investigations and links a rerun to its prior capture. Downgrade guards saved evidence. |
 | 00038_service_deployments.sql | Stores immutable non-production service deployment receipts keyed by release event ID and indexed by environment, service and completion time. Downgrade guards recorded receipts. |
@@ -57,7 +58,8 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00045.
+- Upstream: MySQL 8.0 schema state through migration 00046.
+- Migration `00046_governance_webhooks.sql` adds `governance_webhooks` for governed outbound event notifications with encrypted signing secrets.
 - Migration `00045_control_plane_epoch.sql` adds `control_plane_epoch` for multi-replica RCU control-plane snapshot coordination without requiring MySQL `TRIGGER`/`SUPER` privileges.
 - Migration `00044_audit_and_claim_indexes.sql` adds composite indexes on `audit_events` and `query_execution_claims` to accelerate ordered audit queries and unlinked claim history lookups.
 - Migration `00043_query_access_requests.sql` adds `query_access_requests` for controlled query access (`target_access`) and export exception (`export_exception`) approvals with fixed duration options (`60`, `240`, `1440` minutes).

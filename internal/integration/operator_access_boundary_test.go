@@ -53,6 +53,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		MachineCredentialService:   machines,
 		AuthService:                authService,
 		UserAdminService:           &boundaryUserAdminStub{},
+		WebhookService:             &boundaryWebhookStub{},
 		EnvironmentService:         service.NewEnvironmentService(dictRepo),
 		OwnerService:               service.NewOwnerService(dictRepo),
 		RoleService:                service.NewRoleService(dictRepo),
@@ -471,6 +472,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"currentPassword":"old-password-1","newPassword":"new-password-2"}`
 	case "POST /me/sessions/revoke-all":
 		return `{"currentPassword":"old-password-1"}`
+	case "POST /admin/webhooks":
+		return `{"name":"Boundary Hook","url":"https://hooks.example.com/controlhub","signingSecret":"whsec_boundary_secret_1234","eventTypes":["query_execution.killed"]}`
+	case "PATCH /admin/webhooks/{id}":
+		return `{"name":"Updated Boundary Hook"}`
 	default:
 		return ""
 	}
@@ -529,4 +534,58 @@ func (*boundaryUserAdminStub) ChangeOwnPassword(context.Context, service.Authent
 
 func (*boundaryUserAdminStub) RevokeOwnSessions(context.Context, service.AuthenticatedUser, model.RevokeOwnSessionsRequest) (model.SessionMutationResponse, error) {
 	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
+}
+
+type boundaryWebhookStub struct{}
+
+func (*boundaryWebhookStub) List(context.Context) ([]model.GovernanceWebhook, error) {
+	return []model.GovernanceWebhook{}, nil
+}
+
+func (*boundaryWebhookStub) Create(_ context.Context, actor service.AuthenticatedUser, input model.GovernanceWebhookCreateInput) (model.GovernanceWebhook, error) {
+	now := time.Now().UTC()
+	return model.GovernanceWebhook{
+		ID:               1,
+		Name:             input.Name,
+		URL:              input.URL,
+		HasSigningSecret: true,
+		EventTypes:       input.EventTypes,
+		IsActive:         true,
+		CreatedByUserID:  actor.ID,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}, nil
+}
+
+func (*boundaryWebhookStub) Update(_ context.Context, _ service.AuthenticatedUser, id uint64, input model.GovernanceWebhookUpdateInput) (model.GovernanceWebhook, error) {
+	now := time.Now().UTC()
+	name := "Boundary Hook"
+	if input.Name != nil {
+		name = *input.Name
+	}
+	return model.GovernanceWebhook{
+		ID:               id,
+		Name:             name,
+		URL:              "https://hooks.example.com/controlhub",
+		HasSigningSecret: true,
+		EventTypes:       []string{model.WebhookEventQueryKilled},
+		IsActive:         true,
+		CreatedByUserID:  1,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}, nil
+}
+
+func (*boundaryWebhookStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
+func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
+	code := http.StatusOK
+	return model.GovernanceWebhookTestResult{
+		Delivered:  true,
+		HTTPStatus: &code,
+		LatencyMs:  5,
+		DeliveryID: "whd_boundary",
+	}, nil
 }

@@ -367,6 +367,7 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 | internal/api | HTTP handlers, routing, user management, readiness/metrics, test server | [README](internal/api/README.md) |
 | internal/metrics | Pure-Go zero-dependency Prometheus text 0.0.4 registry and bounded-label HTTP middleware | [README](internal/metrics/README.md) |
 | internal/oidc | Pure-Go OIDC Authorization Code + PKCE (S256) + JWKS (`RS256`/`ES256`) client for optional Console BFF SSO | [README](internal/oidc/README.md) |
+| internal/webhook | Pure-Go governed outbound webhook cipher (AES-256-GCM), dial-time SSRF guard, HMAC-SHA256 signer, and bounded async dispatcher | [README](internal/webhook/README.md) |
 | internal/mcpserver | Hardened shared MCP stdio client/server core and tool handlers | [README](internal/mcpserver/README.md) |
 | internal/service | Business logic, repository interfaces | [README](internal/service/README.md) |
 | internal/serverboot | Shared production dependency assembly (`serverboot.Build`) consumed by cmd/server and the E2E fixture listener | [README](internal/serverboot/README.md) |

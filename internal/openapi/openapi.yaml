@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 0.6.0
+  version: 0.7.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -6812,6 +6812,225 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/webhooks:
+    get:
+      summary: List configured governance webhooks
+      description: >
+        Returns all configured outbound governance webhooks without signing
+        secret values, plus the closed allowlist of supported event types.
+        Requires a fresh administrator operator session; machine credentials
+        are rejected with 403 machine_scope_denied.
+      operationId: listGovernanceWebhooks
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Governance webhook list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWebhookListResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a governance webhook
+      description: >
+        Registers a new outbound governance webhook. Signing secrets are
+        encrypted at rest using AES-256-GCM and never returned by any API.
+        Production requires HTTPS public URLs (SSRF-protected at validation
+        and dial time). Requires a fresh administrator operator session.
+      operationId: createGovernanceWebhook
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GovernanceWebhookCreateInput"
+      responses:
+        "201":
+          description: Governance webhook created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWebhook"
+        "400":
+          description: Validation error or SSRF-disallowed webhook URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/webhooks/{id}:
+    patch:
+      summary: Update a governance webhook
+      description: >
+        Updates name, URL, event types, active state, or rotates the signing
+        secret of an existing governance webhook. Requires a fresh
+        administrator operator session.
+      operationId: updateGovernanceWebhook
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GovernanceWebhookUpdateInput"
+      responses:
+        "200":
+          description: Governance webhook updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWebhook"
+        "400":
+          description: Validation error or SSRF-disallowed webhook URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Governance webhook not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete a governance webhook
+      description: >
+        Deletes a governance webhook and records an atomic webhook.deleted
+        audit event. Requires a fresh administrator operator session.
+      operationId: deleteGovernanceWebhook
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Governance webhook deleted
+        "400":
+          description: Invalid webhook ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Governance webhook not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/webhooks/{id}/test:
+    post:
+      summary: Send a synchronous test ping to a governance webhook
+      description: >
+        Dispatches a single signed webhook.test delivery using the stored
+        encrypted secret and returns the structured outcome (delivered,
+        httpStatus, latencyMs, errorCode). Requires a fresh administrator
+        operator session.
+      operationId: testGovernanceWebhook
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Test delivery outcome
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWebhookTestResult"
+        "400":
+          description: Invalid webhook ID or unexpected request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Governance webhook not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/legacy-hash-count:
     get:
       summary: Count legacy password hashes
@@ -9980,6 +10199,8 @@ components:
             - unsupported_limit_offset_form
             - user_email_conflict
             - validation_failed
+            - webhook_not_found
+            - webhook_url_forbidden
         message:
           type: string
           description: Human-readable error description
@@ -11616,3 +11837,119 @@ components:
           enum: [revoked, password_changed]
         sessionsRevoked:
           type: boolean
+    GovernanceWebhook:
+      type: object
+      required: [id, name, url, hasSigningSecret, eventTypes, isActive, createdByUserId, createdAt, updatedAt, lastDeliveryAt, lastDeliveryStatus, lastDeliveryCode]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        url:
+          type: string
+        hasSigningSecret:
+          type: boolean
+        eventTypes:
+          type: array
+          items:
+            type: string
+        isActive:
+          type: boolean
+        createdByUserId:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        lastDeliveryAt:
+          type: string
+          format: date-time
+          nullable: true
+        lastDeliveryStatus:
+          type: string
+          nullable: true
+        lastDeliveryCode:
+          type: integer
+          nullable: true
+    GovernanceWebhookListResponse:
+      type: object
+      required: [items, supportedEvents]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GovernanceWebhook"
+        supportedEvents:
+          type: array
+          items:
+            type: string
+    GovernanceWebhookCreateInput:
+      type: object
+      required: [name, url, signingSecret, eventTypes]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        url:
+          type: string
+          minLength: 8
+          maxLength: 512
+        signingSecret:
+          type: string
+          minLength: 16
+          maxLength: 256
+        eventTypes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        isActive:
+          type: boolean
+    GovernanceWebhookUpdateInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        url:
+          type: string
+          minLength: 8
+          maxLength: 512
+        signingSecret:
+          type: string
+          minLength: 16
+          maxLength: 256
+        eventTypes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        isActive:
+          type: boolean
+    GovernanceWebhookTestResult:
+      type: object
+      required: [delivered, httpStatus, latencyMs, deliveryId]
+      additionalProperties: false
+      properties:
+        delivered:
+          type: boolean
+        httpStatus:
+          type: integer
+          nullable: true
+        latencyMs:
+          type: integer
+          format: int64
+        errorCode:
+          type: string
+        deliveryId:
+          type: string

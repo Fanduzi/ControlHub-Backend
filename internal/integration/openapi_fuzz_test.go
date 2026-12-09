@@ -20,6 +20,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/webhook"
 	"github.com/fan/controlhub/migrations"
 )
 
@@ -98,6 +99,17 @@ func TestOpenAPIFuzz(t *testing.T) {
 	userRepo := mysql.NewUserRepository(db)
 	authService := service.NewAuthService(userRepo, "fuzz-test-jwt-secret")
 	userAdminService := service.NewUserAdminService(userRepo, authService)
+	webhookRepo := mysql.NewWebhookRepository(db)
+	webhookCipher, err := webhook.NewSecretCipher("fuzz-test-jwt-secret")
+	if err != nil {
+		t.Fatalf("webhook cipher: %v", err)
+	}
+	webhookDispatcher := webhook.NewDispatcher(webhookRepo, webhookCipher, webhook.DispatcherOptions{
+		AllowPrivate: false,
+		AttemptTime:  250 * time.Millisecond,
+	})
+	t.Cleanup(webhookDispatcher.Close)
+	webhookService := service.NewWebhookService(webhookRepo, webhookCipher, webhookDispatcher, false)
 	expectedMigrationVersion, err := migrations.LatestVersion()
 	if err != nil {
 		t.Fatalf("latest migration version: %v", err)
@@ -112,6 +124,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 		AuthService:                    authService,
 		UserAdminService:               userAdminService,
+		WebhookService:                 webhookService,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
 		EnvironmentService:             service.NewEnvironmentService(dictRepo),

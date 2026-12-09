@@ -141,6 +141,11 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"revoke managed user sessions stays operator session only", http.MethodPost, "/admin/users/7/revoke-sessions", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change own password stays operator session only", http.MethodPost, "/me/password", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"revoke own sessions stays operator session only", http.MethodPost, "/me/sessions/revoke-all", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"list governance webhooks stays operator session only", http.MethodGet, "/admin/webhooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"create governance webhook stays operator session only", http.MethodPost, "/admin/webhooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"update governance webhook stays operator session only", http.MethodPatch, "/admin/webhooks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"delete governance webhook stays operator session only", http.MethodDelete, "/admin/webhooks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"test governance webhook stays operator session only", http.MethodPost, "/admin/webhooks/1/test", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -155,6 +160,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.QueryExplainService = &stubExplainAPI{}
 			server.deps.QueryAccessRequestService = service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, nil)
 			server.deps.UserAdminService = &stubUserAdminAPI{}
+			server.deps.WebhookService = &stubWebhookBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			req.Header.Set("Authorization", "Bearer chmp_route-test.secret")
 			rec := httptest.NewRecorder()

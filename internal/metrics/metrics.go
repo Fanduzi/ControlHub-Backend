@@ -61,6 +61,9 @@ type Registry struct {
 	authAuditFailures     CounterReader
 	authAuditSuppressed   CounterReader
 	queryEvidenceFailures CounterReader
+	webhookDropped        CounterReader
+	webhookDelivered      CounterReader
+	webhookFailed         CounterReader
 
 	mu            sync.RWMutex
 	httpTotal     map[routeStatusKey]uint64
@@ -93,6 +96,14 @@ func (r *Registry) WithAuditCounters(authFailures, authSuppressed, queryEvidence
 	r.authAuditFailures = authFailures
 	r.authAuditSuppressed = authSuppressed
 	r.queryEvidenceFailures = queryEvidenceFailures
+	return r
+}
+
+// WithWebhookCounters wires bounded in-process outbound webhook telemetry counters.
+func (r *Registry) WithWebhookCounters(dropped, delivered, failed CounterReader) *Registry {
+	r.webhookDropped = dropped
+	r.webhookDelivered = delivered
+	r.webhookFailed = failed
 	return r
 }
 
@@ -233,6 +244,17 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		fmt.Fprintf(&b, "# HELP controlhub_query_evidence_persistence_failures_total Total query evidence persistence failures.\n")
 		fmt.Fprintf(&b, "# TYPE controlhub_query_evidence_persistence_failures_total counter\n")
 		fmt.Fprintf(&b, "controlhub_query_evidence_persistence_failures_total %d\n", r.queryEvidenceFailures())
+	}
+	if r.webhookDropped != nil {
+		fmt.Fprintf(&b, "# HELP controlhub_webhook_dropped_total Total governance webhook events dropped due to bounded queue saturation.\n")
+		fmt.Fprintf(&b, "# TYPE controlhub_webhook_dropped_total counter\n")
+		fmt.Fprintf(&b, "controlhub_webhook_dropped_total %d\n", r.webhookDropped())
+	}
+	if r.webhookDelivered != nil && r.webhookFailed != nil {
+		fmt.Fprintf(&b, "# HELP controlhub_webhook_deliveries_total Total outbound governance webhook delivery outcomes.\n")
+		fmt.Fprintf(&b, "# TYPE controlhub_webhook_deliveries_total counter\n")
+		fmt.Fprintf(&b, "controlhub_webhook_deliveries_total{result=\"succeeded\"} %d\n", r.webhookDelivered())
+		fmt.Fprintf(&b, "controlhub_webhook_deliveries_total{result=\"failed\"} %d\n", r.webhookFailed())
 	}
 
 	r.mu.RLock()

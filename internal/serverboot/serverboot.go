@@ -14,6 +14,7 @@ import (
 	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/webhook"
 	"github.com/fan/controlhub/migrations"
 )
 
@@ -47,10 +48,16 @@ type Parts struct {
 	// AuditGroupCommitter owns the synchronous execution+audit batch committer.
 	// Drained and stopped cleanly by Close().
 	AuditGroupCommitter *mysql.AuditGroupCommitter
+	// WebhookDispatcher owns the bounded async outbound webhook worker pool.
+	// Drained cleanly by Close().
+	WebhookDispatcher *webhook.Dispatcher
 }
 
 // Close releases process-level resources owned by the assembled services.
 func (p Parts) Close() {
+	if p.WebhookDispatcher != nil {
+		p.WebhookDispatcher.Close()
+	}
 	if p.AuditGroupCommitter != nil {
 		p.AuditGroupCommitter.Close()
 	}
@@ -258,6 +265,21 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
 	userAdminSvc := service.NewUserAdminService(userRepo, authSvc)
 
+	var webhookSvc *service.WebhookService
+	var webhookDispatcher *webhook.Dispatcher
+	if webhookCipher, err := webhook.NewSecretCipher(cfg.JWTSecret); err == nil {
+		webhookRepo := mysql.NewWebhookRepository(db)
+		webhookDispatcher = webhook.NewDispatcher(webhookRepo, webhookCipher, webhook.DispatcherOptions{
+			AllowPrivate: cfg.WebhookAllowPrivateURLs,
+		})
+		webhookSvc = service.NewWebhookService(webhookRepo, webhookCipher, webhookDispatcher, cfg.WebhookAllowPrivateURLs)
+		queryAccessSvc.WithWebhookEmitter(webhookDispatcher)
+		userAdminSvc.WithWebhookEmitter(webhookDispatcher)
+		if queryExecutionSvc != nil {
+			queryExecutionSvc.WithWebhookEmitter(webhookDispatcher)
+		}
+	}
+
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
 
@@ -270,6 +292,13 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 				service.AuthAuditSuppressedRejections.Value,
 				queryExecutionSvc.QueryEvidencePersistenceFailures,
 			)
+		if webhookDispatcher != nil {
+			metricsRegistry.WithWebhookCounters(
+				webhookDispatcher.DroppedCount,
+				webhookDispatcher.DeliveredCount,
+				webhookDispatcher.FailedCount,
+			)
+		}
 	}
 
 	return api.Dependencies{
@@ -283,6 +312,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 			AuthService:                    authSvc,
 			UserAdminService:               userAdminSvc,
+			WebhookService:                 webhookSvc,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
 			MetricsEnabled:                 cfg.MetricsEnabled,
@@ -324,5 +354,6 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			TargetPools:           targetPools,
 			ControlPlaneStore:     cpStore,
 			AuditGroupCommitter:   auditCommitter,
+			WebhookDispatcher:     webhookDispatcher,
 		}
 }

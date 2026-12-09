@@ -38,6 +38,7 @@ type Config struct {
 	ConsoleDir                      string
 	MetricsEnabled                  bool
 	MetricsToken                    string
+	WebhookAllowPrivateURLs         bool
 	BuildVersion                    string
 }
 
@@ -91,6 +92,13 @@ func Load() (Config, error) {
 	}
 	if deployment == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
 		return Config{}, errors.New("deployment investigation requires CONTROLHUB_ENVIRONMENT=nonproduction")
+	}
+	webhookAllowPrivate := os.Getenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS")
+	if webhookAllowPrivate != "" && webhookAllowPrivate != "off" && webhookAllowPrivate != "on" {
+		return Config{}, errors.New("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS must be on or off")
+	}
+	if webhookAllowPrivate == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
+		return Config{}, errors.New("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS=on requires CONTROLHUB_ENVIRONMENT=nonproduction")
 	}
 	var metricsURL *url.URL
 	metricsToken := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN")
@@ -181,6 +189,7 @@ func Load() (Config, error) {
 		ConsoleDir:                      consoleDir,
 		MetricsEnabled:                  metricsEnabledRaw == "on",
 		MetricsToken:                    metricsScrapeToken,
+		WebhookAllowPrivateURLs:         webhookAllowPrivate == "on",
 		Port:                            port,
 		DatabaseDSN:                     os.Getenv("DATABASE_DSN"),
 		JWTSecret:                       os.Getenv("JWT_SECRET"),

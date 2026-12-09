@@ -711,6 +711,8 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"unsupported_limit_offset_form",
 		"user_email_conflict",
 		"validation_failed",
+		"webhook_not_found",
+		"webhook_url_forbidden",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ErrorResponse.error enum = %v\nwant closed Controlled Error Code set %v", got, want)
