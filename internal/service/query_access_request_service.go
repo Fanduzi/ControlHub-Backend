@@ -70,9 +70,10 @@ type transactionalQueryAccessRequestStore interface {
 // admin approval/rejection/revocation, active-grant projection, and auditing
 // for controlled query access and export exception requests.
 type QueryAccessRequestService struct {
-	store QueryAccessRequestStore
-	audit QueryAccessAuditWriter
-	clock Clock
+	store    QueryAccessRequestStore
+	audit    QueryAccessAuditWriter
+	clock    Clock
+	webhooks GovernanceWebhookEmitter
 }
 
 // NewQueryAccessRequestService constructs a QueryAccessRequestService.
@@ -82,6 +83,31 @@ func NewQueryAccessRequestService(store QueryAccessRequestStore, audit QueryAcce
 		audit: audit,
 		clock: clock,
 	}
+}
+
+// WithWebhookEmitter attaches a non-blocking governance webhook dispatcher.
+func (s *QueryAccessRequestService) WithWebhookEmitter(emitter GovernanceWebhookEmitter) *QueryAccessRequestService {
+	s.webhooks = emitter
+	return s
+}
+
+func (s *QueryAccessRequestService) emitWebhook(eventType string, actorID uint64, req model.QueryAccessRequest) {
+	if s == nil || s.webhooks == nil {
+		return
+	}
+	targetID := req.TargetResourceID
+	s.webhooks.Emit(model.GovernanceWebhookEvent{
+		EventType:        eventType,
+		OccurredAt:       s.now(),
+		ActorUserID:      &actorID,
+		TargetResourceID: &targetID,
+		Summary: map[string]any{
+			"requestId":       req.ID,
+			"kind":            string(req.Kind),
+			"status":          string(req.Status),
+			"requesterUserId": req.RequesterUserID,
+		},
+	})
 }
 
 func (s *QueryAccessRequestService) now() time.Time {
@@ -144,6 +170,7 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, err
 		}
 		created.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(created.Status, created.ExpiresAt, now)
+		s.emitWebhook(model.WebhookEventQueryAccessSubmitted, caller.ID, created)
 		return created, nil
 	}
 
@@ -157,6 +184,7 @@ func (s *QueryAccessRequestService) Submit(ctx context.Context, caller Authentic
 	if err := s.recordAudit(ctx, caller.ID, created.TargetResourceID, auditEventQueryAccessSubmitted, "submitted", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
+	s.emitWebhook(model.WebhookEventQueryAccessSubmitted, caller.ID, created)
 	return created, nil
 }
 
@@ -304,6 +332,7 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 			return model.QueryAccessRequest{}, err
 		}
 		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, approvedAt)
+		s.emitWebhook(model.WebhookEventQueryAccessApproved, caller.ID, updated)
 		return updated, nil
 	}
 
@@ -316,6 +345,7 @@ func (s *QueryAccessRequestService) Approve(ctx context.Context, caller Authenti
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessApproved, "approved", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
+	s.emitWebhook(model.WebhookEventQueryAccessApproved, caller.ID, updated)
 	return updated, nil
 }
 
@@ -358,6 +388,7 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, err
 		}
 		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+		s.emitWebhook(model.WebhookEventQueryAccessRejected, caller.ID, updated)
 		return updated, nil
 	}
 
@@ -370,6 +401,7 @@ func (s *QueryAccessRequestService) Reject(ctx context.Context, caller Authentic
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRejected, "rejected", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
+	s.emitWebhook(model.WebhookEventQueryAccessRejected, caller.ID, updated)
 	return updated, nil
 }
 
@@ -410,6 +442,7 @@ func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller Authentic
 			return model.QueryAccessRequest{}, err
 		}
 		updated.EffectiveStatus = model.ComputeQueryAccessEffectiveStatus(updated.Status, updated.ExpiresAt, now)
+		s.emitWebhook(model.WebhookEventQueryAccessRevoked, caller.ID, updated)
 		return updated, nil
 	}
 
@@ -422,6 +455,7 @@ func (s *QueryAccessRequestService) Revoke(ctx context.Context, caller Authentic
 	if err := s.recordAudit(ctx, caller.ID, updated.TargetResourceID, auditEventQueryAccessRevoked, "revoked", changes); err != nil {
 		return model.QueryAccessRequest{}, err
 	}
+	s.emitWebhook(model.WebhookEventQueryAccessRevoked, caller.ID, updated)
 	return updated, nil
 }
 

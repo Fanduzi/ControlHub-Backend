@@ -50,6 +50,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	// the actor passes the freshness gate.
 	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
 	deps.UserAdminService = &stubUserAdminAPI{}
+	deps.WebhookService = &stubWebhookBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
@@ -361,6 +362,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"currentPassword":"old-password-1","newPassword":"new-password-2"}`
 	case "POST /me/sessions/revoke-all":
 		return `{"currentPassword":"old-password-1"}`
+	case "POST /admin/webhooks":
+		return `{"name":"Boundary Hook","url":"https://hooks.example.com/controlhub","signingSecret":"whsec_boundary_secret_1234","eventTypes":["query_execution.killed"]}`
+	case "PATCH /admin/webhooks/{id}":
+		return `{"name":"Updated Boundary Hook"}`
 	default:
 		return ""
 	}

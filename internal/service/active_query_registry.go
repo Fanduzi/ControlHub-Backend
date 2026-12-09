@@ -371,6 +371,22 @@ func (s *QueryExecutionService) KillActiveQuery(ctx context.Context, caller Auth
 	}
 	if firstCancel {
 		s.recordActiveQueryKilledAudit(ctx, caller, snap, normalizedReason)
+		if s.webhooks != nil {
+			targetID := snap.TargetResourceID
+			actorID := caller.ID
+			s.webhooks.Emit(model.GovernanceWebhookEvent{
+				EventType:        model.WebhookEventQueryKilled,
+				OccurredAt:       killedAt,
+				ActorUserID:      &actorID,
+				TargetResourceID: &targetID,
+				Summary: map[string]any{
+					"activeId":  snap.ActiveID,
+					"engine":    snap.Engine,
+					"database":  snap.Database,
+					"actorType": string(snap.ActorType),
+				},
+			})
+		}
 	}
 	return model.KillActiveQueryResult{
 		ActiveID:       snap.ActiveID,

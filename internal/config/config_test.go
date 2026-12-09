@@ -376,3 +376,23 @@ func TestLoadMetricsValidation(t *testing.T) {
 		t.Fatalf("unexpected metrics config: enabled=%v token=%q", cfg.MetricsEnabled, cfg.MetricsToken)
 	}
 }
+
+func TestLoadWebhookAllowPrivateValidation(t *testing.T) {
+	t.Setenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS", "true")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS=true must be rejected")
+	}
+
+	t.Setenv("CONTROLHUB_ENVIRONMENT", "production")
+	t.Setenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS", "on")
+	if _, err := Load(); err == nil {
+		t.Fatal("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS=on must be rejected in production")
+	}
+
+	t.Setenv("CONTROLHUB_ENVIRONMENT", "nonproduction")
+	t.Setenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS", "on")
+	cfg, err := Load()
+	if err != nil || !cfg.WebhookAllowPrivateURLs {
+		t.Fatalf("expected nonproduction WebhookAllowPrivateURLs=true, got %v err=%v", cfg.WebhookAllowPrivateURLs, err)
+	}
+}

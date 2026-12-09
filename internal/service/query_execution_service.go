@@ -210,6 +210,7 @@ type QueryExecutionService struct {
 	// fields stay rejected. It is set only by WithPGHTTPEntries and can
 	// never be opened by request fields, roles, or target labels.
 	pgHTTPEntries  bool
+	webhooks       GovernanceWebhookEmitter
 	pgLockEvidence bool
 	clickHouse     *CHPreview
 	redisWorksheet *RedisWorksheet
@@ -266,6 +267,13 @@ func NewQueryExecutionService(
 // one service instance is exactly one capability verdict.
 func (s *QueryExecutionService) WithPGHTTPEntries() *QueryExecutionService {
 	s.pgHTTPEntries = true
+	return s
+}
+
+// WithWebhookEmitter attaches a non-blocking governance webhook dispatcher for
+// administrative query kill notifications.
+func (s *QueryExecutionService) WithWebhookEmitter(emitter GovernanceWebhookEmitter) *QueryExecutionService {
+	s.webhooks = emitter
 	return s
 }
 

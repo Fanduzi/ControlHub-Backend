@@ -22,6 +22,7 @@ type Dependencies struct {
 	AuditService           *service.AuditService
 	AuthService            *service.AuthService
 	UserAdminService       userAdminAPI
+	WebhookService         webhookAPI
 	ReadinessChecker       readinessChecker
 	MetricsRegistry        *metrics.Registry
 	MetricsEnabled         bool
@@ -397,6 +398,17 @@ func NewRouter(deps Dependencies) *chi.Mux {
 				r.Patch("/admin/users/{id}", handleUpdateManagedUser(deps.UserAdminService))
 				r.Post("/admin/users/{id}/revoke-sessions", handleRevokeManagedUserSessions(deps.UserAdminService))
 			})
+		})
+	}
+	if deps.WebhookService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/webhooks", handleListWebhooks(deps.WebhookService))
+			r.Post("/admin/webhooks", handleCreateWebhook(deps.WebhookService))
+			r.Patch("/admin/webhooks/{id}", handleUpdateWebhook(deps.WebhookService))
+			r.Delete("/admin/webhooks/{id}", handleDeleteWebhook(deps.WebhookService))
+			r.Post("/admin/webhooks/{id}/test", handleTestWebhook(deps.WebhookService))
 		})
 	}
 	return router

@@ -91,6 +91,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | POST | /query-targets/{id}/execute | `governed-select` machine scope or fresh authenticated user; records principal identity, never credential identity/material |
 | GET | /audit-events and /resources/{id}/audit-events | `audit:read` machine scope or admin user |
 | GET | /audit-events/export | Fresh admin operator session only (rejects machine credentials with 403 `machine_scope_denied`); bounded CSV (formula-neutralized) or JSON export up to 5000 rows with fail-closed `audit.exported` self-audit |
+| GET/POST/PATCH/DELETE | /admin/webhooks, /admin/webhooks/{id}, /admin/webhooks/{id}/test | Fresh admin operator session only (rejects machine credentials with 403 `machine_scope_denied`); manages SSRF-protected outbound governance webhooks with encrypted signing secrets and synchronous `webhook.test` pings |
 | GET | /inventory/views | `named-views:read` returns shared views only for machines; users retain personal/shared behavior |
 | GET/POST | /admin/machine-principals | Admin machine-principal administration; GET includes credential IDs, read-only `scopes`, and lifecycle timestamps for reload-safe rotate/revoke |
 | POST | /admin/machine-credentials/{credentialId}/rotate or /revoke | Admin credential lifecycle administration: `rotate` is restricted to service principals (403 on personal tokens); `revoke` works as emergency kill-switch for both service and personal tokens |

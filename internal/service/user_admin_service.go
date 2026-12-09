@@ -63,14 +63,32 @@ type UserAdminRepository interface {
 // UserAdminService implements operator account management and self-service
 // password/session security rules.
 type UserAdminService struct {
-	repo UserAdminRepository
-	auth *AuthService
+	repo     UserAdminRepository
+	auth     *AuthService
+	webhooks GovernanceWebhookEmitter
 }
 
 // NewUserAdminService constructs a UserAdminService backed by repo and sharing
 // auth's bounded Argon2id concurrency semaphore.
 func NewUserAdminService(repo UserAdminRepository, auth *AuthService) *UserAdminService {
 	return &UserAdminService{repo: repo, auth: auth}
+}
+
+// WithWebhookEmitter attaches a non-blocking governance webhook dispatcher.
+func (s *UserAdminService) WithWebhookEmitter(emitter GovernanceWebhookEmitter) *UserAdminService {
+	s.webhooks = emitter
+	return s
+}
+
+func (s *UserAdminService) emitWebhook(eventType string, actorID uint64, summary map[string]any) {
+	if s == nil || s.webhooks == nil {
+		return
+	}
+	s.webhooks.Emit(model.GovernanceWebhookEvent{
+		EventType:   eventType,
+		ActorUserID: &actorID,
+		Summary:     summary,
+	})
 }
 
 // ListUsers returns managed operator accounts filtered by optional search/role/status.
@@ -119,7 +137,15 @@ func (s *UserAdminService) CreateUser(ctx context.Context, actor AuthenticatedUs
 		{Field: "user.role", Operation: model.AuditChangeAdd, After: roleName},
 		{Field: "user.isActive", Operation: model.AuditChangeAdd, After: true},
 	}
-	return s.repo.CreateManagedUserWithAudit(ctx, actor.ID, email, displayName, roleName, hash, changes)
+	created, err := s.repo.CreateManagedUserWithAudit(ctx, actor.ID, email, displayName, roleName, hash, changes)
+	if err != nil {
+		return model.ManagedUser{}, err
+	}
+	s.emitWebhook(model.WebhookEventUserCreated, actor.ID, map[string]any{
+		"userId": created.ID,
+		"role":   created.Role,
+	})
+	return created, nil
 }
 
 // UpdateUser updates an existing managed user's profile, role, active state,
@@ -185,7 +211,16 @@ func (s *UserAdminService) UpdateUser(ctx context.Context, actor AuthenticatedUs
 	}
 
 	changes := buildUserUpdateAuditChanges(*existing, patch)
-	return s.repo.UpdateManagedUserWithAudit(ctx, actor.ID, targetUserID, patch, changes)
+	updated, err := s.repo.UpdateManagedUserWithAudit(ctx, actor.ID, targetUserID, patch, changes)
+	if err != nil {
+		return model.ManagedUser{}, err
+	}
+	s.emitWebhook(model.WebhookEventUserUpdated, actor.ID, map[string]any{
+		"userId":   updated.ID,
+		"role":     updated.Role,
+		"isActive": updated.IsActive,
+	})
+	return updated, nil
 }
 
 // RevokeUserSessions rotates targetUserID's authorization_version so all active
@@ -201,6 +236,9 @@ func (s *UserAdminService) RevokeUserSessions(ctx context.Context, actor Authent
 	if err := s.repo.RevokeUserSessionsWithAudit(ctx, actor.ID, targetUserID, "user.sessions_revoked"); err != nil {
 		return model.SessionMutationResponse{}, err
 	}
+	s.emitWebhook(model.WebhookEventUserSessionsRevoked, actor.ID, map[string]any{
+		"userId": targetUserID,
+	})
 	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
 }
 
