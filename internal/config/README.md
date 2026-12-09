@@ -37,6 +37,10 @@ An absolute controller state directory enables the local preview only alongside 
 
 A positive dedicated Machine Principal ID activates the staging service catalog route in a process with `CONTROLHUB_ENVIRONMENT=nonproduction`. Leaving it unset keeps the route disabled. [Setup](../../docs/git-service-catalog.md)
 
+## CONTROLHUB_CONSOLE_DIR
+
+Optional absolute path to a built static Console SPA `dist/` directory. When unset (and not built with `-tags console_embed`), `cmd/server` runs API-only. When Console hosting is active, `internal/consolebff` fails closed at startup unless `CONTROLHUB_BFF_SESSION_KEY` and `CONTROLHUB_BFF_CONSOLE_ORIGIN` satisfy the production BFF contract. See [ADR 2026-12-09](../../docs/decisions/2026-12-09-go-embedded-console-bff.md).
+
 ## CONTROLHUB_DEPLOYMENT_INVESTIGATION
 
 Enabling `on` requires `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset and `off` disable receipt intake and investigation. [Deployment investigation](../../docs/deployment-investigation.md)

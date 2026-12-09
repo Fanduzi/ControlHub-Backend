@@ -4,6 +4,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -16,8 +18,31 @@ import (
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/consoleassets"
+	"github.com/fan/controlhub/internal/consolebff"
 	"github.com/fan/controlhub/internal/serverboot"
 )
+
+func buildHTTPHandler(apiHandler http.Handler, consoleDir string, embeddedFS fs.FS, getenv func(string) string) (http.Handler, bool, error) {
+	var consoleFS fs.FS
+	if consoleDir != "" {
+		consoleFS = os.DirFS(consoleDir)
+	} else if embeddedFS != nil {
+		consoleFS = embeddedFS
+	}
+	if consoleFS == nil {
+		return apiHandler, false, nil
+	}
+	info, err := fs.Stat(consoleFS, "index.html")
+	if err != nil || info.IsDir() {
+		return nil, false, errors.New("console assets missing index.html")
+	}
+	bffCfg, err := consolebff.LoadConfig(getenv)
+	if err != nil {
+		return nil, false, err
+	}
+	return consolebff.NewHandler(apiHandler, consoleFS, &bffCfg), true, nil
+}
 
 func main() {
 	if err := config.LoadDotEnv(); err != nil {
@@ -51,6 +76,11 @@ func main() {
 	pingCancel()
 
 	deps, parts := serverboot.Build(db, cfg)
+	handler, consoleHosted, err := buildHTTPHandler(api.NewRouter(deps), cfg.ConsoleDir, consoleassets.FS(), os.Getenv)
+	if err != nil {
+		parts.Close()
+		log.Fatalf("console BFF: %v", err)
+	}
 
 	// Issue #37: SIGTERM/SIGINT begin a bounded graceful drain instead of
 	// killing the process mid-query, so in-flight governed queries can finish
@@ -61,12 +91,17 @@ func main() {
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddress())
 	if err != nil {
+		parts.Close()
 		log.Fatalf("ControlHub listen: %v", err)
 	}
 
-	log.Printf("ControlHub starting on %s", cfg.HTTPAddress())
+	if consoleHosted {
+		log.Printf("ControlHub starting on %s (API + embedded Console BFF)", cfg.HTTPAddress())
+	} else {
+		log.Printf("ControlHub starting on %s (API-only)", cfg.HTTPAddress())
+	}
 	srv := &http.Server{
-		Handler:           api.NewRouter(deps),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

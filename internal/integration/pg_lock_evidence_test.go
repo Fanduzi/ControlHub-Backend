@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"reflect"
@@ -160,7 +159,7 @@ func TestPGLockEvidenceHTTP(t *testing.T) {
 		if front == "" {
 			t.Skip("requires the paired Chromium checkout")
 		}
-		server := httptest.NewServer(router)
+		server := newBrowserTestServer(t, front, router)
 		defer server.Close()
 		payload, err := json.Marshal(struct {
 			Database       string                 `json:"database"`

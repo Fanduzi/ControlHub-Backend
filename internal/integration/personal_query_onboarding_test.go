@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -210,7 +209,7 @@ func TestPersonalQueryOnboardingHTTP(t *testing.T) {
 
 func runM7Browser(t *testing.T, router http.Handler, front string, targets []m7Target, checkpoint func(int, string) string) {
 	t.Helper()
-	server := httptest.NewServer(router)
+	server := newBrowserTestServer(t, front, router)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()

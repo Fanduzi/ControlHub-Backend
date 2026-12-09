@@ -466,11 +466,7 @@ embedding, credentialed CORS, and cross-site console use are unsupported.
 
 ### Console BFF
 
-The server-owned frontend boundary through which a console browser accesses
-ControlHub APIs. It translates an Operator Session into a Backend Bearer
-Credential without exposing that credential to browser JavaScript. Console
-browsers use the Console BFF exclusively; direct Backend Bearer APIs are for
-approved non-browser clients.
+The server-owned boundary embedded in the Go ControlHub server (`internal/consolebff`) through which a console browser accesses ControlHub APIs. It translates an Operator Session into an in-process Backend Bearer Credential without exposing that credential to browser JavaScript. Console browsers use the Console BFF exclusively; direct Backend Bearer APIs are for approved non-browser clients.
 
 ### Sealed Operator Session
 

@@ -330,3 +330,18 @@ func TestLoadCarriesTheInvestigationMetricName(t *testing.T) {
 		t.Fatal("an error metric without Prometheus URL must be refused")
 	}
 }
+
+func TestLoadConsoleDirValidation(t *testing.T) {
+	t.Setenv("CONTROLHUB_CONSOLE_DIR", "relative/dist")
+	if _, err := Load(); err == nil {
+		t.Fatal("relative CONTROLHUB_CONSOLE_DIR must be rejected")
+	}
+	t.Setenv("CONTROLHUB_CONSOLE_DIR", "/opt/controlhub/console")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("absolute CONTROLHUB_CONSOLE_DIR failed: %v", err)
+	}
+	if cfg.ConsoleDir != "/opt/controlhub/console" {
+		t.Fatalf("ConsoleDir = %q", cfg.ConsoleDir)
+	}
+}

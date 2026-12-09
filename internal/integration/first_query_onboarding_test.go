@@ -4,7 +4,6 @@ package integration
 
 import (
 	"context"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strconv"
@@ -63,7 +62,7 @@ func TestFirstQueryOnboardingHTTP(t *testing.T) {
 	editor := insertAuthzTestUser(t, db, "m4-onboarding-editor@example.com", "editor")
 	t.Cleanup(func() { deleteAuthzTestUser(t, db, admin); deleteAuthzTestUser(t, db, editor) })
 	deps, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret, PGHTTPEntries: true})
-	server := httptest.NewServer(api.NewRouter(deps))
+	server := newBrowserTestServer(t, front, api.NewRouter(deps))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()

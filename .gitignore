@@ -18,3 +18,5 @@
 /advisor-plans/
 /server
 /cutover-local
+/bin/
+/internal/consoleassets/dist/

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -80,7 +79,7 @@ func TestCrossEngineOrderTriageHTTP(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.Handle("/", handler)
-	server := httptest.NewServer(mux)
+	server := newBrowserTestServer(t, front, mux)
 	defer server.Close()
 	browserCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
