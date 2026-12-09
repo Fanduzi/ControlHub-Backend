@@ -59,6 +59,18 @@ services:
       CONTROLHUB_BFF_SESSION_KEY: "${CONTROLHUB_BFF_SESSION_KEY:?set CONTROLHUB_BFF_SESSION_KEY (openssl rand -base64 32)}"
       CONTROLHUB_BFF_CONSOLE_ORIGIN: "${CONTROLHUB_BFF_CONSOLE_ORIGIN:-http://localhost:8080}"
       CONTROLHUB_BFF_SECURE_COOKIES: "${CONTROLHUB_BFF_SECURE_COOKIES:-false}"
+      CONTROLHUB_METRICS_ENABLED: "${CONTROLHUB_METRICS_ENABLED:-off}"
+      CONTROLHUB_METRICS_TOKEN: "${CONTROLHUB_METRICS_TOKEN:-}"
+      CONTROLHUB_OIDC_ISSUER: "${CONTROLHUB_OIDC_ISSUER:-}"
+      CONTROLHUB_OIDC_CLIENT_ID: "${CONTROLHUB_OIDC_CLIENT_ID:-}"
+      CONTROLHUB_OIDC_CLIENT_SECRET: "${CONTROLHUB_OIDC_CLIENT_SECRET:-}"
+      CONTROLHUB_OIDC_DISPLAY_NAME: "${CONTROLHUB_OIDC_DISPLAY_NAME:-}"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/controlhub", "healthcheck", "--url", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
 volumes:
   controlhub_mysql_data:

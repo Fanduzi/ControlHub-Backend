@@ -245,4 +245,45 @@ func TestDispatchCommand_SubcommandsAndFailClosedGuards(t *testing.T) {
 			t.Fatalf("unknown cmd: handled=%v code=%d err=%q", handled, code, errBuf.String())
 		}
 	})
+
+	t.Run("healthcheck probes live HTTP endpoint and returns 0 on 200 and 1 on 503", func(t *testing.T) {
+		okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ready"}`))
+		}))
+		defer okSrv.Close()
+
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"healthcheck", "--url", okSrv.URL + "/readyz"}, &out, &errBuf, cliRunners{})
+		if !handled || code != 0 || strings.TrimSpace(out.String()) != "ready" {
+			t.Fatalf("healthcheck 200: handled=%v code=%d out=%q err=%q", handled, code, out.String(), errBuf.String())
+		}
+
+		failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer failSrv.Close()
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"healthcheck", "--url", failSrv.URL + "/readyz"}, &out, &errBuf, cliRunners{})
+		if !handled || code != 1 || !strings.Contains(errBuf.String(), "HTTP 503") {
+			t.Fatalf("healthcheck 503: handled=%v code=%d err=%q", handled, code, errBuf.String())
+		}
+	})
+}
+
+func TestBuildOIDCOptionFailClosedAndEnabled(t *testing.T) {
+	opt, enabled, err := buildOIDCOption(func(string) string { return "" }, nil, nil)
+	if err != nil || enabled || opt != nil {
+		t.Fatalf("unset OIDC = (%v, %v, %v), want disabled", opt, enabled, err)
+	}
+	_, _, err = buildOIDCOption(func(k string) string {
+		if k == "CONTROLHUB_OIDC_CLIENT_ID" {
+			return "only-client-id"
+		}
+		return ""
+	}, nil, nil)
+	if err == nil {
+		t.Fatal("partial OIDC env must fail closed")
+	}
 }

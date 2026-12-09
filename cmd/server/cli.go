@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"database/sql"
+	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -22,6 +24,7 @@ type cliRunners struct {
 	getenv            func(string) string
 	runMigrate        func(ctx context.Context, rawDSN string, action opscli.MigrateAction, out io.Writer) error
 	runBootstrapAdmin func(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error
+	runHealthcheck    func(ctx context.Context, targetURL string, timeout time.Duration, out io.Writer) error
 }
 
 func defaultCLIRunners(getenv func(string) string) cliRunners {
@@ -30,6 +33,7 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		getenv:            getenv,
 		runMigrate:        executeMigrateCommand,
 		runBootstrapAdmin: executeBootstrapAdminCommand,
+		runHealthcheck:    executeHealthcheckCommand,
 	}
 }
 
@@ -93,6 +97,38 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		}
 		return true, 0
 
+	case "healthcheck":
+		port := "8080"
+		if runners.getenv != nil {
+			if envPort := strings.TrimSpace(runners.getenv("APP_PORT")); envPort != "" {
+				port = envPort
+			}
+		}
+		fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		targetURL := fs.String("url", fmt.Sprintf("http://127.0.0.1:%s/readyz", port), "readiness endpoint URL")
+		timeout := fs.Duration("timeout", 3*time.Second, "HTTP probe timeout")
+		if err := fs.Parse(args[1:]); err != nil {
+			return true, 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(stderr, "error: unexpected arguments for healthcheck: %s\n", strings.Join(fs.Args(), " "))
+			return true, 2
+		}
+		if *timeout <= 0 {
+			fmt.Fprintln(stderr, "error: --timeout must be positive")
+			return true, 2
+		}
+		hc := runners.runHealthcheck
+		if hc == nil {
+			hc = executeHealthcheckCommand
+		}
+		if err := hc(context.Background(), *targetURL, *timeout, stdout); err != nil {
+			fmt.Fprintf(stderr, "unhealthy: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
 	default:
 		fmt.Fprintf(stderr, "error: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -143,6 +179,33 @@ func executeBootstrapAdminCommand(ctx context.Context, rawDSN string, cfg opscli
 	return nil
 }
 
+func executeHealthcheckCommand(ctx context.Context, targetURL string, timeout time.Duration, out io.Writer) error {
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return fmt.Errorf("invalid probe URL")
+	}
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("probe request failed")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("probe returned HTTP %d", resp.StatusCode)
+	}
+	fmt.Fprintln(out, "ready")
+	return nil
+}
+
 func formatVersionString() string {
 	rev := ""
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -164,6 +227,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub [serve]               Start ControlHub HTTP server (never auto-migrates)")
 	fmt.Fprintln(w, "  controlhub migrate <action>      Run embedded SQL migrations explicitly (up | status | down-one)")
 	fmt.Fprintln(w, "  controlhub bootstrap-admin       Create or reactivate admin user from BOOTSTRAP_ADMIN_* env vars")
+	fmt.Fprintln(w, "  controlhub healthcheck           Probe local /readyz for container healthchecks (--url, --timeout)")
 	fmt.Fprintln(w, "  controlhub version               Print binary version")
 	fmt.Fprintln(w, "  controlhub help                  Show this help message")
 }

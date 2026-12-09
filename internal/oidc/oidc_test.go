@@ -1,0 +1,334 @@
+package oidc
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+)
+
+type mockOIDCProvider struct {
+	server *httptest.Server
+
+	mu            sync.Mutex
+	rsaKey        *rsa.PrivateKey
+	rsaKID        string
+	ecKey         *ecdsa.PrivateKey
+	ecKID         string
+	signAlg       string
+	lastVerifier  string
+	email         string
+	emailVerified bool
+	nonceOverride string
+	audOverride   any
+	expOffset     time.Duration
+}
+
+func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
+	t.Helper()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ec key: %v", err)
+	}
+	m := &mockOIDCProvider{
+		rsaKey:        rsaKey,
+		rsaKID:        "rsa-k1",
+		ecKey:         ecKey,
+		ecKID:         "ec-k1",
+		signAlg:       "RS256",
+		email:         "sso.admin@example.com",
+		emailVerified: true,
+		expOffset:     5 * time.Minute,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 m.server.URL,
+			"authorization_endpoint": m.server.URL + "/authorize",
+			"token_endpoint":         m.server.URL + "/token",
+			"jwks_uri":               m.server.URL + "/jwks",
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		eBytes := big.NewInt(int64(m.rsaKey.PublicKey.E)).Bytes()
+		xBytes := make([]byte, 32)
+		yBytes := make([]byte, 32)
+		m.ecKey.PublicKey.X.FillBytes(xBytes)
+		m.ecKey.PublicKey.Y.FillBytes(yBytes)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{
+				{
+					"kty": "RSA",
+					"use": "sig",
+					"kid": m.rsaKID,
+					"alg": "RS256",
+					"n":   base64.RawURLEncoding.EncodeToString(m.rsaKey.PublicKey.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(eBytes),
+				},
+				{
+					"kty": "EC",
+					"use": "sig",
+					"kid": m.ecKID,
+					"alg": "ES256",
+					"crv": "P-256",
+					"x":   base64.RawURLEncoding.EncodeToString(xBytes),
+					"y":   base64.RawURLEncoding.EncodeToString(yBytes),
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		m.mu.Lock()
+		m.lastVerifier = r.FormValue("code_verifier")
+		nonce := r.FormValue("code") // test passes expected nonce inside code for convenience
+		if m.nonceOverride != "" {
+			nonce = m.nonceOverride
+		}
+		aud := m.audOverride
+		if aud == nil {
+			aud = r.FormValue("client_id")
+		}
+		now := time.Now().UTC()
+		claims := map[string]any{
+			"iss":            m.server.URL,
+			"sub":            "sub-12345",
+			"aud":            aud,
+			"iat":            now.Unix(),
+			"exp":            now.Add(m.expOffset).Unix(),
+			"nonce":          nonce,
+			"email":          m.email,
+			"email_verified": m.emailVerified,
+			"name":           "SSO Admin",
+		}
+		jwtStr := m.signToken(t, claims)
+		m.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "unused-access-token",
+			"token_type":   "Bearer",
+			"id_token":     jwtStr,
+		})
+	})
+
+	m.server = httptest.NewServer(mux)
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *mockOIDCProvider) signToken(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	kid := m.rsaKID
+	if m.signAlg == "ES256" {
+		kid = m.ecKID
+	}
+	hdrBytes, _ := json.Marshal(map[string]string{"alg": m.signAlg, "typ": "JWT", "kid": kid})
+	pldBytes, _ := json.Marshal(claims)
+	input := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(pldBytes)
+	digest := sha256.Sum256([]byte(input))
+
+	var sig []byte
+	var err error
+	switch m.signAlg {
+	case "RS256":
+		sig, err = rsa.SignPKCS1v15(rand.Reader, m.rsaKey, crypto.SHA256, digest[:])
+	case "ES256":
+		r, s, e := ecdsa.Sign(rand.Reader, m.ecKey, digest[:])
+		err = e
+		if err == nil {
+			sig = make([]byte, 64)
+			r.FillBytes(sig[:32])
+			s.FillBytes(sig[32:])
+		}
+	case "none":
+		sig = nil
+	default:
+		t.Fatalf("unsupported test alg %q", m.signAlg)
+	}
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestParseConfigFailClosedAndDefaults(t *testing.T) {
+	// Unset -> disabled.
+	cfg, err := ParseConfig(func(string) string { return "" }, "https://console.example.com")
+	if err != nil || cfg != nil {
+		t.Fatalf("unset config = (%v, %v), want (nil, nil)", cfg, err)
+	}
+
+	// Partial config without issuer -> fail closed.
+	_, err = ParseConfig(func(k string) string {
+		if k == "CONTROLHUB_OIDC_CLIENT_ID" {
+			return "client-1"
+		}
+		return ""
+	}, "https://console.example.com")
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("partial config err = %v, want ErrInvalidConfig", err)
+	}
+
+	// HTTP issuer in production -> fail closed.
+	_, err = ParseConfig(func(k string) string {
+		switch k {
+		case "CONTROLHUB_OIDC_ISSUER":
+			return "http://127.0.0.1:9999"
+		case "CONTROLHUB_OIDC_CLIENT_ID":
+			return "client-1"
+		default:
+			return ""
+		}
+	}, "https://console.example.com")
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("http issuer in prod err = %v, want ErrInvalidConfig", err)
+	}
+
+	// Valid production HTTPS config.
+	cfg, err = ParseConfig(func(k string) string {
+		switch k {
+		case "CONTROLHUB_OIDC_ISSUER":
+			return "https://idp.example.com/realms/main/"
+		case "CONTROLHUB_OIDC_CLIENT_ID":
+			return "controlhub-web"
+		case "CONTROLHUB_OIDC_DISPLAY_NAME":
+			return "Okta"
+		default:
+			return ""
+		}
+	}, "https://console.example.com")
+	if err != nil || cfg == nil {
+		t.Fatalf("valid prod config failed: cfg=%v err=%v", cfg, err)
+	}
+	if cfg.IssuerURL != "https://idp.example.com/realms/main" ||
+		cfg.DisplayName != "Okta" ||
+		cfg.RedirectURL != "https://console.example.com/api/operator-session/oidc/callback" {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+}
+
+func TestClientPKCEExchangeAndJWKSValidation(t *testing.T) {
+	idp := newMockOIDCProvider(t)
+	cfg, err := ParseConfig(func(k string) string {
+		switch k {
+		case "CONTROLHUB_ENVIRONMENT":
+			return "nonproduction"
+		case "CONTROLHUB_OIDC_ISSUER":
+			return idp.server.URL
+		case "CONTROLHUB_OIDC_CLIENT_ID":
+			return "controlhub-client"
+		case "CONTROLHUB_OIDC_CLIENT_SECRET":
+			return "client-secret-value"
+		default:
+			return ""
+		}
+	}, "http://localhost:8080")
+	if err != nil || cfg == nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	client := NewClient(*cfg, WithHTTPClient(idp.server.Client()))
+
+	verifier, challenge, err := GeneratePKCE()
+	if err != nil || len(verifier) < 40 || challenge == "" {
+		t.Fatalf("GeneratePKCE failed: err=%v", err)
+	}
+	authURL, err := client.AuthorizationURL(context.Background(), "state-1", "nonce-1", challenge)
+	if err != nil {
+		t.Fatalf("AuthorizationURL: %v", err)
+	}
+	parsed, err := url.Parse(authURL)
+	if err != nil || parsed.Query().Get("code_challenge_method") != "S256" || parsed.Query().Get("nonce") != "nonce-1" {
+		t.Fatalf("unexpected auth URL: %s", authURL)
+	}
+
+	// 1. RS256 success.
+	id, err := client.ExchangeAndVerify(context.Background(), "nonce-1", verifier, "nonce-1")
+	if err != nil {
+		t.Fatalf("RS256 ExchangeAndVerify: %v", err)
+	}
+	if id.Email != "sso.admin@example.com" || id.DisplayName != "SSO Admin" || idp.lastVerifier != verifier {
+		t.Fatalf("unexpected identity: %+v", id)
+	}
+
+	// 2. ES256 + array audience success.
+	idp.mu.Lock()
+	idp.signAlg = "ES256"
+	idp.audOverride = []string{"other-client", "controlhub-client"}
+	idp.mu.Unlock()
+	if _, err := client.ExchangeAndVerify(context.Background(), "nonce-2", verifier, "nonce-2"); err != nil {
+		t.Fatalf("ES256 ExchangeAndVerify: %v", err)
+	}
+
+	// 3. Key rotation triggers forced JWKS refresh and succeeds.
+	rotatedKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp.mu.Lock()
+	idp.rsaKey = rotatedKey
+	idp.rsaKID = "rsa-k2"
+	idp.signAlg = "RS256"
+	idp.audOverride = nil
+	idp.mu.Unlock()
+	if _, err := client.ExchangeAndVerify(context.Background(), "nonce-3", verifier, "nonce-3"); err != nil {
+		t.Fatalf("key rotation ExchangeAndVerify: %v", err)
+	}
+
+	// 4. Rejects unverified email, wrong nonce, alg=none, and expired tokens.
+	idp.mu.Lock()
+	idp.emailVerified = false
+	idp.mu.Unlock()
+	if _, err := client.ExchangeAndVerify(context.Background(), "nonce-4", verifier, "nonce-4"); !errors.Is(err, ErrIDTokenInvalid) {
+		t.Fatalf("unverified email err = %v, want ErrIDTokenInvalid", err)
+	}
+
+	idp.mu.Lock()
+	idp.emailVerified = true
+	idp.nonceOverride = "wrong-nonce"
+	idp.mu.Unlock()
+	if _, err := client.ExchangeAndVerify(context.Background(), "nonce-5", verifier, "nonce-5"); !errors.Is(err, ErrIDTokenInvalid) {
+		t.Fatalf("wrong nonce err = %v, want ErrIDTokenInvalid", err)
+	}
+
+	idp.mu.Lock()
+	idp.nonceOverride = ""
+	idp.signAlg = "none"
+	idp.mu.Unlock()
+	if _, err := client.ExchangeAndVerify(context.Background(), "nonce-6", verifier, "nonce-6"); !errors.Is(err, ErrIDTokenInvalid) {
+		t.Fatalf("alg=none err = %v, want ErrIDTokenInvalid", err)
+	}
+
+	idp.mu.Lock()
+	idp.signAlg = "RS256"
+	idp.expOffset = -2 * time.Minute
+	idp.mu.Unlock()
+	if _, err := client.ExchangeAndVerify(context.Background(), "nonce-7", verifier, "nonce-7"); !errors.Is(err, ErrIDTokenInvalid) {
+		t.Fatalf("expired token err = %v, want ErrIDTokenInvalid", err)
+	}
+}
