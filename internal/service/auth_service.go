@@ -238,6 +238,39 @@ func (s *AuthService) LoginContext(ctx context.Context, email string, password s
 	}, nil
 }
 
+// LoginOIDCEmailContext issues a standard versioned Backend Bearer Credential
+// for an email already verified by an upstream OIDC identity provider.
+// Only pre-provisioned, active accounts are admitted; missing or disabled
+// accounts fail closed with ErrInvalidCredentials without auto-provisioning.
+func (s *AuthService) LoginOIDCEmailContext(ctx context.Context, verifiedEmail string) (*model.LoginResponse, string, error) {
+	normalizedEmail := strings.TrimSpace(strings.ToLower(verifiedEmail))
+	if normalizedEmail == "" {
+		return nil, "", ErrInvalidCredentials
+	}
+	var (
+		user *model.UserCredential
+		err  error
+	)
+	if ctxRepo, ok := s.repo.(interface {
+		FindByEmailContext(context.Context, string) (*model.UserCredential, error)
+	}); ok {
+		user, err = ctxRepo.FindByEmailContext(ctx, normalizedEmail)
+	} else {
+		user, err = s.repo.FindByEmail(normalizedEmail)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if user == nil || !user.IsActive {
+		return nil, "", ErrInvalidCredentials
+	}
+	return &model.LoginResponse{
+		Token:  s.issueToken(user),
+		Role:   user.RoleName,
+		UserID: user.ID,
+	}, user.Email, nil
+}
+
 // issueToken builds a Backend Bearer Credential claim:
 // user id, Authorization Version, and issuance time. Role is intentionally
 // omitted — current role is loaded from server-owned state on every verify.

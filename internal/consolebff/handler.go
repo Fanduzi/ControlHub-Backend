@@ -82,6 +82,9 @@ type handler struct {
 	maxProxyBodyBytes       int64
 	maxProxyResponseBytes   int64
 	deploymentInvestigation bool
+	oidcProvider            OIDCProvider
+	oidcIssuer              OIDCSessionIssuer
+	oidcAuditor             OIDCAuthAuditor
 }
 
 // NewHandler wraps apiHandler with the Go-embedded Console BFF endpoints
@@ -131,6 +134,21 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p == "/api/operator-session" {
 		applySecurityHeaders(w.Header())
 		h.handleOperatorSession(w, r)
+		return
+	}
+	if p == "/api/operator-session/auth-methods" {
+		applySecurityHeaders(w.Header())
+		h.handleAuthMethods(w, r)
+		return
+	}
+	if p == "/api/operator-session/oidc/start" {
+		applySecurityHeaders(w.Header())
+		h.handleOIDCStart(w, r)
+		return
+	}
+	if p == "/api/operator-session/oidc/callback" {
+		applySecurityHeaders(w.Header())
+		h.handleOIDCCallback(w, r)
 		return
 	}
 	if p == "/api/proxy" || strings.HasPrefix(p, "/api/proxy/") {

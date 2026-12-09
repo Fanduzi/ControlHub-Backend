@@ -20,6 +20,7 @@ import (
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/consoleassets"
 	"github.com/fan/controlhub/internal/consolebff"
+	"github.com/fan/controlhub/internal/oidc"
 	"github.com/fan/controlhub/internal/serverboot"
 )
 
@@ -42,6 +43,18 @@ func buildHTTPHandler(apiHandler http.Handler, consoleDir string, embeddedFS fs.
 		return nil, false, err
 	}
 	return consolebff.NewHandler(apiHandler, consoleFS, &bffCfg, opts...), true, nil
+}
+
+func buildOIDCOption(getenv func(string) string, issuer consolebff.OIDCSessionIssuer, auditor consolebff.OIDCAuthAuditor) (consolebff.Option, bool, error) {
+	consoleOrigin := getenv("CONTROLHUB_BFF_CONSOLE_ORIGIN")
+	oidcCfg, err := oidc.ParseConfig(getenv, consoleOrigin)
+	if err != nil {
+		return nil, false, err
+	}
+	if oidcCfg == nil {
+		return nil, false, nil
+	}
+	return consolebff.WithOIDC(oidc.NewClient(*oidcCfg), issuer, auditor), true, nil
 }
 
 func main() {
@@ -81,16 +94,31 @@ func main() {
 
 	cfg.BuildVersion = buildVersion
 	deps, parts := serverboot.Build(db, cfg)
+	bffOpts := []consolebff.Option{
+		consolebff.WithDeploymentInvestigationEnabled(deps.DeploymentService != nil),
+	}
+	oidcOpt, oidcEnabled, err := buildOIDCOption(os.Getenv, deps.AuthService, deps.AuthAuditEmitter)
+	if err != nil {
+		parts.Close()
+		log.Fatalf("oidc config: %v", err)
+	}
+	if oidcOpt != nil {
+		bffOpts = append(bffOpts, oidcOpt)
+	}
 	handler, consoleHosted, err := buildHTTPHandler(
 		api.NewRouter(deps),
 		cfg.ConsoleDir,
 		consoleassets.FS(),
 		os.Getenv,
-		consolebff.WithDeploymentInvestigationEnabled(deps.DeploymentService != nil),
+		bffOpts...,
 	)
 	if err != nil {
 		parts.Close()
 		log.Fatalf("console BFF: %v", err)
+	}
+	if oidcEnabled && !consoleHosted {
+		parts.Close()
+		log.Fatalf("oidc config: CONTROLHUB_OIDC_ISSUER requires embedded Console BFF hosting")
 	}
 
 	// Issue #37: SIGTERM/SIGINT begin a bounded graceful drain instead of

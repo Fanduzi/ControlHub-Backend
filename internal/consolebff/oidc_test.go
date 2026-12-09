@@ -1,0 +1,219 @@
+package consolebff
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/oidc"
+	"github.com/fan/controlhub/internal/service"
+)
+
+type stubOIDCProvider struct {
+	displayName string
+	authURL     string
+	authErr     error
+	identity    oidc.VerifiedIdentity
+	exchangeErr error
+	gotCode     string
+	gotVerifier string
+	gotNonce    string
+}
+
+func (s *stubOIDCProvider) DisplayName() string { return s.displayName }
+
+func (s *stubOIDCProvider) AuthorizationURL(_ context.Context, state, nonce, codeChallenge string) (string, error) {
+	if s.authErr != nil {
+		return "", s.authErr
+	}
+	u, _ := url.Parse(s.authURL)
+	q := u.Query()
+	q.Set("state", state)
+	q.Set("nonce", nonce)
+	q.Set("code_challenge", codeChallenge)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (s *stubOIDCProvider) ExchangeAndVerify(_ context.Context, code, codeVerifier, expectedNonce string) (oidc.VerifiedIdentity, error) {
+	s.gotCode = code
+	s.gotVerifier = codeVerifier
+	s.gotNonce = expectedNonce
+	if s.exchangeErr != nil {
+		return oidc.VerifiedIdentity{}, s.exchangeErr
+	}
+	return s.identity, nil
+}
+
+type stubOIDCSessionIssuer struct {
+	users map[string]model.LoginResponse
+}
+
+func (s *stubOIDCSessionIssuer) LoginOIDCEmailContext(_ context.Context, email string) (*model.LoginResponse, string, error) {
+	resp, ok := s.users[strings.ToLower(strings.TrimSpace(email))]
+	if !ok {
+		return nil, "", service.ErrInvalidCredentials
+	}
+	cp := resp
+	return &cp, strings.ToLower(strings.TrimSpace(email)), nil
+}
+
+type stubOIDCAuditor struct {
+	events []string
+}
+
+func (s *stubOIDCAuditor) EmitAuthAudit(eventType, result string, actorUserID *uint64, _ *uint64) error {
+	suffix := "nil"
+	if actorUserID != nil {
+		suffix = "actor"
+	}
+	s.events = append(s.events, eventType+":"+result+":"+suffix)
+	return nil
+}
+
+func TestOIDCAuthMethodsDisabledAndEnabled(t *testing.T) {
+	cfg := testConfig(t, nil)
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	// Disabled by default.
+	hOff := NewHandler(api, testConsoleFS(), &cfg)
+	rec := httptest.NewRecorder()
+	hOff.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/auth-methods", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":false`) {
+		t.Fatalf("disabled auth-methods = %d %s", rec.Code, rec.Body.String())
+	}
+	recStart := httptest.NewRecorder()
+	hOff.ServeHTTP(recStart, httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/start", nil))
+	if recStart.Code != http.StatusNotFound {
+		t.Fatalf("disabled oidc/start = %d, want 404", recStart.Code)
+	}
+
+	// Enabled advertises displayName only (no secrets/issuer).
+	prov := &stubOIDCProvider{displayName: "Okta SSO", authURL: "https://idp.example.com/authorize"}
+	issuer := &stubOIDCSessionIssuer{}
+	hOn := NewHandler(api, testConsoleFS(), &cfg, WithOIDC(prov, issuer, nil))
+	recOn := httptest.NewRecorder()
+	hOn.ServeHTTP(recOn, httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/auth-methods", nil))
+	if recOn.Code != http.StatusOK || !strings.Contains(recOn.Body.String(), `"displayName":"Okta SSO"`) || strings.Contains(recOn.Body.String(), "idp.example.com") {
+		t.Fatalf("enabled auth-methods = %d %s", recOn.Code, recOn.Body.String())
+	}
+}
+
+func TestOIDCEndToEndBFFFlowAndSecurityGuards(t *testing.T) {
+	now := time.Unix(1_752_000_000, 0)
+	cfg := testConfig(t, nil)
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	prov := &stubOIDCProvider{
+		displayName: "Corp SSO",
+		authURL:     "https://idp.example.com/authorize",
+		identity: oidc.VerifiedIdentity{
+			Subject:     "sub-77",
+			Email:       "admin@example.com",
+			DisplayName: "Ada SSO",
+		},
+	}
+	issuer := &stubOIDCSessionIssuer{
+		users: map[string]model.LoginResponse{
+			"admin@example.com": {Token: testBearerToken, Role: "admin", UserID: 1},
+		},
+	}
+	auditor := &stubOIDCAuditor{}
+	h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }), WithOIDC(prov, issuer, auditor))
+
+	// 1. Start redirects to IdP with state/nonce/PKCE and seals SameSite=Lax tx cookie.
+	// Open redirect attempt (//evil.com) must sanitize back to /overview.
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/start?from=//evil.com", nil))
+	if startRec.Code != http.StatusFound {
+		t.Fatalf("oidc/start status = %d, want 302", startRec.Code)
+	}
+	loc, err := url.Parse(startRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect: %v", err)
+	}
+	state := loc.Query().Get("state")
+	nonce := loc.Query().Get("nonce")
+	if state == "" || nonce == "" || loc.Query().Get("code_challenge") == "" {
+		t.Fatalf("missing OIDC query params: %s", loc.String())
+	}
+	txCookie := findCookie(startRec.Result().Cookies(), oidcTxCookieName)
+	if txCookie == nil || !txCookie.HttpOnly || txCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unexpected tx cookie: %+v", txCookie)
+	}
+
+	// 2. Callback with wrong state is rejected and clears tx cookie.
+	badStateReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/callback?code=abc&state=wrong", nil)
+	badStateReq.AddCookie(txCookie)
+	badStateRec := httptest.NewRecorder()
+	h.ServeHTTP(badStateRec, badStateReq)
+	if badStateRec.Code != http.StatusSeeOther || badStateRec.Header().Get("Location") != "/login?reason=oidc-failed" {
+		t.Fatalf("bad state callback = %d %q", badStateRec.Code, badStateRec.Header().Get("Location"))
+	}
+
+	// 3. Valid callback seals operator session cookie, clears tx cookie, audits success, and redirects to sanitized /overview.
+	cbReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/callback?code=valid-code&state="+url.QueryEscape(state), nil)
+	cbReq.AddCookie(txCookie)
+	cbRec := httptest.NewRecorder()
+	h.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusSeeOther || cbRec.Header().Get("Location") != "/overview" {
+		t.Fatalf("valid callback = %d %q", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+	if prov.gotCode != "valid-code" || prov.gotNonce != nonce || prov.gotVerifier == "" {
+		t.Fatalf("unexpected exchange args: code=%q nonce=%q verifierLen=%d", prov.gotCode, prov.gotNonce, len(prov.gotVerifier))
+	}
+	sessCookie := findCookie(cbRec.Result().Cookies(), SessionCookieName)
+	if sessCookie == nil || !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("missing or invalid session cookie: %+v", sessCookie)
+	}
+	clearedTx := findCookie(cbRec.Result().Cookies(), oidcTxCookieName)
+	if clearedTx == nil || clearedTx.MaxAge >= 0 {
+		t.Fatalf("tx cookie was not cleared: %+v", clearedTx)
+	}
+
+	// Sealed session immediately works on GET /api/operator-session without leaking bearer token.
+	idReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session", nil)
+	idReq.AddCookie(sessCookie)
+	idRec := httptest.NewRecorder()
+	h.ServeHTTP(idRec, idReq)
+	if idRec.Code != http.StatusOK || strings.Contains(idRec.Body.String(), testBearerToken) || !strings.Contains(idRec.Body.String(), `"email":"admin@example.com"`) {
+		t.Fatalf("GET /api/operator-session after OIDC = %d %s", idRec.Code, idRec.Body.String())
+	}
+
+	// 4. Unprovisioned / disabled user redirects to oidc-account-unavailable without issuing a session cookie.
+	prov.identity.Email = "unknown@example.com"
+	unprovReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/callback?code=c2&state="+url.QueryEscape(state), nil)
+	unprovReq.AddCookie(txCookie)
+	unprovRec := httptest.NewRecorder()
+	h.ServeHTTP(unprovRec, unprovReq)
+	if unprovRec.Code != http.StatusSeeOther || unprovRec.Header().Get("Location") != "/login?reason=oidc-account-unavailable" {
+		t.Fatalf("unprovisioned user callback = %d %q", unprovRec.Code, unprovRec.Header().Get("Location"))
+	}
+	if findCookie(unprovRec.Result().Cookies(), SessionCookieName) != nil {
+		t.Fatal("unprovisioned user must not receive session cookie")
+	}
+
+	// 5. Upstream exchange error redirects to oidc-failed.
+	prov.exchangeErr = errors.New("upstream timeout")
+	errReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/callback?code=c3&state="+url.QueryEscape(state), nil)
+	errReq.AddCookie(txCookie)
+	errRec := httptest.NewRecorder()
+	h.ServeHTTP(errRec, errReq)
+	if errRec.Code != http.StatusSeeOther || errRec.Header().Get("Location") != "/login?reason=oidc-failed" {
+		t.Fatalf("exchange error callback = %d %q", errRec.Code, errRec.Header().Get("Location"))
+	}
+
+	// Audit events recorded for rejected & succeeded flows.
+	if len(auditor.events) != 4 || auditor.events[1] != "auth.oidc.login:succeeded:actor" {
+		t.Fatalf("unexpected OIDC audit events: %v", auditor.events)
+	}
+}
