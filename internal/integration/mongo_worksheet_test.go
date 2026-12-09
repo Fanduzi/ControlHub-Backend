@@ -621,7 +621,7 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		})
 		mux.Handle("/", h)
-		server := httptest.NewServer(mux)
+		server := newBrowserTestServer(t, front, mux)
 		defer server.Close()
 		browserCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()

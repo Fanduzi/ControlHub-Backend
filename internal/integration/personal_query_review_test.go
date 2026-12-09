@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strconv"
@@ -166,7 +165,7 @@ func TestPersonalQueryReviewHTTP(t *testing.T) {
 	}
 
 	if front := os.Getenv("CONTROLHUB_AI_REVIEW_BROWSER_CHECKOUT"); front != "" {
-		server := httptest.NewServer(h)
+		server := newBrowserTestServer(t, front, h)
 		defer server.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()

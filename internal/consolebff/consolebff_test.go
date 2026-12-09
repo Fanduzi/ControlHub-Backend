@@ -1,0 +1,986 @@
+package consolebff
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+const (
+	testActiveKeyHex   = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	testPreviousKeyHex = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+	testThirdKeyHex    = "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+	testLocalOrigin    = "http://localhost:3100"
+	testHTTPSOrigin    = "https://console.example.com"
+	testBearerToken    = "server-held-bearer-token"
+)
+
+func mustHexBase64(t *testing.T, rawHex string) string {
+	t.Helper()
+	b, err := hex.DecodeString(rawHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func testEnvLookup(overrides map[string]string) func(string) string {
+	base := map[string]string{
+		"CONTROLHUB_ENVIRONMENT":        "nonproduction",
+		"CONTROLHUB_BFF_SESSION_KEY":    mustBase64NoT(testActiveKeyHex),
+		"CONTROLHUB_BFF_CONSOLE_ORIGIN": testLocalOrigin,
+		"CONTROLHUB_BFF_SECURE_COOKIES": "false",
+	}
+	for k, v := range overrides {
+		base[k] = v
+	}
+	return func(key string) string { return base[key] }
+}
+
+func mustBase64NoT(rawHex string) string {
+	b, err := hex.DecodeString(rawHex)
+	if err != nil {
+		panic(err)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func testConfig(t *testing.T, overrides map[string]string) Config {
+	t.Helper()
+	cfg, err := LoadConfig(testEnvLookup(overrides))
+	if err != nil {
+		t.Fatalf("unexpected invalid test config: %v", err)
+	}
+	return cfg
+}
+
+func testConsoleFS() fstest.MapFS {
+	return fstest.MapFS{
+		"index.html": {
+			Data: []byte("<!doctype html><html><body><div id=\"root\">controlhub-spa</div></body></html>"),
+		},
+		"assets/app-abc123.js": {
+			Data: []byte(strings.Repeat("console.log('controlhub-spa');\n", 80)),
+		},
+		"favicon.ico": {
+			Data: []byte{0x00, 0x00, 0x01, 0x00},
+		},
+	}
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func decodeJSONMap(t *testing.T, body []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("invalid json %q: %v", string(body), err)
+	}
+	return m
+}
+
+func assertSecurityHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	want := map[string]string{
+		"X-Frame-Options":         "DENY",
+		"X-Content-Type-Options":  "nosniff",
+		"Referrer-Policy":         "strict-origin-when-cross-origin",
+		"Permissions-Policy":      "camera=(), microphone=(), geolocation=()",
+		"Content-Security-Policy": "frame-ancestors 'none'",
+	}
+	for k, v := range want {
+		if got := h.Get(k); got != v {
+			t.Errorf("header %s = %q, want %q", k, got, v)
+		}
+	}
+}
+
+func TestLoadConfig(t *testing.T) {
+	activeB64 := mustHexBase64(t, testActiveKeyHex)
+	prevB64 := mustHexBase64(t, testPreviousKeyHex)
+
+	t.Run("accepts valid nonproduction local config", func(t *testing.T) {
+		cfg, err := LoadConfig(testEnvLookup(nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.ActiveKey) != 32 || cfg.PreviousKey != nil || cfg.ConsoleOrigin != testLocalOrigin || cfg.SecureCookies {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("accepts valid production HTTPS config", func(t *testing.T) {
+		cfg, err := LoadConfig(testEnvLookup(map[string]string{
+			"CONTROLHUB_ENVIRONMENT":        "",
+			"CONTROLHUB_BFF_CONSOLE_ORIGIN": testHTTPSOrigin + "/",
+			"CONTROLHUB_BFF_SECURE_COOKIES": "true",
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.ConsoleOrigin != testHTTPSOrigin || !cfg.SecureCookies {
+			t.Fatalf("unexpected production config: %+v", cfg)
+		}
+	})
+
+	t.Run("defaults secure cookies to true", func(t *testing.T) {
+		cfg, err := LoadConfig(testEnvLookup(map[string]string{
+			"CONTROLHUB_BFF_SECURE_COOKIES": "",
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.SecureCookies {
+			t.Fatal("expected SecureCookies=true by default")
+		}
+	})
+
+	t.Run("accepts distinct previous key", func(t *testing.T) {
+		cfg, err := LoadConfig(testEnvLookup(map[string]string{
+			"CONTROLHUB_BFF_PREVIOUS_SESSION_KEY": prevB64,
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.PreviousKey) != 32 {
+			t.Fatalf("expected 32-byte PreviousKey, got %d", len(cfg.PreviousKey))
+		}
+	})
+
+	t.Run("normalizes default ports and trailing slash", func(t *testing.T) {
+		cfg, err := LoadConfig(testEnvLookup(map[string]string{
+			"CONTROLHUB_ENVIRONMENT":        "",
+			"CONTROLHUB_BFF_CONSOLE_ORIGIN": "HTTPS://Console.Example.Com:443/",
+			"CONTROLHUB_BFF_SECURE_COOKIES": "true",
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.ConsoleOrigin != "https://console.example.com" {
+			t.Fatalf("got origin %q", cfg.ConsoleOrigin)
+		}
+	})
+
+	twoByteCycle := make([]byte, 32)
+	for i := range twoByteCycle {
+		if i%2 == 0 {
+			twoByteCycle[i] = 0x01
+		} else {
+			twoByteCycle[i] = 0x02
+		}
+	}
+	sixteenByteCycle := bytes.Repeat([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 2)
+
+	invalidCases := []struct {
+		name      string
+		overrides map[string]string
+	}{
+		{"missing active key", map[string]string{"CONTROLHUB_BFF_SESSION_KEY": ""}},
+		{"hex active key", map[string]string{"CONTROLHUB_BFF_SESSION_KEY": testActiveKeyHex}},
+		{"short active key", map[string]string{"CONTROLHUB_BFF_SESSION_KEY": "short"}},
+		{"all-zero active key", map[string]string{"CONTROLHUB_BFF_SESSION_KEY": base64.StdEncoding.EncodeToString(make([]byte, 32))}},
+		{"two-byte repeating active key", map[string]string{"CONTROLHUB_BFF_SESSION_KEY": base64.StdEncoding.EncodeToString(twoByteCycle)}},
+		{"16-byte repeating active key", map[string]string{"CONTROLHUB_BFF_SESSION_KEY": base64.StdEncoding.EncodeToString(sixteenByteCycle)}},
+		{"previous equals active", map[string]string{"CONTROLHUB_BFF_PREVIOUS_SESSION_KEY": activeB64}},
+		{"hex previous key", map[string]string{"CONTROLHUB_BFF_PREVIOUS_SESSION_KEY": testPreviousKeyHex}},
+		{"missing origin", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": ""}},
+		{"non-url origin", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": "not-a-url"}},
+		{"ftp origin", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": "ftp://localhost:3100"}},
+		{"origin with path", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": "https://console.example.com/app"}},
+		{"origin with userinfo", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": "https://user:pass@console.example.com"}},
+		{"origin with query", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": "https://console.example.com?x=1"}},
+		{"origin with fragment", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": "https://console.example.com#frag"}},
+		{"multiple comma origins", map[string]string{"CONTROLHUB_BFF_CONSOLE_ORIGIN": "https://a.example.com,https://b.example.com"}},
+		{"http origin in production", map[string]string{
+			"CONTROLHUB_ENVIRONMENT":        "",
+			"CONTROLHUB_BFF_CONSOLE_ORIGIN": "http://localhost:3100",
+			"CONTROLHUB_BFF_SECURE_COOKIES": "true",
+		}},
+		{"insecure cookies in production", map[string]string{
+			"CONTROLHUB_ENVIRONMENT":        "",
+			"CONTROLHUB_BFF_CONSOLE_ORIGIN": testHTTPSOrigin,
+			"CONTROLHUB_BFF_SECURE_COOKIES": "false",
+		}},
+		{"invalid secure cookie policy", map[string]string{"CONTROLHUB_BFF_SECURE_COOKIES": "maybe"}},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			_, err := LoadConfig(testEnvLookup(tc.overrides))
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			// Never leak secrets or raw origin values in configuration errors.
+			if strings.Contains(err.Error(), activeB64) || strings.Contains(err.Error(), testActiveKeyHex) {
+				t.Fatalf("error leaked key material: %v", err)
+			}
+		})
+	}
+}
+
+func TestSealAndUnseal(t *testing.T) {
+	now := time.Unix(1_752_000_000, 0)
+	cfg := testConfig(t, nil)
+
+	t.Run("round-trips payload with fixed eight-hour lifetime", func(t *testing.T) {
+		sealed, err := Seal(SessionPayload{
+			Token:       "server-token-123",
+			Role:        "admin",
+			Email:       "operator@example.com",
+			DisplayName: "Lin Operator",
+		}, cfg, now)
+		if err != nil {
+			t.Fatalf("seal failed: %v", err)
+		}
+		if strings.Contains(sealed, "server-token-123") || strings.Contains(sealed, "admin") || strings.Contains(sealed, "operator@example.com") {
+			t.Fatalf("sealed cookie leaked plaintext: %s", sealed)
+		}
+		parts := strings.Split(sealed, ".")
+		if len(parts) != 5 || parts[0] != "v1" || len(parts[1]) != 8 {
+			t.Fatalf("unexpected wire format: %s", sealed)
+		}
+
+		got, reason := Unseal(sealed, cfg, now)
+		if reason != UnsealOK {
+			t.Fatalf("unseal failed: %s", reason)
+		}
+		if got.Token != "server-token-123" || got.Role != "admin" || got.Email != "operator@example.com" || got.DisplayName != "Lin Operator" {
+			t.Fatalf("unexpected payload: %+v", got)
+		}
+		if got.IAT != now.Unix() || got.EXP-got.IAT != SessionMaxAgeSeconds {
+			t.Fatalf("unexpected timestamps: iat=%d exp=%d", got.IAT, got.EXP)
+		}
+	})
+
+	t.Run("rotation window accepts recent previous-key seal and rejects old previous-key seal", func(t *testing.T) {
+		recent, err := Seal(SessionPayload{Token: "tok1", Role: "admin"}, cfg, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old, err := Seal(SessionPayload{Token: "tok2", Role: "admin"}, cfg, now.Add(-2*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rotated := testConfig(t, map[string]string{
+			"CONTROLHUB_BFF_SESSION_KEY":          mustHexBase64(t, testPreviousKeyHex),
+			"CONTROLHUB_BFF_PREVIOUS_SESSION_KEY": mustHexBase64(t, testActiveKeyHex),
+		})
+		if _, reason := Unseal(recent, rotated, now); reason != UnsealOK {
+			t.Fatalf("expected recent previous-key seal to pass, got %s", reason)
+		}
+		if _, reason := Unseal(old, rotated, now); reason != UnsealExpired {
+			t.Fatalf("expected old previous-key seal to expire, got %s", reason)
+		}
+
+		// Closing the rotation window drops previous-key seals immediately.
+		closed := testConfig(t, map[string]string{
+			"CONTROLHUB_BFF_SESSION_KEY": mustHexBase64(t, testThirdKeyHex),
+		})
+		if _, reason := Unseal(recent, closed, now); reason != UnsealUnknownKey {
+			t.Fatalf("expected unknown-key after window close, got %s", reason)
+		}
+	})
+
+	t.Run("active-key seal stays valid up to 8h and expires at exactly 8h", func(t *testing.T) {
+		sealed, err := Seal(SessionPayload{Token: "tok", Role: "admin"}, cfg, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expAt := now.Add(SessionMaxAgeSeconds * time.Second)
+		if _, reason := Unseal(sealed, cfg, expAt.Add(-time.Second)); reason != UnsealOK {
+			t.Fatalf("expected valid 1s before expiry, got %s", reason)
+		}
+		if _, reason := Unseal(sealed, cfg, expAt); reason != UnsealExpired {
+			t.Fatalf("expected expired at exact 8h boundary, got %s", reason)
+		}
+	})
+
+	t.Run("rejects tampered, malformed, unknown-key, future-issued, and non-8h-lifetime seals", func(t *testing.T) {
+		sealed, err := Seal(SessionPayload{Token: "tok", Role: "admin"}, cfg, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.Split(sealed, ".")
+		ct, _ := base64.RawURLEncoding.DecodeString(parts[3])
+		ct[0] ^= 0xff
+		parts[3] = base64.RawURLEncoding.EncodeToString(ct)
+		if _, reason := Unseal(strings.Join(parts, "."), cfg, now); reason != UnsealTampered {
+			t.Fatalf("expected tampered, got %s", reason)
+		}
+
+		for _, bad := range []string{"", "garbage", "v1.abc", "v2.a.b.c.d"} {
+			if _, reason := Unseal(bad, cfg, now); reason != UnsealMalformed {
+				t.Fatalf("expected malformed for %q, got %s", bad, reason)
+			}
+		}
+
+		if _, reason := Unseal(sealed, cfg, now.Add(-time.Minute)); reason != UnsealMalformed {
+			t.Fatalf("expected malformed for future iat, got %s", reason)
+		}
+
+		// Forge a valid AES-GCM seal with exp-iat != 8h.
+		block, _ := aes.NewCipher(cfg.ActiveKey)
+		aead, _ := cipher.NewGCM(block)
+		nonce := make([]byte, 12)
+		_, _ = io.ReadFull(rand.Reader, nonce)
+		pt, _ := json.Marshal(map[string]any{"token": "t", "role": "admin", "iat": now.Unix(), "exp": now.Unix() + SessionMaxAgeSeconds + 1})
+		out := aead.Seal(nil, nonce, pt, nil)
+		forged := strings.Join([]string{
+			"v1",
+			keyID(cfg.ActiveKey),
+			base64.RawURLEncoding.EncodeToString(nonce),
+			base64.RawURLEncoding.EncodeToString(out[:len(out)-16]),
+			base64.RawURLEncoding.EncodeToString(out[len(out)-16:]),
+		}, ".")
+		if _, reason := Unseal(forged, cfg, now); reason != UnsealMalformed {
+			t.Fatalf("expected malformed for non-8h payload, got %s", reason)
+		}
+	})
+}
+
+func TestOperatorSessionEndpoints(t *testing.T) {
+	now := time.Unix(1_752_000_000, 0)
+	cfg := testConfig(t, map[string]string{
+		"CONTROLHUB_BFF_SECURE_COOKIES": "true",
+	})
+
+	t.Run("POST login sets sealed HttpOnly SameSite=Strict Secure cookie and hides bearer", func(t *testing.T) {
+		var sawRemoteAddr string
+		api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/auth/login" {
+				t.Fatalf("unexpected upstream call: %s %s", r.Method, r.URL.Path)
+			}
+			sawRemoteAddr = r.RemoteAddr
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":       testBearerToken,
+				"role":        "admin",
+				"email":       "admin@example.com",
+				"displayName": "Ada Admin",
+			})
+		})
+		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		req := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"admin@example.com","password":"secret123"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testLocalOrigin)
+		req.RemoteAddr = "198.51.100.7:43210"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		res := rec.Result()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", res.StatusCode, rec.Body.String())
+		}
+		if sawRemoteAddr != "198.51.100.7:43210" {
+			t.Fatalf("RemoteAddr not preserved: %q", sawRemoteAddr)
+		}
+		assertSecurityHeaders(t, res.Header)
+		if res.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("Cache-Control = %q", res.Header.Get("Cache-Control"))
+		}
+		if strings.Contains(rec.Body.String(), testBearerToken) {
+			t.Fatal("login response leaked bearer token")
+		}
+		body := decodeJSONMap(t, rec.Body.Bytes())
+		if body["email"] != "admin@example.com" || body["role"] != "admin" || body["displayName"] != "Ada Admin" {
+			t.Fatalf("unexpected identity body: %+v", body)
+		}
+		cookie := findCookie(res.Cookies(), SessionCookieName)
+		if cookie == nil || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" || cookie.MaxAge != SessionMaxAgeSeconds {
+			t.Fatalf("unexpected cookie attributes: %+v", cookie)
+		}
+		if strings.Contains(cookie.Value, testBearerToken) {
+			t.Fatal("cookie value leaked plaintext token")
+		}
+
+		// GET /api/operator-session returns identity without bearer.
+		idReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session", nil)
+		idReq.AddCookie(cookie)
+		idRec := httptest.NewRecorder()
+		h.ServeHTTP(idRec, idReq)
+		if idRec.Code != http.StatusOK {
+			t.Fatalf("GET identity status = %d", idRec.Code)
+		}
+		if strings.Contains(idRec.Body.String(), testBearerToken) {
+			t.Fatal("GET identity leaked bearer token")
+		}
+		idBody := decodeJSONMap(t, idRec.Body.Bytes())
+		if idBody["email"] != "admin@example.com" || idBody["role"] != "admin" {
+			t.Fatalf("unexpected GET identity: %+v", idBody)
+		}
+	})
+
+	t.Run("maps backend 401 and 429 and rejects foreign/missing Origin and bad bodies", func(t *testing.T) {
+		var status atomic.Int32
+		status.Store(http.StatusUnauthorized)
+		api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(int(status.Load()))
+			_, _ = w.Write([]byte(`{"message":"account disabled: sensitive detail"}`))
+		})
+		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		// 401 generic unauthorized without leaking backend internals.
+		req := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"a@b.c","password":"pw"}`))
+		req.Header.Set("Origin", testLocalOrigin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), "disabled") {
+			t.Fatalf("401 mapping failed: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if findCookie(rec.Result().Cookies(), SessionCookieName) != nil {
+			t.Fatal("failed login must not set session cookie")
+		}
+
+		// 429 rate-limited includes Retry-After: 60.
+		status.Store(http.StatusTooManyRequests)
+		req429 := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"a@b.c","password":"pw"}`))
+		req429.Header.Set("Origin", testLocalOrigin)
+		rec429 := httptest.NewRecorder()
+		h.ServeHTTP(rec429, req429)
+		if rec429.Code != http.StatusTooManyRequests || rec429.Header().Get("Retry-After") != "60" {
+			t.Fatalf("429 mapping failed: status=%d retry=%q body=%s", rec429.Code, rec429.Header().Get("Retry-After"), rec429.Body.String())
+		}
+		if m := decodeJSONMap(t, rec429.Body.Bytes()); m["error"] != "login_rate_limited" {
+			t.Fatalf("unexpected 429 error code: %+v", m)
+		}
+
+		// Foreign origin rejected with 403.
+		reqEvil := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"a@b.c","password":"pw"}`))
+		reqEvil.Header.Set("Origin", "https://evil.example")
+		recEvil := httptest.NewRecorder()
+		h.ServeHTTP(recEvil, reqEvil)
+		if recEvil.Code != http.StatusForbidden {
+			t.Fatalf("foreign origin status = %d, want 403", recEvil.Code)
+		}
+
+		// Oversized login body rejected with 413.
+		reqBig := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"a@b.c","password":"`+strings.Repeat("x", 17*1024)+`"}`))
+		reqBig.Header.Set("Origin", testLocalOrigin)
+		recBig := httptest.NewRecorder()
+		h.ServeHTTP(recBig, reqBig)
+		if recBig.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized login status = %d, want 413", recBig.Code)
+		}
+
+		// Malformed login JSON rejected with 400.
+		reqBad := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`not-json`))
+		reqBad.Header.Set("Origin", testLocalOrigin)
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("malformed login status = %d, want 400", recBad.Code)
+		}
+
+		// DELETE logout checks Origin and clears cookie on valid Origin.
+		reqLogoutBad := httptest.NewRequest(http.MethodDelete, testLocalOrigin+"/api/operator-session", nil)
+		reqLogoutBad.Header.Set("Origin", "https://evil.example")
+		recLogoutBad := httptest.NewRecorder()
+		h.ServeHTTP(recLogoutBad, reqLogoutBad)
+		if recLogoutBad.Code != http.StatusForbidden || findCookie(recLogoutBad.Result().Cookies(), SessionCookieName) != nil {
+			t.Fatalf("foreign logout must return 403 without clearing cookie")
+		}
+
+		reqLogout := httptest.NewRequest(http.MethodDelete, testLocalOrigin+"/api/operator-session", nil)
+		reqLogout.Header.Set("Origin", testLocalOrigin)
+		recLogout := httptest.NewRecorder()
+		h.ServeHTTP(recLogout, reqLogout)
+		if recLogout.Code != http.StatusOK {
+			t.Fatalf("logout status = %d, want 200", recLogout.Code)
+		}
+		cleared := findCookie(recLogout.Result().Cookies(), SessionCookieName)
+		if cleared == nil || cleared.MaxAge >= 0 || !strings.Contains(recLogout.Header().Get("Set-Cookie"), "Max-Age=0") {
+			t.Fatalf("expected Max-Age=0 clear cookie, got %+v / %q", cleared, recLogout.Header().Get("Set-Cookie"))
+		}
+	})
+
+	t.Run("fails closed with 503 when BFF config is unavailable", func(t *testing.T) {
+		h := NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatal("upstream must not be called when BFF config is invalid")
+		}), testConsoleFS(), nil)
+		req := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"a@b.c","password":"pw"}`))
+		req.Header.Set("Origin", testLocalOrigin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+	})
+}
+
+func TestProxyBoundary(t *testing.T) {
+	now := time.Unix(1_752_000_000, 0)
+	cfg := testConfig(t, nil)
+	sealed, err := Seal(SessionPayload{Token: testBearerToken, Role: "admin", Email: "op@example.com"}, cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeReq := func(method, target string, body io.Reader, origin string) *http.Request {
+		req := httptest.NewRequest(method, testLocalOrigin+target, body)
+		req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		return req
+	}
+
+	t.Run("forwards with server-held bearer, strips cookies, preserves query string, compresses large JSON", func(t *testing.T) {
+		largeJSON := `{"items":[` + strings.Repeat(`{"id":1,"name":"controlhub-resource"},`, 60) + `{"id":999,"name":"last"}]}`
+		var gotAuth, gotCookie, gotQuery, gotPath string
+		api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			gotQuery = r.URL.RawQuery
+			gotAuth = r.Header.Get("Authorization")
+			gotCookie = r.Header.Get("Cookie")
+			if r.Header.Get("Accept-Encoding") != "" {
+				t.Errorf("upstream should not receive Accept-Encoding, got %q", r.Header.Get("Accept-Encoding"))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Set-Cookie", "evil=1")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Connection", "keep-alive, x-internal-hop")
+			w.Header().Set("X-Internal-Hop", "drop-me")
+			w.Header().Set("X-Request-Id", "req-123")
+			w.Header().Set("Cache-Control", "max-age=60")
+			_, _ = w.Write([]byte(largeJSON))
+		})
+		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		req := makeReq(http.MethodGet, "/api/proxy/resources?limit=2&page=1", nil, "")
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d", rec.Code)
+		}
+		if gotPath != "/resources" || gotQuery != "limit=2&page=1" || gotAuth != "Bearer "+testBearerToken || gotCookie != "" {
+			t.Fatalf("unexpected upstream forwarding: path=%q query=%q auth=%q cookie=%q", gotPath, gotQuery, gotAuth, gotCookie)
+		}
+		assertSecurityHeaders(t, rec.Header())
+		if rec.Header().Get("Cache-Control") != "no-store" ||
+			rec.Header().Get("Set-Cookie") != "" ||
+			rec.Header().Get("Access-Control-Allow-Origin") != "" ||
+			rec.Header().Get("X-Internal-Hop") != "" ||
+			rec.Header().Get("X-Request-Id") != "req-123" ||
+			rec.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("unexpected response headers: %+v", rec.Header())
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("expected valid gzip body: %v", err)
+		}
+		plain, err := io.ReadAll(gr)
+		if err != nil || string(plain) != largeJSON {
+			t.Fatalf("decompressed mismatch: err=%v len=%d", err, len(plain))
+		}
+	})
+
+	t.Run("refuses blocked prefixes and traversal paths without calling upstream", func(t *testing.T) {
+		var called atomic.Int32
+		h := NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called.Add(1)
+		}), testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		badTargets := []string{
+			"/api/proxy",
+			"/api/proxy/",
+			"/api/proxy/.",
+			"/api/proxy/resources/../auth/login",
+			"/api/proxy/resources/%2e%2e/auth/login",
+			"/api/proxy/resources%2fauth",
+			"/api/proxy/resources%5cauth",
+			"/api/proxy/auth/login",
+			"/api/proxy/AUTH/login",
+			"/api/proxy/docs",
+			"/api/proxy/docs/index.html",
+			"/api/proxy/openapi.yaml",
+			"/api/proxy/e2e/assembly",
+			"/api/proxy/__health",
+		}
+		for _, target := range badTargets {
+			req := makeReq(http.MethodGet, target, nil, "")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s -> status %d, want 404", target, rec.Code)
+			}
+		}
+		if called.Load() != 0 {
+			t.Fatalf("upstream called %d times for blocked paths", called.Load())
+		}
+	})
+
+	t.Run("rejects client Authorization header, bad Origin on unsafe methods, missing/invalid cookie", func(t *testing.T) {
+		var called atomic.Int32
+		h := NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called.Add(1)
+		}), testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		// Client Authorization header -> 400 forbidden_header.
+		reqAuth := makeReq(http.MethodGet, "/api/proxy/resources", nil, "")
+		reqAuth.Header.Set("Authorization", "Bearer client-token")
+		recAuth := httptest.NewRecorder()
+		h.ServeHTTP(recAuth, reqAuth)
+		if recAuth.Code != http.StatusBadRequest || decodeJSONMap(t, recAuth.Body.Bytes())["error"] != "forbidden_header" {
+			t.Fatalf("Authorization confusion check failed: %d %s", recAuth.Code, recAuth.Body.String())
+		}
+
+		// Unsafe method with missing/foreign Origin -> 403.
+		for _, origin := range []string{"", "https://evil.example"} {
+			reqUnsafe := makeReq(http.MethodPost, "/api/proxy/resources", strings.NewReader(`{}`), origin)
+			recUnsafe := httptest.NewRecorder()
+			h.ServeHTTP(recUnsafe, reqUnsafe)
+			if recUnsafe.Code != http.StatusForbidden {
+				t.Fatalf("unsafe origin=%q got %d, want 403", origin, recUnsafe.Code)
+			}
+		}
+
+		// Missing cookie -> 401 without clearing cookie.
+		reqNoCookie := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/proxy/resources", nil)
+		recNoCookie := httptest.NewRecorder()
+		h.ServeHTTP(recNoCookie, reqNoCookie)
+		if recNoCookie.Code != http.StatusUnauthorized || findCookie(recNoCookie.Result().Cookies(), SessionCookieName) != nil {
+			t.Fatalf("missing cookie: status=%d cookies=%v", recNoCookie.Code, recNoCookie.Result().Cookies())
+		}
+
+		// Invalid cookie -> 401 AND clears cookie.
+		reqBadCookie := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/proxy/resources", nil)
+		reqBadCookie.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "v1.deadbeef.abc.def.ghi"})
+		recBadCookie := httptest.NewRecorder()
+		h.ServeHTTP(recBadCookie, reqBadCookie)
+		if recBadCookie.Code != http.StatusUnauthorized || findCookie(recBadCookie.Result().Cookies(), SessionCookieName) == nil {
+			t.Fatalf("invalid cookie: status=%d set-cookie=%q", recBadCookie.Code, recBadCookie.Header().Get("Set-Cookie"))
+		}
+
+		if called.Load() != 0 {
+			t.Fatalf("upstream called %d times", called.Load())
+		}
+	})
+
+	t.Run("upstream 401 clears session without leaking details; upstream 403 preserves body and keeps session", func(t *testing.T) {
+		api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/revoked":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"token revoked: session 42"}`))
+			case "/denied":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"query_result_disclosure_blocked","message":"blocked by policy"}`))
+			}
+		})
+		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		rec401 := httptest.NewRecorder()
+		h.ServeHTTP(rec401, makeReq(http.MethodGet, "/api/proxy/revoked", nil, ""))
+		if rec401.Code != http.StatusUnauthorized || strings.Contains(rec401.Body.String(), "revoked") ||
+			findCookie(rec401.Result().Cookies(), SessionCookieName) == nil {
+			t.Fatalf("upstream 401 handling failed: code=%d body=%s cookie=%v", rec401.Code, rec401.Body.String(), rec401.Header().Get("Set-Cookie"))
+		}
+
+		rec403 := httptest.NewRecorder()
+		h.ServeHTTP(rec403, makeReq(http.MethodGet, "/api/proxy/denied", nil, ""))
+		if rec403.Code != http.StatusForbidden ||
+			decodeJSONMap(t, rec403.Body.Bytes())["error"] != "query_result_disclosure_blocked" ||
+			findCookie(rec403.Result().Cookies(), SessionCookieName) != nil {
+			t.Fatalf("upstream 403 handling failed: code=%d body=%s", rec403.Code, rec403.Body.String())
+		}
+	})
+
+	t.Run("refuses HTML upstream responses and oversized bodies/responses", func(t *testing.T) {
+		api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/html":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte("<html>unsafe</html>"))
+			case "/xhtml":
+				w.Header().Set("Content-Type", "application/xhtml+xml")
+				_, _ = w.Write([]byte("<html/>"))
+			case "/huge":
+				w.Header().Set("Content-Type", "application/json")
+				chunk := bytes.Repeat([]byte("a"), 1024*1024)
+				for i := 0; i < 17; i++ {
+					_, _ = w.Write(chunk)
+				}
+			}
+		})
+		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		for _, p := range []string{"/api/proxy/html", "/api/proxy/xhtml", "/api/proxy/huge"} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, makeReq(http.MethodGet, p, nil, ""))
+			if rec.Code != http.StatusBadGateway {
+				t.Errorf("%s -> status %d, want 502", p, rec.Code)
+			}
+		}
+
+		// Oversized request body (> 10 MiB) -> 413 without calling upstream.
+		reqBig := makeReq(http.MethodPost, "/api/proxy/resources", bytes.NewReader(bytes.Repeat([]byte("x"), 10*1024*1024+1)), testLocalOrigin)
+		recBig := httptest.NewRecorder()
+		h.ServeHTTP(recBig, reqBig)
+		if recBig.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized request -> status %d, want 413", recBig.Code)
+		}
+	})
+
+	t.Run("classifies client cancellation as 499 and proxy backstop timeout as 503", func(t *testing.T) {
+		// Pre-canceled context -> 499 with zero upstream calls.
+		var called atomic.Int32
+		hPre := NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called.Add(1)
+		}), testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+		ctxPre, cancelPre := context.WithCancel(context.Background())
+		cancelPre()
+		recPre := httptest.NewRecorder()
+		hPre.ServeHTTP(recPre, makeReq(http.MethodGet, "/api/proxy/resources", nil, "").WithContext(ctxPre))
+		if recPre.Code != 499 || called.Load() != 0 || recPre.Body.Len() != 0 {
+			t.Fatalf("pre-cancel: code=%d called=%d body=%q", recPre.Code, called.Load(), recPre.Body.String())
+		}
+
+		// Mid-flight client cancel propagates into upstream context -> 499.
+		started := make(chan struct{})
+		upstreamSawCancel := make(chan struct{})
+		hMid := NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-r.Context().Done()
+			close(upstreamSawCancel)
+		}), testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+		ctxMid, cancelMid := context.WithCancel(context.Background())
+		recMid := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hMid.ServeHTTP(recMid, makeReq(http.MethodGet, "/api/proxy/resources", nil, "").WithContext(ctxMid))
+		}()
+		<-started
+		cancelMid()
+		<-upstreamSawCancel
+		<-done
+		if recMid.Code != 499 {
+			t.Fatalf("mid-flight cancel: code=%d, want 499", recMid.Code)
+		}
+
+		// Server-side proxy backstop timeout without client cancel -> 503.
+		hTimeout := NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}), testConsoleFS(), &cfg, WithNow(func() time.Time { return now }), WithProxyTimeout(40*time.Millisecond))
+		recTimeout := httptest.NewRecorder()
+		hTimeout.ServeHTTP(recTimeout, makeReq(http.MethodGet, "/api/proxy/resources", nil, ""))
+		if recTimeout.Code != http.StatusServiceUnavailable {
+			t.Fatalf("backstop timeout: code=%d, want 503", recTimeout.Code)
+		}
+
+		// Upload read failure without client cancel -> 503.
+		reqErrBody := makeReq(http.MethodPost, "/api/proxy/resources", errReader{err: errors.New("broken pipe")}, testLocalOrigin)
+		recErrBody := httptest.NewRecorder()
+		hPre.ServeHTTP(recErrBody, reqErrBody)
+		if recErrBody.Code != http.StatusServiceUnavailable {
+			t.Fatalf("broken upload: code=%d, want 503", recErrBody.Code)
+		}
+	})
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestSinglePortRoutingAndPageGate(t *testing.T) {
+	now := time.Unix(1_752_000_000, 0)
+	cfg := testConfig(t, nil)
+	sealed, err := Seal(SessionPayload{Token: testBearerToken, Role: "admin"}, cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Handler", "api")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"from":"api","path":"` + r.URL.Path + `"}`))
+	})
+	h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+	t.Run("unauthenticated pure Console routes redirect 307 to /login preserving path and query", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/audits?environment=staging", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("status = %d, want 307", rec.Code)
+		}
+		assertSecurityHeaders(t, rec.Header())
+		loc, err := url.Parse(rec.Header().Get("Location"))
+		if err != nil || loc.Path != "/login" || loc.Query().Get("from") != "/audits?environment=staging" || loc.Query().Get("reason") != "" {
+			t.Fatalf("unexpected redirect Location: %q", rec.Header().Get("Location"))
+		}
+	})
+
+	t.Run("invalid cookie on protected Console route redirects with reason=session-expired and clears cookie", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/overview", nil)
+		req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "bad-cookie"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("status = %d, want 307", rec.Code)
+		}
+		loc, _ := url.Parse(rec.Header().Get("Location"))
+		if loc.Path != "/login" || loc.Query().Get("from") != "/overview" || loc.Query().Get("reason") != "session-expired" {
+			t.Fatalf("unexpected Location: %q", rec.Header().Get("Location"))
+		}
+		if !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0") {
+			t.Fatalf("expected cookie clear, got %q", rec.Header().Get("Set-Cookie"))
+		}
+	})
+
+	t.Run("/login with valid session redirects 307 to /overview without clearing cookie; invalid cookie clears it", func(t *testing.T) {
+		reqValid := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/login", nil)
+		reqValid.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		recValid := httptest.NewRecorder()
+		h.ServeHTTP(recValid, reqValid)
+		if recValid.Code != http.StatusTemporaryRedirect || recValid.Header().Get("Location") != "/overview" ||
+			findCookie(recValid.Result().Cookies(), SessionCookieName) != nil {
+			t.Fatalf("/login valid session failed: code=%d loc=%q", recValid.Code, recValid.Header().Get("Location"))
+		}
+
+		reqBad := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/login", nil)
+		reqBad.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "forged"})
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusOK || !strings.Contains(recBad.Body.String(), "controlhub-spa") ||
+			!strings.Contains(recBad.Header().Get("Set-Cookie"), "Max-Age=0") {
+			t.Fatalf("/login bad cookie failed: code=%d set-cookie=%q", recBad.Code, recBad.Header().Get("Set-Cookie"))
+		}
+	})
+
+	t.Run("authenticated root / redirects 307 to /overview and protected route serves index.html", func(t *testing.T) {
+		reqRoot := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/", nil)
+		reqRoot.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		recRoot := httptest.NewRecorder()
+		h.ServeHTTP(recRoot, reqRoot)
+		if recRoot.Code != http.StatusTemporaryRedirect || recRoot.Header().Get("Location") != "/overview" {
+			t.Fatalf("authenticated / got %d loc=%q", recRoot.Code, recRoot.Header().Get("Location"))
+		}
+
+		reqOverview := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/overview", nil)
+		reqOverview.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		recOverview := httptest.NewRecorder()
+		h.ServeHTTP(recOverview, reqOverview)
+		if recOverview.Code != http.StatusOK || !strings.Contains(recOverview.Body.String(), "controlhub-spa") ||
+			recOverview.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("authenticated /overview failed: code=%d cc=%q", recOverview.Code, recOverview.Header().Get("Cache-Control"))
+		}
+		assertSecurityHeaders(t, recOverview.Header())
+	})
+
+	t.Run("disambiguates overlapping /resources and /investigations between browser HTML and REST API", func(t *testing.T) {
+		for _, p := range []string{"/resources", "/resources/42", "/investigations", "/investigations/9"} {
+			// API client with Accept: application/json -> API router.
+			reqAPI := httptest.NewRequest(http.MethodGet, testLocalOrigin+p, nil)
+			reqAPI.Header.Set("Accept", "application/json")
+			recAPI := httptest.NewRecorder()
+			h.ServeHTTP(recAPI, reqAPI)
+			if recAPI.Header().Get("X-Handler") != "api" {
+				t.Errorf("JSON request to %s did not hit API router", p)
+			}
+
+			// API client with Accept: */* (curl/fetch) -> API router.
+			reqWildcard := httptest.NewRequest(http.MethodGet, testLocalOrigin+p, nil)
+			reqWildcard.Header.Set("Accept", "*/*")
+			recWildcard := httptest.NewRecorder()
+			h.ServeHTTP(recWildcard, reqWildcard)
+			if recWildcard.Header().Get("X-Handler") != "api" {
+				t.Errorf("*/* request to %s did not hit API router", p)
+			}
+
+			// Bearer client even with Accept: text/html -> API router.
+			reqBearer := httptest.NewRequest(http.MethodGet, testLocalOrigin+p, nil)
+			reqBearer.Header.Set("Accept", "text/html")
+			reqBearer.Header.Set("Authorization", "Bearer cli-token")
+			recBearer := httptest.NewRecorder()
+			h.ServeHTTP(recBearer, reqBearer)
+			if recBearer.Header().Get("X-Handler") != "api" {
+				t.Errorf("Bearer request to %s did not hit API router", p)
+			}
+
+			// Browser navigation (Accept: text/html, no Authorization) -> SPA page gate.
+			reqBrowser := httptest.NewRequest(http.MethodGet, testLocalOrigin+p, nil)
+			reqBrowser.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+			recBrowser := httptest.NewRecorder()
+			h.ServeHTTP(recBrowser, reqBrowser)
+			if recBrowser.Code != http.StatusTemporaryRedirect {
+				t.Errorf("unauthenticated browser nav to %s got %d, want 307", p, recBrowser.Code)
+			}
+
+			reqBrowserAuthed := httptest.NewRequest(http.MethodGet, testLocalOrigin+p, nil)
+			reqBrowserAuthed.Header.Set("Accept", "text/html,application/xhtml+xml")
+			reqBrowserAuthed.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+			recBrowserAuthed := httptest.NewRecorder()
+			h.ServeHTTP(recBrowserAuthed, reqBrowserAuthed)
+			if recBrowserAuthed.Code != http.StatusOK || !strings.Contains(recBrowserAuthed.Body.String(), "controlhub-spa") {
+				t.Errorf("authenticated browser nav to %s got %d", p, recBrowserAuthed.Code)
+			}
+		}
+	})
+
+	t.Run("direct API infrastructure routes always bypass SPA even with Accept: text/html", func(t *testing.T) {
+		for _, p := range []string{"/health", "/openapi.yaml", "/docs", "/e2e/assembly", "/__health"} {
+			req := httptest.NewRequest(http.MethodGet, testLocalOrigin+p, nil)
+			req.Header.Set("Accept", "text/html")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Header().Get("X-Handler") != "api" {
+				t.Errorf("infra route %s did not hit API router", p)
+			}
+		}
+	})
+
+	t.Run("serves static /assets/* with immutable cache and gzip without requiring session", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/assets/app-abc123.js", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("static asset status = %d", rec.Code)
+		}
+		assertSecurityHeaders(t, rec.Header())
+		if rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+			t.Fatalf("unexpected Cache-Control: %q", rec.Header().Get("Cache-Control"))
+		}
+		if rec.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("expected gzip on static JS asset")
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("gzip decode failed: %v", err)
+		}
+		plain, _ := io.ReadAll(gr)
+		if !strings.Contains(string(plain), "controlhub-spa") {
+			t.Fatalf("unexpected static content")
+		}
+	})
+}

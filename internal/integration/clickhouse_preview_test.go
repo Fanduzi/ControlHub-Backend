@@ -352,7 +352,7 @@ func TestClickHousePreviewHTTP(t *testing.T) {
 		testCHSavedQuery(t, h, target.ID, token, otherToken, adminToken, catalog.Generation, db)
 	})
 	if front := os.Getenv("CONTROLHUB_CH_BROWSER_CHECKOUT"); front != "" && !t.Failed() {
-		srv := httptest.NewServer(h)
+		srv := newBrowserTestServer(t, front, h)
 		defer srv.Close()
 		cmd := exec.Command("node", "scripts/e2e/clickhouse-preview.mjs", srv.URL, strconv.FormatUint(target.ID, 10), email)
 		cmd.Dir = front

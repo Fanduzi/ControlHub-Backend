@@ -296,7 +296,7 @@ If Schemathesis finds contract violations, the test fails with a summary. Report
 
 ## Architecture
 
-ControlHub is a read-heavy resource management backend exposing dictionary-driven APIs for a frontend console. Resources are typed entities (8 types) linked by directed relations (7 types), with immutable origin, environment-scoped aliases, globally unique external identifiers, per-type profile projections, named personal/shared Inventory views, and a taxonomy system of static dictionaries. Manual registration of host, database instance, database cluster, and service requires that type's typed-profile minimum identity; service taxonomy includes worker. Domain Name uses subtype `dns` and a required normalized FQDN; Virtual IP uses subtype `floating` and a required single IP address.
+ControlHub is a read-heavy resource management backend exposing dictionary-driven APIs and an optional Go-embedded Console BFF (`internal/consolebff`, `internal/consoleassets`) for hosting the static Console SPA on a single HTTP listener (see [ADR 2026-12-09](docs/decisions/2026-12-09-go-embedded-console-bff.md)). Resources are typed entities (8 types) linked by directed relations (7 types), with immutable origin, environment-scoped aliases, globally unique external identifiers, per-type profile projections, named personal/shared Inventory views, and a taxonomy system of static dictionaries. Manual registration of host, database instance, database cluster, and service requires that type's typed-profile minimum identity; service taxonomy includes worker. Domain Name uses subtype `dns` and a required normalized FQDN; Virtual IP uses subtype `floating` and a required single IP address.
 
 ### Modules
 

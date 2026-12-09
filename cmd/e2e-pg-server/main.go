@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/consolebff"
 	"github.com/fan/controlhub/internal/serverboot"
 )
 
@@ -125,13 +127,16 @@ func main() {
 	// The run-identity document lets Playwright refuse to reuse a stale or
 	// foreign listener on this port — reuse is never inferred from "something
 	// is listening".
+	consoleHosted := cfg.ConsoleDir != ""
 	assembly := map[string]any{
-		"kind":       "controlhub-e2e-pg-fixture",
-		"runId":      runID,
-		"backendSha": buildInfoSHA(),
-		"pgEntries":  true,
-		"listenAddr": cfg.HTTPAddress(),
+		"kind":          "controlhub-e2e-pg-fixture",
+		"runId":         runID,
+		"backendSha":    buildInfoSHA(),
+		"pgEntries":     true,
+		"consoleHosted": consoleHosted,
+		"listenAddr":    cfg.HTTPAddress(),
 	}
+	harness := newE2EHarness(runID, "http://localhost"+cfg.HTTPAddress())
 	mux := http.NewServeMux()
 	mux.HandleFunc("/e2e/assembly", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -142,7 +147,22 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(assembly)
 	})
-	mux.Handle("/", api.NewRouter(deps))
+	harness.registerControlRoutes(mux)
+	mux.Handle("/", harness.wrapAPI(api.NewRouter(deps)))
+
+	var rootHandler http.Handler = mux
+	if consoleHosted {
+		consoleFS := os.DirFS(cfg.ConsoleDir)
+		info, err := fs.Stat(consoleFS, "index.html")
+		if err != nil || info.IsDir() {
+			log.Fatalf("console BFF: CONTROLHUB_CONSOLE_DIR missing index.html")
+		}
+		bffCfg, err := consolebff.LoadConfigFromEnv()
+		if err != nil {
+			log.Fatalf("console BFF: %v", err)
+		}
+		rootHandler = consolebff.NewHandler(mux, consoleFS, &bffCfg)
+	}
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddress())
 	if err != nil {
@@ -152,7 +172,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{Handler: rootHandler}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

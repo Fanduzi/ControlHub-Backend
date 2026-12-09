@@ -35,6 +35,7 @@ type Config struct {
 	CHPreviewDir                    string
 	RedisWorksheetPath              string
 	MongoWorksheetPath              string
+	ConsoleDir                      string
 }
 
 func LoadDotEnv(filenames ...string) error {
@@ -157,11 +158,16 @@ func Load() (Config, error) {
 			return Config{}, errors.New("catalog sync requires CONTROLHUB_ENVIRONMENT=nonproduction")
 		}
 	}
+	consoleDir := os.Getenv("CONTROLHUB_CONSOLE_DIR")
+	if consoleDir != "" && !filepath.IsAbs(consoleDir) {
+		return Config{}, errors.New("CONTROLHUB_CONSOLE_DIR must be absolute")
+	}
 	return Config{
 		CatalogCollectorID:              catalogCollectorID,
 		RedisWorksheetPath:              redisPath,
 		MongoWorksheetPath:              mongoPath,
 		CHPreviewDir:                    previewDir,
+		ConsoleDir:                      consoleDir,
 		Port:                            port,
 		DatabaseDSN:                     os.Getenv("DATABASE_DSN"),
 		JWTSecret:                       os.Getenv("JWT_SECRET"),

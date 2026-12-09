@@ -1,4 +1,4 @@
-.PHONY: test test-integration test-ingestion-integration test-openapi-fuzz run run-query-dev openapi-validate migrate-up migrate-status migrate-down-one migrate-reset-dev cutover-local seed-query-dev-credential seed-query-dev-target query-e2e-mysql-up query-e2e-mysql-down query-e2e-mysql-status argon2id-budget release-local-gates release-docker-gates release-readiness-gates
+.PHONY: test test-integration test-ingestion-integration test-openapi-fuzz run run-query-dev build-single-binary openapi-validate migrate-up migrate-status migrate-down-one migrate-reset-dev cutover-local seed-query-dev-credential seed-query-dev-target query-e2e-mysql-up query-e2e-mysql-down query-e2e-mysql-status argon2id-budget release-local-gates release-docker-gates release-readiness-gates
 
 GOOSE := $(shell go env GOPATH)/bin/goose
 GOOSE_DRIVER := mysql
@@ -36,6 +36,15 @@ openapi-validate: ## Validate internal/openapi/openapi.yaml
 
 run:
 	go run ./cmd/server
+
+build-single-binary: ## Build a single ControlHub binary embedding static Console SPA assets (requires CONSOLE_DIST=/abs/path/to/dist)
+	@test -n "$(CONSOLE_DIST)" || { echo "Error: set CONSOLE_DIST=/abs/path/to/ControlHub-Frontend/dist"; exit 1; }
+	@test -f "$(CONSOLE_DIST)/index.html" || { echo "Error: $(CONSOLE_DIST)/index.html not found"; exit 1; }
+	@rm -rf internal/consoleassets/dist
+	@cp -R "$(CONSOLE_DIST)" internal/consoleassets/dist
+	@mkdir -p bin
+	@go build -tags console_embed -o bin/controlhub ./cmd/server && rm -rf internal/consoleassets/dist || (rm -rf internal/consoleassets/dist; exit 1)
+	@echo "Built single binary: bin/controlhub"
 
 run-query-dev: ## Start the backend for local Query Workbench acceptance: ensure the Query E2E fixture, seed the Local MySQL Query Dev target (idempotent), then run the server on APP_PORT with an ephemeral JWT_SECRET (no DSNs/secrets printed)
 	bash scripts/run-query-dev.sh
