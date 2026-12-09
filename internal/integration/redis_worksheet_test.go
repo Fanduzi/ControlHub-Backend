@@ -522,8 +522,26 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		if countPair() != before+22 {
 			t.Fatal("browser Run outcomes did not match Redis evidence")
 		}
+		// Restore generous limits after the browser throttle scenario so
+		// subsequent subtests are not left pinned at runsPerMinutePerUser=1.
+		manifest["limits"] = map[string]any{"maxConcurrentRuns": 16, "maxConcurrentRunsPerUser": 4, "runsPerSecond": 50, "runsPerMinutePerUser": 600}
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Run("typed collection reads and redacted slowlog", func(t *testing.T) {
+		typedUser := insertAuthzTestUser(t, db, "redis-worksheet-typed@example.com", "editor")
+		t.Cleanup(func() { deleteAuthzTestUser(t, db, typedUser) })
+		typedBearer := mustLogin(t, h, "redis-worksheet-typed@example.com", "secret123")
+		prevUsers := manifest["users"]
+		manifest["users"] = []uint64{user, typedUser}
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			manifest["users"] = prevUsers
+			_ = publish()
+		})
 		const (
 			listKey    = "demo:order:list:1"
 			listMasked = "demo:order:list:masked"
@@ -580,7 +598,7 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := doBearerWithBody(t, h, "POST", path+"/execute", bearer, string(body))
+			r := doBearerWithBody(t, h, "POST", path+"/execute", typedBearer, string(body))
 			if r.Code != wantStatus {
 				t.Fatalf("%q status=%d want=%d body=%s", command, r.Code, wantStatus, r.Body.String())
 			}
@@ -625,7 +643,7 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 		})
 
 		// Objects browser surfaces approved typed keys.
-		listed := doBearer(t, h, "GET", fmt.Sprintf("/query-targets?targetId=%d", target.ID), bearer)
+		listed := doBearer(t, h, "GET", fmt.Sprintf("/query-targets?targetId=%d", target.ID), typedBearer)
 		var listResp model.QueryTargetListResponse
 		if listed.Code != 200 || json.Unmarshal(listed.Body.Bytes(), &listResp) != nil || len(listResp.Items) != 1 {
 			t.Fatalf("discovery failed: %d %s", listed.Code, listed.Body.String())
