@@ -339,10 +339,11 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 	}
 	for _, statement := range []string{"GET demo:order:large", "GET demo:order:binary", "GET " + hashKey, "SET " + key1 + " changed", "GET " + key1 + "\nGET " + key2,
 		"HGET " + hashKey + " large", "HGET " + hashKey + " binary", "HGET " + key1 + " status",
-		"HSET " + hashKey + " status x", "HGETALL " + hashKey, "HGET " + hashKey + " status\nHGET " + hashKey + " region", "HGET " + hashKey,
+		"HSET " + hashKey + " status x", "HGET " + hashKey + " status\nHGET " + hashKey + " region", "HGET " + hashKey,
 		"TYPE demo:order:*", "TTL " + key1 + " field", "TYPE " + key1 + "\nTTL " + key1, "PTTL " + key1, "EXPIRE " + key1 + " 600"} {
 		run(h, bearer, request(statement), 400, "validation_failed")
 	}
+	run(h, bearer, request("HGETALL "+hashKey), 403, "query_result_disclosure_blocked")
 	run(h, bearer, request("GET demo:private:101"), 403, "query_result_disclosure_blocked")
 	run(h, bearer, request("HGET "+hashKey+" secret"), 403, "query_result_disclosure_blocked")
 	run(h, bearer, request("HGET demo:private:101 status"), 403, "query_result_disclosure_blocked")
@@ -522,20 +523,221 @@ func TestRedisWorksheetHTTP(t *testing.T) {
 			t.Fatal("browser Run outcomes did not match Redis evidence")
 		}
 	}
+	t.Run("typed collection reads and redacted slowlog", func(t *testing.T) {
+		const (
+			listKey    = "demo:order:list:1"
+			listMasked = "demo:order:list:masked"
+			listLarge  = "demo:order:list:large"
+			hashWide   = "demo:order:hash:wide"
+			hashMasked = "demo:order:hash:masked"
+			setWide    = "demo:order:set:wide"
+			setMasked  = "demo:order:set:masked"
+			zsetKey    = "demo:order:zset:1"
+			zsetMasked = "demo:order:zset:masked"
+		)
+		if err := redis.expect(":3", "RPUSH", listKey, "step-1", "step-2", "step-3"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "RPUSH", listMasked, "fixture-list-secret"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "RPUSH", listLarge, strings.Repeat("x", 2048)); err != nil {
+			t.Fatal(err)
+		}
+		hArgs := make([]string, 0, 1+1+55*2)
+		hArgs = append(hArgs, "HSET", hashWide)
+		for i := 0; i < 55; i++ {
+			hArgs = append(hArgs, fmt.Sprintf("f%02d", i), fmt.Sprintf("v%02d", i))
+		}
+		if err := redis.expect(":55", hArgs...); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "HSET", hashMasked, "email", "fixture-hash-secret"); err != nil {
+			t.Fatal(err)
+		}
+		sArgs := make([]string, 0, 2+55)
+		sArgs = append(sArgs, "SADD", setWide)
+		for i := 0; i < 55; i++ {
+			sArgs = append(sArgs, fmt.Sprintf("m%02d", i))
+		}
+		if err := redis.expect(":55", sArgs...); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "SADD", setMasked, "fixture-set-secret"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":3", "ZADD", zsetKey, "10.5", "alice", "20", "bob", "42.25", "carol"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect(":1", "ZADD", zsetMasked, "1", "fixture-zset-secret"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Fail-closed before approvals are added.
+		runMulti := func(command string, wantStatus int, wantCode string) (model.QueryExecuteResponse, string) {
+			t.Helper()
+			body, err := json.Marshal(model.QueryExecuteRequest{Statement: command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := doBearerWithBody(t, h, "POST", path+"/execute", bearer, string(body))
+			if r.Code != wantStatus {
+				t.Fatalf("%q status=%d want=%d body=%s", command, r.Code, wantStatus, r.Body.String())
+			}
+			var out model.QueryExecuteResponse
+			if wantStatus == 200 {
+				if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil || out.ExecutionID == 0 || out.Engine != "redis" || len(out.CellTruncated) != len(out.Rows) {
+					t.Fatalf("unexpected multi-row Redis result contract for %q: %s", command, r.Body.String())
+				}
+			} else if !strings.Contains(r.Body.String(), `"error":"`+wantCode+`"`) || strings.Contains(r.Body.String(), `"rows"`) {
+				t.Fatalf("unexpected error contract for %q: %s", command, r.Body.String())
+			}
+			return out, r.Body.String()
+		}
+
+		runMulti("SLOWLOG GET 5", 403, "query_not_allowed")
+		runMulti("LRANGE "+listKey+" 0 5", 403, "query_result_disclosure_blocked")
+		runMulti("HGETALL "+hashWide, 403, "query_result_disclosure_blocked")
+		runMulti("SMEMBERS "+setWide, 403, "query_result_disclosure_blocked")
+		runMulti("ZRANGE "+zsetKey+" 0 5", 403, "query_result_disclosure_blocked")
+
+		// Grant ONLY +lrange +hscan +sscan +zrange +slowlog|get (deliberately
+		// NOT +hgetall, NOT +smembers, NOT +slowlog|reset) to prove on real
+		// Redis that HGETALL uses HSCAN and SMEMBERS uses SSCAN.
+		if err := redis.expect("+OK", "ACL", "SETUSER", "reader", "+lrange", "+hscan", "+sscan", "+zrange", "+slowlog|get"); err != nil {
+			t.Fatal(err)
+		}
+		manifest["listKeys"] = map[string]model.ResultDisclosureMode{listKey: raw, listMasked: model.ResultDisclosureMaskedNoCopy, listLarge: raw}
+		manifest["hashKeys"] = map[string]model.ResultDisclosureMode{hashWide: raw, hashMasked: model.ResultDisclosureMaskedNoCopy}
+		manifest["setKeys"] = map[string]model.ResultDisclosureMode{setWide: raw, setMasked: model.ResultDisclosureMaskedNoCopy}
+		manifest["zsetKeys"] = map[string]model.ResultDisclosureMode{zsetKey: raw, zsetMasked: model.ResultDisclosureMaskedNoCopy}
+		manifest["allowSlowlog"] = true
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			delete(manifest, "listKeys")
+			delete(manifest, "hashKeys")
+			delete(manifest, "setKeys")
+			delete(manifest, "zsetKeys")
+			delete(manifest, "allowSlowlog")
+			_ = publish()
+		})
+
+		// Objects browser surfaces approved typed keys.
+		listed := doBearer(t, h, "GET", fmt.Sprintf("/query-targets?targetId=%d", target.ID), bearer)
+		var listResp model.QueryTargetListResponse
+		if listed.Code != 200 || json.Unmarshal(listed.Body.Bytes(), &listResp) != nil || len(listResp.Items) != 1 {
+			t.Fatalf("discovery failed: %d %s", listed.Code, listed.Body.String())
+		}
+		objectNames := make([]string, 0, len(listResp.Items[0].SchemaPreview))
+		for _, node := range listResp.Items[0].SchemaPreview {
+			objectNames = append(objectNames, node.Name)
+		}
+		for _, expected := range []string{listKey, hashWide, setWide, zsetKey} {
+			if !slices.Contains(objectNames, expected) {
+				t.Fatalf("typed key %q missing from Objects browser: %v", expected, objectNames)
+			}
+		}
+
+		// LRANGE: raw, masked, oversized, invalid span.
+		lr, _ := runMulti("LRANGE "+listKey+" 0 2", 200, "")
+		if len(lr.Rows) != 3 || lr.Columns[0].Name != "index" || lr.Columns[1].Name != "value" || lr.Rows[0][0] != "0" || lr.Rows[0][1] != "step-1" || lr.Rows[2][0] != "2" || lr.Rows[2][1] != "step-3" {
+			t.Fatalf("unexpected LRANGE result: %+v", lr)
+		}
+		lrMasked, lrMaskedBody := runMulti("LRANGE "+listMasked+" 0 2", 200, "")
+		if len(lrMasked.Rows) != 1 || lrMasked.Rows[0][1] != "[MASKED]" || lrMasked.Columns[1].CopyAllowed || strings.Contains(lrMaskedBody, "fixture-list-secret") {
+			t.Fatalf("unexpected masked LRANGE: %+v", lrMasked)
+		}
+		runMulti("LRANGE "+listLarge+" 0 2", 400, "validation_failed")
+		runMulti("LRANGE "+listKey+" 0 50", 400, "validation_failed")
+		runMulti("LRANGE "+listKey+" -1 2", 400, "validation_failed")
+
+		// HGETALL via bounded HSCAN: caps 55-field hash at 50 pairs + truncated=true.
+		hg, _ := runMulti("HGETALL "+hashWide, 200, "")
+		if len(hg.Rows) != 50 || !hg.Truncated || hg.Columns[0].Name != "field" || hg.Columns[1].Name != "value" {
+			t.Fatalf("unexpected HGETALL result: rows=%d truncated=%v cols=%+v", len(hg.Rows), hg.Truncated, hg.Columns)
+		}
+		hgMasked, hgMaskedBody := runMulti("HGETALL "+hashMasked, 200, "")
+		if len(hgMasked.Rows) != 1 || hgMasked.Rows[0][0] != "email" || hgMasked.Rows[0][1] != "[MASKED]" || hgMasked.Columns[1].CopyAllowed || strings.Contains(hgMaskedBody, "fixture-hash-secret") {
+			t.Fatalf("unexpected masked HGETALL: %+v", hgMasked)
+		}
+
+		// SMEMBERS via bounded SSCAN: caps 55-member set at 50 + truncated=true.
+		sm, _ := runMulti("SMEMBERS "+setWide, 200, "")
+		if len(sm.Rows) != 50 || !sm.Truncated || len(sm.Columns) != 1 || sm.Columns[0].Name != "member" {
+			t.Fatalf("unexpected SMEMBERS result: rows=%d truncated=%v cols=%+v", len(sm.Rows), sm.Truncated, sm.Columns)
+		}
+		smMasked, smMaskedBody := runMulti("SMEMBERS "+setMasked, 200, "")
+		if len(smMasked.Rows) != 1 || smMasked.Rows[0][0] != "[MASKED]" || smMasked.Columns[0].CopyAllowed || strings.Contains(smMaskedBody, "fixture-set-secret") {
+			t.Fatalf("unexpected masked SMEMBERS: %+v", smMasked)
+		}
+
+		// ZRANGE without and with WITHSCORES + masked member.
+		zr, _ := runMulti("ZRANGE "+zsetKey+" 0 5", 200, "")
+		if len(zr.Rows) != 3 || len(zr.Columns) != 2 || zr.Columns[0].Name != "rank" || zr.Columns[1].Name != "member" || zr.Rows[0][1] != "alice" {
+			t.Fatalf("unexpected ZRANGE result: %+v", zr)
+		}
+		zrs, _ := runMulti("zrange "+zsetKey+" 0 5 withscores", 200, "")
+		if len(zrs.Rows) != 3 || len(zrs.Columns) != 3 || zrs.Columns[2].Name != "score" || zrs.Rows[0][2] != "10.5" || zrs.Rows[2][2] != "42.25" {
+			t.Fatalf("unexpected ZRANGE WITHSCORES result: %+v", zrs)
+		}
+		zrsMasked, zrsMaskedBody := runMulti("ZRANGE "+zsetMasked+" 0 5 WITHSCORES", 200, "")
+		if len(zrsMasked.Rows) != 1 || zrsMasked.Rows[0][1] != "[MASKED]" || zrsMasked.Columns[1].CopyAllowed || zrsMasked.Rows[0][2] != "1" || strings.Contains(zrsMaskedBody, "fixture-zset-secret") {
+			t.Fatalf("unexpected masked ZRANGE: %+v", zrsMasked)
+		}
+
+		// SLOWLOG GET: log every command and prove keys/secrets are stripped.
+		if err := redis.expect("+OK", "CONFIG", "SET", "slowlog-log-slower-than", "0"); err != nil {
+			t.Fatal(err)
+		}
+		if err := redis.expect("+OK", "SET", "demo:private:slowsecret", "fixture-slowlog-secret"); err != nil {
+			t.Fatal(err)
+		}
+		sl, slBody := runMulti("SLOWLOG GET 10", 200, "")
+		if len(sl.Rows) == 0 || len(sl.Columns) != 4 || sl.Columns[0].Name != "id" || sl.Columns[1].Name != "timestamp_utc" || sl.Columns[2].Name != "duration_us" || sl.Columns[3].Name != "command_name" {
+			t.Fatalf("unexpected SLOWLOG contract: %+v", sl)
+		}
+		for _, leaked := range []string{"demo:private:slowsecret", "fixture-slowlog-secret", "127.0.0.1"} {
+			if strings.Contains(slBody, leaked) {
+				t.Fatalf("SLOWLOG response leaked %q: %s", leaked, slBody)
+			}
+		}
+		foundSet := false
+		for _, row := range sl.Rows {
+			if row[3] == "SET" {
+				foundSet = true
+				if _, err := time.Parse(time.RFC3339, fmt.Sprint(row[1])); err != nil {
+					t.Fatalf("invalid RFC3339 timestamp_utc: %v", row[1])
+				}
+			}
+		}
+		if !foundSet {
+			t.Fatalf("expected SET command_name in SLOWLOG entries: %+v", sl.Rows)
+		}
+		runMulti("SLOWLOG GET 26", 400, "validation_failed")
+		runMulti("SLOWLOG RESET", 400, "validation_failed")
+
+		// Revoking allowSlowlog closes SLOWLOG immediately.
+		manifest["allowSlowlog"] = false
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		runMulti("SLOWLOG GET 5", 403, "query_not_allowed")
+	})
+
 	var privateEvidence int
 	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND (statement_preview LIKE '%demo:%' OR full_statement IS NOT NULL OR error_message LIKE '%fixture-%' OR statement_digest<>'')`, target.ID).Scan(&privateEvidence); err != nil || privateEvidence != 0 {
 		t.Fatalf("Redis persisted protected evidence: %d: %v", privateEvidence, err)
 	}
 	var unlabeled int
-	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview NOT IN ('Redis GET','Redis HGET','Redis TYPE','Redis TTL') AND NOT (statement_preview='' AND status='rejected' AND error_code='query_not_allowed')`, target.ID).Scan(&unlabeled); err != nil || unlabeled != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview NOT IN ('Redis GET','Redis HGET','Redis TYPE','Redis TTL','Redis LRANGE','Redis HGETALL','Redis SMEMBERS','Redis ZRANGE','Redis SLOWLOG') AND NOT (statement_preview='' AND status='rejected' AND error_code='query_not_allowed')`, target.ID).Scan(&unlabeled); err != nil || unlabeled != 0 {
 		t.Fatalf("Redis statement previews left the fixed labels: %d: %v", unlabeled, err)
 	}
-	var hgetRuns int
-	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview='Redis HGET'`, target.ID).Scan(&hgetRuns); err != nil || hgetRuns == 0 {
-		t.Fatalf("Redis HGET history rows missing: %d: %v", hgetRuns, err)
-	}
-	var typeRuns, ttlRuns int
-	if err := db.QueryRow(`SELECT (SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview='Redis TYPE'),(SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview='Redis TTL')`, target.ID, target.ID).Scan(&typeRuns, &ttlRuns); err != nil || typeRuns == 0 || ttlRuns == 0 {
-		t.Fatalf("Redis TYPE/TTL history rows missing: type=%d ttl=%d err=%v", typeRuns, ttlRuns, err)
+	for _, label := range []string{"Redis HGET", "Redis TYPE", "Redis TTL", "Redis LRANGE", "Redis HGETALL", "Redis SMEMBERS", "Redis ZRANGE", "Redis SLOWLOG"} {
+		var cnt int
+		if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview=?`, target.ID, label).Scan(&cnt); err != nil || cnt == 0 {
+			t.Fatalf("Redis history rows missing for %s: count=%d err=%v", label, cnt, err)
+		}
 	}
 }

@@ -189,28 +189,66 @@ func (q chSelect) compile(db string, c chCatalog, maxRows int, page *model.Query
 	if q.group != "" && !raw(q.group) {
 		return nil, ErrQueryDisclosureBlocked
 	}
-	if q.order != "" && q.order != q.countAlias && !raw(q.order) {
-		return nil, ErrQueryDisclosureBlocked
+	if q.order != "" {
+		if _, isAgg := q.aggregates[q.order]; !isAgg && !raw(q.order) {
+			return nil, ErrQueryDisclosureBlocked
+		}
 	}
 	var selectList []string
 	for _, name := range q.columns {
-		typ, mode := types[name], modes[name]
-		if q.countAlias != "" && name == q.countAlias {
-			typ = "UInt64"
-			mode = model.ResultDisclosureRawCopyAllowed
-			selectList = append(selectList, "count() AS `"+name+"`")
+		var typ string
+		var mode model.ResultDisclosureMode
+		var nullable bool
+		if agg, isAgg := q.aggregates[name]; isAgg {
+			if agg.fn == "count" {
+				typ = "UInt64"
+				mode = model.ResultDisclosureRawCopyAllowed
+			} else {
+				colType, colMode := types[agg.col], modes[agg.col]
+				if colType == "" || colMode != model.ResultDisclosureRawCopyAllowed {
+					return nil, ErrQueryDisclosureBlocked
+				}
+				switch agg.fn {
+				case "sum":
+					if colType != "UInt32" && colType != "UInt64" {
+						return nil, ErrQueryValidationFailed
+					}
+					typ = "UInt64"
+				case "avg":
+					if colType != "UInt32" && colType != "UInt64" {
+						return nil, ErrQueryValidationFailed
+					}
+					typ = "Float64"
+					nullable = true
+				case "uniqExact":
+					typ = "UInt64"
+				case "min", "max":
+					typ = colType
+					nullable = colType == "Nullable(String)"
+				default:
+					return nil, ErrQueryValidationFailed
+				}
+				mode = model.ResultDisclosureRawCopyAllowed
+			}
+			selectList = append(selectList, agg.sqlExpr()+" AS `"+name+"`")
 		} else {
+			typ, mode = types[name], modes[name]
 			if typ == "" || mode.Validate() != nil {
 				return nil, ErrQueryDisclosureBlocked
 			}
+			nullable = typ == "Nullable(String)"
 			selectList = append(selectList, "src.`"+name+"`")
 		}
-		result.columns = append(result.columns, model.QueryResultColumn{Name: name, DatabaseType: typ, Nullable: typ == "Nullable(String)"})
+		result.columns = append(result.columns, model.QueryResultColumn{Name: name, DatabaseType: typ, Nullable: nullable})
 		result.plan.Columns = append(result.plan.Columns, ColumnDisclosure{Mode: mode, CopyAllowed: mode == model.ResultDisclosureRawCopyAllowed})
 	}
 	query := "SELECT " + strings.Join(selectList, ",") + " FROM `" + db + "`.`" + q.table + "` AS src"
 	if q.where != nil {
-		filter := chPredicate{types: types, modes: modes, params: result.params, countAlias: q.countAlias, template: q.template}
+		aggAliases := make(map[string]bool, len(q.aggregates))
+		for alias := range q.aggregates {
+			aggAliases[alias] = true
+		}
+		filter := chPredicate{types: types, modes: modes, params: result.params, aggAliases: aggAliases, template: q.template}
 		expr, err := filter.compile(q.where, 0)
 		if err != nil {
 			return nil, err
@@ -224,8 +262,8 @@ func (q chSelect) compile(db string, c chCatalog, maxRows int, page *model.Query
 		query += " GROUP BY src.`" + q.group + "`"
 	}
 	if q.order != "" {
-		if q.order == q.countAlias {
-			query += " ORDER BY count()"
+		if agg, isAgg := q.aggregates[q.order]; isAgg {
+			query += " ORDER BY " + agg.sqlExpr()
 		} else {
 			query += " ORDER BY src.`" + q.order + "`"
 		}

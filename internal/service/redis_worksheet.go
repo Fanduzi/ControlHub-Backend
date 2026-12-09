@@ -22,9 +22,12 @@ import (
 )
 
 const (
-	redisWorksheetTimeout = 2 * time.Second
-	redisManifestMaxBytes = 64 << 10
-	redisKeyPattern       = `[A-Za-z0-9:_-]{1,128}`
+	redisWorksheetTimeout    = 2 * time.Second
+	redisManifestMaxBytes    = 64 << 10
+	redisKeyPattern          = `[A-Za-z0-9:_-]{1,128}`
+	redisCollectionMaxItems  = 50
+	redisSlowlogDefaultCount = 10
+	redisSlowlogMaxCount     = 25
 )
 
 var (
@@ -32,6 +35,11 @@ var (
 	redisGet      = regexp.MustCompile(`^(?i:GET)[ \t]+(` + redisKeyPattern + `)$`)
 	redisHGet     = regexp.MustCompile(`^(?i:HGET)[ \t]+(` + redisKeyPattern + `)[ \t]+(` + redisKeyPattern + `)$`)
 	redisMetadata = regexp.MustCompile(`^(?i:(TYPE|TTL))[ \t]+(` + redisKeyPattern + `)$`)
+	redisLRange   = regexp.MustCompile(`^(?i:LRANGE)[ \t]+(` + redisKeyPattern + `)[ \t]+(-?[0-9]+)[ \t]+(-?[0-9]+)$`)
+	redisHGetAll  = regexp.MustCompile(`^(?i:HGETALL)[ \t]+(` + redisKeyPattern + `)$`)
+	redisSMembers = regexp.MustCompile(`^(?i:SMEMBERS)[ \t]+(` + redisKeyPattern + `)$`)
+	redisZRange   = regexp.MustCompile(`^(?i:ZRANGE)[ \t]+(` + redisKeyPattern + `)[ \t]+(-?[0-9]+)[ \t]+(-?[0-9]+)(?:[ \t]+(?i:(WITHSCORES)))?$`)
+	redisSlowlog  = regexp.MustCompile(`^(?i:SLOWLOG)[ \t]+(?i:GET)(?:[ \t]+(-?[0-9]+))?$`)
 	redisUsername = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
@@ -68,6 +76,11 @@ type redisApproval struct {
 	Users          []uint64                                         `json:"users"`
 	Keys           map[string]model.ResultDisclosureMode            `json:"keys"`
 	HashFields     map[string]map[string]model.ResultDisclosureMode `json:"hashFields"`
+	ListKeys       map[string]model.ResultDisclosureMode            `json:"listKeys,omitempty"`
+	HashKeys       map[string]model.ResultDisclosureMode            `json:"hashKeys,omitempty"`
+	SetKeys        map[string]model.ResultDisclosureMode            `json:"setKeys,omitempty"`
+	ZSetKeys       map[string]model.ResultDisclosureMode            `json:"zsetKeys,omitempty"`
+	AllowSlowlog   bool                                             `json:"allowSlowlog,omitempty"`
 	SearchPrefixes []string                                         `json:"searchPrefixes"`
 	MetadataKeys   []string                                         `json:"metadataKeys"`
 	Limits         *worksheetRunLimitsWire                          `json:"limits"`
@@ -102,13 +115,17 @@ func (s *RedisWorksheet) approval(target model.QueryTarget, user uint64) (redisA
 	if err != nil || len(data) > redisManifestMaxBytes || json.Unmarshal(data, &a) != nil {
 		return redisApproval{}, ErrQueryNotAllowed
 	}
+	hasApproval := len(a.Keys) > 0 || len(a.HashFields) > 0 || len(a.MetadataKeys) > 0 || len(a.SearchPrefixes) > 0 ||
+		len(a.ListKeys) > 0 || len(a.HashKeys) > 0 || len(a.SetKeys) > 0 || len(a.ZSetKeys) > 0 || a.AllowSlowlog
 	if a.TargetID != target.ResourceID || a.Environment != t.Environment || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(a.Users, user) ||
-		!redisUsername.MatchString(a.User) || a.User == "default" || model.ValidateCredentialRef(a.CredentialRef) != nil || (len(a.Keys) == 0 && len(a.HashFields) == 0 && len(a.MetadataKeys) == 0 && len(a.SearchPrefixes) == 0) {
+		!redisUsername.MatchString(a.User) || a.User == "default" || model.ValidateCredentialRef(a.CredentialRef) != nil || !hasApproval {
 		return redisApproval{}, ErrQueryNotAllowed
 	}
-	for key, mode := range a.Keys {
-		if !redisKey.MatchString(key) || mode.Validate() != nil {
-			return redisApproval{}, ErrQueryNotAllowed
+	for _, keyMap := range []map[string]model.ResultDisclosureMode{a.Keys, a.ListKeys, a.HashKeys, a.SetKeys, a.ZSetKeys} {
+		for key, mode := range keyMap {
+			if !redisKey.MatchString(key) || mode.Validate() != nil {
+				return redisApproval{}, ErrQueryNotAllowed
+			}
 		}
 	}
 	for key, fields := range a.HashFields {
@@ -188,25 +205,25 @@ func (s *RedisWorksheet) applyWorksheetActions(ctx context.Context, target *mode
 	if _, _, err := s.binding(ctx, *target, a); err != nil {
 		return nil
 	}
-	keys := make([]string, 0, len(a.Keys)+len(a.HashFields))
-	seen := make(map[string]bool, len(a.Keys)+len(a.HashFields))
-	for key := range a.Keys {
+	totalKeys := len(a.Keys) + len(a.HashFields) + len(a.MetadataKeys) + len(a.ListKeys) + len(a.HashKeys) + len(a.SetKeys) + len(a.ZSetKeys)
+	keys := make([]string, 0, totalKeys)
+	seen := make(map[string]bool, totalKeys)
+	addKey := func(key string) {
 		if !seen[key] {
 			seen[key] = true
 			keys = append(keys, key)
+		}
+	}
+	for _, keyMap := range []map[string]model.ResultDisclosureMode{a.Keys, a.ListKeys, a.HashKeys, a.SetKeys, a.ZSetKeys} {
+		for key := range keyMap {
+			addKey(key)
 		}
 	}
 	for key := range a.HashFields {
-		if !seen[key] {
-			seen[key] = true
-			keys = append(keys, key)
-		}
+		addKey(key)
 	}
 	for _, key := range a.MetadataKeys {
-		if !seen[key] {
-			seen[key] = true
-			keys = append(keys, key)
-		}
+		addKey(key)
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
@@ -231,7 +248,7 @@ func (s *RedisWorksheet) applyWorksheetActions(ctx context.Context, target *mode
 	target.Governance.SafetyState = model.SafetyStateReadonlySandboxEnabled
 	target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 	target.Governance.SafetyNote = "Approved read-only Redis worksheet"
-	target.Governance.PolicyNotes = []string{"Non-production, GET, HGET, TYPE and TTL within approved DB 0 scope"}
+	target.Governance.PolicyNotes = []string{"Non-production, bounded read-only Redis commands within approved DB 0 scope"}
 	return a.SearchPrefixes
 }
 
@@ -245,7 +262,7 @@ func (s *RedisWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	} else {
 		rec.ActorMachinePrincipalID = identity.ID
 	}
-	columns, rows, err := s.read(attempt, cancel, identity, target, req, &rec)
+	columns, rows, truncated, limitApplied, err := s.read(attempt, cancel, identity, target, req, &rec)
 	if attempt.Err() != nil {
 		err = attempt.Err()
 	}
@@ -269,10 +286,14 @@ func (s *RedisWorksheet) execute(ctx context.Context, identity model.QueryExecut
 	if err != nil {
 		return model.QueryExecuteResponse{}, err
 	}
+	cellTruncated := make([][]bool, len(rows))
+	for i := range rows {
+		cellTruncated[i] = make([]bool, len(columns))
+	}
 	return model.QueryExecuteResponse{
 		ExecutionID: id, TargetResourceID: target.ResourceID, Engine: rec.Engine, Status: rec.Status,
-		Columns: columns, Rows: rows, RowCount: rec.RowCount, LimitApplied: 1,
-		CellTruncated: [][]bool{{false}},
+		Columns: columns, Rows: rows, RowCount: rec.RowCount, Truncated: truncated, LimitApplied: limitApplied,
+		CellTruncated: cellTruncated,
 		ExecutedAt:    started.UTC(), DurationMs: rec.DurationMs,
 	}, nil
 }
@@ -288,83 +309,290 @@ func redisStatementPreview(statement string) string {
 			return "Redis TYPE"
 		case "TTL":
 			return "Redis TTL"
+		case "LRANGE":
+			return "Redis LRANGE"
+		case "HGETALL":
+			return "Redis HGETALL"
+		case "SMEMBERS":
+			return "Redis SMEMBERS"
+		case "ZRANGE":
+			return "Redis ZRANGE"
+		case "SLOWLOG":
+			return "Redis SLOWLOG"
 		}
 	}
 	return "Redis GET"
 }
 
-func (s *RedisWorksheet) read(ctx context.Context, cancel context.CancelFunc, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, error) {
+type redisCommandKind int
+
+const (
+	redisCmdGet redisCommandKind = iota
+	redisCmdHGet
+	redisCmdMetadata
+	redisCmdLRange
+	redisCmdHGetAll
+	redisCmdSMembers
+	redisCmdZRange
+	redisCmdSlowlog
+)
+
+type redisCommand struct {
+	kind       redisCommandKind
+	verb       string
+	key        string
+	field      string
+	start      int64
+	stop       int64
+	withScores bool
+	count      int
+}
+
+func parseRedisCommand(statement string) (redisCommand, error) {
+	if parts := redisGet.FindStringSubmatch(statement); parts != nil {
+		return redisCommand{kind: redisCmdGet, key: parts[1]}, nil
+	}
+	if parts := redisHGet.FindStringSubmatch(statement); parts != nil {
+		return redisCommand{kind: redisCmdHGet, key: parts[1], field: parts[2]}, nil
+	}
+	if parts := redisMetadata.FindStringSubmatch(statement); parts != nil {
+		return redisCommand{kind: redisCmdMetadata, verb: strings.ToUpper(parts[1]), key: parts[2]}, nil
+	}
+	if parts := redisLRange.FindStringSubmatch(statement); parts != nil {
+		start, err1 := strconv.ParseInt(parts[2], 10, 64)
+		stop, err2 := strconv.ParseInt(parts[3], 10, 64)
+		if err1 != nil || err2 != nil || start < 0 || stop < start || stop-start >= redisCollectionMaxItems {
+			return redisCommand{}, ErrQueryValidationFailed
+		}
+		return redisCommand{kind: redisCmdLRange, key: parts[1], start: start, stop: stop}, nil
+	}
+	if parts := redisHGetAll.FindStringSubmatch(statement); parts != nil {
+		return redisCommand{kind: redisCmdHGetAll, key: parts[1]}, nil
+	}
+	if parts := redisSMembers.FindStringSubmatch(statement); parts != nil {
+		return redisCommand{kind: redisCmdSMembers, key: parts[1]}, nil
+	}
+	if parts := redisZRange.FindStringSubmatch(statement); parts != nil {
+		start, err1 := strconv.ParseInt(parts[2], 10, 64)
+		stop, err2 := strconv.ParseInt(parts[3], 10, 64)
+		if err1 != nil || err2 != nil || start < 0 || stop < start || stop-start >= redisCollectionMaxItems {
+			return redisCommand{}, ErrQueryValidationFailed
+		}
+		return redisCommand{kind: redisCmdZRange, key: parts[1], start: start, stop: stop, withScores: parts[4] != ""}, nil
+	}
+	if parts := redisSlowlog.FindStringSubmatch(statement); parts != nil {
+		count := redisSlowlogDefaultCount
+		if parts[1] != "" {
+			n, err := strconv.Atoi(parts[1])
+			if err != nil || n < 1 || n > redisSlowlogMaxCount {
+				return redisCommand{}, ErrQueryValidationFailed
+			}
+			count = n
+		}
+		return redisCommand{kind: redisCmdSlowlog, count: count}, nil
+	}
+	return redisCommand{}, ErrQueryValidationFailed
+}
+
+func (s *RedisWorksheet) read(ctx context.Context, cancel context.CancelFunc, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, bool, int, error) {
 	user, err := personalApprovalUser(identity)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, 0, err
 	}
 	a, err := s.approval(target, user)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, 0, err
 	}
 	if req.Database != "" || req.Schema != "" || req.ClientExecutionID != "" || req.ClickHouseGeneration != "" || req.Pagination != nil || len(req.Statement) > 300 {
-		return nil, nil, ErrQueryValidationFailed
+		return nil, nil, false, 0, ErrQueryValidationFailed
 	}
-	statement := strings.Trim(req.Statement, " \t\r\n")
-	var mode model.ResultDisclosureMode
-	var key, field string
-	var metadataCommand string
-	column := model.QueryResultColumn{Name: "value", DatabaseType: "string", Nullable: true}
-	if parts := redisGet.FindStringSubmatch(statement); parts != nil {
-		key = parts[1]
-		m, ok := a.Keys[key]
+	cmd, err := parseRedisCommand(strings.Trim(req.Statement, " \t\r\n"))
+	if err != nil {
+		return nil, nil, false, 0, err
+	}
+	var columns []model.QueryResultColumn
+	var plan DisclosurePlan
+	rawCol := ColumnDisclosure{Mode: model.ResultDisclosureRawCopyAllowed, CopyAllowed: true}
+	modeCol := func(m model.ResultDisclosureMode) ColumnDisclosure {
+		return ColumnDisclosure{Mode: m, CopyAllowed: m == model.ResultDisclosureRawCopyAllowed}
+	}
+	limitApplied := 1
+	switch cmd.kind {
+	case redisCmdGet:
+		m, ok := a.Keys[cmd.key]
 		if !ok {
-			return nil, nil, ErrQueryDisclosureBlocked
+			return nil, nil, false, 0, ErrQueryDisclosureBlocked
 		}
-		mode = m
-	} else if parts := redisHGet.FindStringSubmatch(statement); parts != nil {
-		key, field = parts[1], parts[2]
-		m, ok := a.HashFields[key][field]
+		columns = []model.QueryResultColumn{{Name: "value", DatabaseType: "string", Nullable: true}}
+		plan.Columns = []ColumnDisclosure{modeCol(m)}
+	case redisCmdHGet:
+		m, ok := a.HashFields[cmd.key][cmd.field]
 		if !ok {
-			return nil, nil, ErrQueryDisclosureBlocked
+			return nil, nil, false, 0, ErrQueryDisclosureBlocked
 		}
-		mode = m
-	} else if parts := redisMetadata.FindStringSubmatch(statement); parts != nil {
-		metadataCommand, key = strings.ToUpper(parts[1]), parts[2]
-		if !slices.Contains(a.MetadataKeys, key) {
-			return nil, nil, ErrQueryDisclosureBlocked
+		columns = []model.QueryResultColumn{{Name: "value", DatabaseType: "string", Nullable: true}}
+		plan.Columns = []ColumnDisclosure{modeCol(m)}
+	case redisCmdMetadata:
+		if !slices.Contains(a.MetadataKeys, cmd.key) {
+			return nil, nil, false, 0, ErrQueryDisclosureBlocked
 		}
-		mode = model.ResultDisclosureRawCopyAllowed
-		column = model.QueryResultColumn{Name: "type", DatabaseType: "string"}
-		if metadataCommand == "TTL" {
-			column = model.QueryResultColumn{Name: "ttl_seconds", DatabaseType: "integer"}
+		col := model.QueryResultColumn{Name: "type", DatabaseType: "string"}
+		if cmd.verb == "TTL" {
+			col = model.QueryResultColumn{Name: "ttl_seconds", DatabaseType: "integer"}
 		}
-	} else {
-		return nil, nil, ErrQueryValidationFailed
+		columns = []model.QueryResultColumn{col}
+		plan.Columns = []ColumnDisclosure{rawCol}
+	case redisCmdLRange:
+		m, ok := a.ListKeys[cmd.key]
+		if !ok {
+			return nil, nil, false, 0, ErrQueryDisclosureBlocked
+		}
+		columns = []model.QueryResultColumn{
+			{Name: "index", DatabaseType: "integer"},
+			{Name: "value", DatabaseType: "string"},
+		}
+		plan.Columns = []ColumnDisclosure{rawCol, modeCol(m)}
+		limitApplied = int(cmd.stop - cmd.start + 1)
+	case redisCmdHGetAll:
+		m, ok := a.HashKeys[cmd.key]
+		if !ok {
+			return nil, nil, false, 0, ErrQueryDisclosureBlocked
+		}
+		columns = []model.QueryResultColumn{
+			{Name: "field", DatabaseType: "string"},
+			{Name: "value", DatabaseType: "string"},
+		}
+		plan.Columns = []ColumnDisclosure{rawCol, modeCol(m)}
+		limitApplied = redisCollectionMaxItems
+	case redisCmdSMembers:
+		m, ok := a.SetKeys[cmd.key]
+		if !ok {
+			return nil, nil, false, 0, ErrQueryDisclosureBlocked
+		}
+		columns = []model.QueryResultColumn{{Name: "member", DatabaseType: "string"}}
+		plan.Columns = []ColumnDisclosure{modeCol(m)}
+		limitApplied = redisCollectionMaxItems
+	case redisCmdZRange:
+		m, ok := a.ZSetKeys[cmd.key]
+		if !ok {
+			return nil, nil, false, 0, ErrQueryDisclosureBlocked
+		}
+		columns = []model.QueryResultColumn{
+			{Name: "rank", DatabaseType: "integer"},
+			{Name: "member", DatabaseType: "string"},
+		}
+		plan.Columns = []ColumnDisclosure{rawCol, modeCol(m)}
+		if cmd.withScores {
+			columns = append(columns, model.QueryResultColumn{Name: "score", DatabaseType: "string"})
+			plan.Columns = append(plan.Columns, rawCol)
+		}
+		limitApplied = int(cmd.stop - cmd.start + 1)
+	case redisCmdSlowlog:
+		if !a.AllowSlowlog {
+			return nil, nil, false, 0, ErrQueryNotAllowed
+		}
+		columns = []model.QueryResultColumn{
+			{Name: "id", DatabaseType: "integer"},
+			{Name: "timestamp_utc", DatabaseType: "string"},
+			{Name: "duration_us", DatabaseType: "integer"},
+			{Name: "command_name", DatabaseType: "string"},
+		}
+		plan.Columns = []ColumnDisclosure{rawCol, rawCol, rawCol, rawCol}
+		limitApplied = cmd.count
 	}
 	password, tlsConfig, err := s.binding(ctx, target, a)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, 0, err
 	}
 	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
 	if !ok {
-		return nil, nil, ErrQueryRateLimited
+		return nil, nil, false, 0, ErrQueryRateLimited
 	}
 	defer release()
 	unregister := s.execution.registerActiveQuery(ctx, target, identity, "0", "", cancel)
 	defer unregister()
-	var value any
-	switch {
-	case metadataCommand != "":
-		value, err = readRedisMetadataPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, metadataCommand, key, &rec.RemoteState)
-	case field != "":
-		value, err = readRedisHGETPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, key, field, &rec.RemoteState)
-	default:
-		value, err = readRedisGETPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, key, &rec.RemoteState)
+	var rows [][]any
+	var truncated bool
+	switch cmd.kind {
+	case redisCmdMetadata:
+		var value any
+		value, err = readRedisMetadataPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.verb, cmd.key, &rec.RemoteState)
+		if err == nil {
+			rows = [][]any{{value}}
+		}
+	case redisCmdHGet:
+		var value any
+		value, err = readRedisHGETPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.key, cmd.field, &rec.RemoteState)
+		if err == nil {
+			rows = [][]any{{value}}
+		}
+	case redisCmdGet:
+		var value any
+		value, err = readRedisGETPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.key, &rec.RemoteState)
+		if err == nil {
+			rows = [][]any{{value}}
+		}
+	case redisCmdLRange:
+		var items []string
+		items, err = readRedisLRANGEPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.key, cmd.start, cmd.stop, &rec.RemoteState)
+		if err == nil {
+			rows = make([][]any, len(items))
+			for i, item := range items {
+				rows[i] = []any{strconv.FormatInt(cmd.start+int64(i), 10), item}
+			}
+		}
+	case redisCmdHGetAll:
+		var res redisHashScanResult
+		res, err = readRedisHGETALLPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.key, &rec.RemoteState)
+		if err == nil {
+			truncated = res.truncated
+			rows = make([][]any, len(res.pairs))
+			for i, pair := range res.pairs {
+				rows[i] = []any{pair.field, pair.value}
+			}
+		}
+	case redisCmdSMembers:
+		var res redisSetScanResult
+		res, err = readRedisSMEMBERSPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.key, &rec.RemoteState)
+		if err == nil {
+			truncated = res.truncated
+			rows = make([][]any, len(res.members))
+			for i, member := range res.members {
+				rows[i] = []any{member}
+			}
+		}
+	case redisCmdZRange:
+		var entries []redisZSetEntry
+		entries, err = readRedisZRANGEPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.key, cmd.start, cmd.stop, cmd.withScores, &rec.RemoteState)
+		if err == nil {
+			rows = make([][]any, len(entries))
+			for i, entry := range entries {
+				rank := strconv.FormatInt(cmd.start+int64(i), 10)
+				if cmd.withScores {
+					rows[i] = []any{rank, entry.member, entry.score}
+				} else {
+					rows[i] = []any{rank, entry.member}
+				}
+			}
+		}
+	case redisCmdSlowlog:
+		var entries []redisSlowlogEntry
+		entries, err = readRedisSLOWLOGPooled(ctx, s.poolCache, a.Address, a.User, password, []byte(a.CAPEM), tlsConfig, cmd.count, &rec.RemoteState)
+		if err == nil {
+			rows = make([][]any, len(entries))
+			for i, entry := range entries {
+				rows[i] = []any{entry.id, entry.timestampUTC, entry.durationUS, entry.commandName}
+			}
+		}
 	}
 	unregister()
 	if err != nil {
 		var networkError net.Error
 		if errors.As(err, &networkError) && networkError.Timeout() {
-			return nil, nil, context.DeadlineExceeded
+			return nil, nil, false, 0, context.DeadlineExceeded
 		}
-		return nil, nil, err
+		return nil, nil, false, 0, err
 	}
-	plan := DisclosurePlan{Columns: []ColumnDisclosure{{Mode: mode, CopyAllowed: mode == model.ResultDisclosureRawCopyAllowed}}}
-	return s.execution.disclosure.Apply(plan, []model.QueryResultColumn{column}, [][]any{{value}})
+	outCols, outRows, err := s.execution.disclosure.Apply(plan, columns, rows)
+	return outCols, outRows, truncated, limitApplied, err
 }

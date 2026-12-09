@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -72,6 +73,8 @@ type chApproval struct {
 	generation                                          string
 	TargetID                                            uint64
 	Environment, Address, Database, CredentialRef, User string
+	RemoteTLS                                           bool   `json:"remoteTLS,omitempty"`
+	ServerName                                          string `json:"serverName,omitempty"`
 	Users                                               []uint64
 	Tables                                              map[string]struct {
 		UUID              string
@@ -80,6 +83,34 @@ type chApproval struct {
 		Worksheet         bool
 	}
 }
+
+var chHostLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+func chValidHostOrIP(host string) bool {
+	if host == "" || len(host) > 253 || strings.ContainsAny(host, " \t\r\n*[]/\\") {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !chHostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a chApproval) tlsServerName(host string) string {
+	if a.RemoteTLS {
+		return a.ServerName
+	}
+	return host
+}
+
 type chPreviewResult struct {
 	Columns []model.QueryResultColumn `json:"columns"`
 	Rows    [][]any                   `json:"rows"`
@@ -134,8 +165,17 @@ func (s *CHPreview) approval(target model.QueryTarget, user uint64) (chApproval,
 	if t.Engine != "clickhouse" || !isApprovedNonProduction(t.Environment) || a.Environment != t.Environment || a.TargetID != target.ResourceID {
 		return a, ErrQueryNotAllowed
 	}
-	if user == 0 || !slices.Contains(a.Users, user) || !net.ParseIP(t.Host).IsLoopback() || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) {
+	if user == 0 || !slices.Contains(a.Users, user) || t.Port < 1 || t.Port > 65535 || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) {
 		return a, ErrQueryNotAllowed
+	}
+	if a.RemoteTLS {
+		if !chValidHostOrIP(t.Host) || !chValidHostOrIP(a.ServerName) {
+			return a, ErrQueryNotAllowed
+		}
+	} else {
+		if a.ServerName != "" || !net.ParseIP(t.Host).IsLoopback() {
+			return a, ErrQueryNotAllowed
+		}
 	}
 	if !chIdentifier.MatchString(a.Database) || !chIdentifier.MatchString(a.User) || model.ValidateCredentialRef(a.CredentialRef) != nil || len(a.Tables) == 0 || len(a.Tables) > 64 {
 		return a, ErrQueryNotAllowed
@@ -262,12 +302,13 @@ func (s *CHPreview) session(ctx context.Context, target model.QueryTarget, user 
 		return ErrQueryNotAllowed
 	}
 	a.generation = chGeneration(a, ca)
+	serverName := a.tlsServerName(t.Host)
 	var (
 		conn    ch.Conn
 		release func()
 	)
 	if s.poolCache != nil {
-		conn, release, err = s.poolCache.AcquireClickHouse(a.Address, a.Database, a.User, password, t.Host, ca)
+		conn, release, err = s.poolCache.AcquireClickHouse(a.Address, a.Database, a.User, password, serverName, ca)
 		if err != nil {
 			if errors.Is(err, ErrQueryNotAllowed) {
 				return ErrQueryNotAllowed
@@ -275,7 +316,7 @@ func (s *CHPreview) session(ctx context.Context, target model.QueryTarget, user 
 			return ErrQueryBackendFailure
 		}
 	} else {
-		conn, err = ch.Open(&ch.Options{Addr: []string{a.Address}, Auth: ch.Auth{Database: a.Database, Username: a.User, Password: password}, TLS: &tls.Config{RootCAs: roots, ServerName: t.Host, MinVersion: tls.VersionTLS12}, MaxOpenConns: 1, MaxIdleConns: 1, DialTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, BlockBufferSize: 1, MaxCompressionBuffer: 1 << 20})
+		conn, err = ch.Open(&ch.Options{Addr: []string{a.Address}, Auth: ch.Auth{Database: a.Database, Username: a.User, Password: password}, TLS: &tls.Config{RootCAs: roots, ServerName: serverName, MinVersion: tls.VersionTLS12}, MaxOpenConns: 1, MaxIdleConns: 1, DialTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, BlockBufferSize: 1, MaxCompressionBuffer: 1 << 20})
 		if err != nil {
 			return ErrQueryBackendFailure
 		}
@@ -293,7 +334,7 @@ func (s *CHPreview) session(ctx context.Context, target model.QueryTarget, user 
         AND getSetting('timeout_overflow_mode') = 'throw')`, a.User, a.Database).Scan(&ready)
 	if err != nil {
 		if s.poolCache != nil {
-			s.poolCache.EvictClickHouse(a.Address, a.Database, a.User, password, t.Host, ca)
+			s.poolCache.EvictClickHouse(a.Address, a.Database, a.User, password, serverName, ca)
 		}
 		return ErrQueryBackendFailure
 	}
@@ -546,6 +587,8 @@ func readCHProjection(ctx context.Context, conn ch.Conn, query string, limit int
 			ptr[i] = new(uint32)
 		case "UInt64":
 			ptr[i] = new(uint64)
+		case "Float64":
+			ptr[i] = new(float64)
 		case "Date":
 			ptr[i] = new(time.Time)
 		case "String":
@@ -575,6 +618,12 @@ func readCHProjection(ctx context.Context, conn ch.Conn, query string, limit int
 				row[i] = *p
 			case *uint64:
 				row[i] = strconv.FormatUint(*p, 10)
+			case *float64:
+				if math.IsNaN(*p) || math.IsInf(*p, 0) {
+					row[i] = nil
+				} else {
+					row[i] = *p
+				}
 			case *time.Time:
 				if columns[i].DatabaseType == "Date" {
 					row[i] = p.Format(time.DateOnly)

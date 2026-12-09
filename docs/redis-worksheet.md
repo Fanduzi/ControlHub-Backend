@@ -1,11 +1,11 @@
 # Non-production Redis worksheet
 
-Select an approved Redis target in `/query`. The existing Objects pane lists its approved keys, with approved hash fields nested under hash keys. Type `GET demo:order:note:101` or `HGET demo:order:101 status` in the worksheet and click **Run**. Edit the key or field and run the command again to read a different value. Each successful run returns one `value` cell, with an explicit NULL marker for an absent key or field. An empty string stays empty. `TYPE` and `TTL` run the same way against separately approved metadata keys and return one `type` or `ttl_seconds` cell. The shared history records the outcome as `Redis GET`, `Redis HGET`, `Redis TYPE` or `Redis TTL` and omits the key, field and result. The editor uses the ordinary private workspace-draft behavior.
+Select an approved Redis target in `/query`. The existing Objects pane lists its approved keys (including typed collection keys), with approved hash fields nested under hash keys. Type `GET demo:order:note:101`, `HGET demo:order:101 status`, `LRANGE demo:order:list:1 0 9`, `HGETALL demo:order:hash:1`, `SMEMBERS demo:order:set:1`, `ZRANGE demo:order:zset:1 0 9 WITHSCORES`, or `SLOWLOG GET 10` in the worksheet and click **Run**. Edit the key, range or field and run the command again to read different values. `GET` and `HGET` return one `value` cell with an explicit NULL marker for an absent key or field (an empty string stays empty). `TYPE` and `TTL` run against separately approved metadata keys and return one `type` or `ttl_seconds` cell. Typed collection commands and redacted `SLOWLOG GET` return bounded multi-row tables. The shared history records the outcome as `Redis GET`, `Redis HGET`, `Redis TYPE`, `Redis TTL`, `Redis LRANGE`, `Redis HGETALL`, `Redis SMEMBERS`, `Redis ZRANGE` or `Redis SLOWLOG` and omits keys, fields, ranges, arguments and values. The editor uses the ordinary private workspace-draft behavior.
 
 ## Enable a target
 
 1. Register a Redis database-instance profile in `Staging`, `Development` or `Test`. Use a standalone TLS Redis server with DB 0. The verified engine baseline is Redis Open Source `8.10.3`.
-2. On the Redis server, provision a dedicated password-authenticated read account with `-@all +multi +exists +getrange +exec +watch +hstrlen +hget` and an explicit read-only key pattern such as `%R~demo:order:*` that covers the approved keys. Add `+type +ttl` only when the approval also grants `metadataKeys`. Give the application account only these privileges. Reserve ACL and database maintenance for a separate operator identity. Use a certificate valid for the target profile's exact host.
+2. On the Redis server, provision a dedicated password-authenticated read account with `-@all +multi +exists +getrange +exec +watch +hstrlen +hget` and an explicit read-only key pattern such as `%R~demo:order:*` that covers the approved keys. Add only the extra ACLs matching the approval file: `+type +ttl` for `metadataKeys`, `+lrange` for `listKeys`, `+hscan` for `hashKeys` (never `+hgetall`), `+sscan` for `setKeys` (never `+smembers`), `+zrange` for `zsetKeys`, and `+slowlog|get` for `allowSlowlog` (never `+slowlog|reset`). Give the application account only these privileges. Reserve ACL and database maintenance for a separate operator identity. Use a certificate valid for the target profile's exact host.
 3. Set `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_REDIS_WORKSHEET_CONFIG` to the absolute path of an operator-owned JSON approval file. Use a private parent directory and an ordinary file. The directory and file must be non-writable by group or other users. Keep the only write authority with the operator. Set `CONTROLHUB_QUERY_CREDENTIAL_<REF>` to `rediss://<reader>:<url-encoded-password>@<host>:<tls-port>/0`. The host and port must match the profile and approval. Use the admin `PUT /query-targets/{id}/credential` route with the same reference, `enabled=true`, and `environmentPolicy=non_prod_only`.
 4. Publish the approval file by atomic rename. Use the real target and user IDs and trusted PEM certificate authority in place of the examples below.
 
@@ -33,6 +33,19 @@ Select an approved Redis target in `/query`. The existing Objects pane lists its
     "demo:order:101",
     "demo:order:expiring"
   ],
+  "listKeys": {
+    "demo:order:events": "raw_copy_allowed"
+  },
+  "hashKeys": {
+    "demo:order:summary": "masked_no_copy"
+  },
+  "setKeys": {
+    "demo:order:tags": "raw_copy_allowed"
+  },
+  "zsetKeys": {
+    "demo:order:scores": "raw_copy_allowed"
+  },
+  "allowSlowlog": false,
   "limits": {
     "maxConcurrentRuns": 4,
     "maxConcurrentRunsPerUser": 1,
@@ -42,13 +55,21 @@ Select an approved Redis target in `/query`. The existing Objects pane lists its
 }
 ```
 
-`keys` authorizes `GET` on a whole key; `hashFields` authorizes `HGET` on individual fields of a hash key. `metadataKeys` authorizes `TYPE` and `TTL` on exact literal keys — a separate permission, because both commands disclose key existence on their own. The three lists never authorize each other: approving `metadataKeys` for a masked or unlisted value key does not disclose its value, and `keys`/`hashFields` entries never imply metadata access. A `metadataKeys` entry can be the only approval for a key; metadata-only keys appear in Objects without children. At least one entry across the three lists is required. Field names and metadata keys use the same 1–128 character pattern as keys.
+`keys` authorizes `GET` on a whole key; `hashFields` authorizes `HGET` on individual fields of a hash key. `metadataKeys` authorizes `TYPE` and `TTL` on exact literal keys — a separate permission, because both commands disclose key existence on their own. Optional `listKeys`, `hashKeys`, `setKeys` and `zsetKeys` authorize `LRANGE`, bounded `HGETALL`, bounded `SMEMBERS` and `ZRANGE [WITHSCORES]` respectively, each carrying an explicit disclosure mode (`raw_copy_allowed` or `masked_no_copy`). Optional `allowSlowlog` (default `false`) authorizes redacted `SLOWLOG GET [N]`. None of these allowlists authorize each other: approving `metadataKeys` or `listKeys` never implies `GET` or `HGET` access, and `keys`/`hashFields` entries never imply collection scans or metadata access. Approved keys across all key allowlists appear in Objects (with `hashFields` children under hash keys). At least one approval entry (or `allowSlowlog: true`) is required. Field names and all approved keys use the same 1–128 character pattern.
 
 The configuration authorizes one target. Target discovery and Run read the current file and credential metadata independently. Removing the file, disabling the credential, or removing an approved user, key or field blocks the next Run against that approval. A request in progress uses the file snapshot acquired for that attempt. Redis itself applies its current ACL to the transaction. The configured CA validates TLS independently on every Redis connection, and the server never follows redirects. An unset configuration leaves Redis Run disabled.
 
 ## Execution and evidence
 
-`GET`, `HGET`, `TYPE` and `TTL` are case-insensitive. Each command names one key (and for `HGET` one field) of 1–128 ASCII letters, digits, colons, underscores or hyphens.
+`GET`, `HGET`, `TYPE`, `TTL`, `LRANGE`, `HGETALL`, `SMEMBERS`, `ZRANGE` and `SLOWLOG GET` are case-insensitive. Key and field identifiers accept 1–128 ASCII letters, digits, colons, underscores or hyphens.
+
+For `LRANGE <key> <start> <stop>`, both offsets must be non-negative with `stop >= start` and `(stop - start + 1) <= 50`. Results return `index` (canonical decimal text) and `value` (subject to `listKeys[key]` disclosure). Any element above 1,024 bytes is rejected before reading its payload; invalid UTF-8 fails closed.
+
+For `HGETALL <key>` and `SMEMBERS <key>`, ControlHub never sends raw unbounded `HGETALL` or `SMEMBERS` over the wire. Instead it executes bounded `HSCAN <key> <cursor> COUNT 50` / `SSCAN <key> <cursor> COUNT 50` loops for at most 4 iterations and stops at 50 unique entries, setting `truncated: true` if a non-zero cursor or unread entries remain. `HGETALL` returns `field` and `value` (masked per `hashKeys[key]`); `SMEMBERS` returns `member` (masked per `setKeys[key]`). Every field, value and member enforces the 1,024-byte and UTF-8 bounds.
+
+For `ZRANGE <key> <start> <stop> [WITHSCORES]`, offsets enforce `0 <= start <= stop` and `(stop - start + 1) <= 50`. Results return `rank`, `member` (masked per `zsetKeys[key]`), and optional lossless string `score` when `WITHSCORES` is present.
+
+For `SLOWLOG GET [N]`, `allowSlowlog` must be `true`, `N` defaults to 10 and is strictly capped to `1..25`. To prevent leaking secrets or PII through Redis slowlog arguments, ControlHub strips every command argument, key, client address and client name on the wire and returns only `id`, `timestamp_utc` (RFC 3339 UTC), `duration_us` and `command_name` (the uppercase command token only). `SLOWLOG RESET` and `SLOWLOG LEN` are always refused.
 
 For `TYPE` and `TTL` the backend issues one static O(1) command after `AUTH` — no `MULTI`, no `WATCH`, and no value payload is ever transferred. `TYPE` returns the built-in type name in a `type` column, or `none` for a missing key; replies naming module types or anything outside the trusted status words fail closed. `TTL` returns the canonical decimal text in a `ttl_seconds` column — nonnegative seconds for an expiring key, `-1` for no expiry and `-2` for a missing key. The value stays text end to end so precision-unsafe integers never pass through a JavaScript number. `PTTL`, `EXPIRE`, `SCAN`, batching and other command shapes are refused before dialing Redis.
 

@@ -31,15 +31,23 @@ type mongoFindQuery struct {
 	columns    []string // output column order, approved fields only
 }
 
-func (q mongoFindQuery) projectionAlias(field string) string {
+func mongoProjectionAlias(columns []string, field string) string {
 	if !strings.Contains(field, ".") {
 		return field
 	}
-	return "__controlhub_leaf_" + strconv.Itoa(slices.Index(q.columns, field))
+	return "__controlhub_leaf_" + strconv.Itoa(slices.Index(columns, field))
+}
+
+func mongoOverFlag(columns []string, field string) string {
+	return "__controlhub_over_" + mongoProjectionAlias(columns, field)
+}
+
+func (q mongoFindQuery) projectionAlias(field string) string {
+	return mongoProjectionAlias(q.columns, field)
 }
 
 func (q mongoFindQuery) overFlag(field string) string {
-	return "__controlhub_over_" + q.projectionAlias(field)
+	return mongoOverFlag(q.columns, field)
 }
 
 // cappedProjection emits a server-side projection that bounds every approved
@@ -47,12 +55,16 @@ func (q mongoFindQuery) overFlag(field string) string {
 // over the bound is removed and its __controlhub_over_<field> flag is true.
 // _id is excluded whenever it is not one of the returned columns.
 func (q mongoFindQuery) cappedProjection() bson.D {
-	included := make(map[string]bool, len(q.columns))
+	return mongoCappedProjection(q.columns)
+}
+
+func mongoCappedProjection(columns []string) bson.D {
+	included := make(map[string]bool, len(columns))
 	projection := bson.D{}
-	for _, field := range q.columns {
+	for _, field := range columns {
 		included[field] = true
 		var value any = "$" + field
-		alias := q.projectionAlias(field)
+		alias := mongoProjectionAlias(columns, field)
 		var omitted any = false
 		if alias != field {
 			omitted = bson.D{{Key: "$in", Value: bson.A{
@@ -65,13 +77,57 @@ func (q mongoFindQuery) cappedProjection() bson.D {
 		projection = append(projection,
 			bson.E{Key: alias, Value: bson.D{{Key: "$cond", Value: bson.A{
 				bson.D{{Key: "$lte", Value: bson.A{size, mongoFieldValueLimit}}}, value, "$$REMOVE"}}}},
-			bson.E{Key: q.overFlag(field), Value: bson.D{{Key: "$or", Value: bson.A{omitted, tooLarge}}}},
+			bson.E{Key: mongoOverFlag(columns, field), Value: bson.D{{Key: "$or", Value: bson.A{omitted, tooLarge}}}},
 		)
 	}
 	if !included["_id"] {
 		projection = append(projection, bson.E{Key: "_id", Value: 0})
 	}
 	return projection
+}
+
+// mongoAggregateQuery is the parsed and approved form of
+// db.<collection>.aggregate([ ... ]).
+type mongoAggregateQuery struct {
+	collection   string
+	match        bson.D
+	preSort      bson.D
+	group        bson.D
+	hasGroup     bool
+	postSort     bson.D
+	hasUserLimit bool
+	userLimit    int
+	columns      []string
+	columnModes  map[string]model.ResultDisclosureMode
+}
+
+func (q mongoAggregateQuery) projectionAlias(field string) string {
+	return mongoProjectionAlias(q.columns, field)
+}
+
+func (q mongoAggregateQuery) overFlag(field string) string {
+	return mongoOverFlag(q.columns, field)
+}
+
+func (q mongoAggregateQuery) explainPipeline(fetch int) bson.A {
+	pipeline := bson.A{bson.D{{Key: "$match", Value: q.match}}}
+	if len(q.preSort) > 0 {
+		pipeline = append(pipeline, bson.D{{Key: "$sort", Value: q.preSort}})
+	}
+	if q.hasGroup {
+		pipeline = append(pipeline, bson.D{{Key: "$group", Value: q.group}})
+	}
+	if len(q.postSort) > 0 {
+		pipeline = append(pipeline, bson.D{{Key: "$sort", Value: q.postSort}})
+	}
+	pipeline = append(pipeline, bson.D{{Key: "$limit", Value: fetch}})
+	return pipeline
+}
+
+func (q mongoAggregateQuery) execPipeline(fetch int) bson.A {
+	pipeline := q.explainPipeline(fetch)
+	pipeline = append(pipeline, bson.D{{Key: "$project", Value: mongoCappedProjection(q.columns)}})
+	return pipeline
 }
 
 // ---- strict JSON value model ---------------------------------------------
@@ -324,29 +380,9 @@ func parseMongoFind(statement string, a mongoApproval) (mongoFindQuery, error) {
 			return query, ErrQueryValidationFailed
 		}
 		tail = strings.TrimLeft(tail[1:], " \t\r\n")
-		var sort bson.D
-		if len(sortValue.obj) == 0 || len(sortValue.obj) > mongoSortFieldMax {
-			return query, ErrQueryValidationFailed
-		}
-		for _, entry := range sortValue.obj {
-			if !mongoFieldNameValid(entry.key) {
-				return query, ErrQueryValidationFailed
-			}
-			// Sorting on a masked field leaks its order, so sort keys require
-			// raw disclosure just like filter fields.
-			if mode, ok := fields[entry.key]; !ok || mode != model.ResultDisclosureRawCopyAllowed {
-				return query, ErrQueryDisclosureBlocked
-			}
-			var direction int64
-			switch {
-			case entry.value.kind == mongoJSONNumber && entry.value.num.String() == "1":
-				direction = 1
-			case entry.value.kind == mongoJSONNumber && entry.value.num.String() == "-1":
-				direction = -1
-			default:
-				return query, ErrQueryValidationFailed
-			}
-			sort = append(sort, bson.E{Key: entry.key, Value: direction})
+		sort, err := parseMongoSort(sortValue, fields, true)
+		if err != nil {
+			return query, err
 		}
 		query.sort = sort
 	}
@@ -354,25 +390,11 @@ func parseMongoFind(statement string, a mongoApproval) (mongoFindQuery, error) {
 		return query, ErrQueryValidationFailed
 	}
 
-	if len(filterValue.obj) > mongoFilterFieldMax {
-		return query, ErrQueryValidationFailed
+	filter, err := parseMongoFilter(filterValue, fields)
+	if err != nil {
+		return query, err
 	}
-	for _, entry := range filterValue.obj {
-		if !mongoFieldNameValid(entry.key) {
-			return query, ErrQueryValidationFailed
-		}
-		// Filtering on a masked field would let a user confirm guessed values
-		// by equality, so filter fields require raw disclosure (the ClickHouse
-		// predicate rule). Masked fields stay projection-only.
-		if mode, ok := fields[entry.key]; !ok || mode != model.ResultDisclosureRawCopyAllowed {
-			return query, ErrQueryDisclosureBlocked
-		}
-		value, err := mongoFilterValue(entry.value)
-		if err != nil {
-			return query, err
-		}
-		query.filter = append(query.filter, bson.E{Key: entry.key, Value: value})
-	}
+	query.filter = filter
 
 	columns, err := mongoColumns(projectionValue, fields)
 	if err != nil {
@@ -380,6 +402,308 @@ func parseMongoFind(statement string, a mongoApproval) (mongoFindQuery, error) {
 	}
 	query.columns = columns
 	return query, nil
+}
+
+func parseMongoFilter(filterValue mongoJSONValue, fields map[string]model.ResultDisclosureMode) (bson.D, error) {
+	if filterValue.kind != mongoJSONObject || len(filterValue.obj) > mongoFilterFieldMax {
+		return nil, ErrQueryValidationFailed
+	}
+	// A nil bson.D marshals as null, not {}; the empty filter must stay a
+	// document or the server rejects it with TypeMismatch.
+	filter := bson.D{}
+	for _, entry := range filterValue.obj {
+		if !mongoFieldNameValid(entry.key) {
+			return nil, ErrQueryValidationFailed
+		}
+		// Filtering on a masked field would let a user confirm guessed values
+		// by equality, so filter fields require raw disclosure (the ClickHouse
+		// predicate rule). Masked fields stay projection-only.
+		if mode, ok := fields[entry.key]; !ok || mode != model.ResultDisclosureRawCopyAllowed {
+			return nil, ErrQueryDisclosureBlocked
+		}
+		value, err := mongoFilterValue(entry.value)
+		if err != nil {
+			return nil, err
+		}
+		filter = append(filter, bson.E{Key: entry.key, Value: value})
+	}
+	return filter, nil
+}
+
+func parseMongoSort(sortValue mongoJSONValue, fields map[string]model.ResultDisclosureMode, disclosureOnMissing bool) (bson.D, error) {
+	if sortValue.kind != mongoJSONObject || len(sortValue.obj) == 0 || len(sortValue.obj) > mongoSortFieldMax {
+		return nil, ErrQueryValidationFailed
+	}
+	var sort bson.D
+	for _, entry := range sortValue.obj {
+		if !mongoFieldNameValid(entry.key) {
+			return nil, ErrQueryValidationFailed
+		}
+		mode, ok := fields[entry.key]
+		if !ok || mode != model.ResultDisclosureRawCopyAllowed {
+			if disclosureOnMissing {
+				return nil, ErrQueryDisclosureBlocked
+			}
+			return nil, ErrQueryValidationFailed
+		}
+		var direction int64
+		switch {
+		case entry.value.kind == mongoJSONNumber && entry.value.num.String() == "1":
+			direction = 1
+		case entry.value.kind == mongoJSONNumber && entry.value.num.String() == "-1":
+			direction = -1
+		default:
+			return nil, ErrQueryValidationFailed
+		}
+		sort = append(sort, bson.E{Key: entry.key, Value: direction})
+	}
+	return sort, nil
+}
+
+func mongoReadArrayArg(s string) (mongoJSONValue, string, error) {
+	var none mongoJSONValue
+	decoder := json.NewDecoder(strings.NewReader(s))
+	decoder.UseNumber()
+	value, err := mongoReadJSON(decoder, 0)
+	if err != nil || value.kind != mongoJSONArray {
+		return none, "", ErrQueryValidationFailed
+	}
+	return value, s[decoder.InputOffset():], nil
+}
+
+// parseMongoAggregate parses and validates a strictly bounded read-only
+// `db.<collection>.aggregate([ ... ])` pipeline against the approval.
+func parseMongoAggregate(statement string, a mongoApproval) (mongoAggregateQuery, error) {
+	var query mongoAggregateQuery
+	match := mongoAggregate.FindStringSubmatch(statement)
+	if match == nil {
+		return query, ErrQueryValidationFailed
+	}
+	if !a.AllowAggregate {
+		return query, ErrQueryNotAllowed
+	}
+	fields, approved := a.Collections[match[1]]
+	if !approved {
+		return query, ErrQueryDisclosureBlocked
+	}
+	query.collection = match[1]
+
+	pipelineVal, rest, err := mongoReadArrayArg(statement[len(match[0]):])
+	if err != nil {
+		return query, err
+	}
+	rest = strings.TrimLeft(rest, " \t\r\n")
+	if !strings.HasPrefix(rest, ")") || strings.TrimLeft(rest[1:], " \t\r\n") != "" {
+		return query, ErrQueryValidationFailed
+	}
+	if len(pipelineVal.arr) < 1 || len(pipelineVal.arr) > mongoAggregateMaxStages {
+		return query, ErrQueryValidationFailed
+	}
+
+	var (
+		seenMatch, seenSort, seenGroup, seenProject, seenLimit bool
+		groupCols                                              []string
+		groupFields                                            map[string]model.ResultDisclosureMode
+		projVal                                                *mongoJSONValue
+	)
+	for i, stageVal := range pipelineVal.arr {
+		if stageVal.kind != mongoJSONObject || len(stageVal.obj) != 1 {
+			return query, ErrQueryValidationFailed
+		}
+		stageKey := stageVal.obj[0].key
+		stageArg := stageVal.obj[0].value
+		if i == 0 && stageKey != "$match" {
+			return query, ErrQueryValidationFailed
+		}
+		switch stageKey {
+		case "$match":
+			if seenMatch {
+				return query, ErrQueryValidationFailed
+			}
+			filter, err := parseMongoFilter(stageArg, fields)
+			if err != nil {
+				return query, err
+			}
+			query.match = filter
+			seenMatch = true
+		case "$sort":
+			if !seenMatch || seenSort || seenProject || seenLimit {
+				return query, ErrQueryValidationFailed
+			}
+			if !seenGroup {
+				sort, err := parseMongoSort(stageArg, fields, true)
+				if err != nil {
+					return query, err
+				}
+				query.preSort = sort
+			} else {
+				sort, err := parseMongoSort(stageArg, groupFields, false)
+				if err != nil {
+					return query, err
+				}
+				query.postSort = sort
+			}
+			seenSort = true
+		case "$group":
+			if !seenMatch || seenGroup || seenProject || seenLimit {
+				return query, ErrQueryValidationFailed
+			}
+			groupDoc, cols, outFields, err := parseMongoGroup(stageArg, fields)
+			if err != nil {
+				return query, err
+			}
+			query.group = groupDoc
+			query.hasGroup = true
+			groupCols = cols
+			groupFields = outFields
+			seenGroup = true
+		case "$project":
+			if !seenMatch || seenProject || seenLimit || stageArg.kind != mongoJSONObject {
+				return query, ErrQueryValidationFailed
+			}
+			v := stageArg
+			projVal = &v
+			seenProject = true
+		case "$limit":
+			if !seenMatch || seenLimit || stageArg.kind != mongoJSONNumber {
+				return query, ErrQueryValidationFailed
+			}
+			text := stageArg.num.String()
+			n, err := strconv.ParseInt(text, 10, 64)
+			if err != nil || n < 1 || strconv.FormatInt(n, 10) != text {
+				return query, ErrQueryValidationFailed
+			}
+			if n > mongoRowLimitMax+1 {
+				n = mongoRowLimitMax + 1
+			}
+			query.hasUserLimit = true
+			query.userLimit = int(n)
+			seenLimit = true
+		default:
+			return query, ErrQueryValidationFailed
+		}
+	}
+
+	query.columnModes = make(map[string]model.ResultDisclosureMode)
+	if seenGroup {
+		if projVal != nil {
+			cols, err := mongoColumns(projVal, groupFields)
+			if err != nil {
+				return query, err
+			}
+			query.columns = cols
+		} else {
+			query.columns = groupCols
+		}
+		for _, col := range query.columns {
+			query.columnModes[col] = model.ResultDisclosureRawCopyAllowed
+		}
+	} else {
+		cols, err := mongoColumns(projVal, fields)
+		if err != nil {
+			return query, err
+		}
+		query.columns = cols
+		for _, col := range query.columns {
+			query.columnModes[col] = fields[col]
+		}
+	}
+	return query, nil
+}
+
+func parseMongoGroupFieldRef(v mongoJSONValue, fields map[string]model.ResultDisclosureMode) (string, error) {
+	if v.kind != mongoJSONString || !strings.HasPrefix(v.s, "$") {
+		return "", ErrQueryValidationFailed
+	}
+	field := v.s[1:]
+	if !mongoFieldNameValid(field) {
+		return "", ErrQueryValidationFailed
+	}
+	if mode, ok := fields[field]; !ok || mode != model.ResultDisclosureRawCopyAllowed {
+		return "", ErrQueryDisclosureBlocked
+	}
+	return "$" + field, nil
+}
+
+func parseMongoGroup(val mongoJSONValue, fields map[string]model.ResultDisclosureMode) (bson.D, []string, map[string]model.ResultDisclosureMode, error) {
+	if val.kind != mongoJSONObject || len(val.obj) == 0 {
+		return nil, nil, nil, ErrQueryValidationFailed
+	}
+	var (
+		hasID      bool
+		idIsNull   bool
+		groupDoc   bson.D
+		accAliases []string
+		accCount   int
+	)
+	for _, entry := range val.obj {
+		if entry.key == "_id" {
+			hasID = true
+			switch entry.value.kind {
+			case mongoJSONNull:
+				idIsNull = true
+				groupDoc = append(groupDoc, bson.E{Key: "_id", Value: nil})
+			case mongoJSONString:
+				ref, err := parseMongoGroupFieldRef(entry.value, fields)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				groupDoc = append(groupDoc, bson.E{Key: "_id", Value: ref})
+			default:
+				return nil, nil, nil, ErrQueryValidationFailed
+			}
+			continue
+		}
+		if !mongoFieldNameValid(entry.key) {
+			return nil, nil, nil, ErrQueryValidationFailed
+		}
+		accCount++
+		if accCount > mongoGroupAccumulatorMax {
+			return nil, nil, nil, ErrQueryValidationFailed
+		}
+		if entry.value.kind != mongoJSONObject || len(entry.value.obj) != 1 {
+			return nil, nil, nil, ErrQueryValidationFailed
+		}
+		op := entry.value.obj[0].key
+		arg := entry.value.obj[0].value
+		switch op {
+		case "$sum":
+			if arg.kind == mongoJSONNumber && arg.num.String() == "1" {
+				groupDoc = append(groupDoc, bson.E{Key: entry.key, Value: bson.D{{Key: "$sum", Value: int64(1)}}})
+			} else {
+				ref, err := parseMongoGroupFieldRef(arg, fields)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				groupDoc = append(groupDoc, bson.E{Key: entry.key, Value: bson.D{{Key: "$sum", Value: ref}}})
+			}
+		case "$avg", "$min", "$max":
+			ref, err := parseMongoGroupFieldRef(arg, fields)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			groupDoc = append(groupDoc, bson.E{Key: entry.key, Value: bson.D{{Key: op, Value: ref}}})
+		case "$count":
+			if arg.kind != mongoJSONObject || len(arg.obj) != 0 {
+				return nil, nil, nil, ErrQueryValidationFailed
+			}
+			groupDoc = append(groupDoc, bson.E{Key: entry.key, Value: bson.D{{Key: "$count", Value: bson.D{}}}})
+		default:
+			return nil, nil, nil, ErrQueryValidationFailed
+		}
+		accAliases = append(accAliases, entry.key)
+	}
+	if !hasID || (idIsNull && accCount == 0) {
+		return nil, nil, nil, ErrQueryValidationFailed
+	}
+	cols := make([]string, 0, 1+len(accAliases))
+	cols = append(cols, "_id")
+	cols = append(cols, accAliases...)
+	outFields := make(map[string]model.ResultDisclosureMode, len(cols))
+	for _, col := range cols {
+		outFields[col] = model.ResultDisclosureRawCopyAllowed
+	}
+	return groupDoc, cols, outFields, nil
 }
 
 // mongoReadObjectArg decodes one strict JSON object at the head of s and
@@ -495,6 +819,105 @@ func mongoIndexGate(out bson.M) (indexName string, ok bool) {
 		plan = next
 	}
 	return indexName, indexes == 1 && indexName != ""
+}
+
+// mongoAggregateIndexGate verifies that an explained aggregate pipeline starts
+// with an approved index access plan (no COLLSCAN, SUBPLAN, or unindexed pre-group
+// SORT) and contains only allowlisted post-cursor stages.
+func mongoAggregateIndexGate(out bson.M, hasGroup, hasPostGroupSort bool) (indexName string, ok bool) {
+	var planner bson.M
+	var extraStages bson.A
+	if stages, hasStages := out["stages"].(bson.A); hasStages {
+		if len(stages) == 0 {
+			return "", false
+		}
+		first := mongoDocM(stages[0])
+		if first == nil || len(first) != 1 {
+			return "", false
+		}
+		cursor := mongoDocM(first["$cursor"])
+		if cursor == nil {
+			return "", false
+		}
+		planner = mongoDocM(cursor["queryPlanner"])
+		extraStages = stages[1:]
+	} else {
+		planner = mongoDocM(out["queryPlanner"])
+	}
+	if planner == nil {
+		return "", false
+	}
+	plan := mongoDocM(planner["winningPlan"])
+	if plan == nil {
+		return "", false
+	}
+	indexes := 0
+	seenGroupInPlan := false
+	sawPostGroupSortInPlan := false
+	for plan != nil {
+		if inner := mongoDocM(plan["queryPlan"]); inner != nil && plan["stage"] == nil {
+			plan = inner
+			continue
+		}
+		stage, _ := plan["stage"].(string)
+		walkChild := false
+		switch {
+		case mongoIndexStages[stage] || (hasGroup && stage == "COUNT_SCAN"):
+			indexes++
+			if name, _ := plan["indexName"].(string); indexName == "" {
+				indexName = name
+			}
+		case mongoPlanWrappers[stage] || (hasGroup && stage == "COUNT"):
+			walkChild = true
+		case hasGroup && !seenGroupInPlan && stage == "GROUP":
+			seenGroupInPlan = true
+			walkChild = true
+		case hasPostGroupSort && !seenGroupInPlan && !sawPostGroupSortInPlan && stage == "SORT":
+			sawPostGroupSortInPlan = true
+			walkChild = true
+		default:
+			return "", false
+		}
+		var next bson.M
+		if walkChild {
+			if input := mongoDocM(plan["inputStage"]); input != nil {
+				next = input
+			} else if children, _ := plan["inputStages"].(bson.A); len(children) == 1 {
+				next = mongoDocM(children[0])
+			}
+		}
+		plan = next
+	}
+	if indexes != 1 || indexName == "" {
+		return "", false
+	}
+	if sawPostGroupSortInPlan && !seenGroupInPlan {
+		return "", false
+	}
+	seenGroup := seenGroupInPlan
+	for _, rawStage := range extraStages {
+		st := mongoDocM(rawStage)
+		if st == nil || len(st) != 1 {
+			return "", false
+		}
+		for key := range st {
+			switch key {
+			case "$group":
+				if !hasGroup || seenGroup {
+					return "", false
+				}
+				seenGroup = true
+			case "$sort":
+				if !hasPostGroupSort || !seenGroup {
+					return "", false
+				}
+			case "$project", "$limit":
+			default:
+				return "", false
+			}
+		}
+	}
+	return indexName, true
 }
 
 // mongoDocM normalizes a nested document value (bson.D or bson.M) to bson.M.

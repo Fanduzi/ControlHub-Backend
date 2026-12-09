@@ -446,7 +446,6 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		`db.orders.find({"status": {"$function": "f()"}})`,
 		`db.orders.find({"$expr": {"$eq": ["$a", 1]}})`,
 		`db.orders.find({"status": {"$regex": "^o"}})`,
-		`db.orders.aggregate([{"$match": {"status": "open"}}])`,
 		`db.orders.find({"status": "open"}).limit(1)`,
 		`db.orders.find({"status": "open"}, {"orderNo": 0})`,
 		`db.orders.find({"status": "open"}).sort({"orderNo": "asc"})`,
@@ -454,6 +453,8 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 	} {
 		run(h, bearer, statement(s), 400, "validation_failed")
 	}
+	// aggregate is strictly fail-closed when allowAggregate is omitted/false.
+	run(h, bearer, statement(`db.orders.aggregate([{"$match": {"status": "open"}}])`), 403, "query_not_allowed")
 	for _, s := range []string{
 		`db.secrets.find({})`,
 		`db.orders.find({"cost": 5})`,
@@ -529,6 +530,67 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 	if restored := run(h, bearer, statement(`db.orders.find({"status": "open"})`), 200, ""); len(restored.Rows) == 0 {
 		t.Fatal("restored approval did not run")
 	}
+
+	t.Run("bounded read-only aggregate allowlist", func(t *testing.T) {
+		manifest["allowAggregate"] = true
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			delete(manifest, "allowAggregate")
+			_ = publish()
+		})
+
+		// Indexed $match + $group (all accumulators) + post-group $sort + $limit.
+		grouped := run(h, bearer, statement(`db.orders.aggregate([{"$match":{"orderNo":{"$gte":0,"$lt":30}}},{"$group":{"_id":"$status","n":{"$sum":1},"total":{"$sum":"$amount"},"avgAmt":{"$avg":"$amount"},"minAmt":{"$min":"$amount"},"maxAmt":{"$max":"$amount"},"cnt":{"$count":{}}}},{"$sort":{"_id":1}},{"$limit":5}])`), 200, "")
+		if len(grouped.Rows) != 3 || grouped.Truncated || grouped.LimitApplied != 5 {
+			t.Fatalf("unexpected grouped aggregate: rows=%d truncated=%v limit=%d", len(grouped.Rows), grouped.Truncated, grouped.LimitApplied)
+		}
+		if grouped.Rows[0][columnIndex(grouped, "_id")] != "cancelled" || grouped.Rows[0][columnIndex(grouped, "n")] != float64(10) || grouped.Rows[0][columnIndex(grouped, "cnt")] != float64(10) {
+			t.Fatalf("unexpected grouped row 0: %+v", grouped.Rows[0])
+		}
+
+		// $group with _id: null and $project dropping _id.
+		totals := run(h, bearer, statement(`db.orders.aggregate([{"$match":{"orderNo":{"$gte":1,"$lt":6}}},{"$group":{"_id":null,"total":{"$sum":1},"sumAmt":{"$sum":"$amount"}}},{"$project":{"_id":0,"total":1,"sumAmt":1}}])`), 200, "")
+		if len(totals.Rows) != 1 || len(totals.Columns) != 2 || totals.Columns[0].Name != "total" || totals.Rows[0][0] != float64(5) || totals.Rows[0][1] != float64(15) {
+			t.Fatalf("unexpected null-id aggregate: %+v", totals)
+		}
+
+		// Non-grouped aggregate preserves 1 KiB server-side byte cap and disclosure masking.
+		bigAgg := run(h, bearer, statement(`db.orders.aggregate([{"$match":{"orderNo":2000000}},{"$project":{"orderNo":1,"note":1,"customer":1,"_id":0}},{"$limit":5}])`), 200, "")
+		if len(bigAgg.Rows) != 1 || !bigAgg.CellTruncated[0][1] || bigAgg.Rows[0][1] != nil || bigAgg.Rows[0][2] != "[MASKED]" || bigAgg.Columns[2].CopyAllowed {
+			t.Fatalf("aggregate masking/byte-cap failed: %+v", bigAgg)
+		}
+
+		// Indexed pre-group $sort + $limit.
+		sortedAgg := run(h, bearer, statement(`db.orders.aggregate([{"$match":{"orderNo":{"$gte":100,"$lt":110}}},{"$sort":{"orderNo":-1}},{"$project":{"orderNo":1,"_id":0}},{"$limit":3}])`), 200, "")
+		if len(sortedAgg.Rows) != 3 || sortedAgg.Truncated || sortedAgg.Rows[0][0] != float64(109) || sortedAgg.Rows[2][0] != float64(107) {
+			t.Fatalf("unexpected sorted aggregate: %+v", sortedAgg)
+		}
+
+		// Index gate refuses COLLSCAN and unindexed pre-group SORT.
+		run(h, bearer, statement(`db.orders.aggregate([{"$match":{"region":"cn-east"}},{"$group":{"_id":"$status","n":{"$sum":1}}}])`), 400, "query_index_required")
+		run(h, bearer, statement(`db.orders.aggregate([{"$match":{"status":"open"}},{"$sort":{"region":1}},{"$limit":5}])`), 400, "query_index_required")
+
+		// Forbidden stages, masked grouping, and snapshot pagination fail closed.
+		for _, bad := range []string{
+			`db.orders.aggregate([{"$match":{"status":"open"}},{"$out":"evil"}])`,
+			`db.orders.aggregate([{"$match":{"status":"open"}},{"$merge":{"into":"evil"}}])`,
+			`db.orders.aggregate([{"$match":{"status":"open"}},{"$lookup":{"from":"secrets","localField":"status","foreignField":"k","as":"s"}}])`,
+			`db.orders.aggregate([{"$match":{"status":"open"}},{"$facet":{"a":[]}}])`,
+		} {
+			run(h, bearer, statement(bad), 400, "validation_failed")
+		}
+		run(h, bearer, statement(`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$customer","n":{"$sum":1}}}])`), 403, "query_result_disclosure_blocked")
+		run(h, bearer, model.QueryExecuteRequest{Statement: `db.orders.aggregate([{"$match":{"status":"open"}}])`, Pagination: &model.QueryExecutePaginationRequest{Page: 1, PageSize: 5}}, 400, "validation_failed")
+
+		// Revoking allowAggregate closes aggregate immediately.
+		manifest["allowAggregate"] = false
+		if err := publish(); err != nil {
+			t.Fatal(err)
+		}
+		run(h, bearer, statement(`db.orders.aggregate([{"$match":{"orderNo":100}}])`), 403, "query_not_allowed")
+	})
 
 	dropTrigger := func() error {
 		_, err := db.Exec(`DROP TRIGGER IF EXISTS mongo_worksheet_audit_failure`)
@@ -644,7 +706,11 @@ func TestMongoWorksheetHTTP(t *testing.T) {
 		t.Fatalf("MongoDB persisted protected evidence: %d: %v", privateEvidence, err)
 	}
 	var unlabeled int
-	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview NOT IN ('MongoDB find') AND NOT (statement_preview='' AND status='rejected' AND error_code='query_not_allowed')`, target.ID).Scan(&unlabeled); err != nil || unlabeled != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview NOT IN ('MongoDB find','MongoDB aggregate') AND NOT (statement_preview='' AND status='rejected' AND error_code='query_not_allowed')`, target.ID).Scan(&unlabeled); err != nil || unlabeled != 0 {
 		t.Fatalf("MongoDB statement previews left the fixed label: %d: %v", unlabeled, err)
+	}
+	var aggRuns int
+	if err := db.QueryRow(`SELECT count(*) FROM query_executions WHERE target_resource_id=? AND statement_preview='MongoDB aggregate'`, target.ID).Scan(&aggRuns); err != nil || aggRuns == 0 {
+		t.Fatalf("MongoDB aggregate history rows missing: %d: %v", aggRuns, err)
 	}
 }

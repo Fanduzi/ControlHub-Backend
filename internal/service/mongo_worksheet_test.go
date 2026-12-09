@@ -405,3 +405,266 @@ func TestMongoCredentialURL(t *testing.T) {
 		t.Fatalf("encoded password: %v %+v", err, cred)
 	}
 }
+
+func mongoAggregateTestApproval() mongoApproval {
+	a := mongoTestApproval()
+	a.AllowAggregate = true
+	a.Collections["orders"]["amount"] = model.ResultDisclosureRawCopyAllowed
+	return a
+}
+
+func TestMongoAggregateFailClosedByDefault(t *testing.T) {
+	a := mongoTestApproval() // AllowAggregate defaults to false
+	if _, err := parseMongoAggregate(`db.orders.aggregate([{"$match":{"status":"open"}}])`, a); !errors.Is(err, ErrQueryNotAllowed) {
+		t.Fatalf("expected ErrQueryNotAllowed when allowAggregate=false, got %v", err)
+	}
+}
+
+func TestMongoAggregateGrammarAccepts(t *testing.T) {
+	a := mongoAggregateTestApproval()
+	for _, tc := range []struct {
+		name      string
+		statement string
+		hasGroup  bool
+		wantCols  []string
+		wantLimit int
+	}{
+		{
+			name:      "match only",
+			statement: `db.orders.aggregate([{"$match":{"status":"open"}}])`,
+			wantCols:  []string{"_id", "amount", "customer", "orderNo", "region", "status"},
+		},
+		{
+			name:      "match sort project limit with masked field",
+			statement: `db.orders.aggregate([{"$match":{"status":{"$in":["open","shipped"]}}},{"$sort":{"orderNo":-1}},{"$project":{"orderNo":1,"customer":1,"_id":0}},{"$limit":15}])`,
+			wantCols:  []string{"orderNo", "customer"},
+			wantLimit: 15,
+		},
+		{
+			name:      "match group all accumulators",
+			statement: `db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","n":{"$sum":1},"total":{"$sum":"$amount"},"avgAmt":{"$avg":"$amount"},"minAmt":{"$min":"$amount"},"maxAmt":{"$max":"$amount"},"cnt":{"$count":{}}}}])`,
+			hasGroup:  true,
+			wantCols:  []string{"_id", "n", "total", "avgAmt", "minAmt", "maxAmt", "cnt"},
+		},
+		{
+			name:      "match group null id with project excluding _id",
+			statement: `db.orders.aggregate([{"$match":{"orderNo":{"$gte":100}}},{"$group":{"_id":null,"total":{"$sum":"$amount"}}},{"$project":{"_id":0,"total":1}},{"$limit":5}])`,
+			hasGroup:  true,
+			wantCols:  []string{"total"},
+			wantLimit: 5,
+		},
+		{
+			name:      "match group post-sort project limit",
+			statement: `db.orders.aggregate([{"$match":{"status":{"$in":["open","shipped"]}}},{"$group":{"_id":"$status","total":{"$sum":1}}},{"$sort":{"total":-1}},{"$project":{"_id":1,"total":1}},{"$limit":10}])`,
+			hasGroup:  true,
+			wantCols:  []string{"_id", "total"},
+			wantLimit: 10,
+		},
+		{
+			name:      "match pre-sort group limit",
+			statement: `db.orders.aggregate([{"$match":{"status":"open"}},{"$sort":{"amount":-1}},{"$group":{"_id":"$status","maxAmt":{"$max":"$amount"}}},{"$limit":10}])`,
+			hasGroup:  true,
+			wantCols:  []string{"_id", "maxAmt"},
+			wantLimit: 10,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := parseMongoAggregate(tc.statement, a)
+			if err != nil {
+				t.Fatalf("parseMongoAggregate failed: %v", err)
+			}
+			if q.hasGroup != tc.hasGroup || q.userLimit != tc.wantLimit {
+				t.Fatalf("parsed=%+v", q)
+			}
+			if len(q.columns) != len(tc.wantCols) {
+				t.Fatalf("columns=%v want=%v", q.columns, tc.wantCols)
+			}
+			for i := range tc.wantCols {
+				if q.columns[i] != tc.wantCols[i] {
+					t.Fatalf("columns=%v want=%v", q.columns, tc.wantCols)
+				}
+			}
+		})
+	}
+}
+
+func TestMongoAggregateGrammarRejects(t *testing.T) {
+	a := mongoAggregateTestApproval()
+	for _, statement := range []string{
+		// Empty / too many stages / bad outer shape
+		`db.orders.aggregate([])`,
+		`db.orders.aggregate({})`,
+		`db.orders.aggregate([{"$match":{"status":"open"}}]).limit(5)`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$sort":{"orderNo":1}},{"$group":{"_id":"$status","n":{"$sum":1}}},{"$project":{"n":1}},{"$limit":5},{"$limit":1}])`,
+		// First stage must be $match
+		`db.orders.aggregate([{"$group":{"_id":"$status","n":{"$sum":1}}}])`,
+		`db.orders.aggregate([{"$sort":{"orderNo":1}},{"$match":{"status":"open"}}])`,
+		`db.orders.aggregate([{"$limit":5}])`,
+		`db.orders.aggregate([{"$project":{"orderNo":1}}])`,
+		// Out-of-order / duplicate stages
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$match":{"orderNo":1}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$project":{"orderNo":1}},{"$group":{"_id":"$status","n":{"$sum":1}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$limit":5},{"$project":{"orderNo":1}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$limit":5},{"$sort":{"orderNo":1}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$project":{"orderNo":1}},{"$sort":{"orderNo":1}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$sort":{"orderNo":1}},{"$group":{"_id":"$status","n":{"$sum":1}}},{"$sort":{"n":-1}}])`,
+		// Multi-key stage object
+		`db.orders.aggregate([{"$match":{"status":"open"},"$limit":5}])`,
+		// Forbidden stages
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$out":"evil"}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$merge":{"into":"evil"}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$lookup":{"from":"secrets","localField":"status","foreignField":"k","as":"s"}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$unionWith":"secrets"}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$facet":{"a":[]}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$graphLookup":{"from":"orders","startWith":"$status","connectFromField":"status","connectToField":"status","as":"g"}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$collStats":{"storageStats":{}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$currentOp":{}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$indexStats":{}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$listLocalSessions":{}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$addFields":{"x":1}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$unwind":"$status"}])`,
+		// Forbidden $match operators
+		`db.orders.aggregate([{"$match":{"$where":"true"}}])`,
+		`db.orders.aggregate([{"$match":{"$expr":{"$eq":["$status","open"]}}}])`,
+		`db.orders.aggregate([{"$match":{"status":{"$regex":"^o"}}}])`,
+		`db.orders.aggregate([{"$match":{"$or":[{"status":"open"}]}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open","status":"shipped"}}])`,
+		// Forbidden $group shapes
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"n":{"$sum":1}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":null}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":{"s":"$status"},"n":{"$sum":1}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","x":{"$accumulator":{"init":"f"}}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","x":{"$function":{"body":"f"}}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","x":{"$push":"$orderNo"}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","x":{"$sum":2}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","x":{"$count":{"extra":1}}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","__bad":{"$sum":1}}}])`,
+		// >8 accumulators in $group
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","a1":{"$sum":1},"a2":{"$sum":1},"a3":{"$sum":1},"a4":{"$sum":1},"a5":{"$sum":1},"a6":{"$sum":1},"a7":{"$sum":1},"a8":{"$sum":1},"a9":{"$sum":1}}}])`,
+		// Invalid post-group $sort key
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","n":{"$sum":1}}},{"$sort":{"amount":-1}}])`,
+		// Invalid $limit
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$limit":0}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$limit":-5}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$limit":1.5}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$limit":1.0}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$limit":"5"}])`,
+	} {
+		if _, err := parseMongoAggregate(statement, a); !errors.Is(err, ErrQueryValidationFailed) {
+			t.Fatalf("%s: got %v, want ErrQueryValidationFailed", statement, err)
+		}
+	}
+}
+
+func TestMongoAggregateDisclosure(t *testing.T) {
+	a := mongoAggregateTestApproval()
+	for _, statement := range []string{
+		`db.secrets.aggregate([{"$match":{"status":"open"}}])`,
+		`db.orders.aggregate([{"$match":{"customer":"x"}}])`,
+		`db.orders.aggregate([{"$match":{"secret":"x"}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$sort":{"customer":1}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$customer","n":{"$sum":1}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","x":{"$min":"$customer"}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","x":{"$sum":"$secret"}}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$project":{"secret":1}}])`,
+		`db.orders.aggregate([{"$match":{"status":"open"}},{"$group":{"_id":"$status","n":{"$sum":1}}},{"$project":{"secret":1}}])`,
+	} {
+		if _, err := parseMongoAggregate(statement, a); !errors.Is(err, ErrQueryDisclosureBlocked) {
+			t.Fatalf("%s: got %v, want ErrQueryDisclosureBlocked", statement, err)
+		}
+	}
+}
+
+func TestMongoAggregateIndexGate(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		raw              string
+		hasGroup         bool
+		hasPostGroupSort bool
+		wantOK           bool
+		wantIndex        string
+	}{
+		{
+			name:     "stages cursor IXSCAN with group and post-sort",
+			raw:      `{"stages":[{"$cursor":{"queryPlanner":{"winningPlan":{"stage":"FETCH","inputStage":{"stage":"IXSCAN","indexName":"status_1"}}}}},{"$group":{"_id":"$status"}},{"$sort":{"sortKey":{"total":-1},"limit":11}}]}`,
+			hasGroup: true, hasPostGroupSort: true,
+			wantOK: true, wantIndex: "status_1",
+		},
+		{
+			name:     "collapsed SBE GROUP over IXSCAN",
+			raw:      `{"queryPlanner":{"winningPlan":{"queryPlan":{"stage":"LIMIT","inputStage":{"stage":"GROUP","inputStage":{"stage":"FETCH","inputStage":{"stage":"IXSCAN","indexName":"status_1"}}}}}}}`,
+			hasGroup: true,
+			wantOK:   true, wantIndex: "status_1",
+		},
+		{
+			name:     "SBE post-group SORT above GROUP over IXSCAN",
+			raw:      `{"queryPlanner":{"winningPlan":{"queryPlan":{"stage":"LIMIT","inputStage":{"stage":"SORT","inputStage":{"stage":"GROUP","inputStage":{"stage":"FETCH","inputStage":{"stage":"IXSCAN","indexName":"status_1"}}}}}}}}`,
+			hasGroup: true, hasPostGroupSort: true,
+			wantOK: true, wantIndex: "status_1",
+		},
+		{
+			name:     "COUNT over COUNT_SCAN when grouped",
+			raw:      `{"queryPlanner":{"winningPlan":{"stage":"COUNT","inputStage":{"stage":"COUNT_SCAN","indexName":"status_1"}}}}`,
+			hasGroup: true,
+			wantOK:   true, wantIndex: "status_1",
+		},
+		{
+			name:     "rejects COLLSCAN inside $cursor",
+			raw:      `{"stages":[{"$cursor":{"queryPlanner":{"winningPlan":{"stage":"COLLSCAN"}}}},{"$group":{"_id":"$status"}}]}`,
+			hasGroup: true,
+			wantOK:   false,
+		},
+		{
+			name:     "rejects COLLSCAN under SBE GROUP",
+			raw:      `{"queryPlanner":{"winningPlan":{"queryPlan":{"stage":"GROUP","inputStage":{"stage":"COLLSCAN"}}}}}`,
+			hasGroup: true,
+			wantOK:   false,
+		},
+		{
+			name:   "rejects SUBPLAN",
+			raw:    `{"stages":[{"$cursor":{"queryPlanner":{"winningPlan":{"stage":"SUBPLAN","inputStage":{"stage":"IXSCAN","indexName":"status_1"}}}}}]}`,
+			wantOK: false,
+		},
+		{
+			name:     "rejects unindexed pre-group SORT",
+			raw:      `{"stages":[{"$cursor":{"queryPlanner":{"winningPlan":{"stage":"SORT","inputStage":{"stage":"FETCH","inputStage":{"stage":"IXSCAN","indexName":"status_1"}}}}}},{"$group":{"_id":"$status"}}]}`,
+			hasGroup: true, hasPostGroupSort: false,
+			wantOK: false,
+		},
+		{
+			name:     "rejects SORT below GROUP even when hasPostGroupSort is true",
+			raw:      `{"queryPlanner":{"winningPlan":{"queryPlan":{"stage":"GROUP","inputStage":{"stage":"SORT","inputStage":{"stage":"FETCH","inputStage":{"stage":"IXSCAN","indexName":"status_1"}}}}}}}`,
+			hasGroup: true, hasPostGroupSort: true,
+			wantOK: false,
+		},
+		{
+			name:   "rejects unapproved extra stage",
+			raw:    `{"stages":[{"$cursor":{"queryPlanner":{"winningPlan":{"stage":"IXSCAN","indexName":"status_1"}}}},{"$out":"evil"}]}`,
+			wantOK: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc bson.M
+			if err := json.Unmarshal([]byte(tc.raw), &doc); err != nil {
+				t.Fatal(err)
+			}
+			// Convert nested []any from json.Unmarshal to bson.A for stages.
+			if rawStages, ok := doc["stages"].([]any); ok {
+				doc["stages"] = bson.A(rawStages)
+			}
+			idx, ok := mongoAggregateIndexGate(doc, tc.hasGroup, tc.hasPostGroupSort)
+			if ok != tc.wantOK || idx != tc.wantIndex {
+				t.Fatalf("got index=%q ok=%v, want %q %v", idx, ok, tc.wantIndex, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestMongoStatementPreview(t *testing.T) {
+	if got := mongoStatementPreview(`db.orders.find({"status":"open"})`); got != "MongoDB find" {
+		t.Fatalf("find preview=%q", got)
+	}
+	if got := mongoStatementPreview(`  db.orders.aggregate([{"$match":{"status":"open"}}])  `); got != "MongoDB aggregate" {
+		t.Fatalf("aggregate preview=%q", got)
+	}
+}
