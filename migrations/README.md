@@ -6,7 +6,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 | File | Responsibility |
 |------|---------------|
-| embed.go | Exposes `migrations.FS` (`//go:embed *.sql`) so the single `controlhub` binary can run explicit `controlhub migrate <up\|status\|down-one>` without an external `goose` binary |
+| embed.go | Exposes `migrations.FS` (`//go:embed *.sql`) and `LatestVersion()` so the single `controlhub` binary can run explicit `controlhub migrate <up\|status\|down-one>` and verify applied schema head in `GET /readyz` |
 | 00043_query_access_requests.sql | Stores time-bounded controlled query access and export exception approval requests with target/user FKs, closed kind/status/duration CHECK constraints, and requester/active-grant/status indexes. |
 | 00044_audit_and_claim_indexes.sql | Adds composite ordering/filtering indexes on `audit_events(created_at, id)`, `audit_events(target_resource_id, created_at, id)`, and `query_execution_claims(target_resource_id, execution_id, claimed_at)`. |
 | 00045_control_plane_epoch.sql | Adds single-row monotonic `control_plane_epoch(id, epoch, updated_at)` counter (seeded at `(1, 1)`) for cross-replica RCU control-plane snapshot invalidation and linearizability. |

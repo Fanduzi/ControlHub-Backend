@@ -36,6 +36,9 @@ type Config struct {
 	RedisWorksheetPath              string
 	MongoWorksheetPath              string
 	ConsoleDir                      string
+	MetricsEnabled                  bool
+	MetricsToken                    string
+	BuildVersion                    string
 }
 
 func LoadDotEnv(filenames ...string) error {
@@ -162,12 +165,22 @@ func Load() (Config, error) {
 	if consoleDir != "" && !filepath.IsAbs(consoleDir) {
 		return Config{}, errors.New("CONTROLHUB_CONSOLE_DIR must be absolute")
 	}
+	metricsEnabledRaw := os.Getenv("CONTROLHUB_METRICS_ENABLED")
+	if metricsEnabledRaw != "" && metricsEnabledRaw != "off" && metricsEnabledRaw != "on" {
+		return Config{}, errors.New("CONTROLHUB_METRICS_ENABLED must be on or off")
+	}
+	metricsScrapeToken := os.Getenv("CONTROLHUB_METRICS_TOKEN")
+	if metricsScrapeToken != "" && metricsEnabledRaw != "on" {
+		return Config{}, errors.New("CONTROLHUB_METRICS_TOKEN requires CONTROLHUB_METRICS_ENABLED=on")
+	}
 	return Config{
 		CatalogCollectorID:              catalogCollectorID,
 		RedisWorksheetPath:              redisPath,
 		MongoWorksheetPath:              mongoPath,
 		CHPreviewDir:                    previewDir,
 		ConsoleDir:                      consoleDir,
+		MetricsEnabled:                  metricsEnabledRaw == "on",
+		MetricsToken:                    metricsScrapeToken,
 		Port:                            port,
 		DatabaseDSN:                     os.Getenv("DATABASE_DSN"),
 		JWTSecret:                       os.Getenv("JWT_SECRET"),

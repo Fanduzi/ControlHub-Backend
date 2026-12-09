@@ -1,0 +1,409 @@
+// Package mysql provides MySQL-backed repository implementations.
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
+)
+
+// ListManagedUsers returns operator accounts matching filter ordered by ID.
+func (r *UserRepository) ListManagedUsers(ctx context.Context, filter model.ManagedUserListFilter) ([]model.ManagedUser, error) {
+	var clauses []string
+	var args []any
+
+	if filter.Query != "" {
+		like := "%" + escapeLike(filter.Query) + "%"
+		clauses = append(clauses, `(u.email like ? escape '\\' or u.display_name like ? escape '\\')`)
+		args = append(args, like, like)
+	}
+	if filter.Role != "" {
+		clauses = append(clauses, `roles.name = ?`)
+		args = append(args, filter.Role)
+	}
+	switch filter.Status {
+	case "active":
+		clauses = append(clauses, `u.is_active = 1`)
+	case "disabled":
+		clauses = append(clauses, `u.is_active = 0`)
+	}
+
+	query := `
+		select u.id, u.email, u.display_name, roles.name, u.is_active, u.created_at
+		from users u
+		join roles on roles.id = u.role_id`
+	if len(clauses) > 0 {
+		query += " where " + strings.Join(clauses, " and ")
+	}
+	query += " order by u.id asc limit 500"
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list managed users: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]model.ManagedUser, 0)
+	for rows.Next() {
+		var item model.ManagedUser
+		var active int
+		if err := rows.Scan(&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &item.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan managed user: %w", err)
+		}
+		item.IsActive = active != 0
+		item.CreatedAt = item.CreatedAt.UTC()
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate managed users: %w", err)
+	}
+	return items, nil
+}
+
+// FindManagedUserByID returns the managed user projection and stored password hash.
+func (r *UserRepository) FindManagedUserByID(ctx context.Context, userID uint64) (*model.ManagedUser, string, error) {
+	var item model.ManagedUser
+	var hash string
+	var active int
+	err := r.db.QueryRowContext(ctx, `
+		select u.id, u.email, u.display_name, roles.name, u.is_active, u.created_at, u.password_hash
+		from users u
+		join roles on roles.id = u.role_id
+		where u.id = ?`, userID).Scan(
+		&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &item.CreatedAt, &hash,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, "", nil
+		}
+		return nil, "", fmt.Errorf("find managed user: %w", err)
+	}
+	item.IsActive = active != 0
+	item.CreatedAt = item.CreatedAt.UTC()
+	return &item, hash, nil
+}
+
+// CreateManagedUserWithAudit inserts a new operator account and its audit event
+// in a single MySQL transaction.
+func (r *UserRepository) CreateManagedUserWithAudit(
+	ctx context.Context,
+	actorUserID uint64,
+	email, displayName, roleName, passwordHash string,
+	changes []model.AuditChange,
+) (model.ManagedUser, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.ManagedUser{}, fmt.Errorf("begin create user tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var roleID uint64
+	if err := tx.QueryRowContext(ctx, `select id from roles where name = ? limit 1`, roleName).Scan(&roleID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.ManagedUser{}, fmt.Errorf("%w: unknown role %q", service.ErrValidationFailed, roleName)
+		}
+		return model.ManagedUser{}, fmt.Errorf("lookup role: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		insert into users (email, password_hash, display_name, role_id, is_active, authorization_version)
+		values (?, ?, ?, ?, 1, 1)`,
+		email, passwordHash, displayName, roleID,
+	)
+	if err != nil {
+		if isMySQLDuplicateKey(err) {
+			return model.ManagedUser{}, service.ErrUserEmailConflict
+		}
+		return model.ManagedUser{}, fmt.Errorf("insert user: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return model.ManagedUser{}, fmt.Errorf("read inserted user id: %w", err)
+	}
+
+	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, 0, "user.created", "success", changes); err != nil {
+		return model.ManagedUser{}, err
+	}
+
+	var created model.ManagedUser
+	var active int
+	if err := tx.QueryRowContext(ctx, `
+		select u.id, u.email, u.display_name, roles.name, u.is_active, u.created_at
+		from users u
+		join roles on roles.id = u.role_id
+		where u.id = ?`, uint64(id)).Scan(
+		&created.ID, &created.Email, &created.DisplayName, &created.Role, &active, &created.CreatedAt,
+	); err != nil {
+		return model.ManagedUser{}, fmt.Errorf("reload created user: %w", err)
+	}
+	created.IsActive = active != 0
+	created.CreatedAt = created.CreatedAt.UTC()
+
+	if err := tx.Commit(); err != nil {
+		return model.ManagedUser{}, fmt.Errorf("commit create user tx: %w", err)
+	}
+	notifyReadModel(ctx, r.db, r.readModel)
+	return created, nil
+}
+
+// UpdateManagedUserWithAudit atomically enforces the last-active-admin invariant
+// under row locks, applies partial updates, bumps authorization_version when
+// security-relevant fields change, and records an audit event.
+func (r *UserRepository) UpdateManagedUserWithAudit(
+	ctx context.Context,
+	actorUserID, targetUserID uint64,
+	patch service.UserAdminUpdatePatch,
+	changes []model.AuditChange,
+) (model.ManagedUser, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.ManagedUser{}, fmt.Errorf("begin update user tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var (
+		currentEmail       string
+		currentDisplayName string
+		currentRoleID      uint64
+		currentRoleName    string
+		currentActiveInt   int
+		createdAt          time.Time
+	)
+	err = tx.QueryRowContext(ctx, `
+		select u.email, u.display_name, u.role_id, roles.name, u.is_active, u.created_at
+		from users u
+		join roles on roles.id = u.role_id
+		where u.id = ?
+		for update`, targetUserID).Scan(
+		&currentEmail, &currentDisplayName, &currentRoleID, &currentRoleName, &currentActiveInt, &createdAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.ManagedUser{}, service.ErrUserNotFound
+		}
+		return model.ManagedUser{}, fmt.Errorf("lock managed user: %w", err)
+	}
+	currentActive := currentActiveInt != 0
+
+	nextDisplayName := currentDisplayName
+	if patch.DisplayName != nil {
+		nextDisplayName = *patch.DisplayName
+	}
+	nextRoleName := currentRoleName
+	nextRoleID := currentRoleID
+	if patch.Role != nil && *patch.Role != currentRoleName {
+		if err := tx.QueryRowContext(ctx, `select id from roles where name = ? limit 1`, *patch.Role).Scan(&nextRoleID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return model.ManagedUser{}, fmt.Errorf("%w: unknown role %q", service.ErrValidationFailed, *patch.Role)
+			}
+			return model.ManagedUser{}, fmt.Errorf("lookup target role: %w", err)
+		}
+		nextRoleName = *patch.Role
+	}
+	nextActive := currentActive
+	if patch.IsActive != nil {
+		nextActive = *patch.IsActive
+	}
+
+	// Enforce last-active-admin protection atomically inside the transaction.
+	losingActiveAdmin := currentRoleName == "admin" && currentActive && (nextRoleName != "admin" || !nextActive)
+	if losingActiveAdmin {
+		var otherAdminID uint64
+		err := tx.QueryRowContext(ctx, `
+			select u.id
+			from users u
+			join roles r on r.id = u.role_id
+			where r.name = 'admin' and u.is_active = 1 and u.id <> ?
+			order by u.id asc
+			limit 1
+			for update`, targetUserID).Scan(&otherAdminID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return model.ManagedUser{}, service.ErrLastAdminProtected
+			}
+			return model.ManagedUser{}, fmt.Errorf("lock other active admin: %w", err)
+		}
+	}
+
+	rotateAuthVersion := nextRoleID != currentRoleID || nextActive != currentActive || patch.PasswordHash != nil
+
+	setClauses := []string{"display_name = ?", "role_id = ?", "is_active = ?"}
+	activeFlag := 0
+	if nextActive {
+		activeFlag = 1
+	}
+	args := []any{nextDisplayName, nextRoleID, activeFlag}
+	if patch.PasswordHash != nil {
+		setClauses = append(setClauses, "password_hash = ?")
+		args = append(args, *patch.PasswordHash)
+	}
+	if rotateAuthVersion {
+		setClauses = append(setClauses, "authorization_version = authorization_version + 1")
+	}
+	args = append(args, targetUserID)
+
+	if _, err := tx.ExecContext(ctx, "update users set "+strings.Join(setClauses, ", ")+" where id = ?", args...); err != nil {
+		return model.ManagedUser{}, fmt.Errorf("update managed user: %w", err)
+	}
+
+	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, 0, "user.updated", "success", changes); err != nil {
+		return model.ManagedUser{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return model.ManagedUser{}, fmt.Errorf("commit update user tx: %w", err)
+	}
+	notifyReadModel(ctx, r.db, r.readModel)
+
+	return model.ManagedUser{
+		ID:          targetUserID,
+		Email:       currentEmail,
+		DisplayName: nextDisplayName,
+		Role:        nextRoleName,
+		IsActive:    nextActive,
+		CreatedAt:   createdAt.UTC(),
+	}, nil
+}
+
+// RevokeUserSessionsWithAudit bumps authorization_version and writes an atomic audit event.
+func (r *UserRepository) RevokeUserSessionsWithAudit(ctx context.Context, actorUserID, targetUserID uint64, eventType string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin revoke sessions tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var email string
+	if err := tx.QueryRowContext(ctx, `select email from users where id = ? for update`, targetUserID).Scan(&email); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrUserNotFound
+		}
+		return fmt.Errorf("lock user for session revocation: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		update users
+		set authorization_version = authorization_version + 1
+		where id = ?`, targetUserID); err != nil {
+		return fmt.Errorf("bump authorization version: %w", err)
+	}
+
+	changes := []model.AuditChange{
+		{Field: "user.email", Operation: model.AuditChangeUpdate, Before: email, After: email},
+		{Field: "user.sessionsRevoked", Operation: model.AuditChangeUpdate, After: true},
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, actorUserID, 0, eventType, "success", changes); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit revoke sessions tx: %w", err)
+	}
+	notifyReadModel(ctx, r.db, r.readModel)
+	return nil
+}
+
+// ChangeOwnPasswordWithAudit replaces password_hash, bumps authorization_version,
+// and records a non-secret audit event in one transaction.
+func (r *UserRepository) ChangeOwnPasswordWithAudit(ctx context.Context, userID uint64, newPasswordHash string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin change password tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var email string
+	if err := tx.QueryRowContext(ctx, `select email from users where id = ? and is_active = 1 for update`, userID).Scan(&email); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrInvalidCredentials
+		}
+		return fmt.Errorf("lock user for password change: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		update users
+		set password_hash = ?, authorization_version = authorization_version + 1
+		where id = ?`, newPasswordHash, userID); err != nil {
+		return fmt.Errorf("update password hash: %w", err)
+	}
+
+	changes := []model.AuditChange{
+		{Field: "user.email", Operation: model.AuditChangeUpdate, Before: email, After: email},
+		{Field: "user.passwordChanged", Operation: model.AuditChangeUpdate, After: true},
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, userID, 0, "user.password_changed", "success", changes); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit change password tx: %w", err)
+	}
+	notifyReadModel(ctx, r.db, r.readModel)
+	return nil
+}
+
+// ReadinessChecker verifies live control-plane MySQL connectivity and ensures
+// applied goose schema migrations match the embedded migration head.
+type ReadinessChecker struct {
+	db              *sql.DB
+	expectedVersion int64
+}
+
+// NewReadinessChecker creates a readiness checker bound to db and expectedVersion.
+func NewReadinessChecker(db *sql.DB, expectedVersion int64) *ReadinessChecker {
+	return &ReadinessChecker{db: db, expectedVersion: expectedVersion}
+}
+
+// Check verifies MySQL ping and schema version without leaking DSNs or raw SQL errors.
+func (c *ReadinessChecker) Check(ctx context.Context) (model.ReadinessResponse, bool) {
+	if c == nil || c.db == nil {
+		return model.ReadinessResponse{
+			Status: "ready",
+		}, true
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	if err := c.db.PingContext(checkCtx); err != nil {
+		return model.ReadinessResponse{
+			Status:                "not_ready",
+			Reason:                "database_unavailable",
+			ExpectedSchemaVersion: c.expectedVersion,
+		}, false
+	}
+
+	var currentVersion int64
+	if err := c.db.QueryRowContext(checkCtx, `select coalesce(max(version_id), 0) from goose_db_version where is_applied = 1`).Scan(&currentVersion); err != nil {
+		return model.ReadinessResponse{
+			Status:                "not_ready",
+			Reason:                "schema_check_failed",
+			ExpectedSchemaVersion: c.expectedVersion,
+		}, false
+	}
+
+	if c.expectedVersion > 0 && currentVersion < c.expectedVersion {
+		return model.ReadinessResponse{
+			Status:                "not_ready",
+			Reason:                "schema_outdated",
+			SchemaVersion:         currentVersion,
+			ExpectedSchemaVersion: c.expectedVersion,
+		}, false
+	}
+
+	return model.ReadinessResponse{
+		Status:                "ready",
+		SchemaVersion:         currentVersion,
+		ExpectedSchemaVersion: c.expectedVersion,
+	}, true
+}
+
+func isMySQLDuplicateKey(err error) bool {
+	var me *mysqldriver.MySQLError
+	return errors.As(err, &me) && me.Number == 1062
+}

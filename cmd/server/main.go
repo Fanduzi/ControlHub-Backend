@@ -79,6 +79,7 @@ func main() {
 	}
 	pingCancel()
 
+	cfg.BuildVersion = buildVersion
 	deps, parts := serverboot.Build(db, cfg)
 	handler, consoleHosted, err := buildHTTPHandler(
 		api.NewRouter(deps),

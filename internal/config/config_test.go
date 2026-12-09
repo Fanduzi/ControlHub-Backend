@@ -345,3 +345,34 @@ func TestLoadConsoleDirValidation(t *testing.T) {
 		t.Fatalf("ConsoleDir = %q", cfg.ConsoleDir)
 	}
 }
+
+func TestLoadMetricsValidation(t *testing.T) {
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("default Load failed: %v", err)
+	}
+	if cfg.MetricsEnabled || cfg.MetricsToken != "" {
+		t.Fatalf("expected metrics disabled by default, got enabled=%v token=%q", cfg.MetricsEnabled, cfg.MetricsToken)
+	}
+
+	t.Setenv("CONTROLHUB_METRICS_ENABLED", "true")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid CONTROLHUB_METRICS_ENABLED=true must be rejected")
+	}
+
+	t.Setenv("CONTROLHUB_METRICS_ENABLED", "off")
+	t.Setenv("CONTROLHUB_METRICS_TOKEN", "secret-token")
+	if _, err := Load(); err == nil {
+		t.Fatal("CONTROLHUB_METRICS_TOKEN without CONTROLHUB_METRICS_ENABLED=on must be rejected")
+	}
+
+	t.Setenv("CONTROLHUB_METRICS_ENABLED", "on")
+	t.Setenv("CONTROLHUB_METRICS_TOKEN", "secret-token")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("enabled metrics with token failed: %v", err)
+	}
+	if !cfg.MetricsEnabled || cfg.MetricsToken != "secret-token" {
+		t.Fatalf("unexpected metrics config: enabled=%v token=%q", cfg.MetricsEnabled, cfg.MetricsToken)
+	}
+}

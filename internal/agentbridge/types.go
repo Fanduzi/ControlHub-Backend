@@ -13,7 +13,7 @@ import (
 
 const (
 	ProtocolVersion = "controlhub.agent-bridge/v1"
-	BridgeVersion   = "0.5.0"
+	BridgeVersion   = "0.6.0"
 	ContextSchemaV1 = "controlhub.agent-context/v1"
 
 	DefaultListenAddr         = "127.0.0.1:4318"

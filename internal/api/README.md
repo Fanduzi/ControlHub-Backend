@@ -10,7 +10,10 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | pg_lock_evidence_handler.go | Owner-scoped read of one terminal PostgreSQL lock sample through a fresh User or personal Machine Credential |
 | git_service_catalog_handler.go | Bounded Git scan JSON, explicit omission validation, and controlled terminal receipts for the configured machine collector |
 | ingestion_handler.go | Bounded strict multipart CSV/JSON ingestion: non-empty admin User preview, verified collector preview including canonical empty fingerprints, and terminal confirmation with required scan metadata and controlled retry/state-capacity conflict mapping |
-| health_handler.go | GET /health endpoint |
+| health_handler.go | GET /health liveness endpoint |
+| readiness_handler.go | GET /readyz unauthenticated readiness probe checking live MySQL connectivity and schema version (200/503, zero DSN leakage) |
+| user_admin_handler.go | Fresh operator-session-only handlers for `/admin/users`, `/admin/users/{id}`, `/admin/users/{id}/revoke-sessions`, `/me/password`, and `/me/sessions/revoke-all` with strict bounded JSON decoding and closed controlled error codes (`user_email_conflict`, `self_action_forbidden`, `last_admin_protected`) |
+| user_admin_handler_test.go | Real-router handler tests for all 6 user/security routes, strict JSON/error mapping, `/readyz` 200/503, and `/metrics` fail-closed/Bearer-protected exposition |
 | resource_handler.go | Resource list/detail identity, multi-`id` batch lookup, server-aggregated `GET /overview/summary`, bounded key/key:value label filtering, health, and server-derived completeness fields; explicit identity conflicts, machine observations attributed to the verified stable principal name, non-audited observation ingestion, and PATCH changes through atomic inventory audit |
 | gzip_middleware.go | Streaming `gzip.BestSpeed` middleware with `sync.Pool`, 1 KiB threshold, `Accept-Encoding` q-value negotiation, compressible media-type guard, and `Vary: Accept-Encoding` |
 | gzip_middleware_test.go | Unit and `-race` concurrency tests for streaming gzip compression, thresholds, `q=0` opt-out, 204/binary pass-through, and pool safety |

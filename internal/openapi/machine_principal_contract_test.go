@@ -259,6 +259,8 @@ func operationAt(t *testing.T, doc *openapi3.T, path, method string) *openapi3.O
 		return item.Get
 	case "POST":
 		return item.Post
+	case "PATCH":
+		return item.Patch
 	default:
 		t.Fatalf("unsupported method %s", method)
 		return nil

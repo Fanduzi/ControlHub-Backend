@@ -9,10 +9,12 @@ import (
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/pgsql"
 	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/migrations"
 )
 
 // Parts exposes the concrete services an explicit test-only assembly may
@@ -252,6 +254,24 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	if cfg.CatalogCollectorID != 0 {
 		gitServiceCatalog = service.NewGitServiceCatalogService(resourceRepo, cfg.CatalogCollectorID)
 	}
+	userRepo := mysql.NewUserRepository(db).WithReadModel(cpStore)
+	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
+	userAdminSvc := service.NewUserAdminService(userRepo, authSvc)
+
+	expectedSchemaVersion, _ := migrations.LatestVersion()
+	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
+
+	var metricsRegistry *metrics.Registry
+	if cfg.MetricsEnabled {
+		metricsRegistry = metrics.NewRegistry(cfg.BuildVersion).
+			WithDBStats(db).
+			WithAuditCounters(
+				service.AuthAuditPersistenceFailures.Value,
+				service.AuthAuditSuppressedRejections.Value,
+				queryExecutionSvc.QueryEvidencePersistenceFailures,
+			)
+	}
+
 	return api.Dependencies{
 			RedisWorksheet:                 redisWorksheet,
 			MongoWorksheet:                 mongoWorksheet,
@@ -261,7 +281,12 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			TopologyService:                topology,
 			DeploymentService:              deployments,
 			AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
-			AuthService:                    service.NewAuthService(mysql.NewUserRepository(db).WithReadModel(cpStore), cfg.JWTSecret),
+			AuthService:                    authSvc,
+			UserAdminService:               userAdminSvc,
+			ReadinessChecker:               readinessChecker,
+			MetricsRegistry:                metricsRegistry,
+			MetricsEnabled:                 cfg.MetricsEnabled,
+			MetricsToken:                   cfg.MetricsToken,
 			AuthAuditEmitter:               mysql.NewAuthAuditEmitter(db),
 			EnvironmentService:             service.NewEnvironmentService(dictRepo),
 			OwnerService:                   service.NewOwnerService(dictRepo),

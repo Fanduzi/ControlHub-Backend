@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 0.5.0
+  version: 0.6.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -376,6 +376,102 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /me/password:
+    post:
+      summary: Change the current operator's password
+      description: >
+        Verifies the caller's current password, replaces the stored Argon2id
+        hash, bumps authorization_version to invalidate all prior sessions, and
+        records a non-secret audit event. Requires a fresh operator session;
+        machine credentials are rejected with 403 machine_scope_denied.
+      operationId: changeOwnPassword
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeOwnPasswordRequest"
+      responses:
+        "200":
+          description: Password changed and prior sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionMutationResponse"
+        "400":
+          description: Invalid payload or password validation failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Incorrect currentPassword (invalid_credentials) or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Password verification concurrency limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /me/sessions/revoke-all:
+    post:
+      summary: Sign out all active sessions for the current operator
+      description: >
+        Verifies the caller's current password, bumps authorization_version so
+        every active session and bearer token fails immediately, and records an
+        audit event. Requires a fresh operator session; machine credentials are
+        rejected with 403 machine_scope_denied.
+      operationId: revokeOwnSessions
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeOwnSessionsRequest"
+      responses:
+        "200":
+          description: All active operator sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionMutationResponse"
+        "400":
+          description: Invalid payload or missing currentPassword
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Incorrect currentPassword (invalid_credentials) or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Password verification concurrency limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /auth/login:
     post:
@@ -439,6 +535,29 @@ paths:
                     type: string
                     enum:
                       - ok
+  /readyz:
+    get:
+      summary: Readiness probe
+      description: >
+        Verifies live control-plane MySQL connectivity and confirms that applied
+        goose_db_version migrations are at least at the embedded migration head.
+        Returns 200 when ready and 503 when not ready without leaking DSNs or
+        raw SQL errors.
+      operationId: getReadiness
+      security: []
+      responses:
+        "200":
+          description: Service is ready to handle traffic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
+        "503":
+          description: Database unavailable or migrations outdated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
   /query-targets:
     get:
       summary: List query targets for the Query Workbench
@@ -6334,6 +6453,234 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/users:
+    get:
+      summary: List managed operator accounts
+      description: >
+        Returns operator accounts filtered by optional search query, role, and
+        active status. Requires a fresh administrator operator session; machine
+        credentials are rejected with 403 machine_scope_denied.
+      operationId: listManagedUsers
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: q
+          required: false
+          schema:
+            type: string
+            maxLength: 120
+          description: Case-insensitive substring filter matched against email and displayName
+        - in: query
+          name: role
+          required: false
+          schema:
+            type: string
+            enum: [admin, editor]
+          description: Optional role filter
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+            enum: [all, active, disabled]
+          description: Optional active-state filter
+      responses:
+        "200":
+          description: Managed operator list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUserListResponse"
+        "400":
+          description: Invalid query filter parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a managed operator account
+      description: >
+        Creates a new operator account with an Argon2id password hash and
+        writes a non-secret audit event in the same MySQL transaction. Requires
+        a fresh administrator operator session.
+      operationId: createManagedUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUserRequest"
+      responses:
+        "201":
+          description: Created operator account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUser"
+        "400":
+          description: Invalid payload or field validation failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Email address is already registered (user_email_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Password hashing concurrency limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/users/{id}:
+    patch:
+      summary: Update a managed operator account
+      description: >
+        Applies a partial update to displayName, role, isActive, or password.
+        Role, active-state, and password changes bump authorization_version so
+        active sessions fail immediately. Self-demotion, self-disablement, and
+        self-password-reset return 403 self_action_forbidden. Disabling or
+        demoting the last active administrator returns 409 last_admin_protected.
+      operationId: updateManagedUser
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+      responses:
+        "200":
+          description: Updated operator account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUser"
+        "400":
+          description: Invalid user ID, empty patch, or validation failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin, used a machine credential, or attempted a forbidden self-action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target user not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Cannot disable or demote the last active administrator (last_admin_protected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Password hashing concurrency limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/users/{id}/revoke-sessions:
+    post:
+      summary: Revoke all active sessions for a managed operator
+      description: >
+        Bumps authorization_version for the target user so every active session
+        and bearer token fails immediately. Administrators cannot invoke this
+        on their own account (returns 403 self_action_forbidden; use
+        POST /me/sessions/revoke-all instead).
+      operationId: revokeManagedUserSessions
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Target operator sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionMutationResponse"
+        "400":
+          description: Invalid user ID or non-empty unexpected request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin, used a machine credential, or targeted their own account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target user not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/legacy-hash-count:
     get:
       summary: Count legacy password hashes
@@ -9445,6 +9792,7 @@ components:
             - invalid_request
             - ingestion_conflict
             - ingestion_preview_stale
+            - last_admin_protected
             - login_rate_limited
             - machine_credential_expired
             - machine_credential_invalid
@@ -9494,10 +9842,12 @@ components:
             - schema_target_not_found
             - schema_timeout
             - schema_validation_failed
+            - self_action_forbidden
             - self_approval_forbidden
             - service_unavailable
             - unauthorized
             - unsupported_limit_offset_form
+            - user_email_conflict
             - validation_failed
         message:
           type: string
@@ -11017,3 +11367,121 @@ components:
         line style, color, and arrow rendering. Determined by relation type
         and node properties (e.g., fronts from standby proxy → failover,
         manages from HA subtype → monitoring).
+    ReadinessResponse:
+      type: object
+      required: [status]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        reason:
+          type: string
+          description: Non-secret failure reason when status is not_ready
+        schemaVersion:
+          type: integer
+          format: int64
+          description: Highest applied goose migration version in control-plane MySQL
+        expectedSchemaVersion:
+          type: integer
+          format: int64
+          description: Embedded migration head version expected by this server binary
+    ManagedUser:
+      type: object
+      required: [id, email, displayName, role, isActive, createdAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        email:
+          type: string
+          format: email
+        displayName:
+          type: string
+        role:
+          type: string
+          enum: [admin, editor]
+        isActive:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+    ManagedUserListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ManagedUser"
+    CreateUserRequest:
+      type: object
+      required: [email, displayName, role, password]
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 255
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role:
+          type: string
+          enum: [admin, editor]
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+    UpdateUserRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role:
+          type: string
+          enum: [admin, editor]
+        isActive:
+          type: boolean
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+    ChangeOwnPasswordRequest:
+      type: object
+      required: [currentPassword, newPassword]
+      additionalProperties: false
+      properties:
+        currentPassword:
+          type: string
+          minLength: 1
+          maxLength: 128
+        newPassword:
+          type: string
+          minLength: 8
+          maxLength: 128
+    RevokeOwnSessionsRequest:
+      type: object
+      required: [currentPassword]
+      additionalProperties: false
+      properties:
+        currentPassword:
+          type: string
+          minLength: 1
+          maxLength: 128
+    SessionMutationResponse:
+      type: object
+      required: [status, sessionsRevoked]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [revoked, password_changed]
+        sessionsRevoked:
+          type: boolean

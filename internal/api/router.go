@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
@@ -20,6 +21,11 @@ type Dependencies struct {
 	TopologyService        *service.TopologyService
 	AuditService           *service.AuditService
 	AuthService            *service.AuthService
+	UserAdminService       userAdminAPI
+	ReadinessChecker       readinessChecker
+	MetricsRegistry        *metrics.Registry
+	MetricsEnabled         bool
+	MetricsToken           string
 	EnvironmentService     *service.EnvironmentService
 	OwnerService           *service.OwnerService
 	RoleService            *service.RoleService
@@ -102,7 +108,14 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	})
 	router.Use(gzipMiddleware)
+	if deps.MetricsRegistry != nil {
+		router.Use(deps.MetricsRegistry.Middleware)
+	}
 	router.Get("/health", handleHealth)
+	router.Get("/readyz", handleReadiness(deps.ReadinessChecker))
+	if deps.MetricsEnabled && deps.MetricsRegistry != nil {
+		router.Get("/metrics", deps.MetricsRegistry.Handler(deps.MetricsToken))
+	}
 	router.Post("/auth/login", handleLogin(
 		deps.AuthService,
 		emitter,
@@ -362,6 +375,20 @@ func NewRouter(deps Dependencies) *chi.Mux {
 				r.Post("/query-access-requests/{id}/approve", handleApproveQueryAccessRequest(deps.QueryAccessRequestService))
 				r.Post("/query-access-requests/{id}/reject", handleRejectQueryAccessRequest(deps.QueryAccessRequestService))
 				r.Post("/query-access-requests/{id}/revoke", handleRevokeQueryAccessRequest(deps.QueryAccessRequestService))
+			})
+		})
+	}
+	if deps.UserAdminService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Post("/me/password", handleChangeOwnPassword(deps.UserAdminService))
+			r.Post("/me/sessions/revoke-all", handleRevokeOwnSessions(deps.UserAdminService))
+			r.Group(func(r chi.Router) {
+				r.Use(requireAdminActor(emitter))
+				r.Get("/admin/users", handleListManagedUsers(deps.UserAdminService))
+				r.Post("/admin/users", handleCreateManagedUser(deps.UserAdminService))
+				r.Patch("/admin/users/{id}", handleUpdateManagedUser(deps.UserAdminService))
+				r.Post("/admin/users/{id}/revoke-sessions", handleRevokeManagedUserSessions(deps.UserAdminService))
 			})
 		})
 	}

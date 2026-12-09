@@ -97,6 +97,9 @@ func (s *AuthService) WithArgonConcurrency(maxConcurrent int, wait time.Duration
 	return s
 }
 
+// AcquireArgonSlot reserves one bounded Argon2id worker slot or returns
+// ErrLoginConcurrencyLimited when all slots remain busy past the wait budget.
+// Used by AuthService and UserAdminService to share one OOM-safe memory cap.
 func (s *AuthService) acquireArgonSlot(ctx context.Context) (func(), error) {
 	if s.argonSem == nil {
 		return func() {}, nil
@@ -116,6 +119,34 @@ func (s *AuthService) acquireArgonSlot(ctx context.Context) (func(), error) {
 	case <-timer.C:
 		return nil, ErrLoginConcurrencyLimited
 	}
+}
+
+// hashPasswordBounded hashes password using Argon2id within the AuthService's
+// bounded concurrency semaphore.
+func (s *AuthService) hashPasswordBounded(ctx context.Context, password string) (string, error) {
+	if s == nil {
+		return HashPasswordArgon2id(password), nil
+	}
+	release, err := s.acquireArgonSlot(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return HashPasswordArgon2id(password), nil
+}
+
+// verifyPasswordBounded verifies password against storedHash within the
+// AuthService's bounded concurrency semaphore (legacy SHA-256 bypasses the slot).
+func (s *AuthService) verifyPasswordBounded(ctx context.Context, password, storedHash string) (bool, error) {
+	if IsLegacyHash(storedHash) || s == nil {
+		return VerifyPassword(password, storedHash), nil
+	}
+	release, err := s.acquireArgonSlot(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return VerifyPassword(password, storedHash), nil
 }
 
 // WithClock replaces the issuance clock. Used by tests to pin IssuedAt; production

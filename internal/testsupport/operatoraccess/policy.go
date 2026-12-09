@@ -78,6 +78,9 @@ func All() []Operation {
 		{AuthenticatedRead, "GET", "/me/machine-principals", "/me/machine-principals"},
 		{FreshAnyRole, "POST", "/me/machine-principals", "/me/machine-principals"},
 		{FreshAnyRole, "POST", "/me/machine-credentials/{credentialId}/revoke", "/me/machine-credentials/1/revoke"},
+		// Self-service account security (fresh operator session only, never machine credentials).
+		{FreshAnyRole, "POST", "/me/password", "/me/password"},
+		{FreshAnyRole, "POST", "/me/sessions/revoke-all", "/me/sessions/revoke-all"},
 		// Query-targets list.
 		{AuthenticatedRead, "GET", "/query-targets", "/query-targets"},
 		// Router-admin inventory mutations.
@@ -96,10 +99,14 @@ func All() []Operation {
 		// Router-admin audit reads.
 		{RouterAdmin, "GET", "/audit-events", "/audit-events"},
 		{RouterAdmin, "GET", "/resources/{id}/audit-events", "/resources/1/audit-events"},
-		// Router-admin operational metrics.
+		// Router-admin operational metrics & user management.
 		{RouterAdmin, "GET", "/ops/query-evidence-metrics", "/ops/query-evidence-metrics"},
 		{RouterAdmin, "GET", "/ops/auth-audit-metrics", "/ops/auth-audit-metrics"},
 		{RouterAdmin, "GET", "/admin/legacy-hash-count", "/admin/legacy-hash-count"},
+		{RouterAdmin, "GET", "/admin/users", "/admin/users"},
+		{RouterAdmin, "POST", "/admin/users", "/admin/users"},
+		{RouterAdmin, "PATCH", "/admin/users/{id}", "/admin/users/7"},
+		{RouterAdmin, "POST", "/admin/users/{id}/revoke-sessions", "/admin/users/7/revoke-sessions"},
 		// Investigation reads and personal draft creation (fresh human session or personal token);
 		// rerun mutations remain operator session only.
 		{FreshAnyRole, "GET", "/resources/{id}/deployment-investigation", "/resources/1/deployment-investigation"},
