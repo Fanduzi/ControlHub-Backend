@@ -146,6 +146,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"update governance webhook stays operator session only", http.MethodPatch, "/admin/webhooks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"delete governance webhook stays operator session only", http.MethodDelete, "/admin/webhooks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"test governance webhook stays operator session only", http.MethodPost, "/admin/webhooks/1/test", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"list governance webhook deliveries stays operator session only", http.MethodGet, "/admin/webhooks/1/deliveries", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"replay governance webhook delivery stays operator session only", http.MethodPost, "/admin/webhooks/1/deliveries/1/replay", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"list managed credential secrets stays operator session only", http.MethodGet, "/admin/query-credential-secrets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"upsert managed credential secret stays operator session only", http.MethodPut, "/admin/query-credential-secrets/ORDER_MYSQL_RO", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"delete managed credential secret stays operator session only", http.MethodDelete, "/admin/query-credential-secrets/ORDER_MYSQL_RO", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},

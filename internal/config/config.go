@@ -45,6 +45,10 @@ type Config struct {
 	CredentialEncryptionKey         []byte
 	CredentialEncryptionKeyID       string
 	CredentialEncryptionLegacyKeys  map[string][]byte
+	OIDCGroupsClaim                 string
+	OIDCAdminGroups                 []string
+	OIDCEditorGroups                []string
+	OIDCViewerGroups                []string
 	BuildVersion                    string
 }
 
@@ -195,6 +199,15 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	oidcGroupsClaim, oidcAdminGroups, oidcEditorGroups, oidcViewerGroups, err := parseOIDCGroupRoleConfig(
+		os.Getenv("CONTROLHUB_OIDC_GROUPS_CLAIM"),
+		os.Getenv("CONTROLHUB_OIDC_ADMIN_GROUPS"),
+		os.Getenv("CONTROLHUB_OIDC_EDITOR_GROUPS"),
+		os.Getenv("CONTROLHUB_OIDC_VIEWER_GROUPS"),
+	)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		CatalogCollectorID:              catalogCollectorID,
 		RedisWorksheetPath:              redisPath,
@@ -207,6 +220,10 @@ func Load() (Config, error) {
 		CredentialEncryptionKey:         credKey,
 		CredentialEncryptionKeyID:       credKeyID,
 		CredentialEncryptionLegacyKeys:  credLegacyKeys,
+		OIDCGroupsClaim:                 oidcGroupsClaim,
+		OIDCAdminGroups:                 oidcAdminGroups,
+		OIDCEditorGroups:                oidcEditorGroups,
+		OIDCViewerGroups:                oidcViewerGroups,
 		Port:                            port,
 		DatabaseDSN:                     os.Getenv("DATABASE_DSN"),
 		JWTSecret:                       os.Getenv("JWT_SECRET"),
@@ -353,4 +370,62 @@ func decodeAES256Base64Key(raw string) ([]byte, error) {
 		return nil, credvault.ErrInvalidKeyLength
 	}
 	return decoded, nil
+}
+
+func parseOIDCGroupRoleConfig(rawClaim, rawAdmin, rawEditor, rawViewer string) (string, []string, []string, []string, error) {
+	claim := strings.TrimSpace(rawClaim)
+	if claim != "" {
+		if len(claim) > 128 || strings.ContainsAny(claim, " \t\r\n") || hasConfigControlChar(claim) {
+			return "", nil, nil, nil, errors.New("CONTROLHUB_OIDC_GROUPS_CLAIM must be a valid claim name without whitespace or control characters")
+		}
+	}
+	adminGroups, err := parseCommaGroups("CONTROLHUB_OIDC_ADMIN_GROUPS", rawAdmin)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	editorGroups, err := parseCommaGroups("CONTROLHUB_OIDC_EDITOR_GROUPS", rawEditor)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	viewerGroups, err := parseCommaGroups("CONTROLHUB_OIDC_VIEWER_GROUPS", rawViewer)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	if claim == "" && (len(adminGroups) > 0 || len(editorGroups) > 0 || len(viewerGroups) > 0) {
+		return "", nil, nil, nil, errors.New("CONTROLHUB_OIDC_GROUPS_CLAIM is required when OIDC role group mappings are configured")
+	}
+	return claim, adminGroups, editorGroups, viewerGroups, nil
+}
+
+func parseCommaGroups(envName, raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, part := range strings.Split(trimmed, ",") {
+		g := strings.TrimSpace(part)
+		if g == "" {
+			continue
+		}
+		if len(g) > 128 || hasConfigControlChar(g) {
+			return nil, errors.New(envName + " contains an invalid group name")
+		}
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+func hasConfigControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }

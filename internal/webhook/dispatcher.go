@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,14 +24,42 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/0.7.0"
+	webhookUserAgent     = "ControlHub-Webhook/0.8.0"
 )
 
+// DeliveryRecordInput carries the terminal outcome of one outbound webhook
+// delivery attempt (async dispatch, test ping, or manual replay).
+type DeliveryRecordInput struct {
+	WebhookID      uint64
+	DeliveryUUID   string
+	EventType      string
+	PayloadFormat  string
+	Status         string
+	HTTPStatus     *int
+	Attempts       int
+	ErrorSummary   string
+	PayloadJSON    string
+	ReplayedFromID *uint64
+	CreatedAt      time.Time
+	CompletedAt    time.Time
+}
+
+// ReplaySendOutcome reports the synchronous HTTP outcome of a manual delivery replay.
+type ReplaySendOutcome struct {
+	DeliveryUUID string
+	Status       string
+	HTTPStatus   *int
+	ErrorSummary string
+	StartedAt    time.Time
+	CompletedAt  time.Time
+}
+
 // TargetStore resolves active webhooks subscribed to an event type and records
-// delivery metadata after each dispatch attempt.
+// delivery metadata and durable delivery history after each dispatch attempt.
 type TargetStore interface {
 	ListActiveByEventType(ctx context.Context, eventType string) ([]model.GovernanceWebhookRecord, error)
 	UpdateDeliveryStatus(ctx context.Context, id uint64, deliveredAt time.Time, status string, httpCode *int) error
+	RecordDelivery(ctx context.Context, rec DeliveryRecordInput) (model.GovernanceWebhookDelivery, error)
 }
 
 // DispatcherOptions configures the bounded asynchronous webhook dispatcher.
@@ -187,14 +214,16 @@ func (d *Dispatcher) FailedCount() int64 {
 	return d.failed.Load()
 }
 
-// DeliverTest sends a single synchronous webhook.test ping and reports the
-// structured result without exposing secret material.
-func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret string, actorUserID uint64) model.GovernanceWebhookTestResult {
+// DeliverTest sends a single synchronous webhook.test ping using payloadFormat,
+// persists the delivery outcome, and reports the structured result without
+// exposing secret material.
+func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64) model.GovernanceWebhookTestResult {
 	deliveryID := newDeliveryID()
-	start := d.now()
+	start := d.now().UTC()
+	format := normalizePayloadFormat(payloadFormat)
 	ev := model.GovernanceWebhookEvent{
 		EventType:   model.WebhookEventTestPing,
-		OccurredAt:  start.UTC(),
+		OccurredAt:  start,
 		ActorUserID: &actorUserID,
 		Summary: map[string]any{
 			"webhookId": webhookID,
@@ -202,8 +231,16 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetUR
 		},
 	}
 
-	statusCode, errCode := d.sendOnce(ctx, targetURL, signingSecret, deliveryID, ev)
-	latencyMs := d.now().Sub(start).Milliseconds()
+	body, err := FormatPayload(format, deliveryID, ev)
+	var statusCode *int
+	var errCode string
+	if err != nil {
+		errCode = "encode_failed"
+	} else {
+		statusCode, errCode = d.sendRawOnce(ctx, targetURL, signingSecret, deliveryID, ev.EventType, body)
+	}
+	completedAt := d.now().UTC()
+	latencyMs := completedAt.Sub(start).Milliseconds()
 	if latencyMs < 0 {
 		latencyMs = 0
 	}
@@ -213,7 +250,22 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetUR
 		statusLabel = "succeeded"
 	}
 	if d.store != nil {
-		_ = d.store.UpdateDeliveryStatus(ctx, webhookID, d.now().UTC(), statusLabel, statusCode)
+		_ = d.store.UpdateDeliveryStatus(ctx, webhookID, completedAt, statusLabel, statusCode)
+		if len(body) > 0 {
+			_, _ = d.store.RecordDelivery(ctx, DeliveryRecordInput{
+				WebhookID:     webhookID,
+				DeliveryUUID:  deliveryID,
+				EventType:     ev.EventType,
+				PayloadFormat: format,
+				Status:        statusLabel,
+				HTTPStatus:    statusCode,
+				Attempts:      1,
+				ErrorSummary:  truncateErrorSummary(errCode),
+				PayloadJSON:   string(body),
+				CreatedAt:     start,
+				CompletedAt:   completedAt,
+			})
+		}
 	}
 	return model.GovernanceWebhookTestResult{
 		Delivered:  delivered,
@@ -221,6 +273,31 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetUR
 		LatencyMs:  latencyMs,
 		ErrorCode:  errCode,
 		DeliveryID: deliveryID,
+	}
+}
+
+// SendReplay transmits a previously persisted sanitized JSON payload through
+// the SSRF-guarded HTTP client with a fresh delivery UUID and fresh HMAC
+// signature, updating in-process delivery counters.
+func (d *Dispatcher) SendReplay(ctx context.Context, targetURL, signingSecret, eventType string, payloadJSON []byte) ReplaySendOutcome {
+	deliveryID := newDeliveryID()
+	startedAt := d.now().UTC()
+	code, errCode := d.sendRawOnce(ctx, targetURL, signingSecret, deliveryID, eventType, payloadJSON)
+	completedAt := d.now().UTC()
+	statusLabel := "failed"
+	if errCode == "" {
+		statusLabel = "succeeded"
+		d.delivered.Add(1)
+	} else {
+		d.failed.Add(1)
+	}
+	return ReplaySendOutcome{
+		DeliveryUUID: deliveryID,
+		Status:       statusLabel,
+		HTTPStatus:   code,
+		ErrorSummary: truncateErrorSummary(errCode),
+		StartedAt:    startedAt,
+		CompletedAt:  completedAt,
 	}
 }
 
@@ -243,14 +320,25 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 	}
 
 	for _, target := range targets {
+		deliveryID := newDeliveryID()
+		format := normalizePayloadFormat(target.PayloadFormat)
+		startedAt := d.now().UTC()
+
 		secret, err := d.cipher.Decrypt(target.SigningSecretCiphertext)
 		if err != nil {
 			d.failed.Add(1)
 			continue
 		}
-		deliveryID := newDeliveryID()
+		body, err := FormatPayload(format, deliveryID, ev)
+		if err != nil {
+			d.failed.Add(1)
+			continue
+		}
+
 		var lastCode *int
+		var lastErrCode string
 		var delivered bool
+		attempts := 0
 
 		maxAttempts := 1 + len(d.backoffs)
 		for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -264,8 +352,10 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 				case <-timer.C:
 				}
 			}
-			code, errCode := d.sendOnce(d.ctx, target.URL, secret, deliveryID, ev)
+			attempts++
+			code, errCode := d.sendRawOnce(d.ctx, target.URL, secret, deliveryID, ev.EventType, body)
 			lastCode = code
+			lastErrCode = errCode
 			if errCode == "" {
 				delivered = true
 				break
@@ -279,6 +369,7 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 			}
 		}
 
+		completedAt := d.now().UTC()
 		statusLabel := "failed"
 		if delivered {
 			statusLabel = "succeeded"
@@ -287,29 +378,30 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 			d.failed.Add(1)
 		}
 		updateCtx, updateCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = d.store.UpdateDeliveryStatus(updateCtx, target.ID, d.now().UTC(), statusLabel, lastCode)
+		_ = d.store.UpdateDeliveryStatus(updateCtx, target.ID, completedAt, statusLabel, lastCode)
+		_, _ = d.store.RecordDelivery(updateCtx, DeliveryRecordInput{
+			WebhookID:     target.ID,
+			DeliveryUUID:  deliveryID,
+			EventType:     ev.EventType,
+			PayloadFormat: format,
+			Status:        statusLabel,
+			HTTPStatus:    lastCode,
+			Attempts:      attempts,
+			ErrorSummary:  truncateErrorSummary(lastErrCode),
+			PayloadJSON:   string(body),
+			CreatedAt:     startedAt,
+			CompletedAt:   completedAt,
+		})
 		updateCancel()
 	}
 }
 
-func (d *Dispatcher) sendOnce(ctx context.Context, targetURL, signingSecret, deliveryID string, ev model.GovernanceWebhookEvent) (*int, string) {
+func (d *Dispatcher) sendRawOnce(ctx context.Context, targetURL, signingSecret, deliveryID, eventType string, body []byte) (*int, string) {
 	if _, err := ValidateURL(targetURL, d.allowPrivate); err != nil {
 		if errors.Is(err, ErrURLForbidden) {
 			return nil, "webhook_url_forbidden"
 		}
 		return nil, "validation_failed"
-	}
-
-	body, err := json.Marshal(deliveryEnvelope{
-		DeliveryID:       deliveryID,
-		EventType:        ev.EventType,
-		OccurredAt:       ev.OccurredAt.UTC().Format(time.RFC3339),
-		ActorUserID:      ev.ActorUserID,
-		TargetResourceID: ev.TargetResourceID,
-		Summary:          ev.Summary,
-	})
-	if err != nil {
-		return nil, "encode_failed"
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
@@ -319,8 +411,9 @@ func (d *Dispatcher) sendOnce(ctx context.Context, targetURL, signingSecret, del
 	timestamp := strconv.FormatInt(d.now().UTC().Unix(), 10)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", webhookUserAgent)
-	req.Header.Set("X-ControlHub-Event", ev.EventType)
+	req.Header.Set("X-ControlHub-Event", eventType)
 	req.Header.Set("X-ControlHub-Delivery-Id", deliveryID)
+	req.Header.Set("X-ControlHub-Delivery", deliveryID)
 	req.Header.Set("X-ControlHub-Timestamp", timestamp)
 	req.Header.Set("X-ControlHub-Signature-256", SignPayload(signingSecret, timestamp, body))
 
@@ -347,6 +440,20 @@ func (d *Dispatcher) sendOnce(ctx context.Context, targetURL, signingSecret, del
 		return &code, "redirect_blocked"
 	}
 	return &code, fmt.Sprintf("http_%d", code)
+}
+
+func normalizePayloadFormat(raw string) string {
+	if model.IsSupportedGovernanceWebhookPayloadFormat(raw) {
+		return raw
+	}
+	return model.WebhookPayloadFormatControlHub
+}
+
+func truncateErrorSummary(s string) string {
+	if len(s) > 512 {
+		return s[:512]
+	}
+	return s
 }
 
 // SignPayload computes "sha256=<hex>" HMAC-SHA256 over "<timestamp>.<body>".

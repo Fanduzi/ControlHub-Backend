@@ -113,6 +113,8 @@ func All() []Operation {
 		{RouterAdmin, "PATCH", "/admin/webhooks/{id}", "/admin/webhooks/1"},
 		{RouterAdmin, "DELETE", "/admin/webhooks/{id}", "/admin/webhooks/1"},
 		{RouterAdmin, "POST", "/admin/webhooks/{id}/test", "/admin/webhooks/1/test"},
+		{RouterAdmin, "GET", "/admin/webhooks/{id}/deliveries", "/admin/webhooks/1/deliveries"},
+		{RouterAdmin, "POST", "/admin/webhooks/{id}/deliveries/{deliveryId}/replay", "/admin/webhooks/1/deliveries/1/replay"},
 		{RouterAdmin, "GET", "/admin/query-credential-secrets", "/admin/query-credential-secrets"},
 		{RouterAdmin, "PUT", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		{RouterAdmin, "DELETE", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},

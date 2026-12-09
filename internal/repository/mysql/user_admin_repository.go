@@ -348,6 +348,97 @@ func (r *UserRepository) ChangeOwnPasswordWithAudit(ctx context.Context, userID 
 	return nil
 }
 
+// SyncOIDCUserRoleWithAudit updates a pre-provisioned active user's role when
+// OIDC group-to-role sync resolves a different role. It enforces the
+// last-active-admin safeguard atomically under row locks, bumps
+// authorization_version, and records an atomic auth.oidc.role_synced audit event.
+// Missing or disabled users fail closed with ErrInvalidCredentials.
+func (r *UserRepository) SyncOIDCUserRoleWithAudit(
+	ctx context.Context,
+	email, desiredRole string,
+) (bool, string, uint64, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, "", 0, fmt.Errorf("begin oidc role sync tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var (
+		userID          uint64
+		canonicalEmail  string
+		currentRoleID   uint64
+		currentRoleName string
+		activeInt       int
+	)
+	err = tx.QueryRowContext(ctx, `
+		select u.id, u.email, u.role_id, roles.name, u.is_active
+		from users u
+		join roles on roles.id = u.role_id
+		where lower(u.email) = lower(?)
+		for update`, email).Scan(
+		&userID, &canonicalEmail, &currentRoleID, &currentRoleName, &activeInt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, "", 0, service.ErrInvalidCredentials
+		}
+		return false, "", 0, fmt.Errorf("lock user for oidc role sync: %w", err)
+	}
+	if activeInt == 0 {
+		return false, "", 0, service.ErrInvalidCredentials
+	}
+	if currentRoleName == desiredRole {
+		return false, currentRoleName, userID, nil
+	}
+
+	var nextRoleID uint64
+	if err := tx.QueryRowContext(ctx, `select id from roles where name = ? limit 1`, desiredRole).Scan(&nextRoleID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, currentRoleName, userID, fmt.Errorf("%w: unknown role %q", service.ErrValidationFailed, desiredRole)
+		}
+		return false, currentRoleName, userID, fmt.Errorf("lookup target role: %w", err)
+	}
+
+	if currentRoleName == "admin" && desiredRole != "admin" {
+		var otherAdminID uint64
+		err := tx.QueryRowContext(ctx, `
+			select u.id
+			from users u
+			join roles r on r.id = u.role_id
+			where r.name = 'admin' and u.is_active = 1 and u.id <> ?
+			order by u.id asc
+			limit 1
+			for update`, userID).Scan(&otherAdminID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, currentRoleName, userID, service.ErrLastAdminProtected
+			}
+			return false, currentRoleName, userID, fmt.Errorf("lock other active admin: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		update users
+		set role_id = ?, authorization_version = authorization_version + 1
+		where id = ?`, nextRoleID, userID); err != nil {
+		return false, currentRoleName, userID, fmt.Errorf("update user role via oidc sync: %w", err)
+	}
+
+	changes := []model.AuditChange{
+		{Field: "user.email", Operation: model.AuditChangeUpdate, Before: canonicalEmail, After: canonicalEmail},
+		{Field: "user.role", Operation: model.AuditChangeUpdate, Before: currentRoleName, After: desiredRole},
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, userID, 0, "auth.oidc.role_synced", "succeeded", changes); err != nil {
+		return false, currentRoleName, userID, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, currentRoleName, userID, fmt.Errorf("commit oidc role sync tx: %w", err)
+	}
+	notifyReadModel(ctx, r.db, r.readModel)
+	return true, desiredRole, userID, nil
+}
+
 // ReadinessChecker verifies live control-plane MySQL connectivity and ensures
 // applied goose schema migrations match the embedded migration head.
 type ReadinessChecker struct {

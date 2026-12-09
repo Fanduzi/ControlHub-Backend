@@ -547,12 +547,17 @@ func (*boundaryWebhookStub) List(context.Context) ([]model.GovernanceWebhook, er
 
 func (*boundaryWebhookStub) Create(_ context.Context, actor service.AuthenticatedUser, input model.GovernanceWebhookCreateInput) (model.GovernanceWebhook, error) {
 	now := time.Now().UTC()
+	pf := model.WebhookPayloadFormatControlHub
+	if input.PayloadFormat != nil && *input.PayloadFormat != "" {
+		pf = *input.PayloadFormat
+	}
 	return model.GovernanceWebhook{
 		ID:               1,
 		Name:             input.Name,
 		URL:              input.URL,
 		HasSigningSecret: true,
 		EventTypes:       input.EventTypes,
+		PayloadFormat:    pf,
 		IsActive:         true,
 		CreatedByUserID:  actor.ID,
 		CreatedAt:        now,
@@ -566,12 +571,17 @@ func (*boundaryWebhookStub) Update(_ context.Context, _ service.AuthenticatedUse
 	if input.Name != nil {
 		name = *input.Name
 	}
+	pf := model.WebhookPayloadFormatControlHub
+	if input.PayloadFormat != nil && *input.PayloadFormat != "" {
+		pf = *input.PayloadFormat
+	}
 	return model.GovernanceWebhook{
 		ID:               id,
 		Name:             name,
 		URL:              "https://hooks.example.com/controlhub",
 		HasSigningSecret: true,
 		EventTypes:       []string{model.WebhookEventQueryKilled},
+		PayloadFormat:    pf,
 		IsActive:         true,
 		CreatedByUserID:  1,
 		CreatedAt:        now,
@@ -590,6 +600,31 @@ func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser,
 		HTTPStatus: &code,
 		LatencyMs:  5,
 		DeliveryID: "whd_boundary",
+	}, nil
+}
+
+func (*boundaryWebhookStub) ListDeliveries(context.Context, uint64, int) ([]model.GovernanceWebhookDelivery, error) {
+	return []model.GovernanceWebhookDelivery{}, nil
+}
+
+func (*boundaryWebhookStub) ReplayDelivery(_ context.Context, _ service.AuthenticatedUser, webhookID, deliveryID uint64) (model.GovernanceWebhookDelivery, error) {
+	now := time.Now().UTC()
+	code := http.StatusOK
+	replayedFrom := deliveryID
+	return model.GovernanceWebhookDelivery{
+		ID:             deliveryID + 1,
+		WebhookID:      webhookID,
+		DeliveryUUID:   "whd_boundary_replay",
+		EventType:      model.WebhookEventQueryKilled,
+		PayloadFormat:  model.WebhookPayloadFormatControlHub,
+		Status:         "succeeded",
+		HTTPStatus:     &code,
+		Attempts:       1,
+		ErrorSummary:   "",
+		PayloadJSON:    `{"eventType":"query_execution.killed"}`,
+		ReplayedFromID: &replayedFrom,
+		CreatedAt:      now,
+		CompletedAt:    now,
 	}, nil
 }
 

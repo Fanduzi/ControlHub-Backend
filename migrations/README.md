@@ -59,7 +59,8 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00047.
+- Upstream: MySQL 8.0 schema state through migration 00048.
+- Migration `00048_rbac_viewer_and_webhook_deliveries.sql` idempotently seeds the `viewer` RBAC role, adds `payload_format` (`controlhub`/`slack`/`feishu`/`dingtalk`) to `governance_webhooks`, and creates `governance_webhook_deliveries` for persistent outbound delivery logs and manual replay with zero foreign keys.
 - Migration `00047_query_credential_secrets.sql` adds `query_credential_secrets` for AES-256-GCM managed target credential storage with key-ID rotation tracking and zero foreign keys.
 - Migration `00046_governance_webhooks.sql` adds `governance_webhooks` for governed outbound event notifications with encrypted signing secrets.
 - Migration `00045_control_plane_epoch.sql` adds `control_plane_epoch` for multi-replica RCU control-plane snapshot coordination without requiring MySQL `TRIGGER`/`SUPER` privileges.

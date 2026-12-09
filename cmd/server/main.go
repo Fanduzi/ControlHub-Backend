@@ -54,7 +54,11 @@ func buildOIDCOption(getenv func(string) string, issuer consolebff.OIDCSessionIs
 	if oidcCfg == nil {
 		return nil, false, nil
 	}
-	return consolebff.WithOIDC(oidc.NewClient(*oidcCfg), issuer, auditor), true, nil
+	var syncer consolebff.OIDCRoleSyncer
+	if s, ok := issuer.(consolebff.OIDCRoleSyncer); ok {
+		syncer = s
+	}
+	return consolebff.WithOIDCAndRoleSync(oidc.NewClient(*oidcCfg), issuer, auditor, oidcCfg.RoleMapping(), syncer), true, nil
 }
 
 func main() {

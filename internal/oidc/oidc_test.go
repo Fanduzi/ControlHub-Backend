@@ -23,18 +23,21 @@ import (
 type mockOIDCProvider struct {
 	server *httptest.Server
 
-	mu            sync.Mutex
-	rsaKey        *rsa.PrivateKey
-	rsaKID        string
-	ecKey         *ecdsa.PrivateKey
-	ecKID         string
-	signAlg       string
-	lastVerifier  string
-	email         string
-	emailVerified bool
-	nonceOverride string
-	audOverride   any
-	expOffset     time.Duration
+	mu             sync.Mutex
+	rsaKey         *rsa.PrivateKey
+	rsaKID         string
+	ecKey          *ecdsa.PrivateKey
+	ecKID          string
+	signAlg        string
+	lastVerifier   string
+	email          string
+	emailVerified  bool
+	nonceOverride  string
+	audOverride    any
+	expOffset      time.Duration
+	groupsInToken  any
+	userinfoGroups []string
+	userinfoSub    string
 }
 
 func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
@@ -65,7 +68,21 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 			"issuer":                 m.server.URL,
 			"authorization_endpoint": m.server.URL + "/authorize",
 			"token_endpoint":         m.server.URL + "/token",
+			"userinfo_endpoint":      m.server.URL + "/userinfo",
 			"jwks_uri":               m.server.URL + "/jwks",
+		})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		sub := m.userinfoSub
+		if sub == "" {
+			sub = "sub-12345"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sub":    sub,
+			"groups": m.userinfoGroups,
 		})
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +142,9 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 			"email":          m.email,
 			"email_verified": m.emailVerified,
 			"name":           "SSO Admin",
+		}
+		if m.groupsInToken != nil {
+			claims["groups"] = m.groupsInToken
 		}
 		jwtStr := m.signToken(t, claims)
 		m.mu.Unlock()
@@ -330,5 +350,119 @@ func TestClientPKCEExchangeAndJWKSValidation(t *testing.T) {
 	idp.mu.Unlock()
 	if _, err := client.ExchangeAndVerify(context.Background(), "nonce-7", verifier, "nonce-7"); !errors.Is(err, ErrIDTokenInvalid) {
 		t.Fatalf("expired token err = %v, want ErrIDTokenInvalid", err)
+	}
+}
+
+func TestOIDCGroupClaimExtractionAndRoleMapping(t *testing.T) {
+	// ParseConfig rejects group mappings without CONTROLHUB_OIDC_GROUPS_CLAIM.
+	_, err := ParseConfig(func(k string) string {
+		switch k {
+		case "CONTROLHUB_OIDC_ISSUER":
+			return "https://idp.example.com"
+		case "CONTROLHUB_OIDC_CLIENT_ID":
+			return "ch-web"
+		case "CONTROLHUB_OIDC_ADMIN_GROUPS":
+			return "admins"
+		default:
+			return ""
+		}
+	}, "https://console.example.com")
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("groups without claim err = %v, want ErrInvalidConfig", err)
+	}
+
+	// Highest-privilege role wins (admin > editor > viewer); disabled or unmatched returns false.
+	mapping := GroupRoleMapping{
+		GroupsClaim:  "groups",
+		AdminGroups:  []string{"platform-admins"},
+		EditorGroups: []string{"app-devs"},
+		ViewerGroups: []string{"observers"},
+	}
+	if !mapping.Enabled() {
+		t.Fatal("expected mapping to be enabled")
+	}
+	if role, ok := mapping.ResolveRole([]string{"observers", "app-devs", "platform-admins"}); !ok || role != "admin" {
+		t.Fatalf("admin precedence = (%q, %v), want (admin, true)", role, ok)
+	}
+	if role, ok := mapping.ResolveRole([]string{"observers", "app-devs"}); !ok || role != "editor" {
+		t.Fatalf("editor precedence = (%q, %v), want (editor, true)", role, ok)
+	}
+	if role, ok := mapping.ResolveRole([]string{"observers"}); !ok || role != "viewer" {
+		t.Fatalf("viewer match = (%q, %v), want (viewer, true)", role, ok)
+	}
+	if role, ok := mapping.ResolveRole([]string{"unrelated-group"}); ok || role != "" {
+		t.Fatalf("unmatched group = (%q, %v), want ('', false)", role, ok)
+	}
+	disabled := GroupRoleMapping{AdminGroups: []string{"platform-admins"}}
+	if disabled.Enabled() {
+		t.Fatal("mapping without GroupsClaim must stay disabled")
+	}
+	if role, ok := disabled.ResolveRole([]string{"platform-admins"}); ok || role != "" {
+		t.Fatalf("disabled mapping resolved (%q, %v), want ('', false)", role, ok)
+	}
+
+	// ID token groups claim extraction + userinfo fallback + sub binding check.
+	idp := newMockOIDCProvider(t)
+	cfg, err := ParseConfig(func(k string) string {
+		switch k {
+		case "CONTROLHUB_ENVIRONMENT":
+			return "nonproduction"
+		case "CONTROLHUB_OIDC_ISSUER":
+			return idp.server.URL
+		case "CONTROLHUB_OIDC_CLIENT_ID":
+			return "controlhub-client"
+		case "CONTROLHUB_OIDC_GROUPS_CLAIM":
+			return "groups"
+		case "CONTROLHUB_OIDC_ADMIN_GROUPS":
+			return "platform-admins"
+		case "CONTROLHUB_OIDC_VIEWER_GROUPS":
+			return "observers"
+		default:
+			return ""
+		}
+	}, "http://localhost:8080")
+	if err != nil || cfg == nil {
+		t.Fatalf("ParseConfig with groups: %v", err)
+	}
+	client := NewClient(*cfg, WithHTTPClient(idp.server.Client()))
+	verifier, _, _ := GeneratePKCE()
+
+	// 1. Groups directly in ID token.
+	idp.mu.Lock()
+	idp.groupsInToken = []string{"observers", "platform-admins"}
+	idp.userinfoGroups = nil
+	idp.mu.Unlock()
+	id, err := client.ExchangeAndVerify(context.Background(), "nonce-g1", verifier, "nonce-g1")
+	if err != nil {
+		t.Fatalf("ExchangeAndVerify ID token groups: %v", err)
+	}
+	if len(id.Groups) != 2 || id.Groups[0] != "observers" || id.Groups[1] != "platform-admins" {
+		t.Fatalf("ID token groups = %v, want [observers platform-admins]", id.Groups)
+	}
+
+	// 2. Fallback to userinfo when groups claim absent from ID token.
+	idp.mu.Lock()
+	idp.groupsInToken = nil
+	idp.userinfoGroups = []string{"observers"}
+	idp.userinfoSub = "sub-12345"
+	idp.mu.Unlock()
+	id2, err := client.ExchangeAndVerify(context.Background(), "nonce-g2", verifier, "nonce-g2")
+	if err != nil {
+		t.Fatalf("ExchangeAndVerify userinfo fallback: %v", err)
+	}
+	if len(id2.Groups) != 1 || id2.Groups[0] != "observers" {
+		t.Fatalf("userinfo fallback groups = %v, want [observers]", id2.Groups)
+	}
+
+	// 3. Mismatched userinfo subject must be ignored fail-safe.
+	idp.mu.Lock()
+	idp.userinfoSub = "different-subject"
+	idp.mu.Unlock()
+	id3, err := client.ExchangeAndVerify(context.Background(), "nonce-g3", verifier, "nonce-g3")
+	if err != nil {
+		t.Fatalf("ExchangeAndVerify userinfo mismatched sub: %v", err)
+	}
+	if len(id3.Groups) != 0 {
+		t.Fatalf("mismatched userinfo sub must ignore groups, got %v", id3.Groups)
 	}
 }

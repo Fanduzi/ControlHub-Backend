@@ -17,6 +17,7 @@ import (
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/oidc"
+	"github.com/fan/controlhub/internal/service"
 )
 
 const (
@@ -40,9 +41,15 @@ type OIDCSessionIssuer interface {
 	LoginOIDCEmailContext(ctx context.Context, verifiedEmail string) (*model.LoginResponse, string, error)
 }
 
-// OIDCAuthAuditor records auth.oidc.login succeeded/rejected events.
+// OIDCAuthAuditor records auth.oidc.login and auth.oidc.role_synced events.
 type OIDCAuthAuditor interface {
 	EmitAuthAudit(eventType, result string, actorUserID *uint64, targetResourceID *uint64) error
+}
+
+// OIDCRoleSyncer updates an existing active pre-provisioned user's role from
+// verified OIDC group claims before issuing the operator session token.
+type OIDCRoleSyncer interface {
+	SyncOIDCRoleByEmailContext(ctx context.Context, verifiedEmail, desiredRole string) (changed bool, effectiveRole string, userID uint64, err error)
 }
 
 // WithOIDC wires optional OIDC/SSO login endpoints into the Console BFF.
@@ -53,6 +60,34 @@ func WithOIDC(provider OIDCProvider, issuer OIDCSessionIssuer, auditor OIDCAuthA
 			h.oidcProvider = provider
 			h.oidcIssuer = issuer
 			h.oidcAuditor = auditor
+			if h.oidcRoleSyncer == nil {
+				if syncer, ok := issuer.(OIDCRoleSyncer); ok {
+					h.oidcRoleSyncer = syncer
+				}
+			}
+		}
+	}
+}
+
+// WithOIDCRoleSync enables optional OIDC group-to-role synchronization using
+// mapping and syncer. When mapping is disabled, OIDC login preserves
+// pre-provisioned roles unchanged.
+func WithOIDCRoleSync(mapping oidc.GroupRoleMapping, syncer OIDCRoleSyncer) Option {
+	return func(h *handler) {
+		h.oidcRoleMapping = mapping
+		if syncer != nil {
+			h.oidcRoleSyncer = syncer
+		}
+	}
+}
+
+// WithOIDCAndRoleSync wires optional OIDC/SSO login alongside optional
+// group-to-role synchronization. When mapping is disabled, behavior matches WithOIDC.
+func WithOIDCAndRoleSync(provider OIDCProvider, issuer OIDCSessionIssuer, auditor OIDCAuthAuditor, mapping oidc.GroupRoleMapping, syncer OIDCRoleSyncer) Option {
+	return func(h *handler) {
+		WithOIDC(provider, issuer, auditor)(h)
+		if mapping.Enabled() {
+			WithOIDCRoleSync(mapping, syncer)(h)
 		}
 	}
 }
@@ -215,6 +250,31 @@ func (h *handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.oidcRoleMapping.Enabled() && h.oidcRoleSyncer != nil {
+		if desiredRole, matched := h.oidcRoleMapping.ResolveRole(verified.Groups); matched {
+			_, _, syncedUserID, syncErr := h.oidcRoleSyncer.SyncOIDCRoleByEmailContext(ctx, verified.Email, desiredRole)
+			if syncErr != nil {
+				switch {
+				case errors.Is(syncErr, service.ErrLastAdminProtected):
+					// Safeguard: never demote the last active administrator.
+					// Keep their existing admin role intact and record the refusal.
+					var actorID *uint64
+					if syncedUserID != 0 {
+						id := syncedUserID
+						actorID = &id
+					}
+					h.emitOIDCRoleSyncAudit("rejected", actorID)
+				case errors.Is(syncErr, service.ErrInvalidCredentials):
+					// Missing or disabled account will fail closed cleanly in LoginOIDCEmailContext.
+				default:
+					h.emitOIDCAudit("rejected", nil)
+					http.Redirect(w, r, "/login?reason=oidc-failed", http.StatusSeeOther)
+					return
+				}
+			}
+		}
+	}
+
 	loginResp, canonicalEmail, err := h.oidcIssuer.LoginOIDCEmailContext(ctx, verified.Email)
 	if err != nil || loginResp == nil || loginResp.Token == "" {
 		h.emitOIDCAudit("rejected", nil)
@@ -242,6 +302,12 @@ func (h *handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 func (h *handler) emitOIDCAudit(result string, actorUserID *uint64) {
 	if h.oidcAuditor != nil {
 		_ = h.oidcAuditor.EmitAuthAudit("auth.oidc.login", result, actorUserID, nil)
+	}
+}
+
+func (h *handler) emitOIDCRoleSyncAudit(result string, actorUserID *uint64) {
+	if h.oidcAuditor != nil {
+		_ = h.oidcAuditor.EmitAuthAudit("auth.oidc.role_synced", result, actorUserID, nil)
 	}
 }
 

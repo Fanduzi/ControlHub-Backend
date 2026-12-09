@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
+	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
@@ -17,6 +19,8 @@ type webhookAPI interface {
 	Update(ctx context.Context, actor service.AuthenticatedUser, id uint64, input model.GovernanceWebhookUpdateInput) (model.GovernanceWebhook, error)
 	Delete(ctx context.Context, actor service.AuthenticatedUser, id uint64) error
 	TestPing(ctx context.Context, actor service.AuthenticatedUser, id uint64) (model.GovernanceWebhookTestResult, error)
+	ListDeliveries(ctx context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error)
+	ReplayDelivery(ctx context.Context, actor service.AuthenticatedUser, webhookID, deliveryID uint64) (model.GovernanceWebhookDelivery, error)
 }
 
 var (
@@ -25,6 +29,7 @@ var (
 		"url":           nil,
 		"signingSecret": nil,
 		"eventTypes":    nil,
+		"payloadFormat": nil,
 		"isActive":      nil,
 	}
 	updateWebhookAllowedFields = map[string][]string{
@@ -32,6 +37,7 @@ var (
 		"url":           nil,
 		"signingSecret": nil,
 		"eventTypes":    nil,
+		"payloadFormat": nil,
 		"isActive":      nil,
 	}
 )
@@ -48,11 +54,13 @@ func handleListWebhooks(svc webhookAPI) http.HandlerFunc {
 			items = []model.GovernanceWebhook{}
 		}
 		writeJSON(w, http.StatusOK, struct {
-			Items           []model.GovernanceWebhook `json:"items"`
-			SupportedEvents []string                  `json:"supportedEvents"`
+			Items                   []model.GovernanceWebhook `json:"items"`
+			SupportedEvents         []string                  `json:"supportedEvents"`
+			SupportedPayloadFormats []string                  `json:"supportedPayloadFormats"`
 		}{
-			Items:           items,
-			SupportedEvents: model.SupportedGovernanceWebhookEvents(),
+			Items:                   items,
+			SupportedEvents:         model.SupportedGovernanceWebhookEvents(),
+			SupportedPayloadFormats: model.SupportedGovernanceWebhookPayloadFormats(),
 		})
 	}
 }
@@ -70,6 +78,7 @@ func handleCreateWebhook(svc webhookAPI) http.HandlerFunc {
 			nullScalarField{"name", "string"},
 			nullScalarField{"url", "string"},
 			nullScalarField{"signingSecret", "string"},
+			nullScalarField{"payloadFormat", "string"},
 			nullScalarField{"isActive", "boolean"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
@@ -102,6 +111,7 @@ func handleUpdateWebhook(svc webhookAPI) http.HandlerFunc {
 			nullScalarField{"name", "string"},
 			nullScalarField{"url", "string"},
 			nullScalarField{"signingSecret", "string"},
+			nullScalarField{"payloadFormat", "string"},
 			nullScalarField{"isActive", "boolean"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
@@ -164,6 +174,80 @@ func handleTestWebhook(svc webhookAPI) http.HandlerFunc {
 	}
 }
 
+func handleListWebhookDeliveries(svc webhookAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "webhook id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "invalid query parameters")
+			return
+		}
+		limit := 50
+		for key, values := range query {
+			if key != "limit" {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", "unsupported query parameter: "+key)
+				return
+			}
+			if len(values) != 1 || values[0] == "" {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", "limit must be a single integer between 1 and 100")
+				return
+			}
+			parsed, convErr := strconv.Atoi(values[0])
+			if convErr != nil || parsed < 1 || parsed > 100 {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", "limit must be between 1 and 100")
+				return
+			}
+			limit = parsed
+		}
+		items, err := svc.ListDeliveries(r.Context(), id, limit)
+		if err != nil {
+			writeWebhookError(w, err)
+			return
+		}
+		if items == nil {
+			items = []model.GovernanceWebhookDelivery{}
+		}
+		writeJSON(w, http.StatusOK, model.GovernanceWebhookDeliveryListResponse{Items: items})
+	}
+}
+
+func handleReplayWebhookDelivery(svc webhookAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		webhookID, err := parseUint64IDParam(chi.URLParam(r, "id"), "webhook id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		deliveryID, err := parseUint64IDParam(chi.URLParam(r, "deliveryId"), "delivery id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var empty struct{}
+		if err := decodeStrictUserAdminBody(r, true, emptyBodyAllowedFields, &empty); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		replayed, err := svc.ReplayDelivery(r.Context(), actor, webhookID, deliveryID)
+		if err != nil {
+			writeWebhookError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, replayed)
+	}
+}
+
 func writeWebhookError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrWebhookURLForbidden):
@@ -172,6 +256,8 @@ func writeWebhookError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 	case errors.Is(err, service.ErrWebhookNotFound):
 		writeJSONError(w, http.StatusNotFound, "webhook_not_found", "governance webhook not found")
+	case errors.Is(err, service.ErrWebhookDeliveryNotFound):
+		writeJSONError(w, http.StatusNotFound, "webhook_delivery_not_found", "governance webhook delivery not found")
 	default:
 		writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 	}

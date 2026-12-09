@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 0.7.0
+  version: 0.8.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -339,7 +339,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Personal query credential issuance is disabled in this assembly
+          description: Personal query credential issuance is disabled in this assembly or the caller holds the read-only viewer role
           content:
             application/json:
               schema:
@@ -3925,7 +3925,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: A non-admin actor attempted to create a shared view
+          description: A non-admin actor attempted to create a shared view, or a read-only viewer attempted a mutation
           content:
             application/json:
               schema:
@@ -3976,7 +3976,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: A non-admin actor attempted to update a shared view
+          description: A non-admin actor attempted to update a shared view, or a read-only viewer attempted a mutation
           content:
             application/json:
               schema:
@@ -4026,7 +4026,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: A non-admin actor attempted to delete a shared view
+          description: A non-admin actor attempted to delete a shared view, or a read-only viewer attempted a mutation
           content:
             application/json:
               schema:
@@ -4846,7 +4846,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         '403':
-          description: Machine credential scope denied, service principal rejected, or non-explicit/non-personal visibility supplied for a personal token
+          description: Machine credential scope denied, service principal rejected, non-explicit/non-personal visibility supplied for a personal token, or caller holds the read-only viewer role
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -4996,7 +4996,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         '403':
-          description: Machine credential rejected (operator session required; machine_scope_denied)
+          description: Machine credential rejected (operator session required; machine_scope_denied) or caller holds the read-only viewer role
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -5148,7 +5148,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
         '403':
-          description: Machine credential rejected (operator session required; machine_scope_denied)
+          description: Machine credential rejected (operator session required; machine_scope_denied) or caller holds the read-only viewer role
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
@@ -6607,7 +6607,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [admin, editor]
+            enum: [admin, editor, viewer]
           description: Optional role filter
         - in: query
           name: status
@@ -7027,6 +7027,123 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Governance webhook not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/webhooks/{id}/deliveries:
+    get:
+      summary: List persisted delivery history for a governance webhook
+      description: >
+        Returns recent persisted outbound delivery and manual replay records
+        for one governance webhook ordered newest-first. Payload JSON contains
+        only sanitized outbound envelopes and never signing secrets or DSNs.
+        Requires a fresh administrator operator session.
+      operationId: listGovernanceWebhookDeliveries
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+          description: Maximum number of recent delivery records to return (1-100, default 50)
+      responses:
+        "200":
+          description: Governance webhook delivery history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWebhookDeliveryListResponse"
+        "400":
+          description: Invalid webhook ID or query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Governance webhook not found (webhook_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/webhooks/{id}/deliveries/{deliveryId}/replay:
+    post:
+      summary: Replay a persisted governance webhook delivery
+      description: >
+        Re-transmits the stored sanitized payload for one prior delivery of the
+        specified webhook using the SSRF-guarded HTTP client with a fresh
+        delivery UUID and fresh HMAC-SHA256 signature. Records a new delivery
+        row linked via replayedFromId, updates lastDelivery*, and audits
+        webhook.delivery_replayed. Requires a fresh administrator operator session.
+      operationId: replayGovernanceWebhookDelivery
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: deliveryId
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Persisted replay delivery outcome
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWebhookDelivery"
+        "400":
+          description: Invalid webhook ID, delivery ID, or unexpected request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Governance webhook or delivery record not found (webhook_not_found or webhook_delivery_not_found)
           content:
             application/json:
               schema:
@@ -10342,6 +10459,7 @@ components:
             - unsupported_limit_offset_form
             - user_email_conflict
             - validation_failed
+            - webhook_delivery_not_found
             - webhook_not_found
             - webhook_url_forbidden
         message:
@@ -11896,7 +12014,7 @@ components:
           type: string
         role:
           type: string
-          enum: [admin, editor]
+          enum: [admin, editor, viewer]
         isActive:
           type: boolean
         createdAt:
@@ -11926,7 +12044,7 @@ components:
           maxLength: 120
         role:
           type: string
-          enum: [admin, editor]
+          enum: [admin, editor, viewer]
         password:
           type: string
           minLength: 8
@@ -11941,7 +12059,7 @@ components:
           maxLength: 120
         role:
           type: string
-          enum: [admin, editor]
+          enum: [admin, editor, viewer]
         isActive:
           type: boolean
         password:
@@ -11982,7 +12100,7 @@ components:
           type: boolean
     GovernanceWebhook:
       type: object
-      required: [id, name, url, hasSigningSecret, eventTypes, isActive, createdByUserId, createdAt, updatedAt, lastDeliveryAt, lastDeliveryStatus, lastDeliveryCode]
+      required: [id, name, url, hasSigningSecret, eventTypes, payloadFormat, isActive, createdByUserId, createdAt, updatedAt, lastDeliveryAt, lastDeliveryStatus, lastDeliveryCode]
       additionalProperties: false
       properties:
         id:
@@ -11998,6 +12116,9 @@ components:
           type: array
           items:
             type: string
+        payloadFormat:
+          type: string
+          enum: [controlhub, slack, feishu, dingtalk]
         isActive:
           type: boolean
         createdByUserId:
@@ -12021,7 +12142,7 @@ components:
           nullable: true
     GovernanceWebhookListResponse:
       type: object
-      required: [items, supportedEvents]
+      required: [items, supportedEvents, supportedPayloadFormats]
       additionalProperties: false
       properties:
         items:
@@ -12032,6 +12153,11 @@ components:
           type: array
           items:
             type: string
+        supportedPayloadFormats:
+          type: array
+          items:
+            type: string
+            enum: [controlhub, slack, feishu, dingtalk]
     GovernanceWebhookCreateInput:
       type: object
       required: [name, url, signingSecret, eventTypes]
@@ -12054,6 +12180,9 @@ components:
           minItems: 1
           items:
             type: string
+        payloadFormat:
+          type: string
+          enum: [controlhub, slack, feishu, dingtalk]
         isActive:
           type: boolean
     GovernanceWebhookUpdateInput:
@@ -12077,6 +12206,9 @@ components:
           minItems: 1
           items:
             type: string
+        payloadFormat:
+          type: string
+          enum: [controlhub, slack, feishu, dingtalk]
         isActive:
           type: boolean
     GovernanceWebhookTestResult:
@@ -12096,6 +12228,56 @@ components:
           type: string
         deliveryId:
           type: string
+    GovernanceWebhookDelivery:
+      type: object
+      required: [id, webhookId, deliveryUuid, eventType, payloadFormat, status, httpStatus, attempts, errorSummary, payloadJson, replayedFromId, createdAt, completedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        webhookId:
+          type: integer
+          format: int64
+        deliveryUuid:
+          type: string
+        eventType:
+          type: string
+        payloadFormat:
+          type: string
+          enum: [controlhub, slack, feishu, dingtalk]
+        status:
+          type: string
+          enum: [succeeded, failed]
+        httpStatus:
+          type: integer
+          nullable: true
+        attempts:
+          type: integer
+          minimum: 1
+        errorSummary:
+          type: string
+        payloadJson:
+          type: string
+        replayedFromId:
+          type: integer
+          format: int64
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+    GovernanceWebhookDeliveryListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GovernanceWebhookDelivery"
     QueryCredentialSecretSummary:
       type: object
       description: >

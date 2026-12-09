@@ -30,6 +30,7 @@ type integrationOIDCServer struct {
 	key    *rsa.PrivateKey
 	kid    string
 	email  string
+	groups []string
 }
 
 func newIntegrationOIDCServer(t *testing.T, email string) *integrationOIDCServer {
@@ -74,7 +75,7 @@ func newIntegrationOIDCServer(t *testing.T, email string) *integrationOIDCServer
 		nonce := r.FormValue("code")
 		now := time.Now()
 		headerJSON, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": m.kid, "typ": "JWT"})
-		claimsJSON, _ := json.Marshal(map[string]any{
+		claims := map[string]any{
 			"iss":            m.server.URL,
 			"sub":            "idp-sub-1",
 			"aud":            "controlhub-it",
@@ -83,7 +84,11 @@ func newIntegrationOIDCServer(t *testing.T, email string) *integrationOIDCServer
 			"nonce":          nonce,
 			"email":          m.email,
 			"email_verified": true,
-		})
+		}
+		if len(m.groups) > 0 {
+			claims["groups"] = m.groups
+		}
+		claimsJSON, _ := json.Marshal(claims)
 		signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
 		digest := sha256.Sum256([]byte(signingInput))
 		sig, err := rsa.SignPKCS1v15(rand.Reader, m.key, crypto.SHA256, digest[:])
@@ -287,5 +292,147 @@ func TestOIDCBFF_PreProvisionedActiveAndDisabledUsersAgainstRealMySQL(t *testing
 	var created int
 	if err := db.QueryRow(`select count(*) from users where email = ?`, "oidc-it-unknown@example.com").Scan(&created); err != nil || created != 0 {
 		t.Fatalf("unknown OIDC user must not be auto-provisioned, count=%d err=%v", created, err)
+	}
+}
+
+func TestOIDCBFF_GroupToRoleSyncAndLastAdminSafeguardAgainstRealMySQL(t *testing.T) {
+	db := setupTestDB(t)
+	assertSchemaChainBaseline(t, db)
+
+	memberEmail := "oidc-sync-member@example.com"
+	memberID := insertAuthzTestUser(t, db, memberEmail, "viewer")
+	t.Cleanup(func() {
+		_, _ = db.Exec(`delete from audit_events where actor_user_id = ? and event_type in ('auth.oidc.login', 'auth.oidc.role_synced')`, memberID)
+		deleteAuthzTestUser(t, db, memberID)
+	})
+
+	userRepo := mysql.NewUserRepository(db)
+	authSvc := service.NewAuthService(userRepo, authzIntegrationSecret)
+	emitter := mysql.NewAuthAuditEmitter(db)
+	apiRouter := api.NewRouter(api.Dependencies{
+		AuthService:      authSvc,
+		AuthAuditEmitter: emitter,
+		QueryExecutionAuth: api.QueryExecutionAuthConfig{
+			Clock: time.Now,
+		},
+	})
+
+	idp := newIntegrationOIDCServer(t, memberEmail)
+	oidcCfg := oidc.Config{
+		IssuerURL:    idp.server.URL,
+		ClientID:     "controlhub-it",
+		ClientSecret: "controlhub-it-secret",
+		DisplayName:  "Corporate SSO",
+		Scopes:       []string{"openid", "email", "profile"},
+		RedirectURL:  "http://console.test/api/operator-session/oidc/callback",
+		GroupsClaim:  "groups",
+		AdminGroups:  []string{"ch-admins"},
+		EditorGroups: []string{"ch-editors"},
+		ViewerGroups: []string{"ch-viewers"},
+	}
+	oidcClient := oidc.NewClient(oidcCfg, oidc.WithHTTPClient(idp.server.Client()))
+
+	activeKey := make([]byte, 32)
+	for i := range activeKey {
+		activeKey[i] = byte(i + 7)
+	}
+	bffCfg := &consolebff.Config{
+		ActiveKey:     activeKey,
+		ConsoleOrigin: "http://console.test",
+		SecureCookies: false,
+	}
+	consoleFS := fstest.MapFS{"index.html": {Data: []byte("<html>ok</html>")}}
+	handler := consolebff.NewHandler(
+		apiRouter,
+		consoleFS,
+		bffCfg,
+		consolebff.WithOIDCAndRoleSync(oidcClient, authSvc, emitter, oidcCfg.RoleMapping(), authSvc),
+	)
+
+	runOIDCAndReadRole := func() string {
+		t.Helper()
+		startRec := httptest.NewRecorder()
+		handler.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, "http://console.test/api/operator-session/oidc/start", nil))
+		if startRec.Code != http.StatusFound {
+			t.Fatalf("start = %d, want 302", startRec.Code)
+		}
+		authzURL, _ := url.Parse(startRec.Header().Get("Location"))
+		state := authzURL.Query().Get("state")
+		nonce := authzURL.Query().Get("nonce")
+
+		cbReq := httptest.NewRequest(http.MethodGet, "http://console.test/api/operator-session/oidc/callback?code="+url.QueryEscape(nonce)+"&state="+url.QueryEscape(state), nil)
+		for _, c := range startRec.Result().Cookies() {
+			cbReq.AddCookie(c)
+		}
+		cbRec := httptest.NewRecorder()
+		handler.ServeHTTP(cbRec, cbReq)
+		if cbRec.Code != http.StatusSeeOther {
+			t.Fatalf("callback = %d loc=%q, want 303", cbRec.Code, cbRec.Header().Get("Location"))
+		}
+		var sessCookie *http.Cookie
+		for _, c := range cbRec.Result().Cookies() {
+			if c.Name == "controlhub.operator-session" && c.Value != "" {
+				sessCookie = c
+			}
+		}
+		if sessCookie == nil {
+			t.Fatal("missing operator-session cookie")
+		}
+		sessReq := httptest.NewRequest(http.MethodGet, "http://console.test/api/operator-session", nil)
+		sessReq.AddCookie(sessCookie)
+		sessRec := httptest.NewRecorder()
+		handler.ServeHTTP(sessRec, sessReq)
+		var payload struct {
+			Role string `json:"role"`
+		}
+		if err := json.Unmarshal(sessRec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		return payload.Role
+	}
+
+	// 1. Highest-privilege group wins: ["ch-viewers", "ch-editors"] promotes viewer -> editor and writes auth.oidc.role_synced.
+	idp.groups = []string{"ch-viewers", "ch-editors"}
+	if got := runOIDCAndReadRole(); got != "editor" {
+		t.Fatalf("synced role = %q, want editor", got)
+	}
+	var syncedCount int
+	if err := db.QueryRow(
+		`select count(*) from audit_events where actor_user_id = ? and event_type = 'auth.oidc.role_synced' and result = 'succeeded'`,
+		memberID,
+	).Scan(&syncedCount); err != nil || syncedCount != 1 {
+		t.Fatalf("expected 1 auth.oidc.role_synced succeeded audit row, got %d err=%v", syncedCount, err)
+	}
+
+	// 2. Unmatched group preserves existing editor role.
+	idp.groups = []string{"unmapped-team"}
+	if got := runOIDCAndReadRole(); got != "editor" {
+		t.Fatalf("unmatched group role = %q, want preserved editor", got)
+	}
+
+	// 3. Promote to admin; if no other active admins exist, verify last-active-admin safeguard refuses demotion to viewer.
+	idp.groups = []string{"ch-admins", "ch-viewers"}
+	if got := runOIDCAndReadRole(); got != "admin" {
+		t.Fatalf("admin precedence role = %q, want admin", got)
+	}
+	var otherActiveAdmins int
+	if err := db.QueryRow(
+		`select count(*) from users u join roles r on r.id = u.role_id where r.name = 'admin' and u.is_active = 1 and u.id <> ?`,
+		memberID,
+	).Scan(&otherActiveAdmins); err != nil {
+		t.Fatalf("count other active admins: %v", err)
+	}
+	if otherActiveAdmins == 0 {
+		idp.groups = []string{"ch-viewers"}
+		if got := runOIDCAndReadRole(); got != "admin" {
+			t.Fatalf("last active admin must not be demoted, got role %q", got)
+		}
+		var refusedCount int
+		if err := db.QueryRow(
+			`select count(*) from audit_events where actor_user_id = ? and event_type = 'auth.oidc.role_synced' and result = 'rejected'`,
+			memberID,
+		).Scan(&refusedCount); err != nil || refusedCount < 1 {
+			t.Fatalf("expected auth.oidc.role_synced rejected audit row, got %d err=%v", refusedCount, err)
+		}
 	}
 }

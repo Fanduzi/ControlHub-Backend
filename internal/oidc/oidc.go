@@ -55,6 +55,71 @@ type Config struct {
 	DisplayName  string
 	Scopes       []string
 	RedirectURL  string
+	GroupsClaim  string
+	AdminGroups  []string
+	EditorGroups []string
+	ViewerGroups []string
+}
+
+// GroupRoleMapping resolves the highest-privilege ControlHub role from
+// verified OIDC group claims. When disabled (empty GroupsClaim or no group
+// lists configured), ResolveRole always returns ("", false).
+type GroupRoleMapping struct {
+	GroupsClaim  string
+	AdminGroups  []string
+	EditorGroups []string
+	ViewerGroups []string
+}
+
+// RoleMapping returns the optional group-to-role mapping configuration.
+func (c Config) RoleMapping() GroupRoleMapping {
+	return GroupRoleMapping{
+		GroupsClaim:  c.GroupsClaim,
+		AdminGroups:  append([]string(nil), c.AdminGroups...),
+		EditorGroups: append([]string(nil), c.EditorGroups...),
+		ViewerGroups: append([]string(nil), c.ViewerGroups...),
+	}
+}
+
+// Enabled reports whether optional OIDC group-to-role synchronization is active.
+func (m GroupRoleMapping) Enabled() bool {
+	return strings.TrimSpace(m.GroupsClaim) != "" &&
+		(len(m.AdminGroups) > 0 || len(m.EditorGroups) > 0 || len(m.ViewerGroups) > 0)
+}
+
+// ResolveRole resolves the highest-privilege ControlHub role matching groups
+// (admin > editor > viewer). When mapping is disabled or no configured group
+// matches, it returns ("", false) so pre-provisioned roles remain unchanged.
+func (m GroupRoleMapping) ResolveRole(groups []string) (string, bool) {
+	if !m.Enabled() || len(groups) == 0 {
+		return "", false
+	}
+	groupSet := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		trimmed := strings.TrimSpace(g)
+		if trimmed != "" {
+			groupSet[trimmed] = struct{}{}
+		}
+	}
+	if len(groupSet) == 0 {
+		return "", false
+	}
+	for _, want := range m.AdminGroups {
+		if _, ok := groupSet[want]; ok {
+			return "admin", true
+		}
+	}
+	for _, want := range m.EditorGroups {
+		if _, ok := groupSet[want]; ok {
+			return "editor", true
+		}
+	}
+	for _, want := range m.ViewerGroups {
+		if _, ok := groupSet[want]; ok {
+			return "viewer", true
+		}
+	}
+	return "", false
 }
 
 // VerifiedIdentity is the validated identity extracted from an OIDC ID Token.
@@ -63,6 +128,7 @@ type VerifiedIdentity struct {
 	Subject     string
 	Email       string
 	DisplayName string
+	Groups      []string
 }
 
 // ParseConfig loads optional OIDC configuration from getenv.
@@ -75,9 +141,14 @@ func ParseConfig(getenv func(string) string, consoleOrigin string) (*Config, err
 	clientSecret := strings.TrimSpace(getenv("CONTROLHUB_OIDC_CLIENT_SECRET"))
 	displayName := strings.TrimSpace(getenv("CONTROLHUB_OIDC_DISPLAY_NAME"))
 	scopesRaw := strings.TrimSpace(getenv("CONTROLHUB_OIDC_SCOPES"))
+	groupsClaim := strings.TrimSpace(getenv("CONTROLHUB_OIDC_GROUPS_CLAIM"))
+	adminGroupsRaw := strings.TrimSpace(getenv("CONTROLHUB_OIDC_ADMIN_GROUPS"))
+	editorGroupsRaw := strings.TrimSpace(getenv("CONTROLHUB_OIDC_EDITOR_GROUPS"))
+	viewerGroupsRaw := strings.TrimSpace(getenv("CONTROLHUB_OIDC_VIEWER_GROUPS"))
 
 	if issuerRaw == "" {
-		if clientID != "" || clientSecret != "" || displayName != "" || scopesRaw != "" {
+		if clientID != "" || clientSecret != "" || displayName != "" || scopesRaw != "" ||
+			groupsClaim != "" || adminGroupsRaw != "" || editorGroupsRaw != "" || viewerGroupsRaw != "" {
 			return nil, fmt.Errorf("%w: CONTROLHUB_OIDC_ISSUER is required when other CONTROLHUB_OIDC_* variables are set", ErrInvalidConfig)
 		}
 		return nil, nil
@@ -115,6 +186,27 @@ func ParseConfig(getenv func(string) string, consoleOrigin string) (*Config, err
 		return nil, fmt.Errorf("%w: console origin is required for OIDC callback URL", ErrInvalidConfig)
 	}
 
+	if groupsClaim != "" {
+		if !utf8.ValidString(groupsClaim) || len(groupsClaim) > 128 || strings.ContainsAny(groupsClaim, " \t\r\n") || hasControlChar(groupsClaim) {
+			return nil, fmt.Errorf("%w: CONTROLHUB_OIDC_GROUPS_CLAIM must be a valid claim name", ErrInvalidConfig)
+		}
+	}
+	adminGroups, err := parseGroupList("CONTROLHUB_OIDC_ADMIN_GROUPS", adminGroupsRaw)
+	if err != nil {
+		return nil, err
+	}
+	editorGroups, err := parseGroupList("CONTROLHUB_OIDC_EDITOR_GROUPS", editorGroupsRaw)
+	if err != nil {
+		return nil, err
+	}
+	viewerGroups, err := parseGroupList("CONTROLHUB_OIDC_VIEWER_GROUPS", viewerGroupsRaw)
+	if err != nil {
+		return nil, err
+	}
+	if groupsClaim == "" && (len(adminGroups) > 0 || len(editorGroups) > 0 || len(viewerGroups) > 0) {
+		return nil, fmt.Errorf("%w: CONTROLHUB_OIDC_GROUPS_CLAIM is required when OIDC role group mappings are configured", ErrInvalidConfig)
+	}
+
 	return &Config{
 		IssuerURL:    issuerURL,
 		ClientID:     clientID,
@@ -122,7 +214,34 @@ func ParseConfig(getenv func(string) string, consoleOrigin string) (*Config, err
 		DisplayName:  displayName,
 		Scopes:       scopes,
 		RedirectURL:  origin + "/api/operator-session/oidc/callback",
+		GroupsClaim:  groupsClaim,
+		AdminGroups:  adminGroups,
+		EditorGroups: editorGroups,
+		ViewerGroups: viewerGroups,
 	}, nil
+}
+
+func parseGroupList(envName, raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, part := range strings.Split(raw, ",") {
+		g := strings.TrimSpace(part)
+		if g == "" {
+			continue
+		}
+		if !utf8.ValidString(g) || len(g) > 128 || hasControlChar(g) {
+			return nil, fmt.Errorf("%w: %s contains an invalid group name", ErrInvalidConfig, envName)
+		}
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		out = append(out, g)
+	}
+	return out, nil
 }
 
 func validateIssuerURL(raw string, isProduction bool) (string, error) {
@@ -208,6 +327,7 @@ type discoveryDoc struct {
 	Issuer                string `json:"issuer"`
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
+	UserinfoEndpoint      string `json:"userinfo_endpoint"`
 	JWKSURI               string `json:"jwks_uri"`
 }
 
@@ -356,13 +476,23 @@ func (c *Client) ExchangeAndVerify(ctx context.Context, code, codeVerifier, expe
 	}
 
 	var tokenResp struct {
-		IDToken string `json:"id_token"`
+		IDToken     string `json:"id_token"`
+		AccessToken string `json:"access_token"`
 	}
 	if err := json.Unmarshal(body, &tokenResp); err != nil || strings.TrimSpace(tokenResp.IDToken) == "" {
 		return VerifiedIdentity{}, fmt.Errorf("%w: missing id_token", ErrTokenExchangeFailed)
 	}
 
-	return c.verifyIDToken(ctx, doc, tokenResp.IDToken, expectedNonce)
+	identity, groupsFound, err := c.verifyIDToken(ctx, doc, tokenResp.IDToken, expectedNonce)
+	if err != nil {
+		return VerifiedIdentity{}, err
+	}
+	if c.cfg.GroupsClaim != "" && !groupsFound && doc.UserinfoEndpoint != "" && strings.TrimSpace(tokenResp.AccessToken) != "" {
+		if groups, ok := c.fetchUserinfoGroups(ctx, doc.UserinfoEndpoint, strings.TrimSpace(tokenResp.AccessToken), identity.Subject); ok {
+			identity.Groups = groups
+		}
+	}
+	return identity, nil
 }
 
 func (c *Client) getDiscovery(ctx context.Context) (*discoveryDoc, error) {
@@ -488,22 +618,22 @@ func (c *Client) getSigningKeys(ctx context.Context, jwksURI, kid string, forceR
 	return all, nil
 }
 
-func (c *Client) verifyIDToken(ctx context.Context, doc *discoveryDoc, rawJWT, expectedNonce string) (VerifiedIdentity, error) {
+func (c *Client) verifyIDToken(ctx context.Context, doc *discoveryDoc, rawJWT, expectedNonce string) (VerifiedIdentity, bool, error) {
 	parts := strings.Split(rawJWT, ".")
 	if len(parts) != 3 {
-		return VerifiedIdentity{}, fmt.Errorf("%w: malformed JWT structure", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: malformed JWT structure", ErrIDTokenInvalid)
 	}
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return VerifiedIdentity{}, fmt.Errorf("%w: invalid JWT header encoding", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: invalid JWT header encoding", ErrIDTokenInvalid)
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return VerifiedIdentity{}, fmt.Errorf("%w: invalid JWT payload encoding", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: invalid JWT payload encoding", ErrIDTokenInvalid)
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return VerifiedIdentity{}, fmt.Errorf("%w: invalid JWT signature encoding", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: invalid JWT signature encoding", ErrIDTokenInvalid)
 	}
 
 	var header struct {
@@ -511,10 +641,10 @@ func (c *Client) verifyIDToken(ctx context.Context, doc *discoveryDoc, rawJWT, e
 		Kid string `json:"kid"`
 	}
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return VerifiedIdentity{}, fmt.Errorf("%w: malformed JWT header", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: malformed JWT header", ErrIDTokenInvalid)
 	}
 	if header.Alg != "RS256" && header.Alg != "ES256" {
-		return VerifiedIdentity{}, fmt.Errorf("%w: unsupported JWT alg %q", ErrIDTokenInvalid, header.Alg)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: unsupported JWT alg %q", ErrIDTokenInvalid, header.Alg)
 	}
 
 	signingInput := []byte(parts[0] + "." + parts[1])
@@ -524,7 +654,7 @@ func (c *Client) verifyIDToken(ctx context.Context, doc *discoveryDoc, rawJWT, e
 		keys, err = c.getSigningKeys(ctx, doc.JWKSURI, header.Kid, true)
 	}
 	if err != nil {
-		return VerifiedIdentity{}, err
+		return VerifiedIdentity{}, false, err
 	}
 
 	verifiedSig := false
@@ -546,7 +676,7 @@ func (c *Client) verifyIDToken(ctx context.Context, doc *discoveryDoc, rawJWT, e
 		}
 	}
 	if !verifiedSig {
-		return VerifiedIdentity{}, fmt.Errorf("%w: signature verification failed", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: signature verification failed", ErrIDTokenInvalid)
 	}
 
 	var claims struct {
@@ -562,44 +692,119 @@ func (c *Client) verifyIDToken(ctx context.Context, doc *discoveryDoc, rawJWT, e
 		Name          string          `json:"name"`
 	}
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return VerifiedIdentity{}, fmt.Errorf("%w: malformed JWT claims", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: malformed JWT claims", ErrIDTokenInvalid)
 	}
 
 	if strings.TrimRight(claims.Issuer, "/") != c.cfg.IssuerURL {
-		return VerifiedIdentity{}, fmt.Errorf("%w: issuer mismatch", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: issuer mismatch", ErrIDTokenInvalid)
 	}
 	if strings.TrimSpace(claims.Subject) == "" {
-		return VerifiedIdentity{}, fmt.Errorf("%w: missing subject", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: missing subject", ErrIDTokenInvalid)
 	}
 	if !audienceMatches(claims.Audience, c.cfg.ClientID) {
-		return VerifiedIdentity{}, fmt.Errorf("%w: audience mismatch", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: audience mismatch", ErrIDTokenInvalid)
 	}
 	now := c.now()
 	if claims.Exp == nil || now.After(time.Unix(*claims.Exp, 0).Add(defaultClockSkew)) {
-		return VerifiedIdentity{}, fmt.Errorf("%w: token expired", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: token expired", ErrIDTokenInvalid)
 	}
 	if claims.Nbf != nil && now.Add(defaultClockSkew).Before(time.Unix(*claims.Nbf, 0)) {
-		return VerifiedIdentity{}, fmt.Errorf("%w: token not yet valid", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: token not yet valid", ErrIDTokenInvalid)
 	}
 	if claims.Iat != nil && time.Unix(*claims.Iat, 0).After(now.Add(maxIATFutureSkew)) {
-		return VerifiedIdentity{}, fmt.Errorf("%w: token issued in the future", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: token issued in the future", ErrIDTokenInvalid)
 	}
 	if subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
-		return VerifiedIdentity{}, fmt.Errorf("%w: nonce mismatch", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: nonce mismatch", ErrIDTokenInvalid)
 	}
 	if claims.EmailVerified == nil || !*claims.EmailVerified {
-		return VerifiedIdentity{}, fmt.Errorf("%w: email_verified must be true", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: email_verified must be true", ErrIDTokenInvalid)
 	}
 	email := strings.TrimSpace(strings.ToLower(claims.Email))
 	if email == "" || !strings.Contains(email, "@") || hasControlChar(email) {
-		return VerifiedIdentity{}, fmt.Errorf("%w: missing or invalid email claim", ErrIDTokenInvalid)
+		return VerifiedIdentity{}, false, fmt.Errorf("%w: missing or invalid email claim", ErrIDTokenInvalid)
+	}
+
+	var groups []string
+	var groupsFound bool
+	if c.cfg.GroupsClaim != "" {
+		var rawClaims map[string]json.RawMessage
+		if err := json.Unmarshal(payloadBytes, &rawClaims); err == nil {
+			groups, groupsFound = extractStringSliceClaim(rawClaims, c.cfg.GroupsClaim)
+		}
 	}
 
 	return VerifiedIdentity{
 		Subject:     strings.TrimSpace(claims.Subject),
 		Email:       email,
 		DisplayName: strings.TrimSpace(claims.Name),
-	}, nil
+		Groups:      groups,
+	}, groupsFound, nil
+}
+
+func (c *Client) fetchUserinfoGroups(ctx context.Context, userinfoURL, accessToken, expectedSubject string) ([]string, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userinfoURL, nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
+	if err != nil || len(body) > maxMetadataBytes {
+		return nil, false
+	}
+	var rawClaims map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawClaims); err != nil {
+		return nil, false
+	}
+	var sub string
+	if rawSub, ok := rawClaims["sub"]; !ok || json.Unmarshal(rawSub, &sub) != nil ||
+		subtle.ConstantTimeCompare([]byte(strings.TrimSpace(sub)), []byte(expectedSubject)) != 1 {
+		return nil, false
+	}
+	return extractStringSliceClaim(rawClaims, c.cfg.GroupsClaim)
+}
+
+func extractStringSliceClaim(claims map[string]json.RawMessage, claimName string) ([]string, bool) {
+	raw, exists := claims[claimName]
+	if !exists || len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
+	var many []string
+	if err := json.Unmarshal(raw, &many); err == nil {
+		return dedupTrimmedGroups(many), true
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		return dedupTrimmedGroups([]string{single}), true
+	}
+	return nil, false
+}
+
+func dedupTrimmedGroups(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, g := range raw {
+		trimmed := strings.TrimSpace(g)
+		if trimmed == "" || hasControlChar(trimmed) {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func audienceMatches(raw json.RawMessage, clientID string) bool {

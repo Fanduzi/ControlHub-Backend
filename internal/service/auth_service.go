@@ -271,6 +271,39 @@ func (s *AuthService) LoginOIDCEmailContext(ctx context.Context, verifiedEmail s
 	}, user.Email, nil
 }
 
+// SyncOIDCRoleByEmailContext synchronizes a pre-provisioned active user's role
+// to desiredRole when optional OIDC group-to-role mapping matches. It never
+// auto-provisions unknown accounts and never demotes the last active admin.
+func (s *AuthService) SyncOIDCRoleByEmailContext(ctx context.Context, verifiedEmail, desiredRole string) (bool, string, uint64, error) {
+	normalizedEmail := strings.TrimSpace(strings.ToLower(verifiedEmail))
+	if normalizedEmail == "" {
+		return false, "", 0, ErrInvalidCredentials
+	}
+	roleName, err := validateManagedRole(desiredRole)
+	if err != nil {
+		return false, "", 0, err
+	}
+	if syncRepo, ok := s.repo.(interface {
+		SyncOIDCUserRoleWithAudit(context.Context, string, string) (bool, string, uint64, error)
+	}); ok {
+		return syncRepo.SyncOIDCUserRoleWithAudit(ctx, normalizedEmail, roleName)
+	}
+	user, err := s.repo.FindByEmail(normalizedEmail)
+	if err != nil {
+		return false, "", 0, err
+	}
+	if user == nil || !user.IsActive {
+		return false, "", 0, ErrInvalidCredentials
+	}
+	if user.RoleName == roleName {
+		return false, user.RoleName, user.ID, nil
+	}
+	if err := s.repo.ChangeRole(user.ID, roleName); err != nil {
+		return false, user.RoleName, user.ID, err
+	}
+	return true, roleName, user.ID, nil
+}
+
 // issueToken builds a Backend Bearer Credential claim:
 // user id, Authorization Version, and issuance time. Role is intentionally
 // omitted — current role is loaded from server-owned state on every verify.

@@ -13,13 +13,20 @@ import (
 
 type memWebhookRepo struct {
 	records     map[uint64]model.GovernanceWebhookRecord
+	deliveries  map[uint64][]model.GovernanceWebhookDelivery
 	nextID      uint64
+	nextDelivID uint64
 	auditEvents []string
 	auditFields []string
 }
 
 func newMemWebhookRepo() *memWebhookRepo {
-	return &memWebhookRepo{records: make(map[uint64]model.GovernanceWebhookRecord), nextID: 1}
+	return &memWebhookRepo{
+		records:     make(map[uint64]model.GovernanceWebhookRecord),
+		deliveries:  make(map[uint64][]model.GovernanceWebhookDelivery),
+		nextID:      1,
+		nextDelivID: 1,
+	}
 }
 
 func (r *memWebhookRepo) ListWebhooks(context.Context) ([]model.GovernanceWebhook, error) {
@@ -39,7 +46,7 @@ func (r *memWebhookRepo) GetWebhookByID(_ context.Context, id uint64) (*model.Go
 	return &cp, nil
 }
 
-func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u, ct string, events []string, active bool, changes []model.AuditChange) (model.GovernanceWebhook, error) {
+func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u, ct string, events []string, payloadFormat string, active bool, changes []model.AuditChange) (model.GovernanceWebhook, error) {
 	id := r.nextID
 	r.nextID++
 	now := time.Now().UTC()
@@ -50,6 +57,7 @@ func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID u
 			URL:              u,
 			HasSigningSecret: true,
 			EventTypes:       events,
+			PayloadFormat:    payloadFormat,
 			IsActive:         active,
 			CreatedByUserID:  actorUserID,
 			CreatedAt:        now,
@@ -82,6 +90,9 @@ func (r *memWebhookRepo) UpdateWebhookWithAudit(_ context.Context, _ uint64, id 
 	if patch.EventTypes != nil {
 		rec.EventTypes = *patch.EventTypes
 	}
+	if patch.PayloadFormat != nil {
+		rec.PayloadFormat = *patch.PayloadFormat
+	}
 	if patch.IsActive != nil {
 		rec.IsActive = *patch.IsActive
 	}
@@ -98,18 +109,85 @@ func (r *memWebhookRepo) DeleteWebhookWithAudit(_ context.Context, _ uint64, id 
 		return ErrWebhookNotFound
 	}
 	delete(r.records, id)
+	delete(r.deliveries, id)
 	r.auditEvents = append(r.auditEvents, "webhook.deleted")
 	return nil
 }
 
-type stubWebhookDeliverer struct {
-	lastSecret string
-	result     model.GovernanceWebhookTestResult
+func (r *memWebhookRepo) ListDeliveries(_ context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error) {
+	list := r.deliveries[webhookID]
+	out := make([]model.GovernanceWebhookDelivery, 0, len(list))
+	for i := len(list) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, list[i])
+	}
+	return out, nil
 }
 
-func (s *stubWebhookDeliverer) DeliverTest(_ context.Context, _ uint64, _, secret string, _ uint64) model.GovernanceWebhookTestResult {
+func (r *memWebhookRepo) GetDeliveryByID(_ context.Context, webhookID, deliveryID uint64) (*model.GovernanceWebhookDelivery, error) {
+	for _, d := range r.deliveries[webhookID] {
+		if d.ID == deliveryID {
+			cp := d
+			return &cp, nil
+		}
+	}
+	return nil, ErrWebhookDeliveryNotFound
+}
+
+func (r *memWebhookRepo) RecordReplayDeliveryWithAudit(_ context.Context, _ uint64, rec webhook.DeliveryRecordInput, changes []model.AuditChange) (model.GovernanceWebhookDelivery, error) {
+	id := r.nextDelivID
+	r.nextDelivID++
+	d := model.GovernanceWebhookDelivery{
+		ID:             id,
+		WebhookID:      rec.WebhookID,
+		DeliveryUUID:   rec.DeliveryUUID,
+		EventType:      rec.EventType,
+		PayloadFormat:  rec.PayloadFormat,
+		Status:         rec.Status,
+		HTTPStatus:     rec.HTTPStatus,
+		Attempts:       rec.Attempts,
+		ErrorSummary:   rec.ErrorSummary,
+		PayloadJSON:    rec.PayloadJSON,
+		ReplayedFromID: rec.ReplayedFromID,
+		CreatedAt:      rec.CreatedAt,
+		CompletedAt:    rec.CompletedAt,
+	}
+	r.deliveries[rec.WebhookID] = append(r.deliveries[rec.WebhookID], d)
+	r.auditEvents = append(r.auditEvents, "webhook.delivery_replayed")
+	for _, c := range changes {
+		r.auditFields = append(r.auditFields, c.Field)
+	}
+	return d, nil
+}
+
+type stubWebhookDeliverer struct {
+	lastSecret        string
+	lastPayloadFormat string
+	lastReplayPayload string
+	result            model.GovernanceWebhookTestResult
+	replayOutcome     webhook.ReplaySendOutcome
+}
+
+func (s *stubWebhookDeliverer) DeliverTest(_ context.Context, _ uint64, _, secret, payloadFormat string, _ uint64) model.GovernanceWebhookTestResult {
 	s.lastSecret = secret
+	s.lastPayloadFormat = payloadFormat
 	return s.result
+}
+
+func (s *stubWebhookDeliverer) SendReplay(_ context.Context, _, secret, _ string, payloadJSON []byte) webhook.ReplaySendOutcome {
+	s.lastSecret = secret
+	s.lastReplayPayload = string(payloadJSON)
+	if s.replayOutcome.DeliveryUUID == "" {
+		code := 200
+		now := time.Now().UTC()
+		return webhook.ReplaySendOutcome{
+			DeliveryUUID: "whd_replayed_1",
+			Status:       "succeeded",
+			HTTPStatus:   &code,
+			StartedAt:    now,
+			CompletedAt:  now,
+		}
+	}
+	return s.replayOutcome
 }
 
 func TestWebhookService_LifecycleSSRFAndSecretIsolation(t *testing.T) {
@@ -193,5 +271,81 @@ func TestWebhookService_LifecycleSSRFAndSecretIsolation(t *testing.T) {
 	}
 	if err := svc.Delete(context.Background(), admin, created.ID); !errors.Is(err, ErrWebhookNotFound) {
 		t.Fatalf("second Delete err = %v, want ErrWebhookNotFound", err)
+	}
+}
+
+func TestWebhookService_PayloadFormatsDeliveriesAndReplay(t *testing.T) {
+	cipher, err := webhook.NewSecretCipher("service-test-secret")
+	if err != nil {
+		t.Fatalf("NewSecretCipher: %v", err)
+	}
+	repo := newMemWebhookRepo()
+	deliv := &stubWebhookDeliverer{result: model.GovernanceWebhookTestResult{Delivered: true, DeliveryID: "whd_1"}}
+	svc := NewWebhookService(repo, cipher, deliv, false)
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+
+	// Invalid payload format rejected.
+	badFmt := "xml"
+	if _, err := svc.Create(context.Background(), admin, model.GovernanceWebhookCreateInput{
+		Name:          "Bad Format",
+		URL:           "https://hooks.example.com/controlhub",
+		SigningSecret: "whsec_0123456789abcdef",
+		EventTypes:    []string{model.WebhookEventUserCreated},
+		PayloadFormat: &badFmt,
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("invalid payloadFormat err = %v, want ErrValidationFailed", err)
+	}
+
+	// Create Slack webhook.
+	slackFmt := model.WebhookPayloadFormatSlack
+	created, err := svc.Create(context.Background(), admin, model.GovernanceWebhookCreateInput{
+		Name:          "Slack Ops",
+		URL:           "https://hooks.example.com/slack",
+		SigningSecret: "whsec_slack_secret_123456",
+		EventTypes:    []string{model.WebhookEventUserCreated},
+		PayloadFormat: &slackFmt,
+	})
+	if err != nil || created.PayloadFormat != model.WebhookPayloadFormatSlack {
+		t.Fatalf("Create slack webhook = %+v err=%v", created, err)
+	}
+	if _, err := svc.TestPing(context.Background(), admin, created.ID); err != nil || deliv.lastPayloadFormat != model.WebhookPayloadFormatSlack {
+		t.Fatalf("TestPing payloadFormat = %q err=%v", deliv.lastPayloadFormat, err)
+	}
+
+	// Seed a delivery record and verify listing + replay.
+	code500 := 500
+	now := time.Now().UTC()
+	repo.deliveries[created.ID] = append(repo.deliveries[created.ID], model.GovernanceWebhookDelivery{
+		ID:            10,
+		WebhookID:     created.ID,
+		DeliveryUUID:  "whd_orig_10",
+		EventType:     model.WebhookEventUserCreated,
+		PayloadFormat: model.WebhookPayloadFormatSlack,
+		Status:        "failed",
+		HTTPStatus:    &code500,
+		Attempts:      3,
+		ErrorSummary:  "http_500",
+		PayloadJSON:   `{"text":"[ControlHub] user.created"}`,
+		CreatedAt:     now,
+		CompletedAt:   now,
+	})
+
+	items, err := svc.ListDeliveries(context.Background(), created.ID, 50)
+	if err != nil || len(items) != 1 || items[0].ID != 10 {
+		t.Fatalf("ListDeliveries = %+v err=%v", items, err)
+	}
+	if _, err := svc.ListDeliveries(context.Background(), 999, 50); !errors.Is(err, ErrWebhookNotFound) {
+		t.Fatalf("ListDeliveries missing webhook err = %v, want ErrWebhookNotFound", err)
+	}
+
+	replayed, err := svc.ReplayDelivery(context.Background(), admin, created.ID, 10)
+	if err != nil {
+		t.Fatalf("ReplayDelivery: %v", err)
+	}
+	if replayed.ReplayedFromID == nil || *replayed.ReplayedFromID != 10 || replayed.Status != "succeeded" || deliv.lastReplayPayload != `{"text":"[ControlHub] user.created"}` {
+		t.Fatalf("unexpected replay result: %+v payload=%q", replayed, deliv.lastReplayPayload)
+	}
+	if _, err := svc.ReplayDelivery(context.Background(), admin, created.ID, 9999); !errors.Is(err, ErrWebhookDeliveryNotFound) {
+		t.Fatalf("missing delivery err = %v, want ErrWebhookDeliveryNotFound", err)
 	}
 }

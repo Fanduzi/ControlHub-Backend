@@ -467,3 +467,38 @@ func TestLoadCredentialEncryptionConfig(t *testing.T) {
 		t.Fatal("malformed legacy entry must be rejected")
 	}
 }
+
+func TestLoadOIDCGroupRoleConfig(t *testing.T) {
+	unsetEnv(t, "CONTROLHUB_OIDC_GROUPS_CLAIM")
+	unsetEnv(t, "CONTROLHUB_OIDC_ADMIN_GROUPS")
+	unsetEnv(t, "CONTROLHUB_OIDC_EDITOR_GROUPS")
+	unsetEnv(t, "CONTROLHUB_OIDC_VIEWER_GROUPS")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("default Load: %v", err)
+	}
+	if cfg.OIDCGroupsClaim != "" || len(cfg.OIDCAdminGroups) != 0 || len(cfg.OIDCEditorGroups) != 0 || len(cfg.OIDCViewerGroups) != 0 {
+		t.Fatalf("expected OIDC group sync disabled by default, got %+v", cfg)
+	}
+
+	// Group lists without claim name must fail closed.
+	t.Setenv("CONTROLHUB_OIDC_ADMIN_GROUPS", "platform-admins")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when OIDC group list is set without CONTROLHUB_OIDC_GROUPS_CLAIM")
+	}
+
+	// Valid claim + trimmed deduplicated group lists.
+	t.Setenv("CONTROLHUB_OIDC_GROUPS_CLAIM", "groups")
+	t.Setenv("CONTROLHUB_OIDC_ADMIN_GROUPS", " platform-admins , sre-leads , platform-admins ")
+	t.Setenv("CONTROLHUB_OIDC_EDITOR_GROUPS", "engineers")
+	t.Setenv("CONTROLHUB_OIDC_VIEWER_GROUPS", "auditors,readonly")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("valid OIDC group config failed: %v", err)
+	}
+	if cfg.OIDCGroupsClaim != "groups" || len(cfg.OIDCAdminGroups) != 2 || len(cfg.OIDCEditorGroups) != 1 || len(cfg.OIDCViewerGroups) != 2 {
+		t.Fatalf("unexpected OIDC group config: claim=%q admin=%v editor=%v viewer=%v",
+			cfg.OIDCGroupsClaim, cfg.OIDCAdminGroups, cfg.OIDCEditorGroups, cfg.OIDCViewerGroups)
+	}
+}

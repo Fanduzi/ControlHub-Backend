@@ -217,3 +217,134 @@ func TestOIDCEndToEndBFFFlowAndSecurityGuards(t *testing.T) {
 		t.Fatalf("unexpected OIDC audit events: %v", auditor.events)
 	}
 }
+
+type stubOIDCRoleSyncer struct {
+	users      map[string]model.LoginResponse
+	syncCalls  int
+	lastEmail  string
+	lastRole   string
+	protectErr bool
+}
+
+func (s *stubOIDCRoleSyncer) LoginOIDCEmailContext(_ context.Context, email string) (*model.LoginResponse, string, error) {
+	key := strings.ToLower(strings.TrimSpace(email))
+	resp, ok := s.users[key]
+	if !ok {
+		return nil, "", service.ErrInvalidCredentials
+	}
+	cp := resp
+	return &cp, key, nil
+}
+
+func (s *stubOIDCRoleSyncer) SyncOIDCRoleByEmailContext(_ context.Context, email, desiredRole string) (bool, string, uint64, error) {
+	s.syncCalls++
+	s.lastEmail = email
+	s.lastRole = desiredRole
+	key := strings.ToLower(strings.TrimSpace(email))
+	resp, ok := s.users[key]
+	if !ok {
+		return false, "", 0, service.ErrInvalidCredentials
+	}
+	if s.protectErr && resp.Role == "admin" && desiredRole != "admin" {
+		return false, resp.Role, resp.UserID, service.ErrLastAdminProtected
+	}
+	if resp.Role == desiredRole {
+		return false, resp.Role, resp.UserID, nil
+	}
+	resp.Role = desiredRole
+	s.users[key] = resp
+	return true, desiredRole, resp.UserID, nil
+}
+
+func TestOIDCGroupToRoleSyncBehavior(t *testing.T) {
+	now := time.Unix(1_752_000_000, 0)
+	cfg := testConfig(t, nil)
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mapping := oidc.GroupRoleMapping{
+		GroupsClaim:  "groups",
+		AdminGroups:  []string{"ch-admins"},
+		EditorGroups: []string{"ch-editors"},
+		ViewerGroups: []string{"ch-viewers"},
+	}
+
+	runLogin := func(t *testing.T, h http.Handler) (*httptest.ResponseRecorder, string) {
+		t.Helper()
+		startRec := httptest.NewRecorder()
+		h.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/start", nil))
+		loc, _ := url.Parse(startRec.Header().Get("Location"))
+		txCookie := findCookie(startRec.Result().Cookies(), oidcTxCookieName)
+		cbReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/callback?code=ok&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+		cbReq.AddCookie(txCookie)
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		sessCookie := findCookie(cbRec.Result().Cookies(), SessionCookieName)
+		if sessCookie == nil {
+			return cbRec, ""
+		}
+		idReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session", nil)
+		idReq.AddCookie(sessCookie)
+		idRec := httptest.NewRecorder()
+		h.ServeHTTP(idRec, idReq)
+		return cbRec, idRec.Body.String()
+	}
+
+	// 1. Default OFF (disabled mapping) never invokes role sync.
+	prov := &stubOIDCProvider{
+		displayName: "Corp SSO",
+		authURL:     "https://idp.example.com/authorize",
+		identity:    oidc.VerifiedIdentity{Subject: "s1", Email: "alice@example.com", Groups: []string{"ch-admins"}},
+	}
+	syncer := &stubOIDCRoleSyncer{
+		users: map[string]model.LoginResponse{
+			"alice@example.com": {Token: testBearerToken, Role: "viewer", UserID: 10},
+		},
+	}
+	hOff := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }), WithOIDC(prov, syncer, nil))
+	_, body := runLogin(t, hOff)
+	if syncer.syncCalls != 0 || !strings.Contains(body, `"role":"viewer"`) {
+		t.Fatalf("disabled mapping must preserve role without sync: calls=%d body=%s", syncer.syncCalls, body)
+	}
+
+	// 2. Enabled: highest privilege wins (admin > editor > viewer).
+	auditor := &stubOIDCAuditor{}
+	hOn := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }), WithOIDCAndRoleSync(prov, syncer, auditor, mapping, syncer))
+	prov.identity.Groups = []string{"ch-viewers", "ch-admins"}
+	_, body = runLogin(t, hOn)
+	if syncer.syncCalls != 1 || !strings.Contains(body, `"role":"admin"`) {
+		t.Fatalf("expected promotion to admin: calls=%d body=%s", syncer.syncCalls, body)
+	}
+
+	// 3. No matching group preserves existing role untouched.
+	prov.identity.Groups = []string{"unrelated-group"}
+	_, body = runLogin(t, hOn)
+	if syncer.syncCalls != 1 || !strings.Contains(body, `"role":"admin"`) {
+		t.Fatalf("unmatched group must preserve existing role without sync: calls=%d body=%s", syncer.syncCalls, body)
+	}
+
+	// 4. Last active admin demotion is refused safely: keeps admin role and records rejected role_synced audit.
+	syncer.protectErr = true
+	prov.identity.Groups = []string{"ch-viewers"}
+	cbRec, body := runLogin(t, hOn)
+	if cbRec.Code != http.StatusSeeOther || !strings.Contains(body, `"role":"admin"`) {
+		t.Fatalf("last admin must remain admin on refused demotion: code=%d body=%s", cbRec.Code, body)
+	}
+	foundRefusal := false
+	for _, ev := range auditor.events {
+		if ev == "auth.oidc.role_synced:rejected:actor" {
+			foundRefusal = true
+		}
+	}
+	if !foundRefusal {
+		t.Fatalf("expected auth.oidc.role_synced:rejected:actor audit event, got %v", auditor.events)
+	}
+
+	// 5. Unknown email is never auto-provisioned.
+	prov.identity.Email = "stranger@example.com"
+	prov.identity.Groups = []string{"ch-admins"}
+	unkRec, unkBody := runLogin(t, hOn)
+	if unkRec.Code != http.StatusSeeOther || unkRec.Header().Get("Location") != "/login?reason=oidc-account-unavailable" || unkBody != "" {
+		t.Fatalf("unknown user must fail closed: code=%d loc=%q body=%q", unkRec.Code, unkRec.Header().Get("Location"), unkBody)
+	}
+}

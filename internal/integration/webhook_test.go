@@ -29,22 +29,37 @@ func TestGovernanceWebhooks_RealMySQL_LifecycleHMACAndSSRF(t *testing.T) {
 	db := setupTestDB(t)
 	assertSchemaChainBaseline(t, db)
 
-	// 1. Verify migration down and re-up cleanly on real MySQL.
+	// 1. Verify migration 00048 down and re-up cleanly on real MySQL, with
+	// table/column comments and viewer role intact.
 	goose.SetBaseFS(migrations.FS)
 	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
 	if err := goose.Down(db, "."); err != nil {
-		t.Fatalf("goose down 00046: %v", err)
+		t.Fatalf("goose down 00048: %v", err)
+	}
+	if tableExists(t, db, "governance_webhook_deliveries") || columnExists(t, db, "governance_webhooks", "payload_format") {
+		t.Fatal("migration 00048 down must drop governance_webhook_deliveries and governance_webhooks.payload_format")
 	}
 	if err := goose.Up(db, "."); err != nil {
-		t.Fatalf("goose up 00046: %v", err)
+		t.Fatalf("goose up 00048: %v", err)
+	}
+	var uncommentedCols int
+	if err := db.QueryRow(`
+		select count(*)
+		from information_schema.columns
+		where table_schema = DATABASE()
+		  and table_name = 'governance_webhook_deliveries'
+		  and trim(column_comment) = ''
+	`).Scan(&uncommentedCols); err != nil || uncommentedCols != 0 {
+		t.Fatalf("governance_webhook_deliveries uncommented columns = %d err=%v, want 0", uncommentedCols, err)
 	}
 
 	adminID := insertAuthzTestUser(t, db, "webhook-it-admin@example.com", "admin")
 	editorID := insertAuthzTestUser(t, db, "webhook-it-editor@example.com", "editor")
 	t.Cleanup(func() {
+		_, _ = db.Exec(`delete from governance_webhook_deliveries where webhook_id in (select id from governance_webhooks where created_by_user_id = ?)`, adminID)
 		_, _ = db.Exec(`delete from governance_webhooks where created_by_user_id = ?`, adminID)
 		_, _ = db.Exec(`delete from audit_events where actor_user_id in (?, ?) and event_type like 'webhook.%'`, adminID, editorID)
 		deleteAuthzTestUser(t, db, adminID)
@@ -237,6 +252,209 @@ func TestGovernanceWebhooks_RealMySQL_LifecycleHMACAndSSRF(t *testing.T) {
 	_ = db.QueryRow(`select count(*) from governance_webhooks where id = ?`, created.ID).Scan(&remaining)
 	if remaining.Int64 != 0 {
 		t.Fatalf("webhook %d still exists after delete", created.ID)
+	}
+}
+
+func TestGovernanceWebhooks_RealMySQL_FormatsDeliveryHistoryAndReplay(t *testing.T) {
+	db := setupTestDB(t)
+	assertSchemaChainBaseline(t, db)
+
+	adminID := insertAuthzTestUser(t, db, "webhook-replay-admin@example.com", "admin")
+	t.Cleanup(func() {
+		_, _ = db.Exec(`delete from governance_webhook_deliveries where webhook_id in (select id from governance_webhooks where created_by_user_id = ?)`, adminID)
+		_, _ = db.Exec(`delete from governance_webhooks where created_by_user_id = ?`, adminID)
+		_, _ = db.Exec(`delete from audit_events where actor_user_id = ? and event_type like 'webhook.%'`, adminID)
+		deleteAuthzTestUser(t, db, adminID)
+	})
+
+	type captured struct {
+		Event       string
+		Timestamp   string
+		Signature   string
+		DeliveryID  string
+		DeliveryHdr string
+		Body        []byte
+	}
+	eventCh := make(chan captured, 16)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		eventCh <- captured{
+			Event:       r.Header.Get("X-ControlHub-Event"),
+			Timestamp:   r.Header.Get("X-ControlHub-Timestamp"),
+			Signature:   r.Header.Get("X-ControlHub-Signature-256"),
+			DeliveryID:  r.Header.Get("X-ControlHub-Delivery-Id"),
+			DeliveryHdr: r.Header.Get("X-ControlHub-Delivery"),
+			Body:        body,
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	userRepo := mysql.NewUserRepository(db)
+	authSvc := service.NewAuthService(userRepo, authzIntegrationSecret)
+	webhookRepo := mysql.NewWebhookRepository(db)
+	cipher, err := webhook.NewSecretCipher(authzIntegrationSecret)
+	if err != nil {
+		t.Fatalf("webhook.NewSecretCipher: %v", err)
+	}
+	dispatcher := webhook.NewDispatcher(webhookRepo, cipher, webhook.DispatcherOptions{
+		AllowPrivate: true,
+		Backoffs:     []time.Duration{20 * time.Millisecond},
+	})
+	defer dispatcher.Close()
+
+	webhookSvc := service.NewWebhookService(webhookRepo, cipher, dispatcher, true)
+	router := api.NewRouter(api.Dependencies{
+		AuthService:        authSvc,
+		WebhookService:     webhookSvc,
+		QueryExecutionAuth: api.QueryExecutionAuthConfig{Clock: time.Now},
+	})
+	adminToken := mustLogin(t, router, "webhook-replay-admin@example.com", "secret123")
+
+	// 1. Verify GET /admin/webhooks lists supportedPayloadFormats.
+	listRec := doBearer(t, router, http.MethodGet, "/admin/webhooks", adminToken)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"supportedPayloadFormats":["controlhub","slack","feishu","dingtalk"]`) {
+		t.Fatalf("GET /admin/webhooks = %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	// 2. Test Slack, Feishu, and DingTalk formatted test pings + persisted deliveries.
+	const signingSecret = "whsec_formats_replay_secret_12345"
+	var slackHookID uint64
+	var feishuHookID uint64
+	for _, tc := range []struct {
+		format string
+		check  func(t *testing.T, body []byte)
+	}{
+		{
+			format: model.WebhookPayloadFormatSlack,
+			check: func(t *testing.T, body []byte) {
+				var m map[string]any
+				if err := json.Unmarshal(body, &m); err != nil || m["text"] == nil || m["blocks"] == nil {
+					t.Fatalf("invalid slack body: %s", string(body))
+				}
+			},
+		},
+		{
+			format: model.WebhookPayloadFormatFeishu,
+			check: func(t *testing.T, body []byte) {
+				var m map[string]any
+				if err := json.Unmarshal(body, &m); err != nil || m["msg_type"] != "interactive" || m["card"] == nil {
+					t.Fatalf("invalid feishu body: %s", string(body))
+				}
+			},
+		},
+		{
+			format: model.WebhookPayloadFormatDingTalk,
+			check: func(t *testing.T, body []byte) {
+				var m map[string]any
+				if err := json.Unmarshal(body, &m); err != nil || m["msgtype"] != "markdown" || m["markdown"] == nil {
+					t.Fatalf("invalid dingtalk body: %s", string(body))
+				}
+			},
+		},
+	} {
+		createBody := fmt.Sprintf(
+			`{"name":"Hook %s","url":%q,"signingSecret":%q,"eventTypes":["user.created"],"payloadFormat":%q}`,
+			tc.format, receiver.URL, signingSecret, tc.format,
+		)
+		cRec := doBearerBody(t, router, http.MethodPost, "/admin/webhooks", createBody, adminToken)
+		if cRec.Code != http.StatusCreated {
+			t.Fatalf("create %s webhook = %d %s", tc.format, cRec.Code, cRec.Body.String())
+		}
+		var hook model.GovernanceWebhook
+		if err := json.Unmarshal(cRec.Body.Bytes(), &hook); err != nil {
+			t.Fatalf("decode %s webhook: %v", tc.format, err)
+		}
+		if hook.PayloadFormat != tc.format {
+			t.Fatalf("payloadFormat = %q, want %q", hook.PayloadFormat, tc.format)
+		}
+		if tc.format == model.WebhookPayloadFormatSlack {
+			slackHookID = hook.ID
+		}
+		if tc.format == model.WebhookPayloadFormatFeishu {
+			feishuHookID = hook.ID
+		}
+
+		pRec := doBearer(t, router, http.MethodPost, fmt.Sprintf("/admin/webhooks/%d/test", hook.ID), adminToken)
+		if pRec.Code != http.StatusOK {
+			t.Fatalf("test %s webhook = %d %s", tc.format, pRec.Code, pRec.Body.String())
+		}
+		select {
+		case got := <-eventCh:
+			tc.check(t, got.Body)
+			if wantSig := webhook.SignPayload(signingSecret, got.Timestamp, got.Body); got.Signature != wantSig {
+				t.Fatalf("%s signature = %q, want %q", tc.format, got.Signature, wantSig)
+			}
+			if got.DeliveryID == "" || got.DeliveryHdr != got.DeliveryID {
+				t.Fatalf("%s delivery headers mismatch: id=%q hdr=%q", tc.format, got.DeliveryID, got.DeliveryHdr)
+			}
+			if strings.Contains(string(got.Body), signingSecret) {
+				t.Fatalf("%s payload leaked signing secret", tc.format)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s test ping", tc.format)
+		}
+	}
+
+	// 3. List persisted deliveries for the Slack webhook and verify zero secret leaks.
+	dListRec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/admin/webhooks/%d/deliveries?limit=10", slackHookID), adminToken)
+	if dListRec.Code != http.StatusOK || dListRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET deliveries = %d cc=%q body=%s", dListRec.Code, dListRec.Header().Get("Cache-Control"), dListRec.Body.String())
+	}
+	if strings.Contains(dListRec.Body.String(), signingSecret) {
+		t.Fatal("deliveries response leaked signing secret")
+	}
+	var delivResp model.GovernanceWebhookDeliveryListResponse
+	if err := json.Unmarshal(dListRec.Body.Bytes(), &delivResp); err != nil {
+		t.Fatalf("decode deliveries: %v", err)
+	}
+	if len(delivResp.Items) != 1 || delivResp.Items[0].PayloadFormat != model.WebhookPayloadFormatSlack || delivResp.Items[0].Status != "succeeded" {
+		t.Fatalf("unexpected deliveries: %+v", delivResp.Items)
+	}
+	orig := delivResp.Items[0]
+
+	// 4. Cross-webhook replay attempt returns 404 webhook_delivery_not_found.
+	crossRec := doBearerBody(t, router, http.MethodPost, fmt.Sprintf("/admin/webhooks/%d/deliveries/%d/replay", feishuHookID, orig.ID), `{}`, adminToken)
+	if crossRec.Code != http.StatusNotFound || !strings.Contains(crossRec.Body.String(), `"webhook_delivery_not_found"`) {
+		t.Fatalf("cross-webhook replay = %d %s, want 404 webhook_delivery_not_found", crossRec.Code, crossRec.Body.String())
+	}
+
+	// 5. Replay original Slack delivery -> fresh delivery UUID, fresh valid HMAC, replayedFromId set, audit recorded.
+	replayRec := doBearerBody(t, router, http.MethodPost, fmt.Sprintf("/admin/webhooks/%d/deliveries/%d/replay", slackHookID, orig.ID), `{}`, adminToken)
+	if replayRec.Code != http.StatusOK || replayRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST replay = %d cc=%q body=%s", replayRec.Code, replayRec.Header().Get("Cache-Control"), replayRec.Body.String())
+	}
+	var replayed model.GovernanceWebhookDelivery
+	if err := json.Unmarshal(replayRec.Body.Bytes(), &replayed); err != nil {
+		t.Fatalf("decode replayed delivery: %v", err)
+	}
+	if replayed.ID == orig.ID || replayed.DeliveryUUID == orig.DeliveryUUID ||
+		replayed.ReplayedFromID == nil || *replayed.ReplayedFromID != orig.ID ||
+		replayed.Status != "succeeded" || replayed.PayloadJSON != orig.PayloadJSON {
+		t.Fatalf("unexpected replayed delivery: %+v (orig=%+v)", replayed, orig)
+	}
+
+	select {
+	case got := <-eventCh:
+		if got.DeliveryID != replayed.DeliveryUUID {
+			t.Fatalf("replay header deliveryId = %q, want %q", got.DeliveryID, replayed.DeliveryUUID)
+		}
+		if wantSig := webhook.SignPayload(signingSecret, got.Timestamp, got.Body); got.Signature != wantSig {
+			t.Fatalf("replay HMAC mismatch: got=%q want=%q", got.Signature, wantSig)
+		}
+		if string(got.Body) != orig.PayloadJSON {
+			t.Fatalf("replayed body mismatch: got=%s want=%s", string(got.Body), orig.PayloadJSON)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for replayed delivery HTTP request")
+	}
+
+	var replayAuditCount int
+	if err := db.QueryRow(
+		`select count(*) from audit_events where actor_user_id = ? and event_type = 'webhook.delivery_replayed'`,
+		adminID,
+	).Scan(&replayAuditCount); err != nil || replayAuditCount != 1 {
+		t.Fatalf("expected 1 webhook.delivery_replayed audit event, got %d err=%v", replayAuditCount, err)
 	}
 }
 

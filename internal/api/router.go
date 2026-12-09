@@ -173,17 +173,17 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	if deps.NamedInventoryViewService != nil {
 		router.With(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeNamedViewsRead, requireUser)).
 			Get("/inventory/views", handleListNamedInventoryViews(deps.NamedInventoryViewService))
-		router.With(requireUser).Post("/inventory/views", handleCreateNamedInventoryView(deps.NamedInventoryViewService))
-		router.With(requireUser).Put("/inventory/views/{viewId}", handleUpdateNamedInventoryView(deps.NamedInventoryViewService))
-		router.With(requireUser).Delete("/inventory/views/{viewId}", handleDeleteNamedInventoryView(deps.NamedInventoryViewService))
+		router.With(requireUser, requireNonViewerActor(emitter)).Post("/inventory/views", handleCreateNamedInventoryView(deps.NamedInventoryViewService))
+		router.With(requireUser, requireNonViewerActor(emitter)).Put("/inventory/views/{viewId}", handleUpdateNamedInventoryView(deps.NamedInventoryViewService))
+		router.With(requireUser, requireNonViewerActor(emitter)).Delete("/inventory/views/{viewId}", handleDeleteNamedInventoryView(deps.NamedInventoryViewService))
 	}
 
-	// Personal AI tokens: any authenticated person may issue or revoke their
-	// own governed-select credential. Administration of shared principals
-	// stays under /admin.
+	// Personal AI tokens: editors and admins may issue their own governed-select
+	// credential; read-only viewers cannot mint machine credentials. Administration
+	// of shared principals stays under /admin.
 	if deps.MachinePrincipalService != nil {
 		router.With(requireUser).Get("/me/machine-principals", handleListOwnMachinePrincipals(deps.MachinePrincipalService))
-		router.With(requireUser).Post("/me/machine-principals", handleCreateOwnMachinePrincipal(deps.MachinePrincipalService))
+		router.With(requireUser, requireNonViewerActor(emitter)).Post("/me/machine-principals", handleCreateOwnMachinePrincipal(deps.MachinePrincipalService))
 		router.With(requireUser).Post("/me/machine-credentials/{credentialId}/revoke", handleRevokeOwnMachineCredential(deps.MachinePrincipalService))
 	}
 	router.Group(func(r chi.Router) {
@@ -209,13 +209,13 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			Post("/admin/service-deployments", handleRecordDeployment(deps.DeploymentService))
 		router.With(invRead).Get("/resources/{id}/deployment-investigation", handleDeploymentInvestigation(deps.DeploymentService))
 		router.With(invRead).Get("/resources/{id}/service-investigation", handleServiceInvestigation(deps.DeploymentService))
-		router.With(invDraft).Post("/resources/{id}/investigations", handleSaveInvestigation(deps.DeploymentService))
+		router.With(invDraft, requireNonViewerActor(emitter)).Post("/resources/{id}/investigations", handleSaveInvestigation(deps.DeploymentService))
 		router.With(invRead).Get("/me/investigations", handleListInvestigations(deps.DeploymentService))
 		router.With(invRead).Get("/me/investigations/{runId}", handleGetInvestigation(deps.DeploymentService))
-		router.With(fresh).Post("/me/investigations/{runId}/rerun", handleRerunInvestigation(deps.DeploymentService))
+		router.With(fresh, requireNonViewerActor(emitter)).Post("/me/investigations/{runId}/rerun", handleRerunInvestigation(deps.DeploymentService))
 		router.With(invRead).Get("/investigations", handleListVisibleInvestigations(deps.DeploymentService))
 		router.With(invRead).Get("/investigations/{runId}", handleGetVisibleInvestigation(deps.DeploymentService))
-		router.With(fresh).Post("/investigations/{runId}/rerun", handleRerunVisibleInvestigation(deps.DeploymentService))
+		router.With(fresh, requireNonViewerActor(emitter)).Post("/investigations/{runId}/rerun", handleRerunVisibleInvestigation(deps.DeploymentService))
 	}
 	if deps.GitServiceCatalogService != nil && deps.MachineCredentialService != nil {
 		router.With(requireMachineCredential(deps.MachineCredentialService, model.MachineScopeCatalogSync)).
@@ -365,7 +365,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Get("/query-targets/{id}/saved-statements", handleListSavedStatements(deps.QuerySavedStatementService))
-			r.Post("/query-targets/{id}/saved-statements", handleCreateSavedStatement(deps.QuerySavedStatementService))
+			r.With(requireNonViewerActor(emitter)).Post("/query-targets/{id}/saved-statements", handleCreateSavedStatement(deps.QuerySavedStatementService))
 			r.Put("/query-targets/{id}/saved-statements/{statementId}", handleUpdateSavedStatement(deps.QuerySavedStatementService))
 			r.Delete("/query-targets/{id}/saved-statements/{statementId}", handleDeleteSavedStatement(deps.QuerySavedStatementService))
 			if deps.QueryExecutionService != nil {
@@ -410,6 +410,8 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Patch("/admin/webhooks/{id}", handleUpdateWebhook(deps.WebhookService))
 			r.Delete("/admin/webhooks/{id}", handleDeleteWebhook(deps.WebhookService))
 			r.Post("/admin/webhooks/{id}/test", handleTestWebhook(deps.WebhookService))
+			r.Get("/admin/webhooks/{id}/deliveries", handleListWebhookDeliveries(deps.WebhookService))
+			r.Post("/admin/webhooks/{id}/deliveries/{deliveryId}/replay", handleReplayWebhookDelivery(deps.WebhookService))
 		})
 	}
 	if deps.QueryCredentialSecretService != nil {

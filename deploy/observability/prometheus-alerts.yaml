@@ -1,0 +1,105 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: controlhub-alerts
+  labels:
+    app.kubernetes.io/name: controlhub
+    app.kubernetes.io/component: observability
+spec:
+  groups:
+    - name: controlhub.availability
+      interval: 30s
+      rules:
+        - alert: ControlHubInstanceDown
+          expr: up{job=~".*controlhub.*"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ControlHub instance {{ $labels.instance }} is down"
+            description: "Prometheus failed to scrape ControlHub target {{ $labels.instance }} for more than 2 minutes."
+
+        - alert: ControlHubHigh5xxErrorRate
+          expr: >
+            (
+              sum(rate(controlhub_http_requests_total{status_class="5xx"}[5m]))
+              /
+              clamp_min(sum(rate(controlhub_http_requests_total[5m])), 1e-9)
+            ) > 0.05
+            and sum(rate(controlhub_http_requests_total[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub 5xx error rate exceeds 5%"
+            description: "More than 5% of ControlHub HTTP requests returned 5xx responses over the last 5 minutes."
+
+        - alert: ControlHubHighP95Latency
+          expr: >
+            histogram_quantile(
+              0.95,
+              sum by (le) (rate(controlhub_http_request_duration_seconds_bucket[5m]))
+            ) > 1.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub HTTP P95 latency exceeds 1.5s"
+            description: "Overall HTTP request P95 duration has exceeded 1.5 seconds for 5 minutes."
+
+    - name: controlhub.database
+      interval: 30s
+      rules:
+        - alert: ControlHubDBPoolSaturation
+          expr: controlhub_db_open_connections >= 22 and increase(controlhub_db_wait_count_total[5m]) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub control-plane MySQL pool approaching saturation"
+            description: "ControlHub holds >= 22 open control-plane DB connections (default max 25) and requests are waiting for pool slots."
+
+    - name: controlhub.governance
+      interval: 30s
+      rules:
+        - alert: ControlHubAuthAuditPersistenceFailures
+          expr: increase(controlhub_auth_audit_persistence_failures_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ControlHub auth audit persistence failures detected"
+            description: "One or more auth/authorization audit events failed to persist to MySQL in the last 5 minutes."
+
+        - alert: ControlHubQueryEvidencePersistenceFailures
+          expr: increase(controlhub_query_evidence_persistence_failures_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ControlHub query evidence persistence failures detected"
+            description: "Governed query execution evidence failed to persist in the last 5 minutes."
+
+        - alert: ControlHubWebhookEventsDropped
+          expr: increase(controlhub_webhook_dropped_total[5m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub governance webhook events are being dropped"
+            description: "Bounded outbound webhook queue saturated and dropped events over the last 5 minutes."
+
+        - alert: ControlHubWebhookDeliveryFailureRate
+          expr: >
+            (
+              sum(rate(controlhub_webhook_deliveries_total{result="failed"}[10m]))
+              /
+              clamp_min(sum(rate(controlhub_webhook_deliveries_total[10m])), 1e-9)
+            ) > 0.25
+            and sum(rate(controlhub_webhook_deliveries_total[10m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub outbound webhook failure rate exceeds 25%"
+            description: "More than 25% of outbound governance webhook deliveries failed over the last 10 minutes. Inspect /admin/webhooks/{id}/deliveries and replay failed events."

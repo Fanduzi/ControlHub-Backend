@@ -50,6 +50,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"query_executions":                 {"id", "target_resource_id", "actor_user_id", "actor_machine_principal_id"},
 		"query_access_requests":            {"id", "target_resource_id", "requester_user_id", "reviewer_user_id"},
 		"governance_webhooks":              {"id", "created_by_user_id"},
+		"governance_webhook_deliveries":    {"id", "webhook_id", "replayed_from_id"},
 		"query_credential_secrets":         {"id", "updated_by_user_id"},
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
 	}
@@ -104,6 +105,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"query_execution_claims",
 		"query_access_requests",
 		"governance_webhooks",
+		"governance_webhook_deliveries",
 		"query_credential_secrets",
 		"audit_events",
 	} {
@@ -152,8 +154,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 47 {
-		t.Fatalf("migration version = %d, want 47", maxVersion)
+	if maxVersion != 48 {
+		t.Fatalf("migration version = %d, want 48", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -182,7 +184,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"named_inventory_views",
 		"machine_principals", "machine_principal_credentials",
 		"collector_scan_ledger", "collector_ci_scan_states", "git_service_catalog_dependencies", "pg_execution_lock_checks", "service_deployments", "service_investigation_runs",
-		"query_execution_claims", "query_access_requests", "governance_webhooks", "query_credential_secrets",
+		"query_execution_claims", "query_access_requests", "governance_webhooks", "governance_webhook_deliveries", "query_credential_secrets",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {
@@ -233,6 +235,16 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	}
 	if !indexExists(t, db, "query_credential_secrets", "uq_query_credential_secrets_ref") {
 		t.Error("expected unique credential_ref index on query_credential_secrets")
+	}
+	if !columnExists(t, db, "governance_webhooks", "payload_format") {
+		t.Error("expected payload_format column on governance_webhooks")
+	}
+	if !indexExists(t, db, "governance_webhook_deliveries", "idx_webhook_deliveries_webhook_id") {
+		t.Error("expected idx_webhook_deliveries_webhook_id on governance_webhook_deliveries")
+	}
+	var viewerCount int
+	if err := db.QueryRow(`SELECT count(*) FROM roles WHERE name = 'viewer'`).Scan(&viewerCount); err != nil || viewerCount != 1 {
+		t.Errorf("expected seeded viewer role in roles table, count=%d err=%v", viewerCount, err)
 	}
 }
 

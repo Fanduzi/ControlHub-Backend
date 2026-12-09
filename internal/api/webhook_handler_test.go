@@ -22,12 +22,17 @@ func (*stubWebhookBoundaryAPI) List(context.Context) ([]model.GovernanceWebhook,
 
 func (*stubWebhookBoundaryAPI) Create(_ context.Context, actor service.AuthenticatedUser, input model.GovernanceWebhookCreateInput) (model.GovernanceWebhook, error) {
 	now := time.Now().UTC()
+	pf := model.WebhookPayloadFormatControlHub
+	if input.PayloadFormat != nil && *input.PayloadFormat != "" {
+		pf = *input.PayloadFormat
+	}
 	return model.GovernanceWebhook{
 		ID:               1,
 		Name:             input.Name,
 		URL:              input.URL,
 		HasSigningSecret: true,
 		EventTypes:       input.EventTypes,
+		PayloadFormat:    pf,
 		IsActive:         true,
 		CreatedByUserID:  actor.ID,
 		CreatedAt:        now,
@@ -41,12 +46,17 @@ func (*stubWebhookBoundaryAPI) Update(_ context.Context, _ service.Authenticated
 	if input.Name != nil {
 		name = *input.Name
 	}
+	pf := model.WebhookPayloadFormatControlHub
+	if input.PayloadFormat != nil && *input.PayloadFormat != "" {
+		pf = *input.PayloadFormat
+	}
 	return model.GovernanceWebhook{
 		ID:               id,
 		Name:             name,
 		URL:              "https://hooks.example.com/controlhub",
 		HasSigningSecret: true,
 		EventTypes:       []string{model.WebhookEventQueryKilled},
+		PayloadFormat:    pf,
 		IsActive:         true,
 		CreatedByUserID:  1,
 		CreatedAt:        now,
@@ -68,6 +78,31 @@ func (*stubWebhookBoundaryAPI) TestPing(context.Context, service.AuthenticatedUs
 	}, nil
 }
 
+func (*stubWebhookBoundaryAPI) ListDeliveries(context.Context, uint64, int) ([]model.GovernanceWebhookDelivery, error) {
+	return []model.GovernanceWebhookDelivery{}, nil
+}
+
+func (*stubWebhookBoundaryAPI) ReplayDelivery(_ context.Context, _ service.AuthenticatedUser, webhookID, deliveryID uint64) (model.GovernanceWebhookDelivery, error) {
+	now := time.Now().UTC()
+	code := http.StatusOK
+	replayedFrom := deliveryID
+	return model.GovernanceWebhookDelivery{
+		ID:             deliveryID + 1,
+		WebhookID:      webhookID,
+		DeliveryUUID:   "whd_boundary_replay",
+		EventType:      model.WebhookEventQueryKilled,
+		PayloadFormat:  model.WebhookPayloadFormatControlHub,
+		Status:         "succeeded",
+		HTTPStatus:     &code,
+		Attempts:       1,
+		ErrorSummary:   "",
+		PayloadJSON:    `{"eventType":"query_execution.killed"}`,
+		ReplayedFromID: &replayedFrom,
+		CreatedAt:      now,
+		CompletedAt:    now,
+	}, nil
+}
+
 type failingWebhookAPI struct {
 	err error
 }
@@ -86,6 +121,12 @@ func (f *failingWebhookAPI) Delete(context.Context, service.AuthenticatedUser, u
 }
 func (f *failingWebhookAPI) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
 	return model.GovernanceWebhookTestResult{}, f.err
+}
+func (f *failingWebhookAPI) ListDeliveries(context.Context, uint64, int) ([]model.GovernanceWebhookDelivery, error) {
+	return nil, f.err
+}
+func (f *failingWebhookAPI) ReplayDelivery(context.Context, service.AuthenticatedUser, uint64, uint64) (model.GovernanceWebhookDelivery, error) {
+	return model.GovernanceWebhookDelivery{}, f.err
 }
 
 func TestWebhookHandlers_StrictJSONErrorsAndHeaders(t *testing.T) {
@@ -111,14 +152,15 @@ func TestWebhookHandlers_StrictJSONErrorsAndHeaders(t *testing.T) {
 		t.Fatalf("GET /admin/webhooks = %d cc=%q", rec.Code, rec.Header().Get("Cache-Control"))
 	}
 	var listResp struct {
-		Items           []model.GovernanceWebhook `json:"items"`
-		SupportedEvents []string                  `json:"supportedEvents"`
+		Items                   []model.GovernanceWebhook `json:"items"`
+		SupportedEvents         []string                  `json:"supportedEvents"`
+		SupportedPayloadFormats []string                  `json:"supportedPayloadFormats"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
-	if len(listResp.SupportedEvents) < 8 {
-		t.Fatalf("supportedEvents = %v", listResp.SupportedEvents)
+	if len(listResp.SupportedEvents) < 8 || len(listResp.SupportedPayloadFormats) != 4 {
+		t.Fatalf("supportedEvents=%v supportedPayloadFormats=%v", listResp.SupportedEvents, listResp.SupportedPayloadFormats)
 	}
 
 	// Unknown JSON key rejected with 400 validation_failed.
@@ -148,5 +190,49 @@ func TestWebhookHandlers_StrictJSONErrorsAndHeaders(t *testing.T) {
 	nfRouter.ServeHTTP(nfRec, nfReq)
 	if nfRec.Code != http.StatusNotFound || !strings.Contains(nfRec.Body.String(), `"webhook_not_found"`) {
 		t.Fatalf("not found = %d %s", nfRec.Code, nfRec.Body.String())
+	}
+
+	// Deliveries listing validates limit bounds and returns no-store.
+	delivReq := httptest.NewRequest(http.MethodGet, "/admin/webhooks/1/deliveries?limit=25", nil)
+	delivReq.Header.Set("Authorization", "Bearer "+adminToken)
+	delivRec := httptest.NewRecorder()
+	r.ServeHTTP(delivRec, delivReq)
+	if delivRec.Code != http.StatusOK || delivRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET deliveries = %d cc=%q body=%s", delivRec.Code, delivRec.Header().Get("Cache-Control"), delivRec.Body.String())
+	}
+
+	badLimitReq := httptest.NewRequest(http.MethodGet, "/admin/webhooks/1/deliveries?limit=500", nil)
+	badLimitReq.Header.Set("Authorization", "Bearer "+adminToken)
+	badLimitRec := httptest.NewRecorder()
+	r.ServeHTTP(badLimitRec, badLimitReq)
+	if badLimitRec.Code != http.StatusBadRequest || !strings.Contains(badLimitRec.Body.String(), `"validation_failed"`) {
+		t.Fatalf("bad limit = %d %s", badLimitRec.Code, badLimitRec.Body.String())
+	}
+
+	// Replay accepts empty or {} body and rejects unexpected fields.
+	replayReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/1/deliveries/10/replay", bytes.NewBufferString(`{}`))
+	replayReq.Header.Set("Authorization", "Bearer "+adminToken)
+	replayRec := httptest.NewRecorder()
+	r.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusOK || replayRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(replayRec.Body.String(), `"replayedFromId":10`) {
+		t.Fatalf("POST replay = %d cc=%q body=%s", replayRec.Code, replayRec.Header().Get("Cache-Control"), replayRec.Body.String())
+	}
+
+	badReplayReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/1/deliveries/10/replay", bytes.NewBufferString(`{"extra":true}`))
+	badReplayReq.Header.Set("Authorization", "Bearer "+adminToken)
+	badReplayRec := httptest.NewRecorder()
+	r.ServeHTTP(badReplayRec, badReplayReq)
+	if badReplayRec.Code != http.StatusBadRequest || !strings.Contains(badReplayRec.Body.String(), `"validation_failed"`) {
+		t.Fatalf("bad replay body = %d %s", badReplayRec.Code, badReplayRec.Body.String())
+	}
+
+	// Missing delivery maps to 404 webhook_delivery_not_found.
+	nfDelivRouter := makeRouter(&failingWebhookAPI{err: service.ErrWebhookDeliveryNotFound})
+	nfDelivReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/1/deliveries/999/replay", nil)
+	nfDelivReq.Header.Set("Authorization", "Bearer "+adminToken)
+	nfDelivRec := httptest.NewRecorder()
+	nfDelivRouter.ServeHTTP(nfDelivRec, nfDelivReq)
+	if nfDelivRec.Code != http.StatusNotFound || !strings.Contains(nfDelivRec.Body.String(), `"webhook_delivery_not_found"`) {
+		t.Fatalf("missing delivery = %d %s", nfDelivRec.Code, nfDelivRec.Body.String())
 	}
 }

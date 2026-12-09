@@ -101,6 +101,32 @@ func requireAdminActor(emitter service.AuthAuditEmitter) func(http.Handler) http
 	}
 }
 
+// requireNonViewerActor blocks operator sessions with the read-only "viewer"
+// role from performing persistent non-admin mutations while allowing editors,
+// admins, and already-authorized machine credentials (whose actor role is
+// absent) through untouched.
+func requireNonViewerActor(emitter service.AuthAuditEmitter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			role, ok := actorRoleFromContext(r.Context())
+			if ok && role == "viewer" {
+				var actorID *uint64
+				if id, hasID := actorUserIDFromContext(r.Context()); hasID {
+					actorID = &id
+				}
+				var targetID *uint64
+				if id, hasTarget := extractResourceIDFromPath(r.URL.Path); hasTarget {
+					targetID = &id
+				}
+				emitter.EmitAuthAudit("auth.authorization", "denied", actorID, targetID)
+				writeJSONError(w, http.StatusForbidden, "forbidden", "read-only viewer role cannot perform this action")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // extractResourceIDFromPath parses a positive integer after /resources/ in the
 // URL path. Returns (id, true) only for paths like /resources/{id} or
 // /resources/{id}/... . Returns (0, false) for all other paths including
