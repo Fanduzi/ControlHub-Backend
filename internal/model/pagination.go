@@ -6,6 +6,8 @@ const (
 	DefaultPageSize          = 20
 	MaxPageSize              = 500
 	MaxResourceIDFilterCount = 200
+	DefaultAuditExportLimit  = 1000
+	MaxAuditExportLimit      = 5000
 )
 
 // PageInfo carries pagination metadata in list responses.

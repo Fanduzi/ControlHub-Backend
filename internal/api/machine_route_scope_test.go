@@ -97,6 +97,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"topology read", http.MethodGet, "/resources/not-an-id/topology", model.MachineScopeRelationsRead, http.StatusBadRequest, "validation_failed", false},
 		{"environment topology read", http.MethodGet, "/environments/not-an-id/topology", model.MachineScopeRelationsRead, http.StatusBadRequest, "validation_failed", false},
 		{"audit read", http.MethodGet, "/resources/not-an-id/audit-events", model.MachineScopeAuditRead, http.StatusBadRequest, "validation_failed", false},
+		{"audit export stays admin operator session only", http.MethodGet, "/audit-events/export", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"shared named views", http.MethodGet, "/inventory/views", model.MachineScopeNamedViewsRead, http.StatusOK, "", true},
 		{"governed select execute", http.MethodPost, "/query-targets/22/execute", model.MachineScopeGovernedSelect, http.StatusBadRequest, "validation_failed", false},
 		{"collector ingestion preview", http.MethodPost, "/admin/ingestions/preview", model.MachineScopeInventoryIngest, http.StatusBadRequest, "validation_failed", false},

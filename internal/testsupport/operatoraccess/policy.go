@@ -96,8 +96,9 @@ func All() []Operation {
 		{RouterAdmin, "DELETE", "/resources/{id}/profile", "/resources/1/profile"},
 		{RouterAdmin, "POST", "/resources/{id}/relations", "/resources/1/relations"},
 		{RouterAdmin, "DELETE", "/resource-relations/{id}", "/resource-relations/1"},
-		// Router-admin audit reads.
+		// Router-admin audit reads and controlled export.
 		{RouterAdmin, "GET", "/audit-events", "/audit-events"},
+		{RouterAdmin, "GET", "/audit-events/export", "/audit-events/export"},
 		{RouterAdmin, "GET", "/resources/{id}/audit-events", "/resources/1/audit-events"},
 		// Router-admin operational metrics & user management.
 		{RouterAdmin, "GET", "/ops/query-evidence-metrics", "/ops/query-evidence-metrics"},

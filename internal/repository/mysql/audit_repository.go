@@ -71,7 +71,7 @@ func (r *AuditRepository) ListAuditEvents(ctx context.Context, q model.AuditList
 	offset := (q.Page - 1) * q.PageSize
 	dataQuery := `select audit_events.id, audit_events.actor_user_id, audit_events.actor_machine_principal_id, audit_events.target_resource_id,
 		audit_events.event_type, audit_events.result, audit_events.changes, audit_events.created_at, u.display_name, u.email, mp.name
-	from ` + from + " " + where + ` order by audit_events.created_at desc limit ? offset ?`
+	from ` + from + " " + where + ` order by audit_events.created_at desc, audit_events.id desc limit ? offset ?`
 
 	dataArgs := append(args, q.PageSize, offset)
 	rows, err := r.db.QueryContext(ctx, dataQuery, dataArgs...)
@@ -81,6 +81,31 @@ func (r *AuditRepository) ListAuditEvents(ctx context.Context, q model.AuditList
 	defer rows.Close()
 
 	return scanAuditEventsRows(rows, total)
+}
+
+// RecordAuditExport appends a self-auditing audit.exported event for a governed
+// admin audit export. Callers must fail closed when this write fails so no
+// unaudited rows are delivered.
+func (r *AuditRepository) RecordAuditExport(ctx context.Context, actorUserID uint64, changes []model.AuditChange) error {
+	var encodedChanges any
+	if len(changes) > 0 {
+		raw, err := json.Marshal(changes)
+		if err != nil {
+			return fmt.Errorf("marshal audit export changes: %w", err)
+		}
+		encodedChanges = string(raw)
+	}
+	_, err := r.db.ExecContext(
+		ctx,
+		`insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result, changes, created_at)
+		 values (?, null, null, 'audit.exported', 'succeeded', ?, utc_timestamp())`,
+		actorUserID,
+		encodedChanges,
+	)
+	if err != nil {
+		return fmt.Errorf("insert audit.exported event: %w", err)
+	}
+	return nil
 }
 
 const maxResourceAuditEvents = 500

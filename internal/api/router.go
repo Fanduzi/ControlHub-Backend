@@ -189,6 +189,13 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		r.Get("/resources/{id}/audit-events", handleListResourceAuditEvents(deps.AuditService))
 		r.Get("/audit-events", handleListAuditEvents(deps.AuditService))
 	})
+	if deps.AuditService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/audit-events/export", handleExportAuditEvents(deps.AuditService))
+		})
+	}
 	if deps.DeploymentService != nil {
 		fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
 		freshAdmin := func(next http.Handler) http.Handler {

@@ -20,6 +20,35 @@ type AuditChange struct {
 	After     any                  `json:"after,omitempty"`
 }
 
+type AuditExportFormat string
+
+const (
+	AuditExportFormatCSV  AuditExportFormat = "csv"
+	AuditExportFormatJSON AuditExportFormat = "json"
+)
+
+// AuditExportQuery holds validated parameters for GET /audit-events/export.
+type AuditExportQuery struct {
+	TargetResourceID *uint64
+	EnvironmentID    *uint64
+	EventTypes       []string
+	Results          []string
+	Query            string
+	Format           AuditExportFormat
+	Limit            int
+}
+
+// AuditExportResult is the bounded audit payload returned to an authorized admin.
+type AuditExportResult struct {
+	ExportedAt    time.Time         `json:"exportedAt"`
+	Format        AuditExportFormat `json:"format"`
+	Limit         int               `json:"limit"`
+	TotalMatched  int               `json:"totalMatched"`
+	ExportedCount int               `json:"exportedCount"`
+	Truncated     bool              `json:"truncated"`
+	Items         []AuditEvent      `json:"items"`
+}
+
 // AuditEvent is an append-only record for resource changes and authentication
 // outcomes. ActorUserID and ActorMachinePrincipalID are mutually exclusive;
 // both are nil for unauthenticated events where no verified identity exists.
