@@ -6453,6 +6453,137 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /audit-events/export:
+    get:
+      summary: Export bounded audit events (CSV or JSON)
+      description: >
+        Exports filtered audit events as CSV (with spreadsheet formula
+        neutralization) or JSON up to the configured row cap (maximum 5000).
+        Requires a fresh administrator operator session; machine credentials
+        are rejected with 403 machine_scope_denied. Every successful export
+        appends a self-auditing audit.exported event; export fails closed if
+        audit persistence fails.
+      operationId: exportAuditEvents
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: format
+          schema:
+            type: string
+            enum: [csv, json]
+            default: csv
+          description: Export serialization format
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 1000
+            minimum: 1
+            maximum: 5000
+          description: Maximum number of audit rows to export
+        - in: query
+          name: targetResourceId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Filter by target resource ID
+        - in: query
+          name: environmentId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Filter by target resource environment ID; targetless events do not match
+        - in: query
+          name: q
+          schema:
+            type: string
+          description: Search operator identity and target resource name
+        - in: query
+          name: eventType
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+          description: Filter by event type (repeated for OR)
+        - in: query
+          name: result
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+          description: Filter by result (repeated for OR)
+      responses:
+        "200":
+          description: Bounded audit event export payload
+          headers:
+            Content-Disposition:
+              description: Attachment filename for download
+              schema:
+                type: string
+            X-ControlHub-Audit-Export-Count:
+              description: Number of audit rows included in this export
+              schema:
+                type: string
+            X-ControlHub-Audit-Export-Total:
+              description: Total number of matching audit rows before capping
+              schema:
+                type: string
+            X-ControlHub-Audit-Export-Truncated:
+              description: Whether totalMatched exceeded exportedCount
+              schema:
+                type: string
+          content:
+            text/csv:
+              schema:
+                type: string
+            application/json:
+              schema:
+                type: object
+                required: [exportedAt, format, limit, totalMatched, exportedCount, truncated, items]
+                properties:
+                  exportedAt:
+                    type: string
+                    format: date-time
+                  format:
+                    type: string
+                    enum: [csv, json]
+                  limit:
+                    type: integer
+                  totalMatched:
+                    type: integer
+                  exportedCount:
+                    type: integer
+                  truncated:
+                    type: boolean
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEvent"
+        "400":
+          description: Invalid export query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/users:
     get:
       summary: List managed operator accounts

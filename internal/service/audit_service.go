@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -14,10 +15,19 @@ type AuditRepository interface {
 
 type AuditService struct {
 	repo AuditRepository
+	now  func() time.Time
 }
 
 func NewAuditService(repo AuditRepository) *AuditService {
-	return &AuditService{repo: repo}
+	return &AuditService{repo: repo, now: time.Now}
+}
+
+// WithClock overrides the wall clock used for audit export timestamps.
+func (s *AuditService) WithClock(fn func() time.Time) *AuditService {
+	if fn != nil {
+		s.now = fn
+	}
+	return s
 }
 
 func (s *AuditService) List(ctx context.Context, q model.AuditListQuery) ([]model.AuditEvent, *model.PageInfo, error) {

@@ -90,6 +90,7 @@ HTTP handlers, chi routing, the login rate limiter, and fake-repo test infrastru
 | GET | /query-targets/{id}/personal-table-schema | Personally owned `governed-select` token, exact column privileges and disclosure policy |
 | POST | /query-targets/{id}/execute | `governed-select` machine scope or fresh authenticated user; records principal identity, never credential identity/material |
 | GET | /audit-events and /resources/{id}/audit-events | `audit:read` machine scope or admin user |
+| GET | /audit-events/export | Fresh admin operator session only (rejects machine credentials with 403 `machine_scope_denied`); bounded CSV (formula-neutralized) or JSON export up to 5000 rows with fail-closed `audit.exported` self-audit |
 | GET | /inventory/views | `named-views:read` returns shared views only for machines; users retain personal/shared behavior |
 | GET/POST | /admin/machine-principals | Admin machine-principal administration; GET includes credential IDs, read-only `scopes`, and lifecycle timestamps for reload-safe rotate/revoke |
 | POST | /admin/machine-credentials/{credentialId}/rotate or /revoke | Admin credential lifecycle administration: `rotate` is restricted to service principals (403 on personal tokens); `revoke` works as emergency kill-switch for both service and personal tokens |
