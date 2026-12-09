@@ -4,15 +4,16 @@ import "time"
 
 // Supported governance webhook event types (closed allowlist).
 const (
-	WebhookEventQueryAccessSubmitted = "query_access_request.submitted"
-	WebhookEventQueryAccessApproved  = "query_access_request.approved"
-	WebhookEventQueryAccessRejected  = "query_access_request.rejected"
-	WebhookEventQueryAccessRevoked   = "query_access_request.revoked"
-	WebhookEventQueryKilled          = "query_execution.killed"
-	WebhookEventUserCreated          = "user.created"
-	WebhookEventUserUpdated          = "user.updated"
-	WebhookEventUserSessionsRevoked  = "user.sessions_revoked"
-	WebhookEventTestPing             = "webhook.test"
+	WebhookEventQueryAccessSubmitted        = "query_access_request.submitted"
+	WebhookEventQueryAccessApproved         = "query_access_request.approved"
+	WebhookEventQueryAccessRejected         = "query_access_request.rejected"
+	WebhookEventQueryAccessRevoked          = "query_access_request.revoked"
+	WebhookEventQueryKilled                 = "query_execution.killed"
+	WebhookEventUserCreated                 = "user.created"
+	WebhookEventUserUpdated                 = "user.updated"
+	WebhookEventUserSessionsRevoked         = "user.sessions_revoked"
+	GovernanceWebhookEventCredentialRotated = "credential.rotated"
+	WebhookEventTestPing                    = "webhook.test"
 )
 
 // SupportedGovernanceWebhookEvents returns the ordered closed allowlist of
@@ -27,6 +28,7 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventUserCreated,
 		WebhookEventUserUpdated,
 		WebhookEventUserSessionsRevoked,
+		GovernanceWebhookEventCredentialRotated,
 	}
 }
 
@@ -41,7 +43,8 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventQueryKilled,
 		WebhookEventUserCreated,
 		WebhookEventUserUpdated,
-		WebhookEventUserSessionsRevoked:
+		WebhookEventUserSessionsRevoked,
+		GovernanceWebhookEventCredentialRotated:
 		return true
 	default:
 		return false

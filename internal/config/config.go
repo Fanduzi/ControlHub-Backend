@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"io/fs"
 	"net/url"
@@ -12,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/joho/godotenv"
+
+	"github.com/fan/controlhub/internal/credvault"
 )
 
 var metricNamePattern = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
@@ -39,6 +42,9 @@ type Config struct {
 	MetricsEnabled                  bool
 	MetricsToken                    string
 	WebhookAllowPrivateURLs         bool
+	CredentialEncryptionKey         []byte
+	CredentialEncryptionKeyID       string
+	CredentialEncryptionLegacyKeys  map[string][]byte
 	BuildVersion                    string
 }
 
@@ -181,6 +187,14 @@ func Load() (Config, error) {
 	if metricsScrapeToken != "" && metricsEnabledRaw != "on" {
 		return Config{}, errors.New("CONTROLHUB_METRICS_TOKEN requires CONTROLHUB_METRICS_ENABLED=on")
 	}
+	credKey, credKeyID, credLegacyKeys, err := parseCredentialEncryptionConfig(
+		os.Getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY"),
+		os.Getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID"),
+		os.Getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS"),
+	)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		CatalogCollectorID:              catalogCollectorID,
 		RedisWorksheetPath:              redisPath,
@@ -190,6 +204,9 @@ func Load() (Config, error) {
 		MetricsEnabled:                  metricsEnabledRaw == "on",
 		MetricsToken:                    metricsScrapeToken,
 		WebhookAllowPrivateURLs:         webhookAllowPrivate == "on",
+		CredentialEncryptionKey:         credKey,
+		CredentialEncryptionKeyID:       credKeyID,
+		CredentialEncryptionLegacyKeys:  credLegacyKeys,
 		Port:                            port,
 		DatabaseDSN:                     os.Getenv("DATABASE_DSN"),
 		JWTSecret:                       os.Getenv("JWT_SECRET"),
@@ -263,4 +280,77 @@ func ValidateJWTSecret(secret string) error {
 		return ErrInvalidJWTSecret
 	}
 	return nil
+}
+
+func parseCredentialEncryptionConfig(rawKey, rawKeyID, rawLegacy string) ([]byte, string, map[string][]byte, error) {
+	keyID := credvault.DefaultPrimaryKeyID
+	if rawKeyID != "" {
+		if err := credvault.ValidateKeyID(rawKeyID); err != nil {
+			return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID must match ^[a-zA-Z0-9_-]{1,64}$")
+		}
+		keyID = rawKeyID
+	}
+
+	var primaryKey []byte
+	if rawKey != "" {
+		decoded, err := decodeAES256Base64Key(rawKey)
+		if err != nil {
+			return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY must be a valid base64-encoded 32-byte key")
+		}
+		primaryKey = decoded
+	}
+
+	activePrimaryID := credvault.DerivedKeyID
+	if len(primaryKey) == credvault.KeySizeBytes {
+		activePrimaryID = keyID
+	}
+
+	var legacyKeys map[string][]byte
+	if rawLegacy != "" {
+		parts := strings.Split(rawLegacy, ",")
+		legacyKeys = make(map[string][]byte, len(parts))
+		for _, part := range parts {
+			entry := strings.TrimSpace(part)
+			if entry == "" {
+				return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS contains an empty entry")
+			}
+			legacyID, encodedKey, ok := strings.Cut(entry, "=")
+			if !ok || legacyID == "" || encodedKey == "" {
+				return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS entries must have format keyId=base64key")
+			}
+			if err := credvault.ValidateKeyID(legacyID); err != nil {
+				return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS contains an invalid key id")
+			}
+			if legacyID == activePrimaryID {
+				return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS must not reuse the active primary key id")
+			}
+			if _, dup := legacyKeys[legacyID]; dup {
+				return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS contains duplicate key ids")
+			}
+			decoded, err := decodeAES256Base64Key(encodedKey)
+			if err != nil {
+				return nil, "", nil, errors.New("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS contains an invalid base64 32-byte key")
+			}
+			legacyKeys[legacyID] = decoded
+		}
+	}
+
+	return primaryKey, keyID, legacyKeys, nil
+}
+
+func decodeAES256Base64Key(raw string) ([]byte, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return nil, credvault.ErrInvalidKeyLength
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(decoded) != credvault.KeySizeBytes {
+		return nil, credvault.ErrInvalidKeyLength
+	}
+	return decoded, nil
 }

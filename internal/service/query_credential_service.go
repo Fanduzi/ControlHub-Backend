@@ -192,7 +192,7 @@ func (s *QueryCredentialService) GetStatus(ctx context.Context, targetID uint64,
 	switch {
 	case readErr == nil:
 		runtime := inspectCredentialRuntime(ctx, s.resolver, target, &c, managedNonProduction)
-		return buildCredentialStatusResponse(target, &c, runtime), nil
+		return s.buildStatusWithSource(ctx, target, &c, runtime), nil
 	case errors.Is(readErr, sql.ErrNoRows):
 		runtime := inspectCredentialRuntime(ctx, s.resolver, target, nil, managedNonProduction)
 		return buildCredentialStatusResponse(target, nil, runtime), nil
@@ -315,7 +315,7 @@ func (s *QueryCredentialService) GetStatusesBatch(ctx context.Context, targetIDs
 		switch {
 		case readErr == nil:
 			runtime := inspectCredentialRuntime(ctx, s.resolver, target, &c, managedNonProduction)
-			items = append(items, buildCredentialStatusResponse(target, &c, runtime))
+			items = append(items, s.buildStatusWithSource(ctx, target, &c, runtime))
 		case errors.Is(readErr, sql.ErrNoRows):
 			runtime := inspectCredentialRuntime(ctx, s.resolver, target, nil, managedNonProduction)
 			items = append(items, buildCredentialStatusResponse(target, nil, runtime))
@@ -334,7 +334,7 @@ func (s *QueryCredentialService) evaluateBatchCredentialRow(ctx context.Context,
 		return sanitizeCorruptCredentialStatus(target, c)
 	}
 	runtime := inspectCredentialRuntime(ctx, s.resolver, target, &c, managedNonProduction)
-	return buildCredentialStatusResponse(target, &c, runtime)
+	return s.buildStatusWithSource(ctx, target, &c, runtime)
 }
 
 func sanitizeCorruptCredentialStatus(target model.QueryTarget, c model.QueryCredentialMetadata) model.QueryCredentialStatusResponse {
@@ -395,7 +395,7 @@ func (s *QueryCredentialService) Upsert(ctx context.Context, actor Authenticated
 		return model.QueryCredentialStatusResponse{}, err
 	}
 	runtime := inspectCredentialRuntime(ctx, s.resolver, target, &meta, managedNonProduction)
-	return buildCredentialStatusResponse(target, &meta, runtime), nil
+	return s.buildStatusWithSource(ctx, target, &meta, runtime), nil
 }
 
 // Delete atomically removes a target's credential metadata AND records a
@@ -445,6 +445,21 @@ func (s *QueryCredentialService) findTarget(ctx context.Context, targetID uint64
 		}
 	}
 	return model.QueryTarget{}, ErrQueryTargetNotFound
+}
+
+func (s *QueryCredentialService) buildStatusWithSource(
+	ctx context.Context,
+	target model.QueryTarget,
+	cred *model.QueryCredentialMetadata,
+	runtime model.QueryCredentialRuntimeStatus,
+) model.QueryCredentialStatusResponse {
+	resp := buildCredentialStatusResponse(target, cred, runtime)
+	if cred != nil && cred.CredentialRef != "" && runtime != model.QueryCredentialRuntimeInvalidRef {
+		if inspector, ok := s.resolver.(QueryCredentialSecretSourceInspector); ok {
+			resp.SecretSource = inspector.InspectSecretSource(ctx, cred.CredentialRef)
+		}
+	}
+	return resp
 }
 
 // buildCredentialStatusResponse assembles the metadata-only status response. It

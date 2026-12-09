@@ -7031,6 +7031,140 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/query-credential-secrets:
+    get:
+      summary: List managed query credential secrets
+      description: >
+        Returns metadata summaries for all AES-256-GCM encrypted managed query
+        target credential secrets without ever returning DSNs, passwords, hosts,
+        ports, or ciphertexts. Requires a fresh administrator operator session;
+        machine credentials are rejected with 403 machine_scope_denied.
+      operationId: listQueryCredentialSecrets
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Managed query credential secret metadata list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretListResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/query-credential-secrets/{credentialRef}:
+    put:
+      summary: Create or rotate a managed query credential secret
+      description: >
+        Encrypts and stores a write-only DSN for the validated credentialRef
+        using AAD-bound AES-256-GCM, records an atomic non-secret audit event
+        (query.credential.secret_created or query.credential.secret_rotated),
+        immediately invalidates cached target connection pools, and emits a
+        sanitized credential.rotated governance webhook event. Requires a fresh
+        administrator operator session; machine credentials are rejected with
+        403 machine_scope_denied.
+      operationId: upsertQueryCredentialSecret
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: credentialRef
+          required: true
+          description: Opaque uppercase credential reference matching ^[A-Z0-9_]+$ (max 64 chars)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: '^[A-Z0-9_]+$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QueryCredentialSecretUpsertInput"
+      responses:
+        "200":
+          description: Managed query credential secret created or rotated (metadata only)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretSummary"
+        "400":
+          description: Invalid credentialRef, unknown JSON field, or invalid DSN payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete a managed query credential secret
+      description: >
+        Atomically removes the managed encrypted secret for credentialRef with a
+        query.credential.secret_deleted audit event and invalidates cached
+        target connection pools. Resolution falls back to environment variables
+        if configured, or fails closed otherwise. Requires a fresh administrator
+        operator session; machine credentials are rejected with 403
+        machine_scope_denied.
+      operationId: deleteQueryCredentialSecret
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: credentialRef
+          required: true
+          description: Opaque uppercase credential reference matching ^[A-Z0-9_]+$ (max 64 chars)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: '^[A-Z0-9_]+$'
+      responses:
+        "204":
+          description: Managed query credential secret deleted
+        "400":
+          description: Invalid credentialRef
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Managed query credential secret not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/legacy-hash-count:
     get:
       summary: Count legacy password hashes
@@ -8021,6 +8155,14 @@ components:
           $ref: "#/components/schemas/QueryEnvironmentPolicy"
         runtimeStatus:
           $ref: "#/components/schemas/QueryCredentialRuntimeStatus"
+        secretSource:
+          type: string
+          enum: [managed, env, unconfigured]
+          description: >
+            Optional secret provenance for a valid configured credentialRef:
+            managed encrypted vault, process environment variable fallback, or
+            unconfigured. Omitted when no valid credential reference is
+            configured. Never carries secret material.
         executionEligible:
           type: boolean
           description: True only when runtimeStatus is secret_resolved.
@@ -10159,6 +10301,7 @@ components:
             - query_binding_mismatch
             - query_connection_disabled
             - query_connection_not_found
+            - query_credential_secret_not_found
             - query_dependency_not_approved
             - query_execution_not_found
             - query_explain_not_supported
@@ -11953,3 +12096,56 @@ components:
           type: string
         deliveryId:
           type: string
+    QueryCredentialSecretSummary:
+      type: object
+      description: >
+        API-safe metadata projection for an AES-256-GCM encrypted managed query
+        credential secret. Never exposes DSN, password, host, port, or ciphertext.
+      required: [credentialRef, keyId, updatedByUserId, rotatedAt, createdAt, updatedAt, hasEnvFallback]
+      additionalProperties: false
+      properties:
+        credentialRef:
+          type: string
+          pattern: '^[A-Z0-9_]+$'
+          maxLength: 64
+        keyId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{1,64}$'
+          maxLength: 64
+        updatedByUserId:
+          type: integer
+          format: int64
+        rotatedAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        hasEnvFallback:
+          type: boolean
+    QueryCredentialSecretListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryCredentialSecretSummary"
+    QueryCredentialSecretUpsertInput:
+      type: object
+      description: >
+        Write-only DSN payload for creating or rotating a managed query target
+        credential secret. Unknown fields are rejected by strict JSON decoding.
+      required: [dsn]
+      additionalProperties: false
+      properties:
+        dsn:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 2048
+          description: Write-only engine DSN string (no CR/LF/NUL control characters). Never returned by any API.

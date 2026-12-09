@@ -94,6 +94,7 @@ type cachedPoolEntry[T any] struct {
 type poolBucket[T any] struct {
 	mu       sync.Mutex
 	closed   bool
+	epoch    uint64
 	maxPools int
 	idleTTL  time.Duration
 	clock    Clock
@@ -204,6 +205,7 @@ func (b *poolBucket[T]) acquire(ctx context.Context, key [32]byte, open func(con
 		b.closePools(toClose)
 		return existing.pool, release, nil
 	}
+	startEpoch := b.epoch
 	b.mu.Unlock()
 	b.closePools(toClose)
 
@@ -219,6 +221,21 @@ func (b *poolBucket[T]) acquire(ctx context.Context, key [32]byte, open func(con
 		return zero, nil, ErrTargetPoolCacheClosed
 	}
 	now = b.now()
+	if b.epoch != startEpoch {
+		// InvalidateAll ran while open(ctx) was in flight; let the active
+		// caller finish cleanly without re-populating the cache, then close
+		// the pool immediately on release.
+		entry := &cachedPoolEntry[T]{
+			key:      key,
+			pool:     pool,
+			lastUsed: now,
+			inUse:    1,
+			evicted:  true,
+		}
+		release := b.makeRelease(entry)
+		b.mu.Unlock()
+		return entry.pool, release, nil
+	}
 	if existing, ok := b.entries[key]; ok {
 		existing.inUse++
 		existing.lastUsed = now
@@ -261,6 +278,21 @@ func (b *poolBucket[T]) evict(key [32]byte) {
 func (b *poolBucket[T]) evictIdle() {
 	b.mu.Lock()
 	toClose := b.collectIdleLocked(b.now())
+	b.mu.Unlock()
+	b.closePools(toClose)
+}
+
+func (b *poolBucket[T]) evictAll() {
+	var toClose []T
+	b.mu.Lock()
+	b.epoch++
+	for k, e := range b.entries {
+		e.evicted = true
+		delete(b.entries, k)
+		if e.inUse == 0 {
+			toClose = append(toClose, e.pool)
+		}
+	}
 	b.mu.Unlock()
 	b.closePools(toClose)
 }
@@ -669,6 +701,20 @@ func (c *TargetPoolCache) EvictIdle() {
 	c.clickhouse.evictIdle()
 	c.redis.evictIdle()
 	c.mongo.evictIdle()
+}
+
+// InvalidateAll evicts and closes all cached target pools across all engines
+// without shutting down the cache. Active leases finish safely and close on
+// release; subsequent acquires dial fresh pools using current credentials.
+func (c *TargetPoolCache) InvalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mysql.evictAll()
+	c.pg.evictAll()
+	c.clickhouse.evictAll()
+	c.redis.evictAll()
+	c.mongo.evictAll()
 }
 
 // Close closes all cached target pools and prevents new entries from being stored.

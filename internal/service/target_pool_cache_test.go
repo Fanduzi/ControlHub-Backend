@@ -248,6 +248,114 @@ func TestTargetPoolCacheConcurrentRace(t *testing.T) {
 	}
 }
 
+func TestTargetPoolCacheInvalidateAllEvictsIdleDefersInUseAndReopensFresh(t *testing.T) {
+	var closed atomic.Int64
+	bucket := newPoolBucket(4, 5*time.Minute, wallClock{}, func(*int) {
+		closed.Add(1)
+	})
+	kActive := mysqlPoolFingerprint("dsn-active")
+	kIdle := mysqlPoolFingerprint("dsn-idle")
+
+	_, relActive, err := bucket.acquire(context.Background(), kActive, func(context.Context) (*int, error) {
+		n := 1
+		return &n, nil
+	})
+	if err != nil {
+		t.Fatalf("acquire active: %v", err)
+	}
+	_, relIdle, err := bucket.acquire(context.Background(), kIdle, func(context.Context) (*int, error) {
+		n := 2
+		return &n, nil
+	})
+	if err != nil {
+		t.Fatalf("acquire idle: %v", err)
+	}
+	relIdle()
+
+	// evictAll closes idle pools immediately, defers active pools until release,
+	// and keeps the bucket open for subsequent fresh acquires.
+	bucket.evictAll()
+	if closed.Load() != 1 {
+		t.Fatalf("closed immediately after evictAll = %d, want 1", closed.Load())
+	}
+	if bucket.len() != 0 {
+		t.Fatalf("bucket.len() after evictAll = %d, want 0", bucket.len())
+	}
+
+	// New acquire for the same key opens a brand-new pool instead of reusing evicted entry.
+	freshVal, relFresh, err := bucket.acquire(context.Background(), kActive, func(context.Context) (*int, error) {
+		n := 3
+		return &n, nil
+	})
+	if err != nil {
+		t.Fatalf("fresh acquire after evictAll: %v", err)
+	}
+	if *freshVal != 3 {
+		t.Fatalf("freshVal = %d, want 3", *freshVal)
+	}
+
+	// Releasing the old evicted active lease closes it cleanly.
+	relActive()
+	if closed.Load() != 2 {
+		t.Fatalf("closed after releasing evicted active lease = %d, want 2", closed.Load())
+	}
+	relFresh()
+
+	// Racing open() that started before evictAll must not repopulate cache.
+	enteredOpen := make(chan struct{})
+	proceedOpen := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, rel, err := bucket.acquire(context.Background(), mysqlPoolFingerprint("dsn-racing"), func(context.Context) (*int, error) {
+			close(enteredOpen)
+			<-proceedOpen
+			n := 4
+			return &n, nil
+		})
+		if err != nil {
+			t.Errorf("racing acquire: %v", err)
+			return
+		}
+		rel()
+	}()
+	<-enteredOpen
+	bucket.evictAll() // closes freshVal (closed -> 3) and bumps epoch
+	close(proceedOpen)
+	wg.Wait()
+	if bucket.len() != 0 {
+		t.Fatalf("racing open repopulated invalidated cache: len=%d", bucket.len())
+	}
+	if closed.Load() != 4 {
+		t.Fatalf("closed after racing open released = %d, want 4", closed.Load())
+	}
+
+	// Verify TargetPoolCache.InvalidateAll clears MySQL pools and forces reopen.
+	var opens atomic.Int64
+	cache := NewTargetPoolCache(TargetPoolCacheConfig{
+		openMySQL: func(string) (*sql.DB, error) {
+			opens.Add(1)
+			return newFakeSQLDB(), nil
+		},
+	})
+	defer cache.Close()
+	db1, rel1, err := cache.AcquireMySQL("ro:pass@tcp(127.0.0.1:3306)/app")
+	if err != nil {
+		t.Fatalf("AcquireMySQL #1: %v", err)
+	}
+	rel1()
+	cache.InvalidateAll()
+	db2, rel2, err := cache.AcquireMySQL("ro:pass@tcp(127.0.0.1:3306)/app")
+	if err != nil {
+		t.Fatalf("AcquireMySQL #2: %v", err)
+	}
+	rel2()
+	if db1 == db2 || opens.Load() != 2 {
+		t.Fatalf("expected fresh MySQL pool after InvalidateAll (opens=%d same=%v)", opens.Load(), db1 == db2)
+	}
+}
+
 func TestPGAndClickHousePoolFingerprints(t *testing.T) {
 	cfgA, err := pgx.ParseConfig("postgres://ro:pass1@127.0.0.1:5432/labdb?sslmode=disable")
 	if err != nil {

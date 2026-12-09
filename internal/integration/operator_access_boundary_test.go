@@ -43,32 +43,33 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)).
 		WithCaptureKey([]byte(authzIntegrationSecret))
 	router := api.NewRouter(api.Dependencies{
-		ResourceService:            service.NewResourceService(resourceRepo, relationRepo),
-		ProfileService:             profileService,
-		RelationService:            service.NewRelationService(relationRepo),
-		TopologyService:            topologySvc,
-		DeploymentService:          deploymentsSvc,
-		AuditService:               service.NewAuditService(mysql.NewAuditRepository(db)),
-		MachinePrincipalService:    machines,
-		MachineCredentialService:   machines,
-		AuthService:                authService,
-		UserAdminService:           &boundaryUserAdminStub{},
-		WebhookService:             &boundaryWebhookStub{},
-		EnvironmentService:         service.NewEnvironmentService(dictRepo),
-		OwnerService:               service.NewOwnerService(dictRepo),
-		RoleService:                service.NewRoleService(dictRepo),
-		ResourceTypeService:        service.NewResourceTypeService(dictRepo),
-		RelationTypeService:        service.NewRelationTypeService(dictRepo),
-		LifecycleStatusService:     service.NewLifecycleStatusService(dictRepo),
-		HealthStatusService:        service.NewHealthStatusService(dictRepo),
-		ResourceSubtypeService:     service.NewResourceSubtypeService(),
-		QueryTargetService:         service.NewQueryTargetService(qtRepo),
-		QueryExecutionService:      &boundaryExecStub{},
-		PersonalTableSchemaService: &boundaryExecStub{},
-		QueryExplainService:        &boundaryExplainStub{},
-		QuerySchemaService:         &boundarySchemaStub{},
-		QueryCredentialService:     &authzCredStub{},
-		QueryDisclosureService:     &boundaryDisclosureStub{},
+		ResourceService:              service.NewResourceService(resourceRepo, relationRepo),
+		ProfileService:               profileService,
+		RelationService:              service.NewRelationService(relationRepo),
+		TopologyService:              topologySvc,
+		DeploymentService:            deploymentsSvc,
+		AuditService:                 service.NewAuditService(mysql.NewAuditRepository(db)),
+		MachinePrincipalService:      machines,
+		MachineCredentialService:     machines,
+		AuthService:                  authService,
+		UserAdminService:             &boundaryUserAdminStub{},
+		WebhookService:               &boundaryWebhookStub{},
+		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
+		EnvironmentService:           service.NewEnvironmentService(dictRepo),
+		OwnerService:                 service.NewOwnerService(dictRepo),
+		RoleService:                  service.NewRoleService(dictRepo),
+		ResourceTypeService:          service.NewResourceTypeService(dictRepo),
+		RelationTypeService:          service.NewRelationTypeService(dictRepo),
+		LifecycleStatusService:       service.NewLifecycleStatusService(dictRepo),
+		HealthStatusService:          service.NewHealthStatusService(dictRepo),
+		ResourceSubtypeService:       service.NewResourceSubtypeService(),
+		QueryTargetService:           service.NewQueryTargetService(qtRepo),
+		QueryExecutionService:        &boundaryExecStub{},
+		PersonalTableSchemaService:   &boundaryExecStub{},
+		QueryExplainService:          &boundaryExplainStub{},
+		QuerySchemaService:           &boundarySchemaStub{},
+		QueryCredentialService:       &authzCredStub{},
+		QueryDisclosureService:       &boundaryDisclosureStub{},
 		QuerySavedStatementService: service.NewQuerySavedStatementService(
 			mysql.NewQuerySavedStatementRepository(db),
 			mysql.NewQuerySavedStatementRepository(db),
@@ -476,6 +477,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Boundary Hook","url":"https://hooks.example.com/controlhub","signingSecret":"whsec_boundary_secret_1234","eventTypes":["query_execution.killed"]}`
 	case "PATCH /admin/webhooks/{id}":
 		return `{"name":"Updated Boundary Hook"}`
+	case "PUT /admin/query-credential-secrets/{credentialRef}":
+		return `{"dsn":"ro:boundary-secret@tcp(127.0.0.1:3306)/orders"}`
 	default:
 		return ""
 	}
@@ -588,4 +591,27 @@ func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser,
 		LatencyMs:  5,
 		DeliveryID: "whd_boundary",
 	}, nil
+}
+
+type boundaryQueryCredentialSecretStub struct{}
+
+func (*boundaryQueryCredentialSecretStub) List(context.Context) ([]model.QueryCredentialSecretSummary, error) {
+	return []model.QueryCredentialSecretSummary{}, nil
+}
+
+func (*boundaryQueryCredentialSecretStub) Upsert(_ context.Context, actor service.AuthenticatedUser, credentialRef string, _ model.QueryCredentialSecretUpsertInput) (model.QueryCredentialSecretSummary, bool, error) {
+	now := time.Now().UTC()
+	return model.QueryCredentialSecretSummary{
+		CredentialRef:   credentialRef,
+		KeyID:           "derived-v1",
+		UpdatedByUserID: actor.ID,
+		RotatedAt:       now,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		HasEnvFallback:  false,
+	}, true, nil
+}
+
+func (*boundaryQueryCredentialSecretStub) Delete(context.Context, service.AuthenticatedUser, string) error {
+	return nil
 }
