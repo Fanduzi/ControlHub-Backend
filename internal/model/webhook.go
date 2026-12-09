@@ -4,11 +4,11 @@ import "time"
 
 // Supported governance webhook event types (closed allowlist).
 const (
-	WebhookEventQueryAccessSubmitted = "query_access_request.submitted"
-	WebhookEventQueryAccessApproved  = "query_access_request.approved"
-	WebhookEventQueryAccessRejected  = "query_access_request.rejected"
-	WebhookEventQueryAccessRevoked   = "query_access_request.revoked"
-	WebhookEventQueryKilled          = "query_execution.killed"
+	WebhookEventQueryAccessSubmitted        = "query_access_request.submitted"
+	WebhookEventQueryAccessApproved         = "query_access_request.approved"
+	WebhookEventQueryAccessRejected         = "query_access_request.rejected"
+	WebhookEventQueryAccessRevoked          = "query_access_request.revoked"
+	WebhookEventQueryKilled                 = "query_execution.killed"
 	WebhookEventUserCreated                 = "user.created"
 	WebhookEventUserUpdated                 = "user.updated"
 	WebhookEventUserSessionsRevoked         = "user.sessions_revoked"
