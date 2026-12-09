@@ -79,6 +79,7 @@ type QueryCredentialStatusResponse struct {
 	Enabled           bool                         `json:"enabled"`
 	EnvironmentPolicy QueryEnvironmentPolicy       `json:"environmentPolicy"`
 	RuntimeStatus     QueryCredentialRuntimeStatus `json:"runtimeStatus"`
+	SecretSource      QueryCredentialSecretSource  `json:"secretSource,omitempty"`
 	ExecutionEligible bool                         `json:"executionEligible"`
 	Message           string                       `json:"message"`
 }

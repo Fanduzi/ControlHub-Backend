@@ -49,7 +49,8 @@ type Dependencies struct {
 	// interface the handlers depend on; the concrete *service.QueryCredentialService
 	// satisfies it. All three routes require a fresh bearer token; PUT/DELETE
 	// additionally require the admin role (enforced in the handler).
-	QueryCredentialService queryCredentialAPI
+	QueryCredentialService       queryCredentialAPI
+	QueryCredentialSecretService queryCredentialSecretAPI
 	// Query schema metadata (Phase 38I). querySchemaAPI is the thin interface
 	// the handlers depend on; the concrete *service.QuerySchemaService satisfies
 	// it. All three routes require a fresh bearer token.
@@ -409,6 +410,15 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Patch("/admin/webhooks/{id}", handleUpdateWebhook(deps.WebhookService))
 			r.Delete("/admin/webhooks/{id}", handleDeleteWebhook(deps.WebhookService))
 			r.Post("/admin/webhooks/{id}/test", handleTestWebhook(deps.WebhookService))
+		})
+	}
+	if deps.QueryCredentialSecretService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/query-credential-secrets", handleListQueryCredentialSecrets(deps.QueryCredentialSecretService))
+			r.Put("/admin/query-credential-secrets/{credentialRef}", handleUpsertQueryCredentialSecret(deps.QueryCredentialSecretService))
+			r.Delete("/admin/query-credential-secrets/{credentialRef}", handleDeleteQueryCredentialSecret(deps.QueryCredentialSecretService))
 		})
 	}
 	return router

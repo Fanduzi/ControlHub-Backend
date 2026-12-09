@@ -51,6 +51,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
 	deps.UserAdminService = &stubUserAdminAPI{}
 	deps.WebhookService = &stubWebhookBoundaryAPI{}
+	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
@@ -366,6 +367,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Boundary Hook","url":"https://hooks.example.com/controlhub","signingSecret":"whsec_boundary_secret_1234","eventTypes":["query_execution.killed"]}`
 	case "PATCH /admin/webhooks/{id}":
 		return `{"name":"Updated Boundary Hook"}`
+	case "PUT /admin/query-credential-secrets/{credentialRef}":
+		return `{"dsn":"ro:boundary-secret@tcp(127.0.0.1:3306)/orders"}`
 	default:
 		return ""
 	}

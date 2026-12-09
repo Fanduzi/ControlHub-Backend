@@ -50,6 +50,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"query_executions":                 {"id", "target_resource_id", "actor_user_id", "actor_machine_principal_id"},
 		"query_access_requests":            {"id", "target_resource_id", "requester_user_id", "reviewer_user_id"},
 		"governance_webhooks":              {"id", "created_by_user_id"},
+		"query_credential_secrets":         {"id", "updated_by_user_id"},
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
@@ -103,6 +104,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"query_execution_claims",
 		"query_access_requests",
 		"governance_webhooks",
+		"query_credential_secrets",
 		"audit_events",
 	} {
 		assertNoForeignKeys(t, db, tableName)
@@ -150,8 +152,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 46 {
-		t.Fatalf("migration version = %d, want 46", maxVersion)
+	if maxVersion != 47 {
+		t.Fatalf("migration version = %d, want 47", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -180,7 +182,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"named_inventory_views",
 		"machine_principals", "machine_principal_credentials",
 		"collector_scan_ledger", "collector_ci_scan_states", "git_service_catalog_dependencies", "pg_execution_lock_checks", "service_deployments", "service_investigation_runs",
-		"query_execution_claims", "query_access_requests", "governance_webhooks",
+		"query_execution_claims", "query_access_requests", "governance_webhooks", "query_credential_secrets",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {
@@ -228,6 +230,9 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	}
 	if !indexExists(t, db, "collector_ci_scan_states", "idx_collector_ci_scan_states_missing") {
 		t.Error("expected per-principal Missing-state lookup index")
+	}
+	if !indexExists(t, db, "query_credential_secrets", "uq_query_credential_secrets_ref") {
+		t.Error("expected unique credential_ref index on query_credential_secrets")
 	}
 }
 

@@ -671,6 +671,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"query_binding_mismatch",
 		"query_connection_disabled",
 		"query_connection_not_found",
+		"query_credential_secret_not_found",
 		"query_dependency_not_approved",
 		"query_execution_not_found",
 		"query_explain_not_supported",
@@ -716,5 +717,90 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ErrorResponse.error enum = %v\nwant closed Controlled Error Code set %v", got, want)
+	}
+}
+
+func TestOpenAPIQueryCredentialSecretContract(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromData(openapi.YAML)
+	if err != nil {
+		t.Fatalf("load openapi.yaml: %v", err)
+	}
+
+	// Secret summary schema must NEVER expose DSN, password, or ciphertext.
+	summary := doc.Components.Schemas["QueryCredentialSecretSummary"]
+	if summary == nil || summary.Value == nil {
+		t.Fatal("QueryCredentialSecretSummary schema missing")
+	}
+	for _, forbidden := range []string{"dsn", "password", "ciphertext", "dsnCiphertext", "secret"} {
+		if summary.Value.Properties[forbidden] != nil {
+			t.Fatalf("QueryCredentialSecretSummary must not expose %q", forbidden)
+		}
+	}
+	for _, req := range []string{"credentialRef", "keyId", "updatedByUserId", "rotatedAt", "createdAt", "updatedAt", "hasEnvFallback"} {
+		if summary.Value.Properties[req] == nil || !slices.Contains(summary.Value.Required, req) {
+			t.Fatalf("QueryCredentialSecretSummary.%s must be required", req)
+		}
+	}
+
+	// Upsert input dsn must be writeOnly.
+	upsert := doc.Components.Schemas["QueryCredentialSecretUpsertInput"]
+	if upsert == nil || upsert.Value == nil || upsert.Value.Properties["dsn"] == nil || upsert.Value.Properties["dsn"].Value == nil {
+		t.Fatal("QueryCredentialSecretUpsertInput.dsn schema missing")
+	}
+	if !upsert.Value.Properties["dsn"].Value.WriteOnly {
+		t.Fatal("QueryCredentialSecretUpsertInput.dsn must be writeOnly")
+	}
+
+	// QueryCredentialStatusResponse must expose optional secretSource enum.
+	statusSchema := doc.Components.Schemas["QueryCredentialStatusResponse"]
+	if statusSchema == nil || statusSchema.Value == nil {
+		t.Fatal("QueryCredentialStatusResponse schema missing")
+	}
+	srcProp := statusSchema.Value.Properties["secretSource"]
+	if srcProp == nil || srcProp.Value == nil {
+		t.Fatal("QueryCredentialStatusResponse.secretSource missing")
+	}
+	if slices.Contains(statusSchema.Value.Required, "secretSource") {
+		t.Fatal("QueryCredentialStatusResponse.secretSource must remain optional")
+	}
+	for _, wantSrc := range []string{"managed", "env", "unconfigured"} {
+		if !slices.Contains(srcProp.Value.Enum, any(wantSrc)) {
+			t.Fatalf("QueryCredentialStatusResponse.secretSource enum missing %q", wantSrc)
+		}
+	}
+
+	// Admin secret routes must remain operator-session-only (no machineCredential).
+	for _, route := range []struct{ path, method string }{
+		{"/admin/query-credential-secrets", "GET"},
+		{"/admin/query-credential-secrets/{credentialRef}", "PUT"},
+		{"/admin/query-credential-secrets/{credentialRef}", "DELETE"},
+	} {
+		pathItem := doc.Paths.Value(route.path)
+		if pathItem == nil {
+			t.Fatalf("path %s missing", route.path)
+		}
+		var op *openapi3.Operation
+		switch route.method {
+		case "GET":
+			op = pathItem.Get
+		case "PUT":
+			op = pathItem.Put
+		case "DELETE":
+			op = pathItem.Delete
+		}
+		if op == nil {
+			t.Fatalf("operation %s %s missing", route.method, route.path)
+		}
+		if op.Security != nil {
+			for _, req := range *op.Security {
+				if _, ok := req["machineCredential"]; ok {
+					t.Fatalf("%s %s must not accept machineCredential", route.method, route.path)
+				}
+			}
+		}
+		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
+			t.Fatalf("%s %s must not declare x-machine-scope", route.method, route.path)
+		}
 	}
 }

@@ -2,6 +2,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -394,5 +396,74 @@ func TestLoadWebhookAllowPrivateValidation(t *testing.T) {
 	cfg, err := Load()
 	if err != nil || !cfg.WebhookAllowPrivateURLs {
 		t.Fatalf("expected nonproduction WebhookAllowPrivateURLs=true, got %v err=%v", cfg.WebhookAllowPrivateURLs, err)
+	}
+}
+
+func TestLoadCredentialEncryptionConfig(t *testing.T) {
+	key1 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 32))
+	key2 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 32))
+	key3 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 32))
+	shortKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x44}, 16))
+
+	unsetEnv(t, "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY")
+	unsetEnv(t, "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID")
+	unsetEnv(t, "CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("default Load: %v", err)
+	}
+	if len(cfg.CredentialEncryptionKey) != 0 || cfg.CredentialEncryptionKeyID != "primary" || len(cfg.CredentialEncryptionLegacyKeys) != 0 {
+		t.Fatalf("unexpected default credential encryption config: keyLen=%d keyId=%q legacy=%d", len(cfg.CredentialEncryptionKey), cfg.CredentialEncryptionKeyID, len(cfg.CredentialEncryptionLegacyKeys))
+	}
+
+	// Valid primary + custom key ID + legacy keys.
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", key1)
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID", "kms-2026-q4")
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS", "kms-2026-q2="+key2+", kms-2026-q1="+key3)
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("valid explicit config failed: %v", err)
+	}
+	if len(cfg.CredentialEncryptionKey) != 32 || cfg.CredentialEncryptionKeyID != "kms-2026-q4" || len(cfg.CredentialEncryptionLegacyKeys) != 2 {
+		t.Fatalf("unexpected loaded encryption config: %+v", cfg)
+	}
+
+	// Invalid base64 key must fail without echoing the raw key.
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", "not!valid!base64!secret")
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), "not!valid!base64!secret") {
+		t.Fatalf("invalid base64 err = %v, want safe error", err)
+	}
+
+	// Wrong decoded byte length must fail.
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", shortKey)
+	if _, err := Load(); err == nil {
+		t.Fatal("16-byte key must be rejected")
+	}
+
+	// Invalid key ID must fail.
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", key1)
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID", "bad.key:id")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid key id must be rejected")
+	}
+
+	// Legacy key colliding with primary key ID must fail.
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID", "k2")
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS", "k2="+key2)
+	if _, err := Load(); err == nil {
+		t.Fatal("legacy key colliding with primary key id must be rejected")
+	}
+
+	// Duplicate legacy key IDs must fail.
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS", "k1="+key2+",k1="+key3)
+	if _, err := Load(); err == nil {
+		t.Fatal("duplicate legacy key ids must be rejected")
+	}
+
+	// Malformed legacy entry must fail.
+	t.Setenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS", "missing_equals")
+	if _, err := Load(); err == nil {
+		t.Fatal("malformed legacy entry must be rejected")
 	}
 }

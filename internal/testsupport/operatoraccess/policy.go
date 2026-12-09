@@ -113,6 +113,9 @@ func All() []Operation {
 		{RouterAdmin, "PATCH", "/admin/webhooks/{id}", "/admin/webhooks/1"},
 		{RouterAdmin, "DELETE", "/admin/webhooks/{id}", "/admin/webhooks/1"},
 		{RouterAdmin, "POST", "/admin/webhooks/{id}/test", "/admin/webhooks/1/test"},
+		{RouterAdmin, "GET", "/admin/query-credential-secrets", "/admin/query-credential-secrets"},
+		{RouterAdmin, "PUT", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
+		{RouterAdmin, "DELETE", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		// Investigation reads and personal draft creation (fresh human session or personal token);
 		// rerun mutations remain operator session only.
 		{FreshAnyRole, "GET", "/resources/{id}/deployment-investigation", "/resources/1/deployment-investigation"},

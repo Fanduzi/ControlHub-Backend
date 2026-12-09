@@ -5,10 +5,12 @@ package serverboot
 import (
 	"database/sql"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/pgsql"
 	"github.com/fan/controlhub/internal/readmodel"
@@ -96,7 +98,32 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
 	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, RealClock{})
 	queryWorkspaceSvc := service.NewQueryWorkspaceService(mysql.NewQueryWorkspaceRepository(db))
-	credentialResolver := service.NewEnvCredentialResolver()
+	// Bounded read-only target connection pool cache shared across MySQL/TiDB,
+	// PostgreSQL, ClickHouse, Redis, and MongoDB query, explain, and schema services.
+	targetPools := service.NewTargetPoolCache(service.TargetPoolCacheConfig{Clock: RealClock{}})
+
+	envResolver := service.NewEnvCredentialResolver()
+	credSecretRepo := mysql.NewQueryCredentialSecretRepository(db)
+	var credKeyring *credvault.Keyring
+	if len(cfg.CredentialEncryptionKey) > 0 {
+		kr, err := credvault.NewKeyring(cfg.CredentialEncryptionKeyID, cfg.CredentialEncryptionKey, cfg.CredentialEncryptionLegacyKeys)
+		if err != nil {
+			log.Fatalf("credential vault keyring: %v", err)
+		}
+		credKeyring = kr
+	} else if strings.TrimSpace(cfg.JWTSecret) != "" {
+		kr, err := credvault.NewDerivedKeyring(cfg.JWTSecret, cfg.CredentialEncryptionLegacyKeys)
+		if err != nil {
+			log.Fatalf("credential vault derived keyring: %v", err)
+		}
+		credKeyring = kr
+	}
+	var credentialResolver service.QueryCredentialResolver = envResolver
+	var queryCredentialSecretSvc *service.QueryCredentialSecretService
+	if credKeyring != nil {
+		credentialResolver = service.NewCompositeCredentialResolver(credSecretRepo, credKeyring, envResolver)
+		queryCredentialSecretSvc = service.NewQueryCredentialSecretService(credSecretRepo, credKeyring, envResolver, targetPools, RealClock{})
+	}
 
 	// The query target service derives readiness from credential metadata and,
 	// as of Phase 38A, the resolver-gated runtime status: a target is ready only
@@ -106,12 +133,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		WithCredentialResolver(credentialResolver)
 
 	// Query credential metadata service (Phase 38A) manages credential metadata
-	// for MySQL/TiDB query targets — metadata only, never a DSN.
+	// for query targets — metadata only, never a DSN.
 	queryCredentialSvc := service.NewQueryCredentialService(queryTargetRepo, queryExecutionRepo, credentialResolver)
 
-	// Bounded read-only target connection pool cache shared across MySQL/TiDB,
-	// PostgreSQL, and ClickHouse query, explain, and schema services.
-	targetPools := service.NewTargetPoolCache(service.TargetPoolCacheConfig{Clock: RealClock{}})
 	mysqlSchemaInspector := service.NewMySQLSchemaInspector().WithTargetPoolCache(targetPools)
 
 	// Shared bounded schema cache for both schema browsing and disclosure
@@ -278,6 +302,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		if queryExecutionSvc != nil {
 			queryExecutionSvc.WithWebhookEmitter(webhookDispatcher)
 		}
+		if queryCredentialSecretSvc != nil {
+			queryCredentialSecretSvc.WithWebhookEmitter(webhookDispatcher)
+		}
 	}
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
@@ -329,6 +356,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ProfileService:                 profileSvc,
 			QueryTargetService:             queryTargetSvc,
 			QueryCredentialService:         queryCredentialSvc,
+			QueryCredentialSecretService:   queryCredentialSecretSvc,
 			PersonalTableSchemaService:     queryExecutionSvc,
 			PGLockEvidenceService:          queryExecutionSvc,
 			QueryExecutionService:          queryExecutionSvc,

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/api"
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
@@ -67,7 +68,16 @@ func TestOpenAPIFuzz(t *testing.T) {
 	queryAccessRepo := mysql.NewQueryAccessRequestRepository(db)
 	queryAccessSvc := service.NewQueryAccessRequestService(queryAccessRepo, queryAccessRepo, wallClock{})
 	queryWorkspaceSvc := service.NewQueryWorkspaceService(mysql.NewQueryWorkspaceRepository(db))
-	credentialResolver := service.NewEnvCredentialResolver()
+	envResolver := service.NewEnvCredentialResolver()
+	credSecretRepo := mysql.NewQueryCredentialSecretRepository(db)
+	credKeyring, err := credvault.NewDerivedKeyring("fuzz-test-jwt-secret", nil)
+	if err != nil {
+		t.Fatalf("credential vault keyring: %v", err)
+	}
+	targetPools := service.NewTargetPoolCache(service.TargetPoolCacheConfig{Clock: wallClock{}})
+	t.Cleanup(targetPools.Close)
+	credentialResolver := service.NewCompositeCredentialResolver(credSecretRepo, credKeyring, envResolver)
+	queryCredentialSecretSvc := service.NewQueryCredentialSecretService(credSecretRepo, credKeyring, envResolver, targetPools, wallClock{})
 	queryExecutionSvc := service.NewQueryExecutionService(
 		queryTargetRepo,
 		queryExecutionRepo,
@@ -110,6 +120,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 	})
 	t.Cleanup(webhookDispatcher.Close)
 	webhookService := service.NewWebhookService(webhookRepo, webhookCipher, webhookDispatcher, false)
+	queryCredentialSecretSvc.WithWebhookEmitter(webhookDispatcher)
 	expectedMigrationVersion, err := migrations.LatestVersion()
 	if err != nil {
 		t.Fatalf("latest migration version: %v", err)
@@ -137,6 +148,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ResourceSubtypeService:         service.NewResourceSubtypeService(),
 		QueryTargetService:             service.NewQueryTargetService(queryTargetRepo).WithCredentialReader(queryExecutionRepo).WithCredentialResolver(credentialResolver),
 		QueryCredentialService:         queryCredentialSvc,
+		QueryCredentialSecretService:   queryCredentialSecretSvc,
 		PersonalTableSchemaService:     queryExecutionSvc,
 		PGLockEvidenceService:          queryExecutionSvc,
 		QueryExecutionService:          queryExecutionSvc,
@@ -202,6 +214,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/admin/machine-principals"},
 		{http.MethodPost, "/admin/machine-credentials/1/rotate"},
 		{http.MethodPost, "/admin/machine-credentials/1/revoke"},
+		{http.MethodGet, "/admin/query-credential-secrets"},
+		{http.MethodPut, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
+		{http.MethodDelete, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))
