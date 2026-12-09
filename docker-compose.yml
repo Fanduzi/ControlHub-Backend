@@ -1,0 +1,64 @@
+# Self-hosted quickstart for ControlHub (single-binary Go API + embedded Console SPA + MySQL 8.4).
+#
+# Quick start:
+#   1. cp .env.compose.example .env.compose
+#   2. Fill in MYSQL_PASSWORD, MYSQL_ROOT_PASSWORD, JWT_SECRET, CONTROLHUB_BFF_SESSION_KEY
+#   3. docker compose --env-file .env.compose up -d
+#   4. Bootstrap the first admin operator (explicit, password never stored in compose):
+#        BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+#        BOOTSTRAP_ADMIN_PASSWORD='<strong-password>' \
+#        docker compose --env-file .env.compose run --rm --no-deps \
+#          -e BOOTSTRAP_ADMIN_EMAIL -e BOOTSTRAP_ADMIN_PASSWORD \
+#          controlhub bootstrap-admin
+#   5. Open http://localhost:8080
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    # Required for non-SUPER MySQL users when applying migrations that create
+    # stored procedures/triggers (e.g. 00021+) with binary logging enabled.
+    command: ["--log-bin-trust-function-creators=1"]
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-controlhub}
+      MYSQL_USER: ${MYSQL_USER:-controlhub}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env.compose}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env.compose}
+    volumes:
+      - controlhub_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Explicit one-shot migration step; `controlhub` never auto-migrates on boot.
+  controlhub-migrate:
+    image: ${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:latest}
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DATABASE_DSN: "${MYSQL_USER:-controlhub}:${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env.compose}@tcp(mysql:3306)/${MYSQL_DATABASE:-controlhub}?parseTime=true&charset=utf8mb4"
+    command: ["migrate", "up"]
+
+  controlhub:
+    image: ${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:latest}
+    restart: unless-stopped
+    depends_on:
+      controlhub-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      APP_PORT: "8080"
+      DATABASE_DSN: "${MYSQL_USER:-controlhub}:${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env.compose}@tcp(mysql:3306)/${MYSQL_DATABASE:-controlhub}?parseTime=true&charset=utf8mb4"
+      JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET (openssl rand -hex 32)}"
+      CONTROLHUB_ENVIRONMENT: "${CONTROLHUB_ENVIRONMENT:-nonproduction}"
+      CONTROLHUB_BFF_SESSION_KEY: "${CONTROLHUB_BFF_SESSION_KEY:?set CONTROLHUB_BFF_SESSION_KEY (openssl rand -base64 32)}"
+      CONTROLHUB_BFF_CONSOLE_ORIGIN: "${CONTROLHUB_BFF_CONSOLE_ORIGIN:-http://localhost:8080}"
+      CONTROLHUB_BFF_SECURE_COOKIES: "${CONTROLHUB_BFF_SECURE_COOKIES:-false}"
+
+volumes:
+  controlhub_mysql_data:

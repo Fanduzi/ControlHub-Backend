@@ -5,16 +5,17 @@
 # Modes:
 #   1. API-only (default):
 #        docker build -t controlhub:api .
-#   2. Full-stack single binary (API + embedded Console SPA, zero Node.js):
+#   2. Full-stack single binary (API + embedded Console SPA + migrate/bootstrap-admin CLI, zero Node.js):
 #        make docker-build-single-binary CONSOLE_DIST=/abs/path/to/ControlHub-Frontend/dist IMAGE=controlhub:latest
 #      or copy the built frontend dist/ into internal/consoleassets/dist/ and run:
-#        docker build --build-arg BUILD_TAGS=console_embed -t controlhub:latest .
+#        docker build --build-arg BUILD_TAGS=console_embed --build-arg VERSION=v0.5.0 -t controlhub:latest .
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG BUILD_TAGS=""
+ARG VERSION=dev
 
 WORKDIR /src
 
@@ -23,6 +24,7 @@ RUN go mod download
 
 COPY cmd ./cmd
 COPY internal ./internal
+COPY migrations ./migrations
 
 RUN mkdir -p /out/etc && \
     printf 'nonroot:x:65532:65532:nonroot:/:/sbin/nologin\n' > /out/etc/passwd && \
@@ -31,7 +33,7 @@ RUN mkdir -p /out/etc && \
 RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
     go build -trimpath \
     ${BUILD_TAGS:+-tags "${BUILD_TAGS}"} \
-    -ldflags="-s -w" \
+    -ldflags="-s -w -X main.buildVersion=${VERSION}" \
     -o /out/controlhub ./cmd/server
 
 FROM scratch

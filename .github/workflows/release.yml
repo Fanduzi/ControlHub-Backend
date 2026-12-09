@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.4.0); leave empty for a non-publishing dry-run against HEAD"
+        description: "Release tag to build and publish (e.g. v0.5.0); leave empty for a non-publishing dry-run against HEAD"
         required: false
         default: ""
         type: string
@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag || 'dry-run' }}
@@ -26,7 +27,7 @@ concurrency:
 
 jobs:
   release-single-binary:
-    name: Build & Publish Single Binaries
+    name: Build & Publish Single Binaries + GHCR Image
     runs-on: ubuntu-latest
     steps:
       - name: Resolve release parameters
@@ -56,11 +57,13 @@ jobs:
             fi
             publish="false"
           fi
+          owner_lc="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "backend_ref=${backend_ref}" >> "$GITHUB_OUTPUT"
           echo "frontend_ref=${frontend_ref}" >> "$GITHUB_OUTPUT"
           echo "publish=${publish}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=${tag} backend_ref=${backend_ref} frontend_ref=${frontend_ref} publish=${publish}"
+          echo "image=ghcr.io/${owner_lc}/controlhub" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${tag} backend_ref=${backend_ref} frontend_ref=${frontend_ref} publish=${publish} image=ghcr.io/${owner_lc}/controlhub"
 
       - name: Checkout Backend
         uses: actions/checkout@v4
@@ -124,10 +127,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify embedded Console BFF tests
-        run: go test -race -count=1 -tags console_embed ./cmd/server ./internal/consolebff ./internal/consoleassets
+      - name: Verify embedded Console BFF & Ops CLI tests
+        run: go test -race -count=1 -tags console_embed ./cmd/server ./cmd/controlhub-mcp ./cmd/controlhub-agent-bridge ./internal/consolebff ./internal/consoleassets ./internal/opscli ./migrations
 
-      - name: Cross-compile pure-Go single binaries
+      - name: Cross-compile pure-Go release bundles
         shell: bash
         run: |
           set -euo pipefail
@@ -142,14 +145,20 @@ jobs:
           for pair in "${platforms[@]}"; do
             read -r goos goarch <<< "${pair}"
             stage="$(mktemp -d)"
-            out_bin="${stage}/controlhub"
-            echo "Building controlhub for ${goos}/${goarch}..."
+            echo "Building controlhub suite for ${goos}/${goarch}..."
             CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
-              go build -tags console_embed -trimpath -ldflags="-s -w" \
-              -o "${out_bin}" ./cmd/server
+              go build -tags console_embed -trimpath \
+              -ldflags="-s -w -X main.buildVersion=${tag}" \
+              -o "${stage}/controlhub" ./cmd/server
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" \
+              -o "${stage}/controlhub-mcp" ./cmd/controlhub-mcp
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" \
+              -o "${stage}/controlhub-agent-bridge" ./cmd/controlhub-agent-bridge
             cp LICENSE README.md "${stage}/"
             archive="dist-release/controlhub_${tag}_${goos}_${goarch}.tar.gz"
-            tar -czf "${archive}" -C "${stage}" controlhub LICENSE README.md
+            tar -czf "${archive}" -C "${stage}" controlhub controlhub-mcp controlhub-agent-bridge LICENSE README.md
             rm -rf "${stage}"
             ls -lh "${archive}"
           done
@@ -159,17 +168,53 @@ jobs:
             cat SHA256SUMS.txt
           )
 
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Verify single-binary production Dockerfile build
         shell: bash
         run: |
           set -euo pipefail
-          docker build --build-arg BUILD_TAGS=console_embed -t "controlhub:${{ steps.meta.outputs.tag }}" .
-          user="$(docker image inspect -f '{{.Config.User}}' "controlhub:${{ steps.meta.outputs.tag }}")"
-          entry="$(docker image inspect -f '{{json .Config.Entrypoint}}' "controlhub:${{ steps.meta.outputs.tag }}")"
-          size="$(docker image inspect -f '{{.Size}}' "controlhub:${{ steps.meta.outputs.tag }}")"
-          echo "Verified Docker image: user=${user} entrypoint=${entry} size=${size} bytes"
+          tag="${{ steps.meta.outputs.tag }}"
+          docker build \
+            --build-arg BUILD_TAGS=console_embed \
+            --build-arg VERSION="${tag}" \
+            -t "controlhub:${tag}" .
+          user="$(docker image inspect -f '{{.Config.User}}' "controlhub:${tag}")"
+          entry="$(docker image inspect -f '{{json .Config.Entrypoint}}' "controlhub:${tag}")"
+          size="$(docker image inspect -f '{{.Size}}' "controlhub:${tag}")"
+          ver_out="$(docker run --rm "controlhub:${tag}" version)"
+          echo "Verified Docker image: user=${user} entrypoint=${entry} size=${size} bytes version=${ver_out}"
           test "${user}" = "65532:65532"
           test "${entry}" = '["/controlhub"]'
+          echo "${ver_out}" | grep -Fq "${tag}"
+
+      - name: Log in to GitHub Container Registry
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch GHCR image
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            BUILD_TAGS=console_embed
+            VERSION=${{ steps.meta.outputs.tag }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4

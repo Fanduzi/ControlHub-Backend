@@ -105,7 +105,41 @@ make run
 
 ### Single-binary & Docker deployment (no Node.js runtime)
 
-ControlHub can embed the built static Console SPA (`ControlHub-Frontend/dist`) directly into the Go binary via `-tags console_embed` (`internal/consoleassets` + `internal/consolebff`), serving both the API and operator Console from one process on a single port (`APP_PORT`, default `8080`) with zero Node.js runtime:
+ControlHub embeds the built static Console SPA (`ControlHub-Frontend/dist`) via `-tags console_embed` (`internal/consoleassets` + `internal/consolebff`) and all goose SQL migrations (`migrations/embed.go`), so one pure-Go binary handles explicit schema migration, admin bootstrapping, API, and Console hosting on one port (`APP_PORT`, default `8080`) with **zero Node.js, Go, or external `goose` runtime dependencies**:
+
+```bash
+# 1. Explicit schema migrations (never run automatically on server startup)
+DATABASE_DSN="controlhub:controlhub_dev@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4" \
+  ./controlhub migrate up
+
+# 2. Bootstrap the initial admin operator
+DATABASE_DSN="controlhub:controlhub_dev@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4" \
+BOOTSTRAP_ADMIN_EMAIL="admin@example.com" \
+BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" \
+  ./controlhub bootstrap-admin
+
+# 3. Start ControlHub (API + embedded Console BFF)
+./controlhub
+```
+
+#### 5-minute self-hosted quickstart with Docker Compose
+
+```bash
+cp .env.compose.example .env.compose
+# Fill in MYSQL_PASSWORD, MYSQL_ROOT_PASSWORD, JWT_SECRET, CONTROLHUB_BFF_SESSION_KEY
+docker compose --env-file .env.compose up -d
+
+# Create the initial admin operator explicitly
+BOOTSTRAP_ADMIN_EMAIL="admin@example.com" \
+BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" \
+  docker compose --env-file .env.compose run --rm --no-deps \
+    -e BOOTSTRAP_ADMIN_EMAIL -e BOOTSTRAP_ADMIN_PASSWORD \
+    controlhub bootstrap-admin
+```
+
+Note: When running `controlhub migrate up` against an external MySQL 8.x instance with binary logging enabled and a non-`SUPER` user, ensure `log_bin_trust_function_creators=1` (already configured in `docker-compose.yml`) so stored-procedure migrations (`00021`+) apply cleanly.
+
+#### Building locally from source
 
 ```bash
 # 1. Build static SPA in ControlHub-Frontend (requires Node only at build time)
@@ -121,7 +155,7 @@ make docker-build-single-binary CONSOLE_DIST=/abs/path/to/ControlHub-Frontend/di
 docker build -t controlhub:api .
 ```
 
-Tagged releases (`v*`) automatically run `.github/workflows/release.yml` to verify the paired `ControlHub-Frontend` pin, build static SPA assets, cross-compile `CGO_ENABLED=0` `-tags console_embed` single binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`) with `SHA256SUMS.txt`, verify the `Dockerfile` build, and publish them as GitHub Release assets.
+Tagged releases (`v*`) automatically run `.github/workflows/release.yml` to verify the paired `ControlHub-Frontend` pin, build static SPA assets, run `-race -tags console_embed` tests, cross-compile `CGO_ENABLED=0` archives containing `controlhub` + `controlhub-mcp` + `controlhub-agent-bridge` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`) with `SHA256SUMS.txt`, publish GitHub Release assets, and push multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/fanduzi/controlhub`.
 
 ### Personal query access with MCP
 

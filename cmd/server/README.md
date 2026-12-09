@@ -5,8 +5,9 @@ Application bootstrap and manual dependency injection.
 ## Files
 | File | Responsibility |
 |------|---------------|
-| main.go | Load config, validate JWT_SECRET, build the shared production dependency graph via internal/serverboot.Build (PostgreSQL HTTP entries stay closed unless `CONTROLHUB_PG_HTTP_ENTRIES=on` — the Parts capabilities are discarded; see `internal/config/README.md` for the exact accepted spellings), optionally wrap `api.NewRouter` with `internal/consolebff` when `CONTROLHUB_CONSOLE_DIR` or `-tags console_embed` (`internal/consoleassets`) is enabled, start HTTP server |
-| main_test.go | Production dependency assertions for resource/profile, query workspace/private statement routes, and Console BFF hosting modes |
+| main.go | Dispatch explicit CLI subcommands via `cli.go`, then load config, validate JWT_SECRET, build the shared production dependency graph via internal/serverboot.Build (PostgreSQL HTTP entries stay closed unless `CONTROLHUB_PG_HTTP_ENTRIES=on` — the Parts capabilities are discarded; see `internal/config/README.md` for the exact accepted spellings), optionally wrap `api.NewRouter` with `internal/consolebff` when `CONTROLHUB_CONSOLE_DIR` or `-tags console_embed` (`internal/consoleassets`) is enabled, start HTTP server |
+| cli.go | Explicit operator subcommands (`serve`, `migrate <up\|status\|down-one>`, `bootstrap-admin`, `version`, `help`) backed by `internal/opscli` and embedded `migrations.FS`; unknown subcommands fail closed (exit 2) and default/`serve` startup never auto-migrates |
+| main_test.go | Production dependency assertions for resource/profile, query workspace/private statement routes, Console BFF hosting modes, and CLI subcommand dispatch |
 | shutdown.go | Graceful drain seam: serve until SIGTERM/SIGINT, stop new traffic and drain in-flight handlers for at most a fixed ten seconds (Issue #37) |
 
 ## Modules Wired
@@ -50,7 +51,7 @@ SIGTERM and SIGINT stop accepting new traffic and begin a bounded graceful drain
 - (binary entry point, no exported Go symbols)
 
 ## Dependencies
-- Upstream: `internal/config`, `internal/api`, `internal/consoleassets`, `internal/consolebff`, `internal/service`, `internal/repository/mysql`
+- Upstream: `internal/config`, `internal/api`, `internal/consoleassets`, `internal/consolebff`, `internal/opscli`, `internal/service`, `internal/repository/mysql`, `migrations`
 - Downstream: none (leaf in dependency tree)
 
 ## Update Rule
