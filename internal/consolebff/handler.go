@@ -61,17 +61,27 @@ func WithConfigProvider(fn func() (Config, bool)) Option {
 	}
 }
 
+// WithDeploymentInvestigationEnabled advertises whether deployment/service
+// investigation endpoints are active on the API router so the Console SPA can
+// omit optional investigation probes when the feature is disabled.
+func WithDeploymentInvestigationEnabled(enabled bool) Option {
+	return func(h *handler) {
+		h.deploymentInvestigation = enabled
+	}
+}
+
 type handler struct {
-	apiHandler            http.Handler
-	consoleFS             fs.FS
-	staticCfg             *Config
-	configProvider        func() (Config, bool)
-	now                   func() time.Time
-	loginTimeout          time.Duration
-	proxyTimeout          time.Duration
-	maxLoginBodyBytes     int64
-	maxProxyBodyBytes     int64
-	maxProxyResponseBytes int64
+	apiHandler              http.Handler
+	consoleFS               fs.FS
+	staticCfg               *Config
+	configProvider          func() (Config, bool)
+	now                     func() time.Time
+	loginTimeout            time.Duration
+	proxyTimeout            time.Duration
+	maxLoginBodyBytes       int64
+	maxProxyBodyBytes       int64
+	maxProxyResponseBytes   int64
+	deploymentInvestigation bool
 }
 
 // NewHandler wraps apiHandler with the Go-embedded Console BFF endpoints
@@ -269,6 +279,9 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Email:       respEmail,
 		DisplayName: displayName,
 		Role:        role,
+		Features: consoleFeatures{
+			DeploymentInvestigation: h.deploymentInvestigation,
+		},
 	})
 }
 
@@ -281,6 +294,9 @@ func (h *handler) handleReadIdentity(w http.ResponseWriter, r *http.Request) {
 		Email:       payload.Email,
 		DisplayName: payload.DisplayName,
 		Role:        payload.Role,
+		Features: consoleFeatures{
+			DeploymentInvestigation: h.deploymentInvestigation,
+		},
 	})
 }
 
@@ -411,7 +427,7 @@ func (h *handler) handleProxy(w http.ResponseWriter, r *http.Request) {
 	upstreamCtx, cancel := context.WithTimeout(r.Context(), h.proxyTimeout)
 	defer cancel()
 
-	var bodyReader io.Reader
+	var bodyReader io.Reader = http.NoBody
 	if len(bodyBytes) > 0 {
 		bodyReader = bytes.NewReader(bodyBytes)
 	}
@@ -423,6 +439,9 @@ func (h *handler) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeBFFJSON(w, http.StatusServiceUnavailable, "service-unavailable")
 		return
+	}
+	if upstreamReq.Body == nil {
+		upstreamReq.Body = http.NoBody
 	}
 	upstreamReq.RemoteAddr = r.RemoteAddr
 	upstreamReq.Host = r.Host
@@ -656,10 +675,15 @@ func clearSessionCookie(w http.ResponseWriter, secure bool) {
 	setSessionCookie(w, "", secure, -1)
 }
 
+type consoleFeatures struct {
+	DeploymentInvestigation bool `json:"deploymentInvestigation"`
+}
+
 type identityResponse struct {
-	Email       string `json:"email,omitempty"`
-	DisplayName string `json:"displayName,omitempty"`
-	Role        string `json:"role"`
+	Email       string          `json:"email,omitempty"`
+	DisplayName string          `json:"displayName,omitempty"`
+	Role        string          `json:"role"`
+	Features    consoleFeatures `json:"features"`
 }
 
 func writeBFFJSON(w http.ResponseWriter, status int, message string) {

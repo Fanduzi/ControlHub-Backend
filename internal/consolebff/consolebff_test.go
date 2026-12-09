@@ -984,3 +984,58 @@ func TestSinglePortRoutingAndPageGate(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyBodylessPostHasNonNilBodyAndFeatureFlags(t *testing.T) {
+	now := time.Unix(1_752_000_000, 0)
+	cfg := testConfig(t, nil)
+	sealed, err := Seal(SessionPayload{Token: testBearerToken, Role: "admin", Email: "admin@example.com"}, cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil {
+			t.Error("expected non-nil upstream r.Body for bodyless POST")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		b, err := io.ReadAll(io.LimitReader(r.Body, 1))
+		if err != nil || len(b) != 0 {
+			t.Errorf("unexpected body read: len=%d err=%v", len(b), err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"connected"}`))
+	})
+
+	hDisabled := NewHandler(upstream, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+	reqPost := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/proxy/query-targets/1/credential/test", nil)
+	reqPost.Header.Set("Origin", testLocalOrigin)
+	reqPost.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+	recPost := httptest.NewRecorder()
+	hDisabled.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusOK || !strings.Contains(recPost.Body.String(), `"connected"`) {
+		t.Fatalf("bodyless POST proxy failed: code=%d body=%s", recPost.Code, recPost.Body.String())
+	}
+
+	reqID := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session", nil)
+	reqID.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+	recID := httptest.NewRecorder()
+	hDisabled.ServeHTTP(recID, reqID)
+	bodyDisabled := decodeJSONMap(t, recID.Body.Bytes())
+	featsDisabled, _ := bodyDisabled["features"].(map[string]any)
+	if featsDisabled["deploymentInvestigation"] != false {
+		t.Fatalf("expected deploymentInvestigation=false by default, got %v", bodyDisabled)
+	}
+
+	hEnabled := NewHandler(upstream, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }), WithDeploymentInvestigationEnabled(true))
+	recID2 := httptest.NewRecorder()
+	hEnabled.ServeHTTP(recID2, reqID)
+	bodyEnabled := decodeJSONMap(t, recID2.Body.Bytes())
+	featsEnabled, _ := bodyEnabled["features"].(map[string]any)
+	if featsEnabled["deploymentInvestigation"] != true {
+		t.Fatalf("expected deploymentInvestigation=true when enabled, got %v", bodyEnabled)
+	}
+}

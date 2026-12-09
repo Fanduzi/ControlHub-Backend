@@ -23,7 +23,7 @@ import (
 	"github.com/fan/controlhub/internal/serverboot"
 )
 
-func buildHTTPHandler(apiHandler http.Handler, consoleDir string, embeddedFS fs.FS, getenv func(string) string) (http.Handler, bool, error) {
+func buildHTTPHandler(apiHandler http.Handler, consoleDir string, embeddedFS fs.FS, getenv func(string) string, opts ...consolebff.Option) (http.Handler, bool, error) {
 	var consoleFS fs.FS
 	if consoleDir != "" {
 		consoleFS = os.DirFS(consoleDir)
@@ -41,7 +41,7 @@ func buildHTTPHandler(apiHandler http.Handler, consoleDir string, embeddedFS fs.
 	if err != nil {
 		return nil, false, err
 	}
-	return consolebff.NewHandler(apiHandler, consoleFS, &bffCfg), true, nil
+	return consolebff.NewHandler(apiHandler, consoleFS, &bffCfg, opts...), true, nil
 }
 
 func main() {
@@ -76,7 +76,13 @@ func main() {
 	pingCancel()
 
 	deps, parts := serverboot.Build(db, cfg)
-	handler, consoleHosted, err := buildHTTPHandler(api.NewRouter(deps), cfg.ConsoleDir, consoleassets.FS(), os.Getenv)
+	handler, consoleHosted, err := buildHTTPHandler(
+		api.NewRouter(deps),
+		cfg.ConsoleDir,
+		consoleassets.FS(),
+		os.Getenv,
+		consolebff.WithDeploymentInvestigationEnabled(deps.DeploymentService != nil),
+	)
 	if err != nil {
 		parts.Close()
 		log.Fatalf("console BFF: %v", err)

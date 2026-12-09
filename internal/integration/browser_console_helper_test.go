@@ -22,7 +22,7 @@ import (
 // test runs in a single Go process without spawning a Node.js server. When no
 // built dist/ exists, it falls back to serving apiHandler directly for legacy
 // Next.js checkouts.
-func newBrowserTestServer(t *testing.T, frontendDir string, apiHandler http.Handler) *httptest.Server {
+func newBrowserTestServer(t *testing.T, frontendDir string, apiHandler http.Handler, opts ...consolebff.Option) *httptest.Server {
 	t.Helper()
 	distDir := filepath.Join(frontendDir, "dist")
 	if frontendDir == "" {
@@ -36,7 +36,7 @@ func newBrowserTestServer(t *testing.T, frontendDir string, apiHandler http.Hand
 	srv := httptest.NewUnstartedServer(nil)
 	origin := "http://" + srv.Listener.Addr().String()
 	cfg := newTestConsoleBFFConfig(t, origin)
-	srv.Config.Handler = consolebff.NewHandler(apiHandler, os.DirFS(distDir), &cfg)
+	srv.Config.Handler = consolebff.NewHandler(apiHandler, os.DirFS(distDir), &cfg, opts...)
 	srv.Start()
 	return srv
 }
@@ -53,7 +53,7 @@ func tryStartEmbeddedConsoleProxy(t *testing.T, frontendDir, backendURL string) 
 		t.Fatalf("parse backend URL: %v", err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(parsed)
-	srv := newBrowserTestServer(t, frontendDir, proxy)
+	srv := newBrowserTestServer(t, frontendDir, proxy, consolebff.WithDeploymentInvestigationEnabled(true))
 	t.Cleanup(srv.Close)
 	return srv.URL, true
 }
