@@ -22,15 +22,29 @@ type loginWindowCounter struct {
 }
 
 type loginRateLimiter struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	entries map[string]*loginWindowCounter
+	mu          sync.Mutex
+	now         func() time.Time
+	perRemoteIP int
+	perAccount  int
+	entries     map[string]*loginWindowCounter
 }
 
 func newLoginRateLimiter(now func() time.Time) *loginRateLimiter {
+	return newLoginRateLimiterWithLimits(now, loginAttemptsPerRemoteIP, loginAttemptsPerAccount)
+}
+
+func newLoginRateLimiterWithLimits(now func() time.Time, perRemoteIP, perAccount int) *loginRateLimiter {
+	if perRemoteIP <= 0 {
+		perRemoteIP = loginAttemptsPerRemoteIP
+	}
+	if perAccount <= 0 {
+		perAccount = loginAttemptsPerAccount
+	}
 	return &loginRateLimiter{
-		now:     now,
-		entries: make(map[string]*loginWindowCounter),
+		now:         now,
+		perRemoteIP: perRemoteIP,
+		perAccount:  perAccount,
+		entries:     make(map[string]*loginWindowCounter),
 	}
 }
 
@@ -50,7 +64,7 @@ func (l *loginRateLimiter) allow(remoteAddr, email string) bool {
 
 	ipCount := windowCount(l.entries[ipKey], now)
 	acctCount := windowCount(l.entries[acctKey], now)
-	if ipCount >= loginAttemptsPerRemoteIP || acctCount >= loginAttemptsPerAccount {
+	if ipCount >= l.perRemoteIP || acctCount >= l.perAccount {
 		return false
 	}
 

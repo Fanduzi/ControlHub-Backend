@@ -204,3 +204,19 @@ func TestHandleLogin_ArgonConcurrencyLimitReturns429WithRetryAfter(t *testing.T)
 		t.Fatalf("expected mix of 200 and 429 under Argon2id burst: got200=%d got429=%d", got200, got429)
 	}
 }
+
+func TestLoginRateLimiterCustomLimitsAndZeroDefaults(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) }
+	custom := newLoginRateLimiterWithLimits(now, 5, 2)
+	if !custom.allow("10.0.0.1:1", "a@example.com") || !custom.allow("10.0.0.1:2", "a@example.com") {
+		t.Fatal("first 2 account attempts must pass")
+	}
+	if custom.allow("10.0.0.1:3", "a@example.com") {
+		t.Fatal("3rd account attempt must be denied under custom account limit=2")
+	}
+
+	defaults := newLoginRateLimiterWithLimits(now, 0, 0)
+	if defaults.perRemoteIP != loginAttemptsPerRemoteIP || defaults.perAccount != loginAttemptsPerAccount {
+		t.Fatalf("zero limits must preserve production defaults, got ip=%d acct=%d", defaults.perRemoteIP, defaults.perAccount)
+	}
+}

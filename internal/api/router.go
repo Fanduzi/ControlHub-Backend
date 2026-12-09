@@ -74,6 +74,11 @@ type Dependencies struct {
 	// AuthAuditEmitter records authentication and authorization outcomes.
 	// Nil is treated as NoopEmitter; fail-open semantics apply.
 	AuthAuditEmitter service.AuthAuditEmitter
+	// Optional construction-time login rate-limit overrides for test-only
+	// harnesses (cmd/e2e-pg-server). Zero preserves the production defaults
+	// (120/IP and 30/account per 60s).
+	LoginRateLimitPerIP      int
+	LoginRateLimitPerAccount int
 }
 
 func NewRouter(deps Dependencies) *chi.Mux {
@@ -98,7 +103,11 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	})
 	router.Use(gzipMiddleware)
 	router.Get("/health", handleHealth)
-	router.Post("/auth/login", handleLogin(deps.AuthService, emitter, newLoginRateLimiter(time.Now)))
+	router.Post("/auth/login", handleLogin(
+		deps.AuthService,
+		emitter,
+		newLoginRateLimiterWithLimits(time.Now, deps.LoginRateLimitPerIP, deps.LoginRateLimitPerAccount),
+	))
 	router.Get("/openapi.yaml", handleOpenAPIYAML)
 	router.Get("/docs", handleDocs)
 	requireUser := requireAuthenticatedActor(deps.AuthService, deps.QueryExecutionAuth, emitter)

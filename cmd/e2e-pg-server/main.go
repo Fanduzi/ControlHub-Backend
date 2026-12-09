@@ -123,6 +123,11 @@ func main() {
 	parts.MachinePrincipals.WithPersonalQueries()
 	parts.QueryExecutionService.WithPGHTTPEntries()
 	deps.QueryTargetService = parts.QueryTargetService.WithConnectionLister(parts.QueryExecutions)
+	// Test/CI-only E2E headroom: the Vite SPA + single-process Go suite runs
+	// >30 fixture logins per minute per shard. Production cmd/server always
+	// keeps the 120/IP and 30/account defaults.
+	deps.LoginRateLimitPerIP = 600
+	deps.LoginRateLimitPerAccount = 300
 
 	// The run-identity document lets Playwright refuse to reuse a stale or
 	// foreign listener on this port — reuse is never inferred from "something
@@ -161,7 +166,12 @@ func main() {
 		if err != nil {
 			log.Fatalf("console BFF: %v", err)
 		}
-		rootHandler = consolebff.NewHandler(mux, consoleFS, &bffCfg)
+		rootHandler = consolebff.NewHandler(
+			mux,
+			consoleFS,
+			&bffCfg,
+			consolebff.WithDeploymentInvestigationEnabled(deps.DeploymentService != nil),
+		)
 	}
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddress())
