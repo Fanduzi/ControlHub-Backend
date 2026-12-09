@@ -1,6 +1,65 @@
-# ControlHub Backend
+# ControlHub
 
-## Prerequisites
+**Single-binary zero-trust CMDB, 6-engine read-only query workbench, and BYOA (Bring Your Own Agent) troubleshooting control plane.**
+
+ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-root `FROM scratch` Docker image (`ghcr.io/fanduzi/controlhub`) that embeds the Vite + React 19 Console SPA (`go:embed`), built-in Go Console BFF, and Goose SQL migrations — **zero Node.js runtime in production**.
+
+## Key Capabilities
+
+| Area | What ships today (`v0.8.0`) |
+| --- | --- |
+| **Zero-Trust 6-Engine Query Workbench** | Governed read-only execution, Explain, schema inspection, column-level disclosure masking, active-query monitoring & Kill Query, temporary access/export approvals, and atomic history/audit across **MySQL, TiDB, PostgreSQL, ClickHouse** (local & opt-in remote TLS, `IN`/`IS NULL`/`sum`/`avg`/`min`/`max`/`uniqExact`), **Redis** (`GET`/`HGET`/`TYPE`/`TTL`/`SCAN`/`LRANGE`/bounded `HSCAN`+`SSCAN`/`ZRANGE`/redacted `SLOWLOG GET`), and **MongoDB** (index-gated `find` + opt-in bounded `aggregate`). |
+| **Dynamic Encrypted Credentials** | AES-256-GCM managed target credential vault (`query_credential_secrets`) with key-ID versioning, zero-restart rotation, instant connection pool eviction, and transparent fallback to `CONTROLHUB_QUERY_CREDENTIAL_<REF>` env vars. Plaintext DSNs are never returned or audited. |
+| **Enterprise Auth, RBAC & Governance** | Local Argon2id + OIDC/SSO (Authorization Code + PKCE `S256` + JWKS `RS256`/`ES256`, optional opt-in group-to-role sync), `admin` / `editor` / `viewer` RBAC, controlled CSV/JSON audit export, SSRF-protected HMAC-SHA256 outbound webhooks (ControlHub JSON, Slack, Feishu, DingTalk) with persistent delivery log & 1-click replay. |
+| **CMDB, Topology & Investigations** | Typed CI profiles, relations & dependency topology, bulk mutation preview/confirm, Git-backed service catalog, deployment receipts, Prometheus latency/error-rate investigation runs, and team-shared evidence handoffs. |
+| **BYOA MCP & Local Agent Bridge** | `controlhub-mcp` (full-stack governed read-only MCP server) + `controlhub-agent-bridge` (loopback-only daemon connecting Console to local Codex / ACP agents without hosting LLMs or exposing DB credentials). |
+| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub healthcheck`, `/health`, `/readyz`, authenticated Prometheus `/metrics`), `docker-compose.yml`, Kubernetes Helm chart ([charts/controlhub](charts/controlhub/)), and ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)). |
+
+## 60-Second Self-Hosted Quickstart
+
+### Option 1: Docker Compose (Recommended)
+
+```bash
+cp .env.compose.example .env.compose
+# Set MYSQL_PASSWORD, MYSQL_ROOT_PASSWORD, JWT_SECRET, CONTROLHUB_BFF_SESSION_KEY
+docker compose --env-file .env.compose up -d
+
+# Create the initial admin operator explicitly (no default passwords ship with ControlHub)
+BOOTSTRAP_ADMIN_EMAIL="admin@example.com" \
+BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" \
+  docker compose --env-file .env.compose run --rm --no-deps \
+    -e BOOTSTRAP_ADMIN_EMAIL -e BOOTSTRAP_ADMIN_PASSWORD \
+    controlhub bootstrap-admin
+```
+
+Open `http://localhost:8080` (API + embedded Console on one port).
+
+### Option 2: Kubernetes Helm Chart
+
+```bash
+helm upgrade --install controlhub ./charts/controlhub \
+  --namespace controlhub --create-namespace \
+  --set existingSecret=controlhub-secrets \
+  --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
+```
+
+See [charts/controlhub/README.md](charts/controlhub/README.md), [deploy/observability/README.md](deploy/observability/README.md), and the [Production Deployment Guide](docs/deployment-production.md) for TLS reverse proxies, OIDC/SSO, managed credential encryption keys, and Prometheus/Grafana setup.
+
+### Option 3: Single Binary (`controlhub`, `controlhub-mcp`, `controlhub-agent-bridge`)
+
+Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub Releases](https://github.com/Fanduzi/ControlHub-Backend/releases), verify `SHA256SUMS.txt`, and run:
+
+```bash
+DATABASE_DSN="controlhub:controlhub_dev@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4" ./controlhub migrate up
+DATABASE_DSN="..." BOOTSTRAP_ADMIN_EMAIL="admin@example.com" BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" ./controlhub bootstrap-admin
+./controlhub
+```
+
+---
+
+## Development Setup
+
+### Prerequisites
 
 - Go `1.26.x`
 - This workspace is aligned to local `asdf` default `Go 1.26.1`
