@@ -15,6 +15,7 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 | relation.go | ResourceRelation struct, RelationType type |
 | audit.go | AuditEvent with at-most-one user/machine identity, privacy-safe actor projection, and server-owned AuditChange field-diff contract |
 | auth.go | UserCredential (incl. IsActive + AuthorizationVersion), LoginRequest, LoginResponse structs |
+| user_admin.go | ManagedUser, ManagedUserListFilter/Response, CreateUserRequest, UpdateUserRequest, ChangeOwnPasswordRequest, RevokeOwnSessionsRequest, SessionMutationResponse, and ReadinessResponse structs |
 | settings.go | Environment, Owner, Role structs |
 | pagination.go | PageInfo, ResourceListQuery with exact multi-`id` batch filter (max 200), search, owner, and key-presence/exact-value label filters; ResourceLabelFilter; AuditListQuery including actor/resource search; pagination helpers/constants |
 | named_inventory_view.go | Minimal validated named-view contract containing inventory filters, sort, and columns without result/page snapshots |

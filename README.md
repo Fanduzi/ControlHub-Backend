@@ -364,7 +364,8 @@ ControlHub is a read-heavy resource management backend exposing dictionary-drive
 | cmd/e2e-fixture-bootstrap | TEST/CI-ONLY admin+editor fixture provisioning for isolated E2E runs; refuses the retired 0002 seed identities | [README](cmd/e2e-fixture-bootstrap/README.md) |
 | cmd/e2e-pg-server | TEST/CI-ONLY long-lived E2E listener: the shared production assembly plus the explicit PostgreSQL HTTP + connections[] gates; refuses non-disposable metadata DSNs | [README](cmd/e2e-pg-server/README.md) |
 | internal/agentbridge | Zero-trust loopback BYOA bridge core, SSE event hub, and Codex/ACP stdio JSON-RPC 2.0 adapters | [README](internal/agentbridge/README.md) |
-| internal/api | HTTP handlers, routing, CORS, test server | [README](internal/api/README.md) |
+| internal/api | HTTP handlers, routing, user management, readiness/metrics, test server | [README](internal/api/README.md) |
+| internal/metrics | Pure-Go zero-dependency Prometheus text 0.0.4 registry and bounded-label HTTP middleware | [README](internal/metrics/README.md) |
 | internal/mcpserver | Hardened shared MCP stdio client/server core and tool handlers | [README](internal/mcpserver/README.md) |
 | internal/service | Business logic, repository interfaces | [README](internal/service/README.md) |
 | internal/serverboot | Shared production dependency assembly (`serverboot.Build`) consumed by cmd/server and the E2E fixture listener | [README](internal/serverboot/README.md) |
@@ -384,7 +385,15 @@ Dependency flow (strict, one-directional): `cmd/server` → `api` → `service` 
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | /auth/login | Login with local credentials |
-| GET | /health | Health check |
+| GET | /health | Liveness health check |
+| GET | /readyz | Readiness probe verifying live MySQL connectivity and applied `goose_db_version` against embedded migration head (200/503) |
+| GET | /metrics | Opt-in (`CONTROLHUB_METRICS_ENABLED=on`) Prometheus text 0.0.4 metrics with optional Bearer token (`CONTROLHUB_METRICS_TOKEN`) |
+| GET | /admin/users | Admin-only operator-session list of managed accounts with optional `q`, `role`, and `status` filters |
+| POST | /admin/users | Admin-only operator-session account creation (Argon2id hash + atomic non-secret audit) |
+| PATCH | /admin/users/{id} | Admin-only operator-session partial user update with self-action and last-active-admin safeguards |
+| POST | /admin/users/{id}/revoke-sessions | Admin-only operator-session revocation of all active sessions for a target user |
+| POST | /me/password | Fresh operator-session self-service password change (verifies current password, rotates `authorization_version`) |
+| POST | /me/sessions/revoke-all | Fresh operator-session self-service sign-out across all devices (verifies current password) |
 | GET | /resources | List resources |
 | GET | /resources/{id} | Get resource detail |
 | POST | /resources/{id}/health-observations | Admin User or `health:write` Machine Credential route for latest health evidence without inventory audit |
@@ -419,7 +428,7 @@ Dependency flow (strict, one-directional): `cmd/server` → `api` → `service` 
 
 ### Operator Access Boundary
 
-`/health`, `/auth/login`, `/openapi.yaml`, and `/docs` are public. All
+`/health`, `/readyz`, `/auth/login`, `/openapi.yaml`, and `/docs` are public (and `/metrics` is disabled by default unless `CONTROLHUB_METRICS_ENABLED=on`, optionally guarded by `CONTROLHUB_METRICS_TOKEN`). All
 operational APIs require a Backend Bearer Credential. Authenticated editors can
 read Inventory, dictionaries, query-target lists, saved-statement lists, and
 fresh governed query/schema surfaces. Router-admin operations cover Inventory

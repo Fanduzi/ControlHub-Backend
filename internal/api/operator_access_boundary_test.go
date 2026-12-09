@@ -49,6 +49,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	// test is authorization, not SQL execution. The stubs return 2xx whenever
 	// the actor passes the freshness gate.
 	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
+	deps.UserAdminService = &stubUserAdminAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
@@ -352,6 +353,14 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"kind":"target_access","targetResourceId":22,"reason":"boundary test","requestedDurationMinutes":60}`
 	case "POST /query-access-requests/{id}/reject":
 		return `{"decisionNote":"boundary rejection"}`
+	case "POST /admin/users":
+		return `{"email":"boundary-new@example.com","displayName":"Boundary User","role":"editor","password":"boundary-password-1"}`
+	case "PATCH /admin/users/{id}":
+		return `{"displayName":"Updated Boundary User"}`
+	case "POST /me/password":
+		return `{"currentPassword":"old-password-1","newPassword":"new-password-2"}`
+	case "POST /me/sessions/revoke-all":
+		return `{"currentPassword":"old-password-1"}`
 	default:
 		return ""
 	}
@@ -440,6 +449,32 @@ func (boundaryGuard) GuardSavedStatement(statement string) (string, error) {
 type boundaryFixedClock struct{ now time.Time }
 
 func (c boundaryFixedClock) Now() time.Time { return c.now }
+
+type stubUserAdminAPI struct{}
+
+func (*stubUserAdminAPI) ListUsers(context.Context, model.ManagedUserListFilter) ([]model.ManagedUser, error) {
+	return []model.ManagedUser{}, nil
+}
+
+func (*stubUserAdminAPI) CreateUser(_ context.Context, _ service.AuthenticatedUser, req model.CreateUserRequest) (model.ManagedUser, error) {
+	return model.ManagedUser{ID: 99, Email: req.Email, DisplayName: req.DisplayName, Role: req.Role, IsActive: true, CreatedAt: time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)}, nil
+}
+
+func (*stubUserAdminAPI) UpdateUser(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.UpdateUserRequest) (model.ManagedUser, error) {
+	return model.ManagedUser{ID: id, Email: "editor@example.com", DisplayName: "Updated Boundary User", Role: "editor", IsActive: true, CreatedAt: time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)}, nil
+}
+
+func (*stubUserAdminAPI) RevokeUserSessions(context.Context, service.AuthenticatedUser, uint64) (model.SessionMutationResponse, error) {
+	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
+}
+
+func (*stubUserAdminAPI) ChangeOwnPassword(context.Context, service.AuthenticatedUser, model.ChangeOwnPasswordRequest) (model.SessionMutationResponse, error) {
+	return model.SessionMutationResponse{Status: "password_changed", SessionsRevoked: true}, nil
+}
+
+func (*stubUserAdminAPI) RevokeOwnSessions(context.Context, service.AuthenticatedUser, model.RevokeOwnSessionsRequest) (model.SessionMutationResponse, error) {
+	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
+}
 
 type boundaryDeploymentRepo struct {
 	receipt model.DeploymentReceipt

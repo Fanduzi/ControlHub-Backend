@@ -1039,3 +1039,25 @@ func TestProxyBodylessPostHasNonNilBodyAndFeatureFlags(t *testing.T) {
 		t.Fatalf("expected deploymentInvestigation=true when enabled, got %v", bodyEnabled)
 	}
 }
+
+func TestDirectAPIRoutesBypassConsoleSPAForReadyzAndMetrics(t *testing.T) {
+	cfg := testConfig(t, nil)
+	var seen []string
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("api:" + r.URL.Path))
+	})
+	h := NewHandler(api, testConsoleFS(), &cfg)
+
+	for _, path := range []string{"/readyz", "/metrics"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testLocalOrigin+path, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "api:"+path {
+			t.Fatalf("GET %s = %d %q, want direct API dispatch", path, rec.Code, rec.Body.String())
+		}
+	}
+	if len(seen) != 2 || seen[0] != "/readyz" || seen[1] != "/metrics" {
+		t.Fatalf("unexpected direct API paths: %v", seen)
+	}
+}

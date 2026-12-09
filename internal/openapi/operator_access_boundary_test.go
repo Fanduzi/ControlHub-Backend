@@ -30,7 +30,7 @@ func TestOpenAPIUsesTheOperatorAccessBoundary(t *testing.T) {
 	if scopes, ok := doc.Security[0]["bearerAuth"]; !ok || len(scopes) != 0 || len(doc.Security[0]) != 1 {
 		t.Fatalf("expected only bearerAuth with no scopes, got %#v", doc.Security)
 	}
-	for _, path := range []string{"/auth/login", "/health"} {
+	for _, path := range []string{"/auth/login", "/health", "/readyz"} {
 		operation := doc.Paths.Value(path).Get
 		if path == "/auth/login" {
 			operation = doc.Paths.Value(path).Post

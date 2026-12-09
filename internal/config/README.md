@@ -41,6 +41,10 @@ A positive dedicated Machine Principal ID activates the staging service catalog 
 
 Optional absolute path to a built static Console SPA `dist/` directory. When unset (and not built with `-tags console_embed`), `cmd/server` runs API-only. When Console hosting is active, `internal/consolebff` fails closed at startup unless `CONTROLHUB_BFF_SESSION_KEY` and `CONTROLHUB_BFF_CONSOLE_ORIGIN` satisfy the production BFF contract. See [ADR 2026-12-09](../../docs/decisions/2026-12-09-go-embedded-console-bff.md).
 
+## CONTROLHUB_METRICS_ENABLED & CONTROLHUB_METRICS_TOKEN
+
+`CONTROLHUB_METRICS_ENABLED` accepts `on`, `off`, or empty (default `off`, fail-closed). When `on`, `GET /metrics` exposes Prometheus text 0.0.4 metrics (`internal/metrics`). `CONTROLHUB_METRICS_TOKEN` is rejected if metrics are disabled and enforces constant-time `Authorization: Bearer <token>` checks when set.
+
 ## CONTROLHUB_DEPLOYMENT_INVESTIGATION
 
 Enabling `on` requires `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset and `off` disable receipt intake and investigation. [Deployment investigation](../../docs/deployment-investigation.md)

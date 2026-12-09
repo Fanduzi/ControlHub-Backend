@@ -52,6 +52,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		MachinePrincipalService:    machines,
 		MachineCredentialService:   machines,
 		AuthService:                authService,
+		UserAdminService:           &boundaryUserAdminStub{},
 		EnvironmentService:         service.NewEnvironmentService(dictRepo),
 		OwnerService:               service.NewOwnerService(dictRepo),
 		RoleService:                service.NewRoleService(dictRepo),
@@ -462,6 +463,14 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"boundary-saved","statement":"select 1 as v","scope":"personal"}`
 	case "PUT /query-targets/{id}/saved-statements/{statementId}":
 		return `{"name":"boundary-saved","statement":"select 2 as v"}`
+	case "POST /admin/users":
+		return `{"email":"boundary-user@example.com","displayName":"Boundary User","role":"editor","password":"boundary-password-1"}`
+	case "PATCH /admin/users/{id}":
+		return `{"displayName":"Updated Boundary User"}`
+	case "POST /me/password":
+		return `{"currentPassword":"old-password-1","newPassword":"new-password-2"}`
+	case "POST /me/sessions/revoke-all":
+		return `{"currentPassword":"old-password-1"}`
 	default:
 		return ""
 	}
@@ -494,4 +503,30 @@ func doBoundaryRequest(t *testing.T, router http.Handler, method, path, body, to
 	}
 	router.ServeHTTP(rec, req)
 	return rec.Code, rec.Body.String()
+}
+
+type boundaryUserAdminStub struct{}
+
+func (*boundaryUserAdminStub) ListUsers(context.Context, model.ManagedUserListFilter) ([]model.ManagedUser, error) {
+	return []model.ManagedUser{}, nil
+}
+
+func (*boundaryUserAdminStub) CreateUser(_ context.Context, _ service.AuthenticatedUser, req model.CreateUserRequest) (model.ManagedUser, error) {
+	return model.ManagedUser{ID: 99, Email: req.Email, DisplayName: req.DisplayName, Role: req.Role, IsActive: true, CreatedAt: time.Now().UTC()}, nil
+}
+
+func (*boundaryUserAdminStub) UpdateUser(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.UpdateUserRequest) (model.ManagedUser, error) {
+	return model.ManagedUser{ID: id, Email: "editor@example.com", DisplayName: "Updated Boundary User", Role: "editor", IsActive: true, CreatedAt: time.Now().UTC()}, nil
+}
+
+func (*boundaryUserAdminStub) RevokeUserSessions(context.Context, service.AuthenticatedUser, uint64) (model.SessionMutationResponse, error) {
+	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
+}
+
+func (*boundaryUserAdminStub) ChangeOwnPassword(context.Context, service.AuthenticatedUser, model.ChangeOwnPasswordRequest) (model.SessionMutationResponse, error) {
+	return model.SessionMutationResponse{Status: "password_changed", SessionsRevoked: true}, nil
+}
+
+func (*boundaryUserAdminStub) RevokeOwnSessions(context.Context, service.AuthenticatedUser, model.RevokeOwnSessionsRequest) (model.SessionMutationResponse, error) {
+	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
 }

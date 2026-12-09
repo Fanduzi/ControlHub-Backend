@@ -23,7 +23,7 @@ func applySecurityHeaders(h http.Header) {
 // asset lookup on the shared HTTP listener.
 func isDirectAPIRoute(p string) bool {
 	switch p {
-	case "/health", "/openapi.yaml", "/docs", "/e2e",
+	case "/health", "/readyz", "/metrics", "/openapi.yaml", "/docs", "/e2e",
 		"/__health", "/__cancel-forwarding", "/__recorded-requests", "/__reset-recorded-requests":
 		return true
 	}

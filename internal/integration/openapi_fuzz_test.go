@@ -20,6 +20,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/migrations"
 )
 
 // TestOpenAPIFuzz starts a real ControlHub HTTP server backed by the
@@ -94,7 +95,14 @@ func TestOpenAPIFuzz(t *testing.T) {
 		service.NewExplainAuditRecorder(queryExecutionRepo),
 	)
 
-	authService := service.NewAuthService(mysql.NewUserRepository(db), "fuzz-test-jwt-secret")
+	userRepo := mysql.NewUserRepository(db)
+	authService := service.NewAuthService(userRepo, "fuzz-test-jwt-secret")
+	userAdminService := service.NewUserAdminService(userRepo, authService)
+	expectedMigrationVersion, err := migrations.LatestVersion()
+	if err != nil {
+		t.Fatalf("latest migration version: %v", err)
+	}
+	readinessChecker := mysql.NewReadinessChecker(db, expectedMigrationVersion)
 	fuzzTopology := service.NewTopologyService(relationRepo)
 	deps := api.Dependencies{
 		ResourceService:                service.NewResourceService(resourceRepo, relationRepo),
@@ -103,6 +111,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		DeploymentService:              service.NewDeploymentService(mysql.NewDeploymentRepository(db), fuzzTopology, wallClock{}).WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)),
 		AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 		AuthService:                    authService,
+		UserAdminService:               userAdminService,
+		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
 		EnvironmentService:             service.NewEnvironmentService(dictRepo),
 		OwnerService:                   service.NewOwnerService(dictRepo),
