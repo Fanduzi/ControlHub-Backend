@@ -76,6 +76,25 @@ func TestRewritePlanCacheInvalidatesOnDDLColumnChangeAndIsolatesMutations(t *tes
 	}
 }
 
+func TestLazyGuardPGConcurrentInit(t *testing.T) {
+	defaultGuardCache.clear()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			stmt := fmt.Sprintf("SELECT %d AS n", n)
+			if _, err := GuardPG(stmt); err != nil {
+				t.Errorf("GuardPG(%q): %v", stmt, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if !IsInitialized() {
+		t.Fatal("expected IsInitialized() to be true after GuardPG")
+	}
+}
+
 func TestPrewarmAndConcurrentCachedRewrites(t *testing.T) {
 	if err := Prewarm(4); err != nil {
 		t.Fatalf("Prewarm(4): %v", err)

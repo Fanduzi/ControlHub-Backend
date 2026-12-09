@@ -94,6 +94,9 @@ func GuardPG(statement string) (*GuardResult, error) {
 	if cached, ok := defaultGuardCache.get(statement); ok {
 		return cached, nil
 	}
+	if err := ensureWazeroInitialized(); err != nil {
+		return nil, fmt.Errorf("pgsql: initialize parser: %w", err)
+	}
 	// Parse the statement verbatim — recorded RangeVar offsets index into the
 	// caller's exact bytes for the canonical rewrite; trimming here would
 	// shift every offset.

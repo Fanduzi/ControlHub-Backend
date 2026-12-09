@@ -1,0 +1,31 @@
+# Keep Docker build contexts minimal and cacheable.
+# Note: internal/consoleassets/dist/ is intentionally NOT ignored so
+# BUILD_TAGS=console_embed can embed prebuilt Console SPA assets.
+.git
+.github
+.agents
+.controlhub
+.superpowers
+.worktrees
+.env
+.env.*
+.query-e2e-mysql.env
+.playwright-mcp
+.gitnexus
+.claude
+.omo
+.opencode
+.idea
+.schemathesis-reports
+.argon2id-budget
+.review-screenshots
+advisor-plans
+bin
+docs
+migrations
+scripts
+_frontend
+dist-release
+*.test
+server
+cutover-local

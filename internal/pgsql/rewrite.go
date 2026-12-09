@@ -301,5 +301,8 @@ func canonicalRefShapeMatches(orig, canon RangeVarRef, pinnedSchema string) bool
 
 // deparseTree deparses a (possibly injected) parse tree to SQL text.
 func deparseTree(tree *pg.ParseResult) (string, error) {
+	if err := ensureWazeroInitialized(); err != nil {
+		return "", err
+	}
 	return pgquery.Deparse(tree)
 }

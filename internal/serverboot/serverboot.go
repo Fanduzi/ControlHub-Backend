@@ -146,15 +146,6 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		WithPersonalTableSchema(queryDisclosureRepo).
 		WithTargetPoolCache(targetPools)
 
-	// The wazero-backed pg_query compiler loads lazily on the first GuardPG
-	// call — a multi-second, process-wide cost that would otherwise be paid
-	// inside the first real attempt's frozen statement budget. Prewarm a small
-	// pool of WASM instances in parallel at startup so concurrent PG requests
-	// hit hot instances without queueing on cold compilation.
-	if err := pgsql.Prewarm(4); err != nil {
-		log.Fatalf("pg guard warm-up: %v", err)
-	}
-
 	accessResolver := service.NewTargetAccessResolver(queryTargetRepo, queryExecutionRepo, credentialResolver)
 	querySchemaSvc := service.NewQuerySchemaService(
 		accessResolver,
@@ -212,6 +203,13 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		}
 		queryTargetSvc = queryTargetSvc.WithConnectionLister(queryExecutionRepo)
 		queryExplainSvc.WithPGExplain(service.NewPGExplainRunner().WithTargetPoolCache(targetPools), service.NewPGExplainNormalizer())
+		// Prewarm the shared wazero pg_query module and a small worker pool
+		// only when PostgreSQL HTTP entries are enabled, so the first governed
+		// PG attempt never pays cold compilation inside its statement budget
+		// while default-closed deployments boot immediately with minimal RSS.
+		if err := pgsql.Prewarm(4); err != nil {
+			log.Fatalf("pg guard warm-up: %v", err)
+		}
 	}
 
 	var preview *service.CHPreview

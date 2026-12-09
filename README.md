@@ -103,6 +103,26 @@ JWT_SECRET="$(openssl rand -hex 32)" \
 make run
 ```
 
+### Single-binary & Docker deployment (no Node.js runtime)
+
+ControlHub can embed the built static Console SPA (`ControlHub-Frontend/dist`) directly into the Go binary via `-tags console_embed` (`internal/consoleassets` + `internal/consolebff`), serving both the API and operator Console from one process on a single port (`APP_PORT`, default `8080`) with zero Node.js runtime:
+
+```bash
+# 1. Build static SPA in ControlHub-Frontend (requires Node only at build time)
+(cd ../ControlHub-Frontend && npm ci && npm run build)
+
+# 2. Build pure-Go single binary (CGO_ENABLED=0, stripped)
+make build-single-binary CONSOLE_DIST=/abs/path/to/ControlHub-Frontend/dist
+
+# 3. Or build the hardened non-root scratch Docker image (UID 65532)
+make docker-build-single-binary CONSOLE_DIST=/abs/path/to/ControlHub-Frontend/dist IMAGE=controlhub:local
+
+# API-only Docker image (no Console SPA embedded)
+docker build -t controlhub:api .
+```
+
+Tagged releases (`v*`) automatically run `.github/workflows/release.yml` to verify the paired `ControlHub-Frontend` pin, build static SPA assets, cross-compile `CGO_ENABLED=0` `-tags console_embed` single binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`) with `SHA256SUMS.txt`, verify the `Dockerfile` build, and publish them as GitHub Release assets.
+
 ### Personal query access with MCP
 
 The query workbench can review personally owned AI executions by ID. SQL results from the MCP client include the submitted statement for explicit worksheet import.
@@ -134,7 +154,7 @@ sourced, never parsed. The first run migrates a legacy
 Manual acceptance sequence with the frontend (see the frontend README):
 
 1. Backend: `make run-query-dev`
-2. Frontend: `npm run dev:local` (Next on `http://localhost:3000`)
+2. Frontend: `npm run dev:local` (Vite dev server on `http://localhost:3000`, or embedded via `CONTROLHUB_CONSOLE_DIR` / `-tags console_embed`)
 3. Log in and run a governed query against the **Local MySQL Query Dev** target.
 
 Restarting either service invalidates the local session: the backend signs

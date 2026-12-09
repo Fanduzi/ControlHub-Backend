@@ -2,8 +2,10 @@ package pgsql
 
 import (
 	"container/list"
+	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
@@ -16,13 +18,21 @@ const (
 )
 
 var (
-	wazeroInitOnce sync.Once
-	wazeroInitErr  error
+	wazeroInitOnce  sync.Once
+	wazeroInitErr   error
+	wazeroInitReady atomic.Bool
 )
 
+// IsInitialized reports whether the embedded wazero pg_query WASM module has
+// been compiled in this process. Default-closed deployments without PostgreSQL
+// HTTP entries leave it false until a PostgreSQL parser call actually runs.
+func IsInitialized() bool {
+	return wazeroInitReady.Load()
+}
+
 // ensureWazeroInitialized performs one single-threaded pg_query Parse+Deparse
-// before any concurrent WASM runtime construction so wazero's lazy version
-// initialization cannot race across goroutines.
+// before any concurrent WASM runtime usage so wazero compiles the shared
+// libpg_query module once, then returns the transient compiler IR heap to the OS.
 func ensureWazeroInitialized() error {
 	wazeroInitOnce.Do(func() {
 		tree, err := pgquery.Parse("select 1")
@@ -31,6 +41,14 @@ func ensureWazeroInitialized() error {
 			return
 		}
 		_, wazeroInitErr = pgquery.Deparse(tree)
+		if wazeroInitErr == nil {
+			wazeroInitReady.Store(true)
+		}
+		// Compiling the embedded libpg_query WASM module transiently allocates
+		// ~200+ MiB of compiler IR on the Go heap, while the steady-state live
+		// heap is much smaller. Return dead compiler scratch pages to the OS
+		// immediately instead of retaining them idle.
+		debug.FreeOSMemory()
 	})
 	return wazeroInitErr
 }

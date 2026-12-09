@@ -1,0 +1,195 @@
+name: Release Single Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.4.0); leave empty for a non-publishing dry-run against HEAD"
+        required: false
+        default: ""
+        type: string
+      frontend_ref:
+        description: "Paired Fanduzi/ControlHub-Frontend ref (defaults to the release tag, or main for dry-run)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag || 'dry-run' }}
+  cancel-in-progress: false
+
+jobs:
+  release-single-binary:
+    name: Build & Publish Single Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release parameters
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            backend_ref="${GITHUB_REF}"
+            frontend_ref="${GITHUB_REF_NAME}"
+            publish="true"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+            backend_ref="refs/tags/${tag}"
+            frontend_ref="${{ inputs.frontend_ref }}"
+            if [ -z "${frontend_ref}" ]; then
+              frontend_ref="${tag}"
+            fi
+            publish="true"
+          else
+            tag="dryrun-${GITHUB_SHA::8}"
+            backend_ref="${GITHUB_SHA}"
+            frontend_ref="${{ inputs.frontend_ref }}"
+            if [ -z "${frontend_ref}" ]; then
+              frontend_ref="main"
+            fi
+            publish="false"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "backend_ref=${backend_ref}" >> "$GITHUB_OUTPUT"
+          echo "frontend_ref=${frontend_ref}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${tag} backend_ref=${backend_ref} frontend_ref=${frontend_ref} publish=${publish}"
+
+      - name: Checkout Backend
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.backend_ref }}
+
+      - name: Checkout paired ControlHub-Frontend
+        uses: actions/checkout@v4
+        with:
+          repository: Fanduzi/ControlHub-Frontend
+          ref: ${{ steps.meta.outputs.frontend_ref }}
+          path: _frontend
+
+      - name: Verify paired Frontend backend-fixture pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f _frontend/e2e/backend-fixture.env ]; then
+            echo "::error::Missing _frontend/e2e/backend-fixture.env"
+            exit 1
+          fi
+          # shellcheck disable=SC1091
+          source _frontend/e2e/backend-fixture.env
+          backend_sha="$(git rev-parse HEAD)"
+          backend_tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "Backend HEAD: ${backend_sha} (tree ${backend_tree})"
+          echo "Frontend pin: ${CONTROLHUB_BACKEND_SHA} (tree ${CONTROLHUB_BACKEND_TREE})"
+          if [ "${{ steps.meta.outputs.publish }}" = "true" ]; then
+            if [ "${CONTROLHUB_BACKEND_SHA}" != "${backend_sha}" ] || [ "${CONTROLHUB_BACKEND_TREE}" != "${backend_tree}" ]; then
+              echo "::error::Frontend pin mismatch for release ${{ steps.meta.outputs.tag }}: expected ${backend_sha} (${backend_tree}), got ${CONTROLHUB_BACKEND_SHA} (${CONTROLHUB_BACKEND_TREE})"
+              exit 1
+            fi
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: _frontend/.tool-versions
+          cache: npm
+          cache-dependency-path: _frontend/package-lock.json
+
+      - name: Build static Console SPA
+        working-directory: _frontend
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+
+      - name: Stage embedded Console SPA assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf internal/consoleassets/dist
+          cp -R _frontend/dist internal/consoleassets/dist
+          test -f internal/consoleassets/dist/index.html
+          rm -rf _frontend
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify embedded Console BFF tests
+        run: go test -race -count=1 -tags console_embed ./cmd/server ./internal/consolebff ./internal/consoleassets
+
+      - name: Cross-compile pure-Go single binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist-release
+          platforms=(
+            "linux amd64"
+            "linux arm64"
+            "darwin arm64"
+            "darwin amd64"
+          )
+          for pair in "${platforms[@]}"; do
+            read -r goos goarch <<< "${pair}"
+            stage="$(mktemp -d)"
+            out_bin="${stage}/controlhub"
+            echo "Building controlhub for ${goos}/${goarch}..."
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -tags console_embed -trimpath -ldflags="-s -w" \
+              -o "${out_bin}" ./cmd/server
+            cp LICENSE README.md "${stage}/"
+            archive="dist-release/controlhub_${tag}_${goos}_${goarch}.tar.gz"
+            tar -czf "${archive}" -C "${stage}" controlhub LICENSE README.md
+            rm -rf "${stage}"
+            ls -lh "${archive}"
+          done
+          (
+            cd dist-release
+            sha256sum controlhub_*.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Verify single-binary production Dockerfile build
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --build-arg BUILD_TAGS=console_embed -t "controlhub:${{ steps.meta.outputs.tag }}" .
+          user="$(docker image inspect -f '{{.Config.User}}' "controlhub:${{ steps.meta.outputs.tag }}")"
+          entry="$(docker image inspect -f '{{json .Config.Entrypoint}}' "controlhub:${{ steps.meta.outputs.tag }}")"
+          size="$(docker image inspect -f '{{.Size}}' "controlhub:${{ steps.meta.outputs.tag }}")"
+          echo "Verified Docker image: user=${user} entrypoint=${entry} size=${size} bytes"
+          test "${user}" = "65532:65532"
+          test "${entry}" = '["/controlhub"]'
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlhub-single-binary-${{ steps.meta.outputs.tag }}
+          path: dist-release/
+          retention-days: 14
+
+      - name: Publish GitHub Release assets
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" dist-release/* --clobber
+          else
+            gh release create "${tag}" dist-release/* \
+              --title "ControlHub Backend ${tag}" \
+              --generate-notes
+          fi

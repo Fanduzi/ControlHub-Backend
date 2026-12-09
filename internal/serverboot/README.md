@@ -7,7 +7,7 @@ The single dependency-injection seam that builds the production
 
 | File | Responsibility |
 |------|---------------|
-| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, ClickHouse, Redis, and MongoDB query/explain/schema services, one shared lock-free RCU `readmodel.Store` with write-through epoch sync, one synchronous `AuditGroupCommitter`, a shared 1024-entry `QuerySchemaCache`, parallel `pgsql.Prewarm(4)` startup warm-up, plus `Parts` (exposing `Close()` for graceful shutdown and test-only assembly gates) and `RealClock` |
+| serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, ClickHouse, Redis, and MongoDB query/explain/schema services, one shared lock-free RCU `readmodel.Store` with write-through epoch sync, one synchronous `AuditGroupCommitter`, a shared 1024-entry `QuerySchemaCache`, PG-gated `pgsql.Prewarm(4)` warm-up (only when `cfg.PGHTTPEntries` is enabled), plus `Parts` (exposing `Close()` for graceful shutdown and test-only assembly gates) and `RealClock` |
 
 ## Contract
 
@@ -47,9 +47,11 @@ The ClickHouse gate also wires personal saved-query validation to the same contr
   construction-time gates on the returned concrete services. Any behavior
   change to the governed surface belongs in `Build` exactly once so the
   fixture can never silently diverge from production.
-- `Build` performs parallel `pgsql.Prewarm(4)` warm-up (wazero WASM compile and
-  instance pool priming) so no governed attempt loses its frozen statement
-  budget to cold compilation or lock contention.
+- When `Config.PGHTTPEntries` is enabled, `Build` performs `pgsql.Prewarm(4)`
+  warm-up (shared-memory wazero WASM compile + worker pool priming +
+  `debug.FreeOSMemory()`) so no governed PG attempt loses its frozen statement
+  budget to cold compilation; default-closed builds leave PG WASM compilation
+  lazy so startup stays fast and idle RSS minimal.
 
 ## Feature Rollback
 
