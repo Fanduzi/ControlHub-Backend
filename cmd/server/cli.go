@@ -1,0 +1,169 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/opscli"
+	"github.com/fan/controlhub/migrations"
+)
+
+// buildVersion is stamped at release build time via -ldflags "-X main.buildVersion=...".
+var buildVersion = "dev"
+
+type cliRunners struct {
+	loadDotEnv        func() error
+	getenv            func(string) string
+	runMigrate        func(ctx context.Context, rawDSN string, action opscli.MigrateAction, out io.Writer) error
+	runBootstrapAdmin func(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error
+}
+
+func defaultCLIRunners(getenv func(string) string) cliRunners {
+	return cliRunners{
+		loadDotEnv:        func() error { return config.LoadDotEnv() },
+		getenv:            getenv,
+		runMigrate:        executeMigrateCommand,
+		runBootstrapAdmin: executeBootstrapAdminCommand,
+	}
+}
+
+// dispatchCommand inspects CLI arguments before starting the HTTP server.
+// Default invocation (no args) and `serve` return handled=false so main boots
+// the server directly without ever running automatic migrations.
+func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners) (handled bool, exitCode int) {
+	if len(args) == 0 {
+		return false, 0
+	}
+	switch args[0] {
+	case "serve":
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "error: unexpected arguments for serve: %s\n\n", strings.Join(args[1:], " "))
+			printUsage(stderr)
+			return true, 2
+		}
+		return false, 0
+
+	case "version", "--version", "-v":
+		fmt.Fprintln(stdout, formatVersionString())
+		return true, 0
+
+	case "help", "--help", "-h":
+		printUsage(stdout)
+		return true, 0
+
+	case "migrate":
+		action, err := opscli.ParseMigrateAction(args[1:])
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 2
+		}
+		if err := runners.loadDotEnv(); err != nil {
+			fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+			return true, 1
+		}
+		if err := runners.runMigrate(context.Background(), runners.getenv("DATABASE_DSN"), action, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
+	case "bootstrap-admin":
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "error: bootstrap-admin accepts no positional arguments (configure via BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD)\n")
+			return true, 2
+		}
+		if err := runners.loadDotEnv(); err != nil {
+			fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+			return true, 1
+		}
+		cfg, err := opscli.ResolveBootstrapAdminConfig(runners.getenv)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		if err := runners.runBootstrapAdmin(context.Background(), runners.getenv("DATABASE_DSN"), cfg, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
+	default:
+		fmt.Fprintf(stderr, "error: unknown command %q\n\n", args[0])
+		printUsage(stderr)
+		return true, 2
+	}
+}
+
+func executeMigrateCommand(ctx context.Context, rawDSN string, action opscli.MigrateAction, out io.Writer) error {
+	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	return opscli.RunMigrate(ctx, db, migrations.FS, action, out)
+}
+
+func executeBootstrapAdminCommand(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error {
+	dsn := strings.TrimSpace(rawDSN)
+	if dsn == "" {
+		return fmt.Errorf("DATABASE_DSN is not set (set it in .env or export it)")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	outcome, err := opscli.RunBootstrapAdmin(ctx, db, cfg)
+	if err != nil {
+		return fmt.Errorf("bootstrap admin: %w", err)
+	}
+	opscli.PrintBootstrapAdminReport(out, cfg.Email, outcome)
+	return nil
+}
+
+func formatVersionString() string {
+	rev := ""
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" && len(s.Value) >= 8 {
+				rev = s.Value[:8]
+				break
+			}
+		}
+	}
+	if rev != "" {
+		return fmt.Sprintf("controlhub %s (%s)", buildVersion, rev)
+	}
+	return fmt.Sprintf("controlhub %s", buildVersion)
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  controlhub [serve]               Start ControlHub HTTP server (never auto-migrates)")
+	fmt.Fprintln(w, "  controlhub migrate <action>      Run embedded SQL migrations explicitly (up | status | down-one)")
+	fmt.Fprintln(w, "  controlhub bootstrap-admin       Create or reactivate admin user from BOOTSTRAP_ADMIN_* env vars")
+	fmt.Fprintln(w, "  controlhub version               Print binary version")
+	fmt.Fprintln(w, "  controlhub help                  Show this help message")
+}

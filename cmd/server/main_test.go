@@ -3,8 +3,11 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/opscli"
 	"github.com/fan/controlhub/internal/serverboot"
 )
 
@@ -132,4 +136,113 @@ func TestBuildHTTPHandler_ConsoleHostingModes(t *testing.T) {
 
 func apiRouterForTest(deps api.Dependencies) http.Handler {
 	return api.NewRouter(deps)
+}
+
+func TestDispatchCommand_SubcommandsAndFailClosedGuards(t *testing.T) {
+	t.Run("no args and serve fall through to HTTP server without invoking migrations", func(t *testing.T) {
+		migrateCalled := false
+		runners := cliRunners{
+			loadDotEnv: func() error { return nil },
+			getenv:     func(string) string { return "" },
+			runMigrate: func(context.Context, string, opscli.MigrateAction, io.Writer) error {
+				migrateCalled = true
+				return nil
+			},
+		}
+		for _, args := range [][]string{nil, {}, {"serve"}} {
+			var out, errBuf bytes.Buffer
+			handled, code := dispatchCommand(args, &out, &errBuf, runners)
+			if handled || code != 0 {
+				t.Fatalf("args=%v: handled=%v code=%d, want false/0", args, handled, code)
+			}
+		}
+		if migrateCalled {
+			t.Fatal("default/serve startup must never run migrations automatically")
+		}
+	})
+
+	t.Run("version and help exit 0", func(t *testing.T) {
+		runners := cliRunners{}
+		for _, args := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+			var out, errBuf bytes.Buffer
+			handled, code := dispatchCommand(args, &out, &errBuf, runners)
+			if !handled || code != 0 || !strings.HasPrefix(out.String(), "controlhub ") {
+				t.Fatalf("args=%v: handled=%v code=%d out=%q", args, handled, code, out.String())
+			}
+		}
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"--help"}, &out, &errBuf, runners)
+		if !handled || code != 0 || !strings.Contains(out.String(), "controlhub migrate") {
+			t.Fatalf("help: handled=%v code=%d out=%q", handled, code, out.String())
+		}
+	})
+
+	t.Run("migrate dispatches explicit action only", func(t *testing.T) {
+		var gotAction opscli.MigrateAction
+		var gotDSN string
+		runners := cliRunners{
+			loadDotEnv: func() error { return nil },
+			getenv: func(k string) string {
+				if k == "DATABASE_DSN" {
+					return "u:p@tcp(127.0.0.1:3306)/controlhub"
+				}
+				return ""
+			},
+			runMigrate: func(_ context.Context, rawDSN string, action opscli.MigrateAction, out io.Writer) error {
+				gotDSN = rawDSN
+				gotAction = action
+				_, _ = io.WriteString(out, "ok\n")
+				return nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"migrate", "up"}, &out, &errBuf, runners)
+		if !handled || code != 0 || gotAction != opscli.MigrateUp || gotDSN == "" {
+			t.Fatalf("migrate up: handled=%v code=%d action=%q dsn=%q err=%q", handled, code, gotAction, gotDSN, errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"migrate", "invalid"}, &out, &errBuf, runners)
+		if !handled || code != 2 {
+			t.Fatalf("migrate invalid: handled=%v code=%d, want true/2", handled, code)
+		}
+	})
+
+	t.Run("bootstrap-admin validates env and invokes runner", func(t *testing.T) {
+		var gotCfg opscli.BootstrapAdminConfig
+		runners := cliRunners{
+			loadDotEnv: func() error { return nil },
+			getenv: func(k string) string {
+				switch k {
+				case "DATABASE_DSN":
+					return "u:p@tcp(127.0.0.1:3306)/controlhub"
+				case "BOOTSTRAP_ADMIN_EMAIL":
+					return "Ops@Example.com"
+				case "BOOTSTRAP_ADMIN_PASSWORD":
+					return "strong-pass"
+				default:
+					return ""
+				}
+			},
+			runBootstrapAdmin: func(_ context.Context, _ string, cfg opscli.BootstrapAdminConfig, out io.Writer) error {
+				gotCfg = cfg
+				opscli.PrintBootstrapAdminReport(out, cfg.Email, opscli.OutcomeCreated)
+				return nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"bootstrap-admin"}, &out, &errBuf, runners)
+		if !handled || code != 0 || gotCfg.Email != "ops@example.com" {
+			t.Fatalf("bootstrap-admin: handled=%v code=%d cfg=%+v err=%q", handled, code, gotCfg, errBuf.String())
+		}
+	})
+
+	t.Run("unknown command fails closed with exit 2", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"migarte"}, &out, &errBuf, cliRunners{})
+		if !handled || code != 2 || !strings.Contains(errBuf.String(), "unknown command") {
+			t.Fatalf("unknown cmd: handled=%v code=%d err=%q", handled, code, errBuf.String())
+		}
+	})
 }

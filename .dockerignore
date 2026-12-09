@@ -1,6 +1,6 @@
 # Keep Docker build contexts minimal and cacheable.
-# Note: internal/consoleassets/dist/ is intentionally NOT ignored so
-# BUILD_TAGS=console_embed can embed prebuilt Console SPA assets.
+# Note: internal/consoleassets/dist/ and migrations/ are intentionally NOT
+# ignored so BUILD_TAGS=console_embed and `controlhub migrate` embed their assets.
 .git
 .github
 .agents
@@ -22,7 +22,6 @@
 advisor-plans
 bin
 docs
-migrations
 scripts
 _frontend
 dist-release

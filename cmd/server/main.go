@@ -45,6 +45,10 @@ func buildHTTPHandler(apiHandler http.Handler, consoleDir string, embeddedFS fs.
 }
 
 func main() {
+	if handled, code := dispatchCommand(os.Args[1:], os.Stdout, os.Stderr, defaultCLIRunners(os.Getenv)); handled {
+		os.Exit(code)
+	}
+
 	if err := config.LoadDotEnv(); err != nil {
 		log.Fatalf("load .env: %v", err)
 	}

@@ -4,8 +4,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"fmt"
 	"io"
 	"log"
 	"os"
@@ -14,23 +12,19 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/fan/controlhub/internal/config"
-	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/opscli"
 )
 
-// bootstrapConfig carries the two operator-supplied credentials. The password
-// is presence-validated only; its exact bytes are hashed and never echoed.
 type bootstrapConfig struct {
 	email    string
 	password string
 }
 
-// bootstrapOutcome reports what the upsert did so the operator can see that an
-// existing account had its authorization version rotated.
-type bootstrapOutcome string
+type bootstrapOutcome = opscli.BootstrapAdminOutcome
 
 const (
-	outcomeCreated     bootstrapOutcome = "created"
-	outcomeReactivated bootstrapOutcome = "reactivated"
+	outcomeCreated     = opscli.OutcomeCreated
+	outcomeReactivated = opscli.OutcomeReactivated
 )
 
 func main() {
@@ -60,80 +54,25 @@ func main() {
 	printReport(os.Stdout, cfg.email, outcome)
 }
 
-// resolveBootstrapConfig requires BOTH credentials from the environment. A
-// missing or blank value is a hard error — the command never invents a default
-// identity or password. Email is normalized to lowercase to match Login lookup;
-// the password is trimmed for the presence check only and otherwise stored as
-// supplied.
 func resolveBootstrapConfig() (bootstrapConfig, error) {
-	email := strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAIL"))
-	if email == "" {
-		return bootstrapConfig{}, errors.New("BOOTSTRAP_ADMIN_EMAIL is not set (supply the administrator email explicitly)")
+	cfg, err := opscli.ResolveBootstrapAdminConfig(os.Getenv)
+	if err != nil {
+		return bootstrapConfig{}, err
 	}
-	password := os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")
-	if strings.TrimSpace(password) == "" {
-		return bootstrapConfig{}, errors.New("BOOTSTRAP_ADMIN_PASSWORD is not set (supply the administrator password explicitly)")
-	}
-	return bootstrapConfig{email: strings.ToLower(email), password: password}, nil
+	return bootstrapConfig{email: cfg.Email, password: cfg.Password}, nil
 }
 
-// hashPassword uses Argon2id via internal/service for new bootstrap credentials.
 func hashPassword(password string) string {
-	return service.HashPasswordArgon2id(password)
+	return opscli.HashBootstrapPassword(password)
 }
 
-// runBootstrap creates the administrator, or reactivates an existing account
-// while rotating authorization_version so previously issued Bearer Credentials
-// die. One idempotent upsert against the unique users.email — safe to run
-// repeatedly. MySQL affected rows: 1 = inserted, 2 = existing row updated; the
-// update path always bumps authorization_version, so an existing row is always
-// reported as 2.
 func runBootstrap(ctx context.Context, db *sql.DB, cfg bootstrapConfig) (bootstrapOutcome, error) {
-	var adminRoleID uint64
-	err := db.QueryRowContext(ctx, `select id from roles where name = 'admin' limit 1`).Scan(&adminRoleID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("admin role not found in roles table")
-	}
-	if err != nil {
-		return "", fmt.Errorf("look up admin role: %w", err)
-	}
-
-	res, err := db.ExecContext(ctx, `
-		insert into users (email, password_hash, display_name, role_id)
-		values (?, ?, 'ControlHub Admin', ?)
-		on duplicate key update
-			password_hash = values(password_hash),
-			display_name = values(display_name),
-			role_id = values(role_id),
-			is_active = 1,
-			authorization_version = authorization_version + 1`,
-		cfg.email, service.HashPasswordArgon2id(cfg.password), adminRoleID,
-	)
-	if err != nil {
-		return "", fmt.Errorf("upsert admin: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return "", err
-	}
-	switch affected {
-	case 1:
-		return outcomeCreated, nil
-	case 2:
-		return outcomeReactivated, nil
-	default:
-		return "", fmt.Errorf("upsert admin: unexpected affected rows %d", affected)
-	}
+	return opscli.RunBootstrapAdmin(ctx, db, opscli.BootstrapAdminConfig{
+		Email:    cfg.email,
+		Password: cfg.password,
+	})
 }
 
-// printReport prints ONLY the identity and outcome. The password and its hash
-// are never part of the report.
 func printReport(w io.Writer, email string, outcome bootstrapOutcome) {
-	fmt.Fprintln(w, "bootstrap-admin")
-	fmt.Fprintf(w, "  email:   %s\n", email)
-	fmt.Fprintf(w, "  role:    admin\n")
-	fmt.Fprintf(w, "  outcome: %s\n", outcome)
-	if outcome == outcomeReactivated {
-		fmt.Fprintln(w, "  prior credentials invalidated (authorization version rotated)")
-	}
+	opscli.PrintBootstrapAdminReport(w, email, outcome)
 }
