@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1
+
+# Multi-stage pure-Go (CGO_ENABLED=0) production image for ControlHub.
+#
+# Modes:
+#   1. API-only (default):
+#        docker build -t controlhub:api .
+#   2. Full-stack single binary (API + embedded Console SPA, zero Node.js):
+#        make docker-build-single-binary CONSOLE_DIST=/abs/path/to/ControlHub-Frontend/dist IMAGE=controlhub:latest
+#      or copy the built frontend dist/ into internal/consoleassets/dist/ and run:
+#        docker build --build-arg BUILD_TAGS=console_embed -t controlhub:latest .
+
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG BUILD_TAGS=""
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd ./cmd
+COPY internal ./internal
+
+RUN mkdir -p /out/etc && \
+    printf 'nonroot:x:65532:65532:nonroot:/:/sbin/nologin\n' > /out/etc/passwd && \
+    printf 'nonroot:x:65532:\n' > /out/etc/group
+
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    go build -trimpath \
+    ${BUILD_TAGS:+-tags "${BUILD_TAGS}"} \
+    -ldflags="-s -w" \
+    -o /out/controlhub ./cmd/server
+
+FROM scratch
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=builder /out/etc/passwd /etc/passwd
+COPY --from=builder /out/etc/group /etc/group
+COPY --from=builder /out/controlhub /controlhub
+
+ENV APP_PORT=8080
+EXPOSE 8080
+
+USER 65532:65532
+ENTRYPOINT ["/controlhub"]

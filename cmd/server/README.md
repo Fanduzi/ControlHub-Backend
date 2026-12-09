@@ -44,7 +44,7 @@ SIGTERM and SIGINT stop accepting new traffic and begin a bounded graceful drain
 - The execution service additionally wires `WithPGClaimOrchestration(queryDisclosureRepo)` (T10-C): the internal keyed PostgreSQL entry (`ExecutePGClaimed`) shares the canonical five-part disclosure policy store for its provenance preflight. No HTTP route exposes the keyed entry — PostgreSQL POST execution stays closed unless the deployment flag `CONTROLHUB_PG_HTTP_ENTRIES=on` opens it at Build.
 - Release gate (Production Enablement R2): when `Config.PGHTTPEntries` is on, `serverboot.Build` opens `WithPGHTTPEntries` and `WithConnectionLister` together in one branch; both stay off otherwise. The flag opens the surface only — per-connection `enabled`/`environment_policy`/DSN binding and all guards/disclosure/finalize mechanics are unchanged, and closing the flag again removes no history, claims, or audit rows.
 - Non-production PostgreSQL lock evidence uses the existing terminal execution chain and its separate `CONTROLHUB_PG_LOCK_EVIDENCE=on` opt-in. [Setup](../../docs/pg-lock-evidence.md)
-- Startup warms `pgsql.GuardPG` once (T10-C): the wazero-backed pg_query compiler loads lazily and would otherwise charge a multi-second process-wide compile to the first governed attempt's frozen statement budget.
+- When `CONTROLHUB_PG_HTTP_ENTRIES=on`, startup warms `pgsql.Prewarm(4)` once (T10-C) using shared-memory wazero WASM compilation plus `debug.FreeOSMemory()` so the first governed PG attempt never pays cold compilation inside its frozen statement budget; default-closed builds keep PG WASM lazy for fast startup and minimal idle RSS.
 
 ## Exports
 - (binary entry point, no exported Go symbols)

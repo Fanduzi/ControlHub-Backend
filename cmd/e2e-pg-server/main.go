@@ -34,6 +34,7 @@ import (
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/consolebff"
+	"github.com/fan/controlhub/internal/pgsql"
 	"github.com/fan/controlhub/internal/serverboot"
 )
 
@@ -122,6 +123,9 @@ func main() {
 	//      per-connection resolver-verified runtime status.
 	parts.MachinePrincipals.WithPersonalQueries()
 	parts.QueryExecutionService.WithPGHTTPEntries()
+	if err := pgsql.Prewarm(4); err != nil {
+		log.Fatalf("pg guard warm-up: %v", err)
+	}
 	deps.QueryTargetService = parts.QueryTargetService.WithConnectionLister(parts.QueryExecutions)
 	// Test/CI-only E2E headroom: the Vite SPA + single-process Go suite runs
 	// >30 fixture logins per minute per shard. Production cmd/server always
