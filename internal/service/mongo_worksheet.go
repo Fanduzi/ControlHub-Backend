@@ -26,23 +26,26 @@ import (
 )
 
 const (
-	mongoWorksheetTimeout = 2 * time.Second
-	mongoManifestMaxBytes = 64 << 10
-	mongoStatementMaxLen  = 4096
-	mongoFieldValueLimit  = 1024
-	mongoRowLimitDefault  = 50
-	mongoRowLimitMax      = 100
-	mongoFilterFieldMax   = 16
-	mongoSortFieldMax     = 4
-	mongoCollectionFields = 32
-	mongoDefaultMaxTimeMS = 500
-	mongoComment          = "controlhub-worksheet"
+	mongoWorksheetTimeout    = 2 * time.Second
+	mongoManifestMaxBytes    = 64 << 10
+	mongoStatementMaxLen     = 4096
+	mongoFieldValueLimit     = 1024
+	mongoRowLimitDefault     = 50
+	mongoRowLimitMax         = 100
+	mongoFilterFieldMax      = 16
+	mongoSortFieldMax        = 4
+	mongoAggregateMaxStages  = 5
+	mongoGroupAccumulatorMax = 8
+	mongoCollectionFields    = 32
+	mongoDefaultMaxTimeMS    = 500
+	mongoComment             = "controlhub-worksheet"
 )
 
 var (
-	mongoName  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	mongoField = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
-	mongoFind  = regexp.MustCompile(`^db\.([A-Za-z0-9_-]{1,64})\.find\(`)
+	mongoName      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	mongoField     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+	mongoFind      = regexp.MustCompile(`^db\.([A-Za-z0-9_-]{1,64})\.find\(`)
+	mongoAggregate = regexp.MustCompile(`^db\.([A-Za-z0-9_-]{1,64})\.aggregate\(`)
 )
 
 // MongoWorksheet binds one trusted non-production MongoDB target to one
@@ -70,17 +73,18 @@ func (s *MongoWorksheet) WithTargetPoolCache(cache *TargetPoolCache) *MongoWorks
 }
 
 type mongoApproval struct {
-	TargetID      uint64                                           `json:"targetId"`
-	Environment   string                                           `json:"environment"`
-	Address       string                                           `json:"address"`
-	User          string                                           `json:"user"`
-	CredentialRef string                                           `json:"credentialRef"`
-	CAPEM         string                                           `json:"caPem"`
-	Users         []uint64                                         `json:"users"`
-	Database      string                                           `json:"database"`
-	Collections   map[string]map[string]model.ResultDisclosureMode `json:"collections"`
-	MaxTimeMS     *int                                             `json:"maxTimeMS"`
-	Limits        *worksheetRunLimitsWire                          `json:"limits"`
+	TargetID       uint64                                           `json:"targetId"`
+	Environment    string                                           `json:"environment"`
+	Address        string                                           `json:"address"`
+	User           string                                           `json:"user"`
+	CredentialRef  string                                           `json:"credentialRef"`
+	CAPEM          string                                           `json:"caPem"`
+	Users          []uint64                                         `json:"users"`
+	Database       string                                           `json:"database"`
+	Collections    map[string]map[string]model.ResultDisclosureMode `json:"collections"`
+	AllowAggregate bool                                             `json:"allowAggregate,omitempty"`
+	MaxTimeMS      *int                                             `json:"maxTimeMS"`
+	Limits         *worksheetRunLimitsWire                          `json:"limits"`
 
 	limits    worksheetRunLimits
 	maxTimeMS int64
@@ -253,14 +257,26 @@ func (s *MongoWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 	target.Governance.SafetyState = model.SafetyStateReadonlySandboxEnabled
 	target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 	target.Governance.SafetyNote = "Approved read-only MongoDB worksheet"
-	target.Governance.PolicyNotes = []string{"Non-production, index-backed find on approved collections and fields"}
+	policyNote := "Non-production, index-backed find on approved collections and fields"
+	if a.AllowAggregate {
+		policyNote = "Non-production, index-backed find and bounded aggregate on approved collections and fields"
+	}
+	target.Governance.PolicyNotes = []string{policyNote}
+}
+
+// mongoStatementPreview is the fixed literal-free evidence label for MongoDB.
+func mongoStatementPreview(statement string) string {
+	if mongoAggregate.MatchString(strings.Trim(statement, " \t\r\n")) {
+		return "MongoDB aggregate"
+	}
+	return "MongoDB find"
 }
 
 func (s *MongoWorksheet) execute(ctx context.Context, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest) (model.QueryExecuteResponse, error) {
 	started := time.Now()
 	attempt, cancel := context.WithTimeout(ctx, mongoWorksheetTimeout)
 	defer cancel()
-	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "mongodb", StatementPreview: "MongoDB find", Status: model.QueryExecutionSuccess, ReservationID: identity.ReservationID}
+	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "mongodb", StatementPreview: mongoStatementPreview(req.Statement), Status: model.QueryExecutionSuccess, ReservationID: identity.ReservationID}
 	if identity.Kind == model.QueryExecutionActorUser {
 		rec.ActorUserID = identity.ID
 	} else {
@@ -314,7 +330,11 @@ func (s *MongoWorksheet) read(ctx context.Context, cancel context.CancelFunc, id
 	if (req.Database != "" && req.Database != a.Database) || req.Schema != "" || req.ClientExecutionID != "" || req.ClickHouseGeneration != "" || len(req.Statement) > mongoStatementMaxLen {
 		return nil, nil, false, nil, 0, ErrQueryValidationFailed
 	}
-	query, err := parseMongoFind(strings.Trim(req.Statement, " \t\r\n"), a)
+	trimmed := strings.Trim(req.Statement, " \t\r\n")
+	if mongoAggregate.MatchString(trimmed) {
+		return s.readAggregate(ctx, cancel, identity, target, req, a, trimmed, rec)
+	}
+	query, err := parseMongoFind(trimmed, a)
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}
@@ -388,54 +408,224 @@ func (s *MongoWorksheet) read(ctx context.Context, cancel context.CancelFunc, id
 	return columns, rows, truncated, cellTruncated, maxRows, err
 }
 
-// runFind acquires a target-scoped MongoDB client (reused when poolCache is
-// configured, or short-lived per attempt when nil), proves the plan is
-// index-backed, then runs the capped find.
-func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mongoCredential, tlsConfig *tls.Config, query mongoFindQuery, maxRows int, page *mongoResultPage, remote *model.QueryExecutionRemoteState) ([]map[string]mongoCell, bool, error) {
-	var client *mongo.Client
+func (s *MongoWorksheet) readAggregate(ctx context.Context, cancel context.CancelFunc, identity model.QueryExecutionIdentity, target model.QueryTarget, req model.QueryExecuteRequest, a mongoApproval, statement string, rec *model.QueryExecutionRecord) ([]model.QueryResultColumn, [][]any, bool, [][]bool, int, error) {
+	if req.Pagination != nil || req.MongoSnapshot != "" {
+		return nil, nil, false, nil, 0, ErrQueryValidationFailed
+	}
+	query, err := parseMongoAggregate(statement, a)
+	if err != nil {
+		return nil, nil, false, nil, 0, err
+	}
+	maxRows := req.MaxRows
+	if maxRows <= 0 {
+		maxRows = mongoRowLimitDefault
+	}
+	if maxRows > mongoRowLimitMax {
+		maxRows = mongoRowLimitMax
+	}
+	limit := maxRows
+	probeExtra := true
+	if query.hasUserLimit && query.userLimit <= maxRows {
+		limit = query.userLimit
+		probeExtra = false
+	}
+	cred, tlsConfig, err := s.binding(ctx, target, a)
+	if err != nil {
+		return nil, nil, false, nil, 0, err
+	}
+	user, err := personalApprovalUser(identity)
+	if err != nil {
+		return nil, nil, false, nil, 0, err
+	}
+	release, ok := s.limiter.acquire(target.ResourceID, user, a.limits)
+	if !ok {
+		return nil, nil, false, nil, 0, ErrQueryRateLimited
+	}
+	defer release()
+	unregister := s.execution.registerActiveQuery(ctx, target, identity, a.Database, "", cancel)
+	defer unregister()
+	fields, truncated, err := s.runAggregate(ctx, a, cred, tlsConfig, query, limit, probeExtra, &rec.RemoteState)
+	unregister()
+	if err != nil {
+		return nil, nil, false, nil, 0, err
+	}
+	columns := make([]model.QueryResultColumn, 0, len(query.columns))
+	plan := DisclosurePlan{Columns: make([]ColumnDisclosure, 0, len(query.columns))}
+	for _, name := range query.columns {
+		mode := query.columnModes[name]
+		columns = append(columns, model.QueryResultColumn{Name: name, DatabaseType: "bson", Nullable: true})
+		plan.Columns = append(plan.Columns, ColumnDisclosure{Mode: mode, CopyAllowed: mode == model.ResultDisclosureRawCopyAllowed})
+	}
+	rows := make([][]any, 0, len(fields))
+	cellTruncated := make([][]bool, 0, len(fields))
+	for _, doc := range fields {
+		row := make([]any, len(query.columns))
+		marks := make([]bool, len(query.columns))
+		for i, name := range query.columns {
+			cell := doc[name]
+			if cell.truncated {
+				marks[i] = true
+			} else {
+				row[i] = cell.value
+			}
+		}
+		rows = append(rows, row)
+		cellTruncated = append(cellTruncated, marks)
+	}
+	columns, rows, err = s.execution.disclosure.Apply(plan, columns, rows)
+	return columns, rows, truncated, cellTruncated, limit, err
+}
+
+func (s *MongoWorksheet) acquireClient(ctx context.Context, a mongoApproval, cred mongoCredential, tlsConfig *tls.Config) (*mongo.Client, func(), error) {
 	if s.poolCache != nil {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
-			return nil, false, context.DeadlineExceeded
+			return nil, nil, context.DeadlineExceeded
 		}
 		leased, release, err := s.poolCache.AcquireMongo(ctx, a.Address, a.Database, cred.username, cred.password, cred.authSource, []byte(a.CAPEM), tlsConfig)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				return nil, false, err
+				return nil, nil, err
 			}
-			return nil, false, ErrQueryBackendFailure
+			return nil, nil, ErrQueryBackendFailure
 		}
-		defer release()
-		client = leased
-	} else {
-		opts := options.Client().
-			SetHosts([]string{a.Address}).
-			SetDirect(true).
-			SetAuth(options.Credential{AuthMechanism: "SCRAM-SHA-256", Username: cred.username, Password: cred.password, AuthSource: cred.authSource}).
-			SetTLSConfig(tlsConfig).
-			SetReadPreference(readpref.SecondaryPreferred()).
-			SetMaxPoolSize(1).
-			SetRetryReads(false).
-			SetRetryWrites(false).
-			SetAppName(mongoComment)
-		if deadline, ok := ctx.Deadline(); ok {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				return nil, false, context.DeadlineExceeded
-			}
-			opts.SetServerSelectionTimeout(remaining).SetConnectTimeout(remaining)
-		}
-		ephemeral, err := mongo.Connect(opts)
-		if err != nil {
-			return nil, false, ErrQueryBackendFailure
-		}
-		defer func() {
-			// A wedged server must not hold the goroutine or the limiter slots.
-			disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), time.Second)
-			defer disconnectCancel()
-			_ = ephemeral.Disconnect(disconnectCtx)
-		}()
-		client = ephemeral
+		return leased, release, nil
 	}
+	opts := options.Client().
+		SetHosts([]string{a.Address}).
+		SetDirect(true).
+		SetAuth(options.Credential{AuthMechanism: "SCRAM-SHA-256", Username: cred.username, Password: cred.password, AuthSource: cred.authSource}).
+		SetTLSConfig(tlsConfig).
+		SetReadPreference(readpref.SecondaryPreferred()).
+		SetMaxPoolSize(1).
+		SetRetryReads(false).
+		SetRetryWrites(false).
+		SetAppName(mongoComment)
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, nil, context.DeadlineExceeded
+		}
+		opts.SetServerSelectionTimeout(remaining).SetConnectTimeout(remaining)
+	}
+	ephemeral, err := mongo.Connect(opts)
+	if err != nil {
+		return nil, nil, ErrQueryBackendFailure
+	}
+	cleanup := func() {
+		// A wedged server must not hold the goroutine or the limiter slots.
+		disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), time.Second)
+		defer disconnectCancel()
+		_ = ephemeral.Disconnect(disconnectCtx)
+	}
+	return ephemeral, cleanup, nil
+}
+
+// runAggregate explains the bounded pipeline first to prove an index-backed
+// initial access plan, then executes it with allowDiskUse: false, hint, and
+// server-side per-cell byte capping.
+func (s *MongoWorksheet) runAggregate(ctx context.Context, a mongoApproval, cred mongoCredential, tlsConfig *tls.Config, query mongoAggregateQuery, limit int, probeExtra bool, remote *model.QueryExecutionRemoteState) ([]map[string]mongoCell, bool, error) {
+	client, release, err := s.acquireClient(ctx, a, cred, tlsConfig)
+	if err != nil {
+		return nil, false, err
+	}
+	defer release()
+	db := client.Database(a.Database)
+	fetch := limit
+	if probeExtra {
+		fetch++
+	}
+	runOpts := options.RunCmd().SetReadPreference(readpref.SecondaryPreferred())
+
+	*remote = model.QueryExecutionRemoteUnknown
+	explainAgg := bson.D{
+		{Key: "aggregate", Value: query.collection},
+		{Key: "pipeline", Value: query.explainPipeline(fetch)},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "allowDiskUse", Value: false},
+	}
+	explain := bson.D{
+		{Key: "explain", Value: explainAgg},
+		{Key: "verbosity", Value: "queryPlanner"},
+		{Key: "maxTimeMS", Value: a.maxTimeMS},
+	}
+	var planOut bson.M
+	if err := db.RunCommand(deadlineFreeContext{ctx}, explain, runOpts).Decode(&planOut); err != nil {
+		return nil, false, mongoReplyError(err, remote)
+	}
+	*remote = model.QueryExecutionRemoteCompleted
+	indexName, ok := mongoAggregateIndexGate(planOut, query.hasGroup, len(query.postSort) > 0)
+	if !ok {
+		return nil, false, ErrQueryIndexRequired
+	}
+
+	aggCmd := bson.D{
+		{Key: "aggregate", Value: query.collection},
+		{Key: "pipeline", Value: query.execPipeline(fetch)},
+		{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: fetch + 1}}},
+		{Key: "allowDiskUse", Value: false},
+		{Key: "maxTimeMS", Value: a.maxTimeMS},
+		{Key: "hint", Value: indexName},
+		{Key: "comment", Value: mongoComment},
+	}
+	var out bson.M
+	if err := db.RunCommand(deadlineFreeContext{ctx}, aggCmd, runOpts).Decode(&out); err != nil {
+		return nil, false, mongoReplyError(err, remote)
+	}
+	*remote = model.QueryExecutionRemoteCompleted
+	cursor := mongoDocM(out["cursor"])
+	if cursor == nil {
+		return nil, false, ErrQueryBackendFailure
+	}
+	var cursorID int64 = -1
+	switch id := cursor["id"].(type) {
+	case int64:
+		cursorID = id
+	case int32:
+		cursorID = int64(id)
+	}
+	if cursorID != 0 {
+		return nil, false, ErrQueryBackendFailure
+	}
+	batch, ok := cursor["firstBatch"].(bson.A)
+	if !ok || len(batch) > fetch {
+		return nil, false, ErrQueryBackendFailure
+	}
+	docs := make([]map[string]mongoCell, 0, len(batch))
+	for _, item := range batch {
+		raw := mongoDocM(item)
+		if raw == nil {
+			return nil, false, ErrQueryBackendFailure
+		}
+		doc := make(map[string]mongoCell, len(query.columns))
+		for _, name := range query.columns {
+			var cell mongoCell
+			if over, _ := raw[query.overFlag(name)].(bool); over {
+				cell.truncated = true
+			} else if value, bad := mongoCellValue(raw[query.projectionAlias(name)]); bad {
+				cell.truncated = true
+			} else {
+				cell.value = value
+			}
+			doc[name] = cell
+		}
+		docs = append(docs, doc)
+	}
+	truncated := len(docs) > limit
+	if truncated {
+		docs = docs[:limit]
+	}
+	return docs, truncated, nil
+}
+
+// runFind acquires a target-scoped MongoDB client (reused when poolCache is
+// configured, or short-lived per attempt when nil), proves the plan is
+// index-backed, then runs the capped find.
+func (s *MongoWorksheet) runFind(ctx context.Context, a mongoApproval, cred mongoCredential, tlsConfig *tls.Config, query mongoFindQuery, maxRows int, page *mongoResultPage, remote *model.QueryExecutionRemoteState) ([]map[string]mongoCell, bool, error) {
+	client, release, err := s.acquireClient(ctx, a, cred, tlsConfig)
+	if err != nil {
+		return nil, false, err
+	}
+	defer release()
 	db := client.Database(a.Database)
 
 	// The explain is the first server command; past this point a disconnect

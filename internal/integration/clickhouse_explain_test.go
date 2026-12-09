@@ -96,6 +96,8 @@ func testCHExplain(t *testing.T, h http.Handler, id uint64, token, other, genera
 		t.Fatal("fixture SELECT must fail during execution", control.Code)
 	}
 	call(throwingRead, token, generation, 200, "success", "")
+	// Expanded predicates (IN, IS NOT NULL) and governed single-column aggregates share Run's compiler.
+	call("SELECT request_date, sum(id) AS total, uniqExact(id) AS uniq_ids FROM plan_events WHERE request_date IN ('2026-02-01', '2026-02-02') AND id IS NOT NULL GROUP BY request_date ORDER BY total DESC", token, generation, 200, "success", "")
 	call("EXPLAIN ANALYZE SELECT id FROM plan_events", token, generation, 400, "rejected", "validation_failed")
 	call("DELETE FROM plan_events", token, generation, 400, "rejected", "validation_failed")
 	call("SELECT id FROM sample", token, generation, 403, "rejected", "query_not_allowed")

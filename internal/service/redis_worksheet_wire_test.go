@@ -205,6 +205,7 @@ type fakeRedisServer struct {
 	mu       sync.Mutex
 	commands [][]string
 	replies  map[string]string
+	handler  func(args []string) (string, bool)
 	cert     tls.Certificate
 	certPEM  []byte
 	listener net.Listener
@@ -212,6 +213,14 @@ type fakeRedisServer struct {
 }
 
 func startFakeRedisServer(t *testing.T, replies map[string]string) *fakeRedisServer {
+	t.Helper()
+	return startFakeRedisHandlerServer(t, func(args []string) (string, bool) {
+		reply, ok := replies[strings.ToUpper(args[0])]
+		return reply, ok
+	})
+}
+
+func startFakeRedisHandlerServer(t *testing.T, handler func(args []string) (string, bool)) *fakeRedisServer {
 	t.Helper()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -238,7 +247,7 @@ func startFakeRedisServer(t *testing.T, replies map[string]string) *fakeRedisSer
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &fakeRedisServer{replies: replies, cert: cert, certPEM: certPEM, listener: listener, done: make(chan struct{})}
+	s := &fakeRedisServer{handler: handler, cert: cert, certPEM: certPEM, listener: listener, done: make(chan struct{})}
 	go s.serve()
 	t.Cleanup(func() { s.listener.Close() })
 	return s
@@ -271,7 +280,7 @@ func (s *fakeRedisServer) serve() {
 		s.mu.Lock()
 		s.commands = append(s.commands, args)
 		s.mu.Unlock()
-		reply, ok := s.replies[strings.ToUpper(args[0])]
+		reply, ok := s.handler(args)
 		if !ok {
 			// An unexpected command means the client broke the fixed protocol.
 			return
@@ -391,5 +400,245 @@ func TestRedisWorksheetHGETWire(t *testing.T) {
 				t.Fatalf("server saw commands %v, want %v", names, tc.wantCommands)
 			}
 		})
+	}
+}
+
+func TestRedisWorksheetLRANGEWire(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reply     string
+		start     int64
+		stop      int64
+		want      []string
+		err       error
+		completed bool
+	}{
+		{name: "items", reply: "*2\r\n$3\r\none\r\n$3\r\ntwo\r\n", start: 0, stop: 4, want: []string{"one", "two"}, completed: true},
+		{name: "empty", reply: "*0\r\n", start: 0, stop: 4, want: []string{}, completed: true},
+		{name: "wrongtype", reply: "-WRONGTYPE not a list\r\n", start: 0, stop: 4, err: ErrQueryValidationFailed, completed: true},
+		{name: "noperm", reply: "-NOPERM denied\r\n", start: 0, stop: 4, err: ErrQueryNotAllowed, completed: true},
+		{name: "oversized element rejected before allocation", reply: "*1\r\n$1025\r\n", start: 0, stop: 4, err: ErrQueryResultTooLarge, completed: true},
+		{name: "invalid utf8", reply: "*1\r\n$1\r\n\xff\r\n", start: 0, stop: 4, err: ErrQueryValidationFailed, completed: true},
+		{name: "more items than requested span", reply: "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n", start: 0, stop: 1, err: ErrQueryBackendFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startFakeRedisServer(t, map[string]string{"AUTH": "+OK\r\n", "LRANGE": tc.reply})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			remote := model.QueryExecutionRemoteNone
+			got, err := readRedisLRANGE(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:list", tc.start, tc.stop, &remote)
+			if !errors.Is(err, tc.err) || !slices.Equal(got, tc.want) || (remote == model.QueryExecutionRemoteCompleted) != tc.completed {
+				t.Fatalf("got=%v err=%v remote=%s", got, err, remote)
+			}
+			<-server.done
+			if names := commandNames(server.received()); !slices.Equal(names, []string{"AUTH", "LRANGE"}) {
+				t.Fatalf("commands=%v", names)
+			}
+		})
+	}
+}
+
+func TestRedisWorksheetHGETALLUsesBoundedHSCAN(t *testing.T) {
+	t.Run("multi-round dedupe and sort", func(t *testing.T) {
+		round := 0
+		server := startFakeRedisHandlerServer(t, func(args []string) (string, bool) {
+			switch strings.ToUpper(args[0]) {
+			case "AUTH":
+				return "+OK\r\n", true
+			case "HSCAN":
+				round++
+				if round == 1 {
+					return "*2\r\n$1\r\n7\r\n*4\r\n$1\r\nb\r\n$2\r\nv2\r\n$1\r\na\r\n$2\r\nv1\r\n", true
+				}
+				return "*2\r\n$1\r\n0\r\n*4\r\n$1\r\na\r\n$2\r\nv1\r\n$1\r\nc\r\n$2\r\nv3\r\n", true
+			default:
+				return "", false
+			}
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		res, err := readRedisHGETALL(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:hash", &remote)
+		if err != nil || res.truncated || remote != model.QueryExecutionRemoteCompleted {
+			t.Fatalf("res=%+v err=%v remote=%s", res, err, remote)
+		}
+		want := []redisHashPair{{field: "a", value: "v1"}, {field: "b", value: "v2"}, {field: "c", value: "v3"}}
+		if !slices.Equal(res.pairs, want) {
+			t.Fatalf("pairs=%+v want=%+v", res.pairs, want)
+		}
+		<-server.done
+		if names := commandNames(server.received()); !slices.Equal(names, []string{"AUTH", "HSCAN", "HSCAN"}) {
+			t.Fatalf("commands=%v (must never issue raw HGETALL)", names)
+		}
+	})
+
+	t.Run("caps at 4 rounds and sets truncated", func(t *testing.T) {
+		server := startFakeRedisServer(t, map[string]string{
+			"AUTH":  "+OK\r\n",
+			"HSCAN": "*2\r\n$1\r\n9\r\n*0\r\n",
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		res, err := readRedisHGETALL(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:hash", &remote)
+		if err != nil || !res.truncated || len(res.pairs) != 0 {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+		<-server.done
+		if names := commandNames(server.received()); !slices.Equal(names, []string{"AUTH", "HSCAN", "HSCAN", "HSCAN", "HSCAN"}) {
+			t.Fatalf("commands=%v", names)
+		}
+	})
+
+	t.Run("caps single listpack reply at 50 pairs", func(t *testing.T) {
+		var b strings.Builder
+		fmt.Fprintf(&b, "*2\r\n$1\r\n0\r\n*%d\r\n", 55*2)
+		for i := 0; i < 55; i++ {
+			f := fmt.Sprintf("f%02d", i)
+			fmt.Fprintf(&b, "$%d\r\n%s\r\n$1\r\nv\r\n", len(f), f)
+		}
+		server := startFakeRedisServer(t, map[string]string{"AUTH": "+OK\r\n", "HSCAN": b.String()})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		res, err := readRedisHGETALL(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:hash", &remote)
+		if err != nil || !res.truncated || len(res.pairs) != 50 {
+			t.Fatalf("len=%d truncated=%v err=%v", len(res.pairs), res.truncated, err)
+		}
+	})
+
+	t.Run("rejects oversized value", func(t *testing.T) {
+		server := startFakeRedisServer(t, map[string]string{"AUTH": "+OK\r\n", "HSCAN": "*2\r\n$1\r\n0\r\n*2\r\n$1\r\nf\r\n$1025\r\n"})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		if _, err := readRedisHGETALL(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:hash", &remote); !errors.Is(err, ErrQueryResultTooLarge) {
+			t.Fatalf("err=%v, want ErrQueryResultTooLarge", err)
+		}
+	})
+}
+
+func TestRedisWorksheetSMEMBERSUsesBoundedSSCAN(t *testing.T) {
+	t.Run("multi-round dedupe and sort", func(t *testing.T) {
+		round := 0
+		server := startFakeRedisHandlerServer(t, func(args []string) (string, bool) {
+			switch strings.ToUpper(args[0]) {
+			case "AUTH":
+				return "+OK\r\n", true
+			case "SSCAN":
+				round++
+				if round == 1 {
+					return "*2\r\n$1\r\n3\r\n*2\r\n$4\r\nbeta\r\n$5\r\nalpha\r\n", true
+				}
+				return "*2\r\n$1\r\n0\r\n*2\r\n$5\r\nalpha\r\n$5\r\ngamma\r\n", true
+			default:
+				return "", false
+			}
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		res, err := readRedisSMEMBERS(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:set", &remote)
+		if err != nil || res.truncated || !slices.Equal(res.members, []string{"alpha", "beta", "gamma"}) {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+		<-server.done
+		if names := commandNames(server.received()); !slices.Equal(names, []string{"AUTH", "SSCAN", "SSCAN"}) {
+			t.Fatalf("commands=%v (must never issue raw SMEMBERS)", names)
+		}
+	})
+
+	t.Run("caps single reply at 50 members", func(t *testing.T) {
+		var b strings.Builder
+		fmt.Fprintf(&b, "*2\r\n$1\r\n0\r\n*%d\r\n", 60)
+		for i := 0; i < 60; i++ {
+			m := fmt.Sprintf("m%02d", i)
+			fmt.Fprintf(&b, "$%d\r\n%s\r\n", len(m), m)
+		}
+		server := startFakeRedisServer(t, map[string]string{"AUTH": "+OK\r\n", "SSCAN": b.String()})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		res, err := readRedisSMEMBERS(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:set", &remote)
+		if err != nil || !res.truncated || len(res.members) != 50 {
+			t.Fatalf("len=%d truncated=%v err=%v", len(res.members), res.truncated, err)
+		}
+	})
+}
+
+func TestRedisWorksheetZRANGEWire(t *testing.T) {
+	t.Run("withscores preserves lossless score strings", func(t *testing.T) {
+		server := startFakeRedisServer(t, map[string]string{
+			"AUTH":   "+OK\r\n",
+			"ZRANGE": "*4\r\n$5\r\nalice\r\n$16\r\n9007199254740993\r\n$3\r\nbob\r\n$4\r\n12.5\r\n",
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		got, err := readRedisZRANGE(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:zset", 0, 5, true, &remote)
+		want := []redisZSetEntry{{member: "alice", score: "9007199254740993"}, {member: "bob", score: "12.5"}}
+		if err != nil || !slices.Equal(got, want) || remote != model.QueryExecutionRemoteCompleted {
+			t.Fatalf("got=%+v err=%v remote=%s", got, err, remote)
+		}
+		<-server.done
+		cmds := server.received()
+		if len(cmds) != 2 || !slices.Equal(cmds[1], []string{"ZRANGE", "demo:zset", "0", "5", "WITHSCORES"}) {
+			t.Fatalf("commands=%v", cmds)
+		}
+	})
+
+	t.Run("odd withscores array fails closed", func(t *testing.T) {
+		server := startFakeRedisServer(t, map[string]string{"AUTH": "+OK\r\n", "ZRANGE": "*1\r\n$5\r\nalice\r\n"})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		remote := model.QueryExecutionRemoteNone
+		if _, err := readRedisZRANGE(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), "demo:zset", 0, 5, true, &remote); !errors.Is(err, ErrQueryBackendFailure) {
+			t.Fatalf("err=%v, want ErrQueryBackendFailure", err)
+		}
+	})
+}
+
+func TestRedisWorksheetSLOWLOGWireStripsArguments(t *testing.T) {
+	// 6-field Redis 4+ slowlog entry carrying sensitive key/value arguments and
+	// client network identity, plus a 4-field entry. Only id, timestamp_utc,
+	// duration_us and uppercase command_name may survive.
+	reply := "*2\r\n" +
+		"*6\r\n" +
+		":101\r\n" +
+		":1700000000\r\n" +
+		":2540\r\n" +
+		"*3\r\n$3\r\nset\r\n$15\r\nsecret:api:key1\r\n$18\r\nplaintext-password\r\n" +
+		"$15\r\n10.0.0.42:54321\r\n" +
+		"$12\r\nadmin-client\r\n" +
+		"*4\r\n" +
+		":100\r\n" +
+		":1699999900\r\n" +
+		":42\r\n" +
+		"*2\r\n$4\r\nHGET\r\n$11\r\nprivate:key\r\n"
+
+	server := startFakeRedisServer(t, map[string]string{"AUTH": "+OK\r\n", "SLOWLOG": reply})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	remote := model.QueryExecutionRemoteNone
+	entries, err := readRedisSLOWLOG(ctx, server.listener.Addr().String(), "reader", "secret", server.clientTLSConfig(t), 10, &remote)
+	if err != nil || remote != model.QueryExecutionRemoteCompleted {
+		t.Fatalf("entries=%+v err=%v remote=%s", entries, err, remote)
+	}
+	want := []redisSlowlogEntry{
+		{id: "101", timestampUTC: time.Unix(1700000000, 0).UTC().Format(time.RFC3339), durationUS: "2540", commandName: "SET"},
+		{id: "100", timestampUTC: time.Unix(1699999900, 0).UTC().Format(time.RFC3339), durationUS: "42", commandName: "HGET"},
+	}
+	if !slices.Equal(entries, want) {
+		t.Fatalf("entries=%+v, want=%+v", entries, want)
+	}
+	serialized := fmt.Sprintf("%+v", entries)
+	for _, secret := range []string{"secret:api:key1", "plaintext-password", "10.0.0.42", "admin-client", "private:key"} {
+		if strings.Contains(serialized, secret) {
+			t.Fatalf("slowlog leaked %q: %s", secret, serialized)
+		}
+	}
+	<-server.done
+	if cmds := server.received(); len(cmds) != 2 || !slices.Equal(cmds[1], []string{"SLOWLOG", "GET", "10"}) {
+		t.Fatalf("commands=%v", cmds)
 	}
 }

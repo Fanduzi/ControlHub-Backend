@@ -8,18 +8,34 @@ import (
 	ast "github.com/AfterShip/clickhouse-sql-parser/parser"
 )
 
+// chAggregate is one governed ClickHouse aggregate select item.
+type chAggregate struct {
+	fn    string // canonical: "count", "sum", "min", "max", "avg", "uniqExact"
+	col   string // empty for "count"; source column identifier otherwise
+	alias string
+}
+
+func (a chAggregate) sqlExpr() string {
+	if a.fn == "count" {
+		return "count()"
+	}
+	return a.fn + "(src.`" + a.col + "`)"
+}
+
 // The dialect parser owns syntax. This plan retains only the worksheet operations
 // for which we can bind every source column. We never execute the input or serialize
 // an arbitrary AST subtree back to SQL.
 type chSelect struct {
-	template                 *chTemplate
-	table                    string
-	columns                  []string
-	countAlias, group, order string
-	where                    ast.Expr
-	descending               bool
-	limit                    uint64
-	hasLimit                 bool
+	template   *chTemplate
+	table      string
+	columns    []string
+	aggregates map[string]chAggregate
+	group      string
+	order      string
+	where      ast.Expr
+	descending bool
+	limit      uint64
+	hasLimit   bool
 }
 
 func parseCHSelect(statement string) (chSelect, error) {
@@ -51,18 +67,20 @@ func parseCHSelect(statement string) (chSelect, error) {
 		if len(item.Modifiers) != 0 {
 			return q, ErrQueryValidationFailed
 		}
-		name := chColumnName(item.Expr)
-		if chCountFunction(item.Expr) {
-			if q.countAlias != "" {
+		var name string
+		if agg, ok, err := chParseAggregate(item.Expr, item.Alias); err != nil {
+			return q, err
+		} else if ok {
+			if q.aggregates == nil {
+				q.aggregates = make(map[string]chAggregate)
+			}
+			name = agg.alias
+			q.aggregates[name] = agg
+		} else {
+			if item.Alias != nil {
 				return q, ErrQueryValidationFailed
 			}
-			name = "count"
-			if item.Alias != nil {
-				name = chColumnName(item.Alias)
-			}
-			q.countAlias = name
-		} else if item.Alias != nil {
-			return q, ErrQueryValidationFailed
+			name = chColumnName(item.Expr)
 		}
 		if name == "" || slices.Contains(q.columns, name) {
 			return q, ErrQueryValidationFailed
@@ -81,16 +99,21 @@ func parseCHSelect(statement string) (chSelect, error) {
 			return q, ErrQueryValidationFailed
 		}
 		q.group = chColumnName(chSingleItem(list))
-		if q.group == "" || q.countAlias == "" || q.group == q.countAlias || !slices.Contains(q.columns, q.group) {
+		if q.group == "" || len(q.aggregates) == 0 || !slices.Contains(q.columns, q.group) {
+			return q, ErrQueryValidationFailed
+		}
+		if _, isAgg := q.aggregates[q.group]; isAgg {
 			return q, ErrQueryValidationFailed
 		}
 	}
-	if q.countAlias != "" {
-		want := 1
-		if q.group != "" {
-			want++
-		}
-		if len(q.columns) != want {
+	if len(q.aggregates) > 0 {
+		for _, name := range q.columns {
+			if _, isAgg := q.aggregates[name]; isAgg {
+				continue
+			}
+			if q.group != "" && name == q.group {
+				continue
+			}
 			return q, ErrQueryValidationFailed
 		}
 	}
@@ -147,18 +170,48 @@ func chSingleItem(list *ast.ColumnExprList) ast.Expr {
 	return col.Expr
 }
 
-func chCountFunction(expr ast.Expr) bool {
+func chParseAggregate(expr ast.Expr, aliasExpr *ast.Ident) (chAggregate, bool, error) {
 	f, ok := expr.(*ast.FunctionExpr)
-	if !ok || f.Name == nil || !strings.EqualFold(f.Name.Name, "count") || f.Params == nil || f.Params.ColumnArgList != nil {
-		return false
+	if !ok {
+		return chAggregate{}, false, nil
+	}
+	if f.Name == nil || f.Params == nil || f.Params.ColumnArgList != nil {
+		return chAggregate{}, false, ErrQueryValidationFailed
 	}
 	args := f.Params.Items
 	if args == nil || args.HasDistinct {
-		return false
+		return chAggregate{}, false, ErrQueryValidationFailed
 	}
-	if len(args.Items) == 0 {
-		return true
+	var agg chAggregate
+	switch strings.ToLower(f.Name.Name) {
+	case "count":
+		if len(args.Items) != 0 {
+			star, ok := chSingleItem(args).(*ast.Ident)
+			if !ok || star.Name != "*" || star.QuoteType != 0 {
+				return chAggregate{}, false, ErrQueryValidationFailed
+			}
+		}
+		agg.fn = "count"
+		agg.alias = "count"
+	case "sum", "min", "max", "avg", "uniqexact":
+		col := chColumnName(chSingleItem(args))
+		if col == "" {
+			return chAggregate{}, false, ErrQueryValidationFailed
+		}
+		agg.fn = strings.ToLower(f.Name.Name)
+		if agg.fn == "uniqexact" {
+			agg.fn = "uniqExact"
+		}
+		agg.col = col
+		agg.alias = agg.fn + "_" + col
+	default:
+		return chAggregate{}, false, ErrQueryValidationFailed
 	}
-	star, ok := chSingleItem(args).(*ast.Ident)
-	return ok && star.Name == "*" && star.QuoteType == 0
+	if aliasExpr != nil {
+		agg.alias = chColumnName(aliasExpr)
+	}
+	if agg.alias == "" || !chIdentifier.MatchString(agg.alias) {
+		return chAggregate{}, false, ErrQueryValidationFailed
+	}
+	return agg, true, nil
 }

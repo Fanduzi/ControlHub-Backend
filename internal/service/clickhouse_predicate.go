@@ -13,7 +13,7 @@ type chPredicate struct {
 	types      map[string]string
 	modes      map[string]model.ResultDisclosureMode
 	params     ch.Parameters
-	countAlias string
+	aggAliases map[string]bool
 	template   *chTemplate
 }
 
@@ -48,7 +48,41 @@ func (p chPredicate) compile(expr ast.Expr, depth int) (string, error) {
 				return "", err
 			}
 			return "src.`" + col + "` " + op + " " + value, nil
+		case "IN", "NOT IN":
+			col := chColumnName(n.LeftExpr)
+			list, ok := n.RightExpr.(*ast.ParamExprList)
+			if !ok || list.ColumnArgList != nil || list.Items == nil || list.Items.HasDistinct || len(list.Items.Items) == 0 {
+				return "", ErrQueryValidationFailed
+			}
+			if _, err := p.checkRawColumn(col); err != nil {
+				return "", err
+			}
+			bound := make([]string, 0, len(list.Items.Items))
+			for _, rawItem := range list.Items.Items {
+				ce, ok := rawItem.(*ast.ColumnExpr)
+				if !ok || ce.Alias != nil {
+					return "", ErrQueryValidationFailed
+				}
+				value, err := p.bind(col, ce.Expr)
+				if err != nil {
+					return "", err
+				}
+				bound = append(bound, value)
+			}
+			return "src.`" + col + "` " + op + " (" + strings.Join(bound, ",") + ")", nil
 		}
+	case *ast.IsNullExpr:
+		col := chColumnName(n.Expr)
+		if _, err := p.checkRawColumn(col); err != nil {
+			return "", err
+		}
+		return "src.`" + col + "` IS NULL", nil
+	case *ast.IsNotNullExpr:
+		col := chColumnName(n.Expr)
+		if _, err := p.checkRawColumn(col); err != nil {
+			return "", err
+		}
+		return "src.`" + col + "` IS NOT NULL", nil
 	case *ast.BetweenClause:
 		col := chColumnName(n.Expr)
 		low, err := p.bind(col, n.Between)
@@ -68,13 +102,24 @@ func (p chPredicate) compile(expr ast.Expr, depth int) (string, error) {
 	return "", ErrQueryValidationFailed
 }
 
-func (p chPredicate) bind(col string, literal ast.Expr) (string, error) {
-	if col == "" || col == p.countAlias || len(p.params) >= 32 {
+func (p chPredicate) checkRawColumn(col string) (string, error) {
+	if col == "" || p.aggAliases[col] {
 		return "", ErrQueryValidationFailed
 	}
 	typ := p.types[col]
 	if typ == "" || p.modes[col] != model.ResultDisclosureRawCopyAllowed {
 		return "", ErrQueryDisclosureBlocked
+	}
+	return typ, nil
+}
+
+func (p chPredicate) bind(col string, literal ast.Expr) (string, error) {
+	if len(p.params) >= 32 {
+		return "", ErrQueryValidationFailed
+	}
+	typ, err := p.checkRawColumn(col)
+	if err != nil {
+		return "", err
 	}
 	name := "worksheet_value"
 	if len(p.params) > 0 {

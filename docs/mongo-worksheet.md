@@ -1,6 +1,6 @@
 # Non-production MongoDB worksheet
 
-Select an approved MongoDB target in `/query`. The existing Objects pane lists the approved collections, with approved fields nested under each collection. Type `db.orders.find({"status": "open"})` in the worksheet and click **Run**. An optional second argument is an inclusion projection, `db.orders.find({"status": "open"}, {"orderNo": 1, "status": 1})`. Each successful run returns bounded rows of the approved fields. The shared history records the outcome as `MongoDB find` and omits the collection, filter, projection and values. The editor uses the ordinary private workspace-draft behavior.
+Select an approved MongoDB target in `/query`. The existing Objects pane lists the approved collections, with approved fields nested under each collection. Type `db.orders.find({"status": "open"})` in the worksheet and click **Run**. An optional second argument is an inclusion projection, `db.orders.find({"status": "open"}, {"orderNo": 1, "status": 1})`. When `"allowAggregate": true` is enabled in the approval file, bounded read-only pipelines such as `db.orders.aggregate([{"$match": {"status": "open"}}, {"$group": {"_id": "$status", "total": {"$sum": 1}}}, {"$limit": 10}])` run through the same endpoint. Each successful run returns bounded rows of the approved fields. The shared history records the outcome as `MongoDB find` or `MongoDB aggregate` and omits the collection, filter, stages, projection and values. The editor uses the ordinary private workspace-draft behavior.
 
 ## Enable a target
 
@@ -19,6 +19,7 @@ Select an approved MongoDB target in `/query`. The existing Objects pane lists t
   "caPem": "<trusted CA PEM>",
   "users": [17],
   "database": "demo",
+  "allowAggregate": false,
   "collections": {
     "orders": {
       "orderNo": "raw_copy_allowed",
@@ -42,7 +43,19 @@ Select an approved MongoDB target in `/query`. The existing Objects pane lists t
 
 ## Statement grammar
 
-A Run accepts exactly `db.<collection>.find(<filter>[, <projection>])[.sort(<sort>)]` in at most 4,096 bytes — `.sort` is the only allowed chain, at most once, only after `find`; no other methods, no aggregate. Arguments are strict JSON objects parsed with exact numbers and duplicate-key rejection.
+A Run accepts either `db.<collection>.find(<filter>[, <projection>])[.sort(<sort>)]` or — only when `"allowAggregate": true` in the approval file (default `false`) — `db.<collection>.aggregate([ ... ])` in at most 4,096 bytes. For `find`, `.sort` is the only allowed chain, at most once, only after `find`. Arguments are strict JSON parsed with exact numbers and duplicate-key rejection.
+
+### Bounded `aggregate` allowlist
+
+When `"allowAggregate": true`, `db.<collection>.aggregate([ ... ])` accepts `1..5` single-key stage objects in allowlist order:
+
+1. **Required first stage** `{"$match": <filter>}` using the exact `raw_copy_allowed` filter grammar above (`$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`; no `$where`, `$function`, `$expr`, `$regex`, `$or`).
+2. Optional `{"$sort": <sort>}` (1–4 keys, integer `1` or `-1`; before `$group` it must reference approved `raw_copy_allowed` fields and be index-backed; immediately after `$group` it may reference `$group` output fields).
+3. Optional `{"$group": {"_id": null | "$<approvedRawField>", "<alias>": {"$sum": 1 | "$<approvedRawField>"} | {"$avg" | "$min" | "$max": "$<approvedRawField>"} | {"$count": {}}}}` (at most 8 accumulators, valid identifier aliases, zero `$function`/`$accumulator`/arbitrary expressions; every source field requires `raw_copy_allowed`).
+4. Optional inclusion-only `{"$project": ...}` referencing approved collection fields (when no `$group`) or `$group` output fields (when after `$group`), plus optional `"_id": 0`.
+5. Optional `{"$limit": N}` (server enforces `min(N, maxRows, 100)` and appends its own `$limit` plus the server-side `$bsonSize <= 1024` byte-capping `$project`).
+
+Every other stage — including `$out`, `$merge`, `$lookup`, `$unionWith`, `$facet`, `$graphLookup`, `$collStats`, `$currentOp`, `$indexStats` and `$listLocalSessions` — fails closed with `400 validation_failed`. When `allowAggregate` is omitted or `false`, all `aggregate` statements fail closed with `403 query_not_allowed`. Every `aggregate` runs `explain` (`queryPlanner`) first to prove an index-backed initial access plan (refusing `COLLSCAN`, `SUBPLAN`, or unindexed pre-group `SORT` with `400 query_index_required`), then executes pinned by `hint` with `allowDiskUse: false`, `maxTimeMS`, `readPreference: secondaryPreferred`, `cursor.id == 0` verification, and disclosure masking on non-grouped projections. Snapshot pagination is `find`-only and refused on `aggregate`.
 
 The filter is an implicit AND of at most 16 approved fields, and every filter field must hold `raw_copy_allowed` — filtering on a masked field would let a user confirm guessed values by equality, so a masked field is refused as a filter key even though it stays projectable (its cells arrive `[MASKED]`). A field value is a scalar — string, number, boolean, null, or an Extended JSON wrapper `{"$oid": "<24 hex>"}`, `{"$date": "<RFC3339>"}`, `{"$numberLong": "<int64>"}` — for equality, or an operator object whose keys all belong to `$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`. `$in` takes an array of 1–100 scalars. Everything else is `validation_failed`: `$where`, `$function`, `$expr`, `$regex`, `$or`, `$and`, `$nor`, `$not`, `$ne`, `$nin`, `$exists`, `$elemMatch`, dotted paths, unknown `$` keys, and nested documents as values.
 

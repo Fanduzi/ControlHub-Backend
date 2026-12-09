@@ -64,6 +64,51 @@ func TestRedisWorksheetApproval(t *testing.T) {
 			delete(m, "hashFields")
 			m["metadataKeys"] = []string{"demo:order:101"}
 		})},
+		{name: "listKeys only", manifest: mutate(func(m map[string]any) {
+			delete(m, "keys")
+			delete(m, "hashFields")
+			m["listKeys"] = map[string]any{"demo:order:list:1": "raw_copy_allowed"}
+		})},
+		{name: "hashKeys only", manifest: mutate(func(m map[string]any) {
+			delete(m, "keys")
+			delete(m, "hashFields")
+			m["hashKeys"] = map[string]any{"demo:order:hash:1": "masked_no_copy"}
+		})},
+		{name: "setKeys only", manifest: mutate(func(m map[string]any) {
+			delete(m, "keys")
+			delete(m, "hashFields")
+			m["setKeys"] = map[string]any{"demo:order:set:1": "raw_copy_allowed"}
+		})},
+		{name: "zsetKeys only", manifest: mutate(func(m map[string]any) {
+			delete(m, "keys")
+			delete(m, "hashFields")
+			m["zsetKeys"] = map[string]any{"demo:order:zset:1": "raw_copy_allowed"}
+		})},
+		{name: "allowSlowlog only", manifest: mutate(func(m map[string]any) {
+			delete(m, "keys")
+			delete(m, "hashFields")
+			m["allowSlowlog"] = true
+		})},
+		{name: "allowSlowlog false and no keys fails closed", manifest: mutate(func(m map[string]any) {
+			delete(m, "keys")
+			delete(m, "hashFields")
+			m["allowSlowlog"] = false
+		}), wantErr: true},
+		{name: "bad list key", manifest: mutate(func(m map[string]any) {
+			m["listKeys"] = map[string]any{"demo:order:*": "raw_copy_allowed"}
+		}), wantErr: true},
+		{name: "bad list mode", manifest: mutate(func(m map[string]any) {
+			m["listKeys"] = map[string]any{"demo:order:list:1": "bogus"}
+		}), wantErr: true},
+		{name: "bad hashKeys mode", manifest: mutate(func(m map[string]any) {
+			m["hashKeys"] = map[string]any{"demo:order:hash:1": "bogus"}
+		}), wantErr: true},
+		{name: "bad setKeys key", manifest: mutate(func(m map[string]any) {
+			m["setKeys"] = map[string]any{"demo:order:set 1": "raw_copy_allowed"}
+		}), wantErr: true},
+		{name: "bad zsetKeys mode", manifest: mutate(func(m map[string]any) {
+			m["zsetKeys"] = map[string]any{"demo:order:zset:1": "invalid"}
+		}), wantErr: true},
 		{name: "bad metadata key", manifest: mutate(func(m map[string]any) {
 			m["metadataKeys"] = []string{"demo:order:*"}
 		}), wantErr: true},
@@ -102,7 +147,7 @@ func TestRedisWorksheetApproval(t *testing.T) {
 			if err != nil {
 				t.Fatalf("approval err=%v", err)
 			}
-			if len(a.Keys)+len(a.HashFields)+len(a.MetadataKeys) == 0 {
+			if len(a.Keys)+len(a.HashFields)+len(a.MetadataKeys)+len(a.ListKeys)+len(a.HashKeys)+len(a.SetKeys)+len(a.ZSetKeys) == 0 && !a.AllowSlowlog {
 				t.Fatal("approval accepted but empty")
 			}
 		})
@@ -180,11 +225,77 @@ func TestRedisStatementPreview(t *testing.T) {
 		{"  hget\tdemo:order:101\tstatus  ", "Redis HGET"},
 		{"TYPE demo:order:101", "Redis TYPE"},
 		{"ttl demo:order:missing", "Redis TTL"},
+		{"LRANGE demo:order:list 0 9", "Redis LRANGE"},
+		{"  lrange\tdemo:order:list\t0\t49  ", "Redis LRANGE"},
+		{"HGETALL demo:order:hash", "Redis HGETALL"},
+		{"smembers demo:order:set", "Redis SMEMBERS"},
+		{"ZRANGE demo:order:zset 0 9 WITHSCORES", "Redis ZRANGE"},
+		{"SLOWLOG GET 10", "Redis SLOWLOG"},
+		{"slowlog get", "Redis SLOWLOG"},
 		{"HSET demo:order:101 status x", "Redis GET"},
 		{"", "Redis GET"},
 	} {
 		if got := redisStatementPreview(tc.statement); got != tc.want {
 			t.Fatalf("preview(%q)=%q, want %q", tc.statement, got, tc.want)
 		}
+	}
+}
+
+func TestRedisWorksheetTypedAndSlowlogStatements(t *testing.T) {
+	for _, tc := range []struct {
+		statement  string
+		wantKind   redisCommandKind
+		wantStart  int64
+		wantStop   int64
+		wantScores bool
+		wantCount  int
+		wantErr    bool
+	}{
+		{statement: "LRANGE demo:list:1 0 0", wantKind: redisCmdLRange, wantStart: 0, wantStop: 0},
+		{statement: "lrange\tdemo:list:1\t0\t49", wantKind: redisCmdLRange, wantStart: 0, wantStop: 49},
+		{statement: "LRANGE demo:list:1 10 59", wantKind: redisCmdLRange, wantStart: 10, wantStop: 59},
+		{statement: "LRANGE demo:list:1 0 50", wantErr: true},
+		{statement: "LRANGE demo:list:1 -1 10", wantErr: true},
+		{statement: "LRANGE demo:list:1 0 -1", wantErr: true},
+		{statement: "LRANGE demo:list:1 5 4", wantErr: true},
+		{statement: "LRANGE demo:list:1 0 1 extra", wantErr: true},
+		{statement: "HGETALL demo:hash:1", wantKind: redisCmdHGetAll},
+		{statement: "hgetall\tdemo:hash:1", wantKind: redisCmdHGetAll},
+		{statement: "HGETALL demo:hash:*", wantErr: true},
+		{statement: "HGETALL demo:hash:1 extra", wantErr: true},
+		{statement: "SMEMBERS demo:set:1", wantKind: redisCmdSMembers},
+		{statement: "smembers demo:set:1", wantKind: redisCmdSMembers},
+		{statement: "SMEMBERS demo:set:1 extra", wantErr: true},
+		{statement: "ZRANGE demo:zset:1 0 9", wantKind: redisCmdZRange, wantStart: 0, wantStop: 9},
+		{statement: "zrange demo:zset:1 5 54 withscores", wantKind: redisCmdZRange, wantStart: 5, wantStop: 54, wantScores: true},
+		{statement: "ZRANGE demo:zset:1 0 50 WITHSCORES", wantErr: true},
+		{statement: "ZRANGE demo:zset:1 -1 5", wantErr: true},
+		{statement: "ZRANGE demo:zset:1 5 2", wantErr: true},
+		{statement: "ZRANGE demo:zset:1 0 5 REV", wantErr: true},
+		{statement: "SLOWLOG GET", wantKind: redisCmdSlowlog, wantCount: 10},
+		{statement: "slowlog\tget\t1", wantKind: redisCmdSlowlog, wantCount: 1},
+		{statement: "SLOWLOG GET 25", wantKind: redisCmdSlowlog, wantCount: 25},
+		{statement: "SLOWLOG GET 0", wantErr: true},
+		{statement: "SLOWLOG GET 26", wantErr: true},
+		{statement: "SLOWLOG GET -5", wantErr: true},
+		{statement: "SLOWLOG RESET", wantErr: true},
+		{statement: "SLOWLOG LEN", wantErr: true},
+		{statement: "SLOWLOG GET 5 extra", wantErr: true},
+	} {
+		t.Run(tc.statement, func(t *testing.T) {
+			cmd, err := parseRedisCommand(strings.Trim(tc.statement, " \t\r\n"))
+			if tc.wantErr {
+				if !errors.Is(err, ErrQueryValidationFailed) {
+					t.Fatalf("parseRedisCommand(%q) err=%v, want ErrQueryValidationFailed", tc.statement, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseRedisCommand(%q) err=%v", tc.statement, err)
+			}
+			if cmd.kind != tc.wantKind || cmd.start != tc.wantStart || cmd.stop != tc.wantStop || cmd.withScores != tc.wantScores || cmd.count != tc.wantCount {
+				t.Fatalf("parseRedisCommand(%q) = %+v", tc.statement, cmd)
+			}
+		})
 	}
 }
