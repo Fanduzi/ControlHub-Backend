@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -317,36 +318,52 @@ func (r *ActiveQueryRegistry) runLeaseLoop(ctx context.Context, done chan struct
 		case <-ctx.Done():
 			return
 		case <-pollTicker.C:
-			r.pollRemoteCancels(ctx)
+			if r.pollRemoteCancels(ctx) {
+				return
+			}
 		case <-hbTicker.C:
-			r.refreshHeartbeats(ctx)
+			if r.refreshHeartbeats(ctx) {
+				return
+			}
 		case <-pruneTicker.C:
-			r.pruneExpired(ctx)
+			if r.pruneExpired(ctx) {
+				return
+			}
 		}
 	}
 }
 
-func (r *ActiveQueryRegistry) pollRemoteCancels(parentCtx context.Context) {
+func isClosedLeaseDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, sql.ErrConnDone) || strings.Contains(err.Error(), "database is closed")
+}
+
+func (r *ActiveQueryRegistry) pollRemoteCancels(parentCtx context.Context) bool {
 	r.mu.Lock()
 	store := r.leaseStore
 	repID := r.replicaID
 	hasLocal := len(r.entries) > 0
 	r.mu.Unlock()
 	if store == nil || !hasLocal {
-		return
+		return false
 	}
 
 	opCtx, cancel := context.WithTimeout(parentCtx, activeQueryLeaseOpTimeout)
 	defer cancel()
 	signals, err := store.ListCancelRequestedForReplica(opCtx, repID)
 	if err != nil {
+		if isClosedLeaseDBError(err) {
+			return true
+		}
 		if parentCtx.Err() == nil {
 			log.Printf("active query lease cancel poll failed: %v", err)
 		}
-		return
+		return false
 	}
 	if len(signals) == 0 {
-		return
+		return false
 	}
 
 	var toCancel []context.CancelFunc
@@ -371,15 +388,16 @@ func (r *ActiveQueryRegistry) pollRemoteCancels(parentCtx context.Context) {
 	for _, fn := range toCancel {
 		fn()
 	}
+	return false
 }
 
-func (r *ActiveQueryRegistry) refreshHeartbeats(parentCtx context.Context) {
+func (r *ActiveQueryRegistry) refreshHeartbeats(parentCtx context.Context) bool {
 	r.mu.Lock()
 	store := r.leaseStore
 	repID := r.replicaID
 	if store == nil || len(r.entries) == 0 {
 		r.mu.Unlock()
-		return
+		return false
 	}
 	activeIDs := make([]string, 0, len(r.entries))
 	for id := range r.entries {
@@ -389,23 +407,35 @@ func (r *ActiveQueryRegistry) refreshHeartbeats(parentCtx context.Context) {
 
 	opCtx, cancel := context.WithTimeout(parentCtx, activeQueryLeaseOpTimeout)
 	defer cancel()
-	if err := store.HeartbeatLeases(opCtx, repID, activeIDs, r.nowUTC()); err != nil && parentCtx.Err() == nil {
-		log.Printf("active query lease heartbeat failed: %v", err)
+	if err := store.HeartbeatLeases(opCtx, repID, activeIDs, r.nowUTC()); err != nil {
+		if isClosedLeaseDBError(err) {
+			return true
+		}
+		if parentCtx.Err() == nil {
+			log.Printf("active query lease heartbeat failed: %v", err)
+		}
 	}
+	return false
 }
 
-func (r *ActiveQueryRegistry) pruneExpired(parentCtx context.Context) {
+func (r *ActiveQueryRegistry) pruneExpired(parentCtx context.Context) bool {
 	r.mu.Lock()
 	store := r.leaseStore
 	r.mu.Unlock()
 	if store == nil {
-		return
+		return false
 	}
 	opCtx, cancel := context.WithTimeout(parentCtx, activeQueryLeaseOpTimeout)
 	defer cancel()
-	if err := store.PruneExpiredLeases(opCtx, r.nowUTC().Add(-activeQueryLeasePruneTTL)); err != nil && parentCtx.Err() == nil {
-		log.Printf("active query lease prune failed: %v", err)
+	if err := store.PruneExpiredLeases(opCtx, r.nowUTC().Add(-activeQueryLeasePruneTTL)); err != nil {
+		if isClosedLeaseDBError(err) {
+			return true
+		}
+		if parentCtx.Err() == nil {
+			log.Printf("active query lease prune failed: %v", err)
+		}
 	}
+	return false
 }
 
 // Register records one in-flight query and returns its generated activeId plus

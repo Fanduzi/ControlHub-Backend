@@ -36,8 +36,8 @@ func TestGovernanceWebhooks_RealMySQL_LifecycleHMACAndSSRF(t *testing.T) {
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
-	if err := goose.Down(db, "."); err != nil {
-		t.Fatalf("goose down 00048: %v", err)
+	if err := goose.DownTo(db, ".", 47); err != nil {
+		t.Fatalf("goose down to 00047: %v", err)
 	}
 	if tableExists(t, db, "governance_webhook_deliveries") || columnExists(t, db, "governance_webhooks", "payload_format") {
 		t.Fatal("migration 00048 down must drop governance_webhook_deliveries and governance_webhooks.payload_format")
