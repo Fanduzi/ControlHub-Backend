@@ -529,6 +529,58 @@ func TestOperatorSessionEndpoints(t *testing.T) {
 			t.Fatalf("status = %d, want 503", rec.Code)
 		}
 	})
+
+	t.Run("forwards totpCode and preserves mfa_required and invalid_mfa_code controlled codes", func(t *testing.T) {
+		var seenTOTP string
+		api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenTOTP = body["totpCode"]
+			switch seenTOTP {
+			case "":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"mfa_required","message":"two-factor authentication code is required"}`))
+			case "999999":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid_mfa_code","message":"invalid two-factor authentication code"}`))
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token": testBearerToken,
+					"role":  "editor",
+					"email": "alice@example.com",
+				})
+			}
+		})
+		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		// 1. Missing totpCode -> 401 error="mfa_required", no cookie.
+		req1 := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"alice@example.com","password":"pw"}`))
+		req1.Header.Set("Origin", testLocalOrigin)
+		rec1 := httptest.NewRecorder()
+		h.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusUnauthorized || decodeJSONMap(t, rec1.Body.Bytes())["error"] != "mfa_required" || findCookie(rec1.Result().Cookies(), SessionCookieName) != nil {
+			t.Fatalf("mfa_required mapping failed: status=%d body=%s", rec1.Code, rec1.Body.String())
+		}
+
+		// 2. Wrong totpCode -> 401 error="invalid_mfa_code", no cookie.
+		req2 := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"alice@example.com","password":"pw","totpCode":"999999"}`))
+		req2.Header.Set("Origin", testLocalOrigin)
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusUnauthorized || decodeJSONMap(t, rec2.Body.Bytes())["error"] != "invalid_mfa_code" || seenTOTP != "999999" {
+			t.Fatalf("invalid_mfa_code mapping failed: status=%d seen=%q body=%s", rec2.Code, seenTOTP, rec2.Body.String())
+		}
+
+		// 3. Valid totpCode -> 200 OK with sealed HttpOnly session cookie.
+		req3 := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"alice@example.com","password":"pw","totpCode":"123456"}`))
+		req3.Header.Set("Origin", testLocalOrigin)
+		rec3 := httptest.NewRecorder()
+		h.ServeHTTP(rec3, req3)
+		if rec3.Code != http.StatusOK || seenTOTP != "123456" || findCookie(rec3.Result().Cookies(), SessionCookieName) == nil {
+			t.Fatalf("valid TOTP BFF login failed: status=%d seen=%q body=%s", rec3.Code, seenTOTP, rec3.Body.String())
+		}
+	})
 }
 
 func TestProxyBoundary(t *testing.T) {

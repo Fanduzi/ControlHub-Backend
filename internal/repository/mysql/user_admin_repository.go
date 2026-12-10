@@ -37,9 +37,10 @@ func (r *UserRepository) ListManagedUsers(ctx context.Context, filter model.Mana
 	}
 
 	query := `
-		select u.id, u.email, u.display_name, roles.name, u.is_active, u.created_at
+		select u.id, u.email, u.display_name, roles.name, u.is_active, coalesce(m.enabled, 0), u.created_at
 		from users u
-		join roles on roles.id = u.role_id`
+		join roles on roles.id = u.role_id
+		left join user_mfa_totp m on m.user_id = u.id`
 	if len(clauses) > 0 {
 		query += " where " + strings.Join(clauses, " and ")
 	}
@@ -55,10 +56,12 @@ func (r *UserRepository) ListManagedUsers(ctx context.Context, filter model.Mana
 	for rows.Next() {
 		var item model.ManagedUser
 		var active int
-		if err := rows.Scan(&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &item.CreatedAt); err != nil {
+		var mfaEnabled int
+		if err := rows.Scan(&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &mfaEnabled, &item.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan managed user: %w", err)
 		}
 		item.IsActive = active != 0
+		item.MFAEnabled = mfaEnabled != 0
 		item.CreatedAt = item.CreatedAt.UTC()
 		items = append(items, item)
 	}
@@ -73,12 +76,14 @@ func (r *UserRepository) FindManagedUserByID(ctx context.Context, userID uint64)
 	var item model.ManagedUser
 	var hash string
 	var active int
+	var mfaEnabled int
 	err := r.db.QueryRowContext(ctx, `
-		select u.id, u.email, u.display_name, roles.name, u.is_active, u.created_at, u.password_hash
+		select u.id, u.email, u.display_name, roles.name, u.is_active, coalesce(m.enabled, 0), u.created_at, u.password_hash
 		from users u
 		join roles on roles.id = u.role_id
+		left join user_mfa_totp m on m.user_id = u.id
 		where u.id = ?`, userID).Scan(
-		&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &item.CreatedAt, &hash,
+		&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &mfaEnabled, &item.CreatedAt, &hash,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -87,6 +92,7 @@ func (r *UserRepository) FindManagedUserByID(ctx context.Context, userID uint64)
 		return nil, "", fmt.Errorf("find managed user: %w", err)
 	}
 	item.IsActive = active != 0
+	item.MFAEnabled = mfaEnabled != 0
 	item.CreatedAt = item.CreatedAt.UTC()
 	return &item, hash, nil
 }
@@ -258,6 +264,11 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 		return model.ManagedUser{}, err
 	}
 
+	var mfaEnabledInt int
+	if err := tx.QueryRowContext(ctx, `select coalesce((select enabled from user_mfa_totp where user_id = ?), 0)`, targetUserID).Scan(&mfaEnabledInt); err != nil {
+		return model.ManagedUser{}, fmt.Errorf("query target user mfa enabled: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return model.ManagedUser{}, fmt.Errorf("commit update user tx: %w", err)
 	}
@@ -269,6 +280,7 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 		DisplayName: nextDisplayName,
 		Role:        nextRoleName,
 		IsActive:    nextActive,
+		MFAEnabled:  mfaEnabledInt != 0,
 		CreatedAt:   createdAt.UTC(),
 	}, nil
 }

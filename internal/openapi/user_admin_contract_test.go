@@ -37,8 +37,13 @@ func TestOpenAPIUserAdminAndReadinessContract(t *testing.T) {
 		{"/admin/users", "POST", []string{"201", "400", "401", "403", "409", "429"}},
 		{"/admin/users/{id}", "PATCH", []string{"200", "400", "401", "403", "404", "409", "429"}},
 		{"/admin/users/{id}/revoke-sessions", "POST", []string{"200", "400", "401", "403", "404"}},
+		{"/admin/users/{id}/reset-mfa", "POST", []string{"200", "400", "401", "403", "404"}},
 		{"/me/password", "POST", []string{"200", "400", "401", "403", "429"}},
 		{"/me/sessions/revoke-all", "POST", []string{"200", "400", "401", "403", "429"}},
+		{"/me/mfa/totp", "GET", []string{"200", "401", "403"}},
+		{"/me/mfa/totp/enroll", "POST", []string{"200", "400", "401", "403"}},
+		{"/me/mfa/totp/verify", "POST", []string{"200", "400", "401", "403"}},
+		{"/me/mfa/totp/disable", "POST", []string{"200", "400", "401", "403", "429"}},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") {
@@ -57,12 +62,34 @@ func TestOpenAPIUserAdminAndReadinessContract(t *testing.T) {
 		}
 	}
 
-	// Controlled error enum must publish all 3 user-management error codes.
+	// Controlled error enum must publish all user-management and MFA error codes.
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	for _, code := range []string{"last_admin_protected", "self_action_forbidden", "user_email_conflict"} {
+	for _, code := range []string{"last_admin_protected", "self_action_forbidden", "user_email_conflict", "mfa_required", "invalid_mfa_code"} {
 		if !slices.Contains(errEnum, any(code)) {
 			t.Fatalf("ErrorResponse.error enum missing %s", code)
 		}
+	}
+
+	// UserMFATOTPStatusResponse must expose nullable enrolledAt/verifiedAt and never secret.
+	mfaStatus := doc.Components.Schemas["UserMFATOTPStatusResponse"]
+	if mfaStatus == nil || mfaStatus.Value == nil {
+		t.Fatal("UserMFATOTPStatusResponse schema missing")
+	}
+	for _, field := range []string{"enrolledAt", "verifiedAt"} {
+		prop := mfaStatus.Value.Properties[field]
+		if prop == nil || prop.Value == nil || !prop.Value.Nullable {
+			t.Fatalf("UserMFATOTPStatusResponse.%s must be nullable", field)
+		}
+	}
+	if _, leaked := mfaStatus.Value.Properties["secret"]; leaked {
+		t.Fatal("UserMFATOTPStatusResponse must never expose secret")
+	}
+	loginReq := doc.Components.Schemas["LoginRequest"]
+	if loginReq == nil || loginReq.Value == nil || loginReq.Value.Properties["totpCode"] == nil {
+		t.Fatal("LoginRequest must document optional totpCode")
+	}
+	if slices.Contains(loginReq.Value.Required, "totpCode") {
+		t.Fatal("LoginRequest.totpCode must remain optional")
 	}
 
 	// ManagedUser must expose required fields and never expose passwordHash.

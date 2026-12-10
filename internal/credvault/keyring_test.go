@@ -199,3 +199,69 @@ func TestKeyring_DerivedFallbackAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyring_RewrapAndScopedAAD(t *testing.T) {
+	oldKey := testKey(0x61)
+	newKey := testKey(0x62)
+
+	oldRing, err := NewKeyring("k_old", oldKey, nil)
+	if err != nil {
+		t.Fatalf("oldRing: %v", err)
+	}
+	const ref = "ORDERS_RO"
+	const dsn = "ro:rewrap-secret-pw@tcp(10.0.0.5:3306)/orders"
+	oldCT, _, err := oldRing.Encrypt(ref, dsn)
+	if err != nil {
+		t.Fatalf("old Encrypt: %v", err)
+	}
+
+	rotatedRing, err := NewKeyring("k_new", newKey, map[string][]byte{"k_old": oldKey})
+	if err != nil {
+		t.Fatalf("rotatedRing: %v", err)
+	}
+
+	// Rewrap legacy envelope to new primary key.
+	newCT, rewrapped, err := rotatedRing.Rewrap(ref, oldCT)
+	if err != nil || !rewrapped {
+		t.Fatalf("Rewrap legacy = (%q, %v, %v), want rewrapped=true", newCT, rewrapped, err)
+	}
+	if !strings.HasPrefix(newCT, "cv1.k_new.") {
+		t.Fatalf("rewrapped ciphertext prefix = %q, want cv1.k_new.", newCT)
+	}
+
+	// Primary-only keyring (legacy retired) must decrypt the rewrapped ciphertext cleanly.
+	primaryOnlyRing, err := NewKeyring("k_new", newKey, nil)
+	if err != nil {
+		t.Fatalf("primaryOnlyRing: %v", err)
+	}
+	got, err := primaryOnlyRing.Decrypt(ref, newCT)
+	if err != nil || got != dsn {
+		t.Fatalf("Decrypt after retiring legacy key = (%q, %v), want (%q, nil)", got, err, dsn)
+	}
+
+	// Rewrapping an envelope already sealed under PrimaryKeyID is a verified no-op.
+	sameCT, rewrapped2, err := primaryOnlyRing.Rewrap(ref, newCT)
+	if err != nil || rewrapped2 || sameCT != newCT {
+		t.Fatalf("Rewrap primary = (same=%v, rewrapped=%v, err=%v), want no-op", sameCT == newCT, rewrapped2, err)
+	}
+
+	// Cross-ref tamper fails Rewrap without leaking plaintext.
+	if _, _, err := rotatedRing.Rewrap("OTHER_REF", oldCT); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("cross-ref Rewrap err = %v, want ErrDecryptFailed", err)
+	} else if strings.Contains(err.Error(), "rewrap-secret-pw") {
+		t.Fatalf("Rewrap error leaked secret: %v", err)
+	}
+
+	// Scoped AAD namespace (e.g. mfa-totp:<userID>) round-trips and rejects cross-user transplant.
+	mfaCT, _, err := primaryOnlyRing.Encrypt("mfa-totp:42", "JBSWY3DPEHPK3PXP")
+	if err != nil {
+		t.Fatalf("Encrypt scoped AAD: %v", err)
+	}
+	plainMFA, err := primaryOnlyRing.Decrypt("mfa-totp:42", mfaCT)
+	if err != nil || plainMFA != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("Decrypt scoped AAD = (%q, %v)", plainMFA, err)
+	}
+	if _, err := primaryOnlyRing.Decrypt("mfa-totp:99", mfaCT); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("cross-user MFA AAD err = %v, want ErrDecryptFailed", err)
+	}
+}

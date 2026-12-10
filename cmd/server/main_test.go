@@ -16,6 +16,8 @@ import (
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/opscli"
 	"github.com/fan/controlhub/internal/serverboot"
 )
@@ -324,6 +326,76 @@ func TestDispatchCommand_SubcommandsAndFailClosedGuards(t *testing.T) {
 		handled, code = dispatchCommand([]string{"collect", "health", "--token-env", "UNSET_TOKEN"}, &out, &errBuf, runners)
 		if !handled || code != 1 || !strings.Contains(errBuf.String(), "UNSET_TOKEN") {
 			t.Fatalf("collect missing env token: handled=%v code=%d err=%q", handled, code, errBuf.String())
+		}
+	})
+
+	t.Run("vault rewrap validates args, resolves keyring, and invokes runner", func(t *testing.T) {
+		var gotPrimaryKeyID string
+		runners := cliRunners{
+			loadDotEnv: func() error { return nil },
+			getenv: func(k string) string {
+				switch k {
+				case "DATABASE_DSN":
+					return "u:p@tcp(127.0.0.1:3306)/controlhub"
+				case "JWT_SECRET":
+					return strings.Repeat("s", 32)
+				default:
+					return ""
+				}
+			},
+			runVaultRewrap: func(_ context.Context, _ string, kr *credvault.Keyring, out io.Writer) error {
+				gotPrimaryKeyID = kr.PrimaryKeyID()
+				opscli.PrintVaultRewrapReport(out, model.QueryCredentialSecretRewrapResult{
+					PrimaryKeyID:   kr.PrimaryKeyID(),
+					TotalCount:     3,
+					RewrappedCount: 2,
+					SkippedCount:   1,
+				})
+				return nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"vault", "rewrap"}, &out, &errBuf, runners)
+		if !handled || code != 0 || gotPrimaryKeyID != credvault.DerivedKeyID || !strings.Contains(out.String(), "rewrapped:    2") {
+			t.Fatalf("vault rewrap: handled=%v code=%d key=%q out=%q err=%q", handled, code, gotPrimaryKeyID, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"vault", "unknown"}, &out, &errBuf, runners)
+		if !handled || code != 2 {
+			t.Fatalf("vault unknown: handled=%v code=%d, want true/2", handled, code)
+		}
+	})
+
+	t.Run("audit prune enforces safety floor and dispatches flags", func(t *testing.T) {
+		var gotOpts opscli.AuditPruneOptions
+		runners := cliRunners{
+			loadDotEnv: func() error { return nil },
+			getenv: func(k string) string {
+				if k == "DATABASE_DSN" {
+					return "u:p@tcp(127.0.0.1:3306)/controlhub"
+				}
+				return ""
+			},
+			runAuditPrune: func(_ context.Context, _ string, opts opscli.AuditPruneOptions, out io.Writer) error {
+				gotOpts = opts
+				_, _ = io.WriteString(out, "audit prune ok\n")
+				return nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"audit", "prune", "--before-days=30", "--batch-size=500", "--dry-run"}, &out, &errBuf, runners)
+		if !handled || code != 0 || gotOpts.BeforeDays != 30 || gotOpts.BatchSize != 500 || !gotOpts.DryRun {
+			t.Fatalf("audit prune: handled=%v code=%d opts=%+v err=%q", handled, code, gotOpts, errBuf.String())
+		}
+
+		// Hard safety floor (< 7 days) rejected with exit 2.
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"audit", "prune", "--before-days=6"}, &out, &errBuf, runners)
+		if !handled || code != 2 {
+			t.Fatalf("audit prune --before-days=6: handled=%v code=%d, want true/2", handled, code)
 		}
 	})
 }

@@ -107,8 +107,10 @@ func TestOpenAPIFuzz(t *testing.T) {
 	)
 
 	userRepo := mysql.NewUserRepository(db)
-	authService := service.NewAuthService(userRepo, "fuzz-test-jwt-secret")
+	userMFARepo := mysql.NewUserMFARepository(db)
+	authService := service.NewAuthService(userRepo, "fuzz-test-jwt-secret").WithMFATOTP(userMFARepo, credKeyring)
 	userAdminService := service.NewUserAdminService(userRepo, authService)
+	userMFAService := service.NewUserMFAService(userMFARepo, userRepo, authService, credKeyring, wallClock{})
 	webhookRepo := mysql.NewWebhookRepository(db)
 	webhookCipher, err := webhook.NewSecretCipher("fuzz-test-jwt-secret")
 	if err != nil {
@@ -135,6 +137,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 		AuthService:                    authService,
 		UserAdminService:               userAdminService,
+		UserMFAService:                 userMFAService,
 		WebhookService:                 webhookService,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
@@ -215,8 +218,14 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/admin/machine-credentials/1/rotate"},
 		{http.MethodPost, "/admin/machine-credentials/1/revoke"},
 		{http.MethodGet, "/admin/query-credential-secrets"},
+		{http.MethodPost, "/admin/query-credential-secrets/rewrap"},
 		{http.MethodPut, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		{http.MethodDelete, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
+		{http.MethodGet, "/me/mfa/totp"},
+		{http.MethodPost, "/me/mfa/totp/enroll"},
+		{http.MethodPost, "/me/mfa/totp/verify"},
+		{http.MethodPost, "/me/mfa/totp/disable"},
+		{http.MethodPost, "/admin/users/1/reset-mfa"},
 		{http.MethodGet, "/admin/webhooks/1/deliveries"},
 		{http.MethodPost, "/admin/webhooks/1/deliveries/1/replay"},
 	} {

@@ -585,3 +585,240 @@ func TestKillActiveQuery_IdempotentSingleAudit(t *testing.T) {
 		t.Fatalf("recorded %d kill audit events, want exactly 1", auditCount)
 	}
 }
+
+type memoryActiveQueryLeaseStore struct {
+	mu           sync.Mutex
+	leases       map[string]ActiveQueryLease
+	upsertErr    error
+	listErr      error
+	heartbeatCnt int
+}
+
+func newMemoryActiveQueryLeaseStore() *memoryActiveQueryLeaseStore {
+	return &memoryActiveQueryLeaseStore{leases: make(map[string]ActiveQueryLease)}
+}
+
+func (m *memoryActiveQueryLeaseStore) UpsertLease(_ context.Context, lease ActiveQueryLease) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.upsertErr != nil {
+		return m.upsertErr
+	}
+	m.leases[lease.ActiveID] = lease
+	return nil
+}
+
+func (m *memoryActiveQueryLeaseStore) DeleteLease(_ context.Context, activeID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.leases, activeID)
+	return nil
+}
+
+func (m *memoryActiveQueryLeaseStore) HeartbeatLeases(_ context.Context, replicaID string, activeIDs []string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.heartbeatCnt++
+	for _, id := range activeIDs {
+		if l, ok := m.leases[id]; ok && l.ReplicaID == replicaID {
+			l.HeartbeatAt = now.UTC()
+			m.leases[id] = l
+		}
+	}
+	return nil
+}
+
+func (m *memoryActiveQueryLeaseStore) ListLiveLeases(_ context.Context, cutoff time.Time) ([]ActiveQueryLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	out := make([]ActiveQueryLease, 0, len(m.leases))
+	for _, l := range m.leases {
+		if !l.HeartbeatAt.Before(cutoff) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryActiveQueryLeaseStore) GetLiveLease(_ context.Context, activeID string, cutoff time.Time) (*ActiveQueryLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.leases[activeID]
+	if !ok || l.HeartbeatAt.Before(cutoff) {
+		return nil, nil
+	}
+	cp := l
+	return &cp, nil
+}
+
+func (m *memoryActiveQueryLeaseStore) RequestCancel(_ context.Context, activeID string, killedByUserID uint64, now time.Time) (ActiveQueryCancelOutcome, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.leases[activeID]
+	if !ok {
+		return ActiveQueryCancelOutcome{Found: false}, nil
+	}
+	if l.CancelRequestedAt != nil {
+		var by uint64
+		if l.KilledByUserID != nil {
+			by = *l.KilledByUserID
+		}
+		return ActiveQueryCancelOutcome{
+			Found:          true,
+			FirstCancel:    false,
+			KilledByUserID: by,
+			KilledAt:       *l.CancelRequestedAt,
+		}, nil
+	}
+	ts := now.UTC()
+	by := killedByUserID
+	l.CancelRequestedAt = &ts
+	l.KilledByUserID = &by
+	m.leases[activeID] = l
+	return ActiveQueryCancelOutcome{
+		Found:          true,
+		FirstCancel:    true,
+		KilledByUserID: killedByUserID,
+		KilledAt:       ts,
+	}, nil
+}
+
+func (m *memoryActiveQueryLeaseStore) ListCancelRequestedForReplica(_ context.Context, replicaID string) ([]ActiveQueryCancelSignal, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []ActiveQueryCancelSignal
+	for _, l := range m.leases {
+		if l.ReplicaID == replicaID && l.CancelRequestedAt != nil {
+			var by uint64
+			if l.KilledByUserID != nil {
+				by = *l.KilledByUserID
+			}
+			out = append(out, ActiveQueryCancelSignal{
+				ActiveID:          l.ActiveID,
+				KilledByUserID:    by,
+				CancelRequestedAt: *l.CancelRequestedAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryActiveQueryLeaseStore) PruneExpiredLeases(_ context.Context, cutoff time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, l := range m.leases {
+		if l.HeartbeatAt.Before(cutoff) {
+			delete(m.leases, id)
+		}
+	}
+	return nil
+}
+
+func TestActiveQueryRegistry_MultiReplicaVisibilityKillAndFailOpen(t *testing.T) {
+	store := newMemoryActiveQueryLeaseStore()
+
+	regA := NewActiveQueryRegistry()
+	regA.pollInterval = 25 * time.Millisecond
+	regA.WithLeaseStore(store, "replica-a")
+	defer regA.Close()
+
+	regB := NewActiveQueryRegistry()
+	regB.pollInterval = 25 * time.Millisecond
+	regB.WithLeaseStore(store, "replica-b")
+	defer regB.Close()
+
+	execCtx, execCancel := context.WithCancel(context.Background())
+	defer execCancel()
+
+	now := time.Now().UTC()
+	activeID, unregister := regA.Register(ActiveQueryMeta{
+		TargetResourceID:  42,
+		TargetDisplayName: "Orders Primary",
+		Engine:            "mysql",
+		Database:          "orders",
+		ActorType:         model.ActiveQueryActorOperator,
+		ActorUserID:       u64Ptr(7),
+		ActorEmail:        strPtr("alice@example.com"),
+		OwnerUserID:       u64Ptr(7),
+		StartedAt:         now,
+	}, execCancel)
+	defer unregister()
+
+	// Replica B lists query registered on Replica A for owner and admin, but hides from foreign editor.
+	ownerItems := regB.ListContext(context.Background(), AuthenticatedUser{ID: 7, Role: "editor"}, time.Now().UTC())
+	if len(ownerItems) != 1 || ownerItems[0].ActiveID != activeID {
+		t.Fatalf("replica-b owner list = %+v, want [%s]", ownerItems, activeID)
+	}
+	adminItems := regB.ListContext(context.Background(), AuthenticatedUser{ID: 1, Role: "admin"}, time.Now().UTC())
+	if len(adminItems) != 1 || adminItems[0].ActiveID != activeID {
+		t.Fatalf("replica-b admin list = %+v, want [%s]", adminItems, activeID)
+	}
+	foreignItems := regB.ListContext(context.Background(), AuthenticatedUser{ID: 8, Role: "editor"}, time.Now().UTC())
+	if len(foreignItems) != 0 {
+		t.Fatalf("replica-b foreign editor list = %+v, want empty", foreignItems)
+	}
+
+	// Foreign editor kill on replica B returns 404 isolation (ok=false).
+	if _, _, ok := regB.KillContext(context.Background(), AuthenticatedUser{ID: 8, Role: "editor"}, activeID, time.Now().UTC()); ok {
+		t.Fatal("foreign editor must not kill query on another replica")
+	}
+
+	// Admin kills via replica B -> firstCancel=true, replica A cancels execCtx within <1s!
+	killTime := time.Now().UTC()
+	snap, firstCancel, ok := regB.KillContext(context.Background(), AuthenticatedUser{ID: 1, Role: "admin"}, activeID, killTime)
+	if !ok || !firstCancel || snap.KilledByUserID != 1 {
+		t.Fatalf("replica-b kill = (snap=%+v first=%v ok=%v), want ok+first", snap, firstCancel, ok)
+	}
+
+	// Duplicate kill on replica B is idempotent (firstCancel=false).
+	snap2, firstCancel2, ok2 := regB.KillContext(context.Background(), AuthenticatedUser{ID: 2, Role: "admin"}, activeID, killTime.Add(time.Second))
+	if !ok2 || firstCancel2 || snap2.KilledByUserID != 1 {
+		t.Fatalf("duplicate replica-b kill = (snap=%+v first=%v ok=%v), want idempotent winner=1", snap2, firstCancel2, ok2)
+	}
+
+	select {
+	case <-execCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("replica-a context was not canceled within 1s after replica-b kill")
+	}
+
+	unregister()
+	if after := regB.ListContext(context.Background(), AuthenticatedUser{ID: 1, Role: "admin"}, time.Now().UTC()); len(after) != 0 {
+		t.Fatalf("expected 0 active queries after unregister, got %+v", after)
+	}
+
+	// Fail-open check: transient lease store failure must never break local Register/List/Kill.
+	store.mu.Lock()
+	store.upsertErr = errors.New("db hiccup")
+	store.listErr = errors.New("db hiccup")
+	store.mu.Unlock()
+
+	localCtx, localCancel := context.WithCancel(context.Background())
+	localID, localUnreg := regA.Register(ActiveQueryMeta{
+		TargetResourceID:  43,
+		TargetDisplayName: "Local Fallback",
+		Engine:            "mysql",
+		Database:          "app",
+		ActorType:         model.ActiveQueryActorOperator,
+		ActorUserID:       u64Ptr(7),
+		OwnerUserID:       u64Ptr(7),
+		StartedAt:         time.Now().UTC(),
+	}, localCancel)
+	defer localUnreg()
+
+	localList := regA.ListContext(context.Background(), AuthenticatedUser{ID: 7, Role: "editor"}, time.Now().UTC())
+	if len(localList) != 1 || localList[0].ActiveID != localID {
+		t.Fatalf("fail-open local list = %+v, want [%s]", localList, localID)
+	}
+	if _, first, ok := regA.KillContext(context.Background(), AuthenticatedUser{ID: 7, Role: "editor"}, localID, time.Now().UTC()); !ok || !first {
+		t.Fatalf("fail-open local kill failed: first=%v ok=%v", first, ok)
+	}
+	select {
+	case <-localCtx.Done():
+	default:
+		t.Fatal("fail-open local kill must cancel local context immediately")
+	}
+}

@@ -472,6 +472,167 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /me/mfa/totp:
+    get:
+      summary: Get the current operator's TOTP MFA enrollment status
+      description: >
+        Returns whether RFC 6238 TOTP MFA is enabled along with nullable
+        enrollment and verification timestamps. Never returns the TOTP secret
+        or ciphertext. Requires a fresh operator session; machine credentials
+        are rejected with 403 machine_scope_denied.
+      operationId: getOwnMFATOTP
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Current operator's non-secret TOTP MFA status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserMFATOTPStatusResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /me/mfa/totp/enroll:
+    post:
+      summary: Begin RFC 6238 TOTP MFA enrollment for the current operator
+      description: >
+        Generates a 160-bit Base32 TOTP secret, encrypts it at rest with
+        AAD-bound AES-256-GCM, stores a pending enrollment (enabled=false), and
+        returns the one-time secret and otpauth:// URI with Cache-Control:
+        no-store. Refuses with 400 validation_failed if TOTP MFA is already
+        enabled. Requires a fresh operator session; machine credentials are
+        rejected with 403 machine_scope_denied.
+      operationId: enrollOwnMFATOTP
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: One-time TOTP MFA enrollment secret and otpauth URI
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserMFATOTPEnrollResponse"
+        "400":
+          description: TOTP MFA is already enabled or unexpected request body supplied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /me/mfa/totp/verify:
+    post:
+      summary: Verify and enable pending TOTP MFA for the current operator
+      description: >
+        Validates a live 6-digit RFC 6238 TOTP code against the caller's pending
+        enrollment (±30s tolerance, constant-time compare), enables TOTP MFA,
+        records last_used_step to block replay, and writes an atomic
+        auth.mfa.enabled audit event. Requires a fresh operator session; machine
+        credentials are rejected with 403 machine_scope_denied.
+      operationId: verifyOwnMFATOTP
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserMFATOTPVerifyRequest"
+      responses:
+        "200":
+          description: TOTP MFA verified and enabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserMFATOTPStatusResponse"
+        "400":
+          description: Invalid payload, missing pending enrollment, already enabled, or invalid/replayed TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /me/mfa/totp/disable:
+    post:
+      summary: Disable TOTP MFA for the current operator
+      description: >
+        Verifies both currentPassword and a live 6-digit RFC 6238 TOTP code,
+        deletes the caller's TOTP enrollment, and writes an atomic
+        auth.mfa.disabled audit event. Wrong currentPassword returns 403
+        invalid_credentials so the operator's BFF session cookie remains intact.
+        Requires a fresh operator session; machine credentials are rejected with
+        403 machine_scope_denied.
+      operationId: disableOwnMFATOTP
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserMFATOTPDisableRequest"
+      responses:
+        "200":
+          description: TOTP MFA disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserMFATOTPStatusResponse"
+        "400":
+          description: Invalid payload, MFA not enabled, or invalid/replayed TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Incorrect currentPassword (invalid_credentials) or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Password verification concurrency limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /auth/login:
     post:
@@ -501,7 +662,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Invalid credentials
+          description: Invalid credentials, TOTP code required (mfa_required), or invalid/replayed TOTP code (invalid_mfa_code)
           content:
             application/json:
               schema:
@@ -6812,6 +6973,59 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/users/{id}/reset-mfa:
+    post:
+      summary: Reset TOTP MFA and revoke active sessions for a managed operator
+      description: >
+        Removes the target operator's TOTP MFA enrollment, bumps
+        authorization_version so all existing sessions fail immediately, and
+        writes an atomic user.mfa_reset audit event. Administrators cannot reset
+        their own MFA via this endpoint (returns 403 self_action_forbidden; use
+        POST /me/mfa/totp/disable instead). Requires a fresh administrator
+        operator session; machine credentials are rejected with 403
+        machine_scope_denied.
+      operationId: resetManagedUserMFA
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Target operator TOTP MFA reset and active sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionMutationResponse"
+        "400":
+          description: Invalid user ID or non-empty unexpected request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin, used a machine credential, or targeted their own account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target user not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/webhooks:
     get:
       summary: List configured governance webhooks
@@ -7168,6 +7382,45 @@ paths:
                 $ref: "#/components/schemas/QueryCredentialSecretListResponse"
         "401":
           description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/query-credential-secrets/rewrap:
+    post:
+      summary: Re-encrypt legacy-keyed query credential secrets under the active primary vault key
+      description: >
+        Iterates all managed query_credential_secrets rows inside one atomic
+        transaction, re-encrypts any row sealed under a legacy key using the
+        active primary AES-256-GCM vault key, skips rows already sealed under
+        the primary key, and records a counts-only
+        query.credential.vault_rewrapped audit event without ever exposing DSNs.
+        Requires a fresh administrator operator session; machine credentials are
+        rejected with 403 machine_scope_denied.
+      operationId: rewrapQueryCredentialSecrets
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Vault master-key rewrap summary counts (metadata only)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretRewrapResult"
+        "400":
+          description: Unexpected or malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
           content:
             application/json:
               schema:
@@ -9100,6 +9353,10 @@ components:
         password:
           type: string
           minLength: 1
+        totpCode:
+          type: string
+          maxLength: 16
+          description: Optional 6-digit RFC 6238 TOTP code required when two-factor authentication is enabled on the account
     LoginResponse:
       type: object
       required: [token, role, userId]
@@ -10397,6 +10654,7 @@ components:
             - forbidden_header
             - internal_error
             - invalid_credentials
+            - invalid_mfa_code
             - invalid_payload
             - invalid_request
             - ingestion_conflict
@@ -10408,6 +10666,7 @@ components:
             - machine_credential_revoked
             - machine_scope_denied
             - malformed_json
+            - mfa_required
             - not_found
             - owner_not_found
             - page_out_of_range
@@ -12017,6 +12276,9 @@ components:
           enum: [admin, editor, viewer]
         isActive:
           type: boolean
+        mfaEnabled:
+          type: boolean
+          description: Whether RFC 6238 TOTP MFA is currently enabled on this operator account
         createdAt:
           type: string
           format: date-time
@@ -12095,7 +12357,7 @@ components:
       properties:
         status:
           type: string
-          enum: [revoked, password_changed]
+          enum: [revoked, password_changed, mfa_reset]
         sessionsRevoked:
           type: boolean
     GovernanceWebhook:
@@ -12331,3 +12593,96 @@ components:
           minLength: 1
           maxLength: 2048
           description: Write-only engine DSN string (no CR/LF/NUL control characters). Never returned by any API.
+    QueryCredentialSecretRewrapResult:
+      type: object
+      description: >
+        Aggregate counts reported after re-encrypting legacy-keyed managed query
+        credential secrets under the active primary AES-256-GCM vault key. Never
+        contains DSNs, passwords, or ciphertexts.
+      required: [primaryKeyId, totalCount, rewrappedCount, skippedCount]
+      additionalProperties: false
+      properties:
+        primaryKeyId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{1,64}$'
+          maxLength: 64
+        totalCount:
+          type: integer
+          minimum: 0
+        rewrappedCount:
+          type: integer
+          minimum: 0
+        skippedCount:
+          type: integer
+          minimum: 0
+    UserMFATOTPStatusResponse:
+      type: object
+      description: >
+        Non-secret TOTP MFA status for the authenticated operator. Never exposes
+        the TOTP seed or ciphertext.
+      required: [enabled, enrolledAt, verifiedAt]
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+        enrolledAt:
+          type: string
+          format: date-time
+          nullable: true
+        verifiedAt:
+          type: string
+          format: date-time
+          nullable: true
+    UserMFATOTPEnrollResponse:
+      type: object
+      description: >
+        One-time RFC 6238 TOTP enrollment payload returned with Cache-Control:
+        no-store before verification completes.
+      required: [secret, otpauthUrl, issuer, account, enrolledAt]
+      additionalProperties: false
+      properties:
+        secret:
+          type: string
+          minLength: 16
+          maxLength: 64
+        otpauthUrl:
+          type: string
+          minLength: 16
+          maxLength: 512
+        issuer:
+          type: string
+          minLength: 1
+          maxLength: 64
+        account:
+          type: string
+          minLength: 1
+          maxLength: 255
+        enrolledAt:
+          type: string
+          format: date-time
+    UserMFATOTPVerifyRequest:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          minLength: 6
+          maxLength: 6
+          pattern: '^[0-9]{6}$'
+          description: Current 6-digit RFC 6238 TOTP verification code
+    UserMFATOTPDisableRequest:
+      type: object
+      required: [currentPassword, code]
+      additionalProperties: false
+      properties:
+        currentPassword:
+          type: string
+          minLength: 1
+          maxLength: 128
+        code:
+          type: string
+          minLength: 6
+          maxLength: 6
+          pattern: '^[0-9]{6}$'
+          description: Current 6-digit RFC 6238 TOTP code

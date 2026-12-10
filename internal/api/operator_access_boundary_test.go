@@ -50,6 +50,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	// the actor passes the freshness gate.
 	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
 	deps.UserAdminService = &stubUserAdminAPI{}
+	deps.UserMFAService = &stubUserMFABoundaryAPI{}
 	deps.WebhookService = &stubWebhookBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -273,6 +274,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.QueryCredentialService = service.NewQueryCredentialService(targetRepo, &fakeCredentialMetadataStore{}, service.NewEnvCredentialResolver())
 	deps.MachinePrincipalService = &fakeMachinePrincipalAPI{}
 	deps.UserAdminService = &stubUserAdminAPI{}
+	deps.UserMFAService = &stubUserMFABoundaryAPI{}
 	deps.WebhookService = &stubWebhookBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -306,6 +308,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/investigations/" + strconv.FormatUint(sharedRunID, 10), ""},
 		{http.MethodGet, "/inventory/views", ""},
 		{http.MethodGet, "/me/machine-principals", ""},
+		{http.MethodGet, "/me/mfa/totp", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 	}
@@ -480,6 +483,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"currentPassword":"old-password-1","newPassword":"new-password-2"}`
 	case "POST /me/sessions/revoke-all":
 		return `{"currentPassword":"old-password-1"}`
+	case "POST /me/mfa/totp/verify":
+		return `{"code":"123456"}`
+	case "POST /me/mfa/totp/disable":
+		return `{"currentPassword":"old-password-1","code":"123456"}`
 	case "POST /admin/webhooks":
 		return `{"name":"Boundary Hook","url":"https://hooks.example.com/controlhub","signingSecret":"whsec_boundary_secret_1234","eventTypes":["query_execution.killed"]}`
 	case "PATCH /admin/webhooks/{id}":

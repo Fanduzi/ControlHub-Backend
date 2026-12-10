@@ -172,17 +172,9 @@ func (k *Keyring) Decrypt(credentialRef, ciphertext string) (string, error) {
 	if err := validateRefForAAD(credentialRef); err != nil {
 		return "", err
 	}
-	prefix := EnvelopeVersion + "."
-	if !strings.HasPrefix(ciphertext, prefix) {
-		return "", ErrInvalidEnvelope
-	}
-	rest := strings.TrimPrefix(ciphertext, prefix)
-	keyID, encoded, ok := strings.Cut(rest, ".")
-	if !ok || keyID == "" || encoded == "" || strings.Contains(encoded, ".") {
-		return "", ErrInvalidEnvelope
-	}
-	if err := ValidateKeyID(keyID); err != nil {
-		return "", ErrInvalidEnvelope
+	keyID, encoded, err := parseEnvelope(ciphertext)
+	if err != nil {
+		return "", err
 	}
 	aead, ok := k.keys[keyID]
 	if !ok {
@@ -204,6 +196,51 @@ func (k *Keyring) Decrypt(credentialRef, ciphertext string) (string, error) {
 	return string(plain), nil
 }
 
+// Rewrap decrypts ciphertext using the active primary or any configured legacy
+// key and re-encrypts it under PrimaryKeyID when the envelope is sealed under a
+// non-primary key. Ciphertexts already sealed under PrimaryKeyID are verified
+// and returned unchanged with rewrapped=false.
+func (k *Keyring) Rewrap(credentialRef, ciphertext string) (newCiphertext string, rewrapped bool, err error) {
+	if k == nil || k.primary == nil || len(k.keys) == 0 {
+		return "", false, ErrKeyringUninitialized
+	}
+	if err := validateRefForAAD(credentialRef); err != nil {
+		return "", false, err
+	}
+	keyID, _, err := parseEnvelope(ciphertext)
+	if err != nil {
+		return "", false, err
+	}
+	plain, err := k.Decrypt(credentialRef, ciphertext)
+	if err != nil {
+		return "", false, err
+	}
+	if keyID == k.primaryKeyID {
+		return ciphertext, false, nil
+	}
+	reencrypted, _, err := k.Encrypt(credentialRef, plain)
+	if err != nil {
+		return "", false, err
+	}
+	return reencrypted, true, nil
+}
+
+func parseEnvelope(ciphertext string) (keyID string, encoded string, err error) {
+	prefix := EnvelopeVersion + "."
+	if !strings.HasPrefix(ciphertext, prefix) {
+		return "", "", ErrInvalidEnvelope
+	}
+	rest := strings.TrimPrefix(ciphertext, prefix)
+	keyID, encoded, ok := strings.Cut(rest, ".")
+	if !ok || keyID == "" || encoded == "" || strings.Contains(encoded, ".") {
+		return "", "", ErrInvalidEnvelope
+	}
+	if err := ValidateKeyID(keyID); err != nil {
+		return "", "", ErrInvalidEnvelope
+	}
+	return keyID, encoded, nil
+}
+
 func buildAAD(keyID, credentialRef string) []byte {
 	return []byte(EnvelopeVersion + ":" + keyID + ":" + credentialRef)
 }
@@ -212,8 +249,11 @@ func validateRefForAAD(credentialRef string) error {
 	if credentialRef == "" || len(credentialRef) > 128 {
 		return ErrInvalidCredentialRef
 	}
+	// keyID strictly matches ^[a-zA-Z0-9_-]{1,64}$ (never contains ':'), so
+	// allowing ':' in credentialRef preserves an injective "cv1:<keyID>:<ref>"
+	// AAD encoding for scoped namespaces such as "mfa-totp:<userID>".
 	for _, r := range credentialRef {
-		if r < 0x21 || r == 0x7f || r == ':' || r == '.' {
+		if r < 0x21 || r == 0x7f || r == '.' {
 			return ErrInvalidCredentialRef
 		}
 	}

@@ -149,8 +149,14 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"list governance webhook deliveries stays operator session only", http.MethodGet, "/admin/webhooks/1/deliveries", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"replay governance webhook delivery stays operator session only", http.MethodPost, "/admin/webhooks/1/deliveries/1/replay", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"list managed credential secrets stays operator session only", http.MethodGet, "/admin/query-credential-secrets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"rewrap managed credential secrets stays operator session only", http.MethodPost, "/admin/query-credential-secrets/rewrap", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"upsert managed credential secret stays operator session only", http.MethodPut, "/admin/query-credential-secrets/ORDER_MYSQL_RO", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"delete managed credential secret stays operator session only", http.MethodDelete, "/admin/query-credential-secrets/ORDER_MYSQL_RO", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"get own mfa totp stays operator session only", http.MethodGet, "/me/mfa/totp", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"enroll own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/enroll", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"verify own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/verify", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"disable own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/disable", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin reset user mfa stays operator session only", http.MethodPost, "/admin/users/7/reset-mfa", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -165,6 +171,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.QueryExplainService = &stubExplainAPI{}
 			server.deps.QueryAccessRequestService = service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, nil)
 			server.deps.UserAdminService = &stubUserAdminAPI{}
+			server.deps.UserMFAService = &stubUserMFABoundaryAPI{}
 			server.deps.WebhookService = &stubWebhookBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

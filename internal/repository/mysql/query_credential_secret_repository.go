@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	queryCredentialSecretCreatedEvent = "query.credential.secret_created"
-	queryCredentialSecretRotatedEvent = "query.credential.secret_rotated"
-	queryCredentialSecretDeletedEvent = "query.credential.secret_deleted"
+	queryCredentialSecretCreatedEvent  = "query.credential.secret_created"
+	queryCredentialSecretRotatedEvent  = "query.credential.secret_rotated"
+	queryCredentialSecretDeletedEvent  = "query.credential.secret_deleted"
+	queryCredentialVaultRewrappedEvent = "query.credential.vault_rewrapped"
 )
 
 // QueryCredentialSecretRepository persists AES-256-GCM encrypted managed query
@@ -218,6 +219,106 @@ func (r *QueryCredentialSecretRepository) DeleteSecretWithAudit(
 	return nil
 }
 
+// RewrapSecretsWithAudit locks all rows in query_credential_secrets in a single
+// transaction, re-encrypts any legacy-keyed ciphertexts via rewrap, updates
+// key_id/dsn_ciphertext/rotated_at (and updated_by_user_id when actorUserID > 0),
+// and records one counts-only query.credential.vault_rewrapped audit event.
+func (r *QueryCredentialSecretRepository) RewrapSecretsWithAudit(
+	ctx context.Context,
+	primaryKeyID string,
+	actorUserID uint64,
+	rewrap service.QueryCredentialSecretRewrapFunc,
+) (model.QueryCredentialSecretRewrapResult, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("begin vault rewrap tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		select id, credential_ref, key_id, dsn_ciphertext, updated_by_user_id, rotated_at, created_at, updated_at
+		from query_credential_secrets
+		order by id asc
+		for update
+	`)
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("lock managed credential secrets for rewrap: %w", err)
+	}
+
+	var records []model.QueryCredentialSecretRecord
+	for rows.Next() {
+		var rec model.QueryCredentialSecretRecord
+		if err := rows.Scan(
+			&rec.ID,
+			&rec.CredentialRef,
+			&rec.KeyID,
+			&rec.DSNCiphertext,
+			&rec.UpdatedByUserID,
+			&rec.RotatedAt,
+			&rec.CreatedAt,
+			&rec.UpdatedAt,
+		); err != nil {
+			_ = rows.Close()
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("scan managed credential secret for rewrap: %w", err)
+		}
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("iterate managed credential secrets for rewrap: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("close managed credential secrets cursor: %w", err)
+	}
+
+	result := model.QueryCredentialSecretRewrapResult{
+		PrimaryKeyID: primaryKeyID,
+		TotalCount:   len(records),
+	}
+	for _, rec := range records {
+		newKeyID, newCiphertext, didRewrap, err := rewrap(rec)
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, err
+		}
+		if !didRewrap {
+			result.SkippedCount++
+			continue
+		}
+		if actorUserID > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				update query_credential_secrets
+				set key_id = ?, dsn_ciphertext = ?, updated_by_user_id = ?, rotated_at = current_timestamp(6)
+				where id = ?
+			`, newKeyID, newCiphertext, actorUserID, rec.ID); err != nil {
+				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped managed credential secret: %w", err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				update query_credential_secrets
+				set key_id = ?, dsn_ciphertext = ?, rotated_at = current_timestamp(6)
+				where id = ?
+			`, newKeyID, newCiphertext, rec.ID); err != nil {
+				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped managed credential secret: %w", err)
+			}
+		}
+		result.RewrappedCount++
+	}
+
+	changes := []model.AuditChange{
+		{Field: "primaryKeyId", Operation: model.AuditChangeUpdate, After: result.PrimaryKeyID},
+		{Field: "totalCount", Operation: model.AuditChangeUpdate, After: result.TotalCount},
+		{Field: "rewrappedCount", Operation: model.AuditChangeUpdate, After: result.RewrappedCount},
+		{Field: "skippedCount", Operation: model.AuditChangeUpdate, After: result.SkippedCount},
+	}
+	if err := insertCredentialSecretAuditTx(ctx, tx, actorUserID, queryCredentialVaultRewrappedEvent, changes); err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("commit vault rewrap tx: %w", err)
+	}
+	return result, nil
+}
+
 func insertCredentialSecretAuditTx(ctx context.Context, tx *sql.Tx, actorUserID uint64, eventType string, changes []model.AuditChange) error {
 	var encoded any
 	if len(changes) > 0 {
@@ -227,10 +328,14 @@ func insertCredentialSecretAuditTx(ctx context.Context, tx *sql.Tx, actorUserID 
 		}
 		encoded = string(raw)
 	}
+	var actorArg any
+	if actorUserID > 0 {
+		actorArg = actorUserID
+	}
 	_, err := tx.ExecContext(ctx, `
 		insert into audit_events (actor_user_id, actor_machine_principal_id, target_resource_id, event_type, result, changes, created_at)
 		values (?, null, null, ?, 'succeeded', ?, utc_timestamp())
-	`, actorUserID, eventType, encoded)
+	`, actorArg, eventType, encoded)
 	if err != nil {
 		return fmt.Errorf("insert %s audit event: %w", eventType, err)
 	}

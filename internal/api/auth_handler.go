@@ -24,10 +24,25 @@ func handleLogin(authService *service.AuthService, emitter service.AuthAuditEmit
 			return
 		}
 
-		resp, err := authService.LoginContext(r.Context(), req.Email, req.Password)
+		resp, err := authService.LoginWithMFAContext(r.Context(), req.Email, req.Password, req.TOTPCode)
 		if err != nil {
 			if errors.Is(err, service.ErrLoginConcurrencyLimited) {
 				writeLoginRateLimited(w)
+				return
+			}
+			if errors.Is(err, service.ErrMFARequired) {
+				writeJSONError(w, http.StatusUnauthorized, "mfa_required", service.ErrMFARequired.Error())
+				return
+			}
+			if errors.Is(err, service.ErrInvalidMFACode) {
+				var actorID *uint64
+				var rejected *service.MFARejectedError
+				if errors.As(err, &rejected) && rejected.UserID > 0 {
+					id := rejected.UserID
+					actorID = &id
+				}
+				emitter.EmitAuthAudit("auth.mfa.rejected", "rejected", actorID, nil)
+				writeJSONError(w, http.StatusUnauthorized, "invalid_mfa_code", service.ErrInvalidMFACode.Error())
 				return
 			}
 			if errors.Is(err, service.ErrInvalidCredentials) {
