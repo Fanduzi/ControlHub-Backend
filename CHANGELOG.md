@@ -4,7 +4,23 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.9.0] - Unreleased
+## [1.0.0] - 2026-12-10
+
+### Added
+- **Zero-Lockout TOTP MFA Recovery Codes** (#330): Added `user_mfa_recovery_codes` (migration `00050`), HMAC-SHA256 hashed one-time recovery codes (8 generated on `/me/mfa/totp/verify` and rotated on `POST /me/mfa/totp/recovery-codes/regenerate` with `Cache-Control: no-store`), `recoveryCodesRemaining` reporting on `GET /me/mfa/totp`, mutually exclusive `totpCode` / `recoveryCode` login verification on `POST /auth/login` and the Console BFF, and admin `POST /admin/users/{id}/reset-mfa` (with `403 self_action_forbidden`).
+- **Break-Glass MFA Rescue & Preflight Diagnostics CLIs** (#330):
+  - `controlhub reset-mfa --email=<email>` (or `RESET_MFA_EMAIL`): single-transaction break-glass CLI clearing `user_mfa_totp` and `user_mfa_recovery_codes`, incrementing `authorization_version` to revoke sessions, and recording an attributed `user.mfa_reset` audit event with zero secret leakage.
+  - `controlhub doctor [--json]`: strictly read-only 7-point preflight self-check (`jwt_secret`, `database`, `schema`, `credential_vault`, `console_bff`, `ha_readiness`, `workbook_engines`) with zero secret output.
+- **Multi-Replica Shared Login Rate Limiter** (#330): Added `auth_login_rate_limits` (migration `00050`) and MySQL-backed `LoginRateLimitRepository` so failed login attempts and `429 login_rate_limited` (`Retry-After`) lockouts enforce consistently across horizontal ControlHub replicas while hashing account keys (never storing raw emails).
+- **OCI Helm Chart Publishing & Provenance Attestation** (#331): Updated `.github/workflows/release.yml` with `azure/setup-helm@v5` (`v3.17.3`) to lint, package (`controlhub-<version>.tgz`), checksum (`SHA256SUMS.txt`), push to `oci://ghcr.io/fanduzi/charts/controlhub`, and emit SLSA Build Provenance attestations (`actions/attest@v4`) for both the `.tgz` release asset and the GHCR OCI chart digest.
+- **Real-MySQL Cross-Version Upgrade & Rollback Gate** (#331): Added `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` verifying zero-data-loss schema upgrades across `00048 -> 00049 -> 00050`, `controlhub doctor` `schema`/`ha_readiness` verification, clean `50 -> 49` rollback, and re-upgrade.
+- **GA Compatibility & Operations Runbook** (#331): Added [docs/upgrading.md](docs/upgrading.md) covering `v1.x` SemVer/OpenAPI/migration compatibility guarantees, zero-downtime `v0.8.0 -> v0.9.0 -> v1.0.0` upgrades, and emergency recovery (`reset-mfa`, `vault rewrap`, `audit prune`); bumped OpenAPI, Helm chart, agent bridge, and webhook user-agent versions to `1.0.0`.
+
+### Changed
+- **Node 24-Native Zero-Warning GitHub Actions CI** (#331): Upgraded `.github/workflows/backend-ci.yml` and `.github/workflows/release.yml` to Node 24-native action majors (`actions/checkout@v7`, `actions/setup-go@v7`, `actions/setup-node@v7`, `actions/upload-artifact@v7`, `docker/setup-buildx-action@v4`, `docker/login-action@v4`, `docker/build-push-action@v7`, `azure/setup-helm@v5`).
+- **Backend Service Hotspot Decomposition** (#331): Split `internal/service/clickhouse_preview.go` (into `clickhouse_preview.go` + `clickhouse_preview_loader.go`) and `internal/service/active_query_registry.go` (into `active_query_registry.go` + `active_query_leases.go`) under 800 lines per file with zero behavior change.
+
+## [0.9.0] - 2026-12-10
 
 ### Added
 - **Built-In Read-Only Health Collector CLI (`controlhub collect health`)**: Discovers active `database_instance` CIs via Machine Credential Bearer token read exclusively from an environment variable (`--token-env`, default `CONTROLHUB_COLLECTOR_TOKEN`), resolves `host`/`port` profiles, runs bounded concurrent read-only TCP dial probes (`--timeout`, `--concurrency`, `--environment`, `--dry-run`) without opening SQL sessions or touching database credentials, classifies reachability into canonical `healthy` / `warning` / `critical` statuses, and reports observations via `POST /resources/{id}/health-observations`.
@@ -87,7 +103,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Read-Only Query Workbench**: Governed read-only SQL execution, Explain, schema inspection, column-level disclosure policies, saved statement templates, execution history/audit, and personal MCP (`controlhub-query-mcp`) across MySQL, TiDB, PostgreSQL (behind `CONTROLHUB_PG_HTTP_ENTRIES`), ClickHouse preview, Redis worksheet, and MongoDB worksheet.
 - **Non-Production Operational Evidence**: Staging Git service catalog collector (`controlhub-catalog-sync`), non-production PostgreSQL lock-wait evidence sampling (migration `00037`), and deployment investigation (migrations `0001`–`00037`).
 
-[0.9.0]: https://github.com/Fanduzi/ControlHub-Backend/compare/v0.8.0...HEAD
+[1.0.0]: https://github.com/Fanduzi/ControlHub-Backend/compare/v0.9.0...v1.0.0
+[0.9.0]: https://github.com/Fanduzi/ControlHub-Backend/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Fanduzi/ControlHub-Backend/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Fanduzi/ControlHub-Backend/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Fanduzi/ControlHub-Backend/compare/v0.5.0...v0.6.0

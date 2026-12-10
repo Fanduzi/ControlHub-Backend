@@ -180,7 +180,7 @@ func (k *Keyring) Decrypt(credentialRef, ciphertext string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrUnknownKeyID, keyID)
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil {
 		return "", ErrInvalidEnvelope
 	}

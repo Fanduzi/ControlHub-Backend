@@ -24,7 +24,7 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/0.9.0"
+	webhookUserAgent     = "ControlHub-Webhook/1.0.0"
 )
 
 // DeliveryRecordInput carries the terminal outcome of one outbound webhook

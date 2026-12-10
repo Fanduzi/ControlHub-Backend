@@ -23,10 +23,11 @@ kubectl create secret generic controlhub-secrets \
   --from-literal=CONTROLHUB_METRICS_TOKEN="$(openssl rand -hex 24)"
 ```
 
-2. Install or upgrade the chart:
+2. Install or upgrade the chart from the published OCI registry on GHCR:
 
 ```bash
-helm upgrade --install controlhub ./charts/controlhub \
+helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
+  --version 1.0.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -34,6 +35,13 @@ helm upgrade --install controlhub ./charts/controlhub \
   --set 'ingress.hosts[0].host=controlhub.example.com' \
   --set 'ingress.hosts[0].paths[0].path=/' \
   --set 'ingress.hosts[0].paths[0].pathType=Prefix'
+```
+
+Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
+
+```bash
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.0.0 \
+  --repo Fanduzi/ControlHub-Backend
 ```
 
 ## Key Values
@@ -70,7 +78,8 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 3. Enable the CronJob:
 
 ```bash
-helm upgrade --install controlhub ./charts/controlhub \
+helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
+  --version 1.0.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true

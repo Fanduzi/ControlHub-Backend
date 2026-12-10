@@ -96,6 +96,7 @@ Integration tests run against disposable Testcontainers databases (MySQL for the
 | query_template_execution_test.go | Real-MySQL saved-statement template-execution acceptance, including the disclosure-change paging regression (later pages re-evaluate the five-part policy key) |
 | query_dev_seed_test.go / query_dev_target_fixture_test.go | Proves dev seed/fixture readiness and governed execution with explicit user evidence identity against real MySQL |
 | navigate_related_records_integration_test.go | Proves governed FK related-record navigation over real MySQL, including the Issue #36 atomic-pair rollback proof: a forced `related_record_navigation` audit insert failure rolls the navigation history row back with it (no partial evidence), the controlled backend-error envelope is preserved, and the failure counter increments exactly once |
+| upgrade_compatibility_test.go | Real-MySQL cross-version upgrade and rollback proof (`TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback`) on a fresh disposable schema: migrates `v0.8.0 (48) -> v0.9.0 (49) -> v1.0.0 (50)` preserving seeded users, encrypted managed credentials, audit events, webhooks, TOTP MFA, and HA query leases, verifies `opscli.RunDoctor` (`schema` + `ha_readiness` ok), rolls back `50 -> 49` proving v1.0.0 tables drop cleanly without data loss, and re-upgrades to `50` |
 
 ## Operator access coverage
 

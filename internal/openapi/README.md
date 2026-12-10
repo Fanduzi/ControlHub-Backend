@@ -16,7 +16,7 @@ Embeds and validates the OpenAPI contract served by the API documentation route.
 | active_query_contract_test.go | Validates `/query-executions/active` and `/query-executions/active/{activeId}/kill` operator-only security, schemas, and zero raw SQL exposure |
 | query_access_request_contract_test.go | Validates all 6 `/query-access-requests` routes, operator-only security, OpenAPI 3.1 nullable branches, `self_approval_forbidden` enum entry, and optional active grant fields on `QueryTargetGovernance` |
 | user_admin_contract_test.go | Validates public `GET /readyz`, all 6 operator-session-only `/admin/users*` and `/me/password`/`/me/sessions/revoke-all` routes, `ManagedUser` non-secret schema, and `last_admin_protected`/`self_action_forbidden`/`user_email_conflict` error codes |
-| workbook_engines_contract_test.go | Validates `GET /ops/workbook-engines` fresh-admin operator-session-only contract, metadata-only schemas, and `info.version: 0.9.0` |
+| workbook_engines_contract_test.go | Validates `GET /ops/workbook-engines` fresh-admin operator-session-only contract, metadata-only schemas, and `info.version: 1.0.0` |
 
 ## Exports
 - `YAML` - embedded OpenAPI specification bytes

@@ -1,0 +1,299 @@
+//go:build integration
+
+package integration
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pressly/goose/v3"
+
+	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/opscli"
+	"github.com/fan/controlhub/migrations"
+)
+
+func assertUpgradeSchemaVersion(t *testing.T, db *sql.DB, want int64) {
+	t.Helper()
+	var got int64
+	if err := db.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = 1`).Scan(&got); err != nil {
+		t.Fatalf("read goose_db_version: %v", err)
+	}
+	if got != want {
+		t.Fatalf("goose schema version = %d, want %d", got, want)
+	}
+}
+
+func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
+	admin := setupTestDB(t)
+
+	const schemaName = "ch_upgrade_v100_test"
+	dropDatabase(t, admin, schemaName)
+	createDatabase(t, admin, schemaName)
+	t.Cleanup(func() { dropDatabase(t, admin, schemaName) })
+
+	upgradeDB := openNamedTestDB(t, schemaName)
+
+	goose.SetBaseFS(migrations.FS)
+	defer goose.SetBaseFS(nil)
+	if err := goose.SetDialect("mysql"); err != nil {
+		t.Fatalf("goose.SetDialect: %v", err)
+	}
+
+	// Step 1 (v0.8.0 baseline): migrate up to 00048 and seed realistic v0.8.0 records.
+	if err := goose.UpTo(upgradeDB, ".", 48); err != nil {
+		t.Fatalf("goose up to v0.8.0 (48): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 48)
+
+	var adminRoleID uint64
+	if err := upgradeDB.QueryRow(`SELECT id FROM roles WHERE name = 'admin'`).Scan(&adminRoleID); err != nil {
+		t.Fatalf("lookup admin role: %v", err)
+	}
+
+	const (
+		adminEmail  = "upgrade-admin@example.com"
+		secretRef   = "UPGRADE_V080_ORDERS_RO"
+		secretPlain = "ro_user:upgrade-secret@tcp(127.0.0.1:3306)/orders"
+		auditEvent  = "upgrade.v080.baseline"
+		webhookName = "upgrade-v080-hook"
+		webhookURL  = "https://hooks.example.com/controlhub-v080"
+	)
+
+	res, err := upgradeDB.Exec(`
+		INSERT INTO users (email, password_hash, display_name, role_id, is_active, authorization_version)
+		VALUES (?, '$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g', 'Upgrade Admin', ?, 1, 1)
+	`, adminEmail, adminRoleID)
+	if err != nil {
+		t.Fatalf("insert v0.8.0 admin user: %v", err)
+	}
+	adminUserID64, err := res.LastInsertId()
+	if err != nil || adminUserID64 <= 0 {
+		t.Fatalf("admin user last insert id = (%d, %v)", adminUserID64, err)
+	}
+	adminUserID := uint64(adminUserID64)
+
+	primaryKeyRaw := bytes.Repeat([]byte{0x3a, 0x7c}, 16)
+	primaryKeyB64 := base64.StdEncoding.EncodeToString(primaryKeyRaw)
+	kr, err := credvault.NewKeyring("k1", primaryKeyRaw, nil)
+	if err != nil {
+		t.Fatalf("credvault.NewKeyring: %v", err)
+	}
+	secretCiphertext, secretKeyID, err := kr.Encrypt(secretRef, secretPlain)
+	if err != nil {
+		t.Fatalf("encrypt managed credential secret: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := upgradeDB.Exec(`
+		INSERT INTO query_credential_secrets (credential_ref, key_id, dsn_ciphertext, updated_by_user_id, rotated_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, secretRef, secretKeyID, secretCiphertext, adminUserID, now, now, now); err != nil {
+		t.Fatalf("insert v0.8.0 query_credential_secrets: %v", err)
+	}
+
+	auditRes, err := upgradeDB.Exec(`
+		INSERT INTO audit_events (actor_user_id, target_resource_id, event_type, result, created_at)
+		VALUES (?, NULL, ?, 'succeeded', ?)
+	`, adminUserID, auditEvent, now)
+	if err != nil {
+		t.Fatalf("insert v0.8.0 audit_events: %v", err)
+	}
+	auditID, err := auditRes.LastInsertId()
+	if err != nil || auditID <= 0 {
+		t.Fatalf("audit event last insert id = (%d, %v)", auditID, err)
+	}
+
+	webhookRes, err := upgradeDB.Exec(`
+		INSERT INTO governance_webhooks (name, url, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id)
+		VALUES (?, ?, 'v1:webhook-signing-cipher', JSON_ARRAY('query.executed'), 'controlhub', 1, ?)
+	`, webhookName, webhookURL, adminUserID)
+	if err != nil {
+		t.Fatalf("insert v0.8.0 governance_webhooks: %v", err)
+	}
+	webhookID, err := webhookRes.LastInsertId()
+	if err != nil || webhookID <= 0 {
+		t.Fatalf("governance webhook last insert id = (%d, %v)", webhookID, err)
+	}
+
+	verifyV080Rows := func(stage string) {
+		t.Helper()
+		var gotEmail string
+		var gotActive int
+		var gotAuthVer uint64
+		if err := upgradeDB.QueryRow(`SELECT email, is_active, authorization_version FROM users WHERE id = ?`, adminUserID).
+			Scan(&gotEmail, &gotActive, &gotAuthVer); err != nil {
+			t.Fatalf("%s: read v0.8.0 user: %v", stage, err)
+		}
+		if gotEmail != adminEmail || gotActive != 1 || gotAuthVer != 1 {
+			t.Fatalf("%s: v0.8.0 user mutated: email=%q active=%d authVer=%d", stage, gotEmail, gotActive, gotAuthVer)
+		}
+
+		var gotKeyID, gotCipher string
+		if err := upgradeDB.QueryRow(`SELECT key_id, dsn_ciphertext FROM query_credential_secrets WHERE credential_ref = ?`, secretRef).
+			Scan(&gotKeyID, &gotCipher); err != nil {
+			t.Fatalf("%s: read v0.8.0 query_credential_secrets: %v", stage, err)
+		}
+		if gotKeyID != "k1" || gotCipher != secretCiphertext {
+			t.Fatalf("%s: v0.8.0 secret row mutated: key_id=%q", stage, gotKeyID)
+		}
+		decrypted, err := kr.Decrypt(secretRef, gotCipher)
+		if err != nil || decrypted != secretPlain {
+			t.Fatalf("%s: decrypt v0.8.0 secret failed: err=%v", stage, err)
+		}
+
+		var gotEventType, gotResult string
+		if err := upgradeDB.QueryRow(`SELECT event_type, result FROM audit_events WHERE id = ?`, auditID).
+			Scan(&gotEventType, &gotResult); err != nil {
+			t.Fatalf("%s: read v0.8.0 audit_events: %v", stage, err)
+		}
+		if gotEventType != auditEvent || gotResult != "succeeded" {
+			t.Fatalf("%s: v0.8.0 audit row mutated: type=%q result=%q", stage, gotEventType, gotResult)
+		}
+
+		var gotWHName, gotWHURL, gotWHFormat string
+		if err := upgradeDB.QueryRow(`SELECT name, url, payload_format FROM governance_webhooks WHERE id = ?`, webhookID).
+			Scan(&gotWHName, &gotWHURL, &gotWHFormat); err != nil {
+			t.Fatalf("%s: read v0.8.0 governance_webhooks: %v", stage, err)
+		}
+		if gotWHName != webhookName || gotWHURL != webhookURL || gotWHFormat != "controlhub" {
+			t.Fatalf("%s: v0.8.0 webhook mutated: name=%q url=%q format=%q", stage, gotWHName, gotWHURL, gotWHFormat)
+		}
+	}
+
+	// Step 2 (v0.8.0 -> v0.9.0): migrate to 00049, verify v0.8.0 rows, seed v0.9.0 HA & MFA rows.
+	if err := goose.UpTo(upgradeDB, ".", 49); err != nil {
+		t.Fatalf("goose up to v0.9.0 (49): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 49)
+	verifyV080Rows("after v0.9.0 upgrade")
+
+	const (
+		totpCipher = "v1:totp-seed-ciphertext"
+		activeID   = "aq_0123456789abcdef0123456789abcdef"
+		replicaID  = "upgrade-replica-v090"
+	)
+	if _, err := upgradeDB.Exec(`
+		INSERT INTO user_mfa_totp (user_id, secret_ciphertext, enabled, enrolled_at, verified_at, last_used_step)
+		VALUES (?, ?, 1, ?, ?, 59000100)
+	`, adminUserID, totpCipher, now, now); err != nil {
+		t.Fatalf("insert v0.9.0 user_mfa_totp: %v", err)
+	}
+	if _, err := upgradeDB.Exec(`
+		INSERT INTO active_query_leases (
+			active_id, replica_id, target_resource_id, target_display_name, engine, database_name,
+			actor_type, actor_user_id, actor_email, owner_user_id, started_at, heartbeat_at
+		) VALUES (?, ?, 101, 'Orders Staging MySQL', 'mysql', 'orders', 'operator', ?, ?, ?, ?, ?)
+	`, activeID, replicaID, adminUserID, adminEmail, adminUserID, now, now); err != nil {
+		t.Fatalf("insert v0.9.0 active_query_leases: %v", err)
+	}
+
+	verifyV090Rows := func(stage string) {
+		t.Helper()
+		var gotTOTPCipher string
+		var gotEnabled int
+		var gotStep int64
+		if err := upgradeDB.QueryRow(`SELECT secret_ciphertext, enabled, last_used_step FROM user_mfa_totp WHERE user_id = ?`, adminUserID).
+			Scan(&gotTOTPCipher, &gotEnabled, &gotStep); err != nil {
+			t.Fatalf("%s: read v0.9.0 user_mfa_totp: %v", stage, err)
+		}
+		if gotTOTPCipher != totpCipher || gotEnabled != 1 || gotStep != 59000100 {
+			t.Fatalf("%s: v0.9.0 user_mfa_totp mutated: enabled=%d step=%d", stage, gotEnabled, gotStep)
+		}
+
+		var gotRep, gotEngine, gotDBName string
+		if err := upgradeDB.QueryRow(`SELECT replica_id, engine, database_name FROM active_query_leases WHERE active_id = ?`, activeID).
+			Scan(&gotRep, &gotEngine, &gotDBName); err != nil {
+			t.Fatalf("%s: read v0.9.0 active_query_leases: %v", stage, err)
+		}
+		if gotRep != replicaID || gotEngine != "mysql" || gotDBName != "orders" {
+			t.Fatalf("%s: v0.9.0 active_query_leases mutated: replica=%q engine=%q db=%q", stage, gotRep, gotEngine, gotDBName)
+		}
+	}
+
+	// Step 3 (v0.9.0 -> v1.0.0): migrate to 00050, verify all prior rows, seed v1.0.0 rows, and run Doctor.
+	if err := goose.UpTo(upgradeDB, ".", 50); err != nil {
+		t.Fatalf("goose up to v1.0.0 (50): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 50)
+	verifyV080Rows("after v1.0.0 upgrade")
+	verifyV090Rows("after v1.0.0 upgrade")
+
+	recoveryCodeHash := strings.Repeat("a", 64)
+	if _, err := upgradeDB.Exec(`
+		INSERT INTO user_mfa_recovery_codes (user_id, code_hash, used_at, created_at)
+		VALUES (?, ?, NULL, ?)
+	`, adminUserID, recoveryCodeHash, now); err != nil {
+		t.Fatalf("insert v1.0.0 user_mfa_recovery_codes: %v", err)
+	}
+
+	rateLimitKey := "acct:" + strings.Repeat("b", 64)
+	if _, err := upgradeDB.Exec(`
+		INSERT INTO auth_login_rate_limits (scope_key, failure_count, window_started_at, blocked_until, updated_at)
+		VALUES (?, 2, ?, NULL, ?)
+	`, rateLimitKey, now, now); err != nil {
+		t.Fatalf("insert v1.0.0 auth_login_rate_limits: %v", err)
+	}
+
+	bffKeyB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789ABCDEF"))
+	doctorEnv := map[string]string{
+		"CONTROLHUB_ENVIRONMENT":                  "nonproduction",
+		"JWT_SECRET":                              "upgrade-it-jwt-secret-0123456789abcdef",
+		"CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY":    primaryKeyB64,
+		"CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID": "k1",
+		"CONTROLHUB_REPLICA_ID":                   "upgrade-v100-replica",
+		"CONTROLHUB_BFF_SESSION_KEY":              bffKeyB64,
+		"CONTROLHUB_BFF_CONSOLE_ORIGIN":           "http://localhost:8080",
+		"CONTROLHUB_BFF_SECURE_COOKIES":           "false",
+	}
+	verifyDoctorOK := func(stage string) {
+		t.Helper()
+		report := opscli.RunDoctor(context.Background(), func(k string) string { return doctorEnv[k] }, opscli.DoctorOptions{
+			DB:              upgradeDB,
+			EmbeddedConsole: true,
+		})
+		if report.Status != opscli.DoctorOK || report.HasFailure() {
+			t.Fatalf("%s: doctor report = %+v, want status=ok", stage, report)
+		}
+		var schemaOK, haOK bool
+		for _, c := range report.Checks {
+			if c.Name == "schema" && c.Status == opscli.DoctorOK {
+				schemaOK = true
+			}
+			if c.Name == "ha_readiness" && c.Status == opscli.DoctorOK {
+				haOK = true
+			}
+		}
+		if !schemaOK || !haOK {
+			t.Fatalf("%s: expected schema and ha_readiness checks ok (schema=%v ha=%v): %+v", stage, schemaOK, haOK, report.Checks)
+		}
+	}
+	verifyDoctorOK("after v1.0.0 upgrade")
+
+	// Step 4 (Rollback 50 -> 49 & Re-up 49 -> 50): verify v1.0.0 tables drop cleanly without harming prior data.
+	if err := goose.DownTo(upgradeDB, ".", 49); err != nil {
+		t.Fatalf("goose down to v0.9.0 (49): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 49)
+	if tableExists(t, upgradeDB, "user_mfa_recovery_codes") || tableExists(t, upgradeDB, "auth_login_rate_limits") {
+		t.Fatal("v1.0.0 tables user_mfa_recovery_codes and auth_login_rate_limits must be dropped on DownTo(49)")
+	}
+	verifyV080Rows("after rollback to 49")
+	verifyV090Rows("after rollback to 49")
+
+	if err := goose.Up(upgradeDB, "."); err != nil {
+		t.Fatalf("goose re-up to latest (50): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 50)
+	if !tableExists(t, upgradeDB, "user_mfa_recovery_codes") || !tableExists(t, upgradeDB, "auth_login_rate_limits") {
+		t.Fatal("v1.0.0 tables must be recreated after re-up")
+	}
+	verifyV080Rows("after re-up to 50")
+	verifyV090Rows("after re-up to 50")
+	verifyDoctorOK("after re-up to 50")
+}

@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 0.9.0.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.0.0.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "0.9.0" || chartMeta.AppVersion != "0.9.0" {
+		chartMeta.Version != "1.0.0" || chartMeta.AppVersion != "1.0.0" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -332,23 +332,51 @@ func TestReleaseWorkflowSupplyChainValid(t *testing.T) {
 	}
 
 	var (
-		hasSBOM          bool
-		hasDockerPushID  bool
-		attestCount      int
-		hasCosignInstall bool
-		hasCosignSign    bool
+		hasSBOM             bool
+		hasHelmSetup        bool
+		hasHelmPackage      bool
+		hasHelmPushID       bool
+		hasHelmChecksums    bool
+		hasBinaryTgzAttest  bool
+		hasDockerPushID     bool
+		attestCount         int
+		registryAttestCount int
+		hasCosignInstall    bool
+		hasCosignSign       bool
 	)
 	for _, step := range job.Steps {
 		if step.Uses == "anchore/sbom-action@v0" && step.With["format"] == "spdx-json" {
 			hasSBOM = true
 		}
-		if step.Uses == "docker/build-push-action@v6" && step.ID == "docker_push" {
+		if step.Uses == "azure/setup-helm@v5" && step.With["version"] == "v3.17.3" {
+			hasHelmSetup = true
+		}
+		if strings.Contains(step.Run, "helm lint charts/controlhub") && strings.Contains(step.Run, "helm package charts/controlhub") {
+			hasHelmPackage = true
+		}
+		if step.ID == "helm_push" && strings.Contains(step.Run, "helm push") && strings.Contains(step.Run, "oci://ghcr.io/${OWNER_LC}/charts") {
+			hasHelmPushID = true
+		}
+		if strings.Contains(step.Run, "sha256sum") && strings.Contains(step.Run, "controlhub-*.tgz") {
+			hasHelmChecksums = true
+		}
+		if step.Uses == "docker/build-push-action@v7" && step.ID == "docker_push" {
 			hasDockerPushID = true
 		}
 		if step.Uses == "actions/attest@v4" {
 			attestCount++
+			if sp, ok := step.With["subject-path"].(string); ok && strings.Contains(sp, "dist-release/controlhub-*.tgz") {
+				hasBinaryTgzAttest = true
+			}
+			if pushReg, ok := step.With["push-to-registry"].(bool); ok && pushReg {
+				registryAttestCount++
+				csr, hasCSR := step.With["create-storage-record"].(bool)
+				if !hasCSR || csr {
+					t.Fatalf("release.yml registry attestation step %q must set create-storage-record: false", step.Name)
+				}
+			}
 		}
-		if strings.HasPrefix(step.Uses, "sigstore/cosign-installer@v4.") {
+		if step.Uses == "sigstore/cosign-installer@v4.1.4" {
 			hasCosignInstall = true
 		}
 		if strings.Contains(step.Run, "cosign sign --yes") {
@@ -358,13 +386,88 @@ func TestReleaseWorkflowSupplyChainValid(t *testing.T) {
 	if !hasSBOM {
 		t.Fatal("release.yml missing anchore/sbom-action@v0 spdx-json step")
 	}
-	if !hasDockerPushID {
-		t.Fatal("release.yml docker/build-push-action@v6 step missing id: docker_push")
+	if !hasHelmSetup {
+		t.Fatal("release.yml missing azure/setup-helm@v5 (v3.17.3) step")
 	}
-	if attestCount < 4 {
-		t.Fatalf("release.yml expected 4 actions/attest@v4 steps (binary/image provenance + SBOM), got %d", attestCount)
+	if !hasHelmPackage {
+		t.Fatal("release.yml missing helm lint + helm package step")
+	}
+	if !hasHelmPushID {
+		t.Fatal("release.yml missing id: helm_push step pushing to oci://ghcr.io/${OWNER_LC}/charts")
+	}
+	if !hasHelmChecksums {
+		t.Fatal("release.yml SHA256SUMS.txt step must include controlhub-*.tgz")
+	}
+	if !hasBinaryTgzAttest {
+		t.Fatal("release.yml binary provenance attestation must include dist-release/controlhub-*.tgz")
+	}
+	if !hasDockerPushID {
+		t.Fatal("release.yml docker/build-push-action@v7 step missing id: docker_push")
+	}
+	if attestCount < 5 {
+		t.Fatalf("release.yml expected >= 5 actions/attest@v4 steps (binary/tgz provenance + binary SBOM + image provenance + image SBOM + OCI Helm chart provenance), got %d", attestCount)
+	}
+	if registryAttestCount < 3 {
+		t.Fatalf("release.yml expected >= 3 registry-pushed attestations with create-storage-record: false, got %d", registryAttestCount)
 	}
 	if !hasCosignInstall || !hasCosignSign {
 		t.Fatalf("release.yml missing keyless Cosign signing (install=%v sign=%v)", hasCosignInstall, hasCosignSign)
+	}
+}
+
+func TestBackendWorkflowsUseNode24NativeActions(t *testing.T) {
+	root := repoRootDir(t)
+	requiredMajor := map[string]string{
+		"actions/checkout":           "v7",
+		"actions/setup-go":           "v7",
+		"actions/setup-node":         "v7",
+		"actions/upload-artifact":    "v7",
+		"docker/setup-buildx-action": "v4",
+		"docker/login-action":        "v4",
+		"docker/build-push-action":   "v7",
+		"azure/setup-helm":           "v5",
+	}
+
+	workflows := []string{
+		filepath.Join(root, ".github", "workflows", "backend-ci.yml"),
+		filepath.Join(root, ".github", "workflows", "release.yml"),
+	}
+	seenActions := make(map[string]int)
+	for _, wfPath := range workflows {
+		raw, err := os.ReadFile(wfPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", wfPath, err)
+		}
+		var wf struct {
+			Jobs map[string]struct {
+				Steps []struct {
+					Name string `yaml:"name"`
+					Uses string `yaml:"uses"`
+				} `yaml:"steps"`
+			} `yaml:"jobs"`
+		}
+		if err := yaml.Unmarshal(raw, &wf); err != nil {
+			t.Fatalf("parse %s: %v", wfPath, err)
+		}
+		for jobID, job := range wf.Jobs {
+			for _, step := range job.Steps {
+				if step.Uses == "" {
+					continue
+				}
+				action, ref, ok := strings.Cut(step.Uses, "@")
+				if !ok {
+					t.Fatalf("%s job %s step %q has unpinned uses %q", filepath.Base(wfPath), jobID, step.Name, step.Uses)
+				}
+				seenActions[action]++
+				if wantMajor, tracked := requiredMajor[action]; tracked && ref != wantMajor {
+					t.Fatalf("%s job %s uses %s@%s, want Node 24-native %s@%s", filepath.Base(wfPath), jobID, action, ref, action, wantMajor)
+				}
+			}
+		}
+	}
+	for action := range requiredMajor {
+		if seenActions[action] == 0 {
+			t.Fatalf("expected at least one usage of %s across backend workflows", action)
+		}
 	}
 }
