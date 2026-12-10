@@ -28,8 +28,8 @@ jobs:
     name: release-local-gates
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -43,7 +43,7 @@ jobs:
         run: make argon2id-budget
       - name: Upload Argon2id budget evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: argon2id-budget-evidence
           path: .argon2id-budget/
@@ -55,10 +55,10 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.run_docker_gates == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # The deployment drill reads a pinned catalog commit from repository history.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -70,7 +70,7 @@ jobs:
         run: make release-docker-gates
       - name: Upload Schemathesis reports
         if: always() && hashFiles('.schemathesis-reports/**') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: schemathesis-reports
           path: .schemathesis-reports/

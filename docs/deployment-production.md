@@ -115,12 +115,13 @@ Pre-built Prometheus alerting rules and a Grafana dashboard targeting ControlHub
 - `deploy/observability/prometheus-alerts.yaml` (`PrometheusRule` for availability, 5xx ratio, P95 latency, DB pool saturation, audit/evidence persistence failures, and webhook queue drops/failures)
 - `deploy/observability/grafana-dashboard.json` (Grafana dashboard `controlhub-ops`)
 
-## 6. Kubernetes Helm Chart
+## 6. Kubernetes OCI Helm Chart
 
-Deploy ControlHub on Kubernetes using the chart in `charts/controlhub/` (non-root read-only container, `/health` and `/readyz` probes, `PodDisruptionBudget`, optional `HorizontalPodAutoscaler` and `ServiceMonitor`, and a `pre-install,pre-upgrade` Helm hook Job running `/controlhub migrate up`):
+Deploy ControlHub on Kubernetes using the published OCI chart (`oci://ghcr.io/fanduzi/charts/controlhub`, source in `charts/controlhub/`: non-root read-only container, `/health` and `/readyz` probes, `PodDisruptionBudget`, optional `HorizontalPodAutoscaler` and `ServiceMonitor`, and a `pre-install,pre-upgrade` Helm hook Job running `/controlhub migrate up`):
 
 ```bash
-helm upgrade --install controlhub ./charts/controlhub \
+helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
+  --version 1.0.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -151,42 +152,49 @@ On Kubernetes, enable the built-in `CronJob` in `charts/controlhub` (`--set heal
 ## 8. Supply-Chain Artifact Verification
 
 Tagged releases (`v*`) built by `.github/workflows/release.yml` publish:
-- `SHA256SUMS.txt` covering all binary release tarballs and the SPDX JSON SBOM (`controlhub_<tag>.spdx.json`).
-- GitHub Artifact Attestations (`actions/attest@v4`) for SLSA Build Provenance and SPDX SBOM on both binary release tarballs and the multi-arch GHCR image.
+- `SHA256SUMS.txt` covering all binary release tarballs, the packaged Helm chart (`controlhub-<version>.tgz`), and the SPDX JSON SBOM (`controlhub_<tag>.spdx.json`).
+- GitHub Artifact Attestations (`actions/attest@v4`) for SLSA Build Provenance and SPDX SBOM on binary release tarballs, packaged Helm charts, the multi-arch GHCR container image, and the OCI Helm chart (`oci://ghcr.io/fanduzi/charts/controlhub`).
 - Keyless Sigstore Cosign signatures on the pushed GHCR image digest.
 
-Verify release binaries and container images before deployment:
+Verify release binaries, OCI Helm charts, and container images before deployment:
 
 ```bash
-# 1. Verify binary tarball checksums
+# 1. Verify binary tarball and chart checksums
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # 2. Verify SLSA Build Provenance and SPDX SBOM for a release tarball
-gh attestation verify controlhub_v0.9.0_linux_amd64.tar.gz \
+gh attestation verify controlhub_v1.0.0_linux_amd64.tar.gz \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify controlhub_v0.9.0_linux_amd64.tar.gz \
+gh attestation verify controlhub_v1.0.0_linux_amd64.tar.gz \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
 
-# 3. Verify SLSA Build Provenance and SPDX SBOM for the GHCR container image
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v0.9.0 \
+# 3. Verify SLSA Build Provenance for the OCI Helm chart (and downloaded .tgz)
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.0.0 \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v0.9.0 \
+gh attestation verify controlhub-1.0.0.tgz \
+  --repo Fanduzi/ControlHub-Backend
+
+# 4. Verify SLSA Build Provenance and SPDX SBOM for the GHCR container image
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.0.0 \
+  --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.0.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
 
-# 4. Verify keyless Sigstore Cosign signature for the GHCR container image
-cosign verify ghcr.io/fanduzi/controlhub:v0.9.0 \
+# 5. Verify keyless Sigstore Cosign signature for the GHCR container image
+cosign verify ghcr.io/fanduzi/controlhub:v1.0.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 ```
 
-## 9. Explicit Upgrade & Backup Procedure
+## 9. Explicit Upgrade, Preflight Diagnostics & Emergency Recovery
 
 1. Take a consistent logical/snapshot backup of the ControlHub metadata MySQL database.
-2. Check pending migrations: `controlhub migrate status`.
-3. Apply migrations explicitly: `controlhub migrate up`.
-4. Roll the `controlhub` container to the new release tag and verify `GET /readyz` reports `status: "ready"` with matching `schemaVersion` and `expectedSchemaVersion`.
+2. Run read-only preflight checks: `controlhub doctor` (or `controlhub doctor --json`).
+3. Check and apply migrations explicitly: `controlhub migrate status` then `controlhub migrate up`.
+4. Roll the `controlhub` deployment to the new release (e.g., `helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub --version 1.0.0 ...`) and verify `GET /readyz` reports `status: "ready"` with matching `schemaVersion` and `expectedSchemaVersion`.
 5. Keep the prior release tag available for application rollback; schema downgrades (`controlhub migrate down-one`) are explicit operator actions and require separate review.
+6. For emergency break-glass operator MFA recovery (e.g., lost TOTP authenticator and recovery codes), run `controlhub reset-mfa --email=<operator-email>`.
 
-For human-gated PostgreSQL production enablement (`CONTROLHUB_PG_HTTP_ENTRIES=on`), follow the dedicated [PostgreSQL Production Rollout Runbook](production-rollout-pg.md).
+See the dedicated [Upgrading & Operations Recovery Guide](upgrading.md) for the `v1.x` GA compatibility policy, zero-downtime `v0.8.0 -> v0.9.0 -> v1.0.0` rolling upgrade steps, `controlhub vault rewrap`, and `controlhub audit prune`. For human-gated PostgreSQL production enablement (`CONTROLHUB_PG_HTTP_ENTRIES=on`), follow the dedicated [PostgreSQL Production Rollout Runbook](production-rollout-pg.md).
