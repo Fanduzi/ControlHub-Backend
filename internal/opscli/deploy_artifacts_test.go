@@ -348,7 +348,7 @@ func TestReleaseWorkflowSupplyChainValid(t *testing.T) {
 		if step.Uses == "actions/attest@v4" {
 			attestCount++
 		}
-		if step.Uses == "sigstore/cosign-installer@v4" {
+		if strings.HasPrefix(step.Uses, "sigstore/cosign-installer@v4.") {
 			hasCosignInstall = true
 		}
 		if strings.Contains(step.Run, "cosign sign --yes") {

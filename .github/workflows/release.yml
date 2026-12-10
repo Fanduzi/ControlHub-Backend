@@ -254,6 +254,7 @@ jobs:
           subject-name: ${{ steps.meta.outputs.image }}
           subject-digest: ${{ steps.docker_push.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
       - name: Attest GHCR image SPDX SBOM
         if: steps.meta.outputs.publish == 'true'
@@ -263,10 +264,11 @@ jobs:
           subject-digest: ${{ steps.docker_push.outputs.digest }}
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
           push-to-registry: true
+          create-storage-record: false
 
       - name: Install Cosign
         if: steps.meta.outputs.publish == 'true'
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign GHCR image with keyless Cosign
         if: steps.meta.outputs.publish == 'true'
