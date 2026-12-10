@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ type cliRunners struct {
 	runMigrate        func(ctx context.Context, rawDSN string, action opscli.MigrateAction, out io.Writer) error
 	runBootstrapAdmin func(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error
 	runHealthcheck    func(ctx context.Context, targetURL string, timeout time.Duration, out io.Writer) error
+	runCollectHealth  func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
 }
 
 func defaultCLIRunners(getenv func(string) string) cliRunners {
@@ -34,6 +36,7 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		runMigrate:        executeMigrateCommand,
 		runBootstrapAdmin: executeBootstrapAdminCommand,
 		runHealthcheck:    executeHealthcheckCommand,
+		runCollectHealth:  opscli.RunCollectHealth,
 	}
 }
 
@@ -125,6 +128,37 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		}
 		if err := hc(context.Background(), *targetURL, *timeout, stdout); err != nil {
 			fmt.Fprintf(stderr, "unhealthy: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
+	case "collect":
+		if len(args) < 2 || args[1] != "health" {
+			fmt.Fprintln(stderr, "error: usage: controlhub collect health [flags]")
+			return true, 2
+		}
+		if runners.loadDotEnv != nil {
+			if err := runners.loadDotEnv(); err != nil {
+				fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+				return true, 1
+			}
+		}
+		cfg, err := opscli.ParseCollectHealthFlags(args[2:], runners.getenv, stderr)
+		if err != nil {
+			var usageErr *opscli.CollectHealthUsageError
+			if errors.As(err, &usageErr) {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return true, 2
+			}
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		collector := runners.runCollectHealth
+		if collector == nil {
+			collector = opscli.RunCollectHealth
+		}
+		if _, err := collector(context.Background(), cfg, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return true, 1
 		}
 		return true, 0
@@ -228,6 +262,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub migrate <action>      Run embedded SQL migrations explicitly (up | status | down-one)")
 	fmt.Fprintln(w, "  controlhub bootstrap-admin       Create or reactivate admin user from BOOTSTRAP_ADMIN_* env vars")
 	fmt.Fprintln(w, "  controlhub healthcheck           Probe local /readyz for container healthchecks (--url, --timeout)")
+	fmt.Fprintln(w, "  controlhub collect health        Probe active database instances via read-only TCP dial and report health")
 	fmt.Fprintln(w, "  controlhub version               Print binary version")
 	fmt.Fprintln(w, "  controlhub help                  Show this help message")
 }

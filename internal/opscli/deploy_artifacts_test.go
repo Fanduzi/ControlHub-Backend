@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 0.8.0.
+	// 1. Chart.yaml must be valid YAML v2 matching version 0.9.0.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "0.8.0" || chartMeta.AppVersion != "0.8.0" {
+		chartMeta.Version != "0.9.0" || chartMeta.AppVersion != "0.9.0" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -110,6 +110,16 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		MigrationJob struct {
 			Enabled *bool `yaml:"enabled"`
 		} `yaml:"migrationJob"`
+		HealthCollector struct {
+			Enabled                    *bool  `yaml:"enabled"`
+			Schedule                   string `yaml:"schedule"`
+			ConcurrencyPolicy          string `yaml:"concurrencyPolicy"`
+			SuccessfulJobsHistoryLimit int    `yaml:"successfulJobsHistoryLimit"`
+			FailedJobsHistoryLimit     int    `yaml:"failedJobsHistoryLimit"`
+			Timeout                    string `yaml:"timeout"`
+			Concurrency                int    `yaml:"concurrency"`
+			TokenSecretKey             string `yaml:"tokenSecretKey"`
+		} `yaml:"healthCollector"`
 	}
 	if err := yaml.Unmarshal(valuesBytes, &values); err != nil {
 		t.Fatalf("parse values.yaml: %v", err)
@@ -132,10 +142,20 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	if values.MigrationJob.Enabled == nil || !*values.MigrationJob.Enabled {
 		t.Fatal("values.yaml must enable migrationJob by default")
 	}
+	if values.HealthCollector.Enabled == nil || *values.HealthCollector.Enabled {
+		t.Fatal("values.yaml must default healthCollector.enabled to false")
+	}
+	if values.HealthCollector.Schedule != "*/5 * * * *" || values.HealthCollector.ConcurrencyPolicy != "Forbid" ||
+		values.HealthCollector.SuccessfulJobsHistoryLimit != 3 || values.HealthCollector.FailedJobsHistoryLimit != 3 ||
+		values.HealthCollector.Timeout != "3s" || values.HealthCollector.Concurrency != 8 ||
+		values.HealthCollector.TokenSecretKey != "CONTROLHUB_COLLECTOR_TOKEN" {
+		t.Fatalf("unexpected healthCollector defaults: %+v", values.HealthCollector)
+	}
 
 	// 3. Required templates must exist, have balanced Helm delimiters, and enforce security/probe/hook contracts.
 	requiredTemplates := []string{
 		"_helpers.tpl",
+		"collector-cronjob.yaml",
 		"deployment.yaml",
 		"migration-job.yaml",
 		"service.yaml",
@@ -173,6 +193,24 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	for _, want := range []string{"pre-install,pre-upgrade", "before-hook-creation", `"migrate"`, `"up"`} {
 		if !strings.Contains(migText, want) {
 			t.Fatalf("migration-job.yaml missing required clause %q", want)
+		}
+	}
+
+	cjBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "collector-cronjob.yaml"))
+	cjText := string(cjBytes)
+	for _, want := range []string{
+		"apiVersion: batch/v1",
+		"kind: CronJob",
+		"readOnlyRootFilesystem",
+		"allowPrivilegeEscalation",
+		"runAsNonRoot",
+		`"collect"`,
+		`"health"`,
+		"CONTROLHUB_COLLECTOR_TOKEN",
+		"secretKeyRef",
+	} {
+		if !strings.Contains(cjText, want) {
+			t.Fatalf("collector-cronjob.yaml missing required clause %q", want)
 		}
 	}
 }
@@ -258,5 +296,75 @@ func TestObservabilityPackValidAndMetricsMatchRegistry(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestReleaseWorkflowSupplyChainValid(t *testing.T) {
+	root := repoRootDir(t)
+	raw, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release.yml: %v", err)
+	}
+	var wf struct {
+		Name        string            `yaml:"name"`
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			Steps []struct {
+				ID   string         `yaml:"id"`
+				Name string         `yaml:"name"`
+				Uses string         `yaml:"uses"`
+				With map[string]any `yaml:"with"`
+				Run  string         `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		t.Fatalf("parse release.yml YAML: %v", err)
+	}
+	for _, perm := range []string{"contents", "packages", "id-token", "attestations"} {
+		if wf.Permissions[perm] != "write" {
+			t.Fatalf("release.yml permissions.%s = %q, want write", perm, wf.Permissions[perm])
+		}
+	}
+	job, ok := wf.Jobs["release-single-binary"]
+	if !ok || len(job.Steps) == 0 {
+		t.Fatal("release.yml missing release-single-binary job steps")
+	}
+
+	var (
+		hasSBOM          bool
+		hasDockerPushID  bool
+		attestCount      int
+		hasCosignInstall bool
+		hasCosignSign    bool
+	)
+	for _, step := range job.Steps {
+		if step.Uses == "anchore/sbom-action@v0" && step.With["format"] == "spdx-json" {
+			hasSBOM = true
+		}
+		if step.Uses == "docker/build-push-action@v6" && step.ID == "docker_push" {
+			hasDockerPushID = true
+		}
+		if step.Uses == "actions/attest@v4" {
+			attestCount++
+		}
+		if step.Uses == "sigstore/cosign-installer@v4" {
+			hasCosignInstall = true
+		}
+		if strings.Contains(step.Run, "cosign sign --yes") {
+			hasCosignSign = true
+		}
+	}
+	if !hasSBOM {
+		t.Fatal("release.yml missing anchore/sbom-action@v0 spdx-json step")
+	}
+	if !hasDockerPushID {
+		t.Fatal("release.yml docker/build-push-action@v6 step missing id: docker_push")
+	}
+	if attestCount < 4 {
+		t.Fatalf("release.yml expected 4 actions/attest@v4 steps (binary/image provenance + SBOM), got %d", attestCount)
+	}
+	if !hasCosignInstall || !hasCosignSign {
+		t.Fatalf("release.yml missing keyless Cosign signing (install=%v sign=%v)", hasCosignInstall, hasCosignSign)
 	}
 }

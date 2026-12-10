@@ -270,6 +270,62 @@ func TestDispatchCommand_SubcommandsAndFailClosedGuards(t *testing.T) {
 			t.Fatalf("healthcheck 503: handled=%v code=%d err=%q", handled, code, errBuf.String())
 		}
 	})
+
+	t.Run("collect health validates flags, env token, and dispatches runner", func(t *testing.T) {
+		var gotCfg opscli.CollectHealthConfig
+		runners := cliRunners{
+			loadDotEnv: func() error { return nil },
+			getenv: func(k string) string {
+				if k == "CONTROLHUB_COLLECTOR_TOKEN" {
+					return "chmp_cli_test_token"
+				}
+				return ""
+			},
+			runCollectHealth: func(_ context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error) {
+				gotCfg = cfg
+				_, _ = io.WriteString(out, "collect health summary: probed=1 reported=1 healthy=1 warning=0 critical=0 skipped=0 errors=0\n")
+				return opscli.CollectHealthSummary{Probed: 1, Reported: 1, Healthy: 1}, nil
+			},
+		}
+
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"collect", "health", "--server-url", "https://ch.internal", "--concurrency", "4", "--dry-run"}, &out, &errBuf, runners)
+		if !handled || code != 0 || gotCfg.ServerURL != "https://ch.internal" || gotCfg.Concurrency != 4 || !gotCfg.DryRun || gotCfg.Token != "chmp_cli_test_token" {
+			t.Fatalf("collect health ok: handled=%v code=%d cfg=%+v err=%q", handled, code, gotCfg, errBuf.String())
+		}
+
+		// Unknown collect target fails with exit 2.
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"collect", "unknown"}, &out, &errBuf, runners)
+		if !handled || code != 2 {
+			t.Fatalf("collect unknown: handled=%v code=%d, want true/2", handled, code)
+		}
+
+		// Raw --token CLI flag is rejected with exit 2.
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"collect", "health", "--token", "chmp_secret"}, &out, &errBuf, runners)
+		if !handled || code != 2 {
+			t.Fatalf("collect --token: handled=%v code=%d, want true/2", handled, code)
+		}
+
+		// Out-of-range concurrency fails with exit 2.
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"collect", "health", "--concurrency", "99"}, &out, &errBuf, runners)
+		if !handled || code != 2 {
+			t.Fatalf("collect --concurrency 99: handled=%v code=%d, want true/2", handled, code)
+		}
+
+		// Missing env token fails with exit 1.
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"collect", "health", "--token-env", "UNSET_TOKEN"}, &out, &errBuf, runners)
+		if !handled || code != 1 || !strings.Contains(errBuf.String(), "UNSET_TOKEN") {
+			t.Fatalf("collect missing env token: handled=%v code=%d err=%q", handled, code, errBuf.String())
+		}
+	})
 }
 
 func TestBuildOIDCOptionFailClosedAndEnabled(t *testing.T) {

@@ -13,7 +13,7 @@ ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-roo
 | **Enterprise Auth, RBAC & Governance** | Local Argon2id + OIDC/SSO (Authorization Code + PKCE `S256` + JWKS `RS256`/`ES256`, optional opt-in group-to-role sync), `admin` / `editor` / `viewer` RBAC, controlled CSV/JSON audit export, SSRF-protected HMAC-SHA256 outbound webhooks (ControlHub JSON, Slack, Feishu, DingTalk) with persistent delivery log & 1-click replay. |
 | **CMDB, Topology & Investigations** | Typed CI profiles, relations & dependency topology, bulk mutation preview/confirm, Git-backed service catalog, deployment receipts, Prometheus latency/error-rate investigation runs, and team-shared evidence handoffs. |
 | **BYOA MCP & Local Agent Bridge** | `controlhub-mcp` (full-stack governed read-only MCP server) + `controlhub-agent-bridge` (loopback-only daemon connecting Console to local Codex / ACP agents without hosting LLMs or exposing DB credentials). |
-| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub healthcheck`, `/health`, `/readyz`, authenticated Prometheus `/metrics`), `docker-compose.yml`, Kubernetes Helm chart ([charts/controlhub](charts/controlhub/)), and ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)). |
+| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub healthcheck`, `controlhub collect health`, `/health`, `/readyz`, authenticated Prometheus `/metrics`), `docker-compose.yml`, Kubernetes Helm chart ([charts/controlhub](charts/controlhub/)) with optional health-collector CronJob, ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)), and SLSA Build Provenance + SPDX SBOM + keyless Cosign release attestations. |
 
 ## 60-Second Self-Hosted Quickstart
 
@@ -47,13 +47,22 @@ See [charts/controlhub/README.md](charts/controlhub/README.md), [deploy/observab
 
 ### Option 3: Single Binary (`controlhub`, `controlhub-mcp`, `controlhub-agent-bridge`)
 
-Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub Releases](https://github.com/Fanduzi/ControlHub-Backend/releases), verify `SHA256SUMS.txt`, and run:
+Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub Releases](https://github.com/Fanduzi/ControlHub-Backend/releases), verify `SHA256SUMS.txt` and attestations, and run:
 
 ```bash
+# Verify SLSA provenance & SPDX SBOM attestation (binary archive or GHCR image)
+gh attestation verify controlhub_v0.9.0_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v0.9.0 --repo Fanduzi/ControlHub-Backend
+cosign verify ghcr.io/fanduzi/controlhub:v0.9.0 \
+  --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
+  --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
+
 DATABASE_DSN="controlhub:controlhub_dev@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4" ./controlhub migrate up
 DATABASE_DSN="..." BOOTSTRAP_ADMIN_EMAIL="admin@example.com" BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" ./controlhub bootstrap-admin
 ./controlhub
 ```
+
+See [CHANGELOG.md](CHANGELOG.md) for release history, [docs/deployment-production.md](docs/deployment-production.md) for full supply-chain verification and read-only health collector usage (`controlhub collect health`), and [docs/production-rollout-pg.md](docs/production-rollout-pg.md) for the human-gated PostgreSQL production rollout runbook.
 
 ---
 
@@ -214,7 +223,7 @@ make docker-build-single-binary CONSOLE_DIST=/abs/path/to/ControlHub-Frontend/di
 docker build -t controlhub:api .
 ```
 
-Tagged releases (`v*`) automatically run `.github/workflows/release.yml` to verify the paired `ControlHub-Frontend` pin, build static SPA assets, run `-race -tags console_embed` tests, cross-compile `CGO_ENABLED=0` archives containing `controlhub` + `controlhub-mcp` + `controlhub-agent-bridge` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`) with `SHA256SUMS.txt`, publish GitHub Release assets, and push multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/fanduzi/controlhub`.
+Tagged releases (`v*`) automatically run `.github/workflows/release.yml` to verify the paired `ControlHub-Frontend` pin, build static SPA assets, run `-race -tags console_embed` tests, cross-compile `CGO_ENABLED=0` archives containing `controlhub` + `controlhub-mcp` + `controlhub-agent-bridge` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`), generate an SPDX JSON SBOM (`controlhub_<tag>.spdx.json`) and `SHA256SUMS.txt`, publish GitHub Release assets, push multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/fanduzi/controlhub`, attach SLSA Build Provenance + SPDX SBOM attestations (`actions/attest@v4`), and sign the GHCR image digest with keyless Sigstore Cosign.
 
 ### Personal query access with MCP
 
