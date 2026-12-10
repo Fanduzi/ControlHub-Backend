@@ -15,10 +15,10 @@ func (s *QueryExplainService) explainClickHouseTarget(ctx context.Context, user 
 	attempt, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
 	defer cancel()
 	var plan NormalizeResult
-	lock, err := s.clickHouse.acquire()
+	lease, err := s.clickHouse.acquireTarget(target.ResourceID)
 	if err == nil {
-		defer lock.Close()
-		err = s.clickHouse.session(attempt, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
+		defer lease.Close()
+		err = s.clickHouse.sessionWithLease(attempt, lease, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
 			if req.Database != "" || req.Schema != "" || req.MaxRows < 0 {
 				return ErrQueryValidationFailed
 			}

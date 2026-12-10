@@ -61,10 +61,16 @@ type Parts struct {
 	ActiveQueryRegistry *service.ActiveQueryRegistry
 	// UserMFAService exposes the concrete MFA service for deterministic test clock wiring.
 	UserMFAService *service.UserMFAService
+	// CHPreview tracks active ClickHouse lease locks across single or multi-target
+	// directories; released cleanly by Close().
+	CHPreview *service.CHPreview
 }
 
 // Close releases process-level resources owned by the assembled services.
 func (p Parts) Close() {
+	if p.CHPreview != nil {
+		_ = p.CHPreview.Close()
+	}
 	if p.ActiveQueryRegistry != nil {
 		p.ActiveQueryRegistry.Close()
 	}
@@ -406,6 +412,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			WebhookDispatcher:     webhookDispatcher,
 			ActiveQueryRegistry:   queryExecutionSvc.ActiveQueryRegistry(),
 			UserMFAService:        userMFASvc,
+			CHPreview:             preview,
 		}
 }
 

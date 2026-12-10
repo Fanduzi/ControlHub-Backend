@@ -263,6 +263,12 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	})
 
+	router.Group(func(r chi.Router) {
+		r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+		r.Use(requireAdminActor(emitter))
+		r.Get("/ops/workbook-engines", handleWorkbookEngines(deps.RedisWorksheet, deps.MongoWorksheet, deps.CHPreview))
+	})
+
 	preview := router.With(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 	catalog := router.With(requireUserOrMachineCredential(
 		deps.MachineCredentialService,

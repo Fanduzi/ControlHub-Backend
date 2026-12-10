@@ -6,7 +6,10 @@ Select an approved MongoDB target in `/query`. The existing Objects pane lists t
 
 1. Register a MongoDB database-instance profile in `Staging`, `Development` or `Test`. Use a TLS-enabled mongod reachable at the profile's exact host and port. The verified engine baseline is MongoDB `8.0.38`.
 2. On the MongoDB deployment, provision a dedicated read account whose only privilege is `find` on the approved collections, one custom role per deployment such as `{resource: {db: "demo", collection: "orders"}, actions: ["find"]}`. Give the application account only these privileges. Reserve role and user administration for a separate operator identity. Use a certificate valid for the target profile's exact host.
-3. Set `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_MONGO_WORKSHEET_CONFIG` to the absolute path of an operator-owned JSON approval file. Use a private parent directory and an ordinary file. The directory and file must be non-writable by group or other users. Keep the only write authority with the operator. Set `CONTROLHUB_QUERY_CREDENTIAL_<REF>` to `mongodb://<reader>:<url-encoded-password>@<host>:<port>/<database>` — the host and port must match the profile and approval, and the path database must match the approval `database`. One optional `authSource=<db>` query parameter is allowed; every other URI feature fails closed. Use the admin `PUT /query-targets/{id}/credential` route with the same reference, `enabled=true`, and `environmentPolicy=non_prod_only`.
+3. Set `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_MONGO_WORKSHEET_CONFIG` to either:
+   - the absolute path of a single operator-owned JSON approval file (`mode: "single"`, backward-compatible default), using a private parent directory and an ordinary regular file (`mode & 0022 == 0`, no symlinks), OR
+   - the absolute path of a private operator-owned directory (`mode: "multi"`, `mode & 0022 == 0`, not a symlink) containing one `*.json` regular approval file per MongoDB target (non-recursive; non-`.json` files such as `.next` atomic-rename temp files and non-`.json` subdirectories are ignored).
+   Keep the only write authority with the operator. Set `CONTROLHUB_QUERY_CREDENTIAL_<REF>` (or store a managed vault secret) to `mongodb://<reader>:<url-encoded-password>@<host>:<port>/<database>` — the host and port must match the profile and approval, and the path database must match the approval `database`. One optional `authSource=<db>` query parameter is allowed; every other URI feature fails closed. Use the admin `PUT /query-targets/{id}/credential` route with the same reference, `enabled=true`, and `environmentPolicy=non_prod_only`.
 4. Publish the approval file by atomic rename. Use the real target and user IDs and trusted PEM certificate authority in place of the examples below.
 
 ```json
@@ -39,7 +42,14 @@ Select an approved MongoDB target in `/query`. The existing Objects pane lists t
 }
 ```
 
-`database` and collection names match `^[A-Za-z0-9_-]{1,64}$`; field names are `_id` or `^[A-Za-z][A-Za-z0-9_]{0,63}$` and may not start with `__`. A collection approves 1–32 fields, each with a disclosure mode. `maxTimeMS` is optional, 50–2000, default 500. Any invalid field invalidates the whole approval and closes the target. The configuration authorizes one target. Removing the file, disabling the credential, or removing an approved user, collection or field blocks the next Run against that approval. The configured CA validates TLS independently on every connection. An unset configuration leaves MongoDB Run closed.
+`database` and collection names match `^[A-Za-z0-9_-]{1,64}$`; field names are `_id` or `^[A-Za-z][A-Za-z0-9_]{0,63}$` and may not start with `__`. A collection approves 1–32 fields, each with a disclosure mode. `maxTimeMS` is optional, 50–2000, default 500. Any invalid field invalidates that approval and closes its target. A single-file configuration authorizes one target (`mode: "single"`). A directory configuration (`mode: "multi"`) authorizes up to **32** independent MongoDB targets in one ControlHub process:
+- Root directory symlinks or group/world-writable root permissions (`mode & 0022 != 0`) fail closed for the whole engine.
+- Each `*.json` entry must be a regular non-symlink file (`mode & 0022 == 0`, `<= 64 KiB`). Invalid, symlinked, or insecurely permissioned `*.json` entries are excluded and counted in `invalidFileCount` (with sanitized basename-only log warnings) while valid sibling targets keep serving.
+- Duplicate `targetId` values across two or more files fail closed for all conflicting files and increment `invalidFileCount`.
+- Valid unique targets beyond the 32-target cap are excluded and counted in `invalidFileCount`.
+- Approval checks, TLS CA verification, connection pools, snapshot tokens, and Run rate limiters are isolated per `targetId`.
+
+Removing a file, disabling the credential, or removing an approved user, collection or field blocks the next Run against that approval. The configured CA validates TLS independently on every connection. An unset configuration leaves MongoDB Run closed (`mode: "disabled"`). Administrators can inspect active mode, `invalidFileCount`, and metadata-only `configuredTargets` via the fresh-admin operator-session-only `GET /ops/workbook-engines` endpoint (`Cache-Control: no-store`).
 
 ## Statement grammar
 

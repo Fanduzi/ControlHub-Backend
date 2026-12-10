@@ -11,9 +11,9 @@ The single dependency-injection seam that builds the production
 
 ## Contract
 
-`Build` wires the Redis worksheet and its admin credential setup when `RedisWorksheetPath` is configured. Redis uses the ordinary Run and target discovery routes. [Configuration](../../docs/redis-worksheet.md#enable-a-target)
+`Build` wires the Redis worksheet (single-file or multi-target directory, up to 32 targets) and its admin credential setup when `RedisWorksheetPath` is configured. Redis uses the ordinary Run and target discovery routes. [Configuration](../../docs/redis-worksheet.md#enable-a-target)
 
-`Build` wires the MongoDB worksheet and its admin credential setup when `MongoWorksheetPath` is configured. MongoDB uses the ordinary Run and target discovery routes. [Configuration](../../docs/mongo-worksheet.md#enable-a-target)
+`Build` wires the MongoDB worksheet (single-file or multi-target directory, up to 32 targets) and its admin credential setup when `MongoWorksheetPath` is configured. MongoDB uses the ordinary Run and target discovery routes. [Configuration](../../docs/mongo-worksheet.md#enable-a-target)
 
 `Build` gives personal discovery the same approved Redis, MongoDB and ClickHouse projections the user surfaces use, so a token sees only its owner's approved names.
 
