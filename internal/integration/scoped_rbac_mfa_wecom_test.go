@@ -516,6 +516,10 @@ func TestV110_AdminEnforcedMFAPolicy_ProdAccess_PersonalTokens_ResetCLI_AndDocto
 	if enrEditor.Code != http.StatusOK {
 		t.Fatalf("allowlisted POST /me/mfa/totp/enroll = %d %s, want 200", enrEditor.Code, enrEditor.Body.String())
 	}
+	var editorEnroll model.UserMFATOTPEnrollResponse
+	if err := json.Unmarshal(enrEditor.Body.Bytes(), &editorEnroll); err != nil || editorEnroll.Secret == "" {
+		t.Fatalf("decode editor TOTP enroll response: %v %s", err, enrEditor.Body.String())
+	}
 
 	// M8: Enrolled admin cannot disable MFA while policy requires MFA -> 409 mfa_required_by_policy.
 	clk.now = clk.now.Add(35 * time.Second)
@@ -539,10 +543,10 @@ func TestV110_AdminEnforcedMFAPolicy_ProdAccess_PersonalTokens_ResetCLI_AndDocto
 	_ = db.QueryRow(`SELECT id FROM environments WHERE tier = 'production' LIMIT 1`).Scan(&prodEnvID)
 	_ = db.QueryRow(`SELECT id FROM environments WHERE tier = 'staging' LIMIT 1`).Scan(&stagingEnvID)
 	_ = db.QueryRow(`SELECT id FROM owners LIMIT 1`).Scan(&ownerID)
-	createTarget := func(name string, envID uint64) uint64 {
+	createTargetWithEngine := func(name, engine string, port int, envID uint64) uint64 {
 		rec := doBearerBody(t, router, http.MethodPost, "/resources", fmt.Sprintf(
-			`{"name":%q,"displayName":%q,"resourceType":"database_instance","resourceSubtype":"mysql","environmentId":%d,"ownerId":%d,"lifecycleStatus":"running","healthStatus":"healthy","profile":{"engine":"mysql","version":"8.0.36","host":"127.0.0.1","port":3306,"role":"primary"}}`,
-			name, name, envID, ownerID), adminToken)
+			`{"name":%q,"displayName":%q,"resourceType":"database_instance","resourceSubtype":%q,"environmentId":%d,"ownerId":%d,"lifecycleStatus":"running","healthStatus":"healthy","profile":{"engine":%q,"version":"1.0","host":"127.0.0.1","port":%d,"role":"primary"}}`,
+			name, name, engine, envID, ownerID, engine, port), adminToken)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("create target %s = %d %s", name, rec.Code, rec.Body.String())
 		}
@@ -552,8 +556,10 @@ func TestV110_AdminEnforcedMFAPolicy_ProdAccess_PersonalTokens_ResetCLI_AndDocto
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return out.ID
 	}
-	prodDBID := createTarget("mfa-prod-db", prodEnvID)
-	stagingDBID := createTarget("mfa-staging-db", stagingEnvID)
+	prodDBID := createTargetWithEngine("mfa-prod-db", "mysql", 3306, prodEnvID)
+	stagingDBID := createTargetWithEngine("mfa-staging-db", "mysql", 3306, stagingEnvID)
+	prodCHID := createTargetWithEngine("mfa-prod-ch", "clickhouse", 9000, prodEnvID)
+	prodRedisID := createTargetWithEngine("mfa-prod-redis", "redis", 6379, prodEnvID)
 
 	prodExec := doBearerBody(t, router, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", prodDBID), `{"statement":"SELECT 1"}`, editorToken)
 	if prodExec.Code != http.StatusForbidden || !strings.Contains(prodExec.Body.String(), `"mfa_enrollment_required"`) {
@@ -562,6 +568,41 @@ func TestV110_AdminEnforcedMFAPolicy_ProdAccess_PersonalTokens_ResetCLI_AndDocto
 	stagingExec := doBearerBody(t, router, http.MethodPost, fmt.Sprintf("/query-targets/%d/execute", stagingDBID), `{"statement":"SELECT 1"}`, editorToken)
 	if strings.Contains(stagingExec.Body.String(), `"mfa_enrollment_required"`) {
 		t.Fatalf("staging target must NOT be blocked by requireMfaForProductionAccess, got %d %s", stagingExec.Code, stagingExec.Body.String())
+	}
+
+	// P0-1: ClickHouse catalog/preview and Redis key search MUST also enforce requireMfaForProductionAccess on production targets.
+	prodCHCat := doBearer(t, router, http.MethodGet, fmt.Sprintf("/query-targets/%d/clickhouse-preview", prodCHID), editorToken)
+	if prodCHCat.Code != http.StatusForbidden || !strings.Contains(prodCHCat.Body.String(), `"mfa_enrollment_required"`) {
+		t.Fatalf("unenrolled editor GET prod clickhouse-preview = %d %s, want 403 mfa_enrollment_required", prodCHCat.Code, prodCHCat.Body.String())
+	}
+	prodCHPrev := doBearerBody(t, router, http.MethodPost, fmt.Sprintf("/query-targets/%d/clickhouse-preview", prodCHID), `{"generation":"g1","table":"events","columns":["id"],"limit":10}`, editorToken)
+	if prodCHPrev.Code != http.StatusForbidden || !strings.Contains(prodCHPrev.Body.String(), `"mfa_enrollment_required"`) {
+		t.Fatalf("unenrolled editor POST prod clickhouse-preview = %d %s, want 403 mfa_enrollment_required", prodCHPrev.Code, prodCHPrev.Body.String())
+	}
+	prodRedisKeys := doBearer(t, router, http.MethodGet, fmt.Sprintf("/query-targets/%d/redis/keys?pattern=order:*", prodRedisID), editorToken)
+	if prodRedisKeys.Code != http.StatusForbidden || !strings.Contains(prodRedisKeys.Body.String(), `"mfa_enrollment_required"`) {
+		t.Fatalf("unenrolled editor GET prod redis/keys = %d %s, want 403 mfa_enrollment_required", prodRedisKeys.Code, prodRedisKeys.Body.String())
+	}
+
+	// Once editor completes TOTP enrollment, all 3 ClickHouse/Redis production read paths clear the MFA gate.
+	editorCode, err := totp.GenerateCode(editorEnroll.Secret, clk.Now())
+	if err != nil {
+		t.Fatalf("generate editor TOTP code: %v", err)
+	}
+	if verEd := doBearerBody(t, router, http.MethodPost, "/me/mfa/totp/verify", fmt.Sprintf(`{"code":%q}`, editorCode), editorToken); verEd.Code != http.StatusOK {
+		t.Fatalf("verify editor TOTP = %d %s", verEd.Code, verEd.Body.String())
+	}
+	for _, check := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, fmt.Sprintf("/query-targets/%d/clickhouse-preview", prodCHID), ""},
+		{http.MethodPost, fmt.Sprintf("/query-targets/%d/clickhouse-preview", prodCHID), `{"generation":"g1","table":"events","columns":["id"],"limit":10}`},
+		{http.MethodGet, fmt.Sprintf("/query-targets/%d/redis/keys?pattern=order:*", prodRedisID), ""},
+	} {
+		rec := doBearerBody(t, router, check.method, check.path, check.body, editorToken)
+		if strings.Contains(rec.Body.String(), `"mfa_enrollment_required"`) {
+			t.Fatalf("enrolled editor %s %s still blocked by mfa_enrollment_required: %d %s", check.method, check.path, rec.Code, rec.Body.String())
+		}
 	}
 
 	// Doctor warns if require_mfa_for_admins=1 with 0 enrolled active admins; CLI security-policy reset clears all flags with audit!

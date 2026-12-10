@@ -137,10 +137,11 @@ func (m GroupRoleMapping) ResolveRole(groups []string) (string, bool) {
 // VerifiedIdentity is the validated identity extracted from an OIDC ID Token.
 // Raw tokens are never retained or returned.
 type VerifiedIdentity struct {
-	Subject     string
-	Email       string
-	DisplayName string
-	Groups      []string
+	Subject       string
+	Email         string
+	DisplayName   string
+	Groups        []string
+	GroupsPresent bool
 }
 
 // ParseConfig loads optional OIDC configuration from getenv.

@@ -348,3 +348,95 @@ func TestOIDCGroupToRoleSyncBehavior(t *testing.T) {
 		t.Fatalf("unknown user must fail closed: code=%d loc=%q body=%q", unkRec.Code, unkRec.Header().Get("Location"), unkBody)
 	}
 }
+
+type stubOIDCTeamSyncer struct {
+	calls     int
+	lastEmail string
+	lastSlugs []string
+}
+
+func (s *stubOIDCTeamSyncer) SyncOIDCTeamsByEmailContext(_ context.Context, verifiedEmail string, teamSlugs []string) error {
+	s.calls++
+	s.lastEmail = verifiedEmail
+	s.lastSlugs = append([]string(nil), teamSlugs...)
+	return nil
+}
+
+func TestOIDCCallback_TeamSyncSkipsMissingGroupsClaimAndStripsOnExplicitEmpty(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	activeKey := make([]byte, 32)
+	for i := range activeKey {
+		activeKey[i] = 0x44
+	}
+	cfg := Config{
+		ActiveKey:     activeKey,
+		ConsoleOrigin: testLocalOrigin,
+		SecureCookies: false,
+	}
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	prov := &stubOIDCProvider{
+		displayName: "Corp SSO",
+		authURL:     "https://idp.example.com/authorize",
+		identity: oidc.VerifiedIdentity{
+			Subject:       "s1",
+			Email:         "alice@example.com",
+			Groups:        nil,
+			GroupsPresent: false, // missing claim (e.g., userinfo fallback failed)
+		},
+	}
+	issuer := &stubOIDCRoleSyncer{
+		users: map[string]model.LoginResponse{
+			"alice@example.com": {Token: testBearerToken, Role: "editor", UserID: 10},
+		},
+	}
+	teamSyncer := &stubOIDCTeamSyncer{}
+	teamMapping := oidc.GroupTeamMapping{
+		GroupsClaim:   "groups",
+		TeamGroupsMap: map[string]string{"idp-alpha": "alpha-team"},
+	}
+	h := NewHandler(
+		api,
+		testConsoleFS(),
+		&cfg,
+		WithNow(func() time.Time { return now }),
+		WithOIDCAndGroupSync(prov, issuer, nil, oidc.GroupRoleMapping{}, nil, teamMapping, teamSyncer),
+	)
+
+	runCB := func(t *testing.T) {
+		t.Helper()
+		startRec := httptest.NewRecorder()
+		h.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/start", nil))
+		loc, _ := url.Parse(startRec.Header().Get("Location"))
+		txCookie := findCookie(startRec.Result().Cookies(), oidcTxCookieName)
+		cbReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/api/operator-session/oidc/callback?code=ok&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+		cbReq.AddCookie(txCookie)
+		cbRec := httptest.NewRecorder()
+		h.ServeHTTP(cbRec, cbReq)
+		if cbRec.Code != http.StatusSeeOther {
+			t.Fatalf("callback code = %d, want 303", cbRec.Code)
+		}
+	}
+
+	// 1. Missing groups claim (GroupsPresent == false) MUST skip team sync so existing oidc memberships are preserved.
+	runCB(t)
+	if teamSyncer.calls != 0 {
+		t.Fatalf("expected missing groups claim to skip team sync, got calls=%d", teamSyncer.calls)
+	}
+
+	// 2. Explicit empty groups claim (GroupsPresent == true, Groups == []) MUST invoke team sync with empty slugs to strip stale oidc memberships.
+	prov.identity.GroupsPresent = true
+	prov.identity.Groups = []string{}
+	runCB(t)
+	if teamSyncer.calls != 1 || len(teamSyncer.lastSlugs) != 0 {
+		t.Fatalf("expected explicit empty groups claim to invoke sync with empty slugs, got calls=%d slugs=%v", teamSyncer.calls, teamSyncer.lastSlugs)
+	}
+
+	// 3. Explicit populated groups claim syncs mapped team slugs.
+	prov.identity.Groups = []string{"idp-alpha"}
+	runCB(t)
+	if teamSyncer.calls != 2 || len(teamSyncer.lastSlugs) != 1 || teamSyncer.lastSlugs[0] != "alpha-team" {
+		t.Fatalf("expected mapped team slug alpha-team, got calls=%d slugs=%v", teamSyncer.calls, teamSyncer.lastSlugs)
+	}
+}

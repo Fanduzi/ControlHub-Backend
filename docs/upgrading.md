@@ -38,14 +38,15 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
   - **Delete vs. Disable Trust Semantics**: Setting `enabled: false` on a DB-managed row **overrides and blocks** any matching legacy file-based approval (`CONTROLHUB_*_WORKSHEET_FILE` / `CONTROLHUB_CLICKHOUSE_PREVIEW_FILE`), and any database lookup error fails closed. Deleting a DB-managed row (`DELETE /admin/workbook-engines/{resourceId}`) removes the DB override and falls back to file-based configuration if one is mounted; to permanently disable a target while keeping a legacy file mounted, keep the row with `enabled: false`.
 - **Canonical `environments.tier` (`00052`)**:
   - Adds `environments.tier ENUM('production','staging','development','test') NOT NULL DEFAULT 'production'`.
-  - Existing rows with explicit staging/development/test slugs or names are backfilled to `staging`/`development`/`test`; all other rows default fail-closed to `production`. Verify `GET /environments` after upgrading if you rely on custom non-production slugs.
+  - Existing rows with explicit `staging`/`stage`, `dev`/`development`, or `test`/`testing`/`qa` slugs or names are backfilled to `staging`/`development`/`test`; all other rows — including custom non-production environments such as `uat`, `sandbox`, or `preprod` — default fail-closed to `tier='production'`. After upgrading, verify `GET /environments` and explicitly update `environments.tier` for any custom non-production slugs that should remain non-production.
 - **Backward-Compatible `users.access_mode` (`00052`)**:
   - Adds `users.access_mode ENUM('global','scoped') NOT NULL DEFAULT 'global'`. Existing users default to `global`, preserving pre-upgrade visibility. Switching a non-admin user to `scoped` is fail-closed: until assigned to an active team with at least one `team_scopes` row, that user sees zero resources.
 - **Admin-Enforced MFA Policy (`00052`)**:
   - Adds singleton `security_policies` seeded `(1, 0, 0, 0)` (all enforcement flags off by default). Flags apply to local password logins and operator TOTP enrollment compliance (`appliesToLocalPasswordLogins: true`; OIDC `amr`/`acr` enforcement is tracked separately).
   - `controlhub doctor` now runs 9 read-only checks including `security_policy` (warns if `require_mfa_for_admins=true` with `0` enrolled active admins).
 - **Encrypted Webhook URLs (`00052`)**:
-  - Adds `governance_webhooks.url_ciphertext`. Newly created/updated webhooks store encrypted URLs in `url_ciphertext` and query-redacted URLs in `url`. Pre-`00052` rows with `url_ciphertext IS NULL` continue delivering via backward-compatible fallback until updated.
+  - Adds `governance_webhooks.url_ciphertext`. Newly created/updated webhooks store encrypted URLs in `url_ciphertext` and query/path-redacted URLs in `url`. Pre-`00052` rows with `url_ciphertext IS NULL` continue delivering via backward-compatible fallback until updated.
+  - **Downgrade note (`00052 -> 00050`)**: Rolling back migration `00052` drops `governance_webhooks.url_ciphertext`, leaving only the redacted `url` column for webhooks created or updated after `00052`. Back up your webhook destinations or re-register those webhooks after downgrading.
 
 ### Step 1: Verify Release Artifacts Before Rollout
 

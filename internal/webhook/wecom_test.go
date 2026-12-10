@@ -31,6 +31,30 @@ func TestRedactURL_MasksSecretQueryParams(t *testing.T) {
 	if strings.Contains(gotShort, "abc") || !strings.Contains(gotShort, "access_token=****") {
 		t.Fatalf("short token not masked safely: %q", gotShort)
 	}
+
+	// P1-2: Slack path-embedded webhook secrets (/services/T.../B.../TOKEN).
+	gotSlack := RedactURL("https://hooks.slack.com/services/T12345678/B87654321/superSecretSlackToken1234")
+	if strings.Contains(gotSlack, "T12345678") || strings.Contains(gotSlack, "B87654321") || strings.Contains(gotSlack, "superSecretSlackToken") {
+		t.Fatalf("RedactURL leaked Slack path secrets: %q", gotSlack)
+	}
+	if gotSlack != "https://hooks.slack.com/services/****/****/****1234" {
+		t.Fatalf("RedactURL(slack) = %q, want https://hooks.slack.com/services/****/****/****1234", gotSlack)
+	}
+
+	// P1-2: Feishu / Lark path-embedded webhook secrets (/open-apis/bot/v2/hook/<token>).
+	gotFeishu := RedactURL("https://open.feishu.cn/open-apis/bot/v2/hook/9a8b7c6d-1234-5678-90ab-cdef12345678")
+	if strings.Contains(gotFeishu, "9a8b7c6d") || strings.Contains(gotFeishu, "90ab") {
+		t.Fatalf("RedactURL leaked Feishu path token: %q", gotFeishu)
+	}
+	if gotFeishu != "https://open.feishu.cn/open-apis/bot/v2/hook/****5678" {
+		t.Fatalf("RedactURL(feishu) = %q, want https://open.feishu.cn/open-apis/bot/v2/hook/****5678", gotFeishu)
+	}
+
+	// Plain webhook URL without query/path secrets stays untouched.
+	plain := "https://hooks.example.com/webhooks/controlhub"
+	if got := RedactURL(plain); got != plain {
+		t.Fatalf("RedactURL(plain) = %q, want %q", got, plain)
+	}
 }
 
 func TestValidateURLForFormat_WeComHostPinning(t *testing.T) {

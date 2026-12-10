@@ -42,6 +42,9 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, identity model.QueryExe
 	if err != nil {
 		return empty, err
 	}
+	if err := requireMFAForProductionTarget(attempt, target); err != nil {
+		return empty, err
+	}
 	if identity.PersonalOwnerID != 0 {
 		return readPersonalMetadata(attempt, s.execution, identity, target, auditRedisKeySearch, func(ctx context.Context) (RedisKeySearchResult, error) {
 			return s.searchKeys(ctx, user, target, pattern)

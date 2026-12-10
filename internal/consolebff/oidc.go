@@ -311,7 +311,7 @@ func (h *handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if h.oidcTeamMapping.Enabled() && h.oidcTeamSyncer != nil {
+	if h.oidcTeamMapping.Enabled() && h.oidcTeamSyncer != nil && verified.GroupsPresent {
 		teamSlugs := h.oidcTeamMapping.ResolveTeamSlugs(verified.Groups)
 		if syncErr := h.oidcTeamSyncer.SyncOIDCTeamsByEmailContext(ctx, verified.Email, teamSlugs); syncErr != nil && !errors.Is(syncErr, service.ErrInvalidCredentials) {
 			h.emitOIDCAudit("rejected", nil)

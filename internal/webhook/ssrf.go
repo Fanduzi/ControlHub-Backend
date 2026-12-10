@@ -114,37 +114,104 @@ func ValidateURLForFormat(raw, format string, allowPrivate bool) (string, error)
 	return normalized, nil
 }
 
-// RedactURL replaces query parameter values (such as WeCom ?key=... or DingTalk
-// ?access_token=...) with masked tokens ("****abcd" or "****") so secret query
-// credentials never appear in API responses, audit trails, or logs.
+// RedactURL replaces secret query parameter values (such as WeCom ?key=... or
+// DingTalk ?access_token=...) and known path-embedded webhook tokens (Slack
+// /services/... and Feishu/Lark /open-apis/bot/v2/hook/<token>) with masked
+// tokens ("****abcd" or "****") so secret credentials never appear in API
+// responses, audit trails, or logs.
 func RedactURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return trimmed
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed == nil || parsed.RawQuery == "" {
+	if err != nil || parsed == nil {
 		return trimmed
 	}
-	parts := strings.Split(parsed.RawQuery, "&")
-	redactedParts := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		k, v, hasEq := strings.Cut(part, "=")
-		if !hasEq {
-			redactedParts = append(redactedParts, k)
-			continue
-		}
-		decodedVal, err := url.QueryUnescape(v)
-		if err != nil {
-			decodedVal = v
-		}
-		redactedParts = append(redactedParts, k+"="+maskQuerySecret(decodedVal))
+	redactedPath := parsed.EscapedPath()
+	changed := false
+	if nextPath, ok := redactWebhookSecretPath(parsed.Hostname(), parsed.Path); ok {
+		redactedPath = nextPath
+		changed = true
 	}
-	parsed.RawQuery = strings.Join(redactedParts, "&")
-	return parsed.String()
+	if parsed.RawQuery != "" {
+		parts := strings.Split(parsed.RawQuery, "&")
+		redactedParts := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if part == "" {
+				continue
+			}
+			k, v, hasEq := strings.Cut(part, "=")
+			if !hasEq {
+				redactedParts = append(redactedParts, k)
+				continue
+			}
+			decodedVal, err := url.QueryUnescape(v)
+			if err != nil {
+				decodedVal = v
+			}
+			redactedParts = append(redactedParts, k+"="+maskQuerySecret(decodedVal))
+		}
+		parsed.RawQuery = strings.Join(redactedParts, "&")
+		changed = true
+	}
+	if !changed {
+		return trimmed
+	}
+	var out strings.Builder
+	out.WriteString(parsed.Scheme)
+	out.WriteString("://")
+	out.WriteString(parsed.Host)
+	out.WriteString(redactedPath)
+	if parsed.RawQuery != "" {
+		out.WriteByte('?')
+		out.WriteString(parsed.RawQuery)
+	}
+	return out.String()
+}
+
+func redactWebhookSecretPath(host, path string) (string, bool) {
+	const feishuPrefix = "/open-apis/bot/v2/hook/"
+	if strings.HasPrefix(path, feishuPrefix) {
+		rest := strings.TrimPrefix(path, feishuPrefix)
+		if rest != "" {
+			segs := strings.Split(rest, "/")
+			for i, seg := range segs {
+				if seg != "" {
+					segs[i] = maskQuerySecret(seg)
+				}
+			}
+			return feishuPrefix + strings.Join(segs, "/"), true
+		}
+	}
+	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	const slackPrefix = "/services/"
+	if (lowerHost == "hooks.slack.com" || lowerHost == "hooks.slack-gov.com") && strings.HasPrefix(path, slackPrefix) {
+		rest := strings.TrimPrefix(path, slackPrefix)
+		if rest != "" {
+			segs := strings.Split(rest, "/")
+			lastNonEmpty := -1
+			for i, seg := range segs {
+				if seg != "" {
+					lastNonEmpty = i
+				}
+			}
+			if lastNonEmpty >= 0 {
+				for i, seg := range segs {
+					if seg == "" {
+						continue
+					}
+					if i == lastNonEmpty {
+						segs[i] = maskQuerySecret(seg)
+					} else {
+						segs[i] = "****"
+					}
+				}
+				return slackPrefix + strings.Join(segs, "/"), true
+			}
+		}
+	}
+	return path, false
 }
 
 func maskQuerySecret(val string) string {

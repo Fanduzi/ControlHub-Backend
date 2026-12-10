@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 )
@@ -68,6 +69,18 @@ func TestParseTeamGroupsMapAndValidation(t *testing.T) {
 		want := []string{"alpha-team", "zeta-team"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("ResolveTeamSlugs = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("extractStringSliceClaim distinguishes missing claim from explicit empty array", func(t *testing.T) {
+		if groups, present := extractStringSliceClaim(map[string]json.RawMessage{}, "groups"); present || groups != nil {
+			t.Fatalf("missing claim = (%v, %v), want (nil, false)", groups, present)
+		}
+		if groups, present := extractStringSliceClaim(map[string]json.RawMessage{"groups": json.RawMessage(`null`)}, "groups"); present || groups != nil {
+			t.Fatalf("null claim = (%v, %v), want (nil, false)", groups, present)
+		}
+		if groups, present := extractStringSliceClaim(map[string]json.RawMessage{"groups": json.RawMessage(`[]`)}, "groups"); !present || len(groups) != 0 {
+			t.Fatalf("explicit empty [] claim = (%v, %v), want ([], true)", groups, present)
 		}
 	})
 }

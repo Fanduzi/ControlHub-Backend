@@ -406,6 +406,9 @@ func (s *CHPreview) Catalog(ctx context.Context, identity model.QueryExecutionId
 	if err != nil {
 		return nil, ErrQueryTargetNotFound
 	}
+	if err := requireMFAForProductionTarget(ctx, target); err != nil {
+		return nil, err
+	}
 	if identity.PersonalOwnerID != 0 {
 		if !eligiblePersonalTarget(target, false) {
 			return nil, ErrQueryNotAllowed
@@ -437,6 +440,9 @@ func (s *CHPreview) Preview(ctx context.Context, user, id uint64, req CHPreviewR
 	target, err := s.execution.access.findTarget(attempt, id)
 	if err != nil {
 		return nil, ErrQueryTargetNotFound
+	}
+	if err := requireMFAForProductionTarget(attempt, target); err != nil {
+		return nil, err
 	}
 	if target.ConnectionContext.Engine != "clickhouse" {
 		return nil, ErrQueryNotAllowed

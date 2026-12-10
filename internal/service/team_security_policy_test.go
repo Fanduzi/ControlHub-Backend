@@ -222,3 +222,62 @@ func stringifyAny(v any) string {
 	}
 	return ""
 }
+
+func TestWorkbookReadPaths_RequireMFAForProductionTarget(t *testing.T) {
+	targets := fakeTargetRepo{
+		targets: []model.QueryTarget{
+			{
+				ResourceID:      101,
+				DisplayName:     "prod-ch-01",
+				EnvironmentSlug: "prod",
+				EnvironmentTier: model.EnvironmentTierProduction,
+				ConnectionContext: model.QueryTargetConnectionContext{
+					Engine: "clickhouse",
+					Host:   "127.0.0.1",
+					Port:   9000,
+				},
+			},
+			{
+				ResourceID:      102,
+				DisplayName:     "prod-redis-01",
+				EnvironmentSlug: "prod",
+				EnvironmentTier: model.EnvironmentTierProduction,
+				ConnectionContext: model.QueryTargetConnectionContext{
+					Engine: "redis",
+					Host:   "127.0.0.1",
+					Port:   6379,
+				},
+			},
+		},
+	}
+	execSvc := NewQueryExecutionService(targets, &fakeExecRepo{}, nil, nil, nil, &fakeClock{t: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}, nil, nil)
+	chPreview := NewCHPreview("", execSvc, nil)
+	redisWS := NewRedisWorksheet("", execSvc)
+
+	baseCtx := model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope())
+	unenrolledCtx := WithActorMFAState(baseCtx, false, true)
+	enrolledCtx := WithActorMFAState(baseCtx, true, true)
+	userID := model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: 7}
+
+	// Unenrolled operator MUST receive ErrMFAEnrollmentRequired on all 3 read paths.
+	if _, err := chPreview.Catalog(unenrolledCtx, userID, 101); !errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("CHPreview.Catalog unenrolled prod = %v, want ErrMFAEnrollmentRequired", err)
+	}
+	if _, err := chPreview.Preview(unenrolledCtx, 7, 101, CHPreviewRequest{Generation: "g1", Table: "t1", Columns: []string{"c1"}, Limit: 10}); !errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("CHPreview.Preview unenrolled prod = %v, want ErrMFAEnrollmentRequired", err)
+	}
+	if _, err := redisWS.SearchKeys(unenrolledCtx, userID, 102, "order:*"); !errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("RedisWorksheet.SearchKeys unenrolled prod = %v, want ErrMFAEnrollmentRequired", err)
+	}
+
+	// Enrolled operator clears the MFA gate (subsequent error is approval/config not MFA).
+	if _, err := chPreview.Catalog(enrolledCtx, userID, 101); errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("CHPreview.Catalog enrolled prod unexpectedly returned ErrMFAEnrollmentRequired")
+	}
+	if _, err := chPreview.Preview(enrolledCtx, 7, 101, CHPreviewRequest{Generation: "g1", Table: "t1", Columns: []string{"c1"}, Limit: 10}); errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("CHPreview.Preview enrolled prod unexpectedly returned ErrMFAEnrollmentRequired")
+	}
+	if _, err := redisWS.SearchKeys(enrolledCtx, userID, 102, "order:*"); errors.Is(err, ErrMFAEnrollmentRequired) {
+		t.Fatalf("RedisWorksheet.SearchKeys enrolled prod unexpectedly returned ErrMFAEnrollmentRequired")
+	}
+}

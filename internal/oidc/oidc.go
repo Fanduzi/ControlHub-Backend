@@ -234,6 +234,7 @@ func (c *Client) ExchangeAndVerify(ctx context.Context, code, codeVerifier, expe
 	if c.cfg.GroupsClaim != "" && !groupsFound && doc.UserinfoEndpoint != "" && strings.TrimSpace(tokenResp.AccessToken) != "" {
 		if groups, ok := c.fetchUserinfoGroups(ctx, doc.UserinfoEndpoint, strings.TrimSpace(tokenResp.AccessToken), identity.Subject); ok {
 			identity.Groups = groups
+			identity.GroupsPresent = true
 		}
 	}
 	return identity, nil
@@ -479,10 +480,11 @@ func (c *Client) verifyIDToken(ctx context.Context, doc *discoveryDoc, rawJWT, e
 	}
 
 	return VerifiedIdentity{
-		Subject:     strings.TrimSpace(claims.Subject),
-		Email:       email,
-		DisplayName: strings.TrimSpace(claims.Name),
-		Groups:      groups,
+		Subject:       strings.TrimSpace(claims.Subject),
+		Email:         email,
+		DisplayName:   strings.TrimSpace(claims.Name),
+		Groups:        groups,
+		GroupsPresent: groupsFound,
 	}, groupsFound, nil
 }
 
