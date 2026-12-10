@@ -28,7 +28,7 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 	defer cancel()
 	rec := model.QueryExecutionRecord{TargetResourceID: target.ResourceID, Engine: "clickhouse", StatementPreview: "ClickHouse worksheet", ReservationID: identity.ReservationID}
 	var out model.QueryExecuteResponse
-	run := func() error {
+	run := func(lease *chTargetLease) error {
 		user, err := personalApprovalUser(identity)
 		if err != nil {
 			return err
@@ -36,7 +36,7 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 		if req.Database != "" || req.Schema != "" || req.ClientExecutionID != "" {
 			return ErrQueryValidationFailed
 		}
-		return s.session(attempt, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
+		return s.sessionWithLease(attempt, lease, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
 			if a.generation != req.ClickHouseGeneration {
 				return ErrQueryNotAllowed
 			}
@@ -54,6 +54,11 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 			if err != nil {
 				return err
 			}
+			releaseLimit, ok := s.acquireRunLimit(target.ResourceID, user, a)
+			if !ok {
+				return ErrQueryRateLimited
+			}
+			defer releaseLimit()
 			// Persist a literal-free shape. Rejected text and predicate values stay private.
 			if template == nil {
 				rec.StatementDigest = compiled.digest
@@ -98,15 +103,15 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 			return nil
 		})
 	}
-	lock, err := s.acquire()
+	lease, err := s.acquireTarget(target.ResourceID)
 	if identity.Kind == model.QueryExecutionActorUser {
 		rec.ActorUserID = identity.ID
 	} else {
 		rec.ActorMachinePrincipalID = identity.ID
 	}
 	if err == nil {
-		defer lock.Close()
-		err = run()
+		defer lease.Close()
+		err = run(lease)
 	}
 	if err != nil && attempt.Err() != nil {
 		err = attempt.Err()
@@ -127,12 +132,12 @@ func (s *CHPreview) validateSavedQuery(ctx context.Context, target model.QueryTa
 	if err := (model.QueryExecuteRequest{Statement: statement}).ValidateShape(); err != nil {
 		return ErrQueryValidationFailed
 	}
-	lock, err := s.acquire()
+	lease, err := s.acquireTarget(target.ResourceID)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	return s.session(ctx, target, user, func(_ ch.Conn, a chApproval, c chCatalog) error {
+	defer lease.Close()
+	return s.sessionWithLease(ctx, lease, target, user, func(_ ch.Conn, a chApproval, c chCatalog) error {
 		if generation != a.generation {
 			return ErrQueryNotAllowed
 		}

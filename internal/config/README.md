@@ -19,15 +19,15 @@ Environment variable and .env file loading with sensible defaults.
 
 ## CONTROLHUB_REDIS_WORKSHEET_CONFIG
 
-The Redis worksheet requires an absolute approval file path and `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset leaves Redis execution closed. [Configuration](../../docs/redis-worksheet.md#enable-a-target)
+The Redis worksheet requires an absolute approval file path (single-target mode) or private directory of `*.json` approval files (multi-target mode, up to 32 targets) and `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset leaves Redis execution closed. [Configuration](../../docs/redis-worksheet.md#enable-a-target)
 
 ## CONTROLHUB_MONGO_WORKSHEET_CONFIG
 
-The MongoDB worksheet requires an absolute approval file path and `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset leaves MongoDB execution closed. [Configuration](../../docs/mongo-worksheet.md#enable-a-target)
+The MongoDB worksheet requires an absolute approval file path (single-target mode) or private directory of `*.json` approval files (multi-target mode, up to 32 targets) and `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset leaves MongoDB execution closed. [Configuration](../../docs/mongo-worksheet.md#enable-a-target)
 
 ## CONTROLHUB_CH_PREVIEW_DIR
 
-An absolute controller state directory enables the local preview only alongside `CONTROLHUB_ENVIRONMENT=nonproduction`. Omitting the directory closes the capability. [Configuration and isolation requirements](../../docs/clickhouse-preview.md)
+An absolute controller state directory (single-target directory or multi-target root directory containing up to 32 target subdirectories) enables ClickHouse preview and worksheet execution only alongside `CONTROLHUB_ENVIRONMENT=nonproduction`. Omitting the directory closes the capability. [Configuration and isolation requirements](../../docs/clickhouse-preview.md)
 
 ## Personal query access
 

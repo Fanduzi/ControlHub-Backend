@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -36,6 +37,23 @@ func handleQueryEvidenceMetrics(q queryExecutionAPI) http.HandlerFunc {
 			QueryEvidencePersistenceFailures int64 `json:"queryEvidencePersistenceFailures"`
 		}{
 			QueryEvidencePersistenceFailures: q.QueryEvidencePersistenceFailures(),
+		})
+	}
+}
+
+// handleWorkbookEngines returns metadata-only runtime diagnostics for the three
+// governed workbook engines (redis, mongodb, clickhouse) in deterministic order.
+// Fresh admin operator-session-only; never leaks host paths, filenames, secrets,
+// DSNs, credentials, or CA PEM certificates.
+func handleWorkbookEngines(redis *service.RedisWorksheet, mongo *service.MongoWorksheet, ch *service.CHPreview) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, model.WorkbookEnginesResponse{
+			Engines: []model.WorkbookEngineDiagnostic{
+				redis.Diagnostics(),
+				mongo.Diagnostics(),
+				ch.Diagnostics(),
+			},
 		})
 	}
 }

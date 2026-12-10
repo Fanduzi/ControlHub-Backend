@@ -157,6 +157,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"verify own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/verify", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"disable own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/disable", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin reset user mfa stays operator session only", http.MethodPost, "/admin/users/7/reset-mfa", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"workbook engines diagnostics stays operator session only", http.MethodGet, "/ops/workbook-engines", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {

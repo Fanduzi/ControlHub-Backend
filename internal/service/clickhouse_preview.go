@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -18,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -31,18 +33,99 @@ import (
 // keeps its existing behavior and writes no catalog audit.
 const auditCHCatalog = "query.schema.clickhouse_catalog.read"
 
-// CHPreview uses only the single local target sealed by the maintenance controller.
+// CHPreview governs one (single-target directory) or up to 32 (multi-target
+// root directory) non-production ClickHouse targets sealed by maintenance
+// controllers with independent per-target lease locks and CA bundles.
 type CHPreview struct {
-	dir       string
-	execution *QueryExecutionService
-	policies  QueryDisclosureReader
-	poolCache *TargetPoolCache
+	dir         string
+	execution   *QueryExecutionService
+	policies    QueryDisclosureReader
+	poolCache   *TargetPoolCache
+	limiter     *worksheetRunLimiter
+	warnings    workbookWarningLog
+	mu          sync.Mutex
+	closed      bool
+	activeLocks map[*flock.Flock]struct{}
 }
 
 func NewCHPreview(dir string, execution *QueryExecutionService, policies QueryDisclosureReader) *CHPreview {
-	preview := &CHPreview{dir: dir, execution: execution, policies: policies}
+	preview := &CHPreview{
+		dir:         dir,
+		execution:   execution,
+		policies:    policies,
+		limiter:     newWorksheetRunLimiter(time.Now),
+		activeLocks: make(map[*flock.Flock]struct{}),
+	}
 	execution.clickHouse = preview
 	return preview
+}
+
+// Close stops new ClickHouse lease acquisitions and releases any currently held
+// shared lease locks across all loaded target directories without leaking FDs.
+func (s *CHPreview) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.closed = true
+	locks := make([]*flock.Flock, 0, len(s.activeLocks))
+	for lock := range s.activeLocks {
+		locks = append(locks, lock)
+		delete(s.activeLocks, lock)
+	}
+	s.mu.Unlock()
+	var firstErr error
+	for _, lock := range locks {
+		if err := lock.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (s *CHPreview) runLimiter() *worksheetRunLimiter {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.limiter == nil {
+		s.limiter = newWorksheetRunLimiter(time.Now)
+	}
+	return s.limiter
+}
+
+func (s *CHPreview) trackLock(lock *flock.Flock) (func(), bool) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = lock.Close()
+		return nil, false
+	}
+	if s.activeLocks == nil {
+		s.activeLocks = make(map[*flock.Flock]struct{})
+	}
+	s.activeLocks[lock] = struct{}{}
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			_, stillTracked := s.activeLocks[lock]
+			if stillTracked {
+				delete(s.activeLocks, lock)
+			}
+			s.mu.Unlock()
+			if stillTracked {
+				_ = lock.Close()
+			}
+		})
+	}, true
+}
+
+func (s *CHPreview) acquireRunLimit(targetID, userID uint64, a chApproval) (func(), bool) {
+	if a.Limits == nil {
+		return func() {}, true
+	}
+	return s.runLimiter().acquire(targetID, userID, a.limits)
 }
 
 // WithTargetPoolCache enables bounded ClickHouse connection pool reuse keyed
@@ -82,6 +165,9 @@ type chApproval struct {
 		DailyCountColumns []string
 		Worksheet         bool
 	}
+	Limits *worksheetRunLimitsWire `json:"limits,omitempty"`
+
+	limits worksheetRunLimits
 }
 
 var chHostLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -135,70 +221,431 @@ type chQueryContext struct{ context.Context }
 
 func (chQueryContext) Deadline() (time.Time, bool) { return time.Time{}, false }
 
-func (s *CHPreview) acquire() (*flock.Flock, error) {
-	info, err := os.Lstat(s.dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
-		return nil, ErrQueryNotAllowed
-	}
-	for _, name := range []string{"lease", "active.json", "ca.pem"} {
-		fi, err := os.Lstat(filepath.Join(s.dir, name))
-		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0022 != 0 || fi.Size() > 65536 {
-			return nil, ErrQueryNotAllowed
-		}
-	}
-	lock := flock.New(filepath.Join(s.dir, "lease"), flock.SetFlag(os.O_RDONLY))
-	ok, err := lock.TryRLock()
-	if err != nil || !ok {
-		return nil, ErrQueryNotAllowed
-	}
-	return lock, nil
+type chTargetLease struct {
+	dir      string
+	approval chApproval
+	ca       []byte
+	release  func()
 }
-func (s *CHPreview) approval(target model.QueryTarget, user uint64) (chApproval, error) {
+
+func (l *chTargetLease) Close() {
+	if l != nil && l.release != nil {
+		l.release()
+	}
+}
+
+func parseCHApproval(data []byte) (chApproval, uint64, string, bool) {
 	var a chApproval
-	data, err := os.ReadFile(filepath.Join(s.dir, "active.json"))
-	if err != nil || len(data) > 65536 || json.Unmarshal(data, &a) != nil {
-		return a, ErrQueryNotAllowed
+	if len(data) > 65536 || json.Unmarshal(data, &a) != nil {
+		return chApproval{}, 0, "invalid_json", false
 	}
 	manifestDigest := sha256.Sum256(data)
 	a.generation = fmt.Sprintf("%x", manifestDigest)
-	t := target.ConnectionContext
-	if t.Engine != "clickhouse" || !isApprovedNonProduction(t.Environment) || a.Environment != t.Environment || a.TargetID != target.ResourceID {
-		return a, ErrQueryNotAllowed
+	if a.TargetID == 0 || !isApprovedNonProduction(a.Environment) {
+		return chApproval{}, 0, "invalid_approval", false
 	}
-	if user == 0 || !slices.Contains(a.Users, user) || t.Port < 1 || t.Port > 65535 || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) {
-		return a, ErrQueryNotAllowed
+	host, _, ok := validWorkbookHostPort(a.Address)
+	if !ok {
+		return chApproval{}, 0, "invalid_approval", false
 	}
 	if a.RemoteTLS {
-		if !chValidHostOrIP(t.Host) || !chValidHostOrIP(a.ServerName) {
-			return a, ErrQueryNotAllowed
+		if !chValidHostOrIP(host) || !chValidHostOrIP(a.ServerName) {
+			return chApproval{}, 0, "invalid_approval", false
 		}
 	} else {
-		if a.ServerName != "" || !net.ParseIP(t.Host).IsLoopback() {
-			return a, ErrQueryNotAllowed
+		if a.ServerName != "" || !net.ParseIP(host).IsLoopback() {
+			return chApproval{}, 0, "invalid_approval", false
 		}
 	}
-	if !chIdentifier.MatchString(a.Database) || !chIdentifier.MatchString(a.User) || model.ValidateCredentialRef(a.CredentialRef) != nil || len(a.Tables) == 0 || len(a.Tables) > 64 {
-		return a, ErrQueryNotAllowed
+	if len(a.Users) == 0 || !chIdentifier.MatchString(a.Database) || !chIdentifier.MatchString(a.User) ||
+		model.ValidateCredentialRef(a.CredentialRef) != nil || len(a.Tables) == 0 || len(a.Tables) > 64 {
+		return chApproval{}, 0, "invalid_approval", false
 	}
 	for name, table := range a.Tables {
 		u, e := uuid.Parse(table.UUID)
 		if !chIdentifier.MatchString(name) || e != nil || u == uuid.Nil || len(table.Columns) == 0 || len(table.Columns) > 64 {
-			return a, ErrQueryNotAllowed
+			return chApproval{}, 0, "invalid_approval", false
 		}
 		seen := map[string]bool{}
 		for _, c := range table.Columns {
 			if !chIdentifier.MatchString(c) || seen[c] {
-				return a, ErrQueryNotAllowed
+				return chApproval{}, 0, "invalid_approval", false
 			}
 			seen[c] = true
 		}
 		for _, c := range table.DailyCountColumns {
 			if !seen[c] {
-				return a, ErrQueryNotAllowed
+				return chApproval{}, 0, "invalid_approval", false
 			}
 		}
 	}
-	return a, nil
+	if a.Limits != nil {
+		limits, ok := a.Limits.resolve()
+		if !ok {
+			return chApproval{}, 0, "invalid_approval", false
+		}
+		a.limits = limits
+	}
+	return a, a.TargetID, "", true
+}
+
+func (a chApproval) capabilities() []string {
+	caps := make([]string, 0, 4)
+	if len(a.Tables) > 0 {
+		caps = append(caps, "preview")
+	}
+	hasWorksheet := false
+	hasDailyCounts := false
+	for _, tbl := range a.Tables {
+		if tbl.Worksheet {
+			hasWorksheet = true
+		}
+		if len(tbl.DailyCountColumns) > 0 {
+			hasDailyCounts = true
+		}
+	}
+	if hasDailyCounts {
+		caps = append(caps, "daily_counts")
+	}
+	if a.RemoteTLS {
+		caps = append(caps, "remote_tls")
+	}
+	if hasWorksheet {
+		caps = append(caps, "worksheet")
+	}
+	slices.Sort(caps)
+	return caps
+}
+
+func chMatchTargetUser(a chApproval, target model.QueryTarget, user uint64) bool {
+	t := target.ConnectionContext
+	if t.Engine != "clickhouse" || !isApprovedNonProduction(t.Environment) || a.Environment != t.Environment || a.TargetID != target.ResourceID {
+		return false
+	}
+	if user == 0 || !slices.Contains(a.Users, user) || t.Port < 1 || t.Port > 65535 || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) {
+		return false
+	}
+	return true
+}
+
+func chIsSingleDir(dir string) bool {
+	for _, name := range []string{"active.json", "lease", "ca.pem"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func acquireCHSubdir(subdir string) (*flock.Flock, chApproval, []byte, string, error) {
+	info, err := os.Lstat(subdir)
+	if err != nil {
+		return nil, chApproval{}, nil, "dir_unavailable", ErrQueryNotAllowed
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, chApproval{}, nil, "symlink_rejected", ErrQueryNotAllowed
+	}
+	if !info.IsDir() {
+		return nil, chApproval{}, nil, "not_directory", ErrQueryNotAllowed
+	}
+	if info.Mode().Perm()&0022 != 0 {
+		return nil, chApproval{}, nil, "insecure_permissions", ErrQueryNotAllowed
+	}
+	dirFile, err := os.Open(subdir)
+	if err != nil {
+		return nil, chApproval{}, nil, "dir_unreadable", ErrQueryNotAllowed
+	}
+	openedDir, statErr := dirFile.Stat()
+	_ = dirFile.Close()
+	if statErr != nil || !os.SameFile(info, openedDir) {
+		return nil, chApproval{}, nil, "dir_identity_mismatch", ErrQueryNotAllowed
+	}
+
+	leasePath := filepath.Join(subdir, "lease")
+	leaseInfo, err := os.Lstat(leasePath)
+	if err != nil {
+		return nil, chApproval{}, nil, "missing_lease", ErrQueryNotAllowed
+	}
+	if leaseInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, chApproval{}, nil, "symlink_rejected", ErrQueryNotAllowed
+	}
+	if !leaseInfo.Mode().IsRegular() || leaseInfo.Mode().Perm()&0022 != 0 || leaseInfo.Size() > 65536 {
+		return nil, chApproval{}, nil, "invalid_lease", ErrQueryNotAllowed
+	}
+
+	lock := flock.New(leasePath, flock.SetFlag(os.O_RDONLY))
+	ok, err := lock.TryRLock()
+	if err != nil || !ok {
+		_ = lock.Close()
+		return nil, chApproval{}, nil, "lease_locked", ErrQueryNotAllowed
+	}
+
+	activeData, reason, err := readRegularBoundedFile(filepath.Join(subdir, "active.json"), 65536)
+	if err != nil {
+		_ = lock.Close()
+		return nil, chApproval{}, nil, reason, ErrQueryNotAllowed
+	}
+	caData, reason, err := readRegularBoundedFile(filepath.Join(subdir, "ca.pem"), 65536)
+	if err != nil {
+		_ = lock.Close()
+		return nil, chApproval{}, nil, reason, ErrQueryNotAllowed
+	}
+	a, _, parseReason, valid := parseCHApproval(activeData)
+	if !valid {
+		_ = lock.Close()
+		return nil, chApproval{}, nil, parseReason, ErrQueryNotAllowed
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caData) {
+		_ = lock.Close()
+		return nil, chApproval{}, nil, "invalid_ca_pem", ErrQueryNotAllowed
+	}
+	return lock, a, caData, "", nil
+}
+
+type chScanResult struct {
+	mode             model.WorkbookEngineMode
+	targets          map[uint64]chApproval
+	invalidFileCount int
+	lease            *chTargetLease
+}
+
+func (s *CHPreview) scanRoot(targetID uint64, acquireMatch bool) chScanResult {
+	if s == nil || s.dir == "" {
+		return chScanResult{mode: model.WorkbookEngineModeDisabled}
+	}
+	if acquireMatch {
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			return chScanResult{mode: model.WorkbookEngineModeDisabled}
+		}
+	}
+
+	warnKeys := make(map[string]struct{})
+	recordWarn := func(entry, reason string) {
+		warnKeys[formatWorkbookWarningKey(model.WorkbookEngineClickHouse, entry, reason)] = struct{}{}
+	}
+	defer func() {
+		s.warnings.sync(warnKeys)
+	}()
+
+	info, err := os.Lstat(s.dir)
+	if err != nil {
+		recordWarn("<root>", "root_unavailable")
+		return chScanResult{mode: model.WorkbookEngineModeSingle, invalidFileCount: 1}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		recordWarn("<root>", "root_symlink_rejected")
+		return chScanResult{mode: model.WorkbookEngineModeSingle, invalidFileCount: 1}
+	}
+	if !info.IsDir() {
+		recordWarn("<root>", "root_not_directory")
+		return chScanResult{mode: model.WorkbookEngineModeSingle, invalidFileCount: 1}
+	}
+	singleMode := chIsSingleDir(s.dir)
+	mode := model.WorkbookEngineModeMulti
+	if singleMode {
+		mode = model.WorkbookEngineModeSingle
+	}
+	if info.Mode().Perm()&0022 != 0 {
+		recordWarn("<root>", "insecure_root_permissions")
+		return chScanResult{mode: mode, invalidFileCount: 1}
+	}
+	dirFile, err := os.Open(s.dir)
+	if err != nil {
+		recordWarn("<root>", "root_unreadable")
+		return chScanResult{mode: mode, invalidFileCount: 1}
+	}
+	defer dirFile.Close()
+	openedDir, err := dirFile.Stat()
+	if err != nil || !os.SameFile(info, openedDir) {
+		recordWarn("<root>", "root_identity_mismatch")
+		return chScanResult{mode: mode, invalidFileCount: 1}
+	}
+
+	if singleMode {
+		lock, a, caData, reason, err := acquireCHSubdir(s.dir)
+		if err != nil {
+			if reason == "lease_locked" {
+				return chScanResult{mode: model.WorkbookEngineModeSingle}
+			}
+			recordWarn("<root>", reason)
+			return chScanResult{mode: model.WorkbookEngineModeSingle, invalidFileCount: 1}
+		}
+		res := chScanResult{
+			mode:    model.WorkbookEngineModeSingle,
+			targets: map[uint64]chApproval{a.TargetID: a},
+		}
+		if acquireMatch && a.TargetID == targetID {
+			release, ok := s.trackLock(lock)
+			if ok {
+				res.lease = &chTargetLease{dir: s.dir, approval: a, ca: caData, release: release}
+			}
+		} else {
+			_ = lock.Close()
+		}
+		return res
+	}
+
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		recordWarn("<root>", "root_read_error")
+		return chScanResult{mode: model.WorkbookEngineModeMulti, invalidFileCount: 1}
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		return cmp.Compare(a.Name(), b.Name())
+	})
+
+	type parsedSubdir struct {
+		name     string
+		subdir   string
+		approval chApproval
+	}
+	var (
+		parsed          = make([]parsedSubdir, 0, min(len(entries), model.WorkbookEngineMaxTargets))
+		invalidCount    = 0
+		scannedDirs     = 0
+		matchedLock     *flock.Flock
+		matchedDir      string
+		matchedApproval chApproval
+		matchedCA       []byte
+	)
+	defer func() {
+		if matchedLock != nil {
+			_ = matchedLock.Close()
+		}
+	}()
+
+	for _, entry := range entries {
+		name := entry.Name()
+		subPath := filepath.Join(s.dir, name)
+		fi, err := os.Lstat(subPath)
+		if err != nil {
+			recordWarn(name, "entry_unavailable")
+			invalidCount++
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			recordWarn(name, "symlink_rejected")
+			invalidCount++
+			continue
+		}
+		if !fi.IsDir() {
+			continue
+		}
+		scannedDirs++
+		if scannedDirs > workbookEngineMaxScanEntries {
+			recordWarn(name, "scan_cap_exceeded")
+			invalidCount++
+			continue
+		}
+		lock, a, caData, reason, err := acquireCHSubdir(subPath)
+		if err != nil {
+			if reason != "lease_locked" {
+				recordWarn(name, reason)
+				invalidCount++
+			}
+			continue
+		}
+		parsed = append(parsed, parsedSubdir{name: name, subdir: subPath, approval: a})
+		if acquireMatch && matchedLock == nil && a.TargetID == targetID {
+			matchedLock = lock
+			matchedDir = subPath
+			matchedApproval = a
+			matchedCA = caData
+		} else {
+			_ = lock.Close()
+		}
+	}
+
+	counts := make(map[uint64]int, len(parsed))
+	for _, p := range parsed {
+		counts[p.approval.TargetID]++
+	}
+	targets := make(map[uint64]chApproval, min(len(parsed), model.WorkbookEngineMaxTargets))
+	for _, p := range parsed {
+		if counts[p.approval.TargetID] > 1 {
+			recordWarn(p.name, "duplicate_target_id")
+			invalidCount++
+			continue
+		}
+		if len(targets) >= model.WorkbookEngineMaxTargets {
+			recordWarn(p.name, "target_cap_exceeded")
+			invalidCount++
+			continue
+		}
+		targets[p.approval.TargetID] = p.approval
+	}
+
+	res := chScanResult{
+		mode:             model.WorkbookEngineModeMulti,
+		targets:          targets,
+		invalidFileCount: invalidCount,
+	}
+	if acquireMatch && matchedLock != nil {
+		if _, admitted := targets[matchedApproval.TargetID]; admitted {
+			lock := matchedLock
+			matchedLock = nil
+			release, ok := s.trackLock(lock)
+			if ok {
+				res.lease = &chTargetLease{
+					dir:      matchedDir,
+					approval: matchedApproval,
+					ca:       matchedCA,
+					release:  release,
+				}
+			}
+		}
+	}
+	return res
+}
+
+func (s *CHPreview) acquireTarget(targetID uint64) (*chTargetLease, error) {
+	if s == nil || s.dir == "" || targetID == 0 {
+		return nil, ErrQueryNotAllowed
+	}
+	res := s.scanRoot(targetID, true)
+	if res.lease == nil {
+		return nil, ErrQueryNotAllowed
+	}
+	return res.lease, nil
+}
+
+// Diagnostics returns a metadata-only runtime configuration summary for the
+// ClickHouse workbook engine. It never exposes host paths, filenames, secrets,
+// or CA PEM material.
+func (s *CHPreview) Diagnostics() model.WorkbookEngineDiagnostic {
+	res := s.scanRoot(0, false)
+	targets := make([]model.WorkbookEngineTargetSummary, 0, len(res.targets))
+	for _, a := range res.targets {
+		targets = append(targets, model.WorkbookEngineTargetSummary{
+			TargetID:      a.TargetID,
+			Environment:   a.Environment,
+			CredentialRef: a.CredentialRef,
+			Capabilities:  a.capabilities(),
+		})
+	}
+	return model.WorkbookEngineDiagnostic{
+		Engine:            model.WorkbookEngineClickHouse,
+		Mode:              res.mode,
+		InvalidFileCount:  res.invalidFileCount,
+		ConfiguredTargets: sortWorkbookTargetSummaries(targets),
+	}
+}
+
+func (s *CHPreview) approval(target model.QueryTarget, user uint64) (chApproval, error) {
+	var a chApproval
+	data, err := os.ReadFile(filepath.Join(s.dir, "active.json"))
+	if err != nil {
+		return a, ErrQueryNotAllowed
+	}
+	parsed, _, _, ok := parseCHApproval(data)
+	if !ok || !chMatchTargetUser(parsed, target, user) {
+		return a, ErrQueryNotAllowed
+	}
+	return parsed, nil
 }
 
 func isApprovedNonProduction(env string) bool {
@@ -215,13 +662,13 @@ func (s *CHPreview) applyWorksheetActions(ctx context.Context, target *model.Que
 	if target.ConnectionContext.Engine != "clickhouse" {
 		return chApproval{}
 	}
-	lock, err := s.acquire()
+	lease, err := s.acquireTarget(target.ResourceID)
 	if err != nil {
 		return chApproval{}
 	}
-	defer lock.Close()
-	a, err := s.approval(*target, user)
-	if err != nil {
+	defer lease.Close()
+	a := lease.approval
+	if !chMatchTargetUser(a, *target, user) {
 		return chApproval{}
 	}
 	target.AvailableActions.ClickHousePreview = true
@@ -232,11 +679,7 @@ func (s *CHPreview) applyWorksheetActions(ctx context.Context, target *model.Que
 		if _, err := s.password(ctx, *target, a); err != nil {
 			return chApproval{}
 		}
-		ca, err := os.ReadFile(filepath.Join(s.dir, "ca.pem"))
-		if err != nil {
-			return chApproval{}
-		}
-		target.ClickHouseGeneration = chGeneration(a, ca)
+		target.ClickHouseGeneration = chGeneration(a, lease.ca)
 		target.AvailableActions.Run = true
 		target.AvailableActions.SaveSheet = true
 		target.AvailableActions.Explain = true
@@ -286,19 +729,22 @@ func (s *CHPreview) password(ctx context.Context, target model.QueryTarget, a ch
 	return password, nil
 }
 
-func (s *CHPreview) session(ctx context.Context, target model.QueryTarget, user uint64, fn func(ch.Conn, chApproval, chCatalog) error) error {
-	a, err := s.approval(target, user)
-	if err != nil {
-		return err
+func (s *CHPreview) sessionWithLease(ctx context.Context, lease *chTargetLease, target model.QueryTarget, user uint64, fn func(ch.Conn, chApproval, chCatalog) error) error {
+	if lease == nil {
+		return ErrQueryNotAllowed
+	}
+	a := lease.approval
+	if !chMatchTargetUser(a, target, user) {
+		return ErrQueryNotAllowed
 	}
 	password, err := s.password(ctx, target, a)
 	if err != nil {
 		return err
 	}
 	t := target.ConnectionContext
-	ca, err := os.ReadFile(filepath.Join(s.dir, "ca.pem"))
+	ca := lease.ca
 	roots := x509.NewCertPool()
-	if err != nil || !roots.AppendCertsFromPEM(ca) {
+	if len(ca) == 0 || !roots.AppendCertsFromPEM(ca) {
 		return ErrQueryNotAllowed
 	}
 	a.generation = chGeneration(a, ca)
@@ -428,12 +874,12 @@ func (s *CHPreview) Catalog(ctx context.Context, identity model.QueryExecutionId
 
 func (s *CHPreview) readCatalog(ctx context.Context, target model.QueryTarget, user uint64) (*CHPreviewCatalog, error) {
 	var catalog *CHPreviewCatalog
-	lock, err := s.acquire()
+	lease, err := s.acquireTarget(target.ResourceID)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Close()
-	err = s.session(ctx, target, user, func(_ ch.Conn, a chApproval, c chCatalog) error {
+	defer lease.Close()
+	err = s.sessionWithLease(ctx, lease, target, user, func(_ ch.Conn, a chApproval, c chCatalog) error {
 		catalog = &CHPreviewCatalog{Generation: a.generation, Tables: c.tables}
 		return nil
 	})
@@ -454,10 +900,10 @@ func (s *CHPreview) Preview(ctx context.Context, user, id uint64, req CHPreviewR
 	rec := model.QueryExecutionRecord{TargetResourceID: id, ActorUserID: user, Engine: "clickhouse"}
 	var payload json.RawMessage
 	var count int
-	lock, err := s.acquire()
+	lease, err := s.acquireTarget(target.ResourceID)
 	if err == nil {
-		defer lock.Close()
-		err = s.session(attempt, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
+		defer lease.Close()
+		err = s.sessionWithLease(attempt, lease, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {
 			rec.DatabaseName = a.Database
 			if req.Generation != a.generation {
 				return ErrQueryNotAllowed
@@ -466,6 +912,11 @@ func (s *CHPreview) Preview(ctx context.Context, user, id uint64, req CHPreviewR
 				if req.Columns != nil || req.Limit != 0 {
 					return ErrQueryValidationFailed
 				}
+				releaseLimit, ok := s.acquireRunLimit(target.ResourceID, user, a)
+				if !ok {
+					return ErrQueryRateLimited
+				}
+				defer releaseLimit()
 				var err error
 				unregister := s.execution.registerActiveQuery(ctx, target, model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: user}, a.Database, "", cancel)
 				defer unregister()
@@ -494,6 +945,11 @@ func (s *CHPreview) Preview(ctx context.Context, user, id uint64, req CHPreviewR
 				columns = append(columns, model.QueryResultColumn{Name: name, DatabaseType: typ, Nullable: typ == "Nullable(String)"})
 				projection = append(projection, "`"+name+"`")
 			}
+			releaseLimit, ok := s.acquireRunLimit(target.ResourceID, user, a)
+			if !ok {
+				return ErrQueryRateLimited
+			}
+			defer releaseLimit()
 			query := fmt.Sprintf("SELECT %s FROM `%s`.`%s` LIMIT %d", strings.Join(projection, ","), a.Database, req.Table, req.Limit)
 			unregister := s.execution.registerActiveQuery(ctx, target, model.QueryExecutionIdentity{Kind: model.QueryExecutionActorUser, ID: user}, a.Database, "", cancel)
 			defer unregister()

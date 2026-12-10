@@ -7,11 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -43,13 +40,14 @@ var (
 	redisUsername = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
-// RedisWorksheet binds one trusted non-production Redis target to DB 0.
-// Each discovery or Run reads one snapshot of the operator-owned approval.
+// RedisWorksheet binds one or more trusted non-production Redis targets to DB 0.
+// Each discovery or Run reads a fresh snapshot of the operator-owned approval(s).
 type RedisWorksheet struct {
 	path      string
 	execution *QueryExecutionService
 	limiter   *worksheetRunLimiter
 	poolCache *TargetPoolCache
+	warnings  workbookWarningLog
 }
 
 func NewRedisWorksheet(path string, execution *QueryExecutionService) *RedisWorksheet {
@@ -88,72 +86,133 @@ type redisApproval struct {
 	limits worksheetRunLimits
 }
 
+func parseRedisApproval(data []byte) (redisApproval, uint64, string, bool) {
+	var a redisApproval
+	if json.Unmarshal(data, &a) != nil {
+		return redisApproval{}, 0, "invalid_json", false
+	}
+	hasApproval := len(a.Keys) > 0 || len(a.HashFields) > 0 || len(a.MetadataKeys) > 0 || len(a.SearchPrefixes) > 0 ||
+		len(a.ListKeys) > 0 || len(a.HashKeys) > 0 || len(a.SetKeys) > 0 || len(a.ZSetKeys) > 0 || a.AllowSlowlog
+	if a.TargetID == 0 || !isApprovedNonProduction(a.Environment) || !hasApproval {
+		return redisApproval{}, 0, "invalid_approval", false
+	}
+	if _, _, ok := validWorkbookHostPort(a.Address); !ok {
+		return redisApproval{}, 0, "invalid_approval", false
+	}
+	if len(a.Users) == 0 || !redisUsername.MatchString(a.User) || a.User == "default" || model.ValidateCredentialRef(a.CredentialRef) != nil {
+		return redisApproval{}, 0, "invalid_approval", false
+	}
+	for _, keyMap := range []map[string]model.ResultDisclosureMode{a.Keys, a.ListKeys, a.HashKeys, a.SetKeys, a.ZSetKeys} {
+		for key, mode := range keyMap {
+			if !redisKey.MatchString(key) || mode.Validate() != nil {
+				return redisApproval{}, 0, "invalid_approval", false
+			}
+		}
+	}
+	for key, fields := range a.HashFields {
+		if !redisKey.MatchString(key) || len(fields) == 0 {
+			return redisApproval{}, 0, "invalid_approval", false
+		}
+		for field, mode := range fields {
+			if !redisKey.MatchString(field) || mode.Validate() != nil {
+				return redisApproval{}, 0, "invalid_approval", false
+			}
+		}
+	}
+	for _, prefix := range a.SearchPrefixes {
+		if !redisKey.MatchString(prefix) {
+			return redisApproval{}, 0, "invalid_approval", false
+		}
+	}
+	for _, key := range a.MetadataKeys {
+		if !redisKey.MatchString(key) {
+			return redisApproval{}, 0, "invalid_approval", false
+		}
+	}
+	limits, ok := a.Limits.resolve()
+	if !ok {
+		return redisApproval{}, 0, "invalid_approval", false
+	}
+	a.limits = limits
+	return a, a.TargetID, "", true
+}
+
+func (a redisApproval) capabilities() []string {
+	caps := make([]string, 0, 9)
+	if len(a.Keys) > 0 {
+		caps = append(caps, "get")
+	}
+	if len(a.HashKeys) > 0 {
+		caps = append(caps, "hash_scan")
+	}
+	if len(a.HashFields) > 0 {
+		caps = append(caps, "hget")
+	}
+	if len(a.SearchPrefixes) > 0 {
+		caps = append(caps, "key_search")
+	}
+	if len(a.ListKeys) > 0 {
+		caps = append(caps, "list")
+	}
+	if len(a.MetadataKeys) > 0 {
+		caps = append(caps, "metadata")
+	}
+	if len(a.SetKeys) > 0 {
+		caps = append(caps, "set_scan")
+	}
+	if a.AllowSlowlog {
+		caps = append(caps, "slowlog")
+	}
+	if len(a.ZSetKeys) > 0 {
+		caps = append(caps, "zset")
+	}
+	slices.Sort(caps)
+	return caps
+}
+
+func (s *RedisWorksheet) loadApprovals() jsonApprovalSnapshot[redisApproval] {
+	if s == nil || s.path == "" {
+		return jsonApprovalSnapshot[redisApproval]{mode: model.WorkbookEngineModeDisabled}
+	}
+	return loadJSONApprovalSet(model.WorkbookEngineRedis, s.path, redisManifestMaxBytes, parseRedisApproval, &s.warnings)
+}
+
+// Diagnostics returns a metadata-only runtime configuration summary for the
+// Redis workbook engine. It never exposes host paths, filenames, secrets, or CA PEMs.
+func (s *RedisWorksheet) Diagnostics() model.WorkbookEngineDiagnostic {
+	snap := s.loadApprovals()
+	targets := make([]model.WorkbookEngineTargetSummary, 0, len(snap.targets))
+	for _, a := range snap.targets {
+		targets = append(targets, model.WorkbookEngineTargetSummary{
+			TargetID:      a.TargetID,
+			Environment:   a.Environment,
+			CredentialRef: a.CredentialRef,
+			Capabilities:  a.capabilities(),
+		})
+	}
+	return model.WorkbookEngineDiagnostic{
+		Engine:            model.WorkbookEngineRedis,
+		Mode:              snap.mode,
+		InvalidFileCount:  snap.invalidFileCount,
+		ConfiguredTargets: sortWorkbookTargetSummaries(targets),
+	}
+}
+
 func (s *RedisWorksheet) approval(target model.QueryTarget, user uint64) (redisApproval, error) {
 	var a redisApproval
 	t := target.ConnectionContext
 	if t.Engine != "redis" || !isApprovedNonProduction(t.Environment) || t.Host == "" || t.Port < 1 || t.Port > 65535 || user == 0 {
 		return a, ErrQueryNotAllowed
 	}
-	dir, err := os.Lstat(filepath.Dir(s.path))
-	if err != nil || !dir.IsDir() || dir.Mode().Perm()&0022 != 0 {
-		return a, ErrQueryNotAllowed
-	}
-	info, err := os.Lstat(s.path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > redisManifestMaxBytes {
-		return a, ErrQueryNotAllowed
-	}
-	f, err := os.Open(s.path)
-	if err != nil {
-		return a, ErrQueryNotAllowed
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return a, ErrQueryNotAllowed
-	}
-	data, err := io.ReadAll(io.LimitReader(f, redisManifestMaxBytes+1))
-	if err != nil || len(data) > redisManifestMaxBytes || json.Unmarshal(data, &a) != nil {
-		return redisApproval{}, ErrQueryNotAllowed
-	}
-	hasApproval := len(a.Keys) > 0 || len(a.HashFields) > 0 || len(a.MetadataKeys) > 0 || len(a.SearchPrefixes) > 0 ||
-		len(a.ListKeys) > 0 || len(a.HashKeys) > 0 || len(a.SetKeys) > 0 || len(a.ZSetKeys) > 0 || a.AllowSlowlog
-	if a.TargetID != target.ResourceID || a.Environment != t.Environment || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(a.Users, user) ||
-		!redisUsername.MatchString(a.User) || a.User == "default" || model.ValidateCredentialRef(a.CredentialRef) != nil || !hasApproval {
-		return redisApproval{}, ErrQueryNotAllowed
-	}
-	for _, keyMap := range []map[string]model.ResultDisclosureMode{a.Keys, a.ListKeys, a.HashKeys, a.SetKeys, a.ZSetKeys} {
-		for key, mode := range keyMap {
-			if !redisKey.MatchString(key) || mode.Validate() != nil {
-				return redisApproval{}, ErrQueryNotAllowed
-			}
-		}
-	}
-	for key, fields := range a.HashFields {
-		if !redisKey.MatchString(key) || len(fields) == 0 {
-			return redisApproval{}, ErrQueryNotAllowed
-		}
-		for field, mode := range fields {
-			if !redisKey.MatchString(field) || mode.Validate() != nil {
-				return redisApproval{}, ErrQueryNotAllowed
-			}
-		}
-	}
-	for _, prefix := range a.SearchPrefixes {
-		if !redisKey.MatchString(prefix) {
-			return redisApproval{}, ErrQueryNotAllowed
-		}
-	}
-	for _, key := range a.MetadataKeys {
-		if !redisKey.MatchString(key) {
-			return redisApproval{}, ErrQueryNotAllowed
-		}
-	}
-	limits, ok := a.Limits.resolve()
+	snap := s.loadApprovals()
+	matched, ok := snap.targets[target.ResourceID]
 	if !ok {
-		return redisApproval{}, ErrQueryNotAllowed
+		return a, ErrQueryNotAllowed
 	}
-	a.limits = limits
-	return a, nil
+	if matched.Environment != t.Environment || matched.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(matched.Users, user) {
+		return a, ErrQueryNotAllowed
+	}
+	return matched, nil
 }
 
 func redisCredentialURL(secret, address string) (*url.URL, error) {

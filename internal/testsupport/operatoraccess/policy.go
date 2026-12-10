@@ -107,6 +107,7 @@ func All() []Operation {
 		// Router-admin operational metrics & user management.
 		{RouterAdmin, "GET", "/ops/query-evidence-metrics", "/ops/query-evidence-metrics"},
 		{RouterAdmin, "GET", "/ops/auth-audit-metrics", "/ops/auth-audit-metrics"},
+		{RouterAdmin, "GET", "/ops/workbook-engines", "/ops/workbook-engines"},
 		{RouterAdmin, "GET", "/admin/legacy-hash-count", "/admin/legacy-hash-count"},
 		{RouterAdmin, "GET", "/admin/users", "/admin/users"},
 		{RouterAdmin, "POST", "/admin/users", "/admin/users"},

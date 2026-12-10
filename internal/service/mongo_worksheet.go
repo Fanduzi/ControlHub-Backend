@@ -7,11 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -48,15 +45,16 @@ var (
 	mongoAggregate = regexp.MustCompile(`^db\.([A-Za-z0-9_-]{1,64})\.aggregate\(`)
 )
 
-// MongoWorksheet binds one trusted non-production MongoDB target to one
-// approved database. Each discovery or Run reads one snapshot of the
-// operator-owned approval; every Run is an index-gated find.
+// MongoWorksheet binds one or more trusted non-production MongoDB targets to
+// their approved databases. Each discovery or Run reads a fresh snapshot of the
+// operator-owned approval(s); every Run is an index-gated find or bounded aggregate.
 type MongoWorksheet struct {
 	path        string
 	execution   *QueryExecutionService
 	limiter     *worksheetRunLimiter
 	snapshotKey []byte
 	poolCache   *TargetPoolCache
+	warnings    workbookWarningLog
 }
 
 func NewMongoWorksheet(path string, execution *QueryExecutionService, snapshotKey string) *MongoWorksheet {
@@ -102,48 +100,31 @@ func mongoProjectionPathValid(path string) bool {
 	return !slices.ContainsFunc(parts, func(part string) bool { return !mongoFieldNameValid(part) })
 }
 
-func (s *MongoWorksheet) approval(target model.QueryTarget, user uint64) (mongoApproval, error) {
+func parseMongoApproval(data []byte) (mongoApproval, uint64, string, bool) {
 	var a mongoApproval
-	t := target.ConnectionContext
-	if t.Engine != "mongodb" || !isApprovedNonProduction(t.Environment) || t.Host == "" || t.Port < 1 || t.Port > 65535 || user == 0 {
-		return a, ErrQueryNotAllowed
+	if json.Unmarshal(data, &a) != nil {
+		return mongoApproval{}, 0, "invalid_json", false
 	}
-	dir, err := os.Lstat(filepath.Dir(s.path))
-	if err != nil || !dir.IsDir() || dir.Mode().Perm()&0022 != 0 {
-		return a, ErrQueryNotAllowed
+	if a.TargetID == 0 || !isApprovedNonProduction(a.Environment) {
+		return mongoApproval{}, 0, "invalid_approval", false
 	}
-	info, err := os.Lstat(s.path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > mongoManifestMaxBytes {
-		return a, ErrQueryNotAllowed
+	if _, _, ok := validWorkbookHostPort(a.Address); !ok {
+		return mongoApproval{}, 0, "invalid_approval", false
 	}
-	f, err := os.Open(s.path)
-	if err != nil {
-		return a, ErrQueryNotAllowed
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return a, ErrQueryNotAllowed
-	}
-	data, err := io.ReadAll(io.LimitReader(f, mongoManifestMaxBytes+1))
-	if err != nil || len(data) > mongoManifestMaxBytes || json.Unmarshal(data, &a) != nil {
-		return mongoApproval{}, ErrQueryNotAllowed
-	}
-	if a.TargetID != target.ResourceID || a.Environment != t.Environment || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(a.Users, user) ||
-		!mongoName.MatchString(a.User) || model.ValidateCredentialRef(a.CredentialRef) != nil || !mongoName.MatchString(a.Database) || len(a.Collections) == 0 {
-		return mongoApproval{}, ErrQueryNotAllowed
+	if len(a.Users) == 0 || !mongoName.MatchString(a.User) || model.ValidateCredentialRef(a.CredentialRef) != nil || !mongoName.MatchString(a.Database) || len(a.Collections) == 0 {
+		return mongoApproval{}, 0, "invalid_approval", false
 	}
 	for collection, fields := range a.Collections {
 		if !mongoName.MatchString(collection) || len(fields) == 0 || len(fields) > mongoCollectionFields {
-			return mongoApproval{}, ErrQueryNotAllowed
+			return mongoApproval{}, 0, "invalid_approval", false
 		}
 		for field, mode := range fields {
 			if !mongoProjectionPathValid(field) || mode.Validate() != nil {
-				return mongoApproval{}, ErrQueryNotAllowed
+				return mongoApproval{}, 0, "invalid_approval", false
 			}
 			for end := strings.LastIndexByte(field, '.'); end >= 0; end = strings.LastIndexByte(field[:end], '.') {
 				if _, exists := fields[field[:end]]; exists {
-					return mongoApproval{}, ErrQueryNotAllowed
+					return mongoApproval{}, 0, "invalid_approval", false
 				}
 			}
 		}
@@ -151,17 +132,74 @@ func (s *MongoWorksheet) approval(target model.QueryTarget, user uint64) (mongoA
 	maxTimeMS := int64(mongoDefaultMaxTimeMS)
 	if a.MaxTimeMS != nil {
 		if *a.MaxTimeMS < 50 || *a.MaxTimeMS > 2000 {
-			return mongoApproval{}, ErrQueryNotAllowed
+			return mongoApproval{}, 0, "invalid_approval", false
 		}
 		maxTimeMS = int64(*a.MaxTimeMS)
 	}
 	a.maxTimeMS = maxTimeMS
 	limits, ok := a.Limits.resolve()
 	if !ok {
-		return mongoApproval{}, ErrQueryNotAllowed
+		return mongoApproval{}, 0, "invalid_approval", false
 	}
 	a.limits = limits
-	return a, nil
+	return a, a.TargetID, "", true
+}
+
+func (a mongoApproval) capabilities() []string {
+	caps := make([]string, 0, 2)
+	if a.AllowAggregate {
+		caps = append(caps, "aggregate")
+	}
+	if len(a.Collections) > 0 {
+		caps = append(caps, "find")
+	}
+	slices.Sort(caps)
+	return caps
+}
+
+func (s *MongoWorksheet) loadApprovals() jsonApprovalSnapshot[mongoApproval] {
+	if s == nil || s.path == "" {
+		return jsonApprovalSnapshot[mongoApproval]{mode: model.WorkbookEngineModeDisabled}
+	}
+	return loadJSONApprovalSet(model.WorkbookEngineMongoDB, s.path, mongoManifestMaxBytes, parseMongoApproval, &s.warnings)
+}
+
+// Diagnostics returns a metadata-only runtime configuration summary for the
+// MongoDB workbook engine. It never exposes host paths, filenames, secrets, or CA PEMs.
+func (s *MongoWorksheet) Diagnostics() model.WorkbookEngineDiagnostic {
+	snap := s.loadApprovals()
+	targets := make([]model.WorkbookEngineTargetSummary, 0, len(snap.targets))
+	for _, a := range snap.targets {
+		targets = append(targets, model.WorkbookEngineTargetSummary{
+			TargetID:      a.TargetID,
+			Environment:   a.Environment,
+			CredentialRef: a.CredentialRef,
+			Capabilities:  a.capabilities(),
+		})
+	}
+	return model.WorkbookEngineDiagnostic{
+		Engine:            model.WorkbookEngineMongoDB,
+		Mode:              snap.mode,
+		InvalidFileCount:  snap.invalidFileCount,
+		ConfiguredTargets: sortWorkbookTargetSummaries(targets),
+	}
+}
+
+func (s *MongoWorksheet) approval(target model.QueryTarget, user uint64) (mongoApproval, error) {
+	var a mongoApproval
+	t := target.ConnectionContext
+	if t.Engine != "mongodb" || !isApprovedNonProduction(t.Environment) || t.Host == "" || t.Port < 1 || t.Port > 65535 || user == 0 {
+		return a, ErrQueryNotAllowed
+	}
+	snap := s.loadApprovals()
+	matched, ok := snap.targets[target.ResourceID]
+	if !ok {
+		return a, ErrQueryNotAllowed
+	}
+	if matched.Environment != t.Environment || matched.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(matched.Users, user) {
+		return a, ErrQueryNotAllowed
+	}
+	return matched, nil
 }
 
 type mongoCredential struct {

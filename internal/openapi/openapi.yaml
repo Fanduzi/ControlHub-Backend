@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 0.8.0
+  version: 0.9.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -7648,6 +7648,45 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /ops/workbook-engines:
+    get:
+      summary: Workbook engine diagnostics
+      description: >-
+        Fresh admin operator-session-only endpoint returning metadata-only
+        runtime configuration diagnostics for the three governed workbook
+        engines (redis, mongodb, clickhouse) in deterministic order. Reports
+        whether each engine is disabled, single-target, or multi-target
+        directory mode, the count of invalid/skipped/duplicate/over-cap entries,
+        and sorted target summaries. Never exposes host filesystem paths,
+        filenames, credentials, DSNs, CA PEM certificates, or approved user/key
+        lists.
+      operationId: getWorkbookEngines
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Metadata-only workbook engine diagnostics
+          headers:
+            Cache-Control:
+              description: Prevents caching of operational configuration diagnostics
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkbookEnginesResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /environments:
     get:
       summary: List environments
@@ -12686,3 +12725,76 @@ components:
           maxLength: 6
           pattern: '^[0-9]{6}$'
           description: Current 6-digit RFC 6238 TOTP code
+    WorkbookEnginesResponse:
+      type: object
+      description: >
+        Metadata-only runtime configuration diagnostics for all three governed
+        workbook engines in deterministic order (redis, mongodb, clickhouse).
+      required: [engines]
+      additionalProperties: false
+      properties:
+        engines:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/WorkbookEngineDiagnostic"
+    WorkbookEngineDiagnostic:
+      type: object
+      required: [engine, mode, invalidFileCount, configuredTargets]
+      additionalProperties: false
+      properties:
+        engine:
+          type: string
+          enum: [redis, mongodb, clickhouse]
+        mode:
+          type: string
+          enum: [disabled, single, multi]
+        invalidFileCount:
+          type: integer
+          minimum: 0
+          description: Count of invalid, unreadable, insecurely permissioned, symlinked, duplicate targetId, or over-cap configuration entries
+        configuredTargets:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/WorkbookEngineTargetSummary"
+    WorkbookEngineTargetSummary:
+      type: object
+      description: >
+        Strictly metadata-only summary of one active configured workbook target.
+        Never exposes host paths, filenames, credentials, DSNs, CA PEMs, or
+        approved user/key lists.
+      required: [targetId, environment, credentialRef, capabilities]
+      additionalProperties: false
+      properties:
+        targetId:
+          type: integer
+          format: int64
+          minimum: 1
+        environment:
+          type: string
+          minLength: 1
+        credentialRef:
+          type: string
+          minLength: 1
+        capabilities:
+          type: array
+          items:
+            type: string
+            enum:
+              - aggregate
+              - daily_counts
+              - find
+              - get
+              - hash_scan
+              - hget
+              - key_search
+              - list
+              - metadata
+              - preview
+              - remote_tls
+              - set_scan
+              - slowlog
+              - worksheet
+              - zset
