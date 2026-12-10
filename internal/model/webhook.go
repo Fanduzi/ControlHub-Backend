@@ -13,6 +13,9 @@ const (
 	WebhookEventUserUpdated                 = "user.updated"
 	WebhookEventUserSessionsRevoked         = "user.sessions_revoked"
 	GovernanceWebhookEventCredentialRotated = "credential.rotated"
+	WebhookEventSecurityPolicyUpdated       = "security_policy.updated"
+	WebhookEventTeamMembershipChanged       = "team.membership_changed"
+	WebhookEventWorkbookEngineUpdated       = "workbook_engine.updated"
 	WebhookEventTestPing                    = "webhook.test"
 )
 
@@ -29,6 +32,9 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventUserUpdated,
 		WebhookEventUserSessionsRevoked,
 		GovernanceWebhookEventCredentialRotated,
+		WebhookEventSecurityPolicyUpdated,
+		WebhookEventTeamMembershipChanged,
+		WebhookEventWorkbookEngineUpdated,
 	}
 }
 
@@ -44,7 +50,10 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventUserCreated,
 		WebhookEventUserUpdated,
 		WebhookEventUserSessionsRevoked,
-		GovernanceWebhookEventCredentialRotated:
+		GovernanceWebhookEventCredentialRotated,
+		WebhookEventSecurityPolicyUpdated,
+		WebhookEventTeamMembershipChanged,
+		WebhookEventWorkbookEngineUpdated:
 		return true
 	default:
 		return false
@@ -57,6 +66,7 @@ const (
 	WebhookPayloadFormatSlack      = "slack"
 	WebhookPayloadFormatFeishu     = "feishu"
 	WebhookPayloadFormatDingTalk   = "dingtalk"
+	WebhookPayloadFormatWeCom      = "wecom"
 )
 
 // SupportedGovernanceWebhookPayloadFormats returns the ordered closed allowlist
@@ -67,6 +77,7 @@ func SupportedGovernanceWebhookPayloadFormats() []string {
 		WebhookPayloadFormatSlack,
 		WebhookPayloadFormatFeishu,
 		WebhookPayloadFormatDingTalk,
+		WebhookPayloadFormatWeCom,
 	}
 }
 
@@ -77,7 +88,8 @@ func IsSupportedGovernanceWebhookPayloadFormat(format string) bool {
 	case WebhookPayloadFormatControlHub,
 		WebhookPayloadFormatSlack,
 		WebhookPayloadFormatFeishu,
-		WebhookPayloadFormatDingTalk:
+		WebhookPayloadFormatDingTalk,
+		WebhookPayloadFormatWeCom:
 		return true
 	default:
 		return false
@@ -103,9 +115,11 @@ type GovernanceWebhook struct {
 }
 
 // GovernanceWebhookRecord is the internal storage model including the
-// encrypted signing secret ciphertext. Never serialize this type into API responses.
+// encrypted signing secret and encrypted full URL ciphertexts. Never serialize
+// this type into API responses.
 type GovernanceWebhookRecord struct {
 	GovernanceWebhook
+	URLCiphertext           string `json:"-"`
 	SigningSecretCiphertext string `json:"-"`
 }
 

@@ -638,9 +638,11 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 	slices.Sort(got)
 
 	want := []string{
+		"actor_mfa_enrollment_required",
 		"bulk_resource_mutation_conflict",
 		"client_execution_id_conflict",
 		"collector_state_limit",
+		"conflict",
 		"disclosure_policy_conflict",
 		"disclosure_policy_not_found",
 		"dsn_binding_mismatch",
@@ -662,7 +664,9 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"machine_credential_revoked",
 		"machine_scope_denied",
 		"malformed_json",
+		"mfa_enrollment_required",
 		"mfa_required",
+		"mfa_required_by_policy",
 		"not_found",
 		"owner_not_found",
 		"page_out_of_range",
@@ -710,11 +714,17 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"self_action_forbidden",
 		"self_approval_forbidden",
 		"service_unavailable",
+		"team_archived",
+		"team_member_not_found",
+		"team_not_found",
+		"team_owner_conflict",
+		"team_slug_conflict",
 		"unauthorized",
 		"unsupported_limit_offset_form",
 		"user_email_conflict",
 		"validation_failed",
 		"webhook_delivery_not_found",
+		"webhook_format_changed",
 		"webhook_not_found",
 		"webhook_url_forbidden",
 	}
@@ -829,7 +839,7 @@ func TestOpenAPIWebhookPayloadFormatDeliveriesAndReplayContract(t *testing.T) {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
 
-	wantFormats := []any{"controlhub", "slack", "feishu", "dingtalk"}
+	wantFormats := []any{"controlhub", "slack", "feishu", "dingtalk", "wecom"}
 	for _, schemaName := range []string{"GovernanceWebhook", "GovernanceWebhookCreateInput", "GovernanceWebhookUpdateInput", "GovernanceWebhookDelivery"} {
 		schema := doc.Components.Schemas[schemaName]
 		if schema == nil || schema.Value == nil || schema.Value.Properties["payloadFormat"] == nil {

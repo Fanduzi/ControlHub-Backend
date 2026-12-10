@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.0.0 \
+  --version 1.1.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.0.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.1.0 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -79,7 +79,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.0.0 \
+  --version 1.1.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true

@@ -128,11 +128,14 @@ type MachineCredentialIssue struct {
 }
 
 type MachinePrincipalIdentity struct {
-	PersonalOwnerID uint64         `json:"-"`
-	ID              uint64         `json:"id"`
-	Name            string         `json:"name"`
-	CredentialID    uint64         `json:"credentialId"`
-	Scopes          []MachineScope `json:"scopes"`
+	PersonalOwnerID            uint64         `json:"-"`
+	ID                         uint64         `json:"id"`
+	Name                       string         `json:"name"`
+	CredentialID               uint64         `json:"credentialId"`
+	Scopes                     []MachineScope `json:"scopes"`
+	AccessScope                AccessScope    `json:"-"`
+	OwnerMFAEnrolled           bool           `json:"-"`
+	PolicyRequireMFAProdAccess bool           `json:"-"`
 }
 
 func NormalizeMachineScopes(scopes []MachineScope) ([]MachineScope, error) {

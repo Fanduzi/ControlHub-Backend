@@ -34,7 +34,7 @@ func (r *DictionaryRepository) ListEnvironmentsContext(ctx context.Context) ([]m
 		return r.readModel.ListEnvironments(ctx)
 	}
 	query := `
-	select id, name, slug, description, created_at
+	select id, name, slug, tier, description, created_at
 	from environments
 	order by name`
 
@@ -47,9 +47,10 @@ func (r *DictionaryRepository) ListEnvironmentsContext(ctx context.Context) ([]m
 	items := make([]model.Environment, 0)
 	for rows.Next() {
 		var item model.Environment
-		if err := rows.Scan(&item.ID, &item.Name, &item.Slug, &item.Description, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Slug, &item.Tier, &item.Description, &item.CreatedAt); err != nil {
 			return nil, err
 		}
+		item.Tier = item.EffectiveTier()
 		items = append(items, item)
 	}
 

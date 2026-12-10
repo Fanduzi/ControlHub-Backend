@@ -86,7 +86,7 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 		ctx = context.Background()
 	}
 
-	checks := make([]DoctorCheck, 0, 8)
+	checks := make([]DoctorCheck, 0, 9)
 
 	// 1. jwt_secret
 	checks = append(checks, checkDoctorJWTSecret(getenv))
@@ -115,6 +115,9 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 
 	// 8. runtime_capabilities
 	checks = append(checks, checkDoctorRuntimeCapabilities(ctx, getenv, db))
+
+	// 9. security_policy (M1 lockout safeguard)
+	checks = append(checks, checkDoctorSecurityPolicy(ctx, db))
 
 	overall := DoctorOK
 	for _, c := range checks {
@@ -647,6 +650,64 @@ func checkDoctorRuntimeCapabilities(ctx context.Context, getenv func(string) str
 		Name:    "runtime_capabilities",
 		Status:  DoctorOK,
 		Message: fmt.Sprintf("runtime capability flags valid (%s, enabled: %s)", envMode, strings.Join(enabled, ", ")),
+		Details: details,
+	}
+}
+
+func checkDoctorSecurityPolicy(ctx context.Context, db *sql.DB) DoctorCheck {
+	if db == nil {
+		return DoctorCheck{
+			Name:    "security_policy",
+			Status:  DoctorOK,
+			Message: "skipped: database connection unavailable",
+		}
+	}
+	qCtx, cancel := context.WithTimeout(ctx, doctorDBTimeout)
+	defer cancel()
+
+	var reqAdmins, reqProd, reqAll int
+	err := db.QueryRowContext(qCtx, `
+		select require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users
+		from security_policies
+		where id = 1
+	`).Scan(&reqAdmins, &reqProd, &reqAll)
+	if err != nil {
+		return DoctorCheck{
+			Name:    "security_policy",
+			Status:  DoctorWarn,
+			Message: "security_policies singleton unavailable (run controlhub migrate up)",
+		}
+	}
+	details := map[string]any{
+		"requireMfaForAdmins":           reqAdmins != 0,
+		"requireMfaForProductionAccess": reqProd != 0,
+		"requireMfaForAllUsers":         reqAll != 0,
+	}
+	if reqAdmins != 0 || reqAll != 0 {
+		var enrolledAdmins int
+		qErr := db.QueryRowContext(qCtx, `
+			select count(*)
+			from users u
+			join roles r on r.id = u.role_id
+			join user_mfa_totp m on m.user_id = u.id
+			where u.is_active = 1 and r.name = 'admin' and m.enabled = 1
+		`).Scan(&enrolledAdmins)
+		if qErr == nil {
+			details["enrolledActiveAdmins"] = enrolledAdmins
+			if enrolledAdmins == 0 {
+				return DoctorCheck{
+					Name:    "security_policy",
+					Status:  DoctorWarn,
+					Message: "admin MFA enforcement is active with 0 enrolled active admins (use `controlhub security-policy reset` to recover)",
+					Details: details,
+				}
+			}
+		}
+	}
+	return DoctorCheck{
+		Name:    "security_policy",
+		Status:  DoctorOK,
+		Message: "workspace MFA security policy verified",
 		Details: details,
 	}
 }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.0.0
+  version: 1.1.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -683,8 +683,50 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Active workspace security policy requires TOTP MFA for this operator (mfa_required_by_policy)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "429":
           description: Password verification concurrency limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /security-policy/me:
+    get:
+      summary: Read effective workspace MFA security policy for the current operator
+      description: >
+        Returns the singleton workspace MFA enforcement flags together with
+        this operator's live TOTP enrollment status and compliance requirement.
+        Always accessible while MFA enrollment is pending (allowMFAPending) so
+        non-compliant operators can render the mandatory enrollment prompt.
+        Policy flags apply to local password logins and operator enrollment
+        compliance (appliesToLocalPasswordLogins is always true; OIDC IdP
+        amr/acr verification is tracked as a follow-up). Requires a fresh
+        operator session; machine credentials are rejected with 403
+        machine_scope_denied.
+      operationId: getMySecurityPolicy
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Effective workspace MFA policy and actor compliance status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecurityPolicyMeResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Machine credential rejected (machine_scope_denied)
           content:
             application/json:
               schema:
@@ -7082,6 +7124,528 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/security-policy:
+    get:
+      summary: Read workspace MFA security policy
+      description: >
+        Returns the singleton workspace MFA enforcement policy persisted in
+        security_policies (id = 1). Policy flags apply to local password logins
+        and operator enrollment compliance (appliesToLocalPasswordLogins is
+        always true). Requires a fresh administrator operator session; machine
+        credentials are rejected with 403 machine_scope_denied.
+      operationId: getAdminSecurityPolicy
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Current workspace MFA security policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecurityPolicy"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      summary: Update workspace MFA security policy
+      description: >
+        Atomically updates the singleton workspace MFA enforcement policy with
+        an audit event (security_policy.updated) and emits a non-secret
+        security_policy.updated governance webhook. Anti-lockout guard returns
+        409 actor_mfa_enrollment_required if the calling administrator enables
+        requireMfaForAdmins or requireMfaForAllUsers without first enrolling
+        their own TOTP authenticator. Requires a fresh administrator operator
+        session.
+      operationId: updateAdminSecurityPolicy
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSecurityPolicyRequest"
+      responses:
+        "200":
+          description: Updated workspace MFA security policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecurityPolicy"
+        "400":
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Calling administrator must enroll in TOTP MFA before enabling admin/all-user enforcement (actor_mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/teams:
+    get:
+      summary: List teams with member counts and RBAC scope bindings
+      description: >
+        Returns administrative team records including memberCount, scope
+        bindings, optional 1:1 owner linkage, and soft-archive metadata.
+        Requires a fresh administrator operator session.
+      operationId: listAdminTeams
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: includeArchived
+          required: false
+          description: When true, include soft-archived teams
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Administrative team list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTeamListResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a team
+      description: >
+        Creates a team with an immutable lowercase slug and optional 1:1 owner
+        binding, writing an atomic team.created audit event. Requires a fresh
+        administrator operator session.
+      operationId: createAdminTeam
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTeamRequest"
+      responses:
+        "201":
+          description: Team created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTeam"
+        "400":
+          description: Validation failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced ownerId not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate team slug (team_slug_conflict) or owner already bound to another team (team_owner_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/teams/{id}:
+    patch:
+      summary: Update an active team
+      description: >
+        Updates mutable team metadata (name, description, or optional 1:1
+        ownerId linkage) on an active team and increments version with an atomic
+        team.updated audit event. Slugs are immutable after creation. Requires a
+        fresh administrator operator session.
+      operationId: updateAdminTeam
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTeamRequest"
+      responses:
+        "200":
+          description: Updated team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTeam"
+        "400":
+          description: Validation failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team not found (team_not_found) or referenced ownerId not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Team is archived (team_archived) or owner already bound to another team (team_owner_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Soft-archive a team
+      description: >
+        Soft-archives a team by setting archived_at and incrementing version
+        with an atomic team.archived audit event. Archived teams no longer
+        contribute RBAC scopes. Requires a fresh administrator operator session.
+      operationId: archiveAdminTeam
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Team archived
+        "400":
+          description: Invalid team ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team not found (team_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/teams/{id}/members:
+    get:
+      summary: List members of a team
+      description: >
+        Returns all members of the specified team along with their role
+        (lead or member) and provenance source (manual or oidc). Requires a
+        fresh administrator operator session.
+      operationId: listAdminTeamMembers
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Team members list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberListResponse"
+        "400":
+          description: Invalid team ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team not found (team_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/teams/{id}/members/{userId}:
+    put:
+      summary: Add or update a manual team member
+      description: >
+        Adds a user to an active team or updates their team role (lead or
+        member; lead is non-privileged metadata) with source='manual', writes an
+        atomic team.member_upserted audit event, and emits a non-secret
+        team.membership_changed webhook. Requires a fresh administrator operator
+        session.
+      operationId: upsertAdminTeamMember
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertTeamMemberRequest"
+      responses:
+        "200":
+          description: Team member created or updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMember"
+        "400":
+          description: Invalid IDs or role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team or user not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Team is archived (team_archived)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Remove a member from a team
+      description: >
+        Removes a user from an active team, writes an atomic team.member_removed
+        audit event, and emits a non-secret team.membership_changed webhook.
+        Scoped users immediately lose scopes contributed solely by this team
+        with zero revocation lag. Requires a fresh administrator operator
+        session.
+      operationId: removeAdminTeamMember
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Team member removed
+        "400":
+          description: Invalid team ID or user ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team not found (team_not_found) or member not found (team_member_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Team is archived (team_archived)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/teams/{id}/scopes:
+    put:
+      summary: Atomically replace RBAC scope bindings for a team
+      description: >
+        Replaces all (environmentId, ownerId) RBAC scope rules for an active
+        team and writes an atomic rbac.scope.replaced audit event. Within one
+        row, environmentId AND ownerId apply; across rows and teams, OR applies.
+        Every row must specify at least one of environmentId or ownerId.
+        Requires a fresh administrator operator session.
+      operationId: replaceAdminTeamScopes
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplaceTeamScopesRequest"
+      responses:
+        "200":
+          description: Replaced team scope bindings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamScopeListResponse"
+        "400":
+          description: Validation failed (empty scope pair or invalid IDs)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team, environment, or owner not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Team is archived (team_archived)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/webhooks:
     get:
       summary: List configured governance webhooks
@@ -7414,6 +7978,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Governance webhook or delivery record not found (webhook_not_found or webhook_delivery_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Webhook payloadFormat has changed since the recorded delivery was produced (webhook_format_changed)
           content:
             application/json:
               schema:
@@ -7999,6 +8569,28 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/Owner"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /teams:
+    get:
+      summary: List active teams (non-sensitive directory)
+      description: >
+        Returns active teams without member lists or email addresses for any
+        authenticated operator.
+      operationId: listTeams
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Active team directory
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamListResponse"
         "401":
           description: Missing or invalid Bearer token
           content:
@@ -9905,6 +10497,9 @@ components:
         id:
           type: integer
           format: int64
+        restricted:
+          type: boolean
+          description: True when this neighbor lies outside the caller's RBAC AccessScope and its identity/metadata are redacted
         resourceType:
           $ref: "#/components/schemas/ResourceType"
         resourceSubtype:
@@ -10290,7 +10885,7 @@ components:
           format: date-time
     Environment:
       type: object
-      required: [id, name, slug, description, createdAt]
+      required: [id, name, slug, tier, description, createdAt]
       properties:
         id:
           type: integer
@@ -10299,6 +10894,10 @@ components:
           type: string
         slug:
           type: string
+        tier:
+          type: string
+          enum: [production, staging, development, test]
+          description: Canonical environment tier used as the single source of truth for production safety and MFA policy enforcement
         description:
           type: string
         createdAt:
@@ -10949,9 +11548,11 @@ components:
             union of backend writeJSONError codes and Console BFF synthesized
             snake_case codes.
           enum:
+            - actor_mfa_enrollment_required
             - bulk_resource_mutation_conflict
             - client_execution_id_conflict
             - collector_state_limit
+            - conflict
             - disclosure_policy_conflict
             - disclosure_policy_not_found
             - dsn_binding_mismatch
@@ -10973,7 +11574,9 @@ components:
             - machine_credential_revoked
             - machine_scope_denied
             - malformed_json
+            - mfa_enrollment_required
             - mfa_required
+            - mfa_required_by_policy
             - not_found
             - owner_not_found
             - page_out_of_range
@@ -11021,11 +11624,17 @@ components:
             - self_action_forbidden
             - self_approval_forbidden
             - service_unavailable
+            - team_archived
+            - team_member_not_found
+            - team_not_found
+            - team_owner_conflict
+            - team_slug_conflict
             - unauthorized
             - unsupported_limit_offset_form
             - user_email_conflict
             - validation_failed
             - webhook_delivery_not_found
+            - webhook_format_changed
             - webhook_not_found
             - webhook_url_forbidden
         message:
@@ -12399,6 +13008,9 @@ components:
         id:
           type: integer
           format: int64
+        restricted:
+          type: boolean
+          description: True when this neighbor lies outside the caller's RBAC AccessScope and its identity/metadata are redacted
         resourceType:
           $ref: "#/components/schemas/ResourceType"
         resourceSubtype:
@@ -12567,7 +13179,7 @@ components:
           description: Embedded migration head version expected by this server binary
     ManagedUser:
       type: object
-      required: [id, email, displayName, role, isActive, createdAt]
+      required: [id, email, displayName, role, accessMode, isActive, createdAt]
       additionalProperties: false
       properties:
         id:
@@ -12581,6 +13193,10 @@ components:
         role:
           type: string
           enum: [admin, editor, viewer]
+        accessMode:
+          type: string
+          enum: [global, scoped]
+          description: RBAC visibility mode (global or team-scoped fail-closed; admins always remain global)
         isActive:
           type: boolean
         mfaEnabled:
@@ -12614,6 +13230,10 @@ components:
         role:
           type: string
           enum: [admin, editor, viewer]
+        accessMode:
+          type: string
+          enum: [global, scoped]
+          description: Optional RBAC visibility mode (defaults to global; scoped is rejected for admin role)
         password:
           type: string
           minLength: 8
@@ -12629,6 +13249,10 @@ components:
         role:
           type: string
           enum: [admin, editor, viewer]
+        accessMode:
+          type: string
+          enum: [global, scoped]
+          description: Optional RBAC visibility mode (scoped is rejected for admin role)
         isActive:
           type: boolean
         password:
@@ -12687,7 +13311,7 @@ components:
             type: string
         payloadFormat:
           type: string
-          enum: [controlhub, slack, feishu, dingtalk]
+          enum: [controlhub, slack, feishu, dingtalk, wecom]
         isActive:
           type: boolean
         createdByUserId:
@@ -12726,7 +13350,7 @@ components:
           type: array
           items:
             type: string
-            enum: [controlhub, slack, feishu, dingtalk]
+            enum: [controlhub, slack, feishu, dingtalk, wecom]
     GovernanceWebhookCreateInput:
       type: object
       required: [name, url, signingSecret, eventTypes]
@@ -12751,7 +13375,7 @@ components:
             type: string
         payloadFormat:
           type: string
-          enum: [controlhub, slack, feishu, dingtalk]
+          enum: [controlhub, slack, feishu, dingtalk, wecom]
         isActive:
           type: boolean
     GovernanceWebhookUpdateInput:
@@ -12777,7 +13401,7 @@ components:
             type: string
         payloadFormat:
           type: string
-          enum: [controlhub, slack, feishu, dingtalk]
+          enum: [controlhub, slack, feishu, dingtalk, wecom]
         isActive:
           type: boolean
     GovernanceWebhookTestResult:
@@ -12814,7 +13438,7 @@ components:
           type: string
         payloadFormat:
           type: string
-          enum: [controlhub, slack, feishu, dingtalk]
+          enum: [controlhub, slack, feishu, dingtalk, wecom]
         status:
           type: string
           enum: [succeeded, failed]
@@ -13238,3 +13862,268 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/WorkbookEngineConfigSummary"
+    TeamSummary:
+      type: object
+      required: [id, slug, name, description, ownerId, version]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        slug:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]{0,63}$'
+        name:
+          type: string
+        description:
+          type: string
+        ownerId:
+          type: integer
+          format: int64
+          nullable: true
+        version:
+          type: integer
+          format: int64
+    TeamListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamSummary"
+    TeamScope:
+      type: object
+      required: [environmentId, ownerId]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        environmentId:
+          type: integer
+          format: int64
+          nullable: true
+        ownerId:
+          type: integer
+          format: int64
+          nullable: true
+    TeamScopeInput:
+      type: object
+      additionalProperties: false
+      properties:
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        ownerId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+    AdminTeam:
+      type: object
+      required: [id, slug, name, description, ownerId, memberCount, scopes, archivedAt, version, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        slug:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]{0,63}$'
+        name:
+          type: string
+        description:
+          type: string
+        ownerId:
+          type: integer
+          format: int64
+          nullable: true
+        memberCount:
+          type: integer
+          minimum: 0
+        scopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamScope"
+        archivedAt:
+          type: string
+          format: date-time
+          nullable: true
+        version:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    AdminTeamListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminTeam"
+    CreateTeamRequest:
+      type: object
+      required: [slug, name]
+      additionalProperties: false
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[a-z0-9][a-z0-9-]{0,63}$'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        ownerId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+    UpdateTeamRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        ownerId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+    TeamMember:
+      type: object
+      required: [teamId, userId, email, displayName, userRole, role, source, createdAt]
+      additionalProperties: false
+      properties:
+        teamId:
+          type: integer
+          format: int64
+        userId:
+          type: integer
+          format: int64
+        email:
+          type: string
+          format: email
+        displayName:
+          type: string
+        userRole:
+          type: string
+          enum: [admin, editor, viewer]
+        role:
+          type: string
+          enum: [lead, member]
+        source:
+          type: string
+          enum: [manual, oidc]
+        createdAt:
+          type: string
+          format: date-time
+    TeamMemberListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamMember"
+    UpsertTeamMemberRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        role:
+          type: string
+          enum: [lead, member]
+    ReplaceTeamScopesRequest:
+      type: object
+      required: [scopes]
+      additionalProperties: false
+      properties:
+        scopes:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/TeamScopeInput"
+    TeamScopeListResponse:
+      type: object
+      required: [teamId, scopes]
+      additionalProperties: false
+      properties:
+        teamId:
+          type: integer
+          format: int64
+        scopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamScope"
+    SecurityPolicy:
+      type: object
+      required: [requireMfaForAdmins, requireMfaForProductionAccess, requireMfaForAllUsers, appliesToLocalPasswordLogins]
+      additionalProperties: false
+      properties:
+        requireMfaForAdmins:
+          type: boolean
+        requireMfaForProductionAccess:
+          type: boolean
+        requireMfaForAllUsers:
+          type: boolean
+        appliesToLocalPasswordLogins:
+          type: boolean
+          description: Always true; indicates enforcement applies to local password logins and operator TOTP enrollment compliance
+        updatedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+    SecurityPolicyMeResponse:
+      type: object
+      required: [requireMfaForAdmins, requireMfaForProductionAccess, requireMfaForAllUsers, appliesToLocalPasswordLogins, mfaEnrolled, mfaRequiredForActor, productionAccessRequiresMfa]
+      additionalProperties: false
+      properties:
+        requireMfaForAdmins:
+          type: boolean
+        requireMfaForProductionAccess:
+          type: boolean
+        requireMfaForAllUsers:
+          type: boolean
+        appliesToLocalPasswordLogins:
+          type: boolean
+        mfaEnrolled:
+          type: boolean
+        mfaRequiredForActor:
+          type: boolean
+        productionAccessRequiresMfa:
+          type: boolean
+    UpdateSecurityPolicyRequest:
+      type: object
+      required: [requireMfaForAdmins, requireMfaForProductionAccess, requireMfaForAllUsers]
+      additionalProperties: false
+      properties:
+        requireMfaForAdmins:
+          type: boolean
+        requireMfaForProductionAccess:
+          type: boolean
+        requireMfaForAllUsers:
+          type: boolean

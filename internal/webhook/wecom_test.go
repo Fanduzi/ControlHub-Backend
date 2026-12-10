@@ -1,0 +1,228 @@
+package webhook
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/fan/controlhub/internal/model"
+)
+
+func TestRedactURL_MasksSecretQueryParams(t *testing.T) {
+	got := RedactURL("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa&debug=1")
+	if strings.Contains(got, "693a91f6") || strings.Contains(got, "0ec2sifa5aaa") {
+		t.Fatalf("RedactURL leaked secret key: %q", got)
+	}
+	if !strings.Contains(got, "key=****5aaa") {
+		t.Fatalf("RedactURL = %q, expected redacted suffix key=****5aaa", got)
+	}
+	if !strings.HasPrefix(got, "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?") {
+		t.Fatalf("RedactURL altered scheme/host/path: %q", got)
+	}
+
+	gotShort := RedactURL("https://oapi.dingtalk.com/robot/send?access_token=abc")
+	if strings.Contains(gotShort, "abc") || !strings.Contains(gotShort, "access_token=****") {
+		t.Fatalf("short token not masked safely: %q", gotShort)
+	}
+}
+
+func TestValidateURLForFormat_WeComHostPinning(t *testing.T) {
+	validWeCom := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=12345678-abcd-efgh"
+	if _, err := ValidateURLForFormat(validWeCom, model.WebhookPayloadFormatWeCom, false); err != nil {
+		t.Fatalf("expected valid WeCom URL, got err=%v", err)
+	}
+
+	for _, bad := range []string{
+		"https://hooks.example.com/cgi-bin/webhook/send?key=1234",
+		"https://qyapi.weixin.qq.com/wrong/path?key=1234",
+		"http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1234",
+	} {
+		if _, err := ValidateURLForFormat(bad, model.WebhookPayloadFormatWeCom, false); !errors.Is(err, ErrURLForbidden) {
+			t.Fatalf("expected ErrURLForbidden for WeCom URL %q, got %v", bad, err)
+		}
+	}
+
+	if _, err := ValidateURLForFormat("http://127.0.0.1:18080/cgi-bin/webhook/send?key=test", model.WebhookPayloadFormatWeCom, true); err != nil {
+		t.Fatalf("expected allowPrivate=true to permit loopback WeCom test URL, got %v", err)
+	}
+}
+
+func TestFormatPayload_WeComMarkdownEscapingAndCJK4096ByteBudget(t *testing.T) {
+	summary := map[string]any{
+		"note":   "check [alert](https://evil) `rm -rf` <script>",
+		"detail": strings.Repeat("企业微信告警详情测试", 500),
+	}
+	for i := 0; i < 40; i++ {
+		summary["k_"+strings.Repeat("甲", i+1)] = strings.Repeat("中文载荷", 60)
+	}
+	evt := model.GovernanceWebhookEvent{
+		EventType:  model.WebhookEventSecurityPolicyUpdated,
+		OccurredAt: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		Summary:    summary,
+	}
+
+	body, err := FormatPayload(model.WebhookPayloadFormatWeCom, "dlv-wecom-1", evt)
+	if err != nil {
+		t.Fatalf("FormatPayload(wecom): %v", err)
+	}
+	var parsed struct {
+		MsgType  string `json:"msgtype"`
+		Markdown struct {
+			Content string `json:"content"`
+		} `json:"markdown"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("unmarshal wecom payload: %v", err)
+	}
+	if parsed.MsgType != "markdown" {
+		t.Fatalf("msgtype = %q, want markdown", parsed.MsgType)
+	}
+	content := parsed.Markdown.Content
+	if len(content) > 4096 {
+		t.Fatalf("markdown.content byte length = %d, exceeds 4096-byte WeCom limit", len(content))
+	}
+	if !utf8.ValidString(content) {
+		t.Fatal("markdown.content is not valid UTF-8 after CJK truncation")
+	}
+	if strings.Contains(content, "[alert]") || strings.Contains(content, "`rm") || strings.Contains(content, "<script>") {
+		t.Fatalf("markdown metacharacters were not escaped in WeCom content: %q", content)
+	}
+}
+
+type recordingWebhookStore struct {
+	mu         sync.Mutex
+	records    []model.GovernanceWebhookRecord
+	deliveries []model.GovernanceWebhookDelivery
+}
+
+func (s *recordingWebhookStore) ListActiveByEventType(_ context.Context, _ string) ([]model.GovernanceWebhookRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.GovernanceWebhookRecord(nil), s.records...), nil
+}
+
+func (s *recordingWebhookStore) UpdateDeliveryStatus(_ context.Context, _ uint64, _ time.Time, _ string, _ *int) error {
+	return nil
+}
+
+func (s *recordingWebhookStore) RecordDelivery(_ context.Context, rec DeliveryRecordInput) (model.GovernanceWebhookDelivery, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := model.GovernanceWebhookDelivery{
+		ID:            uint64(len(s.deliveries) + 1),
+		WebhookID:     rec.WebhookID,
+		DeliveryUUID:  rec.DeliveryUUID,
+		EventType:     rec.EventType,
+		PayloadFormat: rec.PayloadFormat,
+		Status:        rec.Status,
+		HTTPStatus:    rec.HTTPStatus,
+		Attempts:      rec.Attempts,
+		ErrorSummary:  rec.ErrorSummary,
+		PayloadJSON:   rec.PayloadJSON,
+		CreatedAt:     rec.CreatedAt,
+		CompletedAt:   rec.CompletedAt,
+	}
+	s.deliveries = append(s.deliveries, d)
+	return d, nil
+}
+
+func TestDispatcher_IM2xxBusinessErrorDetectionAndEncryptedURL(t *testing.T) {
+	cipher, err := NewSecretCipher("test-webhook-cipher-secret-0123456789")
+	if err != nil {
+		t.Fatalf("NewSecretCipher: %v", err)
+	}
+	secretCipher, err := cipher.Encrypt("whsec_signing_secret_0123456789")
+	if err != nil {
+		t.Fatalf("Encrypt signing secret: %v", err)
+	}
+
+	cases := []struct {
+		name        string
+		format      string
+		respBody    string
+		wantOK      bool
+		wantErrCode string
+	}{
+		{"wecom errcode nonzero fails", model.WebhookPayloadFormatWeCom, `{"errcode":93000,"errmsg":"invalid webhook url"}`, false, "wecom_errcode_93000"},
+		{"wecom errcode zero succeeds", model.WebhookPayloadFormatWeCom, `{"errcode":0,"errmsg":"ok"}`, true, ""},
+		{"dingtalk errcode nonzero fails", model.WebhookPayloadFormatDingTalk, `{"errcode":310000,"errmsg":"keywords not in content"}`, false, "dingtalk_errcode_310000"},
+		{"feishu code nonzero fails", model.WebhookPayloadFormatFeishu, `{"code":19024,"msg":"Key Words Not Found"}`, false, "feishu_errcode_19024"},
+		{"feishu code zero succeeds", model.WebhookPayloadFormatFeishu, `{"code":0,"msg":"success"}`, true, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotRawQuery string
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				gotRawQuery = r.URL.RawQuery
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.respBody))
+			}))
+			defer srv.Close()
+
+			fullURL := srv.URL + "/cgi-bin/webhook/send?key=super-secret-wecom-key-9999"
+			urlCipher, err := cipher.Encrypt(fullURL)
+			if err != nil {
+				t.Fatalf("Encrypt URL: %v", err)
+			}
+
+			store := &recordingWebhookStore{
+				records: []model.GovernanceWebhookRecord{{
+					GovernanceWebhook: model.GovernanceWebhook{
+						ID:            1,
+						Name:          tc.name,
+						URL:           RedactURL(fullURL),
+						PayloadFormat: tc.format,
+						IsActive:      true,
+					},
+					URLCiphertext:           urlCipher,
+					SigningSecretCiphertext: secretCipher,
+				}},
+			}
+			disp := NewDispatcher(store, cipher, DispatcherOptions{AllowPrivate: true, AttemptTime: 2 * time.Second})
+			disp.Emit(model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventSecurityPolicyUpdated,
+				OccurredAt: time.Now().UTC(),
+				Summary:    map[string]any{"requireMfaForAdmins": true},
+			})
+			disp.Close()
+
+			mu.Lock()
+			q := gotRawQuery
+			mu.Unlock()
+			if q != "key=super-secret-wecom-key-9999" {
+				t.Fatalf("dispatcher sent query %q, expected decrypted full URL query", q)
+			}
+			if len(store.deliveries) != 1 {
+				t.Fatalf("expected 1 recorded delivery, got %d", len(store.deliveries))
+			}
+			wantStatus := "succeeded"
+			if !tc.wantOK {
+				wantStatus = "failed"
+			}
+			if store.deliveries[0].Status != wantStatus {
+				t.Fatalf("recorded delivery status = %q, want %q (err=%q)", store.deliveries[0].Status, wantStatus, store.deliveries[0].ErrorSummary)
+			}
+			if tc.wantErrCode != "" && store.deliveries[0].ErrorSummary != tc.wantErrCode {
+				t.Fatalf("ErrorSummary = %q, want %q", store.deliveries[0].ErrorSummary, tc.wantErrCode)
+			}
+			if store.deliveries[0].PayloadFormat != tc.format {
+				t.Fatalf("recorded delivery payloadFormat = %q, want %q", store.deliveries[0].PayloadFormat, tc.format)
+			}
+			if strings.Contains(store.deliveries[0].PayloadJSON, "super-secret-wecom-key") || strings.Contains(store.deliveries[0].ErrorSummary, "super-secret-wecom-key") {
+				t.Fatal("secret webhook URL leaked into delivery record")
+			}
+		})
+	}
+}

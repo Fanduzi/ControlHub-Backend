@@ -6,12 +6,16 @@ package model
 // inputs for Backend Bearer Credential acceptance; a role embedded in a signed
 // token is never authoritative.
 type UserCredential struct {
-	ID                   uint64 `json:"id"`
-	Email                string `json:"email"`
-	RoleName             string `json:"roleName"`
-	PasswordHash         string `json:"-"`
-	IsActive             bool   `json:"-"`
-	AuthorizationVersion uint64 `json:"-"`
+	ID                   uint64         `json:"id"`
+	Email                string         `json:"email"`
+	RoleName             string         `json:"roleName"`
+	PasswordHash         string         `json:"-"`
+	IsActive             bool           `json:"-"`
+	AccessMode           string         `json:"-"`
+	AuthorizationVersion uint64         `json:"-"`
+	MFAEnrolled          bool           `json:"-"`
+	SecurityPolicy       SecurityPolicy `json:"-"`
+	AccessScope          AccessScope    `json:"-"`
 }
 
 type LoginRequest struct {

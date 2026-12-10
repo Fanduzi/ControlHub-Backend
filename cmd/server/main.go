@@ -45,7 +45,7 @@ func buildHTTPHandler(apiHandler http.Handler, consoleDir string, embeddedFS fs.
 	return consolebff.NewHandler(apiHandler, consoleFS, &bffCfg, opts...), true, nil
 }
 
-func buildOIDCOption(getenv func(string) string, issuer consolebff.OIDCSessionIssuer, auditor consolebff.OIDCAuthAuditor) (consolebff.Option, bool, error) {
+func buildOIDCOption(getenv func(string) string, issuer consolebff.OIDCSessionIssuer, auditor consolebff.OIDCAuthAuditor, teamSyncers ...consolebff.OIDCTeamSyncer) (consolebff.Option, bool, error) {
 	consoleOrigin := getenv("CONTROLHUB_BFF_CONSOLE_ORIGIN")
 	oidcCfg, err := oidc.ParseConfig(getenv, consoleOrigin)
 	if err != nil {
@@ -58,7 +58,19 @@ func buildOIDCOption(getenv func(string) string, issuer consolebff.OIDCSessionIs
 	if s, ok := issuer.(consolebff.OIDCRoleSyncer); ok {
 		syncer = s
 	}
-	return consolebff.WithOIDCAndRoleSync(oidc.NewClient(*oidcCfg), issuer, auditor, oidcCfg.RoleMapping(), syncer), true, nil
+	var teamSyncer consolebff.OIDCTeamSyncer
+	if len(teamSyncers) > 0 {
+		teamSyncer = teamSyncers[0]
+	}
+	return consolebff.WithOIDCAndGroupSync(
+		oidc.NewClient(*oidcCfg),
+		issuer,
+		auditor,
+		oidcCfg.RoleMapping(),
+		syncer,
+		oidcCfg.TeamMapping(),
+		teamSyncer,
+	), true, nil
 }
 
 func main() {
@@ -101,7 +113,11 @@ func main() {
 	bffOpts := []consolebff.Option{
 		consolebff.WithDeploymentInvestigationEnabled(deps.DeploymentService != nil),
 	}
-	oidcOpt, oidcEnabled, err := buildOIDCOption(os.Getenv, deps.AuthService, deps.AuthAuditEmitter)
+	var teamSyncer consolebff.OIDCTeamSyncer
+	if ts, ok := deps.TeamService.(consolebff.OIDCTeamSyncer); ok {
+		teamSyncer = ts
+	}
+	oidcOpt, oidcEnabled, err := buildOIDCOption(os.Getenv, deps.AuthService, deps.AuthAuditEmitter, teamSyncer)
 	if err != nil {
 		parts.Close()
 		log.Fatalf("oidc config: %v", err)

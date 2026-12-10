@@ -12,12 +12,16 @@ import (
 )
 
 func (r *ResourceRepository) GetResourceProfile(id uint64) (*model.ResourceProfileResponse, error) {
-	res, err := r.GetResource(id)
+	return r.GetResourceProfileContext(context.Background(), id)
+}
+
+func (r *ResourceRepository) GetResourceProfileContext(ctx context.Context, id uint64) (*model.ResourceProfileResponse, error) {
+	res, err := r.GetResourceContext(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 
-	profile, err := r.fetchProfile(res.ID, res.ResourceType)
+	profile, err := fetchProfile(ctx, r.db, res.ID, res.ResourceType)
 	if err != nil {
 		return nil, err
 	}

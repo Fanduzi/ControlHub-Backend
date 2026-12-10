@@ -183,12 +183,20 @@ func handleTestQueryConnection(svc queryCredentialAPI) http.HandlerFunc {
 // audit rows. Both come from VerifyToken current-state checks (Authorization
 // Version + active role), never from client-supplied identity headers.
 func actorFromContext(ctx context.Context) (service.AuthenticatedUser, bool) {
+	if user, ok := actorUserFromContext(ctx); ok && user.ID != 0 {
+		return user, true
+	}
 	id, ok := actorUserIDFromContext(ctx)
 	if !ok {
 		return service.AuthenticatedUser{}, false
 	}
 	role, _ := actorRoleFromContext(ctx)
-	return service.AuthenticatedUser{ID: id, Role: role}, true
+	return service.AuthenticatedUser{
+		ID:          id,
+		Role:        role,
+		Email:       actorEmailFromContext(ctx),
+		AccessScope: model.UnrestrictedAccessScope(),
+	}, true
 }
 
 // writeQueryCredentialError maps a service sentinel to a controlled HTTP response.

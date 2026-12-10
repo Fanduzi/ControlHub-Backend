@@ -254,6 +254,8 @@ func writeWebhookError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusBadRequest, "webhook_url_forbidden", err.Error())
 	case errors.Is(err, service.ErrValidationFailed):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+	case errors.Is(err, service.ErrWebhookFormatChanged):
+		writeJSONError(w, http.StatusConflict, "webhook_format_changed", service.ErrWebhookFormatChanged.Error())
 	case errors.Is(err, service.ErrWebhookNotFound):
 		writeJSONError(w, http.StatusNotFound, "webhook_not_found", "governance webhook not found")
 	case errors.Is(err, service.ErrWebhookDeliveryNotFound):

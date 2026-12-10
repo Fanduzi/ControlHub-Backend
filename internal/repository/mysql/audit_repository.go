@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
 )
 
 type AuditRepository struct {
@@ -55,6 +56,11 @@ func (r *AuditRepository) ListAuditEvents(ctx context.Context, q model.AuditList
 		pattern := "%" + query + "%"
 		conds = append(conds, "(u.display_name like ? or u.email like ? or mp.name like ? or r.name like ? or r.display_name like ?)")
 		args = append(args, pattern, pattern, pattern, pattern, pattern)
+	}
+
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		conds = append(conds, "audit_events.target_resource_id is not null and ("+pred+")")
+		args = append(args, predArgs...)
 	}
 
 	where := ""
@@ -115,6 +121,16 @@ func (r *AuditRepository) ListByResourceID(resourceID uint64) ([]model.AuditEven
 }
 
 func (r *AuditRepository) ListByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.AuditEvent, error) {
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		args := append([]any{resourceID}, predArgs...)
+		var exists int
+		if err := r.db.QueryRowContext(ctx, `select 1 from resources r where r.id = ? and (`+pred+`)`, args...).Scan(&exists); err != nil {
+			if err == sql.ErrNoRows {
+				return nil, service.ErrResourceNotFound
+			}
+			return nil, err
+		}
+	}
 	query := `
 	select audit_events.id, audit_events.actor_user_id, audit_events.actor_machine_principal_id, audit_events.target_resource_id,
 		audit_events.event_type, audit_events.result, audit_events.changes, audit_events.created_at, u.display_name, u.email, mp.name

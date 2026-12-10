@@ -70,6 +70,7 @@ type TopologyQuery struct {
 type TopologyNode struct {
 	ID                  uint64            `json:"id"`
 	Archived            bool              `json:"-"`
+	Restricted          bool              `json:"restricted,omitempty"`
 	ResourceType        ResourceType      `json:"resourceType"`
 	ResourceSubtype     string            `json:"resourceSubtype"`
 	Name                string            `json:"name"`

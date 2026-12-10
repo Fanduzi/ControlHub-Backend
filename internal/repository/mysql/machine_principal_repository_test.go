@@ -239,9 +239,11 @@ func TestMachinePrincipalRepositoryFindCredentialReturnsHashAndMetadata(t *testi
 		WillReturnRows(sqlmock.NewRows([]string{
 			"principal_id", "principal_name", "created_by_user_id", "principal_created_at",
 			"owner_user_id", "owner_authorization_version", "owner_active", "owner_authorization_version_now",
+			"owner_role", "owner_access_mode", "owner_mfa_enabled",
+			"req_admins", "req_prod", "req_all",
 			"credential_id", "machine_principal_id", "lookup_id", "scopes", "expires_at",
 			"last_used_at", "revoked_at", "rotated_from_credential_id", "credential_created_at", "secret_hash",
-		}).AddRow(10, "inventory agent", 7, now.Add(-time.Hour), nil, nil, nil, nil, 20, 10, "abcdefghijklmnop", `["inventory:read"]`, now.Add(time.Hour), nil, nil, nil, now, hash[:]))
+		}).AddRow(10, "inventory agent", 7, now.Add(-time.Hour), nil, nil, nil, nil, nil, nil, 0, 0, 0, 0, 20, 10, "abcdefghijklmnop", `["inventory:read"]`, now.Add(time.Hour), nil, nil, nil, now, hash[:]))
 
 	auth, err := repo.FindCredential(t.Context(), "abcdefghijklmnop")
 	if err != nil {
@@ -348,9 +350,11 @@ func TestMachinePrincipalRepositoryReadsOwnerLifecycleForAuthentication(t *testi
 		WillReturnRows(sqlmock.NewRows([]string{
 			"principal_id", "principal_name", "created_by_user_id", "principal_created_at",
 			"owner_user_id", "owner_authorization_version", "owner_active", "owner_authorization_version_now",
+			"owner_role", "owner_access_mode", "owner_mfa_enabled",
+			"req_admins", "req_prod", "req_all",
 			"credential_id", "machine_principal_id", "lookup_id", "scopes", "expires_at",
 			"last_used_at", "revoked_at", "rotated_from_credential_id", "credential_created_at", "secret_hash",
-		}).AddRow(10, "my laptop agent", 41, now.Add(-time.Hour), 41, 2, false, 3, 20, 10, "abcdefghijklmnop", `["governed-select"]`, now.Add(time.Hour), nil, nil, nil, now, hash[:]))
+		}).AddRow(10, "my laptop agent", 41, now.Add(-time.Hour), 41, 2, false, 3, "editor", "global", 0, 0, 0, 0, 20, 10, "abcdefghijklmnop", `["governed-select"]`, now.Add(time.Hour), nil, nil, nil, now, hash[:]))
 
 	auth, err := NewMachinePrincipalRepository(db).FindCredential(t.Context(), "abcdefghijklmnop")
 	if err != nil {

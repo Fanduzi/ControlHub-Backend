@@ -35,6 +35,7 @@ const selectWorkbookEngineConfigSQL = `
 		r.name,
 		e.name,
 		e.slug,
+		e.tier,
 		r.archived_at is not null,
 		w.engine,
 		w.credential_ref,
@@ -202,6 +203,9 @@ func (r *WorkbookEngineConfigRepository) UpsertWorkbookEngineConfigWithAudit(
 				resource_id, engine, credential_ref, environment_policy, enabled, version, config_json, updated_by_user_id
 			) values (?, ?, ?, ?, ?, 1, ?, ?)
 		`, rec.ResourceID, string(rec.Engine), rec.CredentialRef, string(rec.EnvironmentPolicy), rec.Enabled, string(rec.Config), nullableActorID(actorUserID)); err != nil {
+			if isMySQLDuplicateKey(err) {
+				return model.WorkbookEngineConfig{}, false, fmt.Errorf("%w: workbook engine config was concurrently created", service.ErrConflict)
+			}
 			return model.WorkbookEngineConfig{}, false, fmt.Errorf("insert workbook engine config: %w", err)
 		}
 		eventType = workbookEngineConfigCreatedEvent
@@ -342,6 +346,7 @@ func scanWorkbookEngineConfig(s workbookEngineRowScanner) (model.WorkbookEngineC
 		&item.ResourceName,
 		&item.EnvironmentName,
 		&item.EnvironmentSlug,
+		&item.EnvironmentTier,
 		&item.ResourceArchived,
 		&engine,
 		&item.CredentialRef,

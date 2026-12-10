@@ -11,6 +11,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 | 00044_audit_and_claim_indexes.sql | Adds composite ordering/filtering indexes on `audit_events(created_at, id)`, `audit_events(target_resource_id, created_at, id)`, and `query_execution_claims(target_resource_id, execution_id, claimed_at)`. |
 | 00045_control_plane_epoch.sql | Adds single-row monotonic `control_plane_epoch(id, epoch, updated_at)` counter (seeded at `(1, 1)`) for cross-replica RCU control-plane snapshot invalidation and linearizability. |
 | 00046_governance_webhooks.sql | Stores admin-managed outbound governance webhooks with AES-256-GCM encrypted signing secret ciphertext, JSON event allowlist, active flag, and last-delivery metadata (no foreign keys). |
+| 00052_teams_scoped_rbac_and_mfa_policy.sql | Adds `environments.tier` (fail-closed backfill), `teams`, `team_members`, `team_scopes`, `users.access_mode`, singleton `security_policies` seeded `(1,0,0,0)`, `governance_webhooks.url_ciphertext`, and `governance_webhook_deliveries.payload_format` default `'controlhub'`. |
 | 00051_workbook_engine_configs.sql | Adds `workbook_engine_configs` storing DB-managed ClickHouse, Redis, and MongoDB governed workbook target configurations (`resource_id` PK with `ON DELETE CASCADE` FK to `resources(id)`, `engine`, `credential_ref`, `environment_policy`, `enabled`, monotonic `version`, validated non-secret `config_json`, and `(engine, enabled)` index). |
 | 00050_mfa_recovery_codes_and_login_rate_limits.sql | Adds `user_mfa_recovery_codes` for one-time HMAC-SHA256 hashed TOTP MFA recovery codes and `auth_login_rate_limits` for multi-replica shared login rate-limit buckets (no foreign keys). |
 | 00049_ha_active_queries_and_user_mfa.sql | Adds `active_query_leases` for multi-replica in-flight query visibility and cross-replica kill signals, and `user_mfa_totp` for optional encrypted RFC 6238 TOTP MFA enrollments and replay-step tracking (no foreign keys). |
@@ -63,7 +64,8 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00051.
+- Upstream: MySQL 8.0 schema state through migration 00052.
+- Migration `00052_teams_scoped_rbac_and_mfa_policy.sql` adds canonical `environments.tier`, unified team/owner spine (`teams`, `team_members`, `team_scopes`), fail-closed `users.access_mode`, singleton `security_policies`, and encrypted `governance_webhooks.url_ciphertext`.
 - Migration `00051_workbook_engine_configs.sql` adds `workbook_engine_configs` for DB-managed ClickHouse, Redis, and MongoDB governed workbook target configurations bound via `FOREIGN KEY (resource_id) REFERENCES resources(id) ON DELETE CASCADE` and indexed on `(engine, enabled)`.
 - Migration `00050_mfa_recovery_codes_and_login_rate_limits.sql` adds `user_mfa_recovery_codes` for one-time HMAC-SHA256 hashed MFA recovery codes and `auth_login_rate_limits` for multi-replica shared login rate limiting (zero foreign keys).
 - Migration `00049_ha_active_queries_and_user_mfa.sql` adds `active_query_leases` for multi-replica active-query heartbeats and cross-replica cancellation signals, and `user_mfa_totp` for optional AAD-encrypted RFC 6238 TOTP seeds and replay-step tracking (zero foreign keys).

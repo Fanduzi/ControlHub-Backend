@@ -223,7 +223,7 @@ func (s *CHPreview) applyWorksheetActions(ctx context.Context, target *model.Que
 		target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 		target.Governance.SafetyNote = "Approved read-only ClickHouse worksheet"
 		policyNote := "Non-production, single-table queries only"
-		if a.managed && isProductionEnvironment(target.ConnectionContext.Environment) {
+		if a.managed && target.IsProductionEnvironment() {
 			policyNote = "Governed read-only ClickHouse worksheet (all environments policy)"
 		}
 		target.Governance.PolicyNotes = []string{policyNote}
@@ -248,7 +248,7 @@ func (s *CHPreview) password(ctx context.Context, target model.QueryTarget, a ch
 		return "", ErrQueryNotAllowed
 	}
 	if a.managed {
-		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, target.ConnectionContext.Environment) {
+		if !workbookEnvironmentPolicyAllowsTarget(a.environmentPolicy, target) {
 			return "", ErrQueryNotAllowed
 		}
 	} else {

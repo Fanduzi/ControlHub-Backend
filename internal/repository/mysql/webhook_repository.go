@@ -54,7 +54,7 @@ func (r *WebhookRepository) ListWebhooks(ctx context.Context) ([]model.Governanc
 
 func (r *WebhookRepository) GetWebhookByID(ctx context.Context, id uint64) (*model.GovernanceWebhookRecord, error) {
 	row := r.db.QueryRowContext(ctx, `
-		select id, name, url, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
+		select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where id = ?
@@ -71,7 +71,7 @@ func (r *WebhookRepository) GetWebhookByID(ctx context.Context, id uint64) (*mod
 
 func (r *WebhookRepository) ListActiveByEventType(ctx context.Context, eventType string) ([]model.GovernanceWebhookRecord, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		select id, name, url, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
+		select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where is_active = 1
@@ -101,7 +101,7 @@ func (r *WebhookRepository) ListActiveByEventType(ctx context.Context, eventType
 func (r *WebhookRepository) CreateWebhookWithAudit(
 	ctx context.Context,
 	actorUserID uint64,
-	name, url, signingSecretCiphertext string,
+	name, redactedURL, urlCiphertext, signingSecretCiphertext string,
 	eventTypes []string,
 	payloadFormat string,
 	isActive bool,
@@ -120,10 +120,14 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var urlCipherArg any
+	if urlCiphertext != "" {
+		urlCipherArg = urlCiphertext
+	}
 	res, err := tx.ExecContext(ctx, `
-		insert into governance_webhooks (name, url, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id)
-		values (?, ?, ?, ?, ?, ?, ?)
-	`, name, url, signingSecretCiphertext, string(eventsJSON), payloadFormat, isActive, actorUserID)
+		insert into governance_webhooks (name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id)
+		values (?, ?, ?, ?, ?, ?, ?, ?)
+	`, name, redactedURL, urlCipherArg, signingSecretCiphertext, string(eventsJSON), payloadFormat, isActive, actorUserID)
 	if err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("insert governance webhook: %w", err)
 	}
@@ -169,13 +173,14 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 	defer func() { _ = tx.Rollback() }()
 
 	var currentName, currentURL, currentCiphertext, currentEventsRaw, currentPayloadFormat string
+	var currentURLCiphertext sql.NullString
 	var currentActive bool
 	err = tx.QueryRowContext(ctx, `
-		select name, url, signing_secret_ciphertext, event_types, payload_format, is_active
+		select name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active
 		from governance_webhooks
 		where id = ?
 		for update
-	`, id).Scan(&currentName, &currentURL, &currentCiphertext, &currentEventsRaw, &currentPayloadFormat, &currentActive)
+	`, id).Scan(&currentName, &currentURL, &currentURLCiphertext, &currentCiphertext, &currentEventsRaw, &currentPayloadFormat, &currentActive)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.GovernanceWebhook{}, service.ErrWebhookNotFound
@@ -188,6 +193,9 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 	}
 	if patch.URL != nil {
 		currentURL = *patch.URL
+	}
+	if patch.URLCiphertext != nil {
+		currentURLCiphertext = sql.NullString{String: *patch.URLCiphertext, Valid: *patch.URLCiphertext != ""}
 	}
 	if patch.SigningSecretCiphertext != nil {
 		currentCiphertext = *patch.SigningSecretCiphertext
@@ -208,9 +216,9 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 
 	if _, err := tx.ExecContext(ctx, `
 		update governance_webhooks
-		set name = ?, url = ?, signing_secret_ciphertext = ?, event_types = ?, payload_format = ?, is_active = ?
+		set name = ?, url = ?, url_ciphertext = ?, signing_secret_ciphertext = ?, event_types = ?, payload_format = ?, is_active = ?
 		where id = ?
-	`, currentName, currentURL, currentCiphertext, currentEventsRaw, currentPayloadFormat, currentActive, id); err != nil {
+	`, currentName, currentURL, currentURLCiphertext, currentCiphertext, currentEventsRaw, currentPayloadFormat, currentActive, id); err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("update governance webhook: %w", err)
 	}
 
@@ -553,6 +561,7 @@ func scanGovernanceWebhook(s webhookRowScanner) (model.GovernanceWebhook, error)
 	); err != nil {
 		return model.GovernanceWebhook{}, err
 	}
+	item.URL = webhook.RedactURL(item.URL)
 	if !model.IsSupportedGovernanceWebhookPayloadFormat(item.PayloadFormat) {
 		item.PayloadFormat = model.WebhookPayloadFormatControlHub
 	}
@@ -588,6 +597,7 @@ func scanGovernanceWebhookRecord(s webhookRowScanner) (model.GovernanceWebhookRe
 		&rec.ID,
 		&rec.Name,
 		&rec.URL,
+		&rec.URLCiphertext,
 		&rec.SigningSecretCiphertext,
 		&rawEvents,
 		&rec.PayloadFormat,

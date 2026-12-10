@@ -40,7 +40,7 @@ func (s *scopeMatrixMachineService) Authenticate(_ context.Context, _ string, re
 	if required != s.granted {
 		return model.MachinePrincipalIdentity{}, service.ErrMachineScopeDenied
 	}
-	return model.MachinePrincipalIdentity{ID: 91, Name: "collector-a", CredentialID: 92, PersonalOwnerID: s.personalOwnerID, Scopes: []model.MachineScope{s.granted}}, nil
+	return model.MachinePrincipalIdentity{ID: 91, Name: "collector-a", CredentialID: 92, PersonalOwnerID: s.personalOwnerID, Scopes: []model.MachineScope{s.granted}, AccessScope: model.UnrestrictedAccessScope()}, nil
 }
 
 func (*scopeMatrixMachineService) List(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
@@ -163,6 +163,18 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"get workbook engine config stays operator session only", http.MethodGet, "/admin/workbook-engines/22", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"upsert workbook engine config stays operator session only", http.MethodPut, "/admin/workbook-engines/22", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"delete workbook engine config stays operator session only", http.MethodDelete, "/admin/workbook-engines/22", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"public teams directory stays operator session only", http.MethodGet, "/teams", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"my security policy stays operator session only", http.MethodGet, "/security-policy/me", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin security policy read stays operator session only", http.MethodGet, "/admin/security-policy", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin security policy write stays operator session only", http.MethodPut, "/admin/security-policy", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin teams list stays operator session only", http.MethodGet, "/admin/teams", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin teams create stays operator session only", http.MethodPost, "/admin/teams", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin teams update stays operator session only", http.MethodPatch, "/admin/teams/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin teams archive stays operator session only", http.MethodDelete, "/admin/teams/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin team members list stays operator session only", http.MethodGet, "/admin/teams/1/members", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin team member upsert stays operator session only", http.MethodPut, "/admin/teams/1/members/7", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin team member remove stays operator session only", http.MethodDelete, "/admin/teams/1/members/7", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin team scopes replace stays operator session only", http.MethodPut, "/admin/teams/1/scopes", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -178,6 +190,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.QueryAccessRequestService = service.NewQueryAccessRequestService(newAPITestAccessStore(), nil, nil)
 			server.deps.UserAdminService = &stubUserAdminAPI{}
 			server.deps.UserMFAService = &stubUserMFABoundaryAPI{}
+			server.deps.TeamService = &stubTeamBoundaryAPI{}
+			server.deps.SecurityPolicyService = &stubSecurityPolicyBoundaryAPI{}
 			server.deps.WebhookService = &stubWebhookBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}

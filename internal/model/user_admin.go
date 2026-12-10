@@ -11,6 +11,7 @@ type ManagedUser struct {
 	Email       string    `json:"email"`
 	DisplayName string    `json:"displayName"`
 	Role        string    `json:"role"`
+	AccessMode  string    `json:"accessMode"`
 	IsActive    bool      `json:"isActive"`
 	MFAEnabled  bool      `json:"mfaEnabled"`
 	CreatedAt   time.Time `json:"createdAt"`
@@ -30,10 +31,11 @@ type ManagedUserListResponse struct {
 
 // CreateUserRequest is the validated payload for POST /admin/users.
 type CreateUserRequest struct {
-	Email       string `json:"email"`
-	DisplayName string `json:"displayName"`
-	Role        string `json:"role"`
-	Password    string `json:"password"`
+	Email       string  `json:"email"`
+	DisplayName string  `json:"displayName"`
+	Role        string  `json:"role"`
+	AccessMode  *string `json:"accessMode,omitempty"`
+	Password    string  `json:"password"`
 }
 
 // UpdateUserRequest is the partial update payload for PATCH /admin/users/{id}.
@@ -41,6 +43,7 @@ type CreateUserRequest struct {
 type UpdateUserRequest struct {
 	DisplayName *string `json:"displayName,omitempty"`
 	Role        *string `json:"role,omitempty"`
+	AccessMode  *string `json:"accessMode,omitempty"`
 	IsActive    *bool   `json:"isActive,omitempty"`
 	Password    *string `json:"password,omitempty"`
 }

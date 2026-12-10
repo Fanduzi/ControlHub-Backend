@@ -445,7 +445,24 @@ func (s *QueryExecutionService) ListActiveQueries(ctx context.Context, caller Au
 	if s.clock != nil {
 		now = s.clock.Now().UTC()
 	}
-	return s.activeQueries.ListContext(ctx, caller, now), nil
+	items := s.activeQueries.ListContext(ctx, caller, now)
+	if scope, ok := model.AccessScopeFromContext(ctx); ok && !scope.Unrestricted && s.access != nil && len(items) > 0 {
+		allowedTargets := make(map[uint64]bool, len(items))
+		filtered := items[:0]
+		for _, item := range items {
+			okTarget, seen := allowedTargets[item.TargetResourceID]
+			if !seen {
+				_, err := s.access.findTarget(ctx, item.TargetResourceID)
+				okTarget = err == nil
+				allowedTargets[item.TargetResourceID] = okTarget
+			}
+			if okTarget {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
+	return items, nil
 }
 
 // KillActiveQuery cancels an accessible in-flight query and records a
@@ -467,6 +484,21 @@ func (s *QueryExecutionService) KillActiveQuery(ctx context.Context, caller Auth
 	killedAt := time.Now().UTC()
 	if s.clock != nil {
 		killedAt = s.clock.Now().UTC()
+	}
+	if scope, ok := model.AccessScopeFromContext(ctx); ok && !scope.Unrestricted && s.access != nil {
+		var matchedTarget uint64
+		for _, item := range s.activeQueries.ListContext(ctx, caller, killedAt) {
+			if item.ActiveID == activeID {
+				matchedTarget = item.TargetResourceID
+				break
+			}
+		}
+		if matchedTarget == 0 {
+			return model.KillActiveQueryResult{}, ErrActiveQueryNotFound
+		}
+		if _, err := s.access.findTarget(ctx, matchedTarget); err != nil {
+			return model.KillActiveQueryResult{}, ErrActiveQueryNotFound
+		}
 	}
 	snap, firstCancel, ok := s.activeQueries.KillContext(ctx, caller, activeID, killedAt)
 	if !ok {

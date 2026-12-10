@@ -115,9 +115,13 @@ func TestOpenAPIFuzz(t *testing.T) {
 
 	userRepo := mysql.NewUserRepository(db)
 	userMFARepo := mysql.NewUserMFARepository(db)
+	teamRepo := mysql.NewTeamRepository(db)
+	teamService := service.NewTeamService(teamRepo)
+	securityPolicyRepo := mysql.NewSecurityPolicyRepository(db)
+	securityPolicyService := service.NewSecurityPolicyService(securityPolicyRepo)
 	authService := service.NewAuthService(userRepo, "fuzz-test-jwt-secret").WithMFATOTP(userMFARepo, credKeyring)
 	userAdminService := service.NewUserAdminService(userRepo, authService)
-	userMFAService := service.NewUserMFAService(userMFARepo, userRepo, authService, credKeyring, wallClock{})
+	userMFAService := service.NewUserMFAService(userMFARepo, userRepo, authService, credKeyring, wallClock{}).WithSecurityPolicyReader(securityPolicyRepo)
 	webhookRepo := mysql.NewWebhookRepository(db)
 	webhookCipher, err := webhook.NewSecretCipher("fuzz-test-jwt-secret")
 	if err != nil {
@@ -130,6 +134,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 	t.Cleanup(webhookDispatcher.Close)
 	webhookService := service.NewWebhookService(webhookRepo, webhookCipher, webhookDispatcher, false)
 	queryCredentialSecretSvc.WithWebhookEmitter(webhookDispatcher)
+	teamService.WithWebhookEmitter(webhookDispatcher)
+	securityPolicyService.WithWebhookEmitter(webhookDispatcher)
+	workbookEngineConfigSvc.WithWebhookEmitter(webhookDispatcher)
 	expectedMigrationVersion, err := migrations.LatestVersion()
 	if err != nil {
 		t.Fatalf("latest migration version: %v", err)
@@ -148,6 +155,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		AuthService:                    authService,
 		UserAdminService:               userAdminService,
 		UserMFAService:                 userMFAService,
+		TeamService:                    teamService,
+		SecurityPolicyService:          securityPolicyService,
 		WebhookService:                 webhookService,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
@@ -242,6 +251,18 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate"},
 		{http.MethodPost, "/me/mfa/totp/disable"},
 		{http.MethodPost, "/admin/users/1/reset-mfa"},
+		{http.MethodGet, "/security-policy/me"},
+		{http.MethodGet, "/admin/security-policy"},
+		{http.MethodPut, "/admin/security-policy"},
+		{http.MethodGet, "/teams"},
+		{http.MethodGet, "/admin/teams"},
+		{http.MethodPost, "/admin/teams"},
+		{http.MethodPatch, "/admin/teams/1"},
+		{http.MethodDelete, "/admin/teams/1"},
+		{http.MethodGet, "/admin/teams/1/members"},
+		{http.MethodPut, "/admin/teams/1/members/1"},
+		{http.MethodDelete, "/admin/teams/1/members/1"},
+		{http.MethodPut, "/admin/teams/1/scopes"},
 		{http.MethodGet, "/admin/webhooks/1/deliveries"},
 		{http.MethodPost, "/admin/webhooks/1/deliveries/1/replay"},
 	} {

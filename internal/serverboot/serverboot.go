@@ -325,11 +325,16 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	userRepo := mysql.NewUserRepository(db).WithReadModel(cpStore)
 	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
 	userAdminSvc := service.NewUserAdminService(userRepo, authSvc)
+	teamRepo := mysql.NewTeamRepository(db)
+	teamSvc := service.NewTeamService(teamRepo)
+	securityPolicyRepo := mysql.NewSecurityPolicyRepository(db)
+	securityPolicySvc := service.NewSecurityPolicyService(securityPolicyRepo)
 	var userMFASvc *service.UserMFAService
 	if credKeyring != nil {
 		userMFARepo := mysql.NewUserMFARepository(db).WithReadModel(cpStore)
 		authSvc.WithMFATOTP(userMFARepo, credKeyring)
-		userMFASvc = service.NewUserMFAService(userMFARepo, userRepo, authSvc, credKeyring, RealClock{})
+		userMFASvc = service.NewUserMFAService(userMFARepo, userRepo, authSvc, credKeyring, RealClock{}).
+			WithSecurityPolicyReader(securityPolicyRepo)
 	}
 
 	var webhookSvc *service.WebhookService
@@ -342,6 +347,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		webhookSvc = service.NewWebhookService(webhookRepo, webhookCipher, webhookDispatcher, cfg.WebhookAllowPrivateURLs)
 		queryAccessSvc.WithWebhookEmitter(webhookDispatcher)
 		userAdminSvc.WithWebhookEmitter(webhookDispatcher)
+		teamSvc.WithWebhookEmitter(webhookDispatcher)
+		securityPolicySvc.WithWebhookEmitter(webhookDispatcher)
+		workbookEngineConfigSvc.WithWebhookEmitter(webhookDispatcher)
 		if queryExecutionSvc != nil {
 			queryExecutionSvc.WithWebhookEmitter(webhookDispatcher)
 		}
@@ -388,6 +396,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			AuthService:                    authSvc,
 			UserAdminService:               userAdminSvc,
 			UserMFAService:                 userMFASvc,
+			TeamService:                    teamSvc,
+			SecurityPolicyService:          securityPolicySvc,
 			WebhookService:                 webhookSvc,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

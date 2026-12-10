@@ -23,6 +23,8 @@ type Dependencies struct {
 	AuthService            *service.AuthService
 	UserAdminService       userAdminAPI
 	UserMFAService         userMFAAPI
+	TeamService            teamAPI
+	SecurityPolicyService  securityPolicyAPI
 	WebhookService         webhookAPI
 	ReadinessChecker       readinessChecker
 	MetricsRegistry        *metrics.Registry
@@ -412,31 +414,65 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	}
 	if deps.UserAdminService != nil {
+		// M3: Self-service password rotation and session revocation stay
+		// accessible when MFA enrollment is pending so operators can remediate
+		// compromised credentials without bypassing MFA on general routes.
 		router.Group(func(r chi.Router) {
-			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireFreshQueryActorAllowMFAPending(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Post("/me/password", handleChangeOwnPassword(deps.UserAdminService))
 			r.Post("/me/sessions/revoke-all", handleRevokeOwnSessions(deps.UserAdminService))
-			r.Group(func(r chi.Router) {
-				r.Use(requireAdminActor(emitter))
-				r.Get("/admin/users", handleListManagedUsers(deps.UserAdminService))
-				r.Post("/admin/users", handleCreateManagedUser(deps.UserAdminService))
-				r.Patch("/admin/users/{id}", handleUpdateManagedUser(deps.UserAdminService))
-				r.Post("/admin/users/{id}/revoke-sessions", handleRevokeManagedUserSessions(deps.UserAdminService))
-			})
+		})
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/users", handleListManagedUsers(deps.UserAdminService))
+			r.Post("/admin/users", handleCreateManagedUser(deps.UserAdminService))
+			r.Patch("/admin/users/{id}", handleUpdateManagedUser(deps.UserAdminService))
+			r.Post("/admin/users/{id}/revoke-sessions", handleRevokeManagedUserSessions(deps.UserAdminService))
 		})
 	}
 	if deps.UserMFAService != nil {
+		// M3: Status, enrollment, and verification routes are explicitly
+		// mounted with allowMFAPending (never via path-prefix string matching).
 		router.Group(func(r chi.Router) {
-			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireFreshQueryActorAllowMFAPending(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Get("/me/mfa/totp", handleGetOwnMFATOTP(deps.UserMFAService))
 			r.Post("/me/mfa/totp/enroll", handleEnrollOwnMFATOTP(deps.UserMFAService))
 			r.Post("/me/mfa/totp/verify", handleVerifyOwnMFATOTP(deps.UserMFAService))
+		})
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Post("/me/mfa/totp/recovery-codes/regenerate", handleRegenerateOwnMFARecoveryCodes(deps.UserMFAService))
 			r.Post("/me/mfa/totp/disable", handleDisableOwnMFATOTP(deps.UserMFAService))
 			r.Group(func(r chi.Router) {
 				r.Use(requireAdminActor(emitter))
 				r.Post("/admin/users/{id}/reset-mfa", handleAdminResetUserMFA(deps.UserMFAService))
 			})
+		})
+	}
+	if deps.SecurityPolicyService != nil {
+		router.With(requireFreshQueryActorAllowMFAPending(deps.AuthService, deps.QueryExecutionAuth, emitter)).
+			Get("/security-policy/me", handleGetMySecurityPolicy(deps.SecurityPolicyService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/security-policy", handleGetAdminSecurityPolicy(deps.SecurityPolicyService))
+			r.Put("/admin/security-policy", handleUpdateAdminSecurityPolicy(deps.SecurityPolicyService))
+		})
+	}
+	if deps.TeamService != nil {
+		router.With(requireUser).Get("/teams", handleListPublicTeams(deps.TeamService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/teams", handleListAdminTeams(deps.TeamService))
+			r.Post("/admin/teams", handleCreateTeam(deps.TeamService))
+			r.Patch("/admin/teams/{id}", handleUpdateTeam(deps.TeamService))
+			r.Delete("/admin/teams/{id}", handleArchiveTeam(deps.TeamService))
+			r.Get("/admin/teams/{id}/members", handleListTeamMembers(deps.TeamService))
+			r.Put("/admin/teams/{id}/members/{userId}", handleUpsertTeamMember(deps.TeamService))
+			r.Delete("/admin/teams/{id}/members/{userId}", handleRemoveTeamMember(deps.TeamService))
+			r.Put("/admin/teams/{id}/scopes", handleReplaceTeamScopes(deps.TeamService))
 		})
 	}
 	if deps.WebhookService != nil {

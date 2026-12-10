@@ -109,7 +109,7 @@ func handleGetResource(resourceService *service.ResourceService) http.HandlerFun
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		item, err := resourceService.Get(id)
+		item, err := resourceService.GetContext(r.Context(), id)
 		if err != nil {
 			writeServiceError(w, err)
 			return
@@ -316,7 +316,7 @@ func handleGetResourceProfile(resourceService *service.ResourceService) http.Han
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		profile, err := resourceService.GetProfile(id)
+		profile, err := resourceService.GetProfileContext(r.Context(), id)
 		if err != nil {
 			writeServiceError(w, err)
 			return

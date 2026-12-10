@@ -11,6 +11,8 @@ import (
 )
 
 var (
+	// ErrConflict indicates a concurrent write conflict (HTTP 409).
+	ErrConflict = errors.New("conflict")
 	// ErrWorkbookEngineConfigNotFound indicates no DB-managed workbook engine
 	// config exists for the requested resource ID.
 	ErrWorkbookEngineConfigNotFound = errors.New("workbook engine config not found")
@@ -49,6 +51,16 @@ type WorkbookEngineConfigService struct {
 	resources WorkbookEngineResourceReader
 	resolver  QueryCredentialResolver
 	pools     TargetPoolInvalidator
+	webhooks  GovernanceWebhookEmitter
+}
+
+// WithWebhookEmitter attaches a non-blocking governance webhook dispatcher for
+// sanitized workbook_engine.updated notifications (IDs and enums only).
+func (s *WorkbookEngineConfigService) WithWebhookEmitter(emitter GovernanceWebhookEmitter) *WorkbookEngineConfigService {
+	if s != nil {
+		s.webhooks = emitter
+	}
+	return s
 }
 
 // NewWorkbookEngineConfigService wires the DB store, resource reader, credential
@@ -155,6 +167,27 @@ func (s *WorkbookEngineConfigService) Upsert(
 	if s.pools != nil {
 		s.pools.InvalidateAll()
 	}
+	if s.webhooks != nil {
+		action := "updated"
+		if created {
+			action = "created"
+		}
+		actorID := actor.ID
+		targetID := saved.ResourceID
+		s.webhooks.Emit(model.GovernanceWebhookEvent{
+			EventType:        model.WebhookEventWorkbookEngineUpdated,
+			ActorUserID:      &actorID,
+			TargetResourceID: &targetID,
+			Summary: map[string]any{
+				"action":            action,
+				"resourceId":        saved.ResourceID,
+				"engine":            string(saved.Engine),
+				"environmentPolicy": string(saved.EnvironmentPolicy),
+				"enabled":           saved.Enabled,
+				"version":           saved.Version,
+			},
+		})
+	}
 	return s.toSummary(ctx, saved), created, nil
 }
 
@@ -175,6 +208,19 @@ func (s *WorkbookEngineConfigService) Delete(ctx context.Context, actor Authenti
 	}
 	if s.pools != nil {
 		s.pools.InvalidateAll()
+	}
+	if s.webhooks != nil {
+		actorID := actor.ID
+		targetID := resourceID
+		s.webhooks.Emit(model.GovernanceWebhookEvent{
+			EventType:        model.WebhookEventWorkbookEngineUpdated,
+			ActorUserID:      &actorID,
+			TargetResourceID: &targetID,
+			Summary: map[string]any{
+				"action":     "deleted",
+				"resourceId": resourceID,
+			},
+		})
 	}
 	return nil
 }

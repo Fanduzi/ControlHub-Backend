@@ -313,7 +313,7 @@ func TestGovernanceWebhooks_RealMySQL_FormatsDeliveryHistoryAndReplay(t *testing
 
 	// 1. Verify GET /admin/webhooks lists supportedPayloadFormats.
 	listRec := doBearer(t, router, http.MethodGet, "/admin/webhooks", adminToken)
-	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"supportedPayloadFormats":["controlhub","slack","feishu","dingtalk"]`) {
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"supportedPayloadFormats":["controlhub","slack","feishu","dingtalk","wecom"]`) {
 		t.Fatalf("GET /admin/webhooks = %d %s", listRec.Code, listRec.Body.String())
 	}
 

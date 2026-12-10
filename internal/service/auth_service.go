@@ -444,10 +444,20 @@ func (s *AuthService) issueToken(user *model.UserCredential) string {
 // token-embedded role. IssuedAt is the credential's embedded issuance time;
 // callers (query freshness middleware) enforce the fixed eight-hour max age.
 type AuthenticatedUser struct {
-	ID       uint64
-	Role     string
-	Email    string
-	IssuedAt time.Time
+	ID             uint64
+	Role           string
+	Email          string
+	IssuedAt       time.Time
+	AccessMode     string
+	MFAEnrolled    bool
+	SecurityPolicy model.SecurityPolicy
+	AccessScope    model.AccessScope
+}
+
+// RequiresMFAEnrollment reports whether the workspace security policy requires
+// this authenticated user to enroll in TOTP MFA before accessing general routes.
+func (u AuthenticatedUser) RequiresMFAEnrollment() bool {
+	return u.SecurityPolicy.RequiresMFAForRole(u.Role) && !u.MFAEnrolled
 }
 
 // ErrInvalidToken is returned when a token cannot be accepted (malformed,
@@ -526,11 +536,24 @@ func (s *AuthService) VerifyTokenContext(ctx context.Context, token string) (*Au
 		return nil, ErrInvalidToken
 	}
 
+	accessMode := current.AccessMode
+	if accessMode == "" {
+		accessMode = model.AccessModeGlobal
+	}
+	scope := current.AccessScope
+	if current.RoleName == "admin" || accessMode != model.AccessModeScoped {
+		scope = model.UnrestrictedAccessScope()
+	}
+
 	return &AuthenticatedUser{
-		ID:       id,
-		Role:     current.RoleName,
-		Email:    current.Email,
-		IssuedAt: time.Unix(issuedAtUnix, 0),
+		ID:             id,
+		Role:           current.RoleName,
+		Email:          current.Email,
+		IssuedAt:       time.Unix(issuedAtUnix, 0),
+		AccessMode:     accessMode,
+		MFAEnrolled:    current.MFAEnrolled,
+		SecurityPolicy: current.SecurityPolicy,
+		AccessScope:    scope,
 	}, nil
 }
 

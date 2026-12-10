@@ -276,21 +276,38 @@ func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupI
 	var scopes, hash []byte
 	var ownerID, ownerVersion, ownerCurrentVersion sql.Null[uint64]
 	var ownerActive sql.NullBool
+	var ownerRole, ownerAccessMode sql.NullString
+	var ownerMFAEnabled, reqAdmins, reqProd, reqAll sql.NullInt64
 	err := r.db.QueryRowContext(ctx, `SELECT p.id, p.name, p.created_by_user_id, p.created_at,
 		p.owner_user_id, p.owner_authorization_version, u.is_active, u.authorization_version,
+		r.name, u.access_mode, coalesce(m.enabled, 0),
+		coalesce(sp.require_mfa_for_admins, 0),
+		coalesce(sp.require_mfa_for_production_access, 0),
+		coalesce(sp.require_mfa_for_all_users, 0),
 		c.id, c.machine_principal_id, c.lookup_id, c.scopes, c.expires_at,
 		c.last_used_at, c.revoked_at, c.rotated_from_credential_id, c.created_at, c.secret_hash
 		FROM machine_principal_credentials c
 		JOIN machine_principals p ON p.id = c.machine_principal_id
 		LEFT JOIN users u ON u.id = p.owner_user_id
+		LEFT JOIN roles r ON r.id = u.role_id
+		LEFT JOIN user_mfa_totp m ON m.user_id = u.id
+		LEFT JOIN security_policies sp ON sp.id = 1
 		WHERE c.lookup_id = ?`, lookupID).Scan(
 		&auth.Principal.ID, &auth.Principal.Name, &auth.Principal.CreatedByUserID, &auth.Principal.CreatedAt,
 		&ownerID, &ownerVersion, &ownerActive, &ownerCurrentVersion,
+		&ownerRole, &ownerAccessMode, &ownerMFAEnabled,
+		&reqAdmins, &reqProd, &reqAll,
 		&auth.Credential.ID, &auth.Credential.MachinePrincipalID, &auth.Credential.LookupID, &scopes, &auth.Credential.ExpiresAt,
 		&auth.Credential.LastUsedAt, &auth.Credential.RevokedAt, &auth.Credential.RotatedFromCredentialID, &auth.Credential.CreatedAt, &hash,
 	)
 	if err != nil {
 		return service.MachineCredentialAuthentication{}, err
+	}
+	auth.OwnerSecurityPolicy = model.SecurityPolicy{
+		RequireMFAForAdmins:           reqAdmins.Valid && reqAdmins.Int64 != 0,
+		RequireMFAForProductionAccess: reqProd.Valid && reqProd.Int64 != 0,
+		RequireMFAForAllUsers:         reqAll.Valid && reqAll.Int64 != 0,
+		AppliesToLocalPasswordLogins:  true,
 	}
 	if ownerID.Valid {
 		owner := ownerID.V
@@ -304,6 +321,23 @@ func (r *MachinePrincipalRepository) FindCredential(ctx context.Context, lookupI
 		if ownerCurrentVersion.Valid {
 			auth.OwnerCurrentAuthorizationVersion = ownerCurrentVersion.V
 		}
+		auth.OwnerRole = ownerRole.String
+		auth.OwnerAccessMode = ownerAccessMode.String
+		if auth.OwnerAccessMode == "" {
+			auth.OwnerAccessMode = model.AccessModeGlobal
+		}
+		auth.OwnerMFAEnrolled = ownerMFAEnabled.Valid && ownerMFAEnabled.Int64 != 0
+		if auth.OwnerRole == "admin" || auth.OwnerAccessMode != model.AccessModeScoped {
+			auth.OwnerAccessScope = model.UnrestrictedAccessScope()
+		} else {
+			scope, scopeErr := loadUserAccessScope(ctx, r.db, owner)
+			if scopeErr != nil {
+				return service.MachineCredentialAuthentication{}, scopeErr
+			}
+			auth.OwnerAccessScope = scope
+		}
+	} else {
+		auth.OwnerAccessScope = model.UnrestrictedAccessScope()
 	}
 	if len(hash) != sha256.Size {
 		return service.MachineCredentialAuthentication{}, fmt.Errorf("invalid stored machine credential hash")

@@ -33,6 +33,22 @@ func singleAuthorizationHeader(r *http.Request) (string, bool) {
 	return values[0], true
 }
 
+func withMachinePrincipalContext(ctx context.Context, identity model.MachinePrincipalIdentity) context.Context {
+	ctx = context.WithValue(ctx, machinePrincipalContextKey{}, identity)
+	ctx = service.WithActiveQueryMachinePrincipalName(ctx, identity.Name)
+	if identity.PersonalOwnerID == 0 {
+		// Service machine principals are explicitly scoped by MachineScope, not
+		// by human team ownership.
+		ctx = model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
+	} else {
+		// Personal tokens inherit the live team AccessScope and MFA state of
+		// their owning operator (B4, M4).
+		ctx = model.WithAccessScope(ctx, identity.AccessScope)
+		ctx = service.WithActorMFAState(ctx, identity.OwnerMFAEnrolled, identity.PolicyRequireMFAProdAccess)
+	}
+	return ctx
+}
+
 func requireMachineCredential(svc machineCredentialAPI, scope model.MachineScope) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,9 +68,7 @@ func requireMachineCredential(svc machineCredentialAPI, scope model.MachineScope
 				writeMachineCredentialError(w, err)
 				return
 			}
-			ctx := context.WithValue(r.Context(), machinePrincipalContextKey{}, identity)
-			ctx = service.WithActiveQueryMachinePrincipalName(ctx, identity.Name)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(withMachinePrincipalContext(r.Context(), identity)))
 		})
 	}
 }
@@ -106,9 +120,7 @@ func requireUserOrPersonalCredential(svc machineCredentialAPI, scope model.Machi
 					writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 					return
 				}
-				ctx := context.WithValue(r.Context(), machinePrincipalContextKey{}, identity)
-				ctx = service.WithActiveQueryMachinePrincipalName(ctx, identity.Name)
-				next.ServeHTTP(w, r.WithContext(ctx))
+				next.ServeHTTP(w, r.WithContext(withMachinePrincipalContext(r.Context(), identity)))
 				return
 			}
 			user.ServeHTTP(w, r)

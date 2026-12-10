@@ -216,7 +216,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 		}
 	}
 
-	// Step 3 (v0.9.0 -> v1.0.0 -> v1.1.0): migrate to 00050, seed v1.0.0 rows, then migrate to 00051 and run Doctor.
+	// Step 3 (v0.9.0 -> v1.0.0 -> v1.1.0): migrate to 00050, seed v1.0.0 rows + custom env, then migrate to 00051 -> 00052 and run Doctor.
 	if err := goose.UpTo(upgradeDB, ".", 50); err != nil {
 		t.Fatalf("goose up to v1.0.0 (50): %v", err)
 	}
@@ -240,6 +240,14 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 		t.Fatalf("insert v1.0.0 auth_login_rate_limits: %v", err)
 	}
 
+	// Seed a custom environment before 00052 to verify fail-closed 'production' tier backfill.
+	if _, err := upgradeDB.Exec(`
+		INSERT INTO environments (name, slug, description)
+		VALUES ('Canary EU', 'canary-eu', 'custom environment must fail closed to production')
+	`); err != nil {
+		t.Fatalf("insert custom pre-00052 environment: %v", err)
+	}
+
 	if err := goose.UpTo(upgradeDB, ".", 51); err != nil {
 		t.Fatalf("goose up to v1.1.0 (51): %v", err)
 	}
@@ -247,8 +255,59 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	if !tableExists(t, upgradeDB, "workbook_engine_configs") {
 		t.Fatal("v1.1.0 table workbook_engine_configs missing after UpTo(51)")
 	}
-	verifyV080Rows("after v1.1.0 upgrade")
-	verifyV090Rows("after v1.1.0 upgrade")
+
+	if err := goose.UpTo(upgradeDB, ".", 52); err != nil {
+		t.Fatalf("goose up to v1.1.0 (52): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 52)
+	verifyV110Schema := func(stage string) {
+		t.Helper()
+		for _, tbl := range []string{"workbook_engine_configs", "teams", "team_members", "team_scopes", "security_policies"} {
+			if !tableExists(t, upgradeDB, tbl) {
+				t.Fatalf("%s: v1.1.0 table %s missing", stage, tbl)
+			}
+		}
+		var accessMode string
+		if err := upgradeDB.QueryRow(`SELECT access_mode FROM users WHERE id = ?`, adminUserID).Scan(&accessMode); err != nil {
+			t.Fatalf("%s: read users.access_mode: %v", stage, err)
+		}
+		if accessMode != "global" {
+			t.Fatalf("%s: existing user access_mode = %q, want global", stage, accessMode)
+		}
+		var reqAdmins, reqProd, reqAll int
+		if err := upgradeDB.QueryRow(`SELECT require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users FROM security_policies WHERE id = 1`).
+			Scan(&reqAdmins, &reqProd, &reqAll); err != nil {
+			t.Fatalf("%s: read singleton security_policies: %v", stage, err)
+		}
+		if reqAdmins != 0 || reqProd != 0 || reqAll != 0 {
+			t.Fatalf("%s: default security_policies = (%d,%d,%d), want (0,0,0)", stage, reqAdmins, reqProd, reqAll)
+		}
+		var canaryTier string
+		if err := upgradeDB.QueryRow(`SELECT tier FROM environments WHERE slug = 'canary-eu'`).Scan(&canaryTier); err != nil {
+			t.Fatalf("%s: read canary-eu tier: %v", stage, err)
+		}
+		if canaryTier != "production" {
+			t.Fatalf("%s: unknown environment canary-eu tier = %q, want fail-closed production", stage, canaryTier)
+		}
+		var stagingTier string
+		if err := upgradeDB.QueryRow(`SELECT tier FROM environments WHERE slug = 'staging'`).Scan(&stagingTier); err == nil && stagingTier != "staging" {
+			t.Fatalf("%s: staging tier = %q, want staging", stage, stagingTier)
+		}
+		var devTier string
+		if err := upgradeDB.QueryRow(`SELECT tier FROM environments WHERE slug IN ('dev','development') LIMIT 1`).Scan(&devTier); err == nil && devTier != "development" {
+			t.Fatalf("%s: dev tier = %q, want development", stage, devTier)
+		}
+		var urlCipher sql.NullString
+		if err := upgradeDB.QueryRow(`SELECT url_ciphertext FROM governance_webhooks WHERE id = ?`, webhookID).Scan(&urlCipher); err != nil {
+			t.Fatalf("%s: read url_ciphertext on legacy webhook: %v", stage, err)
+		}
+		if urlCipher.Valid {
+			t.Fatalf("%s: pre-00052 webhook url_ciphertext should remain NULL, got %q", stage, urlCipher.String)
+		}
+	}
+	verifyV110Schema("after v1.1.0 upgrade (52)")
+	verifyV080Rows("after v1.1.0 upgrade (52)")
+	verifyV090Rows("after v1.1.0 upgrade (52)")
 
 	bffKeyB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789ABCDEF"))
 	doctorEnv := map[string]string{
@@ -256,7 +315,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 		"JWT_SECRET":                              "upgrade-it-jwt-secret-0123456789abcdef",
 		"CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY":    primaryKeyB64,
 		"CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID": "k1",
-		"CONTROLHUB_REPLICA_ID":                   "upgrade-v100-replica",
+		"CONTROLHUB_REPLICA_ID":                   "upgrade-v110-replica",
 		"CONTROLHUB_BFF_SESSION_KEY":              bffKeyB64,
 		"CONTROLHUB_BFF_CONSOLE_ORIGIN":           "http://localhost:8080",
 		"CONTROLHUB_BFF_SECURE_COOKIES":           "false",
@@ -270,7 +329,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 		if report.Status != opscli.DoctorOK || report.HasFailure() {
 			t.Fatalf("%s: doctor report = %+v, want status=ok", stage, report)
 		}
-		var schemaOK, haOK bool
+		var schemaOK, haOK, secOK bool
 		for _, c := range report.Checks {
 			if c.Name == "schema" && c.Status == opscli.DoctorOK {
 				schemaOK = true
@@ -278,32 +337,38 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 			if c.Name == "ha_readiness" && c.Status == opscli.DoctorOK {
 				haOK = true
 			}
+			if c.Name == "security_policy" && c.Status == opscli.DoctorOK {
+				secOK = true
+			}
 		}
-		if !schemaOK || !haOK {
-			t.Fatalf("%s: expected schema and ha_readiness checks ok (schema=%v ha=%v): %+v", stage, schemaOK, haOK, report.Checks)
+		if !schemaOK || !haOK || !secOK {
+			t.Fatalf("%s: expected schema, ha_readiness, and security_policy checks ok (schema=%v ha=%v sec=%v): %+v", stage, schemaOK, haOK, secOK, report.Checks)
 		}
 	}
-	verifyDoctorOK("after v1.1.0 upgrade")
+	verifyDoctorOK("after v1.1.0 upgrade (52)")
 
-	// Step 4 (Rollback 51 -> 49 & Re-up 49 -> 51): verify v1.1.0 and v1.0.0 tables drop cleanly without harming prior data.
-	if err := goose.DownTo(upgradeDB, ".", 49); err != nil {
-		t.Fatalf("goose down to v0.9.0 (49): %v", err)
+	// Step 4 (Rollback 52 -> 50 & Re-up 50 -> 52): verify v1.1.0 tables/columns drop cleanly without harming v1.0.0 or earlier data.
+	if err := goose.DownTo(upgradeDB, ".", 50); err != nil {
+		t.Fatalf("goose down to v1.0.0 (50): %v", err)
 	}
-	assertUpgradeSchemaVersion(t, upgradeDB, 49)
-	if tableExists(t, upgradeDB, "workbook_engine_configs") || tableExists(t, upgradeDB, "user_mfa_recovery_codes") || tableExists(t, upgradeDB, "auth_login_rate_limits") {
-		t.Fatal("v1.0.0/v1.1.0 tables workbook_engine_configs, user_mfa_recovery_codes, and auth_login_rate_limits must be dropped on DownTo(49)")
+	assertUpgradeSchemaVersion(t, upgradeDB, 50)
+	for _, tbl := range []string{"workbook_engine_configs", "teams", "team_members", "team_scopes", "security_policies"} {
+		if tableExists(t, upgradeDB, tbl) {
+			t.Fatalf("v1.1.0 table %s must be dropped on DownTo(50)", tbl)
+		}
 	}
-	verifyV080Rows("after rollback to 49")
-	verifyV090Rows("after rollback to 49")
+	if !tableExists(t, upgradeDB, "user_mfa_recovery_codes") || !tableExists(t, upgradeDB, "auth_login_rate_limits") {
+		t.Fatal("v1.0.0 tables must remain intact after rollback 52 -> 50")
+	}
+	verifyV080Rows("after rollback 52 -> 50")
+	verifyV090Rows("after rollback 52 -> 50")
 
 	if err := goose.Up(upgradeDB, "."); err != nil {
-		t.Fatalf("goose re-up to latest (51): %v", err)
+		t.Fatalf("goose re-up to latest (52): %v", err)
 	}
-	assertUpgradeSchemaVersion(t, upgradeDB, 51)
-	if !tableExists(t, upgradeDB, "workbook_engine_configs") || !tableExists(t, upgradeDB, "user_mfa_recovery_codes") || !tableExists(t, upgradeDB, "auth_login_rate_limits") {
-		t.Fatal("v1.0.0/v1.1.0 tables must be recreated after re-up")
-	}
-	verifyV080Rows("after re-up to 51")
-	verifyV090Rows("after re-up to 51")
-	verifyDoctorOK("after re-up to 51")
+	assertUpgradeSchemaVersion(t, upgradeDB, 52)
+	verifyV110Schema("after re-up 50 -> 52")
+	verifyV080Rows("after re-up 50 -> 52")
+	verifyV090Rows("after re-up 50 -> 52")
+	verifyDoctorOK("after re-up 50 -> 52")
 }

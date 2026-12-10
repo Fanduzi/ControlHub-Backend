@@ -35,14 +35,51 @@ func (r *RelationRepository) ListByResourceID(resourceID uint64) ([]model.Resour
 	return r.ListByResourceIDContext(context.Background(), resourceID)
 }
 
-func (r *RelationRepository) ListByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.ResourceRelation, error) {
-	query := `
-	select id, from_resource_id, to_resource_id, relation_type, created_at
-	from resource_relations
-	where from_resource_id = ? or to_resource_id = ?
-	order by created_at desc`
+func (r *RelationRepository) ensureResourceInScope(ctx context.Context, resourceID uint64) error {
+	pred, predArgs, restricted := accessScopePredicate(ctx, "r")
+	if !restricted {
+		return nil
+	}
+	args := make([]any, 0, 1+len(predArgs))
+	args = append(args, resourceID)
+	args = append(args, predArgs...)
+	var exists int
+	err := r.db.QueryRowContext(ctx, `select 1 from resources r where r.id = ? and (`+pred+`)`, args...).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return service.ErrResourceNotFound
+	}
+	return err
+}
 
-	rows, err := r.db.QueryContext(ctx, query, resourceID, resourceID)
+func (r *RelationRepository) ListByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.ResourceRelation, error) {
+	if err := r.ensureResourceInScope(ctx, resourceID); err != nil {
+		return nil, err
+	}
+	var (
+		query string
+		args  []any
+	)
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "rel"); restricted {
+		query = `
+		select rr.id, rr.from_resource_id, rr.to_resource_id, rr.relation_type, rr.created_at
+		from resource_relations rr
+		join resources rel on (
+			case when rr.from_resource_id = ? then rel.id = rr.to_resource_id
+			     else rel.id = rr.from_resource_id end
+		)
+		where (rr.from_resource_id = ? or rr.to_resource_id = ?) and (` + pred + `)
+		order by rr.created_at desc`
+		args = append([]any{resourceID, resourceID, resourceID}, predArgs...)
+	} else {
+		query = `
+		select id, from_resource_id, to_resource_id, relation_type, created_at
+		from resource_relations
+		where from_resource_id = ? or to_resource_id = ?
+		order by created_at desc`
+		args = []any{resourceID, resourceID}
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -71,6 +108,9 @@ func (r *RelationRepository) ListRelationViewsByResourceID(resourceID uint64) ([
 }
 
 func (r *RelationRepository) ListRelationViewsByResourceIDContext(ctx context.Context, resourceID uint64) ([]model.ResourceRelationView, error) {
+	if err := r.ensureResourceInScope(ctx, resourceID); err != nil {
+		return nil, err
+	}
 	query := `
 	select rr.id, rr.from_resource_id, rr.to_resource_id, rr.relation_type, rr.created_at,
 	       rel.id, rel.name, rel.display_name, rel.resource_type, rel.resource_subtype,
@@ -80,10 +120,15 @@ func (r *RelationRepository) ListRelationViewsByResourceIDContext(ctx context.Co
 	    case when rr.from_resource_id = ? then rel.id = rr.to_resource_id
 	         else rel.id = rr.from_resource_id end
 	)
-	where rr.from_resource_id = ? or rr.to_resource_id = ?
-	order by rr.created_at desc`
+	where (rr.from_resource_id = ? or rr.to_resource_id = ?)`
+	args := []any{resourceID, resourceID, resourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "rel"); restricted {
+		query += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += ` order by rr.created_at desc`
 
-	rows, err := r.db.QueryContext(ctx, query, resourceID, resourceID, resourceID)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -141,15 +186,23 @@ func (r *RelationRepository) ListClusterMembers(clusterID uint64) ([]model.Clust
 }
 
 func (r *RelationRepository) ListClusterMembersContext(ctx context.Context, clusterID uint64) ([]model.ClusterMemberView, error) {
+	if err := r.ensureResourceInScope(ctx, clusterID); err != nil {
+		return nil, err
+	}
 	query := `
 	select m.id, m.name, m.display_name, m.resource_type, m.resource_subtype,
 	       m.lifecycle_status, m.health_status
 	from resource_relations rr
 	join resources m on m.id = rr.from_resource_id
-	where rr.to_resource_id = ? and rr.relation_type = 'member_of'
-	order by m.name`
+	where rr.to_resource_id = ? and rr.relation_type = 'member_of'`
+	args := []any{clusterID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "m"); restricted {
+		query += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += ` order by m.name`
 
-	rows, err := r.db.QueryContext(ctx, query, clusterID)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -583,7 +636,7 @@ func (r *RelationRepository) ListTopologyCandidates(ctx context.Context, environ
 
 	now := time.Now().UTC()
 	resourceRepo := NewResourceRepository(r.db)
-	rows, err := r.db.QueryContext(ctx, `
+	query := `
 		select r.id, r.resource_type, r.resource_subtype, r.name, r.display_name,
 			r.environment_id, r.owner_id, r.lifecycle_status, r.health_status, r.labels
 		from resources r
@@ -596,10 +649,18 @@ func (r *RelationRepository) ListTopologyCandidates(ctx context.Context, environ
 					and rho.health_status in ('warning', 'critical')
 					and rho.observed_at >= ?
 			)
-		)
+		)`
+	args := []any{environmentID, now.Add(-model.DefaultHealthFreshnessThreshold)}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += `
 		order by case when r.resource_type in ('service', 'database_cluster', 'database_proxy') then 0 else 1 end,
 			r.name, r.id
-		limit ?`, environmentID, now.Add(-model.DefaultHealthFreshnessThreshold), limit)
+		limit ?`
+	args = append(args, limit)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

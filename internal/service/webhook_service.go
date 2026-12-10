@@ -26,6 +26,9 @@ var (
 	ErrWebhookDeliveryNotFound = errors.New("governance webhook delivery not found")
 	// ErrWebhookURLForbidden indicates the webhook destination violates SSRF policy.
 	ErrWebhookURLForbidden = errors.New("governance webhook url is forbidden by SSRF policy")
+	// ErrWebhookFormatChanged refuses replaying a stored delivery after the
+	// webhook's payloadFormat was changed to a different provider format (HTTP 409).
+	ErrWebhookFormatChanged = errors.New("webhook payload format changed since original delivery")
 )
 
 // GovernanceWebhookEmitter is the narrow non-blocking event emission interface
@@ -38,6 +41,7 @@ type GovernanceWebhookEmitter interface {
 type WebhookUpdatePatch struct {
 	Name                    *string
 	URL                     *string
+	URLCiphertext           *string
 	SigningSecretCiphertext *string
 	EventTypes              *[]string
 	PayloadFormat           *string
@@ -52,7 +56,7 @@ type WebhookRepository interface {
 	CreateWebhookWithAudit(
 		ctx context.Context,
 		actorUserID uint64,
-		name, url, signingSecretCiphertext string,
+		name, redactedURL, urlCiphertext, signingSecretCiphertext string,
 		eventTypes []string,
 		payloadFormat string,
 		isActive bool,
@@ -80,7 +84,7 @@ type WebhookRepository interface {
 // webhook target through the shared SSRF-guarded HTTP client.
 type WebhookTestDeliverer interface {
 	DeliverTest(ctx context.Context, webhookID uint64, targetURL, signingSecret, payloadFormat string, actorUserID uint64) model.GovernanceWebhookTestResult
-	SendReplay(ctx context.Context, targetURL, signingSecret, eventType string, payloadJSON []byte) webhook.ReplaySendOutcome
+	SendReplay(ctx context.Context, targetURL, signingSecret, payloadFormat, eventType string, payloadJSON []byte) webhook.ReplaySendOutcome
 }
 
 // WebhookService manages admin-configured governed outbound webhooks.
@@ -109,6 +113,9 @@ func (s *WebhookService) List(ctx context.Context) ([]model.GovernanceWebhook, e
 	if items == nil {
 		return []model.GovernanceWebhook{}, nil
 	}
+	for i := range items {
+		items[i].URL = webhook.RedactURL(items[i].URL)
+	}
 	return items, nil
 }
 
@@ -120,7 +127,15 @@ func (s *WebhookService) Create(ctx context.Context, actor AuthenticatedUser, in
 	if err != nil {
 		return model.GovernanceWebhook{}, err
 	}
-	normalizedURL, err := validateWebhookURL(input.URL, s.allowPrivate)
+	payloadFormat := model.WebhookPayloadFormatControlHub
+	if input.PayloadFormat != nil {
+		pf, err := validateWebhookPayloadFormat(*input.PayloadFormat)
+		if err != nil {
+			return model.GovernanceWebhook{}, err
+		}
+		payloadFormat = pf
+	}
+	normalizedURL, err := validateWebhookURLForFormat(input.URL, payloadFormat, s.allowPrivate)
 	if err != nil {
 		return model.GovernanceWebhook{}, err
 	}
@@ -132,18 +147,16 @@ func (s *WebhookService) Create(ctx context.Context, actor AuthenticatedUser, in
 	if err != nil {
 		return model.GovernanceWebhook{}, err
 	}
-	payloadFormat := model.WebhookPayloadFormatControlHub
-	if input.PayloadFormat != nil {
-		pf, err := validateWebhookPayloadFormat(*input.PayloadFormat)
-		if err != nil {
-			return model.GovernanceWebhook{}, err
-		}
-		payloadFormat = pf
-	}
 	isActive := true
 	if input.IsActive != nil {
 		isActive = *input.IsActive
 	}
+
+	urlCiphertext, err := s.cipher.Encrypt(normalizedURL)
+	if err != nil {
+		return model.GovernanceWebhook{}, fmt.Errorf("encrypt webhook url: %w", err)
+	}
+	redactedURL := webhook.RedactURL(normalizedURL)
 
 	ciphertext, err := s.cipher.Encrypt(secret)
 	if err != nil {
@@ -152,12 +165,17 @@ func (s *WebhookService) Create(ctx context.Context, actor AuthenticatedUser, in
 
 	changes := []model.AuditChange{
 		{Field: "name", Operation: model.AuditChangeAdd, After: name},
-		{Field: "url", Operation: model.AuditChangeAdd, After: normalizedURL},
+		{Field: "url", Operation: model.AuditChangeAdd, After: redactedURL},
 		{Field: "eventTypes", Operation: model.AuditChangeAdd, After: events},
 		{Field: "payloadFormat", Operation: model.AuditChangeAdd, After: payloadFormat},
 		{Field: "isActive", Operation: model.AuditChangeAdd, After: isActive},
 	}
-	return s.repo.CreateWebhookWithAudit(ctx, actor.ID, name, normalizedURL, ciphertext, events, payloadFormat, isActive, changes)
+	created, err := s.repo.CreateWebhookWithAudit(ctx, actor.ID, name, redactedURL, urlCiphertext, ciphertext, events, payloadFormat, isActive, changes)
+	if err != nil {
+		return model.GovernanceWebhook{}, err
+	}
+	created.URL = webhook.RedactURL(created.URL)
+	return created, nil
 }
 
 func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id uint64, input model.GovernanceWebhookUpdateInput) (model.GovernanceWebhook, error) {
@@ -176,6 +194,21 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 	var patch WebhookUpdatePatch
 	var changes []model.AuditChange
 
+	effectiveFormat := existing.PayloadFormat
+	if !model.IsSupportedGovernanceWebhookPayloadFormat(effectiveFormat) {
+		effectiveFormat = model.WebhookPayloadFormatControlHub
+	}
+	if input.PayloadFormat != nil {
+		pf, err := validateWebhookPayloadFormat(*input.PayloadFormat)
+		if err != nil {
+			return model.GovernanceWebhook{}, err
+		}
+		effectiveFormat = pf
+		patch.PayloadFormat = &pf
+		if pf != existing.PayloadFormat {
+			changes = append(changes, model.AuditChange{Field: "payloadFormat", Operation: model.AuditChangeUpdate, Before: existing.PayloadFormat, After: pf})
+		}
+	}
 	if input.Name != nil {
 		name, err := validateWebhookName(*input.Name)
 		if err != nil {
@@ -187,13 +220,25 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 		}
 	}
 	if input.URL != nil {
-		u, err := validateWebhookURL(*input.URL, s.allowPrivate)
+		u, err := validateWebhookURLForFormat(*input.URL, effectiveFormat, s.allowPrivate)
 		if err != nil {
 			return model.GovernanceWebhook{}, err
 		}
-		patch.URL = &u
-		if u != existing.URL {
-			changes = append(changes, model.AuditChange{Field: "url", Operation: model.AuditChangeUpdate, Before: existing.URL, After: u})
+		urlCT, err := s.cipher.Encrypt(u)
+		if err != nil {
+			return model.GovernanceWebhook{}, fmt.Errorf("encrypt updated webhook url: %w", err)
+		}
+		redacted := webhook.RedactURL(u)
+		patch.URL = &redacted
+		patch.URLCiphertext = &urlCT
+		changes = append(changes, model.AuditChange{Field: "url", Operation: model.AuditChangeUpdate, Before: webhook.RedactURL(existing.URL), After: redacted})
+	} else if input.PayloadFormat != nil {
+		rawExistingURL, err := s.decryptWebhookURL(*existing)
+		if err != nil {
+			return model.GovernanceWebhook{}, err
+		}
+		if _, err := validateWebhookURLForFormat(rawExistingURL, effectiveFormat, s.allowPrivate); err != nil {
+			return model.GovernanceWebhook{}, err
 		}
 	}
 	if input.SigningSecret != nil {
@@ -216,16 +261,6 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 		patch.EventTypes = &events
 		changes = append(changes, model.AuditChange{Field: "eventTypes", Operation: model.AuditChangeUpdate, Before: existing.EventTypes, After: events})
 	}
-	if input.PayloadFormat != nil {
-		pf, err := validateWebhookPayloadFormat(*input.PayloadFormat)
-		if err != nil {
-			return model.GovernanceWebhook{}, err
-		}
-		patch.PayloadFormat = &pf
-		if pf != existing.PayloadFormat {
-			changes = append(changes, model.AuditChange{Field: "payloadFormat", Operation: model.AuditChangeUpdate, Before: existing.PayloadFormat, After: pf})
-		}
-	}
 	if input.IsActive != nil {
 		active := *input.IsActive
 		patch.IsActive = &active
@@ -234,7 +269,12 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 		}
 	}
 
-	return s.repo.UpdateWebhookWithAudit(ctx, actor.ID, id, patch, changes)
+	updated, err := s.repo.UpdateWebhookWithAudit(ctx, actor.ID, id, patch, changes)
+	if err != nil {
+		return model.GovernanceWebhook{}, err
+	}
+	updated.URL = webhook.RedactURL(updated.URL)
+	return updated, nil
 }
 
 func (s *WebhookService) Delete(ctx context.Context, actor AuthenticatedUser, id uint64) error {
@@ -247,9 +287,20 @@ func (s *WebhookService) Delete(ctx context.Context, actor AuthenticatedUser, id
 	}
 	changes := []model.AuditChange{
 		{Field: "name", Operation: model.AuditChangeRemove, Before: existing.Name},
-		{Field: "url", Operation: model.AuditChangeRemove, Before: existing.URL},
+		{Field: "url", Operation: model.AuditChangeRemove, Before: webhook.RedactURL(existing.URL)},
 	}
 	return s.repo.DeleteWebhookWithAudit(ctx, actor.ID, id, changes)
+}
+
+func (s *WebhookService) decryptWebhookURL(rec model.GovernanceWebhookRecord) (string, error) {
+	if rec.URLCiphertext == "" {
+		return rec.URL, nil
+	}
+	decrypted, err := s.cipher.Decrypt(rec.URLCiphertext)
+	if err != nil {
+		return "", fmt.Errorf("decrypt webhook url: %w", err)
+	}
+	return decrypted, nil
 }
 
 func (s *WebhookService) TestPing(ctx context.Context, actor AuthenticatedUser, id uint64) (model.GovernanceWebhookTestResult, error) {
@@ -257,6 +308,10 @@ func (s *WebhookService) TestPing(ctx context.Context, actor AuthenticatedUser, 
 		return model.GovernanceWebhookTestResult{}, fmt.Errorf("%w: valid webhook id and actor are required", ErrValidationFailed)
 	}
 	rec, err := s.repo.GetWebhookByID(ctx, id)
+	if err != nil {
+		return model.GovernanceWebhookTestResult{}, err
+	}
+	targetURL, err := s.decryptWebhookURL(*rec)
 	if err != nil {
 		return model.GovernanceWebhookTestResult{}, err
 	}
@@ -270,7 +325,7 @@ func (s *WebhookService) TestPing(ctx context.Context, actor AuthenticatedUser, 
 			ErrorCode: "dispatcher_unavailable",
 		}, nil
 	}
-	return s.deliverer.DeliverTest(ctx, rec.ID, rec.URL, secret, rec.PayloadFormat, actor.ID), nil
+	return s.deliverer.DeliverTest(ctx, rec.ID, targetURL, secret, rec.PayloadFormat, actor.ID), nil
 }
 
 // ListDeliveries returns recent delivery outcomes for one governance webhook.
@@ -313,6 +368,15 @@ func (s *WebhookService) ReplayDelivery(ctx context.Context, actor Authenticated
 	if err != nil {
 		return model.GovernanceWebhookDelivery{}, err
 	}
+	currentFormat := canonicalWebhookFormat(rec.PayloadFormat)
+	recordedFormat := canonicalWebhookFormat(orig.PayloadFormat)
+	if currentFormat != recordedFormat {
+		return model.GovernanceWebhookDelivery{}, ErrWebhookFormatChanged
+	}
+	targetURL, err := s.decryptWebhookURL(*rec)
+	if err != nil {
+		return model.GovernanceWebhookDelivery{}, err
+	}
 	secret, err := s.cipher.Decrypt(rec.SigningSecretCiphertext)
 	if err != nil {
 		return model.GovernanceWebhookDelivery{}, fmt.Errorf("decrypt webhook signing secret: %w", err)
@@ -321,7 +385,7 @@ func (s *WebhookService) ReplayDelivery(ctx context.Context, actor Authenticated
 		return model.GovernanceWebhookDelivery{}, errors.New("webhook dispatcher unavailable")
 	}
 
-	outcome := s.deliverer.SendReplay(ctx, rec.URL, secret, orig.EventType, []byte(orig.PayloadJSON))
+	outcome := s.deliverer.SendReplay(ctx, targetURL, secret, recordedFormat, orig.EventType, []byte(orig.PayloadJSON))
 	replayedFrom := orig.ID
 	deliveryRec := webhook.DeliveryRecordInput{
 		WebhookID:      rec.ID,
@@ -354,10 +418,18 @@ func (s *WebhookService) ReplayDelivery(ctx context.Context, actor Authenticated
 	return s.repo.RecordReplayDeliveryWithAudit(ctx, actor.ID, deliveryRec, changes)
 }
 
+func canonicalWebhookFormat(raw string) string {
+	normalized := strings.TrimSpace(strings.ToLower(raw))
+	if !model.IsSupportedGovernanceWebhookPayloadFormat(normalized) {
+		return model.WebhookPayloadFormatControlHub
+	}
+	return normalized
+}
+
 func validateWebhookPayloadFormat(raw string) (string, error) {
 	normalized := strings.TrimSpace(strings.ToLower(raw))
 	if !model.IsSupportedGovernanceWebhookPayloadFormat(normalized) {
-		return "", fmt.Errorf("%w: payloadFormat must be one of controlhub, slack, feishu, or dingtalk", ErrValidationFailed)
+		return "", fmt.Errorf("%w: payloadFormat must be one of controlhub, slack, feishu, dingtalk, or wecom", ErrValidationFailed)
 	}
 	return normalized, nil
 }
@@ -378,8 +450,8 @@ func validateWebhookName(raw string) (string, error) {
 	return trimmed, nil
 }
 
-func validateWebhookURL(raw string, allowPrivate bool) (string, error) {
-	normalized, err := webhook.ValidateURL(raw, allowPrivate)
+func validateWebhookURLForFormat(raw, format string, allowPrivate bool) (string, error) {
+	normalized, err := webhook.ValidateURLForFormat(raw, format, allowPrivate)
 	if err != nil {
 		if errors.Is(err, webhook.ErrURLForbidden) {
 			return "", fmt.Errorf("%w: %s", ErrWebhookURLForbidden, err.Error())

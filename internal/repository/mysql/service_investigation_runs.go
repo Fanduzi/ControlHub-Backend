@@ -61,8 +61,15 @@ func (r *InvestigationRunRepository) insertInvestigationRun(ctx context.Context,
 	}
 	defer func() { _ = tx.Rollback() }()
 	var serviceID uint64
-	err = tx.QueryRowContext(ctx, `select r.id from resources r join environments e on e.id=r.environment_id
-		where r.id=? and r.environment_id=? and r.resource_type='service' and r.archived_at is null and `+nonProductionDeploymentEnvironment+` for share`, run.ServiceID, run.EnvironmentID).Scan(&serviceID)
+	checkQuery := `select r.id from resources r join environments e on e.id=r.environment_id
+		where r.id=? and r.environment_id=? and r.resource_type='service' and r.archived_at is null and ` + nonProductionDeploymentEnvironment
+	checkArgs := []any{run.ServiceID, run.EnvironmentID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		checkQuery += " and (" + pred + ")"
+		checkArgs = append(checkArgs, predArgs...)
+	}
+	checkQuery += " for share"
+	err = tx.QueryRowContext(ctx, checkQuery, checkArgs...).Scan(&serviceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.SavedInvestigationRun{}, service.ErrResourceNotFound
 	}
@@ -127,9 +134,22 @@ func (r *InvestigationRunRepository) insertInvestigationRun(ctx context.Context,
 	return run, nil
 }
 
+func investigationAccessScopeSQL(ctx context.Context) (string, []any) {
+	pred, args, restricted := accessScopePredicate(ctx, "r")
+	if !restricted {
+		return "", nil
+	}
+	return " and (" + pred + ")", args
+}
+
 func (r *InvestigationRunRepository) ListInvestigationRuns(ctx context.Context, owner uint64, limit int) ([]model.SavedInvestigationRun, error) {
+	scopeSQL, scopeArgs := investigationAccessScopeSQL(ctx)
+	args := make([]any, 0, 2+len(scopeArgs))
+	args = append(args, owner)
+	args = append(args, scopeArgs...)
+	args = append(args, limit)
 	rows, err := r.db.QueryContext(ctx, `select `+investigationRunColumns+investigationRunScope+`
-		and i.owner_user_id=? order by i.id desc limit ?`, owner, limit)
+		and i.owner_user_id=?`+scopeSQL+` order by i.id desc limit ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -139,27 +159,34 @@ func (r *InvestigationRunRepository) ListInvestigationRuns(ctx context.Context, 
 
 // GetInvestigationRun reads exactly one owner's run; a foreign ID is no rows.
 func (r *InvestigationRunRepository) GetInvestigationRun(ctx context.Context, owner, id uint64) (model.SavedInvestigationRun, error) {
+	scopeSQL, scopeArgs := investigationAccessScopeSQL(ctx)
+	args := make([]any, 0, 2+len(scopeArgs))
+	args = append(args, id, owner)
+	args = append(args, scopeArgs...)
 	return scanInvestigationRun(r.db.QueryRowContext(ctx,
-		`select `+investigationRunColumns+investigationRunScope+` and i.id=? and i.owner_user_id=?`, id, owner), owner)
+		`select `+investigationRunColumns+investigationRunScope+` and i.id=? and i.owner_user_id=?`+scopeSQL, args...), owner)
 }
 
 // ListVisibleInvestigationRuns lists runs visible to caller under the requested
 // scope: all (owned or shared), personal (owned), or shared (all shared runs).
 func (r *InvestigationRunRepository) ListVisibleInvestigationRuns(ctx context.Context, caller uint64, scope string, limit int) ([]model.SavedInvestigationRun, error) {
+	scopeSQL, scopeArgs := investigationAccessScopeSQL(ctx)
 	var (
 		query string
 		args  []any
 	)
 	switch scope {
 	case model.InvestigationScopePersonal:
-		query = `select ` + investigationRunColumns + investigationRunScope + ` and i.owner_user_id=? order by i.id desc limit ?`
-		args = []any{caller, limit}
+		query = `select ` + investigationRunColumns + investigationRunScope + ` and i.owner_user_id=?` + scopeSQL + ` order by i.id desc limit ?`
+		args = append([]any{caller}, scopeArgs...)
+		args = append(args, limit)
 	case model.InvestigationScopeShared:
-		query = `select ` + investigationRunColumns + investigationRunScope + ` and i.visibility='shared' order by i.id desc limit ?`
-		args = []any{limit}
+		query = `select ` + investigationRunColumns + investigationRunScope + ` and i.visibility='shared'` + scopeSQL + ` order by i.id desc limit ?`
+		args = append(append([]any{}, scopeArgs...), limit)
 	default:
-		query = `select ` + investigationRunColumns + investigationRunScope + ` and (i.owner_user_id=? or i.visibility='shared') order by i.id desc limit ?`
-		args = []any{caller, limit}
+		query = `select ` + investigationRunColumns + investigationRunScope + ` and (i.owner_user_id=? or i.visibility='shared')` + scopeSQL + ` order by i.id desc limit ?`
+		args = append([]any{caller}, scopeArgs...)
+		args = append(args, limit)
 	}
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -172,8 +199,12 @@ func (r *InvestigationRunRepository) ListVisibleInvestigationRuns(ctx context.Co
 // GetVisibleInvestigationRun reads one run owned by caller or marked shared.
 // Another operator's personal run resolves as sql.ErrNoRows.
 func (r *InvestigationRunRepository) GetVisibleInvestigationRun(ctx context.Context, caller, id uint64) (model.SavedInvestigationRun, error) {
+	scopeSQL, scopeArgs := investigationAccessScopeSQL(ctx)
+	args := make([]any, 0, 2+len(scopeArgs))
+	args = append(args, id, caller)
+	args = append(args, scopeArgs...)
 	return scanInvestigationRun(r.db.QueryRowContext(ctx,
-		`select `+investigationRunColumns+investigationRunScope+` and i.id=? and (i.owner_user_id=? or i.visibility='shared')`, id, caller), caller)
+		`select `+investigationRunColumns+investigationRunScope+` and i.id=? and (i.owner_user_id=? or i.visibility='shared')`+scopeSQL, args...), caller)
 }
 
 func scanInvestigationRunRows(rows *sql.Rows, caller uint64, limit int) ([]model.SavedInvestigationRun, error) {

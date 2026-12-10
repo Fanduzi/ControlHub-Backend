@@ -68,7 +68,7 @@ func handleGetResourceRelationRules(relationService *service.RelationService) ht
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		rules, err := relationService.Rules(id)
+		rules, err := relationService.RulesContext(r.Context(), id)
 		if err != nil {
 			writeServiceError(w, err)
 			return

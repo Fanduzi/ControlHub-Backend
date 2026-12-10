@@ -178,6 +178,9 @@ func (s *DeploymentService) rerunInvestigationWithVisibility(ctx context.Context
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
 	}
+	if !s.investigationServiceInScope(ctx, previous.ServiceID) {
+		return model.SavedInvestigationRun{}, ErrInvestigationRunNotFound
+	}
 	if previous.Evidence.Selected == nil {
 		return model.SavedInvestigationRun{}, ErrInvestigationRunNotFound
 	}
@@ -205,19 +208,42 @@ func (s *DeploymentService) rerunInvestigationWithVisibility(ctx context.Context
 	return s.persistInvestigation(ctx, caller, 0, targetVisibility, evidence, execution, &previous.ID, conclusion)
 }
 
+func (s *DeploymentService) investigationServiceInScope(ctx context.Context, serviceID uint64) bool {
+	scope, ok := model.AccessScopeFromContext(ctx)
+	if !ok || scope.Unrestricted {
+		return true
+	}
+	if s.topology == nil || s.topology.repo == nil {
+		return false
+	}
+	res, err := s.topology.repo.GetResourceContext(ctx, serviceID)
+	if err != nil || res == nil {
+		return false
+	}
+	return scope.Allows(res.EnvironmentID, res.OwnerID)
+}
+
 func (s *DeploymentService) ListInvestigations(ctx context.Context, owner uint64) ([]model.SavedInvestigationRun, error) {
 	if owner == 0 || s.runs == nil {
 		return nil, ErrValidationFailed
 	}
 	runs, err := s.runs.ListInvestigationRuns(ctx, owner, investigationRunListLimit)
+	if err != nil {
+		return nil, err
+	}
+	filtered := runs[:0]
 	for i := range runs {
+		if !s.investigationServiceInScope(ctx, runs[i].ServiceID) {
+			continue
+		}
 		runs[i].Execution = nil
 		if runs[i].Visibility == "" {
 			runs[i].Visibility = model.InvestigationVisibilityPersonal
 		}
 		runs[i].OwnedByCaller = true
+		filtered = append(filtered, runs[i])
 	}
-	return runs, err
+	return filtered, nil
 }
 
 func (s *DeploymentService) ListVisibleInvestigations(ctx context.Context, caller uint64, scope string) ([]model.SavedInvestigationRun, error) {
@@ -244,7 +270,14 @@ func (s *DeploymentService) ListVisibleInvestigations(ctx context.Context, calle
 			runs[i].OwnedByCaller = true
 		}
 	}
+	if err != nil {
+		return nil, err
+	}
+	filtered := runs[:0]
 	for i := range runs {
+		if !s.investigationServiceInScope(ctx, runs[i].ServiceID) {
+			continue
+		}
 		if runs[i].Visibility == "" {
 			runs[i].Visibility = model.InvestigationVisibilityPersonal
 		}
@@ -255,8 +288,9 @@ func (s *DeploymentService) ListVisibleInvestigations(ctx context.Context, calle
 		} else {
 			runs[i].Execution = nil
 		}
+		filtered = append(filtered, runs[i])
 	}
-	return runs, err
+	return filtered, nil
 }
 
 func (s *DeploymentService) GetInvestigation(ctx context.Context, owner, runID uint64) (model.SavedInvestigationRun, error) {
@@ -269,6 +303,9 @@ func (s *DeploymentService) GetInvestigation(ctx context.Context, owner, runID u
 	}
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
+	}
+	if !s.investigationServiceInScope(ctx, run.ServiceID) {
+		return model.SavedInvestigationRun{}, ErrInvestigationRunNotFound
 	}
 	if run.Visibility == "" {
 		run.Visibility = model.InvestigationVisibilityPersonal
@@ -307,6 +344,9 @@ func (s *DeploymentService) GetVisibleInvestigation(ctx context.Context, caller,
 	}
 	if err != nil {
 		return model.SavedInvestigationRun{}, err
+	}
+	if !s.investigationServiceInScope(ctx, run.ServiceID) {
+		return model.SavedInvestigationRun{}, ErrInvestigationRunNotFound
 	}
 	if run.Visibility == "" {
 		run.Visibility = model.InvestigationVisibilityPersonal

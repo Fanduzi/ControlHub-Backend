@@ -136,9 +136,9 @@ func (r *TargetAccessResolver) Resolve(ctx context.Context, actorID uint64, targ
 		}
 	}
 
-	// 7. Policy enforcement. credentialAllowsExecution applies the full
-	//    engine-match + environment-policy matrix.
-	if !credentialAllowsExecution(cred, engine, target.ConnectionContext.Environment) {
+	// 7. Policy enforcement. credentialAllowsExecutionForTarget applies the full
+	//    engine-match + canonical environment-tier policy matrix.
+	if !credentialAllowsExecutionForTarget(cred, target) {
 		return BoundTargetAccess{Target: target}, &TargetAccessError{
 			Status:  model.QueryCredentialRuntimePolicyBlocked,
 			message: "target is not enabled for execution",
@@ -242,7 +242,7 @@ func (r *TargetAccessResolver) resolvePGMetadata(ctx context.Context, target mod
 	if !cred.Enabled {
 		return BoundTargetAccess{Target: target}, ErrSchemaConnectionDisabled
 	}
-	if !credentialAllowsExecution(cred, target.ConnectionContext.Engine, target.ConnectionContext.Environment) {
+	if !credentialAllowsExecutionForTarget(cred, target) {
 		return BoundTargetAccess{Target: target}, &TargetAccessError{
 			Status:  model.QueryCredentialRuntimePolicyBlocked,
 			message: "target is not enabled for execution",
@@ -280,8 +280,13 @@ func (r *TargetAccessResolver) findTarget(ctx context.Context, targetID uint64) 
 	if err != nil {
 		return model.QueryTarget{}, ErrQueryTargetNotFound
 	}
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	restrictedScope := hasScope && !scope.Unrestricted
 	for _, t := range targets {
 		if t.ResourceID == targetID {
+			if restrictedScope && !scope.Allows(t.EnvironmentID, t.OwnerID) {
+				return model.QueryTarget{}, ErrQueryTargetNotFound
+			}
 			return t, nil
 		}
 	}

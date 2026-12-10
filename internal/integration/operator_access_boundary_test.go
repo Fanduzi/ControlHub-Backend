@@ -54,6 +54,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		AuthService:                  authService,
 		UserAdminService:             &boundaryUserAdminStub{},
 		UserMFAService:               &boundaryUserMFAStub{},
+		TeamService:                  &boundaryTeamStub{},
+		SecurityPolicyService:        &boundarySecurityPolicyStub{},
 		WebhookService:               &boundaryWebhookStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
@@ -489,6 +491,16 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"dsn":"ro:boundary-secret@tcp(127.0.0.1:3306)/orders"}`
 	case "PUT /admin/workbook-engines/{resourceId}":
 		return `{"engine":"redis","credentialRef":"REDIS_BOUNDARY_RO","environmentPolicy":"non_prod_only","enabled":true,"config":{"address":"127.0.0.1:6379","user":"ro_reader","users":[1],"keys":{"order:1":"raw_copy_allowed"}}}`
+	case "PUT /admin/security-policy":
+		return `{"requireMfaForAdmins":false,"requireMfaForProductionAccess":false,"requireMfaForAllUsers":false}`
+	case "POST /admin/teams":
+		return `{"slug":"payments-platform","name":"Payments Platform","description":"Owns payments"}`
+	case "PATCH /admin/teams/{id}":
+		return `{"name":"Payments Platform Updated"}`
+	case "PUT /admin/teams/{id}/members/{userId}":
+		return `{"role":"member"}`
+	case "PUT /admin/teams/{id}/scopes":
+		return `{"scopes":[{"environmentId":1,"ownerId":1}]}`
 	default:
 		return ""
 	}
@@ -766,4 +778,73 @@ func (*boundaryWorkbookEngineConfigStub) Upsert(_ context.Context, actor service
 
 func (*boundaryWorkbookEngineConfigStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
+}
+
+type boundaryTeamStub struct{}
+
+func (*boundaryTeamStub) ListPublic(context.Context) ([]model.TeamSummary, error) {
+	return []model.TeamSummary{}, nil
+}
+
+func (*boundaryTeamStub) ListAdmin(context.Context, bool) ([]model.AdminTeam, error) {
+	return []model.AdminTeam{}, nil
+}
+
+func (*boundaryTeamStub) Create(_ context.Context, _ service.AuthenticatedUser, req model.CreateTeamRequest) (model.AdminTeam, error) {
+	now := time.Now().UTC()
+	return model.AdminTeam{ID: 1, Slug: req.Slug, Name: req.Name, Description: req.Description, Version: 1, Scopes: []model.TeamScope{}, CreatedAt: now, UpdatedAt: now}, nil
+}
+
+func (*boundaryTeamStub) Update(_ context.Context, _ service.AuthenticatedUser, teamID uint64, _ model.UpdateTeamRequest) (model.AdminTeam, error) {
+	now := time.Now().UTC()
+	return model.AdminTeam{ID: teamID, Slug: "payments-platform", Name: "Payments Platform Updated", Version: 2, Scopes: []model.TeamScope{}, CreatedAt: now, UpdatedAt: now}, nil
+}
+
+func (*boundaryTeamStub) Archive(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
+func (*boundaryTeamStub) ListMembers(context.Context, uint64) ([]model.TeamMember, error) {
+	return []model.TeamMember{}, nil
+}
+
+func (*boundaryTeamStub) UpsertMember(_ context.Context, _ service.AuthenticatedUser, teamID, userID uint64, req model.UpsertTeamMemberRequest) (model.TeamMember, error) {
+	now := time.Now().UTC()
+	role := req.Role
+	if role == "" {
+		role = model.TeamRoleMember
+	}
+	return model.TeamMember{TeamID: teamID, UserID: userID, Email: "editor@example.com", DisplayName: "Editor", UserRole: "editor", Role: role, Source: model.TeamMemberSourceManual, CreatedAt: now}, nil
+}
+
+func (*boundaryTeamStub) RemoveMember(context.Context, service.AuthenticatedUser, uint64, uint64) error {
+	return nil
+}
+
+func (*boundaryTeamStub) ReplaceScopes(_ context.Context, _ service.AuthenticatedUser, teamID uint64, req model.ReplaceTeamScopesRequest) (model.TeamScopeListResponse, error) {
+	return model.TeamScopeListResponse{TeamID: teamID, Scopes: req.Scopes}, nil
+}
+
+type boundarySecurityPolicyStub struct{}
+
+func (*boundarySecurityPolicyStub) Get(context.Context) (model.SecurityPolicy, error) {
+	now := time.Now().UTC()
+	return model.SecurityPolicy{AppliesToLocalPasswordLogins: true, UpdatedAt: &now}, nil
+}
+
+func (*boundarySecurityPolicyStub) GetForActor(context.Context, service.AuthenticatedUser) (model.SecurityPolicyMeResponse, error) {
+	return model.SecurityPolicyMeResponse{AppliesToLocalPasswordLogins: true}, nil
+}
+
+func (*boundarySecurityPolicyStub) Update(_ context.Context, actor service.AuthenticatedUser, req model.UpdateSecurityPolicyRequest) (model.SecurityPolicy, error) {
+	uid := actor.ID
+	now := time.Now().UTC()
+	return model.SecurityPolicy{
+		RequireMFAForAdmins:           req.RequireMFAForAdmins,
+		RequireMFAForProductionAccess: req.RequireMFAForProductionAccess,
+		RequireMFAForAllUsers:         req.RequireMFAForAllUsers,
+		AppliesToLocalPasswordLogins:  true,
+		UpdatedByUserID:               &uid,
+		UpdatedAt:                     &now,
+	}, nil
 }

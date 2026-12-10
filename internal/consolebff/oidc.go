@@ -52,6 +52,12 @@ type OIDCRoleSyncer interface {
 	SyncOIDCRoleByEmailContext(ctx context.Context, verifiedEmail, desiredRole string) (changed bool, effectiveRole string, userID uint64, err error)
 }
 
+// OIDCTeamSyncer reconciles ONLY source='oidc' rows in team_members for a
+// verified pre-provisioned active user during OIDC login.
+type OIDCTeamSyncer interface {
+	SyncOIDCTeamsByEmailContext(ctx context.Context, verifiedEmail string, teamSlugs []string) error
+}
+
 // WithOIDC wires optional OIDC/SSO login endpoints into the Console BFF.
 // Passing nil provider or issuer leaves OIDC disabled.
 func WithOIDC(provider OIDCProvider, issuer OIDCSessionIssuer, auditor OIDCAuthAuditor) Option {
@@ -81,6 +87,17 @@ func WithOIDCRoleSync(mapping oidc.GroupRoleMapping, syncer OIDCRoleSyncer) Opti
 	}
 }
 
+// WithOIDCTeamSync enables optional OIDC group-to-team synchronization using
+// mapping and syncer (reconciling source='oidc' team_members rows only).
+func WithOIDCTeamSync(mapping oidc.GroupTeamMapping, syncer OIDCTeamSyncer) Option {
+	return func(h *handler) {
+		h.oidcTeamMapping = mapping
+		if syncer != nil {
+			h.oidcTeamSyncer = syncer
+		}
+	}
+}
+
 // WithOIDCAndRoleSync wires optional OIDC/SSO login alongside optional
 // group-to-role synchronization. When mapping is disabled, behavior matches WithOIDC.
 func WithOIDCAndRoleSync(provider OIDCProvider, issuer OIDCSessionIssuer, auditor OIDCAuthAuditor, mapping oidc.GroupRoleMapping, syncer OIDCRoleSyncer) Option {
@@ -88,6 +105,25 @@ func WithOIDCAndRoleSync(provider OIDCProvider, issuer OIDCSessionIssuer, audito
 		WithOIDC(provider, issuer, auditor)(h)
 		if mapping.Enabled() {
 			WithOIDCRoleSync(mapping, syncer)(h)
+		}
+	}
+}
+
+// WithOIDCAndGroupSync wires OIDC/SSO login alongside optional group-to-role
+// and group-to-team synchronization.
+func WithOIDCAndGroupSync(
+	provider OIDCProvider,
+	issuer OIDCSessionIssuer,
+	auditor OIDCAuthAuditor,
+	roleMapping oidc.GroupRoleMapping,
+	roleSyncer OIDCRoleSyncer,
+	teamMapping oidc.GroupTeamMapping,
+	teamSyncer OIDCTeamSyncer,
+) Option {
+	return func(h *handler) {
+		WithOIDCAndRoleSync(provider, issuer, auditor, roleMapping, roleSyncer)(h)
+		if teamMapping.Enabled() {
+			WithOIDCTeamSync(teamMapping, teamSyncer)(h)
 		}
 	}
 }
@@ -272,6 +308,15 @@ func (h *handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+		}
+	}
+
+	if h.oidcTeamMapping.Enabled() && h.oidcTeamSyncer != nil {
+		teamSlugs := h.oidcTeamMapping.ResolveTeamSlugs(verified.Groups)
+		if syncErr := h.oidcTeamSyncer.SyncOIDCTeamsByEmailContext(ctx, verified.Email, teamSlugs); syncErr != nil && !errors.Is(syncErr, service.ErrInvalidCredentials) {
+			h.emitOIDCAudit("rejected", nil)
+			http.Redirect(w, r, "/login?reason=oidc-failed", http.StatusSeeOther)
+			return
 		}
 	}
 

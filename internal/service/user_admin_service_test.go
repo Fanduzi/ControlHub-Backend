@@ -70,11 +70,14 @@ func (r *memoryUserAdminRepo) FindManagedUserByID(_ context.Context, userID uint
 	return &cp, r.hashes[userID], nil
 }
 
-func (r *memoryUserAdminRepo) CreateManagedUserWithAudit(_ context.Context, actorUserID uint64, email, displayName, roleName, passwordHash string, changes []model.AuditChange) (model.ManagedUser, error) {
+func (r *memoryUserAdminRepo) CreateManagedUserWithAudit(_ context.Context, actorUserID uint64, email, displayName, roleName, accessMode, passwordHash string, changes []model.AuditChange) (model.ManagedUser, error) {
 	for _, existing := range r.users {
 		if strings.EqualFold(existing.Email, email) {
 			return model.ManagedUser{}, ErrUserEmailConflict
 		}
+	}
+	if accessMode == "" {
+		accessMode = model.AccessModeGlobal
 	}
 	id := r.nextID
 	r.nextID++
@@ -83,6 +86,7 @@ func (r *memoryUserAdminRepo) CreateManagedUserWithAudit(_ context.Context, acto
 		Email:       email,
 		DisplayName: displayName,
 		Role:        roleName,
+		AccessMode:  accessMode,
 		IsActive:    true,
 		CreatedAt:   time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC),
 	}
@@ -122,6 +126,12 @@ func (r *memoryUserAdminRepo) UpdateManagedUserWithAudit(_ context.Context, acto
 		u.DisplayName = *patch.DisplayName
 	}
 	u.Role = nextRole
+	if patch.AccessMode != nil {
+		u.AccessMode = *patch.AccessMode
+	}
+	if nextRole == "admin" {
+		u.AccessMode = model.AccessModeGlobal
+	}
 	u.IsActive = nextActive
 	if patch.PasswordHash != nil {
 		r.hashes[targetUserID] = *patch.PasswordHash

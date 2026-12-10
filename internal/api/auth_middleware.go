@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -24,6 +25,11 @@ type actorRoleContextKey struct{}
 // actorEmailContextKey stores the authenticated actor's email from durable
 // server-owned user state.
 type actorEmailContextKey struct{}
+
+// actorUserContextKey stores the full live AuthenticatedUser resolved during
+// VerifyTokenContext so handlers can inspect MFA enrollment, security policy,
+// access mode, and scope without extra lookups.
+type actorUserContextKey struct{}
 
 // MaxQueryTokenAge is the fixed eight-hour freshness bound for governed-query
 // bearer credentials. This is a backend contract (Issue #21): no deployment
@@ -42,11 +48,26 @@ type QueryExecutionAuthConfig struct {
 // Authorization Version mismatch). It must not disclose which check failed.
 const controlledUnauthorizedMessage = "unauthorized"
 
+func withAuthenticatedUserContext(ctx context.Context, user *service.AuthenticatedUser) context.Context {
+	ctx = context.WithValue(ctx, actorContextKey{}, user.ID)
+	ctx = context.WithValue(ctx, actorRoleContextKey{}, user.Role)
+	ctx = context.WithValue(ctx, actorEmailContextKey{}, user.Email)
+	ctx = context.WithValue(ctx, actorUserContextKey{}, *user)
+	ctx = service.WithActiveQueryActorEmail(ctx, user.Email)
+	ctx = model.WithAccessScope(ctx, user.AccessScope)
+	ctx = service.WithActorMFAState(ctx, user.MFAEnrolled, user.SecurityPolicy.RequireMFAForProductionAccess)
+	return ctx
+}
+
 // requireAuthenticatedActor is the chi middleware factory for the base actor
 // check: verify token structure/signature and current Authorization Version,
-// enforce the fixed MaxQueryTokenAge freshness bound, and store the actor
-// user id and current role in context.
+// enforce the fixed MaxQueryTokenAge freshness bound, enforce live workspace
+// MFA policy compliance, and store actor identity and live AccessScope in ctx.
 func requireAuthenticatedActor(authService *service.AuthService, cfg QueryExecutionAuthConfig, emitter service.AuthAuditEmitter) func(http.Handler) http.Handler {
+	return requireAuthenticatedActorWithOptions(authService, cfg, emitter, false)
+}
+
+func requireAuthenticatedActorWithOptions(authService *service.AuthService, cfg QueryExecutionAuthConfig, emitter service.AuthAuditEmitter, allowMFAPending bool) func(http.Handler) http.Handler {
 	clock := cfg.Clock
 	if clock == nil {
 		clock = time.Now
@@ -64,11 +85,11 @@ func requireAuthenticatedActor(authService *service.AuthService, cfg QueryExecut
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
 				return
 			}
-			ctx := context.WithValue(r.Context(), actorContextKey{}, user.ID)
-			ctx = context.WithValue(ctx, actorRoleContextKey{}, user.Role)
-			ctx = context.WithValue(ctx, actorEmailContextKey{}, user.Email)
-			ctx = service.WithActiveQueryActorEmail(ctx, user.Email)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			if !allowMFAPending && user.RequiresMFAEnrollment() {
+				writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", service.ErrMFAEnrollmentRequired.Error())
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(withAuthenticatedUserContext(r.Context(), user)))
 		})
 	}
 }
@@ -152,35 +173,18 @@ func extractResourceIDFromPath(path string) (uint64, bool) {
 }
 
 // requireFreshQueryActor is the chi middleware factory mounted on query
-// execute/history routes. It performs the base current-state check and
-// additionally rejects credentials whose embedded issuedAt is at least
-// MaxQueryTokenAge old (fixed eight-hour freshness for governed query).
-// Expiry uses the same generic 401 as other auth failures.
+// execute/history and admin routes. It performs the base current-state check,
+// enforces the fixed eight-hour freshness bound, and enforces live workspace
+// MFA compliance.
 func requireFreshQueryActor(authService *service.AuthService, cfg QueryExecutionAuthConfig, emitter service.AuthAuditEmitter) func(http.Handler) http.Handler {
-	clock := cfg.Clock
-	if clock == nil {
-		clock = time.Now
-	}
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			user, ok := verifyBearer(authService, emitter, w, r)
-			if !ok {
-				return
-			}
-			// Query execution is a higher-risk surface than read/list routes,
-			// so token freshness is bounded here by a fixed eight-hour constant.
-			if clock().Sub(user.IssuedAt) >= MaxQueryTokenAge {
-				emitter.EmitAuthAudit("auth.bearer", "rejected", &user.ID, nil)
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized", controlledUnauthorizedMessage)
-				return
-			}
-			ctx := context.WithValue(r.Context(), actorContextKey{}, user.ID)
-			ctx = context.WithValue(ctx, actorRoleContextKey{}, user.Role)
-			ctx = context.WithValue(ctx, actorEmailContextKey{}, user.Email)
-			ctx = service.WithActiveQueryActorEmail(ctx, user.Email)
-			next.ServeHTTP(w, r.WithContext(ctx))
-		})
-	}
+	return requireAuthenticatedActorWithOptions(authService, cfg, emitter, false)
+}
+
+// requireFreshQueryActorAllowMFAPending admits authenticated operators who are
+// required to enroll in TOTP MFA so they can inspect /security-policy/me,
+// enroll/verify TOTP, rotate their password, or revoke their own sessions (M3).
+func requireFreshQueryActorAllowMFAPending(authService *service.AuthService, cfg QueryExecutionAuthConfig, emitter service.AuthAuditEmitter) func(http.Handler) http.Handler {
+	return requireAuthenticatedActorWithOptions(authService, cfg, emitter, true)
 }
 
 // verifyBearer extracts the bearer token from the Authorization header, verifies
@@ -249,4 +253,9 @@ func actorRoleFromContext(ctx context.Context) (string, bool) {
 func actorEmailFromContext(ctx context.Context) string {
 	email, _ := ctx.Value(actorEmailContextKey{}).(string)
 	return email
+}
+
+func actorUserFromContext(ctx context.Context) (service.AuthenticatedUser, bool) {
+	user, ok := ctx.Value(actorUserContextKey{}).(service.AuthenticatedUser)
+	return user, ok
 }

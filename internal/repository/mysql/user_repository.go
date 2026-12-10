@@ -67,23 +67,38 @@ func (r *UserRepository) FindByID(id uint64) (*model.UserCredential, error) {
 }
 
 func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model.UserCredential, error) {
+	var (
+		item                       model.UserCredential
+		active                     int
+		mfaEnabled                 int
+		reqAdmins, reqProd, reqAll int
+	)
 	if r.readModel != nil {
-		// Single-row PK lookup without JOIN roles or shipping Argon2id
-		// password_hash: guarantees 0 ms staleness against external CLI
-		// (cmd/bootstrap-admin) or SQL disablement/role changes while avoiding
-		// the JOIN on every authenticated request.
-		var item model.UserCredential
+		// Single-row PK lookup joined to live user_mfa_totp and singleton
+		// security_policies (never cached in RCU): guarantees 0 ms staleness
+		// against external CLI/SQL disablement, role changes, MFA enrollment,
+		// and security-policy tightening.
 		var roleID uint64
-		var active int
 		err := r.db.QueryRowContext(ctx, `
-			select id, email, role_id, is_active, authorization_version
-			from users
-			where id = ?`, id).Scan(
+			select u.id, u.email, u.role_id, u.is_active, u.access_mode, u.authorization_version,
+			       coalesce(m.enabled, 0),
+			       coalesce(sp.require_mfa_for_admins, 0),
+			       coalesce(sp.require_mfa_for_production_access, 0),
+			       coalesce(sp.require_mfa_for_all_users, 0)
+			from users u
+			left join user_mfa_totp m on m.user_id = u.id
+			left join security_policies sp on sp.id = 1
+			where u.id = ?`, id).Scan(
 			&item.ID,
 			&item.Email,
 			&roleID,
 			&active,
+			&item.AccessMode,
 			&item.AuthorizationVersion,
+			&mfaEnabled,
+			&reqAdmins,
+			&reqProd,
+			&reqAll,
 		)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -92,27 +107,46 @@ func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model
 			return nil, err
 		}
 		item.IsActive = active != 0
+		item.MFAEnrolled = mfaEnabled != 0
+		item.SecurityPolicy = model.SecurityPolicy{
+			RequireMFAForAdmins:           reqAdmins != 0,
+			RequireMFAForProductionAccess: reqProd != 0,
+			RequireMFAForAllUsers:         reqAll != 0,
+			AppliesToLocalPasswordLogins:  true,
+		}
 		if roleName, ok, rErr := r.readModel.GetRoleNameByID(ctx, roleID); rErr == nil && ok {
 			item.RoleName = roleName
+			if err := r.attachLiveAccessScope(ctx, &item); err != nil {
+				return nil, err
+			}
 			return &item, nil
 		}
 	}
 	query := `
 	select users.id, users.email, roles.name, users.password_hash,
-	       users.is_active, users.authorization_version
+	       users.is_active, users.access_mode, users.authorization_version,
+	       coalesce(m.enabled, 0),
+	       coalesce(sp.require_mfa_for_admins, 0),
+	       coalesce(sp.require_mfa_for_production_access, 0),
+	       coalesce(sp.require_mfa_for_all_users, 0)
 	from users
 	join roles on roles.id = users.role_id
+	left join user_mfa_totp m on m.user_id = users.id
+	left join security_policies sp on sp.id = 1
 	where users.id = ?`
 
-	var item model.UserCredential
-	var active int
 	err := r.db.QueryRowContext(ctx, query, id).Scan(
 		&item.ID,
 		&item.Email,
 		&item.RoleName,
 		&item.PasswordHash,
 		&active,
+		&item.AccessMode,
 		&item.AuthorizationVersion,
+		&mfaEnabled,
+		&reqAdmins,
+		&reqProd,
+		&reqAll,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -121,7 +155,30 @@ func (r *UserRepository) FindByIDContext(ctx context.Context, id uint64) (*model
 		return nil, err
 	}
 	item.IsActive = active != 0
+	item.MFAEnrolled = mfaEnabled != 0
+	item.SecurityPolicy = model.SecurityPolicy{
+		RequireMFAForAdmins:           reqAdmins != 0,
+		RequireMFAForProductionAccess: reqProd != 0,
+		RequireMFAForAllUsers:         reqAll != 0,
+		AppliesToLocalPasswordLogins:  true,
+	}
+	if err := r.attachLiveAccessScope(ctx, &item); err != nil {
+		return nil, err
+	}
 	return &item, nil
+}
+
+func (r *UserRepository) attachLiveAccessScope(ctx context.Context, item *model.UserCredential) error {
+	if item.RoleName == "admin" || item.AccessMode != model.AccessModeScoped {
+		item.AccessScope = model.UnrestrictedAccessScope()
+		return nil
+	}
+	scope, err := loadUserAccessScope(ctx, r.db, item.ID)
+	if err != nil {
+		return err
+	}
+	item.AccessScope = scope
+	return nil
 }
 
 // ChangeRole sets role_id from roles.name and bumps authorization_version in one

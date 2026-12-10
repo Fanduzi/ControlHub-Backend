@@ -190,6 +190,8 @@ func writeUserMFAError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusForbidden, "invalid_credentials", err.Error())
 	case errors.Is(err, service.ErrLoginConcurrencyLimited):
 		writeLoginRateLimited(w)
+	case errors.Is(err, service.ErrMFARequiredByPolicy):
+		writeJSONError(w, http.StatusConflict, "mfa_required_by_policy", service.ErrMFARequiredByPolicy.Error())
 	case errors.Is(err, service.ErrSelfActionForbidden):
 		writeJSONError(w, http.StatusForbidden, "self_action_forbidden", err.Error())
 	case errors.Is(err, service.ErrQueryCredentialForbidden):

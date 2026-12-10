@@ -4,6 +4,30 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-10
+
+### Added
+- **DB-Managed Workbook Engine Configurations** (#337): Added `workbook_engine_configs` (migration `00051`) and operator-session-only `/admin/workbook-engines` (`GET`, `/admin/workbook-engines/{resourceId}` `GET`/`PUT`/`DELETE`) for ClickHouse, Redis, and MongoDB workbook targets with Managed Vault secret lookup (`secretSource`), immediate target pool cache invalidation, `enabled=false` override precedence over legacy file approvals, fail-closed database error handling, `workbook_engine.updated` governance webhook emission, and `409 conflict` on concurrent initial creation.
+- **Canonical Environment Tier (`environments.tier`)** (#339): Added `environments.tier ENUM('production','staging','development','test') NOT NULL DEFAULT 'production'` (migration `00052`) with conservative fail-closed backfill and exposed `tier` on `GET /environments`. Unified production-safety checks across SQL execution, workbook engine policies, personal tokens, and MFA production-access enforcement on `model.Environment.IsProduction()`.
+- **Multi-Team Directory & Fail-Closed Scoped RBAC** (#339):
+  - Added `teams` (immutable `slug`, optional 1:1 `owner_id`, `archived_at` soft-delete, `version`), `team_members` (`role: lead|member`, `source: manual|oidc`), `team_scopes` (within-row `environment AND owner`, cross-row/team `OR`, generated deduplication keys), and `users.access_mode ENUM('global','scoped') NOT NULL DEFAULT 'global'` (migration `00052`).
+  - Added authenticated non-sensitive `GET /teams` (omits member lists and emails) and admin-only `/admin/teams`, `/admin/teams/{id}`, `/admin/teams/{id}/members`, `/admin/teams/{id}/members/{userId}`, `/admin/teams/{id}/scopes`, plus `accessMode` support on `POST /admin/users`, `PATCH /admin/users/{id}`, and `ManagedUser`.
+  - Enforced a single live `AccessScope` seam (zero revocation lag) across all 4 auth entry points (including personal machine tokens), SQL list/overview pagination counts (bypassing RCU caches for scoped actors), direct ID `404` concealment, redacted `TopologyNode` stubs (`restricted: true`), all 5 query engines + explain/schema/saved-statements/active-query-kill, and shared `ServiceInvestigationRuns`.
+  - Added opt-in OIDC group-to-team sync (`CONTROLHUB_OIDC_TEAM_GROUPS_MAP`) reconciling only `source='oidc'` rows while leaving `source='manual'` memberships untouched.
+- **Admin-Enforced Workspace MFA Policy & Break-Glass Reset** (#339):
+  - Added singleton `security_policies` table (migration `00052`, seeded `(1, 0, 0, 0)`), `GET /security-policy/me` (`allowMFAPending`), and admin `GET`/`PUT /admin/security-policy` (`appliesToLocalPasswordLogins: true`; OIDC `amr`/`acr` verification tracked as a follow-up).
+  - Enforced anti-lockout (`409 actor_mfa_enrollment_required`), per-request `403 mfa_enrollment_required` with explicit enrollment allowlist, `409 mfa_required_by_policy` on `/me/mfa/totp/disable`, personal token compliance checks (`403`/`401`), and production query execution gating (`requireMfaForProductionAccess`).
+  - Added break-glass CLI `controlhub security-policy reset` with atomic audit and `controlhub doctor` check #9 (`security_policy`) warning if admin MFA enforcement is enabled with `0` enrolled active administrators.
+- **Hardened Enterprise WeCom (`wecom`) Webhooks, Encrypted URLs & Event Expansion** (#339):
+  - Added `payloadFormat: "wecom"` with Markdown metacharacter escaping, CJK-safe UTF-8 rune truncation, 4,096-byte content cap, per-target 20 msg/min rate limiting, and host pinning (`qyapi.weixin.qq.com/cgi-bin/webhook/send`).
+  - Encrypted webhook URLs at rest in `governance_webhooks.url_ciphertext` (migration `00052`) while storing and returning query-redacted URLs (`?key=****abcd`) across APIs, audit logs, and deliveries.
+  - Added HTTP 2xx IM business-level error inspection (`wecom_errcode_<n>`, `dingtalk_errcode_<n>`, `feishu_errcode_<n>`), replay format safety (`409 webhook_format_changed`), and new non-secret allowlisted events (`security_policy.updated`, `team.membership_changed`, `workbook_engine.updated`).
+
+### Changed
+- **Backend Hotspot Decomposition** (#339): Split `internal/service/pg_binding_gate.go` (into `pg_binding_gate.go` + `pg_binding_gate_stages.go`), `internal/repository/mysql/resource_repository.go` (into `resource_repository.go` + `resource_repository_writes.go`), and sibling files cleanly under 800 lines per non-test file with zero behavior change.
+- **Workbook Secret Guard Precision** (#339): Exempted legitimate database data-name map paths (`collections.*`, `hashFields.*`, `tables.*`, `keys`, `listKeys`, `hashKeys`, `setKeys`, `zsetKeys`, `metadataKeys`) in `walkForbiddenSecrets` so schema-level secret keys still fail closed without rejecting valid column/field names.
+- **Release Prep (`1.1.0`)**: Bumped OpenAPI (`internal/openapi/openapi.yaml`), Helm chart (`charts/controlhub/Chart.yaml`), agent bridge (`internal/agentbridge`), and webhook user-agent (`ControlHub-Webhook/1.1.0`) to `1.1.0`; extended real-MySQL cross-version upgrade/rollback verification through `00052` and updated `docs/upgrading.md`.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added

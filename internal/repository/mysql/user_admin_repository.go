@@ -37,7 +37,7 @@ func (r *UserRepository) ListManagedUsers(ctx context.Context, filter model.Mana
 	}
 
 	query := `
-		select u.id, u.email, u.display_name, roles.name, u.is_active, coalesce(m.enabled, 0), u.created_at
+		select u.id, u.email, u.display_name, roles.name, u.access_mode, u.is_active, coalesce(m.enabled, 0), u.created_at
 		from users u
 		join roles on roles.id = u.role_id
 		left join user_mfa_totp m on m.user_id = u.id`
@@ -57,8 +57,11 @@ func (r *UserRepository) ListManagedUsers(ctx context.Context, filter model.Mana
 		var item model.ManagedUser
 		var active int
 		var mfaEnabled int
-		if err := rows.Scan(&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &mfaEnabled, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Email, &item.DisplayName, &item.Role, &item.AccessMode, &active, &mfaEnabled, &item.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan managed user: %w", err)
+		}
+		if item.AccessMode == "" {
+			item.AccessMode = model.AccessModeGlobal
 		}
 		item.IsActive = active != 0
 		item.MFAEnabled = mfaEnabled != 0
@@ -78,18 +81,21 @@ func (r *UserRepository) FindManagedUserByID(ctx context.Context, userID uint64)
 	var active int
 	var mfaEnabled int
 	err := r.db.QueryRowContext(ctx, `
-		select u.id, u.email, u.display_name, roles.name, u.is_active, coalesce(m.enabled, 0), u.created_at, u.password_hash
+		select u.id, u.email, u.display_name, roles.name, u.access_mode, u.is_active, coalesce(m.enabled, 0), u.created_at, u.password_hash
 		from users u
 		join roles on roles.id = u.role_id
 		left join user_mfa_totp m on m.user_id = u.id
 		where u.id = ?`, userID).Scan(
-		&item.ID, &item.Email, &item.DisplayName, &item.Role, &active, &mfaEnabled, &item.CreatedAt, &hash,
+		&item.ID, &item.Email, &item.DisplayName, &item.Role, &item.AccessMode, &active, &mfaEnabled, &item.CreatedAt, &hash,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", nil
 		}
 		return nil, "", fmt.Errorf("find managed user: %w", err)
+	}
+	if item.AccessMode == "" {
+		item.AccessMode = model.AccessModeGlobal
 	}
 	item.IsActive = active != 0
 	item.MFAEnabled = mfaEnabled != 0
@@ -102,9 +108,12 @@ func (r *UserRepository) FindManagedUserByID(ctx context.Context, userID uint64)
 func (r *UserRepository) CreateManagedUserWithAudit(
 	ctx context.Context,
 	actorUserID uint64,
-	email, displayName, roleName, passwordHash string,
+	email, displayName, roleName, accessMode, passwordHash string,
 	changes []model.AuditChange,
 ) (model.ManagedUser, error) {
+	if accessMode == "" {
+		accessMode = model.AccessModeGlobal
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.ManagedUser{}, fmt.Errorf("begin create user tx: %w", err)
@@ -120,9 +129,9 @@ func (r *UserRepository) CreateManagedUserWithAudit(
 	}
 
 	res, err := tx.ExecContext(ctx, `
-		insert into users (email, password_hash, display_name, role_id, is_active, authorization_version)
-		values (?, ?, ?, ?, 1, 1)`,
-		email, passwordHash, displayName, roleID,
+		insert into users (email, password_hash, display_name, role_id, is_active, access_mode, authorization_version)
+		values (?, ?, ?, ?, 1, ?, 1)`,
+		email, passwordHash, displayName, roleID, accessMode,
 	)
 	if err != nil {
 		if isMySQLDuplicateKey(err) {
@@ -142,11 +151,11 @@ func (r *UserRepository) CreateManagedUserWithAudit(
 	var created model.ManagedUser
 	var active int
 	if err := tx.QueryRowContext(ctx, `
-		select u.id, u.email, u.display_name, roles.name, u.is_active, u.created_at
+		select u.id, u.email, u.display_name, roles.name, u.access_mode, u.is_active, u.created_at
 		from users u
 		join roles on roles.id = u.role_id
 		where u.id = ?`, uint64(id)).Scan(
-		&created.ID, &created.Email, &created.DisplayName, &created.Role, &active, &created.CreatedAt,
+		&created.ID, &created.Email, &created.DisplayName, &created.Role, &created.AccessMode, &active, &created.CreatedAt,
 	); err != nil {
 		return model.ManagedUser{}, fmt.Errorf("reload created user: %w", err)
 	}
@@ -180,16 +189,17 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 		currentDisplayName string
 		currentRoleID      uint64
 		currentRoleName    string
+		currentAccessMode  string
 		currentActiveInt   int
 		createdAt          time.Time
 	)
 	err = tx.QueryRowContext(ctx, `
-		select u.email, u.display_name, u.role_id, roles.name, u.is_active, u.created_at
+		select u.email, u.display_name, u.role_id, roles.name, u.access_mode, u.is_active, u.created_at
 		from users u
 		join roles on roles.id = u.role_id
 		where u.id = ?
 		for update`, targetUserID).Scan(
-		&currentEmail, &currentDisplayName, &currentRoleID, &currentRoleName, &currentActiveInt, &createdAt,
+		&currentEmail, &currentDisplayName, &currentRoleID, &currentRoleName, &currentAccessMode, &currentActiveInt, &createdAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -198,6 +208,9 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 		return model.ManagedUser{}, fmt.Errorf("lock managed user: %w", err)
 	}
 	currentActive := currentActiveInt != 0
+	if currentAccessMode == "" {
+		currentAccessMode = model.AccessModeGlobal
+	}
 
 	nextDisplayName := currentDisplayName
 	if patch.DisplayName != nil {
@@ -213,6 +226,16 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 			return model.ManagedUser{}, fmt.Errorf("lookup target role: %w", err)
 		}
 		nextRoleName = *patch.Role
+	}
+	nextAccessMode := currentAccessMode
+	if patch.AccessMode != nil {
+		nextAccessMode = *patch.AccessMode
+	}
+	if nextRoleName == "admin" {
+		if patch.AccessMode != nil && *patch.AccessMode == model.AccessModeScoped {
+			return model.ManagedUser{}, fmt.Errorf("%w: admin accounts must use global accessMode", service.ErrValidationFailed)
+		}
+		nextAccessMode = model.AccessModeGlobal
 	}
 	nextActive := currentActive
 	if patch.IsActive != nil {
@@ -241,12 +264,12 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 
 	rotateAuthVersion := nextRoleID != currentRoleID || nextActive != currentActive || patch.PasswordHash != nil
 
-	setClauses := []string{"display_name = ?", "role_id = ?", "is_active = ?"}
+	setClauses := []string{"display_name = ?", "role_id = ?", "access_mode = ?", "is_active = ?"}
 	activeFlag := 0
 	if nextActive {
 		activeFlag = 1
 	}
-	args := []any{nextDisplayName, nextRoleID, activeFlag}
+	args := []any{nextDisplayName, nextRoleID, nextAccessMode, activeFlag}
 	if patch.PasswordHash != nil {
 		setClauses = append(setClauses, "password_hash = ?")
 		args = append(args, *patch.PasswordHash)
@@ -279,6 +302,7 @@ func (r *UserRepository) UpdateManagedUserWithAudit(
 		Email:       currentEmail,
 		DisplayName: nextDisplayName,
 		Role:        nextRoleName,
+		AccessMode:  nextAccessMode,
 		IsActive:    nextActive,
 		MFAEnabled:  mfaEnabledInt != 0,
 		CreatedAt:   createdAt.UTC(),

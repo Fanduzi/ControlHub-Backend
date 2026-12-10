@@ -150,7 +150,7 @@ func (s *DeploymentService) Investigate(ctx context.Context, databaseID uint64, 
 	nodes := make(map[uint64]model.TopologyNode, len(graph.Nodes))
 	var candidates []uint64
 	for _, node := range graph.Nodes {
-		if node.Archived {
+		if node.Archived || node.Restricted {
 			continue
 		}
 		nodes[node.ID] = node
@@ -296,7 +296,7 @@ func (s *DeploymentService) investigateService(ctx context.Context, serviceID ui
 	}
 	out.TopologyTruncated = graph.Truncated
 	for _, node := range graph.Nodes {
-		if node.ID == serviceID || node.Archived {
+		if node.ID == serviceID || node.Archived || node.Restricted {
 			continue
 		}
 		if len(out.Dependencies) == investigationLimit {

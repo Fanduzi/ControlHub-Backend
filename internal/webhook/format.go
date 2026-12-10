@@ -6,14 +6,18 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fan/controlhub/internal/model"
 )
 
-const maxFormattedSummaryValueLen = 256
+const (
+	maxFormattedSummaryValueRunes = 256
+	maxWeComMarkdownBytes         = 4096
+)
 
 // FormatPayload renders a sanitized governance event into the requested
-// outbound webhook payload format (controlhub, slack, feishu, or dingtalk).
+// outbound webhook payload format (controlhub, slack, feishu, dingtalk, or wecom).
 // Empty format defaults to "controlhub" for full backward compatibility.
 // Signing secrets, DSNs, and tokens must never appear in the formatted output.
 func FormatPayload(format, deliveryID string, ev model.GovernanceWebhookEvent) ([]byte, error) {
@@ -39,6 +43,8 @@ func FormatPayload(format, deliveryID string, ev model.GovernanceWebhookEvent) (
 		return formatFeishuPayload(deliveryID, occurredAt, ev)
 	case model.WebhookPayloadFormatDingTalk:
 		return formatDingTalkPayload(deliveryID, occurredAt, ev)
+	case model.WebhookPayloadFormatWeCom:
+		return formatWeComPayload(deliveryID, occurredAt, ev)
 	default:
 		return nil, fmt.Errorf("unsupported webhook payload format %q", format)
 	}
@@ -183,6 +189,91 @@ func formatDingTalkPayload(deliveryID, occurredAt string, ev model.GovernanceWeb
 	})
 }
 
+func formatWeComPayload(deliveryID, occurredAt string, ev model.GovernanceWebhookEvent) ([]byte, error) {
+	var mdLines []string
+	mdLines = append(mdLines,
+		"### ControlHub Governance Event",
+		fmt.Sprintf("> **Event:** `%s`", escapeMarkdownText(ev.EventType)),
+		fmt.Sprintf("> **Occurred At:** %s", escapeMarkdownText(occurredAt)),
+		fmt.Sprintf("> **Delivery ID:** `%s`", escapeMarkdownText(deliveryID)),
+	)
+	if ev.ActorUserID != nil {
+		mdLines = append(mdLines, fmt.Sprintf("> **Actor User ID:** %d", *ev.ActorUserID))
+	}
+	if ev.TargetResourceID != nil {
+		mdLines = append(mdLines, fmt.Sprintf("> **Target Resource ID:** %d", *ev.TargetResourceID))
+	}
+	if summaryLines := sortedSummaryLines(ev.Summary, "- **%s:** `%s`"); len(summaryLines) > 0 {
+		mdLines = append(mdLines, "", "**Summary**", strings.Join(summaryLines, "\n"))
+	}
+
+	content := truncateUTF8Bytes(strings.Join(mdLines, "\n"), maxWeComMarkdownBytes)
+	return json.Marshal(map[string]any{
+		"msgtype": "markdown",
+		"markdown": map[string]any{
+			"content": content,
+		},
+	})
+}
+
+var markdownMetaReplacer = strings.NewReplacer(
+	"`", "'",
+	"[", "\\[",
+	"]", "\\]",
+	"<", "&lt;",
+	">", "&gt;",
+)
+
+func escapeMarkdownText(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return markdownMetaReplacer.Replace(s)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	b.WriteString("...")
+	return b.String()
+}
+
+// truncateUTF8Bytes caps s to at most maxBytes valid UTF-8 bytes (preserving
+// multi-byte CJK runes without splitting code points).
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return ellipsis[:maxBytes]
+	}
+	limit := maxBytes - len(ellipsis)
+	cut := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	return s[:cut] + ellipsis
+}
+
 func sortedSummaryLines(summary map[string]any, lineFmt string) []string {
 	if len(summary) == 0 {
 		return nil
@@ -194,13 +285,11 @@ func sortedSummaryLines(summary map[string]any, lineFmt string) []string {
 	slices.Sort(keys)
 	lines := make([]string, 0, len(keys))
 	for _, k := range keys {
+		safeKey := escapeMarkdownText(k)
 		val := fmt.Sprintf("%v", summary[k])
-		val = strings.ReplaceAll(val, "\r", " ")
-		val = strings.ReplaceAll(val, "\n", " ")
-		if len(val) > maxFormattedSummaryValueLen {
-			val = val[:maxFormattedSummaryValueLen] + "..."
-		}
-		lines = append(lines, fmt.Sprintf(lineFmt, k, val))
+		val = escapeMarkdownText(val)
+		val = truncateRunes(val, maxFormattedSummaryValueRunes)
+		lines = append(lines, fmt.Sprintf(lineFmt, safeKey, val))
 	}
 	return lines
 }

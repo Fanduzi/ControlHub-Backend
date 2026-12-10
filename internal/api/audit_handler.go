@@ -44,6 +44,10 @@ func handleListResourceAuditEvents(auditService *service.AuditService) http.Hand
 		}
 		items, err := auditService.ListByResourceIDContext(r.Context(), id)
 		if err != nil {
+			if errors.Is(err, service.ErrResourceNotFound) {
+				writeServiceError(w, err)
+				return
+			}
 			writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 			return
 		}

@@ -44,7 +44,18 @@ func TestOpenAPIUserAdminAndReadinessContract(t *testing.T) {
 		{"/me/mfa/totp/enroll", "POST", []string{"200", "400", "401", "403"}},
 		{"/me/mfa/totp/verify", "POST", []string{"200", "400", "401", "403"}},
 		{"/me/mfa/totp/recovery-codes/regenerate", "POST", []string{"200", "400", "401", "403", "429"}},
-		{"/me/mfa/totp/disable", "POST", []string{"200", "400", "401", "403", "429"}},
+		{"/me/mfa/totp/disable", "POST", []string{"200", "400", "401", "403", "409", "429"}},
+		{"/security-policy/me", "GET", []string{"200", "401", "403"}},
+		{"/admin/security-policy", "GET", []string{"200", "401", "403"}},
+		{"/admin/security-policy", "PUT", []string{"200", "400", "401", "403", "409"}},
+		{"/admin/teams", "GET", []string{"200", "400", "401", "403"}},
+		{"/admin/teams", "POST", []string{"201", "400", "401", "403", "404", "409"}},
+		{"/admin/teams/{id}", "PATCH", []string{"200", "400", "401", "403", "404", "409"}},
+		{"/admin/teams/{id}", "DELETE", []string{"204", "400", "401", "403", "404"}},
+		{"/admin/teams/{id}/members", "GET", []string{"200", "400", "401", "403", "404"}},
+		{"/admin/teams/{id}/members/{userId}", "PUT", []string{"200", "400", "401", "403", "404", "409"}},
+		{"/admin/teams/{id}/members/{userId}", "DELETE", []string{"204", "400", "401", "403", "404", "409"}},
+		{"/admin/teams/{id}/scopes", "PUT", []string{"200", "400", "401", "403", "404", "409"}},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") {
@@ -112,7 +123,7 @@ func TestOpenAPIUserAdminAndReadinessContract(t *testing.T) {
 	if userSchema == nil {
 		t.Fatal("ManagedUser schema missing")
 	}
-	for _, field := range []string{"id", "email", "displayName", "role", "isActive", "createdAt"} {
+	for _, field := range []string{"id", "email", "displayName", "role", "accessMode", "isActive", "createdAt"} {
 		if userSchema.Properties[field] == nil || !slices.Contains(userSchema.Required, field) {
 			t.Fatalf("ManagedUser.%s must be present and required", field)
 		}

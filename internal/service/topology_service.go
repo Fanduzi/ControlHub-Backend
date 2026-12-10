@@ -54,15 +54,22 @@ func (s *TopologyService) BuildTopologyContext(ctx context.Context, query model.
 		return s.buildTopologyCandidates(ctx, query)
 	}
 
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	restrictedScope := hasScope && !scope.Unrestricted
+
 	root, err := s.repo.GetResourceContext(ctx, query.RootID)
 	if err != nil {
 		return nil, err
+	}
+	if restrictedScope && !scope.Allows(root.EnvironmentID, root.OwnerID) {
+		return nil, ErrResourceNotFound
 	}
 	if query.EnvironmentID != 0 && root.EnvironmentID != query.EnvironmentID {
 		return nil, ErrResourceNotFound
 	}
 
 	nodeSet := map[uint64]*model.Resource{root.ID: root}
+	restrictedSet := map[uint64]bool{}
 	edgeSet := map[uint64]model.ResourceRelation{}
 	distance := map[uint64]int{root.ID: 0}
 	truncated := false
@@ -106,8 +113,15 @@ func (s *TopologyService) BuildTopologyContext(ctx context.Context, query model.
 		}
 		fetched := map[uint64]*model.Resource{}
 		if len(pendingIDs) > 0 {
+			fetchCtx := ctx
+			if restrictedScope {
+				// Fetch full neighbor records so out-of-scope neighbors become
+				// redacted stubs (preserving edge existence without leaking
+				// details, B5) rather than disappearing silently.
+				fetchCtx = model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
+			}
 			var fetchErr error
-			fetched, fetchErr = s.repo.GetResourcesByIDsContext(ctx, pendingIDs)
+			fetched, fetchErr = s.repo.GetResourcesByIDsContext(fetchCtx, pendingIDs)
 			if fetchErr != nil {
 				return nil, fetchErr
 			}
@@ -139,9 +153,19 @@ func (s *TopologyService) BuildTopologyContext(ctx context.Context, query model.
 					if query.EnvironmentID != 0 && res.EnvironmentID != query.EnvironmentID {
 						continue
 					}
-					nodeSet[neighborID] = res
-					distance[neighborID] = hop + 1
-					nextFrontier = append(nextFrontier, neighborID)
+					if restrictedScope && !scope.Allows(res.EnvironmentID, res.OwnerID) {
+						nodeSet[neighborID] = &model.Resource{
+							ID:           res.ID,
+							ResourceType: res.ResourceType,
+						}
+						restrictedSet[neighborID] = true
+						distance[neighborID] = hop + 1
+						// Do not expand BFS past a restricted boundary.
+					} else {
+						nodeSet[neighborID] = res
+						distance[neighborID] = hop + 1
+						nextFrontier = append(nextFrontier, neighborID)
+					}
 				}
 			}
 			if !edgeSeen {
@@ -156,7 +180,7 @@ func (s *TopologyService) BuildTopologyContext(ctx context.Context, query model.
 	replicationInfo := computeReplicationChain(edgeSet)
 	clusterGroupKeys := computeClusterGroupKeys(nodeSet, edgeSet)
 
-	nodes := buildTopologyNodes(nodeSet, distance, edgeSet, root.ID, isDB, replicationInfo, clusterGroupKeys)
+	nodes := buildTopologyNodes(nodeSet, restrictedSet, distance, edgeSet, root.ID, isDB, replicationInfo, clusterGroupKeys)
 	edges := buildTopologyEdges(edgeSet, nodeSet)
 	groups := buildTopologyGroups(nodeSet)
 	problems := buildProblemSummaries(nodes)
@@ -175,6 +199,8 @@ func (s *TopologyService) BuildTopologyContext(ctx context.Context, query model.
 }
 
 func (s *TopologyService) buildTopologyCandidates(ctx context.Context, query model.TopologyQuery) (*model.TopologyResponse, error) {
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	restrictedScope := hasScope && !scope.Unrestricted
 	candidates, err := s.repo.ListTopologyCandidates(ctx, query.EnvironmentID, TopologyNodeCap+1)
 	if err != nil {
 		return nil, err
@@ -188,6 +214,9 @@ func (s *TopologyService) buildTopologyCandidates(ctx context.Context, query mod
 		if res.IsArchived() || !isTopologyCandidate(&res) {
 			continue
 		}
+		if restrictedScope && !scope.Allows(res.EnvironmentID, res.OwnerID) {
+			continue
+		}
 		if _, ok := nodeSet[res.ID]; ok {
 			continue
 		}
@@ -199,7 +228,7 @@ func (s *TopologyService) buildTopologyCandidates(ctx context.Context, query mod
 		distance[res.ID] = 0
 	}
 
-	nodes := buildTopologyNodes(nodeSet, distance, nil, 0, detectDatabaseTopology(nodeSet), nil, nil)
+	nodes := buildTopologyNodes(nodeSet, nil, distance, nil, 0, detectDatabaseTopology(nodeSet), nil, nil)
 	return &model.TopologyResponse{
 		Depth:              query.Depth,
 		Direction:          query.Direction,
@@ -491,6 +520,7 @@ func classifyEdgeSemanticType(rel model.ResourceRelation, nodeSet map[uint64]*mo
 
 func buildTopologyNodes(
 	nodeSet map[uint64]*model.Resource,
+	restrictedSet map[uint64]bool,
 	distance map[uint64]int,
 	edgeSet map[uint64]model.ResourceRelation,
 	rootID uint64,
@@ -500,6 +530,19 @@ func buildTopologyNodes(
 ) []model.TopologyNode {
 	nodes := make([]model.TopologyNode, 0, len(nodeSet))
 	for id, res := range nodeSet {
+		if restrictedSet[id] {
+			nodes = append(nodes, model.TopologyNode{
+				ID:                 id,
+				ResourceType:       res.ResourceType,
+				Restricted:         true,
+				Distance:           distance[id],
+				TopologyRole:       model.TopologyRoleGeneric,
+				TopologyLayer:      model.TopologyLayerGeneric,
+				VisualImportance:   1,
+				IsDatabaseTopology: isDatabaseTopology,
+			})
+			continue
+		}
 		role := classifyNodeRole(res, edgeSet)
 		layer := classifyTopologyLayer(role)
 		importance := classifyVisualImportance(res, role, id == rootID)

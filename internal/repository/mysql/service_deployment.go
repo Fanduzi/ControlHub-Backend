@@ -12,7 +12,7 @@ import (
 	"github.com/fan/controlhub/internal/service"
 )
 
-const nonProductionDeploymentEnvironment = `BINARY e.slug in ('dev','staging') and trim(e.name) <> '' and lower(trim(e.name)) not like 'prod%'`
+const nonProductionDeploymentEnvironment = `e.tier in ('staging','development','test')`
 const deploymentColumns = `event_id,service_resource_id,environment_id,deployed_at,source_url`
 
 type DeploymentRepository struct{ db *sql.DB }

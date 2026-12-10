@@ -170,6 +170,8 @@ func writeWorkbookEngineConfigError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "not_found", "workbook engine config not found")
 	case errors.Is(err, service.ErrResourceArchived):
 		writeJSONError(w, http.StatusConflict, "resource_archived", "cannot configure an archived resource")
+	case errors.Is(err, service.ErrConflict):
+		writeJSONError(w, http.StatusConflict, "conflict", err.Error())
 	default:
 		writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 	}

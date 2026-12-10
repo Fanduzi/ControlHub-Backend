@@ -148,6 +148,8 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
 		mock.ExpectQuery(`select engine, count\(\*\) from workbook_engine_configs where enabled = 1 group by engine`).
 			WillReturnRows(sqlmock.NewRows([]string{"engine", "c"}))
+		mock.ExpectQuery(`select require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users\s+from security_policies\s+where id = 1`).
+			WillReturnRows(sqlmock.NewRows([]string{"a", "p", "u"}).AddRow(0, 0, 0))
 
 		env := map[string]string{
 			"DATABASE_DSN":                                 rawDSN,
@@ -158,7 +160,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			"CONTROLHUB_REPLICA_ID":                        "replica-a",
 		}
 		report := RunDoctor(context.Background(), func(k string) string { return env[k] }, DoctorOptions{DB: db})
-		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 8 {
+		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 9 {
 			t.Fatalf("unexpected report: %+v", report)
 		}
 
@@ -211,6 +213,8 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
 		mock.ExpectQuery(`select engine, count\(\*\) from workbook_engine_configs where enabled = 1 group by engine`).
 			WillReturnRows(sqlmock.NewRows([]string{"engine", "c"}))
+		mock.ExpectQuery(`select require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users\s+from security_policies\s+where id = 1`).
+			WillReturnRows(sqlmock.NewRows([]string{"a", "p", "u"}).AddRow(0, 0, 0))
 
 		env := map[string]string{
 			"CONTROLHUB_ENVIRONMENT":            "nonproduction",
@@ -279,4 +283,59 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRunResetSecurityPolicy_ClearsFlagsAndAudits(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`select require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users\s+from security_policies\s+where id = 1\s+for update`).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "p", "u"}).AddRow(1, 1, 1))
+	mock.ExpectExec(`update security_policies\s+set require_mfa_for_admins = 0,\s+require_mfa_for_production_access = 0,\s+require_mfa_for_all_users = 0,\s+updated_by_user_id = null\s+where id = 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`insert into audit_events`).
+		WithArgs("security_policy.updated", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	res, err := RunResetSecurityPolicy(context.Background(), db)
+	if err != nil {
+		t.Fatalf("RunResetSecurityPolicy: %v", err)
+	}
+	if !res.PreviousRequireMFAForAdmins || !res.PreviousRequireMFAForProductionAccess || !res.PreviousRequireMFAForAllUsers {
+		t.Fatalf("unexpected previous flags: %+v", res)
+	}
+	var out bytes.Buffer
+	PrintSecurityPolicyResetReport(&out, res)
+	if !strings.Contains(out.String(), "true -> false") {
+		t.Fatalf("unexpected reset report: %s", out.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func TestDoctor_SecurityPolicyWarnsWhenZeroEnrolledAdmins(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	mock.ExpectQuery(`select require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users\s+from security_policies\s+where id = 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "p", "u"}).AddRow(1, 0, 0))
+	mock.ExpectQuery(`select count\(\*\)\s+from users u\s+join roles r on r\.id = u\.role_id\s+join user_mfa_totp m on m\.user_id = u\.id\s+where u\.is_active = 1 and r\.name = 'admin' and m\.enabled = 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
+
+	check := checkDoctorSecurityPolicy(context.Background(), db)
+	if check.Status != DoctorWarn || !strings.Contains(check.Message, "controlhub security-policy reset") {
+		t.Fatalf("expected warn with reset hint when 0 enrolled admins, got %+v", check)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
 }

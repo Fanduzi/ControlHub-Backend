@@ -41,12 +41,14 @@ func cloneOverviewSummary(src *model.OverviewSummary) *model.OverviewSummary {
 // with a bounded freshness TTL so repeated reads serve in sub-microsecond RAM
 // while any inventory/health/relation mutation invalidates immediately.
 func (r *ResourceRepository) GetOverviewSummary(ctx context.Context, environmentID *uint64) (*model.OverviewSummary, error) {
+	basePred, basePredArgs, restrictedScope := accessScopePredicate(ctx, "")
+	obsPred, obsPredArgs, _ := accessScopePredicate(ctx, "r")
 	var envKey uint64
 	if environmentID != nil {
 		envKey = *environmentID
 	}
 	var currentVer uint64
-	if r.readModel != nil {
+	if r.readModel != nil && !restrictedScope {
 		// Ensure lazy snapshot initialization has occurred so Version() is synced.
 		_, _ = r.readModel.Snapshot(ctx)
 		currentVer = r.readModel.Version()
@@ -66,11 +68,18 @@ func (r *ResourceRepository) GetOverviewSummary(ctx context.Context, environment
 		from resource_health_observations o
 		join resources r on r.id = o.resource_id
 		where r.archived_at is null`
-	var args []any
+	var baseArgs, obsArgs []any
 	if environmentID != nil {
 		baseQuery += " and environment_id = ?"
 		obsQuery += " and r.environment_id = ?"
-		args = append(args, *environmentID)
+		baseArgs = append(baseArgs, *environmentID)
+		obsArgs = append(obsArgs, *environmentID)
+	}
+	if restrictedScope {
+		baseQuery += " and (" + basePred + ")"
+		obsQuery += " and (" + obsPred + ")"
+		baseArgs = append(baseArgs, basePredArgs...)
+		obsArgs = append(obsArgs, obsPredArgs...)
 	}
 
 	type overviewRow struct {
@@ -80,7 +89,7 @@ func (r *ResourceRepository) GetOverviewSummary(ctx context.Context, environment
 		manualOverride  *model.HealthStatus
 	}
 
-	rows, err := r.db.QueryContext(ctx, baseQuery, args...)
+	rows, err := r.db.QueryContext(ctx, baseQuery, baseArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("overview summary resources: %w", err)
 	}
@@ -115,7 +124,7 @@ func (r *ResourceRepository) GetOverviewSummary(ctx context.Context, environment
 	}
 
 	obsByID := make(map[uint64][]model.HealthObservation)
-	obsRows, err := r.db.QueryContext(ctx, obsQuery, args...)
+	obsRows, err := r.db.QueryContext(ctx, obsQuery, obsArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("overview summary health observations: %w", err)
 	}
@@ -205,7 +214,7 @@ func (r *ResourceRepository) GetOverviewSummary(ctx context.Context, environment
 		Environments:                []model.Environment{},
 		Owners:                      []model.Owner{},
 	}
-	if r.readModel != nil && r.readModel.Version() == currentVer {
+	if r.readModel != nil && !restrictedScope && r.readModel.Version() == currentVer {
 		r.overviewMu.Lock()
 		if r.overviewVersion != currentVer || r.overviewCache == nil {
 			r.overviewVersion = currentVer

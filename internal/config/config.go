@@ -15,6 +15,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/oidc"
 )
 
 var metricNamePattern = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
@@ -49,6 +50,7 @@ type Config struct {
 	OIDCAdminGroups                 []string
 	OIDCEditorGroups                []string
 	OIDCViewerGroups                []string
+	OIDCTeamGroupsMap               map[string]string
 	BuildVersion                    string
 }
 
@@ -201,11 +203,12 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	oidcGroupsClaim, oidcAdminGroups, oidcEditorGroups, oidcViewerGroups, err := parseOIDCGroupRoleConfig(
+	oidcGroupsClaim, oidcAdminGroups, oidcEditorGroups, oidcViewerGroups, oidcTeamGroupsMap, err := parseOIDCGroupRoleConfig(
 		getenv("CONTROLHUB_OIDC_GROUPS_CLAIM"),
 		getenv("CONTROLHUB_OIDC_ADMIN_GROUPS"),
 		getenv("CONTROLHUB_OIDC_EDITOR_GROUPS"),
 		getenv("CONTROLHUB_OIDC_VIEWER_GROUPS"),
+		getenv("CONTROLHUB_OIDC_TEAM_GROUPS_MAP"),
 	)
 	if err != nil {
 		return Config{}, err
@@ -226,6 +229,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		OIDCAdminGroups:                 oidcAdminGroups,
 		OIDCEditorGroups:                oidcEditorGroups,
 		OIDCViewerGroups:                oidcViewerGroups,
+		OIDCTeamGroupsMap:               oidcTeamGroupsMap,
 		Port:                            port,
 		DatabaseDSN:                     getenv("DATABASE_DSN"),
 		JWTSecret:                       getenv("JWT_SECRET"),
@@ -380,29 +384,33 @@ func decodeAES256Base64Key(raw string) ([]byte, error) {
 	return decoded, nil
 }
 
-func parseOIDCGroupRoleConfig(rawClaim, rawAdmin, rawEditor, rawViewer string) (string, []string, []string, []string, error) {
+func parseOIDCGroupRoleConfig(rawClaim, rawAdmin, rawEditor, rawViewer, rawTeamMap string) (string, []string, []string, []string, map[string]string, error) {
 	claim := strings.TrimSpace(rawClaim)
 	if claim != "" {
 		if len(claim) > 128 || strings.ContainsAny(claim, " \t\r\n") || hasConfigControlChar(claim) {
-			return "", nil, nil, nil, errors.New("CONTROLHUB_OIDC_GROUPS_CLAIM must be a valid claim name without whitespace or control characters")
+			return "", nil, nil, nil, nil, errors.New("CONTROLHUB_OIDC_GROUPS_CLAIM must be a valid claim name without whitespace or control characters")
 		}
 	}
 	adminGroups, err := parseCommaGroups("CONTROLHUB_OIDC_ADMIN_GROUPS", rawAdmin)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, nil, nil, err
 	}
 	editorGroups, err := parseCommaGroups("CONTROLHUB_OIDC_EDITOR_GROUPS", rawEditor)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, nil, nil, err
 	}
 	viewerGroups, err := parseCommaGroups("CONTROLHUB_OIDC_VIEWER_GROUPS", rawViewer)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, nil, nil, err
 	}
-	if claim == "" && (len(adminGroups) > 0 || len(editorGroups) > 0 || len(viewerGroups) > 0) {
-		return "", nil, nil, nil, errors.New("CONTROLHUB_OIDC_GROUPS_CLAIM is required when OIDC role group mappings are configured")
+	teamGroupsMap, err := oidc.ParseTeamGroupsMap(rawTeamMap)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
 	}
-	return claim, adminGroups, editorGroups, viewerGroups, nil
+	if claim == "" && (len(adminGroups) > 0 || len(editorGroups) > 0 || len(viewerGroups) > 0 || len(teamGroupsMap) > 0) {
+		return "", nil, nil, nil, nil, errors.New("CONTROLHUB_OIDC_GROUPS_CLAIM is required when OIDC group mappings are configured")
+	}
+	return claim, adminGroups, editorGroups, viewerGroups, teamGroupsMap, nil
 }
 
 func parseCommaGroups(envName, raw string) ([]string, error) {

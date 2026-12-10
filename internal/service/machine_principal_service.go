@@ -44,6 +44,11 @@ type MachineCredentialAuthentication struct {
 	// are read at authentication time, never trusted from the credential.
 	OwnerActive                      bool
 	OwnerCurrentAuthorizationVersion uint64
+	OwnerRole                        string
+	OwnerAccessMode                  string
+	OwnerMFAEnrolled                 bool
+	OwnerSecurityPolicy              model.SecurityPolicy
+	OwnerAccessScope                 model.AccessScope
 }
 
 type MachinePrincipalRepository interface {
@@ -80,6 +85,9 @@ func (s *MachinePrincipalService) ListOwn(ctx context.Context, actor Authenticat
 func (s *MachinePrincipalService) CreateOwn(ctx context.Context, actor AuthenticatedUser, req model.PersonalMachinePrincipalCreateRequest) (model.MachineCredentialIssue, error) {
 	if actor.ID == 0 || actor.Role == "viewer" {
 		return model.MachineCredentialIssue{}, ErrMachinePrincipalForbidden
+	}
+	if actor.RequiresMFAEnrollment() {
+		return model.MachineCredentialIssue{}, ErrMFAEnrollmentRequired
 	}
 	if !s.personalQueries {
 		return model.MachineCredentialIssue{}, ErrPersonalQueryDisabled
@@ -239,6 +247,11 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 			*auth.Principal.OwnerAuthorizationVersion != auth.OwnerCurrentAuthorizationVersion {
 			return model.MachinePrincipalIdentity{}, ErrMachineCredentialRevoked
 		}
+		// M4: personal tokens must not bypass workspace admin/all-users MFA
+		// enforcement policies. Non-compliant owners fail closed as revoked (401).
+		if auth.OwnerSecurityPolicy.RequiresMFAForRole(auth.OwnerRole) && !auth.OwnerMFAEnrolled {
+			return model.MachinePrincipalIdentity{}, ErrMachineCredentialRevoked
+		}
 	} else if model.IsPersonalOnlyMachineScope(requiredScope) {
 		return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
 	}
@@ -248,13 +261,22 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 		return model.MachinePrincipalIdentity{}, err
 	}
 	var ownerID uint64
+	scope := model.UnrestrictedAccessScope()
 	if auth.Principal.OwnerUserID != nil {
 		ownerID = *auth.Principal.OwnerUserID
+		if auth.OwnerRole != "admin" && auth.OwnerAccessMode == model.AccessModeScoped {
+			scope = auth.OwnerAccessScope
+		}
 	}
 	return model.MachinePrincipalIdentity{
-		PersonalOwnerID: ownerID,
-		ID:              auth.Principal.ID, Name: auth.Principal.Name,
-		CredentialID: auth.Credential.ID, Scopes: append([]model.MachineScope(nil), auth.Credential.Scopes...),
+		PersonalOwnerID:            ownerID,
+		ID:                         auth.Principal.ID,
+		Name:                       auth.Principal.Name,
+		CredentialID:               auth.Credential.ID,
+		Scopes:                     append([]model.MachineScope(nil), auth.Credential.Scopes...),
+		AccessScope:                scope,
+		OwnerMFAEnrolled:           auth.OwnerMFAEnrolled,
+		PolicyRequireMFAProdAccess: auth.OwnerSecurityPolicy.RequireMFAForProductionAccess,
 	}, nil
 }
 

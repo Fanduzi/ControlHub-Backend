@@ -267,10 +267,10 @@ func (s *RedisWorksheet) approvalContext(ctx context.Context, target model.Query
 		return a, ErrQueryNotAllowed
 	}
 	if matched.managed {
-		if !workbookEnvironmentPolicyAllows(matched.environmentPolicy, t.Environment) {
+		if !workbookEnvironmentPolicyAllowsTarget(matched.environmentPolicy, target) {
 			return a, ErrQueryNotAllowed
 		}
-	} else if !isApprovedNonProduction(t.Environment) {
+	} else if target.IsProductionEnvironment() {
 		return a, ErrQueryNotAllowed
 	}
 	if matched.Environment != t.Environment || matched.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(matched.Users, user) {
@@ -296,7 +296,7 @@ func (s *RedisWorksheet) binding(ctx context.Context, target model.QueryTarget, 
 		return "", nil, ErrQueryNotAllowed
 	}
 	if a.managed {
-		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, target.ConnectionContext.Environment) {
+		if !workbookEnvironmentPolicyAllowsTarget(a.environmentPolicy, target) {
 			return "", nil, ErrQueryNotAllowed
 		}
 	} else {
@@ -393,7 +393,7 @@ func (s *RedisWorksheet) applyWorksheetActions(ctx context.Context, target *mode
 	target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 	target.Governance.SafetyNote = "Approved read-only Redis worksheet"
 	policyNote := "Non-production, bounded read-only Redis commands within approved DB 0 scope"
-	if a.managed && isProductionEnvironment(target.ConnectionContext.Environment) {
+	if a.managed && target.IsProductionEnvironment() {
 		policyNote = "Governed bounded read-only Redis commands within approved DB 0 scope (all environments policy)"
 	}
 	target.Governance.PolicyNotes = []string{policyNote}

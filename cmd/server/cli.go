@@ -23,30 +23,32 @@ import (
 var buildVersion = "dev"
 
 type cliRunners struct {
-	loadDotEnv        func() error
-	getenv            func(string) string
-	runMigrate        func(ctx context.Context, rawDSN string, action opscli.MigrateAction, out io.Writer) error
-	runBootstrapAdmin func(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error
-	runHealthcheck    func(ctx context.Context, targetURL string, timeout time.Duration, out io.Writer) error
-	runCollectHealth  func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
-	runVaultRewrap    func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error
-	runAuditPrune     func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
-	runResetMFA       func(ctx context.Context, rawDSN, email string, out io.Writer) error
-	runDoctor         func(ctx context.Context, getenv func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error)
+	loadDotEnv             func() error
+	getenv                 func(string) string
+	runMigrate             func(ctx context.Context, rawDSN string, action opscli.MigrateAction, out io.Writer) error
+	runBootstrapAdmin      func(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error
+	runHealthcheck         func(ctx context.Context, targetURL string, timeout time.Duration, out io.Writer) error
+	runCollectHealth       func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
+	runVaultRewrap         func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error
+	runAuditPrune          func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
+	runResetMFA            func(ctx context.Context, rawDSN, email string, out io.Writer) error
+	runSecurityPolicyReset func(ctx context.Context, rawDSN string, out io.Writer) error
+	runDoctor              func(ctx context.Context, getenv func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error)
 }
 
 func defaultCLIRunners(getenv func(string) string) cliRunners {
 	return cliRunners{
-		loadDotEnv:        func() error { return config.LoadDotEnv() },
-		getenv:            getenv,
-		runMigrate:        executeMigrateCommand,
-		runBootstrapAdmin: executeBootstrapAdminCommand,
-		runHealthcheck:    executeHealthcheckCommand,
-		runCollectHealth:  opscli.RunCollectHealth,
-		runVaultRewrap:    executeVaultRewrapCommand,
-		runAuditPrune:     executeAuditPruneCommand,
-		runResetMFA:       executeResetMFACommand,
-		runDoctor:         executeDoctorCommand,
+		loadDotEnv:             func() error { return config.LoadDotEnv() },
+		getenv:                 getenv,
+		runMigrate:             executeMigrateCommand,
+		runBootstrapAdmin:      executeBootstrapAdminCommand,
+		runHealthcheck:         executeHealthcheckCommand,
+		runCollectHealth:       opscli.RunCollectHealth,
+		runVaultRewrap:         executeVaultRewrapCommand,
+		runAuditPrune:          executeAuditPruneCommand,
+		runResetMFA:            executeResetMFACommand,
+		runSecurityPolicyReset: executeSecurityPolicyResetCommand,
+		runDoctor:              executeDoctorCommand,
 	}
 }
 
@@ -247,6 +249,31 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		}
 		return true, 0
 
+	case "security-policy":
+		if len(args) != 2 || args[1] != "reset" {
+			fmt.Fprintln(stderr, "error: usage: controlhub security-policy reset")
+			return true, 2
+		}
+		if runners.loadDotEnv != nil {
+			if err := runners.loadDotEnv(); err != nil {
+				fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+				return true, 1
+			}
+		}
+		run := runners.runSecurityPolicyReset
+		if run == nil {
+			run = executeSecurityPolicyResetCommand
+		}
+		var rawDSN string
+		if runners.getenv != nil {
+			rawDSN = runners.getenv("DATABASE_DSN")
+		}
+		if err := run(context.Background(), rawDSN, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
 	case "doctor":
 		opts, err := opscli.ParseDoctorArgs(args[1:])
 		if err != nil {
@@ -423,6 +450,30 @@ func executeResetMFACommand(ctx context.Context, rawDSN, email string, out io.Wr
 	return nil
 }
 
+func executeSecurityPolicyResetCommand(ctx context.Context, rawDSN string, out io.Writer) error {
+	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	res, err := opscli.RunResetSecurityPolicy(ctx, db)
+	if err != nil {
+		return fmt.Errorf("security-policy reset: %w", err)
+	}
+	opscli.PrintSecurityPolicyResetReport(out, res)
+	return nil
+}
+
 func executeDoctorCommand(ctx context.Context, getenv func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error) {
 	report := opscli.RunDoctor(ctx, getenv, opts)
 	if err := opscli.PrintDoctorReport(out, report, opts.JSON); err != nil {
@@ -453,6 +504,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub migrate <action>      Run embedded SQL migrations explicitly (up | status | down-one)")
 	fmt.Fprintln(w, "  controlhub bootstrap-admin       Create or reactivate admin user from BOOTSTRAP_ADMIN_* env vars")
 	fmt.Fprintln(w, "  controlhub reset-mfa             Disable MFA, clear recovery codes, and revoke sessions (--email or RESET_MFA_EMAIL)")
+	fmt.Fprintln(w, "  controlhub security-policy reset Reset all workspace MFA enforcement flags to false (break-glass recovery)")
 	fmt.Fprintln(w, "  controlhub doctor                Run read-only preflight configuration and schema self-checks (--json)")
 	fmt.Fprintln(w, "  controlhub vault rewrap          Re-encrypt managed credential secrets under the active primary vault key")
 	fmt.Fprintln(w, "  controlhub audit prune           Prune aged audit_events rows (--before-days=90, --batch-size=1000, --dry-run)")

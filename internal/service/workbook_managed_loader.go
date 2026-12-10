@@ -17,16 +17,28 @@ import (
 const workbookManagedQueryTimeout = 2 * time.Second
 
 // workbookEnvironmentPolicyAllows evaluates a DB-managed workbook config's
-// environment_policy fail-closed against the target's resolved environment name.
+// environment_policy fail-closed against the target's canonical environment tier.
 //   - disabled         -> always blocked
-//   - non_prod_only    -> only approved non-production environments (Staging/Development/Test)
-//   - all_environments -> allowed in production and non-production environments (non-empty name)
+//   - non_prod_only    -> only non-production tiers (staging/development/test)
+//   - all_environments -> allowed in production and non-production environments
 func workbookEnvironmentPolicyAllows(policy model.QueryEnvironmentPolicy, env string) bool {
+	return workbookEnvironmentPolicyAllowsEnv(policy, model.Environment{Name: env})
+}
+
+func workbookEnvironmentPolicyAllowsTarget(policy model.QueryEnvironmentPolicy, target model.QueryTarget) bool {
+	return workbookEnvironmentPolicyAllowsEnv(policy, model.Environment{
+		Tier: target.EnvironmentTier,
+		Slug: target.EnvironmentSlug,
+		Name: target.ConnectionContext.Environment,
+	})
+}
+
+func workbookEnvironmentPolicyAllowsEnv(policy model.QueryEnvironmentPolicy, env model.Environment) bool {
 	switch policy {
 	case model.QueryEnvPolicyAllEnvironments:
-		return strings.TrimSpace(env) != ""
+		return strings.TrimSpace(env.Name) != "" || strings.TrimSpace(env.Tier) != ""
 	case model.QueryEnvPolicyNonProdOnly:
-		return isApprovedNonProduction(env)
+		return !env.IsProduction()
 	default:
 		return false
 	}
@@ -58,7 +70,7 @@ func managedCHApprovalFromConfig(rec model.WorkbookEngineConfig) (chApproval, []
 	if !rec.Enabled || rec.ResourceArchived || rec.ResourceID == 0 || rec.Engine != model.WorkbookEngineTypeClickHouse {
 		return chApproval{}, nil, false
 	}
-	if model.ValidateCredentialRef(rec.CredentialRef) != nil || !workbookEnvironmentPolicyAllows(rec.EnvironmentPolicy, rec.EnvironmentName) {
+	if model.ValidateCredentialRef(rec.CredentialRef) != nil || !workbookEnvironmentPolicyAllowsEnv(rec.EnvironmentPolicy, model.Environment{Tier: rec.EnvironmentTier, Slug: rec.EnvironmentSlug, Name: rec.EnvironmentName}) {
 		return chApproval{}, nil, false
 	}
 	cfg, err := model.ParseWorkbookClickHouseConfig(rec.Config)
@@ -130,7 +142,7 @@ func managedRedisApprovalFromConfig(rec model.WorkbookEngineConfig) (redisApprov
 	if !rec.Enabled || rec.ResourceArchived || rec.ResourceID == 0 || rec.Engine != model.WorkbookEngineTypeRedis {
 		return redisApproval{}, false
 	}
-	if model.ValidateCredentialRef(rec.CredentialRef) != nil || !workbookEnvironmentPolicyAllows(rec.EnvironmentPolicy, rec.EnvironmentName) {
+	if model.ValidateCredentialRef(rec.CredentialRef) != nil || !workbookEnvironmentPolicyAllowsEnv(rec.EnvironmentPolicy, model.Environment{Tier: rec.EnvironmentTier, Slug: rec.EnvironmentSlug, Name: rec.EnvironmentName}) {
 		return redisApproval{}, false
 	}
 	cfg, err := model.ParseWorkbookRedisConfig(rec.Config)
@@ -172,7 +184,7 @@ func managedMongoApprovalFromConfig(rec model.WorkbookEngineConfig) (mongoApprov
 	if !rec.Enabled || rec.ResourceArchived || rec.ResourceID == 0 || rec.Engine != model.WorkbookEngineTypeMongoDB {
 		return mongoApproval{}, false
 	}
-	if model.ValidateCredentialRef(rec.CredentialRef) != nil || !workbookEnvironmentPolicyAllows(rec.EnvironmentPolicy, rec.EnvironmentName) {
+	if model.ValidateCredentialRef(rec.CredentialRef) != nil || !workbookEnvironmentPolicyAllowsEnv(rec.EnvironmentPolicy, model.Environment{Tier: rec.EnvironmentTier, Slug: rec.EnvironmentSlug, Name: rec.EnvironmentName}) {
 		return mongoApproval{}, false
 	}
 	cfg, err := model.ParseWorkbookMongoConfig(rec.Config)
@@ -370,10 +382,10 @@ func (s *MongoWorksheet) approvalContext(ctx context.Context, target model.Query
 		return a, ErrQueryNotAllowed
 	}
 	if matched.managed {
-		if !workbookEnvironmentPolicyAllows(matched.environmentPolicy, t.Environment) {
+		if !workbookEnvironmentPolicyAllowsTarget(matched.environmentPolicy, target) {
 			return a, ErrQueryNotAllowed
 		}
-	} else if !isApprovedNonProduction(t.Environment) {
+	} else if target.IsProductionEnvironment() {
 		return a, ErrQueryNotAllowed
 	}
 	if matched.Environment != t.Environment || matched.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(matched.Users, user) {

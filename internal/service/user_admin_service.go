@@ -36,6 +36,7 @@ var (
 type UserAdminUpdatePatch struct {
 	DisplayName  *string
 	Role         *string
+	AccessMode   *string
 	IsActive     *bool
 	PasswordHash *string
 }
@@ -47,7 +48,7 @@ type UserAdminRepository interface {
 	CreateManagedUserWithAudit(
 		ctx context.Context,
 		actorUserID uint64,
-		email, displayName, roleName, passwordHash string,
+		email, displayName, roleName, accessMode, passwordHash string,
 		changes []model.AuditChange,
 	) (model.ManagedUser, error)
 	UpdateManagedUserWithAudit(
@@ -122,6 +123,17 @@ func (s *UserAdminService) CreateUser(ctx context.Context, actor AuthenticatedUs
 	if err != nil {
 		return model.ManagedUser{}, err
 	}
+	accessMode := model.AccessModeGlobal
+	if req.AccessMode != nil {
+		am, err := model.ValidateAccessMode(*req.AccessMode)
+		if err != nil {
+			return model.ManagedUser{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		accessMode = am
+	}
+	if roleName == "admin" && accessMode == model.AccessModeScoped {
+		return model.ManagedUser{}, fmt.Errorf("%w: admin accounts must use global accessMode", ErrValidationFailed)
+	}
 	if err := validatePasswordBytes(req.Password, "password"); err != nil {
 		return model.ManagedUser{}, err
 	}
@@ -135,9 +147,10 @@ func (s *UserAdminService) CreateUser(ctx context.Context, actor AuthenticatedUs
 		{Field: "user.email", Operation: model.AuditChangeAdd, After: email},
 		{Field: "user.displayName", Operation: model.AuditChangeAdd, After: displayName},
 		{Field: "user.role", Operation: model.AuditChangeAdd, After: roleName},
+		{Field: "user.accessMode", Operation: model.AuditChangeAdd, After: accessMode},
 		{Field: "user.isActive", Operation: model.AuditChangeAdd, After: true},
 	}
-	created, err := s.repo.CreateManagedUserWithAudit(ctx, actor.ID, email, displayName, roleName, hash, changes)
+	created, err := s.repo.CreateManagedUserWithAudit(ctx, actor.ID, email, displayName, roleName, accessMode, hash, changes)
 	if err != nil {
 		return model.ManagedUser{}, err
 	}
@@ -156,7 +169,7 @@ func (s *UserAdminService) UpdateUser(ctx context.Context, actor AuthenticatedUs
 	if targetUserID == 0 {
 		return model.ManagedUser{}, fmt.Errorf("%w: user id must be positive", ErrValidationFailed)
 	}
-	if req.DisplayName == nil && req.Role == nil && req.IsActive == nil && req.Password == nil {
+	if req.DisplayName == nil && req.Role == nil && req.AccessMode == nil && req.IsActive == nil && req.Password == nil {
 		return model.ManagedUser{}, fmt.Errorf("%w: at least one field must be provided", ErrValidationFailed)
 	}
 
@@ -177,6 +190,13 @@ func (s *UserAdminService) UpdateUser(ctx context.Context, actor AuthenticatedUs
 			return model.ManagedUser{}, fmt.Errorf("%w: cannot demote your own administrator role", ErrSelfActionForbidden)
 		}
 		patch.Role = &roleName
+	}
+	if req.AccessMode != nil {
+		am, err := model.ValidateAccessMode(*req.AccessMode)
+		if err != nil {
+			return model.ManagedUser{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		patch.AccessMode = &am
 	}
 	if req.IsActive != nil {
 		if actor.ID == targetUserID && !*req.IsActive {
@@ -200,6 +220,13 @@ func (s *UserAdminService) UpdateUser(ctx context.Context, actor AuthenticatedUs
 	}
 	if existing == nil {
 		return model.ManagedUser{}, ErrUserNotFound
+	}
+	effectiveRole := existing.Role
+	if patch.Role != nil {
+		effectiveRole = *patch.Role
+	}
+	if effectiveRole == "admin" && patch.AccessMode != nil && *patch.AccessMode == model.AccessModeScoped {
+		return model.ManagedUser{}, fmt.Errorf("%w: admin accounts must use global accessMode", ErrValidationFailed)
 	}
 
 	if req.Password != nil {
@@ -421,6 +448,14 @@ func buildUserUpdateAuditChanges(before model.ManagedUser, patch UserAdminUpdate
 			Operation: model.AuditChangeUpdate,
 			Before:    before.Role,
 			After:     *patch.Role,
+		})
+	}
+	if patch.AccessMode != nil && *patch.AccessMode != before.AccessMode {
+		changes = append(changes, model.AuditChange{
+			Field:     "user.accessMode",
+			Operation: model.AuditChangeUpdate,
+			Before:    before.AccessMode,
+			After:     *patch.AccessMode,
 		})
 	}
 	if patch.IsActive != nil && *patch.IsActive != before.IsActive {

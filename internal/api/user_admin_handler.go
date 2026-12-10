@@ -32,11 +32,13 @@ var (
 		"email":       nil,
 		"displayName": nil,
 		"role":        nil,
+		"accessMode":  nil,
 		"password":    nil,
 	}
 	updateUserAllowedFields = map[string][]string{
 		"displayName": nil,
 		"role":        nil,
+		"accessMode":  nil,
 		"isActive":    nil,
 		"password":    nil,
 	}
@@ -83,6 +85,7 @@ func handleCreateManagedUser(svc userAdminAPI) http.HandlerFunc {
 			nullScalarField{"email", "string"},
 			nullScalarField{"displayName", "string"},
 			nullScalarField{"role", "string"},
+			nullScalarField{"accessMode", "string"},
 			nullScalarField{"password", "string"},
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
@@ -114,6 +117,7 @@ func handleUpdateManagedUser(svc userAdminAPI) http.HandlerFunc {
 		if err := decodeStrictUserAdminBody(r, false, updateUserAllowedFields, &req,
 			nullScalarField{"displayName", "string"},
 			nullScalarField{"role", "string"},
+			nullScalarField{"accessMode", "string"},
 			nullScalarField{"isActive", "boolean"},
 			nullScalarField{"password", "string"},
 		); err != nil {

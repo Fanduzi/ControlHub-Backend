@@ -25,11 +25,18 @@ func eligiblePersonalTarget(t model.QueryTarget, allowPG bool) bool {
 	return isNonProductionWorkbookTarget(t) && (allowPG || !isPGEngine(t.ConnectionContext.Engine))
 }
 
-func isNonProductionSQLTarget(t model.QueryTarget) bool {
-	if t.EnvironmentSlug != "dev" && t.EnvironmentSlug != "staging" {
+func isNonProductionTargetTier(t model.QueryTarget) bool {
+	if strings.TrimSpace(t.EnvironmentTier) != "" {
+		return !t.IsProductionEnvironment()
+	}
+	if strings.TrimSpace(t.EnvironmentSlug) == "" || strings.TrimSpace(t.ConnectionContext.Environment) == "" {
 		return false
 	}
-	if strings.TrimSpace(t.ConnectionContext.Environment) == "" || isProductionEnvironment(t.ConnectionContext.Environment) {
+	return !t.IsProductionEnvironment()
+}
+
+func isNonProductionSQLTarget(t model.QueryTarget) bool {
+	if !isNonProductionTargetTier(t) {
 		return false
 	}
 	engine := t.ConnectionContext.Engine
@@ -43,10 +50,7 @@ func isNonProductionWorkbookTarget(t model.QueryTarget) bool {
 	if isNonProductionSQLTarget(t) {
 		return true
 	}
-	if t.EnvironmentSlug != "dev" && t.EnvironmentSlug != "staging" {
-		return false
-	}
-	if strings.TrimSpace(t.ConnectionContext.Environment) == "" || isProductionEnvironment(t.ConnectionContext.Environment) {
+	if !isNonProductionTargetTier(t) {
 		return false
 	}
 	engine := t.ConnectionContext.Engine

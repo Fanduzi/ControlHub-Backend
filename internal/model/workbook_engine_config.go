@@ -155,6 +155,7 @@ type WorkbookEngineConfig struct {
 	ResourceName      string                 `json:"resourceName"`
 	EnvironmentName   string                 `json:"environmentName"`
 	EnvironmentSlug   string                 `json:"environmentSlug"`
+	EnvironmentTier   string                 `json:"-"`
 	ResourceArchived  bool                   `json:"-"`
 	Engine            WorkbookEngineType     `json:"engine"`
 	CredentialRef     string                 `json:"credentialRef"`
@@ -494,27 +495,46 @@ func rejectForbiddenSecretKeys(raw []byte) error {
 	if !ok || obj == nil {
 		return errors.New("config must be a JSON object")
 	}
-	return walkForbiddenSecrets(obj, 0)
+	return walkForbiddenSecrets(obj, 0, "", 0)
 }
 
-func walkForbiddenSecrets(node any, depth int) error {
+// walkForbiddenSecrets rejects schema-level secret keys (password, dsn, secret,
+// uri, etc.) and embedded private keys / credential-bearing URIs in any string
+// value, while allowing legitimate database/cache data-name maps (MongoDB
+// collections.*, Redis keys/hashFields/listKeys/hashKeys/setKeys/zsetKeys/
+// metadataKeys, and ClickHouse table names under tables.*) to reference valid
+// column, field, table, or key names like "password" or "secret".
+func walkForbiddenSecrets(node any, depth int, parentKey string, dataKeySkipDepth int) error {
 	if depth > 16 {
 		return errors.New("config JSON nesting depth exceeded")
 	}
 	switch v := node.(type) {
 	case map[string]any:
 		for k, child := range v {
-			normalized := normalizeSecretKeyName(k)
-			if _, forbidden := forbiddenWorkbookSecretKeys[normalized]; forbidden {
-				return errors.New("config must not contain embedded secret fields (password, dsn, secret, or uri)")
+			if dataKeySkipDepth == 0 {
+				normalized := normalizeSecretKeyName(k)
+				if _, forbidden := forbiddenWorkbookSecretKeys[normalized]; forbidden {
+					return errors.New("config must not contain embedded secret fields (password, dsn, secret, or uri)")
+				}
 			}
-			if err := walkForbiddenSecrets(child, depth+1); err != nil {
+			nextSkip := 0
+			if dataKeySkipDepth > 0 {
+				nextSkip = dataKeySkipDepth - 1
+			} else if depth == 0 {
+				switch k {
+				case "keys", "listKeys", "hashKeys", "setKeys", "zsetKeys", "metadataKeys", "tables":
+					nextSkip = 1
+				case "collections", "hashFields":
+					nextSkip = 2
+				}
+			}
+			if err := walkForbiddenSecrets(child, depth+1, k, nextSkip); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for _, elem := range v {
-			if err := walkForbiddenSecrets(elem, depth+1); err != nil {
+			if err := walkForbiddenSecrets(elem, depth+1, parentKey, dataKeySkipDepth); err != nil {
 				return err
 			}
 		}

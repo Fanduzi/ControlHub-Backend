@@ -370,7 +370,7 @@ func TestFormatPayload_AllSupportedFormatsAndReplayHMAC(t *testing.T) {
 
 	d := NewDispatcher(&memoryTargetStore{}, nil, DispatcherOptions{AllowPrivate: true})
 	defer d.Close()
-	out := d.SendReplay(context.Background(), srv.URL, signingSecret, model.WebhookEventQueryAccessApproved, slackBytes)
+	out := d.SendReplay(context.Background(), srv.URL, signingSecret, model.WebhookPayloadFormatSlack, model.WebhookEventQueryAccessApproved, slackBytes)
 	if out.Status != "succeeded" || out.HTTPStatus == nil || *out.HTTPStatus != http.StatusOK || out.DeliveryUUID == "" {
 		t.Fatalf("unexpected replay outcome: %+v", out)
 	}

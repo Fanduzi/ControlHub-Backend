@@ -159,7 +159,7 @@ func TestWebhookHandlers_StrictJSONErrorsAndHeaders(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
-	if len(listResp.SupportedEvents) < 8 || len(listResp.SupportedPayloadFormats) != 4 {
+	if len(listResp.SupportedEvents) < 11 || len(listResp.SupportedPayloadFormats) != 5 {
 		t.Fatalf("supportedEvents=%v supportedPayloadFormats=%v", listResp.SupportedEvents, listResp.SupportedPayloadFormats)
 	}
 

@@ -11,9 +11,15 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/fan/controlhub/internal/model"
 )
 
-const MaxWebhookURLLen = 512
+const (
+	MaxWebhookURLLen = 512
+	wecomWebhookHost = "qyapi.weixin.qq.com"
+	wecomWebhookPath = "/cgi-bin/webhook/send"
+)
 
 var (
 	// ErrURLInvalid indicates a syntactically invalid webhook URL.
@@ -81,6 +87,72 @@ func ValidateURL(raw string, allowPrivate bool) (string, error) {
 
 	parsed.Scheme = scheme
 	return parsed.String(), nil
+}
+
+// ValidateURLForFormat runs SSRF validation and additionally pins WeCom robot
+// webhooks to https://qyapi.weixin.qq.com/cgi-bin/webhook/send unless
+// allowPrivate is enabled in non-production environments.
+func ValidateURLForFormat(raw, format string, allowPrivate bool) (string, error) {
+	normalized, err := ValidateURL(raw, allowPrivate)
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(strings.TrimSpace(format), model.WebhookPayloadFormatWeCom) && !allowPrivate {
+		parsed, err := url.Parse(normalized)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid wecom webhook url", ErrURLInvalid)
+		}
+		host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+		port := parsed.Port()
+		if strings.ToLower(parsed.Scheme) != "https" ||
+			host != wecomWebhookHost ||
+			(port != "" && port != "443") ||
+			parsed.Path != wecomWebhookPath {
+			return "", fmt.Errorf("%w: wecom webhooks must target https://qyapi.weixin.qq.com/cgi-bin/webhook/send", ErrURLForbidden)
+		}
+	}
+	return normalized, nil
+}
+
+// RedactURL replaces query parameter values (such as WeCom ?key=... or DingTalk
+// ?access_token=...) with masked tokens ("****abcd" or "****") so secret query
+// credentials never appear in API responses, audit trails, or logs.
+func RedactURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return trimmed
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil || parsed.RawQuery == "" {
+		return trimmed
+	}
+	parts := strings.Split(parsed.RawQuery, "&")
+	redactedParts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			redactedParts = append(redactedParts, k)
+			continue
+		}
+		decodedVal, err := url.QueryUnescape(v)
+		if err != nil {
+			decodedVal = v
+		}
+		redactedParts = append(redactedParts, k+"="+maskQuerySecret(decodedVal))
+	}
+	parsed.RawQuery = strings.Join(redactedParts, "&")
+	return parsed.String()
+}
+
+func maskQuerySecret(val string) string {
+	runes := []rune(val)
+	if len(runes) <= 4 {
+		return "****"
+	}
+	return "****" + string(runes[len(runes)-4:])
 }
 
 // IsDisallowedAddr reports whether addr targets a non-public destination

@@ -100,6 +100,7 @@ func (m *multiScopeMachineService) Authenticate(_ context.Context, _ string, req
 		CredentialID:    92,
 		PersonalOwnerID: m.personalOwnerID,
 		Scopes:          granted,
+		AccessScope:     model.UnrestrictedAccessScope(),
 	}, nil
 }
 

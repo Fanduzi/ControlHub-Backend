@@ -46,7 +46,7 @@ func (r *memWebhookRepo) GetWebhookByID(_ context.Context, id uint64) (*model.Go
 	return &cp, nil
 }
 
-func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u, ct string, events []string, payloadFormat string, active bool, changes []model.AuditChange) (model.GovernanceWebhook, error) {
+func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u, urlCT, ct string, events []string, payloadFormat string, active bool, changes []model.AuditChange) (model.GovernanceWebhook, error) {
 	id := r.nextID
 	r.nextID++
 	now := time.Now().UTC()
@@ -63,6 +63,7 @@ func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID u
 			CreatedAt:        now,
 			UpdatedAt:        now,
 		},
+		URLCiphertext:           urlCT,
 		SigningSecretCiphertext: ct,
 	}
 	r.records[id] = rec
@@ -83,6 +84,9 @@ func (r *memWebhookRepo) UpdateWebhookWithAudit(_ context.Context, _ uint64, id 
 	}
 	if patch.URL != nil {
 		rec.URL = *patch.URL
+	}
+	if patch.URLCiphertext != nil {
+		rec.URLCiphertext = *patch.URLCiphertext
 	}
 	if patch.SigningSecretCiphertext != nil {
 		rec.SigningSecretCiphertext = *patch.SigningSecretCiphertext
@@ -173,8 +177,9 @@ func (s *stubWebhookDeliverer) DeliverTest(_ context.Context, _ uint64, _, secre
 	return s.result
 }
 
-func (s *stubWebhookDeliverer) SendReplay(_ context.Context, _, secret, _ string, payloadJSON []byte) webhook.ReplaySendOutcome {
+func (s *stubWebhookDeliverer) SendReplay(_ context.Context, _, secret, payloadFormat, _ string, payloadJSON []byte) webhook.ReplaySendOutcome {
 	s.lastSecret = secret
+	s.lastPayloadFormat = payloadFormat
 	s.lastReplayPayload = string(payloadJSON)
 	if s.replayOutcome.DeliveryUUID == "" {
 		code := 200

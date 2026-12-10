@@ -79,6 +79,8 @@ func handleExplainQuery(svc queryExplainAPI) http.HandlerFunc {
 // pattern because Vitess parse errors can contain user SQL/literals.
 func writeQueryExplainError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, service.ErrMFAEnrollmentRequired):
+		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", service.ErrMFAEnrollmentRequired.Error())
 	case errors.Is(err, service.ErrMachineScopeDenied):
 		writeMachineCredentialError(w, err)
 	case errors.Is(err, service.ErrQueryRateLimited):

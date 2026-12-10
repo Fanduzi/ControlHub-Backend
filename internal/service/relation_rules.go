@@ -2,6 +2,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/fan/controlhub/internal/model"
@@ -97,12 +98,29 @@ var relationshipRuleOrder = []model.RelationType{
 }
 
 func (s *RelationService) Rules(resourceID uint64) (*RelationshipRulesResponse, error) {
+	return s.RulesContext(context.Background(), resourceID)
+}
+
+func (s *RelationService) RulesContext(ctx context.Context, resourceID uint64) (*RelationshipRulesResponse, error) {
 	if resourceID == 0 {
 		return nil, fmt.Errorf("%w: resource id is required", ErrValidationFailed)
 	}
-	resource, err := s.repo.GetResource(resourceID)
+	var (
+		resource *model.Resource
+		err      error
+	)
+	if ctxRepo, ok := s.repo.(interface {
+		GetResourceContext(context.Context, uint64) (*model.Resource, error)
+	}); ok {
+		resource, err = ctxRepo.GetResourceContext(ctx, resourceID)
+	} else {
+		resource, err = s.repo.GetResource(resourceID)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if scope, ok := model.AccessScopeFromContext(ctx); ok && !scope.Unrestricted && !scope.Allows(resource.EnvironmentID, resource.OwnerID) {
+		return nil, ErrResourceNotFound
 	}
 	response := &RelationshipRulesResponse{
 		SourceResourceID:    resourceID,

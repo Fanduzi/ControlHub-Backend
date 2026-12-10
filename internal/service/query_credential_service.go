@@ -100,10 +100,10 @@ func resolveCredentialBinding(ctx context.Context, resolver QueryCredentialResol
 	if !cred.Enabled {
 		return credentialBinding{status: model.QueryCredentialRuntimeDisabled}
 	}
-	if managedNonProduction && (!isApprovedNonProduction(target.ConnectionContext.Environment) || cred.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly) {
+	if managedNonProduction && (target.IsProductionEnvironment() || cred.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly) {
 		return credentialBinding{status: model.QueryCredentialRuntimePolicyBlocked}
 	}
-	if !credentialAllowsExecution(*cred, engine, target.ConnectionContext.Environment) {
+	if !credentialAllowsExecutionForTarget(*cred, target) {
 		return credentialBinding{status: model.QueryCredentialRuntimePolicyBlocked}
 	}
 	dsn, err := resolver.Resolve(ctx, cred.CredentialRef)
@@ -365,7 +365,7 @@ func (s *QueryCredentialService) Upsert(ctx context.Context, actor Authenticated
 		return model.QueryCredentialStatusResponse{}, err
 	}
 	managedNonProduction := s.managesNonProductionEngine(target.ConnectionContext.Engine)
-	allowedNonProduction := managedNonProduction && isApprovedNonProduction(target.ConnectionContext.Environment) && req.EnvironmentPolicy != model.QueryEnvPolicyAllEnvironments
+	allowedNonProduction := managedNonProduction && !target.IsProductionEnvironment() && req.EnvironmentPolicy != model.QueryEnvPolicyAllEnvironments
 	if (!allowedNonProduction && !isCredentialManagedEngine(target.ConnectionContext.Engine)) || target.ConnectionContext.Host == "" || target.ConnectionContext.Port == 0 {
 		return model.QueryCredentialStatusResponse{}, fmt.Errorf("%w: target is not a complete query target", ErrQueryCredentialValidation)
 	}

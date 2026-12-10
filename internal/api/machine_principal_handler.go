@@ -170,6 +170,8 @@ func handleRevokeMachineCredential(svc machinePrincipalAPI) http.HandlerFunc {
 
 func writeMachinePrincipalError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, service.ErrMFAEnrollmentRequired):
+		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", service.ErrMFAEnrollmentRequired.Error())
 	case errors.Is(err, service.ErrPersonalQueryDisabled):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "personal query tokens are not enabled")
 	case errors.Is(err, service.ErrPersonalCredentialRotateForbidden):

@@ -34,8 +34,13 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	where := "where r.resource_type = 'database_instance' and r.archived_at is null"
 	args := []any{}
 
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		where += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+
 	if q.PersonalOnly {
-		where += ` and e.slug in ('dev','staging') and lower(trim(e.name)) not like 'prod%'`
+		where += ` and e.tier in ('staging','development','test')`
 		engines := "('mysql','tidb')"
 		if q.PersonalPGEnabled {
 			engines = "('mysql','tidb','postgresql')"
@@ -46,7 +51,7 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		where += ` and ((lower(` + resolvedEngine + `) in ` + engines + ` and exists (select 1 from query_target_credentials qc where qc.resource_id=r.id and qc.enabled=1 and qc.engine=` + resolvedEngine + ` and qc.environment_policy in ('non_prod_only','all_environments'))) or lower(` + resolvedEngine + `) in ('redis','mongodb','clickhouse'))`
 	}
 	if q.NonProductionCatalog {
-		where += ` and e.slug in ('dev','staging') and lower(trim(e.name)) not like 'prod%'`
+		where += ` and e.tier in ('staging','development','test')`
 		where += " and lower(" + resolvedEngine + ") in ('mysql','tidb','postgresql')"
 	}
 	if q.TargetID != 0 {
@@ -97,8 +102,8 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	}
 
 	dataQuery := `select
-		r.id, r.name, r.display_name,
-		e.name, e.slug, o.name,
+		r.id, r.environment_id, r.owner_id, r.name, r.display_name,
+		e.name, e.slug, e.tier, o.name,
 		` + resolvedEngine + `, p.host, p.port
 	from resources r
 	left join resource_profiles_database_instance p on p.resource_id = r.id
@@ -127,25 +132,28 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 	items := make([]model.QueryTarget, 0)
 	for rows.Next() {
 		var (
-			id                               uint64
-			name                             string
-			displayName                      string
-			environmentName, environmentSlug sql.NullString
-			ownerName                        sql.NullString
-			engine                           sql.NullString
-			host                             sql.NullString
-			port                             sql.NullInt64
+			id, envID, ownerID                                uint64
+			name                                              string
+			displayName                                       string
+			environmentName, environmentSlug, environmentTier sql.NullString
+			ownerName                                         sql.NullString
+			engine                                            sql.NullString
+			host                                              sql.NullString
+			port                                              sql.NullInt64
 		)
 		if err := rows.Scan(
-			&id, &name, &displayName,
-			&environmentName, &environmentSlug, &ownerName,
+			&id, &envID, &ownerID, &name, &displayName,
+			&environmentName, &environmentSlug, &environmentTier, &ownerName,
 			&engine, &host, &port,
 		); err != nil {
 			return nil, 0, fmt.Errorf("scan query target: %w", err)
 		}
 
 		target := model.QueryTarget{
+			EnvironmentID:   envID,
+			OwnerID:         ownerID,
 			EnvironmentSlug: environmentSlug.String,
+			EnvironmentTier: environmentTier.String,
 			ResourceID:      id,
 			ResourceName:    name,
 			DisplayName:     displayName,

@@ -141,7 +141,10 @@ type QueryTargetConnection struct {
 // QueryTarget is the read-only query capability context for one database
 // resource, ready to drive a locked Query Workbench shell.
 type QueryTarget struct {
+	EnvironmentID        uint64                         `json:"-"`
+	OwnerID              uint64                         `json:"-"`
 	EnvironmentSlug      string                         `json:"-"`
+	EnvironmentTier      string                         `json:"-"`
 	ClickHouseGeneration string                         `json:"clickHouseGeneration,omitempty"`
 	ResourceID           uint64                         `json:"resourceId"`
 	ResourceName         string                         `json:"resourceName"`
@@ -157,6 +160,16 @@ type QueryTarget struct {
 	// Connections enumerates this target's Query Connection rows for
 	// connection selection; populated once the composite-key read exists (T2).
 	Connections []QueryTargetConnection `json:"connections,omitempty"`
+}
+
+// IsProductionEnvironment reports whether this target belongs to a production
+// environment using the canonical Environment.Tier single source of truth.
+func (t QueryTarget) IsProductionEnvironment() bool {
+	return Environment{
+		Tier: t.EnvironmentTier,
+		Slug: t.EnvironmentSlug,
+		Name: t.ConnectionContext.Environment,
+	}.IsProduction()
 }
 
 const (

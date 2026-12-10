@@ -172,10 +172,10 @@ func chMatchTargetUser(a chApproval, target model.QueryTarget, user uint64) bool
 		return false
 	}
 	if a.managed {
-		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, t.Environment) {
+		if !workbookEnvironmentPolicyAllowsTarget(a.environmentPolicy, target) {
 			return false
 		}
-	} else if !isApprovedNonProduction(t.Environment) {
+	} else if target.IsProductionEnvironment() {
 		return false
 	}
 	if user == 0 || !slices.Contains(a.Users, user) || t.Port < 1 || t.Port > 65535 || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) {
@@ -569,7 +569,7 @@ func (s *CHPreview) approval(target model.QueryTarget, user uint64) (chApproval,
 }
 
 func isApprovedNonProduction(env string) bool {
-	return slices.Contains([]string{"Staging", "Development", "Test"}, env)
+	return !model.Environment{Name: env}.IsProduction()
 }
 
 func chGeneration(a chApproval, ca []byte) string {

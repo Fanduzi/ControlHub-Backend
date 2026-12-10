@@ -33,6 +33,9 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 		if terr != nil {
 			return model.RelatedRecordNavigationResponse{}, terr
 		}
+		if err := requireMFAForProductionTarget(ctx, target); err != nil {
+			return model.RelatedRecordNavigationResponse{}, err
+		}
 		if isPGEngine(target.ConnectionContext.Engine) {
 			return s.navigatePGHTTP(ctx, identity, target, req)
 		}
@@ -69,6 +72,9 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 	}
 
 	target := access.Target
+	if err := requireMFAForProductionTarget(ctx, target); err != nil {
+		return model.RelatedRecordNavigationResponse{}, err
+	}
 	attempt := newMySQLExecutionAttempt(s, target, identity, mysqlEntryNavigation, start)
 
 	// 2. Retrieve source table FK metadata via the schema inspector exactly
@@ -130,7 +136,7 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 	}
 
 	limit := req.ClampMaxRows()
-	if isProductionEnvironment(target.ConnectionContext.Environment) && limit > productionHardMaxRows {
+	if target.IsProductionEnvironment() && limit > productionHardMaxRows {
 		limit = productionHardMaxRows
 	}
 
@@ -138,7 +144,7 @@ func (s *QueryExecutionService) NavigateRelatedRecords(ctx context.Context, acto
 	// but before disclosure preflight and result execution: a non-empty key
 	// occupies the (target, key) slot once with empty connection scope.
 	timeout := defaultQueryTimeout
-	if isProductionEnvironment(target.ConnectionContext.Environment) {
+	if target.IsProductionEnvironment() {
 		timeout = productionQueryTimeout
 	}
 	digest := s.mysqlNavigationDigest(req.Source.Database, req.Source.Object, matchedFK, localValues, limit)

@@ -561,7 +561,7 @@ func completeQueryTarget(in model.QueryTarget, cred *model.QueryCredentialMetada
 		readiness = model.ReadinessCredentialRequired
 		safety = model.SafetyStateCredentialMissing
 		missing = append(missing, "readonlyCredential")
-	case cred != nil && credentialAllowsExecution(*cred, in.ConnectionContext.Engine, in.ConnectionContext.Environment):
+	case cred != nil && credentialAllowsExecutionForTarget(*cred, in):
 		// READY: backend-enforced read-only SELECT sandbox.
 		readiness = model.ReadinessReady
 		safety = model.SafetyStateReadonlySandboxEnabled
@@ -589,7 +589,11 @@ func completeQueryTarget(in model.QueryTarget, cred *model.QueryCredentialMetada
 		AuditRequired:    true,
 		SafetyState:      safety,
 		SafetyNote:       querySafetyNoteFor(readiness),
-		PolicyNotes:      policyNotesFor(readiness, in.ConnectionContext.Environment),
+		PolicyNotes: policyNotesForEnv(readiness, model.Environment{
+			Tier: in.EnvironmentTier,
+			Slug: in.EnvironmentSlug,
+			Name: in.ConnectionContext.Environment,
+		}),
 	}
 	return out
 }
@@ -640,7 +644,11 @@ func completeQueryTargetWithRuntime(in model.QueryTarget, cred *model.QueryCrede
 	out.Governance.CredentialState = string(runtime)
 	out.Governance.SafetyState = safety
 	out.Governance.SafetyNote = querySafetyNoteFor(readiness)
-	out.Governance.PolicyNotes = policyNotesFor(readiness, in.ConnectionContext.Environment)
+	out.Governance.PolicyNotes = policyNotesForEnv(readiness, model.Environment{
+		Tier: in.EnvironmentTier,
+		Slug: in.EnvironmentSlug,
+		Name: in.ConnectionContext.Environment,
+	})
 	return out
 }
 
@@ -682,6 +690,18 @@ func isPGEngine(engine string) bool {
 // disabled credential fails closed (locked / rejected). Production is executable
 // only under all_environments.
 func credentialAllowsExecution(cred model.QueryCredentialMetadata, targetEngine, environment string) bool {
+	return credentialAllowsExecutionEnv(cred, targetEngine, model.Environment{Name: environment})
+}
+
+func credentialAllowsExecutionForTarget(cred model.QueryCredentialMetadata, target model.QueryTarget) bool {
+	return credentialAllowsExecutionEnv(cred, target.ConnectionContext.Engine, model.Environment{
+		Tier: target.EnvironmentTier,
+		Slug: target.EnvironmentSlug,
+		Name: target.ConnectionContext.Environment,
+	})
+}
+
+func credentialAllowsExecutionEnv(cred model.QueryCredentialMetadata, targetEngine string, env model.Environment) bool {
 	if !cred.Enabled {
 		return false
 	}
@@ -696,7 +716,7 @@ func credentialAllowsExecution(cred model.QueryCredentialMetadata, targetEngine,
 	case model.QueryEnvPolicyAllEnvironments:
 		return true
 	case model.QueryEnvPolicyNonProdOnly:
-		return !isProductionEnvironment(environment)
+		return !env.IsProduction()
 	default:
 		return false
 	}
@@ -705,6 +725,10 @@ func credentialAllowsExecution(cred model.QueryCredentialMetadata, targetEngine,
 // policyNotesFor returns short, human-readable reasons or future constraints
 // for the governance panel.
 func policyNotesFor(readiness model.QueryTargetReadiness, environment string) []string {
+	return policyNotesForEnv(readiness, model.Environment{Name: environment})
+}
+
+func policyNotesForEnv(readiness model.QueryTargetReadiness, env model.Environment) []string {
 	var notes []string
 	switch readiness {
 	case model.ReadinessUnsupportedEngine:
@@ -714,17 +738,14 @@ func policyNotesFor(readiness model.QueryTargetReadiness, environment string) []
 	default:
 		notes = append(notes, "Read-only credentials are required before execution.")
 	}
-	if isProductionEnvironment(environment) {
+	if env.IsProduction() {
 		notes = append(notes, "Production queries require stricter defaults.")
 	}
 	return notes
 }
 
-// isProductionEnvironment is a heuristic over the resolved environment name. In
-// Phase 37 it gates execution policy (non_prod_only credentials and tighter
-// timeout/row limits) as well as advisory copy. The resolved environment name is
-// the only signal available — there is no explicit is_production flag.
+// isProductionEnvironment delegates to the single canonical model.Environment.IsProduction()
+// check so production gating fails closed across all environments.
 func isProductionEnvironment(environment string) bool {
-	env := strings.ToLower(strings.TrimSpace(environment))
-	return env == "production" || strings.HasPrefix(env, "prod")
+	return model.Environment{Name: environment}.IsProduction()
 }

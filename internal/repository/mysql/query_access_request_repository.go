@@ -54,12 +54,15 @@ func NewQueryAccessRequestRepository(db *sql.DB) *QueryAccessRequestRepository {
 // HasQueryTarget reports whether targetResourceID refers to an active
 // database_instance resource, matching QueryTargetRepository's target domain.
 func (r *QueryAccessRequestRepository) HasQueryTarget(ctx context.Context, targetResourceID uint64) (bool, error) {
+	query := `SELECT 1 FROM resources r WHERE r.id = ? AND r.resource_type = 'database_instance' AND r.archived_at IS NULL`
+	args := []any{targetResourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " AND (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += " LIMIT 1"
 	var exists int
-	err := r.db.QueryRowContext(
-		ctx,
-		`SELECT 1 FROM resources WHERE id = ? AND resource_type = 'database_instance' AND archived_at IS NULL LIMIT 1`,
-		targetResourceID,
-	).Scan(&exists)
+	err := r.db.QueryRowContext(ctx, query, args...).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -139,6 +142,10 @@ func (r *QueryAccessRequestRepository) List(ctx context.Context, filter model.Qu
 	if filter.TargetResourceID != nil {
 		conds = append(conds, "qar.target_resource_id = ?")
 		args = append(args, *filter.TargetResourceID)
+	}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		conds = append(conds, "("+pred+")")
+		args = append(args, predArgs...)
 	}
 
 	query := selectQueryAccessRequestSQL

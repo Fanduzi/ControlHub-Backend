@@ -41,11 +41,18 @@ type UserMFAPasswordReader interface {
 	FindManagedUserByID(ctx context.Context, userID uint64) (*model.ManagedUser, string, error)
 }
 
+// UserMFASecurityPolicyReader loads the live singleton security policy so
+// Disable refuses to turn off MFA when required for the actor's role (M8).
+type UserMFASecurityPolicyReader interface {
+	GetSecurityPolicy(ctx context.Context) (model.SecurityPolicy, error)
+}
+
 // UserMFAService orchestrates self-service RFC 6238 TOTP MFA enrollment,
 // verification, disablement, and administrator recovery resets.
 type UserMFAService struct {
 	store   UserMFATOTPStore
 	users   UserMFAPasswordReader
+	policy  UserMFASecurityPolicyReader
 	auth    *AuthService
 	keyring *credvault.Keyring
 	clock   Clock
@@ -78,6 +85,15 @@ func NewUserMFAService(
 func (s *UserMFAService) WithClock(clock Clock) *UserMFAService {
 	if s != nil && clock != nil {
 		s.clock = clock
+	}
+	return s
+}
+
+// WithSecurityPolicyReader attaches the live workspace security policy reader
+// used by Disable to reject turning off MFA when required by policy (M8).
+func (s *UserMFAService) WithSecurityPolicyReader(reader UserMFASecurityPolicyReader) *UserMFAService {
+	if s != nil {
+		s.policy = reader
 	}
 	return s
 }
@@ -359,6 +375,19 @@ func (s *UserMFAService) Disable(
 ) (model.UserMFATOTPStatusResponse, error) {
 	if actor.ID == 0 {
 		return model.UserMFATOTPStatusResponse{}, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
+	}
+	// M8: Refuse disabling TOTP MFA while an active security policy mandates it
+	// for this operator's role; advise regenerating recovery codes instead.
+	effectivePolicy := actor.SecurityPolicy
+	if s.policy != nil {
+		livePolicy, err := s.policy.GetSecurityPolicy(ctx)
+		if err != nil {
+			return model.UserMFATOTPStatusResponse{}, err
+		}
+		effectivePolicy = livePolicy
+	}
+	if effectivePolicy.RequiresMFAForRole(actor.Role) {
+		return model.UserMFATOTPStatusResponse{}, ErrMFARequiredByPolicy
 	}
 	if strings.TrimSpace(req.CurrentPassword) == "" {
 		return model.UserMFATOTPStatusResponse{}, fmt.Errorf("%w: currentPassword is required", ErrValidationFailed)

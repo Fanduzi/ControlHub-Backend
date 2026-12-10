@@ -62,7 +62,7 @@ func (s *Store) loadFromDB(ctx context.Context) (*Snapshot, error) {
 }
 
 func (s *Store) loadEnvironments(ctx context.Context) ([]model.Environment, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, slug, description, created_at FROM environments ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, slug, tier, description, created_at FROM environments ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("readmodel load environments: %w", err)
 	}
@@ -70,9 +70,10 @@ func (s *Store) loadEnvironments(ctx context.Context) ([]model.Environment, erro
 	out := make([]model.Environment, 0)
 	for rows.Next() {
 		var item model.Environment
-		if err := rows.Scan(&item.ID, &item.Name, &item.Slug, &item.Description, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Slug, &item.Tier, &item.Description, &item.CreatedAt); err != nil {
 			return nil, fmt.Errorf("readmodel scan environment: %w", err)
 		}
+		item.Tier = item.EffectiveTier()
 		out = append(out, item)
 	}
 	return out, rows.Err()

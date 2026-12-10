@@ -60,6 +60,9 @@ func (s *QueryExecutionService) ExecuteSavedStatement(ctx context.Context, actor
 		if terr != nil {
 			return model.QueryExecuteResponse{}, terr
 		}
+		if err := requireMFAForProductionTarget(ctx, target); err != nil {
+			return model.QueryExecuteResponse{}, err
+		}
 		if target.ConnectionContext.Engine == "clickhouse" && s.clickHouse != nil {
 			return s.executeCHSavedQuery(ctx, identity, target, statementID, req)
 		}
@@ -111,6 +114,9 @@ func (s *QueryExecutionService) ExecuteSavedStatement(ctx context.Context, actor
 		return model.QueryExecuteResponse{}, err
 	}
 	target := access.Target
+	if err := requireMFAForProductionTarget(ctx, target); err != nil {
+		return model.QueryExecuteResponse{}, err
+	}
 
 	attempt := newMySQLExecutionAttempt(s, target, identity, mysqlEntrySaved, start)
 
@@ -177,13 +183,13 @@ func (s *QueryExecutionService) ExecuteSavedStatement(ctx context.Context, actor
 		return model.QueryExecuteResponse{}, valueErr
 	}
 
-	maxRows := s.guard.effectiveMaxRows(clampProductionMaxRows(target.ConnectionContext.Environment, req.MaxRows))
+	maxRows := s.guard.effectiveMaxRows(clampProductionMaxRowsForTarget(target, req.MaxRows))
 
 	// Claim admission runs before compile and guard: a non-empty client key
 	// occupies the (target, key) slot once with empty MySQL/TiDB connection
 	// scope. Static statements admit exactly like parameterized ones.
 	timeout := defaultQueryTimeout
-	if isProductionEnvironment(target.ConnectionContext.Environment) {
+	if target.IsProductionEnvironment() {
 		timeout = productionQueryTimeout
 	}
 	digest := s.mysqlSavedDigest(statementID, definitions, values, page, pageSize, maxRows)

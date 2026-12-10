@@ -140,7 +140,7 @@ func (s *MongoWorksheet) binding(ctx context.Context, target model.QueryTarget, 
 		return mongoCredential{}, nil, ErrQueryNotAllowed
 	}
 	if a.managed {
-		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, target.ConnectionContext.Environment) {
+		if !workbookEnvironmentPolicyAllowsTarget(a.environmentPolicy, target) {
 			return mongoCredential{}, nil, ErrQueryNotAllowed
 		}
 	} else {
@@ -218,7 +218,7 @@ func (s *MongoWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 	if a.AllowAggregate {
 		policyNote = "Non-production, index-backed find and bounded aggregate on approved collections and fields"
 	}
-	if a.managed && isProductionEnvironment(target.ConnectionContext.Environment) {
+	if a.managed && target.IsProductionEnvironment() {
 		policyNote = "Governed index-backed find on approved collections and fields (all environments policy)"
 		if a.AllowAggregate {
 			policyNote = "Governed index-backed find and bounded aggregate on approved collections and fields (all environments policy)"

@@ -7,11 +7,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +26,9 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/1.0.0"
+	webhookUserAgent     = "ControlHub-Webhook/1.1.0"
+	wecomBurstCapacity   = 20.0
+	wecomRefillPerSecond = 20.0 / 60.0 // 20 messages per minute per WeCom bot
 )
 
 // DeliveryRecordInput carries the terminal outcome of one outbound webhook
@@ -82,6 +86,11 @@ type deliveryEnvelope struct {
 	Summary          map[string]any `json:"summary,omitempty"`
 }
 
+type wecomTokenBucket struct {
+	tokens     float64
+	lastRefill time.Time
+}
+
 // Dispatcher asynchronously fans out governance events to matching active
 // webhooks using a fixed worker pool and bounded queue. Emit never blocks.
 type Dispatcher struct {
@@ -91,6 +100,9 @@ type Dispatcher struct {
 	allowPrivate bool
 	backoffs     []time.Duration
 	now          func() time.Time
+
+	wecomMu      sync.Mutex
+	wecomBuckets map[uint64]*wecomTokenBucket
 
 	queue  chan model.GovernanceWebhookEvent
 	ctx    context.Context
@@ -138,6 +150,7 @@ func NewDispatcher(store TargetStore, cipher *SecretCipher, opts DispatcherOptio
 		allowPrivate: opts.AllowPrivate,
 		backoffs:     backoffs,
 		now:          nowFn,
+		wecomBuckets: make(map[uint64]*wecomTokenBucket),
 		queue:        make(chan model.GovernanceWebhookEvent, qCap),
 		ctx:          ctx,
 		cancel:       cancel,
@@ -237,7 +250,7 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetUR
 	if err != nil {
 		errCode = "encode_failed"
 	} else {
-		statusCode, errCode = d.sendRawOnce(ctx, targetURL, signingSecret, deliveryID, ev.EventType, body)
+		statusCode, errCode = d.sendRawOnce(ctx, targetURL, signingSecret, format, deliveryID, ev.EventType, body)
 	}
 	completedAt := d.now().UTC()
 	latencyMs := completedAt.Sub(start).Milliseconds()
@@ -279,10 +292,11 @@ func (d *Dispatcher) DeliverTest(ctx context.Context, webhookID uint64, targetUR
 // SendReplay transmits a previously persisted sanitized JSON payload through
 // the SSRF-guarded HTTP client with a fresh delivery UUID and fresh HMAC
 // signature, updating in-process delivery counters.
-func (d *Dispatcher) SendReplay(ctx context.Context, targetURL, signingSecret, eventType string, payloadJSON []byte) ReplaySendOutcome {
+func (d *Dispatcher) SendReplay(ctx context.Context, targetURL, signingSecret, payloadFormat, eventType string, payloadJSON []byte) ReplaySendOutcome {
 	deliveryID := newDeliveryID()
 	startedAt := d.now().UTC()
-	code, errCode := d.sendRawOnce(ctx, targetURL, signingSecret, deliveryID, eventType, payloadJSON)
+	format := normalizePayloadFormat(payloadFormat)
+	code, errCode := d.sendRawOnce(ctx, targetURL, signingSecret, format, deliveryID, eventType, payloadJSON)
 	completedAt := d.now().UTC()
 	statusLabel := "failed"
 	if errCode == "" {
@@ -329,6 +343,15 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 			d.failed.Add(1)
 			continue
 		}
+		targetURL := target.URL
+		if target.URLCiphertext != "" {
+			decryptedURL, decErr := d.cipher.Decrypt(target.URLCiphertext)
+			if decErr != nil {
+				d.failed.Add(1)
+				continue
+			}
+			targetURL = decryptedURL
+		}
 		body, err := FormatPayload(format, deliveryID, ev)
 		if err != nil {
 			d.failed.Add(1)
@@ -340,32 +363,36 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 		var delivered bool
 		attempts := 0
 
-		maxAttempts := 1 + len(d.backoffs)
-		for attempt := 0; attempt < maxAttempts; attempt++ {
-			if attempt > 0 {
-				wait := d.backoffs[attempt-1]
-				timer := time.NewTimer(wait)
-				select {
-				case <-d.ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
+		if format == model.WebhookPayloadFormatWeCom && !d.allowWeComSend(target.ID) {
+			lastErrCode = "wecom_rate_limited"
+		} else {
+			maxAttempts := 1 + len(d.backoffs)
+			for attempt := 0; attempt < maxAttempts; attempt++ {
+				if attempt > 0 {
+					wait := d.backoffs[attempt-1]
+					timer := time.NewTimer(wait)
+					select {
+					case <-d.ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
 				}
-			}
-			attempts++
-			code, errCode := d.sendRawOnce(d.ctx, target.URL, secret, deliveryID, ev.EventType, body)
-			lastCode = code
-			lastErrCode = errCode
-			if errCode == "" {
-				delivered = true
-				break
-			}
-			// Never retry SSRF blocks or permanent 4xx client rejections (except 408/429).
-			if errCode == "webhook_url_forbidden" {
-				break
-			}
-			if code != nil && *code >= 400 && *code < 500 && *code != http.StatusRequestTimeout && *code != http.StatusTooManyRequests {
-				break
+				attempts++
+				code, errCode := d.sendRawOnce(d.ctx, targetURL, secret, format, deliveryID, ev.EventType, body)
+				lastCode = code
+				lastErrCode = errCode
+				if errCode == "" {
+					delivered = true
+					break
+				}
+				// Never retry SSRF blocks, permanent WeCom invalid-key codes, or permanent 4xx rejections.
+				if errCode == "webhook_url_forbidden" || errCode == "wecom_errcode_93000" {
+					break
+				}
+				if code != nil && *code >= 400 && *code < 500 && *code != http.StatusRequestTimeout && *code != http.StatusTooManyRequests {
+					break
+				}
 			}
 		}
 
@@ -396,8 +423,38 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 	}
 }
 
-func (d *Dispatcher) sendRawOnce(ctx context.Context, targetURL, signingSecret, deliveryID, eventType string, body []byte) (*int, string) {
-	if _, err := ValidateURL(targetURL, d.allowPrivate); err != nil {
+func (d *Dispatcher) allowWeComSend(webhookID uint64) bool {
+	if webhookID == 0 {
+		return true
+	}
+	now := d.now().UTC()
+	d.wecomMu.Lock()
+	defer d.wecomMu.Unlock()
+	if d.wecomBuckets == nil {
+		d.wecomBuckets = make(map[uint64]*wecomTokenBucket)
+	}
+	b, ok := d.wecomBuckets[webhookID]
+	if !ok {
+		b = &wecomTokenBucket{tokens: wecomBurstCapacity, lastRefill: now}
+		d.wecomBuckets[webhookID] = b
+	}
+	elapsed := now.Sub(b.lastRefill).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * wecomRefillPerSecond
+		if b.tokens > wecomBurstCapacity {
+			b.tokens = wecomBurstCapacity
+		}
+		b.lastRefill = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
+func (d *Dispatcher) sendRawOnce(ctx context.Context, targetURL, signingSecret, payloadFormat, deliveryID, eventType string, body []byte) (*int, string) {
+	if _, err := ValidateURLForFormat(targetURL, payloadFormat, d.allowPrivate); err != nil {
 		if errors.Is(err, ErrURLForbidden) {
 			return nil, "webhook_url_forbidden"
 		}
@@ -427,19 +484,63 @@ func (d *Dispatcher) sendRawOnce(ctx context.Context, targetURL, signingSecret, 
 		}
 		return nil, "delivery_network_error"
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-	}()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 
 	code := resp.StatusCode
 	if code >= 200 && code < 300 {
+		if bizErr := checkProviderBusinessError(payloadFormat, respBody); bizErr != "" {
+			return &code, bizErr
+		}
 		return &code, ""
 	}
 	if code >= 300 && code < 400 {
 		return &code, "redirect_blocked"
 	}
 	return &code, fmt.Sprintf("http_%d", code)
+}
+
+// checkProviderBusinessError inspects up to 4 KiB of HTTP 2xx JSON responses
+// from WeCom, DingTalk, and Feishu webhooks, where business errors (invalid
+// bot key, rate limiting, malformed payload) are returned with HTTP 200 and a
+// non-zero errcode / code field.
+func checkProviderBusinessError(payloadFormat string, respBody []byte) string {
+	format := strings.TrimSpace(strings.ToLower(payloadFormat))
+	if format != model.WebhookPayloadFormatWeCom &&
+		format != model.WebhookPayloadFormatDingTalk &&
+		format != model.WebhookPayloadFormatFeishu {
+		return ""
+	}
+	trimmed := bytes.TrimSpace(respBody)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var env struct {
+		ErrCode    *int `json:"errcode"`
+		Code       *int `json:"code"`
+		StatusCode *int `json:"StatusCode"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return ""
+	}
+	switch format {
+	case model.WebhookPayloadFormatWeCom:
+		if env.ErrCode != nil && *env.ErrCode != 0 {
+			return fmt.Sprintf("wecom_errcode_%d", *env.ErrCode)
+		}
+	case model.WebhookPayloadFormatDingTalk:
+		if env.ErrCode != nil && *env.ErrCode != 0 {
+			return fmt.Sprintf("dingtalk_errcode_%d", *env.ErrCode)
+		}
+	case model.WebhookPayloadFormatFeishu:
+		if env.Code != nil && *env.Code != 0 {
+			return fmt.Sprintf("feishu_errcode_%d", *env.Code)
+		}
+		if env.StatusCode != nil && *env.StatusCode != 0 {
+			return fmt.Sprintf("feishu_errcode_%d", *env.StatusCode)
+		}
+	}
+	return ""
 }
 
 func normalizePayloadFormat(raw string) string {
