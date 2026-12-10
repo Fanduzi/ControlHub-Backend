@@ -331,11 +331,11 @@ type workbookEngineRowScanner interface {
 
 func scanWorkbookEngineConfig(s workbookEngineRowScanner) (model.WorkbookEngineConfig, error) {
 	var (
-		item       model.WorkbookEngineConfig
-		engine     string
-		policy     string
-		rawConfig  string
-		updatedBy  sql.NullInt64
+		item      model.WorkbookEngineConfig
+		engine    string
+		policy    string
+		rawConfig string
+		updatedBy sql.NullInt64
 	)
 	if err := s.Scan(
 		&item.ResourceID,
