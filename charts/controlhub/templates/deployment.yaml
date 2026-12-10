@@ -85,6 +85,34 @@ spec:
               value: {{ .Values.oidc.viewerGroups | quote }}
             {{- end }}
             {{- end }}
+            {{- if .Values.deploymentInvestigation.enabled }}
+            - name: CONTROLHUB_DEPLOYMENT_INVESTIGATION
+              value: "on"
+            {{- if .Values.deploymentInvestigation.prometheusUrl }}
+            - name: CONTROLHUB_INVESTIGATION_PROMETHEUS_URL
+              value: {{ .Values.deploymentInvestigation.prometheusUrl | quote }}
+            {{- end }}
+            {{- if .Values.deploymentInvestigation.prometheusMetric }}
+            - name: CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC
+              value: {{ .Values.deploymentInvestigation.prometheusMetric | quote }}
+            {{- end }}
+            {{- if .Values.deploymentInvestigation.prometheusErrorMetric }}
+            - name: CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC
+              value: {{ .Values.deploymentInvestigation.prometheusErrorMetric | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.personalQueryTokens.enabled }}
+            - name: CONTROLHUB_PERSONAL_QUERY_TOKENS
+              value: "on"
+            {{- end }}
+            {{- if .Values.pgLockEvidence.enabled }}
+            - name: CONTROLHUB_PG_LOCK_EVIDENCE
+              value: "on"
+            {{- end }}
+            {{- if .Values.catalogCollectorId }}
+            - name: CONTROLHUB_CATALOG_COLLECTOR_ID
+              value: {{ .Values.catalogCollectorId | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

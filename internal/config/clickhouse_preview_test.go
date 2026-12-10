@@ -2,12 +2,17 @@ package config
 
 import "testing"
 
-func TestCHPreviewConfigRequiresExplicitNonProduction(t *testing.T) {
+func TestCHPreviewConfigRequiresAbsolutePath(t *testing.T) {
 	for _, tc := range []struct {
 		environment, dir string
 		valid            bool
 	}{
-		{"production", "", true}, {"production", "/preview", false}, {"", "/preview", false}, {"nonproduction", "relative", false}, {"nonproduction", "/preview", true},
+		{"production", "", true},
+		{"production", "/preview", true},
+		{"", "/preview", true},
+		{"production", "relative", false},
+		{"nonproduction", "relative", false},
+		{"nonproduction", "/preview", true},
 	} {
 		t.Run(tc.environment+tc.dir, func(t *testing.T) {
 			t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)

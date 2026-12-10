@@ -7591,6 +7591,214 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /admin/workbook-engines:
+    get:
+      summary: List DB-managed workbook engine configurations
+      description: >
+        Returns all DB-managed ClickHouse, Redis, and MongoDB workbook target
+        configurations enriched with Managed Vault secretSource metadata and
+        resource identity without ever returning passwords or DSNs. Requires a
+        fresh administrator operator session; machine credentials are rejected
+        with 403 machine_scope_denied.
+      operationId: listWorkbookEngineConfigs
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: DB-managed workbook engine configurations
+          headers:
+            Cache-Control:
+              description: Prevents caching of administrative workbook configurations
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkbookEngineConfigListResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/workbook-engines/{resourceId}:
+    get:
+      summary: Get one DB-managed workbook engine configuration
+      description: >
+        Returns one DB-managed ClickHouse, Redis, or MongoDB workbook target
+        configuration enriched with Managed Vault secretSource metadata and
+        resource identity. Requires a fresh administrator operator session;
+        machine credentials are rejected with 403 machine_scope_denied.
+      operationId: getWorkbookEngineConfig
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: resourceId
+          required: true
+          description: Database instance resource ID
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: DB-managed workbook engine configuration
+          headers:
+            Cache-Control:
+              description: Prevents caching of administrative workbook configurations
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkbookEngineConfigSummary"
+        "400":
+          description: Invalid resourceId
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Workbook engine configuration not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      summary: Create or update a DB-managed workbook engine configuration
+      description: >
+        Validates that resourceId references an active database_instance with a
+        matching resource_subtype (clickhouse, redis, or mongodb), strictly
+        validates the non-secret engine config JSON (rejecting embedded
+        passwords, DSNs, or secret keys), atomically persists the configuration
+        with an audit event, and immediately invalidates cached target pools.
+        Requires a fresh administrator operator session; machine credentials are
+        rejected with 403 machine_scope_denied.
+      operationId: upsertWorkbookEngineConfig
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: resourceId
+          required: true
+          description: Database instance resource ID
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkbookEngineConfigUpsertInput"
+      responses:
+        "200":
+          description: DB-managed workbook engine configuration saved
+          headers:
+            Cache-Control:
+              description: Prevents caching of administrative workbook configurations
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkbookEngineConfigSummary"
+        "400":
+          description: Validation failure, unknown field, mismatched engine subtype, or forbidden secret key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target database_instance resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target resource is archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete a DB-managed workbook engine configuration
+      description: >
+        Atomically removes the DB-managed workbook engine configuration with an
+        audit event and immediately invalidates cached target connection pools.
+        Requires a fresh administrator operator session; machine credentials are
+        rejected with 403 machine_scope_denied.
+      operationId: deleteWorkbookEngineConfig
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: resourceId
+          required: true
+          description: Database instance resource ID
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: DB-managed workbook engine configuration deleted
+        "400":
+          description: Invalid resourceId
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Workbook engine configuration not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/legacy-hash-count:
     get:
       summary: Count legacy password hashes
@@ -12928,3 +13136,105 @@ components:
               - slowlog
               - worksheet
               - zset
+    WorkbookEngineType:
+      type: string
+      enum: [clickhouse, redis, mongodb]
+    WorkbookEngineConfigUpsertInput:
+      type: object
+      description: >
+        Validated non-secret configuration payload for a DB-managed ClickHouse,
+        Redis, or MongoDB workbook engine target. Embedded passwords, DSNs, and
+        secret keys are strictly rejected.
+      required: [engine, credentialRef, environmentPolicy, enabled, config]
+      additionalProperties: false
+      properties:
+        engine:
+          $ref: "#/components/schemas/WorkbookEngineType"
+        credentialRef:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Z0-9_]+$'
+        environmentPolicy:
+          type: string
+          enum: [disabled, non_prod_only, all_environments]
+        enabled:
+          type: boolean
+        config:
+          type: object
+          description: >
+            Engine-specific non-secret configuration object (<= 64 KiB) carrying
+            host/address, database, user, optional TLS settings/CA PEM, approved
+            user IDs, tables/keys/collections, and run limits.
+    WorkbookEngineConfigSummary:
+      type: object
+      description: >
+        API-safe projection of a DB-managed workbook engine target configuration,
+        enriched with Managed Vault secretSource and target resource metadata.
+        Never contains raw passwords or DSNs.
+      required:
+        - resourceId
+        - resourceName
+        - environmentSlug
+        - engine
+        - credentialRef
+        - environmentPolicy
+        - enabled
+        - version
+        - secretSource
+        - config
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+      additionalProperties: false
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        environmentSlug:
+          type: string
+        engine:
+          $ref: "#/components/schemas/WorkbookEngineType"
+        credentialRef:
+          type: string
+          pattern: '^[A-Z0-9_]+$'
+          maxLength: 64
+        environmentPolicy:
+          type: string
+          enum: [disabled, non_prod_only, all_environments]
+        enabled:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Monotonically incremented on each update to invalidate cross-replica generation/snapshot pins.
+        secretSource:
+          type: string
+          enum: [managed, env, unconfigured]
+        config:
+          type: object
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    WorkbookEngineConfigListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkbookEngineConfigSummary"

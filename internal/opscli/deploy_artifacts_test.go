@@ -120,6 +120,19 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 			Concurrency                int    `yaml:"concurrency"`
 			TokenSecretKey             string `yaml:"tokenSecretKey"`
 		} `yaml:"healthCollector"`
+		DeploymentInvestigation struct {
+			Enabled               *bool  `yaml:"enabled"`
+			PrometheusURL         string `yaml:"prometheusUrl"`
+			PrometheusMetric      string `yaml:"prometheusMetric"`
+			PrometheusErrorMetric string `yaml:"prometheusErrorMetric"`
+		} `yaml:"deploymentInvestigation"`
+		PersonalQueryTokens struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"personalQueryTokens"`
+		PGLockEvidence struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"pgLockEvidence"`
+		CatalogCollectorID string `yaml:"catalogCollectorId"`
 	}
 	if err := yaml.Unmarshal(valuesBytes, &values); err != nil {
 		t.Fatalf("parse values.yaml: %v", err)
@@ -150,6 +163,21 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		values.HealthCollector.Timeout != "3s" || values.HealthCollector.Concurrency != 8 ||
 		values.HealthCollector.TokenSecretKey != "CONTROLHUB_COLLECTOR_TOKEN" {
 		t.Fatalf("unexpected healthCollector defaults: %+v", values.HealthCollector)
+	}
+	if values.DeploymentInvestigation.Enabled == nil || *values.DeploymentInvestigation.Enabled {
+		t.Fatal("values.yaml must default deploymentInvestigation.enabled to false")
+	}
+	if values.DeploymentInvestigation.PrometheusURL != "" || values.DeploymentInvestigation.PrometheusMetric != "" || values.DeploymentInvestigation.PrometheusErrorMetric != "" {
+		t.Fatalf("values.yaml must default deploymentInvestigation prometheus fields to empty: %+v", values.DeploymentInvestigation)
+	}
+	if values.PersonalQueryTokens.Enabled == nil || *values.PersonalQueryTokens.Enabled {
+		t.Fatal("values.yaml must default personalQueryTokens.enabled to false")
+	}
+	if values.PGLockEvidence.Enabled == nil || *values.PGLockEvidence.Enabled {
+		t.Fatal("values.yaml must default pgLockEvidence.enabled to false")
+	}
+	if values.CatalogCollectorID != "" {
+		t.Fatalf("values.yaml must default catalogCollectorId to empty, got %q", values.CatalogCollectorID)
 	}
 
 	// 3. Required templates must exist, have balanced Helm delimiters, and enforce security/probe/hook contracts.
@@ -182,7 +210,17 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 
 	deployBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "deployment.yaml"))
 	deployText := string(deployBytes)
-	for _, want := range []string{"/health", "/readyz", "readOnlyRootFilesystem", "allowPrivilegeEscalation", "runAsNonRoot"} {
+	for _, want := range []string{
+		"/health",
+		"/readyz",
+		"readOnlyRootFilesystem",
+		"allowPrivilegeEscalation",
+		"runAsNonRoot",
+		"CONTROLHUB_DEPLOYMENT_INVESTIGATION",
+		"CONTROLHUB_PERSONAL_QUERY_TOKENS",
+		"CONTROLHUB_PG_LOCK_EVIDENCE",
+		"CONTROLHUB_CATALOG_COLLECTOR_ID",
+	} {
 		if !strings.Contains(deployText, want) {
 			t.Fatalf("deployment.yaml missing required clause %q", want)
 		}

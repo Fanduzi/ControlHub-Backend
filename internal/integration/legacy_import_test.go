@@ -311,7 +311,20 @@ func applyMigrations(t *testing.T, db *sql.DB) {
 
 func truncateBusinessTables(t *testing.T, db *sql.DB) {
 	t.Helper()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("acquire conn for truncate: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0"); err != nil {
+		t.Fatalf("disable foreign key checks: %v", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 1")
+	}()
 	tables := []string{
+		"workbook_engine_configs",
 		"audit_events",
 		"resource_relations",
 		"resource_external_identifiers",
@@ -329,7 +342,7 @@ func truncateBusinessTables(t *testing.T, db *sql.DB) {
 		"roles",
 	}
 	for _, tableName := range tables {
-		if _, err := db.Exec("TRUNCATE TABLE " + tableName); err != nil {
+		if _, err := conn.ExecContext(ctx, "TRUNCATE TABLE "+tableName); err != nil {
 			t.Fatalf("truncate %s: %v", tableName, err)
 		}
 	}

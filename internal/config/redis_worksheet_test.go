@@ -2,13 +2,17 @@ package config
 
 import "testing"
 
-func TestRedisWorksheetConfigRequiresExplicitNonProduction(t *testing.T) {
+func TestRedisWorksheetConfigRequiresAbsolutePath(t *testing.T) {
 	for _, tc := range []struct {
 		environment, path string
 		valid             bool
 	}{
-		{"production", "", true}, {"production", "/redis/active.json", false}, {"", "/redis/active.json", false},
-		{"nonproduction", "relative.json", false}, {"nonproduction", "/redis/active.json", true},
+		{"production", "", true},
+		{"production", "/redis/active.json", true},
+		{"", "/redis/active.json", true},
+		{"production", "relative.json", false},
+		{"nonproduction", "relative.json", false},
+		{"nonproduction", "/redis/active.json", true},
 	} {
 		t.Run(tc.environment+tc.path, func(t *testing.T) {
 			t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)

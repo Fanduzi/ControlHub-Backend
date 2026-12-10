@@ -43,11 +43,12 @@ var (
 // RedisWorksheet binds one or more trusted non-production Redis targets to DB 0.
 // Each discovery or Run reads a fresh snapshot of the operator-owned approval(s).
 type RedisWorksheet struct {
-	path      string
-	execution *QueryExecutionService
-	limiter   *worksheetRunLimiter
-	poolCache *TargetPoolCache
-	warnings  workbookWarningLog
+	path         string
+	execution    *QueryExecutionService
+	limiter      *worksheetRunLimiter
+	poolCache    *TargetPoolCache
+	managedStore WorkbookEngineManagedStore
+	warnings     workbookWarningLog
 }
 
 func NewRedisWorksheet(path string, execution *QueryExecutionService) *RedisWorksheet {
@@ -66,6 +67,13 @@ func (s *RedisWorksheet) WithTargetPoolCache(cache *TargetPoolCache) *RedisWorks
 	return s
 }
 
+// WithManagedConfigStore attaches the DB-managed workbook engine configuration
+// store so Redis targets configured in MySQL merge with file-based configs.
+func (s *RedisWorksheet) WithManagedConfigStore(store WorkbookEngineManagedStore) *RedisWorksheet {
+	s.managedStore = store
+	return s
+}
+
 type redisApproval struct {
 	TargetID       uint64                                           `json:"targetId"`
 	Environment    string                                           `json:"environment"`
@@ -73,6 +81,7 @@ type redisApproval struct {
 	User           string                                           `json:"user"`
 	CredentialRef  string                                           `json:"credentialRef"`
 	CAPEM          string                                           `json:"caPem"`
+	ServerName     string                                           `json:"serverName,omitempty"`
 	Users          []uint64                                         `json:"users"`
 	Keys           map[string]model.ResultDisclosureMode            `json:"keys"`
 	HashFields     map[string]map[string]model.ResultDisclosureMode `json:"hashFields"`
@@ -85,7 +94,10 @@ type redisApproval struct {
 	MetadataKeys   []string                                         `json:"metadataKeys"`
 	Limits         *worksheetRunLimitsWire                          `json:"limits"`
 
-	limits worksheetRunLimits
+	limits            worksheetRunLimits
+	managed           bool
+	managedVersion    uint64
+	environmentPolicy model.QueryEnvironmentPolicy
 }
 
 func parseRedisApproval(data []byte) (redisApproval, uint64, string, bool) {
@@ -173,16 +185,55 @@ func (a redisApproval) capabilities() []string {
 }
 
 func (s *RedisWorksheet) loadApprovals() jsonApprovalSnapshot[redisApproval] {
-	if s == nil || s.path == "" {
+	return s.loadApprovalsContext(context.Background())
+}
+
+func (s *RedisWorksheet) loadApprovalsContext(ctx context.Context) jsonApprovalSnapshot[redisApproval] {
+	if s == nil {
 		return jsonApprovalSnapshot[redisApproval]{mode: model.WorkbookEngineModeDisabled}
 	}
-	return loadJSONApprovalSet(model.WorkbookEngineRedis, s.path, redisManifestMaxBytes, parseRedisApproval, &s.warnings)
+	snap := jsonApprovalSnapshot[redisApproval]{mode: model.WorkbookEngineModeDisabled}
+	if s.path != "" {
+		snap = loadJSONApprovalSet(model.WorkbookEngineRedis, s.path, redisManifestMaxBytes, parseRedisApproval, &s.warnings)
+	}
+	if s.managedStore != nil {
+		qCtx, cancel := workbookManagedContext(ctx)
+		rows, err := s.managedStore.ListWorkbookEngineConfigsByEngine(qCtx, model.WorkbookEngineTypeRedis)
+		cancel()
+		if err != nil {
+			// Fail closed: never fall back to file approvals when DB revocation state cannot be read.
+			snap.targets = nil
+			return snap
+		}
+		if len(rows) > 0 {
+			if snap.targets == nil {
+				snap.targets = make(map[uint64]redisApproval, len(rows))
+			}
+			for _, rec := range rows {
+				// Any DB-managed row for a resource overrides file approval (even when disabled/archived).
+				delete(snap.targets, rec.ResourceID)
+				if a, ok := managedRedisApprovalFromConfig(rec); ok {
+					snap.targets[a.TargetID] = a
+				}
+			}
+			if snap.mode == model.WorkbookEngineModeDisabled && len(snap.targets) > 0 {
+				snap.mode = model.WorkbookEngineModeMulti
+			}
+		}
+	}
+	return snap
 }
 
 // Diagnostics returns a metadata-only runtime configuration summary for the
 // Redis workbook engine. It never exposes host paths, filenames, secrets, or CA PEMs.
 func (s *RedisWorksheet) Diagnostics() model.WorkbookEngineDiagnostic {
-	snap := s.loadApprovals()
+	return s.DiagnosticsContext(context.Background())
+}
+
+// DiagnosticsContext returns metadata-only Redis workbook diagnostics combining
+// file-based and DB-managed targets.
+func (s *RedisWorksheet) DiagnosticsContext(ctx context.Context) model.WorkbookEngineDiagnostic {
+	snap := s.loadApprovalsContext(ctx)
 	targets := make([]model.WorkbookEngineTargetSummary, 0, len(snap.targets))
 	for _, a := range snap.targets {
 		targets = append(targets, model.WorkbookEngineTargetSummary{
@@ -196,19 +247,30 @@ func (s *RedisWorksheet) Diagnostics() model.WorkbookEngineDiagnostic {
 		Engine:            model.WorkbookEngineRedis,
 		Mode:              snap.mode,
 		InvalidFileCount:  snap.invalidFileCount,
-		ConfiguredTargets: sortWorkbookTargetSummaries(targets),
+		ConfiguredTargets: capWorkbookTargetSummaries(targets),
 	}
 }
 
 func (s *RedisWorksheet) approval(target model.QueryTarget, user uint64) (redisApproval, error) {
+	return s.approvalContext(context.Background(), target, user)
+}
+
+func (s *RedisWorksheet) approvalContext(ctx context.Context, target model.QueryTarget, user uint64) (redisApproval, error) {
 	var a redisApproval
 	t := target.ConnectionContext
-	if t.Engine != "redis" || !isApprovedNonProduction(t.Environment) || t.Host == "" || t.Port < 1 || t.Port > 65535 || user == 0 {
+	if t.Engine != "redis" || t.Host == "" || t.Port < 1 || t.Port > 65535 || user == 0 {
 		return a, ErrQueryNotAllowed
 	}
-	snap := s.loadApprovals()
+	snap := s.loadApprovalsContext(ctx)
 	matched, ok := snap.targets[target.ResourceID]
 	if !ok {
+		return a, ErrQueryNotAllowed
+	}
+	if matched.managed {
+		if !workbookEnvironmentPolicyAllows(matched.environmentPolicy, t.Environment) {
+			return a, ErrQueryNotAllowed
+		}
+	} else if !isApprovedNonProduction(t.Environment) {
 		return a, ErrQueryNotAllowed
 	}
 	if matched.Environment != t.Environment || matched.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(matched.Users, user) {
@@ -230,27 +292,48 @@ func redisCredentialURL(secret, address string) (*url.URL, error) {
 }
 
 func (s *RedisWorksheet) binding(ctx context.Context, target model.QueryTarget, a redisApproval) (string, *tls.Config, error) {
-	meta, err := s.execution.executions.GetCredential(ctx, target.ResourceID, "")
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrInvalidCredentialMetadata) {
+	if s == nil || s.execution == nil || s.execution.credentials == nil {
+		return "", nil, ErrQueryNotAllowed
+	}
+	if a.managed {
+		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, target.ConnectionContext.Environment) {
 			return "", nil, ErrQueryNotAllowed
 		}
-		return "", nil, ErrQueryBackendFailure
-	}
-	if !meta.Enabled || meta.Engine != "redis" || meta.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly || meta.CredentialRef != a.CredentialRef || meta.ValidateConnectionIdentity() != nil {
-		return "", nil, ErrQueryNotAllowed
+	} else {
+		meta, err := s.execution.executions.GetCredential(ctx, target.ResourceID, "")
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrInvalidCredentialMetadata) {
+				return "", nil, ErrQueryNotAllowed
+			}
+			return "", nil, ErrQueryBackendFailure
+		}
+		if !meta.Enabled || meta.Engine != "redis" || meta.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly || meta.CredentialRef != a.CredentialRef || meta.ValidateConnectionIdentity() != nil {
+			return "", nil, ErrQueryNotAllowed
+		}
 	}
 	secret, err := s.execution.credentials.Resolve(ctx, a.CredentialRef)
 	if err != nil {
 		return "", nil, ErrQueryNotAllowed
 	}
 	u, err := redisCredentialURL(secret, a.Address)
-	roots := x509.NewCertPool()
-	if err != nil || u.User.Username() != a.User || !roots.AppendCertsFromPEM([]byte(a.CAPEM)) {
+	if err != nil || u.User.Username() != a.User {
 		return "", nil, ErrQueryNotAllowed
 	}
+	var roots *x509.CertPool
+	if a.CAPEM != "" {
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM([]byte(a.CAPEM)) {
+			return "", nil, ErrQueryNotAllowed
+		}
+	} else if !a.managed {
+		return "", nil, ErrQueryNotAllowed
+	}
+	serverName := target.ConnectionContext.Host
+	if a.ServerName != "" {
+		serverName = a.ServerName
+	}
 	password, _ := u.User.Password()
-	return password, &tls.Config{RootCAs: roots, ServerName: target.ConnectionContext.Host, MinVersion: tls.VersionTLS12}, nil
+	return password, &tls.Config{RootCAs: roots, ServerName: serverName, MinVersion: tls.VersionTLS12}, nil
 }
 
 // ApplyWorksheetActions projects the caller's approved keys and hash fields.
@@ -259,7 +342,7 @@ func (s *RedisWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 }
 
 func (s *RedisWorksheet) applyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) []string {
-	a, err := s.approval(*target, user)
+	a, err := s.approvalContext(ctx, *target, user)
 	if err != nil {
 		return nil
 	}
@@ -309,7 +392,11 @@ func (s *RedisWorksheet) applyWorksheetActions(ctx context.Context, target *mode
 	target.Governance.SafetyState = model.SafetyStateReadonlySandboxEnabled
 	target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 	target.Governance.SafetyNote = "Approved read-only Redis worksheet"
-	target.Governance.PolicyNotes = []string{"Non-production, bounded read-only Redis commands within approved DB 0 scope"}
+	policyNote := "Non-production, bounded read-only Redis commands within approved DB 0 scope"
+	if a.managed && isProductionEnvironment(target.ConnectionContext.Environment) {
+		policyNote = "Governed bounded read-only Redis commands within approved DB 0 scope (all environments policy)"
+	}
+	target.Governance.PolicyNotes = []string{policyNote}
 	return a.SearchPrefixes
 }
 
@@ -460,7 +547,7 @@ func (s *RedisWorksheet) read(ctx context.Context, cancel context.CancelFunc, id
 	if err != nil {
 		return nil, nil, false, 0, err
 	}
-	a, err := s.approval(target, user)
+	a, err := s.approvalContext(ctx, target, user)
 	if err != nil {
 		return nil, nil, false, 0, err
 	}

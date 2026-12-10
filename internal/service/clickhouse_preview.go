@@ -32,15 +32,16 @@ const auditCHCatalog = "query.schema.clickhouse_catalog.read"
 // root directory) non-production ClickHouse targets sealed by maintenance
 // controllers with independent per-target lease locks and CA bundles.
 type CHPreview struct {
-	dir         string
-	execution   *QueryExecutionService
-	policies    QueryDisclosureReader
-	poolCache   *TargetPoolCache
-	limiter     *worksheetRunLimiter
-	warnings    workbookWarningLog
-	mu          sync.Mutex
-	closed      bool
-	activeLocks map[*flock.Flock]struct{}
+	dir          string
+	execution    *QueryExecutionService
+	policies     QueryDisclosureReader
+	poolCache    *TargetPoolCache
+	managedStore WorkbookEngineManagedStore
+	limiter      *worksheetRunLimiter
+	warnings     workbookWarningLog
+	mu           sync.Mutex
+	closed       bool
+	activeLocks  map[*flock.Flock]struct{}
 }
 
 func NewCHPreview(dir string, execution *QueryExecutionService, policies QueryDisclosureReader) *CHPreview {
@@ -119,7 +120,7 @@ func (s *CHPreview) trackLock(lock *flock.Flock) (func(), bool) {
 }
 
 func (s *CHPreview) acquireRunLimit(targetID, userID uint64, a chApproval) (func(), bool) {
-	if a.Limits == nil {
+	if a.Limits == nil && !a.managed {
 		return func() {}, true
 	}
 	return s.runLimiter().acquire(targetID, userID, a.limits)
@@ -129,6 +130,13 @@ func (s *CHPreview) acquireRunLimit(targetID, userID uint64, a chApproval) (func
 // by endpoint, credential, TLS server name, and CA bundle fingerprint.
 func (s *CHPreview) WithTargetPoolCache(cache *TargetPoolCache) *CHPreview {
 	s.poolCache = cache
+	return s
+}
+
+// WithManagedConfigStore attaches the DB-managed workbook engine configuration
+// store so ClickHouse targets configured in MySQL merge with file-based configs.
+func (s *CHPreview) WithManagedConfigStore(store WorkbookEngineManagedStore) *CHPreview {
+	s.managedStore = store
 	return s
 }
 
@@ -181,10 +189,10 @@ func (s *CHPreview) ApplyWorksheetActions(ctx context.Context, target *model.Que
 }
 
 func (s *CHPreview) applyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) chApproval {
-	if target.ConnectionContext.Engine != "clickhouse" {
+	if s == nil || target.ConnectionContext.Engine != "clickhouse" {
 		return chApproval{}
 	}
-	lease, err := s.acquireTarget(target.ResourceID)
+	lease, err := s.acquireTargetContext(ctx, target.ResourceID)
 	if err != nil {
 		return chApproval{}
 	}
@@ -214,7 +222,11 @@ func (s *CHPreview) applyWorksheetActions(ctx context.Context, target *model.Que
 		target.Governance.SafetyState = model.SafetyStateReadonlySandboxEnabled
 		target.Governance.CredentialState = string(model.QueryCredentialRuntimeSecretResolved)
 		target.Governance.SafetyNote = "Approved read-only ClickHouse worksheet"
-		target.Governance.PolicyNotes = []string{"Non-production, single-table queries only"}
+		policyNote := "Non-production, single-table queries only"
+		if a.managed && isProductionEnvironment(target.ConnectionContext.Environment) {
+			policyNote = "Governed read-only ClickHouse worksheet (all environments policy)"
+		}
+		target.Governance.PolicyNotes = []string{policyNote}
 		return a
 	}
 	return chApproval{}
@@ -232,9 +244,18 @@ func chCredentialURL(secret, address string) (*url.URL, error) {
 }
 
 func (s *CHPreview) password(ctx context.Context, target model.QueryTarget, a chApproval) (string, error) {
-	meta, err := s.execution.executions.GetCredential(ctx, target.ResourceID, "")
-	if err != nil || !meta.Enabled || meta.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly || meta.Engine != "clickhouse" || meta.CredentialRef != a.CredentialRef {
+	if s == nil || s.execution == nil || s.execution.credentials == nil {
 		return "", ErrQueryNotAllowed
+	}
+	if a.managed {
+		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, target.ConnectionContext.Environment) {
+			return "", ErrQueryNotAllowed
+		}
+	} else {
+		meta, err := s.execution.executions.GetCredential(ctx, target.ResourceID, "")
+		if err != nil || !meta.Enabled || meta.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly || meta.Engine != "clickhouse" || meta.CredentialRef != a.CredentialRef {
+			return "", ErrQueryNotAllowed
+		}
 	}
 	secret, err := s.execution.credentials.Resolve(ctx, a.CredentialRef)
 	if err != nil {
@@ -262,8 +283,13 @@ func (s *CHPreview) sessionWithLease(ctx context.Context, lease *chTargetLease, 
 	}
 	t := target.ConnectionContext
 	ca := lease.ca
-	roots := x509.NewCertPool()
-	if len(ca) == 0 || !roots.AppendCertsFromPEM(ca) {
+	var roots *x509.CertPool
+	if len(ca) > 0 {
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(ca) {
+			return ErrQueryNotAllowed
+		}
+	} else if !a.managed {
 		return ErrQueryNotAllowed
 	}
 	a.generation = chGeneration(a, ca)
@@ -272,7 +298,7 @@ func (s *CHPreview) sessionWithLease(ctx context.Context, lease *chTargetLease, 
 		conn    ch.Conn
 		release func()
 	)
-	if s.poolCache != nil {
+	if s.poolCache != nil && len(ca) > 0 {
 		conn, release, err = s.poolCache.AcquireClickHouse(a.Address, a.Database, a.User, password, serverName, ca)
 		if err != nil {
 			if errors.Is(err, ErrQueryNotAllowed) {
@@ -393,7 +419,7 @@ func (s *CHPreview) Catalog(ctx context.Context, identity model.QueryExecutionId
 
 func (s *CHPreview) readCatalog(ctx context.Context, target model.QueryTarget, user uint64) (*CHPreviewCatalog, error) {
 	var catalog *CHPreviewCatalog
-	lease, err := s.acquireTarget(target.ResourceID)
+	lease, err := s.acquireTargetContext(ctx, target.ResourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +445,7 @@ func (s *CHPreview) Preview(ctx context.Context, user, id uint64, req CHPreviewR
 	rec := model.QueryExecutionRecord{TargetResourceID: id, ActorUserID: user, Engine: "clickhouse"}
 	var payload json.RawMessage
 	var count int
-	lease, err := s.acquireTarget(target.ResourceID)
+	lease, err := s.acquireTargetContext(attempt, target.ResourceID)
 	if err == nil {
 		defer lease.Close()
 		err = s.sessionWithLease(attempt, lease, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {

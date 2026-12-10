@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/consolebff"
 	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 	"github.com/fan/controlhub/migrations"
 )
@@ -84,7 +86,7 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 		ctx = context.Background()
 	}
 
-	checks := make([]DoctorCheck, 0, 7)
+	checks := make([]DoctorCheck, 0, 8)
 
 	// 1. jwt_secret
 	checks = append(checks, checkDoctorJWTSecret(getenv))
@@ -109,7 +111,10 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 	checks = append(checks, checkDoctorHAReadiness(ctx, getenv, db))
 
 	// 7. workbook_engines
-	checks = append(checks, checkDoctorWorkbookEngines(getenv))
+	checks = append(checks, checkDoctorWorkbookEngines(ctx, getenv, db))
+
+	// 8. runtime_capabilities
+	checks = append(checks, checkDoctorRuntimeCapabilities(ctx, getenv, db))
 
 	overall := DoctorOK
 	for _, c := range checks {
@@ -474,7 +479,7 @@ func doctorTableExists(ctx context.Context, db *sql.DB, tableName string) (bool,
 	return count > 0, nil
 }
 
-func checkDoctorWorkbookEngines(getenv func(string) string) DoctorCheck {
+func checkDoctorWorkbookEngines(ctx context.Context, getenv func(string) string, db *sql.DB) DoctorCheck {
 	redisPath := strings.TrimSpace(getenv("CONTROLHUB_REDIS_WORKSHEET_CONFIG"))
 	mongoPath := strings.TrimSpace(getenv("CONTROLHUB_MONGO_WORKSHEET_CONFIG"))
 	chDir := strings.TrimSpace(getenv("CONTROLHUB_CH_PREVIEW_DIR"))
@@ -489,13 +494,25 @@ func checkDoctorWorkbookEngines(getenv func(string) string) DoctorCheck {
 		}
 	}
 
-	anyConfigured := redisPath != "" || mongoPath != "" || chDir != ""
-	if anyConfigured && getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
-		return DoctorCheck{
-			Name:    "workbook_engines",
-			Status:  DoctorFail,
-			Message: "workbook engines require CONTROLHUB_ENVIRONMENT=nonproduction",
+	managedByEngine := make(map[string]int, 3)
+	totalManaged := 0
+	managedChecked := false
+	if db != nil {
+		qCtx, cancel := context.WithTimeout(ctx, doctorDBTimeout)
+		rows, err := db.QueryContext(qCtx, `select engine, count(*) from workbook_engine_configs where enabled = 1 group by engine`)
+		if err == nil {
+			managedChecked = true
+			for rows.Next() {
+				var engine string
+				var count int
+				if scanErr := rows.Scan(&engine, &count); scanErr == nil {
+					managedByEngine[engine] = count
+					totalManaged += count
+				}
+			}
+			_ = rows.Close()
 		}
+		cancel()
 	}
 
 	diags := service.InspectWorkbookEngineDiagnostics(redisPath, mongoPath, chDir)
@@ -504,17 +521,33 @@ func checkDoctorWorkbookEngines(getenv func(string) string) DoctorCheck {
 	parts := make([]string, 0, len(diags))
 	for _, d := range diags {
 		totalInvalid += d.InvalidFileCount
-		engineSummary[string(d.Engine)] = map[string]any{
-			"mode":                  string(d.Mode),
+		managedCount := managedByEngine[string(d.Engine)]
+		mode := d.Mode
+		if mode == model.WorkbookEngineModeDisabled && managedCount > 0 {
+			mode = model.WorkbookEngineModeMulti
+		}
+		entry := map[string]any{
+			"mode":                  string(mode),
 			"invalidFileCount":      d.InvalidFileCount,
 			"configuredTargetCount": len(d.ConfiguredTargets),
 		}
-		parts = append(parts, fmt.Sprintf("%s=%s(targets=%d,invalid=%d)", d.Engine, d.Mode, len(d.ConfiguredTargets), d.InvalidFileCount))
+		if managedChecked {
+			entry["managedTargetCount"] = managedCount
+		}
+		engineSummary[string(d.Engine)] = entry
+		if managedChecked {
+			parts = append(parts, fmt.Sprintf("%s=%s(targets=%d,managed=%d,invalid=%d)", d.Engine, mode, len(d.ConfiguredTargets), managedCount, d.InvalidFileCount))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%s(targets=%d,invalid=%d)", d.Engine, mode, len(d.ConfiguredTargets), d.InvalidFileCount))
+		}
 	}
 
 	details := map[string]any{
 		"engines":          engineSummary,
 		"invalidFileCount": totalInvalid,
+	}
+	if managedChecked {
+		details["managedTargetCount"] = totalManaged
 	}
 	if totalInvalid > 0 {
 		return DoctorCheck{
@@ -528,6 +561,92 @@ func checkDoctorWorkbookEngines(getenv func(string) string) DoctorCheck {
 		Name:    "workbook_engines",
 		Status:  DoctorOK,
 		Message: strings.Join(parts, ", "),
+		Details: details,
+	}
+}
+
+func checkDoctorRuntimeCapabilities(ctx context.Context, getenv func(string) string, db *sql.DB) DoctorCheck {
+	cfg, err := config.LoadFromEnv(getenv)
+	if err != nil {
+		return DoctorCheck{
+			Name:    "runtime_capabilities",
+			Status:  DoctorFail,
+			Message: err.Error(),
+		}
+	}
+
+	envMode := "production"
+	if getenv("CONTROLHUB_ENVIRONMENT") == "nonproduction" {
+		envMode = "nonproduction"
+	}
+	details := map[string]any{
+		"environmentMode":                envMode,
+		"deploymentInvestigation":        cfg.DeploymentInvestigation,
+		"investigationMetricsConfigured": cfg.InvestigationMetricsURL != nil,
+		"personalQueryTokens":            cfg.PersonalQueryTokens,
+		"pgHttpEntries":                  cfg.PGHTTPEntries,
+		"pgLockEvidence":                 cfg.PGLockEvidence,
+		"catalogCollectorConfigured":     cfg.CatalogCollectorID > 0,
+		"webhookAllowPrivateUrls":        cfg.WebhookAllowPrivateURLs,
+	}
+	if cfg.CatalogCollectorID > 0 {
+		details["catalogCollectorId"] = cfg.CatalogCollectorID
+		if db != nil {
+			qCtx, cancel := context.WithTimeout(ctx, doctorDBTimeout)
+			var ownerUserID sql.Null[uint64]
+			qErr := db.QueryRowContext(qCtx, `select owner_user_id from machine_principals where id = ?`, cfg.CatalogCollectorID).Scan(&ownerUserID)
+			cancel()
+			switch {
+			case qErr == nil && ownerUserID.Valid:
+				details["catalogCollectorVerified"] = false
+				return DoctorCheck{
+					Name:    "runtime_capabilities",
+					Status:  DoctorFail,
+					Message: "CONTROLHUB_CATALOG_COLLECTOR_ID must reference a dedicated machine principal, not a personal token principal",
+					Details: details,
+				}
+			case errors.Is(qErr, sql.ErrNoRows):
+				details["catalogCollectorVerified"] = false
+				return DoctorCheck{
+					Name:    "runtime_capabilities",
+					Status:  DoctorWarn,
+					Message: fmt.Sprintf("runtime capabilities valid (%s), but CONTROLHUB_CATALOG_COLLECTOR_ID principal %d was not found in machine_principals", envMode, cfg.CatalogCollectorID),
+					Details: details,
+				}
+			case qErr == nil:
+				details["catalogCollectorVerified"] = true
+			}
+		}
+	}
+
+	enabled := make([]string, 0, 5)
+	if cfg.DeploymentInvestigation {
+		enabled = append(enabled, "deployment_investigation")
+	}
+	if cfg.PersonalQueryTokens {
+		enabled = append(enabled, "personal_query_tokens")
+	}
+	if cfg.PGHTTPEntries {
+		enabled = append(enabled, "pg_http_entries")
+	}
+	if cfg.PGLockEvidence {
+		enabled = append(enabled, "pg_lock_evidence")
+	}
+	if cfg.CatalogCollectorID > 0 {
+		enabled = append(enabled, "catalog_collector")
+	}
+	if len(enabled) == 0 {
+		return DoctorCheck{
+			Name:    "runtime_capabilities",
+			Status:  DoctorOK,
+			Message: fmt.Sprintf("runtime capability flags valid (%s, defaults only)", envMode),
+			Details: details,
+		}
+	}
+	return DoctorCheck{
+		Name:    "runtime_capabilities",
+		Status:  DoctorOK,
+		Message: fmt.Sprintf("runtime capability flags valid (%s, enabled: %s)", envMode, strings.Join(enabled, ", ")),
 		Details: details,
 	}
 }

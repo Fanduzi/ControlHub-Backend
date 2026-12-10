@@ -19,23 +19,23 @@ Environment variable and .env file loading with sensible defaults.
 
 ## CONTROLHUB_REDIS_WORKSHEET_CONFIG
 
-The Redis worksheet requires an absolute approval file path (single-target mode) or private directory of `*.json` approval files (multi-target mode, up to 32 targets) and `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset leaves Redis execution closed. [Configuration](../../docs/redis-worksheet.md#enable-a-target)
+Optional absolute approval file path (single-target mode) or private directory of `*.json` approval files (multi-target mode, up to 32 targets) for file-based Redis worksheet configs. Production-graduated: works in both production and nonproduction modes alongside DB-managed `workbook_engine_configs`, while target-level `environment_policy` remains fail-closed. [Configuration](../../docs/redis-worksheet.md#enable-a-target)
 
 ## CONTROLHUB_MONGO_WORKSHEET_CONFIG
 
-The MongoDB worksheet requires an absolute approval file path (single-target mode) or private directory of `*.json` approval files (multi-target mode, up to 32 targets) and `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset leaves MongoDB execution closed. [Configuration](../../docs/mongo-worksheet.md#enable-a-target)
+Optional absolute approval file path (single-target mode) or private directory of `*.json` approval files (multi-target mode, up to 32 targets) for file-based MongoDB worksheet configs. Production-graduated: works in both production and nonproduction modes alongside DB-managed `workbook_engine_configs`, while target-level `environment_policy` remains fail-closed. [Configuration](../../docs/mongo-worksheet.md#enable-a-target)
 
 ## CONTROLHUB_CH_PREVIEW_DIR
 
-An absolute controller state directory (single-target directory or multi-target root directory containing up to 32 target subdirectories) enables ClickHouse preview and worksheet execution only alongside `CONTROLHUB_ENVIRONMENT=nonproduction`. Omitting the directory closes the capability. [Configuration and isolation requirements](../../docs/clickhouse-preview.md)
+Optional absolute controller state directory (single-target directory or multi-target root directory containing up to 32 target subdirectories) for file-based ClickHouse preview and worksheet configs. Production-graduated: works in both production and nonproduction modes alongside DB-managed `workbook_engine_configs`, while target-level `environment_policy` remains fail-closed. [Configuration and isolation requirements](../../docs/clickhouse-preview.md)
 
 ## Personal query access
 
-`CONTROLHUB_PERSONAL_QUERY_TOKENS` accepts `on`, `off`, or an empty value. It defaults to off. Enabling it also requires `CONTROLHUB_ENVIRONMENT=nonproduction`. See the [owner budget and eligibility contract](../../docs/personal-query-access.md).
+`CONTROLHUB_PERSONAL_QUERY_TOKENS` accepts `on`, `off`, or an empty value. It defaults to off. Production-graduated: may be enabled in production processes while preserving strict non-production target eligibility, per-owner budgets, and audit invariants (personal tokens cannot bypass `non_prod_only` or disabled targets). See the [owner budget and eligibility contract](../../docs/personal-query-access.md).
 
 ## CONTROLHUB_CATALOG_COLLECTOR_ID
 
-A positive dedicated Machine Principal ID activates the staging service catalog route in a process with `CONTROLHUB_ENVIRONMENT=nonproduction`. Leaving it unset keeps the route disabled. [Setup](../../docs/git-service-catalog.md)
+A positive dedicated Machine Principal ID (with exclusive `inventory:catalog-sync` scope) activates the service catalog scan route in both production and nonproduction modes. Leaving it unset keeps the route disabled. [Setup](../../docs/git-service-catalog.md)
 
 ## CONTROLHUB_CONSOLE_DIR
 
@@ -47,11 +47,15 @@ Optional absolute path to a built static Console SPA `dist/` directory. When uns
 
 ## CONTROLHUB_DEPLOYMENT_INVESTIGATION
 
-Enabling `on` requires `CONTROLHUB_ENVIRONMENT=nonproduction`. Unset and `off` disable receipt intake and investigation. [Deployment investigation](../../docs/deployment-investigation.md)
+Production-graduated opt-in (`on` | `off` | empty, default `off`). Enables deployment receipt intake and service/deployment investigations while keeping all Prometheus URL, HTTPS bearer-token, and metric-name fail-closed validation intact. [Deployment investigation](../../docs/deployment-investigation.md)
 
 ## CONTROLHUB_PG_LOCK_EVIDENCE
 
-Enabling `on` requires `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_PG_HTTP_ENTRIES=on`. Unset and `off` disable collection and review. [PostgreSQL lock waits](../../docs/pg-lock-evidence.md)
+Production-graduated opt-in (`on` | `off` | empty, default `off`). Enabling `on` requires `CONTROLHUB_PG_HTTP_ENTRIES=on`. Unset and `off` disable collection and review. [PostgreSQL lock waits](../../docs/pg-lock-evidence.md)
+
+## CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS
+
+Strictly restricted SSRF escape hatch (`on` | `off` | empty, default `off`). Setting `on` MUST fail closed outside `CONTROLHUB_ENVIRONMENT=nonproduction`.
 
 ## CONTROLHUB_PG_HTTP_ENTRIES
 

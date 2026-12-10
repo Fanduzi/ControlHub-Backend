@@ -146,6 +146,8 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 		mock.ExpectQuery(`select count\(\*\)\s+from information_schema\.tables`).
 			WithArgs("auth_login_rate_limits").
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
+		mock.ExpectQuery(`select engine, count\(\*\) from workbook_engine_configs where enabled = 1 group by engine`).
+			WillReturnRows(sqlmock.NewRows([]string{"engine", "c"}))
 
 		env := map[string]string{
 			"DATABASE_DSN":                                 rawDSN,
@@ -156,7 +158,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			"CONTROLHUB_REPLICA_ID":                        "replica-a",
 		}
 		report := RunDoctor(context.Background(), func(k string) string { return env[k] }, DoctorOptions{DB: db})
-		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 7 {
+		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 8 {
 			t.Fatalf("unexpected report: %+v", report)
 		}
 
@@ -207,6 +209,8 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 		mock.ExpectQuery(`select count\(\*\)\s+from information_schema\.tables`).
 			WithArgs("auth_login_rate_limits").
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
+		mock.ExpectQuery(`select engine, count\(\*\) from workbook_engine_configs where enabled = 1 group by engine`).
+			WillReturnRows(sqlmock.NewRows([]string{"engine", "c"}))
 
 		env := map[string]string{
 			"CONTROLHUB_ENVIRONMENT":            "nonproduction",
@@ -254,6 +258,8 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 		mock.ExpectQuery(`select count\(\*\)\s+from information_schema\.tables`).
 			WithArgs("auth_login_rate_limits").
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
+		mock.ExpectQuery(`select engine, count\(\*\) from workbook_engine_configs where enabled = 1 group by engine`).
+			WillReturnError(errors.New("table workbook_engine_configs missing"))
 
 		env := map[string]string{
 			"JWT_SECRET":                 "short",

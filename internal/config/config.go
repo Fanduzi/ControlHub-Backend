@@ -75,44 +75,65 @@ func LoadDotEnv(filenames ...string) error {
 var ErrQueryExecutionTokenMaxAgeRejected = errors.New("QUERY_EXECUTION_TOKEN_MAX_AGE is removed; the eight-hour freshness bound is a fixed backend contract")
 
 func Load() (Config, error) {
-	if _, ok := os.LookupEnv("QUERY_EXECUTION_TOKEN_MAX_AGE"); ok {
+	return LoadFromLookup(os.LookupEnv)
+}
+
+// LoadFromEnv loads and validates Config using the supplied getenv function.
+func LoadFromEnv(getenv func(string) string) (Config, error) {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	return LoadFromLookup(func(key string) (string, bool) {
+		val := getenv(key)
+		return val, val != ""
+	})
+}
+
+// LoadFromLookup loads and validates Config using the supplied lookup function
+// (matching os.LookupEnv semantics so explicitly empty removed env vars still fail closed).
+func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
+	getenv := func(key string) string {
+		val, _ := lookup(key)
+		return val
+	}
+	if _, ok := lookup("QUERY_EXECUTION_TOKEN_MAX_AGE"); ok {
 		return Config{}, ErrQueryExecutionTokenMaxAgeRejected
 	}
 
-	port := os.Getenv("APP_PORT")
+	port := getenv("APP_PORT")
 	if port == "" {
 		port = "8080"
 	}
 
-	pgHTTPEntries, err := parsePGHTTPEntries(os.Getenv("CONTROLHUB_PG_HTTP_ENTRIES"))
+	pgHTTPEntries, err := parsePGHTTPEntries(getenv("CONTROLHUB_PG_HTTP_ENTRIES"))
 	if err != nil {
 		return Config{}, err
 	}
 
-	lockEvidence := os.Getenv("CONTROLHUB_PG_LOCK_EVIDENCE")
+	lockEvidence := getenv("CONTROLHUB_PG_LOCK_EVIDENCE")
 	if lockEvidence != "" && lockEvidence != "off" && lockEvidence != "on" {
 		return Config{}, errors.New("CONTROLHUB_PG_LOCK_EVIDENCE must be on or off")
 	}
-	if lockEvidence == "on" && (!pgHTTPEntries || os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction") {
-		return Config{}, errors.New("PostgreSQL lock evidence requires nonproduction and enabled PostgreSQL HTTP entries")
+	if lockEvidence == "on" && !pgHTTPEntries {
+		return Config{}, errors.New("PostgreSQL lock evidence requires enabled PostgreSQL HTTP entries")
 	}
-	deployment := os.Getenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION")
+	deployment := getenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION")
 	if deployment != "" && deployment != "off" && deployment != "on" {
 		return Config{}, errors.New("CONTROLHUB_DEPLOYMENT_INVESTIGATION must be on or off")
 	}
-	if deployment == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
-		return Config{}, errors.New("deployment investigation requires CONTROLHUB_ENVIRONMENT=nonproduction")
-	}
-	webhookAllowPrivate := os.Getenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS")
+	webhookAllowPrivate := getenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS")
 	if webhookAllowPrivate != "" && webhookAllowPrivate != "off" && webhookAllowPrivate != "on" {
 		return Config{}, errors.New("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS must be on or off")
 	}
-	if webhookAllowPrivate == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
+	if webhookAllowPrivate == "on" && getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
 		return Config{}, errors.New("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS=on requires CONTROLHUB_ENVIRONMENT=nonproduction")
 	}
 	var metricsURL *url.URL
-	metricsToken := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN")
-	if raw := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL"); raw != "" {
+	metricsToken := getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN")
+	if raw := getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL"); raw != "" {
 		parsed, err := url.Parse(raw)
 		if deployment != "on" || err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || (metricsToken != "" && parsed.Scheme != "https") {
 			return Config{}, errors.New("investigation metrics require enabled deployment investigation and a Prometheus URL without credentials, query or fragment; bearer credentials require HTTPS")
@@ -121,14 +142,14 @@ func Load() (Config, error) {
 	} else if metricsToken != "" {
 		return Config{}, errors.New("investigation metrics credentials require a Prometheus URL")
 	}
-	metricsMetric := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC")
+	metricsMetric := getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC")
 	if metricsMetric == "" {
 		metricsMetric = "http_request_duration_seconds_bucket"
 	}
 	if !metricNamePattern.MatchString(metricsMetric) {
 		return Config{}, errors.New("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC must be a plain Prometheus metric name")
 	}
-	metricsErrorMetric := os.Getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC")
+	metricsErrorMetric := getenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC")
 	if metricsErrorMetric != "" {
 		if metricsURL == nil {
 			return Config{}, errors.New("investigation error metric requires a Prometheus URL")
@@ -137,73 +158,54 @@ func Load() (Config, error) {
 			return Config{}, errors.New("CONTROLHUB_INVESTIGATION_PROMETHEUS_ERROR_METRIC must be a plain Prometheus metric name")
 		}
 	}
-	personal := os.Getenv("CONTROLHUB_PERSONAL_QUERY_TOKENS")
+	personal := getenv("CONTROLHUB_PERSONAL_QUERY_TOKENS")
 	if personal != "" && personal != "off" && personal != "on" {
 		return Config{}, errors.New("CONTROLHUB_PERSONAL_QUERY_TOKENS must be on or off")
 	}
-	if personal == "on" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
-		return Config{}, errors.New("personal queries require CONTROLHUB_ENVIRONMENT=nonproduction")
-	}
-	previewDir := os.Getenv("CONTROLHUB_CH_PREVIEW_DIR")
+	previewDir := getenv("CONTROLHUB_CH_PREVIEW_DIR")
 	if previewDir != "" && !filepath.IsAbs(previewDir) {
 		return Config{}, errors.New("CONTROLHUB_CH_PREVIEW_DIR must be absolute")
 	}
-	if previewDir != "" && os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
-		return Config{}, errors.New("ClickHouse preview requires CONTROLHUB_ENVIRONMENT=nonproduction")
+	redisPath := getenv("CONTROLHUB_REDIS_WORKSHEET_CONFIG")
+	if redisPath != "" && !filepath.IsAbs(redisPath) {
+		return Config{}, errors.New("CONTROLHUB_REDIS_WORKSHEET_CONFIG must be absolute")
 	}
-	redisPath := os.Getenv("CONTROLHUB_REDIS_WORKSHEET_CONFIG")
-	if redisPath != "" {
-		if !filepath.IsAbs(redisPath) {
-			return Config{}, errors.New("CONTROLHUB_REDIS_WORKSHEET_CONFIG must be absolute")
-		}
-		if os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
-			return Config{}, errors.New("Redis worksheet requires CONTROLHUB_ENVIRONMENT=nonproduction")
-		}
-	}
-	mongoPath := os.Getenv("CONTROLHUB_MONGO_WORKSHEET_CONFIG")
-	if mongoPath != "" {
-		if !filepath.IsAbs(mongoPath) {
-			return Config{}, errors.New("CONTROLHUB_MONGO_WORKSHEET_CONFIG must be absolute")
-		}
-		if os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
-			return Config{}, errors.New("MongoDB worksheet requires CONTROLHUB_ENVIRONMENT=nonproduction")
-		}
+	mongoPath := getenv("CONTROLHUB_MONGO_WORKSHEET_CONFIG")
+	if mongoPath != "" && !filepath.IsAbs(mongoPath) {
+		return Config{}, errors.New("CONTROLHUB_MONGO_WORKSHEET_CONFIG must be absolute")
 	}
 	var catalogCollectorID uint64
-	if raw := os.Getenv("CONTROLHUB_CATALOG_COLLECTOR_ID"); raw != "" {
+	if raw := getenv("CONTROLHUB_CATALOG_COLLECTOR_ID"); raw != "" {
 		catalogCollectorID, err = strconv.ParseUint(raw, 10, 64)
 		if err != nil || catalogCollectorID == 0 {
 			return Config{}, errors.New("CONTROLHUB_CATALOG_COLLECTOR_ID must be a positive principal ID")
 		}
-		if os.Getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction" {
-			return Config{}, errors.New("catalog sync requires CONTROLHUB_ENVIRONMENT=nonproduction")
-		}
 	}
-	consoleDir := os.Getenv("CONTROLHUB_CONSOLE_DIR")
+	consoleDir := getenv("CONTROLHUB_CONSOLE_DIR")
 	if consoleDir != "" && !filepath.IsAbs(consoleDir) {
 		return Config{}, errors.New("CONTROLHUB_CONSOLE_DIR must be absolute")
 	}
-	metricsEnabledRaw := os.Getenv("CONTROLHUB_METRICS_ENABLED")
+	metricsEnabledRaw := getenv("CONTROLHUB_METRICS_ENABLED")
 	if metricsEnabledRaw != "" && metricsEnabledRaw != "off" && metricsEnabledRaw != "on" {
 		return Config{}, errors.New("CONTROLHUB_METRICS_ENABLED must be on or off")
 	}
-	metricsScrapeToken := os.Getenv("CONTROLHUB_METRICS_TOKEN")
+	metricsScrapeToken := getenv("CONTROLHUB_METRICS_TOKEN")
 	if metricsScrapeToken != "" && metricsEnabledRaw != "on" {
 		return Config{}, errors.New("CONTROLHUB_METRICS_TOKEN requires CONTROLHUB_METRICS_ENABLED=on")
 	}
 	credKey, credKeyID, credLegacyKeys, err := parseCredentialEncryptionConfig(
-		os.Getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY"),
-		os.Getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID"),
-		os.Getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS"),
+		getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY"),
+		getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID"),
+		getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS"),
 	)
 	if err != nil {
 		return Config{}, err
 	}
 	oidcGroupsClaim, oidcAdminGroups, oidcEditorGroups, oidcViewerGroups, err := parseOIDCGroupRoleConfig(
-		os.Getenv("CONTROLHUB_OIDC_GROUPS_CLAIM"),
-		os.Getenv("CONTROLHUB_OIDC_ADMIN_GROUPS"),
-		os.Getenv("CONTROLHUB_OIDC_EDITOR_GROUPS"),
-		os.Getenv("CONTROLHUB_OIDC_VIEWER_GROUPS"),
+		getenv("CONTROLHUB_OIDC_GROUPS_CLAIM"),
+		getenv("CONTROLHUB_OIDC_ADMIN_GROUPS"),
+		getenv("CONTROLHUB_OIDC_EDITOR_GROUPS"),
+		getenv("CONTROLHUB_OIDC_VIEWER_GROUPS"),
 	)
 	if err != nil {
 		return Config{}, err
@@ -225,8 +227,8 @@ func Load() (Config, error) {
 		OIDCEditorGroups:                oidcEditorGroups,
 		OIDCViewerGroups:                oidcViewerGroups,
 		Port:                            port,
-		DatabaseDSN:                     os.Getenv("DATABASE_DSN"),
-		JWTSecret:                       os.Getenv("JWT_SECRET"),
+		DatabaseDSN:                     getenv("DATABASE_DSN"),
+		JWTSecret:                       getenv("JWT_SECRET"),
 		PersonalQueryTokens:             personal == "on",
 		PGHTTPEntries:                   pgHTTPEntries,
 		PGLockEvidence:                  lockEvidence == "on",

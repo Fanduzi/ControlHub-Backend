@@ -53,6 +53,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.UserMFAService = &stubUserMFABoundaryAPI{}
 	deps.WebhookService = &stubWebhookBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
+	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
@@ -277,6 +278,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.UserMFAService = &stubUserMFABoundaryAPI{}
 	deps.WebhookService = &stubWebhookBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
+	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
 	deps.PersonalTableSchemaService = &stubQueryExec{}
 	deps.QueryExplainService = &stubExplainAPI{}
@@ -495,6 +497,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Updated Boundary Hook"}`
 	case "PUT /admin/query-credential-secrets/{credentialRef}":
 		return `{"dsn":"ro:boundary-secret@tcp(127.0.0.1:3306)/orders"}`
+	case "PUT /admin/workbook-engines/{resourceId}":
+		return `{"engine":"redis","credentialRef":"REDIS_STG_RO","environmentPolicy":"non_prod_only","enabled":true,"config":{"address":"127.0.0.1:6379","user":"ro_reader","users":[1],"keys":{"order:1":"raw_copy_allowed"}}}`
 	default:
 		return ""
 	}

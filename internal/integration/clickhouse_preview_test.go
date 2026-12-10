@@ -164,7 +164,9 @@ func TestClickHousePreviewHTTP(t *testing.T) {
 	get(h, "", 401)
 	off, _ := serverboot.Build(db, config.Config{JWTSecret: authzIntegrationSecret})
 	closedRouter := api.NewRouter(off)
-	get(closedRouter, token, 404)
+	// ClickHousePreview remains mounted for DB-managed targets even when CHPreviewDir is unset;
+	// targets without either a file approval or a DB-managed config must still fail closed with 403.
+	get(closedRouter, token, 403)
 	assertActions(closedRouter, token, false, false)
 	lock := flock.New(filepath.Join(dir, "lease"))
 	if err := lock.Lock(); err != nil {

@@ -44,15 +44,19 @@ func (s *MongoWorksheet) preparePage(identity model.QueryExecutionIdentity, targ
 	if offset >= rowCap {
 		return mongoResultPage{}, ErrQueryPageOutOfRange
 	}
-	// Include the current approval, requested statement and actor in the
-	// authenticated binding. A changed approval cannot continue an old read.
+	// Include the current approval, managed version/policy, requested statement,
+	// and actor in the authenticated binding. Any edit or version bump invalidates
+	// in-flight snapshots across all replicas.
 	scope, err := json.Marshal(struct {
 		ActorKind                       model.QueryExecutionActorKind
 		ActorID, TargetID, CredentialID uint64
 		Statement                       string
 		RowCap, PageSize                int
 		Approval                        mongoApproval
-	}{identity.Kind, identity.ID, target.ResourceID, identity.CredentialID, req.Statement, rowCap, page.PageSize, a})
+		Managed                         bool
+		ManagedVersion                  uint64
+		EnvironmentPolicy               model.QueryEnvironmentPolicy
+	}{identity.Kind, identity.ID, target.ResourceID, identity.CredentialID, req.Statement, rowCap, page.PageSize, a, a.managed, a.managedVersion, a.environmentPolicy})
 	if err != nil {
 		return mongoResultPage{}, ErrQueryBackendFailure
 	}

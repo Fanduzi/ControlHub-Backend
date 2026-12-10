@@ -115,6 +115,7 @@ migrationJob:
 #   CONTROLHUB_METRICS_TOKEN
 #   CONTROLHUB_OIDC_CLIENT_SECRET
 #   CONTROLHUB_COLLECTOR_TOKEN
+#   CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN
 existingSecret: ""
 
 env:
@@ -146,6 +147,24 @@ oidc:
   adminGroups: ""
   editorGroups: ""
   viewerGroups: ""
+
+# Production-graduated opt-in operational capabilities (all disabled / empty by default).
+deploymentInvestigation:
+  enabled: false
+  # Optional Prometheus query endpoint (bearer token goes in existingSecret as CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN).
+  prometheusUrl: ""
+  prometheusMetric: ""
+  prometheusErrorMetric: ""
+
+personalQueryTokens:
+  enabled: false
+
+pgLockEvidence:
+  # Requires CONTROLHUB_PG_HTTP_ENTRIES="on" when enabled.
+  enabled: false
+
+# Positive Machine Principal ID with exclusive inventory:catalog-sync scope (empty disables git catalog sync).
+catalogCollectorId: ""
 
 healthCollector:
   enabled: false

@@ -216,7 +216,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 		}
 	}
 
-	// Step 3 (v0.9.0 -> v1.0.0): migrate to 00050, verify all prior rows, seed v1.0.0 rows, and run Doctor.
+	// Step 3 (v0.9.0 -> v1.0.0 -> v1.1.0): migrate to 00050, seed v1.0.0 rows, then migrate to 00051 and run Doctor.
 	if err := goose.UpTo(upgradeDB, ".", 50); err != nil {
 		t.Fatalf("goose up to v1.0.0 (50): %v", err)
 	}
@@ -239,6 +239,16 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	`, rateLimitKey, now, now); err != nil {
 		t.Fatalf("insert v1.0.0 auth_login_rate_limits: %v", err)
 	}
+
+	if err := goose.UpTo(upgradeDB, ".", 51); err != nil {
+		t.Fatalf("goose up to v1.1.0 (51): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 51)
+	if !tableExists(t, upgradeDB, "workbook_engine_configs") {
+		t.Fatal("v1.1.0 table workbook_engine_configs missing after UpTo(51)")
+	}
+	verifyV080Rows("after v1.1.0 upgrade")
+	verifyV090Rows("after v1.1.0 upgrade")
 
 	bffKeyB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789ABCDEF"))
 	doctorEnv := map[string]string{
@@ -273,27 +283,27 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 			t.Fatalf("%s: expected schema and ha_readiness checks ok (schema=%v ha=%v): %+v", stage, schemaOK, haOK, report.Checks)
 		}
 	}
-	verifyDoctorOK("after v1.0.0 upgrade")
+	verifyDoctorOK("after v1.1.0 upgrade")
 
-	// Step 4 (Rollback 50 -> 49 & Re-up 49 -> 50): verify v1.0.0 tables drop cleanly without harming prior data.
+	// Step 4 (Rollback 51 -> 49 & Re-up 49 -> 51): verify v1.1.0 and v1.0.0 tables drop cleanly without harming prior data.
 	if err := goose.DownTo(upgradeDB, ".", 49); err != nil {
 		t.Fatalf("goose down to v0.9.0 (49): %v", err)
 	}
 	assertUpgradeSchemaVersion(t, upgradeDB, 49)
-	if tableExists(t, upgradeDB, "user_mfa_recovery_codes") || tableExists(t, upgradeDB, "auth_login_rate_limits") {
-		t.Fatal("v1.0.0 tables user_mfa_recovery_codes and auth_login_rate_limits must be dropped on DownTo(49)")
+	if tableExists(t, upgradeDB, "workbook_engine_configs") || tableExists(t, upgradeDB, "user_mfa_recovery_codes") || tableExists(t, upgradeDB, "auth_login_rate_limits") {
+		t.Fatal("v1.0.0/v1.1.0 tables workbook_engine_configs, user_mfa_recovery_codes, and auth_login_rate_limits must be dropped on DownTo(49)")
 	}
 	verifyV080Rows("after rollback to 49")
 	verifyV090Rows("after rollback to 49")
 
 	if err := goose.Up(upgradeDB, "."); err != nil {
-		t.Fatalf("goose re-up to latest (50): %v", err)
+		t.Fatalf("goose re-up to latest (51): %v", err)
 	}
-	assertUpgradeSchemaVersion(t, upgradeDB, 50)
-	if !tableExists(t, upgradeDB, "user_mfa_recovery_codes") || !tableExists(t, upgradeDB, "auth_login_rate_limits") {
-		t.Fatal("v1.0.0 tables must be recreated after re-up")
+	assertUpgradeSchemaVersion(t, upgradeDB, 51)
+	if !tableExists(t, upgradeDB, "workbook_engine_configs") || !tableExists(t, upgradeDB, "user_mfa_recovery_codes") || !tableExists(t, upgradeDB, "auth_login_rate_limits") {
+		t.Fatal("v1.0.0/v1.1.0 tables must be recreated after re-up")
 	}
-	verifyV080Rows("after re-up to 50")
-	verifyV090Rows("after re-up to 50")
-	verifyDoctorOK("after re-up to 50")
+	verifyV080Rows("after re-up to 51")
+	verifyV090Rows("after re-up to 51")
+	verifyDoctorOK("after re-up to 51")
 }

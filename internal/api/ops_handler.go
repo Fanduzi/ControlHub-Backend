@@ -50,9 +50,9 @@ func handleWorkbookEngines(redis *service.RedisWorksheet, mongo *service.MongoWo
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, model.WorkbookEnginesResponse{
 			Engines: []model.WorkbookEngineDiagnostic{
-				redis.Diagnostics(),
-				mongo.Diagnostics(),
-				ch.Diagnostics(),
+				redis.DiagnosticsContext(r.Context()),
+				mongo.DiagnosticsContext(r.Context()),
+				ch.DiagnosticsContext(r.Context()),
 			},
 		})
 	}
