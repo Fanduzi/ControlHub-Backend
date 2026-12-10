@@ -11,6 +11,7 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 | 00044_audit_and_claim_indexes.sql | Adds composite ordering/filtering indexes on `audit_events(created_at, id)`, `audit_events(target_resource_id, created_at, id)`, and `query_execution_claims(target_resource_id, execution_id, claimed_at)`. |
 | 00045_control_plane_epoch.sql | Adds single-row monotonic `control_plane_epoch(id, epoch, updated_at)` counter (seeded at `(1, 1)`) for cross-replica RCU control-plane snapshot invalidation and linearizability. |
 | 00046_governance_webhooks.sql | Stores admin-managed outbound governance webhooks with AES-256-GCM encrypted signing secret ciphertext, JSON event allowlist, active flag, and last-delivery metadata (no foreign keys). |
+| 00050_mfa_recovery_codes_and_login_rate_limits.sql | Adds `user_mfa_recovery_codes` for one-time HMAC-SHA256 hashed TOTP MFA recovery codes and `auth_login_rate_limits` for multi-replica shared login rate-limit buckets (no foreign keys). |
 | 00049_ha_active_queries_and_user_mfa.sql | Adds `active_query_leases` for multi-replica in-flight query visibility and cross-replica kill signals, and `user_mfa_totp` for optional encrypted RFC 6238 TOTP MFA enrollments and replay-step tracking (no foreign keys). |
 | 00048_rbac_viewer_and_webhook_deliveries.sql | Idempotently seeds `viewer` role, adds `payload_format` on `governance_webhooks`, and creates `governance_webhook_deliveries` for delivery history and manual replay (no foreign keys). |
 | 00047_query_credential_secrets.sql | Stores admin-managed query target credential secrets as AAD-bound AES-256-GCM ciphertext envelopes keyed by unique `credential_ref`, with key identifier and rotation metadata (no foreign keys). |
@@ -61,7 +62,8 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00049.
+- Upstream: MySQL 8.0 schema state through migration 00050.
+- Migration `00050_mfa_recovery_codes_and_login_rate_limits.sql` adds `user_mfa_recovery_codes` for one-time HMAC-SHA256 hashed MFA recovery codes and `auth_login_rate_limits` for multi-replica shared login rate limiting (zero foreign keys).
 - Migration `00049_ha_active_queries_and_user_mfa.sql` adds `active_query_leases` for multi-replica active-query heartbeats and cross-replica cancellation signals, and `user_mfa_totp` for optional AAD-encrypted RFC 6238 TOTP seeds and replay-step tracking (zero foreign keys).
 - Migration `00048_rbac_viewer_and_webhook_deliveries.sql` idempotently seeds the `viewer` RBAC role, adds `payload_format` (`controlhub`/`slack`/`feishu`/`dingtalk`) to `governance_webhooks`, and creates `governance_webhook_deliveries` for persistent outbound delivery logs and manual replay with zero foreign keys.
 - Migration `00047_query_credential_secrets.sql` adds `query_credential_secrets` for AES-256-GCM managed target credential storage with key-ID rotation tracking and zero foreign keys.

@@ -24,11 +24,13 @@ var (
 )
 
 // UserMFATOTPStore defines durable atomic persistence for encrypted TOTP
-// enrollments, replay steps, and MFA lifecycle audits.
+// enrollments, replay steps, one-time recovery codes, and MFA lifecycle audits.
 type UserMFATOTPStore interface {
 	GetByUserID(ctx context.Context, userID uint64) (*model.UserMFATOTPRecord, error)
+	CountUnusedRecoveryCodes(ctx context.Context, userID uint64) (int, error)
 	UpsertPendingEnrollment(ctx context.Context, userID uint64, secretCiphertext string, now time.Time) (model.UserMFATOTPRecord, error)
-	EnableWithAudit(ctx context.Context, userID uint64, matchedStep int64, now time.Time) (model.UserMFATOTPRecord, error)
+	EnableWithAudit(ctx context.Context, userID uint64, matchedStep int64, recoveryCodeHashes []string, now time.Time) (model.UserMFATOTPRecord, error)
+	RegenerateRecoveryCodesWithAudit(ctx context.Context, userID uint64, matchedStep int64, recoveryCodeHashes []string, now time.Time) (int, error)
 	DisableWithAudit(ctx context.Context, userID uint64) error
 	AdminResetMFAWithAudit(ctx context.Context, adminUserID, targetUserID uint64) error
 }
@@ -96,9 +98,10 @@ func (s *UserMFAService) Status(ctx context.Context, actor AuthenticatedUser) (m
 	}
 	if rec == nil {
 		return model.UserMFATOTPStatusResponse{
-			Enabled:    false,
-			EnrolledAt: nil,
-			VerifiedAt: nil,
+			Enabled:                false,
+			EnrolledAt:             nil,
+			VerifiedAt:             nil,
+			RecoveryCodesRemaining: 0,
 		}, nil
 	}
 	enrolled := rec.EnrolledAt.UTC()
@@ -107,10 +110,19 @@ func (s *UserMFAService) Status(ctx context.Context, actor AuthenticatedUser) (m
 		v := rec.VerifiedAt.UTC()
 		verified = &v
 	}
+	remaining := 0
+	if rec.Enabled {
+		cnt, err := s.store.CountUnusedRecoveryCodes(ctx, actor.ID)
+		if err != nil {
+			return model.UserMFATOTPStatusResponse{}, err
+		}
+		remaining = cnt
+	}
 	return model.UserMFATOTPStatusResponse{
-		Enabled:    rec.Enabled,
-		EnrolledAt: &enrolled,
-		VerifiedAt: verified,
+		Enabled:                rec.Enabled,
+		EnrolledAt:             &enrolled,
+		VerifiedAt:             verified,
+		RecoveryCodesRemaining: remaining,
 	}, nil
 }
 
@@ -163,55 +175,61 @@ func (s *UserMFAService) Enroll(ctx context.Context, actor AuthenticatedUser) (m
 }
 
 // VerifyAndEnable checks a 6-digit TOTP code against the caller's pending
-// enrollment, enables TOTP MFA, records last_used_step to block immediate
-// replay, and atomically writes an auth.mfa.enabled audit event.
+// enrollment, enables TOTP MFA, atomically stores 8 fresh HMAC-SHA256 hashed
+// one-time recovery codes, records last_used_step to block immediate replay,
+// and writes an atomic auth.mfa.enabled audit event.
 func (s *UserMFAService) VerifyAndEnable(
 	ctx context.Context,
 	actor AuthenticatedUser,
 	req model.UserMFATOTPVerifyRequest,
-) (model.UserMFATOTPStatusResponse, error) {
+) (model.UserMFATOTPVerifyResponse, error) {
 	if actor.ID == 0 {
-		return model.UserMFATOTPStatusResponse{}, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
+		return model.UserMFATOTPVerifyResponse{}, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
 	}
 	code, err := validateTOTPCodeFormat(req.Code)
 	if err != nil {
-		return model.UserMFATOTPStatusResponse{}, err
+		return model.UserMFATOTPVerifyResponse{}, err
 	}
 	if s.keyring == nil {
-		return model.UserMFATOTPStatusResponse{}, errors.New("credential vault keyring is not configured")
+		return model.UserMFATOTPVerifyResponse{}, errors.New("credential vault keyring is not configured")
 	}
 
 	rec, err := s.store.GetByUserID(ctx, actor.ID)
 	if err != nil {
-		return model.UserMFATOTPStatusResponse{}, err
+		return model.UserMFATOTPVerifyResponse{}, err
 	}
 	if rec == nil {
-		return model.UserMFATOTPStatusResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, ErrMFANotEnrolled)
+		return model.UserMFATOTPVerifyResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, ErrMFANotEnrolled)
 	}
 	if rec.Enabled {
-		return model.UserMFATOTPStatusResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, ErrMFAAlreadyEnabled)
+		return model.UserMFATOTPVerifyResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, ErrMFAAlreadyEnabled)
 	}
 
 	secret, err := s.keyring.Decrypt(mfaTOTPAAD(actor.ID), rec.SecretCiphertext)
 	if err != nil {
-		return model.UserMFATOTPStatusResponse{}, errors.New("failed to decrypt mfa secret")
+		return model.UserMFATOTPVerifyResponse{}, errors.New("failed to decrypt mfa secret")
 	}
 
 	now := s.now().UTC()
 	matchedStep, ok, err := totp.VerifyCode(secret, code, now, rec.LastUsedStep)
 	if err != nil {
-		return model.UserMFATOTPStatusResponse{}, errors.New("failed to verify mfa code")
+		return model.UserMFATOTPVerifyResponse{}, errors.New("failed to verify mfa code")
 	}
 	if !ok {
-		return model.UserMFATOTPStatusResponse{}, ErrInvalidMFACode
+		return model.UserMFATOTPVerifyResponse{}, ErrInvalidMFACode
 	}
 
-	enabledRec, err := s.store.EnableWithAudit(ctx, actor.ID, matchedStep, now)
+	recoveryCodes, recoveryHashes, err := s.generateAndHashRecoveryCodes(actor.ID)
+	if err != nil {
+		return model.UserMFATOTPVerifyResponse{}, err
+	}
+
+	enabledRec, err := s.store.EnableWithAudit(ctx, actor.ID, matchedStep, recoveryHashes, now)
 	if err != nil {
 		if errors.Is(err, ErrMFAAlreadyEnabled) || errors.Is(err, ErrMFANotEnrolled) {
-			return model.UserMFATOTPStatusResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+			return model.UserMFATOTPVerifyResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 		}
-		return model.UserMFATOTPStatusResponse{}, err
+		return model.UserMFATOTPVerifyResponse{}, err
 	}
 
 	enrolled := enabledRec.EnrolledAt.UTC()
@@ -220,11 +238,116 @@ func (s *UserMFAService) VerifyAndEnable(
 		v := enabledRec.VerifiedAt.UTC()
 		verified = &v
 	}
-	return model.UserMFATOTPStatusResponse{
-		Enabled:    enabledRec.Enabled,
-		EnrolledAt: &enrolled,
-		VerifiedAt: verified,
+	return model.UserMFATOTPVerifyResponse{
+		Enabled:                enabledRec.Enabled,
+		EnrolledAt:             &enrolled,
+		VerifiedAt:             verified,
+		RecoveryCodesRemaining: len(recoveryCodes),
+		RecoveryCodes:          recoveryCodes,
 	}, nil
+}
+
+// RegenerateRecoveryCodes verifies both currentPassword and a live 6-digit
+// TOTP code before atomically replacing all recovery codes with 8 fresh
+// one-time codes and writing a counts-only auth.mfa.recovery_codes_regenerated
+// audit event.
+func (s *UserMFAService) RegenerateRecoveryCodes(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	req model.UserMFATOTPRecoveryCodesRegenerateRequest,
+) (model.UserMFATOTPRecoveryCodesRegenerateResponse, error) {
+	if actor.ID == 0 {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, fmt.Errorf("%w: invalid actor identity", ErrValidationFailed)
+	}
+	if strings.TrimSpace(req.CurrentPassword) == "" {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, fmt.Errorf("%w: currentPassword is required", ErrValidationFailed)
+	}
+	if len(req.CurrentPassword) > maxUserPasswordBytes {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, fmt.Errorf("%w: currentPassword exceeds maximum length", ErrValidationFailed)
+	}
+	code, err := validateTOTPCodeFormat(req.Code)
+	if err != nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, err
+	}
+	if s.keyring == nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, errors.New("credential vault keyring is not configured")
+	}
+	if s.users == nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, errors.New("user password reader is not configured")
+	}
+
+	existingUser, storedHash, err := s.users.FindManagedUserByID(ctx, actor.ID)
+	if err != nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, err
+	}
+	if existingUser == nil || !existingUser.IsActive {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, ErrInvalidCredentials
+	}
+	pwVerified, err := s.auth.verifyPasswordBounded(ctx, req.CurrentPassword, storedHash)
+	if err != nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, err
+	}
+	if !pwVerified {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, ErrInvalidCredentials
+	}
+
+	rec, err := s.store.GetByUserID(ctx, actor.ID)
+	if err != nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, err
+	}
+	if rec == nil || !rec.Enabled {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, ErrMFANotEnabled)
+	}
+
+	secret, err := s.keyring.Decrypt(mfaTOTPAAD(actor.ID), rec.SecretCiphertext)
+	if err != nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, errors.New("failed to decrypt mfa secret")
+	}
+	now := s.now().UTC()
+	matchedStep, ok, err := totp.VerifyCode(secret, code, now, rec.LastUsedStep)
+	if err != nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, errors.New("failed to verify mfa code")
+	}
+	if !ok {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, ErrInvalidMFACode
+	}
+
+	recoveryCodes, recoveryHashes, err := s.generateAndHashRecoveryCodes(actor.ID)
+	if err != nil {
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, err
+	}
+
+	remaining, err := s.store.RegenerateRecoveryCodesWithAudit(ctx, actor.ID, matchedStep, recoveryHashes, now)
+	if err != nil {
+		if errors.Is(err, ErrMFANotEnabled) {
+			return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, err
+	}
+	return model.UserMFATOTPRecoveryCodesRegenerateResponse{
+		RecoveryCodes:          recoveryCodes,
+		RecoveryCodesRemaining: remaining,
+	}, nil
+}
+
+func (s *UserMFAService) generateAndHashRecoveryCodes(userID uint64) ([]string, []string, error) {
+	recoveryKey, err := s.auth.recoveryCodeKey()
+	if err != nil {
+		return nil, nil, errors.New("mfa recovery key is not configured")
+	}
+	codes, err := totp.GenerateRecoveryCodes(totp.RecoveryCodeCount)
+	if err != nil {
+		return nil, nil, errors.New("failed to generate mfa recovery codes")
+	}
+	hashes := make([]string, len(codes))
+	for i, c := range codes {
+		h, err := totp.HashRecoveryCode(recoveryKey, userID, c)
+		if err != nil {
+			return nil, nil, errors.New("failed to hash mfa recovery codes")
+		}
+		hashes[i] = h
+	}
+	return codes, hashes, nil
 }
 
 // Disable verifies both currentPassword and a live 6-digit TOTP code before
@@ -296,9 +419,10 @@ func (s *UserMFAService) Disable(
 		return model.UserMFATOTPStatusResponse{}, err
 	}
 	return model.UserMFATOTPStatusResponse{
-		Enabled:    false,
-		EnrolledAt: nil,
-		VerifiedAt: nil,
+		Enabled:                false,
+		EnrolledAt:             nil,
+		VerifiedAt:             nil,
+		RecoveryCodesRemaining: 0,
 	}, nil
 }
 

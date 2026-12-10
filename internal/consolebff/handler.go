@@ -237,12 +237,26 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		totpCode = code
 	}
+	var recoveryCode string
+	if rawRecovery, hasRecovery := loginReq["recoveryCode"]; hasRecovery && rawRecovery != nil {
+		code, ok := rawRecovery.(string)
+		if !ok {
+			writeBFFJSON(w, http.StatusBadRequest, "invalid-request")
+			return
+		}
+		recoveryCode = code
+	}
+	if strings.TrimSpace(totpCode) != "" && strings.TrimSpace(recoveryCode) != "" {
+		writeBFFJSON(w, http.StatusBadRequest, "invalid-request")
+		return
+	}
 
 	upstreamPayload, err := json.Marshal(struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		TOTPCode string `json:"totpCode,omitempty"`
-	}{Email: email, Password: password, TOTPCode: totpCode})
+		Email        string `json:"email"`
+		Password     string `json:"password"`
+		TOTPCode     string `json:"totpCode,omitempty"`
+		RecoveryCode string `json:"recoveryCode,omitempty"`
+	}{Email: email, Password: password, TOTPCode: totpCode, RecoveryCode: recoveryCode})
 	if err != nil {
 		writeBFFJSON(w, http.StatusServiceUnavailable, "service-unavailable")
 		return
@@ -263,6 +277,9 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	h.apiHandler.ServeHTTP(rec, upstreamReq)
 
 	switch {
+	case rec.status == http.StatusBadRequest:
+		writeBFFJSON(w, http.StatusBadRequest, "invalid-request")
+		return
 	case rec.status == http.StatusUnauthorized:
 		var backendErr struct {
 			Error string `json:"error"`

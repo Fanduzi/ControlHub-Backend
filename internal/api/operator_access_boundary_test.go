@@ -485,6 +485,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"currentPassword":"old-password-1"}`
 	case "POST /me/mfa/totp/verify":
 		return `{"code":"123456"}`
+	case "POST /me/mfa/totp/recovery-codes/regenerate":
+		return `{"currentPassword":"old-password-1","code":"123456"}`
 	case "POST /me/mfa/totp/disable":
 		return `{"currentPassword":"old-password-1","code":"123456"}`
 	case "POST /admin/webhooks":

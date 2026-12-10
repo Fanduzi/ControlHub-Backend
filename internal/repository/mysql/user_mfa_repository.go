@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	auditEventAuthMFAEnabled  = "auth.mfa.enabled"
-	auditEventAuthMFADisabled = "auth.mfa.disabled"
-	auditEventUserMFAReset    = "user.mfa_reset"
+	auditEventAuthMFAEnabled                 = "auth.mfa.enabled"
+	auditEventAuthMFADisabled                = "auth.mfa.disabled"
+	auditEventAuthMFARecoveryCodesRegenerate = "auth.mfa.recovery_codes_regenerated"
+	auditEventUserMFAReset                   = "user.mfa_reset"
 )
 
 // UserMFARepository persists encrypted RFC 6238 TOTP enrollments, atomic replay
@@ -78,6 +79,20 @@ func (r *UserMFARepository) GetByUserID(ctx context.Context, userID uint64) (*mo
 	return &rec, nil
 }
 
+// CountUnusedRecoveryCodes returns the count of unconsumed one-time recovery
+// codes for userID.
+func (r *UserMFARepository) CountUnusedRecoveryCodes(ctx context.Context, userID uint64) (int, error) {
+	var count int
+	if err := r.db.QueryRowContext(ctx, `
+		select count(*)
+		from user_mfa_recovery_codes
+		where user_id = ? and used_at is null
+	`, userID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count unused mfa recovery codes: %w", err)
+	}
+	return count, nil
+}
+
 // UpsertPendingEnrollment stores an unverified (enabled=0) encrypted TOTP seed
 // for userID, refusing with service.ErrMFAAlreadyEnabled if TOTP is already active.
 func (r *UserMFARepository) UpsertPendingEnrollment(
@@ -126,12 +141,14 @@ func (r *UserMFARepository) UpsertPendingEnrollment(
 	}, nil
 }
 
-// EnableWithAudit atomically activates a pending TOTP enrollment, records
-// last_used_step, and inserts an auth.mfa.enabled audit event.
+// EnableWithAudit atomically activates a pending TOTP enrollment, replaces
+// recovery code hashes with fresh one-time codes, records last_used_step, and
+// inserts an auth.mfa.enabled audit event.
 func (r *UserMFARepository) EnableWithAudit(
 	ctx context.Context,
 	userID uint64,
 	matchedStep int64,
+	recoveryCodeHashes []string,
 	now time.Time,
 ) (model.UserMFATOTPRecord, error) {
 	nowUTC := now.UTC()
@@ -168,9 +185,13 @@ func (r *UserMFARepository) EnableWithAudit(
 	`, nowUTC, matchedStep, userID); err != nil {
 		return model.UserMFATOTPRecord{}, fmt.Errorf("enable user mfa totp: %w", err)
 	}
+	if err := replaceRecoveryCodesTx(ctx, tx, userID, recoveryCodeHashes, nowUTC); err != nil {
+		return model.UserMFATOTPRecord{}, err
+	}
 
 	changes := []model.AuditChange{
 		{Field: "mfa.method", Operation: model.AuditChangeAdd, After: "totp"},
+		{Field: "mfa.recoveryCodesCount", Operation: model.AuditChangeAdd, After: len(recoveryCodeHashes)},
 	}
 	if err := insertAuditEventWithChanges(ctx, tx, userID, 0, auditEventAuthMFAEnabled, "succeeded", changes); err != nil {
 		return model.UserMFATOTPRecord{}, err
@@ -188,6 +209,109 @@ func (r *UserMFARepository) EnableWithAudit(
 		LastUsedStep: &stepCopy,
 		UpdatedAt:    nowUTC,
 	}, nil
+}
+
+// RegenerateRecoveryCodesWithAudit atomically advances last_used_step to block
+// TOTP replay, replaces all recovery code hashes for userID, and inserts a
+// counts-only auth.mfa.recovery_codes_regenerated audit event.
+func (r *UserMFARepository) RegenerateRecoveryCodesWithAudit(
+	ctx context.Context,
+	userID uint64,
+	matchedStep int64,
+	recoveryCodeHashes []string,
+	now time.Time,
+) (int, error) {
+	nowUTC := now.UTC()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin mfa regenerate recovery codes tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		enabledInt int
+		lastStep   sql.NullInt64
+	)
+	err = tx.QueryRowContext(ctx, `
+		select enabled, last_used_step
+		from user_mfa_totp
+		where user_id = ?
+		for update
+	`, userID).Scan(&enabledInt, &lastStep)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, service.ErrMFANotEnabled
+		}
+		return 0, fmt.Errorf("lock user mfa totp for regenerate: %w", err)
+	}
+	if enabledInt == 0 {
+		return 0, service.ErrMFANotEnabled
+	}
+	if lastStep.Valid && matchedStep <= lastStep.Int64 {
+		return 0, service.ErrInvalidMFACode
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		update user_mfa_totp
+		set last_used_step = ?
+		where user_id = ?
+	`, matchedStep, userID); err != nil {
+		return 0, fmt.Errorf("advance user mfa step on regenerate: %w", err)
+	}
+	if err := replaceRecoveryCodesTx(ctx, tx, userID, recoveryCodeHashes, nowUTC); err != nil {
+		return 0, err
+	}
+
+	changes := []model.AuditChange{
+		{Field: "mfa.recoveryCodesCount", Operation: model.AuditChangeUpdate, After: len(recoveryCodeHashes)},
+	}
+	if err := insertAuditEventWithChanges(ctx, tx, userID, 0, auditEventAuthMFARecoveryCodesRegenerate, "succeeded", changes); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit mfa regenerate recovery codes tx: %w", err)
+	}
+	return len(recoveryCodeHashes), nil
+}
+
+// ConsumeRecoveryCode atomically marks one matching unused recovery code hash
+// as used and returns true iff exactly one row was consumed.
+func (r *UserMFARepository) ConsumeRecoveryCode(
+	ctx context.Context,
+	userID uint64,
+	codeHash string,
+	now time.Time,
+) (bool, error) {
+	res, err := r.db.ExecContext(ctx, `
+		update user_mfa_recovery_codes
+		set used_at = ?
+		where user_id = ?
+		  and code_hash = ?
+		  and used_at is null
+	`, now.UTC(), userID, codeHash)
+	if err != nil {
+		return false, fmt.Errorf("consume mfa recovery code: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read consume mfa recovery code affected rows: %w", err)
+	}
+	return n == 1, nil
+}
+
+func replaceRecoveryCodesTx(ctx context.Context, tx *sql.Tx, userID uint64, hashes []string, nowUTC time.Time) error {
+	if _, err := tx.ExecContext(ctx, `delete from user_mfa_recovery_codes where user_id = ?`, userID); err != nil {
+		return fmt.Errorf("delete existing user mfa recovery codes: %w", err)
+	}
+	for _, h := range hashes {
+		if _, err := tx.ExecContext(ctx, `
+			insert into user_mfa_recovery_codes (user_id, code_hash, used_at, created_at)
+			values (?, ?, null, ?)
+		`, userID, h, nowUTC); err != nil {
+			return fmt.Errorf("insert user mfa recovery code: %w", err)
+		}
+	}
+	return nil
 }
 
 // AdvanceLoginStep atomically advances last_used_step during login only when
@@ -232,6 +356,9 @@ func (r *UserMFARepository) DisableWithAudit(ctx context.Context, userID uint64)
 		return service.ErrMFANotEnabled
 	}
 
+	if _, err := tx.ExecContext(ctx, `delete from user_mfa_recovery_codes where user_id = ?`, userID); err != nil {
+		return fmt.Errorf("delete user mfa recovery codes: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `delete from user_mfa_totp where user_id = ?`, userID); err != nil {
 		return fmt.Errorf("delete user mfa totp: %w", err)
 	}
@@ -265,6 +392,9 @@ func (r *UserMFARepository) AdminResetMFAWithAudit(ctx context.Context, adminUse
 		return fmt.Errorf("lock target user for mfa reset: %w", err)
 	}
 
+	if _, err := tx.ExecContext(ctx, `delete from user_mfa_recovery_codes where user_id = ?`, targetUserID); err != nil {
+		return fmt.Errorf("delete target user mfa recovery codes: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `delete from user_mfa_totp where user_id = ?`, targetUserID); err != nil {
 		return fmt.Errorf("delete target user mfa totp: %w", err)
 	}

@@ -84,6 +84,7 @@ func All() []Operation {
 		{FreshAnyRole, "GET", "/me/mfa/totp", "/me/mfa/totp"},
 		{FreshAnyRole, "POST", "/me/mfa/totp/enroll", "/me/mfa/totp/enroll"},
 		{FreshAnyRole, "POST", "/me/mfa/totp/verify", "/me/mfa/totp/verify"},
+		{FreshAnyRole, "POST", "/me/mfa/totp/recovery-codes/regenerate", "/me/mfa/totp/recovery-codes/regenerate"},
 		{FreshAnyRole, "POST", "/me/mfa/totp/disable", "/me/mfa/totp/disable"},
 		// Query-targets list.
 		{AuthenticatedRead, "GET", "/query-targets", "/query-targets"},

@@ -56,7 +56,9 @@ func NewCHPreview(dir string, execution *QueryExecutionService, policies QueryDi
 		limiter:     newWorksheetRunLimiter(time.Now),
 		activeLocks: make(map[*flock.Flock]struct{}),
 	}
-	execution.clickHouse = preview
+	if execution != nil {
+		execution.clickHouse = preview
+	}
 	return preview
 }
 

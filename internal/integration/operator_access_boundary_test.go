@@ -476,6 +476,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"currentPassword":"old-password-1"}`
 	case "POST /me/mfa/totp/verify":
 		return `{"code":"123456"}`
+	case "POST /me/mfa/totp/recovery-codes/regenerate":
+		return `{"currentPassword":"old-password-1","code":"123456"}`
 	case "POST /me/mfa/totp/disable":
 		return `{"currentPassword":"old-password-1","code":"123456"}`
 	case "POST /admin/webhooks":
@@ -560,9 +562,28 @@ func (*boundaryUserMFAStub) Enroll(_ context.Context, actor service.Authenticate
 	}, nil
 }
 
-func (*boundaryUserMFAStub) VerifyAndEnable(context.Context, service.AuthenticatedUser, model.UserMFATOTPVerifyRequest) (model.UserMFATOTPStatusResponse, error) {
+func (*boundaryUserMFAStub) VerifyAndEnable(context.Context, service.AuthenticatedUser, model.UserMFATOTPVerifyRequest) (model.UserMFATOTPVerifyResponse, error) {
 	now := time.Now().UTC()
-	return model.UserMFATOTPStatusResponse{Enabled: true, EnrolledAt: &now, VerifiedAt: &now}, nil
+	return model.UserMFATOTPVerifyResponse{
+		Enabled:                true,
+		EnrolledAt:             &now,
+		VerifiedAt:             &now,
+		RecoveryCodesRemaining: 8,
+		RecoveryCodes: []string{
+			"ABCDE-FGHJK", "LMNPQ-RSTUV", "WXYZ2-34567", "89ABC-DEFGH",
+			"JKLMN-PQRST", "UVWXY-Z2345", "6789A-BCDEF", "GHJKL-MNPQR",
+		},
+	}, nil
+}
+
+func (*boundaryUserMFAStub) RegenerateRecoveryCodes(context.Context, service.AuthenticatedUser, model.UserMFATOTPRecoveryCodesRegenerateRequest) (model.UserMFATOTPRecoveryCodesRegenerateResponse, error) {
+	return model.UserMFATOTPRecoveryCodesRegenerateResponse{
+		RecoveryCodes: []string{
+			"ABCDE-FGHJK", "LMNPQ-RSTUV", "WXYZ2-34567", "89ABC-DEFGH",
+			"JKLMN-PQRST", "UVWXY-Z2345", "6789A-BCDEF", "GHJKL-MNPQR",
+		},
+		RecoveryCodesRemaining: 8,
+	}, nil
 }
 
 func (*boundaryUserMFAStub) Disable(context.Context, service.AuthenticatedUser, model.UserMFATOTPDisableRequest) (model.UserMFATOTPStatusResponse, error) {

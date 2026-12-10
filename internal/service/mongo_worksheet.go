@@ -59,7 +59,9 @@ type MongoWorksheet struct {
 
 func NewMongoWorksheet(path string, execution *QueryExecutionService, snapshotKey string) *MongoWorksheet {
 	worksheet := &MongoWorksheet{path: path, execution: execution, limiter: newWorksheetRunLimiter(time.Now), snapshotKey: []byte(snapshotKey)}
-	execution.mongoWorksheet = worksheet
+	if execution != nil {
+		execution.mongoWorksheet = worksheet
+	}
 	return worksheet
 }
 

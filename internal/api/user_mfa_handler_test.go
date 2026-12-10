@@ -32,9 +32,28 @@ func (*stubUserMFABoundaryAPI) Enroll(_ context.Context, actor service.Authentic
 	}, nil
 }
 
-func (*stubUserMFABoundaryAPI) VerifyAndEnable(context.Context, service.AuthenticatedUser, model.UserMFATOTPVerifyRequest) (model.UserMFATOTPStatusResponse, error) {
+func (*stubUserMFABoundaryAPI) VerifyAndEnable(context.Context, service.AuthenticatedUser, model.UserMFATOTPVerifyRequest) (model.UserMFATOTPVerifyResponse, error) {
 	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
-	return model.UserMFATOTPStatusResponse{Enabled: true, EnrolledAt: &now, VerifiedAt: &now}, nil
+	return model.UserMFATOTPVerifyResponse{
+		Enabled:                true,
+		EnrolledAt:             &now,
+		VerifiedAt:             &now,
+		RecoveryCodesRemaining: 8,
+		RecoveryCodes: []string{
+			"ABCDE-FGHJK", "LMNPQ-RSTUV", "WXYZ2-34567", "89ABC-DEFGH",
+			"JKLMN-PQRST", "UVWXY-Z2345", "6789A-BCDEF", "GHJKL-MNPQR",
+		},
+	}, nil
+}
+
+func (*stubUserMFABoundaryAPI) RegenerateRecoveryCodes(context.Context, service.AuthenticatedUser, model.UserMFATOTPRecoveryCodesRegenerateRequest) (model.UserMFATOTPRecoveryCodesRegenerateResponse, error) {
+	return model.UserMFATOTPRecoveryCodesRegenerateResponse{
+		RecoveryCodes: []string{
+			"ABCDE-FGHJK", "LMNPQ-RSTUV", "WXYZ2-34567", "89ABC-DEFGH",
+			"JKLMN-PQRST", "UVWXY-Z2345", "6789A-BCDEF", "GHJKL-MNPQR",
+		},
+		RecoveryCodesRemaining: 8,
+	}, nil
 }
 
 func (*stubUserMFABoundaryAPI) Disable(context.Context, service.AuthenticatedUser, model.UserMFATOTPDisableRequest) (model.UserMFATOTPStatusResponse, error) {
@@ -53,8 +72,11 @@ func (f *failingUserMFAAPI) Status(context.Context, service.AuthenticatedUser) (
 func (f *failingUserMFAAPI) Enroll(context.Context, service.AuthenticatedUser) (model.UserMFATOTPEnrollResponse, error) {
 	return model.UserMFATOTPEnrollResponse{}, f.err
 }
-func (f *failingUserMFAAPI) VerifyAndEnable(context.Context, service.AuthenticatedUser, model.UserMFATOTPVerifyRequest) (model.UserMFATOTPStatusResponse, error) {
-	return model.UserMFATOTPStatusResponse{}, f.err
+func (f *failingUserMFAAPI) VerifyAndEnable(context.Context, service.AuthenticatedUser, model.UserMFATOTPVerifyRequest) (model.UserMFATOTPVerifyResponse, error) {
+	return model.UserMFATOTPVerifyResponse{}, f.err
+}
+func (f *failingUserMFAAPI) RegenerateRecoveryCodes(context.Context, service.AuthenticatedUser, model.UserMFATOTPRecoveryCodesRegenerateRequest) (model.UserMFATOTPRecoveryCodesRegenerateResponse, error) {
+	return model.UserMFATOTPRecoveryCodesRegenerateResponse{}, f.err
 }
 func (f *failingUserMFAAPI) Disable(context.Context, service.AuthenticatedUser, model.UserMFATOTPDisableRequest) (model.UserMFATOTPStatusResponse, error) {
 	return model.UserMFATOTPStatusResponse{}, f.err
@@ -64,8 +86,9 @@ func (f *failingUserMFAAPI) AdminResetMFA(context.Context, service.Authenticated
 }
 
 type staticAuthMFATOTPStore struct {
-	rec      *model.UserMFATOTPRecord
-	advanced bool
+	rec           *model.UserMFATOTPRecord
+	advanced      bool
+	recoveryCodes map[string]bool
 }
 
 func (s *staticAuthMFATOTPStore) GetByUserID(_ context.Context, userID uint64) (*model.UserMFATOTPRecord, error) {
@@ -86,6 +109,18 @@ func (s *staticAuthMFATOTPStore) AdvanceLoginStep(_ context.Context, userID uint
 	st := step
 	s.rec.LastUsedStep = &st
 	s.advanced = true
+	return true, nil
+}
+
+func (s *staticAuthMFATOTPStore) ConsumeRecoveryCode(_ context.Context, userID uint64, codeHash string, _ time.Time) (bool, error) {
+	if s.rec == nil || s.rec.UserID != userID || !s.rec.Enabled || s.recoveryCodes == nil {
+		return false, nil
+	}
+	unused, ok := s.recoveryCodes[codeHash]
+	if !ok || !unused {
+		return false, nil
+	}
+	s.recoveryCodes[codeHash] = false
 	return true, nil
 }
 
@@ -163,6 +198,33 @@ func TestUserMFAHandlers_StrictJSONHeadersAndErrorMapping(t *testing.T) {
 	rWrongPw.ServeHTTP(dRec, dReq)
 	assertAPIError(t, dRec, http.StatusForbidden, "invalid_credentials")
 
+	// Regenerate recovery codes: strict JSON, Cache-Control: no-store, 403 on wrong password, 400 on invalid_mfa_code.
+	regenBadReq := httptest.NewRequest(http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", strings.NewReader(`{"currentPassword":"ok","code":"123456","unknown":1}`))
+	regenBadReq.Header.Set("Authorization", "Bearer "+editorToken)
+	regenBadRec := httptest.NewRecorder()
+	r.ServeHTTP(regenBadRec, regenBadReq)
+	assertAPIError(t, regenBadRec, http.StatusBadRequest, "validation_failed")
+
+	regenOKReq := httptest.NewRequest(http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", strings.NewReader(`{"currentPassword":"ok","code":"123456"}`))
+	regenOKReq.Header.Set("Authorization", "Bearer "+editorToken)
+	regenOKRec := httptest.NewRecorder()
+	r.ServeHTTP(regenOKRec, regenOKReq)
+	if regenOKRec.Code != http.StatusOK || regenOKRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(regenOKRec.Body.String(), `"recoveryCodesRemaining":8`) {
+		t.Fatalf("POST regenerate = %d cc=%q body=%s", regenOKRec.Code, regenOKRec.Header().Get("Cache-Control"), regenOKRec.Body.String())
+	}
+
+	regenWrongPwReq := httptest.NewRequest(http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", strings.NewReader(`{"currentPassword":"wrong","code":"123456"}`))
+	regenWrongPwReq.Header.Set("Authorization", "Bearer "+editorToken)
+	regenWrongPwRec := httptest.NewRecorder()
+	rWrongPw.ServeHTTP(regenWrongPwRec, regenWrongPwReq)
+	assertAPIError(t, regenWrongPwRec, http.StatusForbidden, "invalid_credentials")
+
+	regenBadCodeReq := httptest.NewRequest(http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", strings.NewReader(`{"currentPassword":"ok","code":"123456"}`))
+	regenBadCodeReq.Header.Set("Authorization", "Bearer "+editorToken)
+	regenBadCodeRec := httptest.NewRecorder()
+	rInvalidCode.ServeHTTP(regenBadCodeRec, regenBadCodeReq)
+	assertAPIError(t, regenBadCodeRec, http.StatusBadRequest, "invalid_mfa_code")
+
 	rSelf := makeRouter(&failingUserMFAAPI{err: service.ErrSelfActionForbidden})
 	sReq := httptest.NewRequest(http.MethodPost, "/admin/users/1/reset-mfa", nil)
 	sReq.Header.Set("Authorization", "Bearer "+adminToken)
@@ -195,6 +257,15 @@ func TestHandleLogin_MFARequiredInvalidAndSuccess(t *testing.T) {
 
 	server := NewTestServer()
 	emitter := &recordingAuthAuditEmitter{}
+	recKey, err := totp.DeriveRecoveryCodeKey([]byte("test-secret"))
+	if err != nil {
+		t.Fatalf("DeriveRecoveryCodeKey: %v", err)
+	}
+	const validRecoveryCode = "ABCDE-FGHJK"
+	recHash, err := totp.HashRecoveryCode(recKey, 1, validRecoveryCode)
+	if err != nil {
+		t.Fatalf("HashRecoveryCode: %v", err)
+	}
 	mfaStore := &staticAuthMFATOTPStore{
 		rec: &model.UserMFATOTPRecord{
 			UserID:           1,
@@ -202,6 +273,7 @@ func TestHandleLogin_MFARequiredInvalidAndSuccess(t *testing.T) {
 			Enabled:          true,
 			EnrolledAt:       now,
 		},
+		recoveryCodes: map[string]bool{recHash: true},
 	}
 	server.deps.AuthService.WithClock(func() time.Time { return now }).WithMFATOTP(mfaStore, kr)
 	server.deps.AuthAuditEmitter = emitter
@@ -247,4 +319,37 @@ func TestHandleLogin_MFARequiredInvalidAndSuccess(t *testing.T) {
 	req4.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(rec4, req4)
 	assertAPIError(t, rec4, http.StatusUnauthorized, "invalid_mfa_code")
+
+	// Submitting both totpCode and recoveryCode -> 400 validation_failed!
+	bothPayload, _ := json.Marshal(model.LoginRequest{Email: "admin@example.com", Password: "secret123", TOTPCode: code, RecoveryCode: validRecoveryCode})
+	recBoth := httptest.NewRecorder()
+	reqBoth := httptest.NewRequest(http.MethodPost, "/auth/login", bytes.NewReader(bothPayload))
+	reqBoth.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recBoth, reqBoth)
+	assertAPIError(t, recBoth, http.StatusBadRequest, "validation_failed")
+
+	// Valid recoveryCode -> 200 OK + auth.mfa.recovery_code_used audit event, then replay -> 401 invalid_mfa_code!
+	recPayload, _ := json.Marshal(model.LoginRequest{Email: "admin@example.com", Password: "secret123", RecoveryCode: validRecoveryCode})
+	rec5 := httptest.NewRecorder()
+	req5 := httptest.NewRequest(http.MethodPost, "/auth/login", bytes.NewReader(recPayload))
+	req5.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec5, req5)
+	if rec5.Code != http.StatusOK {
+		t.Fatalf("valid recoveryCode login = %d %s, want 200", rec5.Code, rec5.Body.String())
+	}
+	foundRecoveryUsed := false
+	for _, ev := range emitter.events {
+		if ev.eventType == "auth.mfa.recovery_code_used" && ev.result == "succeeded" && ev.actorID != nil && *ev.actorID == 1 {
+			foundRecoveryUsed = true
+		}
+	}
+	if !foundRecoveryUsed {
+		t.Fatalf("expected auth.mfa.recovery_code_used audit for actor 1, got %+v", emitter.events)
+	}
+
+	rec6 := httptest.NewRecorder()
+	req6 := httptest.NewRequest(http.MethodPost, "/auth/login", bytes.NewReader(recPayload))
+	req6.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec6, req6)
+	assertAPIError(t, rec6, http.StatusUnauthorized, "invalid_mfa_code")
 }

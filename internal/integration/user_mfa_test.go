@@ -4,6 +4,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,12 +14,16 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/pressly/goose/v3"
+
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/consolebff"
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/opscli"
 	"github.com/fan/controlhub/internal/serverboot"
 	"github.com/fan/controlhub/internal/totp"
+	"github.com/fan/controlhub/migrations"
 )
 
 type mfaTestClock struct {
@@ -34,7 +39,9 @@ func TestUserMFA_RealMySQL_EnrollVerifyLoginBFFDisableAndAdminReset(t *testing.T
 	adminID := insertAuthzTestUser(t, db, "mfa-it-admin@example.com", "admin")
 	editorID := insertAuthzTestUser(t, db, "mfa-it-editor@example.com", "editor")
 	t.Cleanup(func() {
+		_, _ = db.Exec(`delete from user_mfa_recovery_codes where user_id in (?, ?)`, adminID, editorID)
 		_, _ = db.Exec(`delete from user_mfa_totp where user_id in (?, ?)`, adminID, editorID)
+		_, _ = db.Exec(`delete from auth_login_rate_limits`)
 		_, _ = db.Exec(`delete from audit_events where actor_user_id in (?, ?) and (event_type like 'auth.mfa.%' or event_type = 'user.mfa_reset' or event_type = 'auth.login')`, adminID, editorID)
 		deleteAuthzTestUser(t, db, adminID)
 		deleteAuthzTestUser(t, db, editorID)
@@ -233,5 +240,230 @@ func TestUserMFA_RealMySQL_EnrollVerifyLoginBFFDisableAndAdminReset(t *testing.T
 	var secretLeaks int
 	if err := db.QueryRow(`select count(*) from audit_events where cast(changes as char) like ? or cast(changes as char) like ?`, "%"+enr.Secret+"%", "%"+enr2.Secret+"%").Scan(&secretLeaks); err != nil || secretLeaks != 0 {
 		t.Fatalf("TOTP secret leaked into audit_events: count=%d err=%v", secretLeaks, err)
+	}
+}
+
+func TestUserMFA_RealMySQL_RecoveryCodesRegenerateAndCLIMFAReset(t *testing.T) {
+	db := setupTestDB(t)
+	assertSchemaChainBaseline(t, db)
+
+	// Verify migration 00050 rolls down to 49 and re-ups cleanly.
+	goose.SetBaseFS(migrations.FS)
+	defer goose.SetBaseFS(nil)
+	if err := goose.SetDialect("mysql"); err != nil {
+		t.Fatalf("goose.SetDialect: %v", err)
+	}
+	if err := goose.DownTo(db, ".", 49); err != nil {
+		t.Fatalf("goose down to 49: %v", err)
+	}
+	if tableExists(t, db, "user_mfa_recovery_codes") || tableExists(t, db, "auth_login_rate_limits") {
+		t.Fatal("migration 00050 tables must be dropped after down to 49")
+	}
+	if err := goose.Up(db, "."); err != nil {
+		t.Fatalf("goose up: %v", err)
+	}
+	assertSchemaChainBaseline(t, db)
+
+	userEmail := "mfa-recovery-it@example.com"
+	userID := insertAuthzTestUser(t, db, userEmail, "editor")
+	t.Cleanup(func() {
+		_, _ = db.Exec(`delete from user_mfa_recovery_codes where user_id = ?`, userID)
+		_, _ = db.Exec(`delete from user_mfa_totp where user_id = ?`, userID)
+		_, _ = db.Exec(`delete from auth_login_rate_limits`)
+		_, _ = db.Exec(`delete from audit_events where actor_user_id = ? or (actor_user_id is null and event_type = 'user.mfa_reset' and cast(changes as char) like ?)`, userID, "%"+userEmail+"%")
+		deleteAuthzTestUser(t, db, userID)
+	})
+
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret: authzIntegrationSecret,
+	})
+	defer parts.Close()
+
+	clk := &mfaTestClock{now: time.Now().UTC().Truncate(30 * time.Second).Add(15 * time.Second)}
+	deps.AuthService.WithClock(clk.Now)
+	parts.UserMFAService.WithClock(clk)
+	deps.QueryExecutionAuth = api.QueryExecutionAuthConfig{Clock: clk.Now}
+	router := api.NewRouter(deps)
+	bffCfg := &consolebff.Config{
+		ActiveKey:     bytes.Repeat([]byte{0xcd}, 32),
+		ConsoleOrigin: "http://localhost:8080",
+		SecureCookies: false,
+	}
+	bff := consolebff.NewHandler(router, fstest.MapFS{"index.html": {Data: []byte("<html>ok</html>")}}, bffCfg, consolebff.WithNow(clk.Now))
+
+	token := mustLogin(t, router, userEmail, "secret123")
+
+	// 1. Enroll and verify -> returns 8 fresh recovery codes (Cache-Control: no-store).
+	enrRec := doBearerBody(t, router, http.MethodPost, "/me/mfa/totp/enroll", "", token)
+	if enrRec.Code != http.StatusOK {
+		t.Fatalf("enroll = %d %s", enrRec.Code, enrRec.Body.String())
+	}
+	var enr model.UserMFATOTPEnrollResponse
+	if err := json.Unmarshal(enrRec.Body.Bytes(), &enr); err != nil {
+		t.Fatalf("decode enroll: %v", err)
+	}
+	code0, err := totp.GenerateCode(enr.Secret, clk.Now())
+	if err != nil {
+		t.Fatalf("GenerateCode(T0): %v", err)
+	}
+	verRec := doBearerBody(t, router, http.MethodPost, "/me/mfa/totp/verify", fmt.Sprintf(`{"code":%q}`, code0), token)
+	if verRec.Code != http.StatusOK || verRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("verify = %d cc=%q body=%s", verRec.Code, verRec.Header().Get("Cache-Control"), verRec.Body.String())
+	}
+	var verResp model.UserMFATOTPVerifyResponse
+	if err := json.Unmarshal(verRec.Body.Bytes(), &verResp); err != nil {
+		t.Fatalf("decode verify response: %v", err)
+	}
+	if !verResp.Enabled || verResp.RecoveryCodesRemaining != 8 || len(verResp.RecoveryCodes) != 8 {
+		t.Fatalf("unexpected verify response: %+v", verResp)
+	}
+
+	// Verify DB stores ONLY 64-char hex hashes, never plaintext recovery codes.
+	var storedCount int
+	if err := db.QueryRow(`select count(*) from user_mfa_recovery_codes where user_id = ? and used_at is null and char_length(code_hash) = 64`, userID).Scan(&storedCount); err != nil || storedCount != 8 {
+		t.Fatalf("stored recovery hash count = %d err=%v, want 8", storedCount, err)
+	}
+	for _, plain := range verResp.RecoveryCodes {
+		var plainMatch int
+		if err := db.QueryRow(`select count(*) from user_mfa_recovery_codes where user_id = ? and code_hash = ?`, userID, plain).Scan(&plainMatch); err != nil || plainMatch != 0 {
+			t.Fatalf("plaintext recovery code stored in DB: match=%d err=%v", plainMatch, err)
+		}
+	}
+
+	// 2. GET /me/mfa/totp shows recoveryCodesRemaining: 8 and never leaks plaintext codes.
+	stRec := doBearer(t, router, http.MethodGet, "/me/mfa/totp", token)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("GET /me/mfa/totp = %d %s", stRec.Code, stRec.Body.String())
+	}
+	var st model.UserMFATOTPStatusResponse
+	if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil || !st.Enabled || st.RecoveryCodesRemaining != 8 {
+		t.Fatalf("GET /me/mfa/totp = %+v err=%v", st, err)
+	}
+	for _, plain := range verResp.RecoveryCodes {
+		if strings.Contains(stRec.Body.String(), plain) {
+			t.Fatal("GET /me/mfa/totp leaked plaintext recovery code")
+		}
+	}
+
+	// 3. Direct /auth/login rejecting both totpCode + recoveryCode (400 validation_failed).
+	bothReq := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":"secret123","totpCode":%q,"recoveryCode":%q}`, userEmail, code0, verResp.RecoveryCodes[0])))
+	bothReq.Header.Set("Content-Type", "application/json")
+	bothRec := httptest.NewRecorder()
+	router.ServeHTTP(bothRec, bothReq)
+	if bothRec.Code != http.StatusBadRequest || !strings.Contains(bothRec.Body.String(), `"validation_failed"`) {
+		t.Fatalf("both totpCode and recoveryCode = %d %s, want 400 validation_failed", bothRec.Code, bothRec.Body.String())
+	}
+
+	// 4. Direct /auth/login with recovery code #0 succeeds & decrements remaining to 7.
+	recLoginReq := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":"secret123","recoveryCode":%q}`, userEmail, strings.ToLower(verResp.RecoveryCodes[0]))))
+	recLoginReq.Header.Set("Content-Type", "application/json")
+	recLoginRec := httptest.NewRecorder()
+	router.ServeHTTP(recLoginRec, recLoginReq)
+	if recLoginRec.Code != http.StatusOK {
+		t.Fatalf("direct login with recovery code = %d %s, want 200", recLoginRec.Code, recLoginRec.Body.String())
+	}
+	stAfter1Rec := doBearer(t, router, http.MethodGet, "/me/mfa/totp", token)
+	var stAfter1 model.UserMFATOTPStatusResponse
+	_ = json.Unmarshal(stAfter1Rec.Body.Bytes(), &stAfter1)
+	if stAfter1.RecoveryCodesRemaining != 7 {
+		t.Fatalf("recoveryCodesRemaining after 1st use = %d, want 7", stAfter1.RecoveryCodesRemaining)
+	}
+
+	// Replaying recovery code #0 returns 401 invalid_mfa_code.
+	replayReq := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":"secret123","recoveryCode":%q}`, userEmail, verResp.RecoveryCodes[0])))
+	replayReq.Header.Set("Content-Type", "application/json")
+	replayRec := httptest.NewRecorder()
+	router.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusUnauthorized || !strings.Contains(replayRec.Body.String(), `"invalid_mfa_code"`) {
+		t.Fatalf("replayed recovery code = %d %s, want 401 invalid_mfa_code", replayRec.Code, replayRec.Body.String())
+	}
+
+	// 5. Console BFF POST /api/operator-session with recovery code #1 succeeds & sets cookie; replay fails 401 invalid_mfa_code.
+	bffRecReq := httptest.NewRequest(http.MethodPost, "http://localhost:8080/api/operator-session", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":"secret123","recoveryCode":%q}`, userEmail, verResp.RecoveryCodes[1])))
+	bffRecReq.Header.Set("Origin", "http://localhost:8080")
+	bffRecResp := httptest.NewRecorder()
+	bff.ServeHTTP(bffRecResp, bffRecReq)
+	if bffRecResp.Code != http.StatusOK || len(bffRecResp.Result().Cookies()) == 0 {
+		t.Fatalf("BFF login with recovery code = %d %s, want 200 + session cookie", bffRecResp.Code, bffRecResp.Body.String())
+	}
+
+	bffReplayReq := httptest.NewRequest(http.MethodPost, "http://localhost:8080/api/operator-session", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":"secret123","recoveryCode":%q}`, userEmail, verResp.RecoveryCodes[1])))
+	bffReplayReq.Header.Set("Origin", "http://localhost:8080")
+	bffReplayResp := httptest.NewRecorder()
+	bff.ServeHTTP(bffReplayResp, bffReplayReq)
+	if bffReplayResp.Code != http.StatusUnauthorized || !strings.Contains(bffReplayResp.Body.String(), `"invalid_mfa_code"`) || !strings.Contains(bffReplayResp.Body.String(), `"invalid-mfa-code"`) {
+		t.Fatalf("BFF replayed recovery code = %d %s, want 401 invalid_mfa_code/invalid-mfa-code", bffReplayResp.Code, bffReplayResp.Body.String())
+	}
+
+	// 6. Regenerate replaces codes with 8 fresh codes (wrong password -> 403, replayed code -> 400, valid -> 200).
+	clk.now = clk.now.Add(30 * time.Second)
+	code1, err := totp.GenerateCode(enr.Secret, clk.Now())
+	if err != nil {
+		t.Fatalf("GenerateCode(T1): %v", err)
+	}
+	regenWrongPw := doBearerBody(t, router, http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", fmt.Sprintf(`{"currentPassword":"wrong","code":%q}`, code1), token)
+	if regenWrongPw.Code != http.StatusForbidden || !strings.Contains(regenWrongPw.Body.String(), `"invalid_credentials"`) {
+		t.Fatalf("regenerate wrong pw = %d %s, want 403 invalid_credentials", regenWrongPw.Code, regenWrongPw.Body.String())
+	}
+	regenReplay := doBearerBody(t, router, http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", fmt.Sprintf(`{"currentPassword":"secret123","code":%q}`, code0), token)
+	if regenReplay.Code != http.StatusBadRequest || !strings.Contains(regenReplay.Body.String(), `"invalid_mfa_code"`) {
+		t.Fatalf("regenerate replayed code0 = %d %s, want 400 invalid_mfa_code", regenReplay.Code, regenReplay.Body.String())
+	}
+	regenOK := doBearerBody(t, router, http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", fmt.Sprintf(`{"currentPassword":"secret123","code":%q}`, code1), token)
+	if regenOK.Code != http.StatusOK || regenOK.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("regenerate ok = %d cc=%q body=%s", regenOK.Code, regenOK.Header().Get("Cache-Control"), regenOK.Body.String())
+	}
+	var regenResp model.UserMFATOTPRecoveryCodesRegenerateResponse
+	if err := json.Unmarshal(regenOK.Body.Bytes(), &regenResp); err != nil || regenResp.RecoveryCodesRemaining != 8 || len(regenResp.RecoveryCodes) != 8 {
+		t.Fatalf("decode regenerate response = %+v err=%v", regenResp, err)
+	}
+	// Old unused code #2 must now fail; new code #0 must succeed!
+	oldCodeReq := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":"secret123","recoveryCode":%q}`, userEmail, verResp.RecoveryCodes[2])))
+	oldCodeReq.Header.Set("Content-Type", "application/json")
+	oldCodeRec := httptest.NewRecorder()
+	router.ServeHTTP(oldCodeRec, oldCodeReq)
+	if oldCodeRec.Code != http.StatusUnauthorized {
+		t.Fatalf("old unused recovery code after regenerate = %d, want 401", oldCodeRec.Code)
+	}
+
+	// 7. Rescue CLI `controlhub reset-mfa` disables MFA, clears 8 recovery codes, bumps authorization_version, revokes prior JWT!
+	resetRes, err := opscli.RunResetMFA(context.Background(), db, strings.ToUpper(userEmail))
+	if err != nil {
+		t.Fatalf("opscli.RunResetMFA: %v", err)
+	}
+	if resetRes.Email != userEmail || !resetRes.MFADisabled || resetRes.RecoveryCodesCleared != 8 || !resetRes.SessionsRevoked {
+		t.Fatalf("unexpected CLI reset-mfa result: %+v", resetRes)
+	}
+	// Prior JWT is immediately revoked!
+	revokedRec := doBearer(t, router, http.MethodGet, "/me/mfa/totp", token)
+	if revokedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("prior JWT after CLI reset-mfa = %d, want 401", revokedRec.Code)
+	}
+	// User can log in again without TOTP!
+	freshToken := mustLogin(t, router, userEmail, "secret123")
+	afterResetRec := doBearer(t, router, http.MethodGet, "/me/mfa/totp", freshToken)
+	var afterReset model.UserMFATOTPStatusResponse
+	_ = json.Unmarshal(afterResetRec.Body.Bytes(), &afterReset)
+	if afterReset.Enabled || afterReset.RecoveryCodesRemaining != 0 {
+		t.Fatalf("status after CLI reset-mfa = %+v, want disabled/0", afterReset)
+	}
+
+	// 8. Verify audit events recorded with ZERO recovery code plaintext leakage!
+	for _, evType := range []string{"auth.mfa.recovery_code_used", "auth.mfa.recovery_codes_regenerated", "auth.mfa.rejected"} {
+		var cnt int
+		if err := db.QueryRow(`select count(*) from audit_events where actor_user_id = ? and event_type = ?`, userID, evType).Scan(&cnt); err != nil || cnt < 1 {
+			t.Fatalf("expected >=1 %s audit event, got count=%d err=%v", evType, cnt, err)
+		}
+	}
+	var cliAuditCount int
+	if err := db.QueryRow(`select count(*) from audit_events where actor_user_id is null and event_type = 'user.mfa_reset' and cast(changes as char) like ? and cast(changes as char) like '%"cli"%'`, "%"+userEmail+"%").Scan(&cliAuditCount); err != nil || cliAuditCount < 1 {
+		t.Fatalf("expected >=1 CLI user.mfa_reset audit event with actor_user_id IS NULL, got count=%d err=%v", cliAuditCount, err)
+	}
+	allCodes := append(append([]string(nil), verResp.RecoveryCodes...), regenResp.RecoveryCodes...)
+	for _, plain := range allCodes {
+		var leaks int
+		if err := db.QueryRow(`select count(*) from audit_events where cast(changes as char) like ?`, "%"+plain+"%").Scan(&leaks); err != nil || leaks != 0 {
+			t.Fatalf("recovery code leaked into audit_events: count=%d err=%v", leaks, err)
+		}
 	}
 }

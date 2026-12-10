@@ -398,6 +398,102 @@ func TestDispatchCommand_SubcommandsAndFailClosedGuards(t *testing.T) {
 			t.Fatalf("audit prune --before-days=6: handled=%v code=%d, want true/2", handled, code)
 		}
 	})
+
+	t.Run("reset-mfa validates email flag/env and dispatches runner", func(t *testing.T) {
+		var gotEmail string
+		runners := cliRunners{
+			loadDotEnv: func() error { return nil },
+			getenv: func(k string) string {
+				switch k {
+				case "DATABASE_DSN":
+					return "u:p@tcp(127.0.0.1:3306)/controlhub"
+				case "RESET_MFA_EMAIL":
+					return "EnvUser@Example.COM"
+				default:
+					return ""
+				}
+			},
+			runResetMFA: func(_ context.Context, _, email string, out io.Writer) error {
+				gotEmail = email
+				opscli.PrintResetMFAReport(out, opscli.ResetMFAResult{
+					Email:                email,
+					MFADisabled:          true,
+					RecoveryCodesCleared: 8,
+					SessionsRevoked:      true,
+				})
+				return nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"reset-mfa", "--email=Admin@Example.com"}, &out, &errBuf, runners)
+		if !handled || code != 0 || gotEmail != "admin@example.com" || !strings.Contains(out.String(), "sessionsRevoked:      true") {
+			t.Fatalf("reset-mfa flag: handled=%v code=%d email=%q out=%q err=%q", handled, code, gotEmail, out.String(), errBuf.String())
+		}
+
+		// Falls back to RESET_MFA_EMAIL when --email is omitted.
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"reset-mfa"}, &out, &errBuf, runners)
+		if !handled || code != 0 || gotEmail != "envuser@example.com" {
+			t.Fatalf("reset-mfa env fallback: handled=%v code=%d email=%q err=%q", handled, code, gotEmail, errBuf.String())
+		}
+
+		// Invalid email fails with exit 2.
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"reset-mfa", "--email=not-an-email"}, &out, &errBuf, runners)
+		if !handled || code != 2 {
+			t.Fatalf("reset-mfa bad email: handled=%v code=%d, want true/2", handled, code)
+		}
+
+		// Missing email and unset env fails with exit 2.
+		noEnvRunners := runners
+		noEnvRunners.getenv = func(string) string { return "" }
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"reset-mfa"}, &out, &errBuf, noEnvRunners)
+		if !handled || code != 2 {
+			t.Fatalf("reset-mfa missing email: handled=%v code=%d, want true/2", handled, code)
+		}
+	})
+
+	t.Run("doctor exits 0 on ok/warn, 1 on fail, and 2 on invalid args", func(t *testing.T) {
+		var gotJSON bool
+		makeRunners := func(status opscli.DoctorStatus) cliRunners {
+			return cliRunners{
+				loadDotEnv: func() error { return nil },
+				getenv:     func(string) string { return "" },
+				runDoctor: func(_ context.Context, _ func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error) {
+					gotJSON = opts.JSON
+					rep := opscli.DoctorReport{
+						Status: status,
+						Checks: []opscli.DoctorCheck{{Name: "jwt_secret", Status: status, Message: "checked"}},
+					}
+					return rep, opscli.PrintDoctorReport(out, rep, opts.JSON)
+				},
+			}
+		}
+
+		var out, errBuf bytes.Buffer
+		handled, code := dispatchCommand([]string{"doctor", "--json"}, &out, &errBuf, makeRunners(opscli.DoctorWarn))
+		if !handled || code != 0 || !gotJSON || !strings.Contains(out.String(), `"status": "warn"`) {
+			t.Fatalf("doctor warn json: handled=%v code=%d json=%v out=%q err=%q", handled, code, gotJSON, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"doctor"}, &out, &errBuf, makeRunners(opscli.DoctorFail))
+		if !handled || code != 1 || gotJSON || !strings.Contains(out.String(), "[FAIL]") {
+			t.Fatalf("doctor fail: handled=%v code=%d out=%q err=%q", handled, code, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		handled, code = dispatchCommand([]string{"doctor", "extra"}, &out, &errBuf, makeRunners(opscli.DoctorOK))
+		if !handled || code != 2 {
+			t.Fatalf("doctor extra arg: handled=%v code=%d, want true/2", handled, code)
+		}
+	})
 }
 
 func TestBuildOIDCOptionFailClosedAndEnabled(t *testing.T) {
