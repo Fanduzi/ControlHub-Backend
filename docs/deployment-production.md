@@ -128,10 +128,65 @@ helm upgrade --install controlhub ./charts/controlhub \
 
 See `charts/controlhub/README.md` for the full values reference and Secret keys.
 
-## 7. Explicit Upgrade & Backup Procedure
+## 7. Built-In Read-Only Health Collector
+
+ControlHub includes a built-in read-only TCP health collector (`controlhub collect health`) that discovers active `database_instance` CIs, dials each instance's `host:port` without opening SQL sessions or touching database credentials, classifies reachability (`healthy`, `warning`, `critical`), and reports observations via `POST /resources/{id}/health-observations`.
+
+1. Issue a Machine Credential scoped strictly to `inventory:read` and `health:write`.
+2. Pass the bearer token exclusively through an environment variable (`--token-env`, default `CONTROLHUB_COLLECTOR_TOKEN`; no raw CLI token flag is accepted):
+
+```bash
+export CONTROLHUB_SERVER_URL="https://controlhub.example.com"
+export CONTROLHUB_COLLECTOR_TOKEN="chmp_..."
+
+# Dry-run without writing observations
+./controlhub collect health --dry-run
+
+# Live collection scoped to one environment
+./controlhub collect health --environment prod --timeout 3s --concurrency 8
+```
+
+On Kubernetes, enable the built-in `CronJob` in `charts/controlhub` (`--set healthCollector.enabled=true`, referencing `CONTROLHUB_COLLECTOR_TOKEN` from `existingSecret` or `healthCollector.tokenSecretName`).
+
+## 8. Supply-Chain Artifact Verification
+
+Tagged releases (`v*`) built by `.github/workflows/release.yml` publish:
+- `SHA256SUMS.txt` covering all binary release tarballs and the SPDX JSON SBOM (`controlhub_<tag>.spdx.json`).
+- GitHub Artifact Attestations (`actions/attest@v4`) for SLSA Build Provenance and SPDX SBOM on both binary release tarballs and the multi-arch GHCR image.
+- Keyless Sigstore Cosign signatures on the pushed GHCR image digest.
+
+Verify release binaries and container images before deployment:
+
+```bash
+# 1. Verify binary tarball checksums
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# 2. Verify SLSA Build Provenance and SPDX SBOM for a release tarball
+gh attestation verify controlhub_v0.9.0_linux_amd64.tar.gz \
+  --repo Fanduzi/ControlHub-Backend
+gh attestation verify controlhub_v0.9.0_linux_amd64.tar.gz \
+  --repo Fanduzi/ControlHub-Backend \
+  --predicate-type https://spdx.dev/Document/v2.3
+
+# 3. Verify SLSA Build Provenance and SPDX SBOM for the GHCR container image
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v0.9.0 \
+  --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v0.9.0 \
+  --repo Fanduzi/ControlHub-Backend \
+  --predicate-type https://spdx.dev/Document/v2.3
+
+# 4. Verify keyless Sigstore Cosign signature for the GHCR container image
+cosign verify ghcr.io/fanduzi/controlhub:v0.9.0 \
+  --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
+  --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
+```
+
+## 9. Explicit Upgrade & Backup Procedure
 
 1. Take a consistent logical/snapshot backup of the ControlHub metadata MySQL database.
 2. Check pending migrations: `controlhub migrate status`.
 3. Apply migrations explicitly: `controlhub migrate up`.
 4. Roll the `controlhub` container to the new release tag and verify `GET /readyz` reports `status: "ready"` with matching `schemaVersion` and `expectedSchemaVersion`.
 5. Keep the prior release tag available for application rollback; schema downgrades (`controlhub migrate down-one`) are explicit operator actions and require separate review.
+
+For human-gated PostgreSQL production enablement (`CONTROLHUB_PG_HTTP_ENTRIES=on`), follow the dedicated [PostgreSQL Production Rollout Runbook](production-rollout-pg.md).

@@ -1,0 +1,84 @@
+{{- if .Values.healthCollector.enabled }}
+{{- $tokenSecretName := default .Values.existingSecret .Values.healthCollector.tokenSecretName }}
+{{- if not $tokenSecretName }}
+{{- fail "healthCollector.enabled=true requires healthCollector.tokenSecretName or existingSecret" }}
+{{- end }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "controlhub.fullname" . }}-health-collector
+  labels:
+    {{- include "controlhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: health-collector
+spec:
+  schedule: {{ .Values.healthCollector.schedule | quote }}
+  concurrencyPolicy: {{ .Values.healthCollector.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.healthCollector.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.healthCollector.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "controlhub.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: health-collector
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "controlhub.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: health-collector
+        spec:
+          restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          serviceAccountName: {{ include "controlhub.serviceAccountName" . }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: health-collector
+              securityContext:
+                allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+                readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+                runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+                {{- with .Values.securityContext.capabilities }}
+                capabilities:
+                  {{- toYaml . | nindent 18 }}
+                {{- end }}
+              image: "{{ .Values.image.repository }}:{{ include "controlhub.imageTag" . }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - "collect"
+                - "health"
+                - "--server-url"
+                - {{ printf "http://%s:%v" (include "controlhub.fullname" .) .Values.service.port | quote }}
+                - "--token-env"
+                - "CONTROLHUB_COLLECTOR_TOKEN"
+                - "--timeout"
+                - {{ .Values.healthCollector.timeout | quote }}
+                - "--concurrency"
+                - {{ .Values.healthCollector.concurrency | toString | quote }}
+                {{- if .Values.healthCollector.environment }}
+                - "--environment"
+                - {{ .Values.healthCollector.environment | quote }}
+                {{- end }}
+              env:
+                - name: CONTROLHUB_COLLECTOR_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $tokenSecretName | quote }}
+                      key: {{ .Values.healthCollector.tokenSecretKey | default "CONTROLHUB_COLLECTOR_TOKEN" | quote }}
+              {{- with .Values.healthCollector.resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

@@ -20,6 +20,8 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag || 'dry-run' }}
@@ -162,9 +164,22 @@ jobs:
             rm -rf "${stage}"
             ls -lh "${archive}"
           done
+
+      - name: Generate SPDX JSON SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json
+          upload-artifact: false
+
+      - name: Generate release checksums
+        shell: bash
+        run: |
+          set -euo pipefail
           (
             cd dist-release
-            sha256sum controlhub_*.tar.gz > SHA256SUMS.txt
+            sha256sum controlhub_*.tar.gz controlhub_*.spdx.json > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -198,6 +213,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push multi-arch GHCR image
+        id: docker_push
         if: steps.meta.outputs.publish == 'true'
         uses: docker/build-push-action@v6
         with:
@@ -215,6 +231,49 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Attest binary release build provenance
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/SHA256SUMS.txt
+
+      - name: Attest binary release SPDX SBOM
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist-release/controlhub_*.tar.gz'
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+
+      - name: Attest GHCR image build provenance
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest GHCR image SPDX SBOM
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+          push-to-registry: true
+
+      - name: Install Cosign
+        if: steps.meta.outputs.publish == 'true'
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign GHCR image with keyless Cosign
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.docker_push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4

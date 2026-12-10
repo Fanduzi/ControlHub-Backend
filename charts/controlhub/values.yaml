@@ -114,6 +114,7 @@ migrationJob:
 #   CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS
 #   CONTROLHUB_METRICS_TOKEN
 #   CONTROLHUB_OIDC_CLIENT_SECRET
+#   CONTROLHUB_COLLECTOR_TOKEN
 existingSecret: ""
 
 env:
@@ -145,6 +146,26 @@ oidc:
   adminGroups: ""
   editorGroups: ""
   viewerGroups: ""
+
+healthCollector:
+  enabled: false
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  timeout: "3s"
+  concurrency: 8
+  environment: ""
+  # Defaults to existingSecret when empty.
+  tokenSecretName: ""
+  tokenSecretKey: "CONTROLHUB_COLLECTOR_TOKEN"
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
 
 nodeSelector: {}
 tolerations: []
