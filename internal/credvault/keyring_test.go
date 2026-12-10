@@ -2,6 +2,7 @@ package credvault
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -73,11 +74,14 @@ func TestKeyring_CrossRefAADTamperRejectedWithoutLeakingPlaintext(t *testing.T) 
 		t.Fatalf("error leaked plaintext: %v", err)
 	}
 
-	// Tampering with ciphertext bytes must fail authentication.
-	tampered := ct[:len(ct)-1] + "A"
-	if tampered == ct {
-		tampered = ct[:len(ct)-1] + "B"
+	// Tampering with ciphertext/GCM tag bytes must fail authentication deterministically.
+	parts := strings.SplitN(ct, ".", 3)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("decode ciphertext payload: %v", err)
 	}
+	raw[len(raw)-1] ^= 0x01
+	tampered := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(raw)
 	if _, err := kr.Decrypt("BILLING_MYSQL_RO", tampered); !errors.Is(err, ErrDecryptFailed) {
 		t.Fatalf("tampered Decrypt err = %v, want ErrDecryptFailed", err)
 	}
