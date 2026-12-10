@@ -14,7 +14,8 @@ import (
 type userMFAAPI interface {
 	Status(ctx context.Context, actor service.AuthenticatedUser) (model.UserMFATOTPStatusResponse, error)
 	Enroll(ctx context.Context, actor service.AuthenticatedUser) (model.UserMFATOTPEnrollResponse, error)
-	VerifyAndEnable(ctx context.Context, actor service.AuthenticatedUser, req model.UserMFATOTPVerifyRequest) (model.UserMFATOTPStatusResponse, error)
+	VerifyAndEnable(ctx context.Context, actor service.AuthenticatedUser, req model.UserMFATOTPVerifyRequest) (model.UserMFATOTPVerifyResponse, error)
+	RegenerateRecoveryCodes(ctx context.Context, actor service.AuthenticatedUser, req model.UserMFATOTPRecoveryCodesRegenerateRequest) (model.UserMFATOTPRecoveryCodesRegenerateResponse, error)
 	Disable(ctx context.Context, actor service.AuthenticatedUser, req model.UserMFATOTPDisableRequest) (model.UserMFATOTPStatusResponse, error)
 	AdminResetMFA(ctx context.Context, adminActor service.AuthenticatedUser, targetUserID uint64) (model.SessionMutationResponse, error)
 }
@@ -24,6 +25,10 @@ var (
 		"code": nil,
 	}
 	disableMFATOTPAllowedFields = map[string][]string{
+		"currentPassword": nil,
+		"code":            nil,
+	}
+	regenerateMFARecoveryCodesAllowedFields = map[string][]string{
 		"currentPassword": nil,
 		"code":            nil,
 	}
@@ -84,6 +89,31 @@ func handleVerifyOwnMFATOTP(svc userMFAAPI) http.HandlerFunc {
 			return
 		}
 		resp, err := svc.VerifyAndEnable(r.Context(), actor, req)
+		if err != nil {
+			writeUserMFAError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func handleRegenerateOwnMFARecoveryCodes(svc userMFAAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		var req model.UserMFATOTPRecoveryCodesRegenerateRequest
+		if err := decodeStrictUserAdminBody(r, false, regenerateMFARecoveryCodesAllowedFields, &req,
+			nullScalarField{"currentPassword", "string"},
+			nullScalarField{"code", "string"},
+		); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		resp, err := svc.RegenerateRecoveryCodes(r.Context(), actor, req)
 		if err != nil {
 			writeUserMFAError(w, err)
 			return

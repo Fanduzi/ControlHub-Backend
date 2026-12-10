@@ -581,6 +581,55 @@ func TestOperatorSessionEndpoints(t *testing.T) {
 			t.Fatalf("valid TOTP BFF login failed: status=%d seen=%q body=%s", rec3.Code, seenTOTP, rec3.Body.String())
 		}
 	})
+
+	t.Run("forwards recoveryCode, rejects mutual exclusion, and preserves invalid_mfa_code", func(t *testing.T) {
+		var seenRecovery string
+		api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenRecovery = body["recoveryCode"]
+			if seenRecovery == "ABCDE-FGHJK" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token": testBearerToken,
+					"role":  "editor",
+					"email": "alice@example.com",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_mfa_code","message":"invalid two-factor authentication code"}`))
+		})
+		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
+
+		// Mutual exclusion rejected with 400 invalid_request.
+		reqBoth := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"alice@example.com","password":"pw","totpCode":"123456","recoveryCode":"ABCDE-FGHJK"}`))
+		reqBoth.Header.Set("Origin", testLocalOrigin)
+		recBoth := httptest.NewRecorder()
+		h.ServeHTTP(recBoth, reqBoth)
+		if recBoth.Code != http.StatusBadRequest {
+			t.Fatalf("both totpCode and recoveryCode = %d %s, want 400", recBoth.Code, recBoth.Body.String())
+		}
+
+		// Invalid recoveryCode -> 401 {"error":"invalid_mfa_code","message":"invalid-mfa-code"}.
+		reqBad := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"alice@example.com","password":"pw","recoveryCode":"WRONG-CODES"}`))
+		reqBad.Header.Set("Origin", testLocalOrigin)
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, reqBad)
+		badMap := decodeJSONMap(t, recBad.Body.Bytes())
+		if recBad.Code != http.StatusUnauthorized || badMap["error"] != "invalid_mfa_code" || badMap["message"] != "invalid-mfa-code" {
+			t.Fatalf("bad recoveryCode = %d %s, want 401 invalid_mfa_code", recBad.Code, recBad.Body.String())
+		}
+
+		// Valid recoveryCode -> 200 OK with sealed session cookie.
+		reqOK := httptest.NewRequest(http.MethodPost, testLocalOrigin+"/api/operator-session", strings.NewReader(`{"email":"alice@example.com","password":"pw","recoveryCode":"ABCDE-FGHJK"}`))
+		reqOK.Header.Set("Origin", testLocalOrigin)
+		recOK := httptest.NewRecorder()
+		h.ServeHTTP(recOK, reqOK)
+		if recOK.Code != http.StatusOK || seenRecovery != "ABCDE-FGHJK" || findCookie(recOK.Result().Cookies(), SessionCookieName) == nil {
+			t.Fatalf("valid recoveryCode BFF login = %d seen=%q body=%s", recOK.Code, seenRecovery, recOK.Body.String())
+		}
+	})
 }
 
 func TestProxyBoundary(t *testing.T) {

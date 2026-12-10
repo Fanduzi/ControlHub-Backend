@@ -59,6 +59,9 @@ type Parts struct {
 	// ActiveQueryRegistry owns the multi-replica active-query lease heartbeat
 	// and cancel-poll loop. Stopped cleanly by Close().
 	ActiveQueryRegistry *service.ActiveQueryRegistry
+	// LoginRateLimiter owns the multi-replica login rate-limit stale-row prune
+	// loop. Stopped cleanly by Close().
+	LoginRateLimiter *api.LoginRateLimiter
 	// UserMFAService exposes the concrete MFA service for deterministic test clock wiring.
 	UserMFAService *service.UserMFAService
 	// CHPreview tracks active ClickHouse lease locks across single or multi-target
@@ -73,6 +76,9 @@ func (p Parts) Close() {
 	}
 	if p.ActiveQueryRegistry != nil {
 		p.ActiveQueryRegistry.Close()
+	}
+	if p.LoginRateLimiter != nil {
+		p.LoginRateLimiter.Close()
 	}
 	if p.WebhookDispatcher != nil {
 		p.WebhookDispatcher.Close()
@@ -354,6 +360,11 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		}
 	}
 
+	loginRateLimiter := api.NewLoginRateLimiter(time.Now)
+	if db != nil {
+		loginRateLimiter.WithStore(mysql.NewLoginRateLimitRepository(db))
+	}
+
 	return api.Dependencies{
 			RedisWorksheet:                 redisWorksheet,
 			MongoWorksheet:                 mongoWorksheet,
@@ -372,6 +383,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			MetricsEnabled:                 cfg.MetricsEnabled,
 			MetricsToken:                   cfg.MetricsToken,
 			AuthAuditEmitter:               mysql.NewAuthAuditEmitter(db),
+			LoginRateLimiter:               loginRateLimiter,
 			EnvironmentService:             service.NewEnvironmentService(dictRepo),
 			OwnerService:                   service.NewOwnerService(dictRepo),
 			RoleService:                    service.NewRoleService(dictRepo),
@@ -411,12 +423,19 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			AuditGroupCommitter:   auditCommitter,
 			WebhookDispatcher:     webhookDispatcher,
 			ActiveQueryRegistry:   queryExecutionSvc.ActiveQueryRegistry(),
+			LoginRateLimiter:      loginRateLimiter,
 			UserMFAService:        userMFASvc,
 			CHPreview:             preview,
 		}
 }
 
 func buildReplicaID() string {
+	if explicit := strings.TrimSpace(os.Getenv("CONTROLHUB_REPLICA_ID")); explicit != "" {
+		if len(explicit) > 64 {
+			explicit = explicit[:64]
+		}
+		return explicit
+	}
 	var raw [6]byte
 	_, _ = rand.Read(raw[:])
 	suffix := hex.EncodeToString(raw[:])

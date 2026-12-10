@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -18,14 +19,22 @@ func handleLogin(authService *service.AuthService, emitter service.AuthAuditEmit
 			writeJSONError(w, http.StatusBadRequest, "invalid_payload", "invalid payload")
 			return
 		}
+		if strings.TrimSpace(req.TOTPCode) != "" && strings.TrimSpace(req.RecoveryCode) != "" {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "totpCode and recoveryCode are mutually exclusive")
+			return
+		}
 
-		if !limiter.allow(r.RemoteAddr, req.Email) {
+		if !limiter.AllowContext(r.Context(), r.RemoteAddr, req.Email) {
 			writeLoginRateLimited(w)
 			return
 		}
 
-		resp, err := authService.LoginWithMFAContext(r.Context(), req.Email, req.Password, req.TOTPCode)
+		resp, usedRecoveryCode, err := authService.LoginWithMFARecoveryContext(r.Context(), req.Email, req.Password, req.TOTPCode, req.RecoveryCode)
 		if err != nil {
+			if errors.Is(err, service.ErrValidationFailed) {
+				writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+				return
+			}
 			if errors.Is(err, service.ErrLoginConcurrencyLimited) {
 				writeLoginRateLimited(w)
 				return
@@ -54,6 +63,9 @@ func handleLogin(authService *service.AuthService, emitter service.AuthAuditEmit
 			return
 		}
 
+		if usedRecoveryCode {
+			emitter.EmitAuthAudit("auth.mfa.recovery_code_used", "succeeded", &resp.UserID, nil)
+		}
 		// Succeeded login: emit event with the verified actor ID. The user was
 		// authenticated by the service layer; this is a trusted, verified identity.
 		emitter.EmitAuthAudit("auth.login", "succeeded", &resp.UserID, nil)

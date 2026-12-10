@@ -17,7 +17,9 @@ import (
 type memoryUserMFAStore struct {
 	mu           sync.Mutex
 	records      map[uint64]model.UserMFATOTPRecord
+	recovery     map[uint64]map[string]*time.Time
 	enabledCount int
+	regenCount   int
 	disableCount int
 	resetCount   int
 	knownUsers   map[uint64]bool
@@ -30,6 +32,7 @@ func newMemoryUserMFAStore(knownUsers ...uint64) *memoryUserMFAStore {
 	}
 	return &memoryUserMFAStore{
 		records:    make(map[uint64]model.UserMFATOTPRecord),
+		recovery:   make(map[uint64]map[string]*time.Time),
 		knownUsers: users,
 	}
 }
@@ -70,7 +73,19 @@ func (m *memoryUserMFAStore) UpsertPendingEnrollment(_ context.Context, userID u
 	return rec, nil
 }
 
-func (m *memoryUserMFAStore) EnableWithAudit(_ context.Context, userID uint64, matchedStep int64, now time.Time) (model.UserMFATOTPRecord, error) {
+func (m *memoryUserMFAStore) CountUnusedRecoveryCodes(_ context.Context, userID uint64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cnt := 0
+	for _, usedAt := range m.recovery[userID] {
+		if usedAt == nil {
+			cnt++
+		}
+	}
+	return cnt, nil
+}
+
+func (m *memoryUserMFAStore) EnableWithAudit(_ context.Context, userID uint64, matchedStep int64, recoveryCodeHashes []string, now time.Time) (model.UserMFATOTPRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, ok := m.records[userID]
@@ -87,8 +102,52 @@ func (m *memoryUserMFAStore) EnableWithAudit(_ context.Context, userID uint64, m
 	rec.LastUsedStep = &step
 	rec.UpdatedAt = ts
 	m.records[userID] = rec
+	bucket := make(map[string]*time.Time, len(recoveryCodeHashes))
+	for _, h := range recoveryCodeHashes {
+		bucket[h] = nil
+	}
+	m.recovery[userID] = bucket
 	m.enabledCount++
 	return rec, nil
+}
+
+func (m *memoryUserMFAStore) RegenerateRecoveryCodesWithAudit(_ context.Context, userID uint64, matchedStep int64, recoveryCodeHashes []string, now time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.records[userID]
+	if !ok || !rec.Enabled {
+		return 0, ErrMFANotEnabled
+	}
+	if rec.LastUsedStep != nil && matchedStep <= *rec.LastUsedStep {
+		return 0, ErrInvalidMFACode
+	}
+	step := matchedStep
+	rec.LastUsedStep = &step
+	rec.UpdatedAt = now.UTC()
+	m.records[userID] = rec
+	bucket := make(map[string]*time.Time, len(recoveryCodeHashes))
+	for _, h := range recoveryCodeHashes {
+		bucket[h] = nil
+	}
+	m.recovery[userID] = bucket
+	m.regenCount++
+	return len(recoveryCodeHashes), nil
+}
+
+func (m *memoryUserMFAStore) ConsumeRecoveryCode(_ context.Context, userID uint64, codeHash string, now time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bucket := m.recovery[userID]
+	if bucket == nil {
+		return false, nil
+	}
+	usedAt, exists := bucket[codeHash]
+	if !exists || usedAt != nil {
+		return false, nil
+	}
+	ts := now.UTC()
+	bucket[codeHash] = &ts
+	return true, nil
 }
 
 func (m *memoryUserMFAStore) AdvanceLoginStep(_ context.Context, userID uint64, matchedStep int64) (bool, error) {
@@ -115,6 +174,7 @@ func (m *memoryUserMFAStore) DisableWithAudit(_ context.Context, userID uint64) 
 		return ErrMFANotEnabled
 	}
 	delete(m.records, userID)
+	delete(m.recovery, userID)
 	m.disableCount++
 	return nil
 }
@@ -126,6 +186,7 @@ func (m *memoryUserMFAStore) AdminResetMFAWithAudit(_ context.Context, _, target
 		return ErrUserNotFound
 	}
 	delete(m.records, targetUserID)
+	delete(m.recovery, targetUserID)
 	m.resetCount++
 	return nil
 }
@@ -251,8 +312,13 @@ func TestUserMFAService_LifecycleLoginReplayAndAdminReset(t *testing.T) {
 		t.Fatalf("GenerateCode: %v", err)
 	}
 	st1, err := mfaSvc.VerifyAndEnable(ctx, alice, model.UserMFATOTPVerifyRequest{Code: code0})
-	if err != nil || !st1.Enabled || st1.EnrolledAt == nil || st1.VerifiedAt == nil {
+	if err != nil || !st1.Enabled || st1.EnrolledAt == nil || st1.VerifiedAt == nil || st1.RecoveryCodesRemaining != totp.RecoveryCodeCount || len(st1.RecoveryCodes) != totp.RecoveryCodeCount {
 		t.Fatalf("VerifyAndEnable = (%+v, %v)", st1, err)
+	}
+	// Status reports 8 remaining codes and never leaks plaintext codes.
+	stAfterVerify, err := mfaSvc.Status(ctx, alice)
+	if err != nil || !stAfterVerify.Enabled || stAfterVerify.RecoveryCodesRemaining != totp.RecoveryCodeCount {
+		t.Fatalf("Status after verify = (%+v, %v)", stAfterVerify, err)
 	}
 
 	// Re-enrolling while already enabled fails with ErrValidationFailed.
@@ -260,9 +326,12 @@ func TestUserMFAService_LifecycleLoginReplayAndAdminReset(t *testing.T) {
 		t.Fatalf("re-enroll while enabled err = %v, want ErrValidationFailed", err)
 	}
 
-	// 4. Login now requires TOTP: missing -> ErrMFARequired, replayed code0 -> ErrInvalidMFACode!
+	// 4. Login now requires TOTP or recovery code: missing -> ErrMFARequired, both -> ErrValidationFailed, replayed code0 -> ErrInvalidMFACode!
 	if _, err := authSvc.LoginWithMFAContext(ctx, "alice@example.com", userPass, ""); !errors.Is(err, ErrMFARequired) {
 		t.Fatalf("login without totp err = %v, want ErrMFARequired", err)
+	}
+	if _, _, err := authSvc.LoginWithMFARecoveryContext(ctx, "alice@example.com", userPass, code0, st1.RecoveryCodes[0]); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("login with both totpCode and recoveryCode err = %v, want ErrValidationFailed", err)
 	}
 	if _, err := authSvc.LoginWithMFAContext(ctx, "alice@example.com", userPass, code0); !errors.Is(err, ErrInvalidMFACode) {
 		t.Fatalf("login replaying verify code err = %v, want ErrInvalidMFACode", err)
@@ -271,6 +340,19 @@ func TestUserMFAService_LifecycleLoginReplayAndAdminReset(t *testing.T) {
 		if !errors.As(err, &rej) || rej.UserID != 7 {
 			t.Fatalf("expected MFARejectedError{UserID:7}, got %T %v", err, err)
 		}
+	}
+
+	// Login with one-time recovery code (case-insensitive / stripped spaces) succeeds once, decrements count to 7, and replay fails!
+	recResp, usedRec, err := authSvc.LoginWithMFARecoveryContext(ctx, "alice@example.com", userPass, "", " "+strings.ToLower(st1.RecoveryCodes[0])+" ")
+	if err != nil || !usedRec || recResp.Token == "" {
+		t.Fatalf("login with recovery code failed: resp=%+v usedRec=%v err=%v", recResp, usedRec, err)
+	}
+	stAfterRecovery, err := mfaSvc.Status(ctx, alice)
+	if err != nil || stAfterRecovery.RecoveryCodesRemaining != totp.RecoveryCodeCount-1 {
+		t.Fatalf("Status after recovery code use = (%+v, %v), want 7", stAfterRecovery, err)
+	}
+	if _, _, err := authSvc.LoginWithMFARecoveryContext(ctx, "alice@example.com", userPass, "", st1.RecoveryCodes[0]); !errors.Is(err, ErrInvalidMFACode) {
+		t.Fatalf("replayed recovery code err = %v, want ErrInvalidMFACode", err)
 	}
 
 	// Advance clock by 30s -> new code succeeds once, immediate replay fails!
@@ -283,18 +365,46 @@ func TestUserMFAService_LifecycleLoginReplayAndAdminReset(t *testing.T) {
 		t.Fatalf("immediate replay of code1 err = %v, want ErrInvalidMFACode", err)
 	}
 
-	// 5. Disable requires BOTH valid currentPassword AND valid non-replayed TOTP code.
+	// Regenerate recovery codes requires currentPassword + fresh non-replayed TOTP code, and invalidates old unused codes.
+	clk.now = clk.now.Add(30 * time.Second)
+	codeRegen, _ := totp.GenerateCode(enr.Secret, clk.Now())
+	if _, err := mfaSvc.RegenerateRecoveryCodes(ctx, alice, model.UserMFATOTPRecoveryCodesRegenerateRequest{CurrentPassword: "wrong-password", Code: codeRegen}); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("regenerate wrong password err = %v, want ErrInvalidCredentials", err)
+	}
+	if _, err := mfaSvc.RegenerateRecoveryCodes(ctx, alice, model.UserMFATOTPRecoveryCodesRegenerateRequest{CurrentPassword: userPass, Code: code1}); !errors.Is(err, ErrInvalidMFACode) {
+		t.Fatalf("regenerate replayed code err = %v, want ErrInvalidMFACode", err)
+	}
+	regenResp, err := mfaSvc.RegenerateRecoveryCodes(ctx, alice, model.UserMFATOTPRecoveryCodesRegenerateRequest{CurrentPassword: userPass, Code: codeRegen})
+	if err != nil || regenResp.RecoveryCodesRemaining != totp.RecoveryCodeCount || len(regenResp.RecoveryCodes) != totp.RecoveryCodeCount {
+		t.Fatalf("RegenerateRecoveryCodes = (%+v, %v)", regenResp, err)
+	}
+	// Immediate replay of codeRegen fails!
+	if _, err := mfaSvc.RegenerateRecoveryCodes(ctx, alice, model.UserMFATOTPRecoveryCodesRegenerateRequest{CurrentPassword: userPass, Code: codeRegen}); !errors.Is(err, ErrInvalidMFACode) {
+		t.Fatalf("replayed regenerate code err = %v, want ErrInvalidMFACode", err)
+	}
+	// Old unused code st1.RecoveryCodes[1] is invalidated; new code regenResp.RecoveryCodes[0] works!
+	if _, _, err := authSvc.LoginWithMFARecoveryContext(ctx, "alice@example.com", userPass, "", st1.RecoveryCodes[1]); !errors.Is(err, ErrInvalidMFACode) {
+		t.Fatalf("old recovery code after regenerate err = %v, want ErrInvalidMFACode", err)
+	}
+	if resp, usedRec2, err := authSvc.LoginWithMFARecoveryContext(ctx, "alice@example.com", userPass, "", regenResp.RecoveryCodes[0]); err != nil || !usedRec2 || resp.Token == "" {
+		t.Fatalf("new regenerated recovery code failed: resp=%+v usedRec=%v err=%v", resp, usedRec2, err)
+	}
+
+	// 5. Disable requires BOTH valid currentPassword AND valid non-replayed TOTP code and clears recovery codes.
 	clk.now = clk.now.Add(30 * time.Second)
 	code2, _ := totp.GenerateCode(enr.Secret, clk.Now())
 	if _, err := mfaSvc.Disable(ctx, alice, model.UserMFATOTPDisableRequest{CurrentPassword: "wrong-password", Code: code2}); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("disable wrong password err = %v, want ErrInvalidCredentials", err)
 	}
-	if _, err := mfaSvc.Disable(ctx, alice, model.UserMFATOTPDisableRequest{CurrentPassword: userPass, Code: code1}); !errors.Is(err, ErrInvalidMFACode) {
+	if _, err := mfaSvc.Disable(ctx, alice, model.UserMFATOTPDisableRequest{CurrentPassword: userPass, Code: codeRegen}); !errors.Is(err, ErrInvalidMFACode) {
 		t.Fatalf("disable replayed code err = %v, want ErrInvalidMFACode", err)
 	}
 	st2, err := mfaSvc.Disable(ctx, alice, model.UserMFATOTPDisableRequest{CurrentPassword: userPass, Code: code2})
-	if err != nil || st2.Enabled || st2.EnrolledAt != nil || st2.VerifiedAt != nil {
+	if err != nil || st2.Enabled || st2.EnrolledAt != nil || st2.VerifiedAt != nil || st2.RecoveryCodesRemaining != 0 {
 		t.Fatalf("Disable = (%+v, %v)", st2, err)
+	}
+	if _, err := mfaSvc.RegenerateRecoveryCodes(ctx, alice, model.UserMFATOTPRecoveryCodesRegenerateRequest{CurrentPassword: userPass, Code: code2}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("regenerate when disabled err = %v, want ErrValidationFailed", err)
 	}
 
 	// 6. AdminResetMFA forbids self-reset, returns ErrUserNotFound on missing user, resets target cleanly.

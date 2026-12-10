@@ -88,6 +88,11 @@ type Dependencies struct {
 	// (120/IP and 30/account per 60s).
 	LoginRateLimitPerIP      int
 	LoginRateLimitPerAccount int
+	// Optional pre-built shared LoginRateLimiter (wired by serverboot.Build
+	// with a MySQL store when db != nil). When nil, NewRouter constructs an
+	// in-memory limiter (attaching LoginRateLimitStore if provided).
+	LoginRateLimiter    *LoginRateLimiter
+	LoginRateLimitStore LoginRateLimitStore
 }
 
 func NewRouter(deps Dependencies) *chi.Mux {
@@ -119,10 +124,21 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	if deps.MetricsEnabled && deps.MetricsRegistry != nil {
 		router.Get("/metrics", deps.MetricsRegistry.Handler(deps.MetricsToken))
 	}
+	limiter := deps.LoginRateLimiter
+	if limiter != nil {
+		if deps.LoginRateLimitPerIP > 0 || deps.LoginRateLimitPerAccount > 0 {
+			limiter.SetLimits(deps.LoginRateLimitPerIP, deps.LoginRateLimitPerAccount)
+		}
+	} else {
+		limiter = NewLoginRateLimiterWithLimits(time.Now, deps.LoginRateLimitPerIP, deps.LoginRateLimitPerAccount)
+		if deps.LoginRateLimitStore != nil {
+			limiter.WithStore(deps.LoginRateLimitStore)
+		}
+	}
 	router.Post("/auth/login", handleLogin(
 		deps.AuthService,
 		emitter,
-		newLoginRateLimiterWithLimits(time.Now, deps.LoginRateLimitPerIP, deps.LoginRateLimitPerAccount),
+		limiter,
 	))
 	router.Get("/openapi.yaml", handleOpenAPIYAML)
 	router.Get("/docs", handleDocs)
@@ -414,6 +430,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Get("/me/mfa/totp", handleGetOwnMFATOTP(deps.UserMFAService))
 			r.Post("/me/mfa/totp/enroll", handleEnrollOwnMFATOTP(deps.UserMFAService))
 			r.Post("/me/mfa/totp/verify", handleVerifyOwnMFATOTP(deps.UserMFAService))
+			r.Post("/me/mfa/totp/recovery-codes/regenerate", handleRegenerateOwnMFARecoveryCodes(deps.UserMFAService))
 			r.Post("/me/mfa/totp/disable", handleDisableOwnMFATOTP(deps.UserMFAService))
 			r.Group(func(r chi.Router) {
 				r.Use(requireAdminActor(emitter))

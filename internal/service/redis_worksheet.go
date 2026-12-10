@@ -52,7 +52,9 @@ type RedisWorksheet struct {
 
 func NewRedisWorksheet(path string, execution *QueryExecutionService) *RedisWorksheet {
 	worksheet := &RedisWorksheet{path: path, execution: execution, limiter: newWorksheetRunLimiter(time.Now)}
-	execution.redisWorksheet = worksheet
+	if execution != nil {
+		execution.redisWorksheet = worksheet
+	}
 	return worksheet
 }
 

@@ -52,6 +52,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"governance_webhooks":              {"id", "created_by_user_id"},
 		"governance_webhook_deliveries":    {"id", "webhook_id", "replayed_from_id"},
 		"query_credential_secrets":         {"id", "updated_by_user_id"},
+		"user_mfa_recovery_codes":          {"id", "user_id"},
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
@@ -82,6 +83,9 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 	// user_mfa_totp is keyed by user_id (bigint unsigned).
 	assertUnsignedBigintColumn(t, db, "user_mfa_totp", "user_id")
 	assertPrimaryKeyColumns(t, db, "user_mfa_totp", "user_id")
+
+	// auth_login_rate_limits is keyed by hashed/namespaced scope_key (varchar).
+	assertPrimaryKeyColumns(t, db, "auth_login_rate_limits", "scope_key")
 
 	for _, tableName := range []string{
 		"roles",
@@ -119,6 +123,8 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"query_credential_secrets",
 		"active_query_leases",
 		"user_mfa_totp",
+		"user_mfa_recovery_codes",
+		"auth_login_rate_limits",
 		"audit_events",
 	} {
 		assertNoForeignKeys(t, db, tableName)
@@ -166,8 +172,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 49 {
-		t.Fatalf("migration version = %d, want 49", maxVersion)
+	if maxVersion != 50 {
+		t.Fatalf("migration version = %d, want 50", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -198,6 +204,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"collector_scan_ledger", "collector_ci_scan_states", "git_service_catalog_dependencies", "pg_execution_lock_checks", "service_deployments", "service_investigation_runs",
 		"query_execution_claims", "query_access_requests", "governance_webhooks", "governance_webhook_deliveries", "query_credential_secrets",
 		"active_query_leases", "user_mfa_totp",
+		"user_mfa_recovery_codes", "auth_login_rate_limits",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {
@@ -260,6 +267,35 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	}
 	if !indexExists(t, db, "active_query_leases", "idx_active_query_leases_replica_cancel") {
 		t.Error("expected idx_active_query_leases_replica_cancel on active_query_leases")
+	}
+	if !indexExists(t, db, "user_mfa_recovery_codes", "uk_user_mfa_recovery_code_hash") {
+		t.Error("expected uk_user_mfa_recovery_code_hash on user_mfa_recovery_codes")
+	}
+	if !indexExists(t, db, "user_mfa_recovery_codes", "idx_user_mfa_recovery_user_unused") {
+		t.Error("expected idx_user_mfa_recovery_user_unused on user_mfa_recovery_codes")
+	}
+	if !indexExists(t, db, "auth_login_rate_limits", "idx_auth_login_rate_limits_updated") {
+		t.Error("expected idx_auth_login_rate_limits_updated on auth_login_rate_limits")
+	}
+	for _, tbl := range []string{"user_mfa_recovery_codes", "auth_login_rate_limits"} {
+		var tableComment string
+		if err := db.QueryRow(`
+			select table_comment
+			from information_schema.tables
+			where table_schema = DATABASE() and table_name = ?
+		`, tbl).Scan(&tableComment); err != nil || strings.TrimSpace(tableComment) == "" {
+			t.Errorf("expected non-empty table comment on %s, got %q err=%v", tbl, tableComment, err)
+		}
+		var uncommented int
+		if err := db.QueryRow(`
+			select count(*)
+			from information_schema.columns
+			where table_schema = DATABASE()
+			  and table_name = ?
+			  and trim(column_comment) = ''
+		`, tbl).Scan(&uncommented); err != nil || uncommented != 0 {
+			t.Errorf("expected zero uncommented columns on %s, got %d err=%v", tbl, uncommented, err)
+		}
 	}
 	var viewerCount int
 	if err := db.QueryRow(`SELECT count(*) FROM roles WHERE name = 'viewer'`).Scan(&viewerCount); err != nil || viewerCount != 1 {

@@ -224,6 +224,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/me/mfa/totp"},
 		{http.MethodPost, "/me/mfa/totp/enroll"},
 		{http.MethodPost, "/me/mfa/totp/verify"},
+		{http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate"},
 		{http.MethodPost, "/me/mfa/totp/disable"},
 		{http.MethodPost, "/admin/users/1/reset-mfa"},
 		{http.MethodGet, "/admin/webhooks/1/deliveries"},

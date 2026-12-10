@@ -50,11 +50,13 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | collector_scan_repository.go | Locked exact/conflicting retry lookup plus caller-transaction completed-scan ledger and deterministic state application capped at the 500-entry complete-scan contract |
 | collector_scan_repository_test.go | SQL ledger, state ceiling, bounded presence, rediscovery, third-omission, non-complete no-op, deterministic-order, and caller-owned rollback coverage with sqlmock |
 | auth_audit_emitter.go | MySQL-backed AuthAuditEmitter — fail-open INSERT for auth/authz audit events; AuthAuditPersistenceFailures fixed-category counter |
+| login_rate_limit_repository.go | Multi-replica shared login rate-limit store (`AllowLoginAttempt`, `PruneExpiredLoginRateLimits`) backed by `auth_login_rate_limits` under READ COMMITTED transactions with deterministic PK lock order |
+| user_mfa_repository.go | Encrypted RFC 6238 TOTP enrollments, monotonic replay-step tracking, atomic one-time HMAC-SHA256 recovery code replacement/consumption/counting, and audited MFA disable/admin-reset |
 | audit_group_committer.go | Synchronous execution+audit batch committer (`AuditGroupCommitter`): coalesces concurrent keyless `InsertExecutionWithAudit` calls (200 µs window, max batch 32) into one MySQL transaction (`auto_increment_increment == 1` multi-row INSERT + single `COMMIT` fsync), isolates per-row failures via individual retry, preserves Issue #34 fail-closed counters, and drains cleanly on `Close()` |
 | audit_group_committer_test.go | sqlmock `-race` unit tests for synchronous group commit coalescing, exact ID assignment, poisoned-row failure isolation, and fail-closed counter accounting |
 
 ## Exports
-- `NewResourceRepository(db)`, `NewRelationRepository(db)`, `NewAuditRepository(db)`, `NewUserRepository(db)`, `NewDictionaryRepository(db)`, `NewAuthAuditEmitter(db)` — constructor functions
+- `NewResourceRepository(db)`, `NewRelationRepository(db)`, `NewAuditRepository(db)`, `NewUserRepository(db)`, `NewDictionaryRepository(db)`, `NewAuthAuditEmitter(db)`, `NewLoginRateLimitRepository(db)`, `NewUserMFARepository(db)` — constructor functions
 - `ResourceRepository.UpsertHealthObservation` and `SetManualHealthOverrideWithAudit` — non-audited operational evidence and audited nullable override persistence
 - `NewQueryExecutionRepository(db)`, `NewQueryTargetRepository(db)`, `NewQueryDisclosureRepository(db)`, `NewQuerySavedStatementRepository(db)`, `NewQueryWorkspaceRepository(db)`, `NewQueryAccessRequestRepository(db)`, `NewQueryCredentialSecretRepository(db)` — constructor functions
 - `NewNamedInventoryViewRepository(db)` — named inventory view persistence constructor

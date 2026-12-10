@@ -155,6 +155,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"get own mfa totp stays operator session only", http.MethodGet, "/me/mfa/totp", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"enroll own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/enroll", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"verify own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/verify", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"regenerate own mfa recovery codes stays operator session only", http.MethodPost, "/me/mfa/totp/recovery-codes/regenerate", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"disable own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/disable", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin reset user mfa stays operator session only", http.MethodPost, "/admin/users/7/reset-mfa", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"workbook engines diagnostics stays operator session only", http.MethodGet, "/ops/workbook-engines", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},

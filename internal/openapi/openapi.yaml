@@ -477,9 +477,10 @@ paths:
       summary: Get the current operator's TOTP MFA enrollment status
       description: >
         Returns whether RFC 6238 TOTP MFA is enabled along with nullable
-        enrollment and verification timestamps. Never returns the TOTP secret
-        or ciphertext. Requires a fresh operator session; machine credentials
-        are rejected with 403 machine_scope_denied.
+        enrollment and verification timestamps and the count of unused one-time
+        recovery codes (0 when disabled). Never returns the TOTP secret,
+        ciphertext, or plaintext recovery codes. Requires a fresh operator
+        session; machine credentials are rejected with 403 machine_scope_denied.
       operationId: getOwnMFATOTP
       security:
         - bearerAuth: []
@@ -546,8 +547,10 @@ paths:
       description: >
         Validates a live 6-digit RFC 6238 TOTP code against the caller's pending
         enrollment (±30s tolerance, constant-time compare), enables TOTP MFA,
-        records last_used_step to block replay, and writes an atomic
-        auth.mfa.enabled audit event. Requires a fresh operator session; machine
+        atomically generates and stores 8 HMAC-SHA256 hashed one-time recovery
+        codes, records last_used_step to block replay, and writes an atomic
+        auth.mfa.enabled audit event. Returns the one-time recovery codes with
+        Cache-Control: no-store. Requires a fresh operator session; machine
         credentials are rejected with 403 machine_scope_denied.
       operationId: verifyOwnMFATOTP
       security:
@@ -560,11 +563,11 @@ paths:
               $ref: "#/components/schemas/UserMFATOTPVerifyRequest"
       responses:
         "200":
-          description: TOTP MFA verified and enabled
+          description: TOTP MFA verified and enabled with one-time recovery codes
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/UserMFATOTPStatusResponse"
+                $ref: "#/components/schemas/UserMFATOTPVerifyResponse"
         "400":
           description: Invalid payload, missing pending enrollment, already enabled, or invalid/replayed TOTP code (invalid_mfa_code)
           content:
@@ -579,6 +582,59 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
           description: Machine credential rejected (machine_scope_denied)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /me/mfa/totp/recovery-codes/regenerate:
+    post:
+      summary: Regenerate one-time TOTP MFA recovery codes for the current operator
+      description: >
+        Verifies both currentPassword and a live 6-digit RFC 6238 TOTP code,
+        atomically replaces all existing one-time recovery codes with 8 fresh
+        HMAC-SHA256 hashed codes, advances last_used_step to block replay, and
+        writes a counts-only auth.mfa.recovery_codes_regenerated audit event
+        with zero recovery code text. Wrong currentPassword returns 403
+        invalid_credentials so the operator's BFF session cookie remains intact.
+        Returns the fresh recovery codes once with Cache-Control: no-store.
+        Requires a fresh operator session; machine credentials are rejected with
+        403 machine_scope_denied.
+      operationId: regenerateOwnMFARecoveryCodes
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserMFATOTPRecoveryCodesRegenerateRequest"
+      responses:
+        "200":
+          description: Fresh one-time MFA recovery codes generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserMFATOTPRecoveryCodesRegenerateResponse"
+        "400":
+          description: Invalid payload, MFA not enabled, or invalid/replayed TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Incorrect currentPassword (invalid_credentials) or machine credential rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Password verification concurrency limit exceeded
           content:
             application/json:
               schema:
@@ -656,13 +712,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/LoginResponse"
         "400":
-          description: Invalid request payload
+          description: Invalid request payload or mutually exclusive totpCode and recoveryCode supplied
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
-          description: Invalid credentials, TOTP code required (mfa_required), or invalid/replayed TOTP code (invalid_mfa_code)
+          description: Invalid credentials, MFA code required (mfa_required), or invalid/replayed TOTP or recovery code (invalid_mfa_code)
           content:
             application/json:
               schema:
@@ -9395,7 +9451,11 @@ components:
         totpCode:
           type: string
           maxLength: 16
-          description: Optional 6-digit RFC 6238 TOTP code required when two-factor authentication is enabled on the account
+          description: Optional 6-digit RFC 6238 TOTP code required when two-factor authentication is enabled on the account (mutually exclusive with recoveryCode)
+        recoveryCode:
+          type: string
+          maxLength: 32
+          description: Optional one-time MFA recovery code accepted when two-factor authentication is enabled on the account (mutually exclusive with totpCode)
     LoginResponse:
       type: object
       required: [token, role, userId]
@@ -12658,8 +12718,8 @@ components:
       type: object
       description: >
         Non-secret TOTP MFA status for the authenticated operator. Never exposes
-        the TOTP seed or ciphertext.
-      required: [enabled, enrolledAt, verifiedAt]
+        the TOTP seed, ciphertext, or plaintext recovery codes.
+      required: [enabled, enrolledAt, verifiedAt, recoveryCodesRemaining]
       additionalProperties: false
       properties:
         enabled:
@@ -12672,6 +12732,76 @@ components:
           type: string
           format: date-time
           nullable: true
+        recoveryCodesRemaining:
+          type: integer
+          minimum: 0
+          description: Number of unconsumed one-time recovery codes remaining (0 when MFA is disabled)
+    UserMFATOTPVerifyResponse:
+      type: object
+      description: >
+        One-time verification response returned by POST /me/mfa/totp/verify
+        with Cache-Control: no-store. Superset of UserMFATOTPStatusResponse
+        including the 8 freshly generated one-time recovery codes.
+      required: [enabled, enrolledAt, verifiedAt, recoveryCodesRemaining, recoveryCodes]
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+        enrolledAt:
+          type: string
+          format: date-time
+          nullable: true
+        verifiedAt:
+          type: string
+          format: date-time
+          nullable: true
+        recoveryCodesRemaining:
+          type: integer
+          minimum: 0
+        recoveryCodes:
+          type: array
+          minItems: 8
+          maxItems: 8
+          items:
+            type: string
+            minLength: 11
+            maxLength: 11
+            pattern: '^[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$'
+    UserMFATOTPRecoveryCodesRegenerateRequest:
+      type: object
+      required: [currentPassword, code]
+      additionalProperties: false
+      properties:
+        currentPassword:
+          type: string
+          minLength: 1
+          maxLength: 128
+        code:
+          type: string
+          minLength: 6
+          maxLength: 6
+          pattern: '^[0-9]{6}$'
+          description: Current 6-digit RFC 6238 TOTP code
+    UserMFATOTPRecoveryCodesRegenerateResponse:
+      type: object
+      description: >
+        One-time response returned by POST /me/mfa/totp/recovery-codes/regenerate
+        with Cache-Control: no-store.
+      required: [recoveryCodes, recoveryCodesRemaining]
+      additionalProperties: false
+      properties:
+        recoveryCodes:
+          type: array
+          minItems: 8
+          maxItems: 8
+          items:
+            type: string
+            minLength: 11
+            maxLength: 11
+            pattern: '^[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$'
+        recoveryCodesRemaining:
+          type: integer
+          minimum: 0
     UserMFATOTPEnrollResponse:
       type: object
       description: >

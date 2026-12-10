@@ -7,6 +7,8 @@ Explicit, operator-invoked database maintenance commands shared by `controlhub` 
 |------|---------------|
 | migrate.go | Strict `MigrateAction` parser (`up`, `status`, `down-one`), password-safe MySQL DSN normalization (`parseTime=true`), and non-global `goose.NewProvider` execution against embedded `migrations.FS` |
 | bootstrap_admin.go | Operator-supplied `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` validation, Argon2id upsert with `authorization_version` rotation, and password-safe reporting |
+| reset_mfa.go | Rescue CLI (`controlhub reset-mfa`) that deletes `user_mfa_totp` and `user_mfa_recovery_codes`, bumps `users.authorization_version`, and emits a secret-free `user.mfa_reset` audit event inside one transaction |
+| doctor.go | Strictly read-only preflight self-check CLI (`controlhub doctor [--json]`) verifying `JWT_SECRET`, database connectivity, embedded migration head, credential vault legacy seal state, Console BFF config, HA readiness, and workbook engines without leaking secrets |
 | collect_health.go | Read-only TCP health collector (`controlhub collect health`) that discovers active `database_instance` CIs via env-var Machine Credential auth, dials host:port without SQL sessions/credentials, and reports canonical `healthy`/`warning`/`critical` observations |
 | vault_rewrap.go | Vault master-key keyring resolution (`CONTROLHUB_CREDENTIAL_ENCRYPTION_*` / `JWT_SECRET`), atomic `query_credential_secrets` re-encryption with counts-only audit, and zero-secret reporting |
 | audit_prune.go | Bounded chunked `audit_events` retention pruning (`--before-days` hard floor 7, `--batch-size` 1..10000, `--dry-run`) |
@@ -18,6 +20,8 @@ Explicit, operator-invoked database maintenance commands shared by `controlhub` 
 - Migrations are **never** invoked automatically on server startup; `RunMigrate` runs only when an operator explicitly executes `controlhub migrate <up|status|down-one>`.
 - `RunBootstrapAdmin` never invents default credentials and never echoes passwords, hashes, or raw DSNs in errors or reports.
 - `RunCollectHealth` reads bearer tokens strictly from the environment variable named by `--token-env` (never a CLI flag), never opens SQL sessions or accesses DB credentials, and never echoes tokens in output or errors.
+- `RunDoctor` is strictly read-only (never mutates the database or runs migrations) and never echoes raw DSNs, passwords, JWT secrets, vault keys, BFF keys, or CA PEMs.
+- `RunResetMFA` executes atomically in a single transaction, increments `authorization_version` to revoke all active sessions immediately, and never echoes secrets or recovery codes.
 
 ## Dependencies
 - Upstream: `database/sql`, `github.com/go-sql-driver/mysql`, `github.com/pressly/goose/v3`, `internal/model`, `internal/service`

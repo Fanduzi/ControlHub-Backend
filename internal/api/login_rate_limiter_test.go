@@ -2,11 +2,15 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,4 +223,97 @@ func TestLoginRateLimiterCustomLimitsAndZeroDefaults(t *testing.T) {
 	if defaults.perRemoteIP != loginAttemptsPerRemoteIP || defaults.perAccount != loginAttemptsPerAccount {
 		t.Fatalf("zero limits must preserve production defaults, got ip=%d acct=%d", defaults.perRemoteIP, defaults.perAccount)
 	}
+}
+
+type fakeSharedLoginRateStore struct {
+	mu         sync.Mutex
+	counts     map[string]int
+	err        error
+	pruneErr   error
+	pruneCalls atomic.Int32
+}
+
+func (s *fakeSharedLoginRateStore) AllowLoginAttempt(
+	_ context.Context,
+	ipKey string,
+	ipLimit int,
+	acctKey string,
+	acctLimit int,
+	_ time.Duration,
+	_ time.Time,
+) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return false, s.err
+	}
+	if s.counts == nil {
+		s.counts = make(map[string]int)
+	}
+	if s.counts[ipKey] >= ipLimit || s.counts[acctKey] >= acctLimit {
+		return false, nil
+	}
+	s.counts[ipKey]++
+	s.counts[acctKey]++
+	return true, nil
+}
+
+func (s *fakeSharedLoginRateStore) PruneExpiredLoginRateLimits(_ context.Context, _ time.Time) error {
+	s.pruneCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pruneErr
+}
+
+func TestLoginRateLimiter_SharedStoreFailOpenAndCleanPruneExit(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC) }
+	shared := &fakeSharedLoginRateStore{}
+
+	repA := NewLoginRateLimiterWithLimits(now, 10, 3)
+	repA.pruneInterval = 10 * time.Millisecond
+	repA.WithStore(shared)
+	defer repA.Close()
+
+	repB := NewLoginRateLimiterWithLimits(now, 10, 3)
+	repB.pruneInterval = 10 * time.Millisecond
+	repB.WithStore(shared)
+	defer repB.Close()
+
+	// 2 attempts on replica A + 1 on replica B exhaust the shared account limit=3.
+	if !repA.Allow("10.0.0.1:1001", "shared@example.com") {
+		t.Fatal("attempt 1 on replica A must pass")
+	}
+	if !repB.Allow("10.0.0.2:1002", "SHARED@example.com") {
+		t.Fatal("attempt 2 on replica B must pass")
+	}
+	if !repA.Allow("10.0.0.3:1003", "shared@example.com") {
+		t.Fatal("attempt 3 on replica A must pass")
+	}
+	if repB.Allow("10.0.0.4:1004", "shared@example.com") {
+		t.Fatal("attempt 4 on replica B must be denied by shared store")
+	}
+	if repA.Allow("10.0.0.5:1005", "shared@example.com") {
+		t.Fatal("attempt 5 on replica A must be denied by shared store")
+	}
+
+	// Transient store error fails open to local in-memory accounting.
+	shared.mu.Lock()
+	shared.err = errors.New("temporary mysql timeout")
+	shared.mu.Unlock()
+
+	if !repA.Allow("10.0.0.9:1", "fallback@example.com") {
+		t.Fatal("transient store failure must fail open to local in-memory limiter")
+	}
+
+	// Prune goroutine exits cleanly when store reports closed DB.
+	closedStore := &fakeSharedLoginRateStore{pruneErr: sql.ErrConnDone}
+	repC := NewLoginRateLimiterWithLimits(now, 10, 3)
+	repC.pruneInterval = 5 * time.Millisecond
+	repC.WithStore(closedStore)
+	select {
+	case <-repC.pruneDone:
+	case <-time.After(time.Second):
+		t.Fatal("prune goroutine did not exit after closed DB error")
+	}
+	repC.Close()
 }

@@ -39,11 +39,12 @@ func (e *MFARejectedError) Error() string { return ErrInvalidMFACode.Error() }
 func (e *MFARejectedError) Unwrap() error { return ErrInvalidMFACode }
 
 // AuthMFATOTPStore is the narrow consumer-owned persistence interface used by
-// AuthService during login to check TOTP enrollment and atomically advance the
-// replay-prevention time step.
+// AuthService during login to check TOTP enrollment, atomically advance the
+// replay-prevention time step, and atomically consume one-time recovery codes.
 type AuthMFATOTPStore interface {
 	GetByUserID(ctx context.Context, userID uint64) (*model.UserMFATOTPRecord, error)
 	AdvanceLoginStep(ctx context.Context, userID uint64, matchedStep int64) (bool, error)
+	ConsumeRecoveryCode(ctx context.Context, userID uint64, codeHash string, now time.Time) (bool, error)
 }
 
 // ErrLoginConcurrencyLimited is returned when all bounded Argon2id verification
@@ -206,6 +207,21 @@ func (s *AuthService) LoginContext(ctx context.Context, email string, password s
 // LoginWithMFAContext verifies email, active status, password, and (when
 // enabled on the account) RFC 6238 TOTP code with atomic replay protection.
 func (s *AuthService) LoginWithMFAContext(ctx context.Context, email, password, totpCode string) (*model.LoginResponse, error) {
+	resp, _, err := s.LoginWithMFARecoveryContext(ctx, email, password, totpCode, "")
+	return resp, err
+}
+
+// LoginWithMFARecoveryContext verifies email, active status, password, and
+// (when enabled on the account) either an RFC 6238 TOTP code OR a one-time
+// recovery code. Providing both totpCode and recoveryCode fails with
+// ErrValidationFailed. Returns (response, usedRecoveryCode, error).
+func (s *AuthService) LoginWithMFARecoveryContext(ctx context.Context, email, password, totpCode, recoveryCode string) (*model.LoginResponse, bool, error) {
+	trimmedTOTP := strings.TrimSpace(totpCode)
+	trimmedRecovery := strings.TrimSpace(recoveryCode)
+	if trimmedTOTP != "" && trimmedRecovery != "" {
+		return nil, false, fmt.Errorf("%w: totpCode and recoveryCode are mutually exclusive", ErrValidationFailed)
+	}
+
 	normalizedEmail := strings.TrimSpace(strings.ToLower(email))
 	var (
 		user *model.UserCredential
@@ -219,12 +235,12 @@ func (s *AuthService) LoginWithMFAContext(ctx context.Context, email, password, 
 		user, err = s.repo.FindByEmail(normalizedEmail)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Disabled and missing users share the same generic failure as a bad password
 	// so login never discloses account state.
 	if user == nil || !user.IsActive {
-		return nil, ErrInvalidCredentials
+		return nil, false, ErrInvalidCredentials
 	}
 
 	var verified bool
@@ -233,47 +249,69 @@ func (s *AuthService) LoginWithMFAContext(ctx context.Context, email, password, 
 	} else {
 		release, slotErr := s.acquireArgonSlot(ctx)
 		if slotErr != nil {
-			return nil, slotErr
+			return nil, false, slotErr
 		}
 		verified = VerifyPassword(password, user.PasswordHash)
 		release()
 	}
 	if !verified {
-		return nil, ErrInvalidCredentials
+		return nil, false, ErrInvalidCredentials
 	}
 
 	// Enforce optional TOTP MFA only after password authentication succeeds so
 	// unauthenticated callers cannot probe whether an account has MFA enabled.
+	usedRecoveryCode := false
 	if s.mfaStore != nil {
 		rec, mfaErr := s.mfaStore.GetByUserID(ctx, user.ID)
 		if mfaErr != nil {
-			return nil, mfaErr
+			return nil, false, mfaErr
 		}
 		if rec != nil && rec.Enabled {
-			trimmedCode := strings.TrimSpace(totpCode)
-			if trimmedCode == "" {
-				return nil, ErrMFARequired
+			if trimmedTOTP == "" && trimmedRecovery == "" {
+				return nil, false, ErrMFARequired
 			}
-			if s.mfaKeyring == nil {
-				return nil, errors.New("mfa keyring is not configured")
-			}
-			secret, decErr := s.mfaKeyring.Decrypt(mfaTOTPAAD(user.ID), rec.SecretCiphertext)
-			if decErr != nil {
-				return nil, errors.New("failed to decrypt mfa secret")
-			}
-			step, ok, verErr := totp.VerifyCode(secret, trimmedCode, s.nowProvider().UTC(), rec.LastUsedStep)
-			if verErr != nil {
-				return nil, errors.New("failed to verify mfa code")
-			}
-			if !ok {
-				return nil, &MFARejectedError{UserID: user.ID}
-			}
-			advanced, advErr := s.mfaStore.AdvanceLoginStep(ctx, user.ID, step)
-			if advErr != nil {
-				return nil, advErr
-			}
-			if !advanced {
-				return nil, &MFARejectedError{UserID: user.ID}
+			if trimmedRecovery != "" {
+				recoveryKey, keyErr := s.recoveryCodeKey()
+				if keyErr != nil {
+					return nil, false, errors.New("mfa recovery key is not configured")
+				}
+				codeHash, hashErr := totp.HashRecoveryCode(recoveryKey, user.ID, trimmedRecovery)
+				if hashErr != nil {
+					if errors.Is(hashErr, totp.ErrInvalidRecoveryCode) {
+						return nil, false, &MFARejectedError{UserID: user.ID}
+					}
+					return nil, false, errors.New("failed to verify mfa recovery code")
+				}
+				consumed, consumeErr := s.mfaStore.ConsumeRecoveryCode(ctx, user.ID, codeHash, s.nowProvider().UTC())
+				if consumeErr != nil {
+					return nil, false, consumeErr
+				}
+				if !consumed {
+					return nil, false, &MFARejectedError{UserID: user.ID}
+				}
+				usedRecoveryCode = true
+			} else {
+				if s.mfaKeyring == nil {
+					return nil, false, errors.New("mfa keyring is not configured")
+				}
+				secret, decErr := s.mfaKeyring.Decrypt(mfaTOTPAAD(user.ID), rec.SecretCiphertext)
+				if decErr != nil {
+					return nil, false, errors.New("failed to decrypt mfa secret")
+				}
+				step, ok, verErr := totp.VerifyCode(secret, trimmedTOTP, s.nowProvider().UTC(), rec.LastUsedStep)
+				if verErr != nil {
+					return nil, false, errors.New("failed to verify mfa code")
+				}
+				if !ok {
+					return nil, false, &MFARejectedError{UserID: user.ID}
+				}
+				advanced, advErr := s.mfaStore.AdvanceLoginStep(ctx, user.ID, step)
+				if advErr != nil {
+					return nil, false, advErr
+				}
+				if !advanced {
+					return nil, false, &MFARejectedError{UserID: user.ID}
+				}
 			}
 		}
 	}
@@ -288,7 +326,7 @@ func (s *AuthService) LoginWithMFAContext(ctx context.Context, email, password, 
 	if IsLegacyHash(user.PasswordHash) {
 		release, slotErr := s.acquireArgonSlot(ctx)
 		if slotErr != nil {
-			return nil, slotErr
+			return nil, false, slotErr
 		}
 		newHash := HashPasswordArgon2id(password)
 		release()
@@ -305,7 +343,7 @@ func (s *AuthService) LoginWithMFAContext(ctx context.Context, email, password, 
 			// CAS failure means the hash changed between our read and write
 			// (password reset, concurrent login, etc.). The login itself was
 			// valid but the migration atomicity contract requires all-or-nothing.
-			return nil, ErrInvalidCredentials
+			return nil, false, ErrInvalidCredentials
 		}
 		user.PasswordHash = newHash
 	}
@@ -314,7 +352,14 @@ func (s *AuthService) LoginWithMFAContext(ctx context.Context, email, password, 
 		Token:  s.issueToken(user),
 		Role:   user.RoleName,
 		UserID: user.ID,
-	}, nil
+	}, usedRecoveryCode, nil
+}
+
+func (s *AuthService) recoveryCodeKey() ([]byte, error) {
+	if s == nil || len(s.signingKey) == 0 {
+		return nil, totp.ErrInvalidRecoveryKey
+	}
+	return totp.DeriveRecoveryCodeKey(s.signingKey)
 }
 
 // LoginOIDCEmailContext issues a standard versioned Backend Bearer Credential

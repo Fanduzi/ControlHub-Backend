@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/consoleassets"
 	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/opscli"
 	"github.com/fan/controlhub/migrations"
@@ -30,6 +31,8 @@ type cliRunners struct {
 	runCollectHealth  func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
 	runVaultRewrap    func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error
 	runAuditPrune     func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
+	runResetMFA       func(ctx context.Context, rawDSN, email string, out io.Writer) error
+	runDoctor         func(ctx context.Context, getenv func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error)
 }
 
 func defaultCLIRunners(getenv func(string) string) cliRunners {
@@ -42,6 +45,8 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		runCollectHealth:  opscli.RunCollectHealth,
 		runVaultRewrap:    executeVaultRewrapCommand,
 		runAuditPrune:     executeAuditPruneCommand,
+		runResetMFA:       executeResetMFACommand,
+		runDoctor:         executeDoctorCommand,
 	}
 }
 
@@ -216,6 +221,59 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		}
 		return true, 0
 
+	case "reset-mfa":
+		if runners.loadDotEnv != nil {
+			if err := runners.loadDotEnv(); err != nil {
+				fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+				return true, 1
+			}
+		}
+		email, err := opscli.ParseResetMFAArgs(args[1:], runners.getenv)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 2
+		}
+		run := runners.runResetMFA
+		if run == nil {
+			run = executeResetMFACommand
+		}
+		var rawDSN string
+		if runners.getenv != nil {
+			rawDSN = runners.getenv("DATABASE_DSN")
+		}
+		if err := run(context.Background(), rawDSN, email, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
+	case "doctor":
+		opts, err := opscli.ParseDoctorArgs(args[1:])
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 2
+		}
+		if runners.loadDotEnv != nil {
+			if err := runners.loadDotEnv(); err != nil {
+				fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+				return true, 1
+			}
+		}
+		opts.EmbeddedConsole = consoleassets.FS() != nil
+		run := runners.runDoctor
+		if run == nil {
+			run = executeDoctorCommand
+		}
+		report, err := run(context.Background(), runners.getenv, opts, stdout)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		if report.HasFailure() {
+			return true, 1
+		}
+		return true, 0
+
 	default:
 		fmt.Fprintf(stderr, "error: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -341,6 +399,38 @@ func executeAuditPruneCommand(ctx context.Context, rawDSN string, opts opscli.Au
 	return nil
 }
 
+func executeResetMFACommand(ctx context.Context, rawDSN, email string, out io.Writer) error {
+	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	res, err := opscli.RunResetMFA(ctx, db, email)
+	if err != nil {
+		return fmt.Errorf("reset-mfa: %w", err)
+	}
+	opscli.PrintResetMFAReport(out, res)
+	return nil
+}
+
+func executeDoctorCommand(ctx context.Context, getenv func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error) {
+	report := opscli.RunDoctor(ctx, getenv, opts)
+	if err := opscli.PrintDoctorReport(out, report, opts.JSON); err != nil {
+		return report, err
+	}
+	return report, nil
+}
+
 func formatVersionString() string {
 	rev := ""
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -362,6 +452,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub [serve]               Start ControlHub HTTP server (never auto-migrates)")
 	fmt.Fprintln(w, "  controlhub migrate <action>      Run embedded SQL migrations explicitly (up | status | down-one)")
 	fmt.Fprintln(w, "  controlhub bootstrap-admin       Create or reactivate admin user from BOOTSTRAP_ADMIN_* env vars")
+	fmt.Fprintln(w, "  controlhub reset-mfa             Disable MFA, clear recovery codes, and revoke sessions (--email or RESET_MFA_EMAIL)")
+	fmt.Fprintln(w, "  controlhub doctor                Run read-only preflight configuration and schema self-checks (--json)")
 	fmt.Fprintln(w, "  controlhub vault rewrap          Re-encrypt managed credential secrets under the active primary vault key")
 	fmt.Fprintln(w, "  controlhub audit prune           Prune aged audit_events rows (--before-days=90, --batch-size=1000, --dry-run)")
 	fmt.Fprintln(w, "  controlhub healthcheck           Probe local /readyz for container healthchecks (--url, --timeout)")

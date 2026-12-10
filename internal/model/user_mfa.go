@@ -16,11 +16,37 @@ type UserMFATOTPRecord struct {
 }
 
 // UserMFATOTPStatusResponse is the non-secret TOTP status returned by
-// GET /me/mfa/totp, POST /me/mfa/totp/verify, and POST /me/mfa/totp/disable.
+// GET /me/mfa/totp and POST /me/mfa/totp/disable.
 type UserMFATOTPStatusResponse struct {
-	Enabled    bool       `json:"enabled"`
-	EnrolledAt *time.Time `json:"enrolledAt"`
-	VerifiedAt *time.Time `json:"verifiedAt"`
+	Enabled                bool       `json:"enabled"`
+	EnrolledAt             *time.Time `json:"enrolledAt"`
+	VerifiedAt             *time.Time `json:"verifiedAt"`
+	RecoveryCodesRemaining int        `json:"recoveryCodesRemaining"`
+}
+
+// UserMFATOTPVerifyResponse is the one-time response returned by
+// POST /me/mfa/totp/verify with Cache-Control: no-store. It is a superset of
+// UserMFATOTPStatusResponse carrying the freshly generated one-time recovery codes.
+type UserMFATOTPVerifyResponse struct {
+	Enabled                bool       `json:"enabled"`
+	EnrolledAt             *time.Time `json:"enrolledAt"`
+	VerifiedAt             *time.Time `json:"verifiedAt"`
+	RecoveryCodesRemaining int        `json:"recoveryCodesRemaining"`
+	RecoveryCodes          []string   `json:"recoveryCodes"`
+}
+
+// UserMFATOTPRecoveryCodesRegenerateRequest requires both currentPassword and a
+// live 6-digit TOTP code for POST /me/mfa/totp/recovery-codes/regenerate.
+type UserMFATOTPRecoveryCodesRegenerateRequest struct {
+	CurrentPassword string `json:"currentPassword"`
+	Code            string `json:"code"`
+}
+
+// UserMFATOTPRecoveryCodesRegenerateResponse is the one-time response returned
+// by POST /me/mfa/totp/recovery-codes/regenerate with Cache-Control: no-store.
+type UserMFATOTPRecoveryCodesRegenerateResponse struct {
+	RecoveryCodes          []string `json:"recoveryCodes"`
+	RecoveryCodesRemaining int      `json:"recoveryCodesRemaining"`
 }
 
 // UserMFATOTPEnrollResponse is the one-time enrollment payload returned by
