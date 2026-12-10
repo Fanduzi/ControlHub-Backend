@@ -81,6 +81,10 @@ func All() []Operation {
 		// Self-service account security (fresh operator session only, never machine credentials).
 		{FreshAnyRole, "POST", "/me/password", "/me/password"},
 		{FreshAnyRole, "POST", "/me/sessions/revoke-all", "/me/sessions/revoke-all"},
+		{FreshAnyRole, "GET", "/me/mfa/totp", "/me/mfa/totp"},
+		{FreshAnyRole, "POST", "/me/mfa/totp/enroll", "/me/mfa/totp/enroll"},
+		{FreshAnyRole, "POST", "/me/mfa/totp/verify", "/me/mfa/totp/verify"},
+		{FreshAnyRole, "POST", "/me/mfa/totp/disable", "/me/mfa/totp/disable"},
 		// Query-targets list.
 		{AuthenticatedRead, "GET", "/query-targets", "/query-targets"},
 		// Router-admin inventory mutations.
@@ -108,6 +112,7 @@ func All() []Operation {
 		{RouterAdmin, "POST", "/admin/users", "/admin/users"},
 		{RouterAdmin, "PATCH", "/admin/users/{id}", "/admin/users/7"},
 		{RouterAdmin, "POST", "/admin/users/{id}/revoke-sessions", "/admin/users/7/revoke-sessions"},
+		{RouterAdmin, "POST", "/admin/users/{id}/reset-mfa", "/admin/users/7/reset-mfa"},
 		{RouterAdmin, "GET", "/admin/webhooks", "/admin/webhooks"},
 		{RouterAdmin, "POST", "/admin/webhooks", "/admin/webhooks"},
 		{RouterAdmin, "PATCH", "/admin/webhooks/{id}", "/admin/webhooks/1"},
@@ -116,6 +121,7 @@ func All() []Operation {
 		{RouterAdmin, "GET", "/admin/webhooks/{id}/deliveries", "/admin/webhooks/1/deliveries"},
 		{RouterAdmin, "POST", "/admin/webhooks/{id}/deliveries/{deliveryId}/replay", "/admin/webhooks/1/deliveries/1/replay"},
 		{RouterAdmin, "GET", "/admin/query-credential-secrets", "/admin/query-credential-secrets"},
+		{RouterAdmin, "POST", "/admin/query-credential-secrets/rewrap", "/admin/query-credential-secrets/rewrap"},
 		{RouterAdmin, "PUT", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		{RouterAdmin, "DELETE", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		// Investigation reads and personal draft creation (fresh human session or personal token);

@@ -5,9 +5,11 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"sync"
@@ -22,7 +24,67 @@ import (
 // or is not visible to the caller (404 isolation).
 var ErrActiveQueryNotFound = errors.New("active query not found")
 
-const auditEventQueryExecutionKilled = "query_execution.killed"
+const (
+	auditEventQueryExecutionKilled = "query_execution.killed"
+
+	activeQueryLeaseTTL          = 30 * time.Second
+	activeQueryLeasePruneTTL     = 60 * time.Second
+	activeQueryPollInterval      = 200 * time.Millisecond
+	activeQueryHeartbeatInterval = 5 * time.Second
+	activeQueryPruneInterval     = 30 * time.Second
+	activeQueryLeaseOpTimeout    = 2 * time.Second
+)
+
+// ActiveQueryLease represents one shared multi-replica in-flight query lease
+// stored in MySQL so active-query visibility and kill signals work across replicas.
+type ActiveQueryLease struct {
+	ActiveID                  string
+	ReplicaID                 string
+	TargetResourceID          uint64
+	TargetDisplayName         string
+	Engine                    string
+	Database                  string
+	Schema                    *string
+	ActorType                 model.ActiveQueryActorType
+	ActorUserID               *uint64
+	ActorEmail                *string
+	ActorMachinePrincipalID   *uint64
+	ActorMachinePrincipalName *string
+	OwnerUserID               *uint64
+	StartedAt                 time.Time
+	HeartbeatAt               time.Time
+	CancelRequestedAt         *time.Time
+	KilledByUserID            *uint64
+}
+
+// ActiveQueryCancelSignal notifies an owning replica that another replica
+// requested cancellation for ActiveID.
+type ActiveQueryCancelSignal struct {
+	ActiveID          string
+	KilledByUserID    uint64
+	CancelRequestedAt time.Time
+}
+
+// ActiveQueryCancelOutcome reports the atomic result of RequestCancel.
+type ActiveQueryCancelOutcome struct {
+	Found          bool
+	FirstCancel    bool
+	KilledByUserID uint64
+	KilledAt       time.Time
+}
+
+// ActiveQueryLeaseStore is the consumer-owned persistence interface backing
+// multi-replica active query visibility, heartbeats, and cross-replica kill.
+type ActiveQueryLeaseStore interface {
+	UpsertLease(ctx context.Context, lease ActiveQueryLease) error
+	DeleteLease(ctx context.Context, activeID string) error
+	HeartbeatLeases(ctx context.Context, replicaID string, activeIDs []string, now time.Time) error
+	ListLiveLeases(ctx context.Context, cutoff time.Time) ([]ActiveQueryLease, error)
+	GetLiveLease(ctx context.Context, activeID string, cutoff time.Time) (*ActiveQueryLease, error)
+	RequestCancel(ctx context.Context, activeID string, killedByUserID uint64, now time.Time) (ActiveQueryCancelOutcome, error)
+	ListCancelRequestedForReplica(ctx context.Context, replicaID string) ([]ActiveQueryCancelSignal, error)
+	PruneExpiredLeases(ctx context.Context, cutoff time.Time) error
+}
 
 type activeQueryActorEmailKey struct{}
 type activeQueryMachineNameKey struct{}
@@ -109,6 +171,7 @@ type activeQueryEntry struct {
 	ownerUserID               *uint64
 	startedAt                 time.Time
 	cancelRequested           bool
+	localCanceled             bool
 	killedByUserID            uint64
 	killedAt                  time.Time
 	cancel                    context.CancelFunc
@@ -135,26 +198,257 @@ func (e *activeQueryEntry) snapshot() ActiveQuerySnapshot {
 	}
 }
 
-// ActiveQueryRegistry tracks in-flight governed queries in memory and
-// coordinates owner/admin visibility and cancellation.
+// ActiveQueryRegistry tracks in-flight governed queries in memory and, when
+// configured with an ActiveQueryLeaseStore, coordinates multi-replica
+// visibility, liveness heartbeats, and cross-replica cancellation.
 type ActiveQueryRegistry struct {
-	mu      sync.Mutex
-	entries map[string]*activeQueryEntry
+	mu                sync.Mutex
+	entries           map[string]*activeQueryEntry
+	leaseStore        ActiveQueryLeaseStore
+	replicaID         string
+	pollInterval      time.Duration
+	heartbeatInterval time.Duration
+	pruneInterval     time.Duration
+	clock             func() time.Time
+	loopCancel        context.CancelFunc
+	loopDone          chan struct{}
+	closeOnce         sync.Once
 }
 
 // NewActiveQueryRegistry constructs an empty in-memory active query registry.
 func NewActiveQueryRegistry() *ActiveQueryRegistry {
 	return &ActiveQueryRegistry{
-		entries: make(map[string]*activeQueryEntry),
+		entries:           make(map[string]*activeQueryEntry),
+		pollInterval:      activeQueryPollInterval,
+		heartbeatInterval: activeQueryHeartbeatInterval,
+		pruneInterval:     activeQueryPruneInterval,
+		clock:             time.Now,
 	}
+}
+
+// WithLeaseStore attaches a shared multi-replica lease store and starts the
+// background cancel-poll / heartbeat / prune loop. Passing a nil store keeps
+// the registry strictly in-memory with no background goroutine.
+func (r *ActiveQueryRegistry) WithLeaseStore(store ActiveQueryLeaseStore, replicaID string) *ActiveQueryRegistry {
+	if r == nil || store == nil {
+		return r
+	}
+	repID := strings.TrimSpace(replicaID)
+	if repID == "" {
+		repID = generateReplicaID()
+	}
+	if len(repID) > 64 {
+		repID = repID[:64]
+	}
+
+	r.mu.Lock()
+	alreadyRunning := r.loopCancel != nil
+	r.leaseStore = store
+	r.replicaID = repID
+	if r.pollInterval <= 0 {
+		r.pollInterval = activeQueryPollInterval
+	}
+	if r.heartbeatInterval <= 0 {
+		r.heartbeatInterval = activeQueryHeartbeatInterval
+	}
+	if r.pruneInterval <= 0 {
+		r.pruneInterval = activeQueryPruneInterval
+	}
+	if r.clock == nil {
+		r.clock = time.Now
+	}
+	var loopCtx context.Context
+	if !alreadyRunning {
+		loopCtx, r.loopCancel = context.WithCancel(context.Background())
+		r.loopDone = make(chan struct{})
+	}
+	r.mu.Unlock()
+
+	if !alreadyRunning {
+		go r.runLeaseLoop(loopCtx, r.loopDone)
+	}
+	return r
+}
+
+// Close stops the background lease heartbeat/cancel-poll goroutine cleanly.
+// It is idempotent and safe when no lease store is configured.
+func (r *ActiveQueryRegistry) Close() {
+	if r == nil {
+		return
+	}
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		cancel := r.loopCancel
+		done := r.loopDone
+		r.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+	})
+}
+
+func (r *ActiveQueryRegistry) nowUTC() time.Time {
+	if r != nil && r.clock != nil {
+		return r.clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (r *ActiveQueryRegistry) runLeaseLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+
+	r.mu.Lock()
+	pollInt := r.pollInterval
+	hbInt := r.heartbeatInterval
+	pruneInt := r.pruneInterval
+	r.mu.Unlock()
+
+	pollTicker := time.NewTicker(pollInt)
+	defer pollTicker.Stop()
+	hbTicker := time.NewTicker(hbInt)
+	defer hbTicker.Stop()
+	pruneTicker := time.NewTicker(pruneInt)
+	defer pruneTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-pollTicker.C:
+			if r.pollRemoteCancels(ctx) {
+				return
+			}
+		case <-hbTicker.C:
+			if r.refreshHeartbeats(ctx) {
+				return
+			}
+		case <-pruneTicker.C:
+			if r.pruneExpired(ctx) {
+				return
+			}
+		}
+	}
+}
+
+func isClosedLeaseDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, sql.ErrConnDone) || strings.Contains(err.Error(), "database is closed")
+}
+
+func (r *ActiveQueryRegistry) pollRemoteCancels(parentCtx context.Context) bool {
+	r.mu.Lock()
+	store := r.leaseStore
+	repID := r.replicaID
+	hasLocal := len(r.entries) > 0
+	r.mu.Unlock()
+	if store == nil || !hasLocal {
+		return false
+	}
+
+	opCtx, cancel := context.WithTimeout(parentCtx, activeQueryLeaseOpTimeout)
+	defer cancel()
+	signals, err := store.ListCancelRequestedForReplica(opCtx, repID)
+	if err != nil {
+		if isClosedLeaseDBError(err) {
+			return true
+		}
+		if parentCtx.Err() == nil {
+			log.Printf("active query lease cancel poll failed: %v", err)
+		}
+		return false
+	}
+	if len(signals) == 0 {
+		return false
+	}
+
+	var toCancel []context.CancelFunc
+	r.mu.Lock()
+	for _, sig := range signals {
+		entry, ok := r.entries[sig.ActiveID]
+		if !ok {
+			continue
+		}
+		if !entry.cancelRequested {
+			entry.cancelRequested = true
+			entry.killedByUserID = sig.KilledByUserID
+			entry.killedAt = sig.CancelRequestedAt.UTC()
+		}
+		if !entry.localCanceled && entry.cancel != nil {
+			entry.localCanceled = true
+			toCancel = append(toCancel, entry.cancel)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, fn := range toCancel {
+		fn()
+	}
+	return false
+}
+
+func (r *ActiveQueryRegistry) refreshHeartbeats(parentCtx context.Context) bool {
+	r.mu.Lock()
+	store := r.leaseStore
+	repID := r.replicaID
+	if store == nil || len(r.entries) == 0 {
+		r.mu.Unlock()
+		return false
+	}
+	activeIDs := make([]string, 0, len(r.entries))
+	for id := range r.entries {
+		activeIDs = append(activeIDs, id)
+	}
+	r.mu.Unlock()
+
+	opCtx, cancel := context.WithTimeout(parentCtx, activeQueryLeaseOpTimeout)
+	defer cancel()
+	if err := store.HeartbeatLeases(opCtx, repID, activeIDs, r.nowUTC()); err != nil {
+		if isClosedLeaseDBError(err) {
+			return true
+		}
+		if parentCtx.Err() == nil {
+			log.Printf("active query lease heartbeat failed: %v", err)
+		}
+	}
+	return false
+}
+
+func (r *ActiveQueryRegistry) pruneExpired(parentCtx context.Context) bool {
+	r.mu.Lock()
+	store := r.leaseStore
+	r.mu.Unlock()
+	if store == nil {
+		return false
+	}
+	opCtx, cancel := context.WithTimeout(parentCtx, activeQueryLeaseOpTimeout)
+	defer cancel()
+	if err := store.PruneExpiredLeases(opCtx, r.nowUTC().Add(-activeQueryLeasePruneTTL)); err != nil {
+		if isClosedLeaseDBError(err) {
+			return true
+		}
+		if parentCtx.Err() == nil {
+			log.Printf("active query lease prune failed: %v", err)
+		}
+	}
+	return false
 }
 
 // Register records one in-flight query and returns its generated activeId plus
 // an idempotent unregister callback.
 func (r *ActiveQueryRegistry) Register(meta ActiveQueryMeta, cancel context.CancelFunc) (string, func()) {
+	nowUTC := r.nowUTC()
 	startedAt := meta.StartedAt.UTC()
 	if startedAt.IsZero() {
-		startedAt = time.Now().UTC()
+		startedAt = nowUTC
+	}
+	heartbeatAt := nowUTC
+	if startedAt.After(heartbeatAt) {
+		heartbeatAt = startedAt
 	}
 
 	r.mu.Lock()
@@ -165,7 +459,7 @@ func (r *ActiveQueryRegistry) Register(meta ActiveQueryMeta, cancel context.Canc
 	for _, exists := r.entries[activeID]; exists; _, exists = r.entries[activeID] {
 		activeID = generateActiveQueryID()
 	}
-	r.entries[activeID] = &activeQueryEntry{
+	entry := &activeQueryEntry{
 		activeID:                  activeID,
 		targetResourceID:          meta.TargetResourceID,
 		targetDisplayName:         meta.TargetDisplayName,
@@ -181,14 +475,53 @@ func (r *ActiveQueryRegistry) Register(meta ActiveQueryMeta, cancel context.Canc
 		startedAt:                 startedAt,
 		cancel:                    cancel,
 	}
+	r.entries[activeID] = entry
+	store := r.leaseStore
+	repID := r.replicaID
+	var lease ActiveQueryLease
+	if store != nil {
+		lease = ActiveQueryLease{
+			ActiveID:                  entry.activeID,
+			ReplicaID:                 repID,
+			TargetResourceID:          entry.targetResourceID,
+			TargetDisplayName:         entry.targetDisplayName,
+			Engine:                    entry.engine,
+			Database:                  entry.database,
+			Schema:                    cloneStringPtr(entry.schema),
+			ActorType:                 entry.actorType,
+			ActorUserID:               cloneUint64Ptr(entry.actorUserID),
+			ActorEmail:                cloneStringPtr(entry.actorEmail),
+			ActorMachinePrincipalID:   cloneUint64Ptr(entry.actorMachinePrincipalID),
+			ActorMachinePrincipalName: cloneStringPtr(entry.actorMachinePrincipalName),
+			OwnerUserID:               cloneUint64Ptr(entry.ownerUserID),
+			StartedAt:                 entry.startedAt,
+			HeartbeatAt:               heartbeatAt,
+		}
+	}
 	r.mu.Unlock()
+
+	if store != nil {
+		opCtx, opCancel := context.WithTimeout(context.Background(), activeQueryLeaseOpTimeout)
+		if err := store.UpsertLease(opCtx, lease); err != nil {
+			log.Printf("active query lease upsert failed: %v", err)
+		}
+		opCancel()
+	}
 
 	var once sync.Once
 	unregister := func() {
 		once.Do(func() {
 			r.mu.Lock()
 			delete(r.entries, activeID)
+			delStore := r.leaseStore
 			r.mu.Unlock()
+			if delStore != nil {
+				opCtx, opCancel := context.WithTimeout(context.Background(), activeQueryLeaseOpTimeout)
+				if err := delStore.DeleteLease(opCtx, activeID); err != nil {
+					log.Printf("active query lease delete failed: %v", err)
+				}
+				opCancel()
+			}
 		})
 	}
 	return activeID, unregister
@@ -197,10 +530,17 @@ func (r *ActiveQueryRegistry) Register(meta ActiveQueryMeta, cancel context.Canc
 // List returns active queries visible to caller ordered by longest-running
 // first (StartedAt ascending, tie-broken by ActiveID ascending).
 func (r *ActiveQueryRegistry) List(caller AuthenticatedUser, now time.Time) []model.ActiveQueryItem {
+	return r.ListContext(context.Background(), caller, now)
+}
+
+// ListContext returns active queries visible to caller across local and live
+// multi-replica leases, deduplicated by ActiveID and ordered by StartedAt ascending.
+func (r *ActiveQueryRegistry) ListContext(ctx context.Context, caller AuthenticatedUser, now time.Time) []model.ActiveQueryItem {
 	nowUTC := now.UTC()
-	items := make([]model.ActiveQueryItem, 0)
+	byID := make(map[string]model.ActiveQueryItem)
 
 	r.mu.Lock()
+	store := r.leaseStore
 	for _, entry := range r.entries {
 		if !canAccessActiveQuery(caller, entry) {
 			continue
@@ -209,7 +549,7 @@ func (r *ActiveQueryRegistry) List(caller AuthenticatedUser, now time.Time) []mo
 		if elapsedMs < 0 {
 			elapsedMs = 0
 		}
-		items = append(items, model.ActiveQueryItem{
+		byID[entry.activeID] = model.ActiveQueryItem{
 			ActiveID:                  entry.activeID,
 			TargetResourceID:          entry.targetResourceID,
 			TargetDisplayName:         entry.targetDisplayName,
@@ -226,10 +566,58 @@ func (r *ActiveQueryRegistry) List(caller AuthenticatedUser, now time.Time) []mo
 			ElapsedMs:                 elapsedMs,
 			CancelRequested:           entry.cancelRequested,
 			CanKill:                   true,
-		})
+		}
 	}
 	r.mu.Unlock()
 
+	if store != nil {
+		opCtx, opCancel := context.WithTimeout(ctx, activeQueryLeaseOpTimeout)
+		leases, err := store.ListLiveLeases(opCtx, nowUTC.Add(-activeQueryLeaseTTL))
+		opCancel()
+		if err != nil {
+			log.Printf("active query lease list failed: %v", err)
+		} else {
+			for _, lease := range leases {
+				if !canAccessActiveQueryLease(caller, lease) {
+					continue
+				}
+				if existing, dup := byID[lease.ActiveID]; dup {
+					if lease.CancelRequestedAt != nil {
+						existing.CancelRequested = true
+						byID[lease.ActiveID] = existing
+					}
+					continue
+				}
+				elapsedMs := nowUTC.Sub(lease.StartedAt).Milliseconds()
+				if elapsedMs < 0 {
+					elapsedMs = 0
+				}
+				byID[lease.ActiveID] = model.ActiveQueryItem{
+					ActiveID:                  lease.ActiveID,
+					TargetResourceID:          lease.TargetResourceID,
+					TargetDisplayName:         lease.TargetDisplayName,
+					Engine:                    lease.Engine,
+					Database:                  lease.Database,
+					Schema:                    cloneStringPtr(lease.Schema),
+					ActorType:                 lease.ActorType,
+					ActorUserID:               cloneUint64Ptr(lease.ActorUserID),
+					ActorEmail:                cloneStringPtr(lease.ActorEmail),
+					ActorMachinePrincipalID:   cloneUint64Ptr(lease.ActorMachinePrincipalID),
+					ActorMachinePrincipalName: cloneStringPtr(lease.ActorMachinePrincipalName),
+					OwnerUserID:               cloneUint64Ptr(lease.OwnerUserID),
+					StartedAt:                 lease.StartedAt,
+					ElapsedMs:                 elapsedMs,
+					CancelRequested:           lease.CancelRequestedAt != nil,
+					CanKill:                   true,
+				}
+			}
+		}
+	}
+
+	items := make([]model.ActiveQueryItem, 0, len(byID))
+	for _, item := range byID {
+		items = append(items, item)
+	}
 	slices.SortFunc(items, func(a, b model.ActiveQueryItem) int {
 		if c := a.StartedAt.Compare(b.StartedAt); c != 0 {
 			return c
@@ -241,49 +629,168 @@ func (r *ActiveQueryRegistry) List(caller AuthenticatedUser, now time.Time) []mo
 
 // Kill requests cancellation of activeID if it exists and is accessible to
 // caller. Foreign or unknown IDs both return (zero, false, false) for 404
-// isolation. Only the first kill call transitions cancelRequested, records
-// winning kill metadata, and invokes cancel() outside the registry mutex;
-// subsequent calls before unregister return (snap, false, true) idempotently.
+// isolation.
 func (r *ActiveQueryRegistry) Kill(caller AuthenticatedUser, activeID string, now time.Time) (ActiveQuerySnapshot, bool, bool) {
+	return r.KillContext(context.Background(), caller, activeID, now)
+}
+
+// KillContext requests cancellation of activeID on the local replica and/or
+// via the shared multi-replica lease store. Foreign or unknown IDs both return
+// (zero, false, false) for 404 isolation. Only the first kill call records
+// winning kill metadata and returns firstCancel=true; subsequent calls before
+// unregister return (snap, false, true) idempotently.
+func (r *ActiveQueryRegistry) KillContext(ctx context.Context, caller AuthenticatedUser, activeID string, now time.Time) (ActiveQuerySnapshot, bool, bool) {
 	nowUTC := now.UTC()
 	if nowUTC.IsZero() {
 		nowUTC = time.Now().UTC()
 	}
 
 	r.mu.Lock()
-	entry, ok := r.entries[activeID]
-	if !ok || !canAccessActiveQuery(caller, entry) {
-		r.mu.Unlock()
-		return ActiveQuerySnapshot{}, false, false
+	store := r.leaseStore
+	entry, localFound := r.entries[activeID]
+	if localFound {
+		if !canAccessActiveQuery(caller, entry) {
+			r.mu.Unlock()
+			return ActiveQuerySnapshot{}, false, false
+		}
+		if store == nil {
+			firstCancel := !entry.cancelRequested
+			var cancel context.CancelFunc
+			if firstCancel {
+				entry.cancelRequested = true
+				entry.killedByUserID = caller.ID
+				entry.killedAt = nowUTC
+				if !entry.localCanceled {
+					entry.localCanceled = true
+					cancel = entry.cancel
+				}
+			}
+			snap := entry.snapshot()
+			r.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			return snap, firstCancel, true
+		}
 	}
-	firstCancel := !entry.cancelRequested
-	var cancel context.CancelFunc
-	if firstCancel {
-		entry.cancelRequested = true
-		entry.killedByUserID = caller.ID
-		entry.killedAt = nowUTC
-		cancel = entry.cancel
-	}
-	snap := entry.snapshot()
 	r.mu.Unlock()
 
-	if firstCancel && cancel != nil {
-		cancel()
+	if store == nil {
+		return ActiveQuerySnapshot{}, false, false
 	}
-	return snap, firstCancel, true
+
+	if localFound {
+		// Record cancellation in DB first (best-effort fail-open), then trigger local cancel immediately.
+		opCtx, opCancel := context.WithTimeout(ctx, activeQueryLeaseOpTimeout)
+		outcome, err := store.RequestCancel(opCtx, activeID, caller.ID, nowUTC)
+		opCancel()
+
+		r.mu.Lock()
+		entry, stillLocal := r.entries[activeID]
+		if !stillLocal {
+			r.mu.Unlock()
+			return ActiveQuerySnapshot{}, false, false
+		}
+		var firstCancel bool
+		if err == nil && outcome.Found {
+			firstCancel = outcome.FirstCancel
+			entry.cancelRequested = true
+			entry.killedByUserID = outcome.KilledByUserID
+			entry.killedAt = outcome.KilledAt.UTC()
+		} else {
+			if err != nil {
+				log.Printf("active query lease request-cancel failed: %v", err)
+			}
+			firstCancel = !entry.cancelRequested
+			if firstCancel {
+				entry.cancelRequested = true
+				entry.killedByUserID = caller.ID
+				entry.killedAt = nowUTC
+			}
+		}
+		var cancel context.CancelFunc
+		if !entry.localCanceled && entry.cancel != nil {
+			entry.localCanceled = true
+			cancel = entry.cancel
+		}
+		snap := entry.snapshot()
+		r.mu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		return snap, firstCancel, true
+	}
+
+	// Remote replica path: look up live lease, enforce visibility, and request cancel in DB.
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, activeQueryLeaseOpTimeout)
+	lease, err := store.GetLiveLease(lookupCtx, activeID, nowUTC.Add(-activeQueryLeaseTTL))
+	lookupCancel()
+	if err != nil {
+		log.Printf("active query lease lookup failed: %v", err)
+		return ActiveQuerySnapshot{}, false, false
+	}
+	if lease == nil || !canAccessActiveQueryLease(caller, *lease) {
+		return ActiveQuerySnapshot{}, false, false
+	}
+
+	reqCtx, reqCancel := context.WithTimeout(ctx, activeQueryLeaseOpTimeout)
+	outcome, err := store.RequestCancel(reqCtx, activeID, caller.ID, nowUTC)
+	reqCancel()
+	if err != nil {
+		log.Printf("active query lease remote request-cancel failed: %v", err)
+		return ActiveQuerySnapshot{}, false, false
+	}
+	if !outcome.Found {
+		return ActiveQuerySnapshot{}, false, false
+	}
+
+	snap := ActiveQuerySnapshot{
+		ActiveID:                  lease.ActiveID,
+		TargetResourceID:          lease.TargetResourceID,
+		TargetDisplayName:         lease.TargetDisplayName,
+		Engine:                    lease.Engine,
+		Database:                  lease.Database,
+		Schema:                    cloneStringPtr(lease.Schema),
+		ActorType:                 lease.ActorType,
+		ActorUserID:               cloneUint64Ptr(lease.ActorUserID),
+		ActorEmail:                cloneStringPtr(lease.ActorEmail),
+		ActorMachinePrincipalID:   cloneUint64Ptr(lease.ActorMachinePrincipalID),
+		ActorMachinePrincipalName: cloneStringPtr(lease.ActorMachinePrincipalName),
+		OwnerUserID:               cloneUint64Ptr(lease.OwnerUserID),
+		StartedAt:                 lease.StartedAt,
+		CancelRequested:           true,
+		KilledByUserID:            outcome.KilledByUserID,
+		KilledAt:                  outcome.KilledAt.UTC(),
+	}
+	return snap, outcome.FirstCancel, true
 }
 
 func canAccessActiveQuery(caller AuthenticatedUser, entry *activeQueryEntry) bool {
+	return canAccessActiveQueryOwner(caller, entry.actorUserID, entry.ownerUserID)
+}
+
+func canAccessActiveQueryLease(caller AuthenticatedUser, lease ActiveQueryLease) bool {
+	return canAccessActiveQueryOwner(caller, lease.ActorUserID, lease.OwnerUserID)
+}
+
+func canAccessActiveQueryOwner(caller AuthenticatedUser, actorUserID, ownerUserID *uint64) bool {
 	if caller.Role == "admin" {
 		return true
 	}
 	if caller.ID == 0 {
 		return false
 	}
-	if entry.actorUserID != nil && *entry.actorUserID == caller.ID {
+	if actorUserID != nil && *actorUserID == caller.ID {
 		return true
 	}
-	return entry.ownerUserID != nil && *entry.ownerUserID == caller.ID
+	return ownerUserID != nil && *ownerUserID == caller.ID
+}
+
+func generateReplicaID() string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return "rep_" + hex.EncodeToString(raw[:])
 }
 
 func generateActiveQueryID() string {
@@ -330,8 +837,27 @@ type queryAuditChangesWriter interface {
 	InsertAuditEventWithChanges(ctx context.Context, actorUserID uint64, targetResourceID uint64, eventType string, result string, changes []model.AuditChange) error
 }
 
+// WithActiveQueryLeaseStore enables multi-replica active query lease
+// synchronization and cross-replica cancellation on the service's registry.
+func (s *QueryExecutionService) WithActiveQueryLeaseStore(store ActiveQueryLeaseStore, replicaID string) *QueryExecutionService {
+	if s == nil || s.activeQueries == nil || store == nil {
+		return s
+	}
+	s.activeQueries.WithLeaseStore(store, replicaID)
+	return s
+}
+
+// ActiveQueryRegistry returns the service's active query registry for lifecycle
+// management (e.g. shutting down its lease loop on graceful exit).
+func (s *QueryExecutionService) ActiveQueryRegistry() *ActiveQueryRegistry {
+	if s == nil {
+		return nil
+	}
+	return s.activeQueries
+}
+
 // ListActiveQueries returns live in-flight governed queries visible to caller.
-func (s *QueryExecutionService) ListActiveQueries(_ context.Context, caller AuthenticatedUser) ([]model.ActiveQueryItem, error) {
+func (s *QueryExecutionService) ListActiveQueries(ctx context.Context, caller AuthenticatedUser) ([]model.ActiveQueryItem, error) {
 	if caller.ID == 0 {
 		return nil, fmt.Errorf("%w: invalid actor identity", ErrQueryValidationFailed)
 	}
@@ -342,7 +868,7 @@ func (s *QueryExecutionService) ListActiveQueries(_ context.Context, caller Auth
 	if s.clock != nil {
 		now = s.clock.Now().UTC()
 	}
-	return s.activeQueries.List(caller, now), nil
+	return s.activeQueries.ListContext(ctx, caller, now), nil
 }
 
 // KillActiveQuery cancels an accessible in-flight query and records a
@@ -365,7 +891,7 @@ func (s *QueryExecutionService) KillActiveQuery(ctx context.Context, caller Auth
 	if s.clock != nil {
 		killedAt = s.clock.Now().UTC()
 	}
-	snap, firstCancel, ok := s.activeQueries.Kill(caller, activeID, killedAt)
+	snap, firstCancel, ok := s.activeQueries.KillContext(ctx, caller, activeID, killedAt)
 	if !ok {
 		return model.KillActiveQueryResult{}, ErrActiveQueryNotFound
 	}

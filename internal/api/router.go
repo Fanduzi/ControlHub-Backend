@@ -22,6 +22,7 @@ type Dependencies struct {
 	AuditService           *service.AuditService
 	AuthService            *service.AuthService
 	UserAdminService       userAdminAPI
+	UserMFAService         userMFAAPI
 	WebhookService         webhookAPI
 	ReadinessChecker       readinessChecker
 	MetricsRegistry        *metrics.Registry
@@ -401,6 +402,19 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			})
 		})
 	}
+	if deps.UserMFAService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Get("/me/mfa/totp", handleGetOwnMFATOTP(deps.UserMFAService))
+			r.Post("/me/mfa/totp/enroll", handleEnrollOwnMFATOTP(deps.UserMFAService))
+			r.Post("/me/mfa/totp/verify", handleVerifyOwnMFATOTP(deps.UserMFAService))
+			r.Post("/me/mfa/totp/disable", handleDisableOwnMFATOTP(deps.UserMFAService))
+			r.Group(func(r chi.Router) {
+				r.Use(requireAdminActor(emitter))
+				r.Post("/admin/users/{id}/reset-mfa", handleAdminResetUserMFA(deps.UserMFAService))
+			})
+		})
+	}
 	if deps.WebhookService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
@@ -419,6 +433,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Use(requireAdminActor(emitter))
 			r.Get("/admin/query-credential-secrets", handleListQueryCredentialSecrets(deps.QueryCredentialSecretService))
+			r.Post("/admin/query-credential-secrets/rewrap", handleRewrapQueryCredentialSecrets(deps.QueryCredentialSecretService))
 			r.Put("/admin/query-credential-secrets/{credentialRef}", handleUpsertQueryCredentialSecret(deps.QueryCredentialSecretService))
 			r.Delete("/admin/query-credential-secrets/{credentialRef}", handleDeleteQueryCredentialSecret(deps.QueryCredentialSecretService))
 		})

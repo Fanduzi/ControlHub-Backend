@@ -10,12 +10,17 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
+// QueryCredentialSecretRewrapFunc transforms one stored secret record during
+// an atomic vault master-key rewrap transaction.
+type QueryCredentialSecretRewrapFunc func(rec model.QueryCredentialSecretRecord) (newKeyID, newCiphertext string, rewrapped bool, err error)
+
 // QueryCredentialSecretStore defines durable atomic persistence for managed
 // encrypted query target credential secrets and their audit trail.
 type QueryCredentialSecretStore interface {
 	ListSecretSummaries(ctx context.Context) ([]model.QueryCredentialSecretSummary, error)
 	UpsertSecretWithAudit(ctx context.Context, credentialRef, keyID, dsnCiphertext string, actorUserID uint64) (model.QueryCredentialSecretSummary, bool, error)
 	DeleteSecretWithAudit(ctx context.Context, credentialRef string, actorUserID uint64) error
+	RewrapSecretsWithAudit(ctx context.Context, primaryKeyID string, actorUserID uint64, rewrap QueryCredentialSecretRewrapFunc) (model.QueryCredentialSecretRewrapResult, error)
 }
 
 // TargetPoolInvalidator evicts cached target database pools so credential
@@ -160,6 +165,32 @@ func (s *QueryCredentialSecretService) Delete(ctx context.Context, actor Authent
 		s.pools.InvalidateAll()
 	}
 	return nil
+}
+
+// RewrapAll re-encrypts every managed query credential secret sealed under a
+// non-primary key using the active primary vault key, updating rows and
+// recording a counts-only query.credential.vault_rewrapped audit event atomically.
+func (s *QueryCredentialSecretService) RewrapAll(
+	ctx context.Context,
+	actor AuthenticatedUser,
+) (model.QueryCredentialSecretRewrapResult, error) {
+	if !isAdmin(actor) || actor.ID == 0 {
+		return model.QueryCredentialSecretRewrapResult{}, ErrQueryCredentialForbidden
+	}
+	if s.keyring == nil {
+		return model.QueryCredentialSecretRewrapResult{}, errors.New("credential vault keyring is not configured")
+	}
+	primaryKeyID := s.keyring.PrimaryKeyID()
+	return s.store.RewrapSecretsWithAudit(ctx, primaryKeyID, actor.ID, func(rec model.QueryCredentialSecretRecord) (string, string, bool, error) {
+		newCT, rewrapped, err := s.keyring.Rewrap(rec.CredentialRef, rec.DSNCiphertext)
+		if err != nil {
+			return "", "", false, fmt.Errorf("rewrap managed credential secret %q: failed to decrypt or re-encrypt", rec.CredentialRef)
+		}
+		if !rewrapped && rec.KeyID == primaryKeyID {
+			return primaryKeyID, rec.DSNCiphertext, false, nil
+		}
+		return primaryKeyID, newCT, true, nil
+	})
 }
 
 func (s *QueryCredentialSecretService) now() time.Time {

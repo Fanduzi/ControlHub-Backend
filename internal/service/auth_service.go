@@ -14,10 +14,37 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/totp"
 )
 
-var ErrInvalidCredentials = errors.New("invalid credentials")
+var (
+	ErrInvalidCredentials = errors.New("invalid credentials")
+	// ErrMFARequired is returned when password authentication succeeded for an
+	// account with TOTP MFA enabled, but no totpCode was provided.
+	ErrMFARequired = errors.New("two-factor authentication code is required")
+	// ErrInvalidMFACode is returned when a submitted TOTP code is invalid or replayed.
+	ErrInvalidMFACode = errors.New("invalid two-factor authentication code")
+)
+
+// MFARejectedError wraps ErrInvalidMFACode while carrying the verified user ID
+// so the login handler can emit an attributed auth.mfa.rejected audit event
+// without leaking account details to the client.
+type MFARejectedError struct {
+	UserID uint64
+}
+
+func (e *MFARejectedError) Error() string { return ErrInvalidMFACode.Error() }
+func (e *MFARejectedError) Unwrap() error { return ErrInvalidMFACode }
+
+// AuthMFATOTPStore is the narrow consumer-owned persistence interface used by
+// AuthService during login to check TOTP enrollment and atomically advance the
+// replay-prevention time step.
+type AuthMFATOTPStore interface {
+	GetByUserID(ctx context.Context, userID uint64) (*model.UserMFATOTPRecord, error)
+	AdvanceLoginStep(ctx context.Context, userID uint64, matchedStep int64) (bool, error)
+}
 
 // ErrLoginConcurrencyLimited is returned when all bounded Argon2id verification
 // slots are occupied past the wait budget, protecting the process from OOM
@@ -63,6 +90,8 @@ type AuthService struct {
 	nowProvider func() time.Time
 	argonSem    chan struct{}
 	argonWait   time.Duration
+	mfaStore    AuthMFATOTPStore
+	mfaKeyring  *credvault.Keyring
 }
 
 func defaultArgonConcurrency() int {
@@ -158,11 +187,25 @@ func (s *AuthService) WithClock(clock func() time.Time) *AuthService {
 	return s
 }
 
+// WithMFATOTP enables optional RFC 6238 TOTP enforcement on local password
+// logins for accounts that have verified TOTP enrollment.
+func (s *AuthService) WithMFATOTP(store AuthMFATOTPStore, keyring *credvault.Keyring) *AuthService {
+	s.mfaStore = store
+	s.mfaKeyring = keyring
+	return s
+}
+
 func (s *AuthService) Login(email string, password string) (*model.LoginResponse, error) {
 	return s.LoginContext(context.Background(), email, password)
 }
 
 func (s *AuthService) LoginContext(ctx context.Context, email string, password string) (*model.LoginResponse, error) {
+	return s.LoginWithMFAContext(ctx, email, password, "")
+}
+
+// LoginWithMFAContext verifies email, active status, password, and (when
+// enabled on the account) RFC 6238 TOTP code with atomic replay protection.
+func (s *AuthService) LoginWithMFAContext(ctx context.Context, email, password, totpCode string) (*model.LoginResponse, error) {
 	normalizedEmail := strings.TrimSpace(strings.ToLower(email))
 	var (
 		user *model.UserCredential
@@ -197,6 +240,42 @@ func (s *AuthService) LoginContext(ctx context.Context, email string, password s
 	}
 	if !verified {
 		return nil, ErrInvalidCredentials
+	}
+
+	// Enforce optional TOTP MFA only after password authentication succeeds so
+	// unauthenticated callers cannot probe whether an account has MFA enabled.
+	if s.mfaStore != nil {
+		rec, mfaErr := s.mfaStore.GetByUserID(ctx, user.ID)
+		if mfaErr != nil {
+			return nil, mfaErr
+		}
+		if rec != nil && rec.Enabled {
+			trimmedCode := strings.TrimSpace(totpCode)
+			if trimmedCode == "" {
+				return nil, ErrMFARequired
+			}
+			if s.mfaKeyring == nil {
+				return nil, errors.New("mfa keyring is not configured")
+			}
+			secret, decErr := s.mfaKeyring.Decrypt(mfaTOTPAAD(user.ID), rec.SecretCiphertext)
+			if decErr != nil {
+				return nil, errors.New("failed to decrypt mfa secret")
+			}
+			step, ok, verErr := totp.VerifyCode(secret, trimmedCode, s.nowProvider().UTC(), rec.LastUsedStep)
+			if verErr != nil {
+				return nil, errors.New("failed to verify mfa code")
+			}
+			if !ok {
+				return nil, &MFARejectedError{UserID: user.ID}
+			}
+			advanced, advErr := s.mfaStore.AdvanceLoginStep(ctx, user.ID, step)
+			if advErr != nil {
+				return nil, advErr
+			}
+			if !advanced {
+				return nil, &MFARejectedError{UserID: user.ID}
+			}
+		}
 	}
 
 	// Transparent legacy migration: successful login with a legacy SHA-256 hash

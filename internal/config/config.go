@@ -299,6 +299,12 @@ func ValidateJWTSecret(secret string) error {
 	return nil
 }
 
+// ParseCredentialEncryptionConfig parses and validates the primary and legacy
+// AES-256-GCM vault key environment variables without echoing key material.
+func ParseCredentialEncryptionConfig(rawKey, rawKeyID, rawLegacy string) ([]byte, string, map[string][]byte, error) {
+	return parseCredentialEncryptionConfig(rawKey, rawKeyID, rawLegacy)
+}
+
 func parseCredentialEncryptionConfig(rawKey, rawKeyID, rawLegacy string) ([]byte, string, map[string][]byte, error) {
 	keyID := credvault.DefaultPrimaryKeyID
 	if rawKeyID != "" {

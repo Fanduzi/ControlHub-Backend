@@ -64,6 +64,15 @@ type QueryCredentialSecretUpsertInput struct {
 	DSN string `json:"dsn"`
 }
 
+// QueryCredentialSecretRewrapResult reports metadata-only counts after
+// re-encrypting legacy-keyed query credential secrets under the active primary key.
+type QueryCredentialSecretRewrapResult struct {
+	PrimaryKeyID   string `json:"primaryKeyId"`
+	TotalCount     int    `json:"totalCount"`
+	RewrappedCount int    `json:"rewrappedCount"`
+	SkippedCount   int    `json:"skippedCount"`
+}
+
 // ValidateQueryCredentialSecretDSN enforces strict bounds and character hygiene
 // on a write-only managed credential DSN without ever echoing the DSN value.
 func ValidateQueryCredentialSecretDSN(dsn string) error {

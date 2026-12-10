@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/opscli"
 	"github.com/fan/controlhub/migrations"
 )
@@ -27,6 +28,8 @@ type cliRunners struct {
 	runBootstrapAdmin func(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error
 	runHealthcheck    func(ctx context.Context, targetURL string, timeout time.Duration, out io.Writer) error
 	runCollectHealth  func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
+	runVaultRewrap    func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error
+	runAuditPrune     func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
 }
 
 func defaultCLIRunners(getenv func(string) string) cliRunners {
@@ -37,6 +40,8 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		runBootstrapAdmin: executeBootstrapAdminCommand,
 		runHealthcheck:    executeHealthcheckCommand,
 		runCollectHealth:  opscli.RunCollectHealth,
+		runVaultRewrap:    executeVaultRewrapCommand,
+		runAuditPrune:     executeAuditPruneCommand,
 	}
 }
 
@@ -163,6 +168,54 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		}
 		return true, 0
 
+	case "vault":
+		if len(args) != 2 || args[1] != "rewrap" {
+			fmt.Fprintln(stderr, "error: usage: controlhub vault rewrap")
+			return true, 2
+		}
+		if err := runners.loadDotEnv(); err != nil {
+			fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+			return true, 1
+		}
+		kr, err := opscli.ResolveVaultKeyring(runners.getenv)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		run := runners.runVaultRewrap
+		if run == nil {
+			run = executeVaultRewrapCommand
+		}
+		if err := run(context.Background(), runners.getenv("DATABASE_DSN"), kr, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
+	case "audit":
+		if len(args) < 2 || args[1] != "prune" {
+			fmt.Fprintln(stderr, "error: usage: controlhub audit prune --before-days=90 [--batch-size=1000] [--dry-run]")
+			return true, 2
+		}
+		opts, err := opscli.ParseAuditPruneArgs(args[2:])
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 2
+		}
+		if err := runners.loadDotEnv(); err != nil {
+			fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+			return true, 1
+		}
+		run := runners.runAuditPrune
+		if run == nil {
+			run = executeAuditPruneCommand
+		}
+		if err := run(context.Background(), runners.getenv("DATABASE_DSN"), opts, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
 	default:
 		fmt.Fprintf(stderr, "error: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -240,6 +293,54 @@ func executeHealthcheckCommand(ctx context.Context, targetURL string, timeout ti
 	return nil
 }
 
+func executeVaultRewrapCommand(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error {
+	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	res, err := opscli.RunVaultRewrap(ctx, db, keyring)
+	if err != nil {
+		return fmt.Errorf("vault rewrap: %w", err)
+	}
+	opscli.PrintVaultRewrapReport(out, res)
+	return nil
+}
+
+func executeAuditPruneCommand(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error {
+	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	res, err := opscli.RunAuditPrune(ctx, db, opts, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("audit prune: %w", err)
+	}
+	opscli.PrintAuditPruneReport(out, res)
+	return nil
+}
+
 func formatVersionString() string {
 	rev := ""
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -261,6 +362,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub [serve]               Start ControlHub HTTP server (never auto-migrates)")
 	fmt.Fprintln(w, "  controlhub migrate <action>      Run embedded SQL migrations explicitly (up | status | down-one)")
 	fmt.Fprintln(w, "  controlhub bootstrap-admin       Create or reactivate admin user from BOOTSTRAP_ADMIN_* env vars")
+	fmt.Fprintln(w, "  controlhub vault rewrap          Re-encrypt managed credential secrets under the active primary vault key")
+	fmt.Fprintln(w, "  controlhub audit prune           Prune aged audit_events rows (--before-days=90, --batch-size=1000, --dry-run)")
 	fmt.Fprintln(w, "  controlhub healthcheck           Probe local /readyz for container healthchecks (--url, --timeout)")
 	fmt.Fprintln(w, "  controlhub collect health        Probe active database instances via read-only TCP dial and report health")
 	fmt.Fprintln(w, "  controlhub version               Print binary version")

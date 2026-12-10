@@ -15,6 +15,7 @@ type queryCredentialSecretAPI interface {
 	List(ctx context.Context) ([]model.QueryCredentialSecretSummary, error)
 	Upsert(ctx context.Context, actor service.AuthenticatedUser, credentialRef string, input model.QueryCredentialSecretUpsertInput) (model.QueryCredentialSecretSummary, bool, error)
 	Delete(ctx context.Context, actor service.AuthenticatedUser, credentialRef string) error
+	RewrapAll(ctx context.Context, actor service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error)
 }
 
 var upsertQueryCredentialSecretAllowedFields = map[string][]string{
@@ -95,6 +96,32 @@ func handleDeleteQueryCredentialSecret(svc queryCredentialSecretAPI) http.Handle
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func handleRewrapQueryCredentialSecrets(svc queryCredentialSecretAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		if actor.Role != adminRoleName {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "admin role required to manage credential secrets")
+			return
+		}
+		var empty struct{}
+		if err := decodeStrictUserAdminBody(r, true, emptyBodyAllowedFields, &empty); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		res, err := svc.RewrapAll(r.Context(), actor)
+		if err != nil {
+			writeQueryCredentialSecretError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	}
 }
 

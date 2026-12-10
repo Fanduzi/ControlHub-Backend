@@ -73,6 +73,16 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 	}
 	assertPrimaryKeyColumns(t, db, "query_execution_claims", "target_resource_id", "client_execution_id")
 
+	// active_query_leases is keyed by active_id (varchar), not an auto-increment id.
+	for _, columnName := range []string{"target_resource_id", "actor_user_id", "actor_machine_principal_id", "owner_user_id", "killed_by_user_id"} {
+		assertUnsignedBigintColumn(t, db, "active_query_leases", columnName)
+	}
+	assertPrimaryKeyColumns(t, db, "active_query_leases", "active_id")
+
+	// user_mfa_totp is keyed by user_id (bigint unsigned).
+	assertUnsignedBigintColumn(t, db, "user_mfa_totp", "user_id")
+	assertPrimaryKeyColumns(t, db, "user_mfa_totp", "user_id")
+
 	for _, tableName := range []string{
 		"roles",
 		"users",
@@ -107,6 +117,8 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"governance_webhooks",
 		"governance_webhook_deliveries",
 		"query_credential_secrets",
+		"active_query_leases",
+		"user_mfa_totp",
 		"audit_events",
 	} {
 		assertNoForeignKeys(t, db, tableName)
@@ -154,8 +166,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 48 {
-		t.Fatalf("migration version = %d, want 48", maxVersion)
+	if maxVersion != 49 {
+		t.Fatalf("migration version = %d, want 49", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -185,6 +197,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"machine_principals", "machine_principal_credentials",
 		"collector_scan_ledger", "collector_ci_scan_states", "git_service_catalog_dependencies", "pg_execution_lock_checks", "service_deployments", "service_investigation_runs",
 		"query_execution_claims", "query_access_requests", "governance_webhooks", "governance_webhook_deliveries", "query_credential_secrets",
+		"active_query_leases", "user_mfa_totp",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {
@@ -241,6 +254,12 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	}
 	if !indexExists(t, db, "governance_webhook_deliveries", "idx_webhook_deliveries_webhook_id") {
 		t.Error("expected idx_webhook_deliveries_webhook_id on governance_webhook_deliveries")
+	}
+	if !indexExists(t, db, "active_query_leases", "idx_active_query_leases_heartbeat") {
+		t.Error("expected idx_active_query_leases_heartbeat on active_query_leases")
+	}
+	if !indexExists(t, db, "active_query_leases", "idx_active_query_leases_replica_cancel") {
+		t.Error("expected idx_active_query_leases_replica_cancel on active_query_leases")
 	}
 	var viewerCount int
 	if err := db.QueryRow(`SELECT count(*) FROM roles WHERE name = 'viewer'`).Scan(&viewerCount); err != nil || viewerCount != 1 {

@@ -12,6 +12,7 @@ type ManagedUser struct {
 	DisplayName string    `json:"displayName"`
 	Role        string    `json:"role"`
 	IsActive    bool      `json:"isActive"`
+	MFAEnabled  bool      `json:"mfaEnabled"`
 	CreatedAt   time.Time `json:"createdAt"`
 }
 

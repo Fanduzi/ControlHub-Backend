@@ -53,6 +53,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		MachineCredentialService:     machines,
 		AuthService:                  authService,
 		UserAdminService:             &boundaryUserAdminStub{},
+		UserMFAService:               &boundaryUserMFAStub{},
 		WebhookService:               &boundaryWebhookStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -473,6 +474,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"currentPassword":"old-password-1","newPassword":"new-password-2"}`
 	case "POST /me/sessions/revoke-all":
 		return `{"currentPassword":"old-password-1"}`
+	case "POST /me/mfa/totp/verify":
+		return `{"code":"123456"}`
+	case "POST /me/mfa/totp/disable":
+		return `{"currentPassword":"old-password-1","code":"123456"}`
 	case "POST /admin/webhooks":
 		return `{"name":"Boundary Hook","url":"https://hooks.example.com/controlhub","signingSecret":"whsec_boundary_secret_1234","eventTypes":["query_execution.killed"]}`
 	case "PATCH /admin/webhooks/{id}":
@@ -537,6 +542,35 @@ func (*boundaryUserAdminStub) ChangeOwnPassword(context.Context, service.Authent
 
 func (*boundaryUserAdminStub) RevokeOwnSessions(context.Context, service.AuthenticatedUser, model.RevokeOwnSessionsRequest) (model.SessionMutationResponse, error) {
 	return model.SessionMutationResponse{Status: "revoked", SessionsRevoked: true}, nil
+}
+
+type boundaryUserMFAStub struct{}
+
+func (*boundaryUserMFAStub) Status(context.Context, service.AuthenticatedUser) (model.UserMFATOTPStatusResponse, error) {
+	return model.UserMFATOTPStatusResponse{Enabled: false}, nil
+}
+
+func (*boundaryUserMFAStub) Enroll(_ context.Context, actor service.AuthenticatedUser) (model.UserMFATOTPEnrollResponse, error) {
+	return model.UserMFATOTPEnrollResponse{
+		Secret:     "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+		OTPAuthURL: "otpauth://totp/ControlHub:" + actor.Email + "?algorithm=SHA1&digits=6&issuer=ControlHub&period=30&secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+		Issuer:     "ControlHub",
+		Account:    actor.Email,
+		EnrolledAt: time.Now().UTC(),
+	}, nil
+}
+
+func (*boundaryUserMFAStub) VerifyAndEnable(context.Context, service.AuthenticatedUser, model.UserMFATOTPVerifyRequest) (model.UserMFATOTPStatusResponse, error) {
+	now := time.Now().UTC()
+	return model.UserMFATOTPStatusResponse{Enabled: true, EnrolledAt: &now, VerifiedAt: &now}, nil
+}
+
+func (*boundaryUserMFAStub) Disable(context.Context, service.AuthenticatedUser, model.UserMFATOTPDisableRequest) (model.UserMFATOTPStatusResponse, error) {
+	return model.UserMFATOTPStatusResponse{Enabled: false}, nil
+}
+
+func (*boundaryUserMFAStub) AdminResetMFA(context.Context, service.AuthenticatedUser, uint64) (model.SessionMutationResponse, error) {
+	return model.SessionMutationResponse{Status: "mfa_reset", SessionsRevoked: true}, nil
 }
 
 type boundaryWebhookStub struct{}
@@ -649,4 +683,13 @@ func (*boundaryQueryCredentialSecretStub) Upsert(_ context.Context, actor servic
 
 func (*boundaryQueryCredentialSecretStub) Delete(context.Context, service.AuthenticatedUser, string) error {
 	return nil
+}
+
+func (*boundaryQueryCredentialSecretStub) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{
+		PrimaryKeyID:   "derived-v1",
+		TotalCount:     0,
+		RewrappedCount: 0,
+		SkippedCount:   0,
+	}, nil
 }

@@ -8,7 +8,9 @@ Explicit, operator-invoked database maintenance commands shared by `controlhub` 
 | migrate.go | Strict `MigrateAction` parser (`up`, `status`, `down-one`), password-safe MySQL DSN normalization (`parseTime=true`), and non-global `goose.NewProvider` execution against embedded `migrations.FS` |
 | bootstrap_admin.go | Operator-supplied `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` validation, Argon2id upsert with `authorization_version` rotation, and password-safe reporting |
 | collect_health.go | Read-only TCP health collector (`controlhub collect health`) that discovers active `database_instance` CIs via env-var Machine Credential auth, dials host:port without SQL sessions/credentials, and reports canonical `healthy`/`warning`/`critical` observations |
-| opscli_test.go | Unit tests for strict subcommand parsing, password-safe DSN and credential errors, report redaction, and sqlmock migration/bootstrap seams |
+| vault_rewrap.go | Vault master-key keyring resolution (`CONTROLHUB_CREDENTIAL_ENCRYPTION_*` / `JWT_SECRET`), atomic `query_credential_secrets` re-encryption with counts-only audit, and zero-secret reporting |
+| audit_prune.go | Bounded chunked `audit_events` retention pruning (`--before-days` hard floor 7, `--batch-size` 1..10000, `--dry-run`) |
+| opscli_test.go | Unit tests for strict subcommand parsing, password-safe DSN and credential errors, report redaction, vault rewrap, audit prune, and sqlmock seams |
 | collect_health_test.go | Unit tests covering `controlhub collect health` flag validation, env-only bearer auth, pagination, loopback TCP probing, `--dry-run`, `--environment`, and failure paths |
 | deploy_artifacts_test.go | Static verification of Helm chart metadata/templates, Prometheus alerting rules, Grafana dashboard metrics, and release workflow YAML |
 

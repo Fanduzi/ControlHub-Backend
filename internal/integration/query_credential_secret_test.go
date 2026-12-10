@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,7 +19,9 @@ import (
 
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/opscli"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
 	"github.com/fan/controlhub/internal/service"
@@ -420,6 +423,119 @@ func TestQueryCredentialSecret_RealMySQL_ManagedLifecycleRotationAndFallback(t *
 	// Verify repo GetSecretByRef returns ErrQueryCredentialSecretNotFound after delete.
 	if _, err := mysql.NewQueryCredentialSecretRepository(db).GetSecretByRef(context.Background(), ref); err != service.ErrQueryCredentialSecretNotFound {
 		t.Fatalf("GetSecretByRef after delete err = %v, want ErrQueryCredentialSecretNotFound", err)
+	}
+}
+
+func TestQueryCredentialSecret_RealMySQL_VaultRewrapAPIAndCLI(t *testing.T) {
+	db := setupTestDB(t)
+	assertSchemaChainBaseline(t, db)
+
+	adminID := insertAuthzTestUser(t, db, "rewrap-it-admin@example.com", "admin")
+	const refLegacy = "REWRAP_LEGACY_MYSQL_RO"
+	const refCurrent = "REWRAP_CURRENT_MYSQL_RO"
+	const refCLI = "REWRAP_CLI_MYSQL_RO"
+	t.Cleanup(func() {
+		_, _ = db.Exec(`delete from query_credential_secrets where credential_ref in (?, ?, ?)`, refLegacy, refCurrent, refCLI)
+		_, _ = db.Exec(`delete from audit_events where event_type = 'query.credential.vault_rewrapped' or actor_user_id = ?`, adminID)
+		deleteAuthzTestUser(t, db, adminID)
+	})
+
+	keyV1 := bytes.Repeat([]byte{0x31}, credvault.KeySizeBytes)
+	keyV2 := bytes.Repeat([]byte{0x32}, credvault.KeySizeBytes)
+	keyV3 := bytes.Repeat([]byte{0x33}, credvault.KeySizeBytes)
+
+	ringV1, err := credvault.NewKeyring("k_v1", keyV1, nil)
+	if err != nil {
+		t.Fatalf("ringV1: %v", err)
+	}
+	ringV2, err := credvault.NewKeyring("k_v2", keyV2, map[string][]byte{"k_v1": keyV1})
+	if err != nil {
+		t.Fatalf("ringV2: %v", err)
+	}
+	ringV3, err := credvault.NewKeyring("k_v3", keyV3, map[string][]byte{"k_v2": keyV2})
+	if err != nil {
+		t.Fatalf("ringV3: %v", err)
+	}
+
+	const dsnLegacy = "ro:rewrap-legacy-secret-111@tcp(10.0.0.10:3306)/orders"
+	const dsnCurrent = "ro:rewrap-current-secret-222@tcp(10.0.0.11:3306)/billing"
+	repo := mysql.NewQueryCredentialSecretRepository(db)
+
+	ctV1, kidV1, err := ringV1.Encrypt(refLegacy, dsnLegacy)
+	if err != nil {
+		t.Fatalf("encrypt legacy: %v", err)
+	}
+	if _, _, err := repo.UpsertSecretWithAudit(context.Background(), refLegacy, kidV1, ctV1, adminID); err != nil {
+		t.Fatalf("seed legacy secret: %v", err)
+	}
+	ctV2, kidV2, err := ringV2.Encrypt(refCurrent, dsnCurrent)
+	if err != nil {
+		t.Fatalf("encrypt current: %v", err)
+	}
+	if _, _, err := repo.UpsertSecretWithAudit(context.Background(), refCurrent, kidV2, ctV2, adminID); err != nil {
+		t.Fatalf("seed current secret: %v", err)
+	}
+
+	// Boot API with keyV2 as primary and keyV1 as legacy.
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret:                      authzIntegrationSecret,
+		CredentialEncryptionKeyID:      "k_v2",
+		CredentialEncryptionKey:        keyV2,
+		CredentialEncryptionLegacyKeys: map[string][]byte{"k_v1": keyV1},
+	})
+	defer parts.Close()
+	router := api.NewRouter(deps)
+	adminToken := mustLogin(t, router, "rewrap-it-admin@example.com", "secret123")
+
+	rwRec := doBearerBody(t, router, http.MethodPost, "/admin/query-credential-secrets/rewrap", `{}`, adminToken)
+	if rwRec.Code != http.StatusOK || rwRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST /admin/query-credential-secrets/rewrap = %d cc=%q body=%s", rwRec.Code, rwRec.Header().Get("Cache-Control"), rwRec.Body.String())
+	}
+	assertNoPlaintextSecretLeak(t, "rewrap API response", rwRec.Body.String(), dsnLegacy, "rewrap-legacy-secret-111")
+	var apiRes model.QueryCredentialSecretRewrapResult
+	if err := json.Unmarshal(rwRec.Body.Bytes(), &apiRes); err != nil {
+		t.Fatalf("decode rewrap response: %v", err)
+	}
+	if apiRes.PrimaryKeyID != "k_v2" || apiRes.RewrappedCount < 1 || apiRes.SkippedCount < 1 {
+		t.Fatalf("unexpected API rewrap counts: %+v", apiRes)
+	}
+
+	// Verify legacy row is now encrypted under k_v2 and decrypts with primary-only k_v2 ring!
+	recAfterAPI, err := repo.GetSecretByRef(context.Background(), refLegacy)
+	if err != nil {
+		t.Fatalf("GetSecretByRef after API rewrap: %v", err)
+	}
+	if recAfterAPI.KeyID != "k_v2" || !strings.HasPrefix(recAfterAPI.DSNCiphertext, "cv1.k_v2.") {
+		t.Fatalf("legacy secret not rewrapped to k_v2: %+v", recAfterAPI)
+	}
+	primaryOnlyV2, _ := credvault.NewKeyring("k_v2", keyV2, nil)
+	if plain, err := primaryOnlyV2.Decrypt(refLegacy, recAfterAPI.DSNCiphertext); err != nil || plain != dsnLegacy {
+		t.Fatalf("decrypt with primary-only k_v2 = (%q, %v)", plain, err)
+	}
+
+	// Now test CLI opscli.RunVaultRewrap rotating k_v2 -> k_v3!
+	cliRes, err := opscli.RunVaultRewrap(context.Background(), db, ringV3)
+	if err != nil {
+		t.Fatalf("opscli.RunVaultRewrap: %v", err)
+	}
+	if cliRes.PrimaryKeyID != "k_v3" || cliRes.RewrappedCount < 2 {
+		t.Fatalf("unexpected CLI rewrap result: %+v", cliRes)
+	}
+	var report bytes.Buffer
+	opscli.PrintVaultRewrapReport(&report, cliRes)
+	assertNoPlaintextSecretLeak(t, "CLI rewrap report", report.String(), dsnLegacy, "rewrap-legacy-secret-111")
+	if !strings.Contains(report.String(), "primaryKeyId: k_v3") {
+		t.Fatalf("CLI rewrap report missing primaryKeyId: %s", report.String())
+	}
+
+	// Verify audit events exist (both API and CLI) with zero DSN leakage.
+	var rewrapAudits int
+	if err := db.QueryRow(`select count(*) from audit_events where event_type = 'query.credential.vault_rewrapped'`).Scan(&rewrapAudits); err != nil || rewrapAudits < 2 {
+		t.Fatalf("rewrap audit count = %d err=%v, want >= 2", rewrapAudits, err)
+	}
+	var leakCount int
+	if err := db.QueryRow(`select count(*) from audit_events where event_type = 'query.credential.vault_rewrapped' and (cast(changes as char) like '%rewrap-legacy-secret-111%' or cast(changes as char) like '%rewrap-current-secret-222%')`).Scan(&leakCount); err != nil || leakCount != 0 {
+		t.Fatalf("vault_rewrapped audit leaked DSN: count=%d err=%v", leakCount, err)
 	}
 }
 

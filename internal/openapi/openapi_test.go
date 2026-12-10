@@ -652,6 +652,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"ingestion_preview_stale",
 		"internal_error",
 		"invalid_credentials",
+		"invalid_mfa_code",
 		"invalid_payload",
 		"invalid_request",
 		"last_admin_protected",
@@ -661,6 +662,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"machine_credential_revoked",
 		"machine_scope_denied",
 		"malformed_json",
+		"mfa_required",
 		"not_found",
 		"owner_not_found",
 		"page_out_of_range",
@@ -774,6 +776,7 @@ func TestOpenAPIQueryCredentialSecretContract(t *testing.T) {
 	// Admin secret routes must remain operator-session-only (no machineCredential).
 	for _, route := range []struct{ path, method string }{
 		{"/admin/query-credential-secrets", "GET"},
+		{"/admin/query-credential-secrets/rewrap", "POST"},
 		{"/admin/query-credential-secrets/{credentialRef}", "PUT"},
 		{"/admin/query-credential-secrets/{credentialRef}", "DELETE"},
 	} {
@@ -785,6 +788,8 @@ func TestOpenAPIQueryCredentialSecretContract(t *testing.T) {
 		switch route.method {
 		case "GET":
 			op = pathItem.Get
+		case "POST":
+			op = pathItem.Post
 		case "PUT":
 			op = pathItem.Put
 		case "DELETE":
@@ -802,6 +807,17 @@ func TestOpenAPIQueryCredentialSecretContract(t *testing.T) {
 		}
 		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
 			t.Fatalf("%s %s must not declare x-machine-scope", route.method, route.path)
+		}
+	}
+
+	// Rewrap result schema must carry counts only and never expose DSN/ciphertext fields.
+	rewrap := doc.Components.Schemas["QueryCredentialSecretRewrapResult"]
+	if rewrap == nil || rewrap.Value == nil {
+		t.Fatal("QueryCredentialSecretRewrapResult schema missing")
+	}
+	for _, req := range []string{"primaryKeyId", "totalCount", "rewrappedCount", "skippedCount"} {
+		if rewrap.Value.Properties[req] == nil || !slices.Contains(rewrap.Value.Required, req) {
+			t.Fatalf("QueryCredentialSecretRewrapResult.%s must be required", req)
 		}
 	}
 }

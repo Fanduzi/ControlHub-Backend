@@ -228,11 +228,21 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeBFFJSON(w, http.StatusBadRequest, "invalid-request")
 		return
 	}
+	var totpCode string
+	if rawTOTP, hasTOTP := loginReq["totpCode"]; hasTOTP && rawTOTP != nil {
+		code, ok := rawTOTP.(string)
+		if !ok {
+			writeBFFJSON(w, http.StatusBadRequest, "invalid-request")
+			return
+		}
+		totpCode = code
+	}
 
 	upstreamPayload, err := json.Marshal(struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
-	}{Email: email, Password: password})
+		TOTPCode string `json:"totpCode,omitempty"`
+	}{Email: email, Password: password, TOTPCode: totpCode})
 	if err != nil {
 		writeBFFJSON(w, http.StatusServiceUnavailable, "service-unavailable")
 		return
@@ -254,6 +264,19 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case rec.status == http.StatusUnauthorized:
+		var backendErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(rec.body.Bytes(), &backendErr) == nil {
+			switch backendErr.Error {
+			case "mfa_required":
+				writeBFFJSON(w, http.StatusUnauthorized, "mfa-required")
+				return
+			case "invalid_mfa_code":
+				writeBFFJSON(w, http.StatusUnauthorized, "invalid-mfa-code")
+				return
+			}
+		}
 		writeBFFJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	case rec.status == http.StatusTooManyRequests:

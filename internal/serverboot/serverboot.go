@@ -3,8 +3,11 @@
 package serverboot
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -53,10 +56,18 @@ type Parts struct {
 	// WebhookDispatcher owns the bounded async outbound webhook worker pool.
 	// Drained cleanly by Close().
 	WebhookDispatcher *webhook.Dispatcher
+	// ActiveQueryRegistry owns the multi-replica active-query lease heartbeat
+	// and cancel-poll loop. Stopped cleanly by Close().
+	ActiveQueryRegistry *service.ActiveQueryRegistry
+	// UserMFAService exposes the concrete MFA service for deterministic test clock wiring.
+	UserMFAService *service.UserMFAService
 }
 
 // Close releases process-level resources owned by the assembled services.
 func (p Parts) Close() {
+	if p.ActiveQueryRegistry != nil {
+		p.ActiveQueryRegistry.Close()
+	}
 	if p.WebhookDispatcher != nil {
 		p.WebhookDispatcher.Close()
 	}
@@ -178,6 +189,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		WithPGClaimOrchestration(queryDisclosureRepo).
 		WithPersonalTableSchema(queryDisclosureRepo).
 		WithTargetPoolCache(targetPools)
+	if db != nil {
+		queryExecutionSvc.WithActiveQueryLeaseStore(mysql.NewActiveQueryLeaseRepository(db), buildReplicaID())
+	}
 
 	accessResolver := service.NewTargetAccessResolver(queryTargetRepo, queryExecutionRepo, credentialResolver)
 	querySchemaSvc := service.NewQuerySchemaService(
@@ -288,6 +302,12 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	userRepo := mysql.NewUserRepository(db).WithReadModel(cpStore)
 	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
 	userAdminSvc := service.NewUserAdminService(userRepo, authSvc)
+	var userMFASvc *service.UserMFAService
+	if credKeyring != nil {
+		userMFARepo := mysql.NewUserMFARepository(db).WithReadModel(cpStore)
+		authSvc.WithMFATOTP(userMFARepo, credKeyring)
+		userMFASvc = service.NewUserMFAService(userMFARepo, userRepo, authSvc, credKeyring, RealClock{})
+	}
 
 	var webhookSvc *service.WebhookService
 	var webhookDispatcher *webhook.Dispatcher
@@ -339,6 +359,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 			AuthService:                    authSvc,
 			UserAdminService:               userAdminSvc,
+			UserMFAService:                 userMFASvc,
 			WebhookService:                 webhookSvc,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
@@ -383,5 +404,22 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ControlPlaneStore:     cpStore,
 			AuditGroupCommitter:   auditCommitter,
 			WebhookDispatcher:     webhookDispatcher,
+			ActiveQueryRegistry:   queryExecutionSvc.ActiveQueryRegistry(),
+			UserMFAService:        userMFASvc,
 		}
+}
+
+func buildReplicaID() string {
+	var raw [6]byte
+	_, _ = rand.Read(raw[:])
+	suffix := hex.EncodeToString(raw[:])
+	host, _ := os.Hostname()
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "rep_" + suffix
+	}
+	if len(host) > 48 {
+		host = host[:48]
+	}
+	return host + "-" + suffix
 }

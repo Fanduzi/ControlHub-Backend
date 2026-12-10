@@ -37,6 +37,15 @@ func (*stubQueryCredentialSecretBoundaryAPI) Delete(context.Context, service.Aut
 	return nil
 }
 
+func (*stubQueryCredentialSecretBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{
+		PrimaryKeyID:   "derived-v1",
+		TotalCount:     0,
+		RewrappedCount: 0,
+		SkippedCount:   0,
+	}, nil
+}
+
 type failingQueryCredentialSecretAPI struct {
 	err error
 }
@@ -51,6 +60,10 @@ func (f *failingQueryCredentialSecretAPI) Upsert(context.Context, service.Authen
 
 func (f *failingQueryCredentialSecretAPI) Delete(context.Context, service.AuthenticatedUser, string) error {
 	return f.err
+}
+
+func (f *failingQueryCredentialSecretAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{}, f.err
 }
 
 func TestQueryCredentialSecretHandlers_StrictJSONHeadersAndErrors(t *testing.T) {
@@ -169,5 +182,23 @@ func TestQueryCredentialSecretHandlers_StrictJSONHeadersAndErrors(t *testing.T) 
 	r.ServeHTTP(metaRec, metaReq)
 	if metaRec.Code != http.StatusBadRequest || !strings.Contains(metaRec.Body.String(), `"validation_failed"`) {
 		t.Fatalf("PUT /query-targets/1/credential with dsn = %d %s, want 400 validation_failed", metaRec.Code, metaRec.Body.String())
+	}
+
+	// POST /admin/query-credential-secrets/rewrap accepts empty or {} body with Cache-Control: no-store and rejects unknown fields.
+	for _, body := range []string{"", "{}"} {
+		rwReq := httptest.NewRequest(http.MethodPost, "/admin/query-credential-secrets/rewrap", bytes.NewBufferString(body))
+		rwReq.Header.Set("Authorization", "Bearer "+adminToken)
+		rwRec := httptest.NewRecorder()
+		r.ServeHTTP(rwRec, rwReq)
+		if rwRec.Code != http.StatusOK || rwRec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("POST rewrap(%q) = %d cc=%q body=%s", body, rwRec.Code, rwRec.Header().Get("Cache-Control"), rwRec.Body.String())
+		}
+	}
+	rwBadReq := httptest.NewRequest(http.MethodPost, "/admin/query-credential-secrets/rewrap", bytes.NewBufferString(`{"extra":1}`))
+	rwBadReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rwBadRec := httptest.NewRecorder()
+	r.ServeHTTP(rwBadRec, rwBadReq)
+	if rwBadRec.Code != http.StatusBadRequest || !strings.Contains(rwBadRec.Body.String(), `"validation_failed"`) {
+		t.Fatalf("POST rewrap unknown field = %d %s, want 400 validation_failed", rwBadRec.Code, rwBadRec.Body.String())
 	}
 }

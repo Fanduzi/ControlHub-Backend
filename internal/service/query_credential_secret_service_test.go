@@ -108,6 +108,43 @@ func (m *memoryCredentialSecretStore) DeleteSecretWithAudit(_ context.Context, r
 	return nil
 }
 
+func (m *memoryCredentialSecretStore) RewrapSecretsWithAudit(
+	_ context.Context,
+	primaryKeyID string,
+	actorUserID uint64,
+	rewrap QueryCredentialSecretRewrapFunc,
+) (model.QueryCredentialSecretRewrapResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res := model.QueryCredentialSecretRewrapResult{
+		PrimaryKeyID: primaryKeyID,
+		TotalCount:   len(m.records),
+	}
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	updated := make(map[string]model.QueryCredentialSecretRecord, len(m.records))
+	for ref, rec := range m.records {
+		newKeyID, newCT, didRewrap, err := rewrap(rec)
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, err
+		}
+		if !didRewrap {
+			res.SkippedCount++
+			updated[ref] = rec
+			continue
+		}
+		rec.KeyID = newKeyID
+		rec.DSNCiphertext = newCT
+		if actorUserID > 0 {
+			rec.UpdatedByUserID = actorUserID
+		}
+		rec.RotatedAt = now
+		updated[ref] = rec
+		res.RewrappedCount++
+	}
+	m.records = updated
+	return res, nil
+}
+
 type recordingPoolInvalidator struct {
 	calls int
 }
@@ -336,5 +373,75 @@ func TestQueryCredentialSecretService_LifecycleValidationInvalidationAndWebhook(
 	}
 	if pools.calls != 3 {
 		t.Fatalf("pools.InvalidateAll calls after delete = %d, want 3", pools.calls)
+	}
+}
+
+func TestQueryCredentialSecretService_RewrapAll(t *testing.T) {
+	ctx := context.Background()
+	oldKey := bytes.Repeat([]byte{0x11}, credvault.KeySizeBytes)
+	newKey := bytes.Repeat([]byte{0x22}, credvault.KeySizeBytes)
+	oldRing, err := credvault.NewKeyring("k1", oldKey, nil)
+	if err != nil {
+		t.Fatalf("oldRing: %v", err)
+	}
+	rotatedRing, err := credvault.NewKeyring("k2", newKey, map[string][]byte{"k1": oldKey})
+	if err != nil {
+		t.Fatalf("rotatedRing: %v", err)
+	}
+
+	store := newMemoryCredentialSecretStore()
+	const legacyDSN = "ro:legacy-secret-pw@tcp(db1.internal:3306)/orders"
+	const currentDSN = "ro:current-secret-pw@tcp(db2.internal:3306)/billing"
+	ctOld, _, err := oldRing.Encrypt("ORDERS_RO", legacyDSN)
+	if err != nil {
+		t.Fatalf("old Encrypt: %v", err)
+	}
+	ctNew, _, err := rotatedRing.Encrypt("BILLING_RO", currentDSN)
+	if err != nil {
+		t.Fatalf("new Encrypt: %v", err)
+	}
+	store.records["ORDERS_RO"] = model.QueryCredentialSecretRecord{
+		ID: 1, CredentialRef: "ORDERS_RO", KeyID: "k1", DSNCiphertext: ctOld, UpdatedByUserID: 1,
+	}
+	store.records["BILLING_RO"] = model.QueryCredentialSecretRecord{
+		ID: 2, CredentialRef: "BILLING_RO", KeyID: "k2", DSNCiphertext: ctNew, UpdatedByUserID: 1,
+	}
+
+	svc := NewQueryCredentialSecretService(store, rotatedRing, nil, nil, nil)
+
+	// Non-admin refused.
+	if _, err := svc.RewrapAll(ctx, viewerActor()); !errors.Is(err, ErrQueryCredentialForbidden) {
+		t.Fatalf("non-admin RewrapAll err = %v, want ErrQueryCredentialForbidden", err)
+	}
+
+	// Admin rewraps legacy row, skips already-primary row.
+	res, err := svc.RewrapAll(ctx, adminActor())
+	if err != nil {
+		t.Fatalf("RewrapAll: %v", err)
+	}
+	if res.PrimaryKeyID != "k2" || res.TotalCount != 2 || res.RewrappedCount != 1 || res.SkippedCount != 1 {
+		t.Fatalf("RewrapAll result = %+v, want primary=k2 total=2 rewrapped=1 skipped=1", res)
+	}
+	if store.records["ORDERS_RO"].KeyID != "k2" || !strings.HasPrefix(store.records["ORDERS_RO"].DSNCiphertext, "cv1.k2.") {
+		t.Fatalf("ORDERS_RO not rewrapped under k2: %+v", store.records["ORDERS_RO"])
+	}
+
+	// Retiring legacy key k1 now decrypts both secrets cleanly!
+	primaryOnly, err := credvault.NewKeyring("k2", newKey, nil)
+	if err != nil {
+		t.Fatalf("primaryOnly: %v", err)
+	}
+	gotLegacy, err := primaryOnly.Decrypt("ORDERS_RO", store.records["ORDERS_RO"].DSNCiphertext)
+	if err != nil || gotLegacy != legacyDSN {
+		t.Fatalf("Decrypt rewrapped ORDERS_RO = (%q, %v)", gotLegacy, err)
+	}
+
+	// Second run is a no-op (rewrapped=0, skipped=2).
+	res2, err := svc.RewrapAll(ctx, adminActor())
+	if err != nil {
+		t.Fatalf("second RewrapAll: %v", err)
+	}
+	if res2.RewrappedCount != 0 || res2.SkippedCount != 2 || res2.TotalCount != 2 {
+		t.Fatalf("second RewrapAll = %+v, want rewrapped=0 skipped=2", res2)
 	}
 }
