@@ -595,3 +595,27 @@ The Query Workbench ownership boundary for database, object, and completion
 metadata: one query target and one database. Worksheets may share metadata only
 while this identity is unchanged; changing either part immediately makes the
 prior metadata unavailable.
+
+### DB-Managed Workbook Engine Configuration
+
+An administrator-managed MySQL record (`workbook_engine_configs`) binding one
+active ClickHouse, Redis, or MongoDB `database_instance` CI to its validated
+non-secret workbook scope (endpoint, database, user, optional TLS/CA PEM,
+approved users, tables/keys/collections, and run limits), `credentialRef`, and
+fail-closed `environmentPolicy` (`disabled`, `non_prod_only`, or
+`all_environments`). Passwords, DSNs, and private keys are rejected at the write
+boundary; runtime secrets resolve exclusively through the AES-256-GCM Managed
+Credential Vault (`CompositeCredentialResolver`) with environment fallback. Every
+write or delete commits atomically with an audit event and immediately invalidates
+cached target connection pools.
+
+### Production Capability Graduation Boundary
+
+The deployment-policy boundary distinguishing opt-in capabilities governed by
+per-target policies, scopes, and budgets (Deployment Investigation, Personal
+Query Tokens, Git Service Catalog Sync, PostgreSQL Lock Evidence, and workbook
+engines — all permitted in production mode when explicitly enabled) from
+strictly non-production security relaxations (`CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS=on`,
+plaintext HTTP Console/OIDC origins, and insecure BFF cookies — always refused
+outside `CONTROLHUB_ENVIRONMENT=nonproduction`). See
+[ADR 2026-12-10](docs/decisions/2026-12-10-company-ops-platform-architecture.md).

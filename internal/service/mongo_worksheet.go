@@ -5,13 +5,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -49,12 +47,13 @@ var (
 // their approved databases. Each discovery or Run reads a fresh snapshot of the
 // operator-owned approval(s); every Run is an index-gated find or bounded aggregate.
 type MongoWorksheet struct {
-	path        string
-	execution   *QueryExecutionService
-	limiter     *worksheetRunLimiter
-	snapshotKey []byte
-	poolCache   *TargetPoolCache
-	warnings    workbookWarningLog
+	path         string
+	execution    *QueryExecutionService
+	limiter      *worksheetRunLimiter
+	snapshotKey  []byte
+	poolCache    *TargetPoolCache
+	managedStore WorkbookEngineManagedStore
+	warnings     workbookWarningLog
 }
 
 func NewMongoWorksheet(path string, execution *QueryExecutionService, snapshotKey string) *MongoWorksheet {
@@ -72,6 +71,13 @@ func (s *MongoWorksheet) WithTargetPoolCache(cache *TargetPoolCache) *MongoWorks
 	return s
 }
 
+// WithManagedConfigStore attaches the DB-managed workbook engine configuration
+// store so MongoDB targets configured in MySQL merge with file-based configs.
+func (s *MongoWorksheet) WithManagedConfigStore(store WorkbookEngineManagedStore) *MongoWorksheet {
+	s.managedStore = store
+	return s
+}
+
 type mongoApproval struct {
 	TargetID       uint64                                           `json:"targetId"`
 	Environment    string                                           `json:"environment"`
@@ -79,6 +85,7 @@ type mongoApproval struct {
 	User           string                                           `json:"user"`
 	CredentialRef  string                                           `json:"credentialRef"`
 	CAPEM          string                                           `json:"caPem"`
+	ServerName     string                                           `json:"serverName,omitempty"`
 	Users          []uint64                                         `json:"users"`
 	Database       string                                           `json:"database"`
 	Collections    map[string]map[string]model.ResultDisclosureMode `json:"collections"`
@@ -86,122 +93,11 @@ type mongoApproval struct {
 	MaxTimeMS      *int                                             `json:"maxTimeMS"`
 	Limits         *worksheetRunLimitsWire                          `json:"limits"`
 
-	limits    worksheetRunLimits
-	maxTimeMS int64
-}
-
-func mongoFieldNameValid(name string) bool {
-	return name == "_id" || (mongoField.MatchString(name) && !strings.HasPrefix(name, "__"))
-}
-
-func mongoProjectionPathValid(path string) bool {
-	parts := strings.Split(path, ".")
-	if len(parts) > 4 || len(path) > 128 {
-		return false
-	}
-	return !slices.ContainsFunc(parts, func(part string) bool { return !mongoFieldNameValid(part) })
-}
-
-func parseMongoApproval(data []byte) (mongoApproval, uint64, string, bool) {
-	var a mongoApproval
-	if json.Unmarshal(data, &a) != nil {
-		return mongoApproval{}, 0, "invalid_json", false
-	}
-	if a.TargetID == 0 || !isApprovedNonProduction(a.Environment) {
-		return mongoApproval{}, 0, "invalid_approval", false
-	}
-	if _, _, ok := validWorkbookHostPort(a.Address); !ok {
-		return mongoApproval{}, 0, "invalid_approval", false
-	}
-	if len(a.Users) == 0 || !mongoName.MatchString(a.User) || model.ValidateCredentialRef(a.CredentialRef) != nil || !mongoName.MatchString(a.Database) || len(a.Collections) == 0 {
-		return mongoApproval{}, 0, "invalid_approval", false
-	}
-	for collection, fields := range a.Collections {
-		if !mongoName.MatchString(collection) || len(fields) == 0 || len(fields) > mongoCollectionFields {
-			return mongoApproval{}, 0, "invalid_approval", false
-		}
-		for field, mode := range fields {
-			if !mongoProjectionPathValid(field) || mode.Validate() != nil {
-				return mongoApproval{}, 0, "invalid_approval", false
-			}
-			for end := strings.LastIndexByte(field, '.'); end >= 0; end = strings.LastIndexByte(field[:end], '.') {
-				if _, exists := fields[field[:end]]; exists {
-					return mongoApproval{}, 0, "invalid_approval", false
-				}
-			}
-		}
-	}
-	maxTimeMS := int64(mongoDefaultMaxTimeMS)
-	if a.MaxTimeMS != nil {
-		if *a.MaxTimeMS < 50 || *a.MaxTimeMS > 2000 {
-			return mongoApproval{}, 0, "invalid_approval", false
-		}
-		maxTimeMS = int64(*a.MaxTimeMS)
-	}
-	a.maxTimeMS = maxTimeMS
-	limits, ok := a.Limits.resolve()
-	if !ok {
-		return mongoApproval{}, 0, "invalid_approval", false
-	}
-	a.limits = limits
-	return a, a.TargetID, "", true
-}
-
-func (a mongoApproval) capabilities() []string {
-	caps := make([]string, 0, 2)
-	if a.AllowAggregate {
-		caps = append(caps, "aggregate")
-	}
-	if len(a.Collections) > 0 {
-		caps = append(caps, "find")
-	}
-	slices.Sort(caps)
-	return caps
-}
-
-func (s *MongoWorksheet) loadApprovals() jsonApprovalSnapshot[mongoApproval] {
-	if s == nil || s.path == "" {
-		return jsonApprovalSnapshot[mongoApproval]{mode: model.WorkbookEngineModeDisabled}
-	}
-	return loadJSONApprovalSet(model.WorkbookEngineMongoDB, s.path, mongoManifestMaxBytes, parseMongoApproval, &s.warnings)
-}
-
-// Diagnostics returns a metadata-only runtime configuration summary for the
-// MongoDB workbook engine. It never exposes host paths, filenames, secrets, or CA PEMs.
-func (s *MongoWorksheet) Diagnostics() model.WorkbookEngineDiagnostic {
-	snap := s.loadApprovals()
-	targets := make([]model.WorkbookEngineTargetSummary, 0, len(snap.targets))
-	for _, a := range snap.targets {
-		targets = append(targets, model.WorkbookEngineTargetSummary{
-			TargetID:      a.TargetID,
-			Environment:   a.Environment,
-			CredentialRef: a.CredentialRef,
-			Capabilities:  a.capabilities(),
-		})
-	}
-	return model.WorkbookEngineDiagnostic{
-		Engine:            model.WorkbookEngineMongoDB,
-		Mode:              snap.mode,
-		InvalidFileCount:  snap.invalidFileCount,
-		ConfiguredTargets: sortWorkbookTargetSummaries(targets),
-	}
-}
-
-func (s *MongoWorksheet) approval(target model.QueryTarget, user uint64) (mongoApproval, error) {
-	var a mongoApproval
-	t := target.ConnectionContext
-	if t.Engine != "mongodb" || !isApprovedNonProduction(t.Environment) || t.Host == "" || t.Port < 1 || t.Port > 65535 || user == 0 {
-		return a, ErrQueryNotAllowed
-	}
-	snap := s.loadApprovals()
-	matched, ok := snap.targets[target.ResourceID]
-	if !ok {
-		return a, ErrQueryNotAllowed
-	}
-	if matched.Environment != t.Environment || matched.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) || !slices.Contains(matched.Users, user) {
-		return a, ErrQueryNotAllowed
-	}
-	return matched, nil
+	limits            worksheetRunLimits
+	maxTimeMS         int64
+	managed           bool
+	managedVersion    uint64
+	environmentPolicy model.QueryEnvironmentPolicy
 }
 
 type mongoCredential struct {
@@ -240,32 +136,53 @@ func mongoCredentialURL(secret, address, database string) (mongoCredential, erro
 }
 
 func (s *MongoWorksheet) binding(ctx context.Context, target model.QueryTarget, a mongoApproval) (mongoCredential, *tls.Config, error) {
-	meta, err := s.execution.executions.GetCredential(ctx, target.ResourceID, "")
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrInvalidCredentialMetadata) {
+	if s == nil || s.execution == nil || s.execution.credentials == nil {
+		return mongoCredential{}, nil, ErrQueryNotAllowed
+	}
+	if a.managed {
+		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, target.ConnectionContext.Environment) {
 			return mongoCredential{}, nil, ErrQueryNotAllowed
 		}
-		return mongoCredential{}, nil, ErrQueryBackendFailure
-	}
-	if !meta.Enabled || meta.Engine != "mongodb" || meta.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly || meta.CredentialRef != a.CredentialRef || meta.ValidateConnectionIdentity() != nil {
-		return mongoCredential{}, nil, ErrQueryNotAllowed
+	} else {
+		meta, err := s.execution.executions.GetCredential(ctx, target.ResourceID, "")
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, model.ErrInvalidCredentialMetadata) {
+				return mongoCredential{}, nil, ErrQueryNotAllowed
+			}
+			return mongoCredential{}, nil, ErrQueryBackendFailure
+		}
+		if !meta.Enabled || meta.Engine != "mongodb" || meta.EnvironmentPolicy != model.QueryEnvPolicyNonProdOnly || meta.CredentialRef != a.CredentialRef || meta.ValidateConnectionIdentity() != nil {
+			return mongoCredential{}, nil, ErrQueryNotAllowed
+		}
 	}
 	secret, err := s.execution.credentials.Resolve(ctx, a.CredentialRef)
 	if err != nil {
 		return mongoCredential{}, nil, ErrQueryNotAllowed
 	}
 	cred, err := mongoCredentialURL(secret, a.Address, a.Database)
-	roots := x509.NewCertPool()
-	if err != nil || cred.username != a.User || !roots.AppendCertsFromPEM([]byte(a.CAPEM)) {
+	if err != nil || cred.username != a.User {
 		return mongoCredential{}, nil, ErrQueryNotAllowed
 	}
-	return cred, &tls.Config{RootCAs: roots, ServerName: target.ConnectionContext.Host, MinVersion: tls.VersionTLS12}, nil
+	var roots *x509.CertPool
+	if a.CAPEM != "" {
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM([]byte(a.CAPEM)) {
+			return mongoCredential{}, nil, ErrQueryNotAllowed
+		}
+	} else if !a.managed {
+		return mongoCredential{}, nil, ErrQueryNotAllowed
+	}
+	serverName := target.ConnectionContext.Host
+	if a.ServerName != "" {
+		serverName = a.ServerName
+	}
+	return cred, &tls.Config{RootCAs: roots, ServerName: serverName, MinVersion: tls.VersionTLS12}, nil
 }
 
 // ApplyWorksheetActions projects the caller's approved collections and fields
 // into the existing object list.
 func (s *MongoWorksheet) ApplyWorksheetActions(ctx context.Context, target *model.QueryTarget, user uint64) {
-	a, err := s.approval(*target, user)
+	a, err := s.approvalContext(ctx, *target, user)
 	if err != nil {
 		return
 	}
@@ -300,6 +217,12 @@ func (s *MongoWorksheet) ApplyWorksheetActions(ctx context.Context, target *mode
 	policyNote := "Non-production, index-backed find on approved collections and fields"
 	if a.AllowAggregate {
 		policyNote = "Non-production, index-backed find and bounded aggregate on approved collections and fields"
+	}
+	if a.managed && isProductionEnvironment(target.ConnectionContext.Environment) {
+		policyNote = "Governed index-backed find on approved collections and fields (all environments policy)"
+		if a.AllowAggregate {
+			policyNote = "Governed index-backed find and bounded aggregate on approved collections and fields (all environments policy)"
+		}
 	}
 	target.Governance.PolicyNotes = []string{policyNote}
 }
@@ -363,7 +286,7 @@ func (s *MongoWorksheet) read(ctx context.Context, cancel context.CancelFunc, id
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}
-	a, err := s.approval(target, user)
+	a, err := s.approvalContext(ctx, target, user)
 	if err != nil {
 		return nil, nil, false, nil, 0, err
 	}

@@ -15,7 +15,7 @@ func (s *QueryExplainService) explainClickHouseTarget(ctx context.Context, user 
 	attempt, cancel := context.WithTimeout(ctx, defaultQueryTimeout)
 	defer cancel()
 	var plan NormalizeResult
-	lease, err := s.clickHouse.acquireTarget(target.ResourceID)
+	lease, err := s.clickHouse.acquireTargetContext(attempt, target.ResourceID)
 	if err == nil {
 		defer lease.Close()
 		err = s.clickHouse.sessionWithLease(attempt, lease, target, user, func(conn ch.Conn, a chApproval, c chCatalog) error {

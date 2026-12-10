@@ -78,6 +78,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 	t.Cleanup(targetPools.Close)
 	credentialResolver := service.NewCompositeCredentialResolver(credSecretRepo, credKeyring, envResolver)
 	queryCredentialSecretSvc := service.NewQueryCredentialSecretService(credSecretRepo, credKeyring, envResolver, targetPools, wallClock{})
+	workbookEngineRepo := mysql.NewWorkbookEngineConfigRepository(db)
+	workbookEngineConfigSvc := service.NewWorkbookEngineConfigService(workbookEngineRepo, resourceRepo, credentialResolver, targetPools)
+	queryDisclosureRepo := mysql.NewQueryDisclosureRepository(db)
 	queryExecutionSvc := service.NewQueryExecutionService(
 		queryTargetRepo,
 		queryExecutionRepo,
@@ -87,12 +90,16 @@ func TestOpenAPIFuzz(t *testing.T) {
 		wallClock{},
 		service.NewMySQLSchemaInspector(),
 		service.NewQueryDisclosureService(
-			mysql.NewQueryDisclosureRepository(db),
-			mysql.NewQueryDisclosureRepository(db),
+			queryDisclosureRepo,
+			queryDisclosureRepo,
 			service.NewMySQLSchemaInspector(),
 			queryTargetRepo,
 		),
 	)
+	chPreview := service.NewCHPreview("", queryExecutionSvc, queryDisclosureRepo).WithTargetPoolCache(targetPools).WithManagedConfigStore(workbookEngineRepo)
+	t.Cleanup(func() { _ = chPreview.Close() })
+	redisWorksheet := service.NewRedisWorksheet("", queryExecutionSvc).WithTargetPoolCache(targetPools).WithManagedConfigStore(workbookEngineRepo)
+	mongoWorksheet := service.NewMongoWorksheet("", queryExecutionSvc, "fuzz-test-jwt-secret").WithTargetPoolCache(targetPools).WithManagedConfigStore(workbookEngineRepo)
 	queryCredentialSvc := service.NewQueryCredentialService(queryTargetRepo, queryExecutionRepo, credentialResolver)
 	machinePrincipalSvc := service.NewMachinePrincipalService(mysql.NewMachinePrincipalRepository(db))
 
@@ -130,6 +137,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 	readinessChecker := mysql.NewReadinessChecker(db, expectedMigrationVersion)
 	fuzzTopology := service.NewTopologyService(relationRepo)
 	deps := api.Dependencies{
+		CHPreview:                      chPreview,
+		RedisWorksheet:                 redisWorksheet,
+		MongoWorksheet:                 mongoWorksheet,
 		ResourceService:                service.NewResourceService(resourceRepo, relationRepo),
 		RelationService:                service.NewRelationService(relationRepo),
 		TopologyService:                fuzzTopology,
@@ -152,6 +162,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		QueryTargetService:             service.NewQueryTargetService(queryTargetRepo).WithCredentialReader(queryExecutionRepo).WithCredentialResolver(credentialResolver),
 		QueryCredentialService:         queryCredentialSvc,
 		QueryCredentialSecretService:   queryCredentialSecretSvc,
+		WorkbookEngineConfigService:    workbookEngineConfigSvc,
 		PersonalTableSchemaService:     queryExecutionSvc,
 		PGLockEvidenceService:          queryExecutionSvc,
 		QueryExecutionService:          queryExecutionSvc,
@@ -221,6 +232,10 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/admin/query-credential-secrets/rewrap"},
 		{http.MethodPut, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		{http.MethodDelete, "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
+		{http.MethodGet, "/admin/workbook-engines"},
+		{http.MethodGet, "/admin/workbook-engines/1"},
+		{http.MethodPut, "/admin/workbook-engines/1"},
+		{http.MethodDelete, "/admin/workbook-engines/1"},
 		{http.MethodGet, "/me/mfa/totp"},
 		{http.MethodPost, "/me/mfa/totp/enroll"},
 		{http.MethodPost, "/me/mfa/totp/verify"},

@@ -71,7 +71,7 @@ func (s *RedisWorksheet) SearchKeys(ctx context.Context, identity model.QueryExe
 
 func (s *RedisWorksheet) searchKeys(ctx context.Context, user uint64, target model.QueryTarget, pattern string) (RedisKeySearchResult, error) {
 	var empty RedisKeySearchResult
-	a, err := s.approval(target, user)
+	a, err := s.approvalContext(ctx, target, user)
 	if err != nil {
 		return empty, err
 	}

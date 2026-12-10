@@ -126,6 +126,10 @@ func All() []Operation {
 		{RouterAdmin, "POST", "/admin/query-credential-secrets/rewrap", "/admin/query-credential-secrets/rewrap"},
 		{RouterAdmin, "PUT", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
 		{RouterAdmin, "DELETE", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},
+		{RouterAdmin, "GET", "/admin/workbook-engines", "/admin/workbook-engines"},
+		{RouterAdmin, "GET", "/admin/workbook-engines/{resourceId}", "/admin/workbook-engines/22"},
+		{RouterAdmin, "PUT", "/admin/workbook-engines/{resourceId}", "/admin/workbook-engines/22"},
+		{RouterAdmin, "DELETE", "/admin/workbook-engines/{resourceId}", "/admin/workbook-engines/22"},
 		// Investigation reads and personal draft creation (fresh human session or personal token);
 		// rerun mutations remain operator session only.
 		{FreshAnyRole, "GET", "/resources/{id}/deployment-investigation", "/resources/1/deployment-investigation"},

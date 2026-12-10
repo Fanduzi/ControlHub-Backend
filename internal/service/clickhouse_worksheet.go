@@ -103,7 +103,7 @@ func (s *CHPreview) runWorksheet(ctx context.Context, identity model.QueryExecut
 			return nil
 		})
 	}
-	lease, err := s.acquireTarget(target.ResourceID)
+	lease, err := s.acquireTargetContext(attempt, target.ResourceID)
 	if identity.Kind == model.QueryExecutionActorUser {
 		rec.ActorUserID = identity.ID
 	} else {
@@ -132,7 +132,7 @@ func (s *CHPreview) validateSavedQuery(ctx context.Context, target model.QueryTa
 	if err := (model.QueryExecuteRequest{Statement: statement}).ValidateShape(); err != nil {
 		return ErrQueryValidationFailed
 	}
-	lease, err := s.acquireTarget(target.ResourceID)
+	lease, err := s.acquireTargetContext(ctx, target.ResourceID)
 	if err != nil {
 		return err
 	}

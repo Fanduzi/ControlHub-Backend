@@ -136,12 +136,18 @@ func TestLoadAcceptsMissingQueryExecutionTokenMaxAgeEnvVar(t *testing.T) {
 	}
 }
 
-func TestPersonalQueryGateRequiresNonproduction(t *testing.T) {
+func TestPersonalQueryGateProductionGraduated(t *testing.T) {
 	for _, tc := range []struct {
 		mode, environment string
 		enabled, valid    bool
 	}{
-		{"", "", false, true}, {"off", "production", false, true}, {"on", "nonproduction", true, true}, {"on", "production", false, false}, {"on", "", false, false}, {"yes", "nonproduction", false, false},
+		{"", "", false, true},
+		{"off", "production", false, true},
+		{"on", "nonproduction", true, true},
+		{"on", "production", true, true},
+		{"on", "", true, true},
+		{"yes", "nonproduction", false, false},
+		{"yes", "production", false, false},
 	} {
 		t.Setenv("CONTROLHUB_PERSONAL_QUERY_TOKENS", tc.mode)
 		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
@@ -152,7 +158,7 @@ func TestPersonalQueryGateRequiresNonproduction(t *testing.T) {
 	}
 }
 
-func TestCatalogCollectorRequiresNonproduction(t *testing.T) {
+func TestCatalogCollectorProductionGraduated(t *testing.T) {
 	for _, tc := range []struct {
 		value, environment string
 		want               uint64
@@ -160,10 +166,11 @@ func TestCatalogCollectorRequiresNonproduction(t *testing.T) {
 	}{
 		{"", "production", 0, true},
 		{"19", "nonproduction", 19, true},
-		{"19", "production", 0, false},
-		{"19", "", 0, false},
+		{"19", "production", 19, true},
+		{"19", "", 19, true},
 		{"0", "nonproduction", 0, false},
-		{"invalid", "nonproduction", 0, false},
+		{"0", "production", 0, false},
+		{"invalid", "production", 0, false},
 	} {
 		t.Setenv("CONTROLHUB_CATALOG_COLLECTOR_ID", tc.value)
 		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
@@ -174,7 +181,7 @@ func TestCatalogCollectorRequiresNonproduction(t *testing.T) {
 	}
 }
 
-func TestDeploymentInvestigationGate(t *testing.T) {
+func TestDeploymentInvestigationGateProductionGraduated(t *testing.T) {
 	for _, tc := range []struct {
 		value, environment string
 		enabled, valid     bool
@@ -182,8 +189,10 @@ func TestDeploymentInvestigationGate(t *testing.T) {
 		{"", "production", false, true},
 		{"off", "nonproduction", false, true},
 		{"on", "nonproduction", true, true},
-		{"on", "production", false, false},
+		{"on", "production", true, true},
+		{"on", "", true, true},
 		{"ON", "nonproduction", false, false},
+		{"ON", "production", false, false},
 	} {
 		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
 		t.Setenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION", tc.value)
@@ -194,16 +203,19 @@ func TestDeploymentInvestigationGate(t *testing.T) {
 	}
 }
 
-func TestPGLockEvidenceRequiresNonproductionAndHTTPEntries(t *testing.T) {
+func TestPGLockEvidenceProductionGraduatedRequiresHTTPEntries(t *testing.T) {
 	for _, tc := range []struct {
 		value, environment, pgEntries string
 		enabled, valid                bool
 	}{
 		{"", "production", "on", false, true},
 		{"on", "nonproduction", "on", true, true},
-		{"on", "production", "on", false, false},
+		{"on", "production", "on", true, true},
+		{"on", "", "on", true, true},
 		{"on", "nonproduction", "off", false, false},
-		{"ON", "nonproduction", "on", false, false},
+		{"on", "production", "off", false, false},
+		{"on", "production", "", false, false},
+		{"ON", "production", "on", false, false},
 	} {
 		t.Setenv("CONTROLHUB_ENVIRONMENT", tc.environment)
 		t.Setenv("CONTROLHUB_PG_HTTP_ENTRIES", tc.pgEntries)
@@ -290,12 +302,14 @@ func unsetEnv(t *testing.T, key string) {
 	})
 }
 
-// The loaded metric name must reach the returned Config, or a normal start
-// would build PromQL with an empty metric while validation still passed.
+// The loaded metric name must reach the returned Config in both production and
+// nonproduction modes, while keeping HTTPS bearer-token and URL fail-closed
+// guards intact.
 func TestLoadCarriesTheInvestigationMetricName(t *testing.T) {
-	t.Setenv("CONTROLHUB_ENVIRONMENT", "nonproduction")
+	t.Setenv("CONTROLHUB_ENVIRONMENT", "production")
 	t.Setenv("CONTROLHUB_DEPLOYMENT_INVESTIGATION", "on")
 	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL", "https://prometheus.invalid")
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN", "prom-bearer-token")
 	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC", "")
 	cfg, err := Load()
 	if err != nil {
@@ -304,6 +318,13 @@ func TestLoadCarriesTheInvestigationMetricName(t *testing.T) {
 	if cfg.InvestigationMetricsMetric != "http_request_duration_seconds_bucket" {
 		t.Fatalf("default metric = %q", cfg.InvestigationMetricsMetric)
 	}
+	// Bearer token over plaintext HTTP must still fail closed in production.
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL", "http://prometheus.invalid")
+	if _, err := Load(); err == nil {
+		t.Fatal("bearer token over non-HTTPS Prometheus URL must be refused")
+	}
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_URL", "https://prometheus.invalid")
+	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN", "")
 	t.Setenv("CONTROLHUB_INVESTIGATION_PROMETHEUS_METRIC", "prometheus_http_request_duration_seconds_bucket")
 	cfg, err = Load()
 	if err != nil {
@@ -389,6 +410,12 @@ func TestLoadWebhookAllowPrivateValidation(t *testing.T) {
 	t.Setenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS", "on")
 	if _, err := Load(); err == nil {
 		t.Fatal("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS=on must be rejected in production")
+	}
+
+	t.Setenv("CONTROLHUB_ENVIRONMENT", "")
+	t.Setenv("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS", "on")
+	if _, err := Load(); err == nil {
+		t.Fatal("CONTROLHUB_WEBHOOK_ALLOW_PRIVATE_URLS=on must be rejected when CONTROLHUB_ENVIRONMENT is unset")
 	}
 
 	t.Setenv("CONTROLHUB_ENVIRONMENT", "nonproduction")

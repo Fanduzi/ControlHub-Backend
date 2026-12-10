@@ -159,6 +159,10 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"disable own mfa totp stays operator session only", http.MethodPost, "/me/mfa/totp/disable", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin reset user mfa stays operator session only", http.MethodPost, "/admin/users/7/reset-mfa", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"workbook engines diagnostics stays operator session only", http.MethodGet, "/ops/workbook-engines", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"list workbook engine configs stays operator session only", http.MethodGet, "/admin/workbook-engines", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"get workbook engine config stays operator session only", http.MethodGet, "/admin/workbook-engines/22", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"upsert workbook engine config stays operator session only", http.MethodPut, "/admin/workbook-engines/22", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
+		{"delete workbook engine config stays operator session only", http.MethodDelete, "/admin/workbook-engines/22", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -176,6 +180,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.UserMFAService = &stubUserMFABoundaryAPI{}
 			server.deps.WebhookService = &stubWebhookBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
+			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			req.Header.Set("Authorization", "Bearer chmp_route-test.secret")
 			rec := httptest.NewRecorder()

@@ -56,6 +56,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		UserMFAService:               &boundaryUserMFAStub{},
 		WebhookService:               &boundaryWebhookStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
+		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
 		OwnerService:                 service.NewOwnerService(dictRepo),
 		RoleService:                  service.NewRoleService(dictRepo),
@@ -486,6 +487,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Updated Boundary Hook"}`
 	case "PUT /admin/query-credential-secrets/{credentialRef}":
 		return `{"dsn":"ro:boundary-secret@tcp(127.0.0.1:3306)/orders"}`
+	case "PUT /admin/workbook-engines/{resourceId}":
+		return `{"engine":"redis","credentialRef":"REDIS_BOUNDARY_RO","environmentPolicy":"non_prod_only","enabled":true,"config":{"address":"127.0.0.1:6379","user":"ro_reader","users":[1],"keys":{"order:1":"raw_copy_allowed"}}}`
 	default:
 		return ""
 	}
@@ -713,4 +716,54 @@ func (*boundaryQueryCredentialSecretStub) RewrapAll(context.Context, service.Aut
 		RewrappedCount: 0,
 		SkippedCount:   0,
 	}, nil
+}
+
+type boundaryWorkbookEngineConfigStub struct{}
+
+func (*boundaryWorkbookEngineConfigStub) List(context.Context) ([]model.WorkbookEngineConfigSummary, error) {
+	return []model.WorkbookEngineConfigSummary{}, nil
+}
+
+func (*boundaryWorkbookEngineConfigStub) Get(_ context.Context, resourceID uint64) (model.WorkbookEngineConfigSummary, error) {
+	now := time.Now().UTC()
+	uid := uint64(1)
+	return model.WorkbookEngineConfigSummary{
+		ResourceID:        resourceID,
+		ResourceName:      "redis-boundary-01",
+		EnvironmentSlug:   "staging",
+		Engine:            model.WorkbookEngineTypeRedis,
+		CredentialRef:     "REDIS_BOUNDARY_RO",
+		EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly,
+		Enabled:           true,
+		Version:           1,
+		SecretSource:      model.QueryCredentialSecretSourceManaged,
+		Config:            json.RawMessage(`{"address":"127.0.0.1:6379","user":"ro_reader","users":[1],"keys":{"order:1":"raw_copy_allowed"}}`),
+		UpdatedByUserID:   &uid,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}, nil
+}
+
+func (*boundaryWorkbookEngineConfigStub) Upsert(_ context.Context, actor service.AuthenticatedUser, resourceID uint64, input model.WorkbookEngineConfigUpsertInput) (model.WorkbookEngineConfigSummary, bool, error) {
+	now := time.Now().UTC()
+	uid := actor.ID
+	return model.WorkbookEngineConfigSummary{
+		ResourceID:        resourceID,
+		ResourceName:      "redis-boundary-01",
+		EnvironmentSlug:   "staging",
+		Engine:            input.Engine,
+		CredentialRef:     input.CredentialRef,
+		EnvironmentPolicy: input.EnvironmentPolicy,
+		Enabled:           input.Enabled,
+		Version:           1,
+		SecretSource:      model.QueryCredentialSecretSourceManaged,
+		Config:            input.Config,
+		UpdatedByUserID:   &uid,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}, true, nil
+}
+
+func (*boundaryWorkbookEngineConfigStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
 }

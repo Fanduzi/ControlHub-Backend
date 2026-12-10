@@ -52,8 +52,8 @@ func TestDoctorCLI_RealMySQL(t *testing.T) {
 		DB:              db,
 		EmbeddedConsole: true,
 	})
-	if okReport.Status != opscli.DoctorOK || okReport.HasFailure() || len(okReport.Checks) != 7 {
-		t.Fatalf("healthy doctor report = %+v, want status=ok with 7 checks", okReport)
+	if okReport.Status != opscli.DoctorOK || okReport.HasFailure() || len(okReport.Checks) != 8 {
+		t.Fatalf("healthy doctor report = %+v, want status=ok with 8 checks", okReport)
 	}
 
 	// Strictly read-only: no rows added or mutated.
@@ -110,7 +110,7 @@ func TestDoctorCLI_RealMySQL(t *testing.T) {
 		t.Fatalf("PrintDoctorReport text: %v", err)
 	}
 	var decoded opscli.DoctorReport
-	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil || decoded.Status != opscli.DoctorWarn || len(decoded.Checks) != 7 {
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil || decoded.Status != opscli.DoctorWarn || len(decoded.Checks) != 8 {
 		t.Fatalf("decoded JSON report = (%+v, %v)", decoded, err)
 	}
 	for _, secret := range []string{jwtSecret, primaryKeyB64, legacyKeyB64, bffKeyB64, "secret-dsn-password", legacyCT} {

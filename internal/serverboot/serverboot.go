@@ -271,21 +271,32 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		}
 	}
 
-	var preview *service.CHPreview
+	workbookEngineRepo := mysql.NewWorkbookEngineConfigRepository(db)
+	workbookEngineConfigSvc := service.NewWorkbookEngineConfigService(
+		workbookEngineRepo,
+		resourceRepo,
+		credentialResolver,
+		targetPools,
+	)
+
+	preview := service.NewCHPreview(cfg.CHPreviewDir, queryExecutionSvc, queryDisclosureRepo).
+		WithTargetPoolCache(targetPools).
+		WithManagedConfigStore(workbookEngineRepo)
+	queryExplainSvc.WithCHExplain(preview)
+	querySavedStatementSvc.WithCHContext(preview)
 	if cfg.CHPreviewDir != "" {
-		preview = service.NewCHPreview(cfg.CHPreviewDir, queryExecutionSvc, queryDisclosureRepo).WithTargetPoolCache(targetPools)
-		queryExplainSvc.WithCHExplain(preview)
-		querySavedStatementSvc.WithCHContext(preview)
 		queryCredentialSvc.EnableCHPreviewCredentials()
 	}
-	var redisWorksheet *service.RedisWorksheet
+	redisWorksheet := service.NewRedisWorksheet(cfg.RedisWorksheetPath, queryExecutionSvc).
+		WithTargetPoolCache(targetPools).
+		WithManagedConfigStore(workbookEngineRepo)
 	if cfg.RedisWorksheetPath != "" {
-		redisWorksheet = service.NewRedisWorksheet(cfg.RedisWorksheetPath, queryExecutionSvc).WithTargetPoolCache(targetPools)
 		queryCredentialSvc.EnableRedisWorksheetCredentials()
 	}
-	var mongoWorksheet *service.MongoWorksheet
+	mongoWorksheet := service.NewMongoWorksheet(cfg.MongoWorksheetPath, queryExecutionSvc, cfg.JWTSecret).
+		WithTargetPoolCache(targetPools).
+		WithManagedConfigStore(workbookEngineRepo)
 	if cfg.MongoWorksheetPath != "" {
-		mongoWorksheet = service.NewMongoWorksheet(cfg.MongoWorksheetPath, queryExecutionSvc, cfg.JWTSecret).WithTargetPoolCache(targetPools)
 		queryCredentialSvc.EnableMongoWorksheetCredentials()
 	}
 	// Personal tokens discover only the names their owner's approval already
@@ -396,6 +407,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			QueryTargetService:             queryTargetSvc,
 			QueryCredentialService:         queryCredentialSvc,
 			QueryCredentialSecretService:   queryCredentialSecretSvc,
+			WorkbookEngineConfigService:    workbookEngineConfigSvc,
 			PersonalTableSchemaService:     queryExecutionSvc,
 			PGLockEvidenceService:          queryExecutionSvc,
 			QueryExecutionService:          queryExecutionSvc,

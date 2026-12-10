@@ -25,8 +25,14 @@ func TestBuild_DefaultClosedProductionGates(t *testing.T) {
 	if deps.GitServiceCatalogService != nil {
 		t.Fatal("expected GitServiceCatalogService nil when CatalogCollectorID is 0")
 	}
-	if deps.CHPreview != nil || deps.RedisWorksheet != nil || deps.MongoWorksheet != nil {
-		t.Fatal("expected optional workbook engines nil when config paths are empty")
+	if deps.WorkbookEngineConfigService == nil {
+		t.Fatal("expected WorkbookEngineConfigService wired for DB-managed workbook configs")
+	}
+	if deps.CHPreview == nil || deps.RedisWorksheet == nil || deps.MongoWorksheet == nil {
+		t.Fatal("expected workbook engines wired with DB-managed store even when file paths are empty")
+	}
+	if deps.CHPreview.Diagnostics().Mode != "disabled" || deps.RedisWorksheet.Diagnostics().Mode != "disabled" || deps.MongoWorksheet.Diagnostics().Mode != "disabled" {
+		t.Fatal("expected workbook engines to report disabled mode when neither file paths nor DB configs are present")
 	}
 	if pgsql.IsInitialized() {
 		t.Fatal("default-closed Build must not eagerly compile the PostgreSQL WASM parser when PGHTTPEntries is false")

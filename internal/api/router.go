@@ -52,6 +52,7 @@ type Dependencies struct {
 	// additionally require the admin role (enforced in the handler).
 	QueryCredentialService       queryCredentialAPI
 	QueryCredentialSecretService queryCredentialSecretAPI
+	WorkbookEngineConfigService  workbookEngineConfigAPI
 	// Query schema metadata (Phase 38I). querySchemaAPI is the thin interface
 	// the handlers depend on; the concrete *service.QuerySchemaService satisfies
 	// it. All three routes require a fresh bearer token.
@@ -459,6 +460,16 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Post("/admin/query-credential-secrets/rewrap", handleRewrapQueryCredentialSecrets(deps.QueryCredentialSecretService))
 			r.Put("/admin/query-credential-secrets/{credentialRef}", handleUpsertQueryCredentialSecret(deps.QueryCredentialSecretService))
 			r.Delete("/admin/query-credential-secrets/{credentialRef}", handleDeleteQueryCredentialSecret(deps.QueryCredentialSecretService))
+		})
+	}
+	if deps.WorkbookEngineConfigService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/workbook-engines", handleListWorkbookEngineConfigs(deps.WorkbookEngineConfigService))
+			r.Get("/admin/workbook-engines/{resourceId}", handleGetWorkbookEngineConfig(deps.WorkbookEngineConfigService))
+			r.Put("/admin/workbook-engines/{resourceId}", handleUpsertWorkbookEngineConfig(deps.WorkbookEngineConfigService))
+			r.Delete("/admin/workbook-engines/{resourceId}", handleDeleteWorkbookEngineConfig(deps.WorkbookEngineConfigService))
 		})
 	}
 	return router

@@ -69,4 +69,65 @@ func TestOpenAPIWorkbookEnginesContractAndVersion(t *testing.T) {
 			t.Fatalf("WorkbookEngineTargetSummary must never declare sensitive property %q", forbidden)
 		}
 	}
+
+	// Admin DB-managed workbook engine config routes must remain operator-session-only.
+	for _, route := range []struct {
+		path     string
+		method   string
+		statuses []string
+	}{
+		{"/admin/workbook-engines", "GET", []string{"200", "401", "403"}},
+		{"/admin/workbook-engines/{resourceId}", "GET", []string{"200", "400", "401", "403", "404"}},
+		{"/admin/workbook-engines/{resourceId}", "PUT", []string{"200", "400", "401", "403", "404", "409"}},
+		{"/admin/workbook-engines/{resourceId}", "DELETE", []string{"204", "400", "401", "403", "404"}},
+	} {
+		pathItem := doc.Paths.Value(route.path)
+		if pathItem == nil {
+			t.Fatalf("path %s missing", route.path)
+		}
+		var adminOp *openapi3.Operation
+		switch route.method {
+		case "GET":
+			adminOp = pathItem.Get
+		case "PUT":
+			adminOp = pathItem.Put
+		case "DELETE":
+			adminOp = pathItem.Delete
+		}
+		if adminOp == nil {
+			t.Fatalf("operation %s %s missing", route.method, route.path)
+		}
+		if adminOp.Security == nil || !hasSecurity(*adminOp.Security, "bearerAuth") {
+			t.Fatalf("%s %s must require bearerAuth", route.method, route.path)
+		}
+		if hasSecurity(*adminOp.Security, "machineCredential") {
+			t.Fatalf("%s %s must remain operator-session-only (no machineCredential)", route.method, route.path)
+		}
+		if _, hasScope := adminOp.Extensions["x-machine-scope"]; hasScope {
+			t.Fatalf("%s %s must not declare x-machine-scope", route.method, route.path)
+		}
+		for _, status := range route.statuses {
+			if adminOp.Responses.Value(status) == nil {
+				t.Fatalf("%s %s missing documented response %s", route.method, route.path, status)
+			}
+		}
+	}
+
+	cfgSummary := doc.Components.Schemas["WorkbookEngineConfigSummary"]
+	if cfgSummary == nil || cfgSummary.Value == nil {
+		t.Fatal("WorkbookEngineConfigSummary schema missing")
+	}
+	for _, reqField := range []string{"resourceId", "resourceName", "environmentSlug", "engine", "credentialRef", "environmentPolicy", "enabled", "version", "secretSource", "config", "updatedByUserId", "createdAt", "updatedAt"} {
+		if cfgSummary.Value.Properties[reqField] == nil || !slices.Contains(cfgSummary.Value.Required, reqField) {
+			t.Fatalf("WorkbookEngineConfigSummary.%s must be required", reqField)
+		}
+	}
+	for _, forbidden := range []string{"dsn", "password", "ciphertext", "secret"} {
+		if cfgSummary.Value.Properties[forbidden] != nil {
+			t.Fatalf("WorkbookEngineConfigSummary must never declare secret property %q", forbidden)
+		}
+	}
+	if got := cfgSummary.Value.Properties["secretSource"].Value.Enum; !slices.Equal(got, []any{"managed", "env", "unconfigured"}) {
+		t.Fatalf("WorkbookEngineConfigSummary.secretSource enum = %v", got)
+	}
 }

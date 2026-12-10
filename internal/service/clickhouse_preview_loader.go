@@ -2,6 +2,7 @@ package service
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
@@ -34,7 +35,10 @@ type chApproval struct {
 	}
 	Limits *worksheetRunLimitsWire `json:"limits,omitempty"`
 
-	limits worksheetRunLimits
+	limits            worksheetRunLimits
+	managed           bool
+	managedVersion    uint64
+	environmentPolicy model.QueryEnvironmentPolicy
 }
 
 var chHostLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -164,7 +168,14 @@ func (a chApproval) capabilities() []string {
 
 func chMatchTargetUser(a chApproval, target model.QueryTarget, user uint64) bool {
 	t := target.ConnectionContext
-	if t.Engine != "clickhouse" || !isApprovedNonProduction(t.Environment) || a.Environment != t.Environment || a.TargetID != target.ResourceID {
+	if t.Engine != "clickhouse" || a.Environment != t.Environment || a.TargetID != target.ResourceID {
+		return false
+	}
+	if a.managed {
+		if !workbookEnvironmentPolicyAllows(a.environmentPolicy, t.Environment) {
+			return false
+		}
+	} else if !isApprovedNonProduction(t.Environment) {
 		return false
 	}
 	if user == 0 || !slices.Contains(a.Users, user) || t.Port < 1 || t.Port > 65535 || a.Address != net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) {
@@ -448,7 +459,33 @@ func (s *CHPreview) scanRoot(targetID uint64, acquireMatch bool) chScanResult {
 }
 
 func (s *CHPreview) acquireTarget(targetID uint64) (*chTargetLease, error) {
-	if s == nil || s.dir == "" || targetID == 0 {
+	return s.acquireTargetContext(context.Background(), targetID)
+}
+
+func (s *CHPreview) acquireTargetContext(ctx context.Context, targetID uint64) (*chTargetLease, error) {
+	if s == nil || targetID == 0 {
+		return nil, ErrQueryNotAllowed
+	}
+	if s.managedStore != nil {
+		qCtx, cancel := workbookManagedContext(ctx)
+		rows, err := s.managedStore.ListWorkbookEngineConfigsByEngine(qCtx, model.WorkbookEngineTypeClickHouse)
+		cancel()
+		if err != nil {
+			// Fail closed: never fall back to file approvals when DB revocation state cannot be read.
+			return nil, ErrQueryNotAllowed
+		}
+		for _, rec := range rows {
+			if rec.ResourceID != targetID {
+				continue
+			}
+			// Any DB-managed row for targetID overrides file approvals (even when disabled/archived).
+			if a, ca, ok := managedCHApprovalFromConfig(rec); ok {
+				return &chTargetLease{approval: a, ca: ca, release: func() {}}, nil
+			}
+			return nil, ErrQueryNotAllowed
+		}
+	}
+	if s.dir == "" {
 		return nil, ErrQueryNotAllowed
 	}
 	res := s.scanRoot(targetID, true)
@@ -462,9 +499,47 @@ func (s *CHPreview) acquireTarget(targetID uint64) (*chTargetLease, error) {
 // ClickHouse workbook engine. It never exposes host paths, filenames, secrets,
 // or CA PEM material.
 func (s *CHPreview) Diagnostics() model.WorkbookEngineDiagnostic {
+	return s.DiagnosticsContext(context.Background())
+}
+
+// DiagnosticsContext returns metadata-only ClickHouse workbook diagnostics
+// combining file-based and DB-managed targets.
+func (s *CHPreview) DiagnosticsContext(ctx context.Context) model.WorkbookEngineDiagnostic {
+	if s == nil {
+		return model.WorkbookEngineDiagnostic{
+			Engine:            model.WorkbookEngineClickHouse,
+			Mode:              model.WorkbookEngineModeDisabled,
+			ConfiguredTargets: []model.WorkbookEngineTargetSummary{},
+		}
+	}
 	res := s.scanRoot(0, false)
-	targets := make([]model.WorkbookEngineTargetSummary, 0, len(res.targets))
-	for _, a := range res.targets {
+	merged := make(map[uint64]chApproval, len(res.targets))
+	for id, a := range res.targets {
+		merged[id] = a
+	}
+	if s.managedStore != nil {
+		qCtx, cancel := workbookManagedContext(ctx)
+		rows, err := s.managedStore.ListWorkbookEngineConfigsByEngine(qCtx, model.WorkbookEngineTypeClickHouse)
+		cancel()
+		if err != nil {
+			// Fail closed: do not advertise file approvals when DB revocation state cannot be read.
+			merged = nil
+		} else {
+			for _, rec := range rows {
+				// Any DB-managed row for a resource overrides file approval (even when disabled/archived).
+				delete(merged, rec.ResourceID)
+				if a, _, ok := managedCHApprovalFromConfig(rec); ok {
+					merged[a.TargetID] = a
+				}
+			}
+		}
+	}
+	mode := res.mode
+	if mode == model.WorkbookEngineModeDisabled && len(merged) > 0 {
+		mode = model.WorkbookEngineModeMulti
+	}
+	targets := make([]model.WorkbookEngineTargetSummary, 0, len(merged))
+	for _, a := range merged {
 		targets = append(targets, model.WorkbookEngineTargetSummary{
 			TargetID:      a.TargetID,
 			Environment:   a.Environment,
@@ -474,9 +549,9 @@ func (s *CHPreview) Diagnostics() model.WorkbookEngineDiagnostic {
 	}
 	return model.WorkbookEngineDiagnostic{
 		Engine:            model.WorkbookEngineClickHouse,
-		Mode:              res.mode,
+		Mode:              mode,
 		InvalidFileCount:  res.invalidFileCount,
-		ConfiguredTargets: sortWorkbookTargetSummaries(targets),
+		ConfiguredTargets: capWorkbookTargetSummaries(targets),
 	}
 }
 
