@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1 -> v1.4.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1 -> v1.4.0 -> v1.5.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,11 +27,28 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.3.1 -> v1.4.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.4.0 -> v1.5.0`)
 
-ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056` -> `v1.4.0` `00057` + `00058`), verified against real MySQL 8.0/8.4 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `58 -> 54 -> 58`, `58 -> 52 -> 58`, `58 -> 50 -> 58`, and `controlhub doctor --json`).
+ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056` -> `v1.4.0` `00057` + `00058` -> `v1.5.0` `00059`), verified against real MySQL 8.0/8.4 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `59 -> 54 -> 59`, `59 -> 52 -> 59`, `59 -> 50 -> 59`, and `controlhub doctor --json`).
 
-### What Changes in `v1.4.0` (`00057` & `00058`)
+### What Changes in `v1.5.0` (`00059`)
+
+- **SOC2 / ISO27001 Enterprise Compliance Audit Center (`00059`)**:
+  - Adds immutable `compliance_evidence_exports` export ledger (`ON DELETE RESTRICT`, SHA-256 `CHAR(64)` digest columns, guarded `Down` procedure `guard_v150_compliance_down`) and time-leading export indexes `query_executions.idx_query_executions_created (created_at, id)` and `query_access_requests.idx_qar_created (created_at, id)`.
+  - Exposes fresh global admin (`Cache-Control: no-store`, machine credentials rejected with `403 machine_scope_denied`) `GET /admin/compliance/posture`, `GET /admin/compliance/evidence-packs`, and `POST /admin/compliance/evidence-packs` (deterministic `<= 90d`, `<= 10,000` rows/artifact, `<= 12 MiB` `.zip` archives with `manifest.json` per-file SHA-256 + `rootHash` and fail-closed self-audit).
+- **External Envelope KMS Provider (`ev1.`) & 7-Table Lock-Free Vault Rewrap**:
+  - Supports zero-SDK pure-Go envelope DEK wrapping via `vault_transit`, `aws_kms`, and `http_kms` (default remains local `env` `cv1.` AES-256-GCM keyring). Zero schema `ALTER` is required on ciphertext or `*_key_id` columns.
+  - Completes **7-table** Vault rewrap coverage (`query_credential_secrets`, `governance_webhooks`, `user_mfa_totp`, `alert_integrations`, `runbook_targets`, `im_callback_configs`, `ci_integrations`) via both `controlhub vault rewrap` and fresh global admin `POST /admin/security/vault/rewrap`, using lock-free Compare-And-Swap (`WHERE id = ? AND <ct> = ?`) so external KMS RPCs never hold InnoDB row locks.
+  - Adds fresh global admin `GET /admin/security/kms-status` and `POST /admin/security/kms-test`, upgrades `controlhub doctor` Check #4 (`credential_vault`) across all 7 secret tables, and adds Check #10 (`kms_provider`).
+  - **Rolling-Upgrade Order**: Roll **all** API/worker replicas to `v1.5.0` BEFORE enabling an external KMS provider or rewrapping existing `cv1.` rows to `ev1.` (earlier `v1.4.0` replicas cannot decrypt `ev1.` envelopes).
+- **Full `v1.2–v1.5` Zero-DB-Scrape Observability Pack & Helm KMS Support**:
+  - Adds 12 closed-enum in-process Prometheus metric families covering alert intake, incidents, escalations, durable outbox, changes, runbooks, IM callbacks, CI webhooks, discovery runs, KMS ops + latency histogram, and compliance exports with zero SQL queries during `GET /metrics`.
+  - Expands `deploy/observability/prometheus-alerts.yaml` (6 rule groups / 20 rules) and upgrades `deploy/observability/grafana-dashboard.json` (`version: 2`, 23 visualization panels across 5 collapsible rows). Re-apply both artifacts after upgrading.
+  - Adds non-secret `kms:` configuration under `charts/controlhub/values.yaml` (all KMS secrets remain strictly inside `existingSecret`).
+- **Guarded Rollback (`00059 -> 00058`)**:
+  - `guard_v150_compliance_down` refuses rollback with `SQLSTATE '45000'` while any row exists in `compliance_evidence_exports`. If you enabled external KMS (`ev1.`), first follow the zero-downtime `external KMS -> env` rollback runbook below to rewrap all 7 tables back to `cv1.` before rolling replicas back to `v1.4.0`.
+
+### Historical Notes: `v1.4.0` (`00057` & `00058`)
 
 - **SRE MCP/BYOA, Postmortem Drafts & Service SLOs (`00057`)**:
   - Widens `machine_principal_credentials` scope array check from `1..8` to `1..16` for personal-only `ops:read` and `postmortem:draft` scopes, and adds `incident_postmortem_drafts`, `resource_health_probe_buckets`, and `service_slos`.
@@ -116,16 +133,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.4.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.4.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.4.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.5.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.4.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.0 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -164,10 +181,11 @@ controlhub migrate up
 
 - `00057` widens `machine_principal_credentials` scope limits (`1..16`) and adds `incident_postmortem_drafts`, `resource_health_probe_buckets`, and `service_slos`.
 - `00058` adds `user_im_identities`, `im_callback_configs`, `im_callback_nonces`, `ci_integrations`, `service_deployments.actor_ci_integration_id` (3-way actor check + `VARCHAR(512)` `source_url`), and `'cloud'` in `discovery_runs.source`.
+- `00059` adds `compliance_evidence_exports` plus time-leading compliance export indexes `query_executions.idx_query_executions_created` and `query_access_requests.idx_qar_created`.
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.4.0` Application Replicas
+### Step 5: Roll Out `v1.5.0` Application Replicas
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -175,7 +193,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -183,13 +201,14 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary
 
-Update the image tag to `ghcr.io/fanduzi/controlhub:v1.4.0` (or replace the `controlhub` binary), restart replicas one by one, and wait for readiness on each node.
+Update the image tag to `ghcr.io/fanduzi/controlhub:v1.5.0` (or replace the `controlhub` binary), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
-1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 58` / `expectedSchemaVersion: 58`.
-2. Re-run `controlhub doctor` (or `controlhub doctor --json`) and verify exit code `0` with `schema`, `ha_readiness`, and `security_policy` reporting `OK`.
-3. Run `controlhub vault rewrap` (or `POST /admin/webhooks/rewrap`, `POST /admin/runbook-targets/rewrap`, `POST /admin/query-credential-secrets/rewrap`, `POST /admin/im-callbacks/rewrap`, and `POST /admin/ci-integrations/rewrap`) to re-encrypt any secrets sealed under legacy vault keys.
+1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 59` / `expectedSchemaVersion: 59`.
+2. Re-run `controlhub doctor` (or `controlhub doctor --json`) and verify exit code `0` across all 10 checks (`schema`, `credential_vault`, `ha_readiness`, `security_policy`, and `kms_provider` reporting `OK`).
+3. Run `controlhub vault rewrap` (or invoke `POST /admin/security/vault/rewrap` as a fresh global administrator) to re-encrypt any secrets sealed under legacy vault keys across all 7 secret tables.
+4. Apply the updated observability rules (`deploy/observability/prometheus-alerts.yaml`) and import `deploy/observability/grafana-dashboard.json` (`version: 2`).
 
 ### Application Rollback Procedure
 
@@ -240,18 +259,40 @@ What `security-policy reset` does atomically in one transaction:
 
 After resetting, administrators can immediately access the Console, re-enroll TOTP MFA, and re-enable enforcement flags safely.
 
-### Managed Credential Vault Key Rotation (`controlhub vault rewrap`)
+### Managed Credential Vault Key Rotation & Zero-Downtime KMS Cutover (`env <-> external KMS`)
 
-When rotating `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`:
+All **7 Vault-sealed secret tables** (`query_credential_secrets`, `governance_webhooks`, `user_mfa_totp`, `alert_integrations`, `runbook_targets`, `im_callback_configs`, `ci_integrations`) are re-encrypted atomically with lock-free Compare-And-Swap (`WHERE id = ? AND <ct> = ?`) via either `controlhub vault rewrap` or fresh global admin `POST /admin/security/vault/rewrap`.
+
+#### A. Rotating Local `env` Master Keys (`cv1.k1 -> cv1.k2`)
 
 1. Set the new key as `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`, assign a new `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID` (e.g., `k2`), and keep the old key in `CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS` (e.g., `k1=<old-base64-key>`).
 2. Roll ControlHub replicas with the updated keyring so both new and legacy ciphertexts decrypt seamlessly.
-3. Run `controlhub vault rewrap` (or trigger `POST /admin/query-credential-secrets/rewrap`, `POST /admin/runbook-targets/rewrap`, and `POST /admin/webhooks/rewrap` as a fresh admin):
+3. Run `controlhub vault rewrap` (or trigger `POST /admin/security/vault/rewrap` as a fresh global administrator):
    ```bash
    controlhub vault rewrap
    ```
-   All legacy-keyed rows in `query_credential_secrets`, `runbook_targets`, and `governance_webhooks` (including pre-`00052` plaintext webhook URL backfill and path-secret re-redaction) are re-encrypted under the primary key ID in atomic `FOR UPDATE` transactions and audited via counts-only `*.vault_rewrapped` events.
-4. Run `controlhub doctor` to confirm `legacySealedSecretCount: 0` before retiring the legacy key from `CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS`.
+4. Run `controlhub doctor --json` (or inspect `GET /admin/security/kms-status`) to confirm `legacyCount: 0` across all 7 tables before retiring the old key from `CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS`.
+
+#### B. Zero-Downtime Cutover: Local `env` (`cv1.`) -> External Envelope KMS (`ev1.`)
+
+1. Ensure **all** ControlHub replicas are running `v1.5.0` and keep your existing `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY` (and `CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS` / `JWT_SECRET`) configured in `existingSecret` so existing `cv1.` and `wh1.` rows continue decrypting throughout cutover.
+2. Add your external KMS credentials to `existingSecret` (`CONTROLHUB_KMS_VAULT_TOKEN`, AWS KMS keys, or `CONTROLHUB_KMS_HTTP_TOKEN`) and configure the non-secret provider values (`CONTROLHUB_KMS_PROVIDER=vault_transit|aws_kms|http_kms`, plus `kms.*` Helm values).
+3. Validate connectivity before rollout with read-only `controlhub doctor --json` (Check #10 `kms_provider` must report `OK`), then roll out all replicas.
+4. Run `POST /admin/security/kms-test` (ephemeral random-DEK round-trip with zero DB mutations) to verify live wrap + unwrap end-to-end.
+5. Rewrap all 7 tables from `cv1.` to `ev1.` without holding InnoDB row locks:
+   ```bash
+   controlhub vault rewrap
+   # Or via fresh global admin API: POST /admin/security/vault/rewrap
+   ```
+6. Verify `GET /admin/security/kms-status` and `controlhub doctor --json` show `legacyCount: 0` across all 7 tables (`query_credential_secrets`, `governance_webhooks`, `user_mfa_totp`, `alert_integrations`, `runbook_targets`, `im_callback_configs`, `ci_integrations`). Only after confirming zero `cv1.` rows remain may you retire old `CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS`.
+
+#### C. Zero-Downtime Rollback: External Envelope KMS (`ev1.`) -> Local `env` (`cv1.`)
+
+1. Ensure an explicit 32-byte `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY` + `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID` are set in `existingSecret`.
+2. Switch `CONTROLHUB_KMS_PROVIDER=env` while keeping your external KMS configured in read-only legacy decrypt mode via `CONTROLHUB_KMS_LEGACY_PROVIDER=<vault_transit|aws_kms|http_kms>` (and `CONTROLHUB_KMS_LEGACY_KEY_ID` if a custom logical key ID was used) so existing `ev1.` rows remain decryptable while new writes seal under `cv1.`.
+3. Roll out all replicas and verify `GET /admin/security/kms-status` reports active provider `env` and legacy provider `<previous>`.
+4. Run `controlhub vault rewrap` (or `POST /admin/security/vault/rewrap`) to re-seal all `ev1.` rows across all 7 tables back to `cv1.<primaryKeyId>.*`.
+5. Confirm `GET /admin/security/kms-status` and `controlhub doctor --json` show `legacyCount: 0` on all 7 tables, then remove `CONTROLHUB_KMS_LEGACY_PROVIDER` and the external KMS credentials from `existingSecret`.
 
 ### Audit Retention Pruning (`controlhub audit prune`)
 

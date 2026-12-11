@@ -112,6 +112,11 @@ migrationJob:
 # Optional secret keys:
 #   CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY
 #   CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS
+#   CONTROLHUB_KMS_VAULT_TOKEN
+#   CONTROLHUB_KMS_AWS_ACCESS_KEY_ID
+#   CONTROLHUB_KMS_AWS_SECRET_ACCESS_KEY
+#   CONTROLHUB_KMS_AWS_SESSION_TOKEN
+#   CONTROLHUB_KMS_HTTP_TOKEN
 #   CONTROLHUB_METRICS_TOKEN
 #   CONTROLHUB_OIDC_CLIENT_SECRET
 #   CONTROLHUB_COLLECTOR_TOKEN
@@ -147,6 +152,43 @@ oidc:
   adminGroups: ""
   editorGroups: ""
   viewerGroups: ""
+
+# External Envelope KMS configuration (non-secret settings only).
+# ALL KMS credentials (CONTROLHUB_KMS_VAULT_TOKEN, CONTROLHUB_KMS_AWS_ACCESS_KEY_ID,
+# CONTROLHUB_KMS_AWS_SECRET_ACCESS_KEY, CONTROLHUB_KMS_AWS_SESSION_TOKEN,
+# CONTROLHUB_KMS_HTTP_TOKEN) MUST be provided strictly via existingSecret
+# (or Vault Agent Injector file via kms.vault.tokenFile).
+kms:
+  # One of: env, vault_transit, aws_kms, http_kms
+  provider: env
+  # Optional rollback decryption provider (vault_transit, aws_kms, or http_kms) when migrating back to env.
+  legacyProvider: ""
+  # Optional explicit logical key ID matching ^[a-zA-Z0-9_-]{1,64}$ (auto-derived if empty).
+  keyId: ""
+  legacyKeyId: ""
+  # Bounded in-memory DEK unwrap cache TTL (0s disables caching; max 300s).
+  unwrapCacheTtl: "60s"
+  # Optional mounted custom CA certificate bundle path (must be an absolute path).
+  caFile: ""
+  # Optional mounted mTLS client certificate & key paths (must both be absolute paths).
+  clientCertFile: ""
+  clientKeyFile: ""
+  # Set true only for loopback KMS sidecars (e.g. Vault Agent Injector on 127.0.0.1).
+  allowLoopback: false
+  vault:
+    addr: ""
+    mount: "transit"
+    key: ""
+    namespace: ""
+    tokenFile: ""
+    derived: false
+  aws:
+    region: ""
+    keyId: ""
+    endpoint: ""
+  http:
+    endpoint: ""
+    keyId: ""
 
 # Production-graduated opt-in operational capabilities (all disabled / empty by default).
 deploymentInvestigation:

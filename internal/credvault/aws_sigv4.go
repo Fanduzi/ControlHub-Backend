@@ -33,9 +33,9 @@ func SignAWSKMSRequest(
 	payloadSum := sha256.Sum256(payload)
 	payloadHash := hex.EncodeToString(payloadSum[:])
 
-	host := req.Host
+	host := strings.ToLower(strings.TrimSpace(req.Host))
 	if host == "" {
-		host = req.URL.Host
+		host = strings.ToLower(strings.TrimSpace(req.URL.Host))
 	}
 	req.Host = host
 	req.Header.Set("Host", host)

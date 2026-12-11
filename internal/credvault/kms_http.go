@@ -162,6 +162,13 @@ func ValidateKMSEndpointURL(raw string, allowInsecureHTTP, allowLoopback bool) (
 	}
 
 	parsed.Scheme = scheme
+	if port := parsed.Port(); port != "" {
+		parsed.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		parsed.Host = "[" + host + "]"
+	} else {
+		parsed.Host = host
+	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	return parsed, nil
 }

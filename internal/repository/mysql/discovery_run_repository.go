@@ -92,7 +92,7 @@ func uniformIngestionEnvironmentID(rows []service.IngestionRow) *uint64 {
 	return &envID
 }
 
-func insertDiscoveryRunTx(ctx context.Context, tx *sql.Tx, in discoveryRunRecordInput) error {
+func insertDiscoveryRunTx(ctx context.Context, tx *sql.Tx, in discoveryRunRecordInput) (string, string, error) {
 	batchScanID := ""
 	var scanResultArg any
 	status := model.DiscoveryRunStatusCompleted
@@ -140,11 +140,11 @@ func insertDiscoveryRunTx(ctx context.Context, tx *sql.Tx, in discoveryRunRecord
 		len(in.Rows), in.CreatedCount, in.UpdatedCount, in.OmittedCount, in.SkippedCount,
 		in.StartedAt.UTC(), in.CompletedAt.UTC())
 	if err != nil {
-		return fmt.Errorf("insert discovery run projection: %w", err)
+		return "", "", fmt.Errorf("insert discovery run projection: %w", err)
 	}
 	runID64, err := res.LastInsertId()
 	if err != nil {
-		return fmt.Errorf("discovery run last insert id: %w", err)
+		return "", "", fmt.Errorf("discovery run last insert id: %w", err)
 	}
 	runID := uint64(runID64)
 
@@ -159,10 +159,10 @@ func insertDiscoveryRunTx(ctx context.Context, tx *sql.Tx, in discoveryRunRecord
 			insert ignore into discovery_run_resources (discovery_run_id, resource_id)
 			values (?, ?)
 		`, runID, resID); err != nil {
-			return fmt.Errorf("insert discovery run resource %d: %w", resID, err)
+			return "", "", fmt.Errorf("insert discovery run resource %d: %w", resID, err)
 		}
 	}
-	return nil
+	return source, status, nil
 }
 
 // DiscoveryRunRepository serves scoped read-only queries for GET /ops/discovery-runs.

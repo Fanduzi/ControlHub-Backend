@@ -187,7 +187,7 @@ func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []servic
 			return &preview, mapCollectorScanError(err)
 		}
 	}
-	if err := insertDiscoveryRunTx(ctx, tx, discoveryRunRecordInput{
+	discoverySource, discoveryStatus, err := insertDiscoveryRunTx(ctx, tx, discoveryRunRecordInput{
 		Rows:                    rows,
 		SeenResourceIDs:         seenResourceIDs,
 		ActorUserID:             actorUserID,
@@ -200,11 +200,15 @@ func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []servic
 		SkippedCount:            skippedCount,
 		StartedAt:               startedAt,
 		CompletedAt:             time.Now().UTC().Truncate(time.Microsecond),
-	}); err != nil {
+	})
+	if err != nil {
 		return &preview, err
 	}
 	if err := tx.Commit(); err != nil {
 		return &preview, fmt.Errorf("commit ingestion confirmation transaction: %w", err)
+	}
+	if r.onDiscoveryRun != nil {
+		r.onDiscoveryRun(discoverySource, discoveryStatus)
 	}
 	r.notifyReadModel(ctx)
 	return &preview, nil

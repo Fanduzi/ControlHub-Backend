@@ -63,6 +63,15 @@ type CIIntegrationService struct {
 	rateLimiter AlertIngestRateLimitStore
 	keyring     *credvault.Keyring
 	clock       Clock
+	onWebhook   func(provider, result string)
+}
+
+// WithMetricsObserver attaches a low-cardinality metric hook for inbound CI webhook outcomes.
+func (s *CIIntegrationService) WithMetricsObserver(fn func(provider, result string)) *CIIntegrationService {
+	if s != nil {
+		s.onWebhook = fn
+	}
+	return s
 }
 
 // NewCIIntegrationService constructs a CIIntegrationService.
@@ -288,7 +297,27 @@ func (s *CIIntegrationService) ProcessWebhook(
 	integrationKey string,
 	headers CIWebhookHeaders,
 	rawBody []byte,
-) (model.CIWebhookReceiptResult, error) {
+) (res model.CIWebhookReceiptResult, retErr error) {
+	provider := model.CIProviderGeneric
+	defer func() {
+		if s == nil || s.onWebhook == nil {
+			return
+		}
+		switch {
+		case retErr == nil:
+			s.onWebhook(provider, "succeeded")
+		case errors.Is(retErr, ErrCIWebhookUnauthorized):
+			s.onWebhook(provider, "unauthorized")
+		case errors.Is(retErr, ErrCICorrelationFailed):
+			s.onWebhook(provider, "correlation_failed")
+		case errors.Is(retErr, ErrChangeFreezeActive) || errors.Is(retErr, ErrChangeFreezeOverrideDenied):
+			s.onWebhook(provider, "freeze_blocked")
+		case errors.Is(retErr, ErrCIWebhookRateLimited):
+			s.onWebhook(provider, "rate_limited")
+		default:
+			s.onWebhook(provider, "rejected")
+		}
+	}()
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
 
 	checkAuthFailureRateLimit := func(knownKey bool) error {
@@ -320,6 +349,9 @@ func (s *CIIntegrationService) ProcessWebhook(
 			return model.CIWebhookReceiptResult{}, checkAuthFailureRateLimit(false)
 		}
 		return model.CIWebhookReceiptResult{}, err
+	}
+	if rec != nil && rec.Provider != "" {
+		provider = rec.Provider
 	}
 	if rec == nil || !rec.IsActive || s.keyring == nil {
 		_ = subtle.ConstantTimeCompare(fixedDummySHA256[:], fixedDummySHA256[:])

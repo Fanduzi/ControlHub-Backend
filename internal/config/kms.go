@@ -175,11 +175,13 @@ func ParseKMSConfig(getenv func(string) string) (KMSConfig, error) {
 
 	// Eagerly validate active and legacy external provider configurations so
 	// misconfigured KMS settings fail closed at config.Load().
+	var activeKeyID string
 	if cfg.Provider != credvault.ProviderNameEnv {
 		p, err := cfg.buildExternalProvider(cfg.Provider, cfg.LogicalKeyID)
 		if err != nil {
 			return KMSConfig{}, err
 		}
+		activeKeyID = p.KeyID()
 		if closer, ok := p.(interface{ Close() error }); ok {
 			_ = closer.Close()
 		}
@@ -193,8 +195,12 @@ func ParseKMSConfig(getenv func(string) string) (KMSConfig, error) {
 		if err != nil {
 			return KMSConfig{}, fmt.Errorf("legacy KMS provider: %w", err)
 		}
+		resolvedLegacyKeyID := p.KeyID()
 		if closer, ok := p.(interface{ Close() error }); ok {
 			_ = closer.Close()
+		}
+		if activeKeyID != "" && resolvedLegacyKeyID == activeKeyID {
+			return KMSConfig{}, fmt.Errorf("legacy KMS provider: %w: legacy KMS logical key ID collides with active KMS key ID %s", credvault.ErrDuplicateKeyID, resolvedLegacyKeyID)
 		}
 	}
 

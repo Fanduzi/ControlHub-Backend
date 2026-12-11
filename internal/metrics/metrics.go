@@ -68,6 +68,7 @@ type Registry struct {
 	mu            sync.RWMutex
 	httpTotal     map[routeStatusKey]uint64
 	httpDurations map[routeKey]*histogramValue
+	ops           *opsMetrics
 }
 
 // NewRegistry creates a Registry initialized with the given build version.
@@ -82,6 +83,7 @@ func NewRegistry(buildVersion string) *Registry {
 		buckets:       slices.Clone(DefaultDurationBuckets),
 		httpTotal:     make(map[routeStatusKey]uint64),
 		httpDurations: make(map[routeKey]*histogramValue),
+		ops:           newOpsMetrics(),
 	}
 }
 
@@ -308,6 +310,8 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		}
 	}
 	r.mu.RUnlock()
+
+	r.ops.writePrometheus(&b)
 
 	_, _ = io.WriteString(w, b.String())
 }

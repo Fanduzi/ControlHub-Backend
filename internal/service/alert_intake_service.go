@@ -81,12 +81,14 @@ type ActiveMaintenanceWindowReader interface {
 // shared MySQL rate limiting, batched exact CMDB correlation, PagingGate
 // suppression evaluation, incident storm protection, and scoped silence CRUD.
 type AlertIntakeService struct {
-	integrations *AlertIntegrationService
-	repo         AlertIntakeRepository
-	maintWindows ActiveMaintenanceWindowReader
-	rateLimiter  AlertIngestRateLimitStore
-	pagingGate   PagingGate
-	clock        Clock
+	integrations  *AlertIntegrationService
+	repo          AlertIntakeRepository
+	maintWindows  ActiveMaintenanceWindowReader
+	rateLimiter   AlertIngestRateLimitStore
+	pagingGate    PagingGate
+	clock         Clock
+	onAlertIntake func(provider, result string)
+	onIncident    func(severity, action string)
 }
 
 // NewAlertIntakeService constructs an AlertIntakeService.
@@ -124,6 +126,28 @@ func (s *AlertIntakeService) WithMaintenanceWindowReader(reader ActiveMaintenanc
 	return s
 }
 
+// WithAlertIntakeObserver attaches a low-cardinality metric hook for inbound alert intake outcomes.
+func (s *AlertIntakeService) WithAlertIntakeObserver(fn func(provider, result string)) *AlertIntakeService {
+	if s != nil {
+		s.onAlertIntake = fn
+	}
+	return s
+}
+
+// WithIncidentObserver attaches a low-cardinality metric hook for alert-created incidents.
+func (s *AlertIntakeService) WithIncidentObserver(fn func(severity, action string)) *AlertIntakeService {
+	if s != nil {
+		s.onIncident = fn
+	}
+	return s
+}
+
+func (s *AlertIntakeService) recordIntake(provider, result string) {
+	if s != nil && s.onAlertIntake != nil {
+		s.onAlertIntake(provider, result)
+	}
+}
+
 type realSystemClock struct{}
 
 func (realSystemClock) Now() time.Time { return time.Now() }
@@ -154,6 +178,7 @@ func (s *AlertIntakeService) Ingest(
 			ipFailKey := failedAuthIPRateLimitKey(clientIP)
 			ipAllowed, ipErr := s.rateLimiter.CheckAlertIngestBucket(ctx, ipFailKey, model.AlertIngestFailedAuthLimitPerMin, time.Minute, now)
 			if ipErr == nil && !ipAllowed {
+				s.recordIntake("generic", "rate_limited")
 				return model.AlertIngestResult{}, ErrAlertIngestRateLimited
 			}
 			// Only track per-(ip, key) buckets for existing integration keys.
@@ -161,9 +186,15 @@ func (s *AlertIntakeService) Ingest(
 				failKey := failedAuthRateLimitKey(clientIP, integrationKey)
 				allowed, rlErr := s.rateLimiter.CheckAlertIngestBucket(ctx, failKey, model.AlertIngestFailedAuthLimitPerMin, time.Minute, now)
 				if rlErr == nil && !allowed {
+					s.recordIntake("generic", "rate_limited")
 					return model.AlertIngestResult{}, ErrAlertIngestRateLimited
 				}
 			}
+		}
+		if errors.Is(authErr, ErrAlertIngestUnauthorized) {
+			s.recordIntake("generic", "unauthorized")
+		} else {
+			s.recordIntake("generic", "rejected")
 		}
 		return model.AlertIngestResult{}, authErr
 	}
@@ -172,12 +203,14 @@ func (s *AlertIntakeService) Ingest(
 		authKey := fmt.Sprintf("int:%d", rec.ID)
 		allowed, rlErr := s.rateLimiter.CheckAlertIngestBucket(ctx, authKey, model.AlertIngestRateLimitPerMin, time.Minute, now)
 		if rlErr == nil && !allowed {
+			s.recordIntake(rec.Provider, "rate_limited")
 			return model.AlertIngestResult{}, ErrAlertIngestRateLimited
 		}
 	}
 
 	alerts, err := ParseAlertPayload(rec.Provider, rawBody, now)
 	if err != nil {
+		s.recordIntake(rec.Provider, "rejected")
 		return model.AlertIngestResult{}, err
 	}
 
@@ -254,6 +287,16 @@ func (s *AlertIntakeService) Ingest(
 		result.Processed++
 		if outcome.Suppressed {
 			result.Suppressed++
+			s.recordIntake(rec.Provider, "suppressed")
+		} else if outcome.IncidentCreated {
+			s.recordIntake(rec.Provider, "accepted")
+			if s.onIncident != nil {
+				s.onIncident(cappedSev, "created")
+			}
+		} else if outcome.IncidentUpdated || outcome.StormCapped {
+			s.recordIntake(rec.Provider, "deduplicated")
+		} else {
+			s.recordIntake(rec.Provider, "accepted")
 		}
 		if outcome.Resolved {
 			result.Resolved++

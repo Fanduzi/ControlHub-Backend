@@ -101,6 +101,7 @@ type WorkerOptions struct {
 	PruneInterval     time.Duration
 	RateLimitMaxAge   time.Duration
 	ProbeBucketMaxAge time.Duration
+	OnEvent           func(aggregateType, result string)
 }
 
 // Worker polls ops_event_outbox and delivers due or lease-expired events.
@@ -116,6 +117,7 @@ type Worker struct {
 	batchSize    int
 	maxEventAge  time.Duration
 	pruner       maintenancePruner
+	onEvent      func(aggregateType, result string)
 
 	mu      sync.Mutex
 	started bool
@@ -162,8 +164,15 @@ func NewWorker(store Store, targets TargetResolver, deliverer Deliverer, opts Wo
 		batchSize:    batchSize,
 		maxEventAge:  maxAge,
 		pruner:       newMaintenancePruner(opts),
+		onEvent:      opts.OnEvent,
 		ctx:          ctx,
 		cancel:       cancel,
+	}
+}
+
+func (w *Worker) recordEvent(aggregateType, result string) {
+	if w != nil && w.onEvent != nil {
+		w.onEvent(aggregateType, result)
 	}
 }
 
@@ -243,6 +252,7 @@ func (w *Worker) ProcessOnce(ctx context.Context) (int, error) {
 	}
 	claimed, err := w.store.ClaimDue(ctx, w.replicaID, w.leaseTTL, w.batchSize)
 	if err != nil {
+		w.recordEvent("incident", "claim_error")
 		return 0, err
 	}
 	if len(claimed) == 0 {
@@ -293,13 +303,17 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 		nowRef = time.Now().UTC()
 	}
 	if !row.CreatedAt.IsZero() && nowRef.Sub(row.CreatedAt) > w.maxEventAge {
-		_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "dead_letter", 0, "outbox_event_expired_24h")
+		if applied, _ := w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "dead_letter", 0, "outbox_event_expired_24h"); applied {
+			w.recordEvent(row.AggregateType, "dead_letter")
+		}
 		return
 	}
 
 	ev, parseErr := decodeOutboxWebhookEvent(row)
 	if parseErr != nil {
-		_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "dead_letter", 0, truncateOutboxError("invalid_payload: "+parseErr.Error()))
+		if applied, _ := w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "dead_letter", 0, truncateOutboxError("invalid_payload: "+parseErr.Error())); applied {
+			w.recordEvent(row.AggregateType, "dead_letter")
+		}
 		return
 	}
 
@@ -308,7 +322,9 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 	if (row.AggregateType == "" || row.AggregateType == "incident") && row.AggregateID > 0 && strings.HasPrefix(row.EventType, "incident.") {
 		curStatus, _, exists, stErr := w.store.GetIncidentState(ctx, row.AggregateID)
 		if stErr == nil && (!exists || isSupersededIncidentEvent(row.EventType, curStatus)) {
-			_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "superseded", 0, "")
+			if applied, _ := w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "superseded", 0, ""); applied {
+				w.recordEvent(row.AggregateType, "superseded")
+			}
 			return
 		}
 	}
@@ -335,7 +351,9 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 		}
 	}
 	if len(targets) == 0 {
-		_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "delivered", 0, "")
+		if applied, _ := w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "delivered", 0, ""); applied {
+			w.recordEvent(row.AggregateType, "delivered")
+		}
 		return
 	}
 
@@ -419,7 +437,9 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 
 	switch {
 	case pendingRetryable == 0 && permanentFailed == 0:
-		_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "delivered", 0, "")
+		if applied, _ := w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "delivered", 0, ""); applied {
+			w.recordEvent(row.AggregateType, "delivered")
+		}
 	case pendingRetryable > 0:
 		delay := minRetryDelay
 		if delay <= 0 {
@@ -427,7 +447,9 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 		}
 		w.scheduleRetryOrDeadLetter(finishCtx, row, delay, lastErrCode)
 	default:
-		_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "dead_letter", 0, truncateOutboxError(lastErrCode))
+		if applied, _ := w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "dead_letter", 0, truncateOutboxError(lastErrCode)); applied {
+			w.recordEvent(row.AggregateType, "dead_letter")
+		}
 	}
 }
 
@@ -437,13 +459,17 @@ func (w *Worker) scheduleRetryOrDeadLetter(ctx context.Context, row Event, delay
 		maxAttempts = DefaultMaxAttempts
 	}
 	if row.Attempts >= maxAttempts {
-		_, _ = w.store.CompleteWithFence(ctx, row.ID, row.LeaseToken, "dead_letter", 0, truncateOutboxError(errMsg))
+		if applied, _ := w.store.CompleteWithFence(ctx, row.ID, row.LeaseToken, "dead_letter", 0, truncateOutboxError(errMsg)); applied {
+			w.recordEvent(row.AggregateType, "dead_letter")
+		}
 		return
 	}
 	if delay < time.Second {
 		delay = time.Second
 	}
-	_, _ = w.store.CompleteWithFence(ctx, row.ID, row.LeaseToken, "pending", delay, truncateOutboxError(errMsg))
+	if applied, _ := w.store.CompleteWithFence(ctx, row.ID, row.LeaseToken, "pending", delay, truncateOutboxError(errMsg)); applied {
+		w.recordEvent(row.AggregateType, "retried")
+	}
 }
 
 func isSupersededIncidentEvent(eventType, currentStatus string) bool {

@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.4.0.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.5.0.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.4.0" || chartMeta.AppVersion != "1.4.0" {
+		chartMeta.Version != "1.5.0" || chartMeta.AppVersion != "1.5.0" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -150,6 +150,34 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 			Enabled *bool `yaml:"enabled"`
 		} `yaml:"pgLockEvidence"`
 		CatalogCollectorID string `yaml:"catalogCollectorId"`
+		KMS                struct {
+			Provider       string `yaml:"provider"`
+			LegacyProvider string `yaml:"legacyProvider"`
+			KeyID          string `yaml:"keyId"`
+			LegacyKeyID    string `yaml:"legacyKeyId"`
+			UnwrapCacheTTL string `yaml:"unwrapCacheTtl"`
+			CAFile         string `yaml:"caFile"`
+			ClientCertFile string `yaml:"clientCertFile"`
+			ClientKeyFile  string `yaml:"clientKeyFile"`
+			AllowLoopback  *bool  `yaml:"allowLoopback"`
+			Vault          struct {
+				Addr      string `yaml:"addr"`
+				Mount     string `yaml:"mount"`
+				Key       string `yaml:"key"`
+				Namespace string `yaml:"namespace"`
+				TokenFile string `yaml:"tokenFile"`
+				Derived   *bool  `yaml:"derived"`
+			} `yaml:"vault"`
+			AWS struct {
+				Region   string `yaml:"region"`
+				KeyID    string `yaml:"keyId"`
+				Endpoint string `yaml:"endpoint"`
+			} `yaml:"aws"`
+			HTTP struct {
+				Endpoint string `yaml:"endpoint"`
+				KeyID    string `yaml:"keyId"`
+			} `yaml:"http"`
+		} `yaml:"kms"`
 	}
 	if err := yaml.Unmarshal(valuesBytes, &values); err != nil {
 		t.Fatalf("parse values.yaml: %v", err)
@@ -215,6 +243,32 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	if values.CatalogCollectorID != "" {
 		t.Fatalf("values.yaml must default catalogCollectorId to empty, got %q", values.CatalogCollectorID)
 	}
+	if values.KMS.Provider != "env" || values.KMS.LegacyProvider != "" || values.KMS.KeyID != "" ||
+		values.KMS.UnwrapCacheTTL != "60s" || values.KMS.CAFile != "" ||
+		values.KMS.AllowLoopback == nil || *values.KMS.AllowLoopback ||
+		values.KMS.Vault.Mount != "transit" || values.KMS.Vault.Addr != "" ||
+		values.KMS.Vault.Derived == nil || *values.KMS.Vault.Derived ||
+		values.KMS.AWS.Region != "" || values.KMS.AWS.KeyID != "" ||
+		values.KMS.HTTP.Endpoint != "" || values.KMS.HTTP.KeyID != "" {
+		t.Fatalf("unexpected kms defaults in values.yaml: %+v", values.KMS)
+	}
+	// Verify zero KMS secret fields exist in values.yaml (ADR-9: all KMS credentials strictly in existingSecret).
+	var rawValues map[string]any
+	if err := yaml.Unmarshal(valuesBytes, &rawValues); err != nil {
+		t.Fatalf("parse raw values.yaml: %v", err)
+	}
+	if kmsRaw, ok := rawValues["kms"].(map[string]any); ok {
+		for _, section := range []string{"vault", "aws", "http"} {
+			if sub, ok := kmsRaw[section].(map[string]any); ok {
+				for k := range sub {
+					lk := strings.ToLower(k)
+					if lk == "token" || strings.Contains(lk, "secret") || strings.Contains(lk, "accesskey") {
+						t.Fatalf("values.yaml kms.%s must NEVER expose secret field %q (keep strictly in existingSecret)", section, k)
+					}
+				}
+			}
+		}
+	}
 
 	// 3. Required templates must exist, have balanced Helm delimiters, and enforce security/probe/hook contracts.
 	requiredTemplates := []string{
@@ -257,9 +311,34 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		"CONTROLHUB_PERSONAL_QUERY_TOKENS",
 		"CONTROLHUB_PG_LOCK_EVIDENCE",
 		"CONTROLHUB_CATALOG_COLLECTOR_ID",
+		"CONTROLHUB_KMS_PROVIDER",
+		"CONTROLHUB_KMS_KEY_ID",
+		"CONTROLHUB_KMS_UNWRAP_CACHE_TTL",
+		"CONTROLHUB_KMS_VAULT_ADDR",
+		"CONTROLHUB_KMS_VAULT_TOKEN_FILE",
+		"CONTROLHUB_KMS_AWS_REGION",
+		"CONTROLHUB_KMS_AWS_KEY_ID",
+		"CONTROLHUB_KMS_HTTP_ENDPOINT",
+		"CONTROLHUB_KMS_HTTP_KEY_ID",
+		"CONTROLHUB_KMS_CA_FILE",
+		"CONTROLHUB_KMS_ALLOW_LOOPBACK",
 	} {
 		if !strings.Contains(deployText, want) {
 			t.Fatalf("deployment.yaml missing required clause %q", want)
+		}
+	}
+	// ADR-9: deployment.yaml must NEVER render KMS secret tokens or insecure-HTTP bypass from Helm values.
+	for _, forbiddenEnv := range []string{
+		"CONTROLHUB_KMS_VAULT_TOKEN\"",
+		"CONTROLHUB_KMS_VAULT_TOKEN\n",
+		"CONTROLHUB_KMS_AWS_ACCESS_KEY_ID",
+		"CONTROLHUB_KMS_AWS_SECRET_ACCESS_KEY",
+		"CONTROLHUB_KMS_AWS_SESSION_TOKEN",
+		"CONTROLHUB_KMS_HTTP_TOKEN",
+		"CONTROLHUB_KMS_ALLOW_INSECURE_HTTP",
+	} {
+		if strings.Contains(deployText, forbiddenEnv) {
+			t.Fatalf("deployment.yaml must NEVER render forbidden KMS secret/insecure env %q from values.yaml", forbiddenEnv)
 		}
 	}
 
@@ -382,6 +461,7 @@ func TestObservabilityPackValidAndMetricsMatchRegistry(t *testing.T) {
 	var dashboard struct {
 		Title  string `json:"title"`
 		Panels []struct {
+			Type    string `json:"type"`
 			Title   string `json:"title"`
 			Targets []struct {
 				Expr string `json:"expr"`
@@ -395,8 +475,14 @@ func TestObservabilityPackValidAndMetricsMatchRegistry(t *testing.T) {
 		t.Fatalf("unexpected Grafana dashboard: title=%q panels=%d", dashboard.Title, len(dashboard.Panels))
 	}
 	for _, p := range dashboard.Panels {
-		if p.Title == "" || len(p.Targets) == 0 {
-			t.Fatalf("Grafana panel missing title or targets: %+v", p)
+		if p.Title == "" {
+			t.Fatalf("Grafana panel missing title: %+v", p)
+		}
+		if p.Type == "row" {
+			continue
+		}
+		if len(p.Targets) == 0 {
+			t.Fatalf("Grafana panel missing targets: %+v", p)
 		}
 		for _, tgt := range p.Targets {
 			if strings.TrimSpace(tgt.Expr) == "" {

@@ -153,14 +153,14 @@ func startMockHTTPKMSTLSServer(t *testing.T, expectedToken, keyID string) (*http
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/wrap":
 			var req struct {
 				KeyID        string `json:"keyId"`
-				PlaintextB64 string `json:"plaintextB64"`
+				PlaintextDEK string `json:"plaintextDek"`
 				AAD          string `json:"aad"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			pt, err := base64.StdEncoding.DecodeString(req.PlaintextB64)
+			pt, err := base64.StdEncoding.DecodeString(req.PlaintextDEK)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -169,20 +169,20 @@ func startMockHTTPKMSTLSServer(t *testing.T, expectedToken, keyID string) (*http
 			_, _ = rand.Read(nonce)
 			sealed := aead.Seal(nonce, nonce, pt, []byte(req.AAD))
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"keyId":         keyID,
-				"wrappedKeyB64": base64.StdEncoding.EncodeToString(sealed),
+				"keyId":      keyID,
+				"wrappedDek": base64.StdEncoding.EncodeToString(sealed),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/unwrap":
 			var req struct {
-				KeyID         string `json:"keyId"`
-				WrappedKeyB64 string `json:"wrappedKeyB64"`
-				AAD           string `json:"aad"`
+				KeyID      string `json:"keyId"`
+				WrappedDEK string `json:"wrappedDek"`
+				AAD        string `json:"aad"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			sealed, err := base64.StdEncoding.DecodeString(req.WrappedKeyB64)
+			sealed, err := base64.StdEncoding.DecodeString(req.WrappedDEK)
 			if err != nil || len(sealed) <= aead.NonceSize() {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -193,7 +193,7 @@ func startMockHTTPKMSTLSServer(t *testing.T, expectedToken, keyID string) (*http
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"plaintextB64": base64.StdEncoding.EncodeToString(pt),
+				"plaintextDek": base64.StdEncoding.EncodeToString(pt),
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)

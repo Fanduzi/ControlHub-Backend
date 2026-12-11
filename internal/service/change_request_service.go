@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -25,8 +26,9 @@ type ChangeRequestRepository interface {
 
 // ChangeRequestService orchestrates governed change lifecycle validation and transitions.
 type ChangeRequestService struct {
-	repo  ChangeRequestRepository
-	clock Clock
+	repo     ChangeRequestRepository
+	clock    Clock
+	onChange func(action string)
 }
 
 // NewChangeRequestService constructs a ChangeRequestService.
@@ -35,6 +37,20 @@ func NewChangeRequestService(repo ChangeRequestRepository, clock Clock) *ChangeR
 		clock = realSystemClock{}
 	}
 	return &ChangeRequestService{repo: repo, clock: clock}
+}
+
+// WithMetricsObserver attaches a low-cardinality metric hook for change lifecycle actions.
+func (s *ChangeRequestService) WithMetricsObserver(fn func(action string)) *ChangeRequestService {
+	if s != nil {
+		s.onChange = fn
+	}
+	return s
+}
+
+func (s *ChangeRequestService) recordChange(action string) {
+	if s != nil && s.onChange != nil {
+		s.onChange(action)
+	}
 }
 
 // List returns paginated change requests visible under the caller's live AccessScope.
@@ -241,7 +257,11 @@ func (s *ChangeRequestService) Submit(ctx context.Context, actor AuthenticatedUs
 	if id == 0 {
 		return model.ChangeRequest{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
 	}
-	return s.repo.SubmitChangeRequestWithAudit(ctx, actor, id, s.clock.Now().UTC().Truncate(time.Microsecond))
+	cr, err := s.repo.SubmitChangeRequestWithAudit(ctx, actor, id, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil {
+		s.recordChange("submitted")
+	}
+	return cr, err
 }
 
 // Approve validates bounded approval TTL and records two-person approval.
@@ -259,7 +279,11 @@ func (s *ChangeRequestService) Approve(ctx context.Context, actor AuthenticatedU
 		}
 		ttl = time.Duration(*req.ApprovalTTLHours) * time.Hour
 	}
-	return s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, s.clock.Now().UTC().Truncate(time.Microsecond))
+	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil {
+		s.recordChange("approved")
+	}
+	return cr, err
 }
 
 // Reject transitions pending_approval -> rejected.
@@ -274,7 +298,11 @@ func (s *ChangeRequestService) Reject(ctx context.Context, actor AuthenticatedUs
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
-	return s.repo.RejectChangeRequestWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
+	cr, err := s.repo.RejectChangeRequestWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil {
+		s.recordChange("rejected")
+	}
+	return cr, err
 }
 
 // Start validates emergency override justification (when requested) and starts execution.
@@ -292,7 +320,18 @@ func (s *ChangeRequestService) Start(ctx context.Context, actor AuthenticatedUse
 		}
 		req.FreezeOverrideReason = reason
 	}
-	return s.repo.StartChangeRequestWithAudit(ctx, actor, id, req)
+	cr, err := s.repo.StartChangeRequestWithAudit(ctx, actor, id, req)
+	if err != nil {
+		if errors.Is(err, ErrChangeFreezeActive) || errors.Is(err, ErrChangeFreezeOverrideDenied) {
+			s.recordChange("freeze_blocked")
+		}
+		return model.ChangeRequest{}, err
+	}
+	s.recordChange("started")
+	if cr.FreezeOverride {
+		s.recordChange("freeze_overridden")
+	}
+	return cr, nil
 }
 
 // Complete transitions executing -> completed|failed|rolled_back.
@@ -311,7 +350,11 @@ func (s *ChangeRequestService) Complete(ctx context.Context, actor Authenticated
 	if err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
-	return s.repo.CompleteChangeRequestWithAudit(ctx, actor, id, outcome, summary, s.clock.Now().UTC().Truncate(time.Microsecond))
+	cr, err := s.repo.CompleteChangeRequestWithAudit(ctx, actor, id, outcome, summary, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil {
+		s.recordChange(outcome)
+	}
+	return cr, err
 }
 
 // Cancel transitions draft|pending_approval|approved -> cancelled.

@@ -103,3 +103,131 @@ spec:
           annotations:
             summary: "ControlHub outbound webhook failure rate exceeds 25%"
             description: "More than 25% of outbound governance webhook deliveries failed over the last 10 minutes. Inspect /admin/webhooks/{id}/deliveries and replay failed events."
+
+        - alert: ControlHubComplianceExportFailures
+          expr: sum(increase(controlhub_compliance_exports_total{result="failed"}[15m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub compliance evidence pack exports are failing"
+            description: "One or more SOC2/ISO27001 compliance evidence pack export attempts failed over the last 15 minutes (check 12 MiB cap, date bounds, or audit ledger durability)."
+
+    - name: controlhub.sre_pipeline
+      interval: 30s
+      rules:
+        - alert: ControlHubOutboxDeadLetters
+          expr: sum by (aggregate_type) (increase(controlhub_outbox_events_total{result="dead_letter"}[10m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ControlHub durable outbox moved {{ $labels.aggregate_type }} events to dead-letter"
+            description: "One or more durable ops_event_outbox events for aggregate {{ $labels.aggregate_type }} reached dead_letter in the last 10 minutes."
+
+        - alert: ControlHubOutboxClaimErrors
+          expr: sum(increase(controlhub_outbox_events_total{result="claim_error"}[5m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub outbox worker failed to claim due events"
+            description: "The durable ops_event_outbox worker encountered database claim errors over the last 5 minutes."
+
+        - alert: ControlHubEscalationErrors
+          expr: sum(increase(controlhub_escalations_total{result="error"}[5m])) > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ControlHub incident escalation ticker encountered errors"
+            description: "Multi-tier incident escalation ticks failed over the last 5 minutes; triggered incidents may not page secondary on-call responders."
+
+        - alert: ControlHubRunbookUnknownLeaseStalls
+          expr: sum(increase(controlhub_runbook_executions_total{status="unknown"}[15m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub runbook executions ended in unknown state"
+            description: "One or more runbook executions timed out or stalled with status=unknown over the last 15 minutes; verify target idempotency before re-running."
+
+        - alert: ControlHubRunbookHighFailureRate
+          expr: >
+            (
+              sum(rate(controlhub_runbook_executions_total{status="failed"}[15m]))
+              /
+              clamp_min(sum(rate(controlhub_runbook_executions_total{status=~"succeeded|failed|unknown"}[15m])), 1e-9)
+            ) > 0.25
+            and sum(rate(controlhub_runbook_executions_total{status=~"succeeded|failed|unknown"}[15m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub runbook execution failure rate exceeds 25%"
+            description: "More than 25% of dispatched runbook executions failed over the last 15 minutes."
+
+        - alert: ControlHubDiscoveryRunFailures
+          expr: sum by (source) (increase(controlhub_discovery_runs_total{status="failed"}[30m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub CMDB discovery runs failing for source {{ $labels.source }}"
+            description: "One or more {{ $labels.source }} discovery runs recorded status=failed in the last 30 minutes."
+
+    - name: controlhub.integrations
+      interval: 30s
+      rules:
+        - alert: ControlHubAlertIntakeAuthSpike
+          expr: sum by (provider) (increase(controlhub_alert_intake_total{result=~"unauthorized|rate_limited"}[5m])) >= 20
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Spike in unauthorized or rate-limited alert intake requests ({{ $labels.provider }})"
+            description: "At least 20 alert intake webhooks for provider {{ $labels.provider }} were rejected as unauthorized or rate-limited in 5 minutes."
+
+        - alert: ControlHubIMCallbackAuthOrProdBypassSpike
+          expr: sum by (provider) (increase(controlhub_im_callbacks_total{result=~"unauthorized|production_forbidden|replayed"}[5m])) >= 5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Spike in rejected IM interactive callbacks ({{ $labels.provider }})"
+            description: "At least 5 IM callback requests for {{ $labels.provider }} failed signature verification, hit replay protection, or attempted forbidden production approvals in 5 minutes."
+
+        - alert: ControlHubCIWebhookAuthOrCorrelationSpike
+          expr: sum by (provider) (increase(controlhub_ci_webhooks_total{result=~"unauthorized|correlation_failed|freeze_blocked"}[10m])) >= 10
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Spike in rejected CI/CD deployment receipt webhooks ({{ $labels.provider }})"
+            description: "At least 10 CI/CD webhooks for {{ $labels.provider }} failed auth, CMDB service correlation, or active change-freeze checks over the last 10 minutes."
+
+    - name: controlhub.kms
+      interval: 30s
+      rules:
+        - alert: ControlHubKMSOperationErrors
+          expr: sum by (provider, operation) (increase(controlhub_kms_operations_total{result="error"}[5m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ControlHub KMS {{ $labels.operation }} errors on provider {{ $labels.provider }}"
+            description: "External envelope KMS or credential vault {{ $labels.operation }} operations failed for provider {{ $labels.provider }} over the last 5 minutes; check /admin/security/kms-status and controlhub doctor."
+
+        - alert: ControlHubKMSHighP95Latency
+          expr: >
+            histogram_quantile(
+              0.95,
+              sum by (le, provider, operation) (rate(controlhub_kms_operation_duration_seconds_bucket[5m]))
+            ) > 0.5
+            and sum by (provider, operation) (rate(controlhub_kms_operation_duration_seconds_count[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ControlHub KMS {{ $labels.operation }} P95 latency exceeds 500ms ({{ $labels.provider }})"
+            description: "Backend KMS {{ $labels.operation }} latency on {{ $labels.provider }} (excluding in-memory unwrap cache hits) exceeded 0.5s P95 for 5 minutes."

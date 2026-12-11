@@ -50,6 +50,15 @@ type IncidentService struct {
 	deployments      DeploymentRepository
 	runbookSuggester IncidentRunbookSuggester
 	clock            Clock
+	onIncident       func(severity, action string)
+}
+
+// WithMetricsObserver attaches a low-cardinality metric hook for incident lifecycle events.
+func (s *IncidentService) WithMetricsObserver(fn func(severity, action string)) *IncidentService {
+	if s != nil {
+		s.onIncident = fn
+	}
+	return s
 }
 
 // WithRunbookSuggester attaches scoped Suggested Runbook resolution to GET /incidents/{id}.
@@ -336,7 +345,11 @@ func (s *IncidentService) CreateManual(ctx context.Context, actor AuthenticatedU
 	req.Title = title
 	req.Summary = summary
 	req.Severity = severity
-	return s.repo.CreateManualIncidentWithAudit(ctx, actor.ID, req, s.clock.Now().UTC().Truncate(time.Microsecond))
+	created, err := s.repo.CreateManualIncidentWithAudit(ctx, actor.ID, req, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil && s.onIncident != nil {
+		s.onIncident(created.Severity, "created")
+	}
+	return created, err
 }
 
 // Transition performs an atomic, audited lifecycle transition (acknowledged,
@@ -352,7 +365,15 @@ func (s *IncidentService) Transition(ctx context.Context, actor AuthenticatedUse
 	if err != nil {
 		return model.Incident{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
-	return s.repo.TransitionIncidentWithAudit(ctx, actor.ID, id, targetStatus, note, s.clock.Now().UTC().Truncate(time.Microsecond))
+	updated, err := s.repo.TransitionIncidentWithAudit(ctx, actor.ID, id, targetStatus, note, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil && s.onIncident != nil {
+		action := strings.ToLower(strings.TrimSpace(targetStatus))
+		if action == model.IncidentStatusTriggered {
+			action = "reopened"
+		}
+		s.onIncident(updated.Severity, action)
+	}
+	return updated, err
 }
 
 // AddNote appends a human operator note to an in-scope incident timeline.

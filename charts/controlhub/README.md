@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.4.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.0 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -60,6 +60,11 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.4.0 \
 | `oidc.enabled` | `false` | Enable OIDC/SSO login (`CONTROLHUB_OIDC_*`) |
 | `oidc.groupsClaim` | `""` | Optional IdP groups claim for role sync (default disabled) |
 | `oidc.adminGroups` / `editorGroups` / `viewerGroups` | `""` | Comma-separated IdP group names mapped to ControlHub roles (`admin` > `editor` > `viewer`) |
+| `kms.provider` | `"env"` | Credential vault KMS provider (`env`, `vault_transit`, `aws_kms`, `http_kms`); all KMS credentials stay strictly in `existingSecret` |
+| `kms.keyId` / `kms.legacyProvider` / `kms.legacyKeyId` | `""` | Optional logical key ID (`^[a-zA-Z0-9_-]{1,64}$`) and rollback legacy KMS provider for zero-downtime `ev1 -> cv1` rewrap |
+| `kms.unwrapCacheTtl` | `"60s"` | Bounded in-memory DEK unwrap cache TTL (`0s..300s`) |
+| `kms.caFile` / `kms.allowLoopback` | `""` / `false` | Optional custom CA bundle path and loopback sidecar opt-in (e.g. Vault Agent Injector) |
+| `kms.vault.*` / `kms.aws.*` / `kms.http.*` | `""` (`vault.mount: transit`) | Non-secret Vault Transit (`addr`, `mount`, `key`, `namespace`, `tokenFile`, `derived`), AWS KMS (`region`, `keyId`, `endpoint`), and HTTP KMS (`endpoint`, `keyId`) configuration |
 | `healthCollector.enabled` | `false` | Deploy optional `batch/v1` `CronJob` running `/controlhub collect health` (read-only multi-protocol probes: TCP/HTTP/HTTPS/DNS/TLS) |
 | `healthCollector.schedule` | `"*/5 * * * *"` | Cron schedule for health collection runs |
 | `healthCollector.concurrencyPolicy` | `Forbid` | Prevent overlapping collector jobs |
@@ -92,7 +97,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true
@@ -108,7 +113,7 @@ To continuously reconcile Kubernetes nodes (`host`), Deployments/StatefulSets (`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.4.0 \
+  --version 1.5.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set k8sDiscoveryCollector.enabled=true \
@@ -117,6 +122,23 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
   --set k8sDiscoveryCollector.createClusterRole=true
 ```
 
+## External Envelope KMS (Vault Transit / AWS KMS / HTTP KMS)
+
+ControlHub supports envelope-encrypted data keys (`ev1.`) backed by HashiCorp Vault Transit, AWS KMS, or a generic HTTP KMS without adding external vendor SDKs. Supply all KMS secrets strictly inside `existingSecret` (for example `CONTROLHUB_KMS_VAULT_TOKEN`, `CONTROLHUB_KMS_AWS_ACCESS_KEY_ID` + `CONTROLHUB_KMS_AWS_SECRET_ACCESS_KEY`, or `CONTROLHUB_KMS_HTTP_TOKEN`) and configure non-secret routing under `kms:`:
+
+```bash
+helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
+  --version 1.5.0 \
+  --namespace controlhub \
+  --set existingSecret=controlhub-secrets \
+  --set kms.provider=vault_transit \
+  --set kms.vault.addr=https://vault.vault.svc.cluster.local:8200 \
+  --set kms.vault.mount=transit \
+  --set kms.vault.key=controlhub-master
+```
+
+For Kubernetes Vault Agent Injector sidecars, set `kms.vault.tokenFile=/vault/secrets/token` and (if talking to `127.0.0.1`) `kms.allowLoopback=true`.
+
 ## Observability Pack
 
-Pair this chart with the Prometheus alerting rules and Grafana dashboard in `deploy/observability/`.
+Pair this chart with the Prometheus alerting rules (6 groups / 20 rules) and Grafana dashboard (`version: 2`, 23 panels across 5 collapsible rows) in `deploy/observability/`.

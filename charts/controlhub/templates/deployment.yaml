@@ -113,6 +113,94 @@ spec:
             - name: CONTROLHUB_CATALOG_COLLECTOR_ID
               value: {{ .Values.catalogCollectorId | quote }}
             {{- end }}
+            {{- if and .Values.kms .Values.kms.provider (ne .Values.kms.provider "env") }}
+            - name: CONTROLHUB_KMS_PROVIDER
+              value: {{ .Values.kms.provider | quote }}
+            {{- end }}
+            {{- if and .Values.kms .Values.kms.legacyProvider }}
+            - name: CONTROLHUB_KMS_LEGACY_PROVIDER
+              value: {{ .Values.kms.legacyProvider | quote }}
+            {{- end }}
+            {{- if and .Values.kms .Values.kms.keyId }}
+            - name: CONTROLHUB_KMS_KEY_ID
+              value: {{ .Values.kms.keyId | quote }}
+            {{- end }}
+            {{- if and .Values.kms .Values.kms.legacyKeyId }}
+            - name: CONTROLHUB_KMS_LEGACY_KEY_ID
+              value: {{ .Values.kms.legacyKeyId | quote }}
+            {{- end }}
+            {{- if and .Values.kms (or (and .Values.kms.provider (ne .Values.kms.provider "env")) .Values.kms.legacyProvider) }}
+            {{- if .Values.kms.unwrapCacheTtl }}
+            - name: CONTROLHUB_KMS_UNWRAP_CACHE_TTL
+              value: {{ .Values.kms.unwrapCacheTtl | quote }}
+            {{- end }}
+            {{- if .Values.kms.caFile }}
+            - name: CONTROLHUB_KMS_CA_FILE
+              value: {{ .Values.kms.caFile | quote }}
+            {{- end }}
+            {{- if .Values.kms.clientCertFile }}
+            - name: CONTROLHUB_KMS_CLIENT_CERT_FILE
+              value: {{ .Values.kms.clientCertFile | quote }}
+            {{- end }}
+            {{- if .Values.kms.clientKeyFile }}
+            - name: CONTROLHUB_KMS_CLIENT_KEY_FILE
+              value: {{ .Values.kms.clientKeyFile | quote }}
+            {{- end }}
+            {{- if .Values.kms.allowLoopback }}
+            - name: CONTROLHUB_KMS_ALLOW_LOOPBACK
+              value: "on"
+            {{- end }}
+            {{- if or (eq .Values.kms.provider "vault_transit") (eq .Values.kms.legacyProvider "vault_transit") }}
+            {{- if .Values.kms.vault.addr }}
+            - name: CONTROLHUB_KMS_VAULT_ADDR
+              value: {{ .Values.kms.vault.addr | quote }}
+            {{- end }}
+            {{- if .Values.kms.vault.mount }}
+            - name: CONTROLHUB_KMS_VAULT_MOUNT
+              value: {{ .Values.kms.vault.mount | quote }}
+            {{- end }}
+            {{- if .Values.kms.vault.key }}
+            - name: CONTROLHUB_KMS_VAULT_KEY
+              value: {{ .Values.kms.vault.key | quote }}
+            {{- end }}
+            {{- if .Values.kms.vault.namespace }}
+            - name: CONTROLHUB_KMS_VAULT_NAMESPACE
+              value: {{ .Values.kms.vault.namespace | quote }}
+            {{- end }}
+            {{- if .Values.kms.vault.tokenFile }}
+            - name: CONTROLHUB_KMS_VAULT_TOKEN_FILE
+              value: {{ .Values.kms.vault.tokenFile | quote }}
+            {{- end }}
+            {{- if .Values.kms.vault.derived }}
+            - name: CONTROLHUB_KMS_VAULT_DERIVED
+              value: "on"
+            {{- end }}
+            {{- end }}
+            {{- if or (eq .Values.kms.provider "aws_kms") (eq .Values.kms.legacyProvider "aws_kms") }}
+            {{- if .Values.kms.aws.region }}
+            - name: CONTROLHUB_KMS_AWS_REGION
+              value: {{ .Values.kms.aws.region | quote }}
+            {{- end }}
+            {{- if .Values.kms.aws.keyId }}
+            - name: CONTROLHUB_KMS_AWS_KEY_ID
+              value: {{ .Values.kms.aws.keyId | quote }}
+            {{- end }}
+            {{- if .Values.kms.aws.endpoint }}
+            - name: CONTROLHUB_KMS_ENDPOINT
+              value: {{ .Values.kms.aws.endpoint | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if or (eq .Values.kms.provider "http_kms") (eq .Values.kms.legacyProvider "http_kms") }}
+            {{- if .Values.kms.http.endpoint }}
+            - name: CONTROLHUB_KMS_HTTP_ENDPOINT
+              value: {{ .Values.kms.http.endpoint | quote }}
+            {{- end }}
+            {{- if .Values.kms.http.keyId }}
+            - name: CONTROLHUB_KMS_HTTP_KEY_ID
+              value: {{ .Values.kms.http.keyId | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

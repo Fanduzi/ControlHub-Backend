@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 )
+
+const maxVaultTokenFileBytes = 8 * 1024
 
 // VaultTransitConfig configures the pure-Go HashiCorp Vault Transit KMS provider.
 type VaultTransitConfig struct {
@@ -98,11 +101,21 @@ func (p *VaultTransitProvider) Close() error {
 
 func (p *VaultTransitProvider) resolveToken() (string, error) {
 	if p.tokenFile != "" {
-		raw, err := os.ReadFile(p.tokenFile)
+		f, err := os.Open(p.tokenFile)
 		if err != nil {
 			return "", fmt.Errorf("%w: unable to read Vault token file", ErrKMSUnavailable)
 		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, maxVaultTokenFileBytes+1))
+		defer clear(raw)
+		if err != nil {
+			return "", fmt.Errorf("%w: unable to read Vault token file", ErrKMSUnavailable)
+		}
+		if len(raw) > maxVaultTokenFileBytes {
+			return "", fmt.Errorf("%w: Vault token file exceeds %d byte limit", ErrKMSConfigInvalid, maxVaultTokenFileBytes)
+		}
 		tok := strings.TrimSpace(string(raw))
+		clear(raw)
 		if tok == "" {
 			return "", fmt.Errorf("%w: Vault token file is empty", ErrKMSUnavailable)
 		}
@@ -205,6 +218,11 @@ func (p *VaultTransitProvider) CheckHealth(ctx context.Context) (KMSHealthStatus
 	if p.derived && !parsed.Data.Derived {
 		status.Healthy = false
 		status.Message = "CONTROLHUB_KMS_VAULT_DERIVED=on but Vault Transit key is not configured with derived=true"
+		return status, ErrKMSConfigInvalid
+	}
+	if !p.derived && parsed.Data.Derived {
+		status.Healthy = false
+		status.Message = "Vault Transit key is configured with derived=true but CONTROLHUB_KMS_VAULT_DERIVED is off"
 		return status, ErrKMSConfigInvalid
 	}
 	status.Healthy = true

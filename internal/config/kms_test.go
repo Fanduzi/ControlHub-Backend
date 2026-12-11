@@ -95,4 +95,22 @@ func TestParseKMSConfig_ValidationAndSecurityGates(t *testing.T) {
 			t.Fatalf("unexpected keyring: provider=%s keyId=%s ttl=%v", kr.ProviderName(), kr.PrimaryKeyID(), kr.UnwrapCacheTTL())
 		}
 	})
+
+	t.Run("rejects active and legacy KMS logical key ID collision at ParseKMSConfig", func(t *testing.T) {
+		env := map[string]string{
+			"CONTROLHUB_KMS_PROVIDER":        "vault_transit",
+			"CONTROLHUB_KMS_KEY_ID":          "shared_logical_id",
+			"CONTROLHUB_KMS_VAULT_ADDR":      "https://vault.internal:8200",
+			"CONTROLHUB_KMS_VAULT_TOKEN":     "hvs.secret",
+			"CONTROLHUB_KMS_VAULT_KEY":       "controlhub",
+			"CONTROLHUB_KMS_LEGACY_PROVIDER": "http_kms",
+			"CONTROLHUB_KMS_LEGACY_KEY_ID":   "shared_logical_id",
+			"CONTROLHUB_KMS_HTTP_ENDPOINT":   "https://kms.internal:8443",
+			"CONTROLHUB_KMS_HTTP_KEY_ID":     "legacy-http-key",
+			"CONTROLHUB_KMS_HTTP_TOKEN":      "tok-123",
+		}
+		if _, err := ParseKMSConfig(func(k string) string { return env[k] }); err == nil {
+			t.Fatal("expected ParseKMSConfig to reject colliding active and legacy logical key IDs")
+		}
+	})
 }
