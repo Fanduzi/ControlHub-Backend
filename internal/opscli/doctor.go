@@ -15,7 +15,6 @@ import (
 
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/consolebff"
-	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 	"github.com/fan/controlhub/migrations"
@@ -86,7 +85,7 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 		ctx = context.Background()
 	}
 
-	checks := make([]DoctorCheck, 0, 9)
+	checks := make([]DoctorCheck, 0, 10)
 
 	// 1. jwt_secret
 	checks = append(checks, checkDoctorJWTSecret(getenv))
@@ -118,6 +117,9 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 
 	// 9. security_policy (M1 lockout safeguard)
 	checks = append(checks, checkDoctorSecurityPolicy(ctx, db))
+
+	// 10. kms_provider (v1.5.0 external envelope KMS reachability & security policy)
+	checks = append(checks, checkDoctorKMSProvider(ctx, getenv))
 
 	overall := DoctorOK
 	for _, c := range checks {
@@ -264,73 +266,6 @@ func checkDoctorSchema(ctx context.Context, db *sql.DB) DoctorCheck {
 			Message: fmt.Sprintf("schema matches latest embedded migration version %d", appliedVersion),
 			Details: details,
 		}
-	}
-}
-
-func checkDoctorCredentialVault(ctx context.Context, getenv func(string) string, db *sql.DB) DoctorCheck {
-	_, _, legacyKeys, err := config.ParseCredentialEncryptionConfig(
-		getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY"),
-		getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID"),
-		getenv("CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS"),
-	)
-	if err != nil {
-		return DoctorCheck{
-			Name:    "credential_vault",
-			Status:  DoctorFail,
-			Message: err.Error(),
-		}
-	}
-	kr, err := ResolveVaultKeyring(getenv)
-	if err != nil {
-		return DoctorCheck{
-			Name:    "credential_vault",
-			Status:  DoctorFail,
-			Message: err.Error(),
-		}
-	}
-
-	primaryKeyID := kr.PrimaryKeyID()
-	legacyKeyCount := len(legacyKeys)
-	usingDerived := primaryKeyID == credvault.DerivedKeyID
-	isProduction := getenv("CONTROLHUB_ENVIRONMENT") != "nonproduction"
-
-	details := map[string]any{
-		"primaryKeyId":    primaryKeyID,
-		"legacyKeyCount":  legacyKeyCount,
-		"derivedFallback": usingDerived,
-	}
-
-	var legacySealedCount int64
-	dbChecked := false
-	if db != nil {
-		qCtx, cancel := context.WithTimeout(ctx, doctorDBTimeout)
-		defer cancel()
-		if err := db.QueryRowContext(qCtx, `select count(*) from query_credential_secrets where key_id <> ?`, primaryKeyID).Scan(&legacySealedCount); err == nil {
-			dbChecked = true
-			details["legacySealedSecretCount"] = legacySealedCount
-		}
-	}
-
-	var warnings []string
-	if dbChecked && legacySealedCount > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d managed credential secret(s) sealed under legacy key(s); run controlhub vault rewrap", legacySealedCount))
-	}
-	if usingDerived && isProduction {
-		warnings = append(warnings, "using JWT_SECRET-derived vault key in production; configure CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY")
-	}
-	if len(warnings) > 0 {
-		return DoctorCheck{
-			Name:    "credential_vault",
-			Status:  DoctorWarn,
-			Message: strings.Join(warnings, "; "),
-			Details: details,
-		}
-	}
-	return DoctorCheck{
-		Name:    "credential_vault",
-		Status:  DoctorOK,
-		Message: fmt.Sprintf("vault keyring ready (primaryKeyId=%s, legacyKeyCount=%d)", primaryKeyID, legacyKeyCount),
-		Details: details,
 	}
 }
 

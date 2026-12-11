@@ -171,6 +171,14 @@ func TestOpenAPIFuzz(t *testing.T) {
 	imCallbackSvc := service.NewIMCallbackService(imCallbackRepo, imApprovalRepo, userRepo, alertRateLimitRepo, credKeyring, wallClock{})
 	ciIntegrationRepo := mysql.NewCIIntegrationRepository(db)
 	ciIntegrationSvc := service.NewCIIntegrationService(ciIntegrationRepo, alertRateLimitRepo, credKeyring, wallClock{})
+	kmsSecuritySvc := service.NewKMSSecurityService(mysql.NewVaultSecurityRepository(db), credKeyring, "fuzz-test-jwt-secret", wallClock{})
+	complianceSvc := service.NewComplianceService(
+		mysql.NewComplianceRepository(db),
+		credKeyring,
+		service.AuthAuditPersistenceFailures.Value,
+		queryExecutionSvc.QueryEvidencePersistenceFailures,
+		wallClock{},
+	)
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -207,6 +215,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ServiceSLOService:              serviceSLOSvc,
 		IMCallbackService:              imCallbackSvc,
 		CIIntegrationService:           ciIntegrationSvc,
+		KMSSecurityService:             kmsSecuritySvc,
+		ComplianceService:              complianceSvc,
 		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
@@ -389,6 +399,12 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPatch, "/admin/ci-integrations/1"},
 		{http.MethodDelete, "/admin/ci-integrations/1"},
 		{http.MethodPost, "/admin/ci-integrations/rewrap"},
+		{http.MethodGet, "/admin/security/kms-status"},
+		{http.MethodPost, "/admin/security/kms-test"},
+		{http.MethodPost, "/admin/security/vault/rewrap"},
+		{http.MethodGet, "/admin/compliance/posture"},
+		{http.MethodGet, "/admin/compliance/evidence-packs"},
+		{http.MethodPost, "/admin/compliance/evidence-packs"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

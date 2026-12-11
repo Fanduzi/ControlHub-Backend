@@ -219,30 +219,24 @@ func (r *QueryCredentialSecretRepository) DeleteSecretWithAudit(
 	return nil
 }
 
-// RewrapSecretsWithAudit locks all rows in query_credential_secrets in a single
-// transaction, re-encrypts any legacy-keyed ciphertexts via rewrap, updates
-// key_id/dsn_ciphertext/rotated_at (and updated_by_user_id when actorUserID > 0),
-// and records one counts-only query.credential.vault_rewrapped audit event.
+// RewrapSecretsWithAudit reads all rows in query_credential_secrets outside any
+// row-locking transaction, runs rewrap (supporting external KMS RPCs with zero
+// InnoDB locks held), commits each changed row via optimistic CAS
+// (WHERE id = ? AND dsn_ciphertext = ?), and records one counts-only
+// query.credential.vault_rewrapped audit event.
 func (r *QueryCredentialSecretRepository) RewrapSecretsWithAudit(
 	ctx context.Context,
 	primaryKeyID string,
 	actorUserID uint64,
 	rewrap service.QueryCredentialSecretRewrapFunc,
 ) (model.QueryCredentialSecretRewrapResult, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("begin vault rewrap tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, `
 		select id, credential_ref, key_id, dsn_ciphertext, updated_by_user_id, rotated_at, created_at, updated_at
 		from query_credential_secrets
 		order by id asc
-		for update
 	`)
 	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("lock managed credential secrets for rewrap: %w", err)
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("list managed credential secrets for rewrap: %w", err)
 	}
 
 	var records []model.QueryCredentialSecretRecord
@@ -284,22 +278,30 @@ func (r *QueryCredentialSecretRepository) RewrapSecretsWithAudit(
 			result.SkippedCount++
 			continue
 		}
+		var execRes sql.Result
 		if actorUserID > 0 {
-			if _, err := tx.ExecContext(ctx, `
+			execRes, err = r.db.ExecContext(ctx, `
 				update query_credential_secrets
 				set key_id = ?, dsn_ciphertext = ?, updated_by_user_id = ?, rotated_at = current_timestamp(6)
-				where id = ?
-			`, newKeyID, newCiphertext, actorUserID, rec.ID); err != nil {
-				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped managed credential secret: %w", err)
-			}
+				where id = ? and dsn_ciphertext = ?
+			`, newKeyID, newCiphertext, actorUserID, rec.ID, rec.DSNCiphertext)
 		} else {
-			if _, err := tx.ExecContext(ctx, `
+			execRes, err = r.db.ExecContext(ctx, `
 				update query_credential_secrets
 				set key_id = ?, dsn_ciphertext = ?, rotated_at = current_timestamp(6)
-				where id = ?
-			`, newKeyID, newCiphertext, rec.ID); err != nil {
-				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped managed credential secret: %w", err)
-			}
+				where id = ? and dsn_ciphertext = ?
+			`, newKeyID, newCiphertext, rec.ID, rec.DSNCiphertext)
+		}
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped managed credential secret: %w", err)
+		}
+		affected, err := execRes.RowsAffected()
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("read rewrapped managed credential secret rows affected: %w", err)
+		}
+		if affected == 0 {
+			result.SkippedCount++
+			continue
 		}
 		result.RewrappedCount++
 	}
@@ -310,11 +312,8 @@ func (r *QueryCredentialSecretRepository) RewrapSecretsWithAudit(
 		{Field: "rewrappedCount", Operation: model.AuditChangeUpdate, After: result.RewrappedCount},
 		{Field: "skippedCount", Operation: model.AuditChangeUpdate, After: result.SkippedCount},
 	}
-	if err := insertCredentialSecretAuditTx(ctx, tx, actorUserID, queryCredentialVaultRewrappedEvent, changes); err != nil {
+	if err := insertStandaloneVaultAudit(ctx, r.db, actorUserID, queryCredentialVaultRewrappedEvent, changes); err != nil {
 		return model.QueryCredentialSecretRewrapResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("commit vault rewrap tx: %w", err)
 	}
 	return result, nil
 }

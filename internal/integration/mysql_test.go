@@ -69,6 +69,7 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
 		"incident_postmortem_drafts":       {"id", "incident_id", "owner_user_id", "actor_machine_principal_id"},
 		"service_slos":                     {"id", "resource_id", "version", "created_by_user_id", "updated_by_user_id"},
+		"compliance_evidence_exports":      {"id", "exported_by_user_id", "total_rows", "archive_bytes"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
 		assertUnsignedBigintColumn(t, db, "collector_ci_scan_states", columnName)
@@ -202,8 +203,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 58 {
-		t.Fatalf("migration version = %d, want 58", maxVersion)
+	if maxVersion != 59 {
+		t.Fatalf("migration version = %d, want 59", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -213,6 +214,9 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"service_deployments", "idx_service_deployments_deployed_env"},
 		{"change_requests", "idx_change_requests_completed_scope"},
 		{"runbook_executions", "idx_runbook_executions_created_scope"},
+		{"query_executions", "idx_query_executions_created"},
+		{"query_access_requests", "idx_qar_created"},
+		{"compliance_evidence_exports", "idx_compliance_exports_created"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
@@ -254,6 +258,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"discovery_runs", "discovery_run_resources",
 		"incident_postmortem_drafts", "resource_health_probe_buckets", "service_slos",
 		"user_im_identities", "im_callback_configs", "im_callback_nonces", "ci_integrations",
+		"compliance_evidence_exports",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

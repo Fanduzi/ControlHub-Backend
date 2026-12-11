@@ -251,6 +251,7 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return true, 1
 		}
+		defer kr.Close()
 		run := runners.runVaultRewrap
 		if run == nil {
 			legacySecret := ""

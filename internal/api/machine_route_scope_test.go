@@ -292,6 +292,12 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"admin ci integration detail stays operator session only", http.MethodGet, "/admin/ci-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin ci integration update stays operator session only", http.MethodPatch, "/admin/ci-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin ci integration delete stays operator session only", http.MethodDelete, "/admin/ci-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin kms status stays operator session only", http.MethodGet, "/admin/security/kms-status", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin kms self-test stays operator session only", http.MethodPost, "/admin/security/kms-test", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin unified vault rewrap stays operator session only", http.MethodPost, "/admin/security/vault/rewrap", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin compliance posture stays operator session only", http.MethodGet, "/admin/compliance/posture", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin compliance exports list stays operator session only", http.MethodGet, "/admin/compliance/evidence-packs", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin compliance evidence pack export stays operator session only", http.MethodPost, "/admin/compliance/evidence-packs", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -328,6 +334,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 			server.deps.IMCallbackService = &stubIMCallbackBoundaryAPI{}
 			server.deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
+			server.deps.KMSSecurityService = &stubKMSSecurityBoundaryAPI{}
+			server.deps.ComplianceService = &stubComplianceBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

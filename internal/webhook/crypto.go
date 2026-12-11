@@ -3,6 +3,7 @@
 package webhook
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -171,6 +172,11 @@ func (c *SecretCipher) DecryptSigningSecret(webhookID uint64, ciphertext string)
 // when a rotating keyring is configured, or into a legacy wh1 envelope when no
 // keyring is attached.
 func (c *SecretCipher) EncryptFor(aad, plaintext string) (string, error) {
+	return c.EncryptForContext(context.Background(), aad, plaintext)
+}
+
+// EncryptForContext seals plaintext with ctx propagation for external KMS keyrings.
+func (c *SecretCipher) EncryptForContext(ctx context.Context, aad, plaintext string) (string, error) {
 	if c == nil || (c.keyring == nil && c.aead == nil) {
 		return "", errors.New("webhook cipher not initialized")
 	}
@@ -181,7 +187,7 @@ func (c *SecretCipher) EncryptFor(aad, plaintext string) (string, error) {
 		if strings.TrimSpace(aad) == "" {
 			return "", errors.New("webhook vault encryption requires non-empty AAD")
 		}
-		ct, _, err := c.keyring.Encrypt(aad, plaintext)
+		ct, _, err := c.keyring.EncryptContext(ctx, aad, plaintext)
 		if err != nil {
 			return "", fmt.Errorf("encrypt webhook secret with vault keyring: %w", err)
 		}
@@ -195,26 +201,31 @@ func (c *SecretCipher) EncryptFor(aad, plaintext string) (string, error) {
 	return secretEnvelopePrefix + base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
-// DecryptFor unseals a versioned ciphertext envelope ("cv1.<keyId>." bound to
-// aad, or legacy "wh1."). When an explicit rotating keyring does not recognize
-// the envelope's key ID (e.g. migrating from JWT_SECRET-only "derived-v1" to an
-// explicit CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY), DecryptFor transparently
-// falls back to the JWT_SECRET-derived keyring if configured.
+// DecryptFor unseals a versioned ciphertext envelope ("cv1.<keyId>.",
+// "ev1.<logicalKeyId>.", or legacy "wh1."). When an explicit rotating keyring
+// does not recognize a local cv1 key ID (e.g. migrating from JWT_SECRET-only
+// "derived-v1" to an explicit CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY), DecryptFor
+// transparently falls back to the JWT_SECRET-derived keyring if configured.
 func (c *SecretCipher) DecryptFor(aad, ciphertext string) (string, error) {
+	return c.DecryptForContext(context.Background(), aad, ciphertext)
+}
+
+// DecryptForContext unseals wh1., cv1., or ev1. ciphertexts with ctx propagation.
+func (c *SecretCipher) DecryptForContext(ctx context.Context, aad, ciphertext string) (string, error) {
 	if c == nil || (c.keyring == nil && c.derivedKeyring == nil && c.aead == nil) {
 		return "", errors.New("webhook cipher not initialized")
 	}
-	if strings.HasPrefix(ciphertext, credvault.EnvelopeVersion+".") {
+	if credvault.IsEnvelope(ciphertext) {
 		if strings.TrimSpace(aad) == "" {
 			return "", errors.New("webhook vault decryption requires non-empty AAD")
 		}
 		if c.keyring != nil {
-			plain, err := c.keyring.Decrypt(aad, ciphertext)
+			plain, err := c.keyring.DecryptContext(ctx, aad, ciphertext)
 			if err == nil {
 				return plain, nil
 			}
-			if errors.Is(err, credvault.ErrUnknownKeyID) && c.derivedKeyring != nil {
-				if derivedPlain, derivedErr := c.derivedKeyring.Decrypt(aad, ciphertext); derivedErr == nil {
+			if errors.Is(err, credvault.ErrUnknownKeyID) && c.derivedKeyring != nil && strings.HasPrefix(ciphertext, credvault.EnvelopeVersion+".") {
+				if derivedPlain, derivedErr := c.derivedKeyring.DecryptContext(ctx, aad, ciphertext); derivedErr == nil {
 					return derivedPlain, nil
 				}
 			}
@@ -223,7 +234,7 @@ func (c *SecretCipher) DecryptFor(aad, ciphertext string) (string, error) {
 		if c.derivedKeyring == nil {
 			return "", errors.New("webhook vault keyring not initialized")
 		}
-		plain, err := c.derivedKeyring.Decrypt(aad, ciphertext)
+		plain, err := c.derivedKeyring.DecryptContext(ctx, aad, ciphertext)
 		if err != nil {
 			return "", errors.New("failed to decrypt webhook secret")
 		}
@@ -252,25 +263,29 @@ func (c *SecretCipher) DecryptFor(aad, ciphertext string) (string, error) {
 
 // RewrapFor decrypts ciphertext under aad and re-encrypts it under the active
 // primary key with aad whenever it was sealed under a legacy keyring key,
-// derived-v1 fallback key, or legacy wh1 envelope. Plaintext is returned to
-// callers so URL redaction drift can be checked in the same pass without
-// double decryption.
+// derived-v1 fallback key, different envelope version (cv1 <-> ev1), or legacy
+// wh1 envelope. Plaintext is returned to callers so URL redaction drift can be
+// checked in the same pass without double decryption.
 func (c *SecretCipher) RewrapFor(aad, ciphertext string) (newCiphertext string, changed bool, plaintext string, err error) {
+	return c.RewrapForContext(context.Background(), aad, ciphertext)
+}
+
+// RewrapForContext performs RewrapFor with ctx propagation for external KMS providers.
+func (c *SecretCipher) RewrapForContext(ctx context.Context, aad, ciphertext string) (newCiphertext string, changed bool, plaintext string, err error) {
 	if c == nil || (c.keyring == nil && c.aead == nil) {
 		return "", false, "", errors.New("webhook cipher not initialized")
 	}
-	plain, err := c.DecryptFor(aad, ciphertext)
+	plain, err := c.DecryptForContext(ctx, aad, ciphertext)
 	if err != nil {
 		return "", false, "", err
 	}
 	if c.keyring == nil {
 		return ciphertext, false, plain, nil
 	}
-	primaryPrefix := credvault.EnvelopeVersion + "." + c.keyring.PrimaryKeyID() + "."
-	if strings.HasPrefix(ciphertext, primaryPrefix) {
+	if !c.keyring.NeedsRewrap(ciphertext) {
 		return ciphertext, false, plain, nil
 	}
-	reencrypted, err := c.EncryptFor(aad, plain)
+	reencrypted, err := c.EncryptForContext(ctx, aad, plain)
 	if err != nil {
 		return "", false, "", err
 	}
@@ -278,15 +293,13 @@ func (c *SecretCipher) RewrapFor(aad, ciphertext string) (newCiphertext string, 
 }
 
 // RewrapRow computes updated url, url_ciphertext, and signing_secret_ciphertext
-// values for one governance_webhooks row bound to webhookID:
-//   - Backfills legacy pre-00052 rows where url_ciphertext is empty by encrypting
-//     url under WebhookURLAAD(webhookID) and replacing url with RedactURL(plaintextURL).
-//   - Rewraps legacy-keyed (wh1., derived-v1, or legacy vault key) url_ciphertext
-//     and signing_secret_ciphertext envelopes onto the active primary key with
-//     per-row, per-column AAD.
-//   - Re-redacts url whenever its stored value differs from RedactURL(plaintextURL)
-//     (e.g. legacy Slack/Feishu/Discord rows with unredacted path tokens).
+// values for one governance_webhooks row bound to webhookID.
 func (c *SecretCipher) RewrapRow(webhookID uint64, currentURL, currentURLCiphertext, currentSigningCiphertext string) (newURL, newURLCiphertext, newSigningCiphertext string, changed bool, err error) {
+	return c.RewrapRowContext(context.Background(), webhookID, currentURL, currentURLCiphertext, currentSigningCiphertext)
+}
+
+// RewrapRowContext performs RewrapRow with ctx propagation for external KMS providers.
+func (c *SecretCipher) RewrapRowContext(ctx context.Context, webhookID uint64, currentURL, currentURLCiphertext, currentSigningCiphertext string) (newURL, newURLCiphertext, newSigningCiphertext string, changed bool, err error) {
 	if c == nil || (c.keyring == nil && c.aead == nil) {
 		return "", "", "", false, errors.New("webhook cipher not initialized")
 	}
@@ -300,7 +313,7 @@ func (c *SecretCipher) RewrapRow(webhookID uint64, currentURL, currentURLCiphert
 	if currentURLCiphertext == "" {
 		trimmedURL := strings.TrimSpace(currentURL)
 		if trimmedURL != "" {
-			encURL, encErr := c.EncryptURL(webhookID, trimmedURL)
+			encURL, encErr := c.EncryptForContext(ctx, WebhookURLAAD(webhookID), trimmedURL)
 			if encErr != nil {
 				return "", "", "", false, errors.New("failed to encrypt legacy plaintext webhook url")
 			}
@@ -309,7 +322,7 @@ func (c *SecretCipher) RewrapRow(webhookID uint64, currentURL, currentURLCiphert
 			changed = true
 		}
 	} else {
-		rewrappedURLCT, urlCTChanged, plainURL, rwErr := c.RewrapFor(WebhookURLAAD(webhookID), currentURLCiphertext)
+		rewrappedURLCT, urlCTChanged, plainURL, rwErr := c.RewrapForContext(ctx, WebhookURLAAD(webhookID), currentURLCiphertext)
 		if rwErr != nil {
 			if errors.Is(rwErr, ErrLegacyWebhookSecretRequired) {
 				return "", "", "", false, ErrLegacyWebhookSecretRequired
@@ -328,7 +341,7 @@ func (c *SecretCipher) RewrapRow(webhookID uint64, currentURL, currentURLCiphert
 	}
 
 	if currentSigningCiphertext != "" {
-		rewrappedSigCT, sigChanged, _, rwErr := c.RewrapFor(WebhookSecretAAD(webhookID), currentSigningCiphertext)
+		rewrappedSigCT, sigChanged, _, rwErr := c.RewrapForContext(ctx, WebhookSecretAAD(webhookID), currentSigningCiphertext)
 		if rwErr != nil {
 			if errors.Is(rwErr, ErrLegacyWebhookSecretRequired) {
 				return "", "", "", false, ErrLegacyWebhookSecretRequired

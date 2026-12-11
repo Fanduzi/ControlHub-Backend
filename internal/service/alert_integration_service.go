@@ -407,8 +407,13 @@ func (s *AlertIntegrationService) generateSecretMaterial(integrationKey string) 
 	return secret, digest, ciphertext, nil
 }
 
-func alertIntegrationSecretAAD(integrationKey string) string {
+// AlertIntegrationSecretAAD returns the domain-separated Vault GCM AAD for alert_integrations secrets.
+func AlertIntegrationSecretAAD(integrationKey string) string {
 	return "alert-integration-secret:" + integrationKey
+}
+
+func alertIntegrationSecretAAD(integrationKey string) string {
+	return AlertIntegrationSecretAAD(integrationKey)
 }
 
 func validateOptionalPositiveID(field string, v *uint64) error {

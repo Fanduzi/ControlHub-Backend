@@ -74,6 +74,9 @@ type Parts struct {
 	// CHPreview tracks active ClickHouse lease locks across single or multi-target
 	// directories; released cleanly by Close().
 	CHPreview *service.CHPreview
+	// VaultKeyring holds the unified AES-256-GCM / external KMS keyring; Close()
+	// scrubs any cached unwrapped DEKs and closes idle KMS HTTP connections.
+	VaultKeyring *credvault.Keyring
 }
 
 // Close releases process-level resources owned by the assembled services.
@@ -104,6 +107,9 @@ func (p Parts) Close() {
 	}
 	if p.TargetPools != nil {
 		p.TargetPools.Close()
+	}
+	if p.VaultKeyring != nil {
+		p.VaultKeyring.Close()
 	}
 }
 
@@ -140,20 +146,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 
 	envResolver := service.NewEnvCredentialResolver()
 	credSecretRepo := mysql.NewQueryCredentialSecretRepository(db)
-	var credKeyring *credvault.Keyring
-	if len(cfg.CredentialEncryptionKey) > 0 {
-		kr, err := credvault.NewKeyring(cfg.CredentialEncryptionKeyID, cfg.CredentialEncryptionKey, cfg.CredentialEncryptionLegacyKeys)
-		if err != nil {
-			log.Fatalf("credential vault keyring: %v", err)
-		}
-		credKeyring = kr
-	} else if strings.TrimSpace(cfg.JWTSecret) != "" {
-		kr, err := credvault.NewDerivedKeyring(cfg.JWTSecret, cfg.CredentialEncryptionLegacyKeys)
-		if err != nil {
-			log.Fatalf("credential vault derived keyring: %v", err)
-		}
-		credKeyring = kr
-	}
+	credKeyring := buildVaultKeyring(cfg)
 	var credentialResolver service.QueryCredentialResolver = envResolver
 	var queryCredentialSecretSvc *service.QueryCredentialSecretService
 	if credKeyring != nil {
@@ -382,6 +375,18 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		deploymentRepo, userRepo, credKeyring, webhookRepo, webhookDispatcher,
 	)
 
+	var kmsSecuritySvc *service.KMSSecurityService
+	if credKeyring != nil {
+		kmsSecuritySvc = service.NewKMSSecurityService(mysql.NewVaultSecurityRepository(db), credKeyring, cfg.JWTSecret, RealClock{})
+	}
+	complianceSvc := service.NewComplianceService(
+		mysql.NewComplianceRepository(db),
+		credKeyring,
+		service.AuthAuditPersistenceFailures.Value,
+		queryExecutionSvc.QueryEvidencePersistenceFailures,
+		RealClock{},
+	)
+
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
 
@@ -441,6 +446,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ServiceSLOService:              ops.serviceSLOSvc,
 			IMCallbackService:              ops.imCallbackSvc,
 			CIIntegrationService:           ops.ciIntegrationSvc,
+			KMSSecurityService:             kmsSecuritySvc,
+			ComplianceService:              complianceSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
@@ -493,6 +500,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			LoginRateLimiter:      loginRateLimiter,
 			UserMFAService:        userMFASvc,
 			CHPreview:             preview,
+			VaultKeyring:          credKeyring,
 		}
 }
 

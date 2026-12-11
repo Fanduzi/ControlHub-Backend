@@ -258,27 +258,21 @@ func (r *CIIntegrationRepository) DeleteCIIntegrationWithAudit(ctx context.Conte
 }
 
 // RewrapCIIntegrationSecretsWithAudit re-encrypts legacy-keyed ci_integrations
-// ciphertexts onto primaryKeyID and writes a counts-only audit event.
+// ciphertexts onto primaryKeyID without holding InnoDB row locks across KMS
+// RPCs, committing each changed row via optimistic CAS and writing a counts-only audit event.
 func (r *CIIntegrationRepository) RewrapCIIntegrationSecretsWithAudit(
 	ctx context.Context,
 	primaryKeyID string,
 	actorUserID uint64,
 	rewrapFn func(row service.CIIntegrationRewrapRow) (secretCT, secretKeyID string, changed bool, err error),
 ) (model.QueryCredentialSecretRewrapResult, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("begin ci integration vault rewrap tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, `
 		select id, integration_key, secret_ciphertext, secret_key_id
 		from ci_integrations
 		order by id asc
-		for update
 	`)
 	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("lock ci integration secrets for rewrap: %w", err)
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("list ci integration secrets for rewrap: %w", err)
 	}
 	var items []service.CIIntegrationRewrapRow
 	for rows.Next() {
@@ -308,12 +302,21 @@ func (r *CIIntegrationRepository) RewrapCIIntegrationSecretsWithAudit(
 			res.SkippedCount++
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
+		execRes, err := r.db.ExecContext(ctx, `
 			update ci_integrations
 			set secret_ciphertext = ?, secret_key_id = ?, updated_at = now(6)
-			where id = ?
-		`, newCT, newKeyID, it.ID); err != nil {
+			where id = ? and secret_ciphertext = ?
+		`, newCT, newKeyID, it.ID, it.SecretCiphertext)
+		if err != nil {
 			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped ci integration %d: %w", it.ID, err)
+		}
+		affected, err := execRes.RowsAffected()
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("read rewrapped ci integration %d rows affected: %w", it.ID, err)
+		}
+		if affected == 0 {
+			res.SkippedCount++
+			continue
 		}
 		res.RewrappedCount++
 	}
@@ -325,12 +328,9 @@ func (r *CIIntegrationRepository) RewrapCIIntegrationSecretsWithAudit(
 			{Field: "ciIntegration.rewrappedCount", Operation: model.AuditChangeUpdate, After: res.RewrappedCount},
 			{Field: "ciIntegration.skippedCount", Operation: model.AuditChangeUpdate, After: res.SkippedCount},
 		}
-		if err := insertOperationalAuditTx(ctx, tx, actorUserID, nil, "ci_integration.vault_rewrapped", changes); err != nil {
+		if err := insertStandaloneVaultAudit(ctx, r.db, actorUserID, "ci_integration.vault_rewrapped", changes); err != nil {
 			return model.QueryCredentialSecretRewrapResult{}, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("commit ci integration vault rewrap tx: %w", err)
 	}
 	return res, nil
 }

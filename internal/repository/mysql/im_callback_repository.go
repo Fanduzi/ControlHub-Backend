@@ -225,29 +225,24 @@ func (r *IMCallbackRepository) DeleteIMCallbackConfigWithAudit(ctx context.Conte
 	return tx.Commit()
 }
 
-// RewrapIMCallbackSecretsWithAudit atomically re-encrypts im_callback_configs
-// secret ciphertexts onto primaryKeyID and records a counts-only audit event.
+// RewrapIMCallbackSecretsWithAudit re-encrypts im_callback_configs secret
+// ciphertexts onto primaryKeyID without holding InnoDB locks across external
+// KMS RPCs, committing each changed row via optimistic CAS and recording a
+// counts-only audit event.
 func (r *IMCallbackRepository) RewrapIMCallbackSecretsWithAudit(
 	ctx context.Context,
 	primaryKeyID string,
 	actorUserID uint64,
 	rewrapFn func(row service.IMCallbackRewrapRow) (sigCT, sigKeyID, verCT, verKeyID string, changed bool, err error),
 ) (model.QueryCredentialSecretRewrapResult, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("begin im callback vault rewrap tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, `
 		select id, callback_key, signing_secret_ciphertext, signing_secret_key_id,
 		       coalesce(verification_token_ciphertext, ''), coalesce(verification_token_key_id, '')
 		from im_callback_configs
 		order by id asc
-		for update
 	`)
 	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("lock im callback secrets for rewrap: %w", err)
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("list im callback secrets for rewrap: %w", err)
 	}
 	var items []service.IMCallbackRewrapRow
 	for rows.Next() {
@@ -282,14 +277,25 @@ func (r *IMCallbackRepository) RewrapIMCallbackSecretsWithAudit(
 			verCTArg = verCT
 			verKeyArg = verKeyID
 		}
-		if _, err := tx.ExecContext(ctx, `
+		execRes, err := r.db.ExecContext(ctx, `
 			update im_callback_configs
 			set signing_secret_ciphertext = ?, signing_secret_key_id = ?,
 			    verification_token_ciphertext = ?, verification_token_key_id = ?,
 			    updated_at = now(6)
 			where id = ?
-		`, sigCT, sigKeyID, verCTArg, verKeyArg, it.ID); err != nil {
+			  and signing_secret_ciphertext = ?
+			  and coalesce(verification_token_ciphertext, '') = ?
+		`, sigCT, sigKeyID, verCTArg, verKeyArg, it.ID, it.SigningSecretCiphertext, it.VerificationTokenCiphertext)
+		if err != nil {
 			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped im callback %d: %w", it.ID, err)
+		}
+		affected, err := execRes.RowsAffected()
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("read rewrapped im callback %d rows affected: %w", it.ID, err)
+		}
+		if affected == 0 {
+			res.SkippedCount++
+			continue
 		}
 		res.RewrappedCount++
 	}
@@ -301,12 +307,9 @@ func (r *IMCallbackRepository) RewrapIMCallbackSecretsWithAudit(
 			{Field: "imCallback.rewrappedCount", Operation: model.AuditChangeUpdate, After: res.RewrappedCount},
 			{Field: "imCallback.skippedCount", Operation: model.AuditChangeUpdate, After: res.SkippedCount},
 		}
-		if err := insertOperationalAuditTx(ctx, tx, actorUserID, nil, "im_callback.vault_rewrapped", changes); err != nil {
+		if err := insertStandaloneVaultAudit(ctx, r.db, actorUserID, "im_callback.vault_rewrapped", changes); err != nil {
 			return model.QueryCredentialSecretRewrapResult{}, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("commit im callback vault rewrap tx: %w", err)
 	}
 	return res, nil
 }

@@ -163,6 +163,13 @@ func All() []Operation {
 		{RouterAdmin, "GET", "/admin/ci-integrations/{id}", "/admin/ci-integrations/1"},
 		{RouterAdmin, "PATCH", "/admin/ci-integrations/{id}", "/admin/ci-integrations/1"},
 		{RouterAdmin, "DELETE", "/admin/ci-integrations/{id}", "/admin/ci-integrations/1"},
+		// Router-admin External KMS security & SOC2/ISO27001 Compliance Audit Center (fresh global admin operator session only).
+		{RouterAdmin, "GET", "/admin/security/kms-status", "/admin/security/kms-status"},
+		{RouterAdmin, "POST", "/admin/security/kms-test", "/admin/security/kms-test"},
+		{RouterAdmin, "POST", "/admin/security/vault/rewrap", "/admin/security/vault/rewrap"},
+		{RouterAdmin, "GET", "/admin/compliance/posture", "/admin/compliance/posture"},
+		{RouterAdmin, "GET", "/admin/compliance/evidence-packs", "/admin/compliance/evidence-packs"},
+		{RouterAdmin, "POST", "/admin/compliance/evidence-packs", "/admin/compliance/evidence-packs"},
 		// Scoped incident command & alert silences (operator session only; viewer read-only).
 		{AuthenticatedRead, "GET", "/alert-silences", "/alert-silences"},
 		{FreshAnyRole, "POST", "/alert-silences", "/alert-silences"},

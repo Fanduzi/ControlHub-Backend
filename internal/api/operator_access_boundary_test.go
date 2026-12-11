@@ -72,6 +72,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 	deps.IMCallbackService = &stubIMCallbackBoundaryAPI{}
 	deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
+	deps.KMSSecurityService = &stubKMSSecurityBoundaryAPI{}
+	deps.ComplianceService = &stubComplianceBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -317,6 +319,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 	deps.IMCallbackService = &stubIMCallbackBoundaryAPI{}
 	deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
+	deps.KMSSecurityService = &stubKMSSecurityBoundaryAPI{}
+	deps.ComplianceService = &stubComplianceBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -666,6 +670,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{}`
 	case "POST /changes/{id}/complete":
 		return `{"outcome":"completed","outcomeSummary":"ok"}`
+	case "POST /admin/compliance/evidence-packs":
+		return `{"artifacts":["posture_summary"]}`
 	case "POST /admin/runbook-targets":
 		return `{"name":"Boundary Webhook","targetType":"webhook","config":{"webhook":{"url":"https://example.com/hook"}}}`
 	case "PATCH /admin/runbook-targets/{id}":
@@ -1418,4 +1424,65 @@ func (*stubCIIntegrationBoundaryAPI) RewrapAll(context.Context, service.Authenti
 }
 func (*stubCIIntegrationBoundaryAPI) ProcessWebhook(context.Context, string, string, service.CIWebhookHeaders, []byte) (model.CIWebhookReceiptResult, error) {
 	return model.CIWebhookReceiptResult{EventID: "ev-1", Provider: model.CIProviderGitHubActions, Status: model.CIStatusCompleted}, nil
+}
+
+type stubKMSSecurityBoundaryAPI struct{}
+
+func (*stubKMSSecurityBoundaryAPI) Status(context.Context, service.AuthenticatedUser) (model.KMSStatusResponse, error) {
+	return model.KMSStatusResponse{
+		Provider:              "env",
+		ActiveEnvelopeVersion: "cv1",
+		PrimaryKeyID:          "k1",
+		Healthy:               true,
+		HealthMessage:         "ok",
+		CheckedAt:             time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC),
+		Tables:                []model.VaultTableSecretInventory{},
+	}, nil
+}
+func (*stubKMSSecurityBoundaryAPI) SelfTest(context.Context, service.AuthenticatedUser) (model.KMSSelfTestResponse, error) {
+	return model.KMSSelfTestResponse{
+		Provider: "env",
+		KeyID:    "k1",
+		Passed:   true,
+		Message:  "ok",
+		TestedAt: time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC),
+	}, nil
+}
+func (*stubKMSSecurityBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.UnifiedVaultRewrapResult, error) {
+	return model.UnifiedVaultRewrapResult{
+		Provider:              "env",
+		ActiveEnvelopeVersion: "cv1",
+		PrimaryKeyID:          "k1",
+		Tables:                []model.VaultTableRewrapResult{},
+	}, nil
+}
+
+type stubComplianceBoundaryAPI struct{}
+
+func (*stubComplianceBoundaryAPI) GetPosture(context.Context, service.AuthenticatedUser, string) (model.CompliancePostureResponse, error) {
+	now := time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)
+	return model.CompliancePostureResponse{
+		Window:          model.ComplianceWindow30d,
+		WindowFrom:      now.AddDate(0, 0, -30),
+		WindowTo:        now,
+		GeneratedAt:     now,
+		AttestationNote: model.ComplianceAttestationNote,
+		Controls:        []model.ComplianceControlResult{},
+	}, nil
+}
+func (*stubComplianceBoundaryAPI) ListExports(context.Context, service.AuthenticatedUser, int, int) (model.ComplianceEvidenceExportListResponse, error) {
+	return model.ComplianceEvidenceExportListResponse{
+		Items:    []model.ComplianceEvidenceExportRecord{},
+		PageInfo: model.NewPageInfo(1, 20, 0),
+	}, nil
+}
+func (*stubComplianceBoundaryAPI) ExportEvidencePack(context.Context, service.AuthenticatedUser, model.ComplianceEvidencePackRequest) (model.ComplianceEvidencePackOutput, error) {
+	return model.ComplianceEvidencePackOutput{
+		Record: model.ComplianceEvidenceExportRecord{
+			ExportKey:      "CEP-20260622-000000000001",
+			ArchiveSHA256:  strings.Repeat("a", 64),
+			ManifestSHA256: strings.Repeat("b", 64),
+		},
+		ZipBytes: []byte("PK\x05\x06" + strings.Repeat("\x00", 18)),
+	}, nil
 }
