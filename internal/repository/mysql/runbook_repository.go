@@ -205,7 +205,7 @@ func (r *RunbookRepository) CreateRunbookWithAudit(
 		}
 	}
 
-	if err := verifyRunbookActionTargetTx(ctx, tx, req.ActionKind, req.TargetID); err != nil {
+	if err := verifyRunbookActionTargetTx(ctx, tx, actor, req.ActionKind, req.TargetID, resolved.EnvironmentID); err != nil {
 		return model.RunbookDetail{}, err
 	}
 
@@ -312,7 +312,7 @@ func (r *RunbookRepository) CreateRunbookVersionWithAudit(
 	if actionKind == model.RunbookActionSOPOnly {
 		targetID = nil
 	}
-	if err := verifyRunbookActionTargetTx(ctx, tx, actionKind, targetID); err != nil {
+	if err := verifyRunbookActionTargetTx(ctx, tx, actor, actionKind, targetID, rb.ScopeEnvironmentID); err != nil {
 		return model.RunbookVersion{}, err
 	}
 
@@ -410,7 +410,7 @@ func (r *RunbookRepository) PublishRunbookWithAudit(
 		}
 		return model.Runbook{}, err
 	}
-	if err := verifyRunbookActionTargetTx(ctx, tx, ver.ActionKind, ver.TargetID); err != nil {
+	if err := verifyRunbookActionTargetTx(ctx, tx, actor, ver.ActionKind, ver.TargetID, rb.ScopeEnvironmentID); err != nil {
 		return model.Runbook{}, err
 	}
 
@@ -576,7 +576,7 @@ func lockMutableRunbookTx(ctx context.Context, tx *sql.Tx, actor service.Authent
 	return rb, nil
 }
 
-func verifyRunbookActionTargetTx(ctx context.Context, tx *sql.Tx, actionKind string, targetID *uint64) error {
+func verifyRunbookActionTargetTx(ctx context.Context, tx *sql.Tx, actor service.AuthenticatedUser, actionKind string, targetID *uint64, runbookEnvID *uint64) error {
 	wantType := model.RequiredTargetTypeForAction(actionKind)
 	if wantType == "" {
 		if targetID != nil {
@@ -587,19 +587,61 @@ func verifyRunbookActionTargetTx(ctx context.Context, tx *sql.Tx, actionKind str
 	if targetID == nil || *targetID == 0 {
 		return fmt.Errorf("%w: actionKind %s requires a configured targetId", service.ErrValidationFailed, actionKind)
 	}
-	var gotType string
-	var enabledInt int
-	if err := tx.QueryRowContext(ctx, `select target_type, enabled from runbook_targets where id = ?`, *targetID).Scan(&gotType, &enabledInt); err != nil {
+	var (
+		gotType    string
+		enabledInt int
+		tEnvNull   sql.Null[uint64]
+		tTierNull  sql.NullString
+	)
+	if err := tx.QueryRowContext(ctx, `
+		select rt.target_type, rt.enabled, rt.scope_environment_id, e.tier
+		from runbook_targets rt
+		left join environments e on e.id = rt.scope_environment_id
+		where rt.id = ?
+		for share of rt
+	`, *targetID).Scan(&gotType, &enabledInt, &tEnvNull, &tTierNull); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrRunbookTargetNotFound
 		}
 		return fmt.Errorf("verify runbook target: %w", err)
 	}
-	if gotType != wantType {
-		return fmt.Errorf("%w: actionKind %s requires targetType %s, got %s", service.ErrValidationFailed, actionKind, wantType, gotType)
+
+	tEnvID := nullUint64ToPtr(tEnvNull)
+	tEnvTier := nullStringToPtr(tTierNull)
+	targetIsProdOrGlobal := tEnvID == nil || isProdOrGlobalTier(tEnvTier)
+
+	// Enforce live scope visibility BEFORE revealing target_type or enabled state
+	// so scoped non-admins cannot probe foreign or production target IDs ([BLOCK-P0-1]).
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	if hasScope && scope.IsRestricted() {
+		if targetIsProdOrGlobal {
+			if actor.Role != "admin" {
+				return service.ErrRunbookTargetNotFound
+			}
+		} else if !scope.MayAllowScopeDimensions(tEnvID, nil) {
+			return service.ErrRunbookTargetNotFound
+		}
 	}
+
+	if targetIsProdOrGlobal {
+		if actor.Role != "admin" {
+			return service.ErrQueryCredentialForbidden
+		}
+		if err := service.RequireMFAForProductionTier(ctx, tEnvTier); err != nil {
+			return err
+		}
+		if tEnvID != nil && runbookEnvID != nil && *runbookEnvID != *tEnvID {
+			return fmt.Errorf("%w: runbook scopeEnvironmentId does not match target scopeEnvironmentId", service.ErrValidationFailed)
+		}
+	} else if runbookEnvID == nil || *runbookEnvID != *tEnvID {
+		return fmt.Errorf("%w: non-production runbook target requires matching runbook scopeEnvironmentId", service.ErrValidationFailed)
+	}
+
 	if enabledInt == 0 {
 		return service.ErrRunbookTargetDisabled
+	}
+	if gotType != wantType {
+		return fmt.Errorf("%w: actionKind %s requires targetType %s, got %s", service.ErrValidationFailed, actionKind, wantType, gotType)
 	}
 	return nil
 }

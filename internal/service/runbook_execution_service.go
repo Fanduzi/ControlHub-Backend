@@ -22,7 +22,7 @@ type ClaimedRunbookExecution struct {
 type RunbookExecutionRepository interface {
 	ListRunbookExecutions(ctx context.Context, q model.RunbookExecutionListQuery) ([]model.RunbookExecution, int, error)
 	GetRunbookExecutionByID(ctx context.Context, id uint64) (*model.RunbookExecution, error)
-	CreateRunbookExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, runbookID uint64, req model.RunbookExecutionCreateRequest, validatedParams map[string]any, canonicalParamsJSON []byte, paramsSHA [32]byte, now time.Time) (model.RunbookExecution, error)
+	CreateRunbookExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, runbookID uint64, req model.RunbookExecutionCreateRequest, now time.Time) (model.RunbookExecution, error)
 	ApproveRunbookExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, ttl time.Duration, now time.Time) (model.RunbookExecution, error)
 	RejectRunbookExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, reason string, now time.Time) (model.RunbookExecution, error)
 	CancelRunbookExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, now time.Time) (model.RunbookExecution, error)
@@ -137,23 +137,8 @@ func (s *RunbookExecutionService) Create(ctx context.Context, actor Authenticate
 		return model.RunbookExecution{}, err
 	}
 
-	detail, err := s.runbooks.GetRunbookDetail(ctx, runbookID)
-	if err != nil {
-		return model.RunbookExecution{}, err
-	}
-	if detail.Runbook.Status != model.RunbookStatusPublished || detail.Runbook.PublishedVersion == nil {
-		return model.RunbookExecution{}, ErrRunbookNotPublished
-	}
-	ver, err := s.runbooks.GetRunbookVersion(ctx, runbookID, *detail.Runbook.PublishedVersion)
-	if err != nil {
-		return model.RunbookExecution{}, err
-	}
-	validated, canonicalBytes, sum, err := ValidateAndCanonicalizeRunbookParams(ver.ParametersSchema, req.Params)
-	if err != nil {
-		return model.RunbookExecution{}, err
-	}
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
-	return s.repo.CreateRunbookExecutionWithAudit(ctx, actor, runbookID, req, validated, canonicalBytes, sum, now)
+	return s.repo.CreateRunbookExecutionWithAudit(ctx, actor, runbookID, req, now)
 }
 
 func (s *RunbookExecutionService) Approve(ctx context.Context, actor AuthenticatedUser, id uint64, req model.RunbookExecutionApproveRequest) (model.RunbookExecution, error) {

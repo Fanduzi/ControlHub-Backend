@@ -141,16 +141,16 @@ func (r *RunbookExecutionRepository) GetRunbookExecutionByID(ctx context.Context
 	return &item, nil
 }
 
-// CreateRunbookExecutionWithAudit pins (runbook_id, published_version, target_id,
-// target_version, params_sha256) at creation time to prevent TOCTOU drift ([W1-P0-7]).
+// CreateRunbookExecutionWithAudit locks the published runbook version under
+// FOR SHARE, validates parameters atomically against that exact immutable
+// schema, rejects scope downgrades against pinned runbook/target scopes, and
+// pins (runbook_id, published_version, target_id, target_version, params_sha256)
+// ([W1-P0-7], [BLOCK-P0-1], [BLOCK-P0-2]).
 func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
 	runbookID uint64,
 	req model.RunbookExecutionCreateRequest,
-	validatedParams map[string]any,
-	canonicalParamsJSON []byte,
-	paramsSHA [32]byte,
 	now time.Time,
 ) (model.RunbookExecution, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -165,6 +165,7 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 		rbQuery += " and (" + pred + ")"
 		rbArgs = append(rbArgs, predArgs...)
 	}
+	rbQuery += " for share of r"
 	rb, err := scanRunbook(tx.QueryRowContext(ctx, rbQuery, rbArgs...))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -187,18 +188,34 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 		return model.RunbookExecution{}, err
 	}
 
-	// Inherit runbook's own scope defaults when caller leaves optional scope empty.
-	effEnv := req.ScopeEnvironmentID
+	// Validate params atomically against the locked published version schema (no publish race).
+	_, canonicalParamsJSON, paramsSHA, err := service.ValidateAndCanonicalizeRunbookParams(ver.ParametersSchema, req.Params)
+	if err != nil {
+		return model.RunbookExecution{}, err
+	}
+
+	// Reject any caller attempt to override scope dimensions pinned on the runbook ([BLOCK-P0-2]).
+	if rb.ScopeEnvironmentID != nil && req.ScopeEnvironmentID != nil && *req.ScopeEnvironmentID != *rb.ScopeEnvironmentID {
+		return model.RunbookExecution{}, fmt.Errorf("%w: scopeEnvironmentId cannot override runbook environment scope", service.ErrValidationFailed)
+	}
+	if rb.ScopeOwnerID != nil && req.ScopeOwnerID != nil && *req.ScopeOwnerID != *rb.ScopeOwnerID {
+		return model.RunbookExecution{}, fmt.Errorf("%w: scopeOwnerId cannot override runbook owner scope", service.ErrValidationFailed)
+	}
+	if rb.OwningTeamID != nil && req.OwningTeamID != nil && *req.OwningTeamID != *rb.OwningTeamID {
+		return model.RunbookExecution{}, fmt.Errorf("%w: owningTeamId cannot override runbook team scope", service.ErrValidationFailed)
+	}
+
+	effEnv := rb.ScopeEnvironmentID
 	if effEnv == nil {
-		effEnv = rb.ScopeEnvironmentID
+		effEnv = req.ScopeEnvironmentID
 	}
-	effOwner := req.ScopeOwnerID
+	effOwner := rb.ScopeOwnerID
 	if effOwner == nil {
-		effOwner = rb.ScopeOwnerID
+		effOwner = req.ScopeOwnerID
 	}
-	effTeam := req.OwningTeamID
+	effTeam := rb.OwningTeamID
 	if effTeam == nil {
-		effTeam = rb.OwningTeamID
+		effTeam = req.OwningTeamID
 	}
 	resolved, err := resolveAndValidateGovernanceScopeTx(
 		ctx, tx, req.ResourceID, effEnv, effOwner, effTeam,
@@ -206,6 +223,15 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 	)
 	if err != nil {
 		return model.RunbookExecution{}, err
+	}
+	if rb.ScopeEnvironmentID != nil && (resolved.EnvironmentID == nil || *resolved.EnvironmentID != *rb.ScopeEnvironmentID) {
+		return model.RunbookExecution{}, fmt.Errorf("%w: execution environment does not match runbook environment scope", service.ErrValidationFailed)
+	}
+	if rb.ScopeOwnerID != nil && (resolved.OwnerID == nil || *resolved.OwnerID != *rb.ScopeOwnerID) {
+		return model.RunbookExecution{}, fmt.Errorf("%w: execution owner does not match runbook owner scope", service.ErrValidationFailed)
+	}
+	if rb.OwningTeamID != nil && (resolved.TeamID == nil || *resolved.TeamID != *rb.OwningTeamID) {
+		return model.RunbookExecution{}, fmt.Errorf("%w: execution team does not match runbook team scope", service.ErrValidationFailed)
 	}
 
 	if req.LinkedIncidentID != nil {
@@ -220,10 +246,21 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 	}
 
 	var pinnedTargetVer *uint64
+	var targetIsProdOrGlobal bool
 	if ver.TargetID != nil {
-		var enabledInt int
-		var tv uint64
-		if err := tx.QueryRowContext(ctx, `select enabled, version from runbook_targets where id = ? for share`, *ver.TargetID).Scan(&enabledInt, &tv); err != nil {
+		var (
+			enabledInt int
+			tv         uint64
+			tEnvNull   sql.Null[uint64]
+			tTierNull  sql.NullString
+		)
+		if err := tx.QueryRowContext(ctx, `
+			select rt.enabled, rt.version, rt.scope_environment_id, e.tier
+			from runbook_targets rt
+			left join environments e on e.id = rt.scope_environment_id
+			where rt.id = ?
+			for share of rt
+		`, *ver.TargetID).Scan(&enabledInt, &tv, &tEnvNull, &tTierNull); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return model.RunbookExecution{}, service.ErrRunbookTargetNotFound
 			}
@@ -232,11 +269,17 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 		if enabledInt == 0 {
 			return model.RunbookExecution{}, service.ErrRunbookTargetDisabled
 		}
+		tEnvID := nullUint64ToPtr(tEnvNull)
+		tEnvTier := nullStringToPtr(tTierNull)
+		if tEnvID != nil && resolved.EnvironmentID != nil && *resolved.EnvironmentID != *tEnvID {
+			return model.RunbookExecution{}, fmt.Errorf("%w: execution environment does not match pinned target environment", service.ErrValidationFailed)
+		}
+		targetIsProdOrGlobal = tEnvID == nil || isProdOrGlobalTier(tEnvTier)
 		pinnedTargetVer = &tv
 	}
 
 	nowUTC := now.UTC().Truncate(time.Microsecond)
-	isProdOrGlobal := resolved.EnvironmentTier == nil || *resolved.EnvironmentTier == "" || *resolved.EnvironmentTier == model.EnvironmentTierProduction
+	isProdOrGlobal := isProdOrGlobalTier(resolved.EnvironmentTier) || targetIsProdOrGlobal
 	initialStatus := model.RunbookExecStatusPendingApproval
 	var approvalExpiresAt *time.Time
 	if !rb.RequiresApproval && !isProdOrGlobal {
@@ -322,21 +365,23 @@ func (r *RunbookExecutionRepository) ApproveRunbookExecutionWithAudit(
 	if err != nil {
 		return model.RunbookExecution{}, err
 	}
-	isProdOrGlobal := envTier == nil || *envTier == "" || *envTier == model.EnvironmentTierProduction
-	if isProdOrGlobal && actor.Role != "admin" {
-		return model.RunbookExecution{}, service.ErrQueryCredentialForbidden
-	}
-	if isProdOrGlobal {
-		if err := service.RequireMFAForProductionTier(ctx, envTier); err != nil {
-			return model.RunbookExecution{}, err
-		}
-	}
 
-	// Verify target hasn't drifted even before approval completes.
-	if cur.TargetID != nil && cur.TargetVersion != nil {
-		var enabledInt int
-		var tv uint64
-		if err := tx.QueryRowContext(ctx, `select enabled, version from runbook_targets where id = ? for share`, *cur.TargetID).Scan(&enabledInt, &tv); err != nil {
+	// Verify target hasn't drifted and check pinned target environment tier fail-closed ([BLOCK-P0-1]).
+	var targetIsProdOrGlobal bool
+	if cur.TargetID != nil {
+		var (
+			enabledInt int
+			tv         uint64
+			tEnvNull   sql.Null[uint64]
+			tTierNull  sql.NullString
+		)
+		if err := tx.QueryRowContext(ctx, `
+			select rt.enabled, rt.version, rt.scope_environment_id, e.tier
+			from runbook_targets rt
+			left join environments e on e.id = rt.scope_environment_id
+			where rt.id = ?
+			for share of rt
+		`, *cur.TargetID).Scan(&enabledInt, &tv, &tEnvNull, &tTierNull); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return model.RunbookExecution{}, service.ErrRunbookTargetNotFound
 			}
@@ -345,8 +390,19 @@ func (r *RunbookExecutionRepository) ApproveRunbookExecutionWithAudit(
 		if enabledInt == 0 {
 			return model.RunbookExecution{}, service.ErrRunbookTargetDisabled
 		}
-		if tv != *cur.TargetVersion {
+		if cur.TargetVersion != nil && tv != *cur.TargetVersion {
 			return model.RunbookExecution{}, service.ErrRunbookTargetVersionChanged
+		}
+		targetIsProdOrGlobal = !tEnvNull.Valid || isProdOrGlobalTier(nullStringToPtr(tTierNull))
+	}
+
+	isProdOrGlobal := isProdOrGlobalTier(envTier) || targetIsProdOrGlobal
+	if isProdOrGlobal && actor.Role != "admin" {
+		return model.RunbookExecution{}, service.ErrQueryCredentialForbidden
+	}
+	if isProdOrGlobal {
+		if err := service.RequireMFAForProductionTier(ctx, nil); err != nil {
+			return model.RunbookExecution{}, err
 		}
 	}
 
@@ -404,12 +460,29 @@ func (r *RunbookExecutionRepository) RejectRunbookExecutionWithAudit(
 	if err != nil {
 		return model.RunbookExecution{}, err
 	}
-	isProdOrGlobal := envTier == nil || *envTier == "" || *envTier == model.EnvironmentTierProduction
+	var targetIsProdOrGlobal bool
+	if cur.TargetID != nil {
+		var (
+			tEnvNull  sql.Null[uint64]
+			tTierNull sql.NullString
+		)
+		if err := tx.QueryRowContext(ctx, `
+			select rt.scope_environment_id, e.tier
+			from runbook_targets rt
+			left join environments e on e.id = rt.scope_environment_id
+			where rt.id = ?
+		`, *cur.TargetID).Scan(&tEnvNull, &tTierNull); err == nil {
+			targetIsProdOrGlobal = !tEnvNull.Valid || isProdOrGlobalTier(nullStringToPtr(tTierNull))
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return model.RunbookExecution{}, err
+		}
+	}
+	isProdOrGlobal := isProdOrGlobalTier(envTier) || targetIsProdOrGlobal
 	if isProdOrGlobal && actor.Role != "admin" {
 		return model.RunbookExecution{}, service.ErrQueryCredentialForbidden
 	}
 	if isProdOrGlobal {
-		if err := service.RequireMFAForProductionTier(ctx, envTier); err != nil {
+		if err := service.RequireMFAForProductionTier(ctx, nil); err != nil {
 			return model.RunbookExecution{}, err
 		}
 	}

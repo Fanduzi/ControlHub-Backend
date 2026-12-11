@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/webhook"
 )
 
 // RunbookRepository persists governed runbooks, immutable version snapshots,
@@ -230,10 +231,16 @@ func (s *RunbookService) CreateVersion(ctx context.Context, actor AuthenticatedU
 	if err != nil {
 		return model.RunbookVersion{}, err
 	}
+	detail, err := s.repo.GetRunbookDetail(ctx, runbookID)
+	if err != nil {
+		return model.RunbookVersion{}, err
+	}
+	effActionKind := detail.Runbook.ActionKind
 	if req.ActionKind != nil {
-		if err := validateRunbookActionConfig(*req.ActionKind, req.ActionConfig); err != nil {
-			return model.RunbookVersion{}, err
-		}
+		effActionKind = *req.ActionKind
+	}
+	if err := validateRunbookActionConfig(effActionKind, req.ActionConfig); err != nil {
+		return model.RunbookVersion{}, err
 	}
 	req.ParametersSchema = schema
 	return s.repo.CreateRunbookVersionWithAudit(ctx, actor, runbookID, req, s.clock.Now().UTC().Truncate(time.Microsecond))
@@ -287,6 +294,30 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		return model.RunbookDryRunResponse{}, err
 	}
 	rb := detail.Runbook
+
+	// Reject overriding any scope dimension already pinned on the runbook ([BLOCK-P0-2]).
+	if rb.ScopeEnvironmentID != nil && req.ScopeEnvironmentID != nil && *req.ScopeEnvironmentID != *rb.ScopeEnvironmentID {
+		return model.RunbookDryRunResponse{}, fmt.Errorf("%w: scopeEnvironmentId cannot override runbook environment scope", ErrValidationFailed)
+	}
+	if rb.ScopeOwnerID != nil && req.ScopeOwnerID != nil && *req.ScopeOwnerID != *rb.ScopeOwnerID {
+		return model.RunbookDryRunResponse{}, fmt.Errorf("%w: scopeOwnerId cannot override runbook owner scope", ErrValidationFailed)
+	}
+	if rb.OwningTeamID != nil && req.OwningTeamID != nil && *req.OwningTeamID != *rb.OwningTeamID {
+		return model.RunbookDryRunResponse{}, fmt.Errorf("%w: owningTeamId cannot override runbook team scope", ErrValidationFailed)
+	}
+
+	// Validate caller-supplied scope dimensions against live AccessScope ([BLOCK-P0-3]).
+	scope, hasScope := model.AccessScopeFromContext(ctx)
+	restricted := hasScope && scope.IsRestricted()
+	if restricted {
+		if req.OwningTeamID != nil && !scope.HasTeam(*req.OwningTeamID) {
+			return model.RunbookDryRunResponse{}, ErrRunbookNotFound
+		}
+		if (req.ScopeEnvironmentID != nil || req.ScopeOwnerID != nil) && !scope.MayAllowScopeDimensions(req.ScopeEnvironmentID, req.ScopeOwnerID) {
+			return model.RunbookDryRunResponse{}, ErrRunbookNotFound
+		}
+	}
+
 	verNum := rb.LatestVersion
 	if req.Version != nil && *req.Version > 0 {
 		verNum = *req.Version
@@ -335,19 +366,22 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 	}
 	resp.ActionPreview = preview
 
-	effEnv := req.ScopeEnvironmentID
+	effEnv := rb.ScopeEnvironmentID
 	if effEnv == nil {
-		effEnv = rb.ScopeEnvironmentID
+		effEnv = req.ScopeEnvironmentID
 	}
-	effOwner := req.ScopeOwnerID
+	effOwner := rb.ScopeOwnerID
 	if effOwner == nil {
-		effOwner = rb.ScopeOwnerID
+		effOwner = req.ScopeOwnerID
 	}
-	effTeam := req.OwningTeamID
+	effTeam := rb.OwningTeamID
 	if effTeam == nil {
-		effTeam = rb.OwningTeamID
+		effTeam = req.OwningTeamID
 	}
-	isProdOrGlobal := rb.EnvironmentTier == nil || *rb.EnvironmentTier == "" || *rb.EnvironmentTier == model.EnvironmentTierProduction
+	execIsProdOrGlobal := effEnv == nil || rb.EnvironmentTier == nil || *rb.EnvironmentTier == "" || *rb.EnvironmentTier == model.EnvironmentTierProduction
+	if effEnv != nil && targetRec != nil && targetRec.ScopeEnvironmentID != nil && *effEnv == *targetRec.ScopeEnvironmentID && targetRec.EnvironmentTier != nil && *targetRec.EnvironmentTier != "" {
+		execIsProdOrGlobal = *targetRec.EnvironmentTier == model.EnvironmentTierProduction
+	}
 
 	if req.ResourceID != nil && s.resources != nil {
 		resSummary, resErr := s.resources.GetIncidentResourceSummary(ctx, *req.ResourceID)
@@ -357,6 +391,12 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		if resSummary == nil {
 			return model.RunbookDryRunResponse{}, ErrResourceNotFound
 		}
+		if effEnv != nil && resSummary.EnvironmentID != *effEnv {
+			return model.RunbookDryRunResponse{}, fmt.Errorf("%w: resource environment does not match runbook or requested environment scope", ErrValidationFailed)
+		}
+		if effOwner != nil && resSummary.OwnerID > 0 && resSummary.OwnerID != *effOwner {
+			return model.RunbookDryRunResponse{}, fmt.Errorf("%w: resource owner does not match runbook or requested owner scope", ErrValidationFailed)
+		}
 		resp.ResolvedResource = resSummary
 		eID := resSummary.EnvironmentID
 		effEnv = &eID
@@ -364,7 +404,7 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 			oID := resSummary.OwnerID
 			effOwner = &oID
 		}
-		isProdOrGlobal = resSummary.EnvironmentTier == model.EnvironmentTierProduction
+		execIsProdOrGlobal = resSummary.EnvironmentTier == model.EnvironmentTierProduction
 
 		if s.blastRadius != nil {
 			if br, brErr := s.blastRadius.Analyze(ctx, resSummary.ID, 2); brErr == nil && br != nil {
@@ -398,23 +438,34 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 					HasProductionResources: hasProd,
 				}
 				if hasProd {
-					isProdOrGlobal = true
+					execIsProdOrGlobal = true
 				}
 			}
 		}
 	}
 
+	targetIsProdOrGlobal := targetRec != nil && (targetRec.ScopeEnvironmentID == nil || targetRec.EnvironmentTier == nil || *targetRec.EnvironmentTier == "" || *targetRec.EnvironmentTier == model.EnvironmentTierProduction)
+	isProdOrGlobal := execIsProdOrGlobal || targetIsProdOrGlobal
+
 	if ver.ActionKind != model.RunbookActionSOPOnly && s.windows != nil {
 		now := s.clock.Now().UTC().Truncate(time.Microsecond)
 		if freezes, fErr := s.windows.ListActiveChangeFreezesAt(ctx, now); fErr == nil {
-			targetScope := model.ScopeTuple{
+			execScope := model.ScopeTuple{
 				EnvironmentID: effEnv,
 				OwnerID:       effOwner,
 				TeamID:        effTeam,
 				ResourceID:    req.ResourceID,
 			}
 			for _, w := range freezes {
-				if model.FreezeBlocksScope(w.Scope(), targetScope) {
+				blocked := model.FreezeBlocksScope(w.Scope(), execScope)
+				if !blocked && targetRec != nil {
+					blocked = model.FreezeBlocksScope(w.Scope(), model.ScopeTuple{EnvironmentID: targetRec.ScopeEnvironmentID})
+				}
+				if !blocked {
+					continue
+				}
+				resp.BlockedByFreeze = true
+				if !restricted || w.IsGlobal() || scope.AllowsDenormalizedScope(w.ScopeEnvironmentID, w.ScopeOwnerID, w.TeamID) {
 					resp.ActiveBlockingFreezes = append(resp.ActiveBlockingFreezes, model.GovernanceWindowSummary{
 						ID:                     w.ID,
 						WindowKind:             w.WindowKind,
@@ -424,11 +475,12 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 						StartsAt:               w.StartsAt,
 						EndsAt:                 w.EndsAt,
 					})
+				} else {
+					resp.HiddenBlockingFreezeCount++
 				}
 			}
 		}
 	}
-	resp.BlockedByFreeze = len(resp.ActiveBlockingFreezes) > 0
 	resp.RequiresProductionMFA = isProdOrGlobal
 	if isProdOrGlobal {
 		resp.RequiresApproval = true
@@ -478,7 +530,7 @@ func buildSafeActionPreview(actionKind string, cfg model.RunbookActionConfig, ta
 	case model.RunbookActionWebhookCall:
 		if target != nil && target.Config.Webhook != nil {
 			preview["method"] = target.Config.Webhook.Method
-			preview["url"] = target.Config.Webhook.URL
+			preview["url"] = webhook.RedactURL(target.Config.Webhook.URL)
 		}
 	case model.RunbookActionK8sRolloutRestart, model.RunbookActionK8sScaleDeployment:
 		ns := paramStringOrDefault(params, "namespace", cfg.DefaultNamespace)

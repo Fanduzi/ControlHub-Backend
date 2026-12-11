@@ -456,3 +456,96 @@ func TestVersionedOncallScheduleSpecEditsPreserveHistoryAndCutoverOnCurrentSpec(
 		t.Fatalf("historical segment rewritten! got %+v, want user 101 ending at %v", segs[0], wantCutover)
 	}
 }
+
+type stubRunbookRepoForVersionCheck struct {
+	detail model.RunbookDetail
+	called bool
+}
+
+func (s *stubRunbookRepoForVersionCheck) ListRunbooks(context.Context, model.RunbookListQuery) ([]model.Runbook, int, error) {
+	return nil, 0, nil
+}
+func (s *stubRunbookRepoForVersionCheck) GetRunbookDetail(context.Context, uint64) (*model.RunbookDetail, error) {
+	d := s.detail
+	return &d, nil
+}
+func (s *stubRunbookRepoForVersionCheck) GetRunbookVersion(context.Context, uint64, uint32) (*model.RunbookVersion, error) {
+	return nil, nil
+}
+func (s *stubRunbookRepoForVersionCheck) CreateRunbookWithAudit(context.Context, AuthenticatedUser, model.RunbookCreateRequest, bool, time.Time) (model.RunbookDetail, error) {
+	return model.RunbookDetail{}, nil
+}
+func (s *stubRunbookRepoForVersionCheck) CreateRunbookVersionWithAudit(context.Context, AuthenticatedUser, uint64, model.RunbookVersionCreateRequest, time.Time) (model.RunbookVersion, error) {
+	s.called = true
+	return model.RunbookVersion{}, nil
+}
+func (s *stubRunbookRepoForVersionCheck) PublishRunbookWithAudit(context.Context, AuthenticatedUser, uint64, *uint32, time.Time) (model.Runbook, error) {
+	return model.Runbook{}, nil
+}
+func (s *stubRunbookRepoForVersionCheck) ArchiveRunbookWithAudit(context.Context, AuthenticatedUser, uint64, time.Time) (model.Runbook, error) {
+	return model.Runbook{}, nil
+}
+func (s *stubRunbookRepoForVersionCheck) ListSuggestedRunbooksForIncident(context.Context, *string, string, int) ([]model.SuggestedRunbookSummary, error) {
+	return nil, nil
+}
+
+func TestV130Wave1P1HardeningUnitRegressions(t *testing.T) {
+	// P1-1: CreateVersion MUST validate ActionConfig even when ActionKind is omitted (nil).
+	rbRepo := &stubRunbookRepoForVersionCheck{
+		detail: model.RunbookDetail{
+			Runbook: model.Runbook{ID: 7, ActionKind: model.RunbookActionK8sScaleDeployment},
+		},
+	}
+	rbSvc := NewRunbookService(rbRepo, nil, nil, nil, nil, nil)
+	if _, err := rbSvc.CreateVersion(context.Background(), AuthenticatedUser{ID: 1, Role: "admin"}, 7, model.RunbookVersionCreateRequest{
+		SOPMarkdown:  "# v2",
+		ActionConfig: model.RunbookActionConfig{DefaultNamespace: "../kube-system"},
+	}); !errors.Is(err, ErrValidationFailed) || rbRepo.called {
+		t.Fatalf("CreateVersion with nil ActionKind & invalid ActionConfig: err=%v called=%t, want ErrValidationFailed & called=false", err, rbRepo.called)
+	}
+
+	// P1-4: asStrictInt MUST reject float64 overflow (1e30) and >2^53 precision loss.
+	for _, bad := range []any{float64(1e30), float64(-1e30), float64(1 << 53), float64(-(1 << 53)), int64(1 << 53)} {
+		if _, ok := asStrictInt(bad); ok {
+			t.Fatalf("asStrictInt(%v) = ok, want false", bad)
+		}
+	}
+	maxVal := 100
+	if _, _, _, err := ValidateAndCanonicalizeRunbookParams(
+		[]model.RunbookParamSchema{{Name: "replicas", Format: model.RunbookParamFormatIntRange, Required: true, MaxInt: &maxVal}},
+		map[string]any{"replicas": float64(1e30)},
+	); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("ValidateAndCanonicalizeRunbookParams(1e30) = %v, want ErrValidationFailed", err)
+	}
+
+	// P1-5: Truncated PEM private key (cut mid-block by 16 KiB limit, no -----END footer) MUST be scrubbed.
+	truncPEM := []byte("response body before key -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsupersecretkeybytes")
+	scrubbed := ScrubAndTruncateRunbookOutput(truncPEM, "")
+	if strings.Contains(scrubbed, "MIIEpAIBAAKCAQEA") || !strings.Contains(scrubbed, "[REDACTED_PRIVATE_KEY]") {
+		t.Fatalf("truncated PEM key was not scrubbed: %q", scrubbed)
+	}
+
+	// [BLOCK-P0-3]: buildSafeActionPreview MUST redact webhook query secrets & token paths.
+	preview, err := buildSafeActionPreview(
+		model.RunbookActionWebhookCall,
+		model.RunbookActionConfig{},
+		&model.RunbookTargetRecord{
+			RunbookTarget: model.RunbookTarget{
+				TargetType: model.RunbookTargetTypeWebhook,
+				Config: model.RunbookTargetConfig{
+					Webhook: &model.WebhookTargetConfig{
+						URL:    "https://oapi.dingtalk.com/robot/send?access_token=topsecret987654",
+						Method: "POST",
+					},
+				},
+			},
+		},
+		map[string]any{},
+	)
+	if err != nil {
+		t.Fatalf("buildSafeActionPreview: %v", err)
+	}
+	if u, _ := preview["url"].(string); strings.Contains(u, "topsecret987654") || !strings.Contains(u, "****") {
+		t.Fatalf("buildSafeActionPreview leaked raw webhook token: %q", u)
+	}
+}

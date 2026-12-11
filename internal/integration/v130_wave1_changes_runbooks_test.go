@@ -455,9 +455,9 @@ func TestV130Wave1RunbooksAntiTOCTOUVaultRewrapDryRunExecutionAndSuggestedSOPs(t
 	defer ciSrv.Close()
 	ciCA := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ciSrv.Certificate().Raw}))
 
-	// 1. Register all 3 target types and verify secrets are never serialized.
+	// 1. Register all 3 staging target types and verify secrets are never serialized.
 	whTargetBody, _ := json.Marshal(model.RunbookTargetCreateRequest{
-		Name: "Staging Webhook Target", TargetType: model.RunbookTargetTypeWebhook, AuthSecret: "wh-secret-token-123",
+		Name: "Staging Webhook Target", TargetType: model.RunbookTargetTypeWebhook, ScopeEnvironmentID: &stgEnvID, AuthSecret: "wh-secret-token-123",
 		Config: model.RunbookTargetConfig{Webhook: &model.WebhookTargetConfig{URL: whSrv.URL, Method: "POST", AuthMode: model.RunbookWebhookAuthBearer, TimeoutSeconds: 5}},
 	})
 	whTargetRec := doBearerWithBody(t, router, http.MethodPost, "/admin/runbook-targets", adminToken, string(whTargetBody))
@@ -468,7 +468,7 @@ func TestV130Wave1RunbooksAntiTOCTOUVaultRewrapDryRunExecutionAndSuggestedSOPs(t
 	_ = json.Unmarshal(whTargetRec.Body.Bytes(), &whTarget)
 
 	k8sTargetBody, _ := json.Marshal(model.RunbookTargetCreateRequest{
-		Name: "Staging K8s Cluster", TargetType: model.RunbookTargetTypeK8sAPI, AuthSecret: "k8s-sa-token-456",
+		Name: "Staging K8s Cluster", TargetType: model.RunbookTargetTypeK8sAPI, ScopeEnvironmentID: &stgEnvID, AuthSecret: "k8s-sa-token-456",
 		Config: model.RunbookTargetConfig{K8sAPI: &model.K8sAPITargetConfig{ServerURL: k8sSrv.URL, CACertPEM: k8sCA, AllowedNamespaces: []string{"staging"}, TimeoutSeconds: 5}},
 	})
 	k8sTargetRec := doBearerWithBody(t, router, http.MethodPost, "/admin/runbook-targets", adminToken, string(k8sTargetBody))
@@ -479,7 +479,7 @@ func TestV130Wave1RunbooksAntiTOCTOUVaultRewrapDryRunExecutionAndSuggestedSOPs(t
 	_ = json.Unmarshal(k8sTargetRec.Body.Bytes(), &k8sTarget)
 
 	ciTargetBody, _ := json.Marshal(model.RunbookTargetCreateRequest{
-		Name: "GitHub Actions CI", TargetType: model.RunbookTargetTypeCIPipeline, AuthSecret: "ghp_citoken7890123456",
+		Name: "GitHub Actions CI", TargetType: model.RunbookTargetTypeCIPipeline, ScopeEnvironmentID: &stgEnvID, AuthSecret: "ghp_citoken7890123456",
 		Config: model.RunbookTargetConfig{CIPipeline: &model.CIPipelineTargetConfig{
 			Provider: model.RunbookCIProviderGitHubActions, BaseURL: ciSrv.URL, Owner: "Fanduzi", Repo: "ControlHub",
 			AllowedWorkflows: []string{"deploy.yml"}, AllowedRefs: []string{"main"}, CACertPEM: ciCA, TimeoutSeconds: 5,

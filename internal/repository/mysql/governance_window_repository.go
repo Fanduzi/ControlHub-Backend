@@ -70,8 +70,9 @@ func (r *GovernanceWindowRepository) ListActiveMaintenanceWindowsAt(ctx context.
 	return out, rows.Err()
 }
 
-// ListActiveChangeFreezesAt loads currently active change_freeze windows (used
-// for read-only dry-run previews; mutating checks use listActiveChangeFreezesForShareTx).
+// ListActiveChangeFreezesAt loads currently active change-blocking governance
+// windows (change_freeze and maintenance_window with block_changes=1) for
+// read-only dry-run previews; mutating checks use listActiveChangeFreezesForShareTx.
 func (r *GovernanceWindowRepository) ListActiveChangeFreezesAt(ctx context.Context, now time.Time) ([]model.GovernanceWindow, error) {
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	rows, err := r.db.QueryContext(ctx, `
@@ -80,7 +81,7 @@ func (r *GovernanceWindowRepository) ListActiveChangeFreezesAt(ctx context.Conte
 		       starts_at, ends_at, created_by_user_id, cancelled_by_user_id, cancelled_at,
 		       created_at, updated_at
 		from governance_windows
-		where window_kind = 'change_freeze'
+		where window_kind in ('change_freeze', 'maintenance_window')
 		  and block_changes = 1
 		  and cancelled_at is null
 		  and starts_at <= ?
@@ -208,18 +209,12 @@ func (r *GovernanceWindowRepository) CreateGovernanceWindowWithAudit(
 	}
 
 	isGlobal := resolved.EnvironmentID == nil && resolved.OwnerID == nil && resolved.TeamID == nil && resolved.ResourceID == nil
-	isProd := resolved.EnvironmentTier != nil && *resolved.EnvironmentTier == model.EnvironmentTierProduction
-	if isGlobal && actor.Role != "admin" {
+	touchesProd := isProdOrGlobalTier(resolved.EnvironmentTier)
+	blocksChanges := req.WindowKind == model.GovernanceWindowKindChangeFreeze || blockChanges
+	if (isGlobal || (blocksChanges && touchesProd)) && actor.Role != "admin" {
 		return model.GovernanceWindow{}, service.ErrQueryCredentialForbidden
 	}
-	if req.WindowKind == model.GovernanceWindowKindChangeFreeze && (isGlobal || isProd) {
-		if actor.Role != "admin" {
-			return model.GovernanceWindow{}, service.ErrQueryCredentialForbidden
-		}
-		if err := service.RequireMFAForProductionTier(ctx, resolved.EnvironmentTier); err != nil {
-			return model.GovernanceWindow{}, err
-		}
-	} else if isProd || isGlobal {
+	if isGlobal || touchesProd {
 		if err := service.RequireMFAForProductionTier(ctx, resolved.EnvironmentTier); err != nil {
 			return model.GovernanceWindow{}, err
 		}
@@ -323,14 +318,12 @@ func (r *GovernanceWindowRepository) CancelGovernanceWindowWithAudit(
 	}
 
 	isGlobal := cur.IsGlobal()
-	isProd := cur.EnvironmentTier != nil && *cur.EnvironmentTier == model.EnvironmentTierProduction
-	if isGlobal && actor.Role != "admin" {
+	touchesProd := isProdOrGlobalTier(cur.EnvironmentTier)
+	blocksChanges := cur.WindowKind == model.GovernanceWindowKindChangeFreeze || cur.BlockChanges
+	if (isGlobal || (blocksChanges && touchesProd)) && actor.Role != "admin" {
 		return model.GovernanceWindow{}, service.ErrQueryCredentialForbidden
 	}
-	if cur.WindowKind == model.GovernanceWindowKindChangeFreeze && (isGlobal || isProd) && actor.Role != "admin" {
-		return model.GovernanceWindow{}, service.ErrQueryCredentialForbidden
-	}
-	if isGlobal || isProd {
+	if isGlobal || touchesProd {
 		if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
 			return model.GovernanceWindow{}, err
 		}

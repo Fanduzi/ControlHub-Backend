@@ -270,18 +270,21 @@ type RunbookTargetConfig struct {
 // RunbookTarget is the non-secret API representation of an admin-governed target.
 // Secrets are NEVER serialized into API responses.
 type RunbookTarget struct {
-	ID              uint64              `json:"id"`
-	Name            string              `json:"name"`
-	TargetType      string              `json:"targetType"`
-	Description     string              `json:"description"`
-	Config          RunbookTargetConfig `json:"config"`
-	HasSecret       bool                `json:"hasSecret"`
-	Enabled         bool                `json:"enabled"`
-	Version         uint64              `json:"version"`
-	CreatedByUserID uint64              `json:"createdByUserId"`
-	UpdatedByUserID *uint64             `json:"updatedByUserId"`
-	CreatedAt       time.Time           `json:"createdAt"`
-	UpdatedAt       time.Time           `json:"updatedAt"`
+	ID                 uint64              `json:"id"`
+	Name               string              `json:"name"`
+	TargetType         string              `json:"targetType"`
+	Description        string              `json:"description"`
+	ScopeEnvironmentID *uint64             `json:"scopeEnvironmentId"`
+	EnvironmentName    *string             `json:"environmentName,omitempty"`
+	EnvironmentTier    *string             `json:"environmentTier,omitempty"`
+	Config             RunbookTargetConfig `json:"config"`
+	HasSecret          bool                `json:"hasSecret"`
+	Enabled            bool                `json:"enabled"`
+	Version            uint64              `json:"version"`
+	CreatedByUserID    uint64              `json:"createdByUserId"`
+	UpdatedByUserID    *uint64             `json:"updatedByUserId"`
+	CreatedAt          time.Time           `json:"createdAt"`
+	UpdatedAt          time.Time           `json:"updatedAt"`
 }
 
 // RunbookTargetRecord is the internal persistence representation containing
@@ -300,22 +303,25 @@ type RunbookTargetListResponse struct {
 
 // RunbookTargetCreateRequest is the payload for POST /admin/runbook-targets.
 type RunbookTargetCreateRequest struct {
-	Name        string              `json:"name"`
-	TargetType  string              `json:"targetType"`
-	Description string              `json:"description,omitempty"`
-	Config      RunbookTargetConfig `json:"config"`
-	AuthSecret  string              `json:"authSecret,omitempty"`
-	Enabled     *bool               `json:"enabled,omitempty"`
+	Name               string              `json:"name"`
+	TargetType         string              `json:"targetType"`
+	Description        string              `json:"description,omitempty"`
+	ScopeEnvironmentID *uint64             `json:"scopeEnvironmentId,omitempty"`
+	Config             RunbookTargetConfig `json:"config"`
+	AuthSecret         string              `json:"authSecret,omitempty"`
+	Enabled            *bool               `json:"enabled,omitempty"`
 }
 
 // RunbookTargetUpdateRequest is the payload for PATCH /admin/runbook-targets/{id}.
 type RunbookTargetUpdateRequest struct {
-	Name        *string              `json:"name,omitempty"`
-	Description *string              `json:"description,omitempty"`
-	Config      *RunbookTargetConfig `json:"config,omitempty"`
-	AuthSecret  *string              `json:"authSecret,omitempty"`
-	ClearSecret bool                 `json:"clearSecret,omitempty"`
-	Enabled     *bool                `json:"enabled,omitempty"`
+	Name                  *string              `json:"name,omitempty"`
+	Description           *string              `json:"description,omitempty"`
+	ScopeEnvironmentID    *uint64              `json:"scopeEnvironmentId,omitempty"`
+	ClearScopeEnvironment bool                 `json:"clearScopeEnvironment,omitempty"`
+	Config                *RunbookTargetConfig `json:"config,omitempty"`
+	AuthSecret            *string              `json:"authSecret,omitempty"`
+	ClearSecret           bool                 `json:"clearSecret,omitempty"`
+	Enabled               *bool                `json:"enabled,omitempty"`
 }
 
 // RunbookParamSchema defines one strictly typed runbook parameter.
@@ -514,24 +520,25 @@ type RunbookDryRunBlastRadiusSummary struct {
 // RunbookDryRunResponse is returned by POST /runbooks/{id}/dry-run with ZERO
 // database writes or external side effects.
 type RunbookDryRunResponse struct {
-	RunbookID             uint64                           `json:"runbookId"`
-	RunbookSlug           string                           `json:"runbookSlug"`
-	RunbookVersion        uint32                           `json:"runbookVersion"`
-	ActionKind            string                           `json:"actionKind"`
-	TargetID              *uint64                          `json:"targetId"`
-	TargetName            *string                          `json:"targetName,omitempty"`
-	TargetType            *string                          `json:"targetType,omitempty"`
-	TargetVersion         *uint64                          `json:"targetVersion,omitempty"`
-	ValidatedParams       map[string]any                   `json:"validatedParams"`
-	ParamsSHA256          string                           `json:"paramsSha256"`
-	ResolvedResource      *IncidentResourceSummary         `json:"resolvedResource"`
-	BlastRadius           *RunbookDryRunBlastRadiusSummary `json:"blastRadius"`
-	ActiveBlockingFreezes []GovernanceWindowSummary        `json:"activeBlockingFreezes"`
-	BlockedByFreeze       bool                             `json:"blockedByFreeze"`
-	RequiresApproval      bool                             `json:"requiresApproval"`
-	ApprovalPolicy        string                           `json:"approvalPolicy"`
-	RequiresProductionMFA bool                             `json:"requiresProductionMfa"`
-	ActionPreview         map[string]any                   `json:"actionPreview"`
+	RunbookID                 uint64                           `json:"runbookId"`
+	RunbookSlug               string                           `json:"runbookSlug"`
+	RunbookVersion            uint32                           `json:"runbookVersion"`
+	ActionKind                string                           `json:"actionKind"`
+	TargetID                  *uint64                          `json:"targetId"`
+	TargetName                *string                          `json:"targetName,omitempty"`
+	TargetType                *string                          `json:"targetType,omitempty"`
+	TargetVersion             *uint64                          `json:"targetVersion,omitempty"`
+	ValidatedParams           map[string]any                   `json:"validatedParams"`
+	ParamsSHA256              string                           `json:"paramsSha256"`
+	ResolvedResource          *IncidentResourceSummary         `json:"resolvedResource"`
+	BlastRadius               *RunbookDryRunBlastRadiusSummary `json:"blastRadius"`
+	ActiveBlockingFreezes     []GovernanceWindowSummary        `json:"activeBlockingFreezes"`
+	HiddenBlockingFreezeCount int                              `json:"hiddenBlockingFreezeCount"`
+	BlockedByFreeze           bool                             `json:"blockedByFreeze"`
+	RequiresApproval          bool                             `json:"requiresApproval"`
+	ApprovalPolicy            string                           `json:"approvalPolicy"`
+	RequiresProductionMFA     bool                             `json:"requiresProductionMfa"`
+	ActionPreview             map[string]any                   `json:"actionPreview"`
 }
 
 // RunbookExecution is the API representation of one approval-pinned execution.

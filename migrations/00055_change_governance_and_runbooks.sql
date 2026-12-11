@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS runbook_targets (
     name VARCHAR(128) NOT NULL COMMENT 'Unique administrative display name for this runbook execution target',
     target_type ENUM('webhook','k8s_api','ci_pipeline') NOT NULL COMMENT 'Closed safe target adapter type (strict zero raw SSH / arbitrary shell)',
     description VARCHAR(500) NOT NULL DEFAULT '' COMMENT 'Operational description of the target endpoint',
+    scope_environment_id BIGINT UNSIGNED NULL COMMENT 'Optional environments.id binding for this target; NULL is treated fail-closed as production-impacting',
     config_json JSON NOT NULL COMMENT 'Validated non-secret target endpoint configuration (URLs, CA PEM, namespace/workflow allowlists)',
     secret_ref CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL COMMENT 'Immutable random 32-hex reference used as Vault GCM AAD suffix runbook-target-auth:<secret_ref>',
     secret_ciphertext TEXT NULL COMMENT 'AAD-bound AES-256-GCM encrypted target credential (bearer/HMAC/CI token); never exposed via API',
@@ -153,6 +154,8 @@ CREATE TABLE IF NOT EXISTS runbook_targets (
     UNIQUE KEY uk_runbook_targets_name (name),
     UNIQUE KEY uk_runbook_targets_secret_ref (secret_ref),
     KEY idx_runbook_targets_type_enabled (target_type, enabled),
+    KEY idx_runbook_targets_scope_env (scope_environment_id),
+    CONSTRAINT fk_runbook_targets_scope_env FOREIGN KEY (scope_environment_id) REFERENCES environments(id) ON DELETE RESTRICT,
     CONSTRAINT fk_runbook_targets_created_by FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE RESTRICT,
     CONSTRAINT fk_runbook_targets_updated_by FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Admin-governed safe runbook execution targets (webhook, k8s_api, ci_pipeline; zero raw SSH)';

@@ -298,6 +298,38 @@ func (s AccessScope) MayAllowScopeDimensions(envID, ownerID *uint64) bool {
 	return false
 }
 
+// AllowsDenormalizedScope reports whether an operational row carrying
+// denormalized (envID, ownerID, teamID) is visible under this AccessScope,
+// mirroring DenormalizedScopeSQLPredicate.
+func (s AccessScope) AllowsDenormalizedScope(envID, ownerID, teamID *uint64) bool {
+	if s.Unrestricted {
+		return true
+	}
+	if teamID != nil && s.HasTeam(*teamID) {
+		return true
+	}
+	if s.DenyAll || len(s.Rules) == 0 {
+		return false
+	}
+	for _, r := range s.Rules {
+		switch {
+		case r.EnvironmentID != nil && r.OwnerID != nil:
+			if envID != nil && ownerID != nil && *envID == *r.EnvironmentID && *ownerID == *r.OwnerID {
+				return true
+			}
+		case r.EnvironmentID != nil:
+			if envID != nil && *envID == *r.EnvironmentID {
+				return true
+			}
+		case r.OwnerID != nil:
+			if ownerID != nil && *ownerID == *r.OwnerID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ResourceSQLPredicate renders a parameterized MySQL WHERE fragment over
 // `<alias>.environment_id` and `<alias>.owner_id` (or bare column names when
 // alias is empty). Returns applied=false when Unrestricted.

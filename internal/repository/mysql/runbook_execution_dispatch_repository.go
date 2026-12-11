@@ -57,9 +57,6 @@ func (r *RunbookExecutionRepository) ClaimExecutionForDispatch(
 	if err != nil {
 		return nil, err
 	}
-	if err := service.RequireMFAForProductionTier(ctx, envTier); err != nil {
-		return nil, err
-	}
 
 	ver, err := scanRunbookVersion(tx.QueryRowContext(ctx, `
 		select id, runbook_id, version, target_id, action_kind, sop_markdown,
@@ -74,7 +71,7 @@ func (r *RunbookExecutionRepository) ClaimExecutionForDispatch(
 
 	var targetRec *model.RunbookTargetRecord
 	if cur.TargetID != nil {
-		rec, tErr := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+` from runbook_targets where id = ? for share`, *cur.TargetID))
+		rec, tErr := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+runbookTargetFrom+` where rt.id = ? for share of rt`, *cur.TargetID))
 		if tErr != nil {
 			if errors.Is(tErr, sql.ErrNoRows) {
 				return nil, service.ErrRunbookTargetNotFound
@@ -90,6 +87,14 @@ func (r *RunbookExecutionRepository) ClaimExecutionForDispatch(
 		targetRec = &rec
 	}
 
+	// Fail closed across BOTH execution scope and pinned target scope ([BLOCK-P0-1]).
+	targetProdOrGlobal := targetRec != nil && (targetRec.ScopeEnvironmentID == nil || isProdOrGlobalTier(targetRec.EnvironmentTier))
+	if isProdOrGlobalTier(envTier) || targetProdOrGlobal {
+		if err := service.RequireMFAForProductionTier(ctx, nil); err != nil {
+			return nil, err
+		}
+	}
+
 	var (
 		usedOverride   bool
 		overrideWinID  *uint64
@@ -103,6 +108,18 @@ func (r *RunbookExecutionRepository) ClaimExecutionForDispatch(
 			return nil, fErr
 		}
 		blocking := findBlockingChangeFreezes(freezes, cur.Scope())
+		if targetRec != nil {
+			seen := make(map[uint64]struct{}, len(blocking))
+			for _, bw := range blocking {
+				seen[bw.ID] = struct{}{}
+			}
+			for _, bw := range findBlockingChangeFreezes(freezes, model.ScopeTuple{EnvironmentID: targetRec.ScopeEnvironmentID}) {
+				if _, exists := seen[bw.ID]; !exists {
+					seen[bw.ID] = struct{}{}
+					blocking = append(blocking, bw)
+				}
+			}
+		}
 		if len(blocking) > 0 {
 			if !req.FreezeOverride {
 				return nil, service.ErrChangeFreezeActive
@@ -232,9 +249,14 @@ func (r *RunbookExecutionRepository) FinalizeExecutionDispatch(
 	}
 	dbNow = dbNow.UTC()
 
-	cur, err := loadRunbookExecutionTx(ctx, tx, execID)
+	cur, _, err := scanRunbookExecution(tx.QueryRowContext(ctx, `select `+runbookExecSelectCols+runbookExecBaseFrom+` where x.id = ? for update of x`, execID))
 	if err != nil {
 		return model.RunbookExecution{}, err
+	}
+	// If the lease was already reaped to 'unknown' (or otherwise finalized),
+	// do not emit contradictory audit, outbox, or incident timeline side effects.
+	if cur.Status != model.RunbookExecStatusRunning {
+		return cur, nil
 	}
 	var httpArg, outArg, errArg any
 	if httpStatus != nil {
@@ -246,7 +268,7 @@ func (r *RunbookExecutionRepository) FinalizeExecutionDispatch(
 	if errorCode != "" {
 		errArg = errorCode
 	}
-	if _, err := tx.ExecContext(ctx, `
+	updRes, err := tx.ExecContext(ctx, `
 		update runbook_executions
 		set status = ?,
 		    http_status = ?,
@@ -256,8 +278,12 @@ func (r *RunbookExecutionRepository) FinalizeExecutionDispatch(
 		    completed_at = ?,
 		    updated_at = ?
 		where id = ? and status = 'running'
-	`, finalStatus, httpArg, outArg, errArg, dbNow, dbNow, execID); err != nil {
+	`, finalStatus, httpArg, outArg, errArg, dbNow, dbNow, execID)
+	if err != nil {
 		return model.RunbookExecution{}, fmt.Errorf("finalize runbook execution: %w", err)
+	}
+	if affected, affErr := updRes.RowsAffected(); affErr != nil || affected != 1 {
+		return cur, nil
 	}
 
 	if cur.LinkedIncidentID != nil {

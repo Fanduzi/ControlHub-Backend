@@ -141,10 +141,11 @@ func resolveAndValidateGovernanceScopeTx(
 	}, nil
 }
 
-// listActiveChangeFreezesForShareTx locks active change_freeze windows under
+// listActiveChangeFreezesForShareTx locks active change-blocking governance
+// windows (change_freeze and maintenance_window with block_changes=1) under
 // FOR SHARE using DB NOW(6) inside a READ COMMITTED transaction so concurrent
 // freeze creation/cancellation cannot race past change starts or runbook
-// dispatches ([W1-P0-4]).
+// dispatches ([W1-P0-4], [BLOCK-P0-5]).
 func listActiveChangeFreezesForShareTx(ctx context.Context, tx *sql.Tx) ([]model.GovernanceWindow, error) {
 	rows, err := tx.QueryContext(ctx, `
 		select id, window_kind, name, reason, suppress_alerts, block_changes, allow_emergency_override,
@@ -152,7 +153,7 @@ func listActiveChangeFreezesForShareTx(ctx context.Context, tx *sql.Tx) ([]model
 		       starts_at, ends_at, created_by_user_id, cancelled_by_user_id, cancelled_at,
 		       created_at, updated_at
 		from governance_windows
-		where window_kind = 'change_freeze'
+		where window_kind in ('change_freeze', 'maintenance_window')
 		  and block_changes = 1
 		  and cancelled_at is null
 		  and starts_at <= now(6)
@@ -179,7 +180,7 @@ func listActiveChangeFreezesForShareTx(ctx context.Context, tx *sql.Tx) ([]model
 func findBlockingChangeFreezes(freezes []model.GovernanceWindow, target model.ScopeTuple) []model.GovernanceWindow {
 	var blocking []model.GovernanceWindow
 	for _, w := range freezes {
-		if w.WindowKind != model.GovernanceWindowKindChangeFreeze || !w.BlockChanges || w.CancelledAt != nil {
+		if (w.WindowKind != model.GovernanceWindowKindChangeFreeze && w.WindowKind != model.GovernanceWindowKindMaintenance) || !w.BlockChanges || w.CancelledAt != nil {
 			continue
 		}
 		if model.FreezeBlocksScope(w.Scope(), target) {
@@ -187,6 +188,10 @@ func findBlockingChangeFreezes(freezes []model.GovernanceWindow, target model.Sc
 		}
 	}
 	return blocking
+}
+
+func isProdOrGlobalTier(tier *string) bool {
+	return tier == nil || *tier == "" || *tier == model.EnvironmentTierProduction
 }
 
 func verifyScopedIncidentExistsTx(ctx context.Context, tx *sql.Tx, incidentID uint64) error {

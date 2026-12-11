@@ -11752,6 +11752,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced scopeEnvironmentId not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: Target name already exists
           content:
@@ -19785,7 +19791,7 @@ components:
           $ref: "#/components/schemas/CIPipelineTargetConfig"
     RunbookTarget:
       type: object
-      required: [id, name, targetType, description, config, hasSecret, enabled, version, createdByUserId, updatedByUserId, createdAt, updatedAt]
+      required: [id, name, targetType, description, scopeEnvironmentId, config, hasSecret, enabled, version, createdByUserId, updatedByUserId, createdAt, updatedAt]
       additionalProperties: false
       description: Non-secret runbook execution target metadata. Auth secrets and ciphertexts are never serialized.
       properties:
@@ -19799,6 +19805,17 @@ components:
           enum: [webhook, k8s_api, ci_pipeline]
         description:
           type: string
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          nullable: true
+          description: Optional environment scope binding. NULL is treated fail-closed as production-impacting.
+        environmentName:
+          type: string
+          nullable: true
+        environmentTier:
+          type: string
+          nullable: true
         config:
           $ref: "#/components/schemas/RunbookTargetConfig"
         hasSecret:
@@ -19845,6 +19862,11 @@ components:
         description:
           type: string
           maxLength: 500
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
         config:
           $ref: "#/components/schemas/RunbookTargetConfig"
         authSecret:
@@ -19863,6 +19885,13 @@ components:
         description:
           type: string
           maxLength: 500
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        clearScopeEnvironment:
+          type: boolean
         config:
           $ref: "#/components/schemas/RunbookTargetConfig"
         authSecret:
@@ -20211,7 +20240,7 @@ components:
           type: boolean
     RunbookDryRunResponse:
       type: object
-      required: [runbookId, runbookSlug, runbookVersion, actionKind, targetId, validatedParams, paramsSha256, resolvedResource, blastRadius, activeBlockingFreezes, blockedByFreeze, requiresApproval, approvalPolicy, requiresProductionMfa, actionPreview]
+      required: [runbookId, runbookSlug, runbookVersion, actionKind, targetId, validatedParams, paramsSha256, resolvedResource, blastRadius, activeBlockingFreezes, hiddenBlockingFreezeCount, blockedByFreeze, requiresApproval, approvalPolicy, requiresProductionMfa, actionPreview]
       additionalProperties: false
       properties:
         runbookId:
@@ -20254,6 +20283,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/GovernanceWindowSummary"
+        hiddenBlockingFreezeCount:
+          type: integer
+          minimum: 0
         blockedByFreeze:
           type: boolean
         requiresApproval:

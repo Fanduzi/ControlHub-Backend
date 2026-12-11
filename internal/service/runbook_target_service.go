@@ -27,7 +27,7 @@ type RunbookTargetRepository interface {
 	ListRunbookTargets(ctx context.Context) ([]model.RunbookTarget, error)
 	GetRunbookTargetByID(ctx context.Context, id uint64) (*model.RunbookTargetRecord, error)
 	CreateRunbookTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.RunbookTargetRecord, now time.Time) (model.RunbookTarget, error)
-	UpdateRunbookTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.RunbookTargetRecord, now time.Time) (model.RunbookTarget, error)
+	UpdateRunbookTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.RunbookTargetRecord, expectedVersion uint64, now time.Time) (model.RunbookTarget, error)
 	DeleteRunbookTargetWithAudit(ctx context.Context, actorUserID, id uint64) error
 }
 
@@ -98,6 +98,9 @@ func (s *RunbookTargetService) Create(ctx context.Context, actor AuthenticatedUs
 	if err != nil {
 		return model.RunbookTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
+	if err := validateOptionalPositiveID("scopeEnvironmentId", req.ScopeEnvironmentID); err != nil {
+		return model.RunbookTarget{}, err
+	}
 
 	secret := strings.TrimSpace(req.AuthSecret)
 	cleanCfg, err := s.validateTargetConfig(targetType, req.Config, secret != "")
@@ -112,12 +115,13 @@ func (s *RunbookTargetService) Create(ctx context.Context, actor AuthenticatedUs
 
 	rec := model.RunbookTargetRecord{
 		RunbookTarget: model.RunbookTarget{
-			Name:        name,
-			TargetType:  targetType,
-			Description: desc,
-			Config:      cleanCfg,
-			HasSecret:   secret != "",
-			Enabled:     enabled,
+			Name:               name,
+			TargetType:         targetType,
+			Description:        desc,
+			ScopeEnvironmentID: req.ScopeEnvironmentID,
+			Config:             cleanCfg,
+			HasSecret:          secret != "",
+			Enabled:            enabled,
 		},
 	}
 	if secret != "" {
@@ -141,8 +145,11 @@ func (s *RunbookTargetService) Update(ctx context.Context, actor AuthenticatedUs
 	if id == 0 {
 		return model.RunbookTarget{}, fmt.Errorf("%w: target id must be positive", ErrValidationFailed)
 	}
-	if req.Name == nil && req.Description == nil && req.Config == nil && req.AuthSecret == nil && !req.ClearSecret && req.Enabled == nil {
+	if req.Name == nil && req.Description == nil && req.ScopeEnvironmentID == nil && !req.ClearScopeEnvironment && req.Config == nil && req.AuthSecret == nil && !req.ClearSecret && req.Enabled == nil {
 		return model.RunbookTarget{}, fmt.Errorf("%w: at least one field must be provided", ErrValidationFailed)
+	}
+	if err := validateOptionalPositiveID("scopeEnvironmentId", req.ScopeEnvironmentID); err != nil {
+		return model.RunbookTarget{}, err
 	}
 	cur, err := s.repo.GetRunbookTargetByID(ctx, id)
 	if err != nil {
@@ -150,6 +157,12 @@ func (s *RunbookTargetService) Update(ctx context.Context, actor AuthenticatedUs
 	}
 
 	next := *cur
+	if req.ClearScopeEnvironment {
+		next.ScopeEnvironmentID = nil
+	} else if req.ScopeEnvironmentID != nil {
+		envCopy := *req.ScopeEnvironmentID
+		next.ScopeEnvironmentID = &envCopy
+	}
 	if req.Name != nil {
 		v, vErr := model.ValidateGovernanceText("name", *req.Name, 1, model.MaxRunbookTargetNameRunes, false)
 		if vErr != nil {
@@ -202,7 +215,7 @@ func (s *RunbookTargetService) Update(ctx context.Context, actor AuthenticatedUs
 	next.Config = cleanCfg
 
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
-	return s.repo.UpdateRunbookTargetWithAudit(ctx, actor.ID, next, now)
+	return s.repo.UpdateRunbookTargetWithAudit(ctx, actor.ID, next, cur.Version, now)
 }
 
 func (s *RunbookTargetService) Delete(ctx context.Context, actor AuthenticatedUser, id uint64) error {

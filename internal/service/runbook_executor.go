@@ -477,14 +477,16 @@ func performBoundedRunbookHTTP(client *http.Client, req *http.Request, secret st
 }
 
 var (
-	scrubBearerRe   = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/-]+=*`)
-	scrubTokenRe    = regexp.MustCompile(`(?:ghp_|github_pat_|glpat-|chmp_|chai_)[A-Za-z0-9_-]{6,}`)
-	scrubJWTRe      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
-	scrubPEMKeyRe   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	scrubKVSecretRe = regexp.MustCompile(`(?i)("?(?:token|password|secret|api[_-]?key|authorization|private[_-]?token)"?\s*[:=]\s*)"?[^"\s,}\]]+"?`)
+	scrubBearerRe          = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/-]+=*`)
+	scrubTokenRe           = regexp.MustCompile(`(?:ghp_|github_pat_|glpat-|chmp_|chai_)[A-Za-z0-9_-]{6,}`)
+	scrubJWTRe             = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	scrubPEMKeyRe          = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	scrubTruncatedPEMKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$`)
+	scrubKVSecretRe        = regexp.MustCompile(`(?i)("?(?:token|password|secret|api[_-]?key|authorization|private[_-]?token)"?\s*[:=]\s*)"?[^"\s,}\]]+"?`)
 )
 
-// ScrubAndTruncateRunbookOutput removes secrets/tokens/PEM keys and truncates
+// ScrubAndTruncateRunbookOutput removes secrets/tokens/PEM keys (including PEM
+// private keys truncated mid-block by the 16 KiB read cap) and truncates
 // cleanly on UTF-8 rune boundaries to <= 4 KiB ([W1-P0-9]).
 func ScrubAndTruncateRunbookOutput(raw []byte, secret string) string {
 	s := strings.ToValidUTF8(string(raw), "")
@@ -492,6 +494,7 @@ func ScrubAndTruncateRunbookOutput(raw []byte, secret string) string {
 		s = strings.ReplaceAll(s, secret, "[REDACTED]")
 	}
 	s = scrubPEMKeyRe.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
+	s = scrubTruncatedPEMKeyRe.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
 	s = scrubBearerRe.ReplaceAllString(s, "Bearer [REDACTED]")
 	s = scrubTokenRe.ReplaceAllString(s, "[REDACTED_TOKEN]")
 	s = scrubJWTRe.ReplaceAllString(s, "[REDACTED_JWT]")

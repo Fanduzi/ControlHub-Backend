@@ -211,17 +211,32 @@ func validateSingleRunbookParam(p model.RunbookParamSchema, raw any) (any, error
 	}
 }
 
+const maxSafeJSONInt int64 = (1 << 53) - 1
+
 func asStrictInt(raw any) (int, bool) {
 	switch v := raw.(type) {
 	case int:
+		if int64(v) < -maxSafeJSONInt || int64(v) > maxSafeJSONInt {
+			return 0, false
+		}
 		return v, true
 	case int64:
+		if v < -maxSafeJSONInt || v > maxSafeJSONInt || v < int64(math.MinInt) || v > int64(math.MaxInt) {
+			return 0, false
+		}
 		return int(v), true
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
 			return 0, false
 		}
-		return int(v), true
+		if v < -float64(maxSafeJSONInt) || v > float64(maxSafeJSONInt) {
+			return 0, false
+		}
+		iv := int64(v)
+		if iv < int64(math.MinInt) || iv > int64(math.MaxInt) {
+			return 0, false
+		}
+		return int(iv), true
 	default:
 		return 0, false
 	}

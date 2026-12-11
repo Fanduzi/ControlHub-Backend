@@ -28,13 +28,19 @@ func NewRunbookTargetRepository(db *sql.DB) *RunbookTargetRepository {
 }
 
 const runbookTargetSelectCols = `
-	id, name, target_type, description, config_json,
-	secret_ref, secret_ciphertext, secret_key_id,
-	enabled, version, created_by_user_id, updated_by_user_id, created_at, updated_at
+	rt.id, rt.name, rt.target_type, rt.description, rt.scope_environment_id,
+	e.name, e.tier, rt.config_json,
+	rt.secret_ref, rt.secret_ciphertext, rt.secret_key_id,
+	rt.enabled, rt.version, rt.created_by_user_id, rt.updated_by_user_id, rt.created_at, rt.updated_at
+`
+
+const runbookTargetFrom = `
+	from runbook_targets rt
+	left join environments e on e.id = rt.scope_environment_id
 `
 
 func (r *RunbookTargetRepository) ListRunbookTargets(ctx context.Context) ([]model.RunbookTarget, error) {
-	rows, err := r.db.QueryContext(ctx, `select `+runbookTargetSelectCols+` from runbook_targets order by name asc, id asc`)
+	rows, err := r.db.QueryContext(ctx, `select `+runbookTargetSelectCols+runbookTargetFrom+` order by rt.name asc, rt.id asc`)
 	if err != nil {
 		return nil, fmt.Errorf("list runbook targets: %w", err)
 	}
@@ -52,7 +58,7 @@ func (r *RunbookTargetRepository) ListRunbookTargets(ctx context.Context) ([]mod
 }
 
 func (r *RunbookTargetRepository) GetRunbookTargetByID(ctx context.Context, id uint64) (*model.RunbookTargetRecord, error) {
-	rec, err := scanRunbookTargetRecord(r.db.QueryRowContext(ctx, `select `+runbookTargetSelectCols+` from runbook_targets where id = ?`, id))
+	rec, err := scanRunbookTargetRecord(r.db.QueryRowContext(ctx, `select `+runbookTargetSelectCols+runbookTargetFrom+` where rt.id = ?`, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrRunbookTargetNotFound
@@ -78,6 +84,16 @@ func (r *RunbookTargetRepository) CreateRunbookTargetWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if rec.ScopeEnvironmentID != nil {
+		ok, envErr := rowExistsByID(ctx, tx, `select 1 from environments where id = ?`, *rec.ScopeEnvironmentID)
+		if envErr != nil {
+			return model.RunbookTarget{}, envErr
+		}
+		if !ok {
+			return model.RunbookTarget{}, service.ErrEnvironmentNotFound
+		}
+	}
+
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	var refArg, ctArg, keyArg any
 	if rec.SecretCiphertext != "" {
@@ -87,11 +103,11 @@ func (r *RunbookTargetRepository) CreateRunbookTargetWithAudit(
 	}
 	res, err := tx.ExecContext(ctx, `
 		insert into runbook_targets (
-			name, target_type, description, config_json,
+			name, target_type, description, scope_environment_id, config_json,
 			secret_ref, secret_ciphertext, secret_key_id,
 			enabled, version, created_by_user_id, created_at, updated_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-	`, rec.Name, rec.TargetType, rec.Description, string(cfgRaw),
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+	`, rec.Name, rec.TargetType, rec.Description, nullableUint64Ptr(rec.ScopeEnvironmentID), string(cfgRaw),
 		refArg, ctArg, keyArg, boolToTinyInt(rec.Enabled), actorUserID, nowUTC, nowUTC)
 	if err != nil {
 		if conflict := classifyRunbookTargetError(err); conflict != nil {
@@ -109,6 +125,7 @@ func (r *RunbookTargetRepository) CreateRunbookTargetWithAudit(
 		{Field: "runbookTarget.id", Operation: model.AuditChangeAdd, After: targetID},
 		{Field: "runbookTarget.name", Operation: model.AuditChangeAdd, After: rec.Name},
 		{Field: "runbookTarget.targetType", Operation: model.AuditChangeAdd, After: rec.TargetType},
+		{Field: "runbookTarget.scopeEnvironmentId", Operation: model.AuditChangeAdd, After: rec.ScopeEnvironmentID},
 		{Field: "runbookTarget.enabled", Operation: model.AuditChangeAdd, After: rec.Enabled},
 		{Field: "runbookTarget.hasSecret", Operation: model.AuditChangeAdd, After: rec.SecretCiphertext != ""},
 	}
@@ -116,7 +133,7 @@ func (r *RunbookTargetRepository) CreateRunbookTargetWithAudit(
 		return model.RunbookTarget{}, err
 	}
 
-	created, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+` from runbook_targets where id = ?`, targetID))
+	created, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+runbookTargetFrom+` where rt.id = ?`, targetID))
 	if err != nil {
 		return model.RunbookTarget{}, err
 	}
@@ -133,6 +150,7 @@ func (r *RunbookTargetRepository) UpdateRunbookTargetWithAudit(
 	ctx context.Context,
 	actorUserID uint64,
 	rec model.RunbookTargetRecord,
+	expectedVersion uint64,
 	now time.Time,
 ) (model.RunbookTarget, error) {
 	cfgRaw, err := json.Marshal(rec.Config)
@@ -145,12 +163,24 @@ func (r *RunbookTargetRepository) UpdateRunbookTargetWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	cur, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+` from runbook_targets where id = ? for update`, rec.ID))
+	cur, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+runbookTargetFrom+` where rt.id = ? for update of rt`, rec.ID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.RunbookTarget{}, service.ErrRunbookTargetNotFound
 		}
 		return model.RunbookTarget{}, err
+	}
+	if expectedVersion > 0 && cur.Version != expectedVersion {
+		return model.RunbookTarget{}, fmt.Errorf("%w: runbook target was modified concurrently", service.ErrConflict)
+	}
+	if rec.ScopeEnvironmentID != nil {
+		ok, envErr := rowExistsByID(ctx, tx, `select 1 from environments where id = ?`, *rec.ScopeEnvironmentID)
+		if envErr != nil {
+			return model.RunbookTarget{}, envErr
+		}
+		if !ok {
+			return model.RunbookTarget{}, service.ErrEnvironmentNotFound
+		}
 	}
 
 	var refArg, ctArg, keyArg any
@@ -162,11 +192,11 @@ func (r *RunbookTargetRepository) UpdateRunbookTargetWithAudit(
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	if _, err := tx.ExecContext(ctx, `
 		update runbook_targets
-		set name = ?, description = ?, config_json = ?,
+		set name = ?, description = ?, scope_environment_id = ?, config_json = ?,
 		    secret_ref = ?, secret_ciphertext = ?, secret_key_id = ?,
 		    enabled = ?, version = version + 1, updated_by_user_id = ?, updated_at = ?
 		where id = ?
-	`, rec.Name, rec.Description, string(cfgRaw),
+	`, rec.Name, rec.Description, nullableUint64Ptr(rec.ScopeEnvironmentID), string(cfgRaw),
 		refArg, ctArg, keyArg, boolToTinyInt(rec.Enabled), actorUserID, nowUTC, cur.ID); err != nil {
 		if conflict := classifyRunbookTargetError(err); conflict != nil {
 			return model.RunbookTarget{}, conflict
@@ -177,6 +207,7 @@ func (r *RunbookTargetRepository) UpdateRunbookTargetWithAudit(
 	changes := []model.AuditChange{
 		{Field: "runbookTarget.id", Operation: model.AuditChangeUpdate, After: cur.ID},
 		{Field: "runbookTarget.name", Operation: model.AuditChangeUpdate, Before: cur.Name, After: rec.Name},
+		{Field: "runbookTarget.scopeEnvironmentId", Operation: model.AuditChangeUpdate, Before: cur.ScopeEnvironmentID, After: rec.ScopeEnvironmentID},
 		{Field: "runbookTarget.enabled", Operation: model.AuditChangeUpdate, Before: cur.Enabled, After: rec.Enabled},
 		{Field: "runbookTarget.version", Operation: model.AuditChangeUpdate, Before: cur.Version, After: cur.Version + 1},
 		{Field: "runbookTarget.hasSecret", Operation: model.AuditChangeUpdate, Before: cur.HasSecret, After: rec.SecretCiphertext != ""},
@@ -185,7 +216,7 @@ func (r *RunbookTargetRepository) UpdateRunbookTargetWithAudit(
 		return model.RunbookTarget{}, err
 	}
 
-	updated, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+` from runbook_targets where id = ?`, cur.ID))
+	updated, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+runbookTargetFrom+` where rt.id = ?`, cur.ID))
 	if err != nil {
 		return model.RunbookTarget{}, err
 	}
@@ -202,7 +233,7 @@ func (r *RunbookTargetRepository) DeleteRunbookTargetWithAudit(ctx context.Conte
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	cur, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+` from runbook_targets where id = ? for update`, id))
+	cur, err := scanRunbookTargetRecord(tx.QueryRowContext(ctx, `select `+runbookTargetSelectCols+runbookTargetFrom+` where rt.id = ? for update of rt`, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ErrRunbookTargetNotFound
@@ -317,16 +348,22 @@ func (r *RunbookTargetRepository) RewrapRunbookTargetSecretsWithAudit(
 func scanRunbookTargetRecord(s alertRowScanner) (model.RunbookTargetRecord, error) {
 	var rec model.RunbookTargetRecord
 	var cfgRaw []byte
+	var scopeEnvID sql.Null[uint64]
+	var envName, envTier sql.NullString
 	var secretRef, secretCT, secretKeyID sql.NullString
 	var enabledInt int
 	var updatedBy sql.Null[uint64]
 	if err := s.Scan(
-		&rec.ID, &rec.Name, &rec.TargetType, &rec.Description, &cfgRaw,
+		&rec.ID, &rec.Name, &rec.TargetType, &rec.Description, &scopeEnvID,
+		&envName, &envTier, &cfgRaw,
 		&secretRef, &secretCT, &secretKeyID,
 		&enabledInt, &rec.Version, &rec.CreatedByUserID, &updatedBy, &rec.CreatedAt, &rec.UpdatedAt,
 	); err != nil {
 		return model.RunbookTargetRecord{}, err
 	}
+	rec.ScopeEnvironmentID = nullUint64ToPtr(scopeEnvID)
+	rec.EnvironmentName = nullStringToPtr(envName)
+	rec.EnvironmentTier = nullStringToPtr(envTier)
 	if len(cfgRaw) > 0 {
 		if err := json.Unmarshal(cfgRaw, &rec.Config); err != nil {
 			return model.RunbookTargetRecord{}, fmt.Errorf("unmarshal runbook target config: %w", err)
