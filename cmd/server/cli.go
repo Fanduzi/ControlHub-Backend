@@ -29,6 +29,8 @@ type cliRunners struct {
 	runBootstrapAdmin      func(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error
 	runHealthcheck         func(ctx context.Context, targetURL string, timeout time.Duration, out io.Writer) error
 	runCollectHealth       func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
+	runCollectK8s          func(ctx context.Context, cfg opscli.CollectK8sConfig, out io.Writer) (opscli.DiscoverySubmitSummary, error)
+	runCollectHost         func(ctx context.Context, cfg opscli.CollectHostConfig, out io.Writer) (opscli.DiscoverySubmitSummary, error)
 	runVaultRewrap         func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error
 	runAuditPrune          func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
 	runOutboxPrune         func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
@@ -45,6 +47,8 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		runBootstrapAdmin:      executeBootstrapAdminCommand,
 		runHealthcheck:         executeHealthcheckCommand,
 		runCollectHealth:       opscli.RunCollectHealth,
+		runCollectK8s:          opscli.RunCollectK8s,
+		runCollectHost:         opscli.RunCollectHost,
 		runVaultRewrap:         executeVaultRewrapCommand,
 		runAuditPrune:          executeAuditPruneCommand,
 		runOutboxPrune:         executeOutboxPruneCommand,
@@ -147,8 +151,8 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		return true, 0
 
 	case "collect":
-		if len(args) < 2 || args[1] != "health" {
-			fmt.Fprintln(stderr, "error: usage: controlhub collect health [flags]")
+		if len(args) < 2 {
+			fmt.Fprintln(stderr, "error: usage: controlhub collect <health|k8s|host> [flags]")
 			return true, 2
 		}
 		if runners.loadDotEnv != nil {
@@ -157,25 +161,71 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 				return true, 1
 			}
 		}
-		cfg, err := opscli.ParseCollectHealthFlags(args[2:], runners.getenv, stderr)
-		if err != nil {
-			var usageErr *opscli.CollectHealthUsageError
-			if errors.As(err, &usageErr) {
+		switch args[1] {
+		case "health":
+			cfg, err := opscli.ParseCollectHealthFlags(args[2:], runners.getenv, stderr)
+			if err != nil {
+				var usageErr *opscli.CollectHealthUsageError
+				if errors.As(err, &usageErr) {
+					fmt.Fprintf(stderr, "error: %v\n", err)
+					return true, 2
+				}
 				fmt.Fprintf(stderr, "error: %v\n", err)
-				return true, 2
+				return true, 1
 			}
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return true, 1
+			collector := runners.runCollectHealth
+			if collector == nil {
+				collector = opscli.RunCollectHealth
+			}
+			if _, err := collector(context.Background(), cfg, stdout); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return true, 1
+			}
+			return true, 0
+		case "k8s":
+			cfg, err := opscli.ParseCollectK8sFlags(args[2:], runners.getenv, stderr)
+			if err != nil {
+				var usageErr *opscli.CollectHealthUsageError
+				if errors.As(err, &usageErr) {
+					fmt.Fprintf(stderr, "error: %v\n", err)
+					return true, 2
+				}
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return true, 1
+			}
+			collector := runners.runCollectK8s
+			if collector == nil {
+				collector = opscli.RunCollectK8s
+			}
+			if _, err := collector(context.Background(), cfg, stdout); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return true, 1
+			}
+			return true, 0
+		case "host":
+			cfg, err := opscli.ParseCollectHostFlags(args[2:], runners.getenv, stderr)
+			if err != nil {
+				var usageErr *opscli.CollectHealthUsageError
+				if errors.As(err, &usageErr) {
+					fmt.Fprintf(stderr, "error: %v\n", err)
+					return true, 2
+				}
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return true, 1
+			}
+			collector := runners.runCollectHost
+			if collector == nil {
+				collector = opscli.RunCollectHost
+			}
+			if _, err := collector(context.Background(), cfg, stdout); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return true, 1
+			}
+			return true, 0
+		default:
+			fmt.Fprintln(stderr, "error: usage: controlhub collect <health|k8s|host> [flags]")
+			return true, 2
 		}
-		collector := runners.runCollectHealth
-		if collector == nil {
-			collector = opscli.RunCollectHealth
-		}
-		if _, err := collector(context.Background(), cfg, stdout); err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return true, 1
-		}
-		return true, 0
 
 	case "vault":
 		if len(args) != 2 || args[1] != "rewrap" {
@@ -561,6 +611,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub outbox prune          Prune aged terminal ops_event_outbox rows (--before-days=30, --batch-size=1000, --dry-run)")
 	fmt.Fprintln(w, "  controlhub healthcheck           Probe local /readyz for container healthchecks (--url, --timeout)")
 	fmt.Fprintln(w, "  controlhub collect health        Probe active database instances via read-only TCP dial and report health")
+	fmt.Fprintln(w, "  controlhub collect k8s           Discover non-secret Kubernetes CIs (nodes/workloads/services/ingresses) via read-only API")
+	fmt.Fprintln(w, "  controlhub collect host          Discover local host CI facts via pure-Go stdlib inspection (zero exec)")
 	fmt.Fprintln(w, "  controlhub version               Print binary version")
 	fmt.Fprintln(w, "  controlhub help                  Show this help message")
 }

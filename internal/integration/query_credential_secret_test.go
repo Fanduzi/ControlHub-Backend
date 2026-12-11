@@ -33,27 +33,33 @@ func TestQueryCredentialSecret_RealMySQL_ManagedLifecycleRotationAndFallback(t *
 	db := setupTestDB(t)
 	assertSchemaChainBaseline(t, db)
 
-	// 1. Verify migration 00047 rolls down and re-ups cleanly on real MySQL,
-	// with table and column comments intact.
+	// 1. Verify migration 00047 rolls down and re-ups cleanly on a disposable
+	// schema, with table and column comments intact.
+	migName := uniqueImportDBName("m47_down")
+	createDatabase(t, db, migName)
+	t.Cleanup(func() { dropDatabase(t, db, migName) })
+	migDB := openNamedTestDB(t, migName)
+	applyMigrations(t, migDB)
+
 	goose.SetBaseFS(migrations.FS)
 	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
-	if err := goose.DownTo(db, ".", 46); err != nil {
+	if err := goose.DownTo(migDB, ".", 46); err != nil {
 		t.Fatalf("goose down to 46: %v", err)
 	}
-	if tableExists(t, db, "query_credential_secrets") {
+	if tableExists(t, migDB, "query_credential_secrets") {
 		t.Fatal("query_credential_secrets must be dropped after migration 00047 down")
 	}
-	if err := goose.Up(db, "."); err != nil {
+	if err := goose.Up(migDB, "."); err != nil {
 		t.Fatalf("goose up: %v", err)
 	}
-	if !tableExists(t, db, "query_credential_secrets") {
+	if !tableExists(t, migDB, "query_credential_secrets") {
 		t.Fatal("query_credential_secrets missing after migration 00047 up")
 	}
 	var uncommentedCols int
-	if err := db.QueryRow(`
+	if err := migDB.QueryRow(`
 		select count(*)
 		from information_schema.columns
 		where table_schema = DATABASE()

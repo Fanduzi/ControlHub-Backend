@@ -19,27 +19,33 @@ func TestHAActiveQuery_RealMySQL_CrossReplicaVisibilityAndKill(t *testing.T) {
 	db := setupTestDB(t)
 	assertSchemaChainBaseline(t, db)
 
-	// Verify migration 00049 rolls down and re-ups cleanly with every column commented.
+	// Verify migration 00049 rolls down and re-ups cleanly on a disposable schema with every column commented.
+	migName := uniqueImportDBName("m49_down")
+	createDatabase(t, db, migName)
+	t.Cleanup(func() { dropDatabase(t, db, migName) })
+	migDB := openNamedTestDB(t, migName)
+	applyMigrations(t, migDB)
+
 	goose.SetBaseFS(migrations.FS)
 	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
-	if err := goose.DownTo(db, ".", 48); err != nil {
+	if err := goose.DownTo(migDB, ".", 48); err != nil {
 		t.Fatalf("goose down to 48: %v", err)
 	}
-	if tableExists(t, db, "active_query_leases") || tableExists(t, db, "user_mfa_totp") {
+	if tableExists(t, migDB, "active_query_leases") || tableExists(t, migDB, "user_mfa_totp") {
 		t.Fatal("migration 00049 tables must be dropped after down")
 	}
-	if err := goose.Up(db, "."); err != nil {
+	if err := goose.Up(migDB, "."); err != nil {
 		t.Fatalf("goose up: %v", err)
 	}
 	for _, tbl := range []string{"active_query_leases", "user_mfa_totp"} {
-		if !tableExists(t, db, tbl) {
+		if !tableExists(t, migDB, tbl) {
 			t.Fatalf("%s missing after migration 00049 up", tbl)
 		}
 		var uncommented int
-		if err := db.QueryRow(`
+		if err := migDB.QueryRow(`
 			select count(*)
 			from information_schema.columns
 			where table_schema = DATABASE()

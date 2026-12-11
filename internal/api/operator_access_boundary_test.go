@@ -66,6 +66,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.RunbookTargetService = &stubRunbookTargetBoundaryAPI{}
 	deps.RunbookService = &stubRunbookBoundaryAPI{}
 	deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
+	deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
+	deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -305,6 +307,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.RunbookTargetService = &stubRunbookTargetBoundaryAPI{}
 	deps.RunbookService = &stubRunbookBoundaryAPI{}
 	deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
+	deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
+	deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -360,6 +364,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/runbooks/1/dry-run", `{}`},
 		{http.MethodGet, "/runbook-executions", ""},
 		{http.MethodGet, "/runbook-executions/1", ""},
+		{http.MethodGet, "/ops/discovery-runs", ""},
+		{http.MethodGet, "/ops/metrics/sre", ""},
+		{http.MethodGet, "/ops/metrics/sre/trends", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 	}
@@ -1209,6 +1216,9 @@ func (*stubRunbookTargetBoundaryAPI) Update(_ context.Context, _ service.Authent
 func (*stubRunbookTargetBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
 }
+func (*stubRunbookTargetBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{PrimaryKeyID: "primary-v1"}, nil
+}
 
 type stubRunbookBoundaryAPI struct{}
 
@@ -1264,4 +1274,19 @@ func (*stubRunbookExecutionBoundaryAPI) Execute(_ context.Context, _ service.Aut
 }
 func (*stubRunbookExecutionBoundaryAPI) Cancel(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.RunbookExecution, error) {
 	return model.RunbookExecution{ID: id, ExecutionKey: "RBX-000001", Params: map[string]any{}, Status: model.RunbookExecStatusCancelled}, nil
+}
+
+type stubDiscoveryRunBoundaryAPI struct{}
+
+func (*stubDiscoveryRunBoundaryAPI) List(context.Context, model.DiscoveryRunListQuery) (model.DiscoveryRunListResponse, error) {
+	return model.DiscoveryRunListResponse{Items: []model.DiscoveryRun{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+
+type stubSREMetricsBoundaryAPI struct{}
+
+func (*stubSREMetricsBoundaryAPI) GetSummary(context.Context, model.SREMetricsQuery) (model.SREMetricsResponse, error) {
+	return model.SREMetricsResponse{Window: model.SREWindow30d}, nil
+}
+func (*stubSREMetricsBoundaryAPI) GetTrends(context.Context, model.SREMetricsQuery) (model.SRETrendsResponse, error) {
+	return model.SRETrendsResponse{Window: model.SREWindow30d, Points: []model.SRETrendPoint{}}, nil
 }

@@ -319,19 +319,30 @@ func (r *RunbookTargetRepository) RewrapRunbookTargetSecretsWithAudit(
 			res.SkippedCount++
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
-			update runbook_targets
-			set secret_ciphertext = ?, secret_key_id = ?, updated_at = now(6)
-			where id = ?
-		`, newCT, newKeyID, it.id); err != nil {
-			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped runbook target %d: %w", it.id, err)
+		if actorUserID > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				update runbook_targets
+				set secret_ciphertext = ?, secret_key_id = ?, updated_by_user_id = ?, updated_at = now(6)
+				where id = ?
+			`, newCT, newKeyID, actorUserID, it.id); err != nil {
+				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped runbook target %d: %w", it.id, err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				update runbook_targets
+				set secret_ciphertext = ?, secret_key_id = ?, updated_at = now(6)
+				where id = ?
+			`, newCT, newKeyID, it.id); err != nil {
+				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped runbook target %d: %w", it.id, err)
+			}
 		}
 		res.RewrappedCount++
 	}
 
-	if res.RewrappedCount > 0 {
+	if actorUserID > 0 || res.RewrappedCount > 0 {
 		changes := []model.AuditChange{
 			{Field: "vault.primaryKeyId", Operation: model.AuditChangeUpdate, After: primaryKeyID},
+			{Field: "runbookTarget.totalCount", Operation: model.AuditChangeUpdate, After: res.TotalCount},
 			{Field: "runbookTarget.rewrappedCount", Operation: model.AuditChangeUpdate, After: res.RewrappedCount},
 			{Field: "runbookTarget.skippedCount", Operation: model.AuditChangeUpdate, After: res.SkippedCount},
 		}

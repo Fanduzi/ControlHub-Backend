@@ -191,6 +191,7 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/changes/{id}/cancel", "/changes/1/cancel"},
 		{RouterAdmin, "GET", "/admin/runbook-targets", "/admin/runbook-targets"},
 		{RouterAdmin, "POST", "/admin/runbook-targets", "/admin/runbook-targets"},
+		{RouterAdmin, "POST", "/admin/runbook-targets/rewrap", "/admin/runbook-targets/rewrap"},
 		{RouterAdmin, "GET", "/admin/runbook-targets/{id}", "/admin/runbook-targets/1"},
 		{RouterAdmin, "PATCH", "/admin/runbook-targets/{id}", "/admin/runbook-targets/1"},
 		{RouterAdmin, "DELETE", "/admin/runbook-targets/{id}", "/admin/runbook-targets/1"},
@@ -208,6 +209,10 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/runbook-executions/{id}/reject", "/runbook-executions/1/reject"},
 		{FreshAnyRole, "POST", "/runbook-executions/{id}/execute", "/runbook-executions/1/execute"},
 		{FreshAnyRole, "POST", "/runbook-executions/{id}/cancel", "/runbook-executions/1/cancel"},
+		// Discovery runs & Company SRE Operations Dashboard (operator session only; live AccessScope enforced).
+		{AuthenticatedRead, "GET", "/ops/discovery-runs", "/ops/discovery-runs"},
+		{AuthenticatedRead, "GET", "/ops/metrics/sre", "/ops/metrics/sre"},
+		{AuthenticatedRead, "GET", "/ops/metrics/sre/trends", "/ops/metrics/sre/trends"},
 		{RouterAdmin, "GET", "/admin/query-credential-secrets", "/admin/query-credential-secrets"},
 		{RouterAdmin, "POST", "/admin/query-credential-secrets/rewrap", "/admin/query-credential-secrets/rewrap"},
 		{RouterAdmin, "PUT", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},

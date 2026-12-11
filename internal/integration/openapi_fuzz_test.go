@@ -162,6 +162,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 	runbookRepo := mysql.NewRunbookRepository(db)
 	runbookSvc := service.NewRunbookService(runbookRepo, runbookTargetRepo, govWindowRepo, incidentRepo, blastRadiusSvc, wallClock{})
 	runbookExecSvc := service.NewRunbookExecutionService(mysql.NewRunbookExecutionRepository(db), runbookRepo, service.NewRunbookExecutor(credKeyring, false, wallClock{}), wallClock{})
+	discoveryRunSvc := service.NewDiscoveryRunService(mysql.NewDiscoveryRunRepository(db))
+	sreMetricsSvc := service.NewSREMetricsService(mysql.NewSREMetricsRepository(db, nil), wallClock{})
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
 	deps := api.Dependencies{
@@ -191,6 +193,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		RunbookTargetService:           runbookTargetSvc,
 		RunbookService:                 runbookSvc,
 		RunbookExecutionService:        runbookExecSvc,
+		DiscoveryRunService:            discoveryRunSvc,
+		SREMetricsService:              sreMetricsSvc,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
 		EnvironmentService:             service.NewEnvironmentService(dictRepo),
@@ -350,6 +354,10 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/runbook-executions/1/reject"},
 		{http.MethodPost, "/runbook-executions/1/execute"},
 		{http.MethodPost, "/runbook-executions/1/cancel"},
+		{http.MethodPost, "/admin/runbook-targets/rewrap"},
+		{http.MethodGet, "/ops/discovery-runs"},
+		{http.MethodGet, "/ops/metrics/sre"},
+		{http.MethodGet, "/ops/metrics/sre/trends"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

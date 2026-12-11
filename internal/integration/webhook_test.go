@@ -29,24 +29,30 @@ func TestGovernanceWebhooks_RealMySQL_LifecycleHMACAndSSRF(t *testing.T) {
 	db := setupTestDB(t)
 	assertSchemaChainBaseline(t, db)
 
-	// 1. Verify migration 00048 down and re-up cleanly on real MySQL, with
-	// table/column comments and viewer role intact.
+	// 1. Verify migration 00048 down and re-up cleanly on a disposable schema,
+	// with table/column comments and viewer role intact.
+	migName := uniqueImportDBName("m48_down")
+	createDatabase(t, db, migName)
+	t.Cleanup(func() { dropDatabase(t, db, migName) })
+	migDB := openNamedTestDB(t, migName)
+	applyMigrations(t, migDB)
+
 	goose.SetBaseFS(migrations.FS)
 	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
-	if err := goose.DownTo(db, ".", 47); err != nil {
+	if err := goose.DownTo(migDB, ".", 47); err != nil {
 		t.Fatalf("goose down to 00047: %v", err)
 	}
-	if tableExists(t, db, "governance_webhook_deliveries") || columnExists(t, db, "governance_webhooks", "payload_format") {
+	if tableExists(t, migDB, "governance_webhook_deliveries") || columnExists(t, migDB, "governance_webhooks", "payload_format") {
 		t.Fatal("migration 00048 down must drop governance_webhook_deliveries and governance_webhooks.payload_format")
 	}
-	if err := goose.Up(db, "."); err != nil {
+	if err := goose.Up(migDB, "."); err != nil {
 		t.Fatalf("goose up 00048: %v", err)
 	}
 	var uncommentedCols int
-	if err := db.QueryRow(`
+	if err := migDB.QueryRow(`
 		select count(*)
 		from information_schema.columns
 		where table_schema = DATABASE()

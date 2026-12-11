@@ -69,6 +69,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		RunbookTargetService:         &boundaryRunbookTargetStub{},
 		RunbookService:               &boundaryRunbookStub{},
 		RunbookExecutionService:      &boundaryRunbookExecutionStub{},
+		DiscoveryRunService:          &boundaryDiscoveryRunStub{},
+		SREMetricsService:            &boundarySREMetricsStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -1125,6 +1127,9 @@ func (*boundaryRunbookTargetStub) Update(_ context.Context, _ service.Authentica
 func (*boundaryRunbookTargetStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
 }
+func (*boundaryRunbookTargetStub) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{PrimaryKeyID: "primary-v1"}, nil
+}
 
 type boundaryRunbookStub struct{}
 
@@ -1180,4 +1185,19 @@ func (*boundaryRunbookExecutionStub) Execute(_ context.Context, _ service.Authen
 }
 func (*boundaryRunbookExecutionStub) Cancel(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.RunbookExecution, error) {
 	return model.RunbookExecution{ID: id, ExecutionKey: "RBX-000001", Params: map[string]any{}, Status: model.RunbookExecStatusCancelled}, nil
+}
+
+type boundaryDiscoveryRunStub struct{}
+
+func (*boundaryDiscoveryRunStub) List(context.Context, model.DiscoveryRunListQuery) (model.DiscoveryRunListResponse, error) {
+	return model.DiscoveryRunListResponse{Items: []model.DiscoveryRun{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+
+type boundarySREMetricsStub struct{}
+
+func (*boundarySREMetricsStub) GetSummary(context.Context, model.SREMetricsQuery) (model.SREMetricsResponse, error) {
+	return model.SREMetricsResponse{Window: model.SREWindow30d}, nil
+}
+func (*boundarySREMetricsStub) GetTrends(context.Context, model.SREMetricsQuery) (model.SRETrendsResponse, error) {
+	return model.SRETrendsResponse{Window: model.SREWindow30d, Points: []model.SRETrendPoint{}}, nil
 }

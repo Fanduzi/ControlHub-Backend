@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.2.0.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.3.0.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.2.0" || chartMeta.AppVersion != "1.2.0" {
+		chartMeta.Version != "1.3.0" || chartMeta.AppVersion != "1.3.0" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -120,6 +120,18 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 			Concurrency                int    `yaml:"concurrency"`
 			TokenSecretKey             string `yaml:"tokenSecretKey"`
 		} `yaml:"healthCollector"`
+		K8sDiscoveryCollector struct {
+			Enabled                    *bool  `yaml:"enabled"`
+			Schedule                   string `yaml:"schedule"`
+			ConcurrencyPolicy          string `yaml:"concurrencyPolicy"`
+			SuccessfulJobsHistoryLimit int    `yaml:"successfulJobsHistoryLimit"`
+			FailedJobsHistoryLimit     int    `yaml:"failedJobsHistoryLimit"`
+			Timeout                    string `yaml:"timeout"`
+			MaxItems                   int    `yaml:"maxItems"`
+			AutoConfirm                *bool  `yaml:"autoConfirm"`
+			CreateClusterRole          *bool  `yaml:"createClusterRole"`
+			TokenSecretKey             string `yaml:"tokenSecretKey"`
+		} `yaml:"k8sDiscoveryCollector"`
 		DeploymentInvestigation struct {
 			Enabled               *bool  `yaml:"enabled"`
 			PrometheusURL         string `yaml:"prometheusUrl"`
@@ -164,6 +176,16 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		values.HealthCollector.TokenSecretKey != "CONTROLHUB_COLLECTOR_TOKEN" {
 		t.Fatalf("unexpected healthCollector defaults: %+v", values.HealthCollector)
 	}
+	if values.K8sDiscoveryCollector.Enabled == nil || *values.K8sDiscoveryCollector.Enabled {
+		t.Fatal("values.yaml must default k8sDiscoveryCollector.enabled to false")
+	}
+	if values.K8sDiscoveryCollector.CreateClusterRole == nil || *values.K8sDiscoveryCollector.CreateClusterRole {
+		t.Fatal("values.yaml must default k8sDiscoveryCollector.createClusterRole to false")
+	}
+	if values.K8sDiscoveryCollector.Schedule != "*/15 * * * *" || values.K8sDiscoveryCollector.ConcurrencyPolicy != "Forbid" ||
+		values.K8sDiscoveryCollector.MaxItems != 500 || values.K8sDiscoveryCollector.TokenSecretKey != "CONTROLHUB_COLLECTOR_TOKEN" {
+		t.Fatalf("unexpected k8sDiscoveryCollector defaults: %+v", values.K8sDiscoveryCollector)
+	}
 	if values.DeploymentInvestigation.Enabled == nil || *values.DeploymentInvestigation.Enabled {
 		t.Fatal("values.yaml must default deploymentInvestigation.enabled to false")
 	}
@@ -184,6 +206,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	requiredTemplates := []string{
 		"_helpers.tpl",
 		"collector-cronjob.yaml",
+		"k8s-discovery-cronjob.yaml",
 		"deployment.yaml",
 		"migration-job.yaml",
 		"service.yaml",
@@ -249,6 +272,31 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	} {
 		if !strings.Contains(cjText, want) {
 			t.Fatalf("collector-cronjob.yaml missing required clause %q", want)
+		}
+	}
+
+	k8sBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "k8s-discovery-cronjob.yaml"))
+	k8sText := string(k8sBytes)
+	for _, want := range []string{
+		"apiVersion: batch/v1",
+		"kind: CronJob",
+		"kind: ClusterRole",
+		`"nodes", "services"`,
+		`"deployments", "statefulsets"`,
+		`"ingresses"`,
+		`"get", "list"`,
+		`"collect"`,
+		`"k8s"`,
+		"CONTROLHUB_COLLECTOR_TOKEN",
+		"secretKeyRef",
+	} {
+		if !strings.Contains(k8sText, want) {
+			t.Fatalf("k8s-discovery-cronjob.yaml missing required clause %q", want)
+		}
+	}
+	for _, forbidden := range []string{`"secrets"`, `"configmaps"`, `"pods"`, `"delete"`, `"patch"`, `"create"`} {
+		if strings.Contains(k8sText, forbidden) {
+			t.Fatalf("k8s-discovery-cronjob.yaml must NEVER grant forbidden RBAC resource/verb %s", forbidden)
 		}
 	}
 }

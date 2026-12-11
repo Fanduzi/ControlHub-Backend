@@ -38,6 +38,8 @@ type Dependencies struct {
 	RunbookTargetService    runbookTargetAPI
 	RunbookService          runbookAPI
 	RunbookExecutionService runbookExecutionAPI
+	DiscoveryRunService     discoveryRunAPI
+	SREMetricsService       sreMetricsAPI
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry
 	MetricsEnabled          bool
@@ -610,6 +612,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Use(requireAdminActor(emitter))
 			r.Get("/admin/runbook-targets", handleListRunbookTargets(deps.RunbookTargetService))
 			r.Post("/admin/runbook-targets", handleCreateRunbookTarget(deps.RunbookTargetService))
+			r.Post("/admin/runbook-targets/rewrap", handleRewrapRunbookTargets(deps.RunbookTargetService))
 			r.Get("/admin/runbook-targets/{id}", handleGetRunbookTarget(deps.RunbookTargetService))
 			r.Patch("/admin/runbook-targets/{id}", handleUpdateRunbookTarget(deps.RunbookTargetService))
 			r.Delete("/admin/runbook-targets/{id}", handleDeleteRunbookTarget(deps.RunbookTargetService))
@@ -640,6 +643,13 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Post("/runbook-executions/{id}/execute", handleExecuteRunbookExecution(deps.RunbookExecutionService))
 			r.Post("/runbook-executions/{id}/cancel", handleCancelRunbookExecution(deps.RunbookExecutionService))
 		})
+	}
+	if deps.DiscoveryRunService != nil {
+		router.With(requireUser).Get("/ops/discovery-runs", handleListDiscoveryRuns(deps.DiscoveryRunService))
+	}
+	if deps.SREMetricsService != nil {
+		router.With(requireUser).Get("/ops/metrics/sre", handleGetSREMetrics(deps.SREMetricsService))
+		router.With(requireUser).Get("/ops/metrics/sre/trends", handleGetSRETrends(deps.SREMetricsService))
 	}
 	if deps.QueryCredentialSecretService != nil {
 		router.Group(func(r chi.Router) {

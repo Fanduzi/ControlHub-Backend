@@ -196,16 +196,20 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 55 {
-		t.Fatalf("migration version = %d, want 55", maxVersion)
+	if maxVersion != 56 {
+		t.Fatalf("migration version = %d, want 56", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
 		{"audit_events", "idx_audit_target_created"},
 		{"query_execution_claims", "idx_claims_target_exec_claimed"},
+		{"incidents", "idx_incidents_triggered_scope"},
+		{"service_deployments", "idx_service_deployments_deployed_env"},
+		{"change_requests", "idx_change_requests_completed_scope"},
+		{"runbook_executions", "idx_runbook_executions_created_scope"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
-			t.Fatalf("expected index %s.%s after migration 00044", idx.table, idx.name)
+			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
 		}
 	}
 
@@ -241,6 +245,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"governance_windows", "change_requests", "runbook_targets",
 		"runbooks", "runbook_versions", "runbook_executions",
 		"oncall_schedule_spec_versions",
+		"discovery_runs", "discovery_run_resources",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

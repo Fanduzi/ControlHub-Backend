@@ -1,0 +1,133 @@
+{{- if .Values.k8sDiscoveryCollector.enabled }}
+{{- $tokenSecretName := default .Values.existingSecret .Values.k8sDiscoveryCollector.tokenSecretName }}
+{{- if not $tokenSecretName }}
+{{- fail "k8sDiscoveryCollector.enabled=true requires k8sDiscoveryCollector.tokenSecretName or existingSecret" }}
+{{- end }}
+{{- if not .Values.k8sDiscoveryCollector.environment }}
+{{- fail "k8sDiscoveryCollector.enabled=true requires k8sDiscoveryCollector.environment" }}
+{{- end }}
+{{- if .Values.k8sDiscoveryCollector.createClusterRole }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "controlhub.fullname" . }}-k8s-discovery-reader
+  labels:
+    {{- include "controlhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: k8s-discovery-collector
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "services"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "controlhub.fullname" . }}-k8s-discovery-reader
+  labels:
+    {{- include "controlhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: k8s-discovery-collector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "controlhub.fullname" . }}-k8s-discovery-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "controlhub.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- end }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "controlhub.fullname" . }}-k8s-discovery-collector
+  labels:
+    {{- include "controlhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: k8s-discovery-collector
+spec:
+  schedule: {{ .Values.k8sDiscoveryCollector.schedule | quote }}
+  concurrencyPolicy: {{ .Values.k8sDiscoveryCollector.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.k8sDiscoveryCollector.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.k8sDiscoveryCollector.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "controlhub.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: k8s-discovery-collector
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "controlhub.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: k8s-discovery-collector
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: true
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          serviceAccountName: {{ include "controlhub.serviceAccountName" . }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: k8s-discovery-collector
+              securityContext:
+                allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+                readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+                runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+                {{- with .Values.securityContext.capabilities }}
+                capabilities:
+                  {{- toYaml . | nindent 18 }}
+                {{- end }}
+              image: "{{ .Values.image.repository }}:{{ include "controlhub.imageTag" . }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - "collect"
+                - "k8s"
+                - "--server-url"
+                - {{ printf "http://%s:%v" (include "controlhub.fullname" .) .Values.service.port | quote }}
+                - "--token-env"
+                - "CONTROLHUB_COLLECTOR_TOKEN"
+                - "--environment"
+                - {{ .Values.k8sDiscoveryCollector.environment | quote }}
+                - "--timeout"
+                - {{ .Values.k8sDiscoveryCollector.timeout | quote }}
+                - "--max-items"
+                - {{ .Values.k8sDiscoveryCollector.maxItems | toString | quote }}
+                {{- if .Values.k8sDiscoveryCollector.clusterName }}
+                - "--cluster-name"
+                - {{ .Values.k8sDiscoveryCollector.clusterName | quote }}
+                {{- end }}
+                {{- if .Values.k8sDiscoveryCollector.namespaces }}
+                - "--namespaces"
+                - {{ .Values.k8sDiscoveryCollector.namespaces | quote }}
+                {{- end }}
+                {{- if .Values.k8sDiscoveryCollector.autoConfirm }}
+                - "--auto-confirm"
+                {{- end }}
+              env:
+                - name: CONTROLHUB_COLLECTOR_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $tokenSecretName | quote }}
+                      key: {{ .Values.k8sDiscoveryCollector.tokenSecretKey | default "CONTROLHUB_COLLECTOR_TOKEN" | quote }}
+              {{- with .Values.k8sDiscoveryCollector.resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

@@ -247,22 +247,28 @@ func TestUserMFA_RealMySQL_RecoveryCodesRegenerateAndCLIMFAReset(t *testing.T) {
 	db := setupTestDB(t)
 	assertSchemaChainBaseline(t, db)
 
-	// Verify migration 00050 rolls down to 49 and re-ups cleanly.
+	// Verify migration 00050 rolls down to 49 and re-ups cleanly on a disposable schema.
+	migName := uniqueImportDBName("m50_down")
+	createDatabase(t, db, migName)
+	t.Cleanup(func() { dropDatabase(t, db, migName) })
+	migDB := openNamedTestDB(t, migName)
+	applyMigrations(t, migDB)
+
 	goose.SetBaseFS(migrations.FS)
 	defer goose.SetBaseFS(nil)
 	if err := goose.SetDialect("mysql"); err != nil {
 		t.Fatalf("goose.SetDialect: %v", err)
 	}
-	if err := goose.DownTo(db, ".", 49); err != nil {
+	if err := goose.DownTo(migDB, ".", 49); err != nil {
 		t.Fatalf("goose down to 49: %v", err)
 	}
-	if tableExists(t, db, "user_mfa_recovery_codes") || tableExists(t, db, "auth_login_rate_limits") {
+	if tableExists(t, migDB, "user_mfa_recovery_codes") || tableExists(t, migDB, "auth_login_rate_limits") {
 		t.Fatal("migration 00050 tables must be dropped after down to 49")
 	}
-	if err := goose.Up(db, "."); err != nil {
+	if err := goose.Up(migDB, "."); err != nil {
 		t.Fatalf("goose up: %v", err)
 	}
-	assertSchemaChainBaseline(t, db)
+	assertSchemaChainBaseline(t, migDB)
 
 	userEmail := "mfa-recovery-it@example.com"
 	userID := insertAuthzTestUser(t, db, userEmail, "editor")

@@ -189,6 +189,34 @@ healthCollector:
       cpu: 200m
       memory: 128Mi
 
+k8sDiscoveryCollector:
+  enabled: false
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  timeout: "15s"
+  environment: ""
+  clusterName: ""
+  # Optional comma-separated DNS-1123 namespaces (empty discovers cluster-wide).
+  namespaces: ""
+  # Capped at ControlHub's 500-CI collector state limit; truncations auto-mark incomplete.
+  maxItems: 500
+  autoConfirm: true
+  # Opt-in read-only ClusterRole granting strictly get/list on nodes, deployments,
+  # statefulsets, services, and ingresses (never secrets, configmaps, or pods).
+  createClusterRole: false
+  # Defaults to existingSecret when empty.
+  tokenSecretName: ""
+  tokenSecretKey: "CONTROLHUB_COLLECTOR_TOKEN"
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
 nodeSelector: {}
 tolerations: []
 affinity: {}

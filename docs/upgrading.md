@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,11 +27,26 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.1.0 -> v1.2.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.2.0 -> v1.3.0`)
 
-ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054`), verified against real MySQL 8.0 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `54 -> 52 -> 54`, `54 -> 50 -> 54`, and `controlhub doctor --json`).
+ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056`), verified against real MySQL 8.0 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `56 -> 54 -> 56`, `56 -> 52 -> 56`, `56 -> 50 -> 56`, and `controlhub doctor --json`).
 
-### What Changes in `v1.2.0` (`00053` & `00054`)
+### What Changes in `v1.3.0` (`00055` & `00056`)
+
+- **Change Governance, Maintenance/Freeze Windows & Governed Runbooks (`00055`)**:
+  - Adds `governance_windows` (strictly separating `change_freeze` from alert-suppressing `alert_silences`), `change_requests` (two-person approval, anti-TOCTOU `spec_sha256`, DB-clock `approval_expires_at`, per-change audited admin emergency freeze override), `runbook_targets` (closed `webhook`/`k8s_api`/`ci_pipeline` target registry with Vault-sealed secrets and monotonic anti-TOCTOU `version`), `runbooks`, immutable `runbook_versions`, approval-pinned `runbook_executions`, `oncall_schedule_spec_versions` (backfilled from `oncall_schedules`), `ops_event_outbox.aggregate_type` FIFO isolation, and `VARBINARY(41)` kind-prefixed `alerts.suppressed_key`.
+  - **Vault Key Rotation (`vault rewrap` & `POST /admin/runbook-targets/rewrap`)**: Rotating `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY` via CLI `controlhub vault rewrap` automatically re-encrypts both `query_credential_secrets` and `runbook_targets` auth ciphertexts. Operators rotating keys via the HTTP API should invoke both `POST /admin/query-credential-secrets/rewrap` and `POST /admin/runbook-targets/rewrap` (neither bumps `runbook_targets.version`).
+- **SRE Operations Dashboard Indexes & Discovery Run Projections (`00056`)**:
+  - Adds time-leading composite indexes on `incidents`, `service_deployments`, `change_requests`, and `runbook_executions` backing scoped `{7d, 30d, 90d}` queries on `GET /ops/metrics/sre` and `GET /ops/metrics/sre/trends`.
+  - Adds `discovery_runs` and `discovery_run_resources` populated atomically on every confirmed collector/manual ingestion to power scoped `GET /ops/discovery-runs`.
+- **Read-Only Infrastructure Auto-Discovery Collectors (`controlhub collect k8s` & `controlhub collect host`)**:
+  - Provision a service Machine Credential with `inventory:ingest` (and `inventory:read` if passing an environment slug instead of numeric ID) and supply it strictly via `CONTROLHUB_COLLECTOR_TOKEN` (never CLI flags).
+  - `controlhub collect k8s` supports in-cluster ServiceAccount auth or `--kubeconfig` (strictly refusing `exec`/`auth-provider` plugins and `insecure-skip-tls-verify`) and reads ONLY non-secret K8s resources (`nodes`, `deployments`, `statefulsets`, `services`, `ingresses`). For Helm deployments, opt in via `k8sDiscoveryCollector.enabled=true` and optional `k8sDiscoveryCollector.createClusterRole=true`.
+  - `controlhub collect host` uses pure-Go stdlib inspection (zero `exec.Command`) and defaults to `--scan-result incomplete` so multiple hosts sharing one collector principal never mark peers omitted.
+- **Guarded Rollback (`00056 -> 00054`)**:
+  - Both `00056` and `00055` include guarded `Down` procedures (`SQLSTATE '45000'`) refusing destructive drops while live `discovery_runs`, `governance_windows`, `change_requests`, `runbook_targets`, `runbooks`, `runbook_versions`, `runbook_executions`, `maintenance_window`-suppressed alerts, historical `oncall_schedule_spec_versions`, or non-incident `ops_event_outbox` rows exist. Always roll application pods back to `v1.2.0` first before running schema rollbacks, or restore from a pre-upgrade snapshot.
+
+### Historical Notes: `v1.2.0` (`00053` & `00054`)
 
 - **Unified Alert Intake, Incident Command & Durable Outbox (`00053`)**:
   - Adds `ops_event_outbox`, `ops_event_deliveries`, `alert_integrations`, `alert_silences`, `incidents`, `alerts`, `incident_timeline_events`, `incident_links`, `alert_ingest_rate_limits`, and nullable `governance_webhooks.team_id` (existing webhooks remain `team_id IS NULL` global targets).
@@ -67,16 +82,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.2.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.2.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.3.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.3.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.2.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.3.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.2.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.3.0 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database

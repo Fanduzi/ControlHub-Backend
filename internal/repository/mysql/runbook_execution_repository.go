@@ -281,28 +281,47 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	isProdOrGlobal := isProdOrGlobalTier(resolved.EnvironmentTier) || targetIsProdOrGlobal
 	initialStatus := model.RunbookExecStatusPendingApproval
-	var approvalExpiresAt *time.Time
+	autoApproveTTLSec := int64(0)
 	if !rb.RequiresApproval && !isProdOrGlobal {
 		initialStatus = model.RunbookExecStatusApproved
-		exp := nowUTC.Add(model.DefaultRunbookApprovalTTL)
-		approvalExpiresAt = &exp
+		autoApproveTTLSec = int64(model.DefaultRunbookApprovalTTL / time.Second)
 	}
 
 	tmpKey := newTempEntityKey("TMPRBX")
-	res, err := tx.ExecContext(ctx, `
-		insert into runbook_executions (
-			execution_key, runbook_id, runbook_version, target_id, target_version,
-			resource_id, scope_environment_id, scope_owner_id, owning_team_id,
-			linked_incident_id, linked_change_id, dry_run,
-			params_json, params_sha256, status, requested_by_user_id,
-			approval_expires_at, created_at, updated_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-	`, tmpKey, rb.ID, ver.Version, nullableUint64Ptr(ver.TargetID), nullableUint64Ptr(pinnedTargetVer),
-		nullableUint64Ptr(resolved.ResourceID), nullableUint64Ptr(resolved.EnvironmentID),
-		nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
-		nullableUint64Ptr(req.LinkedIncidentID), nullableUint64Ptr(req.LinkedChangeID),
-		string(canonicalParamsJSON), paramsSHA[:], initialStatus, actor.ID,
-		nullableTimePtr(approvalExpiresAt), nowUTC, nowUTC)
+	var (
+		res sql.Result
+	)
+	if autoApproveTTLSec > 0 {
+		res, err = tx.ExecContext(ctx, `
+			insert into runbook_executions (
+				execution_key, runbook_id, runbook_version, target_id, target_version,
+				resource_id, scope_environment_id, scope_owner_id, owning_team_id,
+				linked_incident_id, linked_change_id, dry_run,
+				params_json, params_sha256, status, requested_by_user_id,
+				approval_expires_at, created_at, updated_at
+			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, date_add(now(6), interval ? second), now(6), now(6))
+		`, tmpKey, rb.ID, ver.Version, nullableUint64Ptr(ver.TargetID), nullableUint64Ptr(pinnedTargetVer),
+			nullableUint64Ptr(resolved.ResourceID), nullableUint64Ptr(resolved.EnvironmentID),
+			nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
+			nullableUint64Ptr(req.LinkedIncidentID), nullableUint64Ptr(req.LinkedChangeID),
+			string(canonicalParamsJSON), paramsSHA[:], initialStatus, actor.ID,
+			autoApproveTTLSec)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			insert into runbook_executions (
+				execution_key, runbook_id, runbook_version, target_id, target_version,
+				resource_id, scope_environment_id, scope_owner_id, owning_team_id,
+				linked_incident_id, linked_change_id, dry_run,
+				params_json, params_sha256, status, requested_by_user_id,
+				approval_expires_at, created_at, updated_at
+			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, ?, ?)
+		`, tmpKey, rb.ID, ver.Version, nullableUint64Ptr(ver.TargetID), nullableUint64Ptr(pinnedTargetVer),
+			nullableUint64Ptr(resolved.ResourceID), nullableUint64Ptr(resolved.EnvironmentID),
+			nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
+			nullableUint64Ptr(req.LinkedIncidentID), nullableUint64Ptr(req.LinkedChangeID),
+			string(canonicalParamsJSON), paramsSHA[:], initialStatus, actor.ID,
+			nowUTC, nowUTC)
+	}
 	if err != nil {
 		return model.RunbookExecution{}, fmt.Errorf("insert runbook execution: %w", err)
 	}
@@ -406,25 +425,39 @@ func (r *RunbookExecutionRepository) ApproveRunbookExecutionWithAudit(
 		}
 	}
 
-	nowUTC := now.UTC().Truncate(time.Microsecond)
-	exp := nowUTC.Add(ttl)
+	_ = now
+	ttlSeconds := int64(ttl / time.Second)
+	if ttlSeconds < 1 {
+		ttlSeconds = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
 		update runbook_executions
-		set status = 'approved', approved_by_user_id = ?, approved_at = ?, approval_expires_at = ?, updated_at = ?
+		set status = 'approved',
+		    approved_by_user_id = ?,
+		    approved_at = now(6),
+		    approval_expires_at = date_add(now(6), interval ? second),
+		    updated_at = now(6)
 		where id = ?
-	`, actor.ID, nowUTC, exp, nowUTC, cur.ID); err != nil {
+	`, actor.ID, ttlSeconds, cur.ID); err != nil {
 		return model.RunbookExecution{}, fmt.Errorf("approve runbook execution: %w", err)
+	}
+	updated, err := loadRunbookExecutionTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.RunbookExecution{}, err
 	}
 	changes := []model.AuditChange{
 		{Field: "runbookExecution.id", Operation: model.AuditChangeUpdate, After: cur.ID},
 		{Field: "runbookExecution.key", Operation: model.AuditChangeUpdate, After: cur.ExecutionKey},
 		{Field: "runbookExecution.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.RunbookExecStatusApproved},
 	}
-	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "runbook.execution.approved", changes); err != nil {
-		return model.RunbookExecution{}, err
+	if updated.ApprovalExpiresAt != nil {
+		changes = append(changes, model.AuditChange{
+			Field:     "runbookExecution.approvalExpiresAt",
+			Operation: model.AuditChangeAdd,
+			After:     updated.ApprovalExpiresAt.UTC().Format(time.RFC3339),
+		})
 	}
-	updated, err := loadRunbookExecutionTx(ctx, tx, cur.ID)
-	if err != nil {
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "runbook.execution.approved", changes); err != nil {
 		return model.RunbookExecution{}, err
 	}
 	if err := tx.Commit(); err != nil {

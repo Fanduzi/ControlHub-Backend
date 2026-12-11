@@ -76,7 +76,11 @@ func resolveAndValidateGovernanceScopeTx(
 			if resTeamID == nil {
 				var derivedTeam uint64
 				if err := tx.QueryRowContext(ctx, `select id from teams where owner_id = ? and archived_at is null limit 1`, v).Scan(&derivedTeam); err == nil {
-					resTeamID = &derivedTeam
+					// Only auto-derive owner-bridged team for unrestricted callers or when
+					// the scoped caller is an active member of that team (W2-10).
+					if !restricted || scope.HasTeam(derivedTeam) {
+						resTeamID = &derivedTeam
+					}
 				}
 			}
 		}

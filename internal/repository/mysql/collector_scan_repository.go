@@ -52,17 +52,26 @@ func ClaimCollectorScan(ctx context.Context, tx *sql.Tx, entry model.CollectorSc
 
 // ApplyCollectorScanStates applies a successfully claimed scan after its ingestion writes.
 func ApplyCollectorScanStates(ctx context.Context, tx *sql.Tx, entry model.CollectorScanLedgerEntry, seenResourceIDs []uint64) error {
+	_, err := ApplyCollectorScanStatesWithCounts(ctx, tx, entry, seenResourceIDs)
+	return err
+}
+
+// ApplyCollectorScanStatesWithCounts applies a successfully claimed scan after
+// its ingestion writes and returns the number of previously tracked CIs omitted
+// on a complete scan.
+func ApplyCollectorScanStatesWithCounts(ctx context.Context, tx *sql.Tx, entry model.CollectorScanLedgerEntry, seenResourceIDs []uint64) (int, error) {
 	if tx == nil {
-		return fmt.Errorf("transaction is required")
+		return 0, fmt.Errorf("transaction is required")
 	}
-	if err := applyCollectorScanStates(ctx, tx, entry.MachinePrincipalID, model.CollectorScan{
+	omitted, err := applyCollectorScanStates(ctx, tx, entry.MachinePrincipalID, model.CollectorScan{
 		ID:          entry.CollectorScanID,
 		Result:      entry.Result,
 		CompletedAt: entry.CompletedAt,
-	}, seenResourceIDs); err != nil {
-		return err
+	}, seenResourceIDs)
+	if err != nil {
+		return 0, err
 	}
-	return nil
+	return omitted, nil
 }
 
 func insertCollectorScanLedger(ctx context.Context, tx *sql.Tx, entry model.CollectorScanLedgerEntry) (uint64, bool, error) {
@@ -122,18 +131,18 @@ func findCollectorScanRetry(ctx context.Context, tx *sql.Tx, entry model.Collect
 	return id, true, nil
 }
 
-func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalID uint64, scan model.CollectorScan, seenResourceIDs []uint64) error {
+func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalID uint64, scan model.CollectorScan, seenResourceIDs []uint64) (int, error) {
 	if machinePrincipalID == 0 {
-		return fmt.Errorf("machine principal ID is required")
+		return 0, fmt.Errorf("machine principal ID is required")
 	}
 	if _, err := model.ApplyCollectorScan(model.CollectorCIState{}, scan, false); err != nil {
-		return err
+		return 0, err
 	}
 	scan.CompletedAt = scan.CompletedAt.UTC()
 	seenResourceIDs = append([]uint64(nil), seenResourceIDs...)
 	for _, resourceID := range seenResourceIDs {
 		if resourceID == 0 {
-			return fmt.Errorf("seen resource IDs must be positive")
+			return 0, fmt.Errorf("seen resource IDs must be positive")
 		}
 	}
 	slices.Sort(seenResourceIDs)
@@ -143,7 +152,7 @@ func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalI
 		last_seen_collector_scan_id, last_completed_collector_scan_id, missing_since
 		from collector_ci_scan_states where machine_principal_id = ? order by resource_id limit ? for update`, machinePrincipalID, maxCollectorStateEntries+1)
 	if err != nil {
-		return fmt.Errorf("lock collector CI states: %w", err)
+		return 0, fmt.Errorf("lock collector CI states: %w", err)
 	}
 	var states []model.CollectorCIState
 	for rows.Next() {
@@ -152,7 +161,7 @@ func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalI
 		var missingSince sql.NullTime
 		if err := rows.Scan(&state.ResourceID, &state.ConsecutiveCompleteScanOmissions, &state.LastSeenScanID, &lastCompletedScanID, &missingSince); err != nil {
 			rows.Close()
-			return fmt.Errorf("scan collector CI state: %w", err)
+			return 0, fmt.Errorf("scan collector CI state: %w", err)
 		}
 		state.LastCompletedScanID = lastCompletedScanID.String
 		if missingSince.Valid {
@@ -161,13 +170,13 @@ func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalI
 		states = append(states, state)
 	}
 	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close collector CI states: %w", err)
+		return 0, fmt.Errorf("close collector CI states: %w", err)
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read collector CI states: %w", err)
+		return 0, fmt.Errorf("read collector CI states: %w", err)
 	}
 	if len(states) > maxCollectorStateEntries {
-		return &CollectorStateLimitError{MachinePrincipalID: machinePrincipalID}
+		return 0, &CollectorStateLimitError{MachinePrincipalID: machinePrincipalID}
 	}
 
 	seen := make(map[uint64]bool, len(seenResourceIDs))
@@ -185,12 +194,16 @@ func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalI
 		}
 	}
 	if stateCount > maxCollectorStateEntries {
-		return &CollectorStateLimitError{MachinePrincipalID: machinePrincipalID}
+		return 0, &CollectorStateLimitError{MachinePrincipalID: machinePrincipalID}
 	}
+	omittedCount := 0
 	for _, state := range states {
+		if scan.Result == model.CollectorScanResultComplete && !seen[state.ResourceID] {
+			omittedCount++
+		}
 		next, err := model.ApplyCollectorScan(state, scan, seen[state.ResourceID])
 		if err != nil {
-			return fmt.Errorf("apply collector scan to resource %d: %w", state.ResourceID, err)
+			return 0, fmt.Errorf("apply collector scan to resource %d: %w", state.ResourceID, err)
 		}
 		if next == state {
 			continue
@@ -207,7 +220,7 @@ func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalI
 			last_completed_collector_scan_id = ?, missing_since = ?
 			where machine_principal_id = ? and resource_id = ?`, next.ConsecutiveCompleteScanOmissions,
 			next.LastSeenScanID, lastCompletedScanID, missingSince, machinePrincipalID, next.ResourceID); err != nil {
-			return fmt.Errorf("update collector CI state for resource %d: %w", next.ResourceID, err)
+			return 0, fmt.Errorf("update collector CI state for resource %d: %w", next.ResourceID, err)
 		}
 	}
 	for _, resourceID := range seenResourceIDs {
@@ -219,7 +232,7 @@ func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalI
 			ResourceID:         resourceID,
 		}, scan, true)
 		if err != nil {
-			return fmt.Errorf("apply collector scan to resource %d: %w", resourceID, err)
+			return 0, fmt.Errorf("apply collector scan to resource %d: %w", resourceID, err)
 		}
 		var lastCompletedScanID any
 		if state.LastCompletedScanID != "" {
@@ -230,8 +243,8 @@ func applyCollectorScanStates(ctx context.Context, tx *sql.Tx, machinePrincipalI
 			last_seen_collector_scan_id, last_completed_collector_scan_id, missing_since)
 			values (?, ?, ?, ?, ?, ?)`, machinePrincipalID, resourceID, state.ConsecutiveCompleteScanOmissions,
 			state.LastSeenScanID, lastCompletedScanID, nil); err != nil {
-			return fmt.Errorf("insert collector CI state for resource %d: %w", resourceID, err)
+			return 0, fmt.Errorf("insert collector CI state for resource %d: %w", resourceID, err)
 		}
 	}
-	return nil
+	return omittedCount, nil
 }

@@ -26,7 +26,7 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/1.2.0"
+	webhookUserAgent     = "ControlHub-Webhook/1.3.0"
 	wecomBurstCapacity   = 20.0
 	wecomRefillPerSecond = 20.0 / 60.0 // 20 messages per minute per WeCom bot
 )

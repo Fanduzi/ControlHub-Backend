@@ -229,6 +229,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"change cancel stays operator session only", http.MethodPost, "/changes/1/cancel", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin runbook targets list stays operator session only", http.MethodGet, "/admin/runbook-targets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin runbook targets create stays operator session only", http.MethodPost, "/admin/runbook-targets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin runbook targets rewrap stays operator session only", http.MethodPost, "/admin/runbook-targets/rewrap", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin runbook target detail stays operator session only", http.MethodGet, "/admin/runbook-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin runbook target update stays operator session only", http.MethodPatch, "/admin/runbook-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin runbook target delete stays operator session only", http.MethodDelete, "/admin/runbook-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
@@ -246,6 +247,9 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"runbook execution reject stays operator session only", http.MethodPost, "/runbook-executions/1/reject", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"runbook execution execute stays operator session only", http.MethodPost, "/runbook-executions/1/execute", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"runbook execution cancel stays operator session only", http.MethodPost, "/runbook-executions/1/cancel", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"discovery runs list stays operator session only", http.MethodGet, "/ops/discovery-runs", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sre metrics summary stays operator session only", http.MethodGet, "/ops/metrics/sre", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sre metrics trends stays operator session only", http.MethodGet, "/ops/metrics/sre/trends", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -276,6 +280,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.RunbookTargetService = &stubRunbookTargetBoundaryAPI{}
 			server.deps.RunbookService = &stubRunbookBoundaryAPI{}
 			server.deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
+			server.deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
+			server.deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

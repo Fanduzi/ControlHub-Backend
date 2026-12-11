@@ -345,7 +345,7 @@ func (e *probeExecutor) probeHTTP(ctx context.Context, target resolvedProbeTarge
 		return model.HealthStatusCritical, 0, fmt.Sprintf("%s probe failed: invalid request", target.Protocol)
 	}
 	// Strictly NO Authorization header, NO custom headers from profile ([W2-P0-9]).
-	req.Header.Set("User-Agent", "ControlHub-Health-Probe/1.2.0")
+	req.Header.Set("User-Agent", "ControlHub-Health-Probe/1.3.0")
 
 	start := time.Now()
 	resp, err := probeClient.Do(req)

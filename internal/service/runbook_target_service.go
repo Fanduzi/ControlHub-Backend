@@ -29,6 +29,12 @@ type RunbookTargetRepository interface {
 	CreateRunbookTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.RunbookTargetRecord, now time.Time) (model.RunbookTarget, error)
 	UpdateRunbookTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.RunbookTargetRecord, expectedVersion uint64, now time.Time) (model.RunbookTarget, error)
 	DeleteRunbookTargetWithAudit(ctx context.Context, actorUserID, id uint64) error
+	RewrapRunbookTargetSecretsWithAudit(
+		ctx context.Context,
+		primaryKeyID string,
+		actorUserID uint64,
+		rewrapFn func(secretRef, keyID, ciphertext string) (newKeyID, newCiphertext string, changed bool, err error),
+	) (model.QueryCredentialSecretRewrapResult, error)
 }
 
 // RunbookTargetService governs the admin-only registry of safe execution
@@ -226,6 +232,30 @@ func (s *RunbookTargetService) Delete(ctx context.Context, actor AuthenticatedUs
 		return fmt.Errorf("%w: target id must be positive", ErrValidationFailed)
 	}
 	return s.repo.DeleteRunbookTargetWithAudit(ctx, actor.ID, id)
+}
+
+// RewrapAll re-encrypts all legacy-keyed runbook_targets auth ciphertexts under
+// the active primary vault key without bumping target.version and records a
+// counts-only runbook.target.vault_rewrapped audit event atomically (W2-8).
+func (s *RunbookTargetService) RewrapAll(ctx context.Context, actor AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	if !isAdmin(actor) || actor.ID == 0 {
+		return model.QueryCredentialSecretRewrapResult{}, ErrQueryCredentialForbidden
+	}
+	if s.keyring == nil {
+		return model.QueryCredentialSecretRewrapResult{}, errors.New("credential vault keyring is not configured")
+	}
+	primaryKeyID := s.keyring.PrimaryKeyID()
+	return s.repo.RewrapRunbookTargetSecretsWithAudit(ctx, primaryKeyID, actor.ID, func(secretRef, keyID, ciphertext string) (string, string, bool, error) {
+		aad := runbookTargetSecretAADPrefix + secretRef
+		newCT, rewrapped, err := s.keyring.Rewrap(aad, ciphertext)
+		if err != nil {
+			return "", "", false, fmt.Errorf("rewrap runbook target secret %q: failed to decrypt or re-encrypt", secretRef)
+		}
+		if !rewrapped && keyID == primaryKeyID {
+			return primaryKeyID, ciphertext, false, nil
+		}
+		return primaryKeyID, newCT, true, nil
+	})
 }
 
 func (s *RunbookTargetService) sealTargetSecret(existingRef, plaintext string) (string, string, string, error) {

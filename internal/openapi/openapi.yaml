@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.2.0
+  version: 1.3.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -10223,6 +10223,220 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /ops/discovery-runs:
+    get:
+      summary: List confirmed infrastructure discovery and ingestion runs
+      description: >
+        Operator-session-only read-only audit projection of confirmed collector
+        (Kubernetes, host, generic) and manual inventory ingestion runs,
+        strictly filtered by the caller's live AccessScope. Machine credentials
+        are rejected.
+      operationId: listDiscoveryRuns
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - in: query
+          name: source
+          required: false
+          schema:
+            type: string
+            enum: [k8s, host, collector, manual]
+        - in: query
+          name: environmentId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+            enum: [completed, partial, failed]
+      responses:
+        "200":
+          description: Paginated list of visible confirmed discovery runs
+          headers:
+            Cache-Control:
+              description: Prevents caching of scoped operational projections
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveryRunListResponse"
+        "400":
+          description: Invalid pagination or filter query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Requested environmentId does not exist or is outside caller AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/metrics/sre:
+    get:
+      summary: Company-level SRE operations dashboard metrics
+      description: >
+        Operator-session-only aggregated reliability, change velocity, runbook
+        automation, and CMDB fleet posture metrics over a closed rolling window
+        (7d, 30d, or 90d), strictly isolated by the caller's live AccessScope on
+        every aggregate query. Zero-denominator rates and latency percentiles
+        return JSON null (never 0).
+      operationId: getSREMetrics
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: window
+          required: false
+          schema:
+            type: string
+            enum: [7d, 30d, 90d]
+            default: 30d
+        - in: query
+          name: teamId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: environmentId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: tier
+          required: false
+          schema:
+            type: string
+            enum: [production, staging, development, test]
+      responses:
+        "200":
+          description: Scoped SRE operations metrics summary
+          headers:
+            Cache-Control:
+              description: Prevents sharing or caching scoped dashboard aggregates
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SREMetricsResponse"
+        "400":
+          description: Invalid window, tier, or filter query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Requested teamId or environmentId does not exist or is outside caller AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/metrics/sre/trends:
+    get:
+      summary: Company-level SRE operations daily UTC trends
+      description: >
+        Operator-session-only strictly UTC daily buckets zero-filled across the
+        requested closed rolling window (7d, 30d, or 90d), strictly isolated by
+        the caller's live AccessScope on every aggregate query.
+      operationId: getSRETrends
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: window
+          required: false
+          schema:
+            type: string
+            enum: [7d, 30d, 90d]
+            default: 30d
+        - in: query
+          name: teamId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: environmentId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: tier
+          required: false
+          schema:
+            type: string
+            enum: [production, staging, development, test]
+      responses:
+        "200":
+          description: Zero-filled UTC daily SRE operations trend series
+          headers:
+            Cache-Control:
+              description: Prevents sharing or caching scoped dashboard aggregates
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SRETrendsResponse"
+        "400":
+          description: Invalid window, tier, or filter query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Requested teamId or environmentId does not exist or is outside caller AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /environments:
     get:
       summary: List environments
@@ -11760,6 +11974,50 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: Target name already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/runbook-targets/rewrap:
+    post:
+      summary: Re-encrypt legacy-keyed runbook target auth secrets under the active primary vault key
+      description: >
+        Iterates all Vault-sealed runbook_targets auth ciphertexts inside one
+        atomic transaction, re-encrypts any row sealed under a legacy key using
+        the active primary AES-256-GCM vault key without incrementing
+        runbook_targets.version, and records a counts-only
+        runbook.target.vault_rewrapped audit event without exposing secrets.
+        Requires a fresh administrator operator session; machine credentials are
+        rejected with 403 machine_scope_denied.
+      operationId: rewrapRunbookTargets
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Vault master-key rewrap summary counts (metadata only)
+          headers:
+            Cache-Control:
+              description: Prevents caching of vault rotation summary responses
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretRewrapResult"
+        "400":
+          description: Unexpected or malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
           content:
             application/json:
               schema:
@@ -20497,3 +20755,332 @@ components:
             $ref: "#/components/schemas/RunbookExecution"
         pageInfo:
           $ref: "#/components/schemas/PageInfo"
+    DiscoveryRun:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - batchScanId
+        - source
+        - principalName
+        - machinePrincipalId
+        - environmentId
+        - environmentName
+        - collectorScanResult
+        - status
+        - discoveredCount
+        - createdCount
+        - updatedCount
+        - omittedCount
+        - skippedCount
+        - startedAt
+        - completedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        batchScanId:
+          type: string
+        source:
+          type: string
+          enum: [k8s, host, collector, manual]
+        principalName:
+          type: string
+        machinePrincipalId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        environmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        environmentName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        collectorScanResult:
+          oneOf:
+            - type: string
+              enum: [complete, incomplete, failed]
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        status:
+          type: string
+          enum: [completed, partial, failed]
+        discoveredCount:
+          type: integer
+          minimum: 0
+        createdCount:
+          type: integer
+          minimum: 0
+        updatedCount:
+          type: integer
+          minimum: 0
+        omittedCount:
+          type: integer
+          minimum: 0
+        skippedCount:
+          type: integer
+          minimum: 0
+        startedAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+    DiscoveryRunListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pageInfo]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiscoveryRun"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    SREIncidentSeverityBreakdown:
+      type: object
+      additionalProperties: false
+      required: [p1, p2, p3, p4]
+      properties:
+        p1:
+          type: integer
+          minimum: 0
+        p2:
+          type: integer
+          minimum: 0
+        p3:
+          type: integer
+          minimum: 0
+        p4:
+          type: integer
+          minimum: 0
+    SREIncidentMetrics:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - open
+        - resolved
+        - bySeverity
+        - mttaMedianSeconds
+        - mttaP95Seconds
+        - mttrMedianSeconds
+        - mttrP95Seconds
+        - p1p2PostmortemCompletionRate
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        open:
+          type: integer
+          minimum: 0
+        resolved:
+          type: integer
+          minimum: 0
+        bySeverity:
+          $ref: "#/components/schemas/SREIncidentSeverityBreakdown"
+        mttaMedianSeconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        mttaP95Seconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        mttrMedianSeconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        mttrP95Seconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        p1p2PostmortemCompletionRate:
+          oneOf:
+            - type: number
+              minimum: 0
+              maximum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    SREChangeMetrics:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - completed
+        - failedOrRolledBack
+        - deploymentsTotal
+        - changeFailureRate
+        - activeChangeFreezes
+        - activeMaintenanceWindows
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        completed:
+          type: integer
+          minimum: 0
+        failedOrRolledBack:
+          type: integer
+          minimum: 0
+        deploymentsTotal:
+          type: integer
+          minimum: 0
+        changeFailureRate:
+          oneOf:
+            - type: number
+              minimum: 0
+              maximum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        activeChangeFreezes:
+          type: integer
+          minimum: 0
+        activeMaintenanceWindows:
+          type: integer
+          minimum: 0
+    SRERunbookMetrics:
+      type: object
+      additionalProperties: false
+      required: [executionsTotal, succeeded, failed, successRate]
+      properties:
+        executionsTotal:
+          type: integer
+          minimum: 0
+        succeeded:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        successRate:
+          oneOf:
+            - type: number
+              minimum: 0
+              maximum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    SREFleetHealthBreakdown:
+      type: object
+      additionalProperties: false
+      required: [healthy, warning, critical, unknown]
+      properties:
+        healthy:
+          type: integer
+          minimum: 0
+        warning:
+          type: integer
+          minimum: 0
+        critical:
+          type: integer
+          minimum: 0
+        unknown:
+          type: integer
+          minimum: 0
+    SREFleetMetrics:
+      type: object
+      additionalProperties: false
+      required: [activeResourcesTotal, ciCompletenessRate, healthBreakdown, probeConfiguredCount]
+      properties:
+        activeResourcesTotal:
+          type: integer
+          minimum: 0
+        ciCompletenessRate:
+          oneOf:
+            - type: number
+              minimum: 0
+              maximum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        healthBreakdown:
+          $ref: "#/components/schemas/SREFleetHealthBreakdown"
+        probeConfiguredCount:
+          type: integer
+          minimum: 0
+    SREMetricsResponse:
+      type: object
+      additionalProperties: false
+      required: [window, from, to, scopeRestricted, incidents, changes, runbooks, fleet]
+      properties:
+        window:
+          type: string
+          enum: [7d, 30d, 90d]
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        scopeRestricted:
+          type: boolean
+        incidents:
+          $ref: "#/components/schemas/SREIncidentMetrics"
+        changes:
+          $ref: "#/components/schemas/SREChangeMetrics"
+        runbooks:
+          $ref: "#/components/schemas/SRERunbookMetrics"
+        fleet:
+          $ref: "#/components/schemas/SREFleetMetrics"
+    SRETrendPoint:
+      type: object
+      additionalProperties: false
+      required:
+        - date
+        - incidentsOpened
+        - incidentsResolved
+        - mttrMedianSeconds
+        - changesCompleted
+        - changesFailed
+        - deploymentsCount
+        - runbookExecutions
+      properties:
+        date:
+          type: string
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+        incidentsOpened:
+          type: integer
+          minimum: 0
+        incidentsResolved:
+          type: integer
+          minimum: 0
+        mttrMedianSeconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        changesCompleted:
+          type: integer
+          minimum: 0
+        changesFailed:
+          type: integer
+          minimum: 0
+        deploymentsCount:
+          type: integer
+          minimum: 0
+        runbookExecutions:
+          type: integer
+          minimum: 0
+    SRETrendsResponse:
+      type: object
+      additionalProperties: false
+      required: [window, from, to, points]
+      properties:
+        window:
+          type: string
+          enum: [7d, 30d, 90d]
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/SRETrendPoint"

@@ -45,27 +45,42 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		return model.ChangeRequest{}, service.ErrChangeSpecChanged
 	}
 
-	nowUTC := now.UTC().Truncate(time.Microsecond)
-	expiresAt := nowUTC.Add(ttl)
+	ttlSeconds := int64(ttl / time.Second)
+	if ttlSeconds < 1 {
+		ttlSeconds = 1
+	}
 	nextVersion := cur.Version + 1
 	if _, err := tx.ExecContext(ctx, `
 		update change_requests
 		set status = 'approved',
 		    approved_by_user_id = ?,
-		    approved_at = ?,
-		    approval_expires_at = ?,
+		    approved_at = now(6),
+		    approval_expires_at = date_add(now(6), interval ? second),
 		    version = ?,
-		    updated_at = ?
+		    updated_at = now(6)
 		where id = ?
-	`, actor.ID, nowUTC, expiresAt, nextVersion, nowUTC, cur.ID); err != nil {
+	`, actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("approve change request: %w", err)
+	}
+
+	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	occurredAt := now.UTC().Truncate(time.Microsecond)
+	if updated.ApprovedAt != nil {
+		occurredAt = updated.ApprovedAt.UTC()
+	}
+	expiresAtStr := ""
+	if updated.ApprovalExpiresAt != nil {
+		expiresAtStr = updated.ApprovalExpiresAt.UTC().Format(time.RFC3339)
 	}
 
 	changes := []model.AuditChange{
 		{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
 		{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
 		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusApproved},
-		{Field: "change.approvalExpiresAt", Operation: model.AuditChangeAdd, After: expiresAt.Format(time.RFC3339)},
+		{Field: "change.approvalExpiresAt", Operation: model.AuditChangeAdd, After: expiresAtStr},
 	}
 	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.approved", changes); err != nil {
 		return model.ChangeRequest{}, err
@@ -74,7 +89,7 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 	actorID := actor.ID
 	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
 		EventType:        model.WebhookEventChangeApproved,
-		OccurredAt:       nowUTC,
+		OccurredAt:       occurredAt,
 		ActorUserID:      &actorID,
 		TargetResourceID: cur.ResourceID,
 		EntityType:       "change_request",
@@ -93,10 +108,6 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		return model.ChangeRequest{}, err
 	}
 
-	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
-	if err != nil {
-		return model.ChangeRequest{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("commit approve change request tx: %w", err)
 	}

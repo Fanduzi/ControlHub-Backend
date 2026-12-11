@@ -129,8 +129,12 @@ func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []servic
 		return &preview, service.ErrIngestionFingerprintMismatch
 	}
 
+	startedAt := time.Now().UTC().Truncate(time.Microsecond)
 	auditChanges := map[uint64][]model.AuditChange{}
 	seenResourceIDs := make([]uint64, 0, len(rows))
+	createdCount := 0
+	updatedCount := 0
+	skippedCount := 0
 	for i, row := range rows {
 		previewRow := preview.Rows[i]
 		resourceID := previewRow.MatchedID
@@ -144,9 +148,17 @@ func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []servic
 				return &preview, err
 			}
 			preview.Rows[i].MatchedID = resourceID
-		} else if hasResourceFieldChanges(previewRow.Diff) {
-			if err := applyIngestionResourceUpdate(ctx, tx, resourceID, row, previewRow.Diff); err != nil {
-				return &preview, err
+			createdCount++
+		} else {
+			if hasResourceFieldChanges(previewRow.Diff) {
+				if err := applyIngestionResourceUpdate(ctx, tx, resourceID, row, previewRow.Diff); err != nil {
+					return &preview, err
+				}
+			}
+			if hasAnyIngestionDiff(previewRow.Diff) {
+				updatedCount++
+			} else {
+				skippedCount++
 			}
 		}
 		if err := applyIngestionProfile(ctx, tx, resourceID, row, previewRow.Diff); err != nil {
@@ -161,6 +173,7 @@ func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []servic
 		}
 		seenResourceIDs = append(seenResourceIDs, resourceID)
 	}
+	omittedCount := 0
 	if collectorEntry == nil {
 		if err := insertIngestionAudits(ctx, tx, actorUserID, auditChanges); err != nil {
 			return &preview, err
@@ -169,9 +182,26 @@ func (r *ResourceRepository) confirmIngestion(ctx context.Context, rows []servic
 		if err := insertCollectorIngestionAudits(ctx, tx, actorMachinePrincipalID, auditChanges); err != nil {
 			return &preview, err
 		}
-		if err := ApplyCollectorScanStates(ctx, tx, *collectorEntry, seenResourceIDs); err != nil {
+		omittedCount, err = ApplyCollectorScanStatesWithCounts(ctx, tx, *collectorEntry, seenResourceIDs)
+		if err != nil {
 			return &preview, mapCollectorScanError(err)
 		}
+	}
+	if err := insertDiscoveryRunTx(ctx, tx, discoveryRunRecordInput{
+		Rows:                    rows,
+		SeenResourceIDs:         seenResourceIDs,
+		ActorUserID:             actorUserID,
+		ActorMachinePrincipalID: actorMachinePrincipalID,
+		ReviewedFingerprint:     reviewedFingerprint,
+		CollectorEntry:          collectorEntry,
+		CreatedCount:            createdCount,
+		UpdatedCount:            updatedCount,
+		OmittedCount:            omittedCount,
+		SkippedCount:            skippedCount,
+		StartedAt:               startedAt,
+		CompletedAt:             time.Now().UTC().Truncate(time.Microsecond),
+	}); err != nil {
+		return &preview, err
 	}
 	if err := tx.Commit(); err != nil {
 		return &preview, fmt.Errorf("commit ingestion confirmation transaction: %w", err)

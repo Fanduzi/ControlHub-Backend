@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.2.0 \
+  --version 1.3.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.2.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.3.0 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -69,6 +69,16 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.2.0 \
 | `healthCollector.allowCidrs` | `""` | Optional comma-separated CIDR allowlist for probe targets (never overrides loopback/metadata denylist) |
 | `healthCollector.tokenSecretName` | `""` (`existingSecret`) | Secret holding the collector Machine Credential bearer token |
 | `healthCollector.tokenSecretKey` | `"CONTROLHUB_COLLECTOR_TOKEN"` | Secret key injected into `CONTROLHUB_COLLECTOR_TOKEN` |
+| `k8sDiscoveryCollector.enabled` | `false` | Deploy optional `batch/v1` `CronJob` running `/controlhub collect k8s` (strict read-only discovery of nodes, deployments, statefulsets, services, and ingresses — never Secrets/ConfigMaps/Pods) |
+| `k8sDiscoveryCollector.schedule` | `"*/15 * * * *"` | Cron schedule for Kubernetes CI auto-discovery |
+| `k8sDiscoveryCollector.environment` | `""` | Target ControlHub environment ID, slug, or name (required when enabled) |
+| `k8sDiscoveryCollector.clusterName` | `""` | Logical Kubernetes cluster identifier |
+| `k8sDiscoveryCollector.namespaces` | `""` | Optional comma-separated DNS-1123 namespaces (empty discovers cluster-wide) |
+| `k8sDiscoveryCollector.maxItems` | `500` | Maximum discovered CIs per run (`1..500`; truncation marks `collectorScanResult=incomplete`) |
+| `k8sDiscoveryCollector.autoConfirm` | `true` | Automatically confirm previewed ingestion when conflict-free |
+| `k8sDiscoveryCollector.createClusterRole` | `false` | Opt-in least-privilege read-only `ClusterRole`/`ClusterRoleBinding` (`get`/`list` on `nodes`, `services`, `deployments`, `statefulsets`, `ingresses` only) |
+| `k8sDiscoveryCollector.tokenSecretName` | `""` (`existingSecret`) | Secret holding the `chmp_` `inventory:ingest` Machine Credential bearer token |
+| `k8sDiscoveryCollector.tokenSecretKey` | `"CONTROLHUB_COLLECTOR_TOKEN"` | Secret key injected into `CONTROLHUB_COLLECTOR_TOKEN` |
 
 ## Built-In Read-Only Health Collector CronJob
 
@@ -80,10 +90,29 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.2.0 \
+  --version 1.3.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true
+```
+
+## Built-In Read-Only Kubernetes Auto-Discovery CronJob
+
+To continuously reconcile Kubernetes nodes (`host`), Deployments/StatefulSets (`service`), Services (`virtual_ip`), and Ingresses (`domain_name`) into ControlHub without ever reading Secrets, ConfigMaps, or Pods:
+
+1. Create a ControlHub Machine Credential scoped to `inventory:ingest` (plus `inventory:read` if passing an environment slug instead of numeric ID).
+2. Store the token in `controlhub-secrets` (or a dedicated Secret via `k8sDiscoveryCollector.tokenSecretName`) under key `CONTROLHUB_COLLECTOR_TOKEN`.
+3. Enable the CronJob (optionally with `k8sDiscoveryCollector.createClusterRole=true` to provision the read-only ClusterRole):
+
+```bash
+helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
+  --version 1.3.0 \
+  --namespace controlhub \
+  --set existingSecret=controlhub-secrets \
+  --set k8sDiscoveryCollector.enabled=true \
+  --set k8sDiscoveryCollector.environment=production \
+  --set k8sDiscoveryCollector.clusterName=prod-us-east-1 \
+  --set k8sDiscoveryCollector.createClusterRole=true
 ```
 
 ## Observability Pack

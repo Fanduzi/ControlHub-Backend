@@ -511,3 +511,50 @@ func TestBuildOIDCOptionFailClosedAndEnabled(t *testing.T) {
 		t.Fatal("partial OIDC env must fail closed")
 	}
 }
+
+func TestDispatchCollectK8sAndHostSubcommands(t *testing.T) {
+	var k8sCalled, hostCalled bool
+	runners := cliRunners{
+		loadDotEnv: func() error { return nil },
+		getenv: func(k string) string {
+			if k == opscli.DefaultCollectorTokenEnv {
+				return "chmp_cli.secret"
+			}
+			return ""
+		},
+		runCollectK8s: func(_ context.Context, cfg opscli.CollectK8sConfig, _ io.Writer) (opscli.DiscoverySubmitSummary, error) {
+			k8sCalled = true
+			if cfg.Environment != "staging" || !cfg.AutoConfirm || cfg.MaxItems != 250 {
+				t.Fatalf("unexpected collect k8s cfg: %+v", cfg)
+			}
+			return opscli.DiscoverySubmitSummary{Source: "k8s"}, nil
+		},
+		runCollectHost: func(_ context.Context, cfg opscli.CollectHostConfig, _ io.Writer) (opscli.DiscoverySubmitSummary, error) {
+			hostCalled = true
+			if cfg.Environment != "prod" || !cfg.DryRun {
+				t.Fatalf("unexpected collect host cfg: %+v", cfg)
+			}
+			return opscli.DiscoverySubmitSummary{Source: "host"}, nil
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	handled, code := dispatchCommand([]string{"collect", "k8s", "--environment", "staging", "--max-items", "250", "--auto-confirm"}, &out, &errBuf, runners)
+	if !handled || code != 0 || !k8sCalled {
+		t.Fatalf("collect k8s dispatch: handled=%v code=%d called=%v err=%q", handled, code, k8sCalled, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	handled, code = dispatchCommand([]string{"collect", "host", "--environment", "prod", "--dry-run"}, &out, &errBuf, runners)
+	if !handled || code != 0 || !hostCalled {
+		t.Fatalf("collect host dispatch: handled=%v code=%d called=%v err=%q", handled, code, hostCalled, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	handled, code = dispatchCommand([]string{"collect", "unknown"}, &out, &errBuf, runners)
+	if !handled || code != 2 {
+		t.Fatalf("collect unknown dispatch: handled=%v code=%d, want true/2", handled, code)
+	}
+}

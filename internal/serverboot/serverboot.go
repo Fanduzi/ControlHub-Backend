@@ -406,6 +406,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	runbookExecRepo := mysql.NewRunbookExecutionRepository(db)
 	runbookExecutor := service.NewRunbookExecutor(credKeyring, cfg.WebhookAllowPrivateURLs, RealClock{})
 	runbookExecSvc := service.NewRunbookExecutionService(runbookExecRepo, runbookRepo, runbookExecutor, RealClock{})
+	discoveryRunSvc := service.NewDiscoveryRunService(mysql.NewDiscoveryRunRepository(db))
+	sreMetricsSvc := service.NewSREMetricsService(mysql.NewSREMetricsRepository(db, nil), RealClock{})
 
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -479,6 +481,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			RunbookTargetService:           runbookTargetSvc,
 			RunbookService:                 runbookSvc,
 			RunbookExecutionService:        runbookExecSvc,
+			DiscoveryRunService:            discoveryRunSvc,
+			SREMetricsService:              sreMetricsSvc,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
 			MetricsEnabled:                 cfg.MetricsEnabled,
