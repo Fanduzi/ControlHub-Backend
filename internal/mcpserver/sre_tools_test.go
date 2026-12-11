@@ -106,9 +106,9 @@ func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
 	cs := connectInMemory(t, NewFullServer(up))
 
 	cases := []struct {
-		name     string
-		args     map[string]any
-		wantSub  string
+		name    string
+		args    map[string]any
+		wantSub string
 	}{
 		{"list_incidents", map[string]any{"status": "triggered", "severity": "p1"}, `"INC-000011"`},
 		{"get_incident", map[string]any{"incidentId": 11}, `"/incidents/11"`},

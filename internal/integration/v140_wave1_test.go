@@ -488,7 +488,7 @@ func TestV140Wave1PersonalSREMCPAccessProdMFAAndPostmortemDrafts(t *testing.T) {
 		{http.MethodGet, "/runbooks", ""},
 		{http.MethodGet, fmt.Sprintf("/runbooks/%d", prodRBA.ID), ""},
 		{http.MethodGet, fmt.Sprintf("/runbooks/%d", globalRB.ID), ""},
-		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", prodRBA.ID), `{}`},                                           // [P0-1]: missing required param must return 403, not 400 oracle
+		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", prodRBA.ID), `{}`},                                          // [P0-1]: missing required param must return 403, not 400 oracle
 		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", globalRB.ID), fmt.Sprintf(`{"resourceId":%d}`, stgSvcA.ID)}, // [P0-1]: global runbook + staging CI must return 403
 		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", globalRB.ID), fmt.Sprintf(`{"scopeEnvironmentId":%d}`, stgEnvID)},
 		{http.MethodGet, "/ops/metrics/sre", ""},
