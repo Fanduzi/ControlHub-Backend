@@ -639,6 +639,10 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 
 	want := []string{
 		"actor_mfa_enrollment_required",
+		"alert_ingest_rate_limited",
+		"alert_integration_key_conflict",
+		"alert_integration_not_found",
+		"alert_silence_not_found",
 		"bulk_resource_mutation_conflict",
 		"client_execution_id_conflict",
 		"collector_state_limit",
@@ -650,6 +654,8 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"execution_already_exists",
 		"forbidden",
 		"forbidden_header",
+		"incident_invalid_transition",
+		"incident_not_found",
 		"ingestion_conflict",
 		"ingestion_preview_stale",
 		"internal_error",
@@ -721,6 +727,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"team_slug_conflict",
 		"unauthorized",
 		"unsupported_limit_offset_form",
+		"unsupported_media_type",
 		"user_email_conflict",
 		"validation_failed",
 		"webhook_delivery_not_found",

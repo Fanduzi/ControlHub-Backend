@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -31,6 +32,7 @@ var (
 		"eventTypes":    nil,
 		"payloadFormat": nil,
 		"isActive":      nil,
+		"teamId":        nil,
 	}
 	updateWebhookAllowedFields = map[string][]string{
 		"name":          nil,
@@ -39,6 +41,7 @@ var (
 		"eventTypes":    nil,
 		"payloadFormat": nil,
 		"isActive":      nil,
+		"teamId":        nil,
 	}
 )
 
@@ -106,8 +109,17 @@ func handleUpdateWebhook(svc webhookAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		var req model.GovernanceWebhookUpdateInput
-		if err := decodeStrictUserAdminBody(r, false, updateWebhookAllowedFields, &req,
+		body, err := readStrictBody(r, userAdminMaxBodyBytes)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		fields, err := strictJSONObjectFields(body, updateWebhookAllowedFields)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		if err := rejectNullScalars(fields, "",
 			nullScalarField{"name", "string"},
 			nullScalarField{"url", "string"},
 			nullScalarField{"signingSecret", "string"},
@@ -116,6 +128,14 @@ func handleUpdateWebhook(svc webhookAPI) http.HandlerFunc {
 		); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
+		}
+		var req model.GovernanceWebhookUpdateInput
+		if err := decodeJSON(bytes.NewReader(body), &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "invalid request payload")
+			return
+		}
+		if _, hasTeam := fields["teamId"]; hasTeam {
+			req.TeamIDSet = true
 		}
 		updated, err := svc.Update(r.Context(), actor, id, req)
 		if err != nil {
@@ -260,6 +280,8 @@ func writeWebhookError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "webhook_not_found", "governance webhook not found")
 	case errors.Is(err, service.ErrWebhookDeliveryNotFound):
 		writeJSONError(w, http.StatusNotFound, "webhook_delivery_not_found", "governance webhook delivery not found")
+	case errors.Is(err, service.ErrTeamNotFound):
+		writeJSONError(w, http.StatusNotFound, "team_not_found", err.Error())
 	default:
 		writeJSONError(w, http.StatusInternalServerError, "internal_error", "unexpected server failure")
 	}

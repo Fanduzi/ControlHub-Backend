@@ -13,33 +13,36 @@ import (
 )
 
 type Dependencies struct {
-	CHPreview              *service.CHPreview
-	RedisWorksheet         *service.RedisWorksheet
-	MongoWorksheet         *service.MongoWorksheet
-	ResourceService        *service.ResourceService
-	RelationService        *service.RelationService
-	TopologyService        *service.TopologyService
-	AuditService           *service.AuditService
-	AuthService            *service.AuthService
-	UserAdminService       userAdminAPI
-	UserMFAService         userMFAAPI
-	TeamService            teamAPI
-	SecurityPolicyService  securityPolicyAPI
-	WebhookService         webhookAPI
-	ReadinessChecker       readinessChecker
-	MetricsRegistry        *metrics.Registry
-	MetricsEnabled         bool
-	MetricsToken           string
-	EnvironmentService     *service.EnvironmentService
-	OwnerService           *service.OwnerService
-	RoleService            *service.RoleService
-	ResourceTypeService    *service.ResourceTypeService
-	RelationTypeService    *service.RelationTypeService
-	LifecycleStatusService *service.LifecycleStatusService
-	HealthStatusService    *service.HealthStatusService
-	ResourceSubtypeService *service.ResourceSubtypeService
-	ProfileService         *service.ProfileService
-	QueryTargetService     *service.QueryTargetService
+	CHPreview               *service.CHPreview
+	RedisWorksheet          *service.RedisWorksheet
+	MongoWorksheet          *service.MongoWorksheet
+	ResourceService         *service.ResourceService
+	RelationService         *service.RelationService
+	TopologyService         *service.TopologyService
+	AuditService            *service.AuditService
+	AuthService             *service.AuthService
+	UserAdminService        userAdminAPI
+	UserMFAService          userMFAAPI
+	TeamService             teamAPI
+	SecurityPolicyService   securityPolicyAPI
+	WebhookService          webhookAPI
+	AlertIntegrationService alertIntegrationAPI
+	AlertIntakeService      alertIntakeAPI
+	IncidentService         incidentAPI
+	ReadinessChecker        readinessChecker
+	MetricsRegistry         *metrics.Registry
+	MetricsEnabled          bool
+	MetricsToken            string
+	EnvironmentService      *service.EnvironmentService
+	OwnerService            *service.OwnerService
+	RoleService             *service.RoleService
+	ResourceTypeService     *service.ResourceTypeService
+	RelationTypeService     *service.RelationTypeService
+	LifecycleStatusService  *service.LifecycleStatusService
+	HealthStatusService     *service.HealthStatusService
+	ResourceSubtypeService  *service.ResourceSubtypeService
+	ProfileService          *service.ProfileService
+	QueryTargetService      *service.QueryTargetService
 	// Query execution (Phase 37). QueryExecutionService is the thin interface
 	// the handlers depend on; the concrete *service.QueryExecutionService
 	// satisfies it. QueryExecutionAuth carries the bounded token-freshness TTL.
@@ -143,6 +146,11 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		emitter,
 		limiter,
 	))
+	// Public secret-authenticated inbound alert webhook intake ([W1-P0-2]).
+	// Mounted strictly outside operator JWT middleware (verifyBearer).
+	if deps.AlertIntakeService != nil {
+		router.Post("/api/v1/alert-webhooks/{integrationKey}", handleIngestAlerts(deps.AlertIntakeService))
+	}
 	router.Get("/openapi.yaml", handleOpenAPIYAML)
 	router.Get("/docs", handleDocs)
 	requireUser := requireAuthenticatedActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
@@ -486,6 +494,38 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Post("/admin/webhooks/{id}/test", handleTestWebhook(deps.WebhookService))
 			r.Get("/admin/webhooks/{id}/deliveries", handleListWebhookDeliveries(deps.WebhookService))
 			r.Post("/admin/webhooks/{id}/deliveries/{deliveryId}/replay", handleReplayWebhookDelivery(deps.WebhookService))
+		})
+	}
+	if deps.AlertIntegrationService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/alert-integrations", handleListAlertIntegrations(deps.AlertIntegrationService))
+			r.Post("/admin/alert-integrations", handleCreateAlertIntegration(deps.AlertIntegrationService))
+			r.Patch("/admin/alert-integrations/{id}", handleUpdateAlertIntegration(deps.AlertIntegrationService))
+			r.Delete("/admin/alert-integrations/{id}", handleDeleteAlertIntegration(deps.AlertIntegrationService))
+			r.Post("/admin/alert-integrations/{id}/rotate-secret", handleRotateAlertIntegrationSecret(deps.AlertIntegrationService))
+		})
+	}
+	if deps.AlertIntakeService != nil {
+		router.With(requireUser).Get("/alert-silences", handleListAlertSilences(deps.AlertIntakeService))
+		router.With(requireUser, requireNonViewerActor(emitter)).Post("/alert-silences", handleCreateAlertSilence(deps.AlertIntakeService))
+		router.With(requireUser, requireNonViewerActor(emitter)).Delete("/alert-silences/{id}", handleExpireAlertSilence(deps.AlertIntakeService))
+	}
+	if deps.IncidentService != nil {
+		router.With(requireUser).Get("/incidents", handleListIncidents(deps.IncidentService))
+		router.With(requireUser).Get("/incidents/{id}", handleGetIncident(deps.IncidentService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/incidents", handleCreateIncident(deps.IncidentService))
+			r.Post("/incidents/{id}/acknowledge", handleTransitionIncident(deps.IncidentService, model.IncidentStatusAcknowledged))
+			r.Post("/incidents/{id}/mitigate", handleTransitionIncident(deps.IncidentService, model.IncidentStatusMitigated))
+			r.Post("/incidents/{id}/resolve", handleTransitionIncident(deps.IncidentService, model.IncidentStatusResolved))
+			r.Post("/incidents/{id}/reopen", handleTransitionIncident(deps.IncidentService, model.IncidentStatusTriggered))
+			r.Post("/incidents/{id}/notes", handleAddIncidentNote(deps.IncidentService))
+			r.Put("/incidents/{id}/postmortem", handleUpdateIncidentPostmortem(deps.IncidentService))
+			r.Post("/incidents/{id}/link-investigation", handleLinkIncidentInvestigation(deps.IncidentService))
 		})
 	}
 	if deps.QueryCredentialSecretService != nil {

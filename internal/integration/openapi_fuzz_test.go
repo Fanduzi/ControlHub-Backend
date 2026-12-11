@@ -143,6 +143,12 @@ func TestOpenAPIFuzz(t *testing.T) {
 	}
 	readinessChecker := mysql.NewReadinessChecker(db, expectedMigrationVersion)
 	fuzzTopology := service.NewTopologyService(relationRepo)
+	fuzzDeploymentRepo := mysql.NewDeploymentRepository(db)
+	alertIntegrationRepo := mysql.NewAlertIntegrationRepository(db)
+	alertRateLimitRepo := mysql.NewAlertIngestRateLimitRepository(db)
+	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, wallClock{})
+	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitRepo, wallClock{})
+	incidentSvc := service.NewIncidentService(mysql.NewIncidentRepository(db), fuzzTopology, fuzzDeploymentRepo, wallClock{})
 	deps := api.Dependencies{
 		CHPreview:                      chPreview,
 		RedisWorksheet:                 redisWorksheet,
@@ -150,7 +156,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ResourceService:                service.NewResourceService(resourceRepo, relationRepo),
 		RelationService:                service.NewRelationService(relationRepo),
 		TopologyService:                fuzzTopology,
-		DeploymentService:              service.NewDeploymentService(mysql.NewDeploymentRepository(db), fuzzTopology, wallClock{}).WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)),
+		DeploymentService:              service.NewDeploymentService(fuzzDeploymentRepo, fuzzTopology, wallClock{}).WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)),
 		AuditService:                   service.NewAuditService(mysql.NewAuditRepository(db)),
 		AuthService:                    authService,
 		UserAdminService:               userAdminService,
@@ -158,6 +164,9 @@ func TestOpenAPIFuzz(t *testing.T) {
 		TeamService:                    teamService,
 		SecurityPolicyService:          securityPolicyService,
 		WebhookService:                 webhookService,
+		AlertIntegrationService:        alertIntegrationSvc,
+		AlertIntakeService:             alertIntakeSvc,
+		IncidentService:                incidentSvc,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
 		EnvironmentService:             service.NewEnvironmentService(dictRepo),
@@ -265,6 +274,25 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPut, "/admin/teams/1/scopes"},
 		{http.MethodGet, "/admin/webhooks/1/deliveries"},
 		{http.MethodPost, "/admin/webhooks/1/deliveries/1/replay"},
+		{http.MethodPost, "/api/v1/alert-webhooks/test-integration-key"},
+		{http.MethodGet, "/admin/alert-integrations"},
+		{http.MethodPost, "/admin/alert-integrations"},
+		{http.MethodPatch, "/admin/alert-integrations/1"},
+		{http.MethodDelete, "/admin/alert-integrations/1"},
+		{http.MethodPost, "/admin/alert-integrations/1/rotate-secret"},
+		{http.MethodGet, "/alert-silences"},
+		{http.MethodPost, "/alert-silences"},
+		{http.MethodDelete, "/alert-silences/1"},
+		{http.MethodGet, "/incidents"},
+		{http.MethodPost, "/incidents"},
+		{http.MethodGet, "/incidents/1"},
+		{http.MethodPost, "/incidents/1/acknowledge"},
+		{http.MethodPost, "/incidents/1/mitigate"},
+		{http.MethodPost, "/incidents/1/resolve"},
+		{http.MethodPost, "/incidents/1/reopen"},
+		{http.MethodPost, "/incidents/1/notes"},
+		{http.MethodPut, "/incidents/1/postmortem"},
+		{http.MethodPost, "/incidents/1/link-investigation"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))
@@ -295,10 +323,10 @@ func TestOpenAPIFuzz(t *testing.T) {
 	// Run Schemathesis via the shell wrapper.
 	t.Logf("Invoking Schemathesis against %s", baseURL)
 	cmd := exec.Command("/bin/bash", scriptPath, baseURL)
-	// Provision this test's own admin actor on the fuzz DB: the 0002 seed
-	// users are disabled by the seed-credential remediation migration.
-	fuzzAdminID := insertAuthzTestUser(t, db, "fuzz-admin@example.com", "admin")
-	t.Cleanup(func() { deleteAuthzTestUser(t, db, fuzzAdminID) })
+	// Provision this test's own admin actor on the dedicated disposable fuzz DB
+	// (dropped in setupFuzzDB cleanup; RESTRICT FKs on incident/alert evidence
+	// prevent deleting the actor row independently of dropping the fuzz schema).
+	_ = insertAuthzTestUser(t, db, "fuzz-admin@example.com", "admin")
 	login, err := authService.Login("fuzz-admin@example.com", "secret123")
 	if err != nil {
 		t.Fatalf("login fuzz admin: %v", err)

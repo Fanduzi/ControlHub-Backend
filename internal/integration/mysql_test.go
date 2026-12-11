@@ -49,8 +49,16 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"collector_scan_ledger":            {"id", "machine_principal_id"},
 		"query_executions":                 {"id", "target_resource_id", "actor_user_id", "actor_machine_principal_id"},
 		"query_access_requests":            {"id", "target_resource_id", "requester_user_id", "reviewer_user_id"},
-		"governance_webhooks":              {"id", "created_by_user_id"},
-		"governance_webhook_deliveries":    {"id", "webhook_id", "replayed_from_id"},
+		"governance_webhooks":              {"id", "created_by_user_id", "team_id"},
+		"governance_webhook_deliveries":    {"id", "webhook_id", "replayed_from_id", "outbox_event_id"},
+		"ops_event_outbox":                 {"id", "aggregate_id", "aggregate_version", "team_id"},
+		"ops_event_deliveries":             {"id", "outbox_id", "webhook_id"},
+		"alert_integrations":               {"id", "allowed_environment_id", "allowed_owner_id", "default_environment_id", "default_team_id", "created_by_user_id", "updated_by_user_id"},
+		"alert_silences":                   {"id", "scope_environment_id", "scope_owner_id", "team_id", "resource_id", "created_by_user_id", "approved_by_user_id", "expired_by_user_id"},
+		"incidents":                        {"id", "integration_id", "resource_id", "scope_environment_id", "scope_owner_id", "owning_team_id", "assignee_user_id", "suppressed_by_id"},
+		"alerts":                           {"id", "integration_id", "resource_id", "scope_environment_id", "scope_owner_id", "owning_team_id", "incident_id", "suppressed_by_id"},
+		"incident_timeline_events":         {"id", "incident_id", "actor_user_id"},
+		"incident_links":                   {"id", "incident_id", "target_id", "created_by_user_id"},
 		"query_credential_secrets":         {"id", "updated_by_user_id"},
 		"user_mfa_recovery_codes":          {"id", "user_id"},
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
@@ -118,8 +126,9 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"query_executions",
 		"query_execution_claims",
 		"query_access_requests",
-		"governance_webhooks",
-		"governance_webhook_deliveries",
+		// governance_webhooks (team_id -> teams) and governance_webhook_deliveries
+		// (outbox_event_id -> ops_event_outbox) gained RESTRICT FKs in migration 00053
+		// alongside the v1.2.0 operational tables.
 		"query_credential_secrets",
 		"active_query_leases",
 		"user_mfa_totp",
@@ -172,8 +181,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 52 {
-		t.Fatalf("migration version = %d, want 52", maxVersion)
+	if maxVersion != 53 {
+		t.Fatalf("migration version = %d, want 53", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -206,6 +215,11 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"active_query_leases", "user_mfa_totp",
 		"user_mfa_recovery_codes", "auth_login_rate_limits",
 		"workbook_engine_configs",
+		"teams", "team_members", "team_scopes", "security_policies",
+		"ops_event_outbox", "ops_event_deliveries",
+		"alert_integrations", "alert_silences",
+		"incidents", "alerts", "incident_timeline_events", "incident_links",
+		"alert_ingest_rate_limits",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

@@ -22,30 +22,41 @@ func NewTeamRepository(db *sql.DB) *TeamRepository {
 	return &TeamRepository{db: db}
 }
 
-// loadUserAccessScope reads a scoped user's active team_scopes live using
-// idx_tm_user (0 ms revocation lag). Returns DenyAll when zero rules match.
+// loadUserAccessScope reads a scoped user's active teams and team_scopes live
+// using idx_tm_user (0 ms revocation lag). Returns DenyAll when zero scope
+// rules match, while preserving active non-archived TeamIDs for operational
+// entity visibility checks (incidents, alert silences).
 func loadUserAccessScope(ctx context.Context, db *sql.DB, userID uint64) (model.AccessScope, error) {
 	if db == nil || userID == 0 {
 		return model.DenyAllAccessScope(), nil
 	}
 	rows, err := db.QueryContext(ctx, `
-		select ts.environment_id, ts.owner_id
+		select t.id, ts.environment_id, ts.owner_id
 		from team_members tm
 		join teams t on t.id = tm.team_id and t.archived_at is null
-		join team_scopes ts on ts.team_id = t.id
+		left join team_scopes ts on ts.team_id = t.id
 		where tm.user_id = ?
-		order by ts.id asc
+		order by t.id asc, ts.id asc
 	`, userID)
 	if err != nil {
 		return model.DenyAllAccessScope(), fmt.Errorf("load user access scope: %w", err)
 	}
 	defer rows.Close()
 
+	teamIDs := make([]uint64, 0)
+	seenTeam := make(map[uint64]struct{})
 	rules := make([]model.AccessScopeRule, 0)
 	for rows.Next() {
+		var teamID uint64
 		var envID, ownerID sql.Null[uint64]
-		if err := rows.Scan(&envID, &ownerID); err != nil {
+		if err := rows.Scan(&teamID, &envID, &ownerID); err != nil {
 			return model.DenyAllAccessScope(), fmt.Errorf("scan user access scope: %w", err)
+		}
+		if teamID > 0 {
+			if _, ok := seenTeam[teamID]; !ok {
+				seenTeam[teamID] = struct{}{}
+				teamIDs = append(teamIDs, teamID)
+			}
 		}
 		var rule model.AccessScopeRule
 		if envID.Valid && envID.V > 0 {
@@ -63,7 +74,7 @@ func loadUserAccessScope(ctx context.Context, db *sql.DB, userID uint64) (model.
 	if err := rows.Err(); err != nil {
 		return model.DenyAllAccessScope(), fmt.Errorf("iterate user access scope: %w", err)
 	}
-	return model.ScopedAccessScope(rules), nil
+	return model.ScopedAccessScope(rules).WithTeamIDs(teamIDs), nil
 }
 
 // ListPublicTeams returns non-archived teams without member emails for any

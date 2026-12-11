@@ -150,6 +150,7 @@ func (s *recordingWebhookStore) RecordDelivery(_ context.Context, rec DeliveryRe
 		Attempts:      rec.Attempts,
 		ErrorSummary:  rec.ErrorSummary,
 		PayloadJSON:   rec.PayloadJSON,
+		OutboxEventID: rec.OutboxEventID,
 		CreatedAt:     rec.CreatedAt,
 		CompletedAt:   rec.CompletedAt,
 	}

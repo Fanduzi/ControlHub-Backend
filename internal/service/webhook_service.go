@@ -46,6 +46,8 @@ type WebhookUpdatePatch struct {
 	EventTypes              *[]string
 	PayloadFormat           *string
 	IsActive                *bool
+	TeamID                  *uint64
+	TeamIDSet               bool
 }
 
 // WebhookRepository defines durable CRUD persistence for governed webhooks and
@@ -60,6 +62,7 @@ type WebhookRepository interface {
 		eventTypes []string,
 		payloadFormat string,
 		isActive bool,
+		teamID *uint64,
 		changes []model.AuditChange,
 	) (model.GovernanceWebhook, error)
 	UpdateWebhookWithAudit(
@@ -151,6 +154,9 @@ func (s *WebhookService) Create(ctx context.Context, actor AuthenticatedUser, in
 	if input.IsActive != nil {
 		isActive = *input.IsActive
 	}
+	if input.TeamID != nil && *input.TeamID == 0 {
+		return model.GovernanceWebhook{}, fmt.Errorf("%w: teamId must be a positive integer", ErrValidationFailed)
+	}
 
 	urlCiphertext, err := s.cipher.Encrypt(normalizedURL)
 	if err != nil {
@@ -170,7 +176,10 @@ func (s *WebhookService) Create(ctx context.Context, actor AuthenticatedUser, in
 		{Field: "payloadFormat", Operation: model.AuditChangeAdd, After: payloadFormat},
 		{Field: "isActive", Operation: model.AuditChangeAdd, After: isActive},
 	}
-	created, err := s.repo.CreateWebhookWithAudit(ctx, actor.ID, name, redactedURL, urlCiphertext, ciphertext, events, payloadFormat, isActive, changes)
+	if input.TeamID != nil {
+		changes = append(changes, model.AuditChange{Field: "teamId", Operation: model.AuditChangeAdd, After: *input.TeamID})
+	}
+	created, err := s.repo.CreateWebhookWithAudit(ctx, actor.ID, name, redactedURL, urlCiphertext, ciphertext, events, payloadFormat, isActive, input.TeamID, changes)
 	if err != nil {
 		return model.GovernanceWebhook{}, err
 	}
@@ -182,7 +191,7 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 	if actor.ID == 0 || id == 0 {
 		return model.GovernanceWebhook{}, fmt.Errorf("%w: valid webhook id and actor are required", ErrValidationFailed)
 	}
-	if input.Name == nil && input.URL == nil && input.SigningSecret == nil && input.EventTypes == nil && input.PayloadFormat == nil && input.IsActive == nil {
+	if input.Name == nil && input.URL == nil && input.SigningSecret == nil && input.EventTypes == nil && input.PayloadFormat == nil && input.IsActive == nil && !input.TeamIDSet {
 		return model.GovernanceWebhook{}, fmt.Errorf("%w: at least one field must be provided", ErrValidationFailed)
 	}
 
@@ -266,6 +275,24 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 		patch.IsActive = &active
 		if active != existing.IsActive {
 			changes = append(changes, model.AuditChange{Field: "isActive", Operation: model.AuditChangeUpdate, Before: existing.IsActive, After: active})
+		}
+	}
+	if input.TeamIDSet {
+		if input.TeamID != nil && *input.TeamID == 0 {
+			return model.GovernanceWebhook{}, fmt.Errorf("%w: teamId must be a positive integer", ErrValidationFailed)
+		}
+		patch.TeamIDSet = true
+		patch.TeamID = input.TeamID
+		if input.TeamID == nil {
+			if existing.TeamID != nil {
+				changes = append(changes, model.AuditChange{Field: "teamId", Operation: model.AuditChangeRemove, Before: *existing.TeamID})
+			}
+		} else {
+			if existing.TeamID == nil {
+				changes = append(changes, model.AuditChange{Field: "teamId", Operation: model.AuditChangeAdd, After: *input.TeamID})
+			} else if *existing.TeamID != *input.TeamID {
+				changes = append(changes, model.AuditChange{Field: "teamId", Operation: model.AuditChangeUpdate, Before: *existing.TeamID, After: *input.TeamID})
+			}
 		}
 	}
 

@@ -31,6 +31,8 @@ The ClickHouse gate also wires personal saved-query validation to the same contr
 
 `Build` wires `QueryAccessRequestService` backed by `QueryAccessRequestRepository` for both `cmd/server` and `cmd/e2e-pg-server`, mounting the six `/query-access-requests` routes and active-grant projection on `GET /query-targets`.
 
+`Build` wires `AlertIntegrationService` (backed by `credKeyring` for HMAC secret encryption), `AlertIntakeService` (with shared MySQL rate-limit buckets), `IncidentService` (with topology and cross-tier deployment receipt correlation), and `outbox.Worker` (started only when both `db` and `WebhookDispatcher` are non-nil, and drained in `Parts.Close()` strictly BEFORE `WebhookDispatcher.Close()`).
+
 - `Build` returns the production graph **default-closed**: the PostgreSQL
   HTTP entries (`WithPGHTTPEntries`), PostgreSQL Explain (`WithPGExplain`), and
   the connections[] read model (`WithConnectionLister`) are construction-time
@@ -68,5 +70,5 @@ server-initiated cancel, and claim-derived `running`/`unknown` reads. A
 structural schema downgrade is a separate high-risk change requiring its own
 assessment and authorization.
 
-Dependency flow: `serverboot` → `api`, `service`, `repository/mysql`,
+Dependency flow: `serverboot` → `api`, `service`, `outbox`, `webhook`, `repository/mysql`,
 `readmodel`, `config`, `pgsql`. Nothing imports `serverboot` except `cmd/*` entry points.

@@ -57,6 +57,9 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		TeamService:                  &boundaryTeamStub{},
 		SecurityPolicyService:        &boundarySecurityPolicyStub{},
 		WebhookService:               &boundaryWebhookStub{},
+		AlertIntegrationService:      &boundaryAlertIntegrationStub{},
+		AlertIntakeService:           &boundaryAlertIntakeStub{},
+		IncidentService:              &boundaryIncidentStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -501,6 +504,22 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"role":"member"}`
 	case "PUT /admin/teams/{id}/scopes":
 		return `{"scopes":[{"environmentId":1,"ownerId":1}]}`
+	case "POST /admin/alert-integrations":
+		return `{"name":"Boundary Alertmanager","provider":"alertmanager"}`
+	case "PATCH /admin/alert-integrations/{id}":
+		return `{"name":"Updated Alertmanager"}`
+	case "POST /alert-silences":
+		return `{"name":"Boundary Silence","scopeEnvironmentId":1,"endsAt":"2026-06-23T08:00:00Z"}`
+	case "POST /incidents":
+		return `{"title":"Boundary Incident","severity":"p2"}`
+	case "POST /incidents/{id}/acknowledge", "POST /incidents/{id}/mitigate", "POST /incidents/{id}/resolve", "POST /incidents/{id}/reopen":
+		return `{"note":"boundary transition"}`
+	case "POST /incidents/{id}/notes":
+		return `{"message":"boundary note"}`
+	case "PUT /incidents/{id}/postmortem":
+		return `{"summary":"boundary summary"}`
+	case "POST /incidents/{id}/link-investigation":
+		return `{"investigationRunId":1}`
 	default:
 		return ""
 	}
@@ -847,4 +866,74 @@ func (*boundarySecurityPolicyStub) Update(_ context.Context, actor service.Authe
 		UpdatedByUserID:               &uid,
 		UpdatedAt:                     &now,
 	}, nil
+}
+
+type boundaryAlertIntegrationStub struct{}
+
+func (*boundaryAlertIntegrationStub) List(context.Context) ([]model.AlertIntegration, error) {
+	return []model.AlertIntegration{}, nil
+}
+func (*boundaryAlertIntegrationStub) Create(_ context.Context, _ service.AuthenticatedUser, req model.AlertIntegrationCreateRequest) (model.AlertIntegrationWithSecret, error) {
+	return model.AlertIntegrationWithSecret{
+		Integration: model.AlertIntegration{ID: 1, IntegrationKey: strings.Repeat("a", 43), Name: req.Name, Provider: req.Provider, MaxPriority: "P1", IsActive: true, IntakePath: model.AlertIntakePath(strings.Repeat("a", 43))},
+		Secret:      "chai_boundary_secret",
+	}, nil
+}
+func (*boundaryAlertIntegrationStub) Update(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.AlertIntegrationUpdateRequest) (model.AlertIntegration, error) {
+	return model.AlertIntegration{ID: id, IntegrationKey: strings.Repeat("a", 43), Name: "Updated", Provider: "alertmanager", MaxPriority: "P1", IsActive: true, IntakePath: model.AlertIntakePath(strings.Repeat("a", 43))}, nil
+}
+func (*boundaryAlertIntegrationStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*boundaryAlertIntegrationStub) RotateSecret(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.AlertIntegrationWithSecret, error) {
+	return model.AlertIntegrationWithSecret{
+		Integration: model.AlertIntegration{ID: id, IntegrationKey: strings.Repeat("a", 43), Name: "Rotated", Provider: "alertmanager", MaxPriority: "P1", IsActive: true, IntakePath: model.AlertIntakePath(strings.Repeat("a", 43))},
+		Secret:      "chai_rotated_secret",
+	}, nil
+}
+
+type boundaryAlertIntakeStub struct{}
+
+func (*boundaryAlertIntakeStub) Ingest(context.Context, string, string, string, string, string, []byte) (model.AlertIngestResult, error) {
+	return model.AlertIngestResult{Provider: "alertmanager", IncidentKeys: []string{}}, nil
+}
+func (*boundaryAlertIntakeStub) ListSilences(context.Context, bool) ([]model.AlertSilence, error) {
+	return []model.AlertSilence{}, nil
+}
+func (*boundaryAlertIntakeStub) CreateSilence(_ context.Context, _ service.AuthenticatedUser, req model.AlertSilenceCreateRequest) (model.AlertSilence, error) {
+	return model.AlertSilence{ID: 1, Kind: "silence", Name: req.Name, Matchers: map[string]string{}, EndsAt: req.EndsAt, Active: true}, nil
+}
+func (*boundaryAlertIntakeStub) ExpireSilence(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
+type boundaryIncidentStub struct{}
+
+func (*boundaryIncidentStub) List(context.Context, model.IncidentListQuery) (model.IncidentListResponse, error) {
+	return model.IncidentListResponse{Items: []model.Incident{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*boundaryIncidentStub) GetDetail(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.IncidentDetail, error) {
+	return model.IncidentDetail{
+		Incident:           model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "triggered", Source: "manual"},
+		Alerts:             []model.IncidentAlert{},
+		Timeline:           []model.IncidentTimelineEvent{},
+		DeploymentReceipts: []model.DeploymentReceipt{},
+		LinkedResources:    []model.IncidentInvestigationSummary{},
+		Links:              []model.IncidentLink{},
+	}, nil
+}
+func (*boundaryIncidentStub) CreateManual(_ context.Context, _ service.AuthenticatedUser, req model.CreateIncidentRequest) (model.Incident, error) {
+	return model.Incident{ID: 1, IncidentKey: "INC-000001", Title: req.Title, Severity: req.Severity, Status: "triggered", Source: "manual"}, nil
+}
+func (*boundaryIncidentStub) Transition(_ context.Context, _ service.AuthenticatedUser, id uint64, target string, _ model.IncidentTransitionRequest) (model.Incident, error) {
+	return model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: target, Source: "manual"}, nil
+}
+func (*boundaryIncidentStub) AddNote(_ context.Context, _ service.AuthenticatedUser, id uint64, req model.IncidentNoteRequest) (model.IncidentTimelineEvent, error) {
+	return model.IncidentTimelineEvent{ID: 1, IncidentID: id, EventType: "note", Message: req.Message}, nil
+}
+func (*boundaryIncidentStub) UpdatePostmortem(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.IncidentPostmortemRequest) (model.Incident, error) {
+	return model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "resolved", Source: "manual"}, nil
+}
+func (*boundaryIncidentStub) LinkInvestigation(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.IncidentLinkInvestigationRequest) (model.Incident, error) {
+	return model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "triggered", Source: "manual"}, nil
 }

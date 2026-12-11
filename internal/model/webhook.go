@@ -16,6 +16,11 @@ const (
 	WebhookEventSecurityPolicyUpdated       = "security_policy.updated"
 	WebhookEventTeamMembershipChanged       = "team.membership_changed"
 	WebhookEventWorkbookEngineUpdated       = "workbook_engine.updated"
+	WebhookEventIncidentTriggered           = "incident.triggered"
+	WebhookEventIncidentAcknowledged        = "incident.acknowledged"
+	WebhookEventIncidentMitigated           = "incident.mitigated"
+	WebhookEventIncidentResolved            = "incident.resolved"
+	WebhookEventIncidentEscalated           = "incident.escalated"
 	WebhookEventTestPing                    = "webhook.test"
 )
 
@@ -35,6 +40,11 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventSecurityPolicyUpdated,
 		WebhookEventTeamMembershipChanged,
 		WebhookEventWorkbookEngineUpdated,
+		WebhookEventIncidentTriggered,
+		WebhookEventIncidentAcknowledged,
+		WebhookEventIncidentMitigated,
+		WebhookEventIncidentResolved,
+		WebhookEventIncidentEscalated,
 	}
 }
 
@@ -53,7 +63,12 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		GovernanceWebhookEventCredentialRotated,
 		WebhookEventSecurityPolicyUpdated,
 		WebhookEventTeamMembershipChanged,
-		WebhookEventWorkbookEngineUpdated:
+		WebhookEventWorkbookEngineUpdated,
+		WebhookEventIncidentTriggered,
+		WebhookEventIncidentAcknowledged,
+		WebhookEventIncidentMitigated,
+		WebhookEventIncidentResolved,
+		WebhookEventIncidentEscalated:
 		return true
 	default:
 		return false
@@ -106,6 +121,7 @@ type GovernanceWebhook struct {
 	EventTypes         []string   `json:"eventTypes"`
 	PayloadFormat      string     `json:"payloadFormat"`
 	IsActive           bool       `json:"isActive"`
+	TeamID             *uint64    `json:"teamId"`
 	CreatedByUserID    uint64     `json:"createdByUserId"`
 	CreatedAt          time.Time  `json:"createdAt"`
 	UpdatedAt          time.Time  `json:"updatedAt"`
@@ -131,6 +147,7 @@ type GovernanceWebhookCreateInput struct {
 	EventTypes    []string `json:"eventTypes"`
 	PayloadFormat *string  `json:"payloadFormat,omitempty"`
 	IsActive      *bool    `json:"isActive,omitempty"`
+	TeamID        *uint64  `json:"teamId,omitempty"`
 }
 
 // GovernanceWebhookUpdateInput carries caller-supplied fields for PATCH /admin/webhooks/{id}.
@@ -141,6 +158,8 @@ type GovernanceWebhookUpdateInput struct {
 	EventTypes    *[]string `json:"eventTypes,omitempty"`
 	PayloadFormat *string   `json:"payloadFormat,omitempty"`
 	IsActive      *bool     `json:"isActive,omitempty"`
+	TeamID        *uint64   `json:"teamId,omitempty"`
+	TeamIDSet     bool      `json:"-"`
 }
 
 // GovernanceWebhookDelivery records one terminal outbound delivery or manual
@@ -158,6 +177,7 @@ type GovernanceWebhookDelivery struct {
 	ErrorSummary   string    `json:"errorSummary"`
 	PayloadJSON    string    `json:"payloadJson"`
 	ReplayedFromID *uint64   `json:"replayedFromId"`
+	OutboxEventID  *uint64   `json:"outboxEventId,omitempty"`
 	CreatedAt      time.Time `json:"createdAt"`
 	CompletedAt    time.Time `json:"completedAt"`
 }

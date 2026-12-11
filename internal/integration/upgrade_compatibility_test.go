@@ -309,6 +309,41 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	verifyV080Rows("after v1.1.0 upgrade (52)")
 	verifyV090Rows("after v1.1.0 upgrade (52)")
 
+	// Step 3b (v1.1.0 -> v1.2.0): migrate to 00053 (alerts, incidents, durable outbox, team-scoped webhooks).
+	if err := goose.UpTo(upgradeDB, ".", 53); err != nil {
+		t.Fatalf("goose up to v1.2.0 (53): %v", err)
+	}
+	assertUpgradeSchemaVersion(t, upgradeDB, 53)
+	v120Tables := []string{
+		"ops_event_outbox",
+		"ops_event_deliveries",
+		"alert_integrations",
+		"alert_silences",
+		"incidents",
+		"alerts",
+		"incident_timeline_events",
+		"incident_links",
+		"alert_ingest_rate_limits",
+	}
+	verifyV120Schema := func(stage string) {
+		t.Helper()
+		for _, tbl := range v120Tables {
+			if !tableExists(t, upgradeDB, tbl) {
+				t.Fatalf("%s: v1.2.0 table %s missing", stage, tbl)
+			}
+		}
+		var teamID sql.Null[uint64]
+		if err := upgradeDB.QueryRow(`SELECT team_id FROM governance_webhooks WHERE id = ?`, webhookID).Scan(&teamID); err != nil {
+			t.Fatalf("%s: read governance_webhooks.team_id: %v", stage, err)
+		}
+		if teamID.Valid {
+			t.Fatalf("%s: pre-00053 webhook team_id should remain NULL, got %d", stage, teamID.V)
+		}
+	}
+	verifyV120Schema("after v1.2.0 upgrade (53)")
+	verifyV080Rows("after v1.2.0 upgrade (53)")
+	verifyV090Rows("after v1.2.0 upgrade (53)")
+
 	bffKeyB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789ABCDEF"))
 	doctorEnv := map[string]string{
 		"CONTROLHUB_ENVIRONMENT":                  "nonproduction",
@@ -345,30 +380,31 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 			t.Fatalf("%s: expected schema, ha_readiness, and security_policy checks ok (schema=%v ha=%v sec=%v): %+v", stage, schemaOK, haOK, secOK, report.Checks)
 		}
 	}
-	verifyDoctorOK("after v1.1.0 upgrade (52)")
+	verifyDoctorOK("after v1.2.0 upgrade (53)")
 
-	// Step 4 (Rollback 52 -> 50 & Re-up 50 -> 52): verify v1.1.0 tables/columns drop cleanly without harming v1.0.0 or earlier data.
+	// Step 4 (Rollback 53 -> 50 & Re-up 50 -> 53): verify v1.2.0 and v1.1.0 tables/columns drop cleanly without harming v1.0.0 or earlier data.
 	if err := goose.DownTo(upgradeDB, ".", 50); err != nil {
 		t.Fatalf("goose down to v1.0.0 (50): %v", err)
 	}
 	assertUpgradeSchemaVersion(t, upgradeDB, 50)
-	for _, tbl := range []string{"workbook_engine_configs", "teams", "team_members", "team_scopes", "security_policies"} {
+	for _, tbl := range append([]string{"workbook_engine_configs", "teams", "team_members", "team_scopes", "security_policies"}, v120Tables...) {
 		if tableExists(t, upgradeDB, tbl) {
-			t.Fatalf("v1.1.0 table %s must be dropped on DownTo(50)", tbl)
+			t.Fatalf("table %s must be dropped on DownTo(50)", tbl)
 		}
 	}
 	if !tableExists(t, upgradeDB, "user_mfa_recovery_codes") || !tableExists(t, upgradeDB, "auth_login_rate_limits") {
-		t.Fatal("v1.0.0 tables must remain intact after rollback 52 -> 50")
+		t.Fatal("v1.0.0 tables must remain intact after rollback 53 -> 50")
 	}
-	verifyV080Rows("after rollback 52 -> 50")
-	verifyV090Rows("after rollback 52 -> 50")
+	verifyV080Rows("after rollback 53 -> 50")
+	verifyV090Rows("after rollback 53 -> 50")
 
 	if err := goose.Up(upgradeDB, "."); err != nil {
-		t.Fatalf("goose re-up to latest (52): %v", err)
+		t.Fatalf("goose re-up to latest (53): %v", err)
 	}
-	assertUpgradeSchemaVersion(t, upgradeDB, 52)
-	verifyV110Schema("after re-up 50 -> 52")
-	verifyV080Rows("after re-up 50 -> 52")
-	verifyV090Rows("after re-up 50 -> 52")
-	verifyDoctorOK("after re-up 50 -> 52")
+	assertUpgradeSchemaVersion(t, upgradeDB, 53)
+	verifyV110Schema("after re-up 50 -> 53")
+	verifyV120Schema("after re-up 50 -> 53")
+	verifyV080Rows("after re-up 50 -> 53")
+	verifyV090Rows("after re-up 50 -> 53")
+	verifyDoctorOK("after re-up 50 -> 53")
 }

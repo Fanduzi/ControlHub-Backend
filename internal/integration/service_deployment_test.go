@@ -78,8 +78,13 @@ func TestServiceDeploymentHTTP(t *testing.T) {
 	wrongEnvironment := input
 	wrongEnvironment.EnvironmentID = envProd
 	post(t, router, admin, wrongEnvironment, http.StatusNotFound)
-	wrongEnvironment.ServiceID = production
-	post(t, router, admin, wrongEnvironment, http.StatusNotFound)
+	prodReceipt := input
+	prodReceipt.EventID = "production-release-1"
+	prodReceipt.ServiceID = production
+	prodReceipt.EnvironmentID = envProd
+	if got := post(t, router, admin, prodReceipt, http.StatusOK); !reflect.DeepEqual(got, prodReceipt) {
+		t.Fatalf("production deployment receipt mismatch: %+v", got)
+	}
 	invalid := input
 	invalid.SourceURL += "?query=fixture"
 	post(t, router, admin, invalid, http.StatusBadRequest)

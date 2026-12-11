@@ -46,7 +46,7 @@ func (r *memWebhookRepo) GetWebhookByID(_ context.Context, id uint64) (*model.Go
 	return &cp, nil
 }
 
-func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u, urlCT, ct string, events []string, payloadFormat string, active bool, changes []model.AuditChange) (model.GovernanceWebhook, error) {
+func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u, urlCT, ct string, events []string, payloadFormat string, active bool, teamID *uint64, changes []model.AuditChange) (model.GovernanceWebhook, error) {
 	id := r.nextID
 	r.nextID++
 	now := time.Now().UTC()
@@ -59,6 +59,7 @@ func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID u
 			EventTypes:       events,
 			PayloadFormat:    payloadFormat,
 			IsActive:         active,
+			TeamID:           teamID,
 			CreatedByUserID:  actorUserID,
 			CreatedAt:        now,
 			UpdatedAt:        now,

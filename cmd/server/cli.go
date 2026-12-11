@@ -31,6 +31,7 @@ type cliRunners struct {
 	runCollectHealth       func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
 	runVaultRewrap         func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error
 	runAuditPrune          func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
+	runOutboxPrune         func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
 	runResetMFA            func(ctx context.Context, rawDSN, email string, out io.Writer) error
 	runSecurityPolicyReset func(ctx context.Context, rawDSN string, out io.Writer) error
 	runDoctor              func(ctx context.Context, getenv func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error)
@@ -46,6 +47,7 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		runCollectHealth:       opscli.RunCollectHealth,
 		runVaultRewrap:         executeVaultRewrapCommand,
 		runAuditPrune:          executeAuditPruneCommand,
+		runOutboxPrune:         executeOutboxPruneCommand,
 		runResetMFA:            executeResetMFACommand,
 		runSecurityPolicyReset: executeSecurityPolicyResetCommand,
 		runDoctor:              executeDoctorCommand,
@@ -216,6 +218,30 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		run := runners.runAuditPrune
 		if run == nil {
 			run = executeAuditPruneCommand
+		}
+		if err := run(context.Background(), runners.getenv("DATABASE_DSN"), opts, stdout); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+
+	case "outbox":
+		if len(args) < 2 || args[1] != "prune" {
+			fmt.Fprintln(stderr, "error: usage: controlhub outbox prune --before-days=30 [--batch-size=1000] [--dry-run]")
+			return true, 2
+		}
+		opts, err := opscli.ParseAuditPruneArgs(args[2:])
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return true, 2
+		}
+		if err := runners.loadDotEnv(); err != nil {
+			fmt.Fprintf(stderr, "error: load .env: %v\n", err)
+			return true, 1
+		}
+		run := runners.runOutboxPrune
+		if run == nil {
+			run = executeOutboxPruneCommand
 		}
 		if err := run(context.Background(), runners.getenv("DATABASE_DSN"), opts, stdout); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
@@ -426,6 +452,30 @@ func executeAuditPruneCommand(ctx context.Context, rawDSN string, opts opscli.Au
 	return nil
 }
 
+func executeOutboxPruneCommand(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error {
+	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	res, err := opscli.RunOutboxPrune(ctx, db, opts, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("outbox prune: %w", err)
+	}
+	opscli.PrintOutboxPruneReport(out, res)
+	return nil
+}
+
 func executeResetMFACommand(ctx context.Context, rawDSN, email string, out io.Writer) error {
 	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
 	if err != nil {
@@ -508,6 +558,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub doctor                Run read-only preflight configuration and schema self-checks (--json)")
 	fmt.Fprintln(w, "  controlhub vault rewrap          Re-encrypt managed credential secrets under the active primary vault key")
 	fmt.Fprintln(w, "  controlhub audit prune           Prune aged audit_events rows (--before-days=90, --batch-size=1000, --dry-run)")
+	fmt.Fprintln(w, "  controlhub outbox prune          Prune aged terminal ops_event_outbox rows (--before-days=30, --batch-size=1000, --dry-run)")
 	fmt.Fprintln(w, "  controlhub healthcheck           Probe local /readyz for container healthchecks (--url, --timeout)")
 	fmt.Fprintln(w, "  controlhub collect health        Probe active database instances via read-only TCP dial and report health")
 	fmt.Fprintln(w, "  controlhub version               Print binary version")

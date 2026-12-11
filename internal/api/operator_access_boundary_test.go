@@ -54,6 +54,9 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.TeamService = &stubTeamBoundaryAPI{}
 	deps.SecurityPolicyService = &stubSecurityPolicyBoundaryAPI{}
 	deps.WebhookService = &stubWebhookBoundaryAPI{}
+	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
+	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
+	deps.IncidentService = &stubIncidentBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -281,6 +284,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.TeamService = &stubTeamBoundaryAPI{}
 	deps.SecurityPolicyService = &stubSecurityPolicyBoundaryAPI{}
 	deps.WebhookService = &stubWebhookBoundaryAPI{}
+	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
+	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
+	deps.IncidentService = &stubIncidentBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -315,6 +321,9 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/inventory/views", ""},
 		{http.MethodGet, "/me/machine-principals", ""},
 		{http.MethodGet, "/me/mfa/totp", ""},
+		{http.MethodGet, "/alert-silences", ""},
+		{http.MethodGet, "/incidents", ""},
+		{http.MethodGet, "/incidents/1", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 	}
@@ -338,6 +347,16 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/me/investigations/" + strconv.FormatUint(editorRunID, 10) + "/rerun", `{"conclusion":"viewer rerun"}`},
 		{http.MethodPost, "/investigations/" + strconv.FormatUint(sharedRunID, 10) + "/rerun", `{"conclusion":"viewer rerun"}`},
 		{http.MethodPost, "/query-targets/22/saved-statements", `{"name":"viewer-saved","statement":"select 1 as v","scope":"personal"}`},
+		{http.MethodPost, "/alert-silences", `{"name":"viewer-silence","scopeEnvironmentId":1,"endsAt":"2026-06-23T08:00:00Z"}`},
+		{http.MethodDelete, "/alert-silences/1", ""},
+		{http.MethodPost, "/incidents", `{"title":"viewer incident","severity":"p2"}`},
+		{http.MethodPost, "/incidents/1/acknowledge", `{"note":"ack"}`},
+		{http.MethodPost, "/incidents/1/mitigate", `{"note":"mitigated"}`},
+		{http.MethodPost, "/incidents/1/resolve", `{"note":"resolved"}`},
+		{http.MethodPost, "/incidents/1/reopen", `{"note":"reopen"}`},
+		{http.MethodPost, "/incidents/1/notes", `{"message":"viewer note"}`},
+		{http.MethodPut, "/incidents/1/postmortem", `{"summary":"viewer summary"}`},
+		{http.MethodPost, "/incidents/1/link-investigation", `{"investigationRunId":1}`},
 	}
 	for _, tc := range blockedMutations {
 		t.Run("viewer blocks "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -513,6 +532,22 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"role":"member"}`
 	case "PUT /admin/teams/{id}/scopes":
 		return `{"scopes":[{"environmentId":1,"ownerId":1}]}`
+	case "POST /admin/alert-integrations":
+		return `{"name":"Boundary Alertmanager","provider":"alertmanager"}`
+	case "PATCH /admin/alert-integrations/{id}":
+		return `{"name":"Updated Alertmanager"}`
+	case "POST /alert-silences":
+		return `{"name":"Boundary Silence","scopeEnvironmentId":1,"endsAt":"2026-06-23T08:00:00Z"}`
+	case "POST /incidents":
+		return `{"title":"Boundary Incident","severity":"p2"}`
+	case "POST /incidents/{id}/acknowledge", "POST /incidents/{id}/mitigate", "POST /incidents/{id}/resolve", "POST /incidents/{id}/reopen":
+		return `{"note":"boundary transition"}`
+	case "POST /incidents/{id}/notes":
+		return `{"message":"boundary note"}`
+	case "PUT /incidents/{id}/postmortem":
+		return `{"summary":"boundary summary"}`
+	case "POST /incidents/{id}/link-investigation":
+		return `{"investigationRunId":1}`
 	default:
 		return ""
 	}
@@ -861,4 +896,74 @@ func newBoundaryDeploymentFixture(t *testing.T, topology *service.TopologyServic
 		t.Fatalf("seed admin run: %v", err)
 	}
 	return svc, string(raw), editorRun.ID, adminRun.ID, editorRun.ID
+}
+
+type stubAlertIntegrationBoundaryAPI struct{}
+
+func (*stubAlertIntegrationBoundaryAPI) List(context.Context) ([]model.AlertIntegration, error) {
+	return []model.AlertIntegration{}, nil
+}
+func (*stubAlertIntegrationBoundaryAPI) Create(_ context.Context, _ service.AuthenticatedUser, req model.AlertIntegrationCreateRequest) (model.AlertIntegrationWithSecret, error) {
+	return model.AlertIntegrationWithSecret{
+		Integration: model.AlertIntegration{ID: 1, IntegrationKey: strings.Repeat("a", 43), Name: req.Name, Provider: req.Provider, MaxPriority: "P1", IsActive: true, IntakePath: model.AlertIntakePath(strings.Repeat("a", 43))},
+		Secret:      "chai_boundary_secret",
+	}, nil
+}
+func (*stubAlertIntegrationBoundaryAPI) Update(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.AlertIntegrationUpdateRequest) (model.AlertIntegration, error) {
+	return model.AlertIntegration{ID: id, IntegrationKey: strings.Repeat("a", 43), Name: "Updated", Provider: "alertmanager", MaxPriority: "P1", IsActive: true, IntakePath: model.AlertIntakePath(strings.Repeat("a", 43))}, nil
+}
+func (*stubAlertIntegrationBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubAlertIntegrationBoundaryAPI) RotateSecret(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.AlertIntegrationWithSecret, error) {
+	return model.AlertIntegrationWithSecret{
+		Integration: model.AlertIntegration{ID: id, IntegrationKey: strings.Repeat("a", 43), Name: "Rotated", Provider: "alertmanager", MaxPriority: "P1", IsActive: true, IntakePath: model.AlertIntakePath(strings.Repeat("a", 43))},
+		Secret:      "chai_rotated_secret",
+	}, nil
+}
+
+type stubAlertIntakeBoundaryAPI struct{}
+
+func (*stubAlertIntakeBoundaryAPI) Ingest(context.Context, string, string, string, string, string, []byte) (model.AlertIngestResult, error) {
+	return model.AlertIngestResult{Provider: "alertmanager", IncidentKeys: []string{}}, nil
+}
+func (*stubAlertIntakeBoundaryAPI) ListSilences(context.Context, bool) ([]model.AlertSilence, error) {
+	return []model.AlertSilence{}, nil
+}
+func (*stubAlertIntakeBoundaryAPI) CreateSilence(_ context.Context, _ service.AuthenticatedUser, req model.AlertSilenceCreateRequest) (model.AlertSilence, error) {
+	return model.AlertSilence{ID: 1, Kind: "silence", Name: req.Name, Matchers: map[string]string{}, EndsAt: req.EndsAt, Active: true}, nil
+}
+func (*stubAlertIntakeBoundaryAPI) ExpireSilence(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
+type stubIncidentBoundaryAPI struct{}
+
+func (*stubIncidentBoundaryAPI) List(context.Context, model.IncidentListQuery) (model.IncidentListResponse, error) {
+	return model.IncidentListResponse{Items: []model.Incident{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*stubIncidentBoundaryAPI) GetDetail(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.IncidentDetail, error) {
+	return model.IncidentDetail{
+		Incident:           model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "triggered", Source: "manual"},
+		Alerts:             []model.IncidentAlert{},
+		Timeline:           []model.IncidentTimelineEvent{},
+		DeploymentReceipts: []model.DeploymentReceipt{},
+		LinkedResources:    []model.IncidentInvestigationSummary{},
+		Links:              []model.IncidentLink{},
+	}, nil
+}
+func (*stubIncidentBoundaryAPI) CreateManual(_ context.Context, _ service.AuthenticatedUser, req model.CreateIncidentRequest) (model.Incident, error) {
+	return model.Incident{ID: 1, IncidentKey: "INC-000001", Title: req.Title, Severity: req.Severity, Status: "triggered", Source: "manual"}, nil
+}
+func (*stubIncidentBoundaryAPI) Transition(_ context.Context, _ service.AuthenticatedUser, id uint64, target string, _ model.IncidentTransitionRequest) (model.Incident, error) {
+	return model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: target, Source: "manual"}, nil
+}
+func (*stubIncidentBoundaryAPI) AddNote(_ context.Context, _ service.AuthenticatedUser, id uint64, req model.IncidentNoteRequest) (model.IncidentTimelineEvent, error) {
+	return model.IncidentTimelineEvent{ID: 1, IncidentID: id, EventType: "note", Message: req.Message}, nil
+}
+func (*stubIncidentBoundaryAPI) UpdatePostmortem(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.IncidentPostmortemRequest) (model.Incident, error) {
+	return model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "resolved", Source: "manual"}, nil
+}
+func (*stubIncidentBoundaryAPI) LinkInvestigation(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.IncidentLinkInvestigationRequest) (model.Incident, error) {
+	return model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "triggered", Source: "manual"}, nil
 }

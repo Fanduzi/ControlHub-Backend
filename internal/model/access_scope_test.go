@@ -60,6 +60,52 @@ func TestAccessScopeAllowsAndSQLPredicate(t *testing.T) {
 			t.Fatalf("unexpected unaliased predicate: expr=%q args=%v ok=%v", unaliased, args2, ok2)
 		}
 	})
+
+	t.Run("operational entity scope enforces resource OR team and fails closed on uncorrelated rows", func(t *testing.T) {
+		scoped := ScopedAccessScope([]AccessScopeRule{{EnvironmentID: uint64Ptr(1), OwnerID: uint64Ptr(2)}}).WithTeamIDs([]uint64{7, 7, 0, 9})
+		if !scoped.HasTeam(7) || !scoped.HasTeam(9) || scoped.HasTeam(8) || scoped.HasTeam(0) {
+			t.Fatalf("unexpected HasTeam results for %+v", scoped.TeamIDs)
+		}
+		if !scoped.AllowsOperationalEntity(uint64Ptr(1), uint64Ptr(2), nil) {
+			t.Fatal("in-scope resource must be allowed")
+		}
+		if !scoped.AllowsOperationalEntity(nil, nil, uint64Ptr(7)) {
+			t.Fatal("owning team membership must be allowed")
+		}
+		if scoped.AllowsOperationalEntity(uint64Ptr(1), uint64Ptr(99), uint64Ptr(8)) {
+			t.Fatal("out-of-scope resource and non-member team must be denied")
+		}
+		if scoped.AllowsOperationalEntity(nil, nil, nil) {
+			t.Fatal("uncorrelated row (nil resource and nil team) must fail closed for scoped users")
+		}
+		sqlExpr, args, ok := scoped.OperationalEntitySQLPredicate("r", "i.owning_team_id")
+		if !ok || !strings.Contains(sqlExpr, "r.id is not null") || !strings.Contains(sqlExpr, "i.owning_team_id in (?,?)") || len(args) != 4 {
+			t.Fatalf("unexpected operational SQL predicate: expr=%q args=%v ok=%v", sqlExpr, args, ok)
+		}
+
+		// Member of team 5 with zero team_scopes rules still fails closed on resources,
+		// but can see operational entities directly owned by team 5.
+		teamOnly := ScopedAccessScope(nil).WithTeamIDs([]uint64{5})
+		if teamOnly.Allows(1, 2) {
+			t.Fatal("team-only scoped user with no team_scopes must still fail closed on resources")
+		}
+		if !teamOnly.AllowsOperationalEntity(nil, nil, uint64Ptr(5)) {
+			t.Fatal("team-only scoped user must see entities owned by team 5")
+		}
+		if teamOnly.AllowsOperationalEntity(nil, nil, nil) {
+			t.Fatal("team-only scoped user must not see uncorrelated rows")
+		}
+		teamExpr, teamArgs, teamOK := teamOnly.OperationalEntitySQLPredicate("r", "i.owning_team_id")
+		if !teamOK || strings.Contains(teamExpr, "r.id") || teamExpr != "((i.owning_team_id in (?)))" || len(teamArgs) != 1 {
+			t.Fatalf("unexpected team-only predicate: expr=%q args=%v ok=%v", teamExpr, teamArgs, teamOK)
+		}
+
+		// Zero-value scope fails closed completely.
+		zeroExpr, zeroArgs, zeroOK := (AccessScope{}).OperationalEntitySQLPredicate("r", "i.owning_team_id")
+		if !zeroOK || zeroExpr != "1 = 0" || len(zeroArgs) != 0 {
+			t.Fatalf("zero scope operational predicate = (%q, %v, %v), want 1 = 0", zeroExpr, zeroArgs, zeroOK)
+		}
+	})
 }
 
 func TestEnvironmentCanonicalTierAndFailClosedIsProduction(t *testing.T) {

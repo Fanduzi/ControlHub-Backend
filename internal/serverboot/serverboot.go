@@ -15,6 +15,7 @@ import (
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/metrics"
+	"github.com/fan/controlhub/internal/outbox"
 	"github.com/fan/controlhub/internal/pgsql"
 	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/repository/mysql"
@@ -53,6 +54,9 @@ type Parts struct {
 	// AuditGroupCommitter owns the synchronous execution+audit batch committer.
 	// Drained and stopped cleanly by Close().
 	AuditGroupCommitter *mysql.AuditGroupCommitter
+	// OutboxWorker drains durable ops_event_outbox rows through WebhookDispatcher.
+	// Closed BEFORE WebhookDispatcher and DB ([W1-P0-19]).
+	OutboxWorker *outbox.Worker
 	// WebhookDispatcher owns the bounded async outbound webhook worker pool.
 	// Drained cleanly by Close().
 	WebhookDispatcher *webhook.Dispatcher
@@ -79,6 +83,9 @@ func (p Parts) Close() {
 	}
 	if p.LoginRateLimiter != nil {
 		p.LoginRateLimiter.Close()
+	}
+	if p.OutboxWorker != nil {
+		p.OutboxWorker.Close()
 	}
 	if p.WebhookDispatcher != nil {
 		p.WebhookDispatcher.Close()
@@ -201,8 +208,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		WithPGClaimOrchestration(queryDisclosureRepo).
 		WithPersonalTableSchema(queryDisclosureRepo).
 		WithTargetPoolCache(targetPools)
+	replicaID := buildReplicaID()
 	if db != nil {
-		queryExecutionSvc.WithActiveQueryLeaseStore(mysql.NewActiveQueryLeaseRepository(db), buildReplicaID())
+		queryExecutionSvc.WithActiveQueryLeaseStore(mysql.NewActiveQueryLeaseRepository(db), replicaID)
 	}
 
 	accessResolver := service.NewTargetAccessResolver(queryTargetRepo, queryExecutionRepo, credentialResolver)
@@ -303,9 +311,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	// grants, so the three workbook engines feed the same personal projection.
 	queryTargetSvc = queryTargetSvc.WithWorkbookDiscovery(preview, redisWorksheet, mongoWorksheet)
 	topology := service.NewTopologyService(relationRepo)
+	deploymentRepo := mysql.NewDeploymentRepository(db)
 	var deployments *service.DeploymentService
 	if cfg.DeploymentInvestigation {
-		deployments = service.NewDeploymentService(mysql.NewDeploymentRepository(db), topology, RealClock{}).
+		deployments = service.NewDeploymentService(deploymentRepo, topology, RealClock{}).
 			WithInvestigationRuns(mysql.NewInvestigationRunRepository(db)).
 			WithCaptureKey([]byte(cfg.JWTSecret)).
 			WithPersonalQueryBudget(personalBudget)
@@ -339,8 +348,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 
 	var webhookSvc *service.WebhookService
 	var webhookDispatcher *webhook.Dispatcher
+	var webhookRepo *mysql.WebhookRepository
 	if webhookCipher, err := webhook.NewSecretCipher(cfg.JWTSecret); err == nil {
-		webhookRepo := mysql.NewWebhookRepository(db)
+		webhookRepo = mysql.NewWebhookRepository(db)
 		webhookDispatcher = webhook.NewDispatcher(webhookRepo, webhookCipher, webhook.DispatcherOptions{
 			AllowPrivate: cfg.WebhookAllowPrivateURLs,
 		})
@@ -356,6 +366,24 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		if queryCredentialSecretSvc != nil {
 			queryCredentialSecretSvc.WithWebhookEmitter(webhookDispatcher)
 		}
+	}
+
+	alertIntegrationRepo := mysql.NewAlertIntegrationRepository(db).WithReadModel(cpStore)
+	var alertRateLimitStore service.AlertIngestRateLimitStore
+	if db != nil {
+		alertRateLimitStore = mysql.NewAlertIngestRateLimitRepository(db)
+	}
+	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, RealClock{})
+	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitStore, RealClock{})
+	incidentSvc := service.NewIncidentService(mysql.NewIncidentRepository(db), topology, deploymentRepo, RealClock{})
+
+	var outboxWorker *outbox.Worker
+	if db != nil && webhookDispatcher != nil && webhookRepo != nil {
+		outboxRepo := mysql.NewOutboxRepository(db)
+		outboxWorker = outbox.NewWorker(outboxRepo, webhookRepo, webhookDispatcher, outbox.WorkerOptions{
+			ReplicaID: replicaID,
+		})
+		outboxWorker.Start()
 	}
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
@@ -399,6 +427,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			TeamService:                    teamSvc,
 			SecurityPolicyService:          securityPolicySvc,
 			WebhookService:                 webhookSvc,
+			AlertIntegrationService:        alertIntegrationSvc,
+			AlertIntakeService:             alertIntakeSvc,
+			IncidentService:                incidentSvc,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
 			MetricsEnabled:                 cfg.MetricsEnabled,
@@ -443,6 +474,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			TargetPools:           targetPools,
 			ControlPlaneStore:     cpStore,
 			AuditGroupCommitter:   auditCommitter,
+			OutboxWorker:          outboxWorker,
 			WebhookDispatcher:     webhookDispatcher,
 			ActiveQueryRegistry:   queryExecutionSvc.ActiveQueryRegistry(),
 			LoginRateLimiter:      loginRateLimiter,

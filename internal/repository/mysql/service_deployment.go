@@ -21,7 +21,7 @@ func NewDeploymentRepository(db *sql.DB) *DeploymentRepository { return &Deploym
 
 func (r *DeploymentRepository) IsDeploymentEnvironment(ctx context.Context, id uint64) (bool, error) {
 	var allowed bool
-	err := r.db.QueryRowContext(ctx, `select exists (select 1 from environments e where e.id=? and `+nonProductionDeploymentEnvironment+`)`, id).Scan(&allowed)
+	err := r.db.QueryRowContext(ctx, `select exists (select 1 from environments e where e.id=?)`, id).Scan(&allowed)
 	return allowed, err
 }
 
@@ -51,9 +51,12 @@ func (r *DeploymentRepository) RecordDeployment(ctx context.Context, actor servi
 	}
 
 	// Lock the service and its Environment while validating and writing a new receipt.
+	// Per v1.2.0 ADR-1, completed deployment receipts are accepted across all
+	// canonical environment tiers including production so P1/P2 incidents
+	// correlate recent 24-hour releases.
 	var serviceID uint64
 	err = tx.QueryRowContext(ctx, `select r.id from resources r join environments e on e.id=r.environment_id
-		where r.id=? and r.environment_id=? and r.resource_type='service' and r.archived_at is null and `+nonProductionDeploymentEnvironment+` for update`, receipt.ServiceID, receipt.EnvironmentID).Scan(&serviceID)
+		where r.id=? and r.environment_id=? and r.resource_type='service' and r.archived_at is null for update`, receipt.ServiceID, receipt.EnvironmentID).Scan(&serviceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		if stored, err := replay(); !errors.Is(err, sql.ErrNoRows) {
 			return stored, err

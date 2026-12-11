@@ -175,6 +175,24 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"admin team member upsert stays operator session only", http.MethodPut, "/admin/teams/1/members/7", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin team member remove stays operator session only", http.MethodDelete, "/admin/teams/1/members/7", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin team scopes replace stays operator session only", http.MethodPut, "/admin/teams/1/scopes", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin alert integrations list stays operator session only", http.MethodGet, "/admin/alert-integrations", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin alert integrations create stays operator session only", http.MethodPost, "/admin/alert-integrations", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin alert integrations update stays operator session only", http.MethodPatch, "/admin/alert-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin alert integrations delete stays operator session only", http.MethodDelete, "/admin/alert-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin alert integrations rotate stays operator session only", http.MethodPost, "/admin/alert-integrations/1/rotate-secret", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"alert silences list stays operator session only", http.MethodGet, "/alert-silences", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"alert silences create stays operator session only", http.MethodPost, "/alert-silences", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"alert silences expire stays operator session only", http.MethodDelete, "/alert-silences/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents list stays operator session only", http.MethodGet, "/incidents", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents create stays operator session only", http.MethodPost, "/incidents", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents detail stays operator session only", http.MethodGet, "/incidents/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents acknowledge stays operator session only", http.MethodPost, "/incidents/1/acknowledge", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents mitigate stays operator session only", http.MethodPost, "/incidents/1/mitigate", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents resolve stays operator session only", http.MethodPost, "/incidents/1/resolve", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents reopen stays operator session only", http.MethodPost, "/incidents/1/reopen", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents add note stays operator session only", http.MethodPost, "/incidents/1/notes", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents postmortem stays operator session only", http.MethodPut, "/incidents/1/postmortem", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incidents link investigation stays operator session only", http.MethodPost, "/incidents/1/link-investigation", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -193,6 +211,9 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.TeamService = &stubTeamBoundaryAPI{}
 			server.deps.SecurityPolicyService = &stubSecurityPolicyBoundaryAPI{}
 			server.deps.WebhookService = &stubWebhookBoundaryAPI{}
+			server.deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
+			server.deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
+			server.deps.IncidentService = &stubIncidentBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

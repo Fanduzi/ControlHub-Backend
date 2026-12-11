@@ -110,7 +110,7 @@ func (r *stubWebhookServiceRepo) GetWebhookByID(context.Context, uint64) (*model
 	return r.rec, nil
 }
 
-func (r *stubWebhookServiceRepo) CreateWebhookWithAudit(_ context.Context, actor uint64, name, redactedURL, urlCiphertext, signingCipher string, events []string, format string, active bool, changes []model.AuditChange) (model.GovernanceWebhook, error) {
+func (r *stubWebhookServiceRepo) CreateWebhookWithAudit(_ context.Context, actor uint64, name, redactedURL, urlCiphertext, signingCipher string, events []string, format string, active bool, teamID *uint64, changes []model.AuditChange) (model.GovernanceWebhook, error) {
 	r.lastURL = redactedURL
 	r.lastCT = urlCiphertext
 	r.changes = changes
@@ -122,6 +122,7 @@ func (r *stubWebhookServiceRepo) CreateWebhookWithAudit(_ context.Context, actor
 		EventTypes:       events,
 		PayloadFormat:    format,
 		IsActive:         active,
+		TeamID:           teamID,
 		CreatedByUserID:  actor,
 	}
 	r.rec = &model.GovernanceWebhookRecord{

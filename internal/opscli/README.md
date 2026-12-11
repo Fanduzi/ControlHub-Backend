@@ -14,6 +14,7 @@ Explicit, operator-invoked database maintenance commands shared by `controlhub` 
 | collect_health.go | Read-only TCP health collector (`controlhub collect health`) that discovers active `database_instance` CIs via env-var Machine Credential auth, dials host:port without SQL sessions/credentials, and reports canonical `healthy`/`warning`/`critical` observations |
 | vault_rewrap.go | Vault master-key keyring resolution (`CONTROLHUB_CREDENTIAL_ENCRYPTION_*` / `JWT_SECRET`), atomic `query_credential_secrets` re-encryption with counts-only audit, and zero-secret reporting |
 | audit_prune.go | Bounded chunked `audit_events` retention pruning (`--before-days` hard floor 7, `--batch-size` 1..10000, `--dry-run`) |
+| outbox_prune.go | Bounded chunked pruning of aged terminal `ops_event_outbox` rows (`delivered`, `superseded`, `dead_letter`) and their child `ops_event_deliveries` rows while preserving `RESTRICT` FKs (`controlhub outbox prune`) |
 | opscli_test.go | Unit tests for strict subcommand parsing, password-safe DSN and credential errors, report redaction, vault rewrap, audit prune, and sqlmock seams |
 | collect_health_test.go | Unit tests covering `controlhub collect health` flag validation, env-only bearer auth, pagination, loopback TCP probing, `--dry-run`, `--environment`, and failure paths |
 | deploy_artifacts_test.go | Static verification of Helm chart metadata/templates, Prometheus alerting rules, Grafana dashboard metrics, and release workflow YAML |

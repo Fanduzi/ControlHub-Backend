@@ -28,7 +28,7 @@ func NewWebhookRepository(db *sql.DB) *WebhookRepository {
 
 func (r *WebhookRepository) ListWebhooks(ctx context.Context) ([]model.GovernanceWebhook, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		select id, name, url, event_types, payload_format, is_active, created_by_user_id,
+		select id, name, url, event_types, payload_format, is_active, team_id, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		order by id desc
@@ -54,7 +54,7 @@ func (r *WebhookRepository) ListWebhooks(ctx context.Context) ([]model.Governanc
 
 func (r *WebhookRepository) GetWebhookByID(ctx context.Context, id uint64) (*model.GovernanceWebhookRecord, error) {
 	row := r.db.QueryRowContext(ctx, `
-		select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
+		select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, team_id, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where id = ?
@@ -70,13 +70,35 @@ func (r *WebhookRepository) GetWebhookByID(ctx context.Context, id uint64) (*mod
 }
 
 func (r *WebhookRepository) ListActiveByEventType(ctx context.Context, eventType string) ([]model.GovernanceWebhookRecord, error) {
-	rows, err := r.db.QueryContext(ctx, `
-		select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id,
-		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
-		from governance_webhooks
-		where is_active = 1
-		order by id asc
-	`)
+	return r.ListActiveByEventTypeAndTeam(ctx, eventType, nil)
+}
+
+// ListActiveByEventTypeAndTeam resolves active webhooks subscribed to eventType
+// under ADR-3 team-scoped routing:
+//   - teamID != nil: matches webhooks with team_id = ? OR admin-explicit global (team_id IS NULL)
+//   - teamID == nil: matches global (team_id IS NULL) webhooks only
+func (r *WebhookRepository) ListActiveByEventTypeAndTeam(ctx context.Context, eventType string, teamID *uint64) ([]model.GovernanceWebhookRecord, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if teamID != nil && *teamID > 0 {
+		rows, err = r.db.QueryContext(ctx, `
+			select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, team_id, created_by_user_id,
+			       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
+			from governance_webhooks
+			where is_active = 1 and (team_id is null or team_id = ?)
+			order by id asc
+		`, *teamID)
+	} else {
+		rows, err = r.db.QueryContext(ctx, `
+			select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, team_id, created_by_user_id,
+			       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
+			from governance_webhooks
+			where is_active = 1 and team_id is null
+			order by id asc
+		`)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list active governance webhooks: %w", err)
 	}
@@ -105,6 +127,7 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 	eventTypes []string,
 	payloadFormat string,
 	isActive bool,
+	teamID *uint64,
 	changes []model.AuditChange,
 ) (model.GovernanceWebhook, error) {
 	eventsJSON, err := json.Marshal(eventTypes)
@@ -120,14 +143,26 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var teamArg any
+	if teamID != nil && *teamID > 0 {
+		ok, err := rowExistsByID(ctx, tx, `select 1 from teams where id = ? and archived_at is null`, *teamID)
+		if err != nil {
+			return model.GovernanceWebhook{}, err
+		}
+		if !ok {
+			return model.GovernanceWebhook{}, service.ErrTeamNotFound
+		}
+		teamArg = *teamID
+	}
+
 	var urlCipherArg any
 	if urlCiphertext != "" {
 		urlCipherArg = urlCiphertext
 	}
 	res, err := tx.ExecContext(ctx, `
-		insert into governance_webhooks (name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id)
-		values (?, ?, ?, ?, ?, ?, ?, ?)
-	`, name, redactedURL, urlCipherArg, signingSecretCiphertext, string(eventsJSON), payloadFormat, isActive, actorUserID)
+		insert into governance_webhooks (name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active, team_id, created_by_user_id)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, name, redactedURL, urlCipherArg, signingSecretCiphertext, string(eventsJSON), payloadFormat, isActive, teamArg, actorUserID)
 	if err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("insert governance webhook: %w", err)
 	}
@@ -144,7 +179,7 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 	}
 
 	row := tx.QueryRowContext(ctx, `
-		select id, name, url, event_types, payload_format, is_active, created_by_user_id,
+		select id, name, url, event_types, payload_format, is_active, team_id, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where id = ?
@@ -174,13 +209,14 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 
 	var currentName, currentURL, currentCiphertext, currentEventsRaw, currentPayloadFormat string
 	var currentURLCiphertext sql.NullString
+	var currentTeamID sql.Null[uint64]
 	var currentActive bool
 	err = tx.QueryRowContext(ctx, `
-		select name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active
+		select name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active, team_id
 		from governance_webhooks
 		where id = ?
 		for update
-	`, id).Scan(&currentName, &currentURL, &currentURLCiphertext, &currentCiphertext, &currentEventsRaw, &currentPayloadFormat, &currentActive)
+	`, id).Scan(&currentName, &currentURL, &currentURLCiphertext, &currentCiphertext, &currentEventsRaw, &currentPayloadFormat, &currentActive, &currentTeamID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.GovernanceWebhook{}, service.ErrWebhookNotFound
@@ -213,12 +249,30 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 	if patch.IsActive != nil {
 		currentActive = *patch.IsActive
 	}
+	var teamArg any
+	if currentTeamID.Valid {
+		teamArg = currentTeamID.V
+	}
+	if patch.TeamIDSet {
+		if patch.TeamID == nil {
+			teamArg = nil
+		} else {
+			ok, err := rowExistsByID(ctx, tx, `select 1 from teams where id = ? and archived_at is null`, *patch.TeamID)
+			if err != nil {
+				return model.GovernanceWebhook{}, err
+			}
+			if !ok {
+				return model.GovernanceWebhook{}, service.ErrTeamNotFound
+			}
+			teamArg = *patch.TeamID
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		update governance_webhooks
-		set name = ?, url = ?, url_ciphertext = ?, signing_secret_ciphertext = ?, event_types = ?, payload_format = ?, is_active = ?
+		set name = ?, url = ?, url_ciphertext = ?, signing_secret_ciphertext = ?, event_types = ?, payload_format = ?, is_active = ?, team_id = ?
 		where id = ?
-	`, currentName, currentURL, currentURLCiphertext, currentCiphertext, currentEventsRaw, currentPayloadFormat, currentActive, id); err != nil {
+	`, currentName, currentURL, currentURLCiphertext, currentCiphertext, currentEventsRaw, currentPayloadFormat, currentActive, teamArg, id); err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("update governance webhook: %w", err)
 	}
 
@@ -230,7 +284,7 @@ func (r *WebhookRepository) UpdateWebhookWithAudit(
 	}
 
 	row := tx.QueryRowContext(ctx, `
-		select id, name, url, event_types, payload_format, is_active, created_by_user_id,
+		select id, name, url, event_types, payload_format, is_active, team_id, created_by_user_id,
 		       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
 		from governance_webhooks
 		where id = ?
@@ -361,7 +415,7 @@ func (r *WebhookRepository) RecordReplayDeliveryWithAudit(
 func (r *WebhookRepository) ListDeliveries(ctx context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		select id, webhook_id, delivery_uuid, event_type, payload_format, status,
-		       http_status, attempts, error_summary, payload_json, replayed_from_id,
+		       http_status, attempts, error_summary, payload_json, replayed_from_id, outbox_event_id,
 		       created_at, completed_at
 		from governance_webhook_deliveries
 		where webhook_id = ?
@@ -390,7 +444,7 @@ func (r *WebhookRepository) ListDeliveries(ctx context.Context, webhookID uint64
 func (r *WebhookRepository) GetDeliveryByID(ctx context.Context, webhookID, deliveryID uint64) (*model.GovernanceWebhookDelivery, error) {
 	row := r.db.QueryRowContext(ctx, `
 		select id, webhook_id, delivery_uuid, event_type, payload_format, status,
-		       http_status, attempts, error_summary, payload_json, replayed_from_id,
+		       http_status, attempts, error_summary, payload_json, replayed_from_id, outbox_event_id,
 		       created_at, completed_at
 		from governance_webhook_deliveries
 		where webhook_id = ? and id = ?
@@ -414,6 +468,10 @@ func insertDeliveryTx(ctx context.Context, tx *sql.Tx, rec webhook.DeliveryRecor
 	if rec.ReplayedFromID != nil {
 		replayedFromArg = *rec.ReplayedFromID
 	}
+	var outboxEventArg any
+	if rec.OutboxEventID != nil && *rec.OutboxEventID > 0 {
+		outboxEventArg = *rec.OutboxEventID
+	}
 	createdAt := rec.CreatedAt.UTC()
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
@@ -434,11 +492,19 @@ func insertDeliveryTx(ctx context.Context, tx *sql.Tx, rec webhook.DeliveryRecor
 	res, err := tx.ExecContext(ctx, `
 		insert into governance_webhook_deliveries (
 			webhook_id, delivery_uuid, event_type, payload_format, status,
-			http_status, attempts, error_summary, payload_json, replayed_from_id,
+			http_status, attempts, error_summary, payload_json, replayed_from_id, outbox_event_id,
 			created_at, completed_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		on duplicate key update
+			status = values(status),
+			http_status = values(http_status),
+			attempts = attempts + 1,
+			error_summary = values(error_summary),
+			payload_json = values(payload_json),
+			completed_at = values(completed_at),
+			id = last_insert_id(id)
 	`, rec.WebhookID, rec.DeliveryUUID, rec.EventType, format, rec.Status,
-		httpStatusArg, attempts, rec.ErrorSummary, rec.PayloadJSON, replayedFromArg,
+		httpStatusArg, attempts, rec.ErrorSummary, rec.PayloadJSON, replayedFromArg, outboxEventArg,
 		createdAt, completedAt)
 	if err != nil {
 		return model.GovernanceWebhookDelivery{}, fmt.Errorf("insert governance webhook delivery: %w", err)
@@ -450,7 +516,7 @@ func insertDeliveryTx(ctx context.Context, tx *sql.Tx, rec webhook.DeliveryRecor
 
 	row := tx.QueryRowContext(ctx, `
 		select id, webhook_id, delivery_uuid, event_type, payload_format, status,
-		       http_status, attempts, error_summary, payload_json, replayed_from_id,
+		       http_status, attempts, error_summary, payload_json, replayed_from_id, outbox_event_id,
 		       created_at, completed_at
 		from governance_webhook_deliveries
 		where id = ?
@@ -486,6 +552,7 @@ func scanGovernanceWebhookDelivery(s webhookRowScanner) (model.GovernanceWebhook
 	var item model.GovernanceWebhookDelivery
 	var httpStatus sql.NullInt64
 	var replayedFrom sql.NullInt64
+	var outboxEventID sql.Null[uint64]
 	if err := s.Scan(
 		&item.ID,
 		&item.WebhookID,
@@ -498,6 +565,7 @@ func scanGovernanceWebhookDelivery(s webhookRowScanner) (model.GovernanceWebhook
 		&item.ErrorSummary,
 		&item.PayloadJSON,
 		&replayedFrom,
+		&outboxEventID,
 		&item.CreatedAt,
 		&item.CompletedAt,
 	); err != nil {
@@ -510,6 +578,10 @@ func scanGovernanceWebhookDelivery(s webhookRowScanner) (model.GovernanceWebhook
 	if replayedFrom.Valid {
 		id := uint64(replayedFrom.Int64)
 		item.ReplayedFromID = &id
+	}
+	if outboxEventID.Valid {
+		v := outboxEventID.V
+		item.OutboxEventID = &v
 	}
 	item.CreatedAt = item.CreatedAt.UTC()
 	item.CompletedAt = item.CompletedAt.UTC()
@@ -542,6 +614,7 @@ type webhookRowScanner interface {
 func scanGovernanceWebhook(s webhookRowScanner) (model.GovernanceWebhook, error) {
 	var item model.GovernanceWebhook
 	var rawEvents string
+	var teamID sql.Null[uint64]
 	var lastDeliveryAt sql.NullTime
 	var lastStatus sql.NullString
 	var lastCode sql.NullInt64
@@ -552,6 +625,7 @@ func scanGovernanceWebhook(s webhookRowScanner) (model.GovernanceWebhook, error)
 		&rawEvents,
 		&item.PayloadFormat,
 		&item.IsActive,
+		&teamID,
 		&item.CreatedByUserID,
 		&item.CreatedAt,
 		&item.UpdatedAt,
@@ -570,6 +644,10 @@ func scanGovernanceWebhook(s webhookRowScanner) (model.GovernanceWebhook, error)
 	}
 	if item.EventTypes == nil {
 		item.EventTypes = []string{}
+	}
+	if teamID.Valid {
+		v := teamID.V
+		item.TeamID = &v
 	}
 	item.HasSigningSecret = true
 	if lastDeliveryAt.Valid {
@@ -590,6 +668,7 @@ func scanGovernanceWebhook(s webhookRowScanner) (model.GovernanceWebhook, error)
 func scanGovernanceWebhookRecord(s webhookRowScanner) (model.GovernanceWebhookRecord, error) {
 	var rec model.GovernanceWebhookRecord
 	var rawEvents string
+	var teamID sql.Null[uint64]
 	var lastDeliveryAt sql.NullTime
 	var lastStatus sql.NullString
 	var lastCode sql.NullInt64
@@ -602,6 +681,7 @@ func scanGovernanceWebhookRecord(s webhookRowScanner) (model.GovernanceWebhookRe
 		&rawEvents,
 		&rec.PayloadFormat,
 		&rec.IsActive,
+		&teamID,
 		&rec.CreatedByUserID,
 		&rec.CreatedAt,
 		&rec.UpdatedAt,
@@ -619,6 +699,10 @@ func scanGovernanceWebhookRecord(s webhookRowScanner) (model.GovernanceWebhookRe
 	}
 	if rec.EventTypes == nil {
 		rec.EventTypes = []string{}
+	}
+	if teamID.Valid {
+		v := teamID.V
+		rec.TeamID = &v
 	}
 	rec.HasSigningSecret = rec.SigningSecretCiphertext != ""
 	if lastDeliveryAt.Valid {

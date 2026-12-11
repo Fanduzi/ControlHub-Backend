@@ -44,8 +44,19 @@ type DeliveryRecordInput struct {
 	ErrorSummary   string
 	PayloadJSON    string
 	ReplayedFromID *uint64
+	OutboxEventID  *uint64
 	CreatedAt      time.Time
 	CompletedAt    time.Time
+}
+
+// DeliverOnceOutcome reports the synchronous single-attempt delivery result
+// returned to the durable outbox worker for one specific webhook target.
+type DeliverOnceOutcome struct {
+	Succeeded  bool
+	Retryable  bool
+	RetryAfter time.Duration
+	HTTPStatus *int
+	ErrorCode  string
 }
 
 // ReplaySendOutcome reports the synchronous HTTP outcome of a manual delivery replay.
@@ -313,6 +324,159 @@ func (d *Dispatcher) SendReplay(ctx context.Context, targetURL, signingSecret, p
 		StartedAt:    startedAt,
 		CompletedAt:  completedAt,
 	}
+}
+
+// DeliverOnce synchronously performs ONE HTTP delivery attempt to target using
+// the caller-supplied deterministic deliveryID (no internal retries). WeCom
+// rate limiting (wecom_rate_limited and errcode 45009) is surfaced as Retryable
+// with a refill delay so the durable outbox retries instead of dropping.
+func (d *Dispatcher) DeliverOnce(
+	ctx context.Context,
+	target model.GovernanceWebhookRecord,
+	ev model.GovernanceWebhookEvent,
+	deliveryID string,
+	outboxEventID *uint64,
+) DeliverOnceOutcome {
+	if d == nil || d.cipher == nil {
+		return DeliverOnceOutcome{Retryable: true, ErrorCode: "dispatcher_unavailable"}
+	}
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = d.now().UTC()
+	}
+	if strings.TrimSpace(deliveryID) == "" {
+		deliveryID = newDeliveryID()
+	}
+	format := normalizePayloadFormat(target.PayloadFormat)
+	startedAt := d.now().UTC()
+
+	secret, decErr := d.cipher.Decrypt(target.SigningSecretCiphertext)
+	if decErr != nil {
+		d.failed.Add(1)
+		return DeliverOnceOutcome{Retryable: false, ErrorCode: "secret_decrypt_failed"}
+	}
+	targetURL := target.URL
+	if target.URLCiphertext != "" {
+		decryptedURL, urlErr := d.cipher.Decrypt(target.URLCiphertext)
+		if urlErr != nil {
+			d.failed.Add(1)
+			return DeliverOnceOutcome{Retryable: false, ErrorCode: "url_decrypt_failed"}
+		}
+		targetURL = decryptedURL
+	}
+	body, fmtErr := FormatPayload(format, deliveryID, ev)
+	if fmtErr != nil {
+		d.failed.Add(1)
+		return DeliverOnceOutcome{Retryable: false, ErrorCode: "encode_failed"}
+	}
+
+	var statusCode *int
+	var errCode string
+	var retryAfter time.Duration
+
+	if format == model.WebhookPayloadFormatWeCom {
+		allowed, wait := d.allowWeComSendWithWait(target.ID)
+		if !allowed {
+			errCode = "wecom_rate_limited"
+			retryAfter = wait
+		}
+	}
+	if errCode == "" {
+		statusCode, errCode = d.sendRawOnce(ctx, targetURL, secret, format, deliveryID, ev.EventType, body)
+	}
+
+	completedAt := d.now().UTC()
+	succeeded := errCode == ""
+	statusLabel := "failed"
+	if succeeded {
+		statusLabel = "succeeded"
+		d.delivered.Add(1)
+	} else {
+		d.failed.Add(1)
+	}
+
+	if d.store != nil {
+		updateCtx, updateCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		_ = d.store.UpdateDeliveryStatus(updateCtx, target.ID, completedAt, statusLabel, statusCode)
+		_, _ = d.store.RecordDelivery(updateCtx, DeliveryRecordInput{
+			WebhookID:     target.ID,
+			DeliveryUUID:  deliveryID,
+			EventType:     ev.EventType,
+			PayloadFormat: format,
+			Status:        statusLabel,
+			HTTPStatus:    statusCode,
+			Attempts:      1,
+			ErrorSummary:  truncateErrorSummary(errCode),
+			PayloadJSON:   string(body),
+			OutboxEventID: outboxEventID,
+			CreatedAt:     startedAt,
+			CompletedAt:   completedAt,
+		})
+		updateCancel()
+	}
+
+	if succeeded {
+		return DeliverOnceOutcome{Succeeded: true, HTTPStatus: statusCode}
+	}
+	retryable := isOutboxDeliveryRetryable(errCode, statusCode)
+	if errCode == "wecom_errcode_45009" && retryAfter <= 0 {
+		retryAfter = 15 * time.Second
+	}
+	return DeliverOnceOutcome{
+		Succeeded:  false,
+		Retryable:  retryable,
+		RetryAfter: retryAfter,
+		HTTPStatus: statusCode,
+		ErrorCode:  errCode,
+	}
+}
+
+func isOutboxDeliveryRetryable(errCode string, statusCode *int) bool {
+	switch errCode {
+	case "wecom_rate_limited", "wecom_errcode_45009", "delivery_timeout", "delivery_network_error":
+		return true
+	case "webhook_url_forbidden", "wecom_errcode_93000", "validation_failed", "request_build_failed", "redirect_blocked":
+		return false
+	}
+	if statusCode != nil && *statusCode >= 400 && *statusCode < 500 && *statusCode != http.StatusRequestTimeout && *statusCode != http.StatusTooManyRequests {
+		return false
+	}
+	return true
+}
+
+func (d *Dispatcher) allowWeComSendWithWait(webhookID uint64) (bool, time.Duration) {
+	if webhookID == 0 {
+		return true, 0
+	}
+	now := d.now().UTC()
+	d.wecomMu.Lock()
+	defer d.wecomMu.Unlock()
+	if d.wecomBuckets == nil {
+		d.wecomBuckets = make(map[uint64]*wecomTokenBucket)
+	}
+	b, ok := d.wecomBuckets[webhookID]
+	if !ok {
+		b = &wecomTokenBucket{tokens: wecomBurstCapacity, lastRefill: now}
+		d.wecomBuckets[webhookID] = b
+	}
+	elapsed := now.Sub(b.lastRefill).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * wecomRefillPerSecond
+		if b.tokens > wecomBurstCapacity {
+			b.tokens = wecomBurstCapacity
+		}
+		b.lastRefill = now
+	}
+	if b.tokens < 1.0 {
+		needed := 1.0 - b.tokens
+		waitSec := needed / wecomRefillPerSecond
+		wait := time.Duration(waitSec*float64(time.Second)) + 100*time.Millisecond
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return false, wait
+	}
+	b.tokens -= 1.0
+	return true, 0
 }
 
 func (d *Dispatcher) worker() {

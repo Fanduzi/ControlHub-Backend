@@ -52,6 +52,8 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 | query_credential_test.go | Runtime-status and upsert-request validation tests (fail-closed enum, all-environments confirmation) |
 | query_disclosure_test.go | Disclosure-mode and upsert-request validation tests (fail-closed mode, engine-agnostic identifier shape incl. NUL rejection and wide PostgreSQL names, legacy ASCII scope rule) |
 | query_saved_statement_test.go | Saved-statement scope, create, and update request validation tests (fail-closed scope, name bounds/control chars, statement size) |
+| alert_integration.go | Inbound alert integration (`CHAR(43)` base64url key, `chai_` secret prefix, provider allowlist, priority ceiling clamping, safe `https?://` URL validation, bounded 64-label sanitization), bounded 7-day alert silences, and ingest result types |
+| incident.go | Operational incident lifecycle states/severities, denormalized immutable scope columns, server-fingerprinted alert views, timeline events, generic `incident_links`, and live read-time `{id, restricted: true}` redaction stubs for correlated CIs and shared investigations |
 
 ## Exports
 
