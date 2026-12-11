@@ -8110,6 +8110,799 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/im-callbacks/{callbackKey}:
+    post:
+      summary: Process a zero-trust enterprise IM interactive approval callback
+      description: >
+        Public cryptographically authenticated inbound IM interactive approval
+        callback mounted outside operator JWT middleware. Verifies Slack,
+        Feishu/Lark, WeCom, or DingTalk signatures on exact raw bytes within
+        +/-300s, enforces expectedTenantId isolation, deduplicates replay nonces
+        in im_callback_nonces, resolves actors strictly via admin-verified
+        user_im_identities with live user/role/MFA/AccessScope re-checks, and
+        enforces ADR-7 hard non-production low/medium risk approval boundaries.
+      operationId: processIMCallback
+      security: []
+      parameters:
+        - in: path
+          name: callbackKey
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Verified IM callback processed or Feishu url_verification challenge answered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IMCallbackActionResult"
+        "400":
+          description: Malformed IM callback payload or unsupported entity/action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Uniform authentication refusal for unknown/inactive key, bad signature, stale timestamp, or tenant mismatch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-production boundary refusal (im_callback_production_forbidden), unbound identity, inactive/viewer actor, MFA required, or self-approval denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target entity not found or outside approver AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Replayed callback nonce (callback_replayed) or invalid target state transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: IM callback body exceeds 256 KiB limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Compressed Content-Encoding rejected for IM callbacks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: IM callback rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/ci-webhooks/{integrationKey}:
+    post:
+      summary: Record automated CI/CD deployment receipts and guarded change transitions
+      description: >
+        Public secret/HMAC-authenticated inbound CI/CD webhook intake mounted
+        outside operator JWT middleware. Authenticates GitHub Actions
+        (X-Hub-Signature-256), GitLab CI (X-Gitlab-Token), ArgoCD, and Generic
+        integrations, correlates strictly to a unique active in-bounds service CI,
+        records idempotent service_deployments rows with actor_ci_integration_id,
+        and advances already-approved linked change requests strictly without
+        self-approval or freeze overrides (ADR-8).
+      operationId: ingestCIWebhook
+      security: []
+      parameters:
+        - in: path
+          name: integrationKey
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: CI/CD receipt accepted and processed idempotently
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CIWebhookReceiptResult"
+        "400":
+          description: Malformed CI payload, invalid sourceUrl, or prefix violation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Uniform authentication refusal for unknown/inactive key or invalid signature/token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Deployment receipt conflict, unapproved change transition, active freeze, expired approval, spec drift, or scope mismatch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: CI webhook body exceeds 256 KiB limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Compressed Content-Encoding rejected for CI webhooks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Service CI correlation failed or fell outside allowedEnvironmentId
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: CI webhook rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/im-callbacks:
+    get:
+      summary: List configured IM interactive callback channels
+      description: Fresh administrator operator session only. Never returns encrypted signing secrets or verification tokens.
+      operationId: listIMCallbacks
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Configured IM callback channels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IMCallbackConfigListResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create an IM interactive callback channel
+      description: Fresh administrator operator session only. Seals provider signing secret and optional verification token under the Vault keyring.
+      operationId: createIMCallback
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IMCallbackConfigCreateRequest"
+      responses:
+        "201":
+          description: Created IM callback channel metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IMCallbackConfig"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/im-callbacks/rewrap:
+    post:
+      summary: Re-encrypt IM callback secrets under the active primary Vault key
+      description: Fresh administrator operator session only. Atomically rewraps legacy-keyed IM callback ciphertexts and records a counts-only audit event.
+      operationId: rewrapIMCallbacks
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Counts-only Vault rewrap summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretRewrapResult"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/im-callbacks/{id}:
+    get:
+      summary: Get one IM interactive callback channel
+      description: Fresh administrator operator session only.
+      operationId: getIMCallback
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: IM callback channel metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IMCallbackConfig"
+        "400":
+          description: Invalid ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: IM callback config not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update an IM interactive callback channel
+      description: Fresh administrator operator session only.
+      operationId: updateIMCallback
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IMCallbackConfigUpdateRequest"
+      responses:
+        "200":
+          description: Updated IM callback channel metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IMCallbackConfig"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: IM callback config not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an IM interactive callback channel
+      description: Fresh administrator operator session only.
+      operationId: deleteIMCallback
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: IM callback channel deleted
+        "400":
+          description: Invalid ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: IM callback config not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/im-identities:
+    get:
+      summary: List admin-verified operator IM identity bindings
+      description: Fresh administrator operator session only.
+      operationId: listIMIdentities
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: userId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: provider
+          required: false
+          schema:
+            type: string
+            enum: [slack, feishu, wecom, dingtalk]
+      responses:
+        "200":
+          description: Verified user IM identity bindings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserIMIdentityListResponse"
+        "400":
+          description: Invalid filter query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Bind an operator account to an external enterprise IM identity
+      description: Fresh administrator operator session only. Enforces tenant-scoped unique bindings (ADR-6).
+      operationId: createIMIdentity
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserIMIdentityCreateRequest"
+      responses:
+        "201":
+          description: Created IM identity binding
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserIMIdentity"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Operator user not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate IM identity binding
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/im-identities/{id}:
+    delete:
+      summary: Unbind an operator external IM identity
+      description: Fresh administrator operator session only.
+      operationId: deleteIMIdentity
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: IM identity binding deleted
+        "400":
+          description: Invalid ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: IM identity binding not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/ci-integrations:
+    get:
+      summary: List configured CI/CD webhook integrations
+      description: Fresh administrator operator session only. Never echoes chci_ secrets or ciphertexts.
+      operationId: listCIIntegrations
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Configured CI/CD integrations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CIIntegrationListResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a CI/CD deployment receipt webhook integration
+      description: Fresh administrator operator session only. Returns the one-time chci_ secret with Cache-Control no-store.
+      operationId: createCIIntegration
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CIIntegrationCreateRequest"
+      responses:
+        "201":
+          description: Created CI/CD integration and one-time secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CIIntegrationWithSecret"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced environment or team not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/ci-integrations/rewrap:
+    post:
+      summary: Re-encrypt CI/CD integration secrets under the active primary Vault key
+      description: Fresh administrator operator session only. Atomically rewraps legacy-keyed CI secrets and records a counts-only audit event.
+      operationId: rewrapCIIntegrations
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Counts-only Vault rewrap summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretRewrapResult"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/ci-integrations/{id}:
+    get:
+      summary: Get one CI/CD webhook integration
+      description: Fresh administrator operator session only.
+      operationId: getCIIntegration
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: CI/CD integration metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CIIntegration"
+        "400":
+          description: Invalid ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: CI/CD integration not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update a CI/CD webhook integration
+      description: Fresh administrator operator session only.
+      operationId: updateCIIntegration
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CIIntegrationUpdateRequest"
+      responses:
+        "200":
+          description: Updated CI/CD integration metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CIIntegration"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: CI/CD integration, environment, or team not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an unused CI/CD webhook integration
+      description: Fresh administrator operator session only. Rejects deletion with 409 ci_integration_in_use if recorded deployment receipts reference this integration.
+      operationId: deleteCIIntegration
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: CI/CD integration deleted
+        "400":
+          description: Invalid ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: CI/CD integration not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: CI/CD integration has recorded deployment receipts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/alert-integrations:
     get:
       summary: List inbound alert integrations
@@ -10520,7 +11313,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [k8s, host, collector, manual]
+            enum: [k8s, host, cloud, collector, manual]
         - in: query
           name: environmentId
           required: false
@@ -16051,11 +16844,17 @@ components:
             - alert_integration_not_found
             - alert_silence_not_found
             - bulk_resource_mutation_conflict
+            - callback_replayed
             - change_approval_expired
             - change_freeze_active
             - change_invalid_transition
             - change_not_found
+            - change_scope_mismatch
             - change_spec_changed
+            - ci_correlation_failed
+            - ci_integration_in_use
+            - ci_integration_not_found
+            - ci_webhook_rate_limited
             - client_execution_id_conflict
             - collector_state_limit
             - conflict
@@ -16071,6 +16870,13 @@ components:
             - forbidden_header
             - governance_window_already_cancelled
             - governance_window_not_found
+            - im_actor_forbidden
+            - im_callback_not_found
+            - im_callback_production_forbidden
+            - im_callback_rate_limited
+            - im_identity_conflict
+            - im_identity_not_bound
+            - im_identity_not_found
             - incident_invalid_transition
             - incident_not_found
             - internal_error
@@ -21337,7 +22143,7 @@ components:
           type: string
         source:
           type: string
-          enum: [k8s, host, collector, manual]
+          enum: [k8s, host, cloud, collector, manual]
         principalName:
           type: string
         machinePrincipalId:
@@ -22002,3 +22808,452 @@ components:
           maximum: 100
         isActive:
           type: boolean
+    IMCallbackConfig:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - callbackKey
+        - name
+        - provider
+        - expectedTenantId
+        - hasSigningSecret
+        - hasVerificationToken
+        - isActive
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - lastReceivedAt
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        callbackKey:
+          type: string
+        name:
+          type: string
+        provider:
+          type: string
+          enum: [slack, feishu, wecom, dingtalk]
+        expectedTenantId:
+          type: string
+        hasSigningSecret:
+          type: boolean
+        hasVerificationToken:
+          type: boolean
+        isActive:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastReceivedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    IMCallbackConfigListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/IMCallbackConfig"
+    IMCallbackConfigCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, provider, expectedTenantId, signingSecret]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        provider:
+          type: string
+          enum: [slack, feishu, wecom, dingtalk]
+        expectedTenantId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        signingSecret:
+          type: string
+          minLength: 1
+          maxLength: 512
+        verificationToken:
+          type: string
+          maxLength: 512
+        isActive:
+          type: boolean
+    IMCallbackConfigUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        expectedTenantId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        signingSecret:
+          type: string
+          minLength: 1
+          maxLength: 512
+        verificationToken:
+          oneOf:
+            - type: string
+              maxLength: 512
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        isActive:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+    UserIMIdentity:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - userId
+        - provider
+        - externalTenantId
+        - externalUserId
+        - displayHandle
+        - verifiedByUserId
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        userId:
+          type: integer
+          format: int64
+          minimum: 1
+        userEmail:
+          type: string
+        userDisplayName:
+          type: string
+        provider:
+          type: string
+          enum: [slack, feishu, wecom, dingtalk]
+        externalTenantId:
+          type: string
+        externalUserId:
+          type: string
+        displayHandle:
+          type: string
+        verifiedByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    UserIMIdentityListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserIMIdentity"
+    UserIMIdentityCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [userId, provider, externalTenantId, externalUserId]
+      properties:
+        userId:
+          type: integer
+          format: int64
+          minimum: 1
+        provider:
+          type: string
+          enum: [slack, feishu, wecom, dingtalk]
+        externalTenantId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        externalUserId:
+          type: string
+          minLength: 1
+          maxLength: 191
+        displayHandle:
+          type: string
+          maxLength: 128
+    IMCallbackActionResult:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+        provider:
+          type: string
+        entityType:
+          type: string
+        entityId:
+          type: integer
+          format: int64
+          minimum: 1
+        action:
+          type: string
+        outcome:
+          type: string
+        challenge:
+          type: string
+        message:
+          type: string
+    CIIntegration:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - integrationKey
+        - name
+        - provider
+        - allowedEnvironmentId
+        - defaultEnvironmentId
+        - defaultTeamId
+        - allowedSourceUrlPrefix
+        - autoCreateIncidentOnFailure
+        - isActive
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - lastIngestedAt
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        integrationKey:
+          type: string
+        name:
+          type: string
+        provider:
+          type: string
+          enum: [github_actions, gitlab_ci, argocd, generic]
+        allowedEnvironmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        defaultEnvironmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        defaultTeamId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        allowedSourceUrlPrefix:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        autoCreateIncidentOnFailure:
+          type: boolean
+        isActive:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastIngestedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    CIIntegrationWithSecret:
+      type: object
+      additionalProperties: false
+      required: [integration, secret]
+      properties:
+        integration:
+          $ref: "#/components/schemas/CIIntegration"
+        secret:
+          type: string
+    CIIntegrationListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CIIntegration"
+    CIIntegrationCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, provider]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        provider:
+          type: string
+          enum: [github_actions, gitlab_ci, argocd, generic]
+        allowedEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        defaultEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        defaultTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+        allowedSourceUrlPrefix:
+          type: string
+          maxLength: 255
+        autoCreateIncidentOnFailure:
+          type: boolean
+        isActive:
+          type: boolean
+    CIIntegrationUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        allowedEnvironmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        defaultEnvironmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        defaultTeamId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        allowedSourceUrlPrefix:
+          oneOf:
+            - type: string
+              maxLength: 255
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        autoCreateIncidentOnFailure:
+          type: boolean
+        isActive:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+    CIWebhookReceiptResult:
+      type: object
+      additionalProperties: false
+      required:
+        - eventId
+        - provider
+        - status
+        - serviceId
+        - serviceName
+        - environmentId
+        - environmentTier
+        - deploymentRecorded
+        - deploymentReplayed
+        - changeTransitioned
+        - incidentCreated
+      properties:
+        eventId:
+          type: string
+        provider:
+          type: string
+        status:
+          type: string
+        serviceId:
+          type: integer
+          format: int64
+          minimum: 1
+        serviceName:
+          type: string
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        environmentTier:
+          type: string
+        deploymentRecorded:
+          type: boolean
+        deploymentReplayed:
+          type: boolean
+        changeId:
+          type: integer
+          format: int64
+          minimum: 1
+        changeKey:
+          type: string
+        changeTransitioned:
+          type: boolean
+        changeStatus:
+          type: string
+        changeTransitionSkippedReason:
+          type: string
+        incidentCreated:
+          type: boolean
+        incidentKey:
+          type: string

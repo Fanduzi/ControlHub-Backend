@@ -1,0 +1,250 @@
+package service
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+)
+
+func signSlackForTest(secret, ts string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("v0:" + ts + ":" + string(body)))
+	return "v0=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func signFeishuForTest(key, ts, nonce string, body []byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(ts + nonce + key + string(body)))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func signDingTalkForTest(secret, tsMs string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(tsMs + "\n" + secret))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func encryptWeComForTest(t *testing.T, aesKeyBytes []byte, plaintext []byte, corpID string) (encodingAESKey, encryptB64 string) {
+	t.Helper()
+	encodingAESKey = strings.TrimRight(base64.StdEncoding.EncodeToString(aesKeyBytes), "=")
+	var buf bytes.Buffer
+	buf.Write(bytes.Repeat([]byte{0x42}, 16))
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(plaintext)))
+	buf.Write(lenBuf[:])
+	buf.Write(plaintext)
+	buf.WriteString(corpID)
+	padLen := 32 - (buf.Len() % 32)
+	if padLen == 0 {
+		padLen = 32
+	}
+	buf.Write(bytes.Repeat([]byte{byte(padLen)}, padLen))
+
+	block, err := aes.NewCipher(aesKeyBytes)
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	ct := make([]byte, buf.Len())
+	cipher.NewCBCEncrypter(block, aesKeyBytes[:aes.BlockSize]).CryptBlocks(ct, buf.Bytes())
+	return encodingAESKey, base64.StdEncoding.EncodeToString(ct)
+}
+
+func signWeComSHA1ForTest(token, ts, nonce, encrypt string) string {
+	parts := []string{token, ts, nonce, encrypt}
+	sort.Strings(parts)
+	sum := sha1.Sum([]byte(strings.Join(parts, "")))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	tsSec := strconv.FormatInt(now.Unix(), 10)
+	tsMs := strconv.FormatInt(now.UnixMilli(), 10)
+
+	t.Run("slack valid form-encoded raw body", func(t *testing.T) {
+		payloadJSON := `{"type":"block_actions","trigger_id":"trig-1","team":{"id":"T_CORP_1"},"user":{"id":"U_OP_1"},"actions":[{"action_id":"controlhub_approve","action_ts":"1797000000.001","value":"{\"entityType\":\"change_request\",\"entityId\":42,\"action\":\"approve\"}"}]}`
+		rawBody := []byte(url.Values{"payload": {payloadJSON}}.Encode())
+		secret := "slack-signing-secret-xyz"
+		headers := IMCallbackHeaders{
+			ContentType:    "application/x-www-form-urlencoded",
+			SlackTimestamp: tsSec,
+			SlackSignature: signSlackForTest(secret, tsSec, rawBody),
+		}
+		got, err := VerifyAndParseIMCallback(model.IMProviderSlack, secret, "", "T_CORP_1", headers, rawBody, now)
+		if err != nil {
+			t.Fatalf("VerifyAndParseIMCallback slack: %v", err)
+		}
+		if got.ExternalUserID != "U_OP_1" || got.EntityType != model.IMCallbackEntityChangeRequest || got.EntityID != 42 || got.Action != model.IMCallbackActionApprove {
+			t.Fatalf("unexpected slack parse result: %+v", got)
+		}
+
+		// Tampered tenant must fail with uniform ErrIMCallbackUnauthorized.
+		if _, err := VerifyAndParseIMCallback(model.IMProviderSlack, secret, "", "T_OTHER", headers, rawBody, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("wrong tenant err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+		// Stale timestamp (>300s) must fail with ErrIMCallbackUnauthorized.
+		staleTS := strconv.FormatInt(now.Add(-301*time.Second).Unix(), 10)
+		staleHeaders := headers
+		staleHeaders.SlackTimestamp = staleTS
+		staleHeaders.SlackSignature = signSlackForTest(secret, staleTS, rawBody)
+		if _, err := VerifyAndParseIMCallback(model.IMProviderSlack, secret, "", "T_CORP_1", staleHeaders, rawBody, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("stale ts err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+	})
+
+	t.Run("feishu signed callback and url_verification challenge", func(t *testing.T) {
+		secret := "feishu-encrypt-key-abc"
+		nonce := "nonce-777"
+		challengeBody := []byte(`{"type":"url_verification","challenge":"ch_abc_123","token":"feishu-ver-tok"}`)
+		// Unsigned request MUST be rejected even with matching verification token!
+		if _, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", IMCallbackHeaders{}, challengeBody, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("unsigned feishu url_verification err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+		headers := IMCallbackHeaders{
+			LarkTimestamp: tsSec,
+			LarkNonce:     nonce,
+			LarkSignature: signFeishuForTest(secret, tsSec, nonce, challengeBody),
+		}
+		chal, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", headers, challengeBody, now)
+		if err != nil || !chal.IsChallenge || chal.Challenge != "ch_abc_123" {
+			t.Fatalf("feishu url_verification = (%+v, %v), want IsChallenge=true", chal, err)
+		}
+
+		actionBody := []byte(`{"header":{"event_id":"ev_feishu_1","tenant_key":"tenant_feishu_1"},"event":{"operator":{"open_id":"ou_reviewer_1"},"action":{"value":{"entityType":"runbook_execution","entityId":9,"action":"reject","reason":"not ready"}}}}`)
+		headers.LarkSignature = signFeishuForTest(secret, tsSec, nonce, actionBody)
+		got, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", headers, actionBody, now)
+		if err != nil {
+			t.Fatalf("feishu action callback: %v", err)
+		}
+		if got.ExternalUserID != "ou_reviewer_1" || got.EntityType != model.IMCallbackEntityRunbookExecution || got.EntityID != 9 || got.Action != model.IMCallbackActionReject || got.Reason != "not ready" {
+			t.Fatalf("unexpected feishu parsed action: %+v", got)
+		}
+	})
+
+	t.Run("wecom encrypted AES-256-CBC + SHA1 envelope and HMAC mode", func(t *testing.T) {
+		token := "wecom-callback-token"
+		nonce := "wecom-nonce-99"
+		aesKey := bytes.Repeat([]byte{0x11, 0x22, 0x33, 0x44}, 8)
+		innerXML := []byte(`<xml><ToUserName><![CDATA[ww_corp_01]]></ToUserName><FromUserName><![CDATA[zhangsan]]></FromUserName><EventKey><![CDATA[ch:change_request:15:approve]]></EventKey><TaskId><![CDATA[task-15]]></TaskId></xml>`)
+		encAESKey, encB64 := encryptWeComForTest(t, aesKey, innerXML, "ww_corp_01")
+		outerXML := []byte(fmt.Sprintf(`<xml><Encrypt><![CDATA[%s]]></Encrypt></xml>`, encB64))
+		headers := IMCallbackHeaders{
+			WeComMsgSignature: signWeComSHA1ForTest(token, tsSec, nonce, encB64),
+			WeComTimestamp:    tsSec,
+			WeComNonce:        nonce,
+		}
+		got, err := VerifyAndParseIMCallback(model.IMProviderWeCom, token, encAESKey, "ww_corp_01", headers, outerXML, now)
+		if err != nil {
+			t.Fatalf("wecom encrypted callback: %v", err)
+		}
+		if got.ExternalUserID != "zhangsan" || got.EntityType != model.IMCallbackEntityChangeRequest || got.EntityID != 15 || got.Action != model.IMCallbackActionApprove {
+			t.Fatalf("unexpected wecom parsed: %+v", got)
+		}
+
+		// Wrong expected CorpID must be rejected even with valid AES key.
+		if _, err := VerifyAndParseIMCallback(model.IMProviderWeCom, token, encAESKey, "ww_corp_other", headers, outerXML, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("wecom wrong corpId err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+
+		// Signed HMAC JSON mode:
+		hmacBody := []byte(`{"corpId":"ww_corp_01","userId":"lisi","taskId":"t-22","eventKey":"ch:query_access_request:22:approve"}`)
+		mac := hmac.New(sha256.New, []byte(token))
+		_, _ = mac.Write([]byte(tsSec + "." + nonce + "." + string(hmacBody)))
+		hmacHeaders := IMCallbackHeaders{
+			WeComHMACTimestamp: tsSec,
+			WeComHMACNonce:     nonce,
+			WeComHMACSignature: "sha256=" + hex.EncodeToString(mac.Sum(nil)),
+		}
+		got2, err := VerifyAndParseIMCallback(model.IMProviderWeCom, token, "", "ww_corp_01", hmacHeaders, hmacBody, now)
+		if err != nil || got2.ExternalUserID != "lisi" || got2.EntityType != model.IMCallbackEntityQueryAccessRequest || got2.EntityID != 22 {
+			t.Fatalf("wecom hmac mode = (%+v, %v)", got2, err)
+		}
+	})
+
+	t.Run("dingtalk ms timestamp + base64 HMAC + disallowed actions rejected", func(t *testing.T) {
+		secret := "ding-app-secret-01"
+		body, _ := json.Marshal(map[string]any{
+			"corpId":     "ding_corp_1",
+			"userId":     "dt_user_7",
+			"outTrackId": "track-99",
+			"value": map[string]any{
+				"entityType": "change_request",
+				"entityId":   77,
+				"action":     "approve",
+			},
+		})
+		headers := IMCallbackHeaders{
+			DingTalkTimestamp: tsMs,
+			DingTalkSign:      signDingTalkForTest(secret, tsMs),
+		}
+		got, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, secret, "", "ding_corp_1", headers, body, now)
+		if err != nil {
+			t.Fatalf("dingtalk valid callback: %v", err)
+		}
+		if got.ExternalUserID != "dt_user_7" || got.EntityID != 77 || got.Action != model.IMCallbackActionApprove {
+			t.Fatalf("unexpected dingtalk parsed: %+v", got)
+		}
+
+		// Disallowed mutating/dispatch actions via IM MUST return ErrIMCallbackProductionForbidden!
+		for _, forbiddenAction := range []string{"start", "execute", "dispatch", "freeze_override", "promote", "complete"} {
+			badBody, _ := json.Marshal(map[string]any{
+				"corpId":     "ding_corp_1",
+				"userId":     "dt_user_7",
+				"outTrackId": "track-" + forbiddenAction,
+				"value": map[string]any{
+					"entityType": "change_request",
+					"entityId":   77,
+					"action":     forbiddenAction,
+				},
+			})
+			if _, err := VerifyAndParseIMCallback(model.IMProviderDingTalk, secret, "", "ding_corp_1", headers, badBody, now); !errors.Is(err, ErrIMCallbackProductionForbidden) {
+				t.Fatalf("action %q err = %v, want ErrIMCallbackProductionForbidden", forbiddenAction, err)
+			}
+		}
+	})
+}
+
+func FuzzVerifyAndParseIMCallback(f *testing.F) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	tsSec := strconv.FormatInt(now.Unix(), 10)
+	tsMs := strconv.FormatInt(now.UnixMilli(), 10)
+	f.Add(uint8(0), "sec", "T1", tsSec, "nonce", []byte(`payload=%7B%7D`))
+	f.Add(uint8(1), "sec", "T1", tsSec, "nonce", []byte(`{"type":"url_verification","challenge":"abc"}`))
+	f.Add(uint8(2), "sec", "T1", tsSec, "nonce", []byte(`<xml><Encrypt>bad</Encrypt></xml>`))
+	f.Add(uint8(3), "sec", "T1", tsMs, "nonce", []byte(`{"corpId":"T1","userId":"u1","value":{"entityType":"change_request","entityId":1,"action":"approve"}}`))
+
+	providers := []string{model.IMProviderSlack, model.IMProviderFeishu, model.IMProviderWeCom, model.IMProviderDingTalk}
+	f.Fuzz(func(t *testing.T, providerIdx uint8, secret, tenant, ts, nonce string, rawBody []byte) {
+		p := providers[int(providerIdx)%len(providers)]
+		h := IMCallbackHeaders{
+			ContentType:        "application/x-www-form-urlencoded",
+			SlackTimestamp:     ts,
+			SlackSignature:     signSlackForTest(secret, ts, rawBody),
+			LarkTimestamp:      ts,
+			LarkNonce:          nonce,
+			LarkSignature:      signFeishuForTest(secret, ts, nonce, rawBody),
+			WeComHMACTimestamp: ts,
+			WeComHMACNonce:     nonce,
+			DingTalkTimestamp:  ts,
+			DingTalkSign:       signDingTalkForTest(secret, ts),
+		}
+		_, _ = VerifyAndParseIMCallback(p, secret, secret, tenant, h, rawBody, now)
+	})
+}

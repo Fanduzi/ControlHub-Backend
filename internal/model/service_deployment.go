@@ -2,13 +2,18 @@ package model
 
 import (
 	"errors"
+	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 )
 
+const MaxDeploymentSourceURLLength = 512
+
 var deploymentEventID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 var deploymentSourceURL = regexp.MustCompile(`^https://github\.com/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}/commit/[a-f0-9]{40}$`)
+var deploymentHostLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // DeploymentReceipt is one completed deployment of an existing service CI.
 type DeploymentReceipt struct {
@@ -57,8 +62,101 @@ func (r DeploymentReceipt) Validate(now time.Time) error {
 	if r.DeployedAt.Year() < 1000 || r.DeployedAt.Year() > 9999 || r.DeployedAt.After(now) {
 		return errors.New("a completed deployment time is required")
 	}
-	if !deploymentSourceURL.MatchString(r.SourceURL) || strings.Contains(r.SourceURL, "/./") || strings.Contains(r.SourceURL, "/../") {
-		return errors.New("a GitHub commit source link is required")
+	if err := ValidateDeploymentSourceURL(r.SourceURL); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateDeploymentEventID reports whether eventID satisfies the canonical
+// service_deployments.event_id identifier contract.
+func ValidateDeploymentEventID(eventID string) bool {
+	return deploymentEventID.MatchString(eventID)
+}
+
+// ValidateDeploymentSourceURL enforces strict HTTPS deployment source URLs
+// across GitHub, GitLab, ArgoCD, and generic CI/CD providers (up to 512 ASCII
+// characters, no credentials, no query/fragment, no path traversal, and no
+// loopback/private/IP-literal hosts).
+func ValidateDeploymentSourceURL(raw string) error {
+	if raw == "" || len(raw) > MaxDeploymentSourceURLLength {
+		return errors.New("a valid HTTPS deployment source link (<= 512 chars) is required")
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] >= 0x7f {
+			return errors.New("deployment source link must contain printable ASCII without whitespace")
+		}
+	}
+	if strings.Contains(raw, "/./") || strings.Contains(raw, "/../") || strings.HasSuffix(raw, "/.") || strings.HasSuffix(raw, "/..") || strings.Contains(raw, "\\") {
+		return errors.New("deployment source link contains disallowed path traversal")
+	}
+	if deploymentSourceURL.MatchString(raw) {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return errors.New("deployment source link must be a clean https:// URL without credentials, query parameters, or fragments")
+	}
+	if u.Path == "" || u.Path == "/" {
+		return errors.New("deployment source link must include a resource path")
+	}
+	if err := validatePublicHTTPSHostname(u.Hostname()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateSourceURLPrefix validates an optional admin-configured HTTPS prefix
+// enforced on CI/CD webhook sourceUrl values.
+func ValidateSourceURLPrefix(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 255 {
+		return "", errors.New("allowedSourceUrlPrefix must not exceed 255 characters")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] >= 0x7f {
+			return "", errors.New("allowedSourceUrlPrefix must contain printable ASCII without whitespace")
+		}
+	}
+	if strings.Contains(trimmed, "/./") || strings.Contains(trimmed, "/../") || strings.Contains(trimmed, "\\") {
+		return "", errors.New("allowedSourceUrlPrefix must not contain path traversal")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return "", errors.New("allowedSourceUrlPrefix must be a clean https:// URL without credentials, query, or fragment")
+	}
+	if err := validatePublicHTTPSHostname(u.Hostname()); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
+func validatePublicHTTPSHostname(host string) error {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || len(h) > 253 {
+		return errors.New("deployment source link requires a valid hostname")
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return errors.New("deployment source link must use a DNS hostname, not an IP literal")
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		h == "metadata.google.internal" || strings.HasSuffix(h, ".metadata.google.internal") ||
+		h == "metadata.goog" || strings.HasSuffix(h, ".metadata.goog") ||
+		h == "metadata.tencentyun.com" || strings.HasSuffix(h, ".metadata.tencentyun.com") ||
+		h == "instance-data" || h == "instance-data.ec2.internal" {
+		return errors.New("deployment source link host is forbidden")
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return errors.New("deployment source link host must be a fully qualified domain name")
+	}
+	for _, lbl := range labels {
+		if !deploymentHostLabel.MatchString(lbl) {
+			return errors.New("deployment source link contains an invalid hostname")
+		}
 	}
 	return nil
 }

@@ -379,7 +379,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 
 	ops := buildOpsSubsystems(
 		db, cfg, replicaID, cpStore, resourceRepo, relationRepo, topology,
-		deploymentRepo, credKeyring, webhookRepo, webhookDispatcher,
+		deploymentRepo, userRepo, credKeyring, webhookRepo, webhookDispatcher,
 	)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
@@ -439,6 +439,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			DiscoveryRunService:            ops.discoveryRunSvc,
 			SREMetricsService:              ops.sreMetricsSvc,
 			ServiceSLOService:              ops.serviceSLOSvc,
+			IMCallbackService:              ops.imCallbackSvc,
+			CIIntegrationService:           ops.ciIntegrationSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

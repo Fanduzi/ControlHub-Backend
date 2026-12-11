@@ -146,6 +146,23 @@ func All() []Operation {
 		{RouterAdmin, "PATCH", "/admin/alert-integrations/{id}", "/admin/alert-integrations/1"},
 		{RouterAdmin, "DELETE", "/admin/alert-integrations/{id}", "/admin/alert-integrations/1"},
 		{RouterAdmin, "POST", "/admin/alert-integrations/{id}/rotate-secret", "/admin/alert-integrations/1/rotate-secret"},
+		// Router-admin IM interactive approval callback configs & identity bindings (operator session only).
+		{RouterAdmin, "GET", "/admin/im-callbacks", "/admin/im-callbacks"},
+		{RouterAdmin, "POST", "/admin/im-callbacks", "/admin/im-callbacks"},
+		{RouterAdmin, "POST", "/admin/im-callbacks/rewrap", "/admin/im-callbacks/rewrap"},
+		{RouterAdmin, "GET", "/admin/im-callbacks/{id}", "/admin/im-callbacks/1"},
+		{RouterAdmin, "PATCH", "/admin/im-callbacks/{id}", "/admin/im-callbacks/1"},
+		{RouterAdmin, "DELETE", "/admin/im-callbacks/{id}", "/admin/im-callbacks/1"},
+		{RouterAdmin, "GET", "/admin/im-identities", "/admin/im-identities"},
+		{RouterAdmin, "POST", "/admin/im-identities", "/admin/im-identities"},
+		{RouterAdmin, "DELETE", "/admin/im-identities/{id}", "/admin/im-identities/1"},
+		// Router-admin CI/CD webhook integrations (operator session only).
+		{RouterAdmin, "GET", "/admin/ci-integrations", "/admin/ci-integrations"},
+		{RouterAdmin, "POST", "/admin/ci-integrations", "/admin/ci-integrations"},
+		{RouterAdmin, "POST", "/admin/ci-integrations/rewrap", "/admin/ci-integrations/rewrap"},
+		{RouterAdmin, "GET", "/admin/ci-integrations/{id}", "/admin/ci-integrations/1"},
+		{RouterAdmin, "PATCH", "/admin/ci-integrations/{id}", "/admin/ci-integrations/1"},
+		{RouterAdmin, "DELETE", "/admin/ci-integrations/{id}", "/admin/ci-integrations/1"},
 		// Scoped incident command & alert silences (operator session only; viewer read-only).
 		{AuthenticatedRead, "GET", "/alert-silences", "/alert-silences"},
 		{FreshAnyRole, "POST", "/alert-silences", "/alert-silences"},

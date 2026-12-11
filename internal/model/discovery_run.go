@@ -9,6 +9,7 @@ import (
 const (
 	DiscoveryRunSourceK8s       = "k8s"
 	DiscoveryRunSourceHost      = "host"
+	DiscoveryRunSourceCloud     = "cloud"
 	DiscoveryRunSourceCollector = "collector"
 	DiscoveryRunSourceManual    = "manual"
 
@@ -63,10 +64,10 @@ func ValidateDiscoveryRunSource(raw string) (string, error) {
 		return "", nil
 	}
 	switch s {
-	case DiscoveryRunSourceK8s, DiscoveryRunSourceHost, DiscoveryRunSourceCollector, DiscoveryRunSourceManual:
+	case DiscoveryRunSourceK8s, DiscoveryRunSourceHost, DiscoveryRunSourceCloud, DiscoveryRunSourceCollector, DiscoveryRunSourceManual:
 		return s, nil
 	default:
-		return "", fmt.Errorf("source must be one of k8s, host, collector, or manual")
+		return "", fmt.Errorf("source must be one of k8s, host, cloud, collector, or manual")
 	}
 }
 

@@ -277,6 +277,21 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"service token rejected on slo create", http.MethodPost, "/ops/slos", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"service token rejected on slo update", http.MethodPatch, "/ops/slos/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"service token rejected on slo delete", http.MethodDelete, "/ops/slos/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im callbacks list stays operator session only", http.MethodGet, "/admin/im-callbacks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im callbacks create stays operator session only", http.MethodPost, "/admin/im-callbacks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im callbacks rewrap stays operator session only", http.MethodPost, "/admin/im-callbacks/rewrap", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im callback detail stays operator session only", http.MethodGet, "/admin/im-callbacks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im callback update stays operator session only", http.MethodPatch, "/admin/im-callbacks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im callback delete stays operator session only", http.MethodDelete, "/admin/im-callbacks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im identities list stays operator session only", http.MethodGet, "/admin/im-identities", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im identities create stays operator session only", http.MethodPost, "/admin/im-identities", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin im identities delete stays operator session only", http.MethodDelete, "/admin/im-identities/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin ci integrations list stays operator session only", http.MethodGet, "/admin/ci-integrations", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin ci integrations create stays operator session only", http.MethodPost, "/admin/ci-integrations", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin ci integrations rewrap stays operator session only", http.MethodPost, "/admin/ci-integrations/rewrap", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin ci integration detail stays operator session only", http.MethodGet, "/admin/ci-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin ci integration update stays operator session only", http.MethodPatch, "/admin/ci-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin ci integration delete stays operator session only", http.MethodDelete, "/admin/ci-integrations/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -311,6 +326,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
 			server.deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 			server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
+			server.deps.IMCallbackService = &stubIMCallbackBoundaryAPI{}
+			server.deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/outbox"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -346,6 +347,36 @@ func (r *ChangeRequestRepository) PatchChangeRequestWithAudit(
 	if err != nil {
 		return model.ChangeRequest{}, err
 	}
+	envTier := ""
+	if updated.EnvironmentTier != nil {
+		envTier = *updated.EnvironmentTier
+	}
+	imEligible := updated.ScopeEnvironmentID != nil &&
+		model.IsNonProductionEnvironmentTier(updated.EnvironmentTier) &&
+		(updated.RiskLevel == model.ChangeRiskLow || updated.RiskLevel == model.ChangeRiskMedium)
+	actorID := actor.ID
+	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+		EventType:          model.WebhookEventChangeSubmitted,
+		OccurredAt:         nowUTC,
+		ActorUserID:        &actorID,
+		TargetResourceID:   updated.ResourceID,
+		EntityType:         model.IMCallbackEntityChangeRequest,
+		EntityID:           updated.ID,
+		EntityKey:          updated.ChangeKey,
+		Title:              updated.Title,
+		Status:             model.ChangeStatusPendingApproval,
+		RiskLevel:          updated.RiskLevel,
+		EnvironmentTier:    envTier,
+		IMApprovalEligible: imEligible,
+		ConsolePath:        fmt.Sprintf("/changes/%d", updated.ID),
+	})
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	dedupeKey := fmt.Sprintf("change:%d:submitted:v%d", updated.ID, updated.Version)
+	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, updated.ID, updated.Version, dedupeKey, updated.OwningTeamID, payloadJSON); err != nil {
+		return model.ChangeRequest{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("commit patch change request tx: %w", err)
 	}
@@ -384,6 +415,36 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	}
 	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
 	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	envTier := ""
+	if updated.EnvironmentTier != nil {
+		envTier = *updated.EnvironmentTier
+	}
+	imEligible := updated.ScopeEnvironmentID != nil &&
+		model.IsNonProductionEnvironmentTier(updated.EnvironmentTier) &&
+		(updated.RiskLevel == model.ChangeRiskLow || updated.RiskLevel == model.ChangeRiskMedium)
+	actorID := actor.ID
+	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+		EventType:          model.WebhookEventChangeSubmitted,
+		OccurredAt:         nowUTC,
+		ActorUserID:        &actorID,
+		TargetResourceID:   updated.ResourceID,
+		EntityType:         model.IMCallbackEntityChangeRequest,
+		EntityID:           updated.ID,
+		EntityKey:          updated.ChangeKey,
+		Title:              updated.Title,
+		Status:             model.ChangeStatusPendingApproval,
+		RiskLevel:          updated.RiskLevel,
+		EnvironmentTier:    envTier,
+		IMApprovalEligible: imEligible,
+		ConsolePath:        fmt.Sprintf("/changes/%d", updated.ID),
+	})
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	dedupeKey := fmt.Sprintf("change:%d:submitted:v%d", updated.ID, updated.Version)
+	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeSubmitted, updated.ID, updated.Version, dedupeKey, updated.OwningTeamID, payloadJSON); err != nil {
 		return model.ChangeRequest{}, err
 	}
 	if err := tx.Commit(); err != nil {
