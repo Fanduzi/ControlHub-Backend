@@ -506,4 +506,21 @@ func TestSharedInvestigationRunsReFilterOutOfScopeDependenciesAndExecutionTarget
 	if err != nil || len(adminDetail.Evidence.Dependencies) != 2 || adminDetail.Execution == nil || adminDetail.Execution.Summary == nil {
 		t.Fatalf("unrestricted GetVisibleInvestigation = (%d deps, exec=%+v, err=%v)", len(adminDetail.Evidence.Dependencies), adminDetail.Execution, err)
 	}
+
+	// 4. Malformed zero-ID-only dependencies and summaries are stripped consistently when restricted.
+	zeroRuns := []model.SavedInvestigationRun{{
+		ID: 999,
+		Evidence: model.ServiceInvestigation{
+			Dependencies: []model.InvestigationDependency{{ResourceID: 0, Name: "ghost-zero-dep"}},
+		},
+		Execution: &model.InvestigationExecution{
+			Summary: &model.InvestigationExecutionSummary{TargetID: 0, TargetName: "ghost-zero-target"},
+		},
+	}}
+	if err := svc.filterInvestigationRunsEvidenceForScope(scopedCtx, zeroRuns); err != nil {
+		t.Fatalf("filterInvestigationRunsEvidenceForScope zero-ID: %v", err)
+	}
+	if len(zeroRuns[0].Evidence.Dependencies) != 0 || zeroRuns[0].Execution.Summary != nil {
+		t.Fatalf("zero-ID-only run was not stripped: deps=%+v exec=%+v", zeroRuns[0].Evidence.Dependencies, zeroRuns[0].Execution)
+	}
 }

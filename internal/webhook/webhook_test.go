@@ -24,37 +24,37 @@ func TestSecretCipher_RoundTripAndTamperRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSecretCipher: %v", err)
 	}
-	ct, err := c.Encrypt("whsec_my-signing-secret-123456")
+	ct, err := c.EncryptSigningSecret(1, "whsec_my-signing-secret-123456")
 	if err != nil {
-		t.Fatalf("Encrypt: %v", err)
+		t.Fatalf("EncryptSigningSecret: %v", err)
 	}
 	if ct == "whsec_my-signing-secret-123456" {
 		t.Fatal("ciphertext must not match plaintext")
 	}
-	plain, err := c.Decrypt(ct)
+	plain, err := c.DecryptSigningSecret(1, ct)
 	if err != nil {
-		t.Fatalf("Decrypt: %v", err)
+		t.Fatalf("DecryptSigningSecret: %v", err)
 	}
 	if plain != "whsec_my-signing-secret-123456" {
-		t.Fatalf("Decrypt = %q, want original secret", plain)
+		t.Fatalf("DecryptSigningSecret = %q, want original secret", plain)
 	}
 
 	other, _ := NewSecretCipher("different-master-key")
-	if _, err := other.Decrypt(ct); err == nil {
+	if _, err := other.DecryptSigningSecret(1, ct); err == nil {
 		t.Fatal("expected decryption failure with wrong master secret")
 	}
-	if _, err := c.Decrypt("wh1.corrupted"); err == nil {
+	if _, err := c.DecryptSigningSecret(1, "wh1.corrupted"); err == nil {
 		t.Fatal("expected decryption failure for corrupted ciphertext")
 	}
 }
 
-func TestSecretCipher_KeyringMigrationAndRewrapRow(t *testing.T) {
+func TestSecretCipher_KeyringMigrationAADBindingAndDerivedFallback(t *testing.T) {
 	const legacyMaster = "legacy-jwt-master-secret-0123456789"
 	legacyWH1, err := NewSecretCipher(legacyMaster)
 	if err != nil {
 		t.Fatalf("NewSecretCipher: %v", err)
 	}
-	wh1CT, err := legacyWH1.Encrypt("whsec_original_signing_secret")
+	wh1CT, err := legacyWH1.EncryptSigningSecret(42, "whsec_original_signing_secret")
 	if err != nil || !strings.HasPrefix(wh1CT, "wh1.") {
 		t.Fatalf("wh1 encrypt = (%q, %v)", wh1CT, err)
 	}
@@ -65,11 +65,67 @@ func TestSecretCipher_KeyringMigrationAndRewrapRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewKeyring k1: %v", err)
 	}
+
+	// P0-1 & P1-1: Encountering wh1. without JWT_SECRET returns ErrLegacyWebhookSecretRequired.
+	noLegacyCipher, err := NewKeyringSecretCipher(kr1, "")
+	if err != nil {
+		t.Fatalf("NewKeyringSecretCipher no legacy: %v", err)
+	}
+	if _, err := noLegacyCipher.DecryptSigningSecret(42, wh1CT); !errors.Is(err, ErrLegacyWebhookSecretRequired) {
+		t.Fatalf("wh1 decrypt without legacy secret err = %v, want ErrLegacyWebhookSecretRequired", err)
+	}
+	if _, _, _, _, err := noLegacyCipher.RewrapRow(42, "https://hooks.example.com/ok", "", wh1CT); !errors.Is(err, ErrLegacyWebhookSecretRequired) {
+		t.Fatalf("wh1 RewrapRow without legacy secret err = %v, want ErrLegacyWebhookSecretRequired", err)
+	}
+
+	// P0-1: Derived-to-explicit keyring migration (JWT_SECRET-only -> CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY).
+	derivedKR, err := credvault.NewDerivedKeyring(legacyMaster, nil)
+	if err != nil {
+		t.Fatalf("NewDerivedKeyring: %v", err)
+	}
+	derivedOnlyCipher := legacyWH1.WithKeyring(derivedKR)
+	rawSlack := "https://hooks.slack.com/services/T12345678/B87654321/derivedFallback9999"
+	derivedURLCT, err := derivedOnlyCipher.EncryptURL(77, rawSlack)
+	if err != nil || !strings.HasPrefix(derivedURLCT, "cv1.derived-v1.") {
+		t.Fatalf("derived EncryptURL = (%q, %v)", derivedURLCT, err)
+	}
+	derivedSigCT, err := derivedOnlyCipher.EncryptSigningSecret(77, "whsec_derived_secret_7777")
+	if err != nil || !strings.HasPrefix(derivedSigCT, "cv1.derived-v1.") {
+		t.Fatalf("derived EncryptSigningSecret = (%q, %v)", derivedSigCT, err)
+	}
+
+	// Both serverboot (WithKeyring) and CLI (NewKeyringSecretCipher with legacyMaster) MUST decrypt
+	// AND rewrap cv1.derived-v1. onto explicit primary k1 without manual legacy key injection!
+	for name, upgraded := range map[string]*SecretCipher{
+		"WithKeyring":            legacyWH1.WithKeyring(kr1),
+		"NewKeyringSecretCipher": func() *SecretCipher { c, _ := NewKeyringSecretCipher(kr1, legacyMaster); return c }(),
+	} {
+		if plain, err := upgraded.DecryptURL(77, derivedURLCT); err != nil || plain != rawSlack {
+			t.Fatalf("%s failed to decrypt derived-v1 URL: (%q, %v)", name, plain, err)
+		}
+		if plain, err := upgraded.DecryptSigningSecret(77, derivedSigCT); err != nil || plain != "whsec_derived_secret_7777" {
+			t.Fatalf("%s failed to decrypt derived-v1 secret: (%q, %v)", name, plain, err)
+		}
+		rwURL, rwURLCT, rwSigCT, rwChanged, rwErr := upgraded.RewrapRow(77, RedactURL(rawSlack), derivedURLCT, derivedSigCT)
+		if rwErr != nil || !rwChanged || rwURL != "https://hooks.slack.com/services/****/****/****9999" {
+			t.Fatalf("%s RewrapRow derived-v1 = (url=%q changed=%v err=%v)", name, rwURL, rwChanged, rwErr)
+		}
+		if !strings.HasPrefix(rwURLCT, "cv1.k1.") || !strings.HasPrefix(rwSigCT, "cv1.k1.") {
+			t.Fatalf("%s expected cv1.k1 envelopes after rewrap, got urlCT=%q sigCT=%q", name, rwURLCT, rwSigCT)
+		}
+		if plain, err := noLegacyCipher.DecryptURL(77, rwURLCT); err != nil || plain != rawSlack {
+			t.Fatalf("%s primary-only k1 failed to decrypt rewrapped URL: (%q, %v)", name, plain, err)
+		}
+		if plain, err := noLegacyCipher.DecryptSigningSecret(77, rwSigCT); err != nil || plain != "whsec_derived_secret_7777" {
+			t.Fatalf("%s primary-only k1 failed to decrypt rewrapped secret: (%q, %v)", name, plain, err)
+		}
+	}
+
 	c1 := legacyWH1.WithKeyring(kr1)
 
 	// RewrapRow upgrades legacy wh1 signing secret AND backfills legacy NULL url_ciphertext!
 	rawFeishu := "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-1234abcd"
-	newURL, newURLCT, newSigCT, changed, err := c1.RewrapRow(rawFeishu, "", wh1CT)
+	newURL, newURLCT, newSigCT, changed, err := c1.RewrapRow(42, rawFeishu, "", wh1CT)
 	if err != nil || !changed {
 		t.Fatalf("RewrapRow k1 = (changed=%v, err=%v)", changed, err)
 	}
@@ -79,12 +135,29 @@ func TestSecretCipher_KeyringMigrationAndRewrapRow(t *testing.T) {
 	if !strings.HasPrefix(newURLCT, "cv1.k1.") || !strings.HasPrefix(newSigCT, "cv1.k1.") {
 		t.Fatalf("expected cv1.k1 envelopes, got urlCT=%q sigCT=%q", newURLCT, newSigCT)
 	}
-	if plain, err := c1.Decrypt(newURLCT); err != nil || plain != rawFeishu {
-		t.Fatalf("Decrypt k1 url = (%q, %v)", plain, err)
+	if plain, err := c1.DecryptURL(42, newURLCT); err != nil || plain != rawFeishu {
+		t.Fatalf("DecryptURL k1 = (%q, %v)", plain, err)
+	}
+	if plain, err := c1.DecryptSigningSecret(42, newSigCT); err != nil || plain != "whsec_original_signing_secret" {
+		t.Fatalf("DecryptSigningSecret k1 = (%q, %v)", plain, err)
+	}
+
+	// P0-2: Per-row and per-column AAD binding rejects cross-row AND cross-column ciphertext swaps!
+	if _, err := c1.DecryptURL(43, newURLCT); err == nil {
+		t.Fatal("P0-2 violation: cross-row url_ciphertext swap (42 -> 43) decrypted!")
+	}
+	if _, err := c1.DecryptSigningSecret(43, newSigCT); err == nil {
+		t.Fatal("P0-2 violation: cross-row signing_secret_ciphertext swap (42 -> 43) decrypted!")
+	}
+	if _, err := c1.DecryptSigningSecret(42, newURLCT); err == nil {
+		t.Fatal("P0-2 violation: cross-column swap (url_ciphertext -> signing_secret_ciphertext on row 42) decrypted!")
+	}
+	if _, err := c1.DecryptURL(42, newSigCT); err == nil {
+		t.Fatal("P0-2 violation: cross-column swap (signing_secret_ciphertext -> url_ciphertext on row 42) decrypted!")
 	}
 
 	// Second pass under k1 is an idempotent no-op.
-	_, _, _, changed2, err := c1.RewrapRow(newURL, newURLCT, newSigCT)
+	_, _, _, changed2, err := c1.RewrapRow(42, newURL, newURLCT, newSigCT)
 	if err != nil || changed2 {
 		t.Fatalf("second RewrapRow k1 = (changed=%v, err=%v), want no-op", changed2, err)
 	}
@@ -98,7 +171,7 @@ func TestSecretCipher_KeyringMigrationAndRewrapRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewKeyringSecretCipher: %v", err)
 	}
-	newURL2, newURLCT2, newSigCT2, changed3, err := c2.RewrapRow(newURL, newURLCT, newSigCT)
+	newURL2, newURLCT2, newSigCT2, changed3, err := c2.RewrapRow(42, newURL, newURLCT, newSigCT)
 	if err != nil || !changed3 || newURL2 != newURL {
 		t.Fatalf("RewrapRow k2 = (url=%q changed=%v err=%v)", newURL2, changed3, err)
 	}
@@ -107,11 +180,11 @@ func TestSecretCipher_KeyringMigrationAndRewrapRow(t *testing.T) {
 	}
 	kr2Only, _ := credvault.NewKeyring("k2", key2, nil)
 	c2Only, _ := NewKeyringSecretCipher(kr2Only, "")
-	if plain, err := c2Only.Decrypt(newURLCT2); err != nil || plain != rawFeishu {
-		t.Fatalf("primary-only k2 Decrypt url = (%q, %v)", plain, err)
+	if plain, err := c2Only.DecryptURL(42, newURLCT2); err != nil || plain != rawFeishu {
+		t.Fatalf("primary-only k2 DecryptURL = (%q, %v)", plain, err)
 	}
-	if plain, err := c2Only.Decrypt(newSigCT2); err != nil || plain != "whsec_original_signing_secret" {
-		t.Fatalf("primary-only k2 Decrypt sig = (%q, %v)", plain, err)
+	if plain, err := c2Only.DecryptSigningSecret(42, newSigCT2); err != nil || plain != "whsec_original_signing_secret" {
+		t.Fatalf("primary-only k2 DecryptSigningSecret = (%q, %v)", plain, err)
 	}
 }
 
@@ -256,7 +329,7 @@ func TestDispatcher_AsyncDeliveryHMACAndRetries(t *testing.T) {
 		t.Fatalf("NewSecretCipher: %v", err)
 	}
 	const signingSecret = "whsec_verify_hmac_1234567890"
-	ct, err := cipher.Encrypt(signingSecret)
+	ct, err := cipher.EncryptSigningSecret(1, signingSecret)
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}

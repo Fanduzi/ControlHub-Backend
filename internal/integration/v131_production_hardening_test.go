@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -36,10 +37,11 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 	keyV1 := bytes.Repeat([]byte{0x41}, credvault.KeySizeBytes)
 	keyV2 := bytes.Repeat([]byte{0x42}, credvault.KeySizeBytes)
 
-	// Seed 3 historical rows:
+	// Seed 4 historical rows:
 	// 1. Pre-00052 legacy plaintext Feishu row (url_ciphertext IS NULL, raw token in url, wh1 signing secret).
 	// 2. Legacy v1.1/v1.2 Slack row (wh1 url_ciphertext + wh1 signing secret, but stored url still unredacted!).
-	// 3. Already-v1.3.1 cv1.k_v1 encrypted + redacted controlhub row.
+	// 3. Already-v1.3.1 cv1.k_v1 encrypted (per-row, per-column AAD) + redacted controlhub row.
+	// 4. v1.3.1 JWT_SECRET-only cv1.derived-v1. row (P0-1 regression: MUST decrypt & migrate when CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY is later configured!).
 	wh1Cipher, err := webhook.NewSecretCipher(authzIntegrationSecret)
 	if err != nil {
 		t.Fatalf("NewSecretCipher: %v", err)
@@ -53,11 +55,10 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 	const rawFeishuURL = "https://open.feishu.cn/open-apis/bot/v2/hook/legacy-feishu-secret-9988"
 	const rawSlackURL = "https://hooks.slack.com/services/T12345678/B87654321/legacySlackSecret7766"
 	const cleanURL = "https://hooks.example.com/webhooks/controlhub"
+	const derivedDiscordURL = "https://canary.discord.com/api/v10/webhooks/1234567890/derivedDiscordSecret4455"
 
-	wh1SigCT, _ := wh1Cipher.Encrypt("whsec_legacy_wh1_secret_012345")
-	wh1SlackURLCT, _ := wh1Cipher.Encrypt(rawSlackURL)
-	v1CleanURLCT, _ := v1Cipher.Encrypt(cleanURL)
-	v1CleanSigCT, _ := v1Cipher.Encrypt("whsec_current_v1_secret_012345")
+	wh1SigCT, _ := wh1Cipher.EncryptSigningSecret(1, "whsec_legacy_wh1_secret_012345")
+	wh1SlackURLCT, _ := wh1Cipher.EncryptURL(2, rawSlackURL)
 
 	res1, err := db.Exec(`
 		INSERT INTO governance_webhooks (name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id)
@@ -79,12 +80,50 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 
 	res3, err := db.Exec(`
 		INSERT INTO governance_webhooks (name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active, created_by_user_id)
-		VALUES ('Current Clean Hook', ?, ?, ?, '["user.created"]', 'controlhub', 1, ?)
-	`, cleanURL, v1CleanURLCT, v1CleanSigCT, adminID)
+		VALUES ('Current Clean Hook', ?, NULL, '', '["user.created"]', 'controlhub', 1, ?)
+	`, cleanURL, adminID)
 	if err != nil {
 		t.Fatalf("seed current clean webhook: %v", err)
 	}
 	cleanID, _ := res3.LastInsertId()
+	v1CleanURLCT, _ := v1Cipher.EncryptURL(uint64(cleanID), cleanURL)
+	v1CleanSigCT, _ := v1Cipher.EncryptSigningSecret(uint64(cleanID), "whsec_current_v1_secret_012345")
+	if _, err := db.Exec(`UPDATE governance_webhooks SET url_ciphertext = ?, signing_secret_ciphertext = ? WHERE id = ?`, v1CleanURLCT, v1CleanSigCT, cleanID); err != nil {
+		t.Fatalf("seal clean webhook row: %v", err)
+	}
+
+	// Row 4: created via a JWT_SECRET-only serverboot instance (produces cv1.derived-v1. with per-row AAD!).
+	derivedDeps, derivedParts := serverboot.Build(db, config.Config{
+		JWTSecret: authzIntegrationSecret,
+	})
+	derivedRouter := api.NewRouter(derivedDeps)
+	derivedAdminToken := mustLogin(t, derivedRouter, "v131-wh-admin@example.com", "secret123")
+	derivedCreateRec := doBearerWithBody(t, derivedRouter, http.MethodPost, "/admin/webhooks", derivedAdminToken, fmt.Sprintf(`{
+		"name": "Derived Keyring Discord Hook",
+		"url": %q,
+		"signingSecret": "whsec_derived_keyring_secret_1234",
+		"eventTypes": ["user.created"],
+		"payloadFormat": "controlhub"
+	}`, derivedDiscordURL))
+	derivedParts.Close()
+	if derivedCreateRec.Code != http.StatusCreated {
+		t.Fatalf("JWT_SECRET-only POST /admin/webhooks = %d body=%s", derivedCreateRec.Code, derivedCreateRec.Body.String())
+	}
+	var createdDerived model.GovernanceWebhook
+	_ = json.Unmarshal(derivedCreateRec.Body.Bytes(), &createdDerived)
+	if createdDerived.URL != "https://canary.discord.com/api/v10/webhooks/****/****4455" {
+		t.Fatalf("JWT_SECRET-only Discord URL not redacted: %q", createdDerived.URL)
+	}
+	var derivedInitURLCT string
+	_ = db.QueryRow(`SELECT url_ciphertext FROM governance_webhooks WHERE id = ?`, createdDerived.ID).Scan(&derivedInitURLCT)
+	if !strings.HasPrefix(derivedInitURLCT, "cv1.derived-v1.") {
+		t.Fatalf("expected cv1.derived-v1. ciphertext from JWT_SECRET-only boot, got %q", derivedInitURLCT)
+	}
+
+	// P1-1 / P0-1 CLI check: running RunVaultRewrap WITHOUT JWT_SECRET against legacy wh1 rows MUST surface ErrLegacyWebhookSecretRequired.
+	if _, err := opscli.RunVaultRewrap(context.Background(), db, krV1); !errors.Is(err, webhook.ErrLegacyWebhookSecretRequired) {
+		t.Fatalf("CLI RunVaultRewrap without JWT_SECRET on wh1 rows err = %v, want ErrLegacyWebhookSecretRequired", err)
+	}
 
 	deps, parts := serverboot.Build(db, config.Config{
 		JWTSecret:                 authzIntegrationSecret,
@@ -102,7 +141,7 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("GET /admin/webhooks = %d body=%s", listRec.Code, listRec.Body.String())
 	}
-	for _, secret := range []string{"legacy-feishu-secret", "T12345678", "B87654321", "legacySlackSecret"} {
+	for _, secret := range []string{"legacy-feishu-secret", "T12345678", "B87654321", "legacySlackSecret", "derivedDiscordSecret"} {
 		if strings.Contains(listRec.Body.String(), secret) {
 			t.Fatalf("GET /admin/webhooks leaked %q: %s", secret, listRec.Body.String())
 		}
@@ -116,7 +155,8 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 		t.Fatalf("unknown field POST /admin/webhooks/rewrap = %d, want 400", rec.Code)
 	}
 
-	// 3. Fresh admin POST /admin/webhooks/rewrap seals legacy plaintext Feishu, upgrades wh1 -> cv1.k_v1, re-redacts Slack, skips Clean.
+	// 3. Fresh admin POST /admin/webhooks/rewrap seals legacy plaintext Feishu, upgrades wh1 -> cv1.k_v1,
+	//    upgrades JWT_SECRET-only cv1.derived-v1. -> cv1.k_v1 (P0-1!), re-redacts Slack, skips Clean.
 	rwRec := doBearerWithBody(t, router, http.MethodPost, "/admin/webhooks/rewrap", adminToken, `{}`)
 	if rwRec.Code != http.StatusOK || rwRec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("POST /admin/webhooks/rewrap = %d cc=%q body=%s", rwRec.Code, rwRec.Header().Get("Cache-Control"), rwRec.Body.String())
@@ -125,8 +165,8 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 	if err := json.Unmarshal(rwRec.Body.Bytes(), &rwRes); err != nil {
 		t.Fatalf("decode rewrap response: %v", err)
 	}
-	if rwRes.PrimaryKeyID != "k_v1" || rwRes.TotalCount != 3 || rwRes.RewrappedCount != 2 || rwRes.SkippedCount != 1 {
-		t.Fatalf("POST /admin/webhooks/rewrap = %+v, want primaryKeyId=k_v1 total=3 rewrapped=2 skipped=1", rwRes)
+	if rwRes.PrimaryKeyID != "k_v1" || rwRes.TotalCount != 4 || rwRes.RewrappedCount != 3 || rwRes.SkippedCount != 1 {
+		t.Fatalf("POST /admin/webhooks/rewrap = %+v, want primaryKeyId=k_v1 total=4 rewrapped=3 skipped=1", rwRes)
 	}
 
 	// Verify DB rows directly: Feishu & Slack display URLs redacted, ciphertexts under cv1.k_v1, plaintext preserved on decrypt!
@@ -138,8 +178,31 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 	if gotFeishuURL != "https://open.feishu.cn/open-apis/bot/v2/hook/****9988" || !strings.HasPrefix(gotFeishuURLCT, "cv1.k_v1.") || !strings.HasPrefix(gotFeishuSigCT, "cv1.k_v1.") {
 		t.Fatalf("feishu row not backfilled/sealed under k_v1: url=%q urlCT=%q sigCT=%q", gotFeishuURL, gotFeishuURLCT, gotFeishuSigCT)
 	}
-	if plain, err := v1Cipher.Decrypt(gotFeishuURLCT); err != nil || plain != rawFeishuURL {
+	if plain, err := v1Cipher.DecryptURL(uint64(feishuID), gotFeishuURLCT); err != nil || plain != rawFeishuURL {
 		t.Fatalf("decrypt backfilled feishu url = (%q, %v)", plain, err)
+	}
+
+	// Verify row 4 (derived-v1 -> k_v1) decrypts with primary-only k_v1 (no JWT_SECRET needed after rewrap!).
+	krV1Only, _ := credvault.NewKeyring("k_v1", keyV1, nil)
+	v1OnlyCipher, _ := webhook.NewKeyringSecretCipher(krV1Only, "")
+	var gotDerivedURLCT, gotDerivedSigCT string
+	_ = db.QueryRow(`SELECT url_ciphertext, signing_secret_ciphertext FROM governance_webhooks WHERE id = ?`, createdDerived.ID).Scan(&gotDerivedURLCT, &gotDerivedSigCT)
+	if !strings.HasPrefix(gotDerivedURLCT, "cv1.k_v1.") || !strings.HasPrefix(gotDerivedSigCT, "cv1.k_v1.") {
+		t.Fatalf("derived-v1 row not migrated to k_v1: urlCT=%q sigCT=%q", gotDerivedURLCT, gotDerivedSigCT)
+	}
+	if plain, err := v1OnlyCipher.DecryptURL(createdDerived.ID, gotDerivedURLCT); err != nil || plain != derivedDiscordURL {
+		t.Fatalf("primary-only k_v1 decrypt migrated derived-v1 URL = (%q, %v)", plain, err)
+	}
+
+	// P0-2: Per-row and per-column AAD binding rejects cross-row AND cross-column swaps against real DB ciphertexts!
+	if _, err := v1OnlyCipher.DecryptURL(uint64(slackID), gotFeishuURLCT); err == nil {
+		t.Fatal("P0-2 violation: swapping feishu url_ciphertext onto slack row decrypted!")
+	}
+	if _, err := v1OnlyCipher.DecryptSigningSecret(uint64(feishuID), gotFeishuURLCT); err == nil {
+		t.Fatal("P0-2 violation: swapping url_ciphertext into signing_secret_ciphertext on same row decrypted!")
+	}
+	if _, err := v1OnlyCipher.DecryptURL(uint64(feishuID), gotFeishuSigCT); err == nil {
+		t.Fatal("P0-2 violation: swapping signing_secret_ciphertext into url_ciphertext on same row decrypted!")
 	}
 
 	var gotSlackURL, gotSlackURLCT string
@@ -158,34 +221,40 @@ func TestV131WebhookPathRedactionVaultRewrapAndCLIBackfill(t *testing.T) {
 	}
 	var rwRes2 model.QueryCredentialSecretRewrapResult
 	_ = json.Unmarshal(rwRec2.Body.Bytes(), &rwRes2)
-	if rwRes2.RewrappedCount != 0 || rwRes2.SkippedCount != 3 || rwRes2.TotalCount != 3 {
-		t.Fatalf("second rewrap = %+v, want rewrapped=0 skipped=3", rwRes2)
+	if rwRes2.RewrappedCount != 0 || rwRes2.SkippedCount != 4 || rwRes2.TotalCount != 4 {
+		t.Fatalf("second rewrap = %+v, want rewrapped=0 skipped=4 total=4", rwRes2)
 	}
 
-	// 5. CLI opscli.RunVaultRewrap rotates k_v1 -> k_v2 across all 3 governance_webhooks rows cleanly!
+	// 5. CLI opscli.RunVaultRewrapWithLegacyWebhookSecret rotates k_v1 -> k_v2 AND migrates a fresh derived-v1 row cleanly!
+	derivedKR, _ := credvault.NewDerivedKeyring(authzIntegrationSecret, nil)
+	derivedOnlyCipher := wh1Cipher.WithKeyring(derivedKR)
+	cliDerivedURLCT, _ := derivedOnlyCipher.EncryptURL(uint64(cleanID), cleanURL)
+	if _, err := db.Exec(`UPDATE governance_webhooks SET url_ciphertext = ? WHERE id = ?`, cliDerivedURLCT, cleanID); err != nil {
+		t.Fatalf("re-seed derived-v1 row for CLI test: %v", err)
+	}
 	krV2, err := credvault.NewKeyring("k_v2", keyV2, map[string][]byte{"k_v1": keyV1})
 	if err != nil {
 		t.Fatalf("NewKeyring k_v2: %v", err)
 	}
-	cliRes, err := opscli.RunVaultRewrap(context.Background(), db, krV2)
+	cliRes, err := opscli.RunVaultRewrapWithLegacyWebhookSecret(context.Background(), db, krV2, authzIntegrationSecret)
 	if err != nil {
-		t.Fatalf("opscli.RunVaultRewrap k_v2: %v", err)
+		t.Fatalf("opscli.RunVaultRewrapWithLegacyWebhookSecret k_v2: %v", err)
 	}
-	if cliRes.PrimaryKeyID != "k_v2" || cliRes.RewrappedCount < 3 {
-		t.Fatalf("CLI rewrap = %+v, want primaryKeyId=k_v2 rewrapped>=3", cliRes)
+	if cliRes.PrimaryKeyID != "k_v2" || cliRes.RewrappedCount < 4 {
+		t.Fatalf("CLI rewrap = %+v, want primaryKeyId=k_v2 rewrapped>=4", cliRes)
 	}
 	krV2Only, _ := credvault.NewKeyring("k_v2", keyV2, nil)
 	v2OnlyCipher, _ := webhook.NewKeyringSecretCipher(krV2Only, "")
-	for _, id := range []int64{feishuID, slackID, cleanID} {
+	for _, id := range []uint64{uint64(feishuID), uint64(slackID), uint64(cleanID), createdDerived.ID} {
 		var uCT, sCT string
 		_ = db.QueryRow(`SELECT url_ciphertext, signing_secret_ciphertext FROM governance_webhooks WHERE id = ?`, id).Scan(&uCT, &sCT)
 		if !strings.HasPrefix(uCT, "cv1.k_v2.") || !strings.HasPrefix(sCT, "cv1.k_v2.") {
 			t.Fatalf("row %d not rewrapped onto k_v2: urlCT=%q sigCT=%q", id, uCT, sCT)
 		}
-		if _, err := v2OnlyCipher.Decrypt(uCT); err != nil {
+		if _, err := v2OnlyCipher.DecryptURL(id, uCT); err != nil {
 			t.Fatalf("primary-only k_v2 failed to decrypt row %d url: %v", id, err)
 		}
-		if _, err := v2OnlyCipher.Decrypt(sCT); err != nil {
+		if _, err := v2OnlyCipher.DecryptSigningSecret(id, sCT); err != nil {
 			t.Fatalf("primary-only k_v2 failed to decrypt row %d signing secret: %v", id, err)
 		}
 	}

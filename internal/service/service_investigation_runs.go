@@ -234,7 +234,11 @@ func (s *DeploymentService) filterInvestigationRunsEvidenceForScope(ctx context.
 	}
 	seen := make(map[uint64]struct{})
 	ids := make([]uint64, 0)
+	hasAnyRef := false
 	for i := range runs {
+		if len(runs[i].Evidence.Dependencies) > 0 {
+			hasAnyRef = true
+		}
 		for _, dep := range runs[i].Evidence.Dependencies {
 			if dep.ResourceID == 0 {
 				continue
@@ -244,15 +248,17 @@ func (s *DeploymentService) filterInvestigationRunsEvidenceForScope(ctx context.
 				ids = append(ids, dep.ResourceID)
 			}
 		}
-		if runs[i].Execution != nil && runs[i].Execution.Summary != nil && runs[i].Execution.Summary.TargetID != 0 {
-			tid := runs[i].Execution.Summary.TargetID
-			if _, dup := seen[tid]; !dup {
-				seen[tid] = struct{}{}
-				ids = append(ids, tid)
+		if runs[i].Execution != nil && runs[i].Execution.Summary != nil {
+			hasAnyRef = true
+			if tid := runs[i].Execution.Summary.TargetID; tid != 0 {
+				if _, dup := seen[tid]; !dup {
+					seen[tid] = struct{}{}
+					ids = append(ids, tid)
+				}
 			}
 		}
 	}
-	if len(ids) == 0 {
+	if !hasAnyRef {
 		return nil
 	}
 	if s.topology == nil || s.topology.repo == nil {
@@ -266,11 +272,18 @@ func (s *DeploymentService) filterInvestigationRunsEvidenceForScope(ctx context.
 		}
 		return nil
 	}
-	visible, err := s.topology.repo.GetResourcesByIDsContext(ctx, ids)
-	if err != nil {
-		return err
+	var visible map[uint64]*model.Resource
+	if len(ids) > 0 {
+		var err error
+		visible, err = s.topology.repo.GetResourcesByIDsContext(ctx, ids)
+		if err != nil {
+			return err
+		}
 	}
 	inScope := func(id uint64) bool {
+		if id == 0 {
+			return false
+		}
 		res, found := visible[id]
 		return found && res != nil && scope.Allows(res.EnvironmentID, res.OwnerID)
 	}

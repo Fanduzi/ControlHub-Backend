@@ -65,7 +65,7 @@ main ControlHub API server Deployment never holds Kubernetes API read RBAC.
 */}}
 {{- define "controlhub.k8sDiscoveryServiceAccountName" -}}
 {{- if .Values.k8sDiscoveryCollector.serviceAccount.create }}
-{{- default (printf "%s-k8s-discovery" (include "controlhub.fullname" .)) .Values.k8sDiscoveryCollector.serviceAccount.name }}
+{{- default (printf "%s-k8s-discovery" (include "controlhub.fullname" .) | trunc 63 | trimSuffix "-") .Values.k8sDiscoveryCollector.serviceAccount.name }}
 {{- else }}
 {{- required "k8sDiscoveryCollector.serviceAccount.name is required when k8sDiscoveryCollector.serviceAccount.create=false" .Values.k8sDiscoveryCollector.serviceAccount.name }}
 {{- end }}

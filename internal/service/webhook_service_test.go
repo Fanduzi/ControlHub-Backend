@@ -46,9 +46,13 @@ func (r *memWebhookRepo) GetWebhookByID(_ context.Context, id uint64) (*model.Go
 	return &cp, nil
 }
 
-func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u, urlCT, ct string, events []string, payloadFormat string, active bool, teamID *uint64, changes []model.AuditChange) (model.GovernanceWebhook, error) {
+func (r *memWebhookRepo) CreateWebhookWithAudit(_ context.Context, actorUserID uint64, name, u string, sealFn WebhookCreateSealFunc, events []string, payloadFormat string, active bool, teamID *uint64, changes []model.AuditChange) (model.GovernanceWebhook, error) {
 	id := r.nextID
 	r.nextID++
+	urlCT, ct, err := sealFn(id)
+	if err != nil {
+		return model.GovernanceWebhook{}, err
+	}
 	now := time.Now().UTC()
 	rec := model.GovernanceWebhookRecord{
 		GovernanceWebhook: model.GovernanceWebhook{
@@ -401,7 +405,7 @@ func TestWebhookService_RewrapBackfillsPlaintextAndReRedactsPathSecrets(t *testi
 	}
 
 	// Row 1: legacy pre-00052 plaintext Feishu row (url_ciphertext == "").
-	sigCT, _ := cipher.Encrypt("whsec_legacy_feishu_123456")
+	sigCT, _ := cipher.EncryptSigningSecret(1, "whsec_legacy_feishu_123456")
 	repo.records[1] = model.GovernanceWebhookRecord{
 		GovernanceWebhook: model.GovernanceWebhook{
 			ID:            1,
@@ -416,7 +420,7 @@ func TestWebhookService_RewrapBackfillsPlaintextAndReRedactsPathSecrets(t *testi
 
 	// Row 2: encrypted Slack row whose stored display URL still had unredacted path segments.
 	rawSlack := "https://hooks.slack.com/services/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7"
-	slackURLCT, _ := cipher.Encrypt(rawSlack)
+	slackURLCT, _ := cipher.EncryptURL(2, rawSlack)
 	repo.records[2] = model.GovernanceWebhookRecord{
 		GovernanceWebhook: model.GovernanceWebhook{
 			ID:            2,
@@ -431,7 +435,7 @@ func TestWebhookService_RewrapBackfillsPlaintextAndReRedactsPathSecrets(t *testi
 
 	// Row 3: already encrypted & redacted row -> skipped.
 	cleanURL := "https://hooks.example.com/webhooks/controlhub"
-	cleanURLCT, _ := cipher.Encrypt(cleanURL)
+	cleanURLCT, _ := cipher.EncryptURL(3, cleanURL)
 	repo.records[3] = model.GovernanceWebhookRecord{
 		GovernanceWebhook: model.GovernanceWebhook{
 			ID:            3,
@@ -454,7 +458,7 @@ func TestWebhookService_RewrapBackfillsPlaintextAndReRedactsPathSecrets(t *testi
 	if repo.records[1].URL != "https://open.feishu.cn/open-apis/bot/v2/hook/****9999" || repo.records[1].URLCiphertext == "" {
 		t.Fatalf("legacy Feishu row not backfilled/redacted: %+v", repo.records[1])
 	}
-	if dec, err := cipher.Decrypt(repo.records[1].URLCiphertext); err != nil || dec != "https://open.feishu.cn/open-apis/bot/v2/hook/legacy-feishu-token-9999" {
+	if dec, err := cipher.DecryptURL(1, repo.records[1].URLCiphertext); err != nil || dec != "https://open.feishu.cn/open-apis/bot/v2/hook/legacy-feishu-token-9999" {
 		t.Fatalf("decrypted legacy Feishu URL = (%q, %v)", dec, err)
 	}
 	if repo.records[2].URL != "https://hooks.slack.com/services/****/****/****7777" {

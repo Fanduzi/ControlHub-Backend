@@ -155,13 +155,17 @@ func (r *WebhookRepository) GetActiveByIDForTeam(ctx context.Context, webhookID 
 func (r *WebhookRepository) CreateWebhookWithAudit(
 	ctx context.Context,
 	actorUserID uint64,
-	name, redactedURL, urlCiphertext, signingSecretCiphertext string,
+	name, redactedURL string,
+	sealFn service.WebhookCreateSealFunc,
 	eventTypes []string,
 	payloadFormat string,
 	isActive bool,
 	teamID *uint64,
 	changes []model.AuditChange,
 ) (model.GovernanceWebhook, error) {
+	if sealFn == nil {
+		return model.GovernanceWebhook{}, errors.New("webhook seal function is required")
+	}
 	eventsJSON, err := json.Marshal(eventTypes)
 	if err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("marshal webhook event_types: %w", err)
@@ -187,24 +191,36 @@ func (r *WebhookRepository) CreateWebhookWithAudit(
 		teamArg = *teamID
 	}
 
-	var urlCipherArg any
-	if urlCiphertext != "" {
-		urlCipherArg = urlCiphertext
-	}
 	res, err := tx.ExecContext(ctx, `
 		insert into governance_webhooks (name, url, url_ciphertext, signing_secret_ciphertext, event_types, payload_format, is_active, team_id, created_by_user_id)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, name, redactedURL, urlCipherArg, signingSecretCiphertext, string(eventsJSON), payloadFormat, isActive, teamArg, actorUserID)
+		values (?, ?, null, '', ?, ?, ?, ?, ?)
+	`, name, redactedURL, string(eventsJSON), payloadFormat, isActive, teamArg, actorUserID)
 	if err != nil {
 		return model.GovernanceWebhook{}, fmt.Errorf("insert governance webhook: %w", err)
 	}
 	insertedID, err := res.LastInsertId()
-	if err != nil {
+	if err != nil || insertedID <= 0 {
 		return model.GovernanceWebhook{}, fmt.Errorf("last insert webhook id: %w", err)
+	}
+	webhookID := uint64(insertedID)
+	urlCiphertext, signingSecretCiphertext, err := sealFn(webhookID)
+	if err != nil {
+		return model.GovernanceWebhook{}, err
+	}
+	var urlCipherArg any
+	if urlCiphertext != "" {
+		urlCipherArg = urlCiphertext
+	}
+	if _, err := tx.ExecContext(ctx, `
+		update governance_webhooks
+		set url_ciphertext = ?, signing_secret_ciphertext = ?
+		where id = ?
+	`, urlCipherArg, signingSecretCiphertext, webhookID); err != nil {
+		return model.GovernanceWebhook{}, fmt.Errorf("seal governance webhook %d: %w", webhookID, err)
 	}
 
 	auditChanges := append([]model.AuditChange{
-		{Field: "webhookId", Operation: model.AuditChangeAdd, After: uint64(insertedID)},
+		{Field: "webhookId", Operation: model.AuditChangeAdd, After: webhookID},
 	}, changes...)
 	if err := insertWebhookAuditTx(ctx, tx, actorUserID, "webhook.created", auditChanges); err != nil {
 		return model.GovernanceWebhook{}, err

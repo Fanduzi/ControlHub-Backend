@@ -98,7 +98,7 @@ func RunVaultRewrapWithLegacyWebhookSecret(ctx context.Context, db *sql.DB, keyr
 	}
 	webhookRepo := mysql.NewWebhookRepository(db)
 	webhookRes, err := webhookRepo.RewrapWebhooksWithAudit(ctx, primaryKeyID, 0, func(row service.WebhookRewrapRow) (string, string, string, bool, error) {
-		newURL, newURLCT, newSigCT, changed, rwErr := webhookCipher.RewrapRow(row.URL, row.URLCiphertext, row.SigningSecretCiphertext)
+		newURL, newURLCT, newSigCT, changed, rwErr := webhookCipher.RewrapRow(row.ID, row.URL, row.URLCiphertext, row.SigningSecretCiphertext)
 		if rwErr != nil {
 			return "", "", "", false, fmt.Errorf("rewrap governance webhook %d: %w", row.ID, rwErr)
 		}

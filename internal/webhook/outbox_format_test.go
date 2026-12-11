@@ -33,11 +33,11 @@ func TestDispatcherDeliverOnce_WeComRateLimitIsRetryableAndSingleAttempt(t *test
 	if err != nil {
 		t.Fatalf("NewSecretCipher: %v", err)
 	}
-	urlCipher, err := cipher.Encrypt(srv.URL)
+	urlCipher, err := cipher.EncryptURL(11, srv.URL)
 	if err != nil {
 		t.Fatalf("encrypt url: %v", err)
 	}
-	secretCipher, err := cipher.Encrypt("whsec_deliver_once_secret_123456")
+	secretCipher, err := cipher.EncryptSigningSecret(11, "whsec_deliver_once_secret_123456")
 	if err != nil {
 		t.Fatalf("encrypt secret: %v", err)
 	}
