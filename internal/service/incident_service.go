@@ -131,12 +131,15 @@ func (s *IncidentService) List(ctx context.Context, q model.IncidentListQuery) (
 // on every correlated reference (CI, 1-hop topology, 24h deployments, linked
 // shared investigations). Out-of-scope CIs and investigations render strictly
 // as {id, restricted: true} stubs ([W1-P0-11], [W1-P0-12]).
-func (s *IncidentService) GetDetail(ctx context.Context, viewer AuthenticatedUser, id uint64) (model.IncidentDetail, error) {
+func (s *IncidentService) GetDetail(ctx context.Context, viewerUserID uint64, id uint64) (model.IncidentDetail, error) {
 	if id == 0 {
 		return model.IncidentDetail{}, fmt.Errorf("%w: incident id must be positive", ErrValidationFailed)
 	}
 	inc, err := s.repo.GetIncidentByID(ctx, id)
 	if err != nil {
+		return model.IncidentDetail{}, err
+	}
+	if err := RequirePersonalMFAForProductionTier(ctx, inc.EnvironmentTier); err != nil {
 		return model.IncidentDetail{}, err
 	}
 	alerts, err := s.repo.ListIncidentAlerts(ctx, inc.ID, incidentDetailAlertLimit)
@@ -252,7 +255,7 @@ func (s *IncidentService) GetDetail(ctx context.Context, viewer AuthenticatedUse
 		if lk.LinkType != model.IncidentLinkTypeInvestigation {
 			continue
 		}
-		inv, _, invErr := s.repo.GetVisibleSharedInvestigation(ctx, viewer.ID, lk.TargetID)
+		inv, _, invErr := s.repo.GetVisibleSharedInvestigation(ctx, viewerUserID, lk.TargetID)
 		if invErr != nil {
 			continue
 		}

@@ -1,0 +1,127 @@
+package serverboot
+
+import (
+	"database/sql"
+
+	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/outbox"
+	"github.com/fan/controlhub/internal/readmodel"
+	"github.com/fan/controlhub/internal/repository/mysql"
+	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/webhook"
+)
+
+type opsSubsystems struct {
+	alertIntegrationSvc *service.AlertIntegrationService
+	alertIntakeSvc      *service.AlertIntakeService
+	incidentSvc         *service.IncidentService
+	postmortemDraftSvc  *service.PostmortemDraftService
+	oncallSvc           *service.OncallService
+	escalationPolicySvc *service.EscalationPolicyService
+	blastRadiusSvc      *service.BlastRadiusService
+	probeConfigSvc      *service.ProbeConfigService
+	govWindowSvc        *service.GovernanceWindowService
+	changeReqSvc        *service.ChangeRequestService
+	runbookTargetSvc    *service.RunbookTargetService
+	runbookSvc          *service.RunbookService
+	runbookExecSvc      *service.RunbookExecutionService
+	discoveryRunSvc     *service.DiscoveryRunService
+	sreMetricsSvc       *service.SREMetricsService
+	serviceSLOSvc       *service.ServiceSLOService
+	escalationTicker    *service.EscalationTicker
+	outboxWorker        *outbox.Worker
+}
+
+func buildOpsSubsystems(
+	db *sql.DB,
+	cfg config.Config,
+	replicaID string,
+	cpStore *readmodel.Store,
+	resourceRepo *mysql.ResourceRepository,
+	relationRepo *mysql.RelationRepository,
+	topology *service.TopologyService,
+	deploymentRepo *mysql.DeploymentRepository,
+	credKeyring *credvault.Keyring,
+	webhookRepo *mysql.WebhookRepository,
+	webhookDispatcher *webhook.Dispatcher,
+) opsSubsystems {
+	alertIntegrationRepo := mysql.NewAlertIntegrationRepository(db).WithReadModel(cpStore)
+	var alertRateLimitRepo *mysql.AlertIngestRateLimitRepository
+	var alertRateLimitStore service.AlertIngestRateLimitStore
+	if db != nil {
+		alertRateLimitRepo = mysql.NewAlertIngestRateLimitRepository(db)
+		alertRateLimitStore = alertRateLimitRepo
+	}
+	incidentRepo := mysql.NewIncidentRepository(db)
+	postmortemDraftRepo := mysql.NewPostmortemDraftRepository(db)
+	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, RealClock{})
+	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitStore, RealClock{})
+	incidentSvc := service.NewIncidentService(incidentRepo, topology, deploymentRepo, RealClock{})
+	postmortemDraftSvc := service.NewPostmortemDraftService(postmortemDraftRepo, RealClock{})
+
+	oncallRepo := mysql.NewOncallRepository(db)
+	escalationRepo := mysql.NewEscalationRepository(db)
+	blastRadiusRepo := mysql.NewBlastRadiusRepository(db, relationRepo)
+	probeConfigRepo := mysql.NewProbeConfigRepository(db)
+	oncallSvc := service.NewOncallService(oncallRepo, RealClock{})
+	escalationPolicySvc := service.NewEscalationPolicyService(escalationRepo, RealClock{})
+	blastRadiusSvc := service.NewBlastRadiusService(blastRadiusRepo, RealClock{})
+	probeConfigSvc := service.NewProbeConfigService(probeConfigRepo)
+
+	govWindowRepo := mysql.NewGovernanceWindowRepository(db)
+	govWindowSvc := service.NewGovernanceWindowService(govWindowRepo, RealClock{})
+	changeReqRepo := mysql.NewChangeRequestRepository(db)
+	changeReqSvc := service.NewChangeRequestService(changeReqRepo, RealClock{})
+	runbookTargetRepo := mysql.NewRunbookTargetRepository(db)
+	runbookTargetSvc := service.NewRunbookTargetService(runbookTargetRepo, credKeyring, cfg.WebhookAllowPrivateURLs, RealClock{})
+	runbookRepo := mysql.NewRunbookRepository(db)
+	runbookSvc := service.NewRunbookService(runbookRepo, runbookTargetRepo, govWindowRepo, incidentRepo, blastRadiusSvc, RealClock{})
+	runbookExecRepo := mysql.NewRunbookExecutionRepository(db)
+	runbookExecutor := service.NewRunbookExecutor(credKeyring, cfg.WebhookAllowPrivateURLs, RealClock{})
+	runbookExecSvc := service.NewRunbookExecutionService(runbookExecRepo, runbookRepo, runbookExecutor, RealClock{})
+	discoveryRunSvc := service.NewDiscoveryRunService(mysql.NewDiscoveryRunRepository(db))
+	sreMetricsSvc := service.NewSREMetricsService(mysql.NewSREMetricsRepository(db, nil), RealClock{})
+	serviceSLOSvc := service.NewServiceSLOService(mysql.NewServiceSLORepository(db), RealClock{})
+
+	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
+	incidentSvc.WithRunbookSuggester(runbookRepo)
+
+	var escalationTicker *service.EscalationTicker
+	if db != nil {
+		escalationTicker = service.NewEscalationTicker(escalationRepo, service.EscalationTickerOptions{})
+		escalationTicker.Start()
+	}
+
+	var outboxWorker *outbox.Worker
+	if db != nil && webhookDispatcher != nil && webhookRepo != nil {
+		outboxRepo := mysql.NewOutboxRepository(db)
+		outboxWorker = outbox.NewWorker(outboxRepo, webhookRepo, webhookDispatcher, outbox.WorkerOptions{
+			ReplicaID:         replicaID,
+			RateLimitPruner:   alertRateLimitRepo.PruneExpired,
+			ProbeBucketPruner: resourceRepo.PruneProbeBuckets,
+		})
+		outboxWorker.Start()
+	}
+
+	return opsSubsystems{
+		alertIntegrationSvc: alertIntegrationSvc,
+		alertIntakeSvc:      alertIntakeSvc,
+		incidentSvc:         incidentSvc,
+		postmortemDraftSvc:  postmortemDraftSvc,
+		oncallSvc:           oncallSvc,
+		escalationPolicySvc: escalationPolicySvc,
+		blastRadiusSvc:      blastRadiusSvc,
+		probeConfigSvc:      probeConfigSvc,
+		govWindowSvc:        govWindowSvc,
+		changeReqSvc:        changeReqSvc,
+		runbookTargetSvc:    runbookTargetSvc,
+		runbookSvc:          runbookSvc,
+		runbookExecSvc:      runbookExecSvc,
+		discoveryRunSvc:     discoveryRunSvc,
+		sreMetricsSvc:       sreMetricsSvc,
+		serviceSLOSvc:       serviceSLOSvc,
+		escalationTicker:    escalationTicker,
+		outboxWorker:        outboxWorker,
+	}
+}

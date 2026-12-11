@@ -16,7 +16,7 @@ type discoveryRunAPI interface {
 	List(ctx context.Context, q model.DiscoveryRunListQuery) (model.DiscoveryRunListResponse, error)
 }
 
-func handleListDiscoveryRuns(svc discoveryRunAPI) http.HandlerFunc {
+func handleListDiscoveryRuns(svc discoveryRunAPI, sre personalSREDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		q, err := parseDiscoveryRunListQuery(r.URL.RawQuery)
@@ -24,8 +24,18 @@ func handleListDiscoveryRuns(svc discoveryRunAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		resp, err := svc.List(r.Context(), q)
-		if err != nil {
+		var resp model.DiscoveryRunListResponse
+		if err := runPersonalSRECall(r.Context(), sre.budget, func(ctx context.Context) error {
+			if mfaErr := enforcePersonalListProdMFA(ctx, sre.envs, q.EnvironmentID, ""); mfaErr != nil {
+				return mfaErr
+			}
+			var callErr error
+			resp, callErr = svc.List(ctx, q)
+			return callErr
+		}); err != nil {
+			if writePersonalSREError(w, err) {
+				return
+			}
 			switch {
 			case errors.Is(err, service.ErrValidationFailed):
 				writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())

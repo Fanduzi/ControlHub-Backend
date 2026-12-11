@@ -68,6 +68,22 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 	if restrictedScope && !scope.Allows(root.EnvironmentID, root.OwnerID) {
 		return nil, ErrResourceNotFound
 	}
+	if IsPersonalMachineContext(ctx) {
+		var rootTier *string
+		if root.EnvironmentID > 0 {
+			rootEnvs, envErr := s.repo.GetEnvironmentsByIDs(ctx, []uint64{root.EnvironmentID})
+			if envErr != nil {
+				return nil, envErr
+			}
+			if env, ok := rootEnvs[root.EnvironmentID]; ok {
+				t := env.EffectiveTier()
+				rootTier = &t
+			}
+		}
+		if err := RequirePersonalMFAForProductionTier(ctx, rootTier); err != nil {
+			return nil, err
+		}
+	}
 
 	type frontierItem struct {
 		id     uint64
@@ -416,6 +432,11 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 	if highestTierVal != "" {
 		v := highestTierVal
 		highestTier = &v
+	}
+	if highestTier != nil {
+		if err := RequirePersonalMFAForProductionTier(ctx, highestTier); err != nil {
+			return nil, err
+		}
 	}
 
 	return &model.BlastRadiusResponse{

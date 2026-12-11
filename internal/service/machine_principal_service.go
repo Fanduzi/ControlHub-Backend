@@ -240,6 +240,9 @@ func (s *MachinePrincipalService) Authenticate(ctx context.Context, token string
 		if !s.personalQueries {
 			return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
 		}
+		if strings.EqualFold(strings.TrimSpace(auth.OwnerRole), "viewer") {
+			return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
+		}
 		if _, err := model.NormalizePersonalMachineScopes([]model.MachineScope{requiredScope}); err != nil {
 			return model.MachinePrincipalIdentity{}, ErrMachineScopeDenied
 		}

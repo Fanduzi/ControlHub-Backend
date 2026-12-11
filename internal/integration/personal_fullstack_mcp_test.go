@@ -178,7 +178,7 @@ func TestPersonalFullStackMCP(t *testing.T) {
 	bobClient := connectFullStackMCP(t, bin, server.URL, bobFull.Secret)
 	queryOnlyClient := connectFullStackMCP(t, bin, server.URL, aliceQueryOnly.Secret)
 
-	// Verify exact 14-tool surface on controlhub-mcp.
+	// Verify exact 28-tool surface on controlhub-mcp.
 	listed, err := aliceClient.ListTools(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
@@ -190,17 +190,31 @@ func TestPersonalFullStackMCP(t *testing.T) {
 	slices.Sort(toolNames)
 	wantTools := []string{
 		"describe_table",
+		"dry_run_runbook",
 		"explain_query",
+		"get_blast_radius",
+		"get_change",
 		"get_deployment_investigation",
+		"get_incident",
 		"get_investigation",
 		"get_pg_lock_evidence",
+		"get_postmortem_draft",
 		"get_resource_profile",
+		"get_runbook",
 		"get_service_investigation",
+		"get_sre_metrics",
+		"list_changes",
+		"list_discovery_runs",
+		"list_governance_windows",
+		"list_incidents",
 		"list_investigations",
 		"list_resources",
+		"list_runbooks",
+		"list_service_slos",
 		"list_targets",
 		"run_readonly_query",
 		"save_investigation_draft",
+		"save_postmortem_draft",
 		"search_redis_keys",
 		"traverse_topology",
 	}

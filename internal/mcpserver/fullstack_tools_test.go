@@ -86,7 +86,7 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 		}
 	})
 
-	t.Run("controlhub exposes exact 14 tools with expected annotations", func(t *testing.T) {
+	t.Run("controlhub exposes exact 28 tools with expected annotations", func(t *testing.T) {
 		cs := connectInMemory(t, NewFullServer(up))
 		info := cs.InitializeResult().ServerInfo
 		if info.Name != "controlhub" || info.Version != "1.0.0" {
@@ -102,7 +102,8 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 			if tool.Annotations == nil {
 				t.Fatalf("tool %s missing annotations", tool.Name)
 			}
-			if tool.Name == "save_investigation_draft" {
+			switch tool.Name {
+			case "save_investigation_draft":
 				if tool.Annotations.ReadOnlyHint || tool.Annotations.IdempotentHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
 					t.Fatalf("save_investigation_draft annotations = %+v", tool.Annotations)
 				}
@@ -113,24 +114,44 @@ func TestServerToolSurfacesAndAnnotations(t *testing.T) {
 				if strings.Contains(string(rawSchema), `"visibility"`) {
 					t.Fatalf("save_investigation_draft schema must not expose visibility: %s", rawSchema)
 				}
-			} else if !tool.Annotations.ReadOnlyHint {
-				t.Fatalf("tool %s must advertise ReadOnlyHint=true", tool.Name)
+			case "save_postmortem_draft":
+				if tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
+					t.Fatalf("save_postmortem_draft annotations = %+v", tool.Annotations)
+				}
+			default:
+				if !tool.Annotations.ReadOnlyHint {
+					t.Fatalf("tool %s must advertise ReadOnlyHint=true", tool.Name)
+				}
 			}
 		}
 		slices.Sort(names)
 		want := []string{
 			"describe_table",
+			"dry_run_runbook",
 			"explain_query",
+			"get_blast_radius",
+			"get_change",
 			"get_deployment_investigation",
+			"get_incident",
 			"get_investigation",
 			"get_pg_lock_evidence",
+			"get_postmortem_draft",
 			"get_resource_profile",
+			"get_runbook",
 			"get_service_investigation",
+			"get_sre_metrics",
+			"list_changes",
+			"list_discovery_runs",
+			"list_governance_windows",
+			"list_incidents",
 			"list_investigations",
 			"list_resources",
+			"list_runbooks",
+			"list_service_slos",
 			"list_targets",
 			"run_readonly_query",
 			"save_investigation_draft",
+			"save_postmortem_draft",
 			"search_redis_keys",
 			"traverse_topology",
 		}

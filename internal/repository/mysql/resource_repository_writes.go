@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -180,7 +181,9 @@ func updateResourceTx(ctx context.Context, tx *sql.Tx, id uint64, input model.Re
 	return existing, nil
 }
 
-// UpsertHealthObservation stores only the newest evidence from an observer.
+// UpsertHealthObservation stores only the newest evidence from an observer and
+// atomically rolls strictly newer observations within the 90-day retention window
+// into resource_health_probe_buckets (ADR-4 / [W1-P0-7]).
 // Observation writes are operational evidence and intentionally emit no
 // inventory audit event.
 func (r *ResourceRepository) UpsertHealthObservation(ctx context.Context, resourceID uint64, observation model.HealthObservation) error {
@@ -197,16 +200,124 @@ func (r *ResourceRepository) UpsertHealthObservation(ctx context.Context, resour
 	if observation.ObservedAt.IsZero() {
 		return errors.New("observedAt is required")
 	}
-	_, err := r.db.ExecContext(ctx, `insert into resource_health_observations
-		(resource_id, observer, health_status, observed_at) values (?, ?, ?, ?)
-		on duplicate key update
-		  health_status = if(values(observed_at) >= observed_at, values(health_status), health_status),
-		  observed_at = greatest(observed_at, values(observed_at))`,
-		resourceID, observation.Observer, observation.Status, observation.ObservedAt.UTC())
+	observedAtUTC := observation.ObservedAt.UTC().Truncate(time.Microsecond)
+
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return fmt.Errorf("upsert health observation: %w", err)
+		return fmt.Errorf("begin health observation tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevObservedAt time.Time
+	hasPrev := true
+	if err := tx.QueryRowContext(ctx, `
+		select observed_at from resource_health_observations
+		where resource_id = ? and observer = ?
+		for update
+	`, resourceID, observation.Observer).Scan(&prevObservedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			hasPrev = false
+		} else {
+			return fmt.Errorf("lock health observation: %w", err)
+		}
+	}
+
+	var isNewer bool
+	if !hasPrev {
+		res, err := tx.ExecContext(ctx, `
+			insert ignore into resource_health_observations
+				(resource_id, observer, health_status, observed_at)
+			values (?, ?, ?, ?)
+		`, resourceID, observation.Observer, observation.Status, observedAtUTC)
+		if err != nil {
+			return fmt.Errorf("insert health observation: %w", err)
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			isNewer = true
+		} else {
+			// Concurrent first insert won the race: lock the winner's row to compare observed_at.
+			if err := tx.QueryRowContext(ctx, `
+				select observed_at from resource_health_observations
+				where resource_id = ? and observer = ?
+				for update
+			`, resourceID, observation.Observer).Scan(&prevObservedAt); err != nil {
+				return fmt.Errorf("relock health observation: %w", err)
+			}
+			hasPrev = true
+		}
+	}
+	if hasPrev {
+		isNewer = observedAtUTC.After(prevObservedAt.UTC())
+		if !observedAtUTC.Before(prevObservedAt.UTC()) {
+			if _, err := tx.ExecContext(ctx, `
+				update resource_health_observations
+				set health_status = ?, observed_at = ?
+				where resource_id = ? and observer = ?
+			`, observation.Status, observedAtUTC, resourceID, observation.Observer); err != nil {
+				return fmt.Errorf("update health observation: %w", err)
+			}
+		}
+	}
+
+	if isNewer {
+		nowUTC := time.Now().UTC()
+		if !observedAtUTC.Before(nowUTC.Add(-90*24*time.Hour)) && !observedAtUTC.After(nowUTC.Add(5*time.Minute)) {
+			bucketStart := observedAtUTC.Truncate(time.Hour)
+			var healthyInc, warningInc, criticalInc, unknownInc uint32
+			switch observation.Status {
+			case model.HealthStatusHealthy:
+				healthyInc = 1
+			case model.HealthStatusWarning:
+				warningInc = 1
+			case model.HealthStatusCritical:
+				criticalInc = 1
+			default:
+				unknownInc = 1
+			}
+			if _, err := tx.ExecContext(ctx, `
+				insert into resource_health_probe_buckets
+					(resource_id, bucket_start, total_count, healthy_count, warning_count, critical_count, unknown_count)
+				values (?, ?, 1, ?, ?, ?, ?)
+				on duplicate key update
+					total_count = total_count + 1,
+					healthy_count = healthy_count + values(healthy_count),
+					warning_count = warning_count + values(warning_count),
+					critical_count = critical_count + values(critical_count),
+					unknown_count = unknown_count + values(unknown_count)
+			`, resourceID, bucketStart, healthyInc, warningInc, criticalInc, unknownInc); err != nil {
+				return fmt.Errorf("upsert health probe bucket: %w", err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit health observation tx: %w", err)
 	}
 	r.notifyReadModel(ctx)
+	return nil
+}
+
+// PruneProbeBuckets removes hourly probe rollup buckets older than cutoff in
+// bounded batches using idx_probe_buckets_start (ADR-4 / [W1-P0-7]).
+func (r *ResourceRepository) PruneProbeBuckets(ctx context.Context, cutoff time.Time) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	cutoffUTC := cutoff.UTC().Truncate(time.Hour)
+	for i := 0; i < 20; i++ {
+		res, err := r.db.ExecContext(ctx, `
+			delete from resource_health_probe_buckets
+			where bucket_start < ?
+			limit 5000
+		`, cutoffUTC)
+		if err != nil {
+			return fmt.Errorf("prune resource health probe buckets: %w", err)
+		}
+		affected, _ := res.RowsAffected()
+		if affected < 5000 {
+			return nil
+		}
+	}
 	return nil
 }
 

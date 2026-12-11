@@ -88,6 +88,9 @@ func uint64Prop(desc string) map[string]any {
 func intProp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
+func boolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
 func openObjectProp(desc string) map[string]any {
 	return map[string]any{"type": "object", "description": desc}
 }

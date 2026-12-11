@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.3.1
+  version: 1.4.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -8484,6 +8484,8 @@ paths:
       operationId: listIncidents
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: query
           name: status
@@ -8615,6 +8617,8 @@ paths:
       operationId: getIncident
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: path
           name: id
@@ -8992,6 +8996,218 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Incident not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /incidents/{id}/postmortem-draft:
+    get:
+      summary: Get caller's private incident postmortem draft
+      description: >
+        Returns the caller's own private postmortem draft for an in-scope
+        incident. Accepts an authenticated human session or a personally owned
+        machine credential carrying postmortem:draft or ops:read (under per-owner
+        budget and fail-closed production MFA enforcement). Foreign drafts are
+        never visible; out-of-scope incidents return 404.
+      operationId: getPostmortemDraft
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: postmortem:draft
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Caller's private postmortem draft
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PostmortemDraft"
+        "400":
+          description: Invalid incident ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident or caller's postmortem draft not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      summary: Create or update caller's private incident postmortem draft
+      description: >
+        Upserts the caller's own private postmortem draft for an in-scope
+        incident without mutating shared incidents.postmortem_* columns. Accepts
+        non-viewer human sessions or personally owned machine credentials with
+        postmortem:draft scope.
+      operationId: upsertPostmortemDraft
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: postmortem:draft
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PostmortemDraftUpsertRequest"
+      responses:
+        "200":
+          description: Private postmortem draft saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PostmortemDraft"
+        "400":
+          description: Invalid incident ID or draft payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role, missing scope, or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Personal token rate/quota window exhausted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Discard caller's private incident postmortem draft
+      description: >
+        Deletes the caller's own private postmortem draft for an in-scope
+        incident with atomic audit attribution.
+      operationId: deletePostmortemDraft
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: postmortem:draft
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Private postmortem draft discarded
+        "400":
+          description: Invalid incident ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Viewer role, missing scope, or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident or caller's postmortem draft not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /incidents/{id}/postmortem-draft/promote:
+    post:
+      summary: Promote caller's private draft to the shared incident postmortem
+      description: >
+        Exclusively human operator session action (machine and personal AI tokens
+        are strictly rejected with 403 machine_scope_denied). Atomically copies
+        the caller's private draft into incidents.postmortem_*, marks the draft
+        promoted, appends an incident timeline event, and records a human-attributed
+        audit event.
+      operationId: promotePostmortemDraft
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Draft promoted to shared incident postmortem
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PostmortemDraftPromoteResponse"
+        "400":
+          description: Invalid incident ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role, machine token, or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident or caller's private draft not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Draft has already been promoted
           content:
             application/json:
               schema:
@@ -10281,6 +10497,8 @@ paths:
       operationId: listDiscoveryRuns
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: query
           name: page
@@ -10358,6 +10576,8 @@ paths:
       operationId: getSREMetrics
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: query
           name: window
@@ -10426,6 +10646,8 @@ paths:
       operationId: getSRETrends
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: query
           name: window
@@ -10480,6 +10702,272 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Requested teamId or environmentId does not exist or is outside caller AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/slos:
+    get:
+      summary: List scoped Service SLOs with live error budget evaluations
+      description: >
+        Lists active and inactive Service SLOs bound to non-archived service CIs
+        within the caller's live AccessScope, including live SLI attainment,
+        error budget remaining, and multi-window burn rates. Zero-denominator
+        metrics serialize strictly as JSON null (dataStatus: insufficient_data).
+      operationId: listServiceSLOs
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - in: query
+          name: resourceId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: environmentId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: sliKind
+          required: false
+          schema:
+            type: string
+            enum: [probe_availability, incident_availability, incident_mttr, change_failure_rate]
+        - in: query
+          name: isActive
+          required: false
+          schema:
+            type: boolean
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated scoped Service SLOs with live evaluations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceSLOListResponse"
+        "400":
+          description: Invalid filter or pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a Service SLO bound to an active service CI
+      description: >
+        Human operator session only (viewer role and machine credentials rejected).
+        Validates target bounds, enforces live AccessScope and production MFA
+        on production services, and writes an atomic slo.created audit event.
+      operationId: createServiceSLO
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ServiceSLOCreateRequest"
+      responses:
+        "201":
+          description: Service SLO created with initial live evaluation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceSLOWithEvaluation"
+        "400":
+          description: Validation error or non-service target CI
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target service CI not found, archived, or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate SLO for the same (resourceId, sliKind, windowDays)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/slos/{id}:
+    get:
+      summary: Get one scoped Service SLO with live evaluation
+      description: >
+        Returns one Service SLO and its live SLI/error-budget evaluation.
+        Out-of-scope or archived target CIs return 404 slo_not_found.
+      operationId: getServiceSLO
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Scoped Service SLO with live evaluation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceSLOWithEvaluation"
+        "400":
+          description: Invalid SLO ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Service SLO not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update a Service SLO
+      description: >
+        Human operator session only. Updates mutable SLO thresholds or active
+        state under live AccessScope and production MFA enforcement with atomic
+        slo.updated audit logging.
+      operationId: updateServiceSLO
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ServiceSLOPatchRequest"
+      responses:
+        "200":
+          description: Updated Service SLO with live evaluation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceSLOWithEvaluation"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Service SLO not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete a Service SLO
+      description: >
+        Human operator session only. Deletes an in-scope Service SLO under
+        production MFA enforcement with atomic slo.deleted audit logging.
+      operationId: deleteServiceSLO
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Service SLO deleted
+        "400":
+          description: Invalid SLO ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role or production MFA enrollment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Service SLO not found or outside caller scope
           content:
             application/json:
               schema:
@@ -11199,6 +11687,8 @@ paths:
       operationId: listGovernanceWindows
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: query
           name: windowKind
@@ -11298,6 +11788,8 @@ paths:
       operationId: getGovernanceWindow
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: path
           name: id
@@ -11394,6 +11886,8 @@ paths:
       operationId: listChanges
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: query
           name: status
@@ -11514,6 +12008,8 @@ paths:
       operationId: getChange
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: path
           name: id
@@ -12226,6 +12722,8 @@ paths:
       operationId: listRunbooks
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: query
           name: status
@@ -12346,6 +12844,8 @@ paths:
       operationId: getRunbook
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: path
           name: id
@@ -12548,6 +13048,8 @@ paths:
       operationId: dryRunRunbook
       security:
         - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: ops:read
       parameters:
         - in: path
           name: id
@@ -15316,15 +15818,15 @@ components:
           description: Optional human-readable reason for archiving. If provided, must be non-blank.
     MachineScope:
       type: string
-      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write, investigations:read, investigations:draft]
+      enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write, investigations:read, investigations:draft, ops:read, postmortem:draft]
     ServiceMachineScope:
       type: string
-      description: Scopes grantable on administrator-managed service principals (excludes personal-only investigations:* scopes).
+      description: Scopes grantable on administrator-managed service principals (excludes personal-only investigations:*, ops:read, and postmortem:draft scopes).
       enum: [inventory:read, relations:read, governed-select, audit:read, named-views:read, inventory:ingest, health:write, inventory:catalog-sync, deployments:write]
     PersonalMachineScope:
       type: string
       description: Closed allowlist of scopes grantable on personally owned machine tokens.
-      enum: [inventory:read, relations:read, governed-select, investigations:read, investigations:draft]
+      enum: [inventory:read, relations:read, governed-select, investigations:read, investigations:draft, ops:read, postmortem:draft]
     MachinePrincipal:
       type: object
       additionalProperties: false
@@ -15598,6 +16100,8 @@ components:
             - page_out_of_range
             - payload_too_large
             - pg_version_unsupported
+            - postmortem_draft_already_promoted
+            - postmortem_draft_not_found
             - probe_config_not_found
             - profile_not_supported
             - query_backend_error
@@ -15651,6 +16155,8 @@ components:
             - self_action_forbidden
             - self_approval_forbidden
             - service_unavailable
+            - slo_conflict
+            - slo_not_found
             - target_version_changed
             - team_archived
             - team_member_not_found
@@ -21135,3 +21641,364 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SRETrendPoint"
+    PostmortemDraft:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - incidentId
+        - ownerUserId
+        - summary
+        - rootCause
+        - actionItems
+        - actorMachinePrincipalId
+        - status
+        - promotedAt
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        incidentId:
+          type: integer
+          format: int64
+          minimum: 1
+        ownerUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        summary:
+          type: string
+        rootCause:
+          type: string
+        actionItems:
+          type: string
+        evidence:
+          description: Optional sanitized structured JSON evidence metadata
+        actorMachinePrincipalId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        status:
+          type: string
+          enum: [draft, promoted]
+        promotedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    PostmortemDraftUpsertRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        summary:
+          type: string
+          maxLength: 16000
+        rootCause:
+          type: string
+          maxLength: 4000
+        actionItems:
+          type: string
+          maxLength: 4000
+        evidence:
+          type: object
+          additionalProperties: true
+    PostmortemDraftPromoteResponse:
+      type: object
+      additionalProperties: false
+      required: [incident, draft]
+      properties:
+        incident:
+          $ref: "#/components/schemas/Incident"
+        draft:
+          $ref: "#/components/schemas/PostmortemDraft"
+    ServiceSLOEvaluation:
+      type: object
+      additionalProperties: false
+      required:
+        - windowStart
+        - windowEnd
+        - dataStatus
+        - budgetStatus
+        - targetMet
+        - actualPercent
+        - actualSeconds
+        - p95Seconds
+        - attainmentPercent
+        - budgetRemainingPercent
+        - burnRate1h
+        - burnRate6h
+        - burnRateOverall
+        - goodCount
+        - badCount
+        - totalCount
+        - unknownCount
+        - downtimeSeconds
+        - observedWindowSeconds
+      properties:
+        windowStart:
+          type: string
+          format: date-time
+        windowEnd:
+          type: string
+          format: date-time
+        dataStatus:
+          type: string
+          enum: [ok, insufficient_data]
+        budgetStatus:
+          type: string
+          enum: [healthy, warning, critical, exhausted, insufficient_data]
+        targetMet:
+          oneOf:
+            - type: boolean
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        actualPercent:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        actualSeconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        p95Seconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        attainmentPercent:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        budgetRemainingPercent:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        burnRate1h:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        burnRate6h:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        burnRateOverall:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        goodCount:
+          type: integer
+          format: int64
+          minimum: 0
+        badCount:
+          type: integer
+          format: int64
+          minimum: 0
+        totalCount:
+          type: integer
+          format: int64
+          minimum: 0
+        unknownCount:
+          type: integer
+          format: int64
+          minimum: 0
+        downtimeSeconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        observedWindowSeconds:
+          oneOf:
+            - type: number
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ServiceSLOWithEvaluation:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - resourceId
+        - resourceName
+        - resourceDisplayName
+        - environmentId
+        - environmentSlug
+        - environmentName
+        - environmentTier
+        - ownerId
+        - name
+        - description
+        - sliKind
+        - targetValue
+        - windowDays
+        - severityFilter
+        - burnRateFastThreshold
+        - burnRateSlowThreshold
+        - isActive
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+        - evaluation
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        resourceDisplayName:
+          type: string
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        environmentSlug:
+          type: string
+        environmentName:
+          type: string
+        environmentTier:
+          type: string
+          enum: [production, staging, development, test]
+        ownerId:
+          type: integer
+          format: int64
+          minimum: 0
+        name:
+          type: string
+        description:
+          type: string
+        sliKind:
+          type: string
+          enum: [probe_availability, incident_availability, incident_mttr, change_failure_rate]
+        targetValue:
+          type: number
+        windowDays:
+          type: integer
+          enum: [7, 30, 90]
+        severityFilter:
+          type: string
+          enum: [p1_only, p1_p2, all]
+        burnRateFastThreshold:
+          type: number
+        burnRateSlowThreshold:
+          type: number
+        isActive:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        evaluation:
+          $ref: "#/components/schemas/ServiceSLOEvaluation"
+    ServiceSLOListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pageInfo]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServiceSLOWithEvaluation"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    ServiceSLOCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [resourceId, name, sliKind, targetValue, windowDays]
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        sliKind:
+          type: string
+          enum: [probe_availability, incident_availability, incident_mttr, change_failure_rate]
+        targetValue:
+          type: number
+          minimum: 0.0001
+          maximum: 604800
+        windowDays:
+          type: integer
+          enum: [7, 30, 90]
+        severityFilter:
+          type: string
+          enum: [p1_only, p1_p2, all]
+        burnRateFastThreshold:
+          type: number
+          minimum: 0.01
+          maximum: 100
+        burnRateSlowThreshold:
+          type: number
+          minimum: 0.01
+          maximum: 100
+        isActive:
+          type: boolean
+    ServiceSLOPatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        targetValue:
+          type: number
+          minimum: 0.0001
+          maximum: 604800
+        severityFilter:
+          type: string
+          enum: [p1_only, p1_p2, all]
+        burnRateFastThreshold:
+          type: number
+          minimum: 0.01
+          maximum: 100
+        burnRateSlowThreshold:
+          type: number
+          minimum: 0.01
+          maximum: 100
+        isActive:
+          type: boolean

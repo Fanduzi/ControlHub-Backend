@@ -30,7 +30,7 @@ type governanceWindowAPI interface {
 	Cancel(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.GovernanceWindowCancelRequest) (model.GovernanceWindow, error)
 }
 
-func handleListGovernanceWindows(svc governanceWindowAPI) http.HandlerFunc {
+func handleListGovernanceWindows(svc governanceWindowAPI, sre personalSREDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		q, err := parseGovernanceWindowListQuery(r.URL.RawQuery)
@@ -38,8 +38,15 @@ func handleListGovernanceWindows(svc governanceWindowAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		items, err := svc.List(r.Context(), q)
-		if err != nil {
+		var items []model.GovernanceWindow
+		if err := runPersonalSRECall(r.Context(), sre.budget, func(ctx context.Context) error {
+			if mfaErr := enforcePersonalListProdMFA(ctx, sre.envs, q.EnvironmentID, ""); mfaErr != nil {
+				return mfaErr
+			}
+			var callErr error
+			items, callErr = svc.List(ctx, q)
+			return callErr
+		}); err != nil {
 			writeGovernanceError(w, err)
 			return
 		}
@@ -50,7 +57,7 @@ func handleListGovernanceWindows(svc governanceWindowAPI) http.HandlerFunc {
 	}
 }
 
-func handleGetGovernanceWindow(svc governanceWindowAPI) http.HandlerFunc {
+func handleGetGovernanceWindow(svc governanceWindowAPI, budget service.PersonalQueryBudget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "governance window id")
@@ -58,8 +65,12 @@ func handleGetGovernanceWindow(svc governanceWindowAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		win, err := svc.Get(r.Context(), id)
-		if err != nil {
+		var win model.GovernanceWindow
+		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+			var callErr error
+			win, callErr = svc.Get(ctx, id)
+			return callErr
+		}); err != nil {
 			writeGovernanceError(w, err)
 			return
 		}
@@ -202,6 +213,9 @@ func decodeGovernanceJSONBody(r *http.Request, maxBytes int64, allowEmpty bool, 
 }
 
 func writeGovernanceError(w http.ResponseWriter, err error) {
+	if writePersonalSREError(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, service.ErrValidationFailed):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
