@@ -729,6 +729,15 @@ func (*boundaryWebhookStub) Delete(context.Context, service.AuthenticatedUser, u
 	return nil
 }
 
+func (*boundaryWebhookStub) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{
+		PrimaryKeyID:   "k1",
+		TotalCount:     1,
+		RewrappedCount: 0,
+		SkippedCount:   1,
+	}, nil
+}
+
 func (*boundaryWebhookStub) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
 	code := http.StatusOK
 	return model.GovernanceWebhookTestResult{

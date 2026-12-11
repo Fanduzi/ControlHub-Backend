@@ -77,6 +77,12 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 		args = append(args, "%"+escapeLike(q.Q)+"%")
 	} else if q.Q != "" {
 		pattern := "%" + escapeLike(q.Q) + "%"
+		clusterSearchCond := `rr.from_resource_id = r.id and rr.relation_type = 'member_of'`
+		var clusterSearchArgs []any
+		if cPred, cPredArgs, restricted := accessScopePredicate(ctx, "c"); restricted {
+			clusterSearchCond += ` and (` + cPred + `)`
+			clusterSearchArgs = cPredArgs
+		}
 		where += ` and (
 			r.name like ? ESCAPE '\\' or r.display_name like ? ESCAPE '\\'
 			or ` + resolvedEngine + ` like ? ESCAPE '\\'
@@ -86,9 +92,11 @@ func (r *QueryTargetRepository) ListQueryTargets(ctx context.Context, q model.Qu
 			or cast(p.port as char) like ? ESCAPE '\\'
 			or (select c.display_name from resource_relations rr
 			    join resources c on c.id = rr.to_resource_id
-			    where rr.from_resource_id = r.id and rr.relation_type = 'member_of' limit 1) like ? ESCAPE '\\'
+			    where ` + clusterSearchCond + ` limit 1) like ? ESCAPE '\\'
 		)`
-		args = append(args, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
+		args = append(args, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
+		args = append(args, clusterSearchArgs...)
+		args = append(args, pattern)
 	}
 
 	var total int
@@ -187,11 +195,15 @@ func (r *QueryTargetRepository) attachQueryTargetClusters(ctx context.Context, i
 		byID[items[i].ResourceID] = i
 		args[i] = items[i].ResourceID
 	}
-	rows, err := r.db.QueryContext(ctx, `select rr.from_resource_id, rr.to_resource_id, c.display_name
+	query := `select rr.from_resource_id, rr.to_resource_id, c.display_name
 		from resource_relations rr
 		join resources c on c.id = rr.to_resource_id
-		where rr.relation_type = 'member_of' and rr.from_resource_id in (`+buildInClause(len(items))+`)
-		order by rr.from_resource_id, rr.to_resource_id`, args...)
+		where rr.relation_type = 'member_of' and rr.from_resource_id in (` + buildInClause(len(items)) + `)`
+	if cPred, cPredArgs, restricted := accessScopePredicate(ctx, "c"); restricted {
+		query += ` and (` + cPred + `)`
+		args = append(args, cPredArgs...)
+	}
+	rows, err := r.db.QueryContext(ctx, query+` order by rr.from_resource_id, rr.to_resource_id`, args...)
 	if err != nil {
 		return fmt.Errorf("attach query target clusters: %w", err)
 	}

@@ -151,6 +151,32 @@ func (r *stubWebhookServiceRepo) DeleteWebhookWithAudit(context.Context, uint64,
 	return nil
 }
 
+func (r *stubWebhookServiceRepo) RewrapWebhooksWithAudit(_ context.Context, primaryKeyID string, _ uint64, rewrapFn WebhookRewrapFunc) (model.QueryCredentialSecretRewrapResult, error) {
+	res := model.QueryCredentialSecretRewrapResult{PrimaryKeyID: primaryKeyID}
+	if r.rec == nil {
+		return res, nil
+	}
+	res.TotalCount = 1
+	newURL, newURLCT, newSigCT, changed, err := rewrapFn(WebhookRewrapRow{
+		ID:                      r.rec.ID,
+		URL:                     r.rec.URL,
+		URLCiphertext:           r.rec.URLCiphertext,
+		SigningSecretCiphertext: r.rec.SigningSecretCiphertext,
+	})
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, err
+	}
+	if changed {
+		r.rec.URL = newURL
+		r.rec.URLCiphertext = newURLCT
+		r.rec.SigningSecretCiphertext = newSigCT
+		res.RewrappedCount = 1
+	} else {
+		res.SkippedCount = 1
+	}
+	return res, nil
+}
+
 func (r *stubWebhookServiceRepo) ListDeliveries(context.Context, uint64, int) ([]model.GovernanceWebhookDelivery, error) {
 	return nil, nil
 }

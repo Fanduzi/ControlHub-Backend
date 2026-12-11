@@ -50,6 +50,19 @@ type WebhookUpdatePatch struct {
 	TeamIDSet               bool
 }
 
+// WebhookRewrapRow holds the encrypted and display fields inspected during an
+// atomic vault rewrap and legacy plaintext URL backfill pass.
+type WebhookRewrapRow struct {
+	ID                      uint64
+	URL                     string
+	URLCiphertext           string
+	SigningSecretCiphertext string
+}
+
+// WebhookRewrapFunc computes updated display URL and ciphertexts for one
+// governance_webhooks row inside an atomic FOR UPDATE transaction.
+type WebhookRewrapFunc func(row WebhookRewrapRow) (newURL, newURLCiphertext, newSigningCiphertext string, changed bool, err error)
+
 // WebhookRepository defines durable CRUD persistence for governed webhooks and
 // their delivery history.
 type WebhookRepository interface {
@@ -73,6 +86,12 @@ type WebhookRepository interface {
 		changes []model.AuditChange,
 	) (model.GovernanceWebhook, error)
 	DeleteWebhookWithAudit(ctx context.Context, actorUserID uint64, id uint64, changes []model.AuditChange) error
+	RewrapWebhooksWithAudit(
+		ctx context.Context,
+		primaryKeyID string,
+		actorUserID uint64,
+		rewrapFn WebhookRewrapFunc,
+	) (model.QueryCredentialSecretRewrapResult, error)
 	ListDeliveries(ctx context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error)
 	GetDeliveryByID(ctx context.Context, webhookID, deliveryID uint64) (*model.GovernanceWebhookDelivery, error)
 	RecordReplayDeliveryWithAudit(
@@ -317,6 +336,27 @@ func (s *WebhookService) Delete(ctx context.Context, actor AuthenticatedUser, id
 		{Field: "url", Operation: model.AuditChangeRemove, Before: webhook.RedactURL(existing.URL)},
 	}
 	return s.repo.DeleteWebhookWithAudit(ctx, actor.ID, id, changes)
+}
+
+// RewrapAll backfills legacy pre-00052 plaintext webhook URLs into
+// url_ciphertext, re-encrypts legacy-keyed webhook URL and signing secret
+// ciphertexts under the active primary key, re-redacts drifted display URLs,
+// and records a counts-only governance_webhook.vault_rewrapped audit event.
+func (s *WebhookService) RewrapAll(ctx context.Context, actor AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	if !isAdmin(actor) || actor.ID == 0 {
+		return model.QueryCredentialSecretRewrapResult{}, ErrQueryCredentialForbidden
+	}
+	if s.cipher == nil {
+		return model.QueryCredentialSecretRewrapResult{}, errors.New("webhook secret cipher is not configured")
+	}
+	primaryKeyID := s.cipher.PrimaryKeyID()
+	return s.repo.RewrapWebhooksWithAudit(ctx, primaryKeyID, actor.ID, func(row WebhookRewrapRow) (string, string, string, bool, error) {
+		newURL, newURLCT, newSigCT, changed, err := s.cipher.RewrapRow(row.URL, row.URLCiphertext, row.SigningSecretCiphertext)
+		if err != nil {
+			return "", "", "", false, fmt.Errorf("rewrap governance webhook %d: %w", row.ID, err)
+		}
+		return newURL, newURLCT, newSigCT, changed, nil
+	})
 }
 
 func (s *WebhookService) decryptWebhookURL(rec model.GovernanceWebhookRecord) (string, error) {

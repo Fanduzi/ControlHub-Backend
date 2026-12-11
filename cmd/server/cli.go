@@ -41,15 +41,21 @@ type cliRunners struct {
 
 func defaultCLIRunners(getenv func(string) string) cliRunners {
 	return cliRunners{
-		loadDotEnv:             func() error { return config.LoadDotEnv() },
-		getenv:                 getenv,
-		runMigrate:             executeMigrateCommand,
-		runBootstrapAdmin:      executeBootstrapAdminCommand,
-		runHealthcheck:         executeHealthcheckCommand,
-		runCollectHealth:       opscli.RunCollectHealth,
-		runCollectK8s:          opscli.RunCollectK8s,
-		runCollectHost:         opscli.RunCollectHost,
-		runVaultRewrap:         executeVaultRewrapCommand,
+		loadDotEnv:        func() error { return config.LoadDotEnv() },
+		getenv:            getenv,
+		runMigrate:        executeMigrateCommand,
+		runBootstrapAdmin: executeBootstrapAdminCommand,
+		runHealthcheck:    executeHealthcheckCommand,
+		runCollectHealth:  opscli.RunCollectHealth,
+		runCollectK8s:     opscli.RunCollectK8s,
+		runCollectHost:    opscli.RunCollectHost,
+		runVaultRewrap: func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error {
+			legacySecret := ""
+			if getenv != nil {
+				legacySecret = getenv("JWT_SECRET")
+			}
+			return executeVaultRewrapCommand(ctx, rawDSN, keyring, legacySecret, out)
+		},
 		runAuditPrune:          executeAuditPruneCommand,
 		runOutboxPrune:         executeOutboxPruneCommand,
 		runResetMFA:            executeResetMFACommand,
@@ -243,7 +249,13 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 		}
 		run := runners.runVaultRewrap
 		if run == nil {
-			run = executeVaultRewrapCommand
+			legacySecret := ""
+			if runners.getenv != nil {
+				legacySecret = runners.getenv("JWT_SECRET")
+			}
+			run = func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error {
+				return executeVaultRewrapCommand(ctx, rawDSN, keyring, legacySecret, out)
+			}
 		}
 		if err := run(context.Background(), runners.getenv("DATABASE_DSN"), kr, stdout); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
@@ -454,7 +466,7 @@ func executeHealthcheckCommand(ctx context.Context, targetURL string, timeout ti
 	return nil
 }
 
-func executeVaultRewrapCommand(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error {
+func executeVaultRewrapCommand(ctx context.Context, rawDSN string, keyring *credvault.Keyring, legacyJWTSecret string, out io.Writer) error {
 	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
 	if err != nil {
 		return err
@@ -470,7 +482,7 @@ func executeVaultRewrapCommand(ctx context.Context, rawDSN string, keyring *cred
 	if err := db.PingContext(pingCtx); err != nil {
 		return fmt.Errorf("database ping: %w", err)
 	}
-	res, err := opscli.RunVaultRewrap(ctx, db, keyring)
+	res, err := opscli.RunVaultRewrapWithLegacyWebhookSecret(ctx, db, keyring, legacyJWTSecret)
 	if err != nil {
 		return fmt.Errorf("vault rewrap: %w", err)
 	}

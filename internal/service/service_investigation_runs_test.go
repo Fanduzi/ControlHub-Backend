@@ -426,3 +426,84 @@ func TestSharedInvestigationRedactsPrivateExecutionAndAllowsTeammateRerun(t *tes
 		t.Fatalf("legacy reopen with lock evidence disabled must clear LockEvidence while keeping Summary: %+v", reopenedLegacy.Execution)
 	}
 }
+
+func TestSharedInvestigationRunsReFilterOutOfScopeDependenciesAndExecutionTarget(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	teamAOwner := uint64(10)
+	teamBOwner := uint64(20)
+	stagingEnv := uint64(2)
+
+	topoRepo := &fakeTopologyRepo{
+		resources: map[uint64]model.Resource{
+			101: {ID: 101, ResourceType: model.ResourceTypeService, Name: "orders-api", DisplayName: "Orders API", EnvironmentID: stagingEnv, OwnerID: teamAOwner},
+			201: {ID: 201, ResourceType: model.ResourceTypeDatabaseInstance, Name: "orders-db", DisplayName: "Orders DB", EnvironmentID: stagingEnv, OwnerID: teamAOwner},
+			202: {ID: 202, ResourceType: model.ResourceTypeDatabaseInstance, Name: "billing-secret-db", DisplayName: "Billing Secret DB", EnvironmentID: stagingEnv, OwnerID: teamBOwner},
+		},
+		relations: []model.ResourceRelation{
+			{ID: 1, FromResourceID: 101, ToResourceID: 201, RelationType: model.RelationTypeDependsOn, CreatedAt: now},
+			{ID: 2, FromResourceID: 101, ToResourceID: 202, RelationType: model.RelationTypeDependsOn, CreatedAt: now},
+		},
+	}
+	depRepo := &fakeDeploymentRepo{
+		receipt: model.DeploymentReceipt{
+			EventID: "orders-rel-1", ServiceID: 101, EnvironmentID: stagingEnv,
+			DeployedAt: now.Add(-time.Hour), SourceURL: "https://github.com/org/orders/commit/0123456789abcdef0123456789abcdef01234567",
+		},
+		owner: "Team A",
+	}
+	runs := &fakeRunRepo{}
+	executions := &fakeSummaryExecutionReader{
+		fakeExecutionReader: fakeExecutionReader{evidence: model.PGLockEvidence{TargetID: 202}},
+		summary: model.InvestigationExecutionSummary{
+			TargetID: 202, TargetName: "Billing Secret DB", Engine: "postgresql", Status: "succeeded", RowCount: 5, RecordedAt: now,
+		},
+		summaryOwner: 1,
+	}
+	svc := NewDeploymentService(depRepo, NewTopologyService(topoRepo), fixedClock{now: now}).
+		WithCaptureKey([]byte("test-capture-key")).
+		WithInvestigationRuns(runs).
+		WithExecutionEvidence(executions)
+
+	// Unrestricted admin saves a shared investigation referencing BOTH in-scope DB 201 and Team B DB 202 (plus execution on DB 202).
+	adminReview, err := svc.InvestigateService(context.Background(), 101, "orders-rel-1")
+	if err != nil || len(adminReview.Dependencies) != 2 {
+		t.Fatalf("admin InvestigateService = (%d deps, %v), want 2 deps", len(adminReview.Dependencies), err)
+	}
+	saveReq := saveRequest(adminReview, "shared cross-team finding", "77")
+	saveReq.Visibility = model.InvestigationVisibilityShared
+	saved, err := svc.SaveInvestigation(context.Background(), 1, 101, saveReq)
+	if err != nil {
+		t.Fatalf("SaveInvestigation: %v", err)
+	}
+
+	// Scoped Team A reader (owner=10 only, cannot see Team B owner=20 DB 202).
+	teamAScope := model.ScopedAccessScope([]model.AccessScopeRule{{OwnerID: &teamAOwner}})
+	scopedCtx := model.WithAccessScope(context.Background(), teamAScope)
+
+	// 1. GetVisibleInvestigation strips out-of-scope dependency 202 AND strips out-of-scope execution summary targetName/targetId.
+	gotDetail, err := svc.GetVisibleInvestigation(scopedCtx, 2, saved.ID)
+	if err != nil {
+		t.Fatalf("scoped GetVisibleInvestigation: %v", err)
+	}
+	if len(gotDetail.Evidence.Dependencies) != 1 || gotDetail.Evidence.Dependencies[0].ResourceID != 201 {
+		t.Fatalf("scoped GetVisibleInvestigation leaked out-of-scope dependency: %+v", gotDetail.Evidence.Dependencies)
+	}
+	if gotDetail.Execution == nil || !gotDetail.Execution.OwnerOnlyRedacted || gotDetail.Execution.Summary != nil {
+		t.Fatalf("scoped GetVisibleInvestigation must strip out-of-scope execution summary while preserving OwnerOnlyRedacted: %+v", gotDetail.Execution)
+	}
+
+	// 2. ListVisibleInvestigations also strips out-of-scope dependency 202 from every listed run.
+	gotList, err := svc.ListVisibleInvestigations(scopedCtx, 2, model.InvestigationScopeShared)
+	if err != nil || len(gotList) != 1 {
+		t.Fatalf("scoped ListVisibleInvestigations = (%d, %v), want 1", len(gotList), err)
+	}
+	if len(gotList[0].Evidence.Dependencies) != 1 || gotList[0].Evidence.Dependencies[0].ResourceID != 201 {
+		t.Fatalf("scoped ListVisibleInvestigations leaked out-of-scope dependency: %+v", gotList[0].Evidence.Dependencies)
+	}
+
+	// 3. Unrestricted admin still sees all 2 dependencies and execution summary.
+	adminDetail, err := svc.GetVisibleInvestigation(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), 1, saved.ID)
+	if err != nil || len(adminDetail.Evidence.Dependencies) != 2 || adminDetail.Execution == nil || adminDetail.Execution.Summary == nil {
+		t.Fatalf("unrestricted GetVisibleInvestigation = (%d deps, exec=%+v, err=%v)", len(adminDetail.Evidence.Dependencies), adminDetail.Execution, err)
+	}
+}

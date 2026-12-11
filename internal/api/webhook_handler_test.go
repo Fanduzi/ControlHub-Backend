@@ -68,6 +68,15 @@ func (*stubWebhookBoundaryAPI) Delete(context.Context, service.AuthenticatedUser
 	return nil
 }
 
+func (*stubWebhookBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{
+		PrimaryKeyID:   "k2",
+		TotalCount:     2,
+		RewrappedCount: 1,
+		SkippedCount:   1,
+	}, nil
+}
+
 func (*stubWebhookBoundaryAPI) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
 	code := http.StatusOK
 	return model.GovernanceWebhookTestResult{
@@ -118,6 +127,9 @@ func (f *failingWebhookAPI) Update(context.Context, service.AuthenticatedUser, u
 }
 func (f *failingWebhookAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return f.err
+}
+func (f *failingWebhookAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{}, f.err
 }
 func (f *failingWebhookAPI) TestPing(context.Context, service.AuthenticatedUser, uint64) (model.GovernanceWebhookTestResult, error) {
 	return model.GovernanceWebhookTestResult{}, f.err
@@ -234,5 +246,22 @@ func TestWebhookHandlers_StrictJSONErrorsAndHeaders(t *testing.T) {
 	nfDelivRouter.ServeHTTP(nfDelivRec, nfDelivReq)
 	if nfDelivRec.Code != http.StatusNotFound || !strings.Contains(nfDelivRec.Body.String(), `"webhook_delivery_not_found"`) {
 		t.Fatalf("missing delivery = %d %s", nfDelivRec.Code, nfDelivRec.Body.String())
+	}
+
+	// Rewrap accepts empty or {} body with Cache-Control: no-store and rejects unknown fields.
+	rewrapReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/rewrap", bytes.NewBufferString(`{}`))
+	rewrapReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rewrapRec := httptest.NewRecorder()
+	r.ServeHTTP(rewrapRec, rewrapReq)
+	if rewrapRec.Code != http.StatusOK || rewrapRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(rewrapRec.Body.String(), `"primaryKeyId":"k2"`) {
+		t.Fatalf("POST /admin/webhooks/rewrap = %d cc=%q body=%s", rewrapRec.Code, rewrapRec.Header().Get("Cache-Control"), rewrapRec.Body.String())
+	}
+
+	badRewrapReq := httptest.NewRequest(http.MethodPost, "/admin/webhooks/rewrap", bytes.NewBufferString(`{"unexpected":1}`))
+	badRewrapReq.Header.Set("Authorization", "Bearer "+adminToken)
+	badRewrapRec := httptest.NewRecorder()
+	r.ServeHTTP(badRewrapRec, badRewrapReq)
+	if badRewrapRec.Code != http.StatusBadRequest || !strings.Contains(badRewrapRec.Body.String(), `"validation_failed"`) {
+		t.Fatalf("bad rewrap body = %d %s", badRewrapRec.Code, badRewrapRec.Body.String())
 	}
 }

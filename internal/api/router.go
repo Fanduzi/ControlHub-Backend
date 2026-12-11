@@ -507,6 +507,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Use(requireAdminActor(emitter))
 			r.Get("/admin/webhooks", handleListWebhooks(deps.WebhookService))
 			r.Post("/admin/webhooks", handleCreateWebhook(deps.WebhookService))
+			r.Post("/admin/webhooks/rewrap", handleRewrapWebhooks(deps.WebhookService))
 			r.Patch("/admin/webhooks/{id}", handleUpdateWebhook(deps.WebhookService))
 			r.Delete("/admin/webhooks/{id}", handleDeleteWebhook(deps.WebhookService))
 			r.Post("/admin/webhooks/{id}/test", handleTestWebhook(deps.WebhookService))

@@ -119,6 +119,35 @@ func (r *memWebhookRepo) DeleteWebhookWithAudit(_ context.Context, _ uint64, id 
 	return nil
 }
 
+func (r *memWebhookRepo) RewrapWebhooksWithAudit(_ context.Context, primaryKeyID string, _ uint64, rewrapFn WebhookRewrapFunc) (model.QueryCredentialSecretRewrapResult, error) {
+	res := model.QueryCredentialSecretRewrapResult{
+		PrimaryKeyID: primaryKeyID,
+		TotalCount:   len(r.records),
+	}
+	for id, rec := range r.records {
+		newURL, newURLCT, newSigCT, changed, err := rewrapFn(WebhookRewrapRow{
+			ID:                      id,
+			URL:                     rec.URL,
+			URLCiphertext:           rec.URLCiphertext,
+			SigningSecretCiphertext: rec.SigningSecretCiphertext,
+		})
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, err
+		}
+		if !changed {
+			res.SkippedCount++
+			continue
+		}
+		rec.URL = newURL
+		rec.URLCiphertext = newURLCT
+		rec.SigningSecretCiphertext = newSigCT
+		r.records[id] = rec
+		res.RewrappedCount++
+	}
+	r.auditEvents = append(r.auditEvents, "governance_webhook.vault_rewrapped")
+	return res, nil
+}
+
 func (r *memWebhookRepo) ListDeliveries(_ context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error) {
 	list := r.deliveries[webhookID]
 	out := make([]model.GovernanceWebhookDelivery, 0, len(list))
@@ -353,5 +382,91 @@ func TestWebhookService_PayloadFormatsDeliveriesAndReplay(t *testing.T) {
 	}
 	if _, err := svc.ReplayDelivery(context.Background(), admin, created.ID, 9999); !errors.Is(err, ErrWebhookDeliveryNotFound) {
 		t.Fatalf("missing delivery err = %v, want ErrWebhookDeliveryNotFound", err)
+	}
+}
+
+func TestWebhookService_RewrapBackfillsPlaintextAndReRedactsPathSecrets(t *testing.T) {
+	cipher, err := webhook.NewSecretCipher("service-test-secret")
+	if err != nil {
+		t.Fatalf("NewSecretCipher: %v", err)
+	}
+	repo := newMemWebhookRepo()
+	svc := NewWebhookService(repo, cipher, nil, false)
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+	editor := AuthenticatedUser{ID: 2, Role: "editor"}
+
+	// Non-admin rejected with ErrQueryCredentialForbidden.
+	if _, err := svc.RewrapAll(context.Background(), editor); !errors.Is(err, ErrQueryCredentialForbidden) {
+		t.Fatalf("editor RewrapAll err = %v, want ErrQueryCredentialForbidden", err)
+	}
+
+	// Row 1: legacy pre-00052 plaintext Feishu row (url_ciphertext == "").
+	sigCT, _ := cipher.Encrypt("whsec_legacy_feishu_123456")
+	repo.records[1] = model.GovernanceWebhookRecord{
+		GovernanceWebhook: model.GovernanceWebhook{
+			ID:            1,
+			Name:          "Legacy Feishu",
+			URL:           "https://open.feishu.cn/open-apis/bot/v2/hook/legacy-feishu-token-9999",
+			PayloadFormat: model.WebhookPayloadFormatFeishu,
+			IsActive:      true,
+		},
+		URLCiphertext:           "",
+		SigningSecretCiphertext: sigCT,
+	}
+
+	// Row 2: encrypted Slack row whose stored display URL still had unredacted path segments.
+	rawSlack := "https://hooks.slack.com/services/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7"
+	slackURLCT, _ := cipher.Encrypt(rawSlack)
+	repo.records[2] = model.GovernanceWebhookRecord{
+		GovernanceWebhook: model.GovernanceWebhook{
+			ID:            2,
+			Name:          "Unredacted Slack",
+			URL:           rawSlack,
+			PayloadFormat: model.WebhookPayloadFormatSlack,
+			IsActive:      true,
+		},
+		URLCiphertext:           slackURLCT,
+		SigningSecretCiphertext: sigCT,
+	}
+
+	// Row 3: already encrypted & redacted row -> skipped.
+	cleanURL := "https://hooks.example.com/webhooks/controlhub"
+	cleanURLCT, _ := cipher.Encrypt(cleanURL)
+	repo.records[3] = model.GovernanceWebhookRecord{
+		GovernanceWebhook: model.GovernanceWebhook{
+			ID:            3,
+			Name:          "Clean Hook",
+			URL:           cleanURL,
+			PayloadFormat: model.WebhookPayloadFormatControlHub,
+			IsActive:      true,
+		},
+		URLCiphertext:           cleanURLCT,
+		SigningSecretCiphertext: sigCT,
+	}
+
+	res, err := svc.RewrapAll(context.Background(), admin)
+	if err != nil {
+		t.Fatalf("RewrapAll: %v", err)
+	}
+	if res.TotalCount != 3 || res.RewrappedCount != 2 || res.SkippedCount != 1 {
+		t.Fatalf("first RewrapAll = %+v, want total=3 rewrapped=2 skipped=1", res)
+	}
+	if repo.records[1].URL != "https://open.feishu.cn/open-apis/bot/v2/hook/****9999" || repo.records[1].URLCiphertext == "" {
+		t.Fatalf("legacy Feishu row not backfilled/redacted: %+v", repo.records[1])
+	}
+	if dec, err := cipher.Decrypt(repo.records[1].URLCiphertext); err != nil || dec != "https://open.feishu.cn/open-apis/bot/v2/hook/legacy-feishu-token-9999" {
+		t.Fatalf("decrypted legacy Feishu URL = (%q, %v)", dec, err)
+	}
+	if repo.records[2].URL != "https://hooks.slack.com/services/****/****/****7777" {
+		t.Fatalf("unredacted Slack display URL not fixed: %q", repo.records[2].URL)
+	}
+
+	// Second pass is an idempotent no-op.
+	res2, err := svc.RewrapAll(context.Background(), admin)
+	if err != nil {
+		t.Fatalf("second RewrapAll: %v", err)
+	}
+	if res2.TotalCount != 3 || res2.RewrappedCount != 0 || res2.SkippedCount != 3 {
+		t.Fatalf("second RewrapAll = %+v, want total=3 rewrapped=0 skipped=3", res2)
 	}
 }

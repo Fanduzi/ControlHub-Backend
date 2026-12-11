@@ -36,8 +36,10 @@ type mockOIDCProvider struct {
 	audOverride    any
 	expOffset      time.Duration
 	groupsInToken  any
-	userinfoGroups []string
+	userinfoGroups any
 	userinfoSub    string
+	userinfoStatus int
+	userinfoCalls  int
 }
 
 func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
@@ -75,15 +77,23 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		m.userinfoCalls++
+		if m.userinfoStatus != 0 && m.userinfoStatus != http.StatusOK {
+			http.Error(w, "userinfo failure", m.userinfoStatus)
+			return
+		}
 		sub := m.userinfoSub
 		if sub == "" {
 			sub = "sub-12345"
 		}
+		payload := map[string]any{
+			"sub": sub,
+		}
+		if m.userinfoGroups != nil {
+			payload["groups"] = m.userinfoGroups
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"sub":    sub,
-			"groups": m.userinfoGroups,
-		})
+		_ = json.NewEncoder(w).Encode(payload)
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
@@ -462,7 +472,62 @@ func TestOIDCGroupClaimExtractionAndRoleMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExchangeAndVerify userinfo mismatched sub: %v", err)
 	}
-	if len(id3.Groups) != 0 {
-		t.Fatalf("mismatched userinfo sub must ignore groups, got %v", id3.Groups)
+	if len(id3.Groups) != 0 || id3.GroupsPresent {
+		t.Fatalf("mismatched userinfo sub must ignore groups, got (%v, present=%v)", id3.Groups, id3.GroupsPresent)
+	}
+
+	// 4. Absent groups in ID token + userinfo HTTP 500 -> GroupsPresent=false (never strips OIDC teams).
+	idp.mu.Lock()
+	idp.groupsInToken = nil
+	idp.userinfoSub = "sub-12345"
+	idp.userinfoStatus = http.StatusInternalServerError
+	idp.mu.Unlock()
+	id4, err := client.ExchangeAndVerify(context.Background(), "nonce-g4", verifier, "nonce-g4")
+	if err != nil {
+		t.Fatalf("ExchangeAndVerify userinfo 500: %v", err)
+	}
+	if id4.GroupsPresent || len(id4.Groups) != 0 {
+		t.Fatalf("userinfo 500 = (%v, present=%v), want (nil, false)", id4.Groups, id4.GroupsPresent)
+	}
+
+	// 5. Absent groups in ID token + userinfo omits groups key -> GroupsPresent=false.
+	idp.mu.Lock()
+	idp.userinfoStatus = http.StatusOK
+	idp.userinfoGroups = nil
+	idp.mu.Unlock()
+	id5, err := client.ExchangeAndVerify(context.Background(), "nonce-g5", verifier, "nonce-g5")
+	if err != nil {
+		t.Fatalf("ExchangeAndVerify userinfo omitted groups: %v", err)
+	}
+	if id5.GroupsPresent || len(id5.Groups) != 0 {
+		t.Fatalf("userinfo omitted groups = (%v, present=%v), want (nil, false)", id5.Groups, id5.GroupsPresent)
+	}
+
+	// 6. Absent groups in ID token + userinfo returns explicit empty [] -> GroupsPresent=true.
+	idp.mu.Lock()
+	idp.userinfoGroups = []string{}
+	idp.mu.Unlock()
+	id6, err := client.ExchangeAndVerify(context.Background(), "nonce-g6", verifier, "nonce-g6")
+	if err != nil {
+		t.Fatalf("ExchangeAndVerify userinfo explicit empty: %v", err)
+	}
+	if !id6.GroupsPresent || len(id6.Groups) != 0 {
+		t.Fatalf("userinfo explicit empty = (%v, present=%v), want ([], true)", id6.Groups, id6.GroupsPresent)
+	}
+
+	// 7. Explicit empty [] in ID token -> GroupsPresent=true and userinfo is NOT called.
+	idp.mu.Lock()
+	idp.groupsInToken = []string{}
+	beforeCalls := idp.userinfoCalls
+	idp.mu.Unlock()
+	id7, err := client.ExchangeAndVerify(context.Background(), "nonce-g7", verifier, "nonce-g7")
+	if err != nil {
+		t.Fatalf("ExchangeAndVerify ID token explicit empty: %v", err)
+	}
+	idp.mu.Lock()
+	afterCalls := idp.userinfoCalls
+	idp.mu.Unlock()
+	if !id7.GroupsPresent || len(id7.Groups) != 0 || afterCalls != beforeCalls {
+		t.Fatalf("ID token explicit empty = (%v, present=%v, userinfoDelta=%d), want ([], true, 0)", id7.Groups, id7.GroupsPresent, afterCalls-beforeCalls)
 	}
 }

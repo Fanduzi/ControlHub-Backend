@@ -143,6 +143,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"revoke own sessions stays operator session only", http.MethodPost, "/me/sessions/revoke-all", model.MachineScopeGovernedSelect, http.StatusForbidden, "machine_scope_denied", false},
 		{"list governance webhooks stays operator session only", http.MethodGet, "/admin/webhooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"create governance webhook stays operator session only", http.MethodPost, "/admin/webhooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"rewrap governance webhooks stays operator session only", http.MethodPost, "/admin/webhooks/rewrap", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"update governance webhook stays operator session only", http.MethodPatch, "/admin/webhooks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"delete governance webhook stays operator session only", http.MethodDelete, "/admin/webhooks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"test governance webhook stays operator session only", http.MethodPost, "/admin/webhooks/1/test", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},

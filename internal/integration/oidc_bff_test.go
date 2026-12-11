@@ -26,11 +26,13 @@ import (
 )
 
 type integrationOIDCServer struct {
-	server *httptest.Server
-	key    *rsa.PrivateKey
-	kid    string
-	email  string
-	groups []string
+	server         *httptest.Server
+	key            *rsa.PrivateKey
+	kid            string
+	email          string
+	groups         []string
+	userinfoStatus int
+	userinfoGroups []string
 }
 
 func newIntegrationOIDCServer(t *testing.T, email string) *integrationOIDCServer {
@@ -50,8 +52,21 @@ func newIntegrationOIDCServer(t *testing.T, email string) *integrationOIDCServer
 			"issuer":                 m.server.URL,
 			"authorization_endpoint": m.server.URL + "/authorize",
 			"token_endpoint":         m.server.URL + "/token",
+			"userinfo_endpoint":      m.server.URL + "/userinfo",
 			"jwks_uri":               m.server.URL + "/jwks",
 		})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		if m.userinfoStatus != 0 && m.userinfoStatus != http.StatusOK {
+			http.Error(w, "userinfo error", m.userinfoStatus)
+			return
+		}
+		payload := map[string]any{"sub": "idp-sub-1"}
+		if m.userinfoGroups != nil {
+			payload["groups"] = m.userinfoGroups
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(payload)
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -85,7 +100,7 @@ func newIntegrationOIDCServer(t *testing.T, email string) *integrationOIDCServer
 			"email":          m.email,
 			"email_verified": true,
 		}
-		if len(m.groups) > 0 {
+		if m.groups != nil {
 			claims["groups"] = m.groups
 		}
 		claimsJSON, _ := json.Marshal(claims)
@@ -434,5 +449,125 @@ func TestOIDCBFF_GroupToRoleSyncAndLastAdminSafeguardAgainstRealMySQL(t *testing
 		).Scan(&refusedCount); err != nil || refusedCount < 1 {
 			t.Fatalf("expected auth.oidc.role_synced rejected audit row, got %d err=%v", refusedCount, err)
 		}
+	}
+}
+
+func TestOIDCBFF_TeamSyncMissingGroupsPreservesAndExplicitEmptyStripsAgainstRealMySQL(t *testing.T) {
+	db := setupTestDB(t)
+	assertSchemaChainBaseline(t, db)
+
+	memberEmail := "oidc-team-guard@example.com"
+	memberID := insertAuthzTestUser(t, db, memberEmail, "editor")
+	t.Cleanup(func() {
+		_, _ = db.Exec(`delete from team_members where user_id = ?`, memberID)
+		_, _ = db.Exec(`delete from teams where slug in ('v131-oidc-team-a', 'v131-manual-team-b')`)
+		deleteAuthzTestUser(t, db, memberID)
+	})
+
+	resA, err := db.Exec(`insert into teams (slug, name, description) values ('v131-oidc-team-a', 'OIDC Team A', 'oidc-managed')`)
+	if err != nil {
+		t.Fatalf("insert team A: %v", err)
+	}
+	teamAID, _ := resA.LastInsertId()
+	resB, err := db.Exec(`insert into teams (slug, name, description) values ('v131-manual-team-b', 'Manual Team B', 'manual')`)
+	if err != nil {
+		t.Fatalf("insert team B: %v", err)
+	}
+	teamBID, _ := resB.LastInsertId()
+
+	if _, err := db.Exec(`insert into team_members (team_id, user_id, role, source) values (?, ?, 'member', 'oidc'), (?, ?, 'member', 'manual')`, teamAID, memberID, teamBID, memberID); err != nil {
+		t.Fatalf("seed team_members: %v", err)
+	}
+
+	userRepo := mysql.NewUserRepository(db)
+	authSvc := service.NewAuthService(userRepo, authzIntegrationSecret)
+	teamSvc := service.NewTeamService(mysql.NewTeamRepository(db))
+	emitter := mysql.NewAuthAuditEmitter(db)
+	apiRouter := api.NewRouter(api.Dependencies{
+		AuthService:      authSvc,
+		AuthAuditEmitter: emitter,
+		QueryExecutionAuth: api.QueryExecutionAuthConfig{
+			Clock: time.Now,
+		},
+	})
+
+	idp := newIntegrationOIDCServer(t, memberEmail)
+	oidcCfg := oidc.Config{
+		IssuerURL:     idp.server.URL,
+		ClientID:      "controlhub-it",
+		ClientSecret:  "controlhub-it-secret",
+		DisplayName:   "Corporate SSO",
+		Scopes:        []string{"openid", "email", "profile"},
+		RedirectURL:   "http://console.test/api/operator-session/oidc/callback",
+		GroupsClaim:   "groups",
+		TeamGroupsMap: map[string]string{"idp-team-a": "v131-oidc-team-a"},
+	}
+	oidcClient := oidc.NewClient(oidcCfg, oidc.WithHTTPClient(idp.server.Client()))
+
+	activeKey := make([]byte, 32)
+	for i := range activeKey {
+		activeKey[i] = byte(i + 21)
+	}
+	bffCfg := &consolebff.Config{
+		ActiveKey:     activeKey,
+		ConsoleOrigin: "http://console.test",
+		SecureCookies: false,
+	}
+	consoleFS := fstest.MapFS{"index.html": {Data: []byte("<html>ok</html>")}}
+	handler := consolebff.NewHandler(
+		apiRouter,
+		consoleFS,
+		bffCfg,
+		consolebff.WithOIDCAndGroupSync(oidcClient, authSvc, emitter, oidc.GroupRoleMapping{}, nil, oidcCfg.TeamMapping(), teamSvc),
+	)
+
+	runOIDCLogin := func(t *testing.T) {
+		t.Helper()
+		startRec := httptest.NewRecorder()
+		handler.ServeHTTP(startRec, httptest.NewRequest(http.MethodGet, "http://console.test/api/operator-session/oidc/start", nil))
+		if startRec.Code != http.StatusFound {
+			t.Fatalf("start = %d, want 302", startRec.Code)
+		}
+		authzURL, _ := url.Parse(startRec.Header().Get("Location"))
+		state := authzURL.Query().Get("state")
+		nonce := authzURL.Query().Get("nonce")
+
+		cbReq := httptest.NewRequest(http.MethodGet, "http://console.test/api/operator-session/oidc/callback?code="+url.QueryEscape(nonce)+"&state="+url.QueryEscape(state), nil)
+		for _, c := range startRec.Result().Cookies() {
+			cbReq.AddCookie(c)
+		}
+		cbRec := httptest.NewRecorder()
+		handler.ServeHTTP(cbRec, cbReq)
+		if cbRec.Code != http.StatusSeeOther || cbRec.Header().Get("Location") != "/overview" {
+			t.Fatalf("callback = %d loc=%q, want 303 /overview", cbRec.Code, cbRec.Header().Get("Location"))
+		}
+	}
+
+	countMembership := func(teamID int64) int {
+		var cnt int
+		if err := db.QueryRow(`select count(*) from team_members where team_id = ? and user_id = ?`, teamID, memberID).Scan(&cnt); err != nil {
+			t.Fatalf("count membership: %v", err)
+		}
+		return cnt
+	}
+
+	// 1. Absent groups claim in ID token + failing userinfo (HTTP 500): login succeeds and preserves existing source='oidc' membership!
+	idp.groups = nil
+	idp.userinfoStatus = http.StatusInternalServerError
+	idp.userinfoGroups = nil
+	runOIDCLogin(t)
+	if countMembership(teamAID) != 1 || countMembership(teamBID) != 1 {
+		t.Fatalf("absent groups claim must preserve both memberships: teamA(oidc)=%d teamB(manual)=%d", countMembership(teamAID), countMembership(teamBID))
+	}
+
+	// 2. Explicit empty groups claim ("groups": []): login succeeds, strips source='oidc' (team A) while preserving source='manual' (team B).
+	idp.groups = []string{}
+	idp.userinfoStatus = http.StatusOK
+	runOIDCLogin(t)
+	if countMembership(teamAID) != 0 {
+		t.Fatalf("explicit empty groups claim must remove source='oidc' membership, got count=%d", countMembership(teamAID))
+	}
+	if countMembership(teamBID) != 1 {
+		t.Fatalf("explicit empty groups claim must preserve source='manual' membership, got count=%d", countMembership(teamBID))
 	}
 }

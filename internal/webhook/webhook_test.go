@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
 )
 
@@ -43,6 +45,73 @@ func TestSecretCipher_RoundTripAndTamperRejection(t *testing.T) {
 	}
 	if _, err := c.Decrypt("wh1.corrupted"); err == nil {
 		t.Fatal("expected decryption failure for corrupted ciphertext")
+	}
+}
+
+func TestSecretCipher_KeyringMigrationAndRewrapRow(t *testing.T) {
+	const legacyMaster = "legacy-jwt-master-secret-0123456789"
+	legacyWH1, err := NewSecretCipher(legacyMaster)
+	if err != nil {
+		t.Fatalf("NewSecretCipher: %v", err)
+	}
+	wh1CT, err := legacyWH1.Encrypt("whsec_original_signing_secret")
+	if err != nil || !strings.HasPrefix(wh1CT, "wh1.") {
+		t.Fatalf("wh1 encrypt = (%q, %v)", wh1CT, err)
+	}
+
+	key1 := bytes.Repeat([]byte{0x11}, credvault.KeySizeBytes)
+	key2 := bytes.Repeat([]byte{0x22}, credvault.KeySizeBytes)
+	kr1, err := credvault.NewKeyring("k1", key1, nil)
+	if err != nil {
+		t.Fatalf("NewKeyring k1: %v", err)
+	}
+	c1 := legacyWH1.WithKeyring(kr1)
+
+	// RewrapRow upgrades legacy wh1 signing secret AND backfills legacy NULL url_ciphertext!
+	rawFeishu := "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-1234abcd"
+	newURL, newURLCT, newSigCT, changed, err := c1.RewrapRow(rawFeishu, "", wh1CT)
+	if err != nil || !changed {
+		t.Fatalf("RewrapRow k1 = (changed=%v, err=%v)", changed, err)
+	}
+	if newURL != "https://open.feishu.cn/open-apis/bot/v2/hook/****abcd" {
+		t.Fatalf("newURL = %q", newURL)
+	}
+	if !strings.HasPrefix(newURLCT, "cv1.k1.") || !strings.HasPrefix(newSigCT, "cv1.k1.") {
+		t.Fatalf("expected cv1.k1 envelopes, got urlCT=%q sigCT=%q", newURLCT, newSigCT)
+	}
+	if plain, err := c1.Decrypt(newURLCT); err != nil || plain != rawFeishu {
+		t.Fatalf("Decrypt k1 url = (%q, %v)", plain, err)
+	}
+
+	// Second pass under k1 is an idempotent no-op.
+	_, _, _, changed2, err := c1.RewrapRow(newURL, newURLCT, newSigCT)
+	if err != nil || changed2 {
+		t.Fatalf("second RewrapRow k1 = (changed=%v, err=%v), want no-op", changed2, err)
+	}
+
+	// Rotate k1 -> k2: RewrapRow upgrades cv1.k1 -> cv1.k2 and decrypts with primary-only k2!
+	kr2, err := credvault.NewKeyring("k2", key2, map[string][]byte{"k1": key1})
+	if err != nil {
+		t.Fatalf("NewKeyring k2: %v", err)
+	}
+	c2, err := NewKeyringSecretCipher(kr2, "")
+	if err != nil {
+		t.Fatalf("NewKeyringSecretCipher: %v", err)
+	}
+	newURL2, newURLCT2, newSigCT2, changed3, err := c2.RewrapRow(newURL, newURLCT, newSigCT)
+	if err != nil || !changed3 || newURL2 != newURL {
+		t.Fatalf("RewrapRow k2 = (url=%q changed=%v err=%v)", newURL2, changed3, err)
+	}
+	if !strings.HasPrefix(newURLCT2, "cv1.k2.") || !strings.HasPrefix(newSigCT2, "cv1.k2.") {
+		t.Fatalf("expected cv1.k2 envelopes, got urlCT=%q sigCT=%q", newURLCT2, newSigCT2)
+	}
+	kr2Only, _ := credvault.NewKeyring("k2", key2, nil)
+	c2Only, _ := NewKeyringSecretCipher(kr2Only, "")
+	if plain, err := c2Only.Decrypt(newURLCT2); err != nil || plain != rawFeishu {
+		t.Fatalf("primary-only k2 Decrypt url = (%q, %v)", plain, err)
+	}
+	if plain, err := c2Only.Decrypt(newSigCT2); err != nil || plain != "whsec_original_signing_secret" {
+		t.Fatalf("primary-only k2 Decrypt sig = (%q, %v)", plain, err)
 	}
 }
 

@@ -90,12 +90,16 @@ func ResolveCivilHandoffUTC(year int, month time.Month, day int, hour, minute in
 		return cand.UTC()
 	}
 
-	// Nonexistent wall time inside a spring-forward gap: compute using the pre-gap
-	// zone offset so e.g. 02:30 on a 02:00->03:00 jump normalizes cleanly to 03:30.
+	// Nonexistent wall time inside a spring-forward gap: derive the pre-gap
+	// zone offset from 1 second before local midnight (dayStart.Add(-time.Second))
+	// rather than normalized dayStart so midnight-DST transitions (e.g.
+	// America/Santiago or Asia/Beirut jumping 00:00 -> 01:00) resolve cleanly to
+	// 01:00 local time on the transition day instead of the previous evening.
 	dayStart := time.Date(year, month, day, 0, 0, 0, 0, loc)
-	_, offsetPre := dayStart.Zone()
-	if _, zoneEnd := dayStart.ZoneBounds(); !zoneEnd.IsZero() {
-		// Use the offset immediately prior to the forward transition on this day.
+	preProbe := dayStart.Add(-time.Second)
+	_, offsetPre := preProbe.Zone()
+	if _, zoneEnd := preProbe.ZoneBounds(); !zoneEnd.IsZero() {
+		// Use the offset immediately prior to the forward transition.
 		_, offsetBeforeJump := zoneEnd.Add(-time.Second).Zone()
 		offsetPre = offsetBeforeJump
 	}

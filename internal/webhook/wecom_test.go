@@ -50,6 +50,32 @@ func TestRedactURL_MasksSecretQueryParams(t *testing.T) {
 		t.Fatalf("RedactURL(feishu) = %q, want https://open.feishu.cn/open-apis/bot/v2/hook/****5678", gotFeishu)
 	}
 
+	// Lark international domain, Slack GovCloud, Slack proxy/test host, Discord, and idempotency.
+	gotLark := RedactURL("https://open.larksuite.com/open-apis/bot/v2/hook/lark-secret-token-abcd?sign=rawsign9999")
+	if strings.Contains(gotLark, "lark-secret") || strings.Contains(gotLark, "rawsign") {
+		t.Fatalf("RedactURL leaked Lark path or query token: %q", gotLark)
+	}
+	if gotLark != "https://open.larksuite.com/open-apis/bot/v2/hook/****abcd?sign=****9999" {
+		t.Fatalf("RedactURL(lark) = %q", gotLark)
+	}
+	gotSlackGov := RedactURL("https://hooks.slack-gov.com/services/T1111/B2222/govSecret9876")
+	if gotSlackGov != "https://hooks.slack-gov.com/services/****/****/****9876" {
+		t.Fatalf("RedactURL(slack-gov) = %q", gotSlackGov)
+	}
+	gotSlackProxy := RedactURL("http://127.0.0.1:18080/services/T12345678/B87654321/localSecretToken4321")
+	if gotSlackProxy != "http://127.0.0.1:18080/services/****/****/****4321" {
+		t.Fatalf("RedactURL(slack-proxy) = %q", gotSlackProxy)
+	}
+	gotDiscord := RedactURL("https://discord.com/api/webhooks/1234567890/superSecretDiscordToken5555")
+	if gotDiscord != "https://discord.com/api/webhooks/****/****5555" {
+		t.Fatalf("RedactURL(discord) = %q", gotDiscord)
+	}
+	for _, redacted := range []string{got, gotSlack, gotFeishu, gotLark, gotSlackGov, gotSlackProxy, gotDiscord} {
+		if again := RedactURL(redacted); again != redacted {
+			t.Fatalf("RedactURL not idempotent: first=%q second=%q", redacted, again)
+		}
+	}
+
 	// Plain webhook URL without query/path secrets stays untouched.
 	plain := "https://hooks.example.com/webhooks/controlhub"
 	if got := RedactURL(plain); got != plain {

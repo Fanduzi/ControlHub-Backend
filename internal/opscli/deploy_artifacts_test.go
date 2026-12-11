@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.3.0.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.3.1.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.3.0" || chartMeta.AppVersion != "1.3.0" {
+		chartMeta.Version != "1.3.1" || chartMeta.AppVersion != "1.3.1" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -130,7 +130,12 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 			MaxItems                   int    `yaml:"maxItems"`
 			AutoConfirm                *bool  `yaml:"autoConfirm"`
 			CreateClusterRole          *bool  `yaml:"createClusterRole"`
-			TokenSecretKey             string `yaml:"tokenSecretKey"`
+			ServiceAccount             struct {
+				Create    *bool  `yaml:"create"`
+				Automount *bool  `yaml:"automount"`
+				Name      string `yaml:"name"`
+			} `yaml:"serviceAccount"`
+			TokenSecretKey string `yaml:"tokenSecretKey"`
 		} `yaml:"k8sDiscoveryCollector"`
 		DeploymentInvestigation struct {
 			Enabled               *bool  `yaml:"enabled"`
@@ -181,6 +186,15 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	}
 	if values.K8sDiscoveryCollector.CreateClusterRole == nil || *values.K8sDiscoveryCollector.CreateClusterRole {
 		t.Fatal("values.yaml must default k8sDiscoveryCollector.createClusterRole to false")
+	}
+	if values.K8sDiscoveryCollector.ServiceAccount.Create == nil || !*values.K8sDiscoveryCollector.ServiceAccount.Create {
+		t.Fatal("values.yaml must default k8sDiscoveryCollector.serviceAccount.create to true")
+	}
+	if values.K8sDiscoveryCollector.ServiceAccount.Automount == nil || !*values.K8sDiscoveryCollector.ServiceAccount.Automount {
+		t.Fatal("values.yaml must default k8sDiscoveryCollector.serviceAccount.automount to true")
+	}
+	if values.K8sDiscoveryCollector.ServiceAccount.Name != "" {
+		t.Fatalf("values.yaml must default k8sDiscoveryCollector.serviceAccount.name to empty, got %q", values.K8sDiscoveryCollector.ServiceAccount.Name)
 	}
 	if values.K8sDiscoveryCollector.Schedule != "*/15 * * * *" || values.K8sDiscoveryCollector.ConcurrencyPolicy != "Forbid" ||
 		values.K8sDiscoveryCollector.MaxItems != 500 || values.K8sDiscoveryCollector.TokenSecretKey != "CONTROLHUB_COLLECTOR_TOKEN" {
@@ -278,9 +292,13 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	k8sBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "k8s-discovery-cronjob.yaml"))
 	k8sText := string(k8sBytes)
 	for _, want := range []string{
+		"apiVersion: v1",
+		"kind: ServiceAccount",
+		"controlhub.k8sDiscoveryServiceAccountName",
 		"apiVersion: batch/v1",
 		"kind: CronJob",
 		"kind: ClusterRole",
+		"kind: ClusterRoleBinding",
 		`"nodes", "services"`,
 		`"deployments", "statefulsets"`,
 		`"ingresses"`,
@@ -293,6 +311,14 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		if !strings.Contains(k8sText, want) {
 			t.Fatalf("k8s-discovery-cronjob.yaml missing required clause %q", want)
 		}
+	}
+	// Main API server ServiceAccount MUST NEVER be bound to the discovery ClusterRole or CronJob.
+	if strings.Contains(k8sText, "controlhub.serviceAccountName") {
+		t.Fatal("k8s-discovery-cronjob.yaml must use the dedicated discovery ServiceAccount (controlhub.k8sDiscoveryServiceAccountName), never controlhub.serviceAccountName")
+	}
+	helpersBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "_helpers.tpl"))
+	if !strings.Contains(string(helpersBytes), `define "controlhub.k8sDiscoveryServiceAccountName"`) {
+		t.Fatal("_helpers.tpl must define controlhub.k8sDiscoveryServiceAccountName")
 	}
 	for _, forbidden := range []string{`"secrets"`, `"configmaps"`, `"pods"`, `"delete"`, `"patch"`, `"create"`} {
 		if strings.Contains(k8sText, forbidden) {

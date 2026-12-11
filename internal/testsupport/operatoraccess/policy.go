@@ -134,6 +134,7 @@ func All() []Operation {
 		{RouterAdmin, "PUT", "/admin/teams/{id}/scopes", "/admin/teams/1/scopes"},
 		{RouterAdmin, "GET", "/admin/webhooks", "/admin/webhooks"},
 		{RouterAdmin, "POST", "/admin/webhooks", "/admin/webhooks"},
+		{RouterAdmin, "POST", "/admin/webhooks/rewrap", "/admin/webhooks/rewrap"},
 		{RouterAdmin, "PATCH", "/admin/webhooks/{id}", "/admin/webhooks/1"},
 		{RouterAdmin, "DELETE", "/admin/webhooks/{id}", "/admin/webhooks/1"},
 		{RouterAdmin, "POST", "/admin/webhooks/{id}/test", "/admin/webhooks/1/test"},

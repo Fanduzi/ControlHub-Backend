@@ -6,6 +6,22 @@
 {{- if not .Values.k8sDiscoveryCollector.environment }}
 {{- fail "k8sDiscoveryCollector.enabled=true requires k8sDiscoveryCollector.environment" }}
 {{- end }}
+{{- $discoverySA := include "controlhub.k8sDiscoveryServiceAccountName" . }}
+{{- if .Values.k8sDiscoveryCollector.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $discoverySA }}
+  labels:
+    {{- include "controlhub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: k8s-discovery-collector
+  {{- with .Values.k8sDiscoveryCollector.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: {{ .Values.k8sDiscoveryCollector.serviceAccount.automount }}
+---
+{{- end }}
 {{- if .Values.k8sDiscoveryCollector.createClusterRole }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -38,7 +54,7 @@ roleRef:
   name: {{ include "controlhub.fullname" . }}-k8s-discovery-reader
 subjects:
   - kind: ServiceAccount
-    name: {{ include "controlhub.serviceAccountName" . }}
+    name: {{ $discoverySA }}
     namespace: {{ .Release.Namespace }}
 ---
 {{- end }}
@@ -68,12 +84,12 @@ spec:
             app.kubernetes.io/component: k8s-discovery-collector
         spec:
           restartPolicy: Never
-          automountServiceAccountToken: true
+          automountServiceAccountToken: {{ .Values.k8sDiscoveryCollector.serviceAccount.automount }}
           {{- with .Values.imagePullSecrets }}
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          serviceAccountName: {{ include "controlhub.serviceAccountName" . }}
+          serviceAccountName: {{ $discoverySA }}
           securityContext:
             {{- toYaml .Values.podSecurityContext | nindent 12 }}
           containers:
