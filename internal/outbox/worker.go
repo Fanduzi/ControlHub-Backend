@@ -97,6 +97,7 @@ type WorkerOptions struct {
 	MaxEventAge       time.Duration
 	RateLimitPruner   func(ctx context.Context, cutoff time.Time) error
 	ProbeBucketPruner func(ctx context.Context, cutoff time.Time) error
+	IMNoncePruner     func(ctx context.Context, cutoff time.Time) error
 	PruneInterval     time.Duration
 	RateLimitMaxAge   time.Duration
 	ProbeBucketMaxAge time.Duration

@@ -31,6 +31,7 @@ type cliRunners struct {
 	runCollectHealth       func(ctx context.Context, cfg opscli.CollectHealthConfig, out io.Writer) (opscli.CollectHealthSummary, error)
 	runCollectK8s          func(ctx context.Context, cfg opscli.CollectK8sConfig, out io.Writer) (opscli.DiscoverySubmitSummary, error)
 	runCollectHost         func(ctx context.Context, cfg opscli.CollectHostConfig, out io.Writer) (opscli.DiscoverySubmitSummary, error)
+	runCollectCloud        func(ctx context.Context, cfg opscli.CollectCloudConfig, out io.Writer) (opscli.DiscoverySubmitSummary, error)
 	runVaultRewrap         func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error
 	runAuditPrune          func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
 	runOutboxPrune         func(ctx context.Context, rawDSN string, opts opscli.AuditPruneOptions, out io.Writer) error
@@ -49,6 +50,7 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		runCollectHealth:  opscli.RunCollectHealth,
 		runCollectK8s:     opscli.RunCollectK8s,
 		runCollectHost:    opscli.RunCollectHost,
+		runCollectCloud:   opscli.RunCollectCloud,
 		runVaultRewrap: func(ctx context.Context, rawDSN string, keyring *credvault.Keyring, out io.Writer) error {
 			legacySecret := ""
 			if getenv != nil {
@@ -158,7 +160,7 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 
 	case "collect":
 		if len(args) < 2 {
-			fmt.Fprintln(stderr, "error: usage: controlhub collect <health|k8s|host> [flags]")
+			fmt.Fprintln(stderr, "error: usage: controlhub collect <health|k8s|host|cloud> [flags]")
 			return true, 2
 		}
 		if runners.loadDotEnv != nil {
@@ -228,8 +230,10 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 				return true, 1
 			}
 			return true, 0
+		case "cloud":
+			return dispatchCollectCloud(args[2:], stdout, stderr, runners)
 		default:
-			fmt.Fprintln(stderr, "error: usage: controlhub collect <health|k8s|host> [flags]")
+			fmt.Fprintln(stderr, "error: usage: controlhub collect <health|k8s|host|cloud> [flags]")
 			return true, 2
 		}
 
@@ -625,6 +629,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  controlhub collect health        Probe active database instances via read-only TCP dial and report health")
 	fmt.Fprintln(w, "  controlhub collect k8s           Discover non-secret Kubernetes CIs (nodes/workloads/services/ingresses) via read-only API")
 	fmt.Fprintln(w, "  controlhub collect host          Discover local host CI facts via pure-Go stdlib inspection (zero exec)")
+	fmt.Fprintln(w, "  controlhub collect cloud         Discover read-only AWS/Aliyun/TencentCloud CIs via pure-Go stdlib signing (zero SDK)")
 	fmt.Fprintln(w, "  controlhub version               Print binary version")
 	fmt.Fprintln(w, "  controlhub help                  Show this help message")
 }

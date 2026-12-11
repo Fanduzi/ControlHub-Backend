@@ -42,6 +42,8 @@ type Dependencies struct {
 	DiscoveryRunService     discoveryRunAPI
 	SREMetricsService       sreMetricsAPI
 	ServiceSLOService       serviceSLOAPI
+	IMCallbackService       imCallbackAPI
+	CIIntegrationService    ciIntegrationAPI
 	PersonalQueryBudget     service.PersonalQueryBudget
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry
@@ -160,11 +162,9 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		emitter,
 		limiter,
 	))
-	// Public secret-authenticated inbound alert webhook intake ([W1-P0-2]).
+	// Public secret/HMAC-authenticated inbound webhook intake routes.
 	// Mounted strictly outside operator JWT middleware (verifyBearer).
-	if deps.AlertIntakeService != nil {
-		router.Post("/api/v1/alert-webhooks/{integrationKey}", handleIngestAlerts(deps.AlertIntakeService))
-	}
+	registerPublicIntakeRoutes(router, deps)
 	router.Get("/openapi.yaml", handleOpenAPIYAML)
 	router.Get("/docs", handleDocs)
 	requireUser := requireAuthenticatedActor(deps.AuthService, deps.QueryExecutionAuth, emitter)

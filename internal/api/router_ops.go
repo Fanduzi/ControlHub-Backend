@@ -183,4 +183,31 @@ func registerOpsRoutes(
 			r.Delete("/ops/slos/{id}", handleDeleteServiceSLO(deps.ServiceSLOService))
 		})
 	}
+	if deps.IMCallbackService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/im-callbacks", handleListIMCallbacks(deps.IMCallbackService))
+			r.Post("/admin/im-callbacks", handleCreateIMCallback(deps.IMCallbackService))
+			r.Post("/admin/im-callbacks/rewrap", handleRewrapIMCallbacks(deps.IMCallbackService))
+			r.Get("/admin/im-callbacks/{id}", handleGetIMCallback(deps.IMCallbackService))
+			r.Patch("/admin/im-callbacks/{id}", handleUpdateIMCallback(deps.IMCallbackService))
+			r.Delete("/admin/im-callbacks/{id}", handleDeleteIMCallback(deps.IMCallbackService))
+			r.Get("/admin/im-identities", handleListIMIdentities(deps.IMCallbackService))
+			r.Post("/admin/im-identities", handleCreateIMIdentity(deps.IMCallbackService))
+			r.Delete("/admin/im-identities/{id}", handleDeleteIMIdentity(deps.IMCallbackService))
+		})
+	}
+	if deps.CIIntegrationService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/ci-integrations", handleListCIIntegrations(deps.CIIntegrationService))
+			r.Post("/admin/ci-integrations", handleCreateCIIntegration(deps.CIIntegrationService))
+			r.Post("/admin/ci-integrations/rewrap", handleRewrapCIIntegrations(deps.CIIntegrationService))
+			r.Get("/admin/ci-integrations/{id}", handleGetCIIntegration(deps.CIIntegrationService))
+			r.Patch("/admin/ci-integrations/{id}", handleUpdateCIIntegration(deps.CIIntegrationService))
+			r.Delete("/admin/ci-integrations/{id}", handleDeleteCIIntegration(deps.CIIntegrationService))
+		})
+	}
 }

@@ -116,19 +116,21 @@ func MarshalSanitizedIncidentPayload(in IncidentPayloadInput) (string, error) {
 // change_request, runbook_execution, and governance_window outbox events.
 // NEVER place raw request payloads, runbook params, secrets, or emails in Summary.
 type GovernancePayloadInput struct {
-	EventType        string
-	OccurredAt       time.Time
-	ActorUserID      *uint64
-	TargetResourceID *uint64
-	EntityType       string
-	EntityID         uint64
-	EntityKey        string
-	Title            string
-	Status           string
-	RiskLevel        string
-	WindowKind       string
-	FreezeOverride   bool
-	ConsolePath      string
+	EventType          string
+	OccurredAt         time.Time
+	ActorUserID        *uint64
+	TargetResourceID   *uint64
+	EntityType         string
+	EntityID           uint64
+	EntityKey          string
+	Title              string
+	Status             string
+	RiskLevel          string
+	EnvironmentTier    string
+	IMApprovalEligible bool
+	WindowKind         string
+	FreezeOverride     bool
+	ConsolePath        string
 }
 
 // MarshalSanitizedGovernancePayload builds an allowlist-only JSON payload for
@@ -156,6 +158,14 @@ func MarshalSanitizedGovernancePayload(in GovernancePayloadInput) (string, error
 	}
 	if in.RiskLevel != "" {
 		summary["riskLevel"] = sanitizeBoundedText(in.RiskLevel, 16)
+	}
+	if in.EnvironmentTier != "" {
+		summary["environmentTier"] = sanitizeBoundedText(in.EnvironmentTier, 32)
+	}
+	if in.EventType == model.WebhookEventChangeSubmitted ||
+		in.EventType == model.WebhookEventRunbookApprovalRequested ||
+		in.EventType == model.WebhookEventQueryAccessSubmitted {
+		summary["imApprovalEligible"] = in.IMApprovalEligible
 	}
 	if in.WindowKind != "" {
 		summary["windowKind"] = sanitizeBoundedText(in.WindowKind, 32)

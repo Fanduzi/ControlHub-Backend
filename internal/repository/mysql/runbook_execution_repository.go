@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/outbox"
 	"github.com/fan/controlhub/internal/service"
 )
 
@@ -349,6 +350,34 @@ func (r *RunbookExecutionRepository) CreateRunbookExecutionWithAudit(
 	created, err := loadRunbookExecutionTx(ctx, tx, execID)
 	if err != nil {
 		return model.RunbookExecution{}, err
+	}
+	if initialStatus == model.RunbookExecStatusPendingApproval {
+		envTier := ""
+		if resolved.EnvironmentTier != nil {
+			envTier = *resolved.EnvironmentTier
+		}
+		actorID := actor.ID
+		payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+			EventType:          model.WebhookEventRunbookApprovalRequested,
+			OccurredAt:         nowUTC,
+			ActorUserID:        &actorID,
+			TargetResourceID:   resolved.ResourceID,
+			EntityType:         model.IMCallbackEntityRunbookExecution,
+			EntityID:           created.ID,
+			EntityKey:          created.ExecutionKey,
+			Title:              rb.Name,
+			Status:             model.RunbookExecStatusPendingApproval,
+			EnvironmentTier:    envTier,
+			IMApprovalEligible: !isProdOrGlobal,
+			ConsolePath:        "/runbooks",
+		})
+		if err != nil {
+			return model.RunbookExecution{}, err
+		}
+		dedupeKey := fmt.Sprintf("runbook_exec:%d:approval_requested:v1", created.ID)
+		if err := insertOutboxEventWithTypeTx(ctx, tx, "runbook_execution", model.WebhookEventRunbookApprovalRequested, created.ID, 1, dedupeKey, resolved.TeamID, payloadJSON); err != nil {
+			return model.RunbookExecution{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return model.RunbookExecution{}, fmt.Errorf("commit create runbook execution tx: %w", err)

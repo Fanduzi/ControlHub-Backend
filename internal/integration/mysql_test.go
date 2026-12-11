@@ -202,8 +202,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 57 {
-		t.Fatalf("migration version = %d, want 57", maxVersion)
+	if maxVersion != 58 {
+		t.Fatalf("migration version = %d, want 58", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -253,6 +253,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"oncall_schedule_spec_versions",
 		"discovery_runs", "discovery_run_resources",
 		"incident_postmortem_drafts", "resource_health_probe_buckets", "service_slos",
+		"user_im_identities", "im_callback_configs", "im_callback_nonces", "ci_integrations",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

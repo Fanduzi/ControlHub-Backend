@@ -110,6 +110,28 @@ func RunVaultRewrapWithLegacyWebhookSecret(ctx context.Context, db *sql.DB, keyr
 	credRes.TotalCount += webhookRes.TotalCount
 	credRes.RewrappedCount += webhookRes.RewrappedCount
 	credRes.SkippedCount += webhookRes.SkippedCount
+
+	imCallbackRepo := mysql.NewIMCallbackRepository(db)
+	imRes, err := imCallbackRepo.RewrapIMCallbackSecretsWithAudit(ctx, primaryKeyID, 0, func(row service.IMCallbackRewrapRow) (string, string, string, string, bool, error) {
+		return service.RewrapIMCallbackRow(keyring, row)
+	})
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, err
+	}
+	credRes.TotalCount += imRes.TotalCount
+	credRes.RewrappedCount += imRes.RewrappedCount
+	credRes.SkippedCount += imRes.SkippedCount
+
+	ciRepo := mysql.NewCIIntegrationRepository(db)
+	ciRes, err := ciRepo.RewrapCIIntegrationSecretsWithAudit(ctx, primaryKeyID, 0, func(row service.CIIntegrationRewrapRow) (string, string, bool, error) {
+		return service.RewrapCIIntegrationRow(keyring, row)
+	})
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, err
+	}
+	credRes.TotalCount += ciRes.TotalCount
+	credRes.RewrappedCount += ciRes.RewrappedCount
+	credRes.SkippedCount += ciRes.SkippedCount
 	return credRes, nil
 }
 

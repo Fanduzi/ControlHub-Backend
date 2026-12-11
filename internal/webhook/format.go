@@ -94,6 +94,7 @@ func formatSlackPayload(deliveryID, occurredAt string, ev model.GovernanceWebhoo
 			},
 		})
 	}
+	blocks = appendSlackInteractiveBlocks(blocks, ev)
 
 	blocks = append(blocks, map[string]any{
 		"type": "context",
@@ -128,6 +129,23 @@ func formatFeishuPayload(deliveryID, occurredAt string, ev model.GovernanceWebho
 		mdLines = append(mdLines, "", "**Summary**", strings.Join(summaryLines, "\n"))
 	}
 
+	elements := []map[string]any{
+		{
+			"tag":     "markdown",
+			"content": strings.Join(mdLines, "\n"),
+		},
+	}
+	elements = appendFeishuInteractiveElements(elements, ev)
+	elements = append(elements, map[string]any{
+		"tag": "note",
+		"elements": []map[string]any{
+			{
+				"tag":     "plain_text",
+				"content": fmt.Sprintf("Delivery ID: %s", deliveryID),
+			},
+		},
+	})
+
 	return json.Marshal(map[string]any{
 		"msg_type": "interactive",
 		"card": map[string]any{
@@ -141,21 +159,7 @@ func formatFeishuPayload(deliveryID, occurredAt string, ev model.GovernanceWebho
 				},
 				"template": "blue",
 			},
-			"elements": []map[string]any{
-				{
-					"tag":     "markdown",
-					"content": strings.Join(mdLines, "\n"),
-				},
-				{
-					"tag": "note",
-					"elements": []map[string]any{
-						{
-							"tag":     "plain_text",
-							"content": fmt.Sprintf("Delivery ID: %s", deliveryID),
-						},
-					},
-				},
-			},
+			"elements": elements,
 		},
 	})
 }
@@ -179,17 +183,25 @@ func formatDingTalkPayload(deliveryID, occurredAt string, ev model.GovernanceWeb
 	if summaryLines := sortedSummaryLines(ev.Summary, "- **%s:** `%s`"); len(summaryLines) > 0 {
 		mdLines = append(mdLines, "", "#### Summary", "", strings.Join(summaryLines, "\n"))
 	}
+	mdLines = appendConsoleApprovalGuidanceLine(mdLines, ev)
+	mdText := strings.Join(mdLines, "\n")
+	if payload, ok, err := formatDingTalkInteractivePayload(deliveryID, occurredAt, ev, mdText); ok {
+		return payload, err
+	}
 
 	return json.Marshal(map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]any{
 			"title": title,
-			"text":  strings.Join(mdLines, "\n"),
+			"text":  mdText,
 		},
 	})
 }
 
 func formatWeComPayload(deliveryID, occurredAt string, ev model.GovernanceWebhookEvent) ([]byte, error) {
+	if payload, ok, err := formatWeComInteractivePayload(deliveryID, occurredAt, ev); ok {
+		return payload, err
+	}
 	var mdLines []string
 	mdLines = append(mdLines,
 		"### ControlHub Governance Event",
@@ -206,6 +218,7 @@ func formatWeComPayload(deliveryID, occurredAt string, ev model.GovernanceWebhoo
 	if summaryLines := sortedSummaryLines(ev.Summary, "- **%s:** `%s`"); len(summaryLines) > 0 {
 		mdLines = append(mdLines, "", "**Summary**", strings.Join(summaryLines, "\n"))
 	}
+	mdLines = appendConsoleApprovalGuidanceLine(mdLines, ev)
 
 	content := truncateUTF8Bytes(strings.Join(mdLines, "\n"), maxWeComMarkdownBytes)
 	return json.Marshal(map[string]any{

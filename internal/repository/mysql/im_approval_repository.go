@@ -1,0 +1,447 @@
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/outbox"
+	"github.com/fan/controlhub/internal/service"
+)
+
+// IMApprovalRepository enforces ADR-7 hard non-production interactive approval
+// boundaries inside short READ COMMITTED FOR UPDATE transactions against live
+// MySQL rows. Production, global (NULL env), high/critical changes, export
+// exceptions, freeze overrides, and execution dispatches are always refused.
+type IMApprovalRepository struct {
+	db *sql.DB
+}
+
+// NewIMApprovalRepository constructs a MySQL-backed IMApprovalRepository.
+func NewIMApprovalRepository(db *sql.DB) *IMApprovalRepository {
+	return &IMApprovalRepository{db: db}
+}
+
+func imAuditChannelChanges(auditCtx service.IMApprovalAuditContext) []model.AuditChange {
+	return []model.AuditChange{
+		{Field: "channel", Operation: model.AuditChangeAdd, After: "im_callback"},
+		{Field: "im.provider", Operation: model.AuditChangeAdd, After: auditCtx.Provider},
+		{Field: "im.callbackConfigId", Operation: model.AuditChangeAdd, After: auditCtx.CallbackConfigID},
+		{Field: "im.externalUserIdHash", Operation: model.AuditChangeAdd, After: auditCtx.ExternalUserIDHash},
+	}
+}
+
+// ProcessIMChangeDecision approves or rejects an eligible non-production
+// low/medium risk change_request via IM callback.
+func (r *IMApprovalRepository) ProcessIMChangeDecision(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	changeID uint64,
+	action string,
+	reason string,
+	auditCtx service.IMApprovalAuditContext,
+	now time.Time,
+) (string, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return "", fmt.Errorf("begin im change decision tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, storedHash, err := lockScopedChangeRequestTx(ctx, tx, changeID)
+	if err != nil {
+		return "", err
+	}
+	// ADR-7 HARD NON-PRODUCTION & LOW/MEDIUM RISK BOUNDARY:
+	if cur.ScopeEnvironmentID == nil || !model.IsNonProductionEnvironmentTier(cur.EnvironmentTier) {
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+	if cur.RiskLevel != model.ChangeRiskLow && cur.RiskLevel != model.ChangeRiskMedium {
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+	if cur.Status != model.ChangeStatusPendingApproval {
+		return "", service.ErrChangeInvalidTransition
+	}
+	if cur.RequesterUserID == actor.ID {
+		return "", service.ErrSelfApprovalForbidden
+	}
+
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	switch action {
+	case model.IMCallbackActionApprove:
+		if !verifyChangeSpecHash(cur, storedHash) {
+			return "", service.ErrChangeSpecChanged
+		}
+		ttlSeconds := int64(model.DefaultChangeApprovalTTL / time.Second)
+		nextVersion := cur.Version + 1
+		if _, err := tx.ExecContext(ctx, `
+			update change_requests
+			set status = 'approved',
+			    approved_by_user_id = ?,
+			    approved_at = now(6),
+			    approval_expires_at = date_add(now(6), interval ? second),
+			    version = ?,
+			    updated_at = now(6)
+			where id = ?
+		`, actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
+			return "", fmt.Errorf("im approve change request: %w", err)
+		}
+		updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+		if err != nil {
+			return "", err
+		}
+		expiresAtStr := ""
+		if updated.ApprovalExpiresAt != nil {
+			expiresAtStr = updated.ApprovalExpiresAt.UTC().Format(time.RFC3339)
+		}
+		changes := append([]model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+			{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
+			{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusApproved},
+			{Field: "change.approvalExpiresAt", Operation: model.AuditChangeAdd, After: expiresAtStr},
+		}, imAuditChannelChanges(auditCtx)...)
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.approved", changes); err != nil {
+			return "", err
+		}
+		actorID := actor.ID
+		payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+			EventType:        model.WebhookEventChangeApproved,
+			OccurredAt:       nowUTC,
+			ActorUserID:      &actorID,
+			TargetResourceID: cur.ResourceID,
+			EntityType:       model.IMCallbackEntityChangeRequest,
+			EntityID:         cur.ID,
+			EntityKey:        cur.ChangeKey,
+			Title:            cur.Title,
+			Status:           model.ChangeStatusApproved,
+			RiskLevel:        cur.RiskLevel,
+			ConsolePath:      fmt.Sprintf("/changes/%d", cur.ID),
+		})
+		if err != nil {
+			return "", err
+		}
+		dedupeKey := fmt.Sprintf("change:%d:approved:v%d", cur.ID, nextVersion)
+		if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeApproved, cur.ID, nextVersion, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im approve change tx: %w", err)
+		}
+		return model.ChangeStatusApproved, nil
+
+	case model.IMCallbackActionReject:
+		var reasonPtr *string
+		if reason != "" {
+			reasonPtr = &reason
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update change_requests
+			set status = 'rejected', rejected_by_user_id = ?, rejection_reason = ?,
+			    version = version + 1, updated_at = ?
+			where id = ?
+		`, actor.ID, nullableStringPtr(reasonPtr), nowUTC, cur.ID); err != nil {
+			return "", fmt.Errorf("im reject change request: %w", err)
+		}
+		changes := append([]model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+			{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
+			{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusRejected},
+		}, imAuditChannelChanges(auditCtx)...)
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.rejected", changes); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im reject change tx: %w", err)
+		}
+		return model.ChangeStatusRejected, nil
+
+	default:
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+}
+
+// ProcessIMRunbookExecutionDecision approves or rejects a pending non-production
+// runbook_execution via IM callback, checking BOTH execution scope AND pinned
+// target environment tier under FOR SHARE against live MySQL state.
+func (r *IMApprovalRepository) ProcessIMRunbookExecutionDecision(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	execID uint64,
+	action string,
+	reason string,
+	auditCtx service.IMApprovalAuditContext,
+	now time.Time,
+) (string, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return "", fmt.Errorf("begin im runbook execution decision tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, _, err := lockScopedRunbookExecutionTx(ctx, tx, execID)
+	if err != nil {
+		return "", err
+	}
+	envTier, err := loadEnvironmentTierTx(ctx, tx, cur.ScopeEnvironmentID)
+	if err != nil {
+		return "", err
+	}
+	// ADR-7 HARD NON-PRODUCTION BOUNDARY on execution scope:
+	if cur.ScopeEnvironmentID == nil || !model.IsNonProductionEnvironmentTier(envTier) {
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+
+	// ADR-7 HARD NON-PRODUCTION BOUNDARY + anti-TOCTOU check on pinned target:
+	if cur.TargetID != nil {
+		var (
+			enabledInt int
+			tv         uint64
+			tEnvNull   sql.Null[uint64]
+			tTierNull  sql.NullString
+		)
+		if err := tx.QueryRowContext(ctx, `
+			select rt.enabled, rt.version, rt.scope_environment_id, e.tier
+			from runbook_targets rt
+			left join environments e on e.id = rt.scope_environment_id
+			where rt.id = ?
+			for share of rt
+		`, *cur.TargetID).Scan(&enabledInt, &tv, &tEnvNull, &tTierNull); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", service.ErrRunbookTargetNotFound
+			}
+			return "", err
+		}
+		if !tEnvNull.Valid || !model.IsNonProductionEnvironmentTier(nullStringToPtr(tTierNull)) {
+			return "", service.ErrIMCallbackProductionForbidden
+		}
+		if action == model.IMCallbackActionApprove {
+			if enabledInt == 0 {
+				return "", service.ErrRunbookTargetDisabled
+			}
+			if cur.TargetVersion != nil && tv != *cur.TargetVersion {
+				return "", service.ErrRunbookTargetVersionChanged
+			}
+		}
+	}
+
+	if cur.Status != model.RunbookExecStatusPendingApproval {
+		return "", service.ErrRunbookExecutionInvalidState
+	}
+	if cur.RequestedByUserID == actor.ID {
+		return "", service.ErrSelfApprovalForbidden
+	}
+
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	switch action {
+	case model.IMCallbackActionApprove:
+		ttlSeconds := int64(model.DefaultRunbookApprovalTTL / time.Second)
+		if _, err := tx.ExecContext(ctx, `
+			update runbook_executions
+			set status = 'approved',
+			    approved_by_user_id = ?,
+			    approved_at = now(6),
+			    approval_expires_at = date_add(now(6), interval ? second),
+			    updated_at = now(6)
+			where id = ?
+		`, actor.ID, ttlSeconds, cur.ID); err != nil {
+			return "", fmt.Errorf("im approve runbook execution: %w", err)
+		}
+		updated, err := loadRunbookExecutionTx(ctx, tx, cur.ID)
+		if err != nil {
+			return "", err
+		}
+		changes := append([]model.AuditChange{
+			{Field: "runbookExecution.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+			{Field: "runbookExecution.key", Operation: model.AuditChangeUpdate, After: cur.ExecutionKey},
+			{Field: "runbookExecution.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.RunbookExecStatusApproved},
+		}, imAuditChannelChanges(auditCtx)...)
+		if updated.ApprovalExpiresAt != nil {
+			changes = append(changes, model.AuditChange{
+				Field:     "runbookExecution.approvalExpiresAt",
+				Operation: model.AuditChangeAdd,
+				After:     updated.ApprovalExpiresAt.UTC().Format(time.RFC3339),
+			})
+		}
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "runbook.execution.approved", changes); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im approve runbook execution tx: %w", err)
+		}
+		return model.RunbookExecStatusApproved, nil
+
+	case model.IMCallbackActionReject:
+		var reasonPtr *string
+		if reason != "" {
+			reasonPtr = &reason
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update runbook_executions
+			set status = 'rejected', rejected_by_user_id = ?, rejection_reason = ?, updated_at = ?
+			where id = ?
+		`, actor.ID, nullableStringPtr(reasonPtr), nowUTC, cur.ID); err != nil {
+			return "", fmt.Errorf("im reject runbook execution: %w", err)
+		}
+		changes := append([]model.AuditChange{
+			{Field: "runbookExecution.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+			{Field: "runbookExecution.key", Operation: model.AuditChangeUpdate, After: cur.ExecutionKey},
+			{Field: "runbookExecution.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.RunbookExecStatusRejected},
+		}, imAuditChannelChanges(auditCtx)...)
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "runbook.execution.rejected", changes); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im reject runbook execution tx: %w", err)
+		}
+		return model.RunbookExecStatusRejected, nil
+
+	default:
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+}
+
+// ProcessIMQueryAccessDecision approves or rejects a pending non-production
+// target_access query_access_request strictly for an admin operator.
+// Production targets and export_exception requests are hard-blocked (ADR-7).
+func (r *IMApprovalRepository) ProcessIMQueryAccessDecision(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	reqID uint64,
+	action string,
+	reason string,
+	auditCtx service.IMApprovalAuditContext,
+	now time.Time,
+) (string, error) {
+	if actor.Role != "admin" {
+		return "", service.ErrQueryAccessForbidden
+	}
+
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return "", fmt.Errorf("begin im query access decision tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	query := `
+		select qar.id, qar.kind, qar.target_resource_id, qar.requester_user_id,
+		       qar.requested_duration_minutes, qar.status, r.archived_at, e.tier
+		from query_access_requests qar
+		join resources r on r.id = qar.target_resource_id
+		join environments e on e.id = r.environment_id
+		where qar.id = ?
+	`
+	args := []any{reqID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	query += " for update of qar"
+
+	var (
+		id              uint64
+		kind            string
+		targetResID     uint64
+		requesterID     uint64
+		durationMinutes int
+		status          string
+		archivedAt      sql.NullTime
+		envTier         string
+	)
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(
+		&id, &kind, &targetResID, &requesterID, &durationMinutes, &status, &archivedAt, &envTier,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", service.ErrQueryAccessRequestNotFound
+		}
+		return "", fmt.Errorf("lock query access request for im decision: %w", err)
+	}
+	if archivedAt.Valid {
+		return "", service.ErrQueryAccessRequestNotFound
+	}
+	// ADR-7 HARD NON-PRODUCTION BOUNDARY (also blocks export_exception via IM):
+	if !model.IsNonProductionEnvironmentTier(&envTier) || kind != string(model.QueryAccessRequestKindTargetAccess) {
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+	if requesterID == actor.ID {
+		return "", service.ErrSelfApprovalForbidden
+	}
+	if status != string(model.QueryAccessRequestStatusPending) {
+		return "", service.ErrQueryAccessRequestConflict
+	}
+
+	nowMS := now.UTC().Truncate(time.Millisecond)
+	switch action {
+	case model.IMCallbackActionApprove:
+		expiresAt := nowMS.Add(time.Duration(durationMinutes) * time.Minute)
+		note := reason
+		if note == "" {
+			note = "Approved via IM callback"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update query_access_requests
+			set status = 'approved',
+			    reviewer_user_id = ?,
+			    decision_note = ?,
+			    approved_duration_minutes = ?,
+			    approved_at = ?,
+			    expires_at = ?,
+			    updated_at = ?
+			where id = ? and status = 'pending' and requester_user_id <> ?
+		`, actor.ID, note, durationMinutes, nowMS, expiresAt, nowMS, id, actor.ID); err != nil {
+			return "", fmt.Errorf("im approve query access request: %w", err)
+		}
+		changes := append([]model.AuditChange{
+			{Field: "requestId", Operation: model.AuditChangeAdd, After: id},
+			{Field: "kind", Operation: model.AuditChangeAdd, After: kind},
+			{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: requesterID},
+			{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusApproved)},
+			{Field: "approvedDurationMinutes", Operation: model.AuditChangeAdd, After: durationMinutes},
+			{Field: "expiresAt", Operation: model.AuditChangeAdd, After: expiresAt.UTC().Format(time.RFC3339)},
+		}, imAuditChannelChanges(auditCtx)...)
+		if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "query_access_request.approved", "approved", changes); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im approve query access tx: %w", err)
+		}
+		return string(model.QueryAccessRequestStatusApproved), nil
+
+	case model.IMCallbackActionReject:
+		note := reason
+		if note == "" {
+			note = "Rejected via IM callback"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update query_access_requests
+			set status = 'rejected',
+			    reviewer_user_id = ?,
+			    decision_note = ?,
+			    updated_at = ?
+			where id = ? and status = 'pending' and requester_user_id <> ?
+		`, actor.ID, note, nowMS, id, actor.ID); err != nil {
+			return "", fmt.Errorf("im reject query access request: %w", err)
+		}
+		changes := append([]model.AuditChange{
+			{Field: "requestId", Operation: model.AuditChangeAdd, After: id},
+			{Field: "kind", Operation: model.AuditChangeAdd, After: kind},
+			{Field: "requesterUserId", Operation: model.AuditChangeAdd, After: requesterID},
+			{Field: "status", Operation: model.AuditChangeUpdate, Before: string(model.QueryAccessRequestStatusPending), After: string(model.QueryAccessRequestStatusRejected)},
+			{Field: "decisionNote", Operation: model.AuditChangeAdd, After: note},
+		}, imAuditChannelChanges(auditCtx)...)
+		if err := insertAuditEventWithChanges(ctx, tx, actor.ID, targetResID, "query_access_request.rejected", "rejected", changes); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit im reject query access tx: %w", err)
+		}
+		return string(model.QueryAccessRequestStatusRejected), nil
+
+	default:
+		return "", service.ErrIMCallbackProductionForbidden
+	}
+}
+
+var _ service.IMApprovalRepository = (*IMApprovalRepository)(nil)

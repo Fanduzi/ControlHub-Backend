@@ -29,6 +29,8 @@ type opsSubsystems struct {
 	discoveryRunSvc     *service.DiscoveryRunService
 	sreMetricsSvc       *service.SREMetricsService
 	serviceSLOSvc       *service.ServiceSLOService
+	imCallbackSvc       *service.IMCallbackService
+	ciIntegrationSvc    *service.CIIntegrationService
 	escalationTicker    *service.EscalationTicker
 	outboxWorker        *outbox.Worker
 }
@@ -42,6 +44,7 @@ func buildOpsSubsystems(
 	relationRepo *mysql.RelationRepository,
 	topology *service.TopologyService,
 	deploymentRepo *mysql.DeploymentRepository,
+	userRepo *mysql.UserRepository,
 	credKeyring *credvault.Keyring,
 	webhookRepo *mysql.WebhookRepository,
 	webhookDispatcher *webhook.Dispatcher,
@@ -83,6 +86,11 @@ func buildOpsSubsystems(
 	discoveryRunSvc := service.NewDiscoveryRunService(mysql.NewDiscoveryRunRepository(db))
 	sreMetricsSvc := service.NewSREMetricsService(mysql.NewSREMetricsRepository(db, nil), RealClock{})
 	serviceSLOSvc := service.NewServiceSLOService(mysql.NewServiceSLORepository(db), RealClock{})
+	imCallbackRepo := mysql.NewIMCallbackRepository(db)
+	imApprovalRepo := mysql.NewIMApprovalRepository(db)
+	imCallbackSvc := service.NewIMCallbackService(imCallbackRepo, imApprovalRepo, userRepo, alertRateLimitStore, credKeyring, RealClock{})
+	ciIntegrationRepo := mysql.NewCIIntegrationRepository(db)
+	ciIntegrationSvc := service.NewCIIntegrationService(ciIntegrationRepo, alertRateLimitStore, credKeyring, RealClock{})
 
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -100,6 +108,7 @@ func buildOpsSubsystems(
 			ReplicaID:         replicaID,
 			RateLimitPruner:   alertRateLimitRepo.PruneExpired,
 			ProbeBucketPruner: resourceRepo.PruneProbeBuckets,
+			IMNoncePruner:     imCallbackRepo.PruneExpiredIMCallbackNonces,
 		})
 		outboxWorker.Start()
 	}
@@ -121,6 +130,8 @@ func buildOpsSubsystems(
 		discoveryRunSvc:     discoveryRunSvc,
 		sreMetricsSvc:       sreMetricsSvc,
 		serviceSLOSvc:       serviceSLOSvc,
+		imCallbackSvc:       imCallbackSvc,
+		ciIntegrationSvc:    ciIntegrationSvc,
 		escalationTicker:    escalationTicker,
 		outboxWorker:        outboxWorker,
 	}

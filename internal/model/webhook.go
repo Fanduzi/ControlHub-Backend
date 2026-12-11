@@ -21,10 +21,12 @@ const (
 	WebhookEventIncidentMitigated           = "incident.mitigated"
 	WebhookEventIncidentResolved            = "incident.resolved"
 	WebhookEventIncidentEscalated           = "incident.escalated"
+	WebhookEventChangeSubmitted             = "change.submitted"
 	WebhookEventChangeApproved              = "change.approved"
 	WebhookEventChangeStarted               = "change.started"
 	WebhookEventChangeCompleted             = "change.completed"
 	WebhookEventChangeFreezeOverride        = "change.freeze_override"
+	WebhookEventRunbookApprovalRequested    = "runbook.approval_requested"
 	WebhookEventRunbookExecuted             = "runbook.executed"
 	WebhookEventGovernanceWindowCreated     = "governance_window.created"
 	WebhookEventGovernanceWindowCancelled   = "governance_window.cancelled"
@@ -52,10 +54,12 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventIncidentMitigated,
 		WebhookEventIncidentResolved,
 		WebhookEventIncidentEscalated,
+		WebhookEventChangeSubmitted,
 		WebhookEventChangeApproved,
 		WebhookEventChangeStarted,
 		WebhookEventChangeCompleted,
 		WebhookEventChangeFreezeOverride,
+		WebhookEventRunbookApprovalRequested,
 		WebhookEventRunbookExecuted,
 		WebhookEventGovernanceWindowCreated,
 		WebhookEventGovernanceWindowCancelled,
@@ -83,10 +87,12 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventIncidentMitigated,
 		WebhookEventIncidentResolved,
 		WebhookEventIncidentEscalated,
+		WebhookEventChangeSubmitted,
 		WebhookEventChangeApproved,
 		WebhookEventChangeStarted,
 		WebhookEventChangeCompleted,
 		WebhookEventChangeFreezeOverride,
+		WebhookEventRunbookApprovalRequested,
 		WebhookEventRunbookExecuted,
 		WebhookEventGovernanceWindowCreated,
 		WebhookEventGovernanceWindowCancelled:

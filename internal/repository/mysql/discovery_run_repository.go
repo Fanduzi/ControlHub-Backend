@@ -42,6 +42,9 @@ func inferDiscoveryRunSource(rows []service.IngestionRow, collectorEntry *model.
 	if strings.HasPrefix(collectorEntry.CollectorScanID, "host:") {
 		return model.DiscoveryRunSourceHost
 	}
+	if strings.HasPrefix(collectorEntry.CollectorScanID, "cloud:") {
+		return model.DiscoveryRunSourceCloud
+	}
 	for _, r := range rows {
 		for _, ext := range r.ExternalIdentifiers {
 			sys := strings.ToLower(strings.TrimSpace(ext.System))
@@ -51,6 +54,9 @@ func inferDiscoveryRunSource(rows []service.IngestionRow, collectorEntry *model.
 			if strings.HasPrefix(sys, "host-") {
 				return model.DiscoveryRunSourceHost
 			}
+			if strings.HasPrefix(sys, "aws-") || strings.HasPrefix(sys, "aliyun-") || strings.HasPrefix(sys, "tencent-") || strings.HasPrefix(sys, "cloud-") {
+				return model.DiscoveryRunSourceCloud
+			}
 		}
 		for _, obs := range r.ObservedValues {
 			src := strings.ToLower(strings.TrimSpace(obs.Source))
@@ -59,6 +65,9 @@ func inferDiscoveryRunSource(rows []service.IngestionRow, collectorEntry *model.
 			}
 			if strings.Contains(src, "host") {
 				return model.DiscoveryRunSourceHost
+			}
+			if strings.Contains(src, "cloud") {
+				return model.DiscoveryRunSourceCloud
 			}
 		}
 	}

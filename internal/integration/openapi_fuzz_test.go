@@ -166,6 +166,11 @@ func TestOpenAPIFuzz(t *testing.T) {
 	discoveryRunSvc := service.NewDiscoveryRunService(mysql.NewDiscoveryRunRepository(db))
 	sreMetricsSvc := service.NewSREMetricsService(mysql.NewSREMetricsRepository(db, nil), wallClock{})
 	serviceSLOSvc := service.NewServiceSLOService(mysql.NewServiceSLORepository(db), wallClock{})
+	imCallbackRepo := mysql.NewIMCallbackRepository(db)
+	imApprovalRepo := mysql.NewIMApprovalRepository(db)
+	imCallbackSvc := service.NewIMCallbackService(imCallbackRepo, imApprovalRepo, userRepo, alertRateLimitRepo, credKeyring, wallClock{})
+	ciIntegrationRepo := mysql.NewCIIntegrationRepository(db)
+	ciIntegrationSvc := service.NewCIIntegrationService(ciIntegrationRepo, alertRateLimitRepo, credKeyring, wallClock{})
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -200,6 +205,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		DiscoveryRunService:            discoveryRunSvc,
 		SREMetricsService:              sreMetricsSvc,
 		ServiceSLOService:              serviceSLOSvc,
+		IMCallbackService:              imCallbackSvc,
+		CIIntegrationService:           ciIntegrationSvc,
 		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
@@ -365,6 +372,23 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/ops/discovery-runs"},
 		{http.MethodGet, "/ops/metrics/sre"},
 		{http.MethodGet, "/ops/metrics/sre/trends"},
+		{http.MethodPost, "/api/v1/im-callbacks/test-callback-key"},
+		{http.MethodGet, "/admin/im-callbacks"},
+		{http.MethodPost, "/admin/im-callbacks"},
+		{http.MethodGet, "/admin/im-callbacks/1"},
+		{http.MethodPatch, "/admin/im-callbacks/1"},
+		{http.MethodDelete, "/admin/im-callbacks/1"},
+		{http.MethodPost, "/admin/im-callbacks/rewrap"},
+		{http.MethodGet, "/admin/im-identities"},
+		{http.MethodPost, "/admin/im-identities"},
+		{http.MethodDelete, "/admin/im-identities/1"},
+		{http.MethodPost, "/api/v1/ci-webhooks/test-ci-key"},
+		{http.MethodGet, "/admin/ci-integrations"},
+		{http.MethodPost, "/admin/ci-integrations"},
+		{http.MethodGet, "/admin/ci-integrations/1"},
+		{http.MethodPatch, "/admin/ci-integrations/1"},
+		{http.MethodDelete, "/admin/ci-integrations/1"},
+		{http.MethodPost, "/admin/ci-integrations/rewrap"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

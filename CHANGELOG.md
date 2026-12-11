@@ -4,6 +4,26 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-11
+
+### Added
+- **Full-Stack SRE `controlhub-mcp` & BYOA Personal Postmortem Drafts + Service SLOs & Error Budgets (Wave 1)** (#364):
+  - Added migration `00057_sre_mcp_drafts_and_service_slos.sql` widening `machine_principal_credentials` scopes cap (`1..16`) and adding `incident_postmortem_drafts`, replay-safe UTC hourly `resource_health_probe_buckets`, and `service_slos`.
+  - Added personal-only scopes `ops:read` and `postmortem:draft`, fail-closed production MFA gating + `PersonalQueryBudget` charging on personal SRE reads, air-gapped per-owner `/incidents/{id}/postmortem-draft` with strictly human-session-only `/promote`, least-privilege `controlhub-mcp` SRE tools + `incident_triage` bridge action, and scoped Service SLOs `/ops/slos*` with zero-fake SLI math (`null` on zero denominator, merged incident interval union, multi-window 1h/6h probe burn rates).
+- **Zero-Trust Enterprise IM Interactive Approval Callbacks & Outbound Interactive Cards (Wave 2)** (#365):
+  - Added migration `00058_im_callbacks_ci_receipts_and_cloud_discovery.sql` introducing `user_im_identities`, `im_callback_configs`, `im_callback_nonces` (pruned via outbox maintenance pruner), `ci_integrations`, 3-way exclusive-or actor support (`actor_ci_integration_id`) + `VARCHAR(512)` `source_url` on `service_deployments`, and `'cloud'` in `discovery_runs.source`, all protected by guarded `Down` procedures (`SQLSTATE '45000'`).
+  - Added fresh-admin `/admin/im-callbacks*` (with `POST /admin/im-callbacks/rewrap`) and `/admin/im-identities*` CRUD endpoints, plus hardened public `POST /api/v1/im-callbacks/{callbackKey}` verifying raw-body cryptographic signatures (`±300s`) for Slack, Feishu/Lark (including post-signature `url_verification`), WeCom (encrypted AES-256-CBC+SHA1 and signed HMAC modes), and DingTalk with uniform `401`, `415` no-gzip, `256 KiB` cap, IPv6 `/64` shared MySQL rate limiting, `im_callback_nonces` replay protection (`409 callback_replayed`), admin-verified tenant-bound actor resolution, live user/role/MFA/scope re-checks, and ADR-7 hard non-production low/medium risk boundaries (`403 im_callback_production_forbidden`).
+  - Enqueued atomic `change.submitted` and `runbook.approval_requested` outbox events and added `internal/webhook/format_interactive.go` rendering Approve/Reject buttons strictly for eligible non-production items while rendering Console deep-link-only informational cards for production, global, and high/critical requests.
+- **CI/CD Automated Deployment & Change Receipts (Wave 2)** (#365):
+  - Added fresh-admin `/admin/ci-integrations*` (returning one-time `chci_` secrets with `Cache-Control: no-store`, plus `POST /admin/ci-integrations/rewrap`) and hardened public `POST /api/v1/ci-webhooks/{integrationKey}` authenticating GitHub Actions (`X-Hub-Signature-256`), GitLab CI (`X-Gitlab-Token`), ArgoCD, and Generic integrations.
+  - Enforces exact active `service` CI correlation within `allowed_environment_id`, generalized HTTPS `source_url` validation (up to 512 chars) + optional `allowed_source_url_prefix`, idempotent `service_deployments` receipts (`actor_ci_integration_id`), zero-self-approval / zero-freeze-override linked `change_requests` transitions (ADR-8), and optional deduplicated sanitized auto-incidents on failed production deploys.
+  - Wired `im_callback_configs` and `ci_integrations` (with domain-separated AADs and explicit `*_key_id`) into `controlhub vault rewrap` (ADR-9).
+- **Pure-Go Read-Only Cloud Discovery Collector (`controlhub collect cloud`) (Wave 2)** (#365):
+  - Added zero-SDK pure-Go stdlib signers for AWS SigV4, Aliyun ACS3-HMAC-SHA256, and TencentCloud TC3-HMAC-SHA256 with hardcoded read-only action allowlists (`DescribeInstances`, `DescribeDBInstances`, `DescribeCacheClusters`, `DescribeLoadBalancers`), HTTPS-only TLS 1.2+ `NoProxy` no-redirect `10 MiB` / `20`-page transport guarded by dial-time SSRF/IMDS blocking (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, RFC1918), env-only credentials, validated CMDB profile mapping (`domain_name` for DNS-only LBs, `virtual_ip` for static VIPs), `[W2-P0-2]` `incomplete` defaults on subset/warnings/truncation, and `discovery_runs.source = 'cloud'` classification.
+
+### Changed
+- **Release Prep (`1.4.0`)**: Bumped OpenAPI (`internal/openapi/openapi.yaml`), Helm chart (`charts/controlhub/Chart.yaml`), agent bridge (`internal/agentbridge`), webhook user-agent (`ControlHub-Webhook/1.4.0`), and collector user-agents to `1.4.0`; extended real-MySQL cross-version upgrade/rollback verification through `00058` and updated `docs/upgrading.md` + ADR `docs/decisions/2026-12-11-v140-im-callbacks-ci-receipts-and-cloud-discovery.md`.
+
 ## [1.3.1] - 2026-12-11
 
 ### Added

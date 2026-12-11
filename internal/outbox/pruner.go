@@ -16,6 +16,7 @@ type maintenancePruner struct {
 	rateLimitMaxAge   time.Duration
 	probeBucketPruner func(ctx context.Context, cutoff time.Time) error
 	probeBucketMaxAge time.Duration
+	imNoncePruner     func(ctx context.Context, cutoff time.Time) error
 	interval          time.Duration
 }
 
@@ -37,12 +38,13 @@ func newMaintenancePruner(opts WorkerOptions) maintenancePruner {
 		rateLimitMaxAge:   rlMaxAge,
 		probeBucketPruner: opts.ProbeBucketPruner,
 		probeBucketMaxAge: probeMaxAge,
+		imNoncePruner:     opts.IMNoncePruner,
 		interval:          interval,
 	}
 }
 
 func (p maintenancePruner) enabled() bool {
-	return p.rateLimitPruner != nil || p.probeBucketPruner != nil
+	return p.rateLimitPruner != nil || p.probeBucketPruner != nil || p.imNoncePruner != nil
 }
 
 func (p maintenancePruner) runOnce(parent context.Context, now time.Time) {
@@ -55,6 +57,11 @@ func (p maintenancePruner) runOnce(parent context.Context, now time.Time) {
 	if p.probeBucketPruner != nil {
 		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		_ = p.probeBucketPruner(ctx, nowUTC.Add(-p.probeBucketMaxAge))
+		cancel()
+	}
+	if p.imNoncePruner != nil {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		_ = p.imNoncePruner(ctx, nowUTC)
 		cancel()
 	}
 }

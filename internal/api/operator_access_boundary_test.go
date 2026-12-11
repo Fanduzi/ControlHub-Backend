@@ -70,6 +70,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
 	deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 	deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
+	deps.IMCallbackService = &stubIMCallbackBoundaryAPI{}
+	deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -313,6 +315,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
 	deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 	deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
+	deps.IMCallbackService = &stubIMCallbackBoundaryAPI{}
+	deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -610,6 +614,16 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Boundary Alertmanager","provider":"alertmanager"}`
 	case "PATCH /admin/alert-integrations/{id}":
 		return `{"name":"Updated Alertmanager"}`
+	case "POST /admin/im-callbacks":
+		return `{"name":"Boundary Slack","provider":"slack","expectedTenantId":"T12345","signingSecret":"sec_boundary_123"}`
+	case "PATCH /admin/im-callbacks/{id}":
+		return `{"name":"Updated Slack"}`
+	case "POST /admin/im-identities":
+		return `{"userId":7,"provider":"slack","externalTenantId":"T12345","externalUserId":"U12345"}`
+	case "POST /admin/ci-integrations":
+		return `{"name":"Boundary GitHub CI","provider":"github_actions"}`
+	case "PATCH /admin/ci-integrations/{id}":
+		return `{"name":"Updated GitHub CI"}`
 	case "POST /alert-silences":
 		return `{"name":"Boundary Silence","scopeEnvironmentId":1,"endsAt":"2026-06-23T08:00:00Z"}`
 	case "POST /incidents":
@@ -1344,4 +1358,64 @@ func (*stubServiceSLOBoundaryAPI) Update(_ context.Context, actor service.Authen
 }
 func (*stubServiceSLOBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
+}
+
+type stubIMCallbackBoundaryAPI struct{}
+
+func (*stubIMCallbackBoundaryAPI) ListConfigs(context.Context, service.AuthenticatedUser) ([]model.IMCallbackConfig, error) {
+	return []model.IMCallbackConfig{}, nil
+}
+func (*stubIMCallbackBoundaryAPI) GetConfig(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.IMCallbackConfig, error) {
+	return model.IMCallbackConfig{ID: id, CallbackKey: "cb_boundary_key_0123456789abcdef", Name: "Boundary Slack", Provider: model.IMProviderSlack, ExpectedTenantID: "T12345", HasSigningSecret: true, IsActive: true, Version: 1}, nil
+}
+func (*stubIMCallbackBoundaryAPI) CreateConfig(_ context.Context, actor service.AuthenticatedUser, req model.IMCallbackConfigCreateRequest) (model.IMCallbackConfig, error) {
+	return model.IMCallbackConfig{ID: 1, CallbackKey: "cb_boundary_key_0123456789abcdef", Name: req.Name, Provider: req.Provider, ExpectedTenantID: req.ExpectedTenantID, HasSigningSecret: true, IsActive: true, Version: 1, CreatedByUserID: actor.ID}, nil
+}
+func (*stubIMCallbackBoundaryAPI) UpdateConfig(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.IMCallbackConfigUpdateRequest) (model.IMCallbackConfig, error) {
+	return model.IMCallbackConfig{ID: id, CallbackKey: "cb_boundary_key_0123456789abcdef", Name: "Updated Slack", Provider: model.IMProviderSlack, ExpectedTenantID: "T12345", HasSigningSecret: true, IsActive: true, Version: 2}, nil
+}
+func (*stubIMCallbackBoundaryAPI) DeleteConfig(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubIMCallbackBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{PrimaryKeyID: "k1"}, nil
+}
+func (*stubIMCallbackBoundaryAPI) ListIdentities(context.Context, service.AuthenticatedUser, *uint64, string) ([]model.UserIMIdentity, error) {
+	return []model.UserIMIdentity{}, nil
+}
+func (*stubIMCallbackBoundaryAPI) CreateIdentity(_ context.Context, actor service.AuthenticatedUser, req model.UserIMIdentityCreateRequest) (model.UserIMIdentity, error) {
+	return model.UserIMIdentity{ID: 1, UserID: req.UserID, Provider: req.Provider, ExternalTenantID: req.ExternalTenantID, ExternalUserID: req.ExternalUserID, VerifiedByUserID: actor.ID}, nil
+}
+func (*stubIMCallbackBoundaryAPI) DeleteIdentity(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubIMCallbackBoundaryAPI) ProcessCallback(context.Context, string, string, service.IMCallbackHeaders, []byte) (model.IMCallbackActionResult, error) {
+	return model.IMCallbackActionResult{Status: "processed"}, nil
+}
+
+type stubCIIntegrationBoundaryAPI struct{}
+
+func (*stubCIIntegrationBoundaryAPI) List(context.Context, service.AuthenticatedUser) ([]model.CIIntegration, error) {
+	return []model.CIIntegration{}, nil
+}
+func (*stubCIIntegrationBoundaryAPI) Get(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.CIIntegration, error) {
+	return model.CIIntegration{ID: id, IntegrationKey: "ci_boundary_key_0123456789abcdef", Name: "Boundary CI", Provider: model.CIProviderGitHubActions, IsActive: true, Version: 1}, nil
+}
+func (*stubCIIntegrationBoundaryAPI) Create(_ context.Context, actor service.AuthenticatedUser, req model.CIIntegrationCreateRequest) (model.CIIntegrationWithSecret, error) {
+	return model.CIIntegrationWithSecret{
+		Integration: model.CIIntegration{ID: 1, IntegrationKey: "ci_boundary_key_0123456789abcdef", Name: req.Name, Provider: req.Provider, IsActive: true, Version: 1, CreatedByUserID: actor.ID},
+		Secret:      "chci_boundary_secret",
+	}, nil
+}
+func (*stubCIIntegrationBoundaryAPI) Update(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.CIIntegrationUpdateRequest) (model.CIIntegration, error) {
+	return model.CIIntegration{ID: id, IntegrationKey: "ci_boundary_key_0123456789abcdef", Name: "Updated CI", Provider: model.CIProviderGitHubActions, IsActive: true, Version: 2}, nil
+}
+func (*stubCIIntegrationBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubCIIntegrationBoundaryAPI) RewrapAll(context.Context, service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	return model.QueryCredentialSecretRewrapResult{PrimaryKeyID: "k1"}, nil
+}
+func (*stubCIIntegrationBoundaryAPI) ProcessWebhook(context.Context, string, string, service.CIWebhookHeaders, []byte) (model.CIWebhookReceiptResult, error) {
+	return model.CIWebhookReceiptResult{EventID: "ev-1", Provider: model.CIProviderGitHubActions, Status: model.CIStatusCompleted}, nil
 }
