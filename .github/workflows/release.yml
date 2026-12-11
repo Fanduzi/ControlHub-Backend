@@ -81,6 +81,7 @@ jobs:
           path: _frontend
 
       - name: Verify paired Frontend backend-fixture pin
+        id: pin
         shell: bash
         run: |
           set -euo pipefail
@@ -100,6 +101,7 @@ jobs:
               exit 1
             fi
           fi
+          echo "backend_sha=${backend_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -251,7 +253,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.pin.outputs.backend_sha }}
             org.opencontainers.image.licenses=Apache-2.0
 
       - name: Push OCI Helm chart to GHCR
@@ -279,8 +281,10 @@ jobs:
           echo "digest=${chart_digest}" >> "$GITHUB_OUTPUT"
           echo "chart_ref=ghcr.io/${OWNER_LC}/charts/controlhub" >> "$GITHUB_OUTPUT"
 
-      - name: Attest binary release build provenance
+      - name: Attest binary release build provenance (attempt 1)
+        id: attest_bin_prov_1
         if: steps.meta.outputs.publish == 'true'
+        continue-on-error: true
         uses: actions/attest@v4
         with:
           subject-path: |
@@ -288,15 +292,115 @@ jobs:
             dist-release/controlhub-*.tgz
             dist-release/SHA256SUMS.txt
 
-      - name: Attest binary release SPDX SBOM
+      - name: Attest binary release build provenance (attempt 2)
+        id: attest_bin_prov_2
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_prov_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-*.tgz
+            dist-release/SHA256SUMS.txt
+
+      - name: Attest binary release build provenance (attempt 3)
+        id: attest_bin_prov_3
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_prov_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-*.tgz
+            dist-release/SHA256SUMS.txt
+
+      - name: Attest binary release build provenance (attempt 4)
+        id: attest_bin_prov_4
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_prov_3.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-*.tgz
+            dist-release/SHA256SUMS.txt
+
+      - name: Attest binary release build provenance (attempt 5)
+        id: attest_bin_prov_5
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_prov_4.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-*.tgz
+            dist-release/SHA256SUMS.txt
+
+      - name: Attest binary release build provenance (final attempt 6)
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_prov_5.outcome == 'failure'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist-release/controlhub_*.tar.gz
+            dist-release/controlhub-*.tgz
+            dist-release/SHA256SUMS.txt
+
+      - name: Attest binary release SPDX SBOM (attempt 1)
+        id: attest_bin_sbom_1
         if: steps.meta.outputs.publish == 'true'
+        continue-on-error: true
         uses: actions/attest@v4
         with:
           subject-path: 'dist-release/controlhub_*.tar.gz'
           sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
 
-      - name: Attest GHCR image build provenance
+      - name: Attest binary release SPDX SBOM (attempt 2)
+        id: attest_bin_sbom_2
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_sbom_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist-release/controlhub_*.tar.gz'
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+
+      - name: Attest binary release SPDX SBOM (attempt 3)
+        id: attest_bin_sbom_3
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_sbom_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist-release/controlhub_*.tar.gz'
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+
+      - name: Attest binary release SPDX SBOM (attempt 4)
+        id: attest_bin_sbom_4
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_sbom_3.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist-release/controlhub_*.tar.gz'
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+
+      - name: Attest binary release SPDX SBOM (attempt 5)
+        id: attest_bin_sbom_5
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_sbom_4.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist-release/controlhub_*.tar.gz'
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+
+      - name: Attest binary release SPDX SBOM (final attempt 6)
+        if: steps.meta.outputs.publish == 'true' && steps.attest_bin_sbom_5.outcome == 'failure'
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist-release/controlhub_*.tar.gz'
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+
+      - name: Attest GHCR image build provenance (attempt 1)
+        id: attest_img_prov_1
         if: steps.meta.outputs.publish == 'true'
+        continue-on-error: true
         uses: actions/attest@v4
         with:
           subject-name: ${{ steps.meta.outputs.image }}
@@ -304,8 +408,63 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-      - name: Attest GHCR image SPDX SBOM
+      - name: Attest GHCR image build provenance (attempt 2)
+        id: attest_img_prov_2
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_prov_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image build provenance (attempt 3)
+        id: attest_img_prov_3
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_prov_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image build provenance (attempt 4)
+        id: attest_img_prov_4
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_prov_3.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image build provenance (attempt 5)
+        id: attest_img_prov_5
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_prov_4.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image build provenance (final attempt 6)
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_prov_5.outcome == 'failure'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image SPDX SBOM (attempt 1)
+        id: attest_img_sbom_1
         if: steps.meta.outputs.publish == 'true'
+        continue-on-error: true
         uses: actions/attest@v4
         with:
           subject-name: ${{ steps.meta.outputs.image }}
@@ -314,8 +473,121 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-      - name: Attest OCI Helm chart build provenance
+      - name: Attest GHCR image SPDX SBOM (attempt 2)
+        id: attest_img_sbom_2
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_sbom_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image SPDX SBOM (attempt 3)
+        id: attest_img_sbom_3
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_sbom_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image SPDX SBOM (attempt 4)
+        id: attest_img_sbom_4
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_sbom_3.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image SPDX SBOM (attempt 5)
+        id: attest_img_sbom_5
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_sbom_4.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest GHCR image SPDX SBOM (final attempt 6)
+        if: steps.meta.outputs.publish == 'true' && steps.attest_img_sbom_5.outcome == 'failure'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          sbom-path: 'dist-release/controlhub_${{ steps.meta.outputs.tag }}.spdx.json'
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest OCI Helm chart build provenance (attempt 1)
+        id: attest_helm_prov_1
         if: steps.meta.outputs.publish == 'true'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.helm_push.outputs.chart_ref }}
+          subject-digest: ${{ steps.helm_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest OCI Helm chart build provenance (attempt 2)
+        id: attest_helm_prov_2
+        if: steps.meta.outputs.publish == 'true' && steps.attest_helm_prov_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.helm_push.outputs.chart_ref }}
+          subject-digest: ${{ steps.helm_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest OCI Helm chart build provenance (attempt 3)
+        id: attest_helm_prov_3
+        if: steps.meta.outputs.publish == 'true' && steps.attest_helm_prov_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.helm_push.outputs.chart_ref }}
+          subject-digest: ${{ steps.helm_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest OCI Helm chart build provenance (attempt 4)
+        id: attest_helm_prov_4
+        if: steps.meta.outputs.publish == 'true' && steps.attest_helm_prov_3.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.helm_push.outputs.chart_ref }}
+          subject-digest: ${{ steps.helm_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest OCI Helm chart build provenance (attempt 5)
+        id: attest_helm_prov_5
+        if: steps.meta.outputs.publish == 'true' && steps.attest_helm_prov_4.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.helm_push.outputs.chart_ref }}
+          subject-digest: ${{ steps.helm_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest OCI Helm chart build provenance (final attempt 6)
+        if: steps.meta.outputs.publish == 'true' && steps.attest_helm_prov_5.outcome == 'failure'
         uses: actions/attest@v4
         with:
           subject-name: ${{ steps.helm_push.outputs.chart_ref }}
@@ -332,7 +604,18 @@ jobs:
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           DIGEST: ${{ steps.docker_push.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if cosign sign --yes "${IMAGE}@${DIGEST}"; then
+              exit 0
+            fi
+            echo "cosign sign attempt ${attempt} failed; retrying in 5s..."
+            sleep 5
+          done
+          echo "::error::cosign sign failed after 6 attempts"
+          exit 1
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v7
