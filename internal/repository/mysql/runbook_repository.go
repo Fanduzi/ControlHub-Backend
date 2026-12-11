@@ -499,10 +499,15 @@ func (r *RunbookRepository) ListSuggestedRunbooksForIncident(ctx context.Context
 
 	var conds []string
 	var args []any
+	joinClause := ""
 	conds = append(conds, "r.status = 'published'", "r.published_version is not null")
 	if pred, predArgs, restricted := runbookReadScopePredicate(ctx); restricted {
 		conds = append(conds, pred)
 		args = append(args, predArgs...)
+	}
+	if service.RequirePersonalMFAForProductionTier(ctx, nil) != nil {
+		joinClause = "join environments e on e.id = r.scope_environment_id"
+		conds = append(conds, "r.is_global = 0", "r.scope_environment_id is not null", "e.tier in ('staging', 'development', 'test')")
 	}
 
 	var matchBranches []string
@@ -520,6 +525,7 @@ func (r *RunbookRepository) ListSuggestedRunbooksForIncident(ctx context.Context
 	rows, err := r.db.QueryContext(ctx, `
 		select r.id, r.slug, r.name, r.action_kind, r.requires_approval, r.published_version, r.rule_key, r.resource_type
 		from runbooks r
+		`+joinClause+`
 		where `+strings.Join(conds, " and ")+`
 		order by (r.rule_key is not null) desc, r.id asc
 		limit ?

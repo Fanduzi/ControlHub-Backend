@@ -401,12 +401,10 @@ func TestV140Wave1PersonalSREMCPAccessProdMFAAndPostmortemDrafts(t *testing.T) {
 	prodGWA := mustCreateGW("Prod Maint A", prodSvcA.ID, prodEnvID)
 	stgGWA := mustCreateGW("Staging Maint A", stgSvcA.ID, stgEnvID)
 
-	// Create published prod & staging manual SOP runbooks for Team A.
-	mustCreateRunbook := func(slug, name string, envID uint64) model.Runbook {
+	// Create published prod (with required param), global, and staging SOP runbooks (all matching resourceType="service").
+	mustCreateRunbookJSON := func(slug, body string) model.Runbook {
 		t.Helper()
-		rec := doBearerWithBody(t, router, http.MethodPost, "/runbooks", adminToken,
-			fmt.Sprintf(`{"slug":%q,"name":%q,"owningTeamId":%d,"scopeEnvironmentId":%d,"actionKind":"sop_only","sopMarkdown":"# %s\nSafe steps."}`,
-				slug, name, teamA.ID, envID, name))
+		rec := doBearerWithBody(t, router, http.MethodPost, "/runbooks", adminToken, body)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("create runbook %s = %d body=%s", slug, rec.Code, rec.Body.String())
 		}
@@ -420,8 +418,18 @@ func TestV140Wave1PersonalSREMCPAccessProdMFAAndPostmortemDrafts(t *testing.T) {
 		_ = json.Unmarshal(pubRec.Body.Bytes(), &rb)
 		return rb
 	}
-	prodRBA := mustCreateRunbook("v140-prod-sop-a", "Prod SOP A", prodEnvID)
-	stgRBA := mustCreateRunbook("v140-stg-sop-a", "Staging SOP A", stgEnvID)
+	prodRBA := mustCreateRunbookJSON("v140-prod-sop-a", fmt.Sprintf(
+		`{"slug":"v140-prod-sop-a","name":"Prod SOP A","owningTeamId":%d,"scopeEnvironmentId":%d,"actionKind":"sop_only","resourceType":"service","sopMarkdown":"# Prod SOP A\nSafe steps.","parametersSchema":[{"name":"reason","format":"plain_text","required":true}]}`,
+		teamA.ID, prodEnvID))
+	stgRBA := mustCreateRunbookJSON("v140-stg-sop-a", fmt.Sprintf(
+		`{"slug":"v140-stg-sop-a","name":"Staging SOP A","owningTeamId":%d,"scopeEnvironmentId":%d,"actionKind":"sop_only","resourceType":"service","sopMarkdown":"# Staging SOP A\nSafe steps."}`,
+		teamA.ID, stgEnvID))
+	globalRB := mustCreateRunbookJSON("v140-global-sop", `{"slug":"v140-global-sop","name":"Global SOP","isGlobal":true,"actionKind":"sop_only","resourceType":"service","sopMarkdown":"# Global SOP\nGlobal steps."}`)
+
+	// Seed a staging CI + staging incident, then reassign the CI to production to test [P1-1] live CI tier re-check.
+	movedSvcA := mustCreateSvc("v140-moved-to-prod-a", stgEnvID, ownerA)
+	movedIncA := mustCreateIncident("Team A Moved CI Incident", movedSvcA.ID, stgEnvID)
+	mustExec(t, db, `UPDATE resources SET environment_id = ? WHERE id = ?`, prodEnvID, movedSvcA.ID)
 
 	// Seed a staging discovery run.
 	mustExec(t, db, `
@@ -470,6 +478,7 @@ func TestV140Wave1PersonalSREMCPAccessProdMFAAndPostmortemDrafts(t *testing.T) {
 	}{
 		{http.MethodGet, "/incidents", ""},
 		{http.MethodGet, fmt.Sprintf("/incidents/%d", prodIncA.ID), ""},
+		{http.MethodGet, fmt.Sprintf("/incidents/%d", movedIncA.ID), ""}, // [P1-1]: staging incident whose CI moved to production
 		{http.MethodGet, fmt.Sprintf("/resources/%d/blast-radius", prodSvcA.ID), ""},
 		{http.MethodGet, fmt.Sprintf("/resources/%d/blast-radius", stgLinkedProdSvcA.ID), ""}, // transitive prod impact
 		{http.MethodGet, "/changes", ""},
@@ -478,7 +487,10 @@ func TestV140Wave1PersonalSREMCPAccessProdMFAAndPostmortemDrafts(t *testing.T) {
 		{http.MethodGet, fmt.Sprintf("/governance-windows/%d", prodGWA.ID), ""},
 		{http.MethodGet, "/runbooks", ""},
 		{http.MethodGet, fmt.Sprintf("/runbooks/%d", prodRBA.ID), ""},
-		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", prodRBA.ID), `{}`},
+		{http.MethodGet, fmt.Sprintf("/runbooks/%d", globalRB.ID), ""},
+		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", prodRBA.ID), `{}`},                                           // [P0-1]: missing required param must return 403, not 400 oracle
+		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", globalRB.ID), fmt.Sprintf(`{"resourceId":%d}`, stgSvcA.ID)}, // [P0-1]: global runbook + staging CI must return 403
+		{http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", globalRB.ID), fmt.Sprintf(`{"scopeEnvironmentId":%d}`, stgEnvID)},
 		{http.MethodGet, "/ops/metrics/sre", ""},
 		{http.MethodGet, "/ops/metrics/sre?tier=staging", ""}, // missing explicit environmentId -> fail closed
 		{http.MethodGet, "/ops/metrics/sre/trends", ""},
@@ -540,6 +552,26 @@ func TestV140Wave1PersonalSREMCPAccessProdMFAAndPostmortemDrafts(t *testing.T) {
 		if rec.Code != tc.wantStatus {
 			t.Fatalf("unenrolled personal staging %s %s = %d, want %d; body=%s", tc.method, tc.path, rec.Code, tc.wantStatus, rec.Body.String())
 		}
+		// [P1-1]: Staging incident detail for unenrolled personal token must include staging suggested runbook
+		// while strictly omitting production and global suggested runbooks.
+		if tc.method == http.MethodGet && tc.path == fmt.Sprintf("/incidents/%d", stgIncA.ID) {
+			var incDetail model.IncidentDetail
+			if err := json.Unmarshal(rec.Body.Bytes(), &incDetail); err != nil {
+				t.Fatalf("decode staging incident detail: %v", err)
+			}
+			var sawStg bool
+			for _, sr := range incDetail.SuggestedRunbooks {
+				if sr.ID == prodRBA.ID || sr.ID == globalRB.ID {
+					t.Fatalf("unenrolled personal staging incident leaked prod/global suggested runbook: %+v", sr)
+				}
+				if sr.ID == stgRBA.ID {
+					sawStg = true
+				}
+			}
+			if !sawStg {
+				t.Fatalf("expected staging suggested runbook %d in staging incident detail, got %+v", stgRBA.ID, incDetail.SuggestedRunbooks)
+			}
+		}
 	}
 	// Confirm machine-attributed discard audit event was written for staging draft delete.
 	var discardAuditCount int
@@ -561,6 +593,7 @@ func TestV140Wave1PersonalSREMCPAccessProdMFAAndPostmortemDrafts(t *testing.T) {
 	for _, path := range []string{
 		"/incidents",
 		fmt.Sprintf("/incidents/%d", prodIncA.ID),
+		fmt.Sprintf("/incidents/%d", movedIncA.ID),
 		fmt.Sprintf("/resources/%d/blast-radius", prodSvcA.ID),
 		fmt.Sprintf("/changes/%d", prodChgA.ID),
 		"/ops/metrics/sre",
@@ -762,7 +795,8 @@ func TestV140Wave1ReplaySafeProbeBucketsAndServiceSLOs(t *testing.T) {
 	dbCI := mustCreateRes(model.ResourceTypeDatabaseInstance, "mysql", "v140-non-service-db", stgEnvID, ownerA)
 
 	// 1. [W1-P0-7]: Replay-safe atomic UpsertHealthObservation rollup + PruneProbeBuckets.
-	baseHour := time.Now().UTC().Truncate(time.Hour)
+	// Use the previous full UTC hour so t0..t3 are always safely in the past regardless of the current minute.
+	baseHour := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
 	t0 := baseHour.Add(5 * time.Minute)
 	t1 := baseHour.Add(10 * time.Minute)
 	t2 := baseHour.Add(15 * time.Minute)

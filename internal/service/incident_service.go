@@ -192,6 +192,11 @@ func (s *IncidentService) GetDetail(ctx context.Context, viewerUserID uint64, id
 					Restricted: true,
 				}
 			} else {
+				// Re-check live CI tier in case the CI was reassigned to production
+				// after this incident's immutable scope snapshot was captured ([P1-1]).
+				if err := RequirePersonalMFAForProductionTier(ctx, &resSummary.EnvironmentTier); err != nil {
+					return model.IncidentDetail{}, err
+				}
 				detail.Resource = resSummary
 
 				var inScopeServiceIDs []uint64

@@ -298,6 +298,12 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		return model.RunbookDryRunResponse{}, err
 	}
 	rb := detail.Runbook
+	// Fail closed on production or global (nil-tier) runbooks BEFORE any scope
+	// override, parameter schema validation, or target lookup so unenrolled
+	// personal tokens cannot bypass prod MFA or probe schemas ([P0-1] / ADR-2).
+	if err := RequirePersonalMFAForProductionTier(ctx, rb.EnvironmentTier); err != nil {
+		return model.RunbookDryRunResponse{}, err
+	}
 
 	// Reject overriding any scope dimension already pinned on the runbook ([BLOCK-P0-2]).
 	if rb.ScopeEnvironmentID != nil && req.ScopeEnvironmentID != nil && *req.ScopeEnvironmentID != *rb.ScopeEnvironmentID {
@@ -458,7 +464,7 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		}
 	}
 
-	targetIsProdOrGlobal := targetRec != nil && (targetRec.ScopeEnvironmentID == nil || targetRec.EnvironmentTier == nil || *targetRec.EnvironmentTier == "" || *targetRec.EnvironmentTier == model.EnvironmentTierProduction)
+	targetIsProdOrGlobal := ver.TargetID != nil && (targetRec == nil || targetRec.ScopeEnvironmentID == nil || targetRec.EnvironmentTier == nil || *targetRec.EnvironmentTier == "" || *targetRec.EnvironmentTier == model.EnvironmentTierProduction)
 	isProdOrGlobal := execIsProdOrGlobal || targetIsProdOrGlobal
 	if isProdOrGlobal {
 		if err := RequirePersonalMFAForProductionTier(ctx, nil); err != nil {
