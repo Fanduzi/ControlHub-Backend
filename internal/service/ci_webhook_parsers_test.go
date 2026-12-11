@@ -84,6 +84,10 @@ func TestValidateDeploymentSourceURL_GeneralizedHTTPSAndHardRejects(t *testing.T
 		"https://github.com/org/repo/commit/" + strings.Repeat("a", 40) + "?query=1",
 		"https://github.com/org/repo/commit/" + strings.Repeat("a", 40) + "#frag",
 		"https://github.com/org/../commit/" + strings.Repeat("a", 40),
+		"https://github.com/Fanduzi/%2e%2e/other/repo/commit/" + strings.Repeat("a", 40),
+		"https://github.com/Fanduzi/%2E/repo/commit/" + strings.Repeat("a", 40),
+		"https://github.com/Fanduzi%2fother/repo/commit/" + strings.Repeat("a", 40),
+		"https://github.com/Fanduzi%5cother/repo/commit/" + strings.Repeat("a", 40),
 		"https://user:pass@gitlab.example.com/a/b",
 		"https://127.0.0.1/builds/1",
 		"https://169.254.169.254/latest/meta-data",
@@ -94,6 +98,37 @@ func TestValidateDeploymentSourceURL_GeneralizedHTTPSAndHardRejects(t *testing.T
 	for _, u := range invalidURLs {
 		if err := model.ValidateDeploymentSourceURL(u); err == nil {
 			t.Fatalf("expected invalid sourceUrl %q to be rejected", u)
+		}
+	}
+}
+
+func TestMatchesAllowedSourceURLPrefix_SecurityBoundaries(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	allowed := []struct{ src, pfx string }{
+		{"https://github.com/Fanduzi/ControlHub-Backend/commit/" + sha, "https://github.com"},
+		{"https://github.com:443/Fanduzi/ControlHub-Backend/commit/" + sha, "https://github.com"},
+		{"https://GITHUB.COM/Fanduzi/ControlHub-Backend/commit/" + sha, "https://github.com/Fanduzi"},
+		{"https://github.com/Fanduzi/ControlHub-Backend/commit/" + sha, "https://github.com/Fanduzi/"},
+		{"https://argocd.ops.example.com:8443/applications/orders", "https://argocd.ops.example.com:8443/applications"},
+	}
+	for _, tc := range allowed {
+		if !model.MatchesAllowedSourceURLPrefix(tc.src, tc.pfx) {
+			t.Fatalf("expected MatchesAllowedSourceURLPrefix(%q, %q) = true", tc.src, tc.pfx)
+		}
+	}
+
+	// P0-3: Host-suffix, port mismatch, sibling path prefix, and percent-encoded traversal bypasses MUST be rejected!
+	rejected := []struct{ name, src, pfx string }{
+		{"host suffix bypass", "https://github.com.evil.example/Fanduzi/repo/commit/" + sha, "https://github.com"},
+		{"port mismatch bypass", "https://github.com:8443/Fanduzi/repo/commit/" + sha, "https://github.com"},
+		{"sibling org prefix bypass", "https://github.com/Fanduzi-evil/repo/commit/" + sha, "https://github.com/Fanduzi"},
+		{"percent-encoded dotdot bypass", "https://github.com/Fanduzi/%2e%2e/other/repo/commit/" + sha, "https://github.com/Fanduzi/"},
+		{"percent-encoded slash bypass", "https://github.com/Fanduzi%2fother/repo/commit/" + sha, "https://github.com/Fanduzi"},
+		{"different host", "https://gitlab.com/Fanduzi/repo/commit/" + sha, "https://github.com/Fanduzi"},
+	}
+	for _, tc := range rejected {
+		if model.MatchesAllowedSourceURLPrefix(tc.src, tc.pfx) {
+			t.Fatalf("%s: expected MatchesAllowedSourceURLPrefix(%q, %q) = false", tc.name, tc.src, tc.pfx)
 		}
 	}
 }

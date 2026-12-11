@@ -158,7 +158,7 @@ func mapCloudLoadBalancerToRow(provider, extSystem, accountLabel, region string,
 		return service.IngestionRow{
 			EnvironmentID: envID,
 			CIType:        model.ResourceTypeVirtualIP,
-			Name:          boundedDiscoveryName(provider+"-"+region+"-vip-"+display, 200),
+			Name:          boundedDiscoveryName(provider+"-"+region+"-vip-"+id, 200),
 			DisplayName:   boundedString(display, 200),
 			ExternalIdentifiers: []model.ResourceExternalIdentifier{
 				{System: extSystem, Value: boundedString(accountLabel+"/"+region+"/"+id, 240)},
@@ -179,7 +179,7 @@ func mapCloudLoadBalancerToRow(provider, extSystem, accountLabel, region string,
 		return service.IngestionRow{
 			EnvironmentID: envID,
 			CIType:        model.ResourceTypeDomainName,
-			Name:          boundedDiscoveryName(provider+"-"+region+"-lb-"+display, 200),
+			Name:          boundedDiscoveryName(provider+"-"+region+"-lb-"+id, 200),
 			DisplayName:   boundedString(display, 200),
 			ExternalIdentifiers: []model.ResourceExternalIdentifier{
 				{System: extSystem, Value: boundedString(accountLabel+"/"+region+"/"+id, 240)},

@@ -123,6 +123,38 @@ func TestFormatInteractiveCards_NonProdEligibleVsProductionInformational(t *test
 				},
 			},
 		},
+		{
+			name: "staging change with freezeOverride=true (P2-1)",
+			ev: model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventChangeSubmitted,
+				OccurredAt: now,
+				Summary: map[string]any{
+					"entityType":         model.IMCallbackEntityChangeRequest,
+					"entityId":           uint64(102),
+					"entityKey":          "CHG-000102",
+					"riskLevel":          model.ChangeRiskLow,
+					"environmentTier":    model.EnvironmentTierStaging,
+					"imApprovalEligible": true,
+					"freezeOverride":     true,
+					"consolePath":        "/changes/102",
+				},
+			},
+		},
+		{
+			name: "staging export_exception query access request (P2-1)",
+			ev: model.GovernanceWebhookEvent{
+				EventType:  model.WebhookEventQueryAccessSubmitted,
+				OccurredAt: now,
+				Summary: map[string]any{
+					"entityType":         model.IMCallbackEntityQueryAccessRequest,
+					"entityId":           uint64(103),
+					"kind":               string(model.QueryAccessRequestKindExportException),
+					"environmentTier":    model.EnvironmentTierStaging,
+					"imApprovalEligible": true,
+					"consolePath":        "/query-access-requests",
+				},
+			},
+		},
 	}
 
 	for _, tc := range ineligibleCases {

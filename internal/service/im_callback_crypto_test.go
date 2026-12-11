@@ -127,7 +127,7 @@ func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
 			t.Fatalf("feishu url_verification = (%+v, %v), want IsChallenge=true", chal, err)
 		}
 
-		actionBody := []byte(`{"header":{"event_id":"ev_feishu_1","tenant_key":"tenant_feishu_1"},"event":{"operator":{"open_id":"ou_reviewer_1"},"action":{"value":{"entityType":"runbook_execution","entityId":9,"action":"reject","reason":"not ready"}}}}`)
+		actionBody := []byte(`{"header":{"event_id":"ev_feishu_1","tenant_key":"tenant_feishu_1","token":"feishu-ver-tok"},"event":{"operator":{"open_id":"ou_reviewer_1"},"action":{"value":{"entityType":"runbook_execution","entityId":9,"action":"reject","reason":"not ready"}}}}`)
 		headers.LarkSignature = signFeishuForTest(secret, tsSec, nonce, actionBody)
 		got, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", headers, actionBody, now)
 		if err != nil {
@@ -135,6 +135,41 @@ func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
 		}
 		if got.ExternalUserID != "ou_reviewer_1" || got.EntityType != model.IMCallbackEntityRunbookExecution || got.EntityID != 9 || got.Action != model.IMCallbackActionReject || got.Reason != "not ready" {
 			t.Fatalf("unexpected feishu parsed action: %+v", got)
+		}
+
+		// P0-2: X-Lark-Signature signed with plaintext verificationToken MUST be rejected!
+		forgedHeaders := IMCallbackHeaders{
+			LarkTimestamp: tsSec,
+			LarkNonce:     nonce,
+			LarkSignature: signFeishuForTest("feishu-ver-tok", tsSec, nonce, actionBody),
+		}
+		if _, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", forgedHeaders, actionBody, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("feishu action signed with verificationToken err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+		forgedChalHeaders := IMCallbackHeaders{
+			LarkTimestamp: tsSec,
+			LarkNonce:     nonce,
+			LarkSignature: signFeishuForTest("feishu-ver-tok", tsSec, nonce, challengeBody),
+		}
+		if _, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", forgedChalHeaders, challengeBody, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("feishu challenge signed with verificationToken err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+
+		// P0-2: When verificationToken is configured, omitting or mismatching token MUST fail on BOTH challenge and action events!
+		chalNoTok := []byte(`{"type":"url_verification","challenge":"ch_abc_123"}`)
+		headers.LarkSignature = signFeishuForTest(secret, tsSec, nonce, chalNoTok)
+		if _, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", headers, chalNoTok, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("feishu challenge omitting token err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+		actionNoTok := []byte(`{"header":{"event_id":"ev_feishu_2","tenant_key":"tenant_feishu_1"},"event":{"operator":{"open_id":"ou_reviewer_1"},"action":{"value":{"entityType":"runbook_execution","entityId":9,"action":"reject"}}}}`)
+		headers.LarkSignature = signFeishuForTest(secret, tsSec, nonce, actionNoTok)
+		if _, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", headers, actionNoTok, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("feishu action omitting token err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+		actionWrongTok := []byte(`{"header":{"event_id":"ev_feishu_3","tenant_key":"tenant_feishu_1","token":"wrong-tok"},"event":{"operator":{"open_id":"ou_reviewer_1"},"action":{"value":{"entityType":"runbook_execution","entityId":9,"action":"reject"}}}}`)
+		headers.LarkSignature = signFeishuForTest(secret, tsSec, nonce, actionWrongTok)
+		if _, err := VerifyAndParseIMCallback(model.IMProviderFeishu, secret, "feishu-ver-tok", "tenant_feishu_1", headers, actionWrongTok, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("feishu action wrong token err = %v, want ErrIMCallbackUnauthorized", err)
 		}
 	})
 
@@ -175,6 +210,23 @@ func TestVerifyAndParseIMCallback_AllFourProviders(t *testing.T) {
 		got2, err := VerifyAndParseIMCallback(model.IMProviderWeCom, token, "", "ww_corp_01", hmacHeaders, hmacBody, now)
 		if err != nil || got2.ExternalUserID != "lisi" || got2.EntityType != model.IMCallbackEntityQueryAccessRequest || got2.EntityID != 22 {
 			t.Fatalf("wecom hmac mode = (%+v, %v)", got2, err)
+		}
+		// P2-5: When EncodingAESKey is configured, silent downgrade to plaintext HMAC MUST be rejected!
+		if _, err := VerifyAndParseIMCallback(model.IMProviderWeCom, token, encAESKey, "ww_corp_01", hmacHeaders, hmacBody, now); !errors.Is(err, ErrIMCallbackUnauthorized) {
+			t.Fatalf("wecom plaintext downgrade with AES key configured err = %v, want ErrIMCallbackUnauthorized", err)
+		}
+		// P1-3: Huge uint32 msgLen (0xffffffff) in decrypted WeCom envelope must fail cleanly without overflow/panic.
+		var overflowPlain bytes.Buffer
+		overflowPlain.Write(bytes.Repeat([]byte{0x42}, 16))
+		overflowPlain.Write([]byte{0xff, 0xff, 0xff, 0xff})
+		overflowPlain.WriteString("ww_corp_01")
+		padLen := 32 - (overflowPlain.Len() % 32)
+		overflowPlain.Write(bytes.Repeat([]byte{byte(padLen)}, padLen))
+		blk, _ := aes.NewCipher(aesKey)
+		ctOverflow := make([]byte, overflowPlain.Len())
+		cipher.NewCBCEncrypter(blk, aesKey[:aes.BlockSize]).CryptBlocks(ctOverflow, overflowPlain.Bytes())
+		if _, _, err := decryptWeComAES(encAESKey, base64.StdEncoding.EncodeToString(ctOverflow)); err == nil {
+			t.Fatal("expected decryptWeComAES to reject 0xffffffff msgLen cleanly")
 		}
 	})
 

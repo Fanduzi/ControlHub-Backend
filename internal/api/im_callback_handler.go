@@ -305,8 +305,8 @@ func handleIMCallback(svc imCallbackAPI) http.HandlerFunc {
 			WeComHMACTimestamp:    r.Header.Get("X-WeCom-Timestamp"),
 			WeComHMACNonce:        r.Header.Get("X-WeCom-Nonce"),
 			WeComHMACSignature:    r.Header.Get("X-WeCom-Signature"),
-			DingTalkTimestamp:     firstNonEmptyHeaderOrQuery(r.Header.Get("timestamp"), q.Get("timestamp")),
-			DingTalkSign:          firstNonEmptyHeaderOrQuery(r.Header.Get("sign"), q.Get("sign")),
+			DingTalkTimestamp:     r.Header.Get("timestamp"),
+			DingTalkSign:          r.Header.Get("sign"),
 			DingTalkBodySignature: r.Header.Get("X-ControlHub-Body-Signature"),
 		}
 

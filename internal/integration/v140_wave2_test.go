@@ -551,6 +551,17 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 		}
 		var ch model.ChangeRequest
 		_ = json.Unmarshal(cRec.Body.Bytes(), &ch)
+		// P0-1 regression: PATCH on a draft MUST emit 0 change.submitted outbox rows!
+		pRec := doWave2JSON(t, router, http.MethodPatch, fmt.Sprintf("/changes/%d", ch.ID), reqToken, map[string]any{
+			"description": "wave2 draft edit before submit",
+		})
+		if pRec.Code != http.StatusOK {
+			t.Fatalf("patch draft change %s: %d %s", title, pRec.Code, pRec.Body.String())
+		}
+		var draftSubmittedCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE event_type = ? AND aggregate_id = ?`, model.WebhookEventChangeSubmitted, ch.ID).Scan(&draftSubmittedCount); err != nil || draftSubmittedCount != 0 {
+			t.Fatalf("P0-1: draft PATCH emitted %d change.submitted outbox rows (err=%v), want 0", draftSubmittedCount, err)
+		}
 		sRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", ch.ID), reqToken, nil)
 		if sRec.Code != http.StatusOK {
 			t.Fatalf("submit change %s: %d %s", title, sRec.Code, sRec.Body.String())
@@ -648,6 +659,14 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 	// Happy path 2: DingTalk rejects staging medium-risk change_request!
 	{
 		dingBody := []byte(fmt.Sprintf(`{"corpId":"DING_W2_CORP","userId":"ding_approver","outTrackId":"ding-track-1","value":{"entityType":"change_request","entityId":%d,"action":"reject","reason":"needs staging soak"}}`, stgLowChg2ID))
+		// P1-1 regression: DingTalk timestamp/sign in URL query string ONLY (no headers) MUST be rejected with 401!
+		qURL := fmt.Sprintf("/api/v1/im-callbacks/%s?timestamp=%s&sign=%s", dingCfg.CallbackKey, url.QueryEscape(tsMs), url.QueryEscape(signDingTalkWave2(dingSecret, tsMs)))
+		qReq := httptest.NewRequest(http.MethodPost, qURL, bytes.NewReader(dingBody))
+		qReq.Header.Set("Content-Type", "application/json")
+		qRec := httptest.NewRecorder()
+		router.ServeHTTP(qRec, qReq)
+		assertAPIErrorCode(t, qRec, http.StatusUnauthorized, "unauthorized")
+
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/im-callbacks/"+dingCfg.CallbackKey, bytes.NewReader(dingBody))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("timestamp", tsMs)
@@ -723,9 +742,18 @@ func TestV140Wave2IMCallbacksZeroTrustAndBoundary(t *testing.T) {
 	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_APPROVER", "runbook_execution", globalTargetRbExecID, "approve", "103.1", ""), http.StatusForbidden, "im_callback_production_forbidden")
 	assertAPIErrorCode(t, sendSlack("T_W2_SLACK", "U_APPROVER", "runbook_execution", prodRbExecID, "approve", "103.2", ""), http.StatusForbidden, "im_callback_production_forbidden")
 
-	// Happy path 3: Feishu rejects staging runbook_execution!
+	// Happy path 3: Feishu rejects staging runbook_execution (P0-2: must carry verification token & be signed with Encrypt Key, never verification token)!
 	{
-		feishuBody := []byte(fmt.Sprintf(`{"header":{"event_id":"ev_w2_rb_1","tenant_key":"T_W2_FEISHU"},"event":{"operator":{"open_id":"ou_approver"},"action":{"value":{"entityType":"runbook_execution","entityId":%d,"action":"reject","reason":"hold off"}}}}`, stgRbExecID))
+		feishuBody := []byte(fmt.Sprintf(`{"header":{"event_id":"ev_w2_rb_1","tenant_key":"T_W2_FEISHU","token":%q},"event":{"operator":{"open_id":"ou_approver"},"action":{"value":{"entityType":"runbook_execution","entityId":%d,"action":"reject","reason":"hold off"}}}}`, feishuTok, stgRbExecID))
+		// Forged signature using plaintext verification token MUST be rejected with 401!
+		forgedReq := httptest.NewRequest(http.MethodPost, "/api/v1/im-callbacks/"+feishuCfg.CallbackKey, bytes.NewReader(feishuBody))
+		forgedReq.Header.Set("X-Lark-Request-Timestamp", tsSec)
+		forgedReq.Header.Set("X-Lark-Request-Nonce", "feishu-rb-nonce")
+		forgedReq.Header.Set("X-Lark-Signature", signFeishuWave2(feishuTok, tsSec, "feishu-rb-nonce", feishuBody))
+		forgedRec := httptest.NewRecorder()
+		router.ServeHTTP(forgedRec, forgedReq)
+		assertAPIErrorCode(t, forgedRec, http.StatusUnauthorized, "unauthorized")
+
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/im-callbacks/"+feishuCfg.CallbackKey, bytes.NewReader(feishuBody))
 		req.Header.Set("X-Lark-Request-Timestamp", tsSec)
 		req.Header.Set("X-Lark-Request-Nonce", "feishu-rb-nonce")
@@ -1035,7 +1063,7 @@ func TestV140Wave2CIWebhooksReceiptsAndChangeGuardrails(t *testing.T) {
 	})
 	assertAPIErrorCode(t, sendGitLab(bScope), http.StatusConflict, "change_scope_mismatch")
 
-	// 2c. Expired approval -> 409 change_approval_expired!
+	// 2c. Expired approval (and P2-2: NULL approval_expires_at) -> 409 change_approval_expired!
 	expiredChg := createChangeForSvc("Expired Approval Change", stgSvc.ID, stgEnvID, true, true)
 	if _, err := db.Exec(`UPDATE change_requests SET approval_expires_at = ? WHERE id = ?`, now.Add(-time.Hour), expiredChg.ID); err != nil {
 		t.Fatalf("backdate approval_expires_at: %v", err)
@@ -1044,6 +1072,10 @@ func TestV140Wave2CIWebhooksReceiptsAndChangeGuardrails(t *testing.T) {
 		"eventId": "gl-exp-1", "serviceId": stgSvc.ID, "status": "completed", "changeKey": expiredChg.ChangeKey,
 		"deployedAt": now.Format(time.RFC3339), "sourceUrl": "https://gitlab.example.com/platform/orders/-/pipelines/103",
 	})
+	assertAPIErrorCode(t, sendGitLab(bExp), http.StatusConflict, "change_approval_expired")
+	if _, err := db.Exec(`UPDATE change_requests SET approval_expires_at = NULL WHERE id = ?`, expiredChg.ID); err != nil {
+		t.Fatalf("clear approval_expires_at: %v", err)
+	}
 	assertAPIErrorCode(t, sendGitLab(bExp), http.StatusConflict, "change_approval_expired")
 
 	// 2d. Spec tamper (corrupt spec_sha256) -> 409 change_spec_changed!
@@ -1165,6 +1197,29 @@ func TestV140Wave2CIWebhooksReceiptsAndChangeGuardrails(t *testing.T) {
 	_ = json.Unmarshal(fRec2.Body.Bytes(), &fRes2)
 	if fRes2.IncidentCreated || fRes2.IncidentKey != fRes1.IncidentKey {
 		t.Fatalf("expected deduplicated incident %q (created=false), got %+v", fRes1.IncidentKey, fRes2)
+	}
+
+	// P1-2 regression: Resolve the incident, then replay exact argo-fail-1 -> MUST NOT create a new incident or add timeline notes!
+	if _, err := db.Exec(`UPDATE incidents SET status = 'resolved', resolved_at = NOW(6) WHERE incident_key = ?`, fRes1.IncidentKey); err != nil {
+		t.Fatalf("resolve auto-incident: %v", err)
+	}
+	var incCountBefore, tlCountBefore int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM incidents`).Scan(&incCountBefore)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM incident_timeline_events`).Scan(&tlCountBefore)
+	fRecReplay := sendArgo(bFail1)
+	if fRecReplay.Code != http.StatusOK {
+		t.Fatalf("ArgoCD replay failed prod deploy = %d %s", fRecReplay.Code, fRecReplay.Body.String())
+	}
+	var fResReplay model.CIWebhookReceiptResult
+	_ = json.Unmarshal(fRecReplay.Body.Bytes(), &fResReplay)
+	if !fResReplay.DeploymentReplayed || fResReplay.DeploymentRecorded || fResReplay.IncidentCreated || fResReplay.IncidentKey != "" {
+		t.Fatalf("P1-2: replay must skip incident creation/timeline, got %+v", fResReplay)
+	}
+	var incCountAfter, tlCountAfter int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM incidents`).Scan(&incCountAfter)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM incident_timeline_events`).Scan(&tlCountAfter)
+	if incCountAfter != incCountBefore || tlCountAfter != tlCountBefore {
+		t.Fatalf("P1-2: replay modified incidents (%d->%d) or timeline (%d->%d)", incCountBefore, incCountAfter, tlCountBefore, tlCountAfter)
 	}
 }
 

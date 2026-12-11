@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS im_callback_configs (
     CONSTRAINT chk_im_cb_key_nonempty CHECK (callback_key <> ''),
     CONSTRAINT chk_im_cb_name_nonempty CHECK (name <> ''),
     CONSTRAINT chk_im_cb_provider CHECK (provider IN ('slack', 'feishu', 'wecom', 'dingtalk')),
-    CONSTRAINT chk_im_cb_tenant_nonempty CHECK (expected_tenant_id <> '')
+    CONSTRAINT chk_im_cb_tenant_nonempty CHECK (expected_tenant_id <> ''),
+    CONSTRAINT chk_im_cb_ver_pair CHECK ((verification_token_ciphertext IS NULL) = (verification_token_key_id IS NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Vault-sealed inbound enterprise IM interactive approval callback channels';
 
 -- Atomic HA replay-protection nonce store for verified IM callbacks (pruned via outbox maintenance loop).

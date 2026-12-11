@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/credvault"
@@ -348,7 +347,7 @@ func (s *CIIntegrationService) ProcessWebhook(
 	}
 
 	if rec.AllowedSourceURLPrefix != nil && *rec.AllowedSourceURLPrefix != "" {
-		if !strings.HasPrefix(ev.SourceURL, *rec.AllowedSourceURLPrefix) {
+		if !model.MatchesAllowedSourceURLPrefix(ev.SourceURL, *rec.AllowedSourceURLPrefix) {
 			return model.CIWebhookReceiptResult{}, fmt.Errorf("%w: sourceUrl does not match configured allowedSourceUrlPrefix", ErrValidationFailed)
 		}
 	}

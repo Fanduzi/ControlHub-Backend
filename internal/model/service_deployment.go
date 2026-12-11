@@ -87,15 +87,18 @@ func ValidateDeploymentSourceURL(raw string) error {
 			return errors.New("deployment source link must contain printable ASCII without whitespace")
 		}
 	}
-	if strings.Contains(raw, "/./") || strings.Contains(raw, "/../") || strings.HasSuffix(raw, "/.") || strings.HasSuffix(raw, "/..") || strings.Contains(raw, "\\") {
-		return errors.New("deployment source link contains disallowed path traversal")
-	}
-	if deploymentSourceURL.MatchString(raw) {
-		return nil
+	if err := validateCleanHTTPSPathRaw(raw); err != nil {
+		return err
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
 		return errors.New("deployment source link must be a clean https:// URL without credentials, query parameters, or fragments")
+	}
+	if err := validateCleanHTTPSPathDecoded(u.Path); err != nil {
+		return err
+	}
+	if deploymentSourceURL.MatchString(raw) {
+		return nil
 	}
 	if u.Path == "" || u.Path == "/" {
 		return errors.New("deployment source link must include a resource path")
@@ -121,17 +124,82 @@ func ValidateSourceURLPrefix(raw string) (string, error) {
 			return "", errors.New("allowedSourceUrlPrefix must contain printable ASCII without whitespace")
 		}
 	}
-	if strings.Contains(trimmed, "/./") || strings.Contains(trimmed, "/../") || strings.Contains(trimmed, "\\") {
-		return "", errors.New("allowedSourceUrlPrefix must not contain path traversal")
+	if err := validateCleanHTTPSPathRaw(trimmed); err != nil {
+		return "", errors.New("allowedSourceUrlPrefix must not contain path traversal or encoded separators")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
 		return "", errors.New("allowedSourceUrlPrefix must be a clean https:// URL without credentials, query, or fragment")
 	}
+	if err := validateCleanHTTPSPathDecoded(u.Path); err != nil {
+		return "", errors.New("allowedSourceUrlPrefix must not contain path traversal")
+	}
 	if err := validatePublicHTTPSHostname(u.Hostname()); err != nil {
 		return "", err
 	}
 	return trimmed, nil
+}
+
+// MatchesAllowedSourceURLPrefix checks whether sourceURL strictly resides under
+// the configured HTTPS prefix using parsed scheme, exact normalized host:port,
+// and path-segment boundaries (blocking host-suffix, port, sibling-org, and
+// percent-encoded traversal bypasses) (P0-3).
+func MatchesAllowedSourceURLPrefix(sourceURL, prefix string) bool {
+	if err := ValidateDeploymentSourceURL(sourceURL); err != nil {
+		return false
+	}
+	cleanPrefix, err := ValidateSourceURLPrefix(prefix)
+	if err != nil || cleanPrefix == "" {
+		return false
+	}
+	src, err := url.Parse(sourceURL)
+	if err != nil {
+		return false
+	}
+	pfx, err := url.Parse(cleanPrefix)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(src.Scheme, "https") || !strings.EqualFold(pfx.Scheme, "https") {
+		return false
+	}
+	if normalizedHTTPSHostPort(src) != normalizedHTTPSHostPort(pfx) {
+		return false
+	}
+	pPath := strings.TrimRight(pfx.Path, "/")
+	if pPath == "" {
+		return true
+	}
+	return src.Path == pPath || strings.HasPrefix(src.Path, pPath+"/")
+}
+
+func normalizedHTTPSHostPort(u *url.URL) string {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	port := strings.TrimSpace(u.Port())
+	if port == "" || port == "443" {
+		return host
+	}
+	return host + ":" + port
+}
+
+func validateCleanHTTPSPathRaw(raw string) error {
+	lower := strings.ToLower(raw)
+	if strings.Contains(raw, "/./") || strings.Contains(raw, "/../") ||
+		strings.HasSuffix(raw, "/.") || strings.HasSuffix(raw, "/..") ||
+		strings.Contains(raw, "\\") ||
+		strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return errors.New("deployment source link contains disallowed path traversal or encoded separators")
+	}
+	return nil
+}
+
+func validateCleanHTTPSPathDecoded(decodedPath string) error {
+	for _, seg := range strings.Split(decodedPath, "/") {
+		if seg == "." || seg == ".." {
+			return errors.New("deployment source link contains disallowed path traversal")
+		}
+	}
+	return nil
 }
 
 func validatePublicHTTPSHostname(host string) error {

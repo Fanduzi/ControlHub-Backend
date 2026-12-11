@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
+
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
@@ -238,6 +240,10 @@ func (r *CIIntegrationRepository) DeleteCIIntegrationWithAudit(ctx context.Conte
 		return service.ErrCIIntegrationInUse
 	}
 	if _, err := tx.ExecContext(ctx, `delete from ci_integrations where id = ?`, cur.ID); err != nil {
+		var me *mysqldriver.MySQLError
+		if errors.As(err, &me) && me.Number == 1451 {
+			return service.ErrCIIntegrationInUse
+		}
 		return fmt.Errorf("delete ci integration: %w", err)
 	}
 	changes := []model.AuditChange{

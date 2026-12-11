@@ -111,7 +111,47 @@ func callTencentTC3API(
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	SignTencentTC3Request(req, bodyBytes, creds, svc, action, apiVersion, region, now)
-	return executeReadOnlyCloudHTTP(ctx, client, policy, CloudProviderTencent, svc, action, req)
+	body, status, err := executeReadOnlyCloudHTTP(ctx, client, policy, CloudProviderTencent, svc, action, req)
+	if err != nil {
+		return body, status, err
+	}
+	// TencentCloud API 3.0 returns HTTP 200 OK with Response.Error for auth,
+	// CAM permission, and throttle errors. Inspect Response.Error before
+	// treating an empty payload as a complete 0-row discovery scan (P0-4).
+	var errEnv struct {
+		Response struct {
+			Error *struct {
+				Code    string `json:"Code"`
+				Message string `json:"Message"`
+			} `json:"Error"`
+		} `json:"Response"`
+	}
+	if json.Unmarshal(body, &errEnv) == nil && errEnv.Response.Error != nil && strings.TrimSpace(errEnv.Response.Error.Code) != "" {
+		code := sanitizeTencentErrorCode(errEnv.Response.Error.Code)
+		if code == "UnauthorizedOperation" ||
+			strings.HasPrefix(code, "UnauthorizedOperation.") ||
+			strings.HasPrefix(code, "AuthFailure.UnauthorizedOperation") {
+			return nil, http.StatusForbidden, fmt.Errorf("tencent %s %s forbidden (%s)", svc, action, code)
+		}
+		return nil, http.StatusBadGateway, fmt.Errorf("tencent %s %s API error (%s)", svc, action, code)
+	}
+	return body, status, nil
+}
+
+func sanitizeTencentErrorCode(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed) && b.Len() < 64; i++ {
+		c := trimmed[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "UnknownError"
+	}
+	return b.String()
 }
 
 func discoverTencentRows(

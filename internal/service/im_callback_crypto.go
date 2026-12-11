@@ -219,34 +219,20 @@ func verifyAndParseFeishuCallback(signingSecret, verificationToken, expectedTena
 	if err != nil || len(providedBytes) != 32 {
 		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 	}
-	// Official Feishu signature uses the configured Encrypt Key (stored in
-	// verificationToken when configured, or signingSecret otherwise).
-	sigKey := signingSecret
-	if verificationToken != "" {
-		sigKey = verificationToken
-	}
-	if sigKey == "" {
+	// Official Feishu signature uses the configured Encrypt Key stored in
+	// signingSecret ONLY; NEVER accept plaintext-transmitted verificationToken
+	// as a signature key (P0-2).
+	if signingSecret == "" {
 		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(tsStr))
 	_, _ = h.Write([]byte(nonce))
-	_, _ = h.Write([]byte(sigKey))
+	_, _ = h.Write([]byte(signingSecret))
 	_, _ = h.Write(rawBody)
 	expectedSig := h.Sum(nil)
 	if subtle.ConstantTimeCompare(providedBytes, expectedSig) != 1 {
-		// Also check signingSecret directly when both verificationToken and signingSecret are configured.
-		if verificationToken == "" || signingSecret == "" {
-			return ParsedIMCallback{}, ErrIMCallbackUnauthorized
-		}
-		h2 := sha256.New()
-		_, _ = h2.Write([]byte(tsStr))
-		_, _ = h2.Write([]byte(nonce))
-		_, _ = h2.Write([]byte(signingSecret))
-		_, _ = h2.Write(rawBody)
-		if subtle.ConstantTimeCompare(providedBytes, h2.Sum(nil)) != 1 {
-			return ParsedIMCallback{}, ErrIMCallbackUnauthorized
-		}
+		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 	}
 
 	var env struct {
@@ -278,7 +264,7 @@ func verifyAndParseFeishuCallback(signingSecret, verificationToken, expectedTena
 		return ParsedIMCallback{}, fmt.Errorf("%w: malformed feishu callback json", ErrValidationFailed)
 	}
 	if env.Type == "url_verification" {
-		if verificationToken != "" && env.Token != "" && !constantTimeStringEqual(env.Token, verificationToken) {
+		if verificationToken != "" && !constantTimeStringEqual(strings.TrimSpace(env.Token), verificationToken) {
 			return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 		}
 		if strings.TrimSpace(env.Challenge) == "" {
@@ -289,6 +275,13 @@ func verifyAndParseFeishuCallback(signingSecret, verificationToken, expectedTena
 			Challenge:   strings.TrimSpace(env.Challenge),
 			TenantID:    expectedTenantID,
 		}, nil
+	}
+
+	if verificationToken != "" {
+		providedToken := firstNonEmpty(env.Header.Token, env.Token)
+		if !constantTimeStringEqual(providedToken, verificationToken) {
+			return ParsedIMCallback{}, ErrIMCallbackUnauthorized
+		}
 	}
 
 	tenant := strings.TrimSpace(env.Header.TenantKey)
@@ -331,6 +324,11 @@ func verifyAndParseFeishuCallback(signingSecret, verificationToken, expectedTena
 func verifyAndParseWeComCallback(signingSecret, verificationToken, expectedTenantID string, headers IMCallbackHeaders, rawBody []byte, now time.Time) (ParsedIMCallback, error) {
 	if headers.WeComMsgSignature != "" {
 		return verifyWeComEncryptedEnvelope(signingSecret, verificationToken, expectedTenantID, headers, rawBody, now)
+	}
+	// When EncodingAESKey (verificationToken) is configured, disallow silently
+	// downgrading to plaintext HMAC mode when msg_signature is omitted (P2-5).
+	if verificationToken != "" {
+		return ParsedIMCallback{}, ErrIMCallbackUnauthorized
 	}
 	tsStr := strings.TrimSpace(headers.WeComHMACTimestamp)
 	nonce := strings.TrimSpace(headers.WeComHMACNonce)
@@ -431,10 +429,11 @@ func decryptWeComAES(encodingAESKey, ciphertextB64 string) ([]byte, string, erro
 	if len(unpadded) < 20 {
 		return nil, "", errors.New("wecom decrypted payload too short")
 	}
-	msgLen := int(binary.BigEndian.Uint32(unpadded[16:20]))
-	if msgLen <= 0 || 20+msgLen > len(unpadded) {
+	msgLenU32 := binary.BigEndian.Uint32(unpadded[16:20])
+	if msgLenU32 == 0 || uint64(msgLenU32) > uint64(len(unpadded)-20) {
 		return nil, "", errors.New("wecom decrypted length out of bounds")
 	}
+	msgLen := int(msgLenU32)
 	msg := unpadded[20 : 20+msgLen]
 	corpID := string(unpadded[20+msgLen:])
 	return msg, corpID, nil

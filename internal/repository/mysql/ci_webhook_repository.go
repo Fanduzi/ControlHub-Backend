@@ -87,8 +87,10 @@ func (r *CIIntegrationRepository) ProcessCIWebhookTx(
 		result.ChangeTransitioned = transitioned
 	}
 
-	// 3. Optional deduplicated auto-incident on failed production deployments ([W2-P0-6]).
-	if rec.AutoCreateIncidentOnFailure &&
+	// 3. Optional deduplicated auto-incident on newly recorded failed production deployments ([W2-P0-6], P1-2).
+	// Skip when DeploymentReplayed is true so idempotent retries never spam timeline notes or re-open resolved incidents.
+	if result.DeploymentRecorded &&
+		rec.AutoCreateIncidentOnFailure &&
 		svc.EnvironmentTier == model.EnvironmentTierProduction &&
 		(ev.Status == model.CIStatusFailed || ev.Status == model.CIStatusRolledBack) {
 		createdInc, incKey, incErr := ensureFailedProdDeployIncidentTx(ctx, tx, rec, svc, ev, nowUTC)
@@ -332,9 +334,9 @@ func transitionLinkedChangeFromCITx(
 		}
 	}
 
-	// ADR-8 Guardrail 4 & 5: when entering execution from approved, enforce expiry AND zero active freezes under FOR SHARE!
+	// ADR-8 Guardrail 4 & 5: when entering execution from approved, enforce non-nil unexpired approval AND zero active freezes under FOR SHARE (P2-2)!
 	if cur.Status == model.ChangeStatusApproved {
-		if cur.ApprovalExpiresAt != nil && !cur.ApprovalExpiresAt.UTC().After(dbNow) {
+		if cur.ApprovalExpiresAt == nil || !cur.ApprovalExpiresAt.UTC().After(dbNow) {
 			return 0, "", "", false, service.ErrChangeApprovalExpired
 		}
 		freezes, fErr := listActiveChangeFreezesForShareTx(ctx, tx)

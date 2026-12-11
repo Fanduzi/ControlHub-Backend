@@ -135,7 +135,7 @@ func callAliyunACS3API(
 			q.Set(k, v)
 		}
 	}
-	fullURL := aliyunServiceEndpoint(svc, region, overrides) + "/?" + q.Encode()
+	fullURL := aliyunServiceEndpoint(svc, region, overrides) + "/?" + awsCanonicalQueryString(q)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
 		return nil, 0, err

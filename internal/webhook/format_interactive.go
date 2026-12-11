@@ -67,6 +67,9 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 	if !rawEligible {
 		return meta
 	}
+	if freezeOverride, _ := ev.Summary["freezeOverride"].(bool); freezeOverride {
+		return meta
+	}
 	tier := strings.ToLower(strings.TrimSpace(summaryString(ev.Summary, "environmentTier")))
 	switch tier {
 	case model.EnvironmentTierStaging, model.EnvironmentTierDevelopment, model.EnvironmentTierTest:
@@ -76,6 +79,15 @@ func resolveInteractiveApprovalMeta(ev model.GovernanceWebhookEvent) interactive
 	if ev.EventType == model.WebhookEventChangeSubmitted {
 		risk := strings.ToLower(strings.TrimSpace(summaryString(ev.Summary, "riskLevel")))
 		if risk != model.ChangeRiskLow && risk != model.ChangeRiskMedium {
+			return meta
+		}
+	}
+	if ev.EventType == model.WebhookEventQueryAccessSubmitted {
+		reqKind := strings.ToLower(strings.TrimSpace(summaryString(ev.Summary, "kind")))
+		if reqKind == "" {
+			reqKind = strings.ToLower(strings.TrimSpace(summaryString(ev.Summary, "requestKind")))
+		}
+		if reqKind != string(model.QueryAccessRequestKindTargetAccess) {
 			return meta
 		}
 	}

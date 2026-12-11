@@ -519,4 +519,106 @@ func TestCollectCloudAliyunAndTencentMockDiscoveryAndGuardrails(t *testing.T) {
 	if pageCalls != cloudMaxPagesPerService || pageSum.ScanResult != model.CollectorScanResultIncomplete {
 		t.Fatalf("pagination cap calls=%d (want %d) scanResult=%q (want incomplete)", pageCalls, cloudMaxPagesPerService, pageSum.ScanResult)
 	}
+
+	// 5. P0-4: TencentCloud HTTP-200 Response.Error handling!
+	// 5a. UnauthorizedOperation on one service -> records warning & forces ScanResult=incomplete (NEVER complete!).
+	txUnauthSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-TC-Action") {
+		case "DescribeInstances":
+			if r.Header.Get("X-TC-Version") == "2017-03-12" {
+				_, _ = w.Write([]byte(`{"Response":{"TotalCount":1,"InstanceSet":[{"InstanceId":"ins-tx-ok","InstanceName":"tx-ok","InstanceState":"RUNNING","PrivateIpAddresses":["10.40.0.10"]}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"Response":{"Error":{"Code":"UnauthorizedOperation.PermissionDenied","Message":"no CAM policy"},"RequestId":"req-1"}}`))
+		case "DescribeDBInstances":
+			_, _ = w.Write([]byte(`{"Response":{"Error":{"Code":"UnauthorizedOperation","Message":"no CDB CAM policy"},"RequestId":"req-2"}}`))
+		case "DescribeLoadBalancers":
+			_, _ = w.Write([]byte(`{"Response":{"TotalCount":0,"LoadBalancerSet":[]}}`))
+		}
+	}))
+	defer txUnauthSrv.Close()
+	txPartialSum, err := RunCollectCloud(context.Background(), CollectCloudConfig{
+		Provider:              CloudProviderTencent,
+		Region:                "ap-guangzhou",
+		Environment:           "2",
+		DryRun:                true,
+		allowLoopbackForTests: true,
+		cloudHTTPClient:       txUnauthSrv.Client(),
+		endpointOverrides: map[string]string{
+			"cvm": txUnauthSrv.URL, "cdb": txUnauthSrv.URL, "redis": txUnauthSrv.URL, "clb": txUnauthSrv.URL,
+		},
+		getenv: func(k string) string {
+			if k == "TENCENTCLOUD_SECRET_ID" {
+				return "AKID_TEST"
+			}
+			if k == "TENCENTCLOUD_SECRET_KEY" {
+				return "SECRET"
+			}
+			return ""
+		},
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("Tencent partial UnauthorizedOperation unexpected fatal err: %v", err)
+	}
+	if txPartialSum.ScanResult != model.CollectorScanResultIncomplete || len(txPartialSum.PartialWarnings) < 2 {
+		t.Fatalf("Tencent partial UnauthorizedOperation summary = %+v, want incomplete with >=2 warnings", txPartialSum)
+	}
+
+	// 5b. AuthFailure.SignatureFailure on HTTP 200 -> MUST fail hard with non-nil error (NEVER 0 rows + complete!).
+	txAuthFailSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"Response":{"Error":{"Code":"AuthFailure.SignatureFailure","Message":"signature invalid"},"RequestId":"req-3"}}`))
+	}))
+	defer txAuthFailSrv.Close()
+	if _, err := RunCollectCloud(context.Background(), CollectCloudConfig{
+		Provider:              CloudProviderTencent,
+		Region:                "ap-guangzhou",
+		Services:              []string{CloudServiceCompute},
+		Environment:           "2",
+		DryRun:                true,
+		allowLoopbackForTests: true,
+		cloudHTTPClient:       txAuthFailSrv.Client(),
+		endpointOverrides:     map[string]string{"cvm": txAuthFailSrv.URL},
+		getenv: func(k string) string {
+			if k == "TENCENTCLOUD_SECRET_ID" {
+				return "AKID_TEST"
+			}
+			if k == "TENCENTCLOUD_SECRET_KEY" {
+				return "SECRET"
+			}
+			return ""
+		},
+	}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "AuthFailure.SignatureFailure") {
+		t.Fatalf("Tencent AuthFailure expected fatal error containing code, got %v", err)
+	}
+
+	// 6. P2-4: Identical LB display names with distinct IDs must NOT collide in finalizeCloudRows,
+	// and Aliyun query string encoding must use %20 (not +) for spaces!
+	lbA, okA := mapCloudLoadBalancerToRow(CloudProviderTencent, "tencent-clb", "acct", "ap-guangzhou", 2, cloudLoadBalancer{
+		ID: "lb-111", Name: "shared-ingress", IPAddress: "119.29.10.1", State: "active",
+	})
+	lbB, okB := mapCloudLoadBalancerToRow(CloudProviderTencent, "tencent-clb", "acct", "ap-guangzhou", 2, cloudLoadBalancer{
+		ID: "lb-222", Name: "shared-ingress", IPAddress: "119.29.10.2", State: "active",
+	})
+	if !okA || !okB {
+		t.Fatal("expected both LBs to map cleanly")
+	}
+	finalLBs, _ := finalizeCloudRows([]service.IngestionRow{lbA, lbB}, 500)
+	if len(finalLBs) != 2 || lbA.Name == lbB.Name {
+		t.Fatalf("expected 2 distinct LB rows with unique names, got len=%d names=(%q,%q)", len(finalLBs), lbA.Name, lbB.Name)
+	}
+	var gotRawQuery string
+	aliQuerySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"Instances":{"Instance":[]}}`))
+	}))
+	defer aliQuerySrv.Close()
+	_, _, err = callAliyunACS3API(context.Background(), aliQuerySrv.Client(), cloudSSRFPolicy{base: ProbeSSRFPolicy{allowLoopbackForTests: true}}, CloudCredentials{
+		AccessKeyID: "AK", SecretAccessKey: "SK",
+	}, "cn-hangzhou", "ecs", "DescribeInstances", "2014-05-26", map[string]string{"NextToken": "tok with space"}, map[string]string{"ecs": aliQuerySrv.URL}, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("callAliyunACS3API space token: %v", err)
+	}
+	if !strings.Contains(gotRawQuery, "NextToken=tok%20with%20space") || strings.Contains(gotRawQuery, "+") {
+		t.Fatalf("Aliyun RawQuery = %q, want %%20 encoding without +", gotRawQuery)
+	}
 }
