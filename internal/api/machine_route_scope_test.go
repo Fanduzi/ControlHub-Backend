@@ -16,6 +16,8 @@ import (
 type scopeMatrixMachineService struct {
 	granted         model.MachineScope
 	personalOwnerID uint64
+	mfaEnrolled     bool
+	requireProdMFA  bool
 	err             error
 	calls           int
 }
@@ -40,7 +42,16 @@ func (s *scopeMatrixMachineService) Authenticate(_ context.Context, _ string, re
 	if required != s.granted {
 		return model.MachinePrincipalIdentity{}, service.ErrMachineScopeDenied
 	}
-	return model.MachinePrincipalIdentity{ID: 91, Name: "collector-a", CredentialID: 92, PersonalOwnerID: s.personalOwnerID, Scopes: []model.MachineScope{s.granted}, AccessScope: model.UnrestrictedAccessScope()}, nil
+	return model.MachinePrincipalIdentity{
+		ID:                         91,
+		Name:                       "collector-a",
+		CredentialID:               92,
+		PersonalOwnerID:            s.personalOwnerID,
+		Scopes:                     []model.MachineScope{s.granted},
+		AccessScope:                model.UnrestrictedAccessScope(),
+		OwnerMFAEnrolled:           s.mfaEnrolled,
+		PolicyRequireMFAProdAccess: s.requireProdMFA,
+	}, nil
 }
 
 func (*scopeMatrixMachineService) List(context.Context, service.AuthenticatedUser) ([]model.MachinePrincipalListItem, error) {
@@ -251,6 +262,21 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"discovery runs list stays operator session only", http.MethodGet, "/ops/discovery-runs", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"sre metrics summary stays operator session only", http.MethodGet, "/ops/metrics/sre", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"sre metrics trends stays operator session only", http.MethodGet, "/ops/metrics/sre/trends", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on incidents", http.MethodGet, "/incidents", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on incident detail", http.MethodGet, "/incidents/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on changes", http.MethodGet, "/changes", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on governance windows", http.MethodGet, "/governance-windows", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on runbooks", http.MethodGet, "/runbooks", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on runbook dry-run", http.MethodPost, "/runbooks/1/dry-run", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on sre metrics", http.MethodGet, "/ops/metrics/sre", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on discovery runs", http.MethodGet, "/ops/discovery-runs", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with ops:read rejected on slos", http.MethodGet, "/ops/slos", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with postmortem:draft rejected on draft get", http.MethodGet, "/incidents/1/postmortem-draft", model.MachineScopePostmortemDraft, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token with postmortem:draft rejected on draft put", http.MethodPut, "/incidents/1/postmortem-draft", model.MachineScopePostmortemDraft, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token rejected on draft promote", http.MethodPost, "/incidents/1/postmortem-draft/promote", model.MachineScopePostmortemDraft, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token rejected on slo create", http.MethodPost, "/ops/slos", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token rejected on slo update", http.MethodPatch, "/ops/slos/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"service token rejected on slo delete", http.MethodDelete, "/ops/slos/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -272,6 +298,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 			server.deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 			server.deps.IncidentService = &stubIncidentBoundaryAPI{}
+			server.deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
 			server.deps.OncallService = &stubOncallBoundaryAPI{}
 			server.deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
 			server.deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
@@ -283,6 +310,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
 			server.deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
 			server.deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
+			server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)
@@ -398,5 +426,200 @@ func TestRecordServiceDeploymentRejectsPersonalMachinePrincipal(t *testing.T) {
 
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"machine_scope_denied"`) {
 		t.Fatalf("personal token on /admin/service-deployments = %d %s, want 403 machine_scope_denied", rec.Code, rec.Body.String())
+	}
+}
+
+type stubPersonalSREBudget struct {
+	reserveErr error
+	reserved   int
+	settled    int
+}
+
+func (b *stubPersonalSREBudget) Reserve(context.Context, uint64, int) (uint64, error) {
+	b.reserved++
+	if b.reserveErr != nil {
+		return 0, b.reserveErr
+	}
+	return uint64(b.reserved), nil
+}
+
+func (b *stubPersonalSREBudget) Settle(context.Context, uint64, uint64, uint64, int) error {
+	b.settled++
+	return nil
+}
+
+func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
+	newPersonalRouter := func(granted model.MachineScope, budget service.PersonalQueryBudget, requireProdMFA, mfaEnrolled bool) http.Handler {
+		machine := &scopeMatrixMachineService{
+			granted:         granted,
+			personalOwnerID: 7,
+			requireProdMFA:  requireProdMFA,
+			mfaEnrolled:     mfaEnrolled,
+		}
+		server := NewTestServer()
+		server.deps.MachinePrincipalService = machine
+		server.deps.MachineCredentialService = machine
+		server.deps.PersonalQueryBudget = budget
+		server.deps.IncidentService = &stubIncidentBoundaryAPI{}
+		server.deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
+		server.deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
+		server.deps.GovernanceWindowService = &stubGovernanceWindowBoundaryAPI{}
+		server.deps.ChangeRequestService = &stubChangeRequestBoundaryAPI{}
+		server.deps.RunbookService = &stubRunbookBoundaryAPI{}
+		server.deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
+		server.deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
+		server.deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
+		server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
+		return NewRouter(server.deps)
+	}
+
+	// 1. Every allowed personal SRE read + draft route succeeds and charges PersonalQueryBudget.
+	allowedCases := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		scope      model.MachineScope
+		wantStatus int
+	}{
+		{"list incidents", http.MethodGet, "/incidents", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get incident (zero HTTP 500)", http.MethodGet, "/incidents/1", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get blast radius", http.MethodGet, "/resources/1/blast-radius", "", model.MachineScopeRelationsRead, http.StatusOK},
+		{"list changes", http.MethodGet, "/changes", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get change", http.MethodGet, "/changes/1", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"list governance windows", http.MethodGet, "/governance-windows", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get governance window", http.MethodGet, "/governance-windows/1", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"list runbooks", http.MethodGet, "/runbooks", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get runbook", http.MethodGet, "/runbooks/1", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"dry-run runbook", http.MethodPost, "/runbooks/1/dry-run", `{}`, model.MachineScopeOpsRead, http.StatusOK},
+		{"sre metrics summary", http.MethodGet, "/ops/metrics/sre", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"sre metrics trends", http.MethodGet, "/ops/metrics/sre/trends", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"list discovery runs", http.MethodGet, "/ops/discovery-runs", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"list service slos", http.MethodGet, "/ops/slos", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get service slo", http.MethodGet, "/ops/slos/1", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get postmortem draft via ops:read", http.MethodGet, "/incidents/1/postmortem-draft", "", model.MachineScopeOpsRead, http.StatusOK},
+		{"get postmortem draft via postmortem:draft", http.MethodGet, "/incidents/1/postmortem-draft", "", model.MachineScopePostmortemDraft, http.StatusOK},
+		{"put postmortem draft", http.MethodPut, "/incidents/1/postmortem-draft", `{"summary":"AI draft"}`, model.MachineScopePostmortemDraft, http.StatusOK},
+		{"delete postmortem draft", http.MethodDelete, "/incidents/1/postmortem-draft", "", model.MachineScopePostmortemDraft, http.StatusNoContent},
+	}
+	for _, tc := range allowedCases {
+		t.Run("allowed/"+tc.name, func(t *testing.T) {
+			budget := &stubPersonalSREBudget{}
+			router := newPersonalRouter(tc.scope, budget, false, false)
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if budget.reserved != 1 || budget.settled != 1 {
+				t.Fatalf("budget = reserved:%d settled:%d, want 1/1", budget.reserved, budget.settled)
+			}
+		})
+	}
+
+	// 2. Every mutating, approval, execute, promote, and SLO-write route stays strictly 403 machine_scope_denied.
+	forbiddenCases := []struct {
+		method string
+		path   string
+		scope  model.MachineScope
+	}{
+		{http.MethodPost, "/incidents", model.MachineScopeOpsRead},
+		{http.MethodPost, "/incidents/1/acknowledge", model.MachineScopeOpsRead},
+		{http.MethodPost, "/incidents/1/mitigate", model.MachineScopeOpsRead},
+		{http.MethodPost, "/incidents/1/resolve", model.MachineScopeOpsRead},
+		{http.MethodPost, "/incidents/1/reopen", model.MachineScopeOpsRead},
+		{http.MethodPost, "/incidents/1/notes", model.MachineScopeOpsRead},
+		{http.MethodPut, "/incidents/1/postmortem", model.MachineScopePostmortemDraft},
+		{http.MethodPost, "/incidents/1/postmortem-draft/promote", model.MachineScopePostmortemDraft},
+		{http.MethodPost, "/incidents/1/postmortem-draft/promote", model.MachineScopeOpsRead},
+		{http.MethodPost, "/incidents/1/link-investigation", model.MachineScopeOpsRead},
+		{http.MethodPut, "/incidents/1/postmortem-draft", model.MachineScopeOpsRead},
+		{http.MethodDelete, "/incidents/1/postmortem-draft", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes", model.MachineScopeOpsRead},
+		{http.MethodPatch, "/changes/1", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/submit", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/approve", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/reject", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/start", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/complete", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/cancel", model.MachineScopeOpsRead},
+		{http.MethodPost, "/governance-windows", model.MachineScopeOpsRead},
+		{http.MethodPost, "/governance-windows/1/cancel", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbooks", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbooks/1/versions", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbooks/1/publish", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbooks/1/archive", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbooks/1/executions", model.MachineScopeOpsRead},
+		{http.MethodGet, "/runbook-executions", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbook-executions/1/approve", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbook-executions/1/reject", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbook-executions/1/execute", model.MachineScopeOpsRead},
+		{http.MethodPost, "/runbook-executions/1/cancel", model.MachineScopeOpsRead},
+		{http.MethodPost, "/ops/slos", model.MachineScopeOpsRead},
+		{http.MethodPatch, "/ops/slos/1", model.MachineScopeOpsRead},
+		{http.MethodDelete, "/ops/slos/1", model.MachineScopeOpsRead},
+	}
+	for _, tc := range forbiddenCases {
+		t.Run("forbidden/"+tc.method+"_"+tc.path+"_"+string(tc.scope), func(t *testing.T) {
+			router := newPersonalRouter(tc.scope, &stubPersonalSREBudget{}, false, false)
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"machine_scope_denied"`) {
+				t.Fatalf("%s %s = %d %s, want 403 machine_scope_denied", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 3. Fail-closed budget checks: unwired budget -> 502, exhausted budget -> 429 + Retry-After.
+	t.Run("budget unwired fails closed 502", func(t *testing.T) {
+		router := newPersonalRouter(model.MachineScopeOpsRead, nil, false, false)
+		req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+		req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"error":"query_backend_error"`) {
+			t.Fatalf("unwired budget = %d %s, want 502 query_backend_error", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("budget exhausted returns 429 with Retry-After", func(t *testing.T) {
+		router := newPersonalRouter(model.MachineScopeOpsRead, &stubPersonalSREBudget{reserveErr: service.ErrQueryRateLimited}, false, false)
+		req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+		req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1" || !strings.Contains(rec.Body.String(), `"error":"query_rate_limited"`) {
+			t.Fatalf("exhausted budget = %d retry=%q %s, want 429 query_rate_limited", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+		}
+	})
+
+	// 4. Fail-closed personal prod-MFA gate on multi-entity SRE list/aggregate routes.
+	for _, listPath := range []string{
+		"/incidents",
+		"/changes",
+		"/governance-windows",
+		"/runbooks",
+		"/ops/metrics/sre",
+		"/ops/metrics/sre/trends",
+		"/ops/discovery-runs",
+		"/ops/slos",
+	} {
+		t.Run("prod_mfa_fail_closed/"+listPath, func(t *testing.T) {
+			router := newPersonalRouter(model.MachineScopeOpsRead, &stubPersonalSREBudget{}, true, false)
+			req := httptest.NewRequest(http.MethodGet, listPath, nil)
+			req.Header.Set("Authorization", "Bearer chmp_personal.secret")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"error":"mfa_enrollment_required"`) {
+				t.Fatalf("GET %s without MFA = %d %s, want 403 mfa_enrollment_required", listPath, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

@@ -20,7 +20,7 @@ const incidentPostmortemMaxBodyBytes = 64 * 1024
 
 type incidentAPI interface {
 	List(ctx context.Context, q model.IncidentListQuery) (model.IncidentListResponse, error)
-	GetDetail(ctx context.Context, viewer service.AuthenticatedUser, id uint64) (model.IncidentDetail, error)
+	GetDetail(ctx context.Context, viewerUserID uint64, id uint64) (model.IncidentDetail, error)
 	CreateManual(ctx context.Context, actor service.AuthenticatedUser, req model.CreateIncidentRequest) (model.Incident, error)
 	Transition(ctx context.Context, actor service.AuthenticatedUser, id uint64, targetStatus string, req model.IncidentTransitionRequest) (model.Incident, error)
 	AddNote(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.IncidentNoteRequest) (model.IncidentTimelineEvent, error)
@@ -54,7 +54,7 @@ var (
 	}
 )
 
-func handleListIncidents(svc incidentAPI) http.HandlerFunc {
+func handleListIncidents(svc incidentAPI, sre personalSREDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		q, err := parseIncidentListQuery(r.URL.RawQuery)
@@ -62,8 +62,15 @@ func handleListIncidents(svc incidentAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		resp, err := svc.List(r.Context(), q)
-		if err != nil {
+		var resp model.IncidentListResponse
+		if err := runPersonalSRECall(r.Context(), sre.budget, func(ctx context.Context) error {
+			if mfaErr := enforcePersonalListProdMFA(ctx, sre.envs, q.EnvironmentID, ""); mfaErr != nil {
+				return mfaErr
+			}
+			var callErr error
+			resp, callErr = svc.List(ctx, q)
+			return callErr
+		}); err != nil {
 			writeIncidentError(w, err)
 			return
 		}
@@ -100,12 +107,12 @@ func handleCreateIncident(svc incidentAPI) http.HandlerFunc {
 	}
 }
 
-func handleGetIncident(svc incidentAPI) http.HandlerFunc {
+func handleGetIncident(svc incidentAPI, budget service.PersonalQueryBudget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		actor, ok := actorFromContext(r.Context())
+		viewerUserID, _, ok := callerUserIDFromContext(r.Context())
 		if !ok {
-			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 			return
 		}
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "incident id")
@@ -113,8 +120,12 @@ func handleGetIncident(svc incidentAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		detail, err := svc.GetDetail(r.Context(), actor, id)
-		if err != nil {
+		var detail model.IncidentDetail
+		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+			var callErr error
+			detail, callErr = svc.GetDetail(ctx, viewerUserID, id)
+			return callErr
+		}); err != nil {
 			writeIncidentError(w, err)
 			return
 		}
@@ -363,6 +374,9 @@ func parseBoundedIntQueryParam(name string, vals []string, minVal, maxVal int) (
 }
 
 func writeIncidentError(w http.ResponseWriter, err error) {
+	if writePersonalSREError(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, service.ErrQueryCredentialForbidden):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "operation not permitted for caller role or scope")

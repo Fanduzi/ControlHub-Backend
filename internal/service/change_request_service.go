@@ -120,6 +120,9 @@ func (s *ChangeRequestService) Get(ctx context.Context, id uint64) (model.Change
 	if err != nil {
 		return model.ChangeRequest{}, err
 	}
+	if err := RequirePersonalMFAForProductionTier(ctx, cr.EnvironmentTier); err != nil {
+		return model.ChangeRequest{}, err
+	}
 	return *cr, nil
 }
 

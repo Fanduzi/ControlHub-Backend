@@ -68,6 +68,22 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 	if restrictedScope && !scope.Allows(root.EnvironmentID, root.OwnerID) {
 		return nil, ErrResourceNotFound
 	}
+	if IsPersonalMachineContext(ctx) {
+		var rootTier *string
+		if root.EnvironmentID > 0 {
+			rootEnvs, envErr := s.repo.GetEnvironmentsByIDs(ctx, []uint64{root.EnvironmentID})
+			if envErr != nil {
+				return nil, envErr
+			}
+			if env, ok := rootEnvs[root.EnvironmentID]; ok {
+				t := env.EffectiveTier()
+				rootTier = &t
+			}
+		}
+		if err := RequirePersonalMFAForProductionTier(ctx, rootTier); err != nil {
+			return nil, err
+		}
+	}
 
 	type frontierItem struct {
 		id     uint64
@@ -293,7 +309,11 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 			continue
 		}
 
-		env := envMap[res.EnvironmentID]
+		env, hasEnv := envMap[res.EnvironmentID]
+		effTier := model.EnvironmentTierProduction
+		if hasEnv {
+			effTier = env.EffectiveTier()
+		}
 		node := model.BlastRadiusNode{
 			ID:              id,
 			ResourceType:    res.ResourceType,
@@ -304,7 +324,7 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 			DisplayName:     res.DisplayName,
 			EnvironmentID:   res.EnvironmentID,
 			EnvironmentSlug: env.Slug,
-			EnvironmentTier: env.Tier,
+			EnvironmentTier: effTier,
 			OwnerID:         res.OwnerID,
 			HealthStatus:    res.HealthStatus,
 			LifecycleStatus: res.LifecycleStatus,
@@ -314,9 +334,14 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 		if id == root.ID {
 			continue
 		}
-		if rank := environmentTierRank(env.Tier); rank > highestTierRank {
+		if IsPersonalMachineContext(ctx) {
+			if err := RequirePersonalMFAForProductionTier(ctx, &effTier); err != nil {
+				return nil, err
+			}
+		}
+		if rank := environmentTierRank(effTier); rank > highestTierRank {
 			highestTierRank = rank
-			highestTierVal = env.Tier
+			highestTierVal = effTier
 		}
 		if res.ResourceType == model.ResourceTypeService {
 			impactedServices = append(impactedServices, model.BlastRadiusImpactedService{
@@ -325,7 +350,7 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 				DisplayName:     res.DisplayName,
 				EnvironmentID:   res.EnvironmentID,
 				EnvironmentSlug: env.Slug,
-				EnvironmentTier: env.Tier,
+				EnvironmentTier: effTier,
 				Hop:             hopMap[id],
 				ImpactKind:      impactMap[id],
 			})
@@ -416,6 +441,11 @@ func (s *BlastRadiusService) Analyze(ctx context.Context, rootID uint64, depth i
 	if highestTierVal != "" {
 		v := highestTierVal
 		highestTier = &v
+	}
+	if highestTier != nil {
+		if err := RequirePersonalMFAForProductionTier(ctx, highestTier); err != nil {
+			return nil, err
+		}
 	}
 
 	return &model.BlastRadiusResponse{

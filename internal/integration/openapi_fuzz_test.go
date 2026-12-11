@@ -150,6 +150,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, wallClock{})
 	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitRepo, wallClock{})
 	incidentSvc := service.NewIncidentService(incidentRepo, fuzzTopology, fuzzDeploymentRepo, wallClock{})
+	postmortemDraftSvc := service.NewPostmortemDraftService(mysql.NewPostmortemDraftRepository(db), wallClock{})
 	oncallSvc := service.NewOncallService(mysql.NewOncallRepository(db), wallClock{})
 	escalationPolicySvc := service.NewEscalationPolicyService(mysql.NewEscalationRepository(db), wallClock{})
 	blastRadiusSvc := service.NewBlastRadiusService(mysql.NewBlastRadiusRepository(db, relationRepo), wallClock{})
@@ -164,6 +165,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 	runbookExecSvc := service.NewRunbookExecutionService(mysql.NewRunbookExecutionRepository(db), runbookRepo, service.NewRunbookExecutor(credKeyring, false, wallClock{}), wallClock{})
 	discoveryRunSvc := service.NewDiscoveryRunService(mysql.NewDiscoveryRunRepository(db))
 	sreMetricsSvc := service.NewSREMetricsService(mysql.NewSREMetricsRepository(db, nil), wallClock{})
+	serviceSLOSvc := service.NewServiceSLOService(mysql.NewServiceSLORepository(db), wallClock{})
+	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
 	deps := api.Dependencies{
@@ -184,6 +187,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		AlertIntegrationService:        alertIntegrationSvc,
 		AlertIntakeService:             alertIntakeSvc,
 		IncidentService:                incidentSvc,
+		PostmortemDraftService:         postmortemDraftSvc,
 		OncallService:                  oncallSvc,
 		EscalationPolicyService:        escalationPolicySvc,
 		BlastRadiusService:             blastRadiusSvc,
@@ -195,6 +199,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		RunbookExecutionService:        runbookExecSvc,
 		DiscoveryRunService:            discoveryRunSvc,
 		SREMetricsService:              sreMetricsSvc,
+		ServiceSLOService:              serviceSLOSvc,
+		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
 		EnvironmentService:             service.NewEnvironmentService(dictRepo),

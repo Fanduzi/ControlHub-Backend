@@ -20,6 +20,8 @@ const (
 	MachineScopeDeploymentsWrite    MachineScope = "deployments:write"
 	MachineScopeInvestigationsRead  MachineScope = "investigations:read"
 	MachineScopeInvestigationsDraft MachineScope = "investigations:draft"
+	MachineScopeOpsRead             MachineScope = "ops:read"
+	MachineScopePostmortemDraft     MachineScope = "postmortem:draft"
 
 	DefaultMachineCredentialLifetime = 30 * 24 * time.Hour
 	MaxMachineCredentialLifetime     = 90 * 24 * time.Hour
@@ -37,6 +39,8 @@ var machineScopes = []MachineScope{
 	MachineScopeDeploymentsWrite,
 	MachineScopeInvestigationsRead,
 	MachineScopeInvestigationsDraft,
+	MachineScopeOpsRead,
+	MachineScopePostmortemDraft,
 }
 
 var personalMachineScopes = []MachineScope{
@@ -45,6 +49,8 @@ var personalMachineScopes = []MachineScope{
 	MachineScopeGovernedSelect,
 	MachineScopeInvestigationsRead,
 	MachineScopeInvestigationsDraft,
+	MachineScopeOpsRead,
+	MachineScopePostmortemDraft,
 }
 
 type MachinePrincipal struct {
@@ -199,7 +205,10 @@ func NormalizePersonalMachineScopes(scopes []MachineScope) ([]MachineScope, erro
 // IsPersonalOnlyMachineScope reports whether a scope is human-owner-bound and
 // therefore forbidden on non-personal administrator service principals.
 func IsPersonalOnlyMachineScope(scope MachineScope) bool {
-	return scope == MachineScopeInvestigationsRead || scope == MachineScopeInvestigationsDraft
+	return scope == MachineScopeInvestigationsRead ||
+		scope == MachineScopeInvestigationsDraft ||
+		scope == MachineScopeOpsRead ||
+		scope == MachineScopePostmortemDraft
 }
 
 func ResolveMachineCredentialExpiry(now time.Time, requested *time.Time) (time.Time, error) {

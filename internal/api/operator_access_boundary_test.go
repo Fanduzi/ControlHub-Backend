@@ -57,6 +57,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 	deps.IncidentService = &stubIncidentBoundaryAPI{}
+	deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
 	deps.OncallService = &stubOncallBoundaryAPI{}
 	deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
 	deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
@@ -68,6 +69,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
 	deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
 	deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
+	deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -298,6 +300,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 	deps.IncidentService = &stubIncidentBoundaryAPI{}
+	deps.PostmortemDraftService = &stubPostmortemDraftBoundaryAPI{}
 	deps.OncallService = &stubOncallBoundaryAPI{}
 	deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
 	deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
@@ -309,6 +312,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
 	deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
 	deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
+	deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -616,6 +620,12 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"message":"boundary note"}`
 	case "PUT /incidents/{id}/postmortem":
 		return `{"summary":"boundary summary"}`
+	case "PUT /incidents/{id}/postmortem-draft":
+		return `{"summary":"boundary draft summary","rootCause":"boundary rca","actionItems":"boundary actions"}`
+	case "POST /ops/slos":
+		return `{"resourceId":1,"name":"Boundary Avail SLO","sliKind":"probe_availability","targetValue":99.9,"windowDays":30}`
+	case "PATCH /ops/slos/{id}":
+		return `{"name":"Boundary Avail SLO Updated","targetValue":99.5}`
 	case "POST /incidents/{id}/link-investigation":
 		return `{"investigationRunId":1}`
 	case "POST /oncall/schedules":
@@ -1048,7 +1058,7 @@ type stubIncidentBoundaryAPI struct{}
 func (*stubIncidentBoundaryAPI) List(context.Context, model.IncidentListQuery) (model.IncidentListResponse, error) {
 	return model.IncidentListResponse{Items: []model.Incident{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
 }
-func (*stubIncidentBoundaryAPI) GetDetail(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.IncidentDetail, error) {
+func (*stubIncidentBoundaryAPI) GetDetail(_ context.Context, _ uint64, id uint64) (model.IncidentDetail, error) {
 	return model.IncidentDetail{
 		Incident:           model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "triggered", Source: "manual"},
 		Alerts:             []model.IncidentAlert{},
@@ -1289,4 +1299,49 @@ func (*stubSREMetricsBoundaryAPI) GetSummary(context.Context, model.SREMetricsQu
 }
 func (*stubSREMetricsBoundaryAPI) GetTrends(context.Context, model.SREMetricsQuery) (model.SRETrendsResponse, error) {
 	return model.SRETrendsResponse{Window: model.SREWindow30d, Points: []model.SRETrendPoint{}}, nil
+}
+
+type stubPostmortemDraftBoundaryAPI struct{}
+
+func (*stubPostmortemDraftBoundaryAPI) Get(_ context.Context, ownerID, incidentID uint64) (model.PostmortemDraft, error) {
+	return model.PostmortemDraft{ID: 1, IncidentID: incidentID, OwnerUserID: ownerID, Summary: "draft", Status: model.PostmortemDraftStatusDraft}, nil
+}
+func (*stubPostmortemDraftBoundaryAPI) Upsert(_ context.Context, ownerID uint64, _ *uint64, incidentID uint64, _ model.PostmortemDraftUpsertRequest) (model.PostmortemDraft, error) {
+	return model.PostmortemDraft{ID: 1, IncidentID: incidentID, OwnerUserID: ownerID, Summary: "draft", Status: model.PostmortemDraftStatusDraft}, nil
+}
+func (*stubPostmortemDraftBoundaryAPI) Delete(context.Context, uint64, *uint64, uint64) error {
+	return nil
+}
+func (*stubPostmortemDraftBoundaryAPI) Promote(_ context.Context, actor service.AuthenticatedUser, incidentID uint64) (model.PostmortemDraftPromoteResponse, error) {
+	return model.PostmortemDraftPromoteResponse{
+		Incident: model.Incident{ID: incidentID, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "resolved", Source: "manual"},
+		Draft:    model.PostmortemDraft{ID: 1, IncidentID: incidentID, OwnerUserID: actor.ID, Summary: "draft", Status: model.PostmortemDraftStatusPromoted},
+	}, nil
+}
+
+type stubServiceSLOBoundaryAPI struct{}
+
+func (*stubServiceSLOBoundaryAPI) List(context.Context, model.ServiceSLOListQuery) (model.ServiceSLOListResponse, error) {
+	return model.ServiceSLOListResponse{Items: []model.ServiceSLOWithEvaluation{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*stubServiceSLOBoundaryAPI) Get(_ context.Context, id uint64) (model.ServiceSLOWithEvaluation, error) {
+	return model.ServiceSLOWithEvaluation{
+		ServiceSLO: model.ServiceSLO{ID: id, ResourceID: 1, Name: "Boundary SLO", SLIKind: model.SLIKindProbeAvailability, TargetValue: 99.9, WindowDays: 30, IsActive: true, Version: 1},
+		Evaluation: model.ServiceSLOEvaluation{DataStatus: model.SLODataStatusInsufficientData, BudgetStatus: model.SLOBudgetStatusInsufficientData},
+	}, nil
+}
+func (*stubServiceSLOBoundaryAPI) Create(_ context.Context, actor service.AuthenticatedUser, req model.ServiceSLOCreateRequest) (model.ServiceSLOWithEvaluation, error) {
+	return model.ServiceSLOWithEvaluation{
+		ServiceSLO: model.ServiceSLO{ID: 1, ResourceID: req.ResourceID, Name: req.Name, SLIKind: req.SLIKind, TargetValue: req.TargetValue, WindowDays: req.WindowDays, IsActive: true, Version: 1, CreatedByUserID: actor.ID, UpdatedByUserID: actor.ID},
+		Evaluation: model.ServiceSLOEvaluation{DataStatus: model.SLODataStatusInsufficientData, BudgetStatus: model.SLOBudgetStatusInsufficientData},
+	}, nil
+}
+func (*stubServiceSLOBoundaryAPI) Update(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.ServiceSLOPatchRequest) (model.ServiceSLOWithEvaluation, error) {
+	return model.ServiceSLOWithEvaluation{
+		ServiceSLO: model.ServiceSLO{ID: id, ResourceID: 1, Name: "Updated SLO", SLIKind: model.SLIKindProbeAvailability, TargetValue: 99.5, WindowDays: 30, IsActive: true, Version: 2, UpdatedByUserID: actor.ID},
+		Evaluation: model.ServiceSLOEvaluation{DataStatus: model.SLODataStatusInsufficientData, BudgetStatus: model.SLOBudgetStatusInsufficientData},
+	}, nil
+}
+func (*stubServiceSLOBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
 }

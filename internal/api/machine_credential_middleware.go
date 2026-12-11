@@ -42,9 +42,10 @@ func withMachinePrincipalContext(ctx context.Context, identity model.MachinePrin
 		ctx = model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
 	} else {
 		// Personal tokens inherit the live team AccessScope and MFA state of
-		// their owning operator (B4, M4).
+		// their owning operator (B4, M4, ADR-2).
 		ctx = model.WithAccessScope(ctx, identity.AccessScope)
 		ctx = service.WithActorMFAState(ctx, identity.OwnerMFAEnrolled, identity.PolicyRequireMFAProdAccess)
+		ctx = service.WithPersonalMachineCaller(ctx, identity.PersonalOwnerID, identity.ID)
 	}
 	return ctx
 }
@@ -97,6 +98,14 @@ func requireUserOrMachineCredential(svc machineCredentialAPI, scope model.Machin
 // machine principals (PersonalOwnerID == 0), repeated Authorization headers,
 // and unwired machine credential services fail closed.
 func requireUserOrPersonalCredential(svc machineCredentialAPI, scope model.MachineScope, requireUser func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return requireUserOrPersonalAnyCredential(svc, []model.MachineScope{scope}, requireUser)
+}
+
+// requireUserOrPersonalAnyCredential admits either an authenticated human
+// session or a personally owned machine credential carrying at least one of the
+// allowed scopes. Service machine principals (PersonalOwnerID == 0), repeated
+// Authorization headers, and unwired machine credential services fail closed.
+func requireUserOrPersonalAnyCredential(svc machineCredentialAPI, scopes []model.MachineScope, requireUser func(http.Handler) http.Handler) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		user := requireUser(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -106,12 +115,21 @@ func requireUserOrPersonalCredential(svc machineCredentialAPI, scope model.Machi
 				return
 			}
 			if strings.HasPrefix(authHeader, "Bearer chmp_") {
-				if svc == nil {
+				if svc == nil || len(scopes) == 0 {
 					writeMachineCredentialError(w, service.ErrMachineScopeDenied)
 					return
 				}
 				token := strings.TrimPrefix(authHeader, "Bearer ")
-				identity, err := svc.Authenticate(r.Context(), token, scope)
+				var (
+					identity model.MachinePrincipalIdentity
+					err      error
+				)
+				for _, scope := range scopes {
+					identity, err = svc.Authenticate(r.Context(), token, scope)
+					if err == nil || !errors.Is(err, service.ErrMachineScopeDenied) {
+						break
+					}
+				}
 				if err != nil {
 					writeMachineCredentialError(w, err)
 					return

@@ -39,15 +39,14 @@ func TestOpenAPIAlertsIncidentsAndTeamWebhooksContract(t *testing.T) {
 		{"GET", "/alert-silences"},
 		{"POST", "/alert-silences"},
 		{"DELETE", "/alert-silences/{id}"},
-		{"GET", "/incidents"},
 		{"POST", "/incidents"},
-		{"GET", "/incidents/{id}"},
 		{"POST", "/incidents/{id}/acknowledge"},
 		{"POST", "/incidents/{id}/mitigate"},
 		{"POST", "/incidents/{id}/resolve"},
 		{"POST", "/incidents/{id}/reopen"},
 		{"POST", "/incidents/{id}/notes"},
 		{"PUT", "/incidents/{id}/postmortem"},
+		{"POST", "/incidents/{id}/postmortem-draft/promote"},
 		{"POST", "/incidents/{id}/link-investigation"},
 	}
 	for _, p := range protectedPaths {
@@ -65,6 +64,15 @@ func TestOpenAPIAlertsIncidentsAndTeamWebhooksContract(t *testing.T) {
 					t.Fatalf("%s %s must not accept machineCredential", p.method, p.path)
 				}
 			}
+		}
+	}
+	for _, p := range []struct{ method, path string }{
+		{"GET", "/incidents"},
+		{"GET", "/incidents/{id}"},
+	} {
+		op := operationAt(t, doc, p.path, p.method)
+		if op.Security == nil || !hasSecurity(*op.Security, "machineCredential") || op.Extensions["x-machine-scope"] != "ops:read" {
+			t.Fatalf("%s %s must document personal ops:read machineCredential", p.method, p.path)
 		}
 	}
 

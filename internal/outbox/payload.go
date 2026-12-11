@@ -1,0 +1,259 @@
+package outbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/fan/controlhub/internal/model"
+)
+
+// IncidentPayloadInput supplies strictly allowlisted non-secret fields serialized
+// into ops_event_outbox.payload_json ([W1-P0-18]).
+// NEVER include raw alert annotations, descriptions, raw label values,
+// generatorURL, actor emails, or integration IDs/keys.
+type IncidentPayloadInput struct {
+	EventType           string
+	OccurredAt          time.Time
+	ActorUserID         *uint64
+	IncidentID          uint64
+	IncidentKey         string
+	Title               string
+	Priority            string
+	State               string
+	StateVersion        uint64
+	TeamSlug            string
+	EnvironmentSlug     string
+	ResourceID          *uint64
+	ResourceDisplayName string
+	// Optional allowlisted escalation fields (never emails or alert annotations).
+	StepOrder          uint32
+	RepeatIteration    uint32
+	TargetUserIDs      []uint64
+	TargetUsernames    []string
+	FallbackUsed       bool
+	PreferredWebhookID *uint64
+}
+
+// MarshalSanitizedIncidentPayload builds an allowlist-only JSON payload for
+// ops_event_outbox.payload_json carrying only incident ID/key, truncated title,
+// priority, state, stateVersion, teamSlug, environmentSlug, resourceDisplayName,
+// consolePath (/incidents/<id>), and optional escalation step/target IDs/names.
+func MarshalSanitizedIncidentPayload(in IncidentPayloadInput) (string, error) {
+	if !model.IsSupportedGovernanceWebhookEvent(in.EventType) {
+		return "", fmt.Errorf("unsupported outbox event type %q", in.EventType)
+	}
+	occurredAt := in.OccurredAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+
+	summary := map[string]any{
+		"incidentId":   in.IncidentID,
+		"incidentKey":  sanitizeBoundedText(in.IncidentKey, 32),
+		"title":        sanitizeBoundedText(in.Title, maxOutboxTitleRunes),
+		"priority":     strings.ToUpper(sanitizeBoundedText(in.Priority, 8)),
+		"state":        sanitizeBoundedText(in.State, 32),
+		"stateVersion": in.StateVersion,
+		"consolePath":  fmt.Sprintf("/incidents/%d", in.IncidentID),
+	}
+	if in.TeamSlug != "" {
+		summary["teamSlug"] = sanitizeBoundedText(in.TeamSlug, 64)
+	}
+	if in.EnvironmentSlug != "" {
+		summary["environmentSlug"] = sanitizeBoundedText(in.EnvironmentSlug, 64)
+	}
+	if in.ResourceDisplayName != "" {
+		summary["resourceDisplayName"] = sanitizeBoundedText(in.ResourceDisplayName, 120)
+	}
+	if in.StepOrder > 0 {
+		summary["stepOrder"] = in.StepOrder
+		summary["repeatIteration"] = in.RepeatIteration
+	}
+	if len(in.TargetUserIDs) > 0 {
+		summary["targetUserIds"] = in.TargetUserIDs
+	}
+	if len(in.TargetUsernames) > 0 {
+		cleanNames := make([]string, 0, len(in.TargetUsernames))
+		for _, n := range in.TargetUsernames {
+			// Strip anything resembling an email address just in case a display name holds one.
+			if strings.Contains(n, "@") {
+				continue
+			}
+			if cleaned := sanitizeBoundedText(n, 80); cleaned != "" {
+				cleanNames = append(cleanNames, cleaned)
+			}
+		}
+		if len(cleanNames) > 0 {
+			summary["targetUsernames"] = cleanNames
+		}
+	}
+	if in.FallbackUsed {
+		summary["fallbackUsed"] = true
+	}
+	if in.PreferredWebhookID != nil && *in.PreferredWebhookID > 0 {
+		summary["preferredWebhookId"] = *in.PreferredWebhookID
+	}
+
+	ev := model.GovernanceWebhookEvent{
+		EventType:        in.EventType,
+		OccurredAt:       occurredAt,
+		ActorUserID:      in.ActorUserID,
+		TargetResourceID: in.ResourceID,
+		Summary:          summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
+// GovernancePayloadInput supplies strictly allowlisted non-secret metadata for
+// change_request, runbook_execution, and governance_window outbox events.
+// NEVER place raw request payloads, runbook params, secrets, or emails in Summary.
+type GovernancePayloadInput struct {
+	EventType        string
+	OccurredAt       time.Time
+	ActorUserID      *uint64
+	TargetResourceID *uint64
+	EntityType       string
+	EntityID         uint64
+	EntityKey        string
+	Title            string
+	Status           string
+	RiskLevel        string
+	WindowKind       string
+	FreezeOverride   bool
+	ConsolePath      string
+}
+
+// MarshalSanitizedGovernancePayload builds an allowlist-only JSON payload for
+// change.*, runbook.*, and governance_window.* outbox events.
+func MarshalSanitizedGovernancePayload(in GovernancePayloadInput) (string, error) {
+	if !model.IsSupportedGovernanceWebhookEvent(in.EventType) {
+		return "", fmt.Errorf("unsupported outbox event type %q", in.EventType)
+	}
+	occurredAt := in.OccurredAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+	summary := map[string]any{
+		"entityType": sanitizeBoundedText(in.EntityType, 32),
+		"entityId":   in.EntityID,
+	}
+	if in.EntityKey != "" {
+		summary["entityKey"] = sanitizeBoundedText(in.EntityKey, 64)
+	}
+	if in.Title != "" {
+		summary["title"] = sanitizeBoundedText(in.Title, maxOutboxTitleRunes)
+	}
+	if in.Status != "" {
+		summary["status"] = sanitizeBoundedText(in.Status, 32)
+	}
+	if in.RiskLevel != "" {
+		summary["riskLevel"] = sanitizeBoundedText(in.RiskLevel, 16)
+	}
+	if in.WindowKind != "" {
+		summary["windowKind"] = sanitizeBoundedText(in.WindowKind, 32)
+	}
+	if in.FreezeOverride {
+		summary["freezeOverride"] = true
+	}
+	if in.ConsolePath != "" {
+		summary["consolePath"] = sanitizeBoundedText(in.ConsolePath, 128)
+	}
+	ev := model.GovernanceWebhookEvent{
+		EventType:        in.EventType,
+		OccurredAt:       occurredAt,
+		ActorUserID:      in.ActorUserID,
+		TargetResourceID: in.TargetResourceID,
+		Summary:          summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized governance outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
+func extractPreferredWebhookID(summary map[string]any) uint64 {
+	if len(summary) == 0 {
+		return 0
+	}
+	raw, ok := summary["preferredWebhookId"]
+	if !ok {
+		return 0
+	}
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case uint64:
+		return v
+	case int64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case int:
+		if v > 0 {
+			return uint64(v)
+		}
+	}
+	return 0
+}
+
+func decodeOutboxWebhookEvent(row Event) (model.GovernanceWebhookEvent, error) {
+	var ev model.GovernanceWebhookEvent
+	if err := json.Unmarshal([]byte(row.PayloadJSON), &ev); err != nil {
+		return model.GovernanceWebhookEvent{}, err
+	}
+	if ev.EventType == "" {
+		ev.EventType = row.EventType
+	}
+	if !model.IsSupportedGovernanceWebhookEvent(ev.EventType) {
+		return model.GovernanceWebhookEvent{}, errors.New("unsupported outbox event type")
+	}
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = row.CreatedAt.UTC()
+	}
+	return ev, nil
+}
+
+func sanitizeBoundedText(raw string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateOutboxError(s string) string {
+	s = sanitizeBoundedText(s, maxOutboxErrorLen)
+	if len(s) <= maxOutboxErrorLen {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxOutboxErrorLen {
+			break
+		}
+		cut = i
+	}
+	if !utf8.ValidString(s[:cut]) {
+		return s[:maxOutboxErrorLen]
+	}
+	return s[:cut]
+}

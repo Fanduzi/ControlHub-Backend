@@ -73,6 +73,9 @@ func (s *GovernanceWindowService) Get(ctx context.Context, id uint64) (model.Gov
 	if err != nil {
 		return model.GovernanceWindow{}, err
 	}
+	if err := RequirePersonalMFAForProductionTier(ctx, w.EnvironmentTier); err != nil {
+		return model.GovernanceWindow{}, err
+	}
 	return *w, nil
 }
 

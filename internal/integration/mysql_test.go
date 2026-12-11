@@ -67,6 +67,8 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"query_credential_secrets":         {"id", "updated_by_user_id"},
 		"user_mfa_recovery_codes":          {"id", "user_id"},
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
+		"incident_postmortem_drafts":       {"id", "incident_id", "owner_user_id", "actor_machine_principal_id"},
+		"service_slos":                     {"id", "resource_id", "version", "created_by_user_id", "updated_by_user_id"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
 		assertUnsignedBigintColumn(t, db, "collector_ci_scan_states", columnName)
@@ -109,6 +111,10 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		assertUnsignedBigintColumn(t, db, "resource_probe_configs", columnName)
 	}
 	assertPrimaryKeyColumns(t, db, "resource_probe_configs", "resource_id")
+
+	// resource_health_probe_buckets is keyed by (resource_id, bucket_start).
+	assertUnsignedBigintColumn(t, db, "resource_health_probe_buckets", "resource_id")
+	assertPrimaryKeyColumns(t, db, "resource_health_probe_buckets", "resource_id", "bucket_start")
 
 	for _, tableName := range []string{
 		"roles",
@@ -196,8 +202,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 56 {
-		t.Fatalf("migration version = %d, want 56", maxVersion)
+	if maxVersion != 57 {
+		t.Fatalf("migration version = %d, want 57", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -246,6 +252,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"runbooks", "runbook_versions", "runbook_executions",
 		"oncall_schedule_spec_versions",
 		"discovery_runs", "discovery_run_resources",
+		"incident_postmortem_drafts", "resource_health_probe_buckets", "service_slos",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

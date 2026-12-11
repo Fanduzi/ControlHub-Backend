@@ -589,3 +589,86 @@ func TestAuthenticateEnforcesPersonalAndServiceScopeBoundaries(t *testing.T) {
 		t.Fatalf("service token authenticating investigations:read = %v, want ErrMachineScopeDenied", err)
 	}
 }
+
+func TestV140PersonalOnlySREScopesAndViewerDefenseInDepth(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	repo := &fakeMachinePrincipalRepository{}
+	svc := NewMachinePrincipalService(repo).WithClock(func() time.Time { return now }).WithPersonalQueries()
+
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+	editor := AuthenticatedUser{ID: 7, Role: "editor"}
+
+	// Service principals MUST NOT obtain ops:read or postmortem:draft.
+	for _, scope := range []model.MachineScope{model.MachineScopeOpsRead, model.MachineScopePostmortemDraft} {
+		if _, err := svc.Create(t.Context(), admin, model.MachinePrincipalCreateRequest{
+			Name:   "svc-sre-" + string(scope),
+			Scopes: []model.MachineScope{scope},
+		}); !errors.Is(err, ErrMachinePrincipalValidation) {
+			t.Fatalf("Create service with %s = %v, want ErrMachinePrincipalValidation", scope, err)
+		}
+	}
+
+	// Personal non-viewer owner can mint all 7 personal scopes together.
+	issued, err := svc.CreateOwn(t.Context(), editor, model.PersonalMachinePrincipalCreateRequest{
+		Name: "sre-byoa",
+		Scopes: []model.MachineScope{
+			model.MachineScopeInventoryRead,
+			model.MachineScopeRelationsRead,
+			model.MachineScopeGovernedSelect,
+			model.MachineScopeInvestigationsRead,
+			model.MachineScopeInvestigationsDraft,
+			model.MachineScopeOpsRead,
+			model.MachineScopePostmortemDraft,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateOwn with all 7 personal scopes: %v", err)
+	}
+	lookup, _, err := parseMachineCredential(issued.Secret)
+	if err != nil {
+		t.Fatalf("parse personal secret: %v", err)
+	}
+	rec := repo.credentials[lookup]
+	rec.OwnerActive = true
+	rec.OwnerCurrentAuthorizationVersion = 1
+	rec.OwnerRole = "editor"
+	repo.credentials[lookup] = rec
+	for _, scope := range []model.MachineScope{model.MachineScopeOpsRead, model.MachineScopePostmortemDraft} {
+		id, err := svc.Authenticate(t.Context(), issued.Secret, scope)
+		if err != nil || id.PersonalOwnerID != editor.ID {
+			t.Fatalf("Authenticate personal %s = (%+v, %v), want owner %d", scope, id, err, editor.ID)
+		}
+	}
+
+	// Defense-in-depth: even if OwnerRole is manually altered to viewer without
+	// bumping authorization_version, Authenticate MUST reject with ErrMachineScopeDenied.
+	rec = repo.credentials[lookup]
+	rec.OwnerRole = "viewer"
+	repo.credentials[lookup] = rec
+	for _, scope := range []model.MachineScope{model.MachineScopeOpsRead, model.MachineScopePostmortemDraft} {
+		if _, err := svc.Authenticate(t.Context(), issued.Secret, scope); !errors.Is(err, ErrMachineScopeDenied) {
+			t.Fatalf("viewer personal token Authenticate(%s) = %v, want ErrMachineScopeDenied", scope, err)
+		}
+	}
+
+	// Tampered service principal carrying ops:read or postmortem:draft is rejected.
+	svcIssued, err := svc.Create(t.Context(), admin, model.MachinePrincipalCreateRequest{
+		Name:   "svc-tampered-sre",
+		Scopes: []model.MachineScope{model.MachineScopeInventoryRead},
+	})
+	if err != nil {
+		t.Fatalf("Create service: %v", err)
+	}
+	svcLookup, _, err := parseMachineCredential(svcIssued.Secret)
+	if err != nil {
+		t.Fatalf("parse service secret: %v", err)
+	}
+	svcAuth := repo.credentials[svcLookup]
+	svcAuth.Credential.Scopes = append(svcAuth.Credential.Scopes, model.MachineScopeOpsRead, model.MachineScopePostmortemDraft)
+	repo.credentials[svcLookup] = svcAuth
+	for _, scope := range []model.MachineScope{model.MachineScopeOpsRead, model.MachineScopePostmortemDraft} {
+		if _, err := svc.Authenticate(t.Context(), svcIssued.Secret, scope); !errors.Is(err, ErrMachineScopeDenied) {
+			t.Fatalf("service token Authenticate(%s) = %v, want ErrMachineScopeDenied", scope, err)
+		}
+	}
+}

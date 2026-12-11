@@ -24,7 +24,7 @@ type runbookAPI interface {
 	DryRun(ctx context.Context, runbookID uint64, req model.RunbookDryRunRequest) (model.RunbookDryRunResponse, error)
 }
 
-func handleListRunbooks(svc runbookAPI) http.HandlerFunc {
+func handleListRunbooks(svc runbookAPI, sre personalSREDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		q, err := parseRunbookListQuery(r.URL.RawQuery)
@@ -32,8 +32,15 @@ func handleListRunbooks(svc runbookAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		resp, err := svc.List(r.Context(), q)
-		if err != nil {
+		var resp model.RunbookListResponse
+		if err := runPersonalSRECall(r.Context(), sre.budget, func(ctx context.Context) error {
+			if mfaErr := enforcePersonalListProdMFA(ctx, sre.envs, q.EnvironmentID, ""); mfaErr != nil {
+				return mfaErr
+			}
+			var callErr error
+			resp, callErr = svc.List(ctx, q)
+			return callErr
+		}); err != nil {
 			writeGovernanceError(w, err)
 			return
 		}
@@ -44,7 +51,7 @@ func handleListRunbooks(svc runbookAPI) http.HandlerFunc {
 	}
 }
 
-func handleGetRunbook(svc runbookAPI) http.HandlerFunc {
+func handleGetRunbook(svc runbookAPI, budget service.PersonalQueryBudget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "runbook id")
@@ -52,8 +59,12 @@ func handleGetRunbook(svc runbookAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		detail, err := svc.GetDetail(r.Context(), id)
-		if err != nil {
+		var detail model.RunbookDetail
+		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+			var callErr error
+			detail, callErr = svc.GetDetail(ctx, id)
+			return callErr
+		}); err != nil {
 			writeGovernanceError(w, err)
 			return
 		}
@@ -159,7 +170,7 @@ func handleArchiveRunbook(svc runbookAPI) http.HandlerFunc {
 	}
 }
 
-func handleDryRunRunbook(svc runbookAPI) http.HandlerFunc {
+func handleDryRunRunbook(svc runbookAPI, budget service.PersonalQueryBudget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "runbook id")
@@ -172,8 +183,12 @@ func handleDryRunRunbook(svc runbookAPI) http.HandlerFunc {
 			writeJSONError(w, status, code, msg)
 			return
 		}
-		resp, err := svc.DryRun(r.Context(), id, req)
-		if err != nil {
+		var resp model.RunbookDryRunResponse
+		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+			var callErr error
+			resp, callErr = svc.DryRun(ctx, id, req)
+			return callErr
+		}); err != nil {
 			writeGovernanceError(w, err)
 			return
 		}

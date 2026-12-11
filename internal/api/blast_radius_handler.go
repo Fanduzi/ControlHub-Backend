@@ -8,13 +8,14 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
 )
 
 type blastRadiusAPI interface {
 	Analyze(ctx context.Context, rootID uint64, depth int) (*model.BlastRadiusResponse, error)
 }
 
-func handleGetBlastRadius(svc blastRadiusAPI) http.HandlerFunc {
+func handleGetBlastRadius(svc blastRadiusAPI, budget service.PersonalQueryBudget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rootID, err := parseUint64IDParam(chi.URLParam(r, "id"), "resource id")
 		if err != nil {
@@ -44,9 +45,15 @@ func handleGetBlastRadius(svc blastRadiusAPI) http.HandlerFunc {
 			depth = parsed
 		}
 
-		resp, err := svc.Analyze(r.Context(), rootID, depth)
-		if err != nil {
-			writeServiceError(w, err)
+		var resp *model.BlastRadiusResponse
+		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+			var callErr error
+			resp, callErr = svc.Analyze(ctx, rootID, depth)
+			return callErr
+		}); err != nil {
+			if !writePersonalSREError(w, err) {
+				writeServiceError(w, err)
+			}
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)

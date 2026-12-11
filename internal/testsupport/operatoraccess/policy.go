@@ -159,6 +159,10 @@ func All() []Operation {
 		{FreshAnyRole, "POST", "/incidents/{id}/reopen", "/incidents/1/reopen"},
 		{FreshAnyRole, "POST", "/incidents/{id}/notes", "/incidents/1/notes"},
 		{FreshAnyRole, "PUT", "/incidents/{id}/postmortem", "/incidents/1/postmortem"},
+		{AuthenticatedRead, "GET", "/incidents/{id}/postmortem-draft", "/incidents/1/postmortem-draft"},
+		{FreshAnyRole, "PUT", "/incidents/{id}/postmortem-draft", "/incidents/1/postmortem-draft"},
+		{FreshAnyRole, "DELETE", "/incidents/{id}/postmortem-draft", "/incidents/1/postmortem-draft"},
+		{FreshAnyRole, "POST", "/incidents/{id}/postmortem-draft/promote", "/incidents/1/postmortem-draft/promote"},
 		{FreshAnyRole, "POST", "/incidents/{id}/link-investigation", "/incidents/1/link-investigation"},
 		// Scoped on-call schedules & multi-tier escalation policies (operator session only; viewer read-only).
 		{AuthenticatedRead, "GET", "/oncall/schedules", "/oncall/schedules"},
@@ -214,6 +218,12 @@ func All() []Operation {
 		{AuthenticatedRead, "GET", "/ops/discovery-runs", "/ops/discovery-runs"},
 		{AuthenticatedRead, "GET", "/ops/metrics/sre", "/ops/metrics/sre"},
 		{AuthenticatedRead, "GET", "/ops/metrics/sre/trends", "/ops/metrics/sre/trends"},
+		// Service SLOs & Error Budgets (read-only personal ops:read; mutations strictly human non-viewer).
+		{AuthenticatedRead, "GET", "/ops/slos", "/ops/slos"},
+		{FreshAnyRole, "POST", "/ops/slos", "/ops/slos"},
+		{AuthenticatedRead, "GET", "/ops/slos/{id}", "/ops/slos/1"},
+		{FreshAnyRole, "PATCH", "/ops/slos/{id}", "/ops/slos/1"},
+		{FreshAnyRole, "DELETE", "/ops/slos/{id}", "/ops/slos/1"},
 		{RouterAdmin, "GET", "/admin/query-credential-secrets", "/admin/query-credential-secrets"},
 		{RouterAdmin, "POST", "/admin/query-credential-secrets/rewrap", "/admin/query-credential-secrets/rewrap"},
 		{RouterAdmin, "PUT", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},

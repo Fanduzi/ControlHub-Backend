@@ -27,7 +27,7 @@ type changeRequestAPI interface {
 	Cancel(ctx context.Context, actor service.AuthenticatedUser, id uint64, req model.ChangeRequestCancelRequest) (model.ChangeRequest, error)
 }
 
-func handleListChanges(svc changeRequestAPI) http.HandlerFunc {
+func handleListChanges(svc changeRequestAPI, sre personalSREDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		q, err := parseChangeListQuery(r.URL.RawQuery)
@@ -35,8 +35,15 @@ func handleListChanges(svc changeRequestAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		resp, err := svc.List(r.Context(), q)
-		if err != nil {
+		var resp model.ChangeRequestListResponse
+		if err := runPersonalSRECall(r.Context(), sre.budget, func(ctx context.Context) error {
+			if mfaErr := enforcePersonalListProdMFA(ctx, sre.envs, q.EnvironmentID, ""); mfaErr != nil {
+				return mfaErr
+			}
+			var callErr error
+			resp, callErr = svc.List(ctx, q)
+			return callErr
+		}); err != nil {
 			writeGovernanceError(w, err)
 			return
 		}
@@ -47,7 +54,7 @@ func handleListChanges(svc changeRequestAPI) http.HandlerFunc {
 	}
 }
 
-func handleGetChange(svc changeRequestAPI) http.HandlerFunc {
+func handleGetChange(svc changeRequestAPI, budget service.PersonalQueryBudget) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		id, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
@@ -55,8 +62,12 @@ func handleGetChange(svc changeRequestAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		item, err := svc.Get(r.Context(), id)
-		if err != nil {
+		var item model.ChangeRequest
+		if err := runPersonalSRECall(r.Context(), budget, func(ctx context.Context) error {
+			var callErr error
+			item, callErr = svc.Get(ctx, id)
+			return callErr
+		}); err != nil {
 			writeGovernanceError(w, err)
 			return
 		}

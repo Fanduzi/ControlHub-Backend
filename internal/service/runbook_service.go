@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -118,6 +119,9 @@ func (s *RunbookService) GetDetail(ctx context.Context, id uint64) (model.Runboo
 	}
 	detail, err := s.repo.GetRunbookDetail(ctx, id)
 	if err != nil {
+		return model.RunbookDetail{}, err
+	}
+	if err := RequirePersonalMFAForProductionTier(ctx, detail.Runbook.EnvironmentTier); err != nil {
 		return model.RunbookDetail{}, err
 	}
 	return *detail, nil
@@ -294,6 +298,12 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		return model.RunbookDryRunResponse{}, err
 	}
 	rb := detail.Runbook
+	// Fail closed on production or global (nil-tier) runbooks BEFORE any scope
+	// override, parameter schema validation, or target lookup so unenrolled
+	// personal tokens cannot bypass prod MFA or probe schemas ([P0-1] / ADR-2).
+	if err := RequirePersonalMFAForProductionTier(ctx, rb.EnvironmentTier); err != nil {
+		return model.RunbookDryRunResponse{}, err
+	}
 
 	// Reject overriding any scope dimension already pinned on the runbook ([BLOCK-P0-2]).
 	if rb.ScopeEnvironmentID != nil && req.ScopeEnvironmentID != nil && *req.ScopeEnvironmentID != *rb.ScopeEnvironmentID {
@@ -413,7 +423,11 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		execIsProdOrGlobal = resSummary.EnvironmentTier == model.EnvironmentTierProduction
 
 		if s.blastRadius != nil {
-			if br, brErr := s.blastRadius.Analyze(ctx, resSummary.ID, 2); brErr == nil && br != nil {
+			br, brErr := s.blastRadius.Analyze(ctx, resSummary.ID, 2)
+			if errors.Is(brErr, ErrMFAEnrollmentRequired) {
+				return model.RunbookDryRunResponse{}, brErr
+			}
+			if brErr == nil && br != nil {
 				var hardCount, degradedCount, riskCount int
 				envSet := make(map[uint64]struct{})
 				hasProd := br.HighestTier != nil && *br.HighestTier == model.EnvironmentTierProduction
@@ -450,8 +464,13 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		}
 	}
 
-	targetIsProdOrGlobal := targetRec != nil && (targetRec.ScopeEnvironmentID == nil || targetRec.EnvironmentTier == nil || *targetRec.EnvironmentTier == "" || *targetRec.EnvironmentTier == model.EnvironmentTierProduction)
+	targetIsProdOrGlobal := ver.TargetID != nil && (targetRec == nil || targetRec.ScopeEnvironmentID == nil || targetRec.EnvironmentTier == nil || *targetRec.EnvironmentTier == "" || *targetRec.EnvironmentTier == model.EnvironmentTierProduction)
 	isProdOrGlobal := execIsProdOrGlobal || targetIsProdOrGlobal
+	if isProdOrGlobal {
+		if err := RequirePersonalMFAForProductionTier(ctx, nil); err != nil {
+			return model.RunbookDryRunResponse{}, err
+		}
+	}
 
 	if ver.ActionKind != model.RunbookActionSOPOnly && s.windows != nil {
 		now := s.clock.Now().UTC().Truncate(time.Microsecond)

@@ -39,6 +39,10 @@ var errOutcomeUnconfirmed = errors.New("query outcome unconfirmed; no retry was 
 // gateway never stated. The draft may have persisted, so no retry is submitted.
 var errDraftOutcomeUnconfirmed = errors.New("investigation draft outcome unconfirmed; no retry was submitted")
 
+// errPostmortemDraftUnconfirmed marks a postmortem draft save whose fate the
+// gateway never stated. The draft may have persisted, so no retry is submitted.
+var errPostmortemDraftUnconfirmed = errors.New("postmortem draft outcome unconfirmed; no retry was submitted")
+
 var errUpstreamNotFound = errors.New("upstream resource not found")
 
 var controlledCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{2,63}$`)

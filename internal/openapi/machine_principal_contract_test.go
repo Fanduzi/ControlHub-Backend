@@ -60,6 +60,23 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 		{"/me/investigations/{runId}", "GET", "investigations:read"},
 		{"/investigations", "GET", "investigations:read"},
 		{"/investigations/{runId}", "GET", "investigations:read"},
+		{"/incidents", "GET", "ops:read"},
+		{"/incidents/{id}", "GET", "ops:read"},
+		{"/incidents/{id}/postmortem-draft", "GET", "postmortem:draft"},
+		{"/incidents/{id}/postmortem-draft", "PUT", "postmortem:draft"},
+		{"/incidents/{id}/postmortem-draft", "DELETE", "postmortem:draft"},
+		{"/changes", "GET", "ops:read"},
+		{"/changes/{id}", "GET", "ops:read"},
+		{"/governance-windows", "GET", "ops:read"},
+		{"/governance-windows/{id}", "GET", "ops:read"},
+		{"/runbooks", "GET", "ops:read"},
+		{"/runbooks/{id}", "GET", "ops:read"},
+		{"/runbooks/{id}/dry-run", "POST", "ops:read"},
+		{"/ops/discovery-runs", "GET", "ops:read"},
+		{"/ops/metrics/sre", "GET", "ops:read"},
+		{"/ops/metrics/sre/trends", "GET", "ops:read"},
+		{"/ops/slos", "GET", "ops:read"},
+		{"/ops/slos/{id}", "GET", "ops:read"},
 		{"/audit-events", "GET", "audit:read"},
 		{"/resources/{id}/audit-events", "GET", "audit:read"},
 		{"/inventory/views", "GET", "named-views:read"},
@@ -82,6 +99,11 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	for _, route := range []struct{ path, method string }{
 		{"/me/investigations/{runId}/rerun", "POST"},
 		{"/investigations/{runId}/rerun", "POST"},
+		{"/incidents/{id}/postmortem-draft/promote", "POST"},
+		{"/incidents/{id}/postmortem", "PUT"},
+		{"/ops/slos", "POST"},
+		{"/ops/slos/{id}", "PATCH"},
+		{"/ops/slos/{id}", "DELETE"},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Security != nil && hasSecurity(*op.Security, "machineCredential") {
@@ -93,15 +115,15 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	}
 
 	scopeEnum := doc.Components.Schemas["MachineScope"].Value.Enum
-	for _, want := range []string{"investigations:read", "investigations:draft"} {
+	for _, want := range []string{"investigations:read", "investigations:draft", "ops:read", "postmortem:draft"} {
 		if !containsEnum(scopeEnum, want) {
 			t.Fatalf("MachineScope enum missing %q", want)
 		}
 	}
 
-	// ServiceMachineScope must exclude personal-only investigations:* scopes and drive admin create/rotate.
+	// ServiceMachineScope must exclude personal-only scopes and drive admin create/rotate.
 	serviceScopeEnum := doc.Components.Schemas["ServiceMachineScope"].Value.Enum
-	for _, forbidden := range []string{"investigations:read", "investigations:draft"} {
+	for _, forbidden := range []string{"investigations:read", "investigations:draft", "ops:read", "postmortem:draft"} {
 		if containsEnum(serviceScopeEnum, forbidden) {
 			t.Fatalf("ServiceMachineScope must exclude personal-only scope %q", forbidden)
 		}
@@ -123,7 +145,7 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	if personalScopes.Items.Ref != "#/components/schemas/PersonalMachineScope" {
 		t.Fatalf("PersonalMachinePrincipalCreateRequest.scopes.items ref = %q, want #/components/schemas/PersonalMachineScope", personalScopes.Items.Ref)
 	}
-	for _, want := range []string{"governed-select", "inventory:read", "relations:read", "investigations:read", "investigations:draft"} {
+	for _, want := range []string{"governed-select", "inventory:read", "relations:read", "investigations:read", "investigations:draft", "ops:read", "postmortem:draft"} {
 		if !containsEnum(personalScopes.Items.Value.Enum, want) {
 			t.Fatalf("PersonalMachineScope enum missing %q", want)
 		}
@@ -158,6 +180,11 @@ func TestOpenAPIMachineCredentialContract(t *testing.T) {
 	for _, route := range []struct{ path, method string }{
 		{"/me/investigations/{runId}/rerun", "POST"},
 		{"/investigations/{runId}/rerun", "POST"},
+		{"/incidents/{id}/postmortem-draft/promote", "POST"},
+		{"/incidents/{id}/postmortem", "PUT"},
+		{"/ops/slos", "POST"},
+		{"/ops/slos/{id}", "PATCH"},
+		{"/ops/slos/{id}", "DELETE"},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Responses.Value("403") == nil {

@@ -269,3 +269,74 @@ func TestBlastRadius_AccessScopeRedactionAndBoundaryStop(t *testing.T) {
 		t.Fatalf("restricted stub leaked fields: %+v", stub)
 	}
 }
+
+func TestBlastRadiusAnalyzePersonalMFAFailClosedOnMissingOrEmptyNeighborEnv(t *testing.T) {
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+	personalUnenrolledCtx := WithPersonalMachineCaller(
+		WithActorMFAState(context.Background(), false, true),
+		42, 77,
+	)
+
+	t.Run("missing neighbor env entry fails closed as production", func(t *testing.T) {
+		repo := &fakeBlastRadiusRepo{
+			resources: map[uint64]*model.Resource{
+				1: {ID: 1, ResourceType: model.ResourceTypeService, Name: "stg-root", EnvironmentID: 1, OwnerID: 1, LifecycleStatus: string(model.LifecycleStatusRunning)},
+				2: {ID: 2, ResourceType: model.ResourceTypeService, Name: "orphan-env-caller", EnvironmentID: 99, OwnerID: 1, LifecycleStatus: string(model.LifecycleStatusRunning)},
+			},
+			relations: []model.ResourceRelation{
+				{ID: 10, FromResourceID: 2, ToResourceID: 1, RelationType: model.RelationTypeDependsOn, CreatedAt: now},
+			},
+			envs: map[uint64]model.Environment{
+				1: {ID: 1, Slug: "staging", Name: "Staging", Tier: model.EnvironmentTierStaging},
+				// Environment 99 intentionally missing from envMap.
+			},
+		}
+		svc := NewBlastRadiusService(repo, fixedServiceClock{now: now})
+		if _, err := svc.Analyze(personalUnenrolledCtx, 1, 4); !errors.Is(err, ErrMFAEnrollmentRequired) {
+			t.Fatalf("missing neighbor env err = %v, want ErrMFAEnrollmentRequired", err)
+		}
+	})
+
+	t.Run("empty neighbor env tier fails closed via EffectiveTier", func(t *testing.T) {
+		repo := &fakeBlastRadiusRepo{
+			resources: map[uint64]*model.Resource{
+				1: {ID: 1, ResourceType: model.ResourceTypeService, Name: "stg-root", EnvironmentID: 1, OwnerID: 1, LifecycleStatus: string(model.LifecycleStatusRunning)},
+				2: {ID: 2, ResourceType: model.ResourceTypeService, Name: "custom-tier-caller", EnvironmentID: 2, OwnerID: 1, LifecycleStatus: string(model.LifecycleStatusRunning)},
+			},
+			relations: []model.ResourceRelation{
+				{ID: 11, FromResourceID: 2, ToResourceID: 1, RelationType: model.RelationTypeDependsOn, CreatedAt: now},
+			},
+			envs: map[uint64]model.Environment{
+				1: {ID: 1, Slug: "staging", Name: "Staging", Tier: model.EnvironmentTierStaging},
+				2: {ID: 2, Slug: "custom-unknown", Name: "Custom", Tier: ""},
+			},
+		}
+		svc := NewBlastRadiusService(repo, fixedServiceClock{now: now})
+		if _, err := svc.Analyze(personalUnenrolledCtx, 1, 4); !errors.Is(err, ErrMFAEnrollmentRequired) {
+			t.Fatalf("empty neighbor tier err = %v, want ErrMFAEnrollmentRequired", err)
+		}
+	})
+
+	t.Run("explicit staging neighbor succeeds without MFA", func(t *testing.T) {
+		repo := &fakeBlastRadiusRepo{
+			resources: map[uint64]*model.Resource{
+				1: {ID: 1, ResourceType: model.ResourceTypeService, Name: "stg-root", EnvironmentID: 1, OwnerID: 1, LifecycleStatus: string(model.LifecycleStatusRunning)},
+				2: {ID: 2, ResourceType: model.ResourceTypeService, Name: "stg-caller", EnvironmentID: 1, OwnerID: 1, LifecycleStatus: string(model.LifecycleStatusRunning)},
+			},
+			relations: []model.ResourceRelation{
+				{ID: 12, FromResourceID: 2, ToResourceID: 1, RelationType: model.RelationTypeDependsOn, CreatedAt: now},
+			},
+			envs: map[uint64]model.Environment{
+				1: {ID: 1, Slug: "staging", Name: "Staging", Tier: model.EnvironmentTierStaging},
+			},
+		}
+		svc := NewBlastRadiusService(repo, fixedServiceClock{now: now})
+		resp, err := svc.Analyze(personalUnenrolledCtx, 1, 4)
+		if err != nil {
+			t.Fatalf("staging neighbor err = %v, want nil", err)
+		}
+		if resp.HighestTier == nil || *resp.HighestTier != model.EnvironmentTierStaging {
+			t.Fatalf("highestTier = %v, want staging", resp.HighestTier)
+		}
+	})
+}

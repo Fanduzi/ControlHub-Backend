@@ -15,20 +15,17 @@ func TestOpenAPIV130Wave2DiscoveryAndSREContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.3.1" {
-		t.Fatalf("info.version = %q, want 1.3.1", doc.Info.Version)
+	if doc.Info == nil || doc.Info.Version != "1.4.0" {
+		t.Fatalf("info.version = %q, want 1.4.0", doc.Info.Version)
 	}
 
-	// All Wave 2 + v1.3.1 endpoints must remain strictly operator-session-only (never machineCredential).
+	// Admin vault rewrap endpoints must remain strictly operator-session-only (never machineCredential).
 	for _, route := range []struct {
 		method, path string
 		statuses     []string
 	}{
 		{"POST", "/admin/runbook-targets/rewrap", []string{"200", "400", "401", "403"}},
 		{"POST", "/admin/webhooks/rewrap", []string{"200", "400", "401", "403"}},
-		{"GET", "/ops/discovery-runs", []string{"200", "400", "401", "404"}},
-		{"GET", "/ops/metrics/sre", []string{"200", "400", "401", "404"}},
-		{"GET", "/ops/metrics/sre/trends", []string{"200", "400", "401", "404"}},
 	} {
 		op := operationAt(t, doc, route.path, route.method)
 		if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") {
@@ -39,6 +36,28 @@ func TestOpenAPIV130Wave2DiscoveryAndSREContract(t *testing.T) {
 		}
 		if _, hasScope := op.Extensions["x-machine-scope"]; hasScope {
 			t.Fatalf("%s %s must not declare x-machine-scope", route.method, route.path)
+		}
+		for _, status := range route.statuses {
+			if op.Responses.Value(status) == nil {
+				t.Fatalf("%s %s missing documented response %s", route.method, route.path, status)
+			}
+		}
+	}
+	// Read-only SRE operational views admit operator sessions or personal ops:read credentials (v1.4.0).
+	for _, route := range []struct {
+		method, path string
+		statuses     []string
+	}{
+		{"GET", "/ops/discovery-runs", []string{"200", "400", "401", "404"}},
+		{"GET", "/ops/metrics/sre", []string{"200", "400", "401", "404"}},
+		{"GET", "/ops/metrics/sre/trends", []string{"200", "400", "401", "404"}},
+	} {
+		op := operationAt(t, doc, route.path, route.method)
+		if op.Security == nil || !hasSecurity(*op.Security, "bearerAuth") || !hasSecurity(*op.Security, "machineCredential") {
+			t.Fatalf("%s %s must require bearerAuth or personal machineCredential", route.method, route.path)
+		}
+		if op.Extensions["x-machine-scope"] != "ops:read" {
+			t.Fatalf("%s %s x-machine-scope = %v, want ops:read", route.method, route.path, op.Extensions["x-machine-scope"])
 		}
 		for _, status := range route.statuses {
 			if op.Responses.Value(status) == nil {

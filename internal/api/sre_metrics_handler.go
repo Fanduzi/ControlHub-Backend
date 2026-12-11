@@ -16,7 +16,7 @@ type sreMetricsAPI interface {
 	GetTrends(ctx context.Context, q model.SREMetricsQuery) (model.SRETrendsResponse, error)
 }
 
-func handleGetSREMetrics(svc sreMetricsAPI) http.HandlerFunc {
+func handleGetSREMetrics(svc sreMetricsAPI, sre personalSREDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		q, err := parseSREMetricsQuery(r.URL.RawQuery)
@@ -24,8 +24,15 @@ func handleGetSREMetrics(svc sreMetricsAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		resp, err := svc.GetSummary(r.Context(), q)
-		if err != nil {
+		var resp model.SREMetricsResponse
+		if err := runPersonalSRECall(r.Context(), sre.budget, func(ctx context.Context) error {
+			if mfaErr := enforcePersonalListProdMFA(ctx, sre.envs, q.EnvironmentID, model.NormalizeEnvironmentTier(q.Tier)); mfaErr != nil {
+				return mfaErr
+			}
+			var callErr error
+			resp, callErr = svc.GetSummary(ctx, q)
+			return callErr
+		}); err != nil {
 			writeSREMetricsError(w, err)
 			return
 		}
@@ -33,7 +40,7 @@ func handleGetSREMetrics(svc sreMetricsAPI) http.HandlerFunc {
 	}
 }
 
-func handleGetSRETrends(svc sreMetricsAPI) http.HandlerFunc {
+func handleGetSRETrends(svc sreMetricsAPI, sre personalSREDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		q, err := parseSREMetricsQuery(r.URL.RawQuery)
@@ -41,8 +48,15 @@ func handleGetSRETrends(svc sreMetricsAPI) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 			return
 		}
-		resp, err := svc.GetTrends(r.Context(), q)
-		if err != nil {
+		var resp model.SRETrendsResponse
+		if err := runPersonalSRECall(r.Context(), sre.budget, func(ctx context.Context) error {
+			if mfaErr := enforcePersonalListProdMFA(ctx, sre.envs, q.EnvironmentID, model.NormalizeEnvironmentTier(q.Tier)); mfaErr != nil {
+				return mfaErr
+			}
+			var callErr error
+			resp, callErr = svc.GetTrends(ctx, q)
+			return callErr
+		}); err != nil {
 			writeSREMetricsError(w, err)
 			return
 		}
@@ -113,6 +127,9 @@ func parseSREMetricsQuery(rawQuery string) (model.SREMetricsQuery, error) {
 }
 
 func writeSREMetricsError(w http.ResponseWriter, err error) {
+	if writePersonalSREError(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, service.ErrValidationFailed):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())

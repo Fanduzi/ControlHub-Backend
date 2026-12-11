@@ -1,0 +1,154 @@
+package mcpserver
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+)
+
+func TestSREToolsEndToEndAndLeastPrivilegeCeiling(t *testing.T) {
+	const token = "chmp_sre_tools_test_token"
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized","message":"bad token"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/incidents":
+			_ = json.NewEncoder(w).Encode(model.IncidentListResponse{
+				Items:    []model.Incident{{ID: 11, IncidentKey: "INC-000011", Title: "High error rate", Severity: "p1", Status: "triggered", Source: "alert"}},
+				PageInfo: model.NewPageInfo(1, 20, 1),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/incidents/11":
+			_ = json.NewEncoder(w).Encode(model.IncidentDetail{
+				Incident:           model.Incident{ID: 11, IncidentKey: "INC-000011", Title: "High error rate", Severity: "p1", Status: "triggered", Source: "alert"},
+				Alerts:             []model.IncidentAlert{},
+				Timeline:           []model.IncidentTimelineEvent{},
+				DeploymentReceipts: []model.DeploymentReceipt{},
+				LinkedResources:    []model.IncidentInvestigationSummary{},
+				Links:              []model.IncidentLink{},
+				SuggestedRunbooks:  []model.SuggestedRunbookSummary{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/resources/42/blast-radius":
+			_ = json.NewEncoder(w).Encode(model.BlastRadiusResponse{
+				RootResourceID:   42,
+				Depth:            3,
+				ImpactedServices: []model.BlastRadiusImpactedService{},
+				ImpactedTeams:    []model.BlastRadiusImpactedTeam{},
+				Nodes:            []model.BlastRadiusNode{},
+				Edges:            []model.BlastRadiusEdge{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/changes":
+			_ = json.NewEncoder(w).Encode(model.ChangeRequestListResponse{
+				Items:    []model.ChangeRequest{{ID: 21, ChangeKey: "CHG-000021", Title: "Deploy payments", Status: "approved"}},
+				PageInfo: model.NewPageInfo(1, 20, 1),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/changes/21":
+			_ = json.NewEncoder(w).Encode(model.ChangeRequest{ID: 21, ChangeKey: "CHG-000021", Title: "Deploy payments", Status: "approved"})
+		case r.Method == http.MethodGet && r.URL.Path == "/governance-windows":
+			_ = json.NewEncoder(w).Encode(model.GovernanceWindowListResponse{Items: []model.GovernanceWindow{{ID: 31, WindowKind: "change_freeze", Name: "Holiday Freeze"}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/runbooks":
+			_ = json.NewEncoder(w).Encode(model.RunbookListResponse{
+				Items:    []model.Runbook{{ID: 41, Slug: "restart-orders", Name: "Restart Orders"}},
+				PageInfo: model.NewPageInfo(1, 20, 1),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/runbooks/41":
+			_ = json.NewEncoder(w).Encode(model.RunbookDetail{Runbook: model.Runbook{ID: 41, Slug: "restart-orders", Name: "Restart Orders"}, Versions: []model.RunbookVersion{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/runbooks/41/dry-run":
+			_ = json.NewEncoder(w).Encode(model.RunbookDryRunResponse{
+				RunbookID:             41,
+				RunbookSlug:           "restart-orders",
+				RunbookVersion:        1,
+				ActionKind:            model.RunbookActionSOPOnly,
+				ActiveBlockingFreezes: []model.GovernanceWindowSummary{},
+				ActionPreview:         map[string]any{"actionKind": model.RunbookActionSOPOnly},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/ops/metrics/sre":
+			_ = json.NewEncoder(w).Encode(model.SREMetricsResponse{Window: "30d", From: now.Add(-30 * 24 * time.Hour), To: now})
+		case r.Method == http.MethodGet && r.URL.Path == "/ops/slos":
+			_ = json.NewEncoder(w).Encode(model.ServiceSLOListResponse{
+				Items:    []model.ServiceSLOWithEvaluation{{ServiceSLO: model.ServiceSLO{ID: 51, ResourceID: 42, Name: "API Avail", SLIKind: model.SLIKindProbeAvailability, TargetValue: 99.9, WindowDays: 30}}},
+				PageInfo: model.NewPageInfo(1, 20, 1),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/ops/discovery-runs":
+			_ = json.NewEncoder(w).Encode(model.DiscoveryRunListResponse{
+				Items:    []model.DiscoveryRun{{ID: 61, Source: "k8s", Status: "completed"}},
+				PageInfo: model.NewPageInfo(1, 20, 1),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/incidents/11/postmortem-draft":
+			_ = json.NewEncoder(w).Encode(model.PostmortemDraft{
+				ID: 71, IncidentID: 11, OwnerUserID: 7, Summary: "Initial RCA", Status: model.PostmortemDraftStatusDraft, CreatedAt: now, UpdatedAt: now,
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/incidents/11/postmortem-draft":
+			_ = json.NewEncoder(w).Encode(model.PostmortemDraft{
+				ID: 71, IncidentID: 11, OwnerUserID: 7, Summary: "Updated RCA", RootCause: "Pool exhaustion", ActionItems: "Tune pool", Status: model.PostmortemDraftStatusDraft, CreatedAt: now, UpdatedAt: now,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found","message":"unexpected path"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	up, err := NewUpstream(srv.URL, token, true)
+	if err != nil {
+		t.Fatalf("NewUpstream: %v", err)
+	}
+	cs := connectInMemory(t, NewFullServer(up))
+
+	cases := []struct {
+		name    string
+		args    map[string]any
+		wantSub string
+	}{
+		{"list_incidents", map[string]any{"status": "triggered", "severity": "p1"}, `"INC-000011"`},
+		{"get_incident", map[string]any{"incidentId": 11}, `"/incidents/11"`},
+		{"get_blast_radius", map[string]any{"resourceId": 42, "depth": 3}, `"rootResourceId":42`},
+		{"list_changes", map[string]any{"status": "approved"}, `"CHG-000021"`},
+		{"get_change", map[string]any{"changeId": 21}, `"/changes/21"`},
+		{"list_governance_windows", map[string]any{"activeOnly": true}, `"Holiday Freeze"`},
+		{"list_runbooks", map[string]any{"status": "published"}, `"restart-orders"`},
+		{"get_runbook", map[string]any{"runbookId": 41}, `"/runbooks/41"`},
+		{"dry_run_runbook", map[string]any{"runbookId": 41}, `"runbookSlug":"restart-orders"`},
+		{"get_sre_metrics", map[string]any{"window": "30d"}, `"window":"30d"`},
+		{"list_service_slos", map[string]any{"sliKind": "probe_availability"}, `"API Avail"`},
+		{"list_discovery_runs", map[string]any{"source": "k8s"}, `"source":"k8s"`},
+		{"get_postmortem_draft", map[string]any{"incidentId": 11}, `"Initial RCA"`},
+		{"save_postmortem_draft", map[string]any{"incidentId": 11, "summary": "Updated RCA", "rootCause": "Pool exhaustion", "actionItems": "Tune pool"}, `"Updated RCA"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			txt, isErr := callToolText(t, cs, tc.name, tc.args)
+			if isErr {
+				t.Fatalf("%s returned error: %s", tc.name, txt)
+			}
+			if !strings.Contains(txt, tc.wantSub) {
+				t.Fatalf("%s output = %s, want substring %q", tc.name, txt, tc.wantSub)
+			}
+		})
+	}
+
+	// Verify ZERO mutating, approval, execute, promote, or prod-SQL tools exist in knownFullTools.
+	for _, forbidden := range []string{
+		"acknowledge_incident", "resolve_incident", "promote_postmortem_draft",
+		"approve_change", "execute_runbook", "approve_runbook_execution",
+		"create_service_slo", "delete_service_slo", "controlhub_api",
+	} {
+		if _, ok := knownFullTools[forbidden]; ok {
+			t.Fatalf("forbidden mutating/raw tool %q must NEVER be registered", forbidden)
+		}
+		if _, err := ParseAllowedToolsEnv(forbidden); err == nil {
+			t.Fatalf("ParseAllowedToolsEnv(%q) must fail closed", forbidden)
+		}
+	}
+}

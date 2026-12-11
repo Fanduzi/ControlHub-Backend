@@ -41,6 +41,7 @@ const (
 	ActionQueryAssist        Action = "query_assist"
 	ActionInvestigationDraft Action = "investigation_draft"
 	ActionTopologyQA         Action = "topology_qa"
+	ActionIncidentTriage     Action = "incident_triage"
 )
 
 type ContextKind string
@@ -52,6 +53,7 @@ const (
 	ContextKindServiceInvestigation ContextKind = "service_investigation"
 	ContextKindSavedInvestigation   ContextKind = "saved_investigation"
 	ContextKindTopology             ContextKind = "topology"
+	ContextKindIncident             ContextKind = "incident"
 )
 
 type EventType string
@@ -142,8 +144,18 @@ func MCPToolsForAction(action Action) []string {
 		}
 	case ActionTopologyQA:
 		return []string{
-			"list_resources", "get_resource_profile", "traverse_topology", "get_service_investigation",
-			"get_deployment_investigation", "list_investigations", "get_investigation",
+			"list_resources", "get_resource_profile", "traverse_topology", "get_blast_radius",
+			"get_service_investigation", "get_deployment_investigation", "list_investigations", "get_investigation",
+		}
+	case ActionIncidentTriage:
+		return []string{
+			"list_resources", "get_resource_profile", "traverse_topology", "get_blast_radius",
+			"list_incidents", "get_incident", "list_changes", "get_change",
+			"list_governance_windows", "list_runbooks", "get_runbook", "dry_run_runbook",
+			"get_sre_metrics", "list_service_slos", "list_discovery_runs",
+			"get_service_investigation", "get_deployment_investigation",
+			"list_investigations", "get_investigation",
+			"get_postmortem_draft", "save_postmortem_draft",
 		}
 	default:
 		return nil

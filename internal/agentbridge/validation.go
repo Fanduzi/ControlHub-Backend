@@ -18,7 +18,7 @@ import (
 
 func ValidateAction(action Action) error {
 	switch action {
-	case ActionQueryAssist, ActionInvestigationDraft, ActionTopologyQA:
+	case ActionQueryAssist, ActionInvestigationDraft, ActionTopologyQA, ActionIncidentTriage:
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported action %q", ErrBadRequest, string(action))
@@ -28,7 +28,7 @@ func ValidateAction(action Action) error {
 func ValidateContextKind(kind ContextKind) error {
 	switch kind {
 	case ContextKindQueryError, ContextKindQueryExplain, ContextKindQueryExecution,
-		ContextKindServiceInvestigation, ContextKindSavedInvestigation, ContextKindTopology:
+		ContextKindServiceInvestigation, ContextKindSavedInvestigation, ContextKindTopology, ContextKindIncident:
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported context kind %q", ErrBadRequest, string(kind))
@@ -45,6 +45,7 @@ func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 		Kind           ContextKind     `json:"kind"`
 		Subject        json.RawMessage `json:"subject"`
 		RootResourceID json.RawMessage `json:"rootResourceId"`
+		IncidentID     json.RawMessage `json:"incidentId"`
 	}
 	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return fmt.Errorf("%w: invalid context JSON: %v", ErrBadRequest, err)
@@ -60,6 +61,7 @@ func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 			ActionQueryAssist:        {ContextKindQueryError, ContextKindQueryExplain, ContextKindQueryExecution},
 			ActionInvestigationDraft: {ContextKindServiceInvestigation, ContextKindSavedInvestigation},
 			ActionTopologyQA:         {ContextKindTopology},
+			ActionIncidentTriage:     {ContextKindIncident},
 		}[action]
 		if !slices.Contains(allowed, env.Kind) {
 			return fmt.Errorf("%w: context.kind %q is not allowed for action %q", ErrBadRequest, string(env.Kind), string(action))
@@ -73,6 +75,40 @@ func ValidateContextEnvelope(action Action, raw json.RawMessage) error {
 		}
 		if len(bytes.TrimSpace(env.RootResourceID)) > 0 {
 			if err := validatePositiveIntJSON(env.RootResourceID, "context.rootResourceId"); err != nil {
+				return err
+			}
+		}
+	}
+	if env.Kind == ContextKindIncident {
+		if len(bytes.TrimSpace(env.Subject)) > 0 {
+			if err := validateIncidentSubject(env.Subject); err != nil {
+				return err
+			}
+		}
+		if len(bytes.TrimSpace(env.IncidentID)) > 0 {
+			if err := validatePositiveIntJSON(env.IncidentID, "context.incidentId"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateIncidentSubject(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("%w: incident context.subject must be a JSON object", ErrBadRequest)
+	}
+	var subject map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &subject); err != nil {
+		return fmt.Errorf("%w: incident context.subject must be a JSON object", ErrBadRequest)
+	}
+	for k, v := range subject {
+		if strings.EqualFold(k, "displayName") {
+			return fmt.Errorf("%w: incident context.subject must not include displayName", ErrBadRequest)
+		}
+		if strings.EqualFold(k, "incidentId") {
+			if err := validatePositiveIntJSON(v, "context.subject.incidentId"); err != nil {
 				return err
 			}
 		}
@@ -127,7 +163,9 @@ func BuildActionDeveloperInstructions(action Action, mcpServerName string) strin
 		case ActionInvestigationDraft:
 			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with read-only inventory, topology, explain, investigation, and personal draft tools (no query execution tools).", server)
 		case ActionTopologyQA:
-			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with strictly read-only inventory, topology, and investigation lookup tools.", server)
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with strictly read-only inventory, topology, blast-radius, and investigation lookup tools.", server)
+		case ActionIncidentTriage:
+			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with read-only SRE operations, blast-radius, dry-run runbook, SLO, and private personal postmortem draft tools (zero approval, execution, incident mutation, or SQL execution tools).", server)
 		default:
 			mcpNote = fmt.Sprintf("The governed '%s' MCP server is configured with action-scoped least-privilege tools.", server)
 		}
@@ -140,6 +178,8 @@ func BuildActionDeveloperInstructions(action Action, mcpServerName string) strin
 		return "You are assisting an operator with a ControlHub service or saved investigation (action: investigation_draft). Correlate telemetry, deployment context, and authorized local workspace code to produce concise root-cause hypotheses and remediation steps. Privacy invariant: respect executionRedacted boundaries when present and only suggest saving personal investigation drafts when investigations:draft scope is granted. " + mcpNote + " " + baseGuard
 	case ActionTopologyQA:
 		return "You are assisting an operator with ControlHub topology and blast-radius analysis (action: topology_qa). Reason over canonical numeric resource IDs and dependency edges from the provided AgentContextEnvelopeV1 context without fabricating unverified edges. " + mcpNote + " " + baseGuard
+	case ActionIncidentTriage:
+		return "You are assisting an operator with ControlHub SRE incident triage and root-cause analysis (action: incident_triage). Inspect scoped incidents, blast radius, recent changes, governance windows, runbook dry-runs, Service SLOs, and deployment evidence to propose concrete triage steps and draft personal postmortems. Human-in-the-loop invariant: you may only save private drafts via save_postmortem_draft; never claim an incident was transitioned, a runbook was executed, or a postmortem was promoted until a human operator confirms it in the ControlHub Console. " + mcpNote + " " + baseGuard
 	default:
 		return "You are assisting a ControlHub operator within a scoped read-only BYOA session. " + mcpNote + " " + baseGuard
 	}
