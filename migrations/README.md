@@ -67,7 +67,10 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00056.
+- Upstream: MySQL 8.0 schema state through migration 00059.
+- Migration `00059_compliance_evidence_exports.sql` adds `compliance_evidence_exports` (immutable SHA-256 ledger for bounded SOC2/ISO27001 compliance evidence packs with `ON DELETE RESTRICT` actor FK and guarded `guard_v150_compliance_down` rollback protection) plus time-leading indexes `query_executions.idx_query_executions_created (created_at, id)` and `query_access_requests.idx_qar_created (created_at, id)`.
+- Migration `00058_im_callbacks_ci_receipts_and_cloud_discovery.sql` adds `user_im_identities`, `im_callback_configs`, `im_callback_nonces`, `ci_integrations`, 3-way `service_deployments.actor_ci_integration_id` + 512-char `source_url`, and `'cloud'` in `discovery_runs.source`.
+- Migration `00057_sre_mcp_drafts_and_service_slos.sql` adds `incident_postmortem_drafts`, `resource_health_probe_buckets`, `service_slos`, and widens `machine_principal_credentials` scopes up to 10.
 - Migration `00056_sre_metrics_and_discovery_snapshots.sql` adds time-leading composite indexes for scoped `{7d, 30d, 90d}` SRE dashboard queries (`incidents`, `service_deployments`, `change_requests`, `runbook_executions`) and `discovery_runs` / `discovery_run_resources` projections (guarded `Down` refuses drop with SQLSTATE `45000` while discovery history rows exist).
 - Migration `00055_change_governance_and_runbooks.sql` adds `governance_windows`, `change_requests`, `runbook_targets`, `runbooks`, `runbook_versions`, `runbook_executions`, `oncall_schedule_spec_versions`, `ops_event_outbox.aggregate_type`, and `VARBINARY(41)` `alerts.suppressed_key` (guarded `Down` procedure refuses drop with SQLSTATE `45000` while live evidence rows exist).
 - Migration `00054_oncall_escalations_and_probe_configs.sql` adds `oncall_schedules`, versioned `oncall_rotation_members` (`user_id` RESTRICT), half-open UTC `oncall_overrides`, `escalation_policies`, `escalation_steps`, `incident_escalation_state`, `resource_probe_configs`, `alerts.suppressed_key` deduplication, and `ops_event_deliveries.status='rejected'` (guarded `Down` procedure refuses drop with SQLSTATE `45000` while live schedules, policies, escalations, or probe configs exist).

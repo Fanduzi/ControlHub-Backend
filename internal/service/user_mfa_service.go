@@ -98,8 +98,13 @@ func (s *UserMFAService) WithSecurityPolicyReader(reader UserMFASecurityPolicyRe
 	return s
 }
 
-func mfaTOTPAAD(userID uint64) string {
+// MFATOTPAAD returns the domain-separated Vault GCM AAD for user_mfa_totp seeds.
+func MFATOTPAAD(userID uint64) string {
 	return fmt.Sprintf("mfa-totp:%d", userID)
+}
+
+func mfaTOTPAAD(userID uint64) string {
+	return MFATOTPAAD(userID)
 }
 
 // Status returns the caller's TOTP MFA enrollment state without ever returning

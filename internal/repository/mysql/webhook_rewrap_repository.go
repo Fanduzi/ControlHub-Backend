@@ -2,7 +2,6 @@ package mysql
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 
 	"github.com/fan/controlhub/internal/model"
@@ -11,31 +10,25 @@ import (
 
 const governanceWebhookVaultRewrappedEvent = "governance_webhook.vault_rewrapped"
 
-// RewrapWebhooksWithAudit locks all governance_webhooks rows in one transaction,
-// backfills legacy plaintext rows (url_ciphertext IS NULL), re-encrypts legacy
-// key ciphertexts under primaryKeyID, re-redacts stored display URLs when
-// drifted, and records one counts-only governance_webhook.vault_rewrapped audit
-// event without ever exposing URLs or secrets.
+// RewrapWebhooksWithAudit reads governance_webhooks rows without holding InnoDB
+// row locks across external KMS RPCs, backfills legacy plaintext rows
+// (url_ciphertext IS NULL), re-encrypts legacy key ciphertexts under
+// primaryKeyID, re-redacts stored display URLs when drifted, commits each
+// updated row via optimistic CAS, and records one counts-only
+// governance_webhook.vault_rewrapped audit event.
 func (r *WebhookRepository) RewrapWebhooksWithAudit(
 	ctx context.Context,
 	primaryKeyID string,
 	actorUserID uint64,
 	rewrapFn service.WebhookRewrapFunc,
 ) (model.QueryCredentialSecretRewrapResult, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("begin governance webhook vault rewrap tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, `
 		select id, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext
 		from governance_webhooks
 		order by id asc
-		for update
 	`)
 	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("lock governance webhooks for rewrap: %w", err)
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("list governance webhooks for rewrap: %w", err)
 	}
 
 	var list []service.WebhookRewrapRow
@@ -72,12 +65,24 @@ func (r *WebhookRepository) RewrapWebhooksWithAudit(
 		if newURLCT != "" {
 			urlCipherArg = newURLCT
 		}
-		if _, err := tx.ExecContext(ctx, `
+		execRes, err := r.db.ExecContext(ctx, `
 			update governance_webhooks
 			set url = ?, url_ciphertext = ?, signing_secret_ciphertext = ?
 			where id = ?
-		`, newURL, urlCipherArg, newSigningCT, row.ID); err != nil {
+			  and url = ?
+			  and coalesce(url_ciphertext, '') = ?
+			  and signing_secret_ciphertext = ?
+		`, newURL, urlCipherArg, newSigningCT, row.ID, row.URL, row.URLCiphertext, row.SigningSecretCiphertext)
+		if err != nil {
 			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped governance webhook %d: %w", row.ID, err)
+		}
+		affected, err := execRes.RowsAffected()
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("read rewrapped governance webhook %d rows affected: %w", row.ID, err)
+		}
+		if affected == 0 {
+			res.SkippedCount++
+			continue
 		}
 		res.RewrappedCount++
 	}
@@ -89,12 +94,9 @@ func (r *WebhookRepository) RewrapWebhooksWithAudit(
 			{Field: "webhook.rewrappedCount", Operation: model.AuditChangeUpdate, After: res.RewrappedCount},
 			{Field: "webhook.skippedCount", Operation: model.AuditChangeUpdate, After: res.SkippedCount},
 		}
-		if err := insertCredentialSecretAuditTx(ctx, tx, actorUserID, governanceWebhookVaultRewrappedEvent, changes); err != nil {
+		if err := insertStandaloneVaultAudit(ctx, r.db, actorUserID, governanceWebhookVaultRewrappedEvent, changes); err != nil {
 			return model.QueryCredentialSecretRewrapResult{}, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("commit governance webhook vault rewrap tx: %w", err)
 	}
 	return res, nil
 }

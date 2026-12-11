@@ -75,6 +75,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		ServiceSLOService:            &boundaryServiceSLOStub{},
 		IMCallbackService:            &boundaryIMCallbackStub{},
 		CIIntegrationService:         &boundaryCIIntegrationStub{},
+		KMSSecurityService:           &boundaryKMSSecurityStub{},
+		ComplianceService:            &boundaryComplianceStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -1334,4 +1336,31 @@ func (*boundaryCIIntegrationStub) RewrapAll(context.Context, service.Authenticat
 }
 func (*boundaryCIIntegrationStub) ProcessWebhook(context.Context, string, string, service.CIWebhookHeaders, []byte) (model.CIWebhookReceiptResult, error) {
 	return model.CIWebhookReceiptResult{Status: "recorded"}, nil
+}
+
+type boundaryKMSSecurityStub struct{}
+
+func (*boundaryKMSSecurityStub) Status(context.Context, service.AuthenticatedUser) (model.KMSStatusResponse, error) {
+	return model.KMSStatusResponse{Provider: "env", ActiveEnvelopeVersion: "cv1", PrimaryKeyID: "primary-v1", Healthy: true, Tables: []model.VaultTableSecretInventory{}}, nil
+}
+func (*boundaryKMSSecurityStub) SelfTest(context.Context, service.AuthenticatedUser) (model.KMSSelfTestResponse, error) {
+	return model.KMSSelfTestResponse{Provider: "env", KeyID: "primary-v1", Passed: true, Message: "ok"}, nil
+}
+func (*boundaryKMSSecurityStub) RewrapAll(context.Context, service.AuthenticatedUser) (model.UnifiedVaultRewrapResult, error) {
+	return model.UnifiedVaultRewrapResult{Provider: "env", ActiveEnvelopeVersion: "cv1", PrimaryKeyID: "primary-v1", Tables: []model.VaultTableRewrapResult{}}, nil
+}
+
+type boundaryComplianceStub struct{}
+
+func (*boundaryComplianceStub) GetPosture(context.Context, service.AuthenticatedUser, string) (model.CompliancePostureResponse, error) {
+	return model.CompliancePostureResponse{Window: "30d", AttestationNote: model.ComplianceAttestationNote, Controls: []model.ComplianceControlResult{}}, nil
+}
+func (*boundaryComplianceStub) ListExports(context.Context, service.AuthenticatedUser, int, int) (model.ComplianceEvidenceExportListResponse, error) {
+	return model.ComplianceEvidenceExportListResponse{Items: []model.ComplianceEvidenceExportRecord{}, PageInfo: model.PageInfo{Page: 1, PageSize: 20}}, nil
+}
+func (*boundaryComplianceStub) ExportEvidencePack(context.Context, service.AuthenticatedUser, model.ComplianceEvidencePackRequest) (model.ComplianceEvidencePackOutput, error) {
+	return model.ComplianceEvidencePackOutput{
+		Record:   model.ComplianceEvidenceExportRecord{ID: 1, ExportKey: "exp-boundary", ArchiveSHA256: strings.Repeat("a", 64), ManifestSHA256: strings.Repeat("b", 64)},
+		ZipBytes: []byte("PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+	}, nil
 }

@@ -257,29 +257,23 @@ func (r *RunbookTargetRepository) DeleteRunbookTargetWithAudit(ctx context.Conte
 }
 
 // RewrapRunbookTargetSecretsWithAudit re-encrypts legacy-keyed runbook_targets
-// auth secrets under primaryKeyID without bumping target.version (plaintext
-// credentials unchanged) and records a counts-only audit event ([W1-P0-7]).
+// auth secrets under primaryKeyID without holding InnoDB row locks across KMS
+// RPCs and without bumping target.version (plaintext credentials unchanged),
+// committing each changed row via optimistic CAS and recording a counts-only audit event.
 func (r *RunbookTargetRepository) RewrapRunbookTargetSecretsWithAudit(
 	ctx context.Context,
 	primaryKeyID string,
 	actorUserID uint64,
 	rewrapFn func(secretRef, keyID, ciphertext string) (newKeyID, newCiphertext string, changed bool, err error),
 ) (model.QueryCredentialSecretRewrapResult, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("begin runbook target vault rewrap tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, `
 		select id, secret_ref, secret_key_id, secret_ciphertext
 		from runbook_targets
 		where secret_ciphertext is not null and secret_ref is not null
 		order by id asc
-		for update
 	`)
 	if err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("lock runbook target secrets for rewrap: %w", err)
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("list runbook target secrets for rewrap: %w", err)
 	}
 	type rowItem struct {
 		id         uint64
@@ -319,22 +313,30 @@ func (r *RunbookTargetRepository) RewrapRunbookTargetSecretsWithAudit(
 			res.SkippedCount++
 			continue
 		}
+		var execRes sql.Result
 		if actorUserID > 0 {
-			if _, err := tx.ExecContext(ctx, `
+			execRes, err = r.db.ExecContext(ctx, `
 				update runbook_targets
 				set secret_ciphertext = ?, secret_key_id = ?, updated_by_user_id = ?, updated_at = now(6)
-				where id = ?
-			`, newCT, newKeyID, actorUserID, it.id); err != nil {
-				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped runbook target %d: %w", it.id, err)
-			}
+				where id = ? and secret_ciphertext = ?
+			`, newCT, newKeyID, actorUserID, it.id, it.ciphertext)
 		} else {
-			if _, err := tx.ExecContext(ctx, `
+			execRes, err = r.db.ExecContext(ctx, `
 				update runbook_targets
 				set secret_ciphertext = ?, secret_key_id = ?, updated_at = now(6)
-				where id = ?
-			`, newCT, newKeyID, it.id); err != nil {
-				return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped runbook target %d: %w", it.id, err)
-			}
+				where id = ? and secret_ciphertext = ?
+			`, newCT, newKeyID, it.id, it.ciphertext)
+		}
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("update rewrapped runbook target %d: %w", it.id, err)
+		}
+		affected, err := execRes.RowsAffected()
+		if err != nil {
+			return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("read rewrapped runbook target %d rows affected: %w", it.id, err)
+		}
+		if affected == 0 {
+			res.SkippedCount++
+			continue
 		}
 		res.RewrappedCount++
 	}
@@ -346,12 +348,9 @@ func (r *RunbookTargetRepository) RewrapRunbookTargetSecretsWithAudit(
 			{Field: "runbookTarget.rewrappedCount", Operation: model.AuditChangeUpdate, After: res.RewrappedCount},
 			{Field: "runbookTarget.skippedCount", Operation: model.AuditChangeUpdate, After: res.SkippedCount},
 		}
-		if err := insertCredentialSecretAuditTx(ctx, tx, actorUserID, "runbook.target.vault_rewrapped", changes); err != nil {
+		if err := insertStandaloneVaultAudit(ctx, r.db, actorUserID, "runbook.target.vault_rewrapped", changes); err != nil {
 			return model.QueryCredentialSecretRewrapResult{}, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("commit runbook target vault rewrap tx: %w", err)
 	}
 	return res, nil
 }

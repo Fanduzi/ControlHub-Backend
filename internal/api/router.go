@@ -44,6 +44,8 @@ type Dependencies struct {
 	ServiceSLOService       serviceSLOAPI
 	IMCallbackService       imCallbackAPI
 	CIIntegrationService    ciIntegrationAPI
+	KMSSecurityService      kmsSecurityAPI
+	ComplianceService       complianceAPI
 	PersonalQueryBudget     service.PersonalQueryBudget
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry
@@ -519,6 +521,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	}
 	registerOpsRoutes(router, deps, requireUser, emitter)
+	registerComplianceAndKMSSecurityRoutes(router, deps, emitter)
 	if deps.QueryCredentialSecretService != nil {
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))

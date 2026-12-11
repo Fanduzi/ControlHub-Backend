@@ -14,7 +14,6 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/migrations"
 )
 
@@ -137,9 +136,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 		mock.ExpectPing()
 		mock.ExpectQuery(`select coalesce\(max\(version_id\), 0\) from goose_db_version where is_applied = 1`).
 			WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow(latestVersion))
-		mock.ExpectQuery(`select count\(\*\) from query_credential_secrets where key_id <> \?`).
-			WithArgs("k2").
-			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(int64(0)))
+		expectSevenVaultTables(mock, 0, 0)
 		mock.ExpectQuery(`select count\(\*\)\s+from information_schema\.tables`).
 			WithArgs("active_query_leases").
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
@@ -160,7 +157,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			"CONTROLHUB_REPLICA_ID":                        "replica-a",
 		}
 		report := RunDoctor(context.Background(), func(k string) string { return env[k] }, DoctorOptions{DB: db})
-		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 9 {
+		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 10 {
 			t.Fatalf("unexpected report: %+v", report)
 		}
 
@@ -202,9 +199,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 		mock.ExpectPing()
 		mock.ExpectQuery(`select coalesce\(max\(version_id\), 0\) from goose_db_version where is_applied = 1`).
 			WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow(latestVersion))
-		mock.ExpectQuery(`select count\(\*\) from query_credential_secrets where key_id <> \?`).
-			WithArgs(credvault.DerivedKeyID).
-			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(int64(3)))
+		expectSevenVaultTables(mock, 3, 0)
 		mock.ExpectQuery(`select count\(\*\)\s+from information_schema\.tables`).
 			WithArgs("active_query_leases").
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
