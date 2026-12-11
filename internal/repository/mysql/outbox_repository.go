@@ -319,11 +319,14 @@ func insertOutboxEventTx(
 		teamArg = *teamID
 	}
 	eventUUID := outbox.NewEventUUID()
+	// Use ON DUPLICATE KEY UPDATE id = id (never INSERT IGNORE) so duplicate
+	// dedupe_key remains idempotent while FK or truncation errors fail loudly ([P1-2]).
 	_, err := tx.ExecContext(ctx, `
-		insert ignore into ops_event_outbox (
+		insert into ops_event_outbox (
 			event_uuid, event_type, aggregate_id, aggregate_version, dedupe_key,
 			team_id, payload_json, status, attempts, max_attempts, claimable_at, created_at
 		) values (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, now(6), now(6))
+		on duplicate key update id = id
 	`, eventUUID, eventType, aggregateID, aggregateVersion, dedupeKey, teamArg, payloadJSON, outbox.DefaultMaxAttempts)
 	if err != nil {
 		return fmt.Errorf("enqueue outbox event %s: %w", eventType, err)

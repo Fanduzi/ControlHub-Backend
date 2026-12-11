@@ -10,15 +10,19 @@ import (
 )
 
 // OutboxPruneResult summarizes one dry-run or bounded deletion pass over
-// terminal ops_event_outbox rows (delivered, superseded, dead_letter) and
-// their child ops_event_deliveries rows.
+// terminal ops_event_outbox rows (delivered, superseded, dead_letter), their
+// child ops_event_deliveries rows, and expired alert_ingest_rate_limits buckets.
 type OutboxPruneResult struct {
-	Cutoff        time.Time
-	DryRun        bool
-	EligibleCount int64
-	DeletedCount  int64
-	Batches       int
+	Cutoff             time.Time
+	DryRun             bool
+	EligibleCount      int64
+	DeletedCount       int64
+	EligibleRateLimits int64
+	PrunedRateLimits   int64
+	Batches            int
 }
+
+const outboxRateLimitRetention = 15 * time.Minute
 
 // RunOutboxPrune prunes terminal ops_event_outbox rows strictly older than
 // now - opts.BeforeDays in bounded batches (reusing AuditPruneOptions safety
@@ -38,6 +42,7 @@ func RunOutboxPrune(ctx context.Context, db *sql.DB, opts AuditPruneOptions, now
 		now = now.UTC()
 	}
 	cutoff := now.AddDate(0, 0, -opts.BeforeDays)
+	rateLimitCutoff := now.Add(-outboxRateLimitRetention).Truncate(time.Microsecond)
 
 	if opts.DryRun {
 		var eligible int64
@@ -49,7 +54,20 @@ func RunOutboxPrune(ctx context.Context, db *sql.DB, opts AuditPruneOptions, now
 		`, cutoff).Scan(&eligible); err != nil {
 			return OutboxPruneResult{}, fmt.Errorf("count eligible outbox events: %w", err)
 		}
-		return OutboxPruneResult{Cutoff: cutoff, DryRun: true, EligibleCount: eligible}, nil
+		var eligibleRL int64
+		if err := db.QueryRowContext(ctx, `
+			select count(*)
+			from alert_ingest_rate_limits
+			where updated_at < ?
+		`, rateLimitCutoff).Scan(&eligibleRL); err != nil {
+			return OutboxPruneResult{}, fmt.Errorf("count eligible alert rate limits: %w", err)
+		}
+		return OutboxPruneResult{
+			Cutoff:             cutoff,
+			DryRun:             true,
+			EligibleCount:      eligible,
+			EligibleRateLimits: eligibleRL,
+		}, nil
 	}
 
 	var deleted int64
@@ -111,7 +129,28 @@ func RunOutboxPrune(ctx context.Context, db *sql.DB, opts AuditPruneOptions, now
 		deleted += affected
 		batches++
 	}
-	return OutboxPruneResult{Cutoff: cutoff, DeletedCount: deleted, Batches: batches}, nil
+
+	var prunedRL int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return OutboxPruneResult{Cutoff: cutoff, DeletedCount: deleted, PrunedRateLimits: prunedRL, Batches: batches}, err
+		}
+		res, err := db.ExecContext(ctx, `
+			delete from alert_ingest_rate_limits
+			where updated_at < ?
+			order by updated_at asc
+			limit ?
+		`, rateLimitCutoff, opts.BatchSize)
+		if err != nil {
+			return OutboxPruneResult{Cutoff: cutoff, DeletedCount: deleted, PrunedRateLimits: prunedRL, Batches: batches}, fmt.Errorf("prune expired alert rate limits: %w", err)
+		}
+		affected, _ := res.RowsAffected()
+		prunedRL += affected
+		if affected < int64(opts.BatchSize) {
+			break
+		}
+	}
+	return OutboxPruneResult{Cutoff: cutoff, DeletedCount: deleted, PrunedRateLimits: prunedRL, Batches: batches}, nil
 }
 
 func makePlaceholders(n int) string {
@@ -131,8 +170,8 @@ func makePlaceholders(n int) string {
 // PrintOutboxPruneReport writes a concise operational summary of an outbox prune pass.
 func PrintOutboxPruneReport(w io.Writer, res OutboxPruneResult) {
 	if res.DryRun {
-		fmt.Fprintf(w, "outbox prune (dry-run): %d terminal rows older than %s eligible\n", res.EligibleCount, res.Cutoff.Format(time.RFC3339))
+		fmt.Fprintf(w, "outbox prune (dry-run): %d terminal outbox rows older than %s eligible; %d expired rate-limit buckets eligible\n", res.EligibleCount, res.Cutoff.Format(time.RFC3339), res.EligibleRateLimits)
 		return
 	}
-	fmt.Fprintf(w, "outbox prune: deleted %d terminal rows older than %s across %d batches\n", res.DeletedCount, res.Cutoff.Format(time.RFC3339), res.Batches)
+	fmt.Fprintf(w, "outbox prune: deleted %d terminal outbox rows older than %s across %d batches; pruned %d expired rate-limit buckets\n", res.DeletedCount, res.Cutoff.Format(time.RFC3339), res.Batches, res.PrunedRateLimits)
 }

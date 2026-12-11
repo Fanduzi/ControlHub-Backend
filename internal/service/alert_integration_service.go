@@ -271,62 +271,77 @@ func (s *AlertIntegrationService) VerifySecret(
 	signatureHeader string,
 	rawBody []byte,
 ) (*model.AlertIntegrationRecord, error) {
+	rec, _, err := s.verifySecretDetailed(ctx, integrationKey, bearerSecret, timestampHeader, signatureHeader, rawBody)
+	return rec, err
+}
+
+// verifySecretDetailed runs identical constant-time authentication as VerifySecret
+// and additionally reports whether integrationKey matched an existing row so the
+// intake rate limiter avoids creating per-random-key buckets on unknown/malformed keys.
+func (s *AlertIntegrationService) verifySecretDetailed(
+	ctx context.Context,
+	integrationKey string,
+	bearerSecret string,
+	timestampHeader string,
+	signatureHeader string,
+	rawBody []byte,
+) (*model.AlertIntegrationRecord, bool, error) {
 	trimmedBearer := strings.TrimSpace(bearerSecret)
 	bearerDigest := sha256.Sum256([]byte(trimmedBearer))
 
 	// Reject ControlHub machine credentials immediately (never collide with chmp_).
 	if strings.HasPrefix(trimmedBearer, "chmp_") {
 		_ = subtle.ConstantTimeCompare(bearerDigest[:], fixedDummySHA256[:])
-		return nil, ErrAlertIngestUnauthorized
+		return nil, false, ErrAlertIngestUnauthorized
 	}
 
 	key, err := model.ValidateAlertIntegrationKey(integrationKey)
 	if err != nil {
 		_ = subtle.ConstantTimeCompare(bearerDigest[:], fixedDummySHA256[:])
-		return nil, ErrAlertIngestUnauthorized
+		return nil, false, ErrAlertIngestUnauthorized
 	}
 	rec, err := s.repo.GetAlertIntegrationByKey(ctx, key)
 	if err != nil {
 		_ = subtle.ConstantTimeCompare(bearerDigest[:], fixedDummySHA256[:])
 		if errors.Is(err, ErrAlertIntegrationNotFound) {
-			return nil, ErrAlertIngestUnauthorized
+			return nil, false, ErrAlertIngestUnauthorized
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if rec == nil || !rec.IsActive {
 		_ = subtle.ConstantTimeCompare(bearerDigest[:], fixedDummySHA256[:])
-		return nil, ErrAlertIngestUnauthorized
+		return nil, rec != nil, ErrAlertIngestUnauthorized
 	}
 
 	if rec.HMACEnabled {
 		// When HMAC is required, an optional Authorization: Bearer header (if sent)
 		// must also match the integration secret; never ignore a wrong Bearer token.
 		if trimmedBearer != "" && subtle.ConstantTimeCompare(bearerDigest[:], rec.SecretSHA256[:]) != 1 {
-			return nil, ErrAlertIngestUnauthorized
+			return nil, true, ErrAlertIngestUnauthorized
 		}
 		if s.verifyHMAC(rec, key, timestampHeader, signatureHeader, rawBody) {
-			return rec, nil
+			return rec, true, nil
 		}
-		return nil, ErrAlertIngestUnauthorized
+		return nil, true, ErrAlertIngestUnauthorized
 	}
 
 	// Baseline Bearer auth (also allows valid HMAC if caller sends timestamp+signature instead).
 	if trimmedBearer != "" {
 		if subtle.ConstantTimeCompare(bearerDigest[:], rec.SecretSHA256[:]) != 1 {
-			return nil, ErrAlertIngestUnauthorized
+			return nil, true, ErrAlertIngestUnauthorized
 		}
 		if strings.TrimSpace(signatureHeader) != "" && !s.verifyHMAC(rec, key, timestampHeader, signatureHeader, rawBody) {
-			return nil, ErrAlertIngestUnauthorized
+			return nil, true, ErrAlertIngestUnauthorized
 		}
-		return rec, nil
+		return rec, true, nil
 	}
 	if strings.TrimSpace(signatureHeader) != "" {
 		if s.verifyHMAC(rec, key, timestampHeader, signatureHeader, rawBody) {
-			return rec, nil
+			return rec, true, nil
 		}
 	}
 	_ = subtle.ConstantTimeCompare(bearerDigest[:], fixedDummySHA256[:])
-	return nil, ErrAlertIngestUnauthorized
+	return nil, true, ErrAlertIngestUnauthorized
 }
 
 func (s *AlertIntegrationService) verifyHMAC(rec *model.AlertIntegrationRecord, key, timestampHeader, signatureHeader string, rawBody []byte) bool {

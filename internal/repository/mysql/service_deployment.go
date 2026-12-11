@@ -19,9 +19,13 @@ type DeploymentRepository struct{ db *sql.DB }
 
 func NewDeploymentRepository(db *sql.DB) *DeploymentRepository { return &DeploymentRepository{db: db} }
 
+// IsDeploymentEnvironment gates DeploymentService investigation paths (which
+// admit personal machine tokens) strictly to non-production tiers ([P0-3]).
+// Completed deployment receipt recording and listing remain enabled across all
+// environment tiers including production per v1.2.0 ADR-1.
 func (r *DeploymentRepository) IsDeploymentEnvironment(ctx context.Context, id uint64) (bool, error) {
 	var allowed bool
-	err := r.db.QueryRowContext(ctx, `select exists (select 1 from environments e where e.id=?)`, id).Scan(&allowed)
+	err := r.db.QueryRowContext(ctx, `select exists (select 1 from environments e where e.id=? and `+nonProductionDeploymentEnvironment+`)`, id).Scan(&allowed)
 	return allowed, err
 }
 

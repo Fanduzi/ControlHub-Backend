@@ -242,4 +242,61 @@ func TestAlertIntegrationService_CreateVerifyRotateAndHMAC(t *testing.T) {
 	if _, err := svc.VerifySecret(context.Background(), created.Integration.IntegrationKey, rotated.Secret, newTS, newSig, rawBody); !errors.Is(err, ErrAlertIngestUnauthorized) {
 		t.Fatalf("disabled integration err = %v, want ErrAlertIngestUnauthorized", err)
 	}
+
+	// [P1-1]: verifySecretDetailed distinguishes unknown/malformed keys from known keys
+	// solely for bounded rate-limit keying while returning identical uniform 401.
+	if _, known, err := svc.verifySecretDetailed(context.Background(), "not-a-valid-key", rotated.Secret, newTS, newSig, rawBody); known || !errors.Is(err, ErrAlertIngestUnauthorized) {
+		t.Fatalf("malformed key verifySecretDetailed = (known=%v, err=%v), want (false, ErrAlertIngestUnauthorized)", known, err)
+	}
+	if _, known, err := svc.verifySecretDetailed(context.Background(), strings.Repeat("Z", 43), rotated.Secret, newTS, newSig, rawBody); known || !errors.Is(err, ErrAlertIngestUnauthorized) {
+		t.Fatalf("unknown key verifySecretDetailed = (known=%v, err=%v), want (false, ErrAlertIngestUnauthorized)", known, err)
+	}
+	if _, known, err := svc.verifySecretDetailed(context.Background(), created.Integration.IntegrationKey, "wrong-secret", "", "", rawBody); !known || !errors.Is(err, ErrAlertIngestUnauthorized) {
+		t.Fatalf("known disabled key verifySecretDetailed = (known=%v, err=%v), want (true, ErrAlertIngestUnauthorized)", known, err)
+	}
+}
+
+func TestComputeIncidentGroupKeyAndStormGroupIncludeScope(t *testing.T) {
+	u64 := func(v uint64) *uint64 { return &v }
+	alert := NormalizedAlert{
+		GroupKeySeed:      `{}:{alertname="HighErrorRate"}`,
+		RuleKey:           []byte("HighErrorRate"),
+		FingerprintSHA256: sha256.Sum256([]byte("fp-1")),
+	}
+	baseCorr := AlertCorrelation{
+		ResourceID:         u64(100),
+		ScopeEnvironmentID: u64(1),
+		ScopeOwnerID:       u64(10),
+		OwningTeamID:       u64(20),
+	}
+
+	baseKey := computeIncidentGroupKeySHA256(7, baseCorr, alert)
+	variants := []struct {
+		name  string
+		intID uint64
+		corr  AlertCorrelation
+	}{
+		{"different integration", 8, baseCorr},
+		{"different environment", 7, AlertCorrelation{ResourceID: u64(100), ScopeEnvironmentID: u64(2), ScopeOwnerID: u64(10), OwningTeamID: u64(20)}},
+		{"different owner", 7, AlertCorrelation{ResourceID: u64(100), ScopeEnvironmentID: u64(1), ScopeOwnerID: u64(11), OwningTeamID: u64(20)}},
+		{"different team", 7, AlertCorrelation{ResourceID: u64(100), ScopeEnvironmentID: u64(1), ScopeOwnerID: u64(10), OwningTeamID: u64(21)}},
+		{"different resource", 7, AlertCorrelation{ResourceID: u64(101), ScopeEnvironmentID: u64(1), ScopeOwnerID: u64(10), OwningTeamID: u64(20)}},
+		{"uncorrelated", 7, AlertCorrelation{}},
+	}
+	for _, tc := range variants {
+		if got := computeIncidentGroupKeySHA256(tc.intID, tc.corr, alert); got == baseKey {
+			t.Fatalf("computeIncidentGroupKeySHA256 collided with base key for %s despite shared GroupKeySeed", tc.name)
+		}
+	}
+
+	baseStorm := computeStormGroupSHA256(7, baseCorr)
+	if got := computeStormGroupSHA256(7, AlertCorrelation{ScopeEnvironmentID: u64(1), ScopeOwnerID: u64(10), OwningTeamID: u64(21)}); got == baseStorm {
+		t.Fatal("computeStormGroupSHA256 collided across teams")
+	}
+	if got := computeStormGroupSHA256(7, AlertCorrelation{ScopeEnvironmentID: u64(2), ScopeOwnerID: u64(10), OwningTeamID: u64(20)}); got == baseStorm {
+		t.Fatal("computeStormGroupSHA256 collided across environments")
+	}
+	if got := computeStormGroupSHA256(7, AlertCorrelation{ScopeEnvironmentID: u64(1), ScopeOwnerID: u64(11), OwningTeamID: u64(20)}); got == baseStorm {
+		t.Fatal("computeStormGroupSHA256 collided across owners")
+	}
 }

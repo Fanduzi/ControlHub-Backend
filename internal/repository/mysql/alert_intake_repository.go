@@ -143,17 +143,27 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 		}
 	}
 
+	incResourceID := in.Correlation.ResourceID
+	incResourceDisplayName := in.Correlation.ResourceDisplayName
+	if isStorm {
+		incResourceID = nil
+		incResourceDisplayName = ""
+	}
 	if createdNewIncident {
 		tmpKey := newTempIncidentKey()
+		incSummary := in.Alert.Summary
+		if isStorm {
+			incSummary = "Alert storm rate cap reached; overflow alerts grouped by scope"
+		}
 		res, insErr := tx.ExecContext(ctx, `
 			insert into incidents (
 				incident_key, integration_id, title, summary, severity, status, source,
 				group_key_sha256, rule_key, resource_id, scope_environment_id, scope_owner_id,
 				owning_team_id, correlation_snapshot_version, triggered_at, version, created_at, updated_at
 			) values (?, ?, ?, ?, ?, 'triggered', 'alert', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-		`, tmpKey, in.IntegrationID, title, in.Alert.Summary, in.IncidentSeverity,
+		`, tmpKey, in.IntegrationID, title, incSummary, in.IncidentSeverity,
 			groupKey[:], nullableBytes(in.Alert.RuleKey),
-			nullableUint64Ptr(in.Correlation.ResourceID), nullableUint64Ptr(in.Correlation.ScopeEnvironmentID),
+			nullableUint64Ptr(incResourceID), nullableUint64Ptr(in.Correlation.ScopeEnvironmentID),
 			nullableUint64Ptr(in.Correlation.ScopeOwnerID), nullableUint64Ptr(in.Correlation.OwningTeamID),
 			in.Correlation.CorrelationSnapshotVersion, now, now, now)
 		if insErr != nil {
@@ -254,8 +264,8 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 			StateVersion:        1,
 			TeamSlug:            in.Correlation.OwningTeamSlug,
 			EnvironmentSlug:     in.Correlation.EnvironmentSlug,
-			ResourceID:          in.Correlation.ResourceID,
-			ResourceDisplayName: in.Correlation.ResourceDisplayName,
+			ResourceID:          incResourceID,
+			ResourceDisplayName: incResourceDisplayName,
 		})
 		if payloadErr != nil {
 			return outcome, payloadErr

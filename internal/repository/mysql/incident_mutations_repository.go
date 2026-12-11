@@ -55,14 +55,6 @@ func (r *IncidentRepository) CreateManualIncidentWithAudit(ctx context.Context, 
 		}
 	}
 
-	if scopeEnvID != nil {
-		if err := tx.QueryRowContext(ctx, `select slug from environments where id = ?`, *scopeEnvID).Scan(&envSlug); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return model.Incident{}, service.ErrEnvironmentNotFound
-			}
-			return model.Incident{}, err
-		}
-	}
 	if teamID != nil {
 		var teamOwner sql.Null[uint64]
 		if err := tx.QueryRowContext(ctx, `select slug, owner_id from teams where id = ? and archived_at is null`, *teamID).Scan(&teamSlug, &teamOwner); err != nil {
@@ -74,6 +66,25 @@ func (r *IncidentRepository) CreateManualIncidentWithAudit(ctx context.Context, 
 		if scopeOwnerID == nil && teamOwner.Valid {
 			v := teamOwner.V
 			scopeOwnerID = &v
+		}
+	}
+	// [P1-8]: When a scoped user supplies an explicit environmentId (without a
+	// correlated resource already verified under AccessScope), enforce that the
+	// target environment is permitted by the caller's live AccessScope rules
+	// BEFORE checking environment existence so out-of-scope IDs always return 404.
+	if req.ResourceID == nil && scopeEnvID != nil {
+		if scope, ok := model.AccessScopeFromContext(ctx); ok && scope.IsRestricted() {
+			if !manualIncidentEnvAllowedByScope(scope, *scopeEnvID, scopeOwnerID) {
+				return model.Incident{}, service.ErrIncidentNotFound
+			}
+		}
+	}
+	if scopeEnvID != nil {
+		if err := tx.QueryRowContext(ctx, `select slug from environments where id = ?`, *scopeEnvID).Scan(&envSlug); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return model.Incident{}, service.ErrEnvironmentNotFound
+			}
+			return model.Incident{}, err
 		}
 	}
 	if req.AssigneeUserID != nil {
@@ -261,8 +272,14 @@ func (r *IncidentRepository) TransitionIncidentWithAudit(ctx context.Context, ac
 	}
 
 	safeTitle := locked.Title
-	if locked.ResourceDisplayName != "" && locked.Source == model.IncidentSourceAlert {
-		safeTitle = model.CleanAlertText(locked.IncidentKey+" on "+locked.ResourceDisplayName, 160, false)
+	if locked.Source == model.IncidentSourceAlert {
+		// [P0-2] / [W1-P0-18]: Never send raw alert annotation text (stored in
+		// incidents.title for alert-sourced incidents) to outbound webhooks.
+		if locked.ResourceDisplayName != "" {
+			safeTitle = model.CleanAlertText(locked.IncidentKey+" on "+locked.ResourceDisplayName, 160, false)
+		} else {
+			safeTitle = locked.IncidentKey
+		}
 	}
 	payloadJSON, err := outbox.MarshalSanitizedIncidentPayload(outbox.IncidentPayloadInput{
 		EventType:           outboxEvent,
@@ -527,4 +544,22 @@ func lockScopedIncidentTx(ctx context.Context, tx *sql.Tx, incidentID uint64) (l
 
 func loadIncidentTx(ctx context.Context, tx *sql.Tx, incidentID uint64) (model.Incident, error) {
 	return scanIncident(tx.QueryRowContext(ctx, `select `+incidentSelectColumns+incidentBaseFrom+` where i.id = ?`, incidentID))
+}
+
+func manualIncidentEnvAllowedByScope(scope model.AccessScope, envID uint64, ownerID *uint64) bool {
+	if scope.Unrestricted {
+		return true
+	}
+	if scope.DenyAll || len(scope.Rules) == 0 {
+		return false
+	}
+	if ownerID != nil && *ownerID > 0 {
+		return scope.Allows(envID, *ownerID)
+	}
+	for _, r := range scope.Rules {
+		if r.EnvironmentID == nil || *r.EnvironmentID == envID {
+			return true
+		}
+	}
+	return false
 }

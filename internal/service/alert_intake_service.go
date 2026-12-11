@@ -125,13 +125,27 @@ func (s *AlertIntakeService) Ingest(
 ) (model.AlertIngestResult, error) {
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
 
-	rec, authErr := s.integrations.VerifySecret(ctx, integrationKey, bearerSecret, timestampHeader, signatureHeader, rawBody)
+	// Rate-limit store errors fail open intentionally so transient MySQL hiccups
+	// do not silently drop valid production alert pages while still enforcing
+	// IP-level and per-integration caps during normal operation.
+	rec, knownKey, authErr := s.integrations.verifySecretDetailed(ctx, integrationKey, bearerSecret, timestampHeader, signatureHeader, rawBody)
 	if authErr != nil {
 		if errors.Is(authErr, ErrAlertIngestUnauthorized) && s.rateLimiter != nil {
-			failKey := failedAuthRateLimitKey(clientIP, integrationKey)
-			allowed, rlErr := s.rateLimiter.CheckAlertIngestBucket(ctx, failKey, model.AlertIngestFailedAuthLimitPerMin, time.Minute, now)
-			if rlErr == nil && !allowed {
+			// Always enforce an IP-only failed-auth bucket first so an attacker
+			// spraying random integrationKey values hits 429 and cannot cause
+			// unbounded row growth in alert_ingest_rate_limits.
+			ipFailKey := failedAuthIPRateLimitKey(clientIP)
+			ipAllowed, ipErr := s.rateLimiter.CheckAlertIngestBucket(ctx, ipFailKey, model.AlertIngestFailedAuthLimitPerMin, time.Minute, now)
+			if ipErr == nil && !ipAllowed {
 				return model.AlertIngestResult{}, ErrAlertIngestRateLimited
+			}
+			// Only track per-(ip, key) buckets for existing integration keys.
+			if knownKey {
+				failKey := failedAuthRateLimitKey(clientIP, integrationKey)
+				allowed, rlErr := s.rateLimiter.CheckAlertIngestBucket(ctx, failKey, model.AlertIngestFailedAuthLimitPerMin, time.Minute, now)
+				if rlErr == nil && !allowed {
+					return model.AlertIngestResult{}, ErrAlertIngestRateLimited
+				}
 			}
 		}
 		return model.AlertIngestResult{}, authErr
@@ -166,7 +180,6 @@ func (s *AlertIntakeService) Ingest(
 		IncidentKeys: []string{},
 	}
 	seenKeys := make(map[string]struct{})
-	stormGroup := computeStormGroupSHA256(rec.ID)
 
 	for i, alert := range alerts {
 		var corr AlertCorrelation
@@ -204,8 +217,8 @@ func (s *AlertIntakeService) Ingest(
 			Correlation:      corr,
 			IncidentSeverity: cappedSev,
 			WebhookTitle:     buildSafeAlertWebhookTitle(alert.RuleName, corr.ResourceDisplayName),
-			GroupKeySHA256:   computeIncidentGroupKeySHA256(rec.ID, corr.ResourceID, alert),
-			StormGroupSHA256: stormGroup,
+			GroupKeySHA256:   computeIncidentGroupKeySHA256(rec.ID, corr, alert),
+			StormGroupSHA256: computeStormGroupSHA256(rec.ID, corr),
 			SuppressionKind:  suppressionKind,
 			SuppressedByID:   suppressedByID,
 			Now:              now,
@@ -385,14 +398,24 @@ func buildSafeAlertWebhookTitle(ruleName, resourceDisplayName string) string {
 	return model.CleanAlertText(rn+" on "+res, 160, false)
 }
 
-func computeIncidentGroupKeySHA256(integrationID uint64, resourceID *uint64, alert NormalizedAlert) [32]byte {
+// computeIncidentGroupKeySHA256 always mixes the correlated operational scope
+// (integration, environment, owner, team, resource) BEFORE any provider-supplied
+// group seed, rule key, or fingerprint so alerts belonging to different teams,
+// environments, or CIs never merge into a single incident or leak across scopes.
+func computeIncidentGroupKeySHA256(integrationID uint64, corr AlertCorrelation, alert NormalizedAlert) [32]byte {
 	h := sha256.New()
-	_, _ = h.Write([]byte(fmt.Sprintf("int:%d", integrationID)))
+	_, _ = h.Write([]byte(fmt.Sprintf("int:%d\x00env:%d\x00own:%d\x00team:%d\x00res:%d",
+		integrationID,
+		derefUint64(corr.ScopeEnvironmentID),
+		derefUint64(corr.ScopeOwnerID),
+		derefUint64(corr.OwningTeamID),
+		derefUint64(corr.ResourceID),
+	)))
 	if seed := strings.TrimSpace(alert.GroupKeySeed); seed != "" {
 		_, _ = h.Write([]byte("\x00grp:"))
 		_, _ = h.Write([]byte(seed))
-	} else if resourceID != nil && *resourceID > 0 {
-		_, _ = h.Write([]byte(fmt.Sprintf("\x00res:%d\x00rule:", *resourceID)))
+	} else if corr.ResourceID != nil && *corr.ResourceID > 0 {
+		_, _ = h.Write([]byte("\x00rule:"))
 		_, _ = h.Write(alert.RuleKey)
 	} else {
 		_, _ = h.Write([]byte("\x00fp:"))
@@ -403,8 +426,28 @@ func computeIncidentGroupKeySHA256(integrationID uint64, resourceID *uint64, ale
 	return out
 }
 
-func computeStormGroupSHA256(integrationID uint64) [32]byte {
-	return sha256.Sum256([]byte(fmt.Sprintf("controlhub:storm:%d", integrationID)))
+// computeStormGroupSHA256 partitions storm overflow incidents by integration
+// plus correlated owning team, environment, and owner scope so one team's alert
+// storm never mixes into or obscures another team's incidents.
+func computeStormGroupSHA256(integrationID uint64, corr AlertCorrelation) [32]byte {
+	return sha256.Sum256([]byte(fmt.Sprintf("controlhub:storm:%d:%d:%d:%d",
+		integrationID,
+		derefUint64(corr.OwningTeamID),
+		derefUint64(corr.ScopeEnvironmentID),
+		derefUint64(corr.ScopeOwnerID),
+	)))
+}
+
+func derefUint64(p *uint64) uint64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func failedAuthIPRateLimitKey(clientIP string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(clientIP)))
+	return "failip:" + hex.EncodeToString(sum[:])[:48]
 }
 
 func failedAuthRateLimitKey(clientIP, integrationKey string) string {

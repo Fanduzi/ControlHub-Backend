@@ -369,9 +369,11 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	}
 
 	alertIntegrationRepo := mysql.NewAlertIntegrationRepository(db).WithReadModel(cpStore)
+	var alertRateLimitRepo *mysql.AlertIngestRateLimitRepository
 	var alertRateLimitStore service.AlertIngestRateLimitStore
 	if db != nil {
-		alertRateLimitStore = mysql.NewAlertIngestRateLimitRepository(db)
+		alertRateLimitRepo = mysql.NewAlertIngestRateLimitRepository(db)
+		alertRateLimitStore = alertRateLimitRepo
 	}
 	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, RealClock{})
 	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitStore, RealClock{})
@@ -381,7 +383,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	if db != nil && webhookDispatcher != nil && webhookRepo != nil {
 		outboxRepo := mysql.NewOutboxRepository(db)
 		outboxWorker = outbox.NewWorker(outboxRepo, webhookRepo, webhookDispatcher, outbox.WorkerOptions{
-			ReplicaID: replicaID,
+			ReplicaID:       replicaID,
+			RateLimitPruner: alertRateLimitRepo.PruneExpired,
 		})
 		outboxWorker.Start()
 	}

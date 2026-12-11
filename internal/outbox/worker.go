@@ -24,15 +24,17 @@ import (
 )
 
 const (
-	DefaultPollInterval = 2 * time.Second
-	DefaultLeaseTTL     = 30 * time.Second
-	DefaultBatchSize    = 20
-	DefaultMaxAttempts  = 8
-	DefaultMaxEventAge  = 24 * time.Hour
-	DefaultDrainTimeout = 5 * time.Second
-	maxRetryBackoff     = time.Hour
-	maxOutboxErrorLen   = 500
-	maxOutboxTitleRunes = 160
+	DefaultPollInterval      = 2 * time.Second
+	DefaultLeaseTTL          = 30 * time.Second
+	DefaultBatchSize         = 20
+	DefaultMaxAttempts       = 8
+	DefaultMaxEventAge       = 24 * time.Hour
+	DefaultDrainTimeout      = 5 * time.Second
+	DefaultRateLimitPruneInt = 10 * time.Minute
+	DefaultRateLimitTTL      = 15 * time.Minute
+	maxRetryBackoff          = time.Hour
+	maxOutboxErrorLen        = 500
+	maxOutboxTitleRunes      = 160
 )
 
 // Event represents one lease-claimed row from ops_event_outbox.
@@ -85,25 +87,31 @@ type Deliverer interface {
 
 // WorkerOptions configures the durable outbox background worker.
 type WorkerOptions struct {
-	ReplicaID    string
-	PollInterval time.Duration
-	LeaseTTL     time.Duration
-	BatchSize    int
-	MaxEventAge  time.Duration
+	ReplicaID       string
+	PollInterval    time.Duration
+	LeaseTTL        time.Duration
+	BatchSize       int
+	MaxEventAge     time.Duration
+	RateLimitPruner func(ctx context.Context, cutoff time.Time) error
+	PruneInterval   time.Duration
+	RateLimitMaxAge time.Duration
 }
 
 // Worker polls ops_event_outbox and delivers due or lease-expired events.
 // When deliverer or targets is nil, the worker stays strictly idle so rows
 // accumulate visibly rather than being silently marked delivered.
 type Worker struct {
-	store        Store
-	targets      TargetResolver
-	deliverer    Deliverer
-	replicaID    string
-	pollInterval time.Duration
-	leaseTTL     time.Duration
-	batchSize    int
-	maxEventAge  time.Duration
+	store           Store
+	targets         TargetResolver
+	deliverer       Deliverer
+	replicaID       string
+	pollInterval    time.Duration
+	leaseTTL        time.Duration
+	batchSize       int
+	maxEventAge     time.Duration
+	rateLimitPruner func(ctx context.Context, cutoff time.Time) error
+	pruneInterval   time.Duration
+	rateLimitMaxAge time.Duration
 
 	mu      sync.Mutex
 	started bool
@@ -139,18 +147,29 @@ func NewWorker(store Store, targets TargetResolver, deliverer Deliverer, opts Wo
 	if maxAge <= 0 {
 		maxAge = DefaultMaxEventAge
 	}
+	pruneInterval := opts.PruneInterval
+	if pruneInterval <= 0 {
+		pruneInterval = DefaultRateLimitPruneInt
+	}
+	rlMaxAge := opts.RateLimitMaxAge
+	if rlMaxAge <= 0 {
+		rlMaxAge = DefaultRateLimitTTL
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Worker{
-		store:        store,
-		targets:      targets,
-		deliverer:    deliverer,
-		replicaID:    replicaID,
-		pollInterval: pollInterval,
-		leaseTTL:     leaseTTL,
-		batchSize:    batchSize,
-		maxEventAge:  maxAge,
-		ctx:          ctx,
-		cancel:       cancel,
+		store:           store,
+		targets:         targets,
+		deliverer:       deliverer,
+		replicaID:       replicaID,
+		pollInterval:    pollInterval,
+		leaseTTL:        leaseTTL,
+		batchSize:       batchSize,
+		maxEventAge:     maxAge,
+		rateLimitPruner: opts.RateLimitPruner,
+		pruneInterval:   pruneInterval,
+		rateLimitMaxAge: rlMaxAge,
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 }
 
@@ -198,6 +217,14 @@ func (w *Worker) loop() {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 
+	var pruneCh <-chan time.Time
+	var pruneTicker *time.Ticker
+	if w.rateLimitPruner != nil {
+		pruneTicker = time.NewTicker(w.pruneInterval)
+		defer pruneTicker.Stop()
+		pruneCh = pruneTicker.C
+	}
+
 	for {
 		select {
 		case <-w.ctx.Done():
@@ -205,6 +232,10 @@ func (w *Worker) loop() {
 		case <-ticker.C:
 			tickCtx, cancel := context.WithTimeout(w.ctx, w.leaseTTL)
 			_, _ = w.ProcessOnce(tickCtx)
+			cancel()
+		case <-pruneCh:
+			pruneCtx, cancel := context.WithTimeout(w.ctx, 5*time.Second)
+			_ = w.rateLimitPruner(pruneCtx, time.Now().UTC().Add(-w.rateLimitMaxAge))
 			cancel()
 		}
 	}
