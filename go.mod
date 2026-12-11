@@ -1,6 +1,6 @@
 module github.com/fan/controlhub
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/AfterShip/clickhouse-sql-parser v0.5.7
