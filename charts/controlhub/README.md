@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.3.0 \
+  --version 1.3.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.3.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.3.1 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -76,7 +76,9 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.3.0 \
 | `k8sDiscoveryCollector.namespaces` | `""` | Optional comma-separated DNS-1123 namespaces (empty discovers cluster-wide) |
 | `k8sDiscoveryCollector.maxItems` | `500` | Maximum discovered CIs per run (`1..500`; truncation marks `collectorScanResult=incomplete`) |
 | `k8sDiscoveryCollector.autoConfirm` | `true` | Automatically confirm previewed ingestion when conflict-free |
-| `k8sDiscoveryCollector.createClusterRole` | `false` | Opt-in least-privilege read-only `ClusterRole`/`ClusterRoleBinding` (`get`/`list` on `nodes`, `services`, `deployments`, `statefulsets`, `ingresses` only) |
+| `k8sDiscoveryCollector.createClusterRole` | `false` | Opt-in least-privilege read-only `ClusterRole`/`ClusterRoleBinding` (`get`/`list` on `nodes`, `services`, `deployments`, `statefulsets`, `ingresses` only) bound strictly to the dedicated discovery `ServiceAccount` |
+| `k8sDiscoveryCollector.serviceAccount.create` | `true` | Provision a dedicated `ServiceAccount` (`<fullname>-k8s-discovery`) isolating K8s API read credentials from the main ControlHub API server `Deployment` |
+| `k8sDiscoveryCollector.serviceAccount.automount` | `true` | Mount the dedicated discovery `ServiceAccount` token on the CronJob pod only (main API server `serviceAccount.automount` remains `false`) |
 | `k8sDiscoveryCollector.tokenSecretName` | `""` (`existingSecret`) | Secret holding the `chmp_` `inventory:ingest` Machine Credential bearer token |
 | `k8sDiscoveryCollector.tokenSecretKey` | `"CONTROLHUB_COLLECTOR_TOKEN"` | Secret key injected into `CONTROLHUB_COLLECTOR_TOKEN` |
 
@@ -90,7 +92,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.3.0 \
+  --version 1.3.1 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true
@@ -106,7 +108,7 @@ To continuously reconcile Kubernetes nodes (`host`), Deployments/StatefulSets (`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.3.0 \
+  --version 1.3.1 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set k8sDiscoveryCollector.enabled=true \

@@ -223,6 +223,87 @@ func (s *DeploymentService) investigationServiceInScope(ctx context.Context, ser
 	return scope.Allows(res.EnvironmentID, res.OwnerID)
 }
 
+// filterInvestigationRunsEvidenceForScope re-filters persisted dependency and
+// execution-target references against the reader's live AccessScope so a scoped
+// operator reading a shared (or previously saved) investigation run never sees
+// out-of-scope dependency names, IDs, or target metadata.
+func (s *DeploymentService) filterInvestigationRunsEvidenceForScope(ctx context.Context, runs []model.SavedInvestigationRun) error {
+	scope, ok := model.AccessScopeFromContext(ctx)
+	if !ok || scope.Unrestricted || len(runs) == 0 {
+		return nil
+	}
+	seen := make(map[uint64]struct{})
+	ids := make([]uint64, 0)
+	hasAnyRef := false
+	for i := range runs {
+		if len(runs[i].Evidence.Dependencies) > 0 {
+			hasAnyRef = true
+		}
+		for _, dep := range runs[i].Evidence.Dependencies {
+			if dep.ResourceID == 0 {
+				continue
+			}
+			if _, dup := seen[dep.ResourceID]; !dup {
+				seen[dep.ResourceID] = struct{}{}
+				ids = append(ids, dep.ResourceID)
+			}
+		}
+		if runs[i].Execution != nil && runs[i].Execution.Summary != nil {
+			hasAnyRef = true
+			if tid := runs[i].Execution.Summary.TargetID; tid != 0 {
+				if _, dup := seen[tid]; !dup {
+					seen[tid] = struct{}{}
+					ids = append(ids, tid)
+				}
+			}
+		}
+	}
+	if !hasAnyRef {
+		return nil
+	}
+	if s.topology == nil || s.topology.repo == nil {
+		for i := range runs {
+			runs[i].Evidence.Dependencies = []model.InvestigationDependency{}
+			if runs[i].Execution != nil && runs[i].Execution.Summary != nil {
+				execCopy := *runs[i].Execution
+				execCopy.Summary = nil
+				runs[i].Execution = &execCopy
+			}
+		}
+		return nil
+	}
+	var visible map[uint64]*model.Resource
+	if len(ids) > 0 {
+		var err error
+		visible, err = s.topology.repo.GetResourcesByIDsContext(ctx, ids)
+		if err != nil {
+			return err
+		}
+	}
+	inScope := func(id uint64) bool {
+		if id == 0 {
+			return false
+		}
+		res, found := visible[id]
+		return found && res != nil && scope.Allows(res.EnvironmentID, res.OwnerID)
+	}
+	for i := range runs {
+		deps := make([]model.InvestigationDependency, 0, len(runs[i].Evidence.Dependencies))
+		for _, dep := range runs[i].Evidence.Dependencies {
+			if inScope(dep.ResourceID) {
+				deps = append(deps, dep)
+			}
+		}
+		runs[i].Evidence.Dependencies = deps
+		if runs[i].Execution != nil && runs[i].Execution.Summary != nil && !inScope(runs[i].Execution.Summary.TargetID) {
+			execCopy := *runs[i].Execution
+			execCopy.Summary = nil
+			runs[i].Execution = &execCopy
+		}
+	}
+	return nil
+}
+
 func (s *DeploymentService) ListInvestigations(ctx context.Context, owner uint64) ([]model.SavedInvestigationRun, error) {
 	if owner == 0 || s.runs == nil {
 		return nil, ErrValidationFailed
@@ -242,6 +323,9 @@ func (s *DeploymentService) ListInvestigations(ctx context.Context, owner uint64
 		}
 		runs[i].OwnedByCaller = true
 		filtered = append(filtered, runs[i])
+	}
+	if err := s.filterInvestigationRunsEvidenceForScope(ctx, filtered); err != nil {
+		return nil, err
 	}
 	return filtered, nil
 }
@@ -290,6 +374,9 @@ func (s *DeploymentService) ListVisibleInvestigations(ctx context.Context, calle
 		}
 		filtered = append(filtered, runs[i])
 	}
+	if err := s.filterInvestigationRunsEvidenceForScope(ctx, filtered); err != nil {
+		return nil, err
+	}
 	return filtered, nil
 }
 
@@ -311,6 +398,11 @@ func (s *DeploymentService) GetInvestigation(ctx context.Context, owner, runID u
 		run.Visibility = model.InvestigationVisibilityPersonal
 	}
 	run.OwnedByCaller = true
+	single := []model.SavedInvestigationRun{run}
+	if err := s.filterInvestigationRunsEvidenceForScope(ctx, single); err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	run = single[0]
 	if run.Execution != nil {
 		freshExec, accessErr := s.investigationExecution(ctx, owner, run.Execution.ExecutionID, run.Evidence.Dependencies)
 		if accessErr != nil {
@@ -324,7 +416,8 @@ func (s *DeploymentService) GetInvestigation(ctx context.Context, owner, runID u
 
 // GetVisibleInvestigation reads a run owned by caller or marked shared.
 // For non-owner viewers of a shared run, private executionId and lockEvidence
-// are stripped while non-sensitive execution summary metadata stays visible.
+// are stripped while non-sensitive execution summary metadata stays visible
+// (subject to the reader's live AccessScope on the referenced target).
 func (s *DeploymentService) GetVisibleInvestigation(ctx context.Context, caller, runID uint64) (model.SavedInvestigationRun, error) {
 	if caller == 0 || runID == 0 || s.runs == nil {
 		return model.SavedInvestigationRun{}, ErrValidationFailed
@@ -351,6 +444,11 @@ func (s *DeploymentService) GetVisibleInvestigation(ctx context.Context, caller,
 	if run.Visibility == "" {
 		run.Visibility = model.InvestigationVisibilityPersonal
 	}
+	single := []model.SavedInvestigationRun{run}
+	if err := s.filterInvestigationRunsEvidenceForScope(ctx, single); err != nil {
+		return model.SavedInvestigationRun{}, err
+	}
+	run = single[0]
 	if run.Execution != nil {
 		if run.OwnedByCaller {
 			freshExec, accessErr := s.investigationExecution(ctx, caller, run.Execution.ExecutionID, run.Evidence.Dependencies)

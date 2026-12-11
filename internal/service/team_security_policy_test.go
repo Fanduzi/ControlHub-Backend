@@ -110,7 +110,11 @@ func (r *stubWebhookServiceRepo) GetWebhookByID(context.Context, uint64) (*model
 	return r.rec, nil
 }
 
-func (r *stubWebhookServiceRepo) CreateWebhookWithAudit(_ context.Context, actor uint64, name, redactedURL, urlCiphertext, signingCipher string, events []string, format string, active bool, teamID *uint64, changes []model.AuditChange) (model.GovernanceWebhook, error) {
+func (r *stubWebhookServiceRepo) CreateWebhookWithAudit(_ context.Context, actor uint64, name, redactedURL string, sealFn WebhookCreateSealFunc, events []string, format string, active bool, teamID *uint64, changes []model.AuditChange) (model.GovernanceWebhook, error) {
+	urlCiphertext, signingCipher, err := sealFn(1)
+	if err != nil {
+		return model.GovernanceWebhook{}, err
+	}
 	r.lastURL = redactedURL
 	r.lastCT = urlCiphertext
 	r.changes = changes
@@ -149,6 +153,32 @@ func (r *stubWebhookServiceRepo) UpdateWebhookWithAudit(_ context.Context, _ uin
 
 func (r *stubWebhookServiceRepo) DeleteWebhookWithAudit(context.Context, uint64, uint64, []model.AuditChange) error {
 	return nil
+}
+
+func (r *stubWebhookServiceRepo) RewrapWebhooksWithAudit(_ context.Context, primaryKeyID string, _ uint64, rewrapFn WebhookRewrapFunc) (model.QueryCredentialSecretRewrapResult, error) {
+	res := model.QueryCredentialSecretRewrapResult{PrimaryKeyID: primaryKeyID}
+	if r.rec == nil {
+		return res, nil
+	}
+	res.TotalCount = 1
+	newURL, newURLCT, newSigCT, changed, err := rewrapFn(WebhookRewrapRow{
+		ID:                      r.rec.ID,
+		URL:                     r.rec.URL,
+		URLCiphertext:           r.rec.URLCiphertext,
+		SigningSecretCiphertext: r.rec.SigningSecretCiphertext,
+	})
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, err
+	}
+	if changed {
+		r.rec.URL = newURL
+		r.rec.URLCiphertext = newURLCT
+		r.rec.SigningSecretCiphertext = newSigCT
+		res.RewrappedCount = 1
+	} else {
+		res.SkippedCount = 1
+	}
+	return res, nil
 }
 
 func (r *stubWebhookServiceRepo) ListDeliveries(context.Context, uint64, int) ([]model.GovernanceWebhookDelivery, error) {
@@ -190,7 +220,7 @@ func TestWebhookService_EncryptedURLRedactionAndReplayFormatLock(t *testing.T) {
 	if repo.lastCT == "" || strings.Contains(repo.lastCT, "secret-wecom-token") {
 		t.Fatal("URLCiphertext must be encrypted and non-empty")
 	}
-	decryptedURL, err := cipher.Decrypt(repo.lastCT)
+	decryptedURL, err := cipher.DecryptURL(created.ID, repo.lastCT)
 	if err != nil || decryptedURL != rawSecretURL {
 		t.Fatalf("Decrypt(URLCiphertext) = (%q, %v), want original URL", decryptedURL, err)
 	}

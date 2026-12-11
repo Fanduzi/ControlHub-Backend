@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	stdpath "path"
 	"strings"
 	"syscall"
 	"time"
@@ -181,9 +182,12 @@ func ValidateURLForFormat(raw, format string, allowPrivate bool) (string, error)
 
 // RedactURL replaces secret query parameter values (such as WeCom ?key=... or
 // DingTalk ?access_token=...) and known path-embedded webhook tokens (Slack
-// /services/... and Feishu/Lark /open-apis/bot/v2/hook/<token>) with masked
-// tokens ("****abcd" or "****") so secret credentials never appear in API
-// responses, audit trails, or logs.
+// /services/..., /workflows/..., /triggers/..., Feishu/Lark
+// /open-apis/bot/v2/hook/<token>, and Discord /api[/v<N>]/webhooks/<id>/<token>,
+// including official subdomains, non-normalized paths, and proxy prefixes) with
+// URL-safe masked tokens ("****abcd" or "****") so secret credentials never
+// appear in API responses, audit trails, or logs. RedactURL is strictly
+// idempotent: RedactURL(RedactURL(u)) == RedactURL(u).
 func RedactURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -194,7 +198,7 @@ func RedactURL(raw string) string {
 		return trimmed
 	}
 	redactedPath := parsed.EscapedPath()
-	changed := false
+	changed := parsed.User != nil || parsed.Fragment != ""
 	if nextPath, ok := redactWebhookSecretPath(parsed.Hostname(), parsed.Path); ok {
 		redactedPath = nextPath
 		changed = true
@@ -235,48 +239,169 @@ func RedactURL(raw string) string {
 	return out.String()
 }
 
-func redactWebhookSecretPath(host, path string) (string, bool) {
-	const feishuPrefix = "/open-apis/bot/v2/hook/"
-	if strings.HasPrefix(path, feishuPrefix) {
-		rest := strings.TrimPrefix(path, feishuPrefix)
-		if rest != "" {
-			segs := strings.Split(rest, "/")
-			for i, seg := range segs {
-				if seg != "" {
-					segs[i] = maskQuerySecret(seg)
-				}
-			}
-			return feishuPrefix + strings.Join(segs, "/"), true
-		}
+func redactWebhookSecretPath(host, rawPath string) (string, bool) {
+	if rawPath == "" {
+		return rawPath, false
+	}
+	clean := stdpath.Clean("/" + rawPath)
+	if clean == "/" {
+		return rawPath, false
+	}
+	segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	lowerSegs := make([]string, len(segs))
+	for i, seg := range segs {
+		lowerSegs[i] = strings.ToLower(seg)
 	}
 	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
-	const slackPrefix = "/services/"
-	if (lowerHost == "hooks.slack.com" || lowerHost == "hooks.slack-gov.com") && strings.HasPrefix(path, slackPrefix) {
-		rest := strings.TrimPrefix(path, slackPrefix)
-		if rest != "" {
-			segs := strings.Split(rest, "/")
-			lastNonEmpty := -1
-			for i, seg := range segs {
-				if seg != "" {
-					lastNonEmpty = i
-				}
+
+	// 1. Feishu / Lark webhook path (/open-apis/bot/v2/hook/<token>) at any
+	// segment boundary (covers official hosts, double-slashes, dot-segments,
+	// and reverse-proxy path prefixes).
+	for i := 0; i+4 < len(segs); i++ {
+		if lowerSegs[i] == "open-apis" && lowerSegs[i+1] == "bot" && lowerSegs[i+2] == "v2" && lowerSegs[i+3] == "hook" {
+			masked := make([]string, len(segs))
+			copy(masked, segs)
+			for j := i + 4; j < len(masked); j++ {
+				masked[j] = maskQuerySecret(masked[j])
 			}
-			if lastNonEmpty >= 0 {
-				for i, seg := range segs {
-					if seg == "" {
-						continue
-					}
-					if i == lastNonEmpty {
-						segs[i] = maskQuerySecret(seg)
-					} else {
-						segs[i] = "****"
-					}
-				}
-				return slackPrefix + strings.Join(segs, "/"), true
+			return "/" + strings.Join(masked, "/"), true
+		}
+	}
+
+	// 2. Slack official incoming webhooks (/services/..., /workflows/..., /triggers/...).
+	if lowerHost == "hooks.slack.com" || lowerHost == "hooks.slack-gov.com" {
+		for i := 0; i+1 < len(segs); i++ {
+			if lowerSegs[i] == "services" || lowerSegs[i] == "workflows" || lowerSegs[i] == "triggers" {
+				return maskTrailingSlice(segs, i+1), true
 			}
 		}
 	}
-	return path, false
+
+	// 3. Standard Slack incoming webhook shape (/services/T.../B.../<secret> or
+	// Enterprise Grid /services/E.../T.../B.../<secret>) at any segment boundary,
+	// covering corporate reverse proxies and local test servers.
+	for i := 0; i+3 < len(segs); i++ {
+		if lowerSegs[i] == "services" && isSlackServicesShape(segs[i+1:]) {
+			return maskTrailingSlice(segs, i+1), true
+		}
+	}
+
+	// 4. Discord webhooks (/api/webhooks/<id>/<token> and versioned
+	// /api/v<N>/webhooks/<id>/<token>, including official subdomains and
+	// optional trailing /slack or /github compatibility suffixes, plus proxied
+	// paths bearing a numeric Discord snowflake ID).
+	discordHost := isDiscordHost(lowerHost)
+	for i := 0; i+2 < len(segs); i++ {
+		if lowerSegs[i] != "api" {
+			continue
+		}
+		tailIdx := -1
+		if lowerSegs[i+1] == "webhooks" && i+2 < len(segs) {
+			tailIdx = i + 2
+		} else if i+3 < len(segs) && isAPIVersionSegment(lowerSegs[i+1]) && lowerSegs[i+2] == "webhooks" {
+			tailIdx = i + 3
+		}
+		if tailIdx < 0 {
+			continue
+		}
+		tail := segs[tailIdx:]
+		if !discordHost && (len(tail) < 2 || (!isDiscordSnowflakeID(tail[0]) && tail[0] != "****")) {
+			continue
+		}
+		masked := make([]string, len(segs))
+		copy(masked, segs)
+		masked[tailIdx] = "****"
+		if tailIdx+1 < len(masked) {
+			masked[tailIdx+1] = maskQuerySecret(masked[tailIdx+1])
+		}
+		for j := tailIdx + 2; j < len(masked); j++ {
+			if j == tailIdx+2 && j == len(masked)-1 && (lowerSegs[j] == "slack" || lowerSegs[j] == "github") {
+				continue
+			}
+			masked[j] = "****"
+		}
+		return "/" + strings.Join(masked, "/"), true
+	}
+
+	return rawPath, false
+}
+
+func isDiscordHost(lowerHost string) bool {
+	return lowerHost == "discord.com" ||
+		lowerHost == "discordapp.com" ||
+		strings.HasSuffix(lowerHost, ".discord.com") ||
+		strings.HasSuffix(lowerHost, ".discordapp.com")
+}
+
+func isAPIVersionSegment(seg string) bool {
+	if len(seg) < 2 || seg[0] != 'v' {
+		return false
+	}
+	for i := 1; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isDiscordSnowflakeID(seg string) bool {
+	if len(seg) < 15 || len(seg) > 22 {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSlackServicesShape(tail []string) bool {
+	if len(tail) < 3 {
+		return false
+	}
+	return isSlackIDSegment(tail[0], 'T', 'E') && isSlackIDSegment(tail[1], 'B', 'T')
+}
+
+func isSlackIDSegment(seg string, prefixes ...byte) bool {
+	if seg == "****" {
+		return true
+	}
+	if len(seg) < 3 {
+		return false
+	}
+	matchedPrefix := false
+	for _, p := range prefixes {
+		if seg[0] == p {
+			matchedPrefix = true
+			break
+		}
+	}
+	if !matchedPrefix {
+		return false
+	}
+	for i := 1; i < len(seg); i++ {
+		ch := seg[i]
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func maskTrailingSlice(segs []string, startIdx int) string {
+	masked := make([]string, len(segs))
+	copy(masked, segs)
+	lastIdx := len(masked) - 1
+	for i := startIdx; i < len(masked); i++ {
+		if i == lastIdx {
+			masked[i] = maskQuerySecret(masked[i])
+		} else {
+			masked[i] = "****"
+		}
+	}
+	return "/" + strings.Join(masked, "/")
 }
 
 func maskQuerySecret(val string) string {
@@ -284,7 +409,32 @@ func maskQuerySecret(val string) string {
 	if len(runes) <= 4 {
 		return "****"
 	}
-	return "****" + string(runes[len(runes)-4:])
+	tail := runes[len(runes)-4:]
+	var b strings.Builder
+	b.Grow(8)
+	b.WriteString("****")
+	hasSafeChar := false
+	for _, r := range tail {
+		if isURLSafeMaskRune(r) {
+			b.WriteRune(r)
+			if r != '*' {
+				hasSafeChar = true
+			}
+		} else {
+			b.WriteByte('*')
+		}
+	}
+	if !hasSafeChar {
+		return "****"
+	}
+	return b.String()
+}
+
+func isURLSafeMaskRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '-' || r == '_' || r == '.' || r == '*'
 }
 
 // IsAlwaysDeniedInternalAddr reports whether addr is unconditionally forbidden

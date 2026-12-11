@@ -302,6 +302,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPut, "/admin/teams/1/scopes"},
 		{http.MethodGet, "/admin/webhooks/1/deliveries"},
 		{http.MethodPost, "/admin/webhooks/1/deliveries/1/replay"},
+		{http.MethodPost, "/admin/webhooks/rewrap"},
 		{http.MethodPost, "/api/v1/alert-webhooks/test-integration-key"},
 		{http.MethodGet, "/admin/alert-integrations"},
 		{http.MethodPost, "/admin/alert-integrations"},

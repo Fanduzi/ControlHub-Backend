@@ -15,16 +15,17 @@ func TestOpenAPIV130Wave2DiscoveryAndSREContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.3.0" {
-		t.Fatalf("info.version = %q, want 1.3.0", doc.Info.Version)
+	if doc.Info == nil || doc.Info.Version != "1.3.1" {
+		t.Fatalf("info.version = %q, want 1.3.1", doc.Info.Version)
 	}
 
-	// All 4 Wave 2 endpoints must remain strictly operator-session-only (never machineCredential).
+	// All Wave 2 + v1.3.1 endpoints must remain strictly operator-session-only (never machineCredential).
 	for _, route := range []struct {
 		method, path string
 		statuses     []string
 	}{
 		{"POST", "/admin/runbook-targets/rewrap", []string{"200", "400", "401", "403"}},
+		{"POST", "/admin/webhooks/rewrap", []string{"200", "400", "401", "403"}},
 		{"GET", "/ops/discovery-runs", []string{"200", "400", "401", "404"}},
 		{"GET", "/ops/metrics/sre", []string{"200", "400", "401", "404"}},
 		{"GET", "/ops/metrics/sre/trends", []string{"200", "400", "401", "404"}},
@@ -85,5 +86,12 @@ func TestOpenAPIV130Wave2DiscoveryAndSREContract(t *testing.T) {
 				t.Fatalf("%s.%s must use 2-branch oneOf for OpenAPI 3.1 nullability", check.schema, field)
 			}
 		}
+	}
+
+	// Verify SREFleetMetrics.ciCompletenessRate documents its operational completeness formula.
+	fleetSchema := doc.Components.Schemas["SREFleetMetrics"]
+	ciRateProp := fleetSchema.Value.Properties["ciCompletenessRate"]
+	if ciRateProp == nil || ciRateProp.Value == nil || ciRateProp.Value.Description == "" {
+		t.Fatal("SREFleetMetrics.ciCompletenessRate must document its completeness formula")
 	}
 }

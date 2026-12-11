@@ -19,6 +19,7 @@ type webhookAPI interface {
 	Create(ctx context.Context, actor service.AuthenticatedUser, input model.GovernanceWebhookCreateInput) (model.GovernanceWebhook, error)
 	Update(ctx context.Context, actor service.AuthenticatedUser, id uint64, input model.GovernanceWebhookUpdateInput) (model.GovernanceWebhook, error)
 	Delete(ctx context.Context, actor service.AuthenticatedUser, id uint64) error
+	RewrapAll(ctx context.Context, actor service.AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error)
 	TestPing(ctx context.Context, actor service.AuthenticatedUser, id uint64) (model.GovernanceWebhookTestResult, error)
 	ListDeliveries(ctx context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error)
 	ReplayDelivery(ctx context.Context, actor service.AuthenticatedUser, webhookID, deliveryID uint64) (model.GovernanceWebhookDelivery, error)
@@ -268,8 +269,36 @@ func handleReplayWebhookDelivery(svc webhookAPI) http.HandlerFunc {
 	}
 }
 
+func handleRewrapWebhooks(svc webhookAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		if actor.Role != adminRoleName {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "admin role required to manage governance webhooks")
+			return
+		}
+		var empty struct{}
+		if err := decodeStrictUserAdminBody(r, true, emptyBodyAllowedFields, &empty); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		res, err := svc.RewrapAll(r.Context(), actor)
+		if err != nil {
+			writeWebhookError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
 func writeWebhookError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, service.ErrQueryCredentialForbidden):
+		writeJSONError(w, http.StatusForbidden, "forbidden", "admin role required to manage governance webhooks")
 	case errors.Is(err, service.ErrWebhookURLForbidden):
 		writeJSONError(w, http.StatusBadRequest, "webhook_url_forbidden", err.Error())
 	case errors.Is(err, service.ErrValidationFailed):

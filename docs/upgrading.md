@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,9 +27,21 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.2.0 -> v1.3.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.3.0 -> v1.3.1`)
 
-ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056`), verified against real MySQL 8.0 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `56 -> 54 -> 56`, `56 -> 52 -> 56`, `56 -> 50 -> 56`, and `controlhub doctor --json`).
+ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056`), verified against real MySQL 8.0 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `56 -> 54 -> 56`, `56 -> 52 -> 56`, `56 -> 50 -> 56`, and `controlhub doctor --json`).
+
+### What Changes in `v1.3.1` (Zero New Schema Migrations — Schema Remains `56`)
+
+- **Zero DB Migrations (`schemaVersion: 56`) & Rolling-Upgrade Order**: `v1.3.1` introduces no new SQL migrations. However, newly created, updated, or rewrapped `governance_webhooks` rows are sealed as rotating Vault `cv1.` envelopes (`governance-webhook-url:<id>` / `governance-webhook-secret:<id>` AAD) which `v1.3.0` replicas cannot decrypt. **Complete rolling all API/worker replicas to `v1.3.1` before mutating webhooks or running `vault rewrap` / `POST /admin/webhooks/rewrap`.** Rollback to `v1.3.0` (`helm rollback`) is seamless only before any webhook is written or rewrapped as `cv1.`; once `cv1.` webhook ciphertexts exist, rolling back to `v1.3.0` requires restoring a pre-upgrade DB backup or re-saving affected webhooks on `v1.3.0`.
+- **Governance Webhook Path-Secret Redaction & Vault Rewrap/Backfill (`POST /admin/webhooks/rewrap` & `controlhub vault rewrap`)**:
+  - `governance_webhooks` URL and signing secret ciphertexts now seal under the rotating AES-256-GCM Vault keyring (`CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`) with per-row, per-column AAD while transparently decrypting legacy `wh1.` envelopes and earlier `JWT_SECRET`-only `cv1.derived-v1.` envelopes.
+  - After all replicas are running `v1.3.1`, run `controlhub vault rewrap` (or invoke `POST /admin/webhooks/rewrap` as a fresh administrator) to backfill any pre-`00052` plaintext webhook rows into `url_ciphertext`, re-encrypt legacy `wh1.` / `cv1.derived-v1.` / legacy-key webhook ciphertexts under the active primary vault key, and re-redact stored Slack/Feishu/Lark/Discord path-embedded webhook tokens in `governance_webhooks.url`. `controlhub vault rewrap` covers `query_credential_secrets`, `runbook_targets`, and `governance_webhooks` atomically in one shot.
+  - **Legacy `wh1.` / `derived-v1` CLI Requirement**: When running `controlhub vault rewrap` with `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY` set against pre-`v1.3.1` `wh1.` rows (or rows previously sealed in `JWT_SECRET`-only mode), keep `JWT_SECRET` set in the CLI environment during the migration pass; omitting `JWT_SECRET` when `wh1.` rows exist fails closed with `legacy wh1 webhook ciphertext requires JWT_SECRET to decrypt`.
+- **Dedicated Kubernetes Discovery Collector ServiceAccount (`charts/controlhub`)**:
+  - When `k8sDiscoveryCollector.enabled=true`, the Helm chart now provisions a dedicated `ServiceAccount` (`<fullname>-k8s-discovery`, configurable via `k8sDiscoveryCollector.serviceAccount`) and binds `ClusterRoleBinding` strictly to that collector ServiceAccount so the main ControlHub API server `Deployment` never holds Kubernetes API read credentials even if `serviceAccount.automount` is changed.
+- **Pre-`v1.1.0` Direct Upgrade Reminder (`environments.tier`)**:
+  - Operators upgrading directly from pre-`v1.1.0` (`schemaVersion < 52`) who maintain custom non-production environments (such as `uat`, `preprod`, or `sandbox`) should verify `GET /environments` immediately after migration `00052` runs: unknown slugs default fail-closed to `tier='production'` and must be explicitly updated if they are non-production environments.
 
 ### What Changes in `v1.3.0` (`00055` & `00056`)
 
@@ -82,16 +94,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.3.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.3.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.3.1 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.3.1 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.3.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.3.1 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.3.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.3.1 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -130,7 +142,7 @@ controlhub migrate up
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.2.0` Application Replicas
+### Step 5: Roll Out `v1.3.1` Application Replicas
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -138,7 +150,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.2.0 \
+  --version 1.3.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -146,13 +158,13 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary
 
-Update the image tag to `ghcr.io/fanduzi/controlhub:v1.2.0` (or replace the `controlhub` binary), restart replicas one by one, and wait for readiness on each node.
+Update the image tag to `ghcr.io/fanduzi/controlhub:v1.3.1` (or replace the `controlhub` binary), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
-1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 54` / `expectedSchemaVersion: 54`.
+1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 56` / `expectedSchemaVersion: 56`.
 2. Re-run `controlhub doctor` (or `controlhub doctor --json`) and verify exit code `0` with `schema`, `ha_readiness`, and `security_policy` reporting `OK`.
-3. If `credential_vault` reports a `WARN` for secrets sealed under legacy encryption keys, schedule a zero-downtime `controlhub vault rewrap` (see Section 3).
+3. Run `controlhub vault rewrap` (or `POST /admin/webhooks/rewrap`, `POST /admin/runbook-targets/rewrap`, and `POST /admin/query-credential-secrets/rewrap`) to backfill legacy plaintext webhook URLs, re-redact Slack/Feishu/Lark path tokens, and re-encrypt any secrets sealed under legacy vault keys.
 
 ### Application Rollback Procedure
 
@@ -209,11 +221,11 @@ When rotating `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`:
 
 1. Set the new key as `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`, assign a new `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID` (e.g., `k2`), and keep the old key in `CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS` (e.g., `k1=<old-base64-key>`).
 2. Roll ControlHub replicas with the updated keyring so both new and legacy ciphertexts decrypt seamlessly.
-3. Run `controlhub vault rewrap` (or trigger `POST /admin/query-credential-secrets/rewrap` as an admin):
+3. Run `controlhub vault rewrap` (or trigger `POST /admin/query-credential-secrets/rewrap`, `POST /admin/runbook-targets/rewrap`, and `POST /admin/webhooks/rewrap` as a fresh admin):
    ```bash
    controlhub vault rewrap
    ```
-   All legacy-keyed rows in `query_credential_secrets` are re-encrypted under the primary key ID in one transaction and audited via a counts-only `query.credential.vault_rewrapped` event.
+   All legacy-keyed rows in `query_credential_secrets`, `runbook_targets`, and `governance_webhooks` (including pre-`00052` plaintext webhook URL backfill and path-secret re-redaction) are re-encrypted under the primary key ID in atomic `FOR UPDATE` transactions and audited via counts-only `*.vault_rewrapped` events.
 4. Run `controlhub doctor` to confirm `legacySealedSecretCount: 0` before retiring the legacy key from `CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS`.
 
 ### Audit Retention Pruning (`controlhub audit prune`)

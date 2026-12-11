@@ -50,6 +50,24 @@ type WebhookUpdatePatch struct {
 	TeamIDSet               bool
 }
 
+// WebhookRewrapRow holds the encrypted and display fields inspected during an
+// atomic vault rewrap and legacy plaintext URL backfill pass.
+type WebhookRewrapRow struct {
+	ID                      uint64
+	URL                     string
+	URLCiphertext           string
+	SigningSecretCiphertext string
+}
+
+// WebhookRewrapFunc computes updated display URL and ciphertexts for one
+// governance_webhooks row inside an atomic FOR UPDATE transaction.
+type WebhookRewrapFunc func(row WebhookRewrapRow) (newURL, newURLCiphertext, newSigningCiphertext string, changed bool, err error)
+
+// WebhookCreateSealFunc seals the destination URL and HMAC signing secret
+// bound strictly to the newly inserted governance_webhooks row ID inside the
+// same atomic SQL transaction.
+type WebhookCreateSealFunc func(webhookID uint64) (urlCiphertext, signingSecretCiphertext string, err error)
+
 // WebhookRepository defines durable CRUD persistence for governed webhooks and
 // their delivery history.
 type WebhookRepository interface {
@@ -58,7 +76,8 @@ type WebhookRepository interface {
 	CreateWebhookWithAudit(
 		ctx context.Context,
 		actorUserID uint64,
-		name, redactedURL, urlCiphertext, signingSecretCiphertext string,
+		name, redactedURL string,
+		sealFn WebhookCreateSealFunc,
 		eventTypes []string,
 		payloadFormat string,
 		isActive bool,
@@ -73,6 +92,12 @@ type WebhookRepository interface {
 		changes []model.AuditChange,
 	) (model.GovernanceWebhook, error)
 	DeleteWebhookWithAudit(ctx context.Context, actorUserID uint64, id uint64, changes []model.AuditChange) error
+	RewrapWebhooksWithAudit(
+		ctx context.Context,
+		primaryKeyID string,
+		actorUserID uint64,
+		rewrapFn WebhookRewrapFunc,
+	) (model.QueryCredentialSecretRewrapResult, error)
 	ListDeliveries(ctx context.Context, webhookID uint64, limit int) ([]model.GovernanceWebhookDelivery, error)
 	GetDeliveryByID(ctx context.Context, webhookID, deliveryID uint64) (*model.GovernanceWebhookDelivery, error)
 	RecordReplayDeliveryWithAudit(
@@ -158,15 +183,17 @@ func (s *WebhookService) Create(ctx context.Context, actor AuthenticatedUser, in
 		return model.GovernanceWebhook{}, fmt.Errorf("%w: teamId must be a positive integer", ErrValidationFailed)
 	}
 
-	urlCiphertext, err := s.cipher.Encrypt(normalizedURL)
-	if err != nil {
-		return model.GovernanceWebhook{}, fmt.Errorf("encrypt webhook url: %w", err)
-	}
 	redactedURL := webhook.RedactURL(normalizedURL)
-
-	ciphertext, err := s.cipher.Encrypt(secret)
-	if err != nil {
-		return model.GovernanceWebhook{}, fmt.Errorf("encrypt webhook secret: %w", err)
+	sealFn := func(webhookID uint64) (string, string, error) {
+		urlCiphertext, err := s.cipher.EncryptURL(webhookID, normalizedURL)
+		if err != nil {
+			return "", "", fmt.Errorf("encrypt webhook url: %w", err)
+		}
+		ciphertext, err := s.cipher.EncryptSigningSecret(webhookID, secret)
+		if err != nil {
+			return "", "", fmt.Errorf("encrypt webhook secret: %w", err)
+		}
+		return urlCiphertext, ciphertext, nil
 	}
 
 	changes := []model.AuditChange{
@@ -179,7 +206,7 @@ func (s *WebhookService) Create(ctx context.Context, actor AuthenticatedUser, in
 	if input.TeamID != nil {
 		changes = append(changes, model.AuditChange{Field: "teamId", Operation: model.AuditChangeAdd, After: *input.TeamID})
 	}
-	created, err := s.repo.CreateWebhookWithAudit(ctx, actor.ID, name, redactedURL, urlCiphertext, ciphertext, events, payloadFormat, isActive, input.TeamID, changes)
+	created, err := s.repo.CreateWebhookWithAudit(ctx, actor.ID, name, redactedURL, sealFn, events, payloadFormat, isActive, input.TeamID, changes)
 	if err != nil {
 		return model.GovernanceWebhook{}, err
 	}
@@ -233,7 +260,7 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 		if err != nil {
 			return model.GovernanceWebhook{}, err
 		}
-		urlCT, err := s.cipher.Encrypt(u)
+		urlCT, err := s.cipher.EncryptURL(id, u)
 		if err != nil {
 			return model.GovernanceWebhook{}, fmt.Errorf("encrypt updated webhook url: %w", err)
 		}
@@ -255,7 +282,7 @@ func (s *WebhookService) Update(ctx context.Context, actor AuthenticatedUser, id
 		if err != nil {
 			return model.GovernanceWebhook{}, err
 		}
-		ct, err := s.cipher.Encrypt(secret)
+		ct, err := s.cipher.EncryptSigningSecret(id, secret)
 		if err != nil {
 			return model.GovernanceWebhook{}, fmt.Errorf("encrypt rotated webhook secret: %w", err)
 		}
@@ -319,11 +346,32 @@ func (s *WebhookService) Delete(ctx context.Context, actor AuthenticatedUser, id
 	return s.repo.DeleteWebhookWithAudit(ctx, actor.ID, id, changes)
 }
 
+// RewrapAll backfills legacy pre-00052 plaintext webhook URLs into
+// url_ciphertext, re-encrypts legacy-keyed webhook URL and signing secret
+// ciphertexts under the active primary key, re-redacts drifted display URLs,
+// and records a counts-only governance_webhook.vault_rewrapped audit event.
+func (s *WebhookService) RewrapAll(ctx context.Context, actor AuthenticatedUser) (model.QueryCredentialSecretRewrapResult, error) {
+	if !isAdmin(actor) || actor.ID == 0 {
+		return model.QueryCredentialSecretRewrapResult{}, ErrQueryCredentialForbidden
+	}
+	if s.cipher == nil {
+		return model.QueryCredentialSecretRewrapResult{}, errors.New("webhook secret cipher is not configured")
+	}
+	primaryKeyID := s.cipher.PrimaryKeyID()
+	return s.repo.RewrapWebhooksWithAudit(ctx, primaryKeyID, actor.ID, func(row WebhookRewrapRow) (string, string, string, bool, error) {
+		newURL, newURLCT, newSigCT, changed, err := s.cipher.RewrapRow(row.ID, row.URL, row.URLCiphertext, row.SigningSecretCiphertext)
+		if err != nil {
+			return "", "", "", false, fmt.Errorf("rewrap governance webhook %d: %w", row.ID, err)
+		}
+		return newURL, newURLCT, newSigCT, changed, nil
+	})
+}
+
 func (s *WebhookService) decryptWebhookURL(rec model.GovernanceWebhookRecord) (string, error) {
 	if rec.URLCiphertext == "" {
 		return rec.URL, nil
 	}
-	decrypted, err := s.cipher.Decrypt(rec.URLCiphertext)
+	decrypted, err := s.cipher.DecryptURL(rec.ID, rec.URLCiphertext)
 	if err != nil {
 		return "", fmt.Errorf("decrypt webhook url: %w", err)
 	}
@@ -342,7 +390,7 @@ func (s *WebhookService) TestPing(ctx context.Context, actor AuthenticatedUser, 
 	if err != nil {
 		return model.GovernanceWebhookTestResult{}, err
 	}
-	secret, err := s.cipher.Decrypt(rec.SigningSecretCiphertext)
+	secret, err := s.cipher.DecryptSigningSecret(rec.ID, rec.SigningSecretCiphertext)
 	if err != nil {
 		return model.GovernanceWebhookTestResult{}, fmt.Errorf("decrypt webhook signing secret: %w", err)
 	}
@@ -404,7 +452,7 @@ func (s *WebhookService) ReplayDelivery(ctx context.Context, actor Authenticated
 	if err != nil {
 		return model.GovernanceWebhookDelivery{}, err
 	}
-	secret, err := s.cipher.Decrypt(rec.SigningSecretCiphertext)
+	secret, err := s.cipher.DecryptSigningSecret(rec.ID, rec.SigningSecretCiphertext)
 	if err != nil {
 		return model.GovernanceWebhookDelivery{}, fmt.Errorf("decrypt webhook signing secret: %w", err)
 	}

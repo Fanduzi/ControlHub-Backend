@@ -12,6 +12,8 @@ import (
 	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
+	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/webhook"
 )
 
 // ResolveVaultKeyring constructs the AES-256-GCM vault keyring from the exact
@@ -39,10 +41,19 @@ func ResolveVaultKeyring(getenv func(string) string) (*credvault.Keyring, error)
 	return credvault.NewDerivedKeyring(jwtSecret, legacyKeys)
 }
 
-// RunVaultRewrap re-encrypts all legacy-keyed query_credential_secrets AND
-// runbook_targets auth ciphertexts under keyring.PrimaryKeyID() and records
-// counts-only audit events ([W1-P0-7]).
+// RunVaultRewrap re-encrypts all legacy-keyed query_credential_secrets,
+// runbook_targets auth ciphertexts, AND governance_webhooks (including legacy
+// pre-00052 plaintext URL backfill and path-secret re-redaction) under
+// keyring.PrimaryKeyID() and records counts-only audit events.
 func RunVaultRewrap(ctx context.Context, db *sql.DB, keyring *credvault.Keyring) (model.QueryCredentialSecretRewrapResult, error) {
+	return RunVaultRewrapWithLegacyWebhookSecret(ctx, db, keyring, "")
+}
+
+// RunVaultRewrapWithLegacyWebhookSecret runs the full vault rewrap across
+// query_credential_secrets, runbook_targets, and governance_webhooks,
+// optionally providing legacyJWTSecret so pre-v1.3.1 "wh1." webhook envelopes
+// decrypt and migrate onto keyring.PrimaryKeyID() in the same pass.
+func RunVaultRewrapWithLegacyWebhookSecret(ctx context.Context, db *sql.DB, keyring *credvault.Keyring, legacyJWTSecret string) (model.QueryCredentialSecretRewrapResult, error) {
 	if keyring == nil {
 		return model.QueryCredentialSecretRewrapResult{}, errors.New("vault keyring is required")
 	}
@@ -80,6 +91,25 @@ func RunVaultRewrap(ctx context.Context, db *sql.DB, keyring *credvault.Keyring)
 	credRes.TotalCount += targetRes.TotalCount
 	credRes.RewrappedCount += targetRes.RewrappedCount
 	credRes.SkippedCount += targetRes.SkippedCount
+
+	webhookCipher, err := webhook.NewKeyringSecretCipher(keyring, legacyJWTSecret)
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, fmt.Errorf("initialize webhook vault cipher: %w", err)
+	}
+	webhookRepo := mysql.NewWebhookRepository(db)
+	webhookRes, err := webhookRepo.RewrapWebhooksWithAudit(ctx, primaryKeyID, 0, func(row service.WebhookRewrapRow) (string, string, string, bool, error) {
+		newURL, newURLCT, newSigCT, changed, rwErr := webhookCipher.RewrapRow(row.ID, row.URL, row.URLCiphertext, row.SigningSecretCiphertext)
+		if rwErr != nil {
+			return "", "", "", false, fmt.Errorf("rewrap governance webhook %d: %w", row.ID, rwErr)
+		}
+		return newURL, newURLCT, newSigCT, changed, nil
+	})
+	if err != nil {
+		return model.QueryCredentialSecretRewrapResult{}, err
+	}
+	credRes.TotalCount += webhookRes.TotalCount
+	credRes.RewrappedCount += webhookRes.RewrappedCount
+	credRes.SkippedCount += webhookRes.SkippedCount
 	return credRes, nil
 }
 

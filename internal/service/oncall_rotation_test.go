@@ -102,6 +102,46 @@ func TestResolveCivilHandoffUTC_DSTGolden(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("midnight spring-forward DST resolves to 01:00 on transition day (America/Santiago and Asia/Beirut)", func(t *testing.T) {
+		santiago, err := time.LoadLocation("America/Santiago")
+		if err != nil {
+			t.Fatalf("load America/Santiago: %v", err)
+		}
+		// Chile springs forward on 2026-09-06 at local midnight: 2026-09-05 23:59:59 -04 -> 2026-09-06 01:00:00 -03 (04:00Z).
+		gotSantiagoMidnight := ResolveCivilHandoffUTC(2026, time.September, 6, 0, 0, santiago)
+		wantSantiagoMidnight := time.Date(2026, time.September, 6, 4, 0, 0, 0, time.UTC)
+		if !gotSantiagoMidnight.Equal(wantSantiagoMidnight) {
+			t.Fatalf("America/Santiago 2026-09-06 00:00 = %s (local %s), want %s (2026-09-06T01:00:00-03:00)",
+				gotSantiagoMidnight.Format(time.RFC3339), gotSantiagoMidnight.In(santiago).Format(time.RFC3339), wantSantiagoMidnight.Format(time.RFC3339))
+		}
+		if local := gotSantiagoMidnight.In(santiago); local.Day() != 6 || local.Hour() != 1 || local.Minute() != 0 {
+			t.Fatalf("America/Santiago local = %s, want 2026-09-06 01:00", local.Format(time.RFC3339))
+		}
+
+		gotSantiago0030 := ResolveCivilHandoffUTC(2026, time.September, 6, 0, 30, santiago)
+		wantSantiago0030 := time.Date(2026, time.September, 6, 4, 30, 0, 0, time.UTC)
+		if !gotSantiago0030.Equal(wantSantiago0030) {
+			t.Fatalf("America/Santiago 2026-09-06 00:30 = %s (local %s), want %s",
+				gotSantiago0030.Format(time.RFC3339), gotSantiago0030.In(santiago).Format(time.RFC3339), wantSantiago0030.Format(time.RFC3339))
+		}
+
+		// Positive-offset midnight spring-forward: Asia/Beirut 2026-03-29 jumps 00:00 +02 -> 01:00 +03 (2026-03-28T22:00:00Z).
+		// Without pre-gap dayStart.Add(-time.Second), Go's normalized dayStart (+03) wrongly resolves this to 2026-03-28 23:00+02!
+		beirut, err := time.LoadLocation("Asia/Beirut")
+		if err != nil {
+			t.Fatalf("load Asia/Beirut: %v", err)
+		}
+		gotBeirutMidnight := ResolveCivilHandoffUTC(2026, time.March, 29, 0, 0, beirut)
+		wantBeirutMidnight := time.Date(2026, time.March, 28, 22, 0, 0, 0, time.UTC)
+		if !gotBeirutMidnight.Equal(wantBeirutMidnight) {
+			t.Fatalf("Asia/Beirut 2026-03-29 00:00 = %s (local %s), want %s (2026-03-29T01:00:00+03:00)",
+				gotBeirutMidnight.Format(time.RFC3339), gotBeirutMidnight.In(beirut).Format(time.RFC3339), wantBeirutMidnight.Format(time.RFC3339))
+		}
+		if local := gotBeirutMidnight.In(beirut); local.Day() != 29 || local.Hour() != 1 || local.Minute() != 0 {
+			t.Fatalf("Asia/Beirut local = %s, want 2026-03-29 01:00", local.Format(time.RFC3339))
+		}
+	})
 }
 
 func TestBuildScheduleTimeline_VersionedMembersAndOverrides(t *testing.T) {

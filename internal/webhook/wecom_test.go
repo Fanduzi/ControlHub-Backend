@@ -50,10 +50,162 @@ func TestRedactURL_MasksSecretQueryParams(t *testing.T) {
 		t.Fatalf("RedactURL(feishu) = %q, want https://open.feishu.cn/open-apis/bot/v2/hook/****5678", gotFeishu)
 	}
 
-	// Plain webhook URL without query/path secrets stays untouched.
-	plain := "https://hooks.example.com/webhooks/controlhub"
-	if got := RedactURL(plain); got != plain {
-		t.Fatalf("RedactURL(plain) = %q, want %q", got, plain)
+	// Lark international domain, Slack GovCloud, Slack proxy/test host, Discord, and idempotency.
+	gotLark := RedactURL("https://open.larksuite.com/open-apis/bot/v2/hook/lark-secret-token-abcd?sign=rawsign9999")
+	if strings.Contains(gotLark, "lark-secret") || strings.Contains(gotLark, "rawsign") {
+		t.Fatalf("RedactURL leaked Lark path or query token: %q", gotLark)
+	}
+	if gotLark != "https://open.larksuite.com/open-apis/bot/v2/hook/****abcd?sign=****9999" {
+		t.Fatalf("RedactURL(lark) = %q", gotLark)
+	}
+	gotSlackGov := RedactURL("https://hooks.slack-gov.com/services/T1111/B2222/govSecret9876")
+	if gotSlackGov != "https://hooks.slack-gov.com/services/****/****/****9876" {
+		t.Fatalf("RedactURL(slack-gov) = %q", gotSlackGov)
+	}
+	gotSlackProxy := RedactURL("http://127.0.0.1:18080/services/T12345678/B87654321/localSecretToken4321")
+	if gotSlackProxy != "http://127.0.0.1:18080/services/****/****/****4321" {
+		t.Fatalf("RedactURL(slack-proxy) = %q", gotSlackProxy)
+	}
+	gotDiscord := RedactURL("https://discord.com/api/webhooks/1234567890/superSecretDiscordToken5555")
+	if gotDiscord != "https://discord.com/api/webhooks/****/****5555" {
+		t.Fatalf("RedactURL(discord) = %q", gotDiscord)
+	}
+
+	// P0-3: Versioned Discord APIs, official subdomains, trailing suffixes, double-slashes,
+	// dot-segments, proxy-prefixed paths, and URL-encoded DingTalk/path tokens.
+	p03Cases := []struct {
+		name      string
+		raw       string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "discord v10",
+			raw:       "https://discord.com/api/v10/webhooks/1234567890/superSecretDiscordToken5555",
+			want:      "https://discord.com/api/v10/webhooks/****/****5555",
+			forbidden: []string{"1234567890", "superSecretDiscordToken"},
+		},
+		{
+			name:      "discord canary subdomain",
+			raw:       "https://canary.discord.com/api/webhooks/1234567890/superSecretDiscordToken5555",
+			want:      "https://canary.discord.com/api/webhooks/****/****5555",
+			forbidden: []string{"1234567890", "superSecretDiscordToken"},
+		},
+		{
+			name:      "discord ptb v9 with slack suffix",
+			raw:       "https://ptb.discord.com/api/v9/webhooks/1234567890/superSecretDiscordToken5555/slack",
+			want:      "https://ptb.discord.com/api/v9/webhooks/****/****5555/slack",
+			forbidden: []string{"1234567890", "superSecretDiscordToken"},
+		},
+		{
+			name:      "discordapp www v8 with github suffix",
+			raw:       "https://www.discordapp.com/api/v8/webhooks/1234567890/superSecretDiscordToken5555/github",
+			want:      "https://www.discordapp.com/api/v8/webhooks/****/****5555/github",
+			forbidden: []string{"1234567890", "superSecretDiscordToken"},
+		},
+		{
+			name:      "proxied discord snowflake",
+			raw:       "https://proxy.corp.example/discord/api/v10/webhooks/123456789012345678/superSecretDiscordToken5555",
+			want:      "https://proxy.corp.example/discord/api/v10/webhooks/****/****5555",
+			forbidden: []string{"123456789012345678", "superSecretDiscordToken"},
+		},
+		{
+			name:      "slack double slash",
+			raw:       "https://hooks.slack.com//services/T12345678/B87654321/superSecretToken9999",
+			want:      "https://hooks.slack.com/services/****/****/****9999",
+			forbidden: []string{"T12345678", "B87654321", "superSecretToken"},
+		},
+		{
+			name:      "feishu double slash",
+			raw:       "https://open.feishu.cn//open-apis/bot/v2/hook/secret-token-12345678",
+			want:      "https://open.feishu.cn/open-apis/bot/v2/hook/****5678",
+			forbidden: []string{"secret-token", "1234"},
+		},
+		{
+			name:      "feishu dot segment",
+			raw:       "https://open.feishu.cn/./open-apis/bot/v2/hook/secret-token-12345678",
+			want:      "https://open.feishu.cn/open-apis/bot/v2/hook/****5678",
+			forbidden: []string{"secret-token", "1234"},
+		},
+		{
+			name:      "proxy-prefixed slack",
+			raw:       "https://proxy.corp.example/slack/services/T12345678/B87654321/superSecretToken9999",
+			want:      "https://proxy.corp.example/slack/services/****/****/****9999",
+			forbidden: []string{"T12345678", "B87654321", "superSecretToken"},
+		},
+		{
+			name:      "proxy-prefixed enterprise grid slack",
+			raw:       "https://proxy.corp.example/slack/services/E12345678/T12345678/B87654321/superSecretToken9999",
+			want:      "https://proxy.corp.example/slack/services/****/****/****/****9999",
+			forbidden: []string{"E12345678", "T12345678", "B87654321", "superSecretToken"},
+		},
+		{
+			name:      "proxy-prefixed feishu",
+			raw:       "https://proxy.corp.example/feishu/open-apis/bot/v2/hook/secret-token-12345678",
+			want:      "https://proxy.corp.example/feishu/open-apis/bot/v2/hook/****5678",
+			forbidden: []string{"secret-token", "1234"},
+		},
+		{
+			name:      "dingtalk base64 encoded plus and equals query token",
+			raw:       "https://oapi.dingtalk.com/robot/send?access_token=abcdef123456&sign=abc123def%2B45%3D",
+			want:      "https://oapi.dingtalk.com/robot/send?access_token=****3456&sign=*****45*",
+			forbidden: []string{"abcdef", "abc123def", "+", "="},
+		},
+		{
+			name:      "query token with encoded ampersand and equals",
+			raw:       "https://oapi.dingtalk.com/robot/send?sign=secret%26foo%3Dbar",
+			want:      "https://oapi.dingtalk.com/robot/send?sign=*****bar",
+			forbidden: []string{"secret", "foo"},
+		},
+		{
+			name:      "path token with encoded question mark",
+			raw:       "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token%3Ffoo",
+			want:      "https://open.feishu.cn/open-apis/bot/v2/hook/*****foo",
+			forbidden: []string{"secret-token", "?"},
+		},
+		{
+			name:      "userinfo and fragment stripped",
+			raw:       "https://user:pass@hooks.example.com/webhooks/controlhub#secretToken99",
+			want:      "https://hooks.example.com/webhooks/controlhub",
+			forbidden: []string{"user", "pass", "secretToken"},
+		},
+	}
+
+	allRedacted := []string{got, gotSlack, gotFeishu, gotLark, gotSlackGov, gotSlackProxy, gotDiscord}
+	for _, tc := range p03Cases {
+		gotCase := RedactURL(tc.raw)
+		if gotCase != tc.want {
+			t.Fatalf("RedactURL(%s) = %q, want %q", tc.name, gotCase, tc.want)
+		}
+		for _, bad := range tc.forbidden {
+			// Skip checking "=" inside "key=" query delimiters when testing query values.
+			if bad == "=" {
+				if idx := strings.Index(gotCase, "sign="); idx >= 0 && strings.Contains(gotCase[idx+len("sign="):], "=") {
+					t.Fatalf("RedactURL(%s) left unescaped '=' in masked value: %q", tc.name, gotCase)
+				}
+				continue
+			}
+			if strings.Contains(gotCase, bad) {
+				t.Fatalf("RedactURL(%s) leaked %q in %q", tc.name, bad, gotCase)
+			}
+		}
+		allRedacted = append(allRedacted, gotCase)
+	}
+
+	for _, redacted := range allRedacted {
+		if again := RedactURL(redacted); again != redacted {
+			t.Fatalf("RedactURL not idempotent: first=%q second=%q", redacted, again)
+		}
+	}
+
+	// Plain webhook URLs without query/path secrets stay untouched.
+	for _, plain := range []string{
+		"https://hooks.example.com/webhooks/controlhub",
+		"https://api.example.com/services/Target/Backend/health",
+	} {
+		if got := RedactURL(plain); got != plain {
+			t.Fatalf("RedactURL(plain) = %q, want %q", got, plain)
+		}
 	}
 }
 
@@ -163,7 +315,7 @@ func TestDispatcher_IM2xxBusinessErrorDetectionAndEncryptedURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSecretCipher: %v", err)
 	}
-	secretCipher, err := cipher.Encrypt("whsec_signing_secret_0123456789")
+	secretCipher, err := cipher.EncryptSigningSecret(1, "whsec_signing_secret_0123456789")
 	if err != nil {
 		t.Fatalf("Encrypt signing secret: %v", err)
 	}
@@ -197,7 +349,7 @@ func TestDispatcher_IM2xxBusinessErrorDetectionAndEncryptedURL(t *testing.T) {
 			defer srv.Close()
 
 			fullURL := srv.URL + "/cgi-bin/webhook/send?key=super-secret-wecom-key-9999"
-			urlCipher, err := cipher.Encrypt(fullURL)
+			urlCipher, err := cipher.EncryptURL(1, fullURL)
 			if err != nil {
 				t.Fatalf("Encrypt URL: %v", err)
 			}

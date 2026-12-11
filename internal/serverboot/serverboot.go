@@ -356,6 +356,9 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	var webhookDispatcher *webhook.Dispatcher
 	var webhookRepo *mysql.WebhookRepository
 	if webhookCipher, err := webhook.NewSecretCipher(cfg.JWTSecret); err == nil {
+		if credKeyring != nil {
+			webhookCipher = webhookCipher.WithKeyring(credKeyring)
+		}
 		webhookRepo = mysql.NewWebhookRepository(db)
 		webhookDispatcher = webhook.NewDispatcher(webhookRepo, webhookCipher, webhook.DispatcherOptions{
 			AllowPrivate: cfg.WebhookAllowPrivateURLs,

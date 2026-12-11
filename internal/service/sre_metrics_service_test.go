@@ -52,6 +52,17 @@ func TestSREMetricsService_ValidationAndWindowBounds(t *testing.T) {
 		t.Fatalf("unexpected default window bounds: win=%q from=%v to=%v", resp.Window, repo.lastFrom, repo.lastTo)
 	}
 
+	// Sub-second timestamps truncate to microsecond (matching MySQL DATETIME(6)) with zero 1-second blind spot.
+	subSecAnchor := time.Date(2026, 12, 11, 12, 0, 0, 654321999, time.UTC)
+	subSecSvc := NewSREMetricsService(repo, fixedSREClock{now: subSecAnchor})
+	wantMicro := time.Date(2026, 12, 11, 12, 0, 0, 654321000, time.UTC)
+	if _, err := subSecSvc.GetSummary(context.Background(), model.SREMetricsQuery{Window: "7d"}); err != nil {
+		t.Fatalf("GetSummary sub-second: %v", err)
+	}
+	if !repo.lastTo.Equal(wantMicro) {
+		t.Fatalf("sub-second to = %s, want %s (microsecond precision)", repo.lastTo.Format(time.RFC3339Nano), wantMicro.Format(time.RFC3339Nano))
+	}
+
 	// Reject unsupported windows & tiers & zero IDs.
 	if _, err := svc.GetSummary(context.Background(), model.SREMetricsQuery{Window: "14d"}); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("expected ErrValidationFailed on window=14d, got %v", err)

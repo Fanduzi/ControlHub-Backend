@@ -4,6 +4,28 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-11
+
+### Added
+- **Governance Webhook Vault Rewrap & Legacy Plaintext Backfill (`POST /admin/webhooks/rewrap` & `controlhub vault rewrap`)** (#361):
+  - Upgraded `webhook.SecretCipher` to seal new/rewrapped `governance_webhooks` URL and signing secret ciphertexts under the rotating AES-256-GCM Vault keyring (`cv1.<keyId>.`) while transparently decrypting legacy `wh1.` envelopes.
+  - Added fresh-admin operator-session-only `POST /admin/webhooks/rewrap` (`Cache-Control: no-store`, strict empty JSON body, counts-only `governance_webhook.vault_rewrapped` audit) and wired `governance_webhooks` into `controlhub vault rewrap` so one pass backfills pre-`00052` plaintext webhook URLs into `url_ciphertext`, re-encrypts legacy-key ciphertexts, and re-redacts drifted Slack/Feishu/Lark path tokens.
+
+### Fixed
+- **Multi-Provider Webhook Path Secret Redaction** (#361): Hardened `webhook.RedactURL` across Slack (`hooks.slack.com`, `hooks.slack-gov.com`, and `/services/T.../B.../<secret>` proxies/workflows/triggers), Feishu/Lark (`open.feishu.cn`, `open.larksuite.com` `/open-apis/bot/v2/hook/<token>`), Discord (`/api/webhooks/<id>/<token>`), embedded userinfo, and combined path+query secrets with idempotent masking across webhook APIs, audits, and runbook dry-run previews.
+- **OIDC Missing `groups` Claim Protection** (#361): Verified and hardened `GroupsPresent` handling across ID token extraction, userinfo fallback (HTTP errors, omitted key, `null`, and mismatched `sub`), and real-MySQL `team_members` reconciliation so absent `groups` claims preserve existing `source='oidc'` memberships while explicit `"groups": []` removes `source='oidc'` memberships and preserves `source='manual'`.
+- **Scoped RBAC Boundary Tightening** (#361):
+  - Applied live `AccessScope` SQL predicates to `member_of` parent cluster lookups in `ResourceRepository` (`getResource` and `attachClusterIDs`) and `QueryTargetRepository` (cluster search and attachment) so out-of-scope parent cluster IDs/names are never exposed on visible member resources.
+  - Re-filtered persisted `ServiceInvestigationRun` dependencies and `Execution.Summary` target references against the caller's live `AccessScope` on all investigation read endpoints (`GET /investigations`, `GET /investigations/{runId}`, `GET /me/investigations`, `GET /me/investigations/{runId}`) without altering the OpenAPI schema.
+- **SRE Metrics Precision, Team Scope Filtering & Midnight-DST On-Call Handoffs** (#361):
+  - Switched `SREMetricsService.normalizeQuery` `to` timestamp truncation from `time.Second` to `time.Microsecond` (matching MySQL `DATETIME(6)`) to eliminate the 1-second sub-second blind spot.
+  - Fixed `SREMetricsRepository.validateAndResolveFilters` so explicit `team_scopes` rules on `?teamId=` are not widened by unconditionally appending `team.owner_id` (falling back to `team.owner_id` only when `team_scopes` has 0 rows), and documented `SREFleetMetrics.ciCompletenessRate` (`environment + displayName + profile + fresh health observation`) in `internal/openapi/openapi.yaml`.
+  - Fixed `ResolveCivilHandoffUTC` to derive pre-gap offsets from `dayStart.Add(-time.Second)` so midnight spring-forward DST transitions (including `America/Santiago` and positive-offset zones like `Asia/Beirut` / `Africa/Cairo`) resolve to `01:00` local time on the transition day instead of the previous evening.
+- **Helm K8s Discovery Dedicated ServiceAccount** (#361): Isolated `charts/controlhub/templates/k8s-discovery-cronjob.yaml` onto a dedicated `<fullname>-k8s-discovery` `ServiceAccount` (`k8sDiscoveryCollector.serviceAccount`) bound to the opt-in read-only `ClusterRoleBinding`, ensuring the main ControlHub API server `Deployment` never holds Kubernetes API read credentials.
+
+### Changed
+- **Release Prep (`1.3.1`)**: Bumped OpenAPI (`internal/openapi/openapi.yaml`), Helm chart (`charts/controlhub/Chart.yaml`), agent bridge (`internal/agentbridge`), webhook user-agent (`ControlHub-Webhook/1.3.1`), and collector user-agents to `1.3.1` with zero new DB migrations (schema remains `56`), and updated `docs/upgrading.md`.
+
 ## [1.3.0] - 2026-12-11
 
 ### Added

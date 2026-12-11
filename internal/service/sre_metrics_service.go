@@ -75,7 +75,7 @@ func (s *SREMetricsService) normalizeQuery(raw model.SREMetricsQuery) (model.SRE
 		}
 		tier = normalized
 	}
-	to := s.clock.Now().UTC().Truncate(time.Second)
+	to := s.clock.Now().UTC().Truncate(time.Microsecond)
 	from := to.Add(-time.Duration(days) * 24 * time.Hour)
 	q := model.SREMetricsQuery{
 		Window:        win,

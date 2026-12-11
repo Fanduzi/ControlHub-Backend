@@ -60,6 +60,18 @@ Create the name of the service account to use
 {{- end }}
 
 {{/*
+Create the name of the dedicated K8s discovery collector ServiceAccount so the
+main ControlHub API server Deployment never holds Kubernetes API read RBAC.
+*/}}
+{{- define "controlhub.k8sDiscoveryServiceAccountName" -}}
+{{- if .Values.k8sDiscoveryCollector.serviceAccount.create }}
+{{- default (printf "%s-k8s-discovery" (include "controlhub.fullname" . | trunc 49 | trimSuffix "-")) .Values.k8sDiscoveryCollector.serviceAccount.name }}
+{{- else }}
+{{- required "k8sDiscoveryCollector.serviceAccount.name is required when k8sDiscoveryCollector.serviceAccount.create=false" .Values.k8sDiscoveryCollector.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{/*
 Resolve image tag defaulting to Chart.AppVersion
 */}}
 {{- define "controlhub.imageTag" -}}

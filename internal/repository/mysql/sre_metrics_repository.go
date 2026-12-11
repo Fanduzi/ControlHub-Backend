@@ -54,17 +54,16 @@ func (r *SREMetricsRepository) validateAndResolveFilters(ctx context.Context, q 
 			}
 			return resolvedSREFilters{}, fmt.Errorf("resolve team filter: %w", err)
 		}
-		var rules []model.AccessScopeRule
 		if teamOwner.Valid && teamOwner.V > 0 {
 			oid := teamOwner.V
 			res.teamOwnerID = &oid
-			rules = append(rules, model.AccessScopeRule{OwnerID: &oid})
 		}
 		rows, err := r.db.QueryContext(ctx, `select environment_id, owner_id from team_scopes where team_id = ?`, *q.TeamID)
 		if err != nil {
 			return resolvedSREFilters{}, fmt.Errorf("load team filter scopes: %w", err)
 		}
 		defer rows.Close()
+		var rules []model.AccessScopeRule
 		for rows.Next() {
 			var eID, oID sql.Null[uint64]
 			if err := rows.Scan(&eID, &oID); err != nil {
@@ -77,6 +76,10 @@ func (r *SREMetricsRepository) validateAndResolveFilters(ctx context.Context, q 
 		}
 		if err := rows.Err(); err != nil {
 			return resolvedSREFilters{}, fmt.Errorf("iterate team filter scopes: %w", err)
+		}
+		if len(rules) == 0 && res.teamOwnerID != nil {
+			oid := *res.teamOwnerID
+			rules = append(rules, model.AccessScopeRule{OwnerID: &oid})
 		}
 		ts := model.ScopedAccessScope(rules)
 		res.teamScope = &ts

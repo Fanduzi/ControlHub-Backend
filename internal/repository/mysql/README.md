@@ -55,6 +55,7 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | user_mfa_repository.go | Encrypted RFC 6238 TOTP enrollments, monotonic replay-step tracking, atomic one-time HMAC-SHA256 recovery code replacement/consumption/counting, and audited MFA disable/admin-reset |
 | audit_group_committer.go | Synchronous execution+audit batch committer (`AuditGroupCommitter`): coalesces concurrent keyless `InsertExecutionWithAudit` calls (200 µs window, max batch 32) into one MySQL transaction (`auto_increment_increment == 1` multi-row INSERT + single `COMMIT` fsync), isolates per-row failures via individual retry, preserves Issue #34 fail-closed counters, and drains cleanly on `Close()` |
 | audit_group_committer_test.go | sqlmock `-race` unit tests for synchronous group commit coalescing, exact ID assignment, poisoned-row failure isolation, and fail-closed counter accounting |
+| webhook_rewrap_repository.go | Transactional `FOR UPDATE` governance webhook vault rotation and legacy pre-`00052` plaintext URL backfill (`RewrapWebhooksWithAudit`), emitting counts-only `governance_webhook.vault_rewrapped` audit events without ever logging URLs or secrets |
 
 ## Exports
 - `NewResourceRepository(db)`, `NewRelationRepository(db)`, `NewAuditRepository(db)`, `NewUserRepository(db)`, `NewDictionaryRepository(db)`, `NewAuthAuditEmitter(db)`, `NewLoginRateLimitRepository(db)`, `NewUserMFARepository(db)` — constructor functions

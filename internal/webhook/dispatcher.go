@@ -26,7 +26,7 @@ const (
 	DefaultWorkerCount   = 4
 	DefaultAttemptTime   = 5 * time.Second
 	DefaultDrainTimeout  = 3 * time.Second
-	webhookUserAgent     = "ControlHub-Webhook/1.3.0"
+	webhookUserAgent     = "ControlHub-Webhook/1.3.1"
 	wecomBurstCapacity   = 20.0
 	wecomRefillPerSecond = 20.0 / 60.0 // 20 messages per minute per WeCom bot
 )
@@ -349,14 +349,14 @@ func (d *Dispatcher) DeliverOnce(
 	format := normalizePayloadFormat(target.PayloadFormat)
 	startedAt := d.now().UTC()
 
-	secret, decErr := d.cipher.Decrypt(target.SigningSecretCiphertext)
+	secret, decErr := d.cipher.DecryptSigningSecret(target.ID, target.SigningSecretCiphertext)
 	if decErr != nil {
 		d.failed.Add(1)
 		return DeliverOnceOutcome{Retryable: false, ErrorCode: "secret_decrypt_failed"}
 	}
 	targetURL := target.URL
 	if target.URLCiphertext != "" {
-		decryptedURL, urlErr := d.cipher.Decrypt(target.URLCiphertext)
+		decryptedURL, urlErr := d.cipher.DecryptURL(target.ID, target.URLCiphertext)
 		if urlErr != nil {
 			d.failed.Add(1)
 			return DeliverOnceOutcome{Retryable: false, ErrorCode: "url_decrypt_failed"}
@@ -502,14 +502,14 @@ func (d *Dispatcher) processEvent(ev model.GovernanceWebhookEvent) {
 		format := normalizePayloadFormat(target.PayloadFormat)
 		startedAt := d.now().UTC()
 
-		secret, err := d.cipher.Decrypt(target.SigningSecretCiphertext)
+		secret, err := d.cipher.DecryptSigningSecret(target.ID, target.SigningSecretCiphertext)
 		if err != nil {
 			d.failed.Add(1)
 			continue
 		}
 		targetURL := target.URL
 		if target.URLCiphertext != "" {
-			decryptedURL, decErr := d.cipher.Decrypt(target.URLCiphertext)
+			decryptedURL, decErr := d.cipher.DecryptURL(target.ID, target.URLCiphertext)
 			if decErr != nil {
 				d.failed.Add(1)
 				continue

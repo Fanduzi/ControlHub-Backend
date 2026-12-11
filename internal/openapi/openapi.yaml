@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.3.0
+  version: 1.3.1
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -7719,6 +7719,53 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Referenced team not found (team_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/webhooks/rewrap:
+    post:
+      summary: Re-encrypt governance webhook secrets and backfill legacy plaintext webhook URLs
+      description: >
+        Iterates all governance_webhooks rows inside one atomic FOR UPDATE
+        transaction, backfills legacy pre-00052 plaintext rows (encrypting url
+        into url_ciphertext and storing the redacted URL in url), re-encrypts
+        legacy-keyed url_ciphertext and signing_secret_ciphertext envelopes
+        under the active primary vault key, re-redacts stored display URLs when
+        path/query secret redaction rules tighten (e.g. Slack/Feishu/Lark path
+        tokens), and records one counts-only governance_webhook.vault_rewrapped
+        audit event without exposing URLs or secrets. Requires a fresh
+        administrator operator session; machine credentials are rejected with
+        403 machine_scope_denied.
+      operationId: rewrapGovernanceWebhooks
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Governance webhook vault rewrap and backfill summary counts (metadata only)
+          headers:
+            Cache-Control:
+              description: Prevents caching of vault rotation summary responses
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryCredentialSecretRewrapResult"
+        "400":
+          description: Unexpected or malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated actor is not an admin or used a machine credential
           content:
             application/json:
               schema:
@@ -20993,6 +21040,10 @@ components:
           type: integer
           minimum: 0
         ciCompletenessRate:
+          description: >
+            Operational completeness ratio (0..1, or null when activeResourcesTotal is 0)
+            computed as the fraction of active in-scope CIs that satisfy
+            environment + displayName + profile + fresh health observation.
           oneOf:
             - type: number
               minimum: 0

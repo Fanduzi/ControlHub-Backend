@@ -334,15 +334,22 @@ from resources r where r.id in (` + buildInClause(len(ids)) + `)`
 }
 
 func (r *ResourceRepository) getResource(ctx context.Context, id uint64) (*model.Resource, error) {
+	clusterSubquery := `(select min(rr.to_resource_id) from resource_relations rr
+	        where rr.from_resource_id = r.id and rr.relation_type = 'member_of')`
+	args := make([]any, 0, 4)
+	if cPred, cPredArgs, restricted := accessScopePredicate(ctx, "c"); restricted {
+		clusterSubquery = `(select min(rr.to_resource_id) from resource_relations rr
+	        join resources c on c.id = rr.to_resource_id
+	        where rr.from_resource_id = r.id and rr.relation_type = 'member_of' and (` + cPred + `))`
+		args = append(args, cPredArgs...)
+	}
 	query := `select r.id, r.resource_type, r.resource_subtype, r.name, r.display_name,
 	       r.environment_id, r.owner_id, r.lifecycle_status, r.health_status,
 	       r.origin, r.labels, r.created_at, r.updated_at,
 	       r.archived_at, r.archived_by, r.archive_reason,
-	       (select rr.to_resource_id from resource_relations rr
-	        where rr.from_resource_id = r.id and rr.relation_type = 'member_of'
-	        limit 1) as cluster_id
+	       ` + clusterSubquery + ` as cluster_id
 	from resources r where r.id = ?`
-	args := []any{id}
+	args = append(args, id)
 	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
 		query += " and (" + pred + ")"
 		args = append(args, predArgs...)
@@ -508,10 +515,21 @@ func attachClusterIDs(ctx context.Context, q resourceRowQueryer, items []model.R
 		byID[items[i].ID] = i
 		args[i] = items[i].ID
 	}
-	rows, err := q.QueryContext(ctx, `select from_resource_id, min(to_resource_id)
-		from resource_relations
-		where relation_type = 'member_of' and from_resource_id in (`+buildInClause(len(items))+`)
-		group by from_resource_id`, args...)
+	var query string
+	if cPred, cPredArgs, restricted := accessScopePredicate(ctx, "c"); restricted {
+		query = `select rr.from_resource_id, min(rr.to_resource_id)
+			from resource_relations rr
+			join resources c on c.id = rr.to_resource_id
+			where rr.relation_type = 'member_of' and rr.from_resource_id in (` + buildInClause(len(items)) + `) and (` + cPred + `)
+			group by rr.from_resource_id`
+		args = append(args, cPredArgs...)
+	} else {
+		query = `select from_resource_id, min(to_resource_id)
+			from resource_relations
+			where relation_type = 'member_of' and from_resource_id in (` + buildInClause(len(items)) + `)
+			group by from_resource_id`
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("attach cluster ids: %w", err)
 	}

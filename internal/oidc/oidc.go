@@ -522,7 +522,7 @@ func (c *Client) fetchUserinfoGroups(ctx context.Context, userinfoURL, accessTok
 
 func extractStringSliceClaim(claims map[string]json.RawMessage, claimName string) ([]string, bool) {
 	raw, exists := claims[claimName]
-	if !exists || len(raw) == 0 || string(raw) == "null" {
+	if !exists || len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
 		return nil, false
 	}
 	var many []string

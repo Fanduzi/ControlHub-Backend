@@ -206,6 +206,13 @@ k8sDiscoveryCollector:
   # Opt-in read-only ClusterRole granting strictly get/list on nodes, deployments,
   # statefulsets, services, and ingresses (never secrets, configmaps, or pods).
   createClusterRole: false
+  # Dedicated ServiceAccount isolating Kubernetes API discovery credentials
+  # from the main ControlHub API server Deployment ServiceAccount.
+  serviceAccount:
+    create: true
+    automount: true
+    annotations: {}
+    name: ""
   # Defaults to existingSecret when empty.
   tokenSecretName: ""
   tokenSecretKey: "CONTROLHUB_COLLECTOR_TOKEN"
