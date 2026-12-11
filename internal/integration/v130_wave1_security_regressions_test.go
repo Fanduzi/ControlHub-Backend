@@ -454,3 +454,193 @@ func TestV130Wave1EscalationTickerPerIncidentRollbackIsolation(t *testing.T) {
 		t.Fatalf("poisoned incident escalation state should have rolled back to active=1, got %d", badActive)
 	}
 }
+
+func TestV130Wave1TargetFreezeScopeIsolation(t *testing.T) {
+	db, router, _, adminToken := setupAlertsIncidentsTestServer(t, "w1_freeze_iso", true)
+
+	var prodEnvID, stgEnvID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments WHERE tier = 'production' ORDER BY id ASC LIMIT 1`).Scan(&prodEnvID)
+	_ = db.QueryRow(`SELECT id FROM environments WHERE tier = 'staging' ORDER BY id ASC LIMIT 1`).Scan(&stgEnvID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+
+	admin2ID := insertAuthzTestUser(t, db, "w1-fiso-admin2@example.com", "admin")
+	admin2Token := mustLogin(t, router, "w1-fiso-admin2@example.com", "secret123")
+	_ = admin2ID
+
+	teamARec := doBearerWithBody(t, router, http.MethodPost, "/admin/teams", adminToken, fmt.Sprintf(`{"slug":"fiso-team-a","name":"Fiso Team A","ownerId":%d}`, ownerID))
+	var teamA model.AdminTeam
+	_ = json.Unmarshal(teamARec.Body.Bytes(), &teamA)
+	_ = doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/scopes", teamA.ID), adminToken, fmt.Sprintf(`{"scopes":[{"environmentId":%d,"ownerId":%d}]}`, stgEnvID, ownerID))
+
+	teamBRec := doBearerWithBody(t, router, http.MethodPost, "/admin/teams", adminToken, `{"slug":"fiso-team-b","name":"Fiso Team B"}`)
+	var teamB model.AdminTeam
+	_ = json.Unmarshal(teamBRec.Body.Bytes(), &teamB)
+	_ = doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/scopes", teamB.ID), adminToken, fmt.Sprintf(`{"scopes":[{"environmentId":%d}]}`, stgEnvID))
+
+	edAID := insertAuthzTestUser(t, db, "w1-fiso-eda@example.com", "editor")
+	_, _ = db.Exec(`UPDATE users SET access_mode = 'scoped' WHERE id = ?`, edAID)
+	_ = doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/members/%d", teamA.ID, edAID), adminToken, `{"role":"member"}`)
+	edAToken := mustLogin(t, router, "w1-fiso-eda@example.com", "secret123")
+
+	resRepo := mysql.NewResourceRepository(db)
+	stgSvcA, err := resRepo.CreateResource(context.Background(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeService, ResourceSubtype: "api", Name: "fiso-stg-a", DisplayName: "Fiso Stg A",
+		EnvironmentID: stgEnvID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning, HealthStatus: model.HealthStatusHealthy, Source: "manual",
+		Labels: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("create stgSvcA: %v", err)
+	}
+	prodPrimary, err := resRepo.CreateResource(context.Background(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeService, ResourceSubtype: "api", Name: "fiso-prod-primary", DisplayName: "Fiso Prod Primary",
+		EnvironmentID: prodEnvID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning, HealthStatus: model.HealthStatusHealthy, Source: "manual",
+		Labels: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("create prodPrimary: %v", err)
+	}
+	prodOther, err := resRepo.CreateResource(context.Background(), model.ResourceCreateInput{
+		ResourceType: model.ResourceTypeService, ResourceSubtype: "api", Name: "fiso-prod-other", DisplayName: "Fiso Prod Other",
+		EnvironmentID: prodEnvID, OwnerID: ownerID, LifecycleStatus: model.LifecycleStatusRunning, HealthStatus: model.HealthStatusHealthy, Source: "manual",
+		Labels: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("create prodOther: %v", err)
+	}
+
+	var hits atomic.Int32
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer whSrv.Close()
+
+	createTarget := func(name string, envID *uint64) model.RunbookTarget {
+		t.Helper()
+		b, _ := json.Marshal(model.RunbookTargetCreateRequest{
+			Name: name, TargetType: model.RunbookTargetTypeWebhook, ScopeEnvironmentID: envID,
+			Config: model.RunbookTargetConfig{Webhook: &model.WebhookTargetConfig{URL: whSrv.URL, Method: "POST", AuthMode: model.RunbookWebhookAuthNone, TimeoutSeconds: 5}},
+		})
+		rec := doBearerWithBody(t, router, http.MethodPost, "/admin/runbook-targets", adminToken, string(b))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create target %s = %d body=%s", name, rec.Code, rec.Body.String())
+		}
+		var out model.RunbookTarget
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	stgTarget := createTarget("Fiso Stg Target", &stgEnvID)
+	prodTarget := createTarget("Fiso Prod Target", &prodEnvID)
+	unboundTarget := createTarget("Fiso Unbound Target", nil)
+
+	createAndPublishRB := func(token, body string) model.Runbook {
+		t.Helper()
+		rec := doBearerWithBody(t, router, http.MethodPost, "/runbooks", token, body)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create rb = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var d model.RunbookDetail
+		_ = json.Unmarshal(rec.Body.Bytes(), &d)
+		pRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbooks/%d/publish", d.Runbook.ID), token, `{}`)
+		if pRec.Code != http.StatusOK {
+			t.Fatalf("publish rb = %d body=%s", pRec.Code, pRec.Body.String())
+		}
+		var rb model.Runbook
+		_ = json.Unmarshal(pRec.Body.Bytes(), &rb)
+		return rb
+	}
+
+	stgRBA := createAndPublishRB(edAToken, fmt.Sprintf(`{
+		"slug":"fiso-stg-a-rb","name":"Fiso Stg A RB","owningTeamId":%d,"scopeEnvironmentId":%d,
+		"targetId":%d,"actionKind":"webhook_call","requiresApproval":false,"sopMarkdown":"# stg a"
+	}`, teamA.ID, stgEnvID, stgTarget.ID))
+
+	prodRB := createAndPublishRB(adminToken, fmt.Sprintf(`{
+		"slug":"fiso-prod-rb","name":"Fiso Prod RB","scopeEnvironmentId":%d,
+		"targetId":%d,"actionKind":"webhook_call","requiresApproval":true,"sopMarkdown":"# prod"
+	}`, prodEnvID, prodTarget.ID))
+
+	unboundRB := createAndPublishRB(adminToken, fmt.Sprintf(`{
+		"slug":"fiso-unbound-rb","name":"Fiso Unbound RB","isGlobal":true,
+		"targetId":%d,"actionKind":"webhook_call","requiresApproval":true,"sopMarkdown":"# unbound"
+	}`, unboundTarget.ID))
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// (a) Team B private staging freeze MUST NOT block Team A's staging runbook dry-run or /execute ([BLOCK-FOLLOWUP-1]).
+	tbFreezeRec := doBearerWithBody(t, router, http.MethodPost, "/governance-windows", adminToken, fmt.Sprintf(
+		`{"windowKind":"change_freeze","name":"Team B Stg Freeze","scopeEnvironmentId":%d,"teamId":%d,"startsAt":%q,"endsAt":%q}`,
+		stgEnvID, teamB.ID, now.Add(-5*time.Minute).Format(time.RFC3339), now.Add(2*time.Hour).Format(time.RFC3339),
+	))
+	if tbFreezeRec.Code != http.StatusCreated {
+		t.Fatalf("create teamB stg freeze = %d body=%s", tbFreezeRec.Code, tbFreezeRec.Body.String())
+	}
+
+	dryARec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", stgRBA.ID), edAToken, fmt.Sprintf(`{"resourceId":%d}`, stgSvcA.ID))
+	if dryARec.Code != http.StatusOK {
+		t.Fatalf("Team A dry-run = %d body=%s", dryARec.Code, dryARec.Body.String())
+	}
+	var dryA model.RunbookDryRunResponse
+	_ = json.Unmarshal(dryARec.Body.Bytes(), &dryA)
+	if dryA.BlockedByFreeze || dryA.HiddenBlockingFreezeCount != 0 {
+		t.Fatalf("[BLOCK-FOLLOWUP-1] Team B staging freeze leaked into/blocked Team A dry-run: %+v", dryA)
+	}
+
+	execARec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbooks/%d/executions", stgRBA.ID), edAToken, fmt.Sprintf(`{"resourceId":%d}`, stgSvcA.ID))
+	var execA model.RunbookExecution
+	_ = json.Unmarshal(execARec.Body.Bytes(), &execA)
+	runARec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbook-executions/%d/execute", execA.ID), edAToken, `{}`)
+	if runARec.Code != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("[BLOCK-FOLLOWUP-1] Team B staging freeze blocked Team A execution: code=%d hits=%d body=%s", runARec.Code, hits.Load(), runARec.Body.String())
+	}
+
+	// (b) Single-resource prod freeze on prodOther MUST NOT block prod runbook targeting prodPrimary ([BLOCK-FOLLOWUP-1]).
+	resFreezeRec := doBearerWithBody(t, router, http.MethodPost, "/governance-windows", adminToken, fmt.Sprintf(
+		`{"windowKind":"change_freeze","name":"Freeze prodOther Only","resourceId":%d,"startsAt":%q,"endsAt":%q}`,
+		prodOther.ID, now.Add(-5*time.Minute).Format(time.RFC3339), now.Add(2*time.Hour).Format(time.RFC3339),
+	))
+	if resFreezeRec.Code != http.StatusCreated {
+		t.Fatalf("create prodOther freeze = %d body=%s", resFreezeRec.Code, resFreezeRec.Body.String())
+	}
+	dryProdRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", prodRB.ID), adminToken, fmt.Sprintf(`{"resourceId":%d}`, prodPrimary.ID))
+	var dryProd model.RunbookDryRunResponse
+	_ = json.Unmarshal(dryProdRec.Body.Bytes(), &dryProd)
+	if dryProdRec.Code != http.StatusOK || dryProd.BlockedByFreeze {
+		t.Fatalf("[BLOCK-FOLLOWUP-1] single-resource freeze on prodOther blocked prodPrimary dry-run: code=%d resp=%+v", dryProdRec.Code, dryProd)
+	}
+	execProdRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbooks/%d/executions", prodRB.ID), adminToken, fmt.Sprintf(`{"resourceId":%d}`, prodPrimary.ID))
+	var execProd model.RunbookExecution
+	_ = json.Unmarshal(execProdRec.Body.Bytes(), &execProd)
+	if aRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbook-executions/%d/approve", execProd.ID), admin2Token, `{}`); aRec.Code != http.StatusOK {
+		t.Fatalf("approve prodPrimary exec = %d body=%s", aRec.Code, aRec.Body.String())
+	}
+	runProdRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbook-executions/%d/execute", execProd.ID), admin2Token, `{}`)
+	if runProdRec.Code != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("[BLOCK-FOLLOWUP-1] single-resource freeze on prodOther blocked prodPrimary execution: code=%d hits=%d body=%s", runProdRec.Code, hits.Load(), runProdRec.Body.String())
+	}
+
+	// (c) Prod-wide freeze ({Env: prod}) MUST STILL block an unbound nil-env target executed with staging scope!
+	prodWideRec := doBearerWithBody(t, router, http.MethodPost, "/governance-windows", adminToken, fmt.Sprintf(
+		`{"windowKind":"change_freeze","name":"Prod-Wide Freeze","scopeEnvironmentId":%d,"startsAt":%q,"endsAt":%q}`,
+		prodEnvID, now.Add(-5*time.Minute).Format(time.RFC3339), now.Add(2*time.Hour).Format(time.RFC3339),
+	))
+	if prodWideRec.Code != http.StatusCreated {
+		t.Fatalf("create prod-wide freeze = %d body=%s", prodWideRec.Code, prodWideRec.Body.String())
+	}
+	dryUnboundRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbooks/%d/dry-run", unboundRB.ID), adminToken, fmt.Sprintf(`{"scopeEnvironmentId":%d,"owningTeamId":%d}`, stgEnvID, teamA.ID))
+	var dryUnbound model.RunbookDryRunResponse
+	_ = json.Unmarshal(dryUnboundRec.Body.Bytes(), &dryUnbound)
+	if dryUnboundRec.Code != http.StatusOK || !dryUnbound.BlockedByFreeze {
+		t.Fatalf("[BLOCK-FOLLOWUP-1] prod-wide freeze MUST still block unbound nil-env target dry-run with staging scope: code=%d resp=%+v", dryUnboundRec.Code, dryUnbound)
+	}
+	execUnboundRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbooks/%d/executions", unboundRB.ID), adminToken, fmt.Sprintf(`{"scopeEnvironmentId":%d,"owningTeamId":%d}`, stgEnvID, teamA.ID))
+	var execUnbound model.RunbookExecution
+	_ = json.Unmarshal(execUnboundRec.Body.Bytes(), &execUnbound)
+	if aRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbook-executions/%d/approve", execUnbound.ID), admin2Token, `{}`); aRec.Code != http.StatusOK {
+		t.Fatalf("approve unbound exec = %d body=%s", aRec.Code, aRec.Body.String())
+	}
+	if runUnboundRec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/runbook-executions/%d/execute", execUnbound.ID), admin2Token, `{}`); runUnboundRec.Code != http.StatusConflict || !strings.Contains(runUnboundRec.Body.String(), "change_freeze_active") {
+		t.Fatalf("[BLOCK-FOLLOWUP-1] prod-wide freeze MUST still block unbound nil-env target /execute with staging scope: code=%d body=%s", runUnboundRec.Code, runUnboundRec.Body.String())
+	}
+}

@@ -108,12 +108,18 @@ func (r *RunbookExecutionRepository) ClaimExecutionForDispatch(
 			return nil, fErr
 		}
 		blocking := findBlockingChangeFreezes(freezes, cur.Scope())
-		if targetRec != nil {
+		if targetRec != nil && cur.ScopeEnvironmentID != nil &&
+			(targetRec.ScopeEnvironmentID == nil || *targetRec.ScopeEnvironmentID != *cur.ScopeEnvironmentID) {
 			seen := make(map[uint64]struct{}, len(blocking))
 			for _, bw := range blocking {
 				seen[bw.ID] = struct{}{}
 			}
-			for _, bw := range findBlockingChangeFreezes(freezes, model.ScopeTuple{EnvironmentID: targetRec.ScopeEnvironmentID}) {
+			targetScope := model.ScopeTuple{
+				EnvironmentID: targetRec.ScopeEnvironmentID,
+				OwnerID:       cur.ScopeOwnerID,
+				TeamID:        cur.OwningTeamID,
+			}
+			for _, bw := range findBlockingChangeFreezes(freezes, targetScope) {
 				if _, exists := seen[bw.ID]; !exists {
 					seen[bw.ID] = struct{}{}
 					blocking = append(blocking, bw)

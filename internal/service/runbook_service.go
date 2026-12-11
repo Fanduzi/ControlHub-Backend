@@ -313,8 +313,14 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		if req.OwningTeamID != nil && !scope.HasTeam(*req.OwningTeamID) {
 			return model.RunbookDryRunResponse{}, ErrRunbookNotFound
 		}
-		if (req.ScopeEnvironmentID != nil || req.ScopeOwnerID != nil) && !scope.MayAllowScopeDimensions(req.ScopeEnvironmentID, req.ScopeOwnerID) {
-			return model.RunbookDryRunResponse{}, ErrRunbookNotFound
+		if req.ScopeEnvironmentID != nil || req.ScopeOwnerID != nil {
+			if req.ResourceID == nil && req.OwningTeamID == nil && rb.OwningTeamID == nil && rb.ScopeOwnerID == nil {
+				if !scope.AllowsExplicitScopeDimensions(req.ScopeEnvironmentID, req.ScopeOwnerID) {
+					return model.RunbookDryRunResponse{}, ErrRunbookNotFound
+				}
+			} else if !scope.MayAllowScopeDimensions(req.ScopeEnvironmentID, req.ScopeOwnerID) {
+				return model.RunbookDryRunResponse{}, ErrRunbookNotFound
+			}
 		}
 	}
 
@@ -458,8 +464,13 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 			}
 			for _, w := range freezes {
 				blocked := model.FreezeBlocksScope(w.Scope(), execScope)
-				if !blocked && targetRec != nil {
-					blocked = model.FreezeBlocksScope(w.Scope(), model.ScopeTuple{EnvironmentID: targetRec.ScopeEnvironmentID})
+				if !blocked && targetRec != nil && effEnv != nil &&
+					(targetRec.ScopeEnvironmentID == nil || *targetRec.ScopeEnvironmentID != *effEnv) {
+					blocked = model.FreezeBlocksScope(w.Scope(), model.ScopeTuple{
+						EnvironmentID: targetRec.ScopeEnvironmentID,
+						OwnerID:       effOwner,
+						TeamID:        effTeam,
+					})
 				}
 				if !blocked {
 					continue
