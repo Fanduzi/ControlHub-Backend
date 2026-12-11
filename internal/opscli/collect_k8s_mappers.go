@@ -5,6 +5,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -474,8 +475,19 @@ func boundedDiscoveryName(raw string, maxLen int) string {
 
 func boundedString(raw string, maxLen int) string {
 	trimmed := strings.TrimSpace(raw)
+	if maxLen <= 0 {
+		return ""
+	}
 	if len(trimmed) <= maxLen {
 		return trimmed
 	}
-	return trimmed[:maxLen]
+	end := 0
+	for i, r := range trimmed {
+		next := i + utf8.RuneLen(r)
+		if next > maxLen {
+			break
+		}
+		end = next
+	}
+	return trimmed[:end]
 }

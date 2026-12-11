@@ -547,6 +547,35 @@ func TestV130Wave2SREDashboardScopeIsolationMathAndTrends(t *testing.T) {
 		t.Fatalf("scoped B trends sums mismatch: opened=%d resolved=%d deploys=%d chgComp=%d chgFail=%d",
 			sumOpened, sumResolved, sumDeploys, sumChgComp, sumChgFail)
 	}
+
+	// 6. Team-only scoped user (member of Team C with zero team_scopes rules -> DenyAll=true, TeamIDs=[TeamC])
+	// MUST still see Team C's own governance window + global change freeze, NEVER Team A's private freeze.
+	recC := doBearerWithBody(t, router, http.MethodPost, "/admin/teams", adminToken, `{"slug":"w2-team-c-only","name":"W2 Team C Only"}`)
+	var teamC model.AdminTeam
+	_ = json.Unmarshal(recC.Body.Bytes(), &teamC)
+	if _, err := db.Exec(`
+		INSERT INTO governance_windows (window_kind, name, reason, suppress_alerts, block_changes, allow_emergency_override, scope_environment_id, scope_owner_id, team_id, starts_at, ends_at, created_by_user_id, created_at, updated_at)
+		VALUES ('maintenance_window', 'Team C Maint', 'r', 0, 0, 1, NULL, NULL, ?, ?, ?, ?, ?, ?)
+	`, teamC.ID, now.Add(-1*time.Hour), now.Add(2*time.Hour), adminID, now, now); err != nil {
+		t.Fatalf("insert Team C maintenance window: %v", err)
+	}
+	scopedCID := insertAuthzTestUser(t, db, "w2-sre-teamc-only@example.com", "viewer")
+	_, _ = db.Exec(`UPDATE users SET access_mode = 'scoped' WHERE id = ?`, scopedCID)
+	_ = doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/members/%d", teamC.ID, scopedCID), adminToken, `{"role":"member"}`)
+	scopedCToken := mustLogin(t, router, "w2-sre-teamc-only@example.com", "secret123")
+
+	cRec := doBearer(t, router, http.MethodGet, "/ops/metrics/sre?window=7d", scopedCToken)
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("team-only scoped C GET /ops/metrics/sre = %d body=%s", cRec.Code, cRec.Body.String())
+	}
+	var cMetrics model.SREMetricsResponse
+	if err := json.Unmarshal(cRec.Body.Bytes(), &cMetrics); err != nil {
+		t.Fatalf("decode team-only C metrics: %v", err)
+	}
+	if cMetrics.Changes.ActiveChangeFreezes != 1 || cMetrics.Changes.ActiveMaintenanceWindows != 1 {
+		t.Fatalf("team-only C windows = freezes:%d maint:%d, want 1/1 (global freeze + Team C maint)",
+			cMetrics.Changes.ActiveChangeFreezes, cMetrics.Changes.ActiveMaintenanceWindows)
+	}
 }
 
 func TestV130Wave2AuditFollowUps_RewrapDBClockAndDelegatedScope(t *testing.T) {
@@ -724,4 +753,175 @@ func TestV130Wave2AuditFollowUps_RewrapDBClockAndDelegatedScope(t *testing.T) {
 			t.Fatalf("expected owningTeamId to remain nil (not forced to foreign Team A), got %v", *created.OwningTeamID)
 		}
 	})
+}
+
+func TestV130Wave2DiscoveryRunsUniversalContainment(t *testing.T) {
+	db, router, _, adminToken := setupAlertsIncidentsTestServer(t, "w2_dr_contain", false)
+
+	var prodEnvID, stgEnvID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier = 'production' ORDER BY id ASC LIMIT 1`).Scan(&prodEnvID); err != nil {
+		t.Fatalf("lookup prod env: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier = 'staging' ORDER BY id ASC LIMIT 1`).Scan(&stgEnvID); err != nil {
+		t.Fatalf("lookup staging env: %v", err)
+	}
+
+	// Provision a collector Machine Principal with inventory:ingest + inventory:read.
+	mpRec := doBearerWithBody(t, router, http.MethodPost, "/admin/machine-principals", adminToken,
+		`{"name":"w2-contain-collector","scopes":["inventory:ingest","inventory:read"]}`)
+	if mpRec.Code != http.StatusCreated {
+		t.Fatalf("create machine principal = %d body=%s", mpRec.Code, mpRec.Body.String())
+	}
+	var mpResp struct {
+		Principal struct {
+			ID uint64 `json:"id"`
+		} `json:"principal"`
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(mpRec.Body.Bytes(), &mpResp); err != nil || mpResp.Secret == "" {
+		t.Fatalf("decode machine principal: %v body=%s", err, mpRec.Body.String())
+	}
+
+	// Helper to preview + confirm a collector ingestion payload via live HTTP multipart endpoints.
+	confirmCollectorRows := func(t *testing.T, scanID string, rows []service.IngestionRow) {
+		t.Helper()
+		payloadBytes, err := json.Marshal(rows)
+		if err != nil {
+			t.Fatalf("marshal ingestion rows: %v", err)
+		}
+		prevRec := collectorIngestionMultipart(t, router, "/admin/ingestions/preview", mpResp.Secret, string(payloadBytes), map[string]string{
+			"format": "json",
+		})
+		if prevRec.Code != http.StatusOK {
+			t.Fatalf("preview %s = %d body=%s", scanID, prevRec.Code, prevRec.Body.String())
+		}
+		var prev service.IngestionPreview
+		if err := json.Unmarshal(prevRec.Body.Bytes(), &prev); err != nil || prev.Fingerprint == "" {
+			t.Fatalf("decode preview %s: %v body=%s", scanID, err, prevRec.Body.String())
+		}
+		confRec := collectorIngestionMultipart(t, router, "/admin/ingestions/confirm", mpResp.Secret, string(payloadBytes), map[string]string{
+			"format":              "json",
+			"fingerprint":         prev.Fingerprint,
+			"collectorScanId":     scanID,
+			"collectorScanResult": "incomplete",
+		})
+		if confRec.Code != http.StatusOK {
+			t.Fatalf("confirm %s = %d body=%s", scanID, confRec.Code, confRec.Body.String())
+		}
+	}
+
+	// Create two distinct owners for mixed-owner containment testing.
+	resOwnA, err := db.Exec(`INSERT INTO owners (name, email) VALUES ('Contain Owner A', 'contain-owner-a@example.com')`)
+	if err != nil {
+		t.Fatalf("insert owner A: %v", err)
+	}
+	ownAID64, _ := resOwnA.LastInsertId()
+	ownAID := uint64(ownAID64)
+	resOwnB, err := db.Exec(`INSERT INTO owners (name, email) VALUES ('Contain Owner B', 'contain-owner-b@example.com')`)
+	if err != nil {
+		t.Fatalf("insert owner B: %v", err)
+	}
+	ownBID64, _ := resOwnB.LastInsertId()
+	ownBID := uint64(ownBID64)
+
+	// Scoped user 1: staging-only (env-only rule: {environmentId: stgEnvID}).
+	stgTeamRec := doBearerWithBody(t, router, http.MethodPost, "/admin/teams", adminToken, `{"slug":"w2-contain-stg","name":"Contain Stg"}`)
+	var stgTeam model.AdminTeam
+	_ = json.Unmarshal(stgTeamRec.Body.Bytes(), &stgTeam)
+	if rec := doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/scopes", stgTeam.ID), adminToken,
+		fmt.Sprintf(`{"scopes":[{"environmentId":%d}]}`, stgEnvID)); rec.Code != http.StatusOK {
+		t.Fatalf("set stg team scope = %d body=%s", rec.Code, rec.Body.String())
+	}
+	stgUserID := insertAuthzTestUser(t, db, "w2-contain-stg-user@example.com", "viewer")
+	_, _ = db.Exec(`UPDATE users SET access_mode = 'scoped' WHERE id = ?`, stgUserID)
+	_ = doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/members/%d", stgTeam.ID, stgUserID), adminToken, `{"role":"member"}`)
+	stgUserToken := mustLogin(t, router, "w2-contain-stg-user@example.com", "secret123")
+
+	// Scoped user 2: {environmentId: stgEnvID, ownerId: ownAID}.
+	ownATeamRec := doBearerWithBody(t, router, http.MethodPost, "/admin/teams", adminToken, fmt.Sprintf(`{"slug":"w2-contain-own-a","name":"Contain Own A","ownerId":%d}`, ownAID))
+	var ownATeam model.AdminTeam
+	_ = json.Unmarshal(ownATeamRec.Body.Bytes(), &ownATeam)
+	if rec := doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/scopes", ownATeam.ID), adminToken,
+		fmt.Sprintf(`{"scopes":[{"environmentId":%d,"ownerId":%d}]}`, stgEnvID, ownAID)); rec.Code != http.StatusOK {
+		t.Fatalf("set ownA team scope = %d body=%s", rec.Code, rec.Body.String())
+	}
+	ownAUserID := insertAuthzTestUser(t, db, "w2-contain-owna-user@example.com", "viewer")
+	_, _ = db.Exec(`UPDATE users SET access_mode = 'scoped' WHERE id = ?`, ownAUserID)
+	_ = doBearerWithBody(t, router, http.MethodPut, fmt.Sprintf("/admin/teams/%d/members/%d", ownATeam.ID, ownAUserID), adminToken, `{"role":"member"}`)
+	ownAUserToken := mustLogin(t, router, "w2-contain-owna-user@example.com", "secret123")
+
+	listScanIDs := func(t *testing.T, token string) map[string]bool {
+		t.Helper()
+		rec := doBearer(t, router, http.MethodGet, "/ops/discovery-runs?pageSize=100", token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /ops/discovery-runs = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp model.DiscoveryRunListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode discovery runs: %v", err)
+		}
+		out := make(map[string]bool, len(resp.Items))
+		for _, item := range resp.Items {
+			out[item.BatchScanID] = true
+		}
+		return out
+	}
+
+	// Regression 1: Multi-env batch (staging + prod CIs -> dr.environment_id IS NULL) MUST be hidden from staging-only user while visible to Admin.
+	confirmCollectorRows(t, "k8s:contain:multi-env", []service.IngestionRow{
+		{EnvironmentID: stgEnvID, CIType: model.ResourceTypeHost, Name: "contain-multi-stg-host", DisplayName: "Multi Stg"},
+		{EnvironmentID: prodEnvID, CIType: model.ResourceTypeHost, Name: "contain-multi-prod-host", DisplayName: "Multi Prod"},
+	})
+	if adminIDs := listScanIDs(t, adminToken); !adminIDs["k8s:contain:multi-env"] {
+		t.Fatalf("admin must see multi-env run, got %v", adminIDs)
+	}
+	if stgIDs := listScanIDs(t, stgUserToken); stgIDs["k8s:contain:multi-env"] {
+		t.Fatalf("staging-only scoped user MUST NOT see multi-env (stg+prod) discovery run: %v", stgIDs)
+	}
+
+	// Regression 2: Single-env prod batch where 1 CI is later moved (PATCH /resources/{id}) to staging MUST stay hidden from staging-only user.
+	confirmCollectorRows(t, "k8s:contain:prod-moved", []service.IngestionRow{
+		{EnvironmentID: prodEnvID, CIType: model.ResourceTypeHost, Name: "contain-prod-move-host", DisplayName: "Prod Move Host"},
+	})
+	var movedResID uint64
+	if err := db.QueryRow(`SELECT id FROM resources WHERE name = 'contain-prod-move-host' AND environment_id = ?`, prodEnvID).Scan(&movedResID); err != nil {
+		t.Fatalf("lookup prod move host: %v", err)
+	}
+	if patchRec := doBearerWithBody(t, router, http.MethodPatch, fmt.Sprintf("/resources/%d", movedResID), adminToken,
+		fmt.Sprintf(`{"environmentId":%d,"ownerId":%d}`, stgEnvID, ownAID)); patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH move resource prod->stg = %d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+	if adminIDs := listScanIDs(t, adminToken); !adminIDs["k8s:contain:prod-moved"] {
+		t.Fatalf("admin must see prod-moved run, got %v", adminIDs)
+	}
+	if stgIDs := listScanIDs(t, stgUserToken); stgIDs["k8s:contain:prod-moved"] {
+		t.Fatalf("staging-only scoped user MUST NOT see historical prod run after CI moved to staging: %v", stgIDs)
+	}
+	if ownAMovedIDs := listScanIDs(t, ownAUserToken); ownAMovedIDs["k8s:contain:prod-moved"] {
+		t.Fatalf("{stg, Owner A} scoped user MUST NOT see historical prod run after CI moved to staging/Owner A: %v", ownAMovedIDs)
+	}
+
+	// Regression 3: Mixed-owner batch (Owner A + Owner B in staging) MUST be hidden from {stg, Owner A} user while visible to Admin;
+	// a pure Owner A batch in staging MUST remain visible to {stg, Owner A}.
+	if _, err := db.Exec(`INSERT INTO resources (resource_type, name, display_name, environment_id, owner_id, lifecycle_status, health_status, origin, labels) VALUES ('host', 'contain-owner-a-host', 'Owner A Host', ?, ?, 'running', 'healthy', 'manual', '{}'), ('host', 'contain-owner-b-host', 'Owner B Host', ?, ?, 'running', 'healthy', 'manual', '{}')`,
+		stgEnvID, ownAID, stgEnvID, ownBID); err != nil {
+		t.Fatalf("seed owner A/B resources: %v", err)
+	}
+	confirmCollectorRows(t, "k8s:contain:mixed-owner", []service.IngestionRow{
+		{EnvironmentID: stgEnvID, CIType: model.ResourceTypeHost, Name: "contain-owner-a-host", DisplayName: "Owner A Host"},
+		{EnvironmentID: stgEnvID, CIType: model.ResourceTypeHost, Name: "contain-owner-b-host", DisplayName: "Owner B Host"},
+	})
+	confirmCollectorRows(t, "k8s:contain:pure-owner-a", []service.IngestionRow{
+		{EnvironmentID: stgEnvID, CIType: model.ResourceTypeHost, Name: "contain-owner-a-host", DisplayName: "Owner A Host"},
+	})
+	if adminIDs := listScanIDs(t, adminToken); !adminIDs["k8s:contain:mixed-owner"] || !adminIDs["k8s:contain:pure-owner-a"] {
+		t.Fatalf("admin must see both mixed-owner and pure-owner-a runs, got %v", adminIDs)
+	}
+	ownAIDs := listScanIDs(t, ownAUserToken)
+	if ownAIDs["k8s:contain:mixed-owner"] {
+		t.Fatalf("{stg, Owner A} scoped user MUST NOT see mixed-owner (A+B) discovery run: %v", ownAIDs)
+	}
+	if !ownAIDs["k8s:contain:pure-owner-a"] {
+		t.Fatalf("{stg, Owner A} scoped user MUST still see pure Owner A discovery run, got %v", ownAIDs)
+	}
 }

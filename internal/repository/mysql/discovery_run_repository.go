@@ -269,40 +269,83 @@ func (r *DiscoveryRunRepository) ListDiscoveryRuns(ctx context.Context, q model.
 	}, nil
 }
 
-// discoveryRunScopePredicate enforces live AccessScope on discovery_runs:
-// restricted callers see runs matching an env-only rule OR runs touching at
-// least one live resource visible under ResourceSQLPredicate.
+// discoveryRunScopePredicate enforces fail-closed live AccessScope on
+// discovery_runs: every resource recorded in discovery_run_resources must stay
+// within the caller's live AccessScope (universal containment) and any recorded
+// non-NULL dr.environment_id must be allowed by the caller's scope.
 func discoveryRunScopePredicate(scope model.AccessScope) (string, []any) {
 	if scope.DenyAll || len(scope.Rules) == 0 {
 		return "1 = 0", nil
 	}
-	var branches []string
-	var args []any
+	resPred, resArgs, applied := scope.ResourceSQLPredicate("r")
+	if !applied || resPred == "1 = 0" {
+		return "1 = 0", nil
+	}
+	resPred2, resArgs2, _ := scope.ResourceSQLPredicate("r2")
 
-	var envOnlyIDs []uint64
+	var (
+		envOnlyIDs        []uint64
+		allowedEnvIDs     []uint64
+		hasAnyEnvWildcard bool
+		seenEnvOnly       = map[uint64]struct{}{}
+		seenAllowedEnv    = map[uint64]struct{}{}
+	)
 	for _, r := range scope.Rules {
-		if r.EnvironmentID != nil && *r.EnvironmentID > 0 && r.OwnerID == nil {
-			envOnlyIDs = append(envOnlyIDs, *r.EnvironmentID)
+		if r.EnvironmentID == nil {
+			hasAnyEnvWildcard = true
+			continue
+		}
+		if *r.EnvironmentID > 0 {
+			if _, ok := seenAllowedEnv[*r.EnvironmentID]; !ok {
+				seenAllowedEnv[*r.EnvironmentID] = struct{}{}
+				allowedEnvIDs = append(allowedEnvIDs, *r.EnvironmentID)
+			}
+			if r.OwnerID == nil {
+				if _, ok := seenEnvOnly[*r.EnvironmentID]; !ok {
+					seenEnvOnly[*r.EnvironmentID] = struct{}{}
+					envOnlyIDs = append(envOnlyIDs, *r.EnvironmentID)
+				}
+			}
 		}
 	}
+
+	var positiveBranches []string
+	var args []any
+
+	// Uniform single-environment runs matching an env-only rule (also covers empty scans and owner_id=0 discovered CIs).
 	if len(envOnlyIDs) > 0 {
 		placeholders := make([]string, len(envOnlyIDs))
 		for i, id := range envOnlyIDs {
 			placeholders[i] = "?"
 			args = append(args, id)
 		}
-		branches = append(branches, "dr.environment_id in ("+strings.Join(placeholders, ",")+")")
+		positiveBranches = append(positiveBranches, "dr.environment_id in ("+strings.Join(placeholders, ",")+")")
 	}
 
-	resPred, resArgs, applied := scope.ResourceSQLPredicate("r")
-	if applied && resPred != "1 = 0" {
-		branches = append(branches,
-			"exists (select 1 from discovery_run_resources drr join resources r on r.id = drr.resource_id where drr.discovery_run_id = dr.id and ("+resPred+"))",
+	// Runs touching at least one in-scope resource whose recorded dr.environment_id (when non-NULL) is allowed.
+	existsClause := "exists (select 1 from discovery_run_resources drr join resources r on r.id = drr.resource_id where drr.discovery_run_id = dr.id and (" + resPred + "))"
+	if hasAnyEnvWildcard {
+		positiveBranches = append(positiveBranches, existsClause)
+		args = append(args, resArgs...)
+	} else if len(allowedEnvIDs) > 0 {
+		placeholders := make([]string, len(allowedEnvIDs))
+		for i, id := range allowedEnvIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		positiveBranches = append(positiveBranches,
+			"((dr.environment_id is null or dr.environment_id in ("+strings.Join(placeholders, ",")+")) and "+existsClause+")",
 		)
 		args = append(args, resArgs...)
 	}
-	if len(branches) == 0 {
+
+	if len(positiveBranches) == 0 {
 		return "1 = 0", nil
 	}
-	return strings.Join(branches, " or "), args
+
+	// Universal fail-closed containment: hide any run that touched an out-of-scope resource.
+	containment := "not exists (select 1 from discovery_run_resources drr2 join resources r2 on r2.id = drr2.resource_id where drr2.discovery_run_id = dr.id and not coalesce((" + resPred2 + "), 0))"
+	args = append(args, resArgs2...)
+
+	return "((" + strings.Join(positiveBranches, " or ") + ") and " + containment + ")", args
 }

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -390,5 +391,34 @@ users:
 	}
 	if summaryDry.Confirmed || confirmCalls != beforeConfirm {
 		t.Fatalf("dry-run must never call /confirm (confirmed=%v confirmCalls=%d->%d)", summaryDry.Confirmed, beforeConfirm, confirmCalls)
+	}
+}
+
+func TestCollectK8s_BoundedStringRuneSafeUTF8(t *testing.T) {
+	// Multi-byte UTF-8 ("é" = 2 bytes, "中" = 3 bytes) must never be split mid-codepoint.
+	for _, tc := range []struct {
+		in     string
+		maxLen int
+		want   string
+	}{
+		{"  abc  ", 10, "abc"},
+		{"abcde", 3, "abc"},
+		{"aé", 2, "a"},
+		{"aéé", 3, "aé"},
+		{"中文测试", 5, "中"},
+		{"中文测试", 6, "中文"},
+		{"中文", 2, ""},
+		{"abc", 0, ""},
+	} {
+		got := boundedString(tc.in, tc.maxLen)
+		if !utf8.ValidString(got) {
+			t.Fatalf("boundedString(%q, %d) produced invalid UTF-8: %q", tc.in, tc.maxLen, got)
+		}
+		if len(got) > tc.maxLen {
+			t.Fatalf("boundedString(%q, %d) len=%d > %d", tc.in, tc.maxLen, len(got), tc.maxLen)
+		}
+		if got != tc.want {
+			t.Fatalf("boundedString(%q, %d) = %q, want %q", tc.in, tc.maxLen, got, tc.want)
+		}
 	}
 }

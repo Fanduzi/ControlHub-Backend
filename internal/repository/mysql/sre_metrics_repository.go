@@ -404,7 +404,7 @@ func (r *SREMetricsRepository) queryChangeAndDeploymentMetrics(
 	if filters.restricted {
 		pred, predArgs, applied := filters.scope.DenormalizedScopeSQLPredicate("gw.scope_environment_id", "gw.scope_owner_id", "gw.team_id")
 		if applied {
-			if filters.scope.DenyAll || (len(filters.scope.Rules) == 0 && len(filters.scope.TeamIDs) == 0) {
+			if pred == "1 = 0" {
 				gwWhere = append(gwWhere, "1 = 0")
 			} else {
 				gwWhere = append(gwWhere, "(("+pred+") or ("+globalClause+" and gw.window_kind = 'change_freeze'))")
