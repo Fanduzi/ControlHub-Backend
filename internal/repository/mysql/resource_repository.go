@@ -21,6 +21,7 @@ type ResourceRepository struct {
 	db               *sql.DB
 	healthThresholds model.HealthFreshnessThresholds
 	readModel        *readmodel.Store
+	onDiscoveryRun   func(source, status string)
 
 	overviewMu      sync.RWMutex
 	overviewVersion uint64
@@ -40,6 +41,15 @@ func NewResourceRepository(db *sql.DB, thresholds ...model.HealthFreshnessThresh
 // refresh on every resource, profile, health, override, and ingestion mutation.
 func (r *ResourceRepository) WithReadModel(store *readmodel.Store) *ResourceRepository {
 	r.readModel = store
+	return r
+}
+
+// WithDiscoveryRunObserver attaches an optional callback invoked after a
+// confirmed discovery run commits to MySQL.
+func (r *ResourceRepository) WithDiscoveryRunObserver(fn func(source, status string)) *ResourceRepository {
+	if r != nil {
+		r.onDiscoveryRun = fn
+	}
 	return r
 }
 

@@ -102,6 +102,15 @@ type IMCallbackService struct {
 	rateLimiter AlertIngestRateLimitStore
 	keyring     *credvault.Keyring
 	clock       Clock
+	onCallback  func(provider, result string)
+}
+
+// WithMetricsObserver attaches a low-cardinality metric hook for inbound IM callback outcomes.
+func (s *IMCallbackService) WithMetricsObserver(fn func(provider, result string)) *IMCallbackService {
+	if s != nil {
+		s.onCallback = fn
+	}
+	return s
 }
 
 // NewIMCallbackService constructs an IMCallbackService.
@@ -432,7 +441,27 @@ func (s *IMCallbackService) ProcessCallback(
 	callbackKey string,
 	headers IMCallbackHeaders,
 	rawBody []byte,
-) (model.IMCallbackActionResult, error) {
+) (res model.IMCallbackActionResult, retErr error) {
+	provider := inferIMProviderFromHeaders(headers)
+	defer func() {
+		if s == nil || s.onCallback == nil {
+			return
+		}
+		switch {
+		case retErr == nil:
+			s.onCallback(provider, "succeeded")
+		case errors.Is(retErr, ErrIMCallbackReplayed):
+			s.onCallback(provider, "replayed")
+		case errors.Is(retErr, ErrIMCallbackUnauthorized):
+			s.onCallback(provider, "unauthorized")
+		case errors.Is(retErr, ErrIMCallbackProductionForbidden):
+			s.onCallback(provider, "production_forbidden")
+		case errors.Is(retErr, ErrIMCallbackRateLimited):
+			s.onCallback(provider, "rate_limited")
+		default:
+			s.onCallback(provider, "rejected")
+		}
+	}()
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
 
 	checkAuthFailureRateLimit := func(knownKey bool) error {
@@ -464,6 +493,9 @@ func (s *IMCallbackService) ProcessCallback(
 			return model.IMCallbackActionResult{}, checkAuthFailureRateLimit(false)
 		}
 		return model.IMCallbackActionResult{}, err
+	}
+	if rec != nil && rec.Provider != "" {
+		provider = rec.Provider
 	}
 	if rec == nil || !rec.IsActive || s.keyring == nil {
 		_ = subtle.ConstantTimeCompare(fixedDummyIMDigest[:], fixedDummyIMDigest[:])
@@ -613,4 +645,19 @@ func prefixedIPRateLimitKey(prefix, clientIP string) string {
 func prefixedPairRateLimitKey(prefix, clientIP, key string) string {
 	sum := sha256.Sum256([]byte(normalizeRateLimitClientIP(clientIP) + "\x00" + strings.TrimSpace(key)))
 	return prefix + hex.EncodeToString(sum[:])[:48]
+}
+
+func inferIMProviderFromHeaders(h IMCallbackHeaders) string {
+	switch {
+	case h.SlackSignature != "" || h.SlackTimestamp != "":
+		return model.IMProviderSlack
+	case h.LarkSignature != "" || h.LarkTimestamp != "":
+		return model.IMProviderFeishu
+	case h.WeComMsgSignature != "" || h.WeComHMACSignature != "":
+		return model.IMProviderWeCom
+	case h.DingTalkSign != "" || h.DingTalkBodySignature != "":
+		return model.IMProviderDingTalk
+	default:
+		return "unknown"
+	}
 }

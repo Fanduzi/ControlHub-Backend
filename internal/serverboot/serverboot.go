@@ -14,7 +14,6 @@ import (
 	"github.com/fan/controlhub/internal/api"
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/credvault"
-	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/outbox"
 	"github.com/fan/controlhub/internal/pgsql"
 	"github.com/fan/controlhub/internal/readmodel"
@@ -370,9 +369,17 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		}
 	}
 
+	metricsRegistry := buildMetricsRegistry(cfg, db, queryExecutionSvc, webhookDispatcher)
+	if metricsRegistry != nil {
+		if credKeyring != nil {
+			credKeyring.WithObserver(metricsRegistry.RecordKMSOperation)
+		}
+		resourceRepo.WithDiscoveryRunObserver(metricsRegistry.RecordDiscoveryRun)
+	}
+
 	ops := buildOpsSubsystems(
 		db, cfg, replicaID, cpStore, resourceRepo, relationRepo, topology,
-		deploymentRepo, userRepo, credKeyring, webhookRepo, webhookDispatcher,
+		deploymentRepo, userRepo, credKeyring, webhookRepo, webhookDispatcher, metricsRegistry,
 	)
 
 	var kmsSecuritySvc *service.KMSSecurityService
@@ -386,27 +393,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		queryExecutionSvc.QueryEvidencePersistenceFailures,
 		RealClock{},
 	)
+	wireOpsMetrics(metricsRegistry, complianceSvc, ops)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
-
-	var metricsRegistry *metrics.Registry
-	if cfg.MetricsEnabled {
-		metricsRegistry = metrics.NewRegistry(cfg.BuildVersion).
-			WithDBStats(db).
-			WithAuditCounters(
-				service.AuthAuditPersistenceFailures.Value,
-				service.AuthAuditSuppressedRejections.Value,
-				queryExecutionSvc.QueryEvidencePersistenceFailures,
-			)
-		if webhookDispatcher != nil {
-			metricsRegistry.WithWebhookCounters(
-				webhookDispatcher.DroppedCount,
-				webhookDispatcher.DeliveredCount,
-				webhookDispatcher.FailedCount,
-			)
-		}
-	}
 
 	loginRateLimiter := api.NewLoginRateLimiter(time.Now)
 	if db != nil {

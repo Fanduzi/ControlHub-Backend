@@ -25,6 +25,7 @@ type EscalationTickerOptions struct {
 	PollInterval time.Duration
 	BatchSize    int
 	TickTimeout  time.Duration
+	OnOutcome    func(result string)
 }
 
 // EscalationTicker polls triggered incidents whose incident_escalation_state is due
@@ -36,6 +37,7 @@ type EscalationTicker struct {
 	pollInterval time.Duration
 	batchSize    int
 	tickTimeout  time.Duration
+	onOutcome    func(result string)
 
 	mu      sync.Mutex
 	started bool
@@ -66,6 +68,7 @@ func NewEscalationTicker(store EscalationTickStore, opts EscalationTickerOptions
 		pollInterval: pollInterval,
 		batchSize:    batchSize,
 		tickTimeout:  tickTimeout,
+		onOutcome:    opts.OnOutcome,
 		ctx:          ctx,
 		cancel:       cancel,
 	}
@@ -114,7 +117,16 @@ func (t *EscalationTicker) ProcessOnce(ctx context.Context) (int, error) {
 	if t == nil || t.store == nil {
 		return 0, nil
 	}
-	return t.store.ProcessDueEscalations(ctx, t.batchSize)
+	n, err := t.store.ProcessDueEscalations(ctx, t.batchSize)
+	if t.onOutcome != nil {
+		for i := 0; i < n; i++ {
+			t.onOutcome("dispatched")
+		}
+		if err != nil {
+			t.onOutcome("error")
+		}
+	}
+	return n, err
 }
 
 func (t *EscalationTicker) loop() {

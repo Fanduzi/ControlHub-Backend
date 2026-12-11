@@ -1,11 +1,22 @@
 # ControlHub Observability Pack
 
-Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly with the metrics exported by `GET /metrics` (`internal/metrics/metrics.go`).
+Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly with the zero-DB-scrape metrics exported by `GET /metrics` (`internal/metrics/metrics.go` and `internal/metrics/metrics_ops.go`).
 
 ## Files
 
-- `prometheus-alerts.yaml`: Prometheus Operator `PrometheusRule` covering availability (`up`), HTTP 5xx error ratio, P95 latency, control-plane MySQL pool saturation, auth audit / query evidence persistence failures, and outbound governance webhook drops & failure rates.
-- `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`) visualizing build info, RPS & 5xx rate, P50/P95/P99 latency, DB pool saturation and waits, governance webhook delivery outcomes, and audit/evidence failure counters.
+- `prometheus-alerts.yaml`: Prometheus Operator `PrometheusRule` with **6 rule groups / 20 rules**:
+  - `controlhub.availability`: instance down, HTTP 5xx error ratio, HTTP P95 latency.
+  - `controlhub.database`: control-plane MySQL pool saturation & connection waits.
+  - `controlhub.governance`: auth audit / query evidence persistence failures, webhook queue drops & delivery failure rate, compliance evidence pack export failures.
+  - `controlhub.sre_pipeline`: durable outbox dead-letters & claim errors, escalation ticker errors, runbook unknown-lease stalls & high failure rate, CMDB discovery run failures.
+  - `controlhub.integrations`: alert intake auth/rate-limit spikes, IM callback auth/replay/production-bypass spikes, CI/CD webhook auth/correlation/freeze-block spikes.
+  - `controlhub.kms`: envelope KMS / credential vault operation errors (`critical`) and backend P95 latency > 500ms (`warning`, excluding in-memory unwrap cache hits).
+- `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 2`, 23 visualization panels across 5 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, and External Envelope KMS & Compliance Exports.
+
+## Cardinality & Scrape Safety
+
+- `GET /metrics` executes **zero SQL queries**; all 12 `v1.2–v1.5` operational metric families are pre-seeded in-process with strictly closed-enum labels (`provider`, `result`, `severity`, `action`, `status`, `aggregate_type`, `source`, `operation`) and never emit high-cardinality IDs (`resource_id`, `user_id`, `team_id`, `key_id`, `incident_key`, etc.).
+- `internal/opscli/observability_artifacts_test.go` verifies metric-name parity, PromQL label-key parity, balanced syntax, rule metadata, Grafana panel uniqueness, and forbidden high-cardinality label guards on every CI run.
 
 ## Usage
 

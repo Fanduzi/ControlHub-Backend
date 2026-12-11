@@ -535,6 +535,8 @@ func (k *Keyring) CheckHealth(ctx context.Context) (KMSHealthStatus, error) {
 		return KMSHealthStatus{Provider: ProviderNameEnv, Healthy: false, Message: "keyring not initialized"}, ErrKeyringUninitialized
 	}
 	if k.externalProvider == nil {
+		start := time.Now()
+		k.observe(ProviderNameEnv, "health", "ok", start)
 		return KMSHealthStatus{
 			Provider: ProviderNameEnv,
 			KeyID:    k.primaryKeyID,

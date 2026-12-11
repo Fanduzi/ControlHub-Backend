@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -33,10 +34,11 @@ type RunbookExecutionRepository interface {
 // RunbookExecutionService orchestrates approval-pinned execution creation,
 // two-person approval, and two-phase non-transactional HTTP dispatch.
 type RunbookExecutionService struct {
-	repo     RunbookExecutionRepository
-	runbooks RunbookRepository
-	executor *RunbookExecutor
-	clock    Clock
+	repo        RunbookExecutionRepository
+	runbooks    RunbookRepository
+	executor    *RunbookExecutor
+	clock       Clock
+	onExecution func(status string)
 }
 
 // NewRunbookExecutionService constructs a RunbookExecutionService.
@@ -54,6 +56,20 @@ func NewRunbookExecutionService(
 		runbooks: runbooks,
 		executor: executor,
 		clock:    clock,
+	}
+}
+
+// WithMetricsObserver attaches a low-cardinality metric hook for runbook execution outcomes.
+func (s *RunbookExecutionService) WithMetricsObserver(fn func(status string)) *RunbookExecutionService {
+	if s != nil {
+		s.onExecution = fn
+	}
+	return s
+}
+
+func (s *RunbookExecutionService) recordExecution(status string) {
+	if s != nil && s.onExecution != nil {
+		s.onExecution(status)
 	}
 }
 
@@ -169,7 +185,11 @@ func (s *RunbookExecutionService) Reject(ctx context.Context, actor Authenticate
 	if err != nil {
 		return model.RunbookExecution{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
-	return s.repo.RejectRunbookExecutionWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
+	exec, err := s.repo.RejectRunbookExecutionWithAudit(ctx, actor, id, reason, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil {
+		s.recordExecution("rejected")
+	}
+	return exec, err
 }
 
 func (s *RunbookExecutionService) Cancel(ctx context.Context, actor AuthenticatedUser, id uint64) (model.RunbookExecution, error) {
@@ -179,7 +199,11 @@ func (s *RunbookExecutionService) Cancel(ctx context.Context, actor Authenticate
 	if id == 0 {
 		return model.RunbookExecution{}, fmt.Errorf("%w: execution id must be positive", ErrValidationFailed)
 	}
-	return s.repo.CancelRunbookExecutionWithAudit(ctx, actor, id, s.clock.Now().UTC().Truncate(time.Microsecond))
+	exec, err := s.repo.CancelRunbookExecutionWithAudit(ctx, actor, id, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if err == nil {
+		s.recordExecution("cancelled")
+	}
+	return exec, err
 }
 
 // Execute runs two-phase short-TX dispatch ([W1-P0-9]):
@@ -204,6 +228,9 @@ func (s *RunbookExecutionService) Execute(ctx context.Context, actor Authenticat
 
 	claimed, err := s.repo.ClaimExecutionForDispatch(ctx, actor, id, req)
 	if err != nil {
+		if errors.Is(err, ErrChangeFreezeActive) || errors.Is(err, ErrChangeFreezeOverrideDenied) {
+			s.recordExecution("freeze_blocked")
+		}
 		return model.RunbookExecution{}, err
 	}
 
@@ -211,7 +238,7 @@ func (s *RunbookExecutionService) Execute(ctx context.Context, actor Authenticat
 
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	return s.repo.FinalizeExecutionDispatch(
+	finalized, err := s.repo.FinalizeExecutionDispatch(
 		finishCtx,
 		actor.ID,
 		claimed.Execution.ID,
@@ -220,4 +247,8 @@ func (s *RunbookExecutionService) Execute(ctx context.Context, actor Authenticat
 		outcome.OutputSummary,
 		outcome.ErrorCode,
 	)
+	if err == nil {
+		s.recordExecution(finalized.Status)
+	}
+	return finalized, err
 }

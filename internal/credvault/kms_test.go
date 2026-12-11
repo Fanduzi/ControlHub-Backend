@@ -767,3 +767,104 @@ func TestUnwrapCache_LRU_TTL_Singleflight_And_ZeroOnEvictClose(t *testing.T) {
 		}
 	}
 }
+
+func TestVaultTransitProvider_TokenFileBoundAndDerivedMismatch(t *testing.T) {
+	// P1-1: oversized token file (> 8 KiB) must be rejected without unbounded allocation.
+	oversizedFile := filepath.Join(t.TempDir(), "oversized-token")
+	if err := os.WriteFile(oversizedFile, bytes.Repeat([]byte("a"), maxVaultTokenFileBytes+1), 0o600); err != nil {
+		t.Fatalf("write oversized token file: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/transit/keys/derived-key":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"latest_version": 2, "derived": true},
+			})
+		case "/v1/transit/keys/plain-key":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"latest_version": 2, "derived": false},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	oversizedProv, err := NewVaultTransitProvider(VaultTransitConfig{
+		Addr:       srv.URL,
+		TokenFile:  oversizedFile,
+		Mount:      "transit",
+		KeyName:    "plain-key",
+		HTTPConfig: KMSHTTPConfig{AllowInsecureHTTP: true, AllowLoopback: true},
+	})
+	if err != nil {
+		t.Fatalf("NewVaultTransitProvider: %v", err)
+	}
+	defer oversizedProv.Close()
+	if _, err := oversizedProv.CheckHealth(context.Background()); !errors.Is(err, ErrKMSConfigInvalid) {
+		t.Fatalf("oversized token file CheckHealth err = %v, want ErrKMSConfigInvalid", err)
+	}
+
+	// P1-2: CheckHealth rejects both directions of derived mismatch.
+	derivedOffProv, err := NewVaultTransitProvider(VaultTransitConfig{
+		Addr:       srv.URL,
+		Token:      "hvs.valid-token",
+		Mount:      "transit",
+		KeyName:    "derived-key",
+		Derived:    false,
+		HTTPConfig: KMSHTTPConfig{AllowInsecureHTTP: true, AllowLoopback: true},
+	})
+	if err != nil {
+		t.Fatalf("NewVaultTransitProvider(derivedOff): %v", err)
+	}
+	defer derivedOffProv.Close()
+	if st, err := derivedOffProv.CheckHealth(context.Background()); !errors.Is(err, ErrKMSConfigInvalid) || st.Healthy {
+		t.Fatalf("derived=false against derived Vault key = (%+v, %v), want Healthy=false + ErrKMSConfigInvalid", st, err)
+	}
+
+	derivedOnProv, err := NewVaultTransitProvider(VaultTransitConfig{
+		Addr:       srv.URL,
+		Token:      "hvs.valid-token",
+		Mount:      "transit",
+		KeyName:    "plain-key",
+		Derived:    true,
+		HTTPConfig: KMSHTTPConfig{AllowInsecureHTTP: true, AllowLoopback: true},
+	})
+	if err != nil {
+		t.Fatalf("NewVaultTransitProvider(derivedOn): %v", err)
+	}
+	defer derivedOnProv.Close()
+	if st, err := derivedOnProv.CheckHealth(context.Background()); !errors.Is(err, ErrKMSConfigInvalid) || st.Healthy {
+		t.Fatalf("derived=true against non-derived Vault key = (%+v, %v), want Healthy=false + ErrKMSConfigInvalid", st, err)
+	}
+}
+
+func TestKMSEndpointAndSigV4_LowercaseHostNormalization(t *testing.T) {
+	u, err := ValidateKMSEndpointURL("https://KMS.US-EAST-1.Example.COM:8443/", false, false)
+	if err != nil {
+		t.Fatalf("ValidateKMSEndpointURL: %v", err)
+	}
+	if u.Host != "kms.us-east-1.example.com:8443" {
+		t.Fatalf("normalized Host = %q, want kms.us-east-1.example.com:8443", u.Host)
+	}
+
+	payload := []byte(`{"KeyId":"alias/controlhub"}`)
+	ts := time.Date(2026, 12, 11, 18, 0, 0, 0, time.UTC)
+
+	upperReq, _ := http.NewRequest(http.MethodPost, "https://KMS.US-EAST-1.AMAZONAWS.COM/", bytes.NewReader(payload))
+	upperReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	upperReq.Header.Set("X-Amz-Target", "TrentService.DescribeKey")
+	SignAWSKMSRequest(upperReq, payload, "AKIAEXAMPLE", "SECRETEXAMPLE", "", "us-east-1", ts)
+
+	lowerReq, _ := http.NewRequest(http.MethodPost, "https://kms.us-east-1.amazonaws.com/", bytes.NewReader(payload))
+	lowerReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	lowerReq.Header.Set("X-Amz-Target", "TrentService.DescribeKey")
+	SignAWSKMSRequest(lowerReq, payload, "AKIAEXAMPLE", "SECRETEXAMPLE", "", "us-east-1", ts)
+
+	if upperReq.Host != "kms.us-east-1.amazonaws.com" {
+		t.Fatalf("upperReq.Host = %q, want lowercase", upperReq.Host)
+	}
+	if upperReq.Header.Get("Authorization") != lowerReq.Header.Get("Authorization") {
+		t.Fatalf("SigV4 signature diverged on uppercase host:\nupper=%s\nlower=%s", upperReq.Header.Get("Authorization"), lowerReq.Header.Get("Authorization"))
+	}
+}

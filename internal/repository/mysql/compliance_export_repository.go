@@ -3,11 +3,8 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -485,283 +482,223 @@ func (r *ComplianceRepository) exportServiceSLOsArtifact(ctx context.Context, ma
 // external integrations without ever selecting raw URLs, ciphertexts, or hashes.
 func (r *ComplianceRepository) exportIntegrationInventoryArtifact(ctx context.Context, maxRows int) (service.ComplianceTabularArtifact, error) {
 	header := []string{"kind", "id", "name", "provider", "is_active", "scope_bound", "secret_hardening", "url_redacted", "created_at"}
+	var total int64
+	if err := r.db.QueryRowContext(ctx, `
+		select
+			(select count(*) from governance_webhooks) +
+			(select count(*) from alert_integrations) +
+			(select count(*) from im_callback_configs) +
+			(select count(*) from ci_integrations) +
+			(select count(*) from runbook_targets)
+	`).Scan(&total); err != nil {
+		return service.ComplianceTabularArtifact{}, err
+	}
 	all := make([][]string, 0)
+	if maxRows <= 0 {
+		return service.ComplianceTabularArtifact{Header: header, Rows: all, TotalMatched: total}, nil
+	}
 
 	// 1. governance_webhooks (url is passed through RedactURL; url_ciphertext & signing_secret_ciphertext NEVER read)
-	whRows, err := r.db.QueryContext(ctx, `
-		select id, name, payload_format, is_active, (team_id is not null), (url_ciphertext is not null and url_ciphertext <> ''), url, created_at
-		from governance_webhooks
-		order by id asc
-	`)
-	if err != nil {
-		return service.ComplianceTabularArtifact{}, err
-	}
-	for whRows.Next() {
-		var id uint64
-		var name, format, rawURL string
-		var isActive, scoped, urlEnc int
-		var createdAt time.Time
-		if scanErr := whRows.Scan(&id, &name, &format, &isActive, &scoped, &urlEnc, &rawURL, &createdAt); scanErr != nil {
-			_ = whRows.Close()
-			return service.ComplianceTabularArtifact{}, scanErr
+	if remaining := maxRows - len(all); remaining > 0 {
+		whRows, err := r.db.QueryContext(ctx, `
+			select id, name, payload_format, is_active, (team_id is not null), (url_ciphertext is not null and url_ciphertext <> ''), url, created_at
+			from governance_webhooks
+			order by id asc
+			limit ?
+		`, remaining)
+		if err != nil {
+			return service.ComplianceTabularArtifact{}, err
 		}
-		hardening := "url_plaintext_legacy"
-		if urlEnc != 0 {
-			hardening = "url_encrypted"
+		for whRows.Next() {
+			var id uint64
+			var name, format, rawURL string
+			var isActive, scoped, urlEnc int
+			var createdAt time.Time
+			if scanErr := whRows.Scan(&id, &name, &format, &isActive, &scoped, &urlEnc, &rawURL, &createdAt); scanErr != nil {
+				_ = whRows.Close()
+				return service.ComplianceTabularArtifact{}, scanErr
+			}
+			hardening := "url_plaintext_legacy"
+			if urlEnc != 0 {
+				hardening = "url_encrypted"
+			}
+			all = append(all, []string{
+				"governance_webhook",
+				strconv.FormatUint(id, 10),
+				name, format,
+				strconv.FormatBool(isActive != 0),
+				strconv.FormatBool(scoped != 0),
+				hardening,
+				redactComplianceWebhookOrigin(rawURL),
+				createdAt.UTC().Format(time.RFC3339),
+			})
 		}
-		all = append(all, []string{
-			"governance_webhook",
-			strconv.FormatUint(id, 10),
-			name, format,
-			strconv.FormatBool(isActive != 0),
-			strconv.FormatBool(scoped != 0),
-			hardening,
-			redactComplianceWebhookOrigin(rawURL),
-			createdAt.UTC().Format(time.RFC3339),
-		})
+		whErr := whRows.Err()
+		_ = whRows.Close()
+		if whErr != nil {
+			return service.ComplianceTabularArtifact{}, whErr
+		}
 	}
-	_ = whRows.Close()
 
 	// 2. alert_integrations (NEVER selects secret_sha256 or secret_ciphertext)
-	aiRows, err := r.db.QueryContext(ctx, `
-		select id, name, provider, is_active, (allowed_environment_id is not null or allowed_owner_id is not null), hmac_enabled, created_at
-		from alert_integrations
-		order by id asc
-	`)
-	if err != nil {
-		return service.ComplianceTabularArtifact{}, err
-	}
-	for aiRows.Next() {
-		var id uint64
-		var name, provider string
-		var isActive, scoped, hmacInt int
-		var createdAt time.Time
-		if scanErr := aiRows.Scan(&id, &name, &provider, &isActive, &scoped, &hmacInt, &createdAt); scanErr != nil {
-			_ = aiRows.Close()
-			return service.ComplianceTabularArtifact{}, scanErr
+	if remaining := maxRows - len(all); remaining > 0 {
+		aiRows, err := r.db.QueryContext(ctx, `
+			select id, name, provider, is_active, (allowed_environment_id is not null or allowed_owner_id is not null), hmac_enabled, created_at
+			from alert_integrations
+			order by id asc
+			limit ?
+		`, remaining)
+		if err != nil {
+			return service.ComplianceTabularArtifact{}, err
 		}
-		hardening := "bearer_only"
-		if hmacInt != 0 {
-			hardening = "hmac_enabled"
+		for aiRows.Next() {
+			var id uint64
+			var name, provider string
+			var isActive, scoped, hmacInt int
+			var createdAt time.Time
+			if scanErr := aiRows.Scan(&id, &name, &provider, &isActive, &scoped, &hmacInt, &createdAt); scanErr != nil {
+				_ = aiRows.Close()
+				return service.ComplianceTabularArtifact{}, scanErr
+			}
+			hardening := "bearer_only"
+			if hmacInt != 0 {
+				hardening = "hmac_enabled"
+			}
+			all = append(all, []string{
+				"alert_integration",
+				strconv.FormatUint(id, 10),
+				name, provider,
+				strconv.FormatBool(isActive != 0),
+				strconv.FormatBool(scoped != 0),
+				hardening,
+				"",
+				createdAt.UTC().Format(time.RFC3339),
+			})
 		}
-		all = append(all, []string{
-			"alert_integration",
-			strconv.FormatUint(id, 10),
-			name, provider,
-			strconv.FormatBool(isActive != 0),
-			strconv.FormatBool(scoped != 0),
-			hardening,
-			"",
-			createdAt.UTC().Format(time.RFC3339),
-		})
+		aiErr := aiRows.Err()
+		_ = aiRows.Close()
+		if aiErr != nil {
+			return service.ComplianceTabularArtifact{}, aiErr
+		}
 	}
-	_ = aiRows.Close()
 
 	// 3. im_callback_configs (NEVER selects signing_secret_ciphertext or verification_token_ciphertext)
-	imRows, err := r.db.QueryContext(ctx, `
-		select id, name, provider, is_active, (expected_tenant_id <> ''), signing_secret_key_id, created_at
-		from im_callback_configs
-		order by id asc
-	`)
-	if err != nil {
-		return service.ComplianceTabularArtifact{}, err
-	}
-	for imRows.Next() {
-		var id uint64
-		var name, provider, keyID string
-		var isActive, tenantBound int
-		var createdAt time.Time
-		if scanErr := imRows.Scan(&id, &name, &provider, &isActive, &tenantBound, &keyID, &createdAt); scanErr != nil {
-			_ = imRows.Close()
-			return service.ComplianceTabularArtifact{}, scanErr
+	if remaining := maxRows - len(all); remaining > 0 {
+		imRows, err := r.db.QueryContext(ctx, `
+			select id, name, provider, is_active, (expected_tenant_id <> ''), signing_secret_key_id, created_at
+			from im_callback_configs
+			order by id asc
+			limit ?
+		`, remaining)
+		if err != nil {
+			return service.ComplianceTabularArtifact{}, err
 		}
-		all = append(all, []string{
-			"im_callback",
-			strconv.FormatUint(id, 10),
-			name, provider,
-			strconv.FormatBool(isActive != 0),
-			strconv.FormatBool(tenantBound != 0),
-			"vault_key:" + keyID,
-			"",
-			createdAt.UTC().Format(time.RFC3339),
-		})
+		for imRows.Next() {
+			var id uint64
+			var name, provider, keyID string
+			var isActive, tenantBound int
+			var createdAt time.Time
+			if scanErr := imRows.Scan(&id, &name, &provider, &isActive, &tenantBound, &keyID, &createdAt); scanErr != nil {
+				_ = imRows.Close()
+				return service.ComplianceTabularArtifact{}, scanErr
+			}
+			all = append(all, []string{
+				"im_callback",
+				strconv.FormatUint(id, 10),
+				name, provider,
+				strconv.FormatBool(isActive != 0),
+				strconv.FormatBool(tenantBound != 0),
+				"vault_key:" + keyID,
+				"",
+				createdAt.UTC().Format(time.RFC3339),
+			})
+		}
+		imErr := imRows.Err()
+		_ = imRows.Close()
+		if imErr != nil {
+			return service.ComplianceTabularArtifact{}, imErr
+		}
 	}
-	_ = imRows.Close()
 
 	// 4. ci_integrations (NEVER selects secret_sha256 or secret_ciphertext)
-	ciRows, err := r.db.QueryContext(ctx, `
-		select id, name, provider, is_active, (allowed_environment_id is not null), secret_key_id, created_at
-		from ci_integrations
-		order by id asc
-	`)
-	if err != nil {
-		return service.ComplianceTabularArtifact{}, err
-	}
-	for ciRows.Next() {
-		var id uint64
-		var name, provider, keyID string
-		var isActive, envBound int
-		var createdAt time.Time
-		if scanErr := ciRows.Scan(&id, &name, &provider, &isActive, &envBound, &keyID, &createdAt); scanErr != nil {
-			_ = ciRows.Close()
-			return service.ComplianceTabularArtifact{}, scanErr
+	if remaining := maxRows - len(all); remaining > 0 {
+		ciRows, err := r.db.QueryContext(ctx, `
+			select id, name, provider, is_active, (allowed_environment_id is not null), secret_key_id, created_at
+			from ci_integrations
+			order by id asc
+			limit ?
+		`, remaining)
+		if err != nil {
+			return service.ComplianceTabularArtifact{}, err
 		}
-		all = append(all, []string{
-			"ci_integration",
-			strconv.FormatUint(id, 10),
-			name, provider,
-			strconv.FormatBool(isActive != 0),
-			strconv.FormatBool(envBound != 0),
-			"vault_key:" + keyID,
-			"",
-			createdAt.UTC().Format(time.RFC3339),
-		})
+		for ciRows.Next() {
+			var id uint64
+			var name, provider, keyID string
+			var isActive, envBound int
+			var createdAt time.Time
+			if scanErr := ciRows.Scan(&id, &name, &provider, &isActive, &envBound, &keyID, &createdAt); scanErr != nil {
+				_ = ciRows.Close()
+				return service.ComplianceTabularArtifact{}, scanErr
+			}
+			all = append(all, []string{
+				"ci_integration",
+				strconv.FormatUint(id, 10),
+				name, provider,
+				strconv.FormatBool(isActive != 0),
+				strconv.FormatBool(envBound != 0),
+				"vault_key:" + keyID,
+				"",
+				createdAt.UTC().Format(time.RFC3339),
+			})
+		}
+		ciErr := ciRows.Err()
+		_ = ciRows.Close()
+		if ciErr != nil {
+			return service.ComplianceTabularArtifact{}, ciErr
+		}
 	}
-	_ = ciRows.Close()
 
 	// 5. runbook_targets (NEVER selects secret_ciphertext or config_json)
-	rtRows, err := r.db.QueryContext(ctx, `
-		select id, name, target_type, enabled, (scope_environment_id is not null), coalesce(secret_key_id, ''), created_at
-		from runbook_targets
-		order by id asc
-	`)
-	if err != nil {
-		return service.ComplianceTabularArtifact{}, err
-	}
-	for rtRows.Next() {
-		var id uint64
-		var name, targetType, keyID string
-		var enabledInt, envBound int
-		var createdAt time.Time
-		if scanErr := rtRows.Scan(&id, &name, &targetType, &enabledInt, &envBound, &keyID, &createdAt); scanErr != nil {
-			_ = rtRows.Close()
-			return service.ComplianceTabularArtifact{}, scanErr
+	if remaining := maxRows - len(all); remaining > 0 {
+		rtRows, err := r.db.QueryContext(ctx, `
+			select id, name, target_type, enabled, (scope_environment_id is not null), coalesce(secret_key_id, ''), created_at
+			from runbook_targets
+			order by id asc
+			limit ?
+		`, remaining)
+		if err != nil {
+			return service.ComplianceTabularArtifact{}, err
 		}
-		hardening := "no_auth_secret"
-		if keyID != "" {
-			hardening = "vault_key:" + keyID
-		}
-		all = append(all, []string{
-			"runbook_target",
-			strconv.FormatUint(id, 10),
-			name, targetType,
-			strconv.FormatBool(enabledInt != 0),
-			strconv.FormatBool(envBound != 0),
-			hardening,
-			"",
-			createdAt.UTC().Format(time.RFC3339),
-		})
-	}
-	_ = rtRows.Close()
-
-	total := int64(len(all))
-	if len(all) > maxRows {
-		all = all[:maxRows]
-	}
-	return service.ComplianceTabularArtifact{Header: header, Rows: all, TotalMatched: total}, nil
-}
-
-func fmtNullUint64(v sql.Null[uint64]) string {
-	if !v.Valid {
-		return ""
-	}
-	return strconv.FormatUint(v.V, 10)
-}
-
-func fmtNullInt64(v sql.NullInt64) string {
-	if !v.Valid {
-		return ""
-	}
-	return strconv.FormatInt(v.Int64, 10)
-}
-
-func fmtNullTime(v sql.NullTime) string {
-	if !v.Valid {
-		return ""
-	}
-	return v.Time.UTC().Format(time.RFC3339)
-}
-
-// redactComplianceWebhookOrigin strips userinfo, path, query, and fragment from
-// any webhook URL so embedded path/query tokens on self-hosted or SaaS webhooks
-// can never leak into compliance evidence packs (ADR-2).
-func redactComplianceWebhookOrigin(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "[redacted]"
-	}
-	return parsed.Scheme + "://" + parsed.Host + "/[redacted]"
-}
-
-func sanitizeAuditChangesForCompliance(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return "[redacted]"
-	}
-	cleaned := scrubComplianceJSONValue("", parsed)
-	out, err := json.Marshal(cleaned)
-	if err != nil {
-		return "[redacted]"
-	}
-	return string(out)
-}
-
-func scrubComplianceJSONValue(parentKey string, v any) any {
-	switch val := v.(type) {
-	case map[string]any:
-		res := make(map[string]any, len(val))
-		// AuditChange structs have {"field":"...","operation":"...","before":...,"after":...}.
-		effectiveKey := parentKey
-		if f, ok := val["field"].(string); ok && f != "" {
-			effectiveKey = f
-		}
-		for k, elem := range val {
-			childKey := k
-			if k == "before" || k == "after" || k == "old" || k == "new" {
-				childKey = effectiveKey
+		for rtRows.Next() {
+			var id uint64
+			var name, targetType, keyID string
+			var enabledInt, envBound int
+			var createdAt time.Time
+			if scanErr := rtRows.Scan(&id, &name, &targetType, &enabledInt, &envBound, &keyID, &createdAt); scanErr != nil {
+				_ = rtRows.Close()
+				return service.ComplianceTabularArtifact{}, scanErr
 			}
-			res[k] = scrubComplianceJSONValue(childKey, elem)
+			hardening := "no_auth_secret"
+			if keyID != "" {
+				hardening = "vault_key:" + keyID
+			}
+			all = append(all, []string{
+				"runbook_target",
+				strconv.FormatUint(id, 10),
+				name, targetType,
+				strconv.FormatBool(enabledInt != 0),
+				strconv.FormatBool(envBound != 0),
+				hardening,
+				"",
+				createdAt.UTC().Format(time.RFC3339),
+			})
 		}
-		return res
-	case []any:
-		res := make([]any, len(val))
-		for i, elem := range val {
-			res[i] = scrubComplianceJSONValue(parentKey, elem)
+		rtErr := rtRows.Err()
+		_ = rtRows.Close()
+		if rtErr != nil {
+			return service.ComplianceTabularArtifact{}, rtErr
 		}
-		return res
-	case string:
-		return scrubComplianceString(parentKey, val)
-	default:
-		return v
 	}
-}
 
-func scrubComplianceString(key, val string) string {
-	lowerKey := strings.ToLower(key)
-	lowerVal := strings.ToLower(strings.TrimSpace(val))
-	if strings.HasPrefix(lowerVal, "http://") || strings.HasPrefix(lowerVal, "https://") {
-		return redactComplianceWebhookOrigin(val)
-	}
-	for _, pref := range []string{"cv1.", "ev1.", "wh1.", "$argon2", "$2a$", "$2b$", "$2y$"} {
-		if strings.HasPrefix(val, pref) {
-			return "[redacted]"
-		}
-	}
-	for _, secretKey := range []string{"secret", "password", "token", "ciphertext", "dsn", "statement", "postmortem"} {
-		if strings.Contains(lowerKey, secretKey) {
-			return "[redacted]"
-		}
-	}
-	if strings.Contains(lowerKey, "url") || strings.Contains(lowerKey, "endpoint") {
-		return redactComplianceWebhookOrigin(val)
-	}
-	return val
+	return service.ComplianceTabularArtifact{Header: header, Rows: all, TotalMatched: total}, nil
 }

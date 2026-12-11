@@ -198,3 +198,32 @@ func TestComplianceService_DeterministicZIP_FormulaNeutralization_SizeCap_And_Fa
 		t.Fatalf("expected fail-closed refusal when ledger write fails, got err=%v bytes=%d", err, len(out.ZipBytes))
 	}
 }
+
+func TestBuildComplianceEvidencePackZIP_InlineBoundedWriterAbort(t *testing.T) {
+	// Build a single incompressible 256 KiB payload and enforce a 4 KiB cap;
+	// boundedArchiveWriter must abort inline before buffering the full entry.
+	payload := make([]byte, 256*1024)
+	var x uint32 = 0x12345678
+	for i := range payload {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		payload[i] = byte(x)
+	}
+	now := time.Date(2026, 12, 11, 18, 0, 0, 0, time.UTC)
+	_, _, _, _, err := BuildComplianceEvidencePackZIP(
+		"cexp_inline_abort",
+		now,
+		now.Add(-24*time.Hour),
+		now,
+		1,
+		"env",
+		[]ComplianceArtifactPayload{
+			{Path: "artifacts/02_audit_events.csv", Content: payload, RowCount: 1, TotalMatched: 1},
+		},
+		4096,
+	)
+	if !errors.Is(err, ErrComplianceExportTooLarge) {
+		t.Fatalf("expected ErrComplianceExportTooLarge, got %v", err)
+	}
+}

@@ -15,6 +15,9 @@ func TestOpenAPIV150Wave1KMSAndComplianceContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse openapi.yaml: %v", err)
 	}
+	if doc.Info == nil || doc.Info.Version != "1.5.0" {
+		t.Fatalf("info.version = %v, want 1.5.0", doc.Info)
+	}
 
 	// 1. All 6 new fresh global admin routes must be documented with 401/403 and non-public security.
 	routes := []struct {

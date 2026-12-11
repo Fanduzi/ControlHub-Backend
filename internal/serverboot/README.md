@@ -8,6 +8,9 @@ The single dependency-injection seam that builds the production
 | File | Responsibility |
 |------|---------------|
 | serverboot.go | `Build(db, cfg)` — the exact production wiring (moved out of `cmd/server`), including one shared bounded `TargetPoolCache` wired across MySQL/TiDB, PostgreSQL, ClickHouse, Redis, and MongoDB query/explain/schema services, one shared lock-free RCU `readmodel.Store` with write-through epoch sync, one synchronous `AuditGroupCommitter`, a shared 1024-entry `QuerySchemaCache`, PG-gated `pgsql.Prewarm(4)` warm-up (only when `cfg.PGHTTPEntries` is enabled), plus `Parts` (exposing `Close()` for graceful shutdown and test-only assembly gates) and `RealClock` |
+| serverboot_kms.go | Constructs the unified `*credvault.Keyring` from local env keys and optional external Envelope KMS configuration (`vault_transit`, `aws_kms`, `http_kms`) |
+| serverboot_metrics.go | Builds the zero-DB-scrape Prometheus `*metrics.Registry` and wires all `v1.2–v1.5` operational service, KMS keyring, discovery, escalation, and outbox telemetry observers |
+| serverboot_ops.go | Assembles SRE operations, alerting, incidents, escalations, governance windows, changes, runbooks, IM callbacks, CI webhooks, and durable outbox worker subsystems |
 
 ## Contract
 

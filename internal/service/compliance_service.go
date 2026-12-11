@@ -118,6 +118,15 @@ type ComplianceService struct {
 	clock                Clock
 	maxArchiveBytes      int
 	exportKeyGen         func(time.Time) string
+	onExport             func(result string)
+}
+
+// WithMetricsObserver attaches a low-cardinality metric hook for compliance export outcomes.
+func (s *ComplianceService) WithMetricsObserver(fn func(result string)) *ComplianceService {
+	if s != nil {
+		s.onExport = fn
+	}
+	return s
 }
 
 // NewComplianceService constructs a ComplianceService.
@@ -258,10 +267,24 @@ func (s *ComplianceService) ExportEvidencePack(
 	ctx context.Context,
 	actor AuthenticatedUser,
 	req model.ComplianceEvidencePackRequest,
-) (model.ComplianceEvidencePackOutput, error) {
+) (out model.ComplianceEvidencePackOutput, retErr error) {
 	if err := requireGlobalAdminActor(actor); err != nil {
 		return model.ComplianceEvidencePackOutput{}, err
 	}
+	defer func() {
+		if s == nil || s.onExport == nil {
+			return
+		}
+		if retErr != nil {
+			s.onExport("failed")
+			return
+		}
+		if out.Record.Truncated {
+			s.onExport("truncated")
+			return
+		}
+		s.onExport("succeeded")
+	}()
 	now := s.now().UTC().Truncate(time.Microsecond)
 
 	windowTo := now

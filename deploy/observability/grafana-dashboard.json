@@ -1,10 +1,10 @@
 {
   "uid": "controlhub-ops",
-  "title": "ControlHub Operations & Governance",
-  "description": "Operational telemetry for ControlHub control-plane API, MySQL pool health, outbound governance webhooks, and audit/evidence durability.",
-  "tags": ["controlhub", "governance", "prometheus"],
+  "title": "ControlHub Operations, SRE & Compliance",
+  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, and compliance exports.",
+  "tags": ["controlhub", "governance", "sre", "kms", "prometheus"],
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "time": {
     "from": "now-1h",
@@ -25,6 +25,14 @@
   },
   "panels": [
     {
+      "id": 100,
+      "type": "row",
+      "title": "Core Availability, HTTP & MySQL Pool",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "panels": []
+    },
+    {
       "id": 1,
       "type": "stat",
       "title": "Build Info & Active Instances",
@@ -32,7 +40,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
       "targets": [
         {
           "refId": "A",
@@ -49,7 +57,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit"
@@ -71,7 +79,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
       "targets": [
         {
           "refId": "A",
@@ -88,7 +96,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
       "targets": [
         {
           "refId": "A",
@@ -105,7 +113,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
       "fieldConfig": {
         "defaults": {
           "unit": "reqps"
@@ -127,7 +135,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
       "fieldConfig": {
         "defaults": {
           "unit": "s"
@@ -159,7 +167,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
       "targets": [
         {
           "refId": "A",
@@ -186,7 +194,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
       "targets": [
         {
           "refId": "A",
@@ -201,6 +209,14 @@
       ]
     },
     {
+      "id": 200,
+      "type": "row",
+      "title": "Durable Outbox, Webhooks & Audit Durability",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 21 },
+      "panels": []
+    },
+    {
       "id": 9,
       "type": "timeseries",
       "title": "Governance Webhook Deliveries & Queue Drops",
@@ -208,7 +224,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
       "targets": [
         {
           "refId": "A",
@@ -230,7 +246,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
       "targets": [
         {
           "refId": "A",
@@ -246,6 +262,261 @@
           "refId": "C",
           "expr": "sum(increase(controlhub_query_evidence_persistence_failures_total[5m]))",
           "legendFormat": "Query evidence failures (5m)"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Durable Outbox Event Outcomes by Aggregate",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 30 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (aggregate_type, result) (increase(controlhub_outbox_events_total[5m]))",
+          "legendFormat": "{{aggregate_type}} / {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Outbox Dead-Letters & Claim Errors (1h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 30 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(controlhub_outbox_events_total{result=\"dead_letter\"}[1h]))",
+          "legendFormat": "Dead-letter"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(controlhub_outbox_events_total{result=\"claim_error\"}[1h]))",
+          "legendFormat": "Claim errors"
+        }
+      ]
+    },
+    {
+      "id": 300,
+      "type": "row",
+      "title": "SRE Incident, Escalation, Change Governance & Runbook Telemetry",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 38 },
+      "panels": []
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Incident Lifecycle by Severity & Action",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 39 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (severity, action) (increase(controlhub_incidents_total[15m]))",
+          "legendFormat": "{{severity}} / {{action}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Escalation Ticker Outcomes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 39 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (increase(controlhub_escalations_total[15m]))",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Change Governance Actions & Freeze Overrides",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 47 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (action) (increase(controlhub_changes_total[15m]))",
+          "legendFormat": "{{action}}"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Runbook Execution Outcomes & Unknown Leases",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 47 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (increase(controlhub_runbook_executions_total[15m]))",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 400,
+      "type": "row",
+      "title": "Zero-Trust Integrations & CMDB Discovery",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 55 },
+      "panels": []
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Alert Intake Outcomes by Provider",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 56 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, result) (increase(controlhub_alert_intake_total[5m]))",
+          "legendFormat": "{{provider}} / {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "IM Interactive Callbacks by Provider & Result",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 56 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, result) (increase(controlhub_im_callbacks_total[15m]))",
+          "legendFormat": "{{provider}} / {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "CI/CD Webhook Receipts by Provider & Result",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 64 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, result) (increase(controlhub_ci_webhooks_total[15m]))",
+          "legendFormat": "{{provider}} / {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "CMDB Discovery Runs by Source & Status",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 64 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (source, status) (increase(controlhub_discovery_runs_total[1h]))",
+          "legendFormat": "{{source}} / {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 500,
+      "type": "row",
+      "title": "External Envelope KMS & Compliance Exports",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 72 },
+      "panels": []
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "KMS Operations (Wrap / Unwrap / Cache Hits / Errors)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 73 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, operation, result) (rate(controlhub_kms_operations_total[5m]))",
+          "legendFormat": "{{provider}} {{operation}} ({{result}})"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "KMS Backend Latency P95 by Provider & Operation",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 73 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, provider, operation) (rate(controlhub_kms_operation_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{provider}} {{operation}}"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Compliance Evidence Pack Exports by Result",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 73 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (increase(controlhub_compliance_exports_total[1h]))",
+          "legendFormat": "{{result}}"
         }
       ]
     }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/outbox"
 	"github.com/fan/controlhub/internal/readmodel"
 	"github.com/fan/controlhub/internal/repository/mysql"
@@ -48,6 +49,7 @@ func buildOpsSubsystems(
 	credKeyring *credvault.Keyring,
 	webhookRepo *mysql.WebhookRepository,
 	webhookDispatcher *webhook.Dispatcher,
+	metricsRegistry *metrics.Registry,
 ) opsSubsystems {
 	alertIntegrationRepo := mysql.NewAlertIntegrationRepository(db).WithReadModel(cpStore)
 	var alertRateLimitRepo *mysql.AlertIngestRateLimitRepository
@@ -97,18 +99,30 @@ func buildOpsSubsystems(
 
 	var escalationTicker *service.EscalationTicker
 	if db != nil {
-		escalationTicker = service.NewEscalationTicker(escalationRepo, service.EscalationTickerOptions{})
+		var onEscalation func(string)
+		if metricsRegistry != nil {
+			onEscalation = metricsRegistry.RecordEscalation
+			escalationRepo.WithMetricsObserver(onEscalation)
+		}
+		escalationTicker = service.NewEscalationTicker(escalationRepo, service.EscalationTickerOptions{
+			OnOutcome: onEscalation,
+		})
 		escalationTicker.Start()
 	}
 
 	var outboxWorker *outbox.Worker
 	if db != nil && webhookDispatcher != nil && webhookRepo != nil {
 		outboxRepo := mysql.NewOutboxRepository(db)
+		var onOutboxEvent func(string, string)
+		if metricsRegistry != nil {
+			onOutboxEvent = metricsRegistry.RecordOutboxEvent
+		}
 		outboxWorker = outbox.NewWorker(outboxRepo, webhookRepo, webhookDispatcher, outbox.WorkerOptions{
 			ReplicaID:         replicaID,
 			RateLimitPruner:   alertRateLimitRepo.PruneExpired,
 			ProbeBucketPruner: resourceRepo.PruneProbeBuckets,
 			IMNoncePruner:     imCallbackRepo.PruneExpiredIMCallbackNonces,
+			OnEvent:           onOutboxEvent,
 		})
 		outboxWorker.Start()
 	}

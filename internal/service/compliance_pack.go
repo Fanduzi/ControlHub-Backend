@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -83,7 +84,8 @@ func BuildComplianceEvidencePackZIP(
 	var rootLines strings.Builder
 
 	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	bw := &boundedArchiveWriter{buf: &buf, max: maxArchiveBytes}
+	zw := zip.NewWriter(bw)
 
 	for _, art := range sorted {
 		sum := sha256.Sum256(art.Content)
@@ -103,11 +105,10 @@ func BuildComplianceEvidencePackZIP(
 
 		if err := writeDeterministicZIPEntry(zw, art.Path, art.Content, modTime); err != nil {
 			_ = zw.Close()
+			if errors.Is(err, ErrComplianceExportTooLarge) {
+				return nil, model.ComplianceEvidenceManifest{}, "", "", ErrComplianceExportTooLarge
+			}
 			return nil, model.ComplianceEvidenceManifest{}, "", "", err
-		}
-		if buf.Len() > maxArchiveBytes {
-			_ = zw.Close()
-			return nil, model.ComplianceEvidenceManifest{}, "", "", ErrComplianceExportTooLarge
 		}
 	}
 
@@ -134,9 +135,15 @@ func BuildComplianceEvidencePackZIP(
 
 	if err := writeDeterministicZIPEntry(zw, "manifest.json", manifestBytes, modTime); err != nil {
 		_ = zw.Close()
+		if errors.Is(err, ErrComplianceExportTooLarge) {
+			return nil, model.ComplianceEvidenceManifest{}, "", "", ErrComplianceExportTooLarge
+		}
 		return nil, model.ComplianceEvidenceManifest{}, "", "", err
 	}
 	if err := zw.Close(); err != nil {
+		if errors.Is(err, ErrComplianceExportTooLarge) {
+			return nil, model.ComplianceEvidenceManifest{}, "", "", ErrComplianceExportTooLarge
+		}
 		return nil, model.ComplianceEvidenceManifest{}, "", "", fmt.Errorf("finalize compliance zip archive: %w", err)
 	}
 
@@ -148,6 +155,23 @@ func BuildComplianceEvidencePackZIP(
 	archiveSHA256 = hex.EncodeToString(aSum[:])
 	return zipBytes, manifest, manifestSHA256, archiveSHA256, nil
 }
+
+// boundedArchiveWriter enforces the 12 MiB archive ceiling inline on every
+// compressed write so oversized exports abort immediately without buffering
+// unbounded bytes in memory.
+type boundedArchiveWriter struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (w *boundedArchiveWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.max {
+		return 0, ErrComplianceExportTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+var _ io.Writer = (*boundedArchiveWriter)(nil)
 
 func writeDeterministicZIPEntry(zw *zip.Writer, path string, data []byte, modTime time.Time) error {
 	fh := &zip.FileHeader{

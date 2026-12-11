@@ -17,9 +17,9 @@ func TestOpenAPIV130ChangeGovernanceAndRunbooksContract(t *testing.T) {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
 
-	// v1.4.0 advances platform OpenAPI info.version to 1.4.0.
-	if doc.Info == nil || doc.Info.Version != "1.4.0" {
-		t.Fatalf("info.version = %q, want 1.4.0", doc.Info.Version)
+	// v1.5.0 advances platform OpenAPI info.version to 1.5.0.
+	if doc.Info == nil || doc.Info.Version != "1.5.0" {
+		t.Fatalf("info.version = %q, want 1.5.0", doc.Info.Version)
 	}
 
 	requiredOps := []struct {

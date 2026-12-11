@@ -18,12 +18,21 @@ import (
 // provides transaction-scoped helpers that manage incident_escalation_state
 // strictly AFTER incidents is locked ([W2-P0-5]).
 type EscalationRepository struct {
-	db *sql.DB
+	db        *sql.DB
+	onOutcome func(result string)
 }
 
 // NewEscalationRepository constructs a MySQL-backed EscalationRepository.
 func NewEscalationRepository(db *sql.DB) *EscalationRepository {
 	return &EscalationRepository{db: db}
+}
+
+// WithMetricsObserver attaches an optional callback for escalation outcomes (e.g. exhausted).
+func (r *EscalationRepository) WithMetricsObserver(fn func(result string)) *EscalationRepository {
+	if r != nil {
+		r.onOutcome = fn
+	}
+	return r
 }
 
 func (r *EscalationRepository) ListEscalationPolicies(ctx context.Context, teamID *uint64) ([]model.EscalationPolicy, error) {
