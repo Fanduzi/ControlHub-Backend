@@ -193,6 +193,26 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"incidents add note stays operator session only", http.MethodPost, "/incidents/1/notes", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"incidents postmortem stays operator session only", http.MethodPut, "/incidents/1/postmortem", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"incidents link investigation stays operator session only", http.MethodPost, "/incidents/1/link-investigation", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"blast radius read", http.MethodGet, "/resources/not-an-id/blast-radius", model.MachineScopeRelationsRead, http.StatusBadRequest, "validation_failed", false},
+		{"blast radius needs relations read", http.MethodGet, "/resources/1/blast-radius", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"probe configs batch list read", http.MethodGet, "/resource-probe-configs", model.MachineScopeInventoryRead, http.StatusOK, "", false},
+		{"probe config single read", http.MethodGet, "/resources/not-an-id/probe-config", model.MachineScopeInventoryRead, http.StatusBadRequest, "validation_failed", false},
+		{"probe config write stays admin operator session only", http.MethodPut, "/resources/1/probe-config", model.MachineScopeHealthWrite, http.StatusForbidden, "machine_scope_denied", false},
+		{"probe config delete stays admin operator session only", http.MethodDelete, "/resources/1/probe-config", model.MachineScopeHealthWrite, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall schedules list stays operator session only", http.MethodGet, "/oncall/schedules", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall schedules create stays operator session only", http.MethodPost, "/oncall/schedules", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall schedule detail stays operator session only", http.MethodGet, "/oncall/schedules/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall schedule update stays operator session only", http.MethodPatch, "/oncall/schedules/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall schedule delete stays operator session only", http.MethodDelete, "/oncall/schedules/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall schedule current stays operator session only", http.MethodGet, "/oncall/schedules/1/current", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall schedule timeline stays operator session only", http.MethodGet, "/oncall/schedules/1/timeline", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall override create stays operator session only", http.MethodPost, "/oncall/schedules/1/overrides", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"oncall override delete stays operator session only", http.MethodDelete, "/oncall/schedules/1/overrides/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"escalation policies list stays operator session only", http.MethodGet, "/escalation-policies", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"escalation policies create stays operator session only", http.MethodPost, "/escalation-policies", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"escalation policy detail stays operator session only", http.MethodGet, "/escalation-policies/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"escalation policy update stays operator session only", http.MethodPatch, "/escalation-policies/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"escalation policy delete stays operator session only", http.MethodDelete, "/escalation-policies/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -214,6 +234,10 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 			server.deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 			server.deps.IncidentService = &stubIncidentBoundaryAPI{}
+			server.deps.OncallService = &stubOncallBoundaryAPI{}
+			server.deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
+			server.deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
+			server.deps.ProbeConfigService = &stubProbeConfigBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

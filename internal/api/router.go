@@ -29,6 +29,10 @@ type Dependencies struct {
 	AlertIntegrationService alertIntegrationAPI
 	AlertIntakeService      alertIntakeAPI
 	IncidentService         incidentAPI
+	OncallService           oncallAPI
+	EscalationPolicyService escalationPolicyAPI
+	BlastRadiusService      blastRadiusAPI
+	ProbeConfigService      probeConfigAPI
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry
 	MetricsEnabled          bool
@@ -172,6 +176,10 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		r.Get("/lifecycle-statuses", handleListLifecycleStatuses(deps.LifecycleStatusService))
 		r.Get("/health-statuses", handleListHealthStatuses(deps.HealthStatusService))
 		r.Get("/resource-subtypes", handleListResourceSubtypes(deps.ResourceSubtypeService))
+		if deps.ProbeConfigService != nil {
+			r.Get("/resource-probe-configs", handleListResourceProbeConfigs(deps.ProbeConfigService))
+			r.Get("/resources/{id}/probe-config", handleGetResourceProbeConfig(deps.ProbeConfigService))
+		}
 	})
 	router.Group(func(r chi.Router) {
 		r.Use(requireUserOrMachineCredential(deps.MachineCredentialService, model.MachineScopeRelationsRead, requireUser))
@@ -179,6 +187,9 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		r.Get("/resources/{id}/relation-rules", handleGetResourceRelationRules(deps.RelationService))
 		r.Get("/resources/{id}/members", handleGetResourceMembers(deps.RelationService))
 		r.Get("/resources/{id}/topology", handleGetTopology(deps.TopologyService))
+		if deps.BlastRadiusService != nil {
+			r.Get("/resources/{id}/blast-radius", handleGetBlastRadius(deps.BlastRadiusService))
+		}
 		r.Get("/environments/{id}/topology", handleGetEnvironmentTopology(deps.TopologyService))
 	})
 	router.Group(func(r chi.Router) {
@@ -526,6 +537,40 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Post("/incidents/{id}/notes", handleAddIncidentNote(deps.IncidentService))
 			r.Put("/incidents/{id}/postmortem", handleUpdateIncidentPostmortem(deps.IncidentService))
 			r.Post("/incidents/{id}/link-investigation", handleLinkIncidentInvestigation(deps.IncidentService))
+		})
+	}
+	if deps.OncallService != nil {
+		router.With(requireUser).Get("/oncall/schedules", handleListOncallSchedules(deps.OncallService))
+		router.With(requireUser).Get("/oncall/schedules/{id}", handleGetOncallSchedule(deps.OncallService))
+		router.With(requireUser).Get("/oncall/schedules/{id}/current", handleGetOncallCurrent(deps.OncallService))
+		router.With(requireUser).Get("/oncall/schedules/{id}/timeline", handleGetOncallTimeline(deps.OncallService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/oncall/schedules", handleCreateOncallSchedule(deps.OncallService))
+			r.Patch("/oncall/schedules/{id}", handleUpdateOncallSchedule(deps.OncallService))
+			r.Delete("/oncall/schedules/{id}", handleDeleteOncallSchedule(deps.OncallService))
+			r.Post("/oncall/schedules/{id}/overrides", handleCreateOncallOverride(deps.OncallService))
+			r.Delete("/oncall/schedules/{id}/overrides/{overrideId}", handleDeleteOncallOverride(deps.OncallService))
+		})
+	}
+	if deps.EscalationPolicyService != nil {
+		router.With(requireUser).Get("/escalation-policies", handleListEscalationPolicies(deps.EscalationPolicyService))
+		router.With(requireUser).Get("/escalation-policies/{id}", handleGetEscalationPolicy(deps.EscalationPolicyService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/escalation-policies", handleCreateEscalationPolicy(deps.EscalationPolicyService))
+			r.Patch("/escalation-policies/{id}", handleUpdateEscalationPolicy(deps.EscalationPolicyService))
+			r.Delete("/escalation-policies/{id}", handleDeleteEscalationPolicy(deps.EscalationPolicyService))
+		})
+	}
+	if deps.ProbeConfigService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Put("/resources/{id}/probe-config", handleUpsertResourceProbeConfig(deps.ProbeConfigService))
+			r.Delete("/resources/{id}/probe-config", handleDeleteResourceProbeConfig(deps.ProbeConfigService))
 		})
 	}
 	if deps.QueryCredentialSecretService != nil {

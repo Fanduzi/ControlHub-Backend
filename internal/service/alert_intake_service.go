@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -445,12 +447,36 @@ func derefUint64(p *uint64) uint64 {
 	return *p
 }
 
+// normalizeRateLimitClientIP canonicalizes clientIP for shared rate-limit
+// buckets: strips port if present, unmaps IPv4-mapped IPv6, and groups IPv6
+// addresses by /64 prefix so rotating addresses within a single /64 allocation
+// cannot bypass rate limits or cause unbounded bucket row growth.
+func normalizeRateLimitClientIP(clientIP string) string {
+	raw := strings.TrimSpace(clientIP)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	raw = strings.Trim(raw, "[]")
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
 func failedAuthIPRateLimitKey(clientIP string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(clientIP)))
+	sum := sha256.Sum256([]byte(normalizeRateLimitClientIP(clientIP)))
 	return "failip:" + hex.EncodeToString(sum[:])[:48]
 }
 
 func failedAuthRateLimitKey(clientIP, integrationKey string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(clientIP) + "\x00" + strings.TrimSpace(integrationKey)))
+	sum := sha256.Sum256([]byte(normalizeRateLimitClientIP(clientIP) + "\x00" + strings.TrimSpace(integrationKey)))
 	return "fail:" + hex.EncodeToString(sum[:])[:48]
 }

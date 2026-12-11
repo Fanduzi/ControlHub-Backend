@@ -86,18 +86,26 @@ func (s *fakeOutboxStore) EnsureTargetDeliveries(_ context.Context, outboxID uin
 	return cp, nil
 }
 
-func (s *fakeOutboxStore) RecordTargetOutcome(_ context.Context, outboxID, webhookID uint64, status string, _ *int, _ string, retryDelay time.Duration) error {
+func (s *fakeOutboxStore) RecordTargetOutcome(_ context.Context, outboxID uint64, leaseToken string, webhookID uint64, status string, _ *int, _ string, retryDelay time.Duration) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := s.targetDeliveries[outboxID]
-	st := m[webhookID]
-	st.Status = status
-	st.Attempts++
-	if retryDelay > 0 {
-		st.NextAttemptAt = s.now.Add(retryDelay)
+	for i := range s.events {
+		if s.events[i].ID == outboxID {
+			if s.events[i].LeaseToken != leaseToken {
+				return false, nil
+			}
+			m := s.targetDeliveries[outboxID]
+			st := m[webhookID]
+			st.Status = status
+			st.Attempts++
+			if retryDelay > 0 {
+				st.NextAttemptAt = s.now.Add(retryDelay)
+			}
+			m[webhookID] = st
+			return true, nil
+		}
 	}
-	m[webhookID] = st
-	return nil
+	return false, nil
 }
 
 func (s *fakeOutboxStore) CompleteWithFence(_ context.Context, id uint64, leaseToken, status string, retryDelay time.Duration, lastErr string) (bool, error) {
@@ -317,4 +325,85 @@ func TestWorkerPerTargetRetryStalenessAndNilDeliverer(t *testing.T) {
 			t.Fatalf("outcome = %q, want dead_letter", store.outcomes[4])
 		}
 	})
+
+	t.Run("permanently rejected target is never re-sent when sibling target retries", func(t *testing.T) {
+		evUUID := NewEventUUID()
+		store := newFakeOutboxStore(now, Event{
+			ID: 5, EventUUID: evUUID, EventType: model.WebhookEventIncidentTriggered,
+			AggregateID: 1, PayloadJSON: payload, Status: "pending", MaxAttempts: 4, CreatedAt: now,
+		})
+		store.incidentStates[1] = model.IncidentStatusTriggered
+		targets := &fakeTargetResolver{targets: []model.GovernanceWebhookRecord{
+			{GovernanceWebhook: model.GovernanceWebhook{ID: 100}},
+			{GovernanceWebhook: model.GovernanceWebhook{ID: 200}},
+		}}
+		code400 := 400
+		del := &fakeDeliverer{outcomes: map[uint64][]webhook.DeliverOnceOutcome{
+			100: {{Succeeded: false, Retryable: false, HTTPStatus: &code400, ErrorCode: "http_400"}},
+			200: {{Succeeded: false, Retryable: true, RetryAfter: 2 * time.Second, ErrorCode: "http_503"}, {Succeeded: true}},
+		}}
+		w := NewWorker(store, targets, del, WorkerOptions{ReplicaID: "rep-1"})
+
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if store.targetDeliveries[5][100].Status != "rejected" {
+			t.Fatalf("target 100 status = %q, want rejected", store.targetDeliveries[5][100].Status)
+		}
+		if store.outcomes[5] != "pending" {
+			t.Fatalf("after tick 1 outcome = %q, want pending", store.outcomes[5])
+		}
+
+		store.now = now.Add(5 * time.Second)
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(del.calls[100]) != 1 {
+			t.Fatalf("permanently rejected target 100 called %d times, want 1", len(del.calls[100]))
+		}
+		if len(del.calls[200]) != 2 {
+			t.Fatalf("retryable target 200 called %d times, want 2", len(del.calls[200]))
+		}
+		if store.outcomes[5] != "dead_letter" {
+			t.Fatalf("after tick 2 outcome = %q, want dead_letter (partial permanent rejection)", store.outcomes[5])
+		}
+	})
+
+	t.Run("fenced RecordTargetOutcome aborts stale lease writer", func(t *testing.T) {
+		evUUID := NewEventUUID()
+		store := newFakeOutboxStore(now, Event{
+			ID: 6, EventUUID: evUUID, EventType: model.WebhookEventIncidentTriggered,
+			AggregateID: 1, PayloadJSON: payload, Status: "pending", MaxAttempts: 4, CreatedAt: now,
+		})
+		store.incidentStates[1] = model.IncidentStatusTriggered
+		targets := &fakeTargetResolver{targets: []model.GovernanceWebhookRecord{
+			{GovernanceWebhook: model.GovernanceWebhook{ID: 300}},
+		}}
+		staleDeliverer := &leaseStealingDeliverer{
+			steal: func() {
+				store.mu.Lock()
+				store.events[0].LeaseToken = "stolen-by-replica-2"
+				store.mu.Unlock()
+			},
+		}
+		w := NewWorker(store, targets, staleDeliverer, WorkerOptions{ReplicaID: "rep-1"})
+		if _, err := w.ProcessOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if store.targetDeliveries[6][300].Status != "pending" {
+			t.Fatalf("stolen lease mutated delivery status to %q, want pending", store.targetDeliveries[6][300].Status)
+		}
+		if store.outcomes[6] != "" {
+			t.Fatalf("stolen lease finalized row as %q, want unchanged", store.outcomes[6])
+		}
+	})
+}
+
+type leaseStealingDeliverer struct {
+	steal func()
+}
+
+func (d *leaseStealingDeliverer) DeliverOnce(_ context.Context, _ model.GovernanceWebhookRecord, _ model.GovernanceWebhookEvent, _ string, _ *uint64) webhook.DeliverOnceOutcome {
+	d.steal()
+	return webhook.DeliverOnceOutcome{Succeeded: true}
 }

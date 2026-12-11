@@ -26,7 +26,7 @@ import (
 const (
 	DefaultPollInterval      = 2 * time.Second
 	DefaultLeaseTTL          = 30 * time.Second
-	DefaultBatchSize         = 20
+	DefaultBatchSize         = 5
 	DefaultMaxAttempts       = 8
 	DefaultMaxEventAge       = 24 * time.Hour
 	DefaultDrainTimeout      = 5 * time.Second
@@ -70,8 +70,15 @@ type Store interface {
 	ClaimDue(ctx context.Context, replicaID string, leaseTTL time.Duration, limit int) ([]Event, error)
 	GetIncidentState(ctx context.Context, incidentID uint64) (status string, version uint64, exists bool, err error)
 	EnsureTargetDeliveries(ctx context.Context, outboxID uint64, eventUUID string, webhookIDs []uint64) (map[uint64]TargetDeliveryStatus, error)
-	RecordTargetOutcome(ctx context.Context, outboxID, webhookID uint64, status string, httpStatus *int, lastErr string, retryDelay time.Duration) error
+	RecordTargetOutcome(ctx context.Context, outboxID uint64, leaseToken string, webhookID uint64, status string, httpStatus *int, lastErr string, retryDelay time.Duration) (bool, error)
 	CompleteWithFence(ctx context.Context, id uint64, leaseToken string, status string, retryDelay time.Duration, lastErr string) (bool, error)
+}
+
+// PreferredWebhookResolver is an optional extension implemented by TargetResolver
+// stores to include an explicitly configured active escalation/fallback webhook
+// scoped to the event's owning team (or global).
+type PreferredWebhookResolver interface {
+	GetActiveByIDForTeam(ctx context.Context, webhookID uint64, teamID *uint64) (*model.GovernanceWebhookRecord, error)
 }
 
 // TargetResolver resolves active subscribed governance webhooks matching an
@@ -257,15 +264,38 @@ func (w *Worker) ProcessOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	processed := 0
+	// Process claimed rows with bounded concurrency so every claimed row finishes
+	// well within the 30s lease without starving later rows into burning attempts.
+	// Rows sharing the same non-zero aggregate_id stay serialized (ClaimDue already
+	// selects at most one due row per aggregate).
+	if len(claimed) == 1 {
+		if ctx.Err() != nil {
+			return 0, nil
+		}
+		w.processClaimedEvent(ctx, claimed[0])
+		return 1, nil
+	}
+
+	var (
+		processed atomic.Int64
+		wg        sync.WaitGroup
+	)
+	sem := make(chan struct{}, min(len(claimed), DefaultBatchSize))
 	for _, row := range claimed {
 		if ctx.Err() != nil {
 			break
 		}
-		processed++
-		w.processClaimedEvent(ctx, row)
+		sem <- struct{}{}
+		wg.Add(1)
+		processed.Add(1)
+		go func(ev Event) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			w.processClaimedEvent(ctx, ev)
+		}(row)
 	}
-	return processed, nil
+	wg.Wait()
+	return int(processed.Load()), nil
 }
 
 func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
@@ -302,6 +332,22 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 		w.scheduleRetryOrDeadLetter(finishCtx, row, RetryBackoff(row.Attempts), "target_lookup_failed: "+err.Error())
 		return
 	}
+	if prefID := extractPreferredWebhookID(ev.Summary); prefID > 0 {
+		if lookup, ok := w.targets.(PreferredWebhookResolver); ok {
+			already := false
+			for _, t := range targets {
+				if t.ID == prefID {
+					already = true
+					break
+				}
+			}
+			if !already {
+				if extra, lookupErr := lookup.GetActiveByIDForTeam(ctx, prefID, row.TeamID); lookupErr == nil && extra != nil {
+					targets = append(targets, *extra)
+				}
+			}
+		}
+	}
 	if len(targets) == 0 {
 		_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "delivered", 0, "")
 		return
@@ -330,6 +376,11 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 		if hasState && (st.Status == "succeeded" || st.Status == "superseded") {
 			continue
 		}
+		if hasState && st.Status == "rejected" {
+			// Permanently rejected target: never re-send on retries of other targets.
+			permanentFailed++
+			continue
+		}
 		if hasState && st.Status == "failed" && !st.NextAttemptAt.IsZero() && st.NextAttemptAt.After(nowRef) {
 			wait := st.NextAttemptAt.Sub(nowRef)
 			pendingRetryable++
@@ -349,7 +400,11 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 		sendCancel()
 
 		if outcome.Succeeded {
-			_ = w.store.RecordTargetOutcome(finishCtx, row.ID, target.ID, "succeeded", outcome.HTTPStatus, "", 0)
+			applied, _ := w.store.RecordTargetOutcome(finishCtx, row.ID, row.LeaseToken, target.ID, "succeeded", outcome.HTTPStatus, "", 0)
+			if !applied {
+				// Lease stolen by another replica; abort finalizing this row.
+				return
+			}
 			continue
 		}
 
@@ -359,13 +414,19 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 			if delay <= 0 {
 				delay = RetryBackoff(row.Attempts)
 			}
-			_ = w.store.RecordTargetOutcome(finishCtx, row.ID, target.ID, "failed", outcome.HTTPStatus, outcome.ErrorCode, delay)
+			applied, _ := w.store.RecordTargetOutcome(finishCtx, row.ID, row.LeaseToken, target.ID, "failed", outcome.HTTPStatus, outcome.ErrorCode, delay)
+			if !applied {
+				return
+			}
 			pendingRetryable++
 			if minRetryDelay == 0 || delay < minRetryDelay {
 				minRetryDelay = delay
 			}
 		} else {
-			_ = w.store.RecordTargetOutcome(finishCtx, row.ID, target.ID, "failed", outcome.HTTPStatus, outcome.ErrorCode, 0)
+			applied, _ := w.store.RecordTargetOutcome(finishCtx, row.ID, row.LeaseToken, target.ID, "rejected", outcome.HTTPStatus, outcome.ErrorCode, 0)
+			if !applied {
+				return
+			}
 			permanentFailed++
 		}
 	}
@@ -472,12 +533,19 @@ type IncidentPayloadInput struct {
 	EnvironmentSlug     string
 	ResourceID          *uint64
 	ResourceDisplayName string
+	// Optional allowlisted escalation fields (never emails or alert annotations).
+	StepOrder          uint32
+	RepeatIteration    uint32
+	TargetUserIDs      []uint64
+	TargetUsernames    []string
+	FallbackUsed       bool
+	PreferredWebhookID *uint64
 }
 
 // MarshalSanitizedIncidentPayload builds an allowlist-only JSON payload for
 // ops_event_outbox.payload_json carrying only incident ID/key, truncated title,
 // priority, state, stateVersion, teamSlug, environmentSlug, resourceDisplayName,
-// and consolePath (/incidents/<id>).
+// consolePath (/incidents/<id>), and optional escalation step/target IDs/names.
 func MarshalSanitizedIncidentPayload(in IncidentPayloadInput) (string, error) {
 	if !model.IsSupportedGovernanceWebhookEvent(in.EventType) {
 		return "", fmt.Errorf("unsupported outbox event type %q", in.EventType)
@@ -505,6 +573,34 @@ func MarshalSanitizedIncidentPayload(in IncidentPayloadInput) (string, error) {
 	if in.ResourceDisplayName != "" {
 		summary["resourceDisplayName"] = sanitizeBoundedText(in.ResourceDisplayName, 120)
 	}
+	if in.StepOrder > 0 {
+		summary["stepOrder"] = in.StepOrder
+		summary["repeatIteration"] = in.RepeatIteration
+	}
+	if len(in.TargetUserIDs) > 0 {
+		summary["targetUserIds"] = in.TargetUserIDs
+	}
+	if len(in.TargetUsernames) > 0 {
+		cleanNames := make([]string, 0, len(in.TargetUsernames))
+		for _, n := range in.TargetUsernames {
+			// Strip anything resembling an email address just in case a display name holds one.
+			if strings.Contains(n, "@") {
+				continue
+			}
+			if cleaned := sanitizeBoundedText(n, 80); cleaned != "" {
+				cleanNames = append(cleanNames, cleaned)
+			}
+		}
+		if len(cleanNames) > 0 {
+			summary["targetUsernames"] = cleanNames
+		}
+	}
+	if in.FallbackUsed {
+		summary["fallbackUsed"] = true
+	}
+	if in.PreferredWebhookID != nil && *in.PreferredWebhookID > 0 {
+		summary["preferredWebhookId"] = *in.PreferredWebhookID
+	}
 
 	ev := model.GovernanceWebhookEvent{
 		EventType:        in.EventType,
@@ -518,6 +614,33 @@ func MarshalSanitizedIncidentPayload(in IncidentPayloadInput) (string, error) {
 		return "", fmt.Errorf("marshal sanitized outbox payload: %w", err)
 	}
 	return string(raw), nil
+}
+
+func extractPreferredWebhookID(summary map[string]any) uint64 {
+	if len(summary) == 0 {
+		return 0
+	}
+	raw, ok := summary["preferredWebhookId"]
+	if !ok {
+		return 0
+	}
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case uint64:
+		return v
+	case int64:
+		if v > 0 {
+			return uint64(v)
+		}
+	case int:
+		if v > 0 {
+			return uint64(v)
+		}
+	}
+	return 0
 }
 
 func decodeOutboxWebhookEvent(row Event) (model.GovernanceWebhookEvent, error) {

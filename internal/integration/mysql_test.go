@@ -59,6 +59,11 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"alerts":                           {"id", "integration_id", "resource_id", "scope_environment_id", "scope_owner_id", "owning_team_id", "incident_id", "suppressed_by_id"},
 		"incident_timeline_events":         {"id", "incident_id", "actor_user_id"},
 		"incident_links":                   {"id", "incident_id", "target_id", "created_by_user_id"},
+		"oncall_schedules":                 {"id", "team_id", "created_by"},
+		"oncall_rotation_members":          {"id", "schedule_id", "user_id"},
+		"oncall_overrides":                 {"id", "schedule_id", "user_id", "created_by"},
+		"escalation_policies":              {"id", "team_id", "fallback_webhook_id", "created_by"},
+		"escalation_steps":                 {"id", "policy_id", "target_id"},
 		"query_credential_secrets":         {"id", "updated_by_user_id"},
 		"user_mfa_recovery_codes":          {"id", "user_id"},
 		"audit_events":                     {"id", "actor_user_id", "actor_machine_principal_id", "target_resource_id"},
@@ -94,6 +99,16 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 
 	// auth_login_rate_limits is keyed by hashed/namespaced scope_key (varchar).
 	assertPrimaryKeyColumns(t, db, "auth_login_rate_limits", "scope_key")
+
+	// incident_escalation_state is keyed by incident_id; resource_probe_configs by resource_id.
+	for _, columnName := range []string{"incident_id", "policy_id"} {
+		assertUnsignedBigintColumn(t, db, "incident_escalation_state", columnName)
+	}
+	assertPrimaryKeyColumns(t, db, "incident_escalation_state", "incident_id")
+	for _, columnName := range []string{"resource_id", "updated_by"} {
+		assertUnsignedBigintColumn(t, db, "resource_probe_configs", columnName)
+	}
+	assertPrimaryKeyColumns(t, db, "resource_probe_configs", "resource_id")
 
 	for _, tableName := range []string{
 		"roles",
@@ -181,8 +196,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 53 {
-		t.Fatalf("migration version = %d, want 53", maxVersion)
+	if maxVersion != 54 {
+		t.Fatalf("migration version = %d, want 54", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -220,6 +235,9 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"alert_integrations", "alert_silences",
 		"incidents", "alerts", "incident_timeline_events", "incident_links",
 		"alert_ingest_rate_limits",
+		"oncall_schedules", "oncall_rotation_members", "oncall_overrides",
+		"escalation_policies", "escalation_steps", "incident_escalation_state",
+		"resource_probe_configs",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

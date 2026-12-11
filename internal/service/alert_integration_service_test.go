@@ -300,3 +300,20 @@ func TestComputeIncidentGroupKeyAndStormGroupIncludeScope(t *testing.T) {
 		t.Fatal("computeStormGroupSHA256 collided across owners")
 	}
 }
+
+func TestFailedAuthIPRateLimitKey_IPv6Slash64Bucketing(t *testing.T) {
+	k1 := failedAuthIPRateLimitKey("[2001:db8:abcd:1234::1]:44321")
+	k2 := failedAuthIPRateLimitKey("2001:db8:abcd:1234:ffff:ffff:ffff:9999")
+	kOther64 := failedAuthIPRateLimitKey("2001:db8:abcd:1235::1")
+	if k1 != k2 {
+		t.Fatalf("same IPv6 /64 produced different buckets: %q vs %q", k1, k2)
+	}
+	if k1 == kOther64 {
+		t.Fatalf("distinct IPv6 /64 prefixes collided: %q", k1)
+	}
+	v4 := failedAuthIPRateLimitKey("192.0.2.5:12345")
+	v4Mapped := failedAuthIPRateLimitKey("::ffff:192.0.2.5")
+	if v4 != v4Mapped {
+		t.Fatalf("IPv4 and IPv4-mapped IPv6 produced different buckets: %q vs %q", v4, v4Mapped)
+	}
+}

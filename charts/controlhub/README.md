@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.1.0 \
+  --version 1.2.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.1.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.2.0 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -60,12 +60,13 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.1.0 \
 | `oidc.enabled` | `false` | Enable OIDC/SSO login (`CONTROLHUB_OIDC_*`) |
 | `oidc.groupsClaim` | `""` | Optional IdP groups claim for role sync (default disabled) |
 | `oidc.adminGroups` / `editorGroups` / `viewerGroups` | `""` | Comma-separated IdP group names mapped to ControlHub roles (`admin` > `editor` > `viewer`) |
-| `healthCollector.enabled` | `false` | Deploy optional `batch/v1` `CronJob` running `/controlhub collect health` (read-only TCP probes) |
+| `healthCollector.enabled` | `false` | Deploy optional `batch/v1` `CronJob` running `/controlhub collect health` (read-only multi-protocol probes: TCP/HTTP/HTTPS/DNS/TLS) |
 | `healthCollector.schedule` | `"*/5 * * * *"` | Cron schedule for health collection runs |
 | `healthCollector.concurrencyPolicy` | `Forbid` | Prevent overlapping collector jobs |
-| `healthCollector.timeout` | `"3s"` | Per-target read-only TCP dial timeout |
-| `healthCollector.concurrency` | `8` | Concurrent TCP probe workers (`1..32`) |
+| `healthCollector.timeout` | `"3s"` | Per-target read-only probe timeout |
+| `healthCollector.concurrency` | `8` | Concurrent probe workers (`1..32`) |
 | `healthCollector.environment` | `""` | Optional environment ID, slug, or name filter |
+| `healthCollector.allowCidrs` | `""` | Optional comma-separated CIDR allowlist for probe targets (never overrides loopback/metadata denylist) |
 | `healthCollector.tokenSecretName` | `""` (`existingSecret`) | Secret holding the collector Machine Credential bearer token |
 | `healthCollector.tokenSecretKey` | `"CONTROLHUB_COLLECTOR_TOKEN"` | Secret key injected into `CONTROLHUB_COLLECTOR_TOKEN` |
 
@@ -79,7 +80,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.1.0 \
+  --version 1.2.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true

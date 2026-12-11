@@ -120,6 +120,38 @@ func (r *WebhookRepository) ListActiveByEventTypeAndTeam(ctx context.Context, ev
 	return out, nil
 }
 
+// GetActiveByIDForTeam resolves a specific active governance webhook only when
+// it is either global (team_id IS NULL) or scoped to teamID (ADR-3).
+func (r *WebhookRepository) GetActiveByIDForTeam(ctx context.Context, webhookID uint64, teamID *uint64) (*model.GovernanceWebhookRecord, error) {
+	if webhookID == 0 {
+		return nil, nil
+	}
+	var row *sql.Row
+	if teamID != nil && *teamID > 0 {
+		row = r.db.QueryRowContext(ctx, `
+			select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, team_id, created_by_user_id,
+			       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
+			from governance_webhooks
+			where id = ? and is_active = 1 and (team_id is null or team_id = ?)
+		`, webhookID, *teamID)
+	} else {
+		row = r.db.QueryRowContext(ctx, `
+			select id, name, url, coalesce(url_ciphertext, ''), signing_secret_ciphertext, event_types, payload_format, is_active, team_id, created_by_user_id,
+			       created_at, updated_at, last_delivery_at, last_delivery_status, last_delivery_code
+			from governance_webhooks
+			where id = ? and is_active = 1 and team_id is null
+		`, webhookID)
+	}
+	rec, err := scanGovernanceWebhookRecord(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &rec, nil
+}
+
 func (r *WebhookRepository) CreateWebhookWithAudit(
 	ctx context.Context,
 	actorUserID uint64,

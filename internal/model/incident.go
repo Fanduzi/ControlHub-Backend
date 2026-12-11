@@ -42,6 +42,7 @@ const (
 	IncidentTimelinePostmortemUpdated   = "postmortem_updated"
 	IncidentTimelineInvestigationLinked = "investigation_linked"
 	IncidentTimelineEscalated           = "escalated"
+	IncidentTimelineSeverityEscalated   = "severity_escalated"
 	IncidentTimelineStormOverflow       = "storm_overflow"
 )
 
@@ -76,6 +77,23 @@ func ValidateIncidentSeverity(raw string) (string, error) {
 		return IncidentSeverityP4, nil
 	default:
 		return "", fmt.Errorf("severity must be one of p1, p2, p3, p4")
+	}
+}
+
+// IncidentSeverityRank returns a comparable rank where lower is higher priority
+// (p1=1, p2=2, p3=3, p4=4, unknown=99).
+func IncidentSeverityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case IncidentSeverityP1:
+		return 1
+	case IncidentSeverityP2:
+		return 2
+	case IncidentSeverityP3:
+		return 3
+	case IncidentSeverityP4:
+		return 4
+	default:
+		return 99
 	}
 }
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.1.0
+  version: 1.2.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -9004,6 +9004,692 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /oncall/schedules:
+    get:
+      summary: List team-scoped on-call schedules
+      description: >
+        Returns active and inactive civil-time on-call schedules visible under
+        the caller's live AccessScope. Scoped users see only schedules belonging
+        to teams they are active members of; administrators see all teams.
+        Operator session only (machine credentials rejected).
+      operationId: listOncallSchedules
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: teamId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Optional team ID filter
+      responses:
+        "200":
+          description: Scoped on-call schedule list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OncallScheduleListResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a civil-time on-call schedule
+      description: >
+        Creates a team-owned day-based civil-time on-call rotation using an
+        explicit IANA timezone (Local is forbidden) and versioned rotation
+        members. Read-only viewers cannot mutate on-call schedules.
+      operationId: createOncallSchedule
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OncallScheduleCreateRequest"
+      responses:
+        "201":
+          description: On-call schedule created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OncallSchedule"
+        "400":
+          description: Invalid schedule payload, timezone, or team member
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot create on-call schedules
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate schedule name within the same team or archived team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /oncall/schedules/{id}:
+    get:
+      summary: Get an on-call schedule
+      description: >
+        Returns one in-scope on-call schedule with its active versioned rotation
+        members, any pending next-handoff member version, and configured overrides.
+      operationId: getOncallSchedule
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: On-call schedule detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OncallSchedule"
+        "400":
+          description: Invalid schedule ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Schedule not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update an on-call schedule
+      description: >
+        Updates schedule fields and/or rotation members. Rotation member changes
+        are versioned and take effect at the next civil-time handoff boundary so
+        historical timelines and the active shift are preserved.
+      operationId: updateOncallSchedule
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OncallScheduleUpdateRequest"
+      responses:
+        "200":
+          description: On-call schedule updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OncallSchedule"
+        "400":
+          description: Invalid schedule ID or update payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot update on-call schedules
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Schedule not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate schedule name within the same team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an on-call schedule
+      description: >
+        Deletes an in-scope on-call schedule when no escalation policy step
+        references it.
+      operationId: deleteOncallSchedule
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: On-call schedule deleted
+        "400":
+          description: Invalid schedule ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot delete on-call schedules
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Schedule not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Schedule is referenced by an escalation policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /oncall/schedules/{id}/current:
+    get:
+      summary: Resolve current on-call responder
+      description: >
+        Evaluates civil-time DST-safe rotation boundaries, versioned rotation
+        members, and half-open UTC overrides at the requested timestamp (or now).
+      operationId: getOncallCurrent
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: at
+          schema:
+            type: string
+            format: date-time
+          description: Optional RFC3339 evaluation timestamp (defaults to server UTC now)
+      responses:
+        "200":
+          description: Current on-call evaluation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OncallCurrentResponse"
+        "400":
+          description: Invalid schedule ID or query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Schedule not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /oncall/schedules/{id}/timeline:
+    get:
+      summary: Project on-call timeline segments
+      description: >
+        Projects half-open UTC [startsAt, endsAt) coverage segments across
+        versioned rotation members and overrides for a window up to 90 days.
+      operationId: getOncallTimeline
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date-time
+          description: Inclusive RFC3339 start timestamp (defaults to now)
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date-time
+          description: Exclusive RFC3339 end timestamp (defaults to from + 14d; max range 90d)
+      responses:
+        "200":
+          description: Projected half-open UTC timeline segments
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OncallTimelineResponse"
+        "400":
+          description: Invalid schedule ID or timeline window
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Schedule not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /oncall/schedules/{id}/overrides:
+    post:
+      summary: Create a non-overlapping on-call override
+      description: >
+        Locks the schedule row FOR UPDATE and inserts a half-open UTC override
+        window [startsAt, endsAt) for an active member of the schedule's team,
+        rejecting overlaps with 409 oncall_override_conflict.
+      operationId: createOncallOverride
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OncallOverrideCreateRequest"
+      responses:
+        "201":
+          description: On-call override created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OncallOverride"
+        "400":
+          description: Invalid schedule ID, override window, or ineligible user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot create on-call overrides
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Schedule not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Override window overlaps an existing override
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /oncall/schedules/{id}/overrides/{overrideId}:
+    delete:
+      summary: Delete an on-call override
+      description: Deletes an existing override from an in-scope on-call schedule.
+      operationId: deleteOncallOverride
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: overrideId
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: On-call override deleted
+        "400":
+          description: Invalid schedule or override ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot delete on-call overrides
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Schedule or override not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /escalation-policies:
+    get:
+      summary: List team-scoped escalation policies
+      description: >
+        Returns multi-tier HA escalation policies visible under the caller's
+        live AccessScope. Operator session only (machine credentials rejected).
+      operationId: listEscalationPolicies
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: teamId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Optional team ID filter
+      responses:
+        "200":
+          description: Scoped escalation policy list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EscalationPolicyListResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a team escalation policy
+      description: >
+        Creates a team-owned multi-tier escalation policy with ordered targets
+        (oncall_schedule, user, or team_webhook) and optional fallback webhook.
+      operationId: createEscalationPolicy
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EscalationPolicyCreateRequest"
+      responses:
+        "201":
+          description: Escalation policy created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EscalationPolicy"
+        "400":
+          description: Invalid policy payload or target reference
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot create escalation policies
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team, schedule, or webhook not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate policy name within the same team or archived team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /escalation-policies/{id}:
+    get:
+      summary: Get an escalation policy
+      description: Returns one in-scope escalation policy with its ordered steps.
+      operationId: getEscalationPolicy
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Escalation policy detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EscalationPolicy"
+        "400":
+          description: Invalid policy ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Policy not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update an escalation policy
+      description: Updates escalation policy metadata, default flag, fallback webhook, or ordered steps.
+      operationId: updateEscalationPolicy
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EscalationPolicyUpdateRequest"
+      responses:
+        "200":
+          description: Escalation policy updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EscalationPolicy"
+        "400":
+          description: Invalid policy ID or update payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot update escalation policies
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Policy, schedule, or webhook not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate policy name within the same team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an escalation policy
+      description: >
+        Deletes an in-scope escalation policy when no incident escalation state
+        references it.
+      operationId: deleteEscalationPolicy
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Escalation policy deleted
+        "400":
+          description: Invalid policy ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot delete escalation policies
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Policy not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Policy is referenced by incident escalation history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /admin/query-credential-secrets:
     get:
       summary: List managed query credential secrets
@@ -9915,6 +10601,258 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Root resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /resources/{id}/blast-radius:
+    get:
+      summary: Compute topology blast radius for a root resource
+      description: >
+        Performs a dedicated per-relation-type impact traversal (reverse on
+        depends_on/runs_on/points_to/fronts; forward on member_of/replicates_to/manages)
+        without letting degraded or risk edges re-propagate a hard outage.
+        Computes impactedServices, impactedTeams, and highestTier strictly from
+        visible nodes, halting at out-of-scope AccessScope boundaries with
+        minimal restricted stubs and reporting restrictedImpactedCount as a lower bound.
+      operationId: getResourceBlastRadius
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: relations:read
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Root resource ID
+        - in: query
+          name: depth
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 32
+            default: 4
+          description: Maximum traversal hop depth (default 4, max 32; bounded by 200 nodes / 400 edges)
+      responses:
+        "200":
+          description: Per-relation impact blast-radius analysis
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlastRadiusResponse"
+        "400":
+          description: Invalid resource ID or depth query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Root resource not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /resource-probe-configs:
+    get:
+      summary: List read-only health probe configurations for visible resources
+      description: >
+        Returns typed admin-governed read-only health probe configurations for
+        active non-archived resources visible under the caller's live AccessScope.
+        Accepts operator sessions or machine credentials with inventory:read scope
+        (used by controlhub collect health for multi-protocol target discovery).
+      operationId: listResourceProbeConfigs
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: inventory:read
+      parameters:
+        - in: query
+          name: environmentId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          description: Optional environment ID filter
+        - in: query
+          name: enabledOnly
+          schema:
+            type: boolean
+            default: false
+          description: When true, returns only probe configurations with enabled=true
+      responses:
+        "200":
+          description: Scoped read-only probe configuration list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResourceProbeConfigListResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /resources/{id}/probe-config:
+    get:
+      summary: Get read-only health probe configuration for a resource
+      description: >
+        Returns the typed read-only probe configuration attached to a visible
+        resource. Out-of-scope resources return 404 resource_not_found; visible
+        resources without a configured probe return 404 probe_config_not_found.
+      operationId: getResourceProbeConfig
+      security:
+        - bearerAuth: []
+        - machineCredential: []
+      x-machine-scope: inventory:read
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Resource read-only probe configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResourceProbeConfig"
+        "400":
+          description: Invalid resource ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found, outside caller scope, or probe config unconfigured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      summary: Create or replace read-only health probe configuration for a resource
+      description: >
+        Admin-only atomically audited mutation configuring a typed read-only
+        health probe (tcp, http, https, dns, or tls) on a non-archived resource.
+        Target host always comes from the CI's own CMDB profile (never arbitrary
+        URLs or service.repositoryUrl). Machine credentials are rejected.
+      operationId: upsertResourceProbeConfig
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResourceProbeConfigUpsertRequest"
+      responses:
+        "200":
+          description: Resource probe configuration saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResourceProbeConfig"
+        "400":
+          description: Invalid resource ID or probe configuration payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated user is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Resource is archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete read-only health probe configuration for a resource
+      description: >
+        Admin-only atomically audited deletion of a resource's read-only health
+        probe configuration. Machine credentials are rejected.
+      operationId: deleteResourceProbeConfig
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Resource probe configuration deleted
+        "400":
+          description: Invalid resource ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or stale Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated user is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource or probe configuration not found
           content:
             application/json:
               schema:
@@ -12577,6 +13515,9 @@ components:
             - disclosure_policy_not_found
             - dsn_binding_mismatch
             - environment_not_found
+            - escalation_policy_conflict
+            - escalation_policy_in_use
+            - escalation_policy_not_found
             - execution_already_exists
             - forbidden
             - forbidden_header
@@ -12600,10 +13541,16 @@ components:
             - mfa_required
             - mfa_required_by_policy
             - not_found
+            - oncall_override_conflict
+            - oncall_override_not_found
+            - oncall_schedule_conflict
+            - oncall_schedule_in_use
+            - oncall_schedule_not_found
             - owner_not_found
             - page_out_of_range
             - payload_too_large
             - pg_version_unsupported
+            - probe_config_not_found
             - profile_not_supported
             - query_backend_error
             - query_binding_mismatch
@@ -15933,3 +16880,662 @@ components:
           type: integer
           format: int64
           minimum: 1
+    OncallRotationMember:
+      type: object
+      required: [id, scheduleId, position, userId, effectiveFrom, effectiveTo]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        scheduleId:
+          type: integer
+          format: int64
+        position:
+          type: integer
+          minimum: 0
+        userId:
+          type: integer
+          format: int64
+        displayName:
+          type: string
+        effectiveFrom:
+          type: string
+          format: date-time
+        effectiveTo:
+          type: string
+          format: date-time
+          nullable: true
+    OncallOverride:
+      type: object
+      required: [id, scheduleId, userId, startsAt, endsAt, reason, createdBy, createdAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        scheduleId:
+          type: integer
+          format: int64
+        userId:
+          type: integer
+          format: int64
+        displayName:
+          type: string
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        reason:
+          type: string
+        createdBy:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+    OncallSchedule:
+      type: object
+      required: [id, teamId, name, timezone, rotationStartDate, handoffTime, shiftLengthDays, active, members, createdBy, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        teamId:
+          type: integer
+          format: int64
+        teamSlug:
+          type: string
+        teamName:
+          type: string
+        name:
+          type: string
+        timezone:
+          type: string
+        rotationStartDate:
+          type: string
+          format: date
+        handoffTime:
+          type: string
+          pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'
+        shiftLengthDays:
+          type: integer
+          minimum: 1
+          maximum: 365
+        active:
+          type: boolean
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/OncallRotationMember"
+        pendingMembers:
+          type: array
+          items:
+            $ref: "#/components/schemas/OncallRotationMember"
+        overrides:
+          type: array
+          items:
+            $ref: "#/components/schemas/OncallOverride"
+        createdBy:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    OncallScheduleListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OncallSchedule"
+    OncallTimelineSegment:
+      type: object
+      required: [userId, source, overrideId, startsAt, endsAt]
+      additionalProperties: false
+      properties:
+        userId:
+          type: integer
+          format: int64
+        displayName:
+          type: string
+        source:
+          type: string
+          enum: [rotation, override]
+        overrideId:
+          type: integer
+          format: int64
+          nullable: true
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+    OncallCurrentResponse:
+      type: object
+      required: [scheduleId, timezone, evaluatedAt, nextHandoffAt, onCall]
+      additionalProperties: false
+      properties:
+        scheduleId:
+          type: integer
+          format: int64
+        timezone:
+          type: string
+        evaluatedAt:
+          type: string
+          format: date-time
+        nextHandoffAt:
+          type: string
+          format: date-time
+          nullable: true
+        onCall:
+          oneOf:
+            - $ref: "#/components/schemas/OncallTimelineSegment"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    OncallTimelineResponse:
+      type: object
+      required: [scheduleId, timezone, from, to, segments]
+      additionalProperties: false
+      properties:
+        scheduleId:
+          type: integer
+          format: int64
+        timezone:
+          type: string
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        segments:
+          type: array
+          items:
+            $ref: "#/components/schemas/OncallTimelineSegment"
+    OncallScheduleCreateRequest:
+      type: object
+      required: [teamId, name, timezone, rotationStartDate, handoffTime, shiftLengthDays, memberUserIds]
+      additionalProperties: false
+      properties:
+        teamId:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        rotationStartDate:
+          type: string
+          format: date
+        handoffTime:
+          type: string
+          pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'
+        shiftLengthDays:
+          type: integer
+          minimum: 1
+          maximum: 365
+        active:
+          type: boolean
+        memberUserIds:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+    OncallScheduleUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        rotationStartDate:
+          type: string
+          format: date
+        handoffTime:
+          type: string
+          pattern: '^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'
+        shiftLengthDays:
+          type: integer
+          minimum: 1
+          maximum: 365
+        active:
+          type: boolean
+        memberUserIds:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+    OncallOverrideCreateRequest:
+      type: object
+      required: [userId, startsAt, endsAt]
+      additionalProperties: false
+      properties:
+        userId:
+          type: integer
+          format: int64
+          minimum: 1
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        reason:
+          type: string
+          maxLength: 255
+    EscalationStep:
+      type: object
+      required: [id, policyId, stepOrder, delayMinutes, targetType, targetId]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        policyId:
+          type: integer
+          format: int64
+        stepOrder:
+          type: integer
+          minimum: 1
+        delayMinutes:
+          type: integer
+          minimum: 0
+          maximum: 1440
+        targetType:
+          type: string
+          enum: [oncall_schedule, user, team_webhook]
+        targetId:
+          type: integer
+          format: int64
+          nullable: true
+    EscalationStepInput:
+      type: object
+      required: [stepOrder, delayMinutes, targetType]
+      additionalProperties: false
+      properties:
+        stepOrder:
+          type: integer
+          minimum: 1
+        delayMinutes:
+          type: integer
+          minimum: 0
+          maximum: 1440
+        targetType:
+          type: string
+          enum: [oncall_schedule, user, team_webhook]
+        targetId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+    EscalationPolicy:
+      type: object
+      required: [id, teamId, name, repeatCount, isDefault, active, fallbackWebhookId, steps, createdBy, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        teamId:
+          type: integer
+          format: int64
+        teamSlug:
+          type: string
+        teamName:
+          type: string
+        name:
+          type: string
+        repeatCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+        isDefault:
+          type: boolean
+        active:
+          type: boolean
+        fallbackWebhookId:
+          type: integer
+          format: int64
+          nullable: true
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/EscalationStep"
+        createdBy:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    EscalationPolicyListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/EscalationPolicy"
+    EscalationPolicyCreateRequest:
+      type: object
+      required: [teamId, name, steps]
+      additionalProperties: false
+      properties:
+        teamId:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        repeatCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+        isDefault:
+          type: boolean
+        active:
+          type: boolean
+        fallbackWebhookId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        steps:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/EscalationStepInput"
+    EscalationPolicyUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        repeatCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+        isDefault:
+          type: boolean
+        active:
+          type: boolean
+        fallbackWebhookId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        steps:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/EscalationStepInput"
+    BlastRadiusImpactKind:
+      type: string
+      enum: [root, hard, failover, degraded, risk]
+    BlastRadiusEdgeProvenance:
+      type: string
+      enum: [manual, git_catalog_sync]
+    BlastRadiusNode:
+      type: object
+      required: [id, resourceType, hop, impactKind]
+      additionalProperties: false
+      description: >
+        Root or impacted node in a blast-radius analysis. Restricted boundary
+        stubs expose only id, resourceType, hop, impactKind, and restricted=true
+        (never name, tier, team, environment, or owner).
+      properties:
+        id:
+          type: integer
+          format: int64
+        resourceType:
+          $ref: "#/components/schemas/ResourceType"
+        hop:
+          type: integer
+          minimum: 0
+        impactKind:
+          $ref: "#/components/schemas/BlastRadiusImpactKind"
+        restricted:
+          type: boolean
+        resourceSubtype:
+          type: string
+        name:
+          type: string
+        displayName:
+          type: string
+        environmentId:
+          type: integer
+          format: int64
+        environmentSlug:
+          type: string
+        environmentTier:
+          type: string
+        ownerId:
+          type: integer
+          format: int64
+        healthStatus:
+          type: string
+        lifecycleStatus:
+          type: string
+    BlastRadiusEdge:
+      type: object
+      required: [id, fromResourceId, toResourceId, relationType, impactKind, provenance, recordedAt, dependencyAgeSeconds]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        fromResourceId:
+          type: integer
+          format: int64
+        toResourceId:
+          type: integer
+          format: int64
+        relationType:
+          $ref: "#/components/schemas/RelationType"
+        impactKind:
+          $ref: "#/components/schemas/BlastRadiusImpactKind"
+        provenance:
+          $ref: "#/components/schemas/BlastRadiusEdgeProvenance"
+        recordedAt:
+          type: string
+          format: date-time
+        dependencyAgeSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+    BlastRadiusImpactedService:
+      type: object
+      required: [id, name, displayName, environmentId, hop, impactKind]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        displayName:
+          type: string
+        environmentId:
+          type: integer
+          format: int64
+        environmentSlug:
+          type: string
+        environmentTier:
+          type: string
+        hop:
+          type: integer
+          minimum: 1
+        impactKind:
+          $ref: "#/components/schemas/BlastRadiusImpactKind"
+    BlastRadiusImpactedTeam:
+      type: object
+      required: [id, slug, name]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        slug:
+          type: string
+        name:
+          type: string
+    BlastRadiusResponse:
+      type: object
+      required: [rootResourceId, depth, highestTier, impactedServices, impactedTeams, restrictedImpactedCount, scopeTruncated, truncated, nodes, edges]
+      additionalProperties: false
+      properties:
+        rootResourceId:
+          type: integer
+          format: int64
+        depth:
+          type: integer
+          minimum: 1
+          maximum: 32
+        highestTier:
+          type: string
+          nullable: true
+          description: Highest environment tier computed strictly from visible impacted nodes
+        impactedServices:
+          type: array
+          items:
+            $ref: "#/components/schemas/BlastRadiusImpactedService"
+        impactedTeams:
+          type: array
+          items:
+            $ref: "#/components/schemas/BlastRadiusImpactedTeam"
+        restrictedImpactedCount:
+          type: integer
+          minimum: 0
+          description: Lower bound of out-of-scope impacted resources encountered at the AccessScope boundary
+        scopeTruncated:
+          type: boolean
+        truncated:
+          type: boolean
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/BlastRadiusNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/BlastRadiusEdge"
+    ProbeProtocol:
+      type: string
+      enum: [tcp, http, https, dns, tls]
+    ResourceProbeConfig:
+      type: object
+      required: [resourceId, protocol, enabled, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+        resourceType:
+          $ref: "#/components/schemas/ResourceType"
+        resourceName:
+          type: string
+        environmentId:
+          type: integer
+          format: int64
+        protocol:
+          $ref: "#/components/schemas/ProbeProtocol"
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          nullable: true
+        path:
+          type: string
+          maxLength: 255
+          nullable: true
+        expectedStatus:
+          type: integer
+          minimum: 100
+          maximum: 599
+          nullable: true
+        tlsServerName:
+          type: string
+          maxLength: 255
+          nullable: true
+        enabled:
+          type: boolean
+        updatedBy:
+          type: integer
+          format: int64
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ResourceProbeConfigListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResourceProbeConfig"
+    ResourceProbeConfigUpsertRequest:
+      type: object
+      required: [protocol]
+      additionalProperties: false
+      properties:
+        protocol:
+          $ref: "#/components/schemas/ProbeProtocol"
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          nullable: true
+        path:
+          type: string
+          maxLength: 255
+          nullable: true
+        expectedStatus:
+          type: integer
+          minimum: 100
+          maximum: 599
+          nullable: true
+        tlsServerName:
+          type: string
+          maxLength: 255
+          nullable: true
+        enabled:
+          type: boolean

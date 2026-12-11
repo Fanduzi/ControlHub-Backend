@@ -65,7 +65,8 @@ Forward and rollback MySQL schema/data migrations applied in numeric order.
 
 ## Dependencies
 
-- Upstream: MySQL 8.0 schema state through migration 00053.
+- Upstream: MySQL 8.0 schema state through migration 00054.
+- Migration `00054_oncall_escalations_and_probe_configs.sql` adds `oncall_schedules`, versioned `oncall_rotation_members` (`user_id` RESTRICT), half-open UTC `oncall_overrides`, `escalation_policies`, `escalation_steps`, `incident_escalation_state`, `resource_probe_configs`, `alerts.suppressed_key` deduplication, and `ops_event_deliveries.status='rejected'` (guarded `Down` procedure refuses drop with SQLSTATE `45000` while live schedules, policies, escalations, or probe configs exist).
 - Migration `00053_alerts_incidents_and_outbox.sql` adds `ops_event_outbox`, `alert_integrations`, `alert_silences`, `incidents`, `alerts`, and `incident_timeline_events` for unified alert intake, CMDB correlation, incident command lifecycle, and HA durable outbox delivery.
 - Migration `00052_teams_scoped_rbac_and_mfa_policy.sql` adds canonical `environments.tier`, unified team/owner spine (`teams`, `team_members`, `team_scopes`), fail-closed `users.access_mode`, singleton `security_policies`, and encrypted `governance_webhooks.url_ciphertext`.
 - Migration `00051_workbook_engine_configs.sql` adds `workbook_engine_configs` for DB-managed ClickHouse, Redis, and MongoDB governed workbook target configurations bound via `FOREIGN KEY (resource_id) REFERENCES resources(id) ON DELETE CASCADE` and indexed on `(engine, enabled)`.

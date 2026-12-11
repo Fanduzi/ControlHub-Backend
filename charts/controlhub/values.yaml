@@ -175,6 +175,9 @@ healthCollector:
   timeout: "3s"
   concurrency: 8
   environment: ""
+  # Optional comma-separated CIDR allowlist for multi-protocol probes
+  # (never overrides always-denied loopback/metadata/link-local ranges).
+  allowCidrs: ""
   # Defaults to existingSecret when empty.
   tokenSecretName: ""
   tokenSecretKey: "CONTROLHUB_COLLECTOR_TOKEN"

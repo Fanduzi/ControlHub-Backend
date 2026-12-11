@@ -54,6 +54,9 @@ type Parts struct {
 	// AuditGroupCommitter owns the synchronous execution+audit batch committer.
 	// Drained and stopped cleanly by Close().
 	AuditGroupCommitter *mysql.AuditGroupCommitter
+	// EscalationTicker polls triggered incidents for multi-tier HA escalations.
+	// Closed strictly BEFORE OutboxWorker, WebhookDispatcher, and DB ([W2-P0-5]).
+	EscalationTicker *service.EscalationTicker
 	// OutboxWorker drains durable ops_event_outbox rows through WebhookDispatcher.
 	// Closed BEFORE WebhookDispatcher and DB ([W1-P0-19]).
 	OutboxWorker *outbox.Worker
@@ -83,6 +86,9 @@ func (p Parts) Close() {
 	}
 	if p.LoginRateLimiter != nil {
 		p.LoginRateLimiter.Close()
+	}
+	if p.EscalationTicker != nil {
+		p.EscalationTicker.Close()
 	}
 	if p.OutboxWorker != nil {
 		p.OutboxWorker.Close()
@@ -379,6 +385,21 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitStore, RealClock{})
 	incidentSvc := service.NewIncidentService(mysql.NewIncidentRepository(db), topology, deploymentRepo, RealClock{})
 
+	oncallRepo := mysql.NewOncallRepository(db)
+	escalationRepo := mysql.NewEscalationRepository(db)
+	blastRadiusRepo := mysql.NewBlastRadiusRepository(db, relationRepo)
+	probeConfigRepo := mysql.NewProbeConfigRepository(db)
+	oncallSvc := service.NewOncallService(oncallRepo, RealClock{})
+	escalationPolicySvc := service.NewEscalationPolicyService(escalationRepo, RealClock{})
+	blastRadiusSvc := service.NewBlastRadiusService(blastRadiusRepo, RealClock{})
+	probeConfigSvc := service.NewProbeConfigService(probeConfigRepo)
+
+	var escalationTicker *service.EscalationTicker
+	if db != nil {
+		escalationTicker = service.NewEscalationTicker(escalationRepo, service.EscalationTickerOptions{})
+		escalationTicker.Start()
+	}
+
 	var outboxWorker *outbox.Worker
 	if db != nil && webhookDispatcher != nil && webhookRepo != nil {
 		outboxRepo := mysql.NewOutboxRepository(db)
@@ -433,6 +454,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			AlertIntegrationService:        alertIntegrationSvc,
 			AlertIntakeService:             alertIntakeSvc,
 			IncidentService:                incidentSvc,
+			OncallService:                  oncallSvc,
+			EscalationPolicyService:        escalationPolicySvc,
+			BlastRadiusService:             blastRadiusSvc,
+			ProbeConfigService:             probeConfigSvc,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
 			MetricsEnabled:                 cfg.MetricsEnabled,
@@ -477,6 +502,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			TargetPools:           targetPools,
 			ControlPlaneStore:     cpStore,
 			AuditGroupCommitter:   auditCommitter,
+			EscalationTicker:      escalationTicker,
 			OutboxWorker:          outboxWorker,
 			WebhookDispatcher:     webhookDispatcher,
 			ActiveQueryRegistry:   queryExecutionSvc.ActiveQueryRegistry(),

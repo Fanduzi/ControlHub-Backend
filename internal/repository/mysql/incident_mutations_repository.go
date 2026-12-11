@@ -121,6 +121,9 @@ func (r *IncidentRepository) CreateManualIncidentWithAudit(ctx context.Context, 
 	if _, err := tx.ExecContext(ctx, `update incidents set incident_key = ? where id = ?`, incidentKey, incidentID); err != nil {
 		return model.Incident{}, fmt.Errorf("assign manual incident key: %w", err)
 	}
+	if err := attachDefaultEscalationPolicyTx(ctx, tx, incidentID, teamID); err != nil {
+		return model.Incident{}, err
+	}
 
 	actorPtr := &actorUserID
 	if err := insertIncidentTimelineTx(ctx, tx, incidentID, model.IncidentTimelineTriggered, actorPtr, "Incident manually opened: "+req.Title, "", nowUTC); err != nil {
@@ -260,6 +263,17 @@ func (r *IncidentRepository) TransitionIncidentWithAudit(ctx context.Context, ac
 
 	if _, err := tx.ExecContext(ctx, updateSQL, updateArgs...); err != nil {
 		return model.Incident{}, fmt.Errorf("transition incident %d: %w", incidentID, err)
+	}
+
+	// Strict lock order ([W2-P0-5]): lockScopedIncidentTx already locked incidents FIRST.
+	if targetStatus == model.IncidentStatusTriggered {
+		if err := resetIncidentEscalationTx(ctx, tx, incidentID, locked.OwningTeamID); err != nil {
+			return model.Incident{}, err
+		}
+	} else {
+		if err := disableIncidentEscalationTx(ctx, tx, incidentID); err != nil {
+			return model.Incident{}, err
+		}
 	}
 
 	msg := defaultMsg
@@ -556,8 +570,11 @@ func manualIncidentEnvAllowedByScope(scope model.AccessScope, envID uint64, owne
 	if ownerID != nil && *ownerID > 0 {
 		return scope.Allows(envID, *ownerID)
 	}
+	// When the team has no owner_id, only an explicit environment-only scope rule
+	// (owner_id IS NULL) permits setting environmentId. Owner-only rules require
+	// a matching owner_id and must not accept arbitrary environments.
 	for _, r := range scope.Rules {
-		if r.EnvironmentID == nil || *r.EnvironmentID == envID {
+		if r.EnvironmentID != nil && *r.EnvironmentID == envID && r.OwnerID == nil {
 			return true
 		}
 	}

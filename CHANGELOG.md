@@ -4,6 +4,30 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-11
+
+### Added
+- **Unified Alert Intake, CMDB Correlation, Scoped Incident Command & Durable Event Outbox** (#345):
+  - Added migration `00053_alerts_incidents_and_outbox.sql` (with guarded `Down` procedure refusing drop while evidence rows exist) introducing `alert_integrations`, `alert_silences` (v1.3.0 forward-compatible `kind` + scoped windows), `incidents`, `alerts` (with `rule_key`), `incident_timeline_events`, `incident_links`, `alert_ingest_rate_limits`, `ops_event_outbox`, `ops_event_deliveries`, and `governance_webhooks.team_id`.
+  - Added admin `/admin/alert-integrations` CRUD + secret rotation, public `POST /api/v1/alert-webhooks/{integrationKey}` (`alertmanager`, `grafana`, `cloudmonitor`, `generic`) with constant-time auth + optional HMAC-SHA256 replay protection + per-IP/integration rate limiting (IPv6 `/64` bucketing), scoped `/alert-silences`, and scoped `/incidents` lifecycle/notes/postmortem/investigation-link endpoints with live `AccessScope` redaction.
+  - Added multi-replica HA `outbox.Worker` (`FOR UPDATE SKIP LOCKED`, fencing `lease_token`, per-target delivery status including terminal `rejected`, send-time staleness checks, allowlist-only payloads) and `controlhub outbox prune`.
+- **Civil-Time On-Call Schedules & Multi-Tier HA Escalations** (#346):
+  - Added migration `00054_oncall_escalations_and_probe_configs.sql` (with guarded `Down` procedure) introducing `oncall_schedules`, versioned `oncall_rotation_members` (`user_id` RESTRICT), half-open UTC `oncall_overrides`, `escalation_policies`, `escalation_steps`, `incident_escalation_state`, `resource_probe_configs`, `alerts.suppressed_key` deduplication, and `ops_event_deliveries.status='rejected'`.
+  - Embedded `time/tzdata` in `cmd/server` and implemented DST-safe civil-time rotation math (spring-forward normalization, fall-back deterministic earlier UTC instant, Feb-29 leap-day handoffs), versioned next-handoff rotation member updates, `FOR UPDATE` non-overlapping overrides (`409 oncall_override_conflict`), and scoped `/oncall/schedules*` + `/escalation-policies*` APIs.
+  - Added HA `EscalationTicker` (`FOR UPDATE OF i, s SKIP LOCKED`, strict lock order `incidents` FIRST then `incident_escalation_state`), live page-target eligibility filtering (`is_active`, team membership, incident `AccessScope`) with immediate step/fallback fall-through, and atomic same-transaction `incident.escalated` outbox enqueue.
+- **Per-Relation Topology Blast Radius (`GET /resources/{id}/blast-radius`)** (#346):
+  - Implemented dedicated per-relation-type impact traversal (reverse on `depends_on`/`runs_on`/`points_to`/`fronts` -> `hard`/`failover`; forward on `member_of`/`replicates_to` -> `degraded`; forward on `manages` -> `risk`) with monotonic attenuation so `degraded`/`risk` edges never re-propagate a `hard` outage.
+  - Exposed edge provenance (`manual` vs `git_catalog_sync`), `recordedAt`, `dependencyAgeSeconds`, and strict `AccessScope` boundary redaction (`restricted: true` stubs, lower-bound `restrictedImpactedCount`, `scopeTruncated`, and visible-only `impactedServices`/`impactedTeams`/`highestTier`).
+- **Admin-Governed Probe Configs & Hardened Multi-Protocol Read-Only Health Collector** (#346):
+  - Added `/resources/{id}/probe-config` (`GET` for `inventory:read`, admin-only audited `PUT`/`DELETE`) and `GET /resource-probe-configs` discovery endpoint, restricting target hosts strictly to each CI's CMDB profile (never arbitrary URLs or `service.repositoryUrl`).
+  - Upgraded `controlhub collect health` (and Helm `healthCollector.allowCidrs`) to support TCP, HTTP, HTTPS, DNS (NXDOMAIN/SERVFAIL without following CNAMEs), and TLS expiry verification (`<= 14d` warning, `<= 3d`/invalid critical) with a separate hardened probe HTTP client (no bearer token, `Proxy: nil`, no redirects, 4 KiB discarded body), per-host concurrency limiting, and dial-time `net.Dialer.Control` SSRF enforcement always denying loopback, link-local (`169.254.0.0/16`, `fe80::/10`), AWS IPv6 IMDS (`fd00:ec2::254`), Alibaba Cloud metadata (`100.100.100.200`), unspecified/multicast IPs, and cloud metadata hostnames.
+
+### Changed
+- **Wave 1 Audit Hardening & Hotspot Splits** (#346):
+  - Split `internal/service/query_schema_inspector.go` and `internal/service/pg_schema_inspector.go` cleanly under 800 lines each into sibling relationship-map files.
+  - Added suppressed alert deduplication (`uk_alerts_integration_suppressed`), automatic incident priority escalation on higher-severity alert attach (`severity_escalated`), uncorrelated-only `defaultTeamId` fallback, ownerless-team manual incident scope tightening, `lease_token`-fenced outbox target outcomes, and terminal `rejected` delivery handling.
+- **Release Prep (`1.2.0`)**: Bumped OpenAPI (`internal/openapi/openapi.yaml`), Helm chart (`charts/controlhub/Chart.yaml`), agent bridge (`internal/agentbridge`), and webhook user-agent (`ControlHub-Webhook/1.2.0`) to `1.2.0`; extended real-MySQL cross-version upgrade/rollback verification through `00054` (`50 -> 52 -> 53 -> 54 -> 52 -> 54 -> 50 -> 54`) and updated `docs/upgrading.md` + ADR `docs/decisions/2026-12-11-v120-oncall-blastradius-probes.md`.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added

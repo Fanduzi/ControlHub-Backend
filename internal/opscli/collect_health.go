@@ -3,21 +3,21 @@ package opscli
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -64,28 +64,37 @@ type CollectHealthConfig struct {
 	Timeout     time.Duration
 	Concurrency int
 	DryRun      bool
+	AllowCIDRs  []netip.Prefix
 
+	// HTTPClient talks ONLY to the ControlHub API (carries the bearer token).
+	// Target health probes NEVER reuse HTTPClient ([W2-P0-9]).
 	HTTPClient *http.Client
 	DialTCP    func(ctx context.Context, addr string, timeout time.Duration) (time.Duration, error)
+	LookupHost func(ctx context.Context, host string) ([]string, error)
+	TLSRootCAs *x509.CertPool
 	Now        func() time.Time
+
+	allowLoopbackForTests bool
 }
 
 // CollectHealthTargetResult captures the probe and report outcome for one
-// discovered database_instance CI.
+// discovered CI target.
 type CollectHealthTargetResult struct {
-	ResourceID uint64
-	Name       string
-	Host       string
-	Port       int
-	Status     model.HealthStatus
-	ObservedAt time.Time
-	Elapsed    time.Duration
-	Summary    string
-	Skipped    bool
-	SkipReason string
-	Reported   bool
-	ReportErr  string
-	ProfileErr string
+	ResourceID   uint64
+	ResourceType model.ResourceType
+	Name         string
+	Protocol     model.ProbeProtocol
+	Host         string
+	Port         int
+	Status       model.HealthStatus
+	ObservedAt   time.Time
+	Elapsed      time.Duration
+	Summary      string
+	Skipped      bool
+	SkipReason   string
+	Reported     bool
+	ReportErr    string
+	ProfileErr   string
 }
 
 // CollectHealthSummary aggregates one collector run across all discovered
@@ -122,9 +131,10 @@ func ParseCollectHealthFlags(args []string, getenv func(string) string, stderr i
 	serverURL := fs.String("server-url", defaultURL, "ControlHub API base URL (default from CONTROLHUB_SERVER_URL or http://127.0.0.1:8080)")
 	tokenEnv := fs.String("token-env", DefaultCollectorTokenEnv, "Environment variable name holding the Machine Credential bearer token")
 	environment := fs.String("environment", "", "Optional environment ID, slug, or name filter")
-	timeout := fs.Duration("timeout", DefaultCollectorTimeout, "Per-target read-only TCP dial timeout")
-	concurrency := fs.Int("concurrency", DefaultCollectorConcurrency, "Concurrent TCP probe workers (1..32)")
+	timeout := fs.Duration("timeout", DefaultCollectorTimeout, "Per-target read-only probe timeout")
+	concurrency := fs.Int("concurrency", DefaultCollectorConcurrency, "Concurrent probe workers (1..32)")
 	dryRun := fs.Bool("dry-run", false, "Probe targets and print results without POSTing health observations")
+	allowCIDRsRaw := fs.String("allow-cidrs", "", "Optional comma-separated CIDR allowlist for probe targets (never overrides metadata/loopback denylist)")
 
 	if err := fs.Parse(args); err != nil {
 		return CollectHealthConfig{}, &CollectHealthUsageError{Err: err}
@@ -155,6 +165,10 @@ func ParseCollectHealthFlags(args []string, getenv func(string) string, stderr i
 			Err: fmt.Errorf("--concurrency must be between %d and %d", MinCollectorConcurrency, MaxCollectorConcurrency),
 		}
 	}
+	allowCIDRs, err := ParseAllowCIDRs(*allowCIDRsRaw)
+	if err != nil {
+		return CollectHealthConfig{}, &CollectHealthUsageError{Err: err}
+	}
 
 	token := strings.TrimSpace(getenv(envName))
 	if token == "" {
@@ -169,6 +183,7 @@ func ParseCollectHealthFlags(args []string, getenv func(string) string, stderr i
 		Timeout:     *timeout,
 		Concurrency: *concurrency,
 		DryRun:      *dryRun,
+		AllowCIDRs:  allowCIDRs,
 	}, nil
 }
 
@@ -215,13 +230,23 @@ func RunCollectHealth(ctx context.Context, cfg CollectHealthConfig, out io.Write
 			},
 		}
 	}
-	dialFn := cfg.DialTCP
-	if dialFn == nil {
-		dialFn = defaultTCPDialProbe
-	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	policy := ProbeSSRFPolicy{
+		AllowCIDRs:            cfg.AllowCIDRs,
+		allowLoopbackForTests: cfg.allowLoopbackForTests,
+	}
+	exec := &probeExecutor{
+		policy:     policy,
+		timeout:    cfg.Timeout,
+		nowFn:      nowFn,
+		dialTCP:    cfg.DialTCP,
+		lookupHost: cfg.LookupHost,
+		rootCAs:    cfg.TLSRootCAs,
+		limiter:    newHostProbeLimiter(),
 	}
 
 	var envFilterID *uint64
@@ -233,7 +258,12 @@ func RunCollectHealth(ctx context.Context, cfg CollectHealthConfig, out io.Write
 		envFilterID = &resolvedID
 	}
 
-	targets, err := discoverDatabaseInstances(ctx, client, serverURL, token, envFilterID)
+	probeConfigs, err := discoverProbeConfigs(ctx, client, serverURL, token, envFilterID)
+	if err != nil {
+		return summary, err
+	}
+
+	targets, err := discoverProbeTargets(ctx, client, serverURL, token, envFilterID, probeConfigs)
 	if err != nil {
 		return summary, err
 	}
@@ -252,7 +282,13 @@ func RunCollectHealth(ctx context.Context, cfg CollectHealthConfig, out io.Write
 			go func() {
 				defer wg.Done()
 				for idx := range jobs {
-					results[idx] = probeAndReportTarget(ctx, client, dialFn, nowFn, serverURL, token, cfg.Timeout, cfg.DryRun, targets[idx])
+					res := targets[idx]
+					var pcfg *model.ResourceProbeConfig
+					if found, ok := probeConfigs[res.ID]; ok {
+						copied := found
+						pcfg = &copied
+					}
+					results[idx] = probeAndReportTarget(ctx, client, exec, nowFn, serverURL, token, cfg.DryRun, res, pcfg)
 				}
 			}()
 		}
@@ -300,10 +336,10 @@ func RunCollectHealth(ctx context.Context, cfg CollectHealthConfig, out io.Write
 	}
 
 	if summary.Discovered > 0 && summary.Probed == 0 && summary.SkippedIncomplete == 0 && summary.Errors > 0 {
-		return summary, fmt.Errorf("failed to resolve profiles for all %d discovered database instances", summary.Discovered)
+		return summary, fmt.Errorf("failed to resolve profiles for all %d discovered resources", summary.Discovered)
 	}
 	if !cfg.DryRun && summary.Probed > 0 && summary.Reported == 0 {
-		return summary, fmt.Errorf("failed to report health observations for all %d probed database instances", summary.Probed)
+		return summary, fmt.Errorf("failed to report health observations for all %d probed resources", summary.Probed)
 	}
 	return summary, nil
 }
@@ -355,13 +391,66 @@ func resolveCollectorEnvironmentID(ctx context.Context, client *http.Client, ser
 	return 0, fmt.Errorf("environment %q not found", filter)
 }
 
-func discoverDatabaseInstances(ctx context.Context, client *http.Client, serverURL, token string, envFilterID *uint64) ([]model.Resource, error) {
+func discoverProbeConfigs(ctx context.Context, client *http.Client, serverURL, token string, envFilterID *uint64) (map[uint64]model.ResourceProbeConfig, error) {
+	q := url.Values{}
+	if envFilterID != nil {
+		q.Set("environmentId", strconv.FormatUint(*envFilterID, 10))
+	}
+	endpoint := serverURL + "/resource-probe-configs"
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	req, err := newCollectorRequest(ctx, http.MethodGet, endpoint, token, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build probe configs request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("discover probe configs failed: request error")
+	}
+	defer resp.Body.Close()
+
+	// Backward compatibility with servers that do not expose /resource-probe-configs yet.
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return map[uint64]model.ResourceProbeConfig{}, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("discover probe configs failed: HTTP %d", resp.StatusCode)
+	}
+	var payload model.ResourceProbeConfigListResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCollectorResponseBody)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode probe configs response: %w", err)
+	}
+	byResource := make(map[uint64]model.ResourceProbeConfig, len(payload.Items))
+	for _, item := range payload.Items {
+		if item.ResourceID == 0 {
+			continue
+		}
+		if envFilterID != nil && item.EnvironmentID != 0 && item.EnvironmentID != *envFilterID {
+			continue
+		}
+		byResource[item.ResourceID] = item
+	}
+	return byResource, nil
+}
+
+func discoverProbeTargets(
+	ctx context.Context,
+	client *http.Client,
+	serverURL, token string,
+	envFilterID *uint64,
+	probeConfigs map[uint64]model.ResourceProbeConfig,
+) ([]model.Resource, error) {
 	var discovered []model.Resource
 	seen := make(map[uint64]struct{})
 
 	for page := 1; page <= collectorMaxPages; page++ {
 		q := url.Values{}
-		q.Set("resourceType", string(model.ResourceTypeDatabaseInstance))
+		q.Add("resourceType", string(model.ResourceTypeDatabaseInstance))
+		q.Add("resourceType", string(model.ResourceTypeDatabaseProxy))
+		q.Add("resourceType", string(model.ResourceTypeDomainName))
 		q.Set("page", strconv.Itoa(page))
 		q.Set("pageSize", strconv.Itoa(collectorPageSize))
 		if envFilterID != nil {
@@ -400,9 +489,6 @@ func discoverDatabaseInstances(ctx context.Context, client *http.Client, serverU
 			if item.ID == 0 || item.IsArchived() {
 				continue
 			}
-			if item.ResourceType != "" && item.ResourceType != model.ResourceTypeDatabaseInstance {
-				continue
-			}
 			if envFilterID != nil && item.EnvironmentID != *envFilterID {
 				continue
 			}
@@ -417,22 +503,52 @@ func discoverDatabaseInstances(ctx context.Context, client *http.Client, serverU
 			break
 		}
 	}
+
+	// Merge probe-configured non-default resources (e.g., host, virtual_ip, service).
+	extraIDs := make([]uint64, 0, len(probeConfigs))
+	for resID, pcfg := range probeConfigs {
+		if !pcfg.Enabled {
+			continue
+		}
+		if _, exists := seen[resID]; exists {
+			continue
+		}
+		extraIDs = append(extraIDs, resID)
+	}
+	sort.Slice(extraIDs, func(i, j int) bool { return extraIDs[i] < extraIDs[j] })
+	for _, resID := range extraIDs {
+		pcfg := probeConfigs[resID]
+		seen[resID] = struct{}{}
+		discovered = append(discovered, model.Resource{
+			ID:            pcfg.ResourceID,
+			ResourceType:  pcfg.ResourceType,
+			Name:          pcfg.ResourceName,
+			EnvironmentID: pcfg.EnvironmentID,
+		})
+	}
 	return discovered, nil
 }
 
 func probeAndReportTarget(
 	ctx context.Context,
 	client *http.Client,
-	dialFn func(context.Context, string, time.Duration) (time.Duration, error),
+	exec *probeExecutor,
 	nowFn func() time.Time,
 	serverURL, token string,
-	timeout time.Duration,
 	dryRun bool,
 	res model.Resource,
+	probeCfg *model.ResourceProbeConfig,
 ) CollectHealthTargetResult {
 	out := CollectHealthTargetResult{
-		ResourceID: res.ID,
-		Name:       res.Name,
+		ResourceID:   res.ID,
+		ResourceType: res.ResourceType,
+		Name:         res.Name,
+	}
+
+	if probeCfg != nil && !probeCfg.Enabled {
+		out.Skipped = true
+		out.SkipReason = "probe_disabled"
+		return out
 	}
 
 	profile, err := fetchResourceProfile(ctx, client, serverURL, token, res.ID)
@@ -440,20 +556,26 @@ func probeAndReportTarget(
 		out.ProfileErr = err.Error()
 		return out
 	}
+	if out.ResourceType == "" {
+		out.ResourceType = profile.ResourceType
+		res.ResourceType = profile.ResourceType
+	}
 
-	host, port, ok := extractProfileEndpoint(profile.Profile)
+	target, skipReason, ok := resolveProbeTarget(res, profile.Profile, probeCfg)
 	if !ok {
 		out.Skipped = true
-		out.SkipReason = "incomplete_profile"
+		out.SkipReason = skipReason
 		return out
 	}
-	out.Host = host
-	out.Port = port
+	out.Protocol = target.Protocol
+	out.Host = target.Host
+	out.Port = target.Port
 
-	elapsed, dialErr := dialFn(ctx, net.JoinHostPort(host, strconv.Itoa(port)), timeout)
+	status, elapsed, summary := exec.execute(ctx, target)
 	out.Elapsed = elapsed
 	out.ObservedAt = nowFn().UTC()
-	out.Status, out.Summary = classifyTCPProbe(elapsed, dialErr, timeout)
+	out.Status = status
+	out.Summary = summary
 
 	if dryRun {
 		return out
@@ -527,109 +649,6 @@ func newCollectorRequest(ctx context.Context, method, endpoint, token string, bo
 	return req, nil
 }
 
-func defaultTCPDialProbe(ctx context.Context, addr string, timeout time.Duration) (time.Duration, error) {
-	dialer := net.Dialer{Timeout: timeout}
-	start := time.Now()
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
-	elapsed := time.Since(start)
-	if err != nil {
-		return elapsed, err
-	}
-	_ = conn.Close()
-	return elapsed, nil
-}
-
-func classifyTCPProbe(elapsed time.Duration, dialErr error, timeout time.Duration) (model.HealthStatus, string) {
-	if dialErr != nil {
-		return model.HealthStatusCritical, classifyTCPDialError(dialErr)
-	}
-	ms := elapsed.Milliseconds()
-	if elapsed > timeout/2 {
-		return model.HealthStatusWarning, fmt.Sprintf("tcp probe slow (%dms)", ms)
-	}
-	return model.HealthStatusHealthy, fmt.Sprintf("tcp probe ok (%dms)", ms)
-}
-
-func classifyTCPDialError(err error) string {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "tcp probe failed: timeout"
-	}
-	if errors.Is(err, context.Canceled) {
-		return "tcp probe failed: canceled"
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return "tcp probe failed: timeout"
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return "tcp probe failed: dns error"
-	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
-		return "tcp probe failed: connection refused"
-	}
-	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
-		return "tcp probe failed: host unreachable"
-	}
-	return "tcp probe failed: dial error"
-}
-
-func extractProfileEndpoint(profile map[string]any) (string, int, bool) {
-	if len(profile) == 0 {
-		return "", 0, false
-	}
-	rawHost, ok := profile["host"]
-	if !ok {
-		return "", 0, false
-	}
-	hostStr, ok := rawHost.(string)
-	if !ok {
-		return "", 0, false
-	}
-	host := strings.TrimSpace(hostStr)
-	if host == "" {
-		return "", 0, false
-	}
-	port, ok := parseProfilePort(profile["port"])
-	if !ok || port < 1 || port > 65535 {
-		return "", 0, false
-	}
-	return host, port, true
-}
-
-func parseProfilePort(raw any) (int, bool) {
-	switch v := raw.(type) {
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
-			return 0, false
-		}
-		return int(v), true
-	case int:
-		return v, true
-	case int64:
-		return int(v), true
-	case uint64:
-		if v > 65535 {
-			return 0, false
-		}
-		return int(v), true
-	case json.Number:
-		n, err := v.Int64()
-		if err != nil {
-			return 0, false
-		}
-		return int(n), true
-	case string:
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
-			return 0, false
-		}
-		return n, true
-	default:
-		return 0, false
-	}
-}
-
 func writeCollectHealthReport(out io.Writer, summary CollectHealthSummary) {
 	prefix := ""
 	if summary.DryRun {
@@ -644,19 +663,22 @@ func writeCollectHealthReport(out io.Writer, summary CollectHealthSummary) {
 			fmt.Fprintf(out, "%sresource=%d name=%s skipped=%s\n", prefix, r.ResourceID, r.Name, r.SkipReason)
 			continue
 		}
-		target := net.JoinHostPort(r.Host, strconv.Itoa(r.Port))
+		target := r.Host
+		if r.Port > 0 {
+			target = net.JoinHostPort(r.Host, strconv.Itoa(r.Port))
+		}
 		if summary.DryRun {
-			fmt.Fprintf(out, "%sresource=%d name=%s target=%s status=%s summary=%q\n",
-				prefix, r.ResourceID, r.Name, target, r.Status, r.Summary)
+			fmt.Fprintf(out, "%sresource=%d name=%s protocol=%s target=%s status=%s summary=%q\n",
+				prefix, r.ResourceID, r.Name, r.Protocol, target, r.Status, r.Summary)
 			continue
 		}
 		if r.ReportErr != "" {
-			fmt.Fprintf(out, "resource=%d name=%s target=%s status=%s reported=false error=%q summary=%q\n",
-				r.ResourceID, r.Name, target, r.Status, r.ReportErr, r.Summary)
+			fmt.Fprintf(out, "resource=%d name=%s protocol=%s target=%s status=%s reported=false error=%q summary=%q\n",
+				r.ResourceID, r.Name, r.Protocol, target, r.Status, r.ReportErr, r.Summary)
 			continue
 		}
-		fmt.Fprintf(out, "resource=%d name=%s target=%s status=%s reported=true summary=%q\n",
-			r.ResourceID, r.Name, target, r.Status, r.Summary)
+		fmt.Fprintf(out, "resource=%d name=%s protocol=%s target=%s status=%s reported=true summary=%q\n",
+			r.ResourceID, r.Name, r.Protocol, target, r.Status, r.Summary)
 	}
 	fmt.Fprintf(out, "collect health summary: probed=%d reported=%d healthy=%d warning=%d critical=%d skipped=%d errors=%d\n",
 		summary.Probed, summary.Reported, summary.Healthy, summary.Warning, summary.Critical, summary.SkippedIncomplete, summary.Errors)

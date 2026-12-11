@@ -63,6 +63,10 @@ spec:
                 - "--environment"
                 - {{ .Values.healthCollector.environment | quote }}
                 {{- end }}
+                {{- if .Values.healthCollector.allowCidrs }}
+                - "--allow-cidrs"
+                - {{ .Values.healthCollector.allowCidrs | quote }}
+                {{- end }}
               env:
                 - name: CONTROLHUB_COLLECTOR_TOKEN
                   valueFrom:

@@ -31,7 +31,7 @@ The ClickHouse gate also wires personal saved-query validation to the same contr
 
 `Build` wires `QueryAccessRequestService` backed by `QueryAccessRequestRepository` for both `cmd/server` and `cmd/e2e-pg-server`, mounting the six `/query-access-requests` routes and active-grant projection on `GET /query-targets`.
 
-`Build` wires `AlertIntegrationService` (backed by `credKeyring` for HMAC secret encryption), `AlertIntakeService` (with shared MySQL rate-limit buckets), `IncidentService` (with topology and cross-tier deployment receipt correlation), and `outbox.Worker` (started only when both `db` and `WebhookDispatcher` are non-nil, and drained in `Parts.Close()` strictly BEFORE `WebhookDispatcher.Close()`).
+`Build` wires `AlertIntegrationService` (backed by `credKeyring` for HMAC secret encryption), `AlertIntakeService` (with shared MySQL rate-limit buckets), `IncidentService` (with topology and cross-tier deployment receipt correlation), `OncallService`, `EscalationPolicyService`, `BlastRadiusService`, `ProbeConfigService`, `EscalationTicker` (started when `db != nil`), and `outbox.Worker` (started only when both `db` and `WebhookDispatcher` are non-nil). `Parts.Close()` shuts down `EscalationTicker` strictly BEFORE `OutboxWorker`, `WebhookDispatcher`, and DB.
 
 - `Build` returns the production graph **default-closed**: the PostgreSQL
   HTTP entries (`WithPGHTTPEntries`), PostgreSQL Explain (`WithPGExplain`), and

@@ -191,8 +191,10 @@ func (r *OutboxRepository) EnsureTargetDeliveries(ctx context.Context, outboxID 
 	return out, rows.Err()
 }
 
-// RecordTargetOutcome updates one per-target row in ops_event_deliveries.
-func (r *OutboxRepository) RecordTargetOutcome(ctx context.Context, outboxID, webhookID uint64, status string, httpStatus *int, lastErr string, retryDelay time.Duration) error {
+// RecordTargetOutcome updates one per-target row in ops_event_deliveries strictly
+// fenced by the active outbox lease_token so a stale replica whose lease was
+// reclaimed cannot overwrite newer per-target delivery outcomes.
+func (r *OutboxRepository) RecordTargetOutcome(ctx context.Context, outboxID uint64, leaseToken string, webhookID uint64, status string, httpStatus *int, lastErr string, retryDelay time.Duration) (bool, error) {
 	var codeArg, errArg any
 	if httpStatus != nil {
 		codeArg = *httpStatus
@@ -205,30 +207,53 @@ func (r *OutboxRepository) RecordTargetOutcome(ctx context.Context, outboxID, we
 		delayMicros = 0
 	}
 
+	var (
+		res sql.Result
+		err error
+	)
 	switch status {
 	case "succeeded", "superseded":
-		_, err := r.db.ExecContext(ctx, `
-			update ops_event_deliveries
-			set status = ?,
-			    attempts = attempts + 1,
-			    http_status = ?,
-			    last_error = null,
-			    completed_at = now(6)
-			where outbox_id = ? and webhook_id = ?
-		`, status, codeArg, outboxID, webhookID)
-		return err
+		res, err = r.db.ExecContext(ctx, `
+			update ops_event_deliveries d
+			join ops_event_outbox o on o.id = d.outbox_id
+			set d.status = ?,
+			    d.attempts = d.attempts + 1,
+			    d.http_status = ?,
+			    d.last_error = null,
+			    d.completed_at = now(6)
+			where d.outbox_id = ? and d.webhook_id = ? and o.lease_token = ?
+		`, status, codeArg, outboxID, webhookID, leaseToken)
+	case "rejected":
+		res, err = r.db.ExecContext(ctx, `
+			update ops_event_deliveries d
+			join ops_event_outbox o on o.id = d.outbox_id
+			set d.status = 'rejected',
+			    d.attempts = d.attempts + 1,
+			    d.http_status = ?,
+			    d.last_error = ?,
+			    d.completed_at = now(6)
+			where d.outbox_id = ? and d.webhook_id = ? and o.lease_token = ?
+		`, codeArg, errArg, outboxID, webhookID, leaseToken)
 	default:
-		_, err := r.db.ExecContext(ctx, `
-			update ops_event_deliveries
-			set status = 'failed',
-			    attempts = attempts + 1,
-			    http_status = ?,
-			    last_error = ?,
-			    next_attempt_at = date_add(now(6), interval ? microsecond)
-			where outbox_id = ? and webhook_id = ?
-		`, codeArg, errArg, delayMicros, outboxID, webhookID)
-		return err
+		res, err = r.db.ExecContext(ctx, `
+			update ops_event_deliveries d
+			join ops_event_outbox o on o.id = d.outbox_id
+			set d.status = 'failed',
+			    d.attempts = d.attempts + 1,
+			    d.http_status = ?,
+			    d.last_error = ?,
+			    d.next_attempt_at = date_add(now(6), interval ? microsecond)
+			where d.outbox_id = ? and d.webhook_id = ? and o.lease_token = ?
+		`, codeArg, errArg, delayMicros, outboxID, webhookID, leaseToken)
 	}
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 // CompleteWithFence finalizes or reschedules a leased outbox row strictly gated

@@ -72,6 +72,8 @@ func (r *AlertIntegrationRepository) ingestAlertTxOnce(ctx context.Context, in s
 }
 
 func ingestSuppressedAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlertTxInput, labelsJSON string, now time.Time) (service.IngestAlertTxOutcome, error) {
+	// Deduplicate repeated firing alerts suppressed under the same active silence
+	// via partial-unique uk_alerts_integration_suppressed (integration_id, suppressed_key).
 	_, err := tx.ExecContext(ctx, `
 		insert into alerts (
 			integration_id, fingerprint_sha256, rule_key, provider, status, severity,
@@ -80,6 +82,15 @@ func ingestSuppressedAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestA
 			incident_id, suppression_kind, suppressed_by_id,
 			fired_count, first_seen_at, last_seen_at, resolved_at
 		) values (?, ?, ?, ?, 'suppressed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, ?, ?, 1, ?, ?, null)
+		on duplicate key update
+			severity = values(severity),
+			title = values(title),
+			summary = values(summary),
+			labels_json = values(labels_json),
+			generator_url = values(generator_url),
+			runbook_url = values(runbook_url),
+			fired_count = fired_count + 1,
+			last_seen_at = values(last_seen_at)
 	`, in.IntegrationID, in.Alert.FingerprintSHA256[:], nullableBytes(in.Alert.RuleKey), in.Provider,
 		in.Alert.Severity, in.Alert.Title, in.Alert.Summary, labelsJSON,
 		nullableStringPtr(in.Alert.GeneratorURL), nullableStringPtr(in.Alert.RunbookURL),
@@ -87,7 +98,7 @@ func ingestSuppressedAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestA
 		nullableUint64Ptr(in.Correlation.ScopeOwnerID), nullableUint64Ptr(in.Correlation.OwningTeamID),
 		in.SuppressionKind, *in.SuppressedByID, now, now)
 	if err != nil {
-		return service.IngestAlertTxOutcome{}, fmt.Errorf("insert suppressed alert: %w", err)
+		return service.IngestAlertTxOutcome{}, fmt.Errorf("upsert suppressed alert: %w", err)
 	}
 	return service.IngestAlertTxOutcome{Suppressed: true}, nil
 }
@@ -100,14 +111,21 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 	isStorm := false
 
 	// 1. Check for existing open incident for (integration_id, groupKey) via partial-unique open_group_key.
-	var incidentID uint64
-	var incidentKey string
+	var (
+		incidentID       uint64
+		incidentKey      string
+		existingSeverity string
+		existingStatus   string
+		existingVersion  uint64
+		existingTeamID   sql.Null[uint64]
+		existingResID    sql.Null[uint64]
+	)
 	err := tx.QueryRowContext(ctx, `
-		select id, incident_key
+		select id, incident_key, severity, status, version, owning_team_id, resource_id
 		from incidents
 		where integration_id = ? and open_group_key = ?
 		for update
-	`, in.IntegrationID, groupKey[:]).Scan(&incidentID, &incidentKey)
+	`, in.IntegrationID, groupKey[:]).Scan(&incidentID, &incidentKey, &existingSeverity, &existingStatus, &existingVersion, &existingTeamID, &existingResID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return outcome, fmt.Errorf("lookup open incident: %w", err)
 	}
@@ -130,11 +148,11 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 			webhookTitle = "Alert storm overflow"
 
 			err = tx.QueryRowContext(ctx, `
-				select id, incident_key
+				select id, incident_key, severity, status, version, owning_team_id, resource_id
 				from incidents
 				where integration_id = ? and open_group_key = ?
 				for update
-			`, in.IntegrationID, groupKey[:]).Scan(&incidentID, &incidentKey)
+			`, in.IntegrationID, groupKey[:]).Scan(&incidentID, &incidentKey, &existingSeverity, &existingStatus, &existingVersion, &existingTeamID, &existingResID)
 			if err == nil {
 				createdNewIncident = false
 			} else if !errors.Is(err, sql.ErrNoRows) {
@@ -177,6 +195,10 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 		incidentKey = formatIncidentKey(incidentID)
 		if _, updErr := tx.ExecContext(ctx, `update incidents set incident_key = ? where id = ?`, incidentKey, incidentID); updErr != nil {
 			return outcome, fmt.Errorf("assign incident key: %w", updErr)
+		}
+		// Attach owning team's active default escalation policy in the same tx ([W2-P0-5]).
+		if escErr := attachDefaultEscalationPolicyTx(ctx, tx, incidentID, in.Correlation.OwningTeamID); escErr != nil {
+			return outcome, escErr
 		}
 		outcome.IncidentCreated = true
 	} else {
@@ -274,14 +296,62 @@ func ingestFiringAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAlert
 		if err := insertOutboxEventTx(ctx, tx, model.WebhookEventIncidentTriggered, incidentID, 1, dedupeKey, in.Correlation.OwningTeamID, payloadJSON); err != nil {
 			return outcome, err
 		}
-	} else if newlyAttached {
-		evType := model.IncidentTimelineAlertAttached
-		if isStorm {
-			evType = model.IncidentTimelineStormOverflow
+	} else {
+		if newlyAttached {
+			evType := model.IncidentTimelineAlertAttached
+			if isStorm {
+				evType = model.IncidentTimelineStormOverflow
+			}
+			msg := model.CleanAlertText("Alert attached ("+in.Provider+"): "+in.Alert.Title, model.MaxIncidentNoteRunes, false)
+			if err := insertIncidentTimelineTx(ctx, tx, incidentID, evType, nil, msg, string(metaJSON), now); err != nil {
+				return outcome, err
+			}
 		}
-		msg := model.CleanAlertText("Alert attached ("+in.Provider+"): "+in.Alert.Title, model.MaxIncidentNoteRunes, false)
-		if err := insertIncidentTimelineTx(ctx, tx, incidentID, evType, nil, msg, string(metaJSON), now); err != nil {
-			return outcome, err
+		// Escalate existing open incident priority when a newly attached or updated alert has higher priority (P1 > P2 > P3 > P4).
+		if model.IncidentSeverityRank(in.IncidentSeverity) < model.IncidentSeverityRank(existingSeverity) {
+			nextVersion := existingVersion + 1
+			if _, updErr := tx.ExecContext(ctx, `
+				update incidents
+				set severity = ?, version = ?, updated_at = ?
+				where id = ?
+			`, in.IncidentSeverity, nextVersion, now, incidentID); updErr != nil {
+				return outcome, fmt.Errorf("escalate incident severity on attach: %w", updErr)
+			}
+			escMeta, _ := json.Marshal(map[string]any{
+				"alertId":          alertID,
+				"previousSeverity": existingSeverity,
+				"newSeverity":      in.IncidentSeverity,
+			})
+			escMsg := fmt.Sprintf("Incident priority escalated from %s to %s by attached alert",
+				strings.ToUpper(existingSeverity), strings.ToUpper(in.IncidentSeverity))
+			if err := insertIncidentTimelineTx(ctx, tx, incidentID, model.IncidentTimelineSeverityEscalated, nil, escMsg, string(escMeta), now); err != nil {
+				return outcome, err
+			}
+			escTitle := incidentKey
+			if incResourceDisplayName != "" {
+				escTitle = model.CleanAlertText(incidentKey+" on "+incResourceDisplayName, 160, false)
+			}
+			payloadJSON, payloadErr := outbox.MarshalSanitizedIncidentPayload(outbox.IncidentPayloadInput{
+				EventType:           model.WebhookEventIncidentEscalated,
+				OccurredAt:          now,
+				IncidentID:          incidentID,
+				IncidentKey:         incidentKey,
+				Title:               escTitle,
+				Priority:            in.IncidentSeverity,
+				State:               existingStatus,
+				StateVersion:        nextVersion,
+				TeamSlug:            in.Correlation.OwningTeamSlug,
+				EnvironmentSlug:     in.Correlation.EnvironmentSlug,
+				ResourceID:          nullUint64ToPtr(existingResID),
+				ResourceDisplayName: incResourceDisplayName,
+			})
+			if payloadErr != nil {
+				return outcome, payloadErr
+			}
+			dedupeKey := fmt.Sprintf("incident:%d:severity_escalated:v%d", incidentID, nextVersion)
+			if err := insertOutboxEventTx(ctx, tx, model.WebhookEventIncidentEscalated, incidentID, nextVersion, dedupeKey, nullUint64ToPtr(existingTeamID), payloadJSON); err != nil {
+				return outcome, err
+			}
 		}
 	}
 
@@ -384,6 +454,10 @@ func ingestResolvedAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAle
 			where id = ?
 		`, now, nextVersion, now, incidentID.V); err != nil {
 			return outcome, fmt.Errorf("auto-mitigate incident on alert resolve: %w", err)
+		}
+		// Strict lock order ([W2-P0-5]): incidents row already locked FOR UPDATE above.
+		if err := disableIncidentEscalationTx(ctx, tx, incidentID.V); err != nil {
+			return outcome, err
 		}
 		if err := insertIncidentTimelineTx(ctx, tx, incidentID.V, model.IncidentTimelineMitigated, nil, "All linked alerts resolved; incident moved to mitigated awaiting operator closure", "", now); err != nil {
 			return outcome, err

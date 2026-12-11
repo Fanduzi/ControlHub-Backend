@@ -57,6 +57,10 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 	deps.IncidentService = &stubIncidentBoundaryAPI{}
+	deps.OncallService = &stubOncallBoundaryAPI{}
+	deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
+	deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
+	deps.ProbeConfigService = &stubProbeConfigBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -287,6 +291,10 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.AlertIntegrationService = &stubAlertIntegrationBoundaryAPI{}
 	deps.AlertIntakeService = &stubAlertIntakeBoundaryAPI{}
 	deps.IncidentService = &stubIncidentBoundaryAPI{}
+	deps.OncallService = &stubOncallBoundaryAPI{}
+	deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
+	deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
+	deps.ProbeConfigService = &stubProbeConfigBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -324,6 +332,15 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/alert-silences", ""},
 		{http.MethodGet, "/incidents", ""},
 		{http.MethodGet, "/incidents/1", ""},
+		{http.MethodGet, "/oncall/schedules", ""},
+		{http.MethodGet, "/oncall/schedules/1", ""},
+		{http.MethodGet, "/oncall/schedules/1/current", ""},
+		{http.MethodGet, "/oncall/schedules/1/timeline", ""},
+		{http.MethodGet, "/escalation-policies", ""},
+		{http.MethodGet, "/escalation-policies/1", ""},
+		{http.MethodGet, "/resources/1/blast-radius", ""},
+		{http.MethodGet, "/resource-probe-configs", ""},
+		{http.MethodGet, "/resources/1/probe-config", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 	}
@@ -357,6 +374,14 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/incidents/1/notes", `{"message":"viewer note"}`},
 		{http.MethodPut, "/incidents/1/postmortem", `{"summary":"viewer summary"}`},
 		{http.MethodPost, "/incidents/1/link-investigation", `{"investigationRunId":1}`},
+		{http.MethodPost, "/oncall/schedules", `{"teamId":1,"name":"Viewer Schedule","timezone":"UTC","rotationStartDate":"2026-06-01","handoffTime":"09:00","shiftLengthDays":7,"memberUserIds":[7]}`},
+		{http.MethodPatch, "/oncall/schedules/1", `{"name":"Viewer Update"}`},
+		{http.MethodDelete, "/oncall/schedules/1", ""},
+		{http.MethodPost, "/oncall/schedules/1/overrides", `{"userId":7,"startsAt":"2026-06-22T09:00:00Z","endsAt":"2026-06-23T09:00:00Z"}`},
+		{http.MethodDelete, "/oncall/schedules/1/overrides/1", ""},
+		{http.MethodPost, "/escalation-policies", `{"teamId":1,"name":"Viewer Policy","steps":[{"stepOrder":1,"delayMinutes":0,"targetType":"team_webhook"}]}`},
+		{http.MethodPatch, "/escalation-policies/1", `{"name":"Viewer Policy Update"}`},
+		{http.MethodDelete, "/escalation-policies/1", ""},
 	}
 	for _, tc := range blockedMutations {
 		t.Run("viewer blocks "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -548,6 +573,18 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"summary":"boundary summary"}`
 	case "POST /incidents/{id}/link-investigation":
 		return `{"investigationRunId":1}`
+	case "POST /oncall/schedules":
+		return `{"teamId":1,"name":"Primary DBA","timezone":"UTC","rotationStartDate":"2026-06-01","handoffTime":"09:00","shiftLengthDays":7,"memberUserIds":[7]}`
+	case "PATCH /oncall/schedules/{id}":
+		return `{"name":"Primary DBA Updated"}`
+	case "POST /oncall/schedules/{id}/overrides":
+		return `{"userId":7,"startsAt":"2026-06-22T09:00:00Z","endsAt":"2026-06-23T09:00:00Z","reason":"boundary cover"}`
+	case "POST /escalation-policies":
+		return `{"teamId":1,"name":"Default Policy","steps":[{"stepOrder":1,"delayMinutes":0,"targetType":"team_webhook"}]}`
+	case "PATCH /escalation-policies/{id}":
+		return `{"name":"Default Policy Updated"}`
+	case "PUT /resources/{id}/probe-config":
+		return `{"protocol":"tcp","port":3306,"enabled":true}`
 	default:
 		return ""
 	}
@@ -966,4 +1003,81 @@ func (*stubIncidentBoundaryAPI) UpdatePostmortem(_ context.Context, _ service.Au
 }
 func (*stubIncidentBoundaryAPI) LinkInvestigation(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.IncidentLinkInvestigationRequest) (model.Incident, error) {
 	return model.Incident{ID: id, IncidentKey: "INC-000001", Title: "Boundary", Severity: "p2", Status: "triggered", Source: "manual"}, nil
+}
+
+type stubOncallBoundaryAPI struct{}
+
+func (*stubOncallBoundaryAPI) ListSchedules(context.Context, *uint64) ([]model.OncallSchedule, error) {
+	return []model.OncallSchedule{}, nil
+}
+func (*stubOncallBoundaryAPI) GetSchedule(_ context.Context, id uint64) (model.OncallSchedule, error) {
+	return model.OncallSchedule{ID: id, TeamID: 1, Name: "Primary", Timezone: "UTC", RotationStartDate: "2026-06-01", HandoffTime: "09:00", ShiftLengthDays: 7, Active: true, Members: []model.OncallRotationMember{}}, nil
+}
+func (*stubOncallBoundaryAPI) CreateSchedule(_ context.Context, _ service.AuthenticatedUser, req model.OncallScheduleCreateRequest) (model.OncallSchedule, error) {
+	return model.OncallSchedule{ID: 1, TeamID: req.TeamID, Name: req.Name, Timezone: req.Timezone, RotationStartDate: req.RotationStartDate, HandoffTime: req.HandoffTime, ShiftLengthDays: req.ShiftLengthDays, Active: true, Members: []model.OncallRotationMember{}}, nil
+}
+func (*stubOncallBoundaryAPI) UpdateSchedule(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.OncallScheduleUpdateRequest) (model.OncallSchedule, error) {
+	return model.OncallSchedule{ID: id, TeamID: 1, Name: "Updated", Timezone: "UTC", RotationStartDate: "2026-06-01", HandoffTime: "09:00", ShiftLengthDays: 7, Active: true, Members: []model.OncallRotationMember{}}, nil
+}
+func (*stubOncallBoundaryAPI) DeleteSchedule(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubOncallBoundaryAPI) GetCurrent(_ context.Context, id uint64, _ *time.Time) (model.OncallCurrentResponse, error) {
+	return model.OncallCurrentResponse{ScheduleID: id, Timezone: "UTC", EvaluatedAt: time.Now().UTC()}, nil
+}
+func (*stubOncallBoundaryAPI) GetTimeline(_ context.Context, id uint64, _, _ *time.Time) (model.OncallTimelineResponse, error) {
+	now := time.Now().UTC()
+	return model.OncallTimelineResponse{ScheduleID: id, Timezone: "UTC", From: now, To: now.Add(24 * time.Hour), Segments: []model.OncallTimelineSegment{}}, nil
+}
+func (*stubOncallBoundaryAPI) CreateOverride(_ context.Context, _ service.AuthenticatedUser, scheduleID uint64, req model.OncallOverrideCreateRequest) (model.OncallOverride, error) {
+	return model.OncallOverride{ID: 1, ScheduleID: scheduleID, UserID: req.UserID, StartsAt: req.StartsAt, EndsAt: req.EndsAt, Reason: req.Reason}, nil
+}
+func (*stubOncallBoundaryAPI) DeleteOverride(context.Context, service.AuthenticatedUser, uint64, uint64) error {
+	return nil
+}
+
+type stubEscalationPolicyBoundaryAPI struct{}
+
+func (*stubEscalationPolicyBoundaryAPI) ListPolicies(context.Context, *uint64) ([]model.EscalationPolicy, error) {
+	return []model.EscalationPolicy{}, nil
+}
+func (*stubEscalationPolicyBoundaryAPI) GetPolicy(_ context.Context, id uint64) (model.EscalationPolicy, error) {
+	return model.EscalationPolicy{ID: id, TeamID: 1, Name: "Default", Active: true, Steps: []model.EscalationStep{}}, nil
+}
+func (*stubEscalationPolicyBoundaryAPI) CreatePolicy(_ context.Context, _ service.AuthenticatedUser, req model.EscalationPolicyCreateRequest) (model.EscalationPolicy, error) {
+	return model.EscalationPolicy{ID: 1, TeamID: req.TeamID, Name: req.Name, Active: true, Steps: []model.EscalationStep{}}, nil
+}
+func (*stubEscalationPolicyBoundaryAPI) UpdatePolicy(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.EscalationPolicyUpdateRequest) (model.EscalationPolicy, error) {
+	return model.EscalationPolicy{ID: id, TeamID: 1, Name: "Updated", Active: true, Steps: []model.EscalationStep{}}, nil
+}
+func (*stubEscalationPolicyBoundaryAPI) DeletePolicy(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
+type stubBlastRadiusBoundaryAPI struct{}
+
+func (*stubBlastRadiusBoundaryAPI) Analyze(_ context.Context, rootID uint64, _ int) (*model.BlastRadiusResponse, error) {
+	return &model.BlastRadiusResponse{
+		RootResourceID:   rootID,
+		Depth:            4,
+		ImpactedServices: []model.BlastRadiusImpactedService{},
+		ImpactedTeams:    []model.BlastRadiusImpactedTeam{},
+		Nodes:            []model.BlastRadiusNode{},
+		Edges:            []model.BlastRadiusEdge{},
+	}, nil
+}
+
+type stubProbeConfigBoundaryAPI struct{}
+
+func (*stubProbeConfigBoundaryAPI) List(context.Context, *uint64, bool) ([]model.ResourceProbeConfig, error) {
+	return []model.ResourceProbeConfig{}, nil
+}
+func (*stubProbeConfigBoundaryAPI) Get(_ context.Context, resourceID uint64) (model.ResourceProbeConfig, error) {
+	return model.ResourceProbeConfig{ResourceID: resourceID, Protocol: model.ProbeProtocolTCP, Enabled: true}, nil
+}
+func (*stubProbeConfigBoundaryAPI) Upsert(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, req model.ResourceProbeConfigUpsertRequest) (model.ResourceProbeConfig, error) {
+	return model.ResourceProbeConfig{ResourceID: resourceID, Protocol: req.Protocol, Port: req.Port, Enabled: true}, nil
+}
+func (*stubProbeConfigBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
 }

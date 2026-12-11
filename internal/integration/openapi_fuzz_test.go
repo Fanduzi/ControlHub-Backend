@@ -149,6 +149,10 @@ func TestOpenAPIFuzz(t *testing.T) {
 	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, wallClock{})
 	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitRepo, wallClock{})
 	incidentSvc := service.NewIncidentService(mysql.NewIncidentRepository(db), fuzzTopology, fuzzDeploymentRepo, wallClock{})
+	oncallSvc := service.NewOncallService(mysql.NewOncallRepository(db), wallClock{})
+	escalationPolicySvc := service.NewEscalationPolicyService(mysql.NewEscalationRepository(db), wallClock{})
+	blastRadiusSvc := service.NewBlastRadiusService(mysql.NewBlastRadiusRepository(db, relationRepo), wallClock{})
+	probeConfigSvc := service.NewProbeConfigService(mysql.NewProbeConfigRepository(db))
 	deps := api.Dependencies{
 		CHPreview:                      chPreview,
 		RedisWorksheet:                 redisWorksheet,
@@ -167,6 +171,10 @@ func TestOpenAPIFuzz(t *testing.T) {
 		AlertIntegrationService:        alertIntegrationSvc,
 		AlertIntakeService:             alertIntakeSvc,
 		IncidentService:                incidentSvc,
+		OncallService:                  oncallSvc,
+		EscalationPolicyService:        escalationPolicySvc,
+		BlastRadiusService:             blastRadiusSvc,
+		ProbeConfigService:             probeConfigSvc,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
 		EnvironmentService:             service.NewEnvironmentService(dictRepo),

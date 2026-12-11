@@ -184,11 +184,9 @@ func (r *AlertIntegrationRepository) CorrelateAlertBatch(
 				tid := t.ID
 				corr.OwningTeamID = &tid
 				corr.OwningTeamSlug = t.Slug
-			} else if defaultTeam != nil {
-				tid := defaultTeam.ID
-				corr.OwningTeamID = &tid
-				corr.OwningTeamSlug = defaultTeam.Slug
 			}
+			// Do NOT apply integration defaultTeam to a correlated CI whose owner has
+			// no team: that could expose the CI's name to an unrelated team's webhook.
 		} else {
 			if integration.DefaultEnvironmentID != nil {
 				envID := *integration.DefaultEnvironmentID

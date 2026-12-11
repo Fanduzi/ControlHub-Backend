@@ -159,7 +159,8 @@ func TestRunCollectHealth_EndToEndLoopbackDiscoveryProbeAndStrictReport(t *testi
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/resources":
-			if r.URL.Query().Get("resourceType") != "database_instance" {
+			types := r.URL.Query()["resourceType"]
+			if len(types) == 0 || types[0] != "database_instance" {
 				t.Errorf("unexpected resourceType query: %q", r.URL.RawQuery)
 			}
 			page := r.URL.Query().Get("page")
@@ -240,10 +241,11 @@ func TestRunCollectHealth_EndToEndLoopbackDiscoveryProbeAndStrictReport(t *testi
 
 	var out bytes.Buffer
 	summary, err := RunCollectHealth(context.Background(), CollectHealthConfig{
-		ServerURL:   srv.URL,
-		Token:       bearerToken,
-		Timeout:     2 * time.Second,
-		Concurrency: 4,
+		ServerURL:             srv.URL,
+		Token:                 bearerToken,
+		Timeout:               2 * time.Second,
+		Concurrency:           4,
+		allowLoopbackForTests: true,
 	}, &out)
 	if err != nil {
 		t.Fatalf("RunCollectHealth unexpected error: %v\noutput:\n%s", err, out.String())
@@ -397,10 +399,12 @@ func TestRunCollectHealth_FailureModes(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(model.ResourceProfileResponse{
 					ResourceID:   5,
 					ResourceType: model.ResourceTypeDatabaseInstance,
-					Profile:      map[string]any{"host": "127.0.0.1", "port": 3306},
+					Profile:      map[string]any{"host": "10.0.0.5", "port": 3306},
 				})
 			case "/resources/5/health-observations":
 				w.WriteHeader(http.StatusForbidden)
+			default:
+				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
 		defer srv.Close()

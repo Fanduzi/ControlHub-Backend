@@ -54,6 +54,9 @@ Domain structs, taxonomy constants, validation methods, and dictionary definitio
 | query_saved_statement_test.go | Saved-statement scope, create, and update request validation tests (fail-closed scope, name bounds/control chars, statement size) |
 | alert_integration.go | Inbound alert integration (`CHAR(43)` base64url key, `chai_` secret prefix, provider allowlist, priority ceiling clamping, safe `https?://` URL validation, bounded 64-label sanitization), bounded 7-day alert silences, and ingest result types |
 | incident.go | Operational incident lifecycle states/severities, denormalized immutable scope columns, server-fingerprinted alert views, timeline events, generic `incident_links`, and live read-time `{id, restricted: true}` redaction stubs for correlated CIs and shared investigations |
+| oncall.go | Civil-time on-call schedule, versioned rotation member, half-open UTC override, timeline/current evaluation, and multi-tier escalation policy/step/state domain types and validators |
+| blast_radius.go | Per-relation topology blast-radius impact kinds (`root`/`hard`/`failover`/`degraded`/`risk`), edge provenance (`manual`/`git_catalog_sync`), visible-only summaries, and `{id, resourceType, restricted: true}` boundary stub contract |
+| probe_config.go | Admin-governed typed read-only probe config (`tcp`/`http`/`https`/`dns`/`tls`) types and strict path/port/status/SNI validators |
 
 ## Exports
 

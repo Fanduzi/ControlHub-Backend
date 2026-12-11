@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,11 +27,26 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.0.0 -> v1.1.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.1.0 -> v1.2.0`)
 
-ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052`), verified against real MySQL 8.0 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (extended through `00052` upgrade, `doctor --json`, `52 -> 50` rollback, and `50 -> 52` re-upgrade).
+ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054`), verified against real MySQL 8.0 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `54 -> 52 -> 54`, `54 -> 50 -> 54`, and `controlhub doctor --json`).
 
-### What Changes in `v1.1.0` (`00051` & `00052`)
+### What Changes in `v1.2.0` (`00053` & `00054`)
+
+- **Unified Alert Intake, Incident Command & Durable Outbox (`00053`)**:
+  - Adds `ops_event_outbox`, `ops_event_deliveries`, `alert_integrations`, `alert_silences`, `incidents`, `alerts`, `incident_timeline_events`, `incident_links`, `alert_ingest_rate_limits`, and nullable `governance_webhooks.team_id` (existing webhooks remain `team_id IS NULL` global targets).
+  - Schedule periodic retention cleanup for delivered/dead-lettered outbox rows via `controlhub outbox prune --older-than 30d` (add `--dry-run` to preview).
+- **On-Call Schedules, Multi-Tier HA Escalations & Typed Probe Configs (`00054`)**:
+  - Adds `oncall_schedules`, versioned `oncall_rotation_members`, `oncall_overrides`, `escalation_policies`, `escalation_steps`, `incident_escalation_state`, `resource_probe_configs`, `alerts.suppressed_key` deduplication, and terminal `ops_event_deliveries.status='rejected'`.
+  - `cmd/server` embeds `time/tzdata` so every replica resolves civil-time on-call rotations and DST transitions identically regardless of container base image tzdata.
+  - Multi-replica HA escalation polling runs automatically via `FOR UPDATE OF i, s SKIP LOCKED` (no leader election required).
+- **Multi-Protocol Read-Only Health Collector (`controlhub collect health`)**:
+  - Automatically discovers `database_instance`, `database_proxy`, `domain_name`, and any CI with an enabled `resource_probe_configs` row (`GET /resource-probe-configs`).
+  - Enforces dial-time SSRF protection (`net.Dialer.Control`) blocking loopback, link-local (`169.254.0.0/16`, `fe80::/10`), AWS IPv6 IMDS (`fd00:ec2::254`), Alibaba Cloud metadata (`100.100.100.200`), and metadata hostnames. Optionally constrain targets further with `--allow-cidrs` (Helm value `healthCollector.allowCidrs`).
+- **Guarded Rollback (`00054 -> 00052`)**:
+  - Both `00054` and `00053` include guarded `Down` procedures (`SQLSTATE '45000'`) that refuse destructive drops if live incidents, outbox events, on-call schedules, escalation policies, or probe configs exist. Roll application pods back to `v1.1.0` first; only revert schema when no `v1.2.0` records are retained or restore from a pre-upgrade snapshot.
+
+### Historical Notes: `v1.1.0` (`00051` & `00052`)
 
 - **Managed Workbook Engine Configs (`00051`)**:
   - Adds `workbook_engine_configs` for DB-managed ClickHouse, Redis, and MongoDB workbook targets.
@@ -52,16 +67,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.1.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.1.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.2.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.2.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.1.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.2.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.1.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.2.0 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -95,10 +110,12 @@ controlhub migrate up
 - `00050` adds `user_mfa_recovery_codes` and `auth_login_rate_limits` (used for one-time MFA recovery codes and multi-replica shared login rate limiting).
 - `00051` adds `workbook_engine_configs` (DB-managed ClickHouse, Redis, and MongoDB workbook configurations).
 - `00052` adds `environments.tier`, `teams`, `team_members`, `team_scopes`, `users.access_mode`, `security_policies`, and `governance_webhooks.url_ciphertext`.
+- `00053` adds `ops_event_outbox`, `ops_event_deliveries`, `alert_integrations`, `alert_silences`, `incidents`, `alerts`, `incident_timeline_events`, `incident_links`, `alert_ingest_rate_limits`, and `governance_webhooks.team_id`.
+- `00054` adds `oncall_schedules`, `oncall_rotation_members`, `oncall_overrides`, `escalation_policies`, `escalation_steps`, `incident_escalation_state`, `resource_probe_configs`, `alerts.suppressed_key`, and `ops_event_deliveries.status='rejected'`.
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.1.0` Application Replicas
+### Step 5: Roll Out `v1.2.0` Application Replicas
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -106,7 +123,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.1.0 \
+  --version 1.2.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -114,19 +131,19 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary
 
-Update the image tag to `ghcr.io/fanduzi/controlhub:v1.1.0` (or replace the `controlhub` binary), restart replicas one by one, and wait for readiness on each node.
+Update the image tag to `ghcr.io/fanduzi/controlhub:v1.2.0` (or replace the `controlhub` binary), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
-1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 52` / `expectedSchemaVersion: 52`.
+1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 54` / `expectedSchemaVersion: 54`.
 2. Re-run `controlhub doctor` (or `controlhub doctor --json`) and verify exit code `0` with `schema`, `ha_readiness`, and `security_policy` reporting `OK`.
 3. If `credential_vault` reports a `WARN` for secrets sealed under legacy encryption keys, schedule a zero-downtime `controlhub vault rewrap` (see Section 3).
 
 ### Application Rollback Procedure
 
-1. Roll the `Deployment` / binary back to `v1.0.0` (`helm rollback controlhub <revision>`).
-2. Because `00051` and `00052` are strictly additive, `v1.0.0` operates safely against schema version `52` without needing an immediate schema downgrade (`GET /readyz` on `v1.0.0` checks schema head explicitly—verify via `controlhub doctor` on the target binary).
-3. Only if you must strictly revert schema `52 -> 50` after all `v1.1.0` pods have stopped, run `controlhub migrate down-one` twice (verified to drop only `00052` and `00051` objects while keeping all `v1.0.0` data intact).
+1. Roll the `Deployment` / binary back to `v1.1.0` (`helm rollback controlhub <revision>`).
+2. Because `00053` and `00054` are strictly additive, `v1.1.0` operates safely against schema version `54` without needing an immediate schema downgrade (`GET /readyz` on `v1.1.0` checks schema head explicitly—verify via `controlhub doctor` on the target binary).
+3. Only if you must strictly revert schema `54 -> 52` after all `v1.2.0` pods have stopped (and no `v1.2.0` incidents, schedules, policies, or probe configs need to be retained), run `controlhub migrate down-one` twice (guarded `Down` procedures refuse rollback with SQLSTATE `45000` if live rows exist).
 
 ---
 
