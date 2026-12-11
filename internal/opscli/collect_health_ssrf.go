@@ -22,6 +22,15 @@ var (
 	// ipv4Broadcast is the limited IPv4 broadcast address.
 	ipv4Broadcast = netip.MustParseAddr("255.255.255.255")
 
+	// Special-purpose, NAT64, and tunneling prefixes that must never be probed ([W1-P0-8], [W1-P0-12]).
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUse  = netip.MustParsePrefix("64:ff9b:1::/48")
+	thisNetworkV4  = netip.MustParsePrefix("0.0.0.0/8")
+	reservedV4     = netip.MustParsePrefix("240.0.0.0/4")
+	discardV6      = netip.MustParsePrefix("100::/64")
+	sixToFourV6    = netip.MustParsePrefix("2002::/16")
+	teredoV6       = netip.MustParsePrefix("2001::/32")
+
 	deniedProbeExactHostnames = map[string]struct{}{
 		"localhost":                  {},
 		"metadata.google.internal":   {},
@@ -96,20 +105,39 @@ func IsDeniedProbeHostname(host string) bool {
 }
 
 // IsDeniedProbeAddr reports whether addr is unconditionally forbidden as a
-// health-probe target IP address.
+// health-probe target IP address ([W1-P0-8], [W1-P0-12]).
 func IsDeniedProbeAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	if addr.IsLoopback() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
 		addr.IsMulticast() ||
 		addr.IsUnspecified() {
 		return true
 	}
 	if addr == awsIPv6IMDS || addr == alibabaCloudMetadata || addr == ipv4Broadcast {
+		return true
+	}
+	if nat64WellKnown.Contains(addr) || nat64LocalUse.Contains(addr) {
+		// Unconditionally block NAT64 prefixes (and defensively inspect embedded IPv4).
+		if addr.Is6() {
+			raw := addr.As16()
+			embeddedV4 := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
+			if embeddedV4.IsValid() {
+				_ = embeddedV4
+			}
+		}
+		return true
+	}
+	if thisNetworkV4.Contains(addr) ||
+		reservedV4.Contains(addr) ||
+		discardV6.Contains(addr) ||
+		sixToFourV6.Contains(addr) ||
+		teredoV6.Contains(addr) {
 		return true
 	}
 	return false
@@ -120,7 +148,10 @@ func (p ProbeSSRFPolicy) ValidateAddr(addr netip.Addr) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("%w: invalid address", ErrProbeTargetBlocked)
 	}
-	addr = addr.Unmap()
+	if addr.Zone() != "" {
+		return fmt.Errorf("%w: zoned IPv6 address", ErrProbeTargetBlocked)
+	}
+	addr = addr.WithZone("").Unmap()
 	if addr.IsLoopback() {
 		if !p.allowLoopbackForTests {
 			return fmt.Errorf("%w: loopback address", ErrProbeTargetBlocked)

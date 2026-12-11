@@ -1,0 +1,491 @@
+package mysql
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/outbox"
+	"github.com/fan/controlhub/internal/service"
+)
+
+// ApproveChangeRequestWithAudit enforces two-person separation of duties,
+// risk/production approval authority + live MFA, anti-TOCTOU spec_sha256
+// verification, bounded approval TTL, and atomic audit + outbox persistence.
+func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	id uint64,
+	ttl time.Duration,
+	now time.Time,
+) (model.ChangeRequest, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("begin approve change request tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, storedHash, err := lockScopedChangeRequestTx(ctx, tx, id)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if cur.Status != model.ChangeStatusPendingApproval {
+		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+	}
+	if cur.RequesterUserID == actor.ID {
+		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+	}
+	if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if !verifyChangeSpecHash(cur, storedHash) {
+		return model.ChangeRequest{}, service.ErrChangeSpecChanged
+	}
+
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	expiresAt := nowUTC.Add(ttl)
+	nextVersion := cur.Version + 1
+	if _, err := tx.ExecContext(ctx, `
+		update change_requests
+		set status = 'approved',
+		    approved_by_user_id = ?,
+		    approved_at = ?,
+		    approval_expires_at = ?,
+		    version = ?,
+		    updated_at = ?
+		where id = ?
+	`, actor.ID, nowUTC, expiresAt, nextVersion, nowUTC, cur.ID); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("approve change request: %w", err)
+	}
+
+	changes := []model.AuditChange{
+		{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+		{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
+		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusApproved},
+		{Field: "change.approvalExpiresAt", Operation: model.AuditChangeAdd, After: expiresAt.Format(time.RFC3339)},
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.approved", changes); err != nil {
+		return model.ChangeRequest{}, err
+	}
+
+	actorID := actor.ID
+	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+		EventType:        model.WebhookEventChangeApproved,
+		OccurredAt:       nowUTC,
+		ActorUserID:      &actorID,
+		TargetResourceID: cur.ResourceID,
+		EntityType:       "change_request",
+		EntityID:         cur.ID,
+		EntityKey:        cur.ChangeKey,
+		Title:            cur.Title,
+		Status:           model.ChangeStatusApproved,
+		RiskLevel:        cur.RiskLevel,
+		ConsolePath:      fmt.Sprintf("/changes/%d", cur.ID),
+	})
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	dedupeKey := fmt.Sprintf("change:%d:approved:v%d", cur.ID, nextVersion)
+	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeApproved, cur.ID, nextVersion, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
+		return model.ChangeRequest{}, err
+	}
+
+	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("commit approve change request tx: %w", err)
+	}
+	return updated, nil
+}
+
+func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	id uint64,
+	reason string,
+	now time.Time,
+) (model.ChangeRequest, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("begin reject change request tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, _, err := lockScopedChangeRequestTx(ctx, tx, id)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if cur.Status != model.ChangeStatusPendingApproval {
+		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+	}
+	if cur.RequesterUserID == actor.ID {
+		return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+	}
+	if err := authorizeChangeReviewer(ctx, actor, cur); err != nil {
+		return model.ChangeRequest{}, err
+	}
+
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	var reasonPtr *string
+	if reason != "" {
+		reasonPtr = &reason
+	}
+	if _, err := tx.ExecContext(ctx, `
+		update change_requests
+		set status = 'rejected', rejected_by_user_id = ?, rejection_reason = ?,
+		    version = version + 1, updated_at = ?
+		where id = ?
+	`, actor.ID, nullableStringPtr(reasonPtr), nowUTC, cur.ID); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("reject change request: %w", err)
+	}
+	changes := []model.AuditChange{
+		{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusRejected},
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.rejected", changes); err != nil {
+		return model.ChangeRequest{}, err
+	}
+	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("commit reject change request tx: %w", err)
+	}
+	return updated, nil
+}
+
+// StartChangeRequestWithAudit verifies approval freshness, anti-TOCTOU spec
+// digest, live production MFA, and FOR SHARE change_freeze evaluation using
+// DB NOW(6) ([W1-P0-4], [W1-P0-5], [W1-P0-6]).
+func (r *ChangeRequestRepository) StartChangeRequestWithAudit(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	id uint64,
+	req model.ChangeRequestStartRequest,
+) (model.ChangeRequest, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("begin start change request tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var dbNow time.Time
+	if err := tx.QueryRowContext(ctx, `select now(6)`).Scan(&dbNow); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("read db now(6): %w", err)
+	}
+	dbNow = dbNow.UTC()
+
+	cur, storedHash, err := lockScopedChangeRequestTx(ctx, tx, id)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if cur.Status != model.ChangeStatusApproved {
+		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+	}
+	if !verifyChangeSpecHash(cur, storedHash) {
+		return model.ChangeRequest{}, service.ErrChangeSpecChanged
+	}
+	if cur.ApprovalExpiresAt != nil && !cur.ApprovalExpiresAt.UTC().After(dbNow) {
+		return model.ChangeRequest{}, service.ErrChangeApprovalExpired
+	}
+	if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+		return model.ChangeRequest{}, err
+	}
+
+	freezes, err := listActiveChangeFreezesForShareTx(ctx, tx)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	blocking := findBlockingChangeFreezes(freezes, cur.Scope())
+
+	var (
+		usedOverride   bool
+		overrideWinID  *uint64
+		overrideByID   *uint64
+		overrideReason *string
+		overrideAt     *time.Time
+	)
+	if len(blocking) > 0 {
+		if !req.FreezeOverride {
+			return model.ChangeRequest{}, service.ErrChangeFreezeActive
+		}
+		if actor.Role != "admin" {
+			return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
+		}
+		if actor.ID == cur.RequesterUserID {
+			return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+		}
+		// Emergency freeze override always enforces production MFA policy fail-closed ([W1-P0-5]).
+		if err := service.RequireMFAForProductionTier(ctx, nil); err != nil {
+			return model.ChangeRequest{}, err
+		}
+		for _, bw := range blocking {
+			if !bw.AllowEmergencyOverride {
+				return model.ChangeRequest{}, service.ErrChangeFreezeOverrideDenied
+			}
+		}
+		usedOverride = true
+		wid := blocking[0].ID
+		aid := actor.ID
+		rsn := req.FreezeOverrideReason
+		ts := dbNow
+		overrideWinID = &wid
+		overrideByID = &aid
+		overrideReason = &rsn
+		overrideAt = &ts
+	}
+
+	nextVersion := cur.Version + 1
+	if _, err := tx.ExecContext(ctx, `
+		update change_requests
+		set status = 'executing',
+		    freeze_override = ?,
+		    freeze_override_window_id = ?,
+		    freeze_override_by_user_id = ?,
+		    freeze_override_reason = ?,
+		    freeze_override_at = ?,
+		    started_at = ?,
+		    version = ?,
+		    updated_at = ?
+		where id = ?
+	`, boolToTinyInt(usedOverride), nullableUint64Ptr(overrideWinID), nullableUint64Ptr(overrideByID),
+		nullableStringPtr(overrideReason), nullableTimePtr(overrideAt), dbNow, nextVersion, dbNow, cur.ID); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("start change request: %w", err)
+	}
+
+	actorID := actor.ID
+	if usedOverride {
+		ovChanges := []model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+			{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
+			{Field: "change.freezeOverrideWindowId", Operation: model.AuditChangeAdd, After: *overrideWinID},
+			{Field: "change.freezeOverrideReason", Operation: model.AuditChangeAdd, After: *overrideReason},
+		}
+		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.freeze_override", ovChanges); err != nil {
+			return model.ChangeRequest{}, err
+		}
+		ovPayload, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+			EventType:        model.WebhookEventChangeFreezeOverride,
+			OccurredAt:       dbNow,
+			ActorUserID:      &actorID,
+			TargetResourceID: cur.ResourceID,
+			EntityType:       "change_request",
+			EntityID:         cur.ID,
+			EntityKey:        cur.ChangeKey,
+			Title:            cur.Title,
+			Status:           model.ChangeStatusExecuting,
+			RiskLevel:        cur.RiskLevel,
+			FreezeOverride:   true,
+			ConsolePath:      fmt.Sprintf("/changes/%d", cur.ID),
+		})
+		if err != nil {
+			return model.ChangeRequest{}, err
+		}
+		ovDedupe := fmt.Sprintf("change:%d:freeze_override:v%d", cur.ID, nextVersion)
+		if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeFreezeOverride, cur.ID, nextVersion, ovDedupe, cur.OwningTeamID, ovPayload); err != nil {
+			return model.ChangeRequest{}, err
+		}
+	}
+
+	startChanges := []model.AuditChange{
+		{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusExecuting},
+		{Field: "change.freezeOverride", Operation: model.AuditChangeUpdate, After: usedOverride},
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.started", startChanges); err != nil {
+		return model.ChangeRequest{}, err
+	}
+	startPayload, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+		EventType:        model.WebhookEventChangeStarted,
+		OccurredAt:       dbNow,
+		ActorUserID:      &actorID,
+		TargetResourceID: cur.ResourceID,
+		EntityType:       "change_request",
+		EntityID:         cur.ID,
+		EntityKey:        cur.ChangeKey,
+		Title:            cur.Title,
+		Status:           model.ChangeStatusExecuting,
+		RiskLevel:        cur.RiskLevel,
+		FreezeOverride:   usedOverride,
+		ConsolePath:      fmt.Sprintf("/changes/%d", cur.ID),
+	})
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	startDedupe := fmt.Sprintf("change:%d:started:v%d", cur.ID, nextVersion)
+	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeStarted, cur.ID, nextVersion, startDedupe, cur.OwningTeamID, startPayload); err != nil {
+		return model.ChangeRequest{}, err
+	}
+
+	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("commit start change request tx: %w", err)
+	}
+	return updated, nil
+}
+
+func (r *ChangeRequestRepository) CompleteChangeRequestWithAudit(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	id uint64,
+	outcome, summary string,
+	now time.Time,
+) (model.ChangeRequest, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("begin complete change request tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, _, err := lockScopedChangeRequestTx(ctx, tx, id)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if cur.Status != model.ChangeStatusExecuting {
+		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+	}
+
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	nextVersion := cur.Version + 1
+	var sumPtr *string
+	if summary != "" {
+		sumPtr = &summary
+	}
+	if _, err := tx.ExecContext(ctx, `
+		update change_requests
+		set status = ?, outcome_summary = ?, completed_at = ?, version = ?, updated_at = ?
+		where id = ?
+	`, outcome, nullableStringPtr(sumPtr), nowUTC, nextVersion, nowUTC, cur.ID); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("complete change request: %w", err)
+	}
+
+	changes := []model.AuditChange{
+		{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: outcome},
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.completed", changes); err != nil {
+		return model.ChangeRequest{}, err
+	}
+	actorID := actor.ID
+	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+		EventType:        model.WebhookEventChangeCompleted,
+		OccurredAt:       nowUTC,
+		ActorUserID:      &actorID,
+		TargetResourceID: cur.ResourceID,
+		EntityType:       "change_request",
+		EntityID:         cur.ID,
+		EntityKey:        cur.ChangeKey,
+		Title:            cur.Title,
+		Status:           outcome,
+		RiskLevel:        cur.RiskLevel,
+		ConsolePath:      fmt.Sprintf("/changes/%d", cur.ID),
+	})
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	dedupeKey := fmt.Sprintf("change:%d:completed:v%d", cur.ID, nextVersion)
+	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, cur.ID, nextVersion, dedupeKey, cur.OwningTeamID, payloadJSON); err != nil {
+		return model.ChangeRequest{}, err
+	}
+
+	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("commit complete change request tx: %w", err)
+	}
+	return updated, nil
+}
+
+func (r *ChangeRequestRepository) CancelChangeRequestWithAudit(
+	ctx context.Context,
+	actor service.AuthenticatedUser,
+	id uint64,
+	reason string,
+	now time.Time,
+) (model.ChangeRequest, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("begin cancel change request tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, _, err := lockScopedChangeRequestTx(ctx, tx, id)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	switch cur.Status {
+	case model.ChangeStatusDraft, model.ChangeStatusPendingApproval, model.ChangeStatusApproved:
+	default:
+		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
+	}
+
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	if _, err := tx.ExecContext(ctx, `
+		update change_requests
+		set status = 'cancelled', version = version + 1, updated_at = ?
+		where id = ?
+	`, nowUTC, cur.ID); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("cancel change request: %w", err)
+	}
+	changes := []model.AuditChange{
+		{Field: "change.id", Operation: model.AuditChangeUpdate, After: cur.ID},
+		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusCancelled},
+	}
+	if reason != "" {
+		changes = append(changes, model.AuditChange{Field: "change.cancelReason", Operation: model.AuditChangeAdd, After: reason})
+	}
+	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.cancelled", changes); err != nil {
+		return model.ChangeRequest{}, err
+	}
+	updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.ChangeRequest{}, fmt.Errorf("commit cancel change request tx: %w", err)
+	}
+	return updated, nil
+}
+
+func authorizeChangeReviewer(ctx context.Context, actor service.AuthenticatedUser, cur model.ChangeRequest) error {
+	isProdOrGlobal := cur.EnvironmentTier == nil || *cur.EnvironmentTier == "" || *cur.EnvironmentTier == model.EnvironmentTierProduction
+	isHighRisk := cur.RiskLevel == model.ChangeRiskHigh || cur.RiskLevel == model.ChangeRiskCritical
+	if (isProdOrGlobal || isHighRisk) && actor.Role != "admin" {
+		return service.ErrQueryCredentialForbidden
+	}
+	if isProdOrGlobal {
+		if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyChangeSpecHash(cur model.ChangeRequest, storedHash []byte) bool {
+	want := model.ComputeChangeSpecSHA256(model.ChangeSpecHashInput{
+		Title:              cur.Title,
+		Description:        cur.Description,
+		ChangeType:         cur.ChangeType,
+		RiskLevel:          cur.RiskLevel,
+		ResourceID:         cur.ResourceID,
+		ScopeEnvironmentID: cur.ScopeEnvironmentID,
+		ScopeOwnerID:       cur.ScopeOwnerID,
+		OwningTeamID:       cur.OwningTeamID,
+		PlannedStartAt:     cur.PlannedStartAt,
+		PlannedEndAt:       cur.PlannedEndAt,
+		RollbackPlan:       cur.RollbackPlan,
+		LinkedIncidentID:   cur.LinkedIncidentID,
+	})
+	return bytes.Equal(storedHash, want[:])
+}

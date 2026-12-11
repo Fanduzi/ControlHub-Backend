@@ -141,6 +141,20 @@ type OncallRotationMember struct {
 	EffectiveTo   *time.Time `json:"effectiveTo"`
 }
 
+// OncallScheduleSpecVersion represents one effective-dated civil-time spec
+// snapshot [EffectiveFrom, EffectiveTo) for an on-call schedule so spec edits
+// take effect at the next scheduled handoff without rewriting past timelines.
+type OncallScheduleSpecVersion struct {
+	ID                uint64     `json:"id"`
+	ScheduleID        uint64     `json:"scheduleId"`
+	Timezone          string     `json:"timezone"`
+	RotationStartDate string     `json:"rotationStartDate"`
+	HandoffTime       string     `json:"handoffTime"`
+	ShiftLengthDays   uint32     `json:"shiftLengthDays"`
+	EffectiveFrom     time.Time  `json:"effectiveFrom"`
+	EffectiveTo       *time.Time `json:"effectiveTo"`
+}
+
 // OncallOverride represents one non-overlapping half-open UTC override window.
 type OncallOverride struct {
 	ID          uint64    `json:"id"`

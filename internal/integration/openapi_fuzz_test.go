@@ -146,13 +146,24 @@ func TestOpenAPIFuzz(t *testing.T) {
 	fuzzDeploymentRepo := mysql.NewDeploymentRepository(db)
 	alertIntegrationRepo := mysql.NewAlertIntegrationRepository(db)
 	alertRateLimitRepo := mysql.NewAlertIngestRateLimitRepository(db)
+	incidentRepo := mysql.NewIncidentRepository(db)
 	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, wallClock{})
 	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitRepo, wallClock{})
-	incidentSvc := service.NewIncidentService(mysql.NewIncidentRepository(db), fuzzTopology, fuzzDeploymentRepo, wallClock{})
+	incidentSvc := service.NewIncidentService(incidentRepo, fuzzTopology, fuzzDeploymentRepo, wallClock{})
 	oncallSvc := service.NewOncallService(mysql.NewOncallRepository(db), wallClock{})
 	escalationPolicySvc := service.NewEscalationPolicyService(mysql.NewEscalationRepository(db), wallClock{})
 	blastRadiusSvc := service.NewBlastRadiusService(mysql.NewBlastRadiusRepository(db, relationRepo), wallClock{})
 	probeConfigSvc := service.NewProbeConfigService(mysql.NewProbeConfigRepository(db))
+	govWindowRepo := mysql.NewGovernanceWindowRepository(db)
+	govWindowSvc := service.NewGovernanceWindowService(govWindowRepo, wallClock{})
+	changeReqSvc := service.NewChangeRequestService(mysql.NewChangeRequestRepository(db), wallClock{})
+	runbookTargetRepo := mysql.NewRunbookTargetRepository(db)
+	runbookTargetSvc := service.NewRunbookTargetService(runbookTargetRepo, credKeyring, false, wallClock{})
+	runbookRepo := mysql.NewRunbookRepository(db)
+	runbookSvc := service.NewRunbookService(runbookRepo, runbookTargetRepo, govWindowRepo, incidentRepo, blastRadiusSvc, wallClock{})
+	runbookExecSvc := service.NewRunbookExecutionService(mysql.NewRunbookExecutionRepository(db), runbookRepo, service.NewRunbookExecutor(credKeyring, false, wallClock{}), wallClock{})
+	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
+	incidentSvc.WithRunbookSuggester(runbookRepo)
 	deps := api.Dependencies{
 		CHPreview:                      chPreview,
 		RedisWorksheet:                 redisWorksheet,
@@ -175,6 +186,11 @@ func TestOpenAPIFuzz(t *testing.T) {
 		EscalationPolicyService:        escalationPolicySvc,
 		BlastRadiusService:             blastRadiusSvc,
 		ProbeConfigService:             probeConfigSvc,
+		GovernanceWindowService:        govWindowSvc,
+		ChangeRequestService:           changeReqSvc,
+		RunbookTargetService:           runbookTargetSvc,
+		RunbookService:                 runbookSvc,
+		RunbookExecutionService:        runbookExecSvc,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
 		EnvironmentService:             service.NewEnvironmentService(dictRepo),
@@ -301,6 +317,39 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodPost, "/incidents/1/notes"},
 		{http.MethodPut, "/incidents/1/postmortem"},
 		{http.MethodPost, "/incidents/1/link-investigation"},
+		{http.MethodGet, "/governance-windows"},
+		{http.MethodPost, "/governance-windows"},
+		{http.MethodGet, "/governance-windows/1"},
+		{http.MethodPost, "/governance-windows/1/cancel"},
+		{http.MethodGet, "/changes"},
+		{http.MethodPost, "/changes"},
+		{http.MethodGet, "/changes/1"},
+		{http.MethodPatch, "/changes/1"},
+		{http.MethodPost, "/changes/1/submit"},
+		{http.MethodPost, "/changes/1/approve"},
+		{http.MethodPost, "/changes/1/reject"},
+		{http.MethodPost, "/changes/1/start"},
+		{http.MethodPost, "/changes/1/complete"},
+		{http.MethodPost, "/changes/1/cancel"},
+		{http.MethodGet, "/admin/runbook-targets"},
+		{http.MethodPost, "/admin/runbook-targets"},
+		{http.MethodGet, "/admin/runbook-targets/1"},
+		{http.MethodPatch, "/admin/runbook-targets/1"},
+		{http.MethodDelete, "/admin/runbook-targets/1"},
+		{http.MethodGet, "/runbooks"},
+		{http.MethodPost, "/runbooks"},
+		{http.MethodGet, "/runbooks/1"},
+		{http.MethodPost, "/runbooks/1/versions"},
+		{http.MethodPost, "/runbooks/1/publish"},
+		{http.MethodPost, "/runbooks/1/archive"},
+		{http.MethodPost, "/runbooks/1/dry-run"},
+		{http.MethodPost, "/runbooks/1/executions"},
+		{http.MethodGet, "/runbook-executions"},
+		{http.MethodGet, "/runbook-executions/1"},
+		{http.MethodPost, "/runbook-executions/1/approve"},
+		{http.MethodPost, "/runbook-executions/1/reject"},
+		{http.MethodPost, "/runbook-executions/1/execute"},
+		{http.MethodPost, "/runbook-executions/1/cancel"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

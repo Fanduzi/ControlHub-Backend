@@ -64,6 +64,11 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		EscalationPolicyService:      &boundaryEscalationPolicyStub{},
 		BlastRadiusService:           &boundaryBlastRadiusStub{},
 		ProbeConfigService:           &boundaryProbeConfigStub{},
+		GovernanceWindowService:      &boundaryGovernanceWindowStub{},
+		ChangeRequestService:         &boundaryChangeRequestStub{},
+		RunbookTargetService:         &boundaryRunbookTargetStub{},
+		RunbookService:               &boundaryRunbookStub{},
+		RunbookExecutionService:      &boundaryRunbookExecutionStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -536,6 +541,30 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Default Policy Updated"}`
 	case "PUT /resources/{id}/probe-config":
 		return `{"protocol":"tcp","port":3306,"enabled":true}`
+	case "POST /governance-windows":
+		return `{"windowKind":"maintenance_window","name":"Boundary Maint","startsAt":"2026-06-22T09:00:00Z","endsAt":"2026-06-23T09:00:00Z"}`
+	case "POST /governance-windows/{id}/cancel":
+		return `{"reason":"done"}`
+	case "POST /changes":
+		return `{"title":"Boundary Change","description":"Boundary description","changeType":"deployment","riskLevel":"low"}`
+	case "PATCH /changes/{id}":
+		return `{"title":"Boundary Change Patched"}`
+	case "POST /changes/{id}/approve", "POST /changes/{id}/reject", "POST /changes/{id}/start", "POST /changes/{id}/cancel":
+		return `{}`
+	case "POST /changes/{id}/complete":
+		return `{"outcome":"completed","outcomeSummary":"ok"}`
+	case "POST /admin/runbook-targets":
+		return `{"name":"Boundary Webhook","targetType":"webhook","config":{"webhook":{"url":"https://example.com/hook"}}}`
+	case "PATCH /admin/runbook-targets/{id}":
+		return `{"description":"updated"}`
+	case "POST /runbooks":
+		return `{"slug":"boundary-sop","name":"Boundary SOP","actionKind":"sop_only","sopMarkdown":"# Boundary SOP"}`
+	case "POST /runbooks/{id}/versions":
+		return `{"sopMarkdown":"# Boundary SOP v2"}`
+	case "POST /runbooks/{id}/publish", "POST /runbooks/{id}/dry-run", "POST /runbooks/{id}/executions":
+		return `{}`
+	case "POST /runbook-executions/{id}/approve", "POST /runbook-executions/{id}/reject", "POST /runbook-executions/{id}/execute":
+		return `{}`
 	default:
 		return ""
 	}
@@ -1029,4 +1058,126 @@ func (*boundaryProbeConfigStub) Upsert(_ context.Context, _ service.Authenticate
 }
 func (*boundaryProbeConfigStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
+}
+
+type boundaryGovernanceWindowStub struct{}
+
+func (*boundaryGovernanceWindowStub) List(context.Context, model.GovernanceWindowListQuery) ([]model.GovernanceWindow, error) {
+	return []model.GovernanceWindow{}, nil
+}
+func (*boundaryGovernanceWindowStub) Get(_ context.Context, id uint64) (model.GovernanceWindow, error) {
+	return model.GovernanceWindow{ID: id, WindowKind: model.GovernanceWindowKindMaintenance, Name: "Boundary"}, nil
+}
+func (*boundaryGovernanceWindowStub) Create(_ context.Context, _ service.AuthenticatedUser, req model.GovernanceWindowCreateRequest) (model.GovernanceWindow, error) {
+	return model.GovernanceWindow{ID: 1, WindowKind: req.WindowKind, Name: req.Name, StartsAt: req.StartsAt, EndsAt: req.EndsAt}, nil
+}
+func (*boundaryGovernanceWindowStub) Cancel(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.GovernanceWindowCancelRequest) (model.GovernanceWindow, error) {
+	return model.GovernanceWindow{ID: id, WindowKind: model.GovernanceWindowKindMaintenance, Name: "Boundary"}, nil
+}
+
+type boundaryChangeRequestStub struct{}
+
+func (*boundaryChangeRequestStub) List(context.Context, model.ChangeRequestListQuery) (model.ChangeRequestListResponse, error) {
+	return model.ChangeRequestListResponse{Items: []model.ChangeRequest{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*boundaryChangeRequestStub) Get(_ context.Context, id uint64) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Title: "Boundary", Status: model.ChangeStatusDraft}, nil
+}
+func (*boundaryChangeRequestStub) Create(_ context.Context, _ service.AuthenticatedUser, req model.ChangeRequestCreateRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: 1, ChangeKey: "CHG-000001", Title: req.Title, Status: model.ChangeStatusDraft}, nil
+}
+func (*boundaryChangeRequestStub) Patch(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.ChangeRequestPatchRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Title: "Updated", Status: model.ChangeStatusDraft}, nil
+}
+func (*boundaryChangeRequestStub) Submit(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusPendingApproval}, nil
+}
+func (*boundaryChangeRequestStub) Approve(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.ChangeRequestApproveRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusApproved}, nil
+}
+func (*boundaryChangeRequestStub) Reject(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.ChangeRequestRejectRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusRejected}, nil
+}
+func (*boundaryChangeRequestStub) Start(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.ChangeRequestStartRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusExecuting}, nil
+}
+func (*boundaryChangeRequestStub) Complete(_ context.Context, _ service.AuthenticatedUser, id uint64, req model.ChangeRequestCompleteRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: req.Outcome}, nil
+}
+func (*boundaryChangeRequestStub) Cancel(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.ChangeRequestCancelRequest) (model.ChangeRequest, error) {
+	return model.ChangeRequest{ID: id, ChangeKey: "CHG-000001", Status: model.ChangeStatusCancelled}, nil
+}
+
+type boundaryRunbookTargetStub struct{}
+
+func (*boundaryRunbookTargetStub) List(context.Context, service.AuthenticatedUser) ([]model.RunbookTarget, error) {
+	return []model.RunbookTarget{}, nil
+}
+func (*boundaryRunbookTargetStub) Get(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.RunbookTarget, error) {
+	return model.RunbookTarget{ID: id, Name: "Boundary", TargetType: model.RunbookTargetTypeWebhook, Enabled: true, Version: 1}, nil
+}
+func (*boundaryRunbookTargetStub) Create(_ context.Context, _ service.AuthenticatedUser, req model.RunbookTargetCreateRequest) (model.RunbookTarget, error) {
+	return model.RunbookTarget{ID: 1, Name: req.Name, TargetType: req.TargetType, Enabled: true, Version: 1}, nil
+}
+func (*boundaryRunbookTargetStub) Update(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.RunbookTargetUpdateRequest) (model.RunbookTarget, error) {
+	return model.RunbookTarget{ID: id, Name: "Updated", TargetType: model.RunbookTargetTypeWebhook, Enabled: true, Version: 2}, nil
+}
+func (*boundaryRunbookTargetStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+
+type boundaryRunbookStub struct{}
+
+func (*boundaryRunbookStub) List(context.Context, model.RunbookListQuery) (model.RunbookListResponse, error) {
+	return model.RunbookListResponse{Items: []model.Runbook{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*boundaryRunbookStub) GetDetail(_ context.Context, id uint64) (model.RunbookDetail, error) {
+	return model.RunbookDetail{Runbook: model.Runbook{ID: id, Slug: "boundary", Name: "Boundary", ActionKind: model.RunbookActionSOPOnly, Status: model.RunbookStatusPublished}, Versions: []model.RunbookVersion{}}, nil
+}
+func (*boundaryRunbookStub) Create(_ context.Context, _ service.AuthenticatedUser, req model.RunbookCreateRequest) (model.RunbookDetail, error) {
+	return model.RunbookDetail{Runbook: model.Runbook{ID: 1, Slug: req.Slug, Name: req.Name, ActionKind: req.ActionKind, Status: model.RunbookStatusDraft}, Versions: []model.RunbookVersion{}}, nil
+}
+func (*boundaryRunbookStub) CreateVersion(_ context.Context, _ service.AuthenticatedUser, runbookID uint64, _ model.RunbookVersionCreateRequest) (model.RunbookVersion, error) {
+	return model.RunbookVersion{ID: 2, RunbookID: runbookID, Version: 2, ActionKind: model.RunbookActionSOPOnly, ParametersSchema: []model.RunbookParamSchema{}}, nil
+}
+func (*boundaryRunbookStub) Publish(_ context.Context, _ service.AuthenticatedUser, runbookID uint64, _ model.RunbookPublishRequest) (model.Runbook, error) {
+	return model.Runbook{ID: runbookID, Slug: "boundary", Status: model.RunbookStatusPublished}, nil
+}
+func (*boundaryRunbookStub) Archive(_ context.Context, _ service.AuthenticatedUser, runbookID uint64) (model.Runbook, error) {
+	return model.Runbook{ID: runbookID, Slug: "boundary", Status: model.RunbookStatusArchived}, nil
+}
+func (*boundaryRunbookStub) DryRun(_ context.Context, runbookID uint64, _ model.RunbookDryRunRequest) (model.RunbookDryRunResponse, error) {
+	return model.RunbookDryRunResponse{
+		RunbookID:             runbookID,
+		RunbookSlug:           "boundary",
+		RunbookVersion:        1,
+		ActionKind:            model.RunbookActionSOPOnly,
+		ValidatedParams:       map[string]any{},
+		ActiveBlockingFreezes: []model.GovernanceWindowSummary{},
+		ActionPreview:         map[string]any{},
+	}, nil
+}
+
+type boundaryRunbookExecutionStub struct{}
+
+func (*boundaryRunbookExecutionStub) List(context.Context, model.RunbookExecutionListQuery) (model.RunbookExecutionListResponse, error) {
+	return model.RunbookExecutionListResponse{Items: []model.RunbookExecution{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*boundaryRunbookExecutionStub) Get(_ context.Context, id uint64) (model.RunbookExecution, error) {
+	return model.RunbookExecution{ID: id, ExecutionKey: "RBX-000001", RunbookID: 1, RunbookVersion: 1, Params: map[string]any{}, Status: model.RunbookExecStatusPendingApproval}, nil
+}
+func (*boundaryRunbookExecutionStub) Create(_ context.Context, _ service.AuthenticatedUser, runbookID uint64, _ model.RunbookExecutionCreateRequest) (model.RunbookExecution, error) {
+	return model.RunbookExecution{ID: 1, ExecutionKey: "RBX-000001", RunbookID: runbookID, RunbookVersion: 1, Params: map[string]any{}, Status: model.RunbookExecStatusPendingApproval}, nil
+}
+func (*boundaryRunbookExecutionStub) Approve(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.RunbookExecutionApproveRequest) (model.RunbookExecution, error) {
+	return model.RunbookExecution{ID: id, ExecutionKey: "RBX-000001", Params: map[string]any{}, Status: model.RunbookExecStatusApproved}, nil
+}
+func (*boundaryRunbookExecutionStub) Reject(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.RunbookExecutionRejectRequest) (model.RunbookExecution, error) {
+	return model.RunbookExecution{ID: id, ExecutionKey: "RBX-000001", Params: map[string]any{}, Status: model.RunbookExecStatusRejected}, nil
+}
+func (*boundaryRunbookExecutionStub) Execute(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.RunbookExecutionExecuteRequest) (model.RunbookExecution, error) {
+	return model.RunbookExecution{ID: id, ExecutionKey: "RBX-000001", Params: map[string]any{}, Status: model.RunbookExecStatusSucceeded}, nil
+}
+func (*boundaryRunbookExecutionStub) Cancel(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.RunbookExecution, error) {
+	return model.RunbookExecution{ID: id, ExecutionKey: "RBX-000001", Params: map[string]any{}, Status: model.RunbookExecStatusCancelled}, nil
 }

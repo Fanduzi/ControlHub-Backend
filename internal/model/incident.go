@@ -44,6 +44,8 @@ const (
 	IncidentTimelineEscalated           = "escalated"
 	IncidentTimelineSeverityEscalated   = "severity_escalated"
 	IncidentTimelineStormOverflow       = "storm_overflow"
+	IncidentTimelineRunbookExecuted     = "runbook_executed"
+	IncidentTimelineChangeLinked        = "change_linked"
 )
 
 // Generic incident link types (§3 v1.3.0 forward-compat).
@@ -300,6 +302,7 @@ type IncidentDetail struct {
 	LinkedInvestigation *IncidentInvestigationSummary  `json:"linkedInvestigation"`
 	LinkedResources     []IncidentInvestigationSummary `json:"linkedInvestigations"`
 	Links               []IncidentLink                 `json:"links"`
+	SuggestedRunbooks   []SuggestedRunbookSummary      `json:"suggestedRunbooks"`
 }
 
 // IncidentListQuery carries validated filters and pagination for GET /incidents.

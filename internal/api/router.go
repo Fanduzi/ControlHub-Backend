@@ -33,6 +33,11 @@ type Dependencies struct {
 	EscalationPolicyService escalationPolicyAPI
 	BlastRadiusService      blastRadiusAPI
 	ProbeConfigService      probeConfigAPI
+	GovernanceWindowService governanceWindowAPI
+	ChangeRequestService    changeRequestAPI
+	RunbookTargetService    runbookTargetAPI
+	RunbookService          runbookAPI
+	RunbookExecutionService runbookExecutionAPI
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry
 	MetricsEnabled          bool
@@ -571,6 +576,69 @@ func NewRouter(deps Dependencies) *chi.Mux {
 			r.Use(requireAdminActor(emitter))
 			r.Put("/resources/{id}/probe-config", handleUpsertResourceProbeConfig(deps.ProbeConfigService))
 			r.Delete("/resources/{id}/probe-config", handleDeleteResourceProbeConfig(deps.ProbeConfigService))
+		})
+	}
+	if deps.GovernanceWindowService != nil {
+		router.With(requireUser).Get("/governance-windows", handleListGovernanceWindows(deps.GovernanceWindowService))
+		router.With(requireUser).Get("/governance-windows/{id}", handleGetGovernanceWindow(deps.GovernanceWindowService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/governance-windows", handleCreateGovernanceWindow(deps.GovernanceWindowService))
+			r.Post("/governance-windows/{id}/cancel", handleCancelGovernanceWindow(deps.GovernanceWindowService))
+		})
+	}
+	if deps.ChangeRequestService != nil {
+		router.With(requireUser).Get("/changes", handleListChanges(deps.ChangeRequestService))
+		router.With(requireUser).Get("/changes/{id}", handleGetChange(deps.ChangeRequestService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/changes", handleCreateChange(deps.ChangeRequestService))
+			r.Patch("/changes/{id}", handlePatchChange(deps.ChangeRequestService))
+			r.Post("/changes/{id}/submit", handleSubmitChange(deps.ChangeRequestService))
+			r.Post("/changes/{id}/approve", handleApproveChange(deps.ChangeRequestService))
+			r.Post("/changes/{id}/reject", handleRejectChange(deps.ChangeRequestService))
+			r.Post("/changes/{id}/start", handleStartChange(deps.ChangeRequestService))
+			r.Post("/changes/{id}/complete", handleCompleteChange(deps.ChangeRequestService))
+			r.Post("/changes/{id}/cancel", handleCancelChange(deps.ChangeRequestService))
+		})
+	}
+	if deps.RunbookTargetService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/runbook-targets", handleListRunbookTargets(deps.RunbookTargetService))
+			r.Post("/admin/runbook-targets", handleCreateRunbookTarget(deps.RunbookTargetService))
+			r.Get("/admin/runbook-targets/{id}", handleGetRunbookTarget(deps.RunbookTargetService))
+			r.Patch("/admin/runbook-targets/{id}", handleUpdateRunbookTarget(deps.RunbookTargetService))
+			r.Delete("/admin/runbook-targets/{id}", handleDeleteRunbookTarget(deps.RunbookTargetService))
+		})
+	}
+	if deps.RunbookService != nil {
+		router.With(requireUser).Get("/runbooks", handleListRunbooks(deps.RunbookService))
+		router.With(requireUser).Get("/runbooks/{id}", handleGetRunbook(deps.RunbookService))
+		router.With(requireUser).Post("/runbooks/{id}/dry-run", handleDryRunRunbook(deps.RunbookService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/runbooks", handleCreateRunbook(deps.RunbookService))
+			r.Post("/runbooks/{id}/versions", handleCreateRunbookVersion(deps.RunbookService))
+			r.Post("/runbooks/{id}/publish", handlePublishRunbook(deps.RunbookService))
+			r.Post("/runbooks/{id}/archive", handleArchiveRunbook(deps.RunbookService))
+		})
+	}
+	if deps.RunbookExecutionService != nil {
+		router.With(requireUser).Get("/runbook-executions", handleListRunbookExecutions(deps.RunbookExecutionService))
+		router.With(requireUser).Get("/runbook-executions/{id}", handleGetRunbookExecution(deps.RunbookExecutionService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/runbooks/{id}/executions", handleCreateRunbookExecution(deps.RunbookExecutionService))
+			r.Post("/runbook-executions/{id}/approve", handleApproveRunbookExecution(deps.RunbookExecutionService))
+			r.Post("/runbook-executions/{id}/reject", handleRejectRunbookExecution(deps.RunbookExecutionService))
+			r.Post("/runbook-executions/{id}/execute", handleExecuteRunbookExecution(deps.RunbookExecutionService))
+			r.Post("/runbook-executions/{id}/cancel", handleCancelRunbookExecution(deps.RunbookExecutionService))
 		})
 	}
 	if deps.QueryCredentialSecretService != nil {

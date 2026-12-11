@@ -21,6 +21,13 @@ const (
 	WebhookEventIncidentMitigated           = "incident.mitigated"
 	WebhookEventIncidentResolved            = "incident.resolved"
 	WebhookEventIncidentEscalated           = "incident.escalated"
+	WebhookEventChangeApproved              = "change.approved"
+	WebhookEventChangeStarted               = "change.started"
+	WebhookEventChangeCompleted             = "change.completed"
+	WebhookEventChangeFreezeOverride        = "change.freeze_override"
+	WebhookEventRunbookExecuted             = "runbook.executed"
+	WebhookEventGovernanceWindowCreated     = "governance_window.created"
+	WebhookEventGovernanceWindowCancelled   = "governance_window.cancelled"
 	WebhookEventTestPing                    = "webhook.test"
 )
 
@@ -45,6 +52,13 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventIncidentMitigated,
 		WebhookEventIncidentResolved,
 		WebhookEventIncidentEscalated,
+		WebhookEventChangeApproved,
+		WebhookEventChangeStarted,
+		WebhookEventChangeCompleted,
+		WebhookEventChangeFreezeOverride,
+		WebhookEventRunbookExecuted,
+		WebhookEventGovernanceWindowCreated,
+		WebhookEventGovernanceWindowCancelled,
 	}
 }
 
@@ -68,7 +82,14 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventIncidentAcknowledged,
 		WebhookEventIncidentMitigated,
 		WebhookEventIncidentResolved,
-		WebhookEventIncidentEscalated:
+		WebhookEventIncidentEscalated,
+		WebhookEventChangeApproved,
+		WebhookEventChangeStarted,
+		WebhookEventChangeCompleted,
+		WebhookEventChangeFreezeOverride,
+		WebhookEventRunbookExecuted,
+		WebhookEventGovernanceWindowCreated,
+		WebhookEventGovernanceWindowCancelled:
 		return true
 	default:
 		return false

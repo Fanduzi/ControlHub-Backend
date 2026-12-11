@@ -219,7 +219,135 @@ func BuildScheduleTimeline(
 	if !to.After(from) {
 		return nil, fmt.Errorf("timeline 'to' must be after 'from'")
 	}
+	baseSegments := buildBaseRotationSegments(spec, allMembers, from, to)
+	return applyOverridesToSegments(baseSegments, overrides, from, to), nil
+}
 
+// ResolveEffectiveSpecVersion returns the parsed OncallRotationSpec active at
+// instant atUTC along with its optional EffectiveTo cutover boundary.
+func ResolveEffectiveSpecVersion(
+	specVersions []model.OncallScheduleSpecVersion,
+	fallback model.OncallSchedule,
+	atUTC time.Time,
+) (OncallRotationSpec, *time.Time, error) {
+	at := atUTC.UTC()
+	var matched *model.OncallScheduleSpecVersion
+	for i := range specVersions {
+		v := &specVersions[i]
+		if v.EffectiveFrom.UTC().After(at) {
+			continue
+		}
+		if v.EffectiveTo != nil && !v.EffectiveTo.UTC().After(at) {
+			continue
+		}
+		if matched == nil || v.EffectiveFrom.UTC().After(matched.EffectiveFrom.UTC()) {
+			matched = v
+		}
+	}
+	if matched != nil {
+		spec, err := ParseOncallRotationSpec(matched.Timezone, matched.RotationStartDate, matched.HandoffTime, matched.ShiftLengthDays)
+		if err != nil {
+			return OncallRotationSpec{}, nil, err
+		}
+		return spec, matched.EffectiveTo, nil
+	}
+	spec, err := ParseOncallRotationSpec(fallback.Timezone, fallback.RotationStartDate, fallback.HandoffTime, fallback.ShiftLengthDays)
+	return spec, nil, err
+}
+
+// BuildVersionedScheduleTimeline computes exact half-open UTC [from, to) segments
+// across effective-dated spec versions so historical timelines are never rewritten
+// when timezone, start date, handoff time, or shift length are edited ([W1-P0-12]).
+func BuildVersionedScheduleTimeline(
+	specVersions []model.OncallScheduleSpecVersion,
+	fallbackSpec OncallRotationSpec,
+	allMembers []model.OncallRotationMember,
+	overrides []model.OncallOverride,
+	fromUTC, toUTC time.Time,
+) ([]model.OncallTimelineSegment, error) {
+	from := fromUTC.UTC()
+	to := toUTC.UTC()
+	if !to.After(from) {
+		return nil, fmt.Errorf("timeline 'to' must be after 'from'")
+	}
+	if len(specVersions) == 0 {
+		return BuildScheduleTimeline(fallbackSpec, allMembers, overrides, from, to)
+	}
+	versions := append([]model.OncallScheduleSpecVersion(nil), specVersions...)
+	sort.Slice(versions, func(i, j int) bool {
+		if !versions[i].EffectiveFrom.Equal(versions[j].EffectiveFrom) {
+			return versions[i].EffectiveFrom.Before(versions[j].EffectiveFrom)
+		}
+		return versions[i].ID < versions[j].ID
+	})
+
+	var baseSegments []model.OncallTimelineSegment
+	for _, v := range versions {
+		vFrom := v.EffectiveFrom.UTC()
+		if vFrom.Before(from) {
+			vFrom = from
+		}
+		vTo := to
+		if v.EffectiveTo != nil && v.EffectiveTo.UTC().Before(vTo) {
+			vTo = v.EffectiveTo.UTC()
+		}
+		if !vTo.After(vFrom) {
+			continue
+		}
+		vSpec, err := ParseOncallRotationSpec(v.Timezone, v.RotationStartDate, v.HandoffTime, v.ShiftLengthDays)
+		if err != nil {
+			return nil, err
+		}
+		segs := buildBaseRotationSegments(vSpec, allMembers, vFrom, vTo)
+		baseSegments = append(baseSegments, segs...)
+	}
+	return applyOverridesToSegments(baseSegments, overrides, from, to), nil
+}
+
+// ResolveVersionedCurrentOnCall evaluates who is on call at instant atUTC using
+// the spec version effective at atUTC (falling back to fallbackSpec when empty).
+func ResolveVersionedCurrentOnCall(
+	specVersions []model.OncallScheduleSpecVersion,
+	fallbackSpec OncallRotationSpec,
+	allMembers []model.OncallRotationMember,
+	overrides []model.OncallOverride,
+	atUTC time.Time,
+) (*model.OncallTimelineSegment, *time.Time) {
+	at := atUTC.UTC()
+	activeSpec := fallbackSpec
+	var specEnd *time.Time
+	for i := range specVersions {
+		v := &specVersions[i]
+		if v.EffectiveFrom.UTC().After(at) {
+			continue
+		}
+		if v.EffectiveTo != nil && !v.EffectiveTo.UTC().After(at) {
+			continue
+		}
+		if parsed, err := ParseOncallRotationSpec(v.Timezone, v.RotationStartDate, v.HandoffTime, v.ShiftLengthDays); err == nil {
+			activeSpec = parsed
+			specEnd = v.EffectiveTo
+		}
+	}
+	seg, nextHandoff := ResolveCurrentOnCall(activeSpec, allMembers, overrides, at)
+	if specEnd != nil {
+		cut := specEnd.UTC()
+		if nextHandoff == nil || cut.Before(*nextHandoff) {
+			cp := cut
+			nextHandoff = &cp
+		}
+		if seg != nil && seg.Source == model.OncallSourceRotation && seg.EndsAt.After(cut) {
+			seg.EndsAt = cut
+		}
+	}
+	return seg, nextHandoff
+}
+
+func buildBaseRotationSegments(
+	spec OncallRotationSpec,
+	allMembers []model.OncallRotationMember,
+	from, to time.Time,
+) []model.OncallTimelineSegment {
 	rotStart := spec.RotationStartUTC()
 	cursor := from
 	if cursor.Before(rotStart) {
@@ -270,7 +398,14 @@ func BuildScheduleTimeline(
 			}
 		}
 	}
+	return baseSegments
+}
 
+func applyOverridesToSegments(
+	baseSegments []model.OncallTimelineSegment,
+	overrides []model.OncallOverride,
+	from, to time.Time,
+) []model.OncallTimelineSegment {
 	// Overlay half-open overrides [StartsAt, EndsAt), splitting or replacing underlying rotation spans.
 	relevantOverrides := make([]model.OncallOverride, 0, len(overrides))
 	for _, ov := range overrides {
@@ -281,9 +416,9 @@ func BuildScheduleTimeline(
 	}
 	if len(relevantOverrides) == 0 {
 		if baseSegments == nil {
-			return []model.OncallTimelineSegment{}, nil
+			return []model.OncallTimelineSegment{}
 		}
-		return baseSegments, nil
+		return baseSegments
 	}
 	sort.Slice(relevantOverrides, func(i, j int) bool {
 		if !relevantOverrides[i].StartsAt.Equal(relevantOverrides[j].StartsAt) {
@@ -341,9 +476,9 @@ func BuildScheduleTimeline(
 		return segments[i].EndsAt.Before(segments[j].EndsAt)
 	})
 	if segments == nil {
-		return []model.OncallTimelineSegment{}, nil
+		return []model.OncallTimelineSegment{}
 	}
-	return segments, nil
+	return segments
 }
 
 // ResolveCurrentOnCall determines who is on call at instant atUTC along with the

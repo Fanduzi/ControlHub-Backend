@@ -249,6 +249,55 @@ func (s AccessScope) Allows(environmentID, ownerID uint64) bool {
 	return false
 }
 
+// AllowsExplicitScopeDimensions strictly verifies that a target scoped only by
+// (envID, ownerID) is completely contained inside the caller's AccessScope
+// rules (used after resolving any team/resource-derived dimensions, [W1-P0-3]).
+func (s AccessScope) AllowsExplicitScopeDimensions(envID, ownerID *uint64) bool {
+	if s.Unrestricted {
+		return true
+	}
+	if s.DenyAll || len(s.Rules) == 0 {
+		return false
+	}
+	if envID != nil && ownerID != nil {
+		return s.Allows(*envID, *ownerID)
+	}
+	for _, r := range s.Rules {
+		if envID != nil && ownerID == nil && r.EnvironmentID != nil && *r.EnvironmentID == *envID && r.OwnerID == nil {
+			return true
+		}
+		if ownerID != nil && envID == nil && r.OwnerID != nil && *r.OwnerID == *ownerID && r.EnvironmentID == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// MayAllowScopeDimensions performs pre-lookup scope validation when a caller
+// specifies scopeEnvironmentId and/or scopeOwnerId alongside a teamId or
+// resourceId whose complementary dimension will be resolved in the transaction.
+// It fails closed whenever no active scope rule can satisfy the supplied fields.
+func (s AccessScope) MayAllowScopeDimensions(envID, ownerID *uint64) bool {
+	if s.Unrestricted {
+		return true
+	}
+	if s.DenyAll || len(s.Rules) == 0 {
+		return false
+	}
+	if envID != nil && ownerID != nil {
+		return s.Allows(*envID, *ownerID)
+	}
+	for _, r := range s.Rules {
+		if envID != nil && (r.EnvironmentID == nil || *r.EnvironmentID == *envID) {
+			return true
+		}
+		if ownerID != nil && (r.OwnerID == nil || *r.OwnerID == *ownerID) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResourceSQLPredicate renders a parameterized MySQL WHERE fragment over
 // `<alias>.environment_id` and `<alias>.owner_id` (or bare column names when
 // alias is empty). Returns applied=false when Unrestricted.

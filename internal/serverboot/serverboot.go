@@ -381,9 +381,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		alertRateLimitRepo = mysql.NewAlertIngestRateLimitRepository(db)
 		alertRateLimitStore = alertRateLimitRepo
 	}
+	incidentRepo := mysql.NewIncidentRepository(db)
 	alertIntegrationSvc := service.NewAlertIntegrationService(alertIntegrationRepo, credKeyring, RealClock{})
 	alertIntakeSvc := service.NewAlertIntakeService(alertIntegrationSvc, alertIntegrationRepo, alertRateLimitStore, RealClock{})
-	incidentSvc := service.NewIncidentService(mysql.NewIncidentRepository(db), topology, deploymentRepo, RealClock{})
+	incidentSvc := service.NewIncidentService(incidentRepo, topology, deploymentRepo, RealClock{})
 
 	oncallRepo := mysql.NewOncallRepository(db)
 	escalationRepo := mysql.NewEscalationRepository(db)
@@ -393,6 +394,21 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 	escalationPolicySvc := service.NewEscalationPolicyService(escalationRepo, RealClock{})
 	blastRadiusSvc := service.NewBlastRadiusService(blastRadiusRepo, RealClock{})
 	probeConfigSvc := service.NewProbeConfigService(probeConfigRepo)
+
+	govWindowRepo := mysql.NewGovernanceWindowRepository(db)
+	govWindowSvc := service.NewGovernanceWindowService(govWindowRepo, RealClock{})
+	changeReqRepo := mysql.NewChangeRequestRepository(db)
+	changeReqSvc := service.NewChangeRequestService(changeReqRepo, RealClock{})
+	runbookTargetRepo := mysql.NewRunbookTargetRepository(db)
+	runbookTargetSvc := service.NewRunbookTargetService(runbookTargetRepo, credKeyring, cfg.WebhookAllowPrivateURLs, RealClock{})
+	runbookRepo := mysql.NewRunbookRepository(db)
+	runbookSvc := service.NewRunbookService(runbookRepo, runbookTargetRepo, govWindowRepo, incidentRepo, blastRadiusSvc, RealClock{})
+	runbookExecRepo := mysql.NewRunbookExecutionRepository(db)
+	runbookExecutor := service.NewRunbookExecutor(credKeyring, cfg.WebhookAllowPrivateURLs, RealClock{})
+	runbookExecSvc := service.NewRunbookExecutionService(runbookExecRepo, runbookRepo, runbookExecutor, RealClock{})
+
+	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
+	incidentSvc.WithRunbookSuggester(runbookRepo)
 
 	var escalationTicker *service.EscalationTicker
 	if db != nil {
@@ -458,6 +474,11 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			EscalationPolicyService:        escalationPolicySvc,
 			BlastRadiusService:             blastRadiusSvc,
 			ProbeConfigService:             probeConfigSvc,
+			GovernanceWindowService:        govWindowSvc,
+			ChangeRequestService:           changeReqSvc,
+			RunbookTargetService:           runbookTargetSvc,
+			RunbookService:                 runbookSvc,
+			RunbookExecutionService:        runbookExecSvc,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
 			MetricsEnabled:                 cfg.MetricsEnabled,

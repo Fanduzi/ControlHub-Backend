@@ -34,14 +34,30 @@ type IncidentRepository interface {
 	LinkIncidentInvestigationWithAudit(ctx context.Context, actorUserID, incidentID, runID uint64, now time.Time) (model.Incident, error)
 }
 
+// IncidentRunbookSuggester resolves published, live-AccessScope-visible SOPs
+// matching an incident's ruleKey and/or non-restricted resourceType ([W1-P0-10]).
+type IncidentRunbookSuggester interface {
+	ListSuggestedRunbooksForIncident(ctx context.Context, ruleKey *string, resourceType string, limit int) ([]model.SuggestedRunbookSummary, error)
+}
+
 // IncidentService implements scoped incident command, lifecycle transitions,
 // live read-time AccessScope re-filtering of correlated context (1-hop topology,
-// 24h deployments across all tiers, linked shared investigations), notes, and postmortem.
+// 24h deployments across all tiers, linked shared investigations, suggested SOPs),
+// notes, and postmortem.
 type IncidentService struct {
-	repo        IncidentRepository
-	topology    *TopologyService
-	deployments DeploymentRepository
-	clock       Clock
+	repo             IncidentRepository
+	topology         *TopologyService
+	deployments      DeploymentRepository
+	runbookSuggester IncidentRunbookSuggester
+	clock            Clock
+}
+
+// WithRunbookSuggester attaches scoped Suggested Runbook resolution to GET /incidents/{id}.
+func (s *IncidentService) WithRunbookSuggester(suggester IncidentRunbookSuggester) *IncidentService {
+	if s != nil && suggester != nil {
+		s.runbookSuggester = suggester
+	}
+	return s
 }
 
 // NewIncidentService constructs an IncidentService backed by repo, optional
@@ -152,6 +168,7 @@ func (s *IncidentService) GetDetail(ctx context.Context, viewer AuthenticatedUse
 		DeploymentReceipts: []model.DeploymentReceipt{},
 		LinkedResources:    []model.IncidentInvestigationSummary{},
 		Links:              links,
+		SuggestedRunbooks:  []model.SuggestedRunbookSummary{},
 	}
 
 	if inc.OwningTeamID != nil && *inc.OwningTeamID > 0 {
@@ -252,6 +269,16 @@ func (s *IncidentService) GetDetail(ctx context.Context, viewer AuthenticatedUse
 				cp := *inv
 				detail.LinkedInvestigation = &cp
 			}
+		}
+	}
+
+	if s.runbookSuggester != nil {
+		resType := ""
+		if detail.Resource != nil && !detail.Resource.Restricted {
+			resType = detail.Resource.ResourceType
+		}
+		if suggested, sugErr := s.runbookSuggester.ListSuggestedRunbooksForIncident(ctx, inc.RuleKey, resType, 10); sugErr == nil && len(suggested) > 0 {
+			detail.SuggestedRunbooks = suggested
 		}
 	}
 

@@ -274,11 +274,11 @@ func (r *IncidentRepository) ListIncidentLinks(ctx context.Context, incidentID u
 func (r *IncidentRepository) GetIncidentResourceSummary(ctx context.Context, resourceID uint64) (*model.IncidentResourceSummary, error) {
 	query := `
 		select r.id, r.name, r.display_name, r.resource_type, r.resource_subtype,
-		       r.environment_id, e.name, e.tier, r.owner_id, o.name,
+		       r.environment_id, e.name, e.tier, coalesce(r.owner_id, 0), coalesce(o.name, ''),
 		       coalesce(r.health_status, 'unknown'), r.lifecycle_status
 		from resources r
 		join environments e on e.id = r.environment_id
-		join owners o on o.id = r.owner_id
+		left join owners o on o.id = r.owner_id
 		where r.id = ? and r.archived_at is null
 	`
 	args := []any{resourceID}

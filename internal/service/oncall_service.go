@@ -29,12 +29,13 @@ var (
 	ErrEscalationPolicyInUse = errors.New("escalation policy is referenced by incident escalation history and cannot be deleted; disable it instead")
 )
 
-// OncallScheduleSnapshot holds a schedule plus ALL versioned rotation members and overrides
-// needed for exact civil-time current/timeline evaluation.
+// OncallScheduleSnapshot holds a schedule plus ALL versioned rotation members,
+// effective-dated spec versions, and overrides for exact civil-time evaluation.
 type OncallScheduleSnapshot struct {
-	Schedule   model.OncallSchedule
-	AllMembers []model.OncallRotationMember
-	Overrides  []model.OncallOverride
+	Schedule     model.OncallSchedule
+	SpecVersions []model.OncallScheduleSpecVersion
+	AllMembers   []model.OncallRotationMember
+	Overrides    []model.OncallOverride
 }
 
 // OncallRepository persists team-owned on-call schedules, versioned rotation members,
@@ -214,20 +215,30 @@ func (s *OncallService) UpdateSchedule(ctx context.Context, actor AuthenticatedU
 		nextShiftDays = *req.ShiftLengthDays
 	}
 
-	spec, err := ParseOncallRotationSpec(nextTZ, nextStart, nextHandoff, nextShiftDays)
-	if err != nil {
+	if _, err := ParseOncallRotationSpec(nextTZ, nextStart, nextHandoff, nextShiftDays); err != nil {
 		return model.OncallSchedule{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
 
 	now := s.clock.Now().UTC().Truncate(time.Microsecond)
-	var cutoverAt *time.Time
+	specChanged := req.Timezone != nil || req.RotationStartDate != nil || req.HandoffTime != nil || req.ShiftLengthDays != nil
 	if req.MemberUserIDs != nil {
 		memberIDs, vErr := validateRotationMemberUserIDs(*req.MemberUserIDs)
 		if vErr != nil {
 			return model.OncallSchedule{}, fmt.Errorf("%w: %v", ErrValidationFailed, vErr)
 		}
 		req.MemberUserIDs = &memberIDs
-		nextCut := spec.NextHandoffAfter(now).UTC().Truncate(time.Microsecond)
+	}
+
+	var cutoverAt *time.Time
+	if req.MemberUserIDs != nil || specChanged {
+		// [W1-P0-12]: Always compute the cutover boundary using the CURRENT active
+		// pre-edit spec so editing handoff/timezone/shiftLength never retroactively
+		// rewrites historical shifts or cuts the in-progress shift mid-flight.
+		curSpec, _, curErr := ResolveEffectiveSpecVersion(snap.SpecVersions, cur, now)
+		if curErr != nil {
+			return model.OncallSchedule{}, fmt.Errorf("%w: %v", ErrValidationFailed, curErr)
+		}
+		nextCut := curSpec.NextHandoffAfter(now).UTC().Truncate(time.Microsecond)
 		cutoverAt = &nextCut
 	}
 	return s.repo.UpdateOncallScheduleWithAudit(ctx, actor.ID, id, req, cutoverAt, now)
@@ -261,7 +272,7 @@ func (s *OncallService) GetCurrent(ctx context.Context, id uint64, at *time.Time
 	if at != nil && !at.IsZero() {
 		evalAt = at.UTC().Truncate(time.Microsecond)
 	}
-	onCall, nextHandoff := ResolveCurrentOnCall(spec, snap.AllMembers, snap.Overrides, evalAt)
+	onCall, nextHandoff := ResolveVersionedCurrentOnCall(snap.SpecVersions, spec, snap.AllMembers, snap.Overrides, evalAt)
 	return model.OncallCurrentResponse{
 		ScheduleID:    snap.Schedule.ID,
 		Timezone:      snap.Schedule.Timezone,
@@ -303,7 +314,7 @@ func (s *OncallService) GetTimeline(ctx context.Context, id uint64, from, to *ti
 	if err != nil {
 		return model.OncallTimelineResponse{}, err
 	}
-	segs, err := BuildScheduleTimeline(spec, snap.AllMembers, snap.Overrides, start, end)
+	segs, err := BuildVersionedScheduleTimeline(snap.SpecVersions, spec, snap.AllMembers, snap.Overrides, start, end)
 	if err != nil {
 		return model.OncallTimelineResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}

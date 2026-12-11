@@ -71,12 +71,19 @@ type AlertIntakeRepository interface {
 	ExpireAlertSilenceWithAudit(ctx context.Context, actorUserID, id uint64, now time.Time) error
 }
 
+// ActiveMaintenanceWindowReader loads active maintenance_window rows eligible
+// to suppress alert paging during Ingest (explicitly excluding change_freeze).
+type ActiveMaintenanceWindowReader interface {
+	ListActiveMaintenanceWindowsAt(ctx context.Context, now time.Time) ([]model.GovernanceWindow, error)
+}
+
 // AlertIntakeService orchestrates secret-authenticated inbound alert ingestion,
 // shared MySQL rate limiting, batched exact CMDB correlation, PagingGate
 // suppression evaluation, incident storm protection, and scoped silence CRUD.
 type AlertIntakeService struct {
 	integrations *AlertIntegrationService
 	repo         AlertIntakeRepository
+	maintWindows ActiveMaintenanceWindowReader
 	rateLimiter  AlertIngestRateLimitStore
 	pagingGate   PagingGate
 	clock        Clock
@@ -105,6 +112,14 @@ func NewAlertIntakeService(
 func (s *AlertIntakeService) WithPagingGate(gate PagingGate) *AlertIntakeService {
 	if s != nil && gate != nil {
 		s.pagingGate = gate
+	}
+	return s
+}
+
+// WithMaintenanceWindowReader attaches active maintenance-window lookup to Ingest.
+func (s *AlertIntakeService) WithMaintenanceWindowReader(reader ActiveMaintenanceWindowReader) *AlertIntakeService {
+	if s != nil && reader != nil {
+		s.maintWindows = reader
 	}
 	return s
 }
@@ -175,6 +190,13 @@ func (s *AlertIntakeService) Ingest(
 	if err != nil {
 		return model.AlertIngestResult{}, err
 	}
+	var activeMaintWindows []model.GovernanceWindow
+	if s.maintWindows != nil {
+		activeMaintWindows, err = s.maintWindows.ListActiveMaintenanceWindowsAt(ctx, now)
+		if err != nil {
+			return model.AlertIngestResult{}, err
+		}
+	}
 
 	result := model.AlertIngestResult{
 		Provider:     rec.Provider,
@@ -195,13 +217,14 @@ func (s *AlertIntakeService) Ingest(
 		var suppressedByID *uint64
 		if alert.Status == model.AlertStatusFiring {
 			decision, gateErr := s.pagingGate.Decide(ctx, PagingDecisionInput{
-				ScopeEnvironmentID: corr.ScopeEnvironmentID,
-				ScopeOwnerID:       corr.ScopeOwnerID,
-				OwningTeamID:       corr.OwningTeamID,
-				ResourceID:         corr.ResourceID,
-				AlertSeverity:      alert.Severity,
-				Labels:             alert.Labels,
-				ActiveSilences:     activeSilences,
+				ScopeEnvironmentID:       corr.ScopeEnvironmentID,
+				ScopeOwnerID:             corr.ScopeOwnerID,
+				OwningTeamID:             corr.OwningTeamID,
+				ResourceID:               corr.ResourceID,
+				AlertSeverity:            alert.Severity,
+				Labels:                   alert.Labels,
+				ActiveSilences:           activeSilences,
+				ActiveMaintenanceWindows: activeMaintWindows,
 			})
 			if gateErr != nil {
 				return model.AlertIngestResult{}, gateErr
@@ -333,15 +356,19 @@ func (s *AlertIntakeService) CreateSilence(ctx context.Context, actor Authentica
 		return model.AlertSilence{}, ErrQueryCredentialForbidden
 	}
 
-	// Scoped users must only create silences within their permitted scope.
+	// Scoped users must only create silences within their permitted scope ([W1-P0-3]).
+	// NEVER skip env/owner rule validation when teamId or resourceId is present.
 	if scope, ok := model.AccessScopeFromContext(ctx); ok && scope.IsRestricted() {
 		if req.TeamID != nil && !scope.HasTeam(*req.TeamID) {
 			return model.AlertSilence{}, ErrAlertSilenceNotFound
 		}
 		if req.ResourceID == nil && req.TeamID == nil {
-			// Verify (scopeEnvironmentId, scopeOwnerId) is explicitly allowed by caller's AccessScope!
-			if !silenceScopeAllowedByRules(scope, req.ScopeEnvironmentID, req.ScopeOwnerID) {
-				return model.AlertSilence{}, ErrQueryCredentialForbidden
+			if !scope.AllowsExplicitScopeDimensions(req.ScopeEnvironmentID, req.ScopeOwnerID) {
+				return model.AlertSilence{}, ErrAlertSilenceNotFound
+			}
+		} else if req.ScopeEnvironmentID != nil || req.ScopeOwnerID != nil {
+			if !scope.MayAllowScopeDimensions(req.ScopeEnvironmentID, req.ScopeOwnerID) {
+				return model.AlertSilence{}, ErrAlertSilenceNotFound
 			}
 		}
 	}
@@ -366,24 +393,7 @@ func (s *AlertIntakeService) ExpireSilence(ctx context.Context, actor Authentica
 }
 
 func silenceScopeAllowedByRules(scope model.AccessScope, envID, ownerID *uint64) bool {
-	if scope.Unrestricted {
-		return true
-	}
-	if scope.DenyAll || len(scope.Rules) == 0 {
-		return false
-	}
-	if envID != nil && ownerID != nil {
-		return scope.Allows(*envID, *ownerID)
-	}
-	for _, r := range scope.Rules {
-		if envID != nil && ownerID == nil && r.EnvironmentID != nil && *r.EnvironmentID == *envID && r.OwnerID == nil {
-			return true
-		}
-		if ownerID != nil && envID == nil && r.OwnerID != nil && *r.OwnerID == *ownerID && r.EnvironmentID == nil {
-			return true
-		}
-	}
-	return false
+	return scope.AllowsExplicitScopeDimensions(envID, ownerID)
 }
 
 // buildSafeAlertWebhookTitle constructs an allowlist-only webhook title strictly

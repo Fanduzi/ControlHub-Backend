@@ -49,7 +49,7 @@ func (r *OutboxRepository) ClaimDue(ctx context.Context, replicaID string, lease
 	dbNow = dbNow.UTC()
 
 	rows, err := tx.QueryContext(ctx, `
-		select o.id, o.event_uuid, o.event_type, o.aggregate_id, o.aggregate_version,
+		select o.id, o.event_uuid, o.event_type, o.aggregate_type, o.aggregate_id, o.aggregate_version,
 		       o.dedupe_key, o.team_id, o.payload_json, o.attempts, o.max_attempts, o.created_at
 		from ops_event_outbox o
 		where o.status in ('pending', 'leased')
@@ -59,7 +59,8 @@ func (r *OutboxRepository) ClaimDue(ctx context.Context, replicaID string, lease
 		      or not exists (
 		          select 1
 		          from ops_event_outbox prev
-		          where prev.aggregate_id = o.aggregate_id
+		          where prev.aggregate_type = o.aggregate_type
+		            and prev.aggregate_id = o.aggregate_id
 		            and prev.status in ('pending', 'leased')
 		            and prev.id < o.id
 		      )
@@ -80,6 +81,7 @@ func (r *OutboxRepository) ClaimDue(ctx context.Context, replicaID string, lease
 			&ev.ID,
 			&ev.EventUUID,
 			&ev.EventType,
+			&ev.AggregateType,
 			&ev.AggregateID,
 			&ev.AggregateVersion,
 			&ev.DedupeKey,
@@ -327,8 +329,8 @@ func (r *OutboxRepository) CompleteWithFence(ctx context.Context, id uint64, lea
 	return affected == 1, nil
 }
 
-// insertOutboxEventTx idempotently enqueues one sanitized operational event
-// inside the caller's existing MySQL transaction using DB NOW(6).
+// insertOutboxEventTx idempotently enqueues one sanitized incident operational
+// event inside the caller's existing MySQL transaction using DB NOW(6).
 func insertOutboxEventTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -339,6 +341,27 @@ func insertOutboxEventTx(
 	teamID *uint64,
 	payloadJSON string,
 ) error {
+	return insertOutboxEventWithTypeTx(ctx, tx, "incident", eventType, aggregateID, aggregateVersion, dedupeKey, teamID, payloadJSON)
+}
+
+// insertOutboxEventWithTypeTx idempotently enqueues one sanitized operational
+// event with an explicit aggregate_type ('incident', 'change_request',
+// 'runbook_execution', 'governance_window') so distinct aggregate tables sharing
+// auto-increment IDs never serialize behind each other ([W1-P0-11]).
+func insertOutboxEventWithTypeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	aggregateType string,
+	eventType string,
+	aggregateID uint64,
+	aggregateVersion uint64,
+	dedupeKey string,
+	teamID *uint64,
+	payloadJSON string,
+) error {
+	if aggregateType == "" {
+		aggregateType = "incident"
+	}
 	var teamArg any
 	if teamID != nil && *teamID > 0 {
 		teamArg = *teamID
@@ -348,11 +371,11 @@ func insertOutboxEventTx(
 	// dedupe_key remains idempotent while FK or truncation errors fail loudly ([P1-2]).
 	_, err := tx.ExecContext(ctx, `
 		insert into ops_event_outbox (
-			event_uuid, event_type, aggregate_id, aggregate_version, dedupe_key,
+			event_uuid, event_type, aggregate_type, aggregate_id, aggregate_version, dedupe_key,
 			team_id, payload_json, status, attempts, max_attempts, claimable_at, created_at
-		) values (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, now(6), now(6))
+		) values (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, now(6), now(6))
 		on duplicate key update id = id
-	`, eventUUID, eventType, aggregateID, aggregateVersion, dedupeKey, teamArg, payloadJSON, outbox.DefaultMaxAttempts)
+	`, eventUUID, eventType, aggregateType, aggregateID, aggregateVersion, dedupeKey, teamArg, payloadJSON, outbox.DefaultMaxAttempts)
 	if err != nil {
 		return fmt.Errorf("enqueue outbox event %s: %w", eventType, err)
 	}

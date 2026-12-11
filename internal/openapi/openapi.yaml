@@ -10932,6 +10932,1736 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /governance-windows:
+    get:
+      summary: List scoped maintenance windows and change freezes
+      operationId: listGovernanceWindows
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: windowKind
+          schema:
+            type: string
+            enum: [maintenance_window, change_freeze]
+        - in: query
+          name: activeOnly
+          schema:
+            type: boolean
+        - in: query
+          name: environmentId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: teamId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: resourceId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Governance window list filtered by live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWindowListResponse"
+        "400":
+          description: Invalid query filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a maintenance window or change freeze
+      description: >
+        Creates a scoped half-open maintenance_window (optional alert paging
+        suppression, <= 30d) or change_freeze (blocks change starts and mutating
+        runbook executions, never suppresses alerts, <= 90d).
+      operationId: createGovernanceWindow
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GovernanceWindowCreateRequest"
+      responses:
+        "201":
+          description: Governance window created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWindow"
+        "400":
+          description: Invalid window payload or invariant violation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role, MFA enrollment, or global scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced scope target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /governance-windows/{id}:
+    get:
+      summary: Get one governance window
+      operationId: getGovernanceWindow
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Governance window detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWindow"
+        "400":
+          description: Invalid governance window ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Governance window not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /governance-windows/{id}/cancel:
+    post:
+      summary: Cancel a governance window early
+      operationId: cancelGovernanceWindow
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GovernanceWindowCancelRequest"
+      responses:
+        "200":
+          description: Governance window cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GovernanceWindow"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role, MFA enrollment, or global scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Governance window not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Governance window is already cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes:
+    get:
+      summary: List governed change requests
+      operationId: listChanges
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+        - in: query
+          name: riskLevel
+          schema:
+            type: string
+        - in: query
+          name: changeType
+          schema:
+            type: string
+        - in: query
+          name: teamId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: environmentId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: resourceId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: incidentId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: q
+          schema:
+            type: string
+            maxLength: 128
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+        - in: query
+          name: pageSize
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Paginated change requests visible under live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequestListResponse"
+        "400":
+          description: Invalid query filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a draft change request
+      operationId: createChange
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestCreateRequest"
+      responses:
+        "201":
+          description: Draft change request created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced resource, team, environment, owner, or incident not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}:
+    get:
+      summary: Get one change request
+      operationId: getChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Change request detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid change ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update a draft change request
+      operationId: patchChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestPatchRequest"
+      responses:
+        "200":
+          description: Updated draft change request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Change request is no longer in draft state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/submit:
+    post:
+      summary: Submit a draft change request for approval
+      operationId: submitChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Change request submitted for approval
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid change ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid lifecycle transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/approve:
+    post:
+      summary: Approve a pending change request
+      description: >
+        Enforces two-person separation of duties (requester cannot approve own
+        request), anti-TOCTOU spec SHA-256 verification, bounded approval TTL
+        (<= 7 days), and live MFA policy on production/global scopes.
+      operationId: approveChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestApproveRequest"
+      responses:
+        "200":
+          description: Change request approved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid approval payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role, self-approval, or MFA enrollment policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid lifecycle transition or spec changed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/reject:
+    post:
+      summary: Reject a pending change request
+      operationId: rejectChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestRejectRequest"
+      responses:
+        "200":
+          description: Change request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid rejection payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or MFA enrollment policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid lifecycle transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/start:
+    post:
+      summary: Start an approved change request
+      description: >
+        Verifies approval freshness, anti-TOCTOU spec hash, live MFA policy, and
+        active change_freeze windows under FOR SHARE locking. Emergency freeze
+        overrides apply strictly to this single change request and require a
+        non-requester elevated approver with justification.
+      operationId: startChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestStartRequest"
+      responses:
+        "200":
+          description: Change request execution started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid request or missing emergency override reason
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role, self-override, MFA enrollment, or freeze override policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Blocked by active change freeze, expired approval, or invalid transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/complete:
+    post:
+      summary: Complete an executing change request
+      operationId: completeChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestCompleteRequest"
+      responses:
+        "200":
+          description: Change request marked completed, failed, or rolled_back
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid outcome payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid lifecycle transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/cancel:
+    post:
+      summary: Cancel a change request
+      operationId: cancelChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeRequestCancelRequest"
+      responses:
+        "200":
+          description: Change request cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeRequest"
+        "400":
+          description: Invalid cancel request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid lifecycle transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/runbook-targets:
+    get:
+      summary: List governed runbook execution targets
+      operationId: listRunbookTargets
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Non-secret runbook execution target list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookTargetListResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated user is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Register a safe runbook execution target
+      description: >
+        Admin-only registry supporting webhook, k8s_api, and ci_pipeline targets
+        (strict zero raw SSH). Auth secrets are sealed with Vault AES-256-GCM
+        and never returned by any API.
+      operationId: createRunbookTarget
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookTargetCreateRequest"
+      responses:
+        "201":
+          description: Runbook target created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookTarget"
+        "400":
+          description: Validation error or forbidden target URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated user is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target name already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/runbook-targets/{id}:
+    get:
+      summary: Get one runbook execution target
+      operationId: getRunbookTarget
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Non-secret runbook target metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookTarget"
+        "400":
+          description: Invalid target ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated user is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update a runbook execution target
+      description: >
+        Updates target config, secret, or enabled status and increments
+        target.version so previously approved executions fail with 409
+        target_version_changed until re-approved.
+      operationId: updateRunbookTarget
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookTargetUpdateRequest"
+      responses:
+        "200":
+          description: Updated runbook target with incremented version
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookTarget"
+        "400":
+          description: Validation error or forbidden target URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated user is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target name conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an unused runbook execution target
+      operationId: deleteRunbookTarget
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Runbook target deleted
+        "400":
+          description: Invalid target ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Authenticated user is not an admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target is referenced by runbooks or executions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbooks:
+    get:
+      summary: List governed runbooks and SOPs
+      operationId: listRunbooks
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [draft, published, archived]
+        - in: query
+          name: actionKind
+          schema:
+            type: string
+            enum: [sop_only, webhook_call, k8s_rollout_restart, k8s_scale_deployment, k8s_cordon_node, k8s_uncordon_node, ci_dispatch]
+        - in: query
+          name: ruleKey
+          schema:
+            type: string
+        - in: query
+          name: resourceType
+          schema:
+            type: string
+        - in: query
+          name: teamId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: environmentId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: q
+          schema:
+            type: string
+            maxLength: 128
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+        - in: query
+          name: pageSize
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Paginated runbooks visible under live AccessScope or isGlobal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookListResponse"
+        "400":
+          description: Invalid query filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a governed runbook/SOP with immutable version 1
+      operationId: createRunbook
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookCreateRequest"
+      responses:
+        "201":
+          description: Runbook and version 1 created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookDetail"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or global scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced target or scope entity not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Runbook slug conflict or target disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbooks/{id}:
+    get:
+      summary: Get one runbook and its immutable versions
+      operationId: getRunbook
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Runbook detail with immutable version snapshots
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookDetail"
+        "400":
+          description: Invalid runbook ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbooks/{id}/versions:
+    post:
+      summary: Create a new immutable runbook version
+      operationId: createRunbookVersion
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookVersionCreateRequest"
+      responses:
+        "201":
+          description: Immutable runbook version created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookVersion"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or global scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook or target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Runbook archived or target disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbooks/{id}/publish:
+    post:
+      summary: Publish an immutable runbook version
+      operationId: publishRunbook
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookPublishRequest"
+      responses:
+        "200":
+          description: Runbook published
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Runbook"
+        "400":
+          description: Invalid version number
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or global scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook or target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Runbook archived or target disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbooks/{id}/archive:
+    post:
+      summary: Archive a runbook
+      operationId: archiveRunbook
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Runbook archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Runbook"
+        "400":
+          description: Invalid runbook ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or global scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbooks/{id}/dry-run:
+    post:
+      summary: Preview a runbook execution with Blast Radius and Change Freeze checks
+      description: >
+        Side-effect-free dry-run evaluating typed parameters, resolving target CI
+        and Blast Radius summary, checking active change_freeze windows, and
+        returning required approval policy with zero external calls.
+      operationId: dryRunRunbook
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookDryRunRequest"
+      responses:
+        "200":
+          description: Dry-run preview with blast radius and active freeze summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookDryRunResponse"
+        "400":
+          description: Parameter or action validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook or target resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbooks/{id}/executions:
+    post:
+      summary: Request a governed runbook execution
+      description: >
+        Pins the published runbook version, target ID, target version, and
+        canonical params SHA-256 against TOCTOU drift before approval/execution.
+      operationId: createRunbookExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookExecutionCreateRequest"
+      responses:
+        "201":
+          description: Approval-pinned runbook execution created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookExecution"
+        "400":
+          description: Parameter validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook, target, resource, incident, or change not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Runbook is not published or target is disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbook-executions:
+    get:
+      summary: List governed runbook executions
+      operationId: listRunbookExecutions
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: runbookId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: incidentId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: changeId
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: status
+          schema:
+            type: string
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+        - in: query
+          name: pageSize
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Paginated runbook executions visible under live AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookExecutionListResponse"
+        "400":
+          description: Invalid query filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbook-executions/{id}:
+    get:
+      summary: Get one runbook execution
+      operationId: getRunbookExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Runbook execution detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookExecution"
+        "400":
+          description: Invalid execution ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook execution not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbook-executions/{id}/approve:
+    post:
+      summary: Approve a pending runbook execution
+      operationId: approveRunbookExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookExecutionApproveRequest"
+      responses:
+        "200":
+          description: Runbook execution approved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookExecution"
+        "400":
+          description: Invalid approval payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role, self-approval, or MFA enrollment policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook execution or target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid state, target disabled, or target_version_changed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbook-executions/{id}/reject:
+    post:
+      summary: Reject a pending runbook execution
+      operationId: rejectRunbookExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookExecutionRejectRequest"
+      responses:
+        "200":
+          description: Runbook execution rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookExecution"
+        "400":
+          description: Invalid payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook execution not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid execution state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbook-executions/{id}/execute:
+    post:
+      summary: Dispatch an approved runbook execution
+      description: >
+        Two-phase short-transaction execution: Phase 1 locks the execution,
+        verifies approval TTL, target version (409 target_version_changed),
+        live MFA, and FOR SHARE change_freeze windows, commits status=running,
+        executes the typed adapter outside any DB transaction, and Phase 2
+        records secret-scrubbed output, audit, outbox, and incident auto-link.
+      operationId: executeRunbookExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunbookExecutionExecuteRequest"
+      responses:
+        "200":
+          description: Completed runbook execution with redacted output summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookExecution"
+        "400":
+          description: Invalid payload or emergency override justification
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role, self-override, MFA enrollment, or freeze override policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook execution or target not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Active change freeze, target_version_changed, expired approval, or invalid state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /runbook-executions/{id}/cancel:
+    post:
+      summary: Cancel a pending or approved runbook execution
+      operationId: cancelRunbookExecution
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Runbook execution cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunbookExecution"
+        "400":
+          description: Invalid execution ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Runbook execution not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Invalid execution state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     machineCredential:
@@ -13508,6 +15238,11 @@ components:
             - alert_integration_not_found
             - alert_silence_not_found
             - bulk_resource_mutation_conflict
+            - change_approval_expired
+            - change_freeze_active
+            - change_invalid_transition
+            - change_not_found
+            - change_spec_changed
             - client_execution_id_conflict
             - collector_state_limit
             - conflict
@@ -13521,6 +15256,8 @@ components:
             - execution_already_exists
             - forbidden
             - forbidden_header
+            - governance_window_already_cancelled
+            - governance_window_not_found
             - incident_invalid_transition
             - incident_not_found
             - internal_error
@@ -13581,6 +15318,16 @@ components:
             - resource_name_conflict
             - resource_not_found
             - result_contract_upgrade_required
+            - runbook_approval_expired
+            - runbook_execution_invalid_state
+            - runbook_execution_not_found
+            - runbook_not_found
+            - runbook_not_published
+            - runbook_slug_conflict
+            - runbook_target_conflict
+            - runbook_target_disabled
+            - runbook_target_in_use
+            - runbook_target_not_found
             - saved_statement_not_found
             - schema_backend_error
             - schema_definition_not_supported
@@ -13593,6 +15340,7 @@ components:
             - self_action_forbidden
             - self_approval_forbidden
             - service_unavailable
+            - target_version_changed
             - team_archived
             - team_member_not_found
             - team_not_found
@@ -16766,7 +18514,7 @@ components:
           format: date-time
     IncidentDetail:
       type: object
-      required: [incident, alerts, timeline, resource, owningTeam, topologySummary, deploymentReceipts, linkedInvestigation, linkedInvestigations, links]
+      required: [incident, alerts, timeline, resource, owningTeam, topologySummary, deploymentReceipts, linkedInvestigation, linkedInvestigations, links, suggestedRunbooks]
       additionalProperties: false
       properties:
         incident:
@@ -16807,6 +18555,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/IncidentLink"
+        suggestedRunbooks:
+          type: array
+          description: Published runbooks matching ruleKey or non-restricted resourceType filtered by live AccessScope or isGlobal
+          items:
+            $ref: "#/components/schemas/SuggestedRunbookSummary"
     CreateIncidentRequest:
       type: object
       required: [title, severity]
@@ -17539,3 +19292,1176 @@ components:
           nullable: true
         enabled:
           type: boolean
+    GovernanceWindow:
+      type: object
+      required: [id, windowKind, name, reason, suppressAlerts, blockChanges, allowEmergencyOverride, scopeEnvironmentId, scopeOwnerId, teamId, resourceId, startsAt, endsAt, createdByUserId, cancelledByUserId, cancelledAt, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        windowKind:
+          type: string
+          enum: [maintenance_window, change_freeze]
+        name:
+          type: string
+        reason:
+          type: string
+        suppressAlerts:
+          type: boolean
+        blockChanges:
+          type: boolean
+        allowEmergencyOverride:
+          type: boolean
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          nullable: true
+        scopeOwnerId:
+          type: integer
+          format: int64
+          nullable: true
+        teamId:
+          type: integer
+          format: int64
+          nullable: true
+        resourceId:
+          type: integer
+          format: int64
+          nullable: true
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        createdByUserId:
+          type: integer
+          format: int64
+        cancelledByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        cancelledAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        environmentName:
+          type: string
+          nullable: true
+        environmentTier:
+          type: string
+          nullable: true
+        teamName:
+          type: string
+          nullable: true
+    GovernanceWindowListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GovernanceWindow"
+    GovernanceWindowSummary:
+      type: object
+      required: [id, windowKind, name, reason, allowEmergencyOverride, startsAt, endsAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        windowKind:
+          type: string
+          enum: [maintenance_window, change_freeze]
+        name:
+          type: string
+        reason:
+          type: string
+        allowEmergencyOverride:
+          type: boolean
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+    GovernanceWindowCreateRequest:
+      type: object
+      required: [windowKind, name, startsAt, endsAt]
+      additionalProperties: false
+      properties:
+        windowKind:
+          type: string
+          enum: [maintenance_window, change_freeze]
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        reason:
+          type: string
+          maxLength: 500
+        suppressAlerts:
+          type: boolean
+        blockChanges:
+          type: boolean
+        allowEmergencyOverride:
+          type: boolean
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeOwnerId:
+          type: integer
+          format: int64
+          minimum: 1
+        teamId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+    GovernanceWindowCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+    ChangeRequest:
+      type: object
+      required: [id, changeKey, title, description, changeType, riskLevel, status, resourceId, scopeEnvironmentId, scopeOwnerId, owningTeamId, plannedStartAt, plannedEndAt, rollbackPlan, specSha256, requesterUserId, approvedByUserId, approvedAt, approvalExpiresAt, rejectedByUserId, rejectionReason, freezeOverride, freezeOverrideWindowId, freezeOverrideByUserId, freezeOverrideReason, freezeOverrideAt, linkedIncidentId, startedAt, completedAt, outcomeSummary, version, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        changeKey:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        changeType:
+          type: string
+          enum: [deployment, config, database_ddl, infrastructure, runbook, other]
+        riskLevel:
+          type: string
+          enum: [low, medium, high, critical]
+        status:
+          type: string
+          enum: [draft, pending_approval, approved, executing, completed, failed, rolled_back, rejected, cancelled]
+        resourceId:
+          type: integer
+          format: int64
+          nullable: true
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          nullable: true
+        scopeOwnerId:
+          type: integer
+          format: int64
+          nullable: true
+        owningTeamId:
+          type: integer
+          format: int64
+          nullable: true
+        plannedStartAt:
+          type: string
+          format: date-time
+          nullable: true
+        plannedEndAt:
+          type: string
+          format: date-time
+          nullable: true
+        rollbackPlan:
+          type: string
+          nullable: true
+        specSha256:
+          type: string
+        requesterUserId:
+          type: integer
+          format: int64
+        approvedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        approvedAt:
+          type: string
+          format: date-time
+          nullable: true
+        approvalExpiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        rejectedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        rejectionReason:
+          type: string
+          nullable: true
+        freezeOverride:
+          type: boolean
+        freezeOverrideWindowId:
+          type: integer
+          format: int64
+          nullable: true
+        freezeOverrideByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        freezeOverrideReason:
+          type: string
+          nullable: true
+        freezeOverrideAt:
+          type: string
+          format: date-time
+          nullable: true
+        linkedIncidentId:
+          type: integer
+          format: int64
+          nullable: true
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        outcomeSummary:
+          type: string
+          nullable: true
+        version:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        environmentName:
+          type: string
+          nullable: true
+        environmentTier:
+          type: string
+          nullable: true
+        owningTeamSlug:
+          type: string
+          nullable: true
+        owningTeamName:
+          type: string
+          nullable: true
+    ChangeRequestListResponse:
+      type: object
+      required: [items, pageInfo]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChangeRequest"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    ChangeRequestCreateRequest:
+      type: object
+      required: [title, description, changeType, riskLevel]
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        description:
+          type: string
+          minLength: 1
+          maxLength: 8000
+        changeType:
+          type: string
+          enum: [deployment, config, database_ddl, infrastructure, runbook, other]
+        riskLevel:
+          type: string
+          enum: [low, medium, high, critical]
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeOwnerId:
+          type: integer
+          format: int64
+          minimum: 1
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+        plannedStartAt:
+          type: string
+          format: date-time
+        plannedEndAt:
+          type: string
+          format: date-time
+        rollbackPlan:
+          type: string
+          maxLength: 4000
+        linkedIncidentId:
+          type: integer
+          format: int64
+          minimum: 1
+    ChangeRequestPatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        description:
+          type: string
+          minLength: 1
+          maxLength: 8000
+        changeType:
+          type: string
+          enum: [deployment, config, database_ddl, infrastructure, runbook, other]
+        riskLevel:
+          type: string
+          enum: [low, medium, high, critical]
+        plannedStartAt:
+          type: string
+          format: date-time
+        plannedEndAt:
+          type: string
+          format: date-time
+        rollbackPlan:
+          type: string
+          maxLength: 4000
+    ChangeRequestApproveRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        approvalTtlHours:
+          type: integer
+          minimum: 1
+          maximum: 168
+    ChangeRequestRejectRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+    ChangeRequestStartRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        freezeOverride:
+          type: boolean
+        freezeOverrideReason:
+          type: string
+          minLength: 10
+          maxLength: 500
+    ChangeRequestCompleteRequest:
+      type: object
+      required: [outcome]
+      additionalProperties: false
+      properties:
+        outcome:
+          type: string
+          enum: [completed, failed, rolled_back]
+        outcomeSummary:
+          type: string
+          maxLength: 1000
+    ChangeRequestCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+    WebhookTargetConfig:
+      type: object
+      required: [url]
+      additionalProperties: false
+      properties:
+        url:
+          type: string
+          maxLength: 512
+        method:
+          type: string
+          enum: [POST, PUT, PATCH]
+        authMode:
+          type: string
+          enum: [none, bearer, hmac_sha256]
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 15
+    K8sAPITargetConfig:
+      type: object
+      required: [serverUrl, caCertPem, allowedNamespaces]
+      additionalProperties: false
+      properties:
+        serverUrl:
+          type: string
+          maxLength: 512
+        caCertPem:
+          type: string
+        allowedNamespaces:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: string
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 15
+    CIPipelineTargetConfig:
+      type: object
+      required: [provider, baseUrl]
+      additionalProperties: false
+      properties:
+        provider:
+          type: string
+          enum: [github_actions, gitlab_ci]
+        baseUrl:
+          type: string
+          maxLength: 512
+        owner:
+          type: string
+          maxLength: 128
+        repo:
+          type: string
+          maxLength: 128
+        projectId:
+          type: string
+          maxLength: 128
+        allowedWorkflows:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+        allowedRefs:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+        caCertPem:
+          type: string
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 15
+    RunbookTargetConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        webhook:
+          $ref: "#/components/schemas/WebhookTargetConfig"
+        k8sApi:
+          $ref: "#/components/schemas/K8sAPITargetConfig"
+        ciPipeline:
+          $ref: "#/components/schemas/CIPipelineTargetConfig"
+    RunbookTarget:
+      type: object
+      required: [id, name, targetType, description, config, hasSecret, enabled, version, createdByUserId, updatedByUserId, createdAt, updatedAt]
+      additionalProperties: false
+      description: Non-secret runbook execution target metadata. Auth secrets and ciphertexts are never serialized.
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        targetType:
+          type: string
+          enum: [webhook, k8s_api, ci_pipeline]
+        description:
+          type: string
+        config:
+          $ref: "#/components/schemas/RunbookTargetConfig"
+        hasSecret:
+          type: boolean
+        enabled:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+        createdByUserId:
+          type: integer
+          format: int64
+        updatedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    RunbookTargetListResponse:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunbookTarget"
+    RunbookTargetCreateRequest:
+      type: object
+      required: [name, targetType, config]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        targetType:
+          type: string
+          enum: [webhook, k8s_api, ci_pipeline]
+        description:
+          type: string
+          maxLength: 500
+        config:
+          $ref: "#/components/schemas/RunbookTargetConfig"
+        authSecret:
+          type: string
+          writeOnly: true
+        enabled:
+          type: boolean
+    RunbookTargetUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 500
+        config:
+          $ref: "#/components/schemas/RunbookTargetConfig"
+        authSecret:
+          type: string
+          writeOnly: true
+        clearSecret:
+          type: boolean
+        enabled:
+          type: boolean
+    RunbookParamSchema:
+      type: object
+      required: [name, format]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+        format:
+          type: string
+          enum: [plain_text, k8s_dns_label, k8s_dns_subdomain, git_ref, alnum_slug, int_range, enum, bool]
+        required:
+          type: boolean
+        description:
+          type: string
+          maxLength: 256
+        default: {}
+        minInt:
+          type: integer
+          nullable: true
+        maxInt:
+          type: integer
+          nullable: true
+        enumValues:
+          type: array
+          items:
+            type: string
+    RunbookActionConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        defaultNamespace:
+          type: string
+        defaultDeployment:
+          type: string
+        defaultNodeName:
+          type: string
+        defaultWorkflowId:
+          type: string
+        defaultRef:
+          type: string
+        staticPayload:
+          type: object
+          additionalProperties:
+            type: string
+    RunbookVersion:
+      type: object
+      required: [id, runbookId, version, targetId, actionKind, sopMarkdown, parametersSchema, actionConfig, specSha256, createdByUserId, createdAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        runbookId:
+          type: integer
+          format: int64
+        version:
+          type: integer
+        targetId:
+          type: integer
+          format: int64
+          nullable: true
+        actionKind:
+          type: string
+          enum: [sop_only, webhook_call, k8s_rollout_restart, k8s_scale_deployment, k8s_cordon_node, k8s_uncordon_node, ci_dispatch]
+        sopMarkdown:
+          type: string
+        parametersSchema:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunbookParamSchema"
+        actionConfig:
+          $ref: "#/components/schemas/RunbookActionConfig"
+        specSha256:
+          type: string
+        createdByUserId:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+    Runbook:
+      type: object
+      required: [id, slug, name, description, owningTeamId, scopeEnvironmentId, scopeOwnerId, isGlobal, targetId, actionKind, requiresApproval, latestVersion, publishedVersion, status, createdByUserId, updatedByUserId, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        slug:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        owningTeamId:
+          type: integer
+          format: int64
+          nullable: true
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          nullable: true
+        scopeOwnerId:
+          type: integer
+          format: int64
+          nullable: true
+        isGlobal:
+          type: boolean
+        targetId:
+          type: integer
+          format: int64
+          nullable: true
+        actionKind:
+          type: string
+          enum: [sop_only, webhook_call, k8s_rollout_restart, k8s_scale_deployment, k8s_cordon_node, k8s_uncordon_node, ci_dispatch]
+        requiresApproval:
+          type: boolean
+        ruleKey:
+          type: string
+          nullable: true
+        resourceType:
+          type: string
+          nullable: true
+        latestVersion:
+          type: integer
+        publishedVersion:
+          type: integer
+          nullable: true
+        status:
+          type: string
+          enum: [draft, published, archived]
+        createdByUserId:
+          type: integer
+          format: int64
+        updatedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        targetName:
+          type: string
+          nullable: true
+        targetType:
+          type: string
+          nullable: true
+        environmentName:
+          type: string
+          nullable: true
+        environmentTier:
+          type: string
+          nullable: true
+        owningTeamName:
+          type: string
+          nullable: true
+    RunbookDetail:
+      type: object
+      required: [runbook, versions]
+      additionalProperties: false
+      properties:
+        runbook:
+          $ref: "#/components/schemas/Runbook"
+        versions:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunbookVersion"
+    SuggestedRunbookSummary:
+      type: object
+      required: [id, slug, name, actionKind, requiresApproval, publishedVersion, matchReason]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        slug:
+          type: string
+        name:
+          type: string
+        actionKind:
+          type: string
+        requiresApproval:
+          type: boolean
+        publishedVersion:
+          type: integer
+        matchReason:
+          type: string
+        ruleKey:
+          type: string
+          nullable: true
+        resourceType:
+          type: string
+          nullable: true
+    RunbookListResponse:
+      type: object
+      required: [items, pageInfo]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Runbook"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    RunbookCreateRequest:
+      type: object
+      required: [slug, name, actionKind, sopMarkdown]
+      additionalProperties: false
+      properties:
+        slug:
+          type: string
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 500
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeOwnerId:
+          type: integer
+          format: int64
+          minimum: 1
+        isGlobal:
+          type: boolean
+        targetId:
+          type: integer
+          format: int64
+          minimum: 1
+        actionKind:
+          type: string
+          enum: [sop_only, webhook_call, k8s_rollout_restart, k8s_scale_deployment, k8s_cordon_node, k8s_uncordon_node, ci_dispatch]
+        requiresApproval:
+          type: boolean
+        ruleKey:
+          type: string
+          maxLength: 64
+        resourceType:
+          type: string
+          maxLength: 64
+        sopMarkdown:
+          type: string
+          minLength: 1
+        parametersSchema:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/RunbookParamSchema"
+        actionConfig:
+          $ref: "#/components/schemas/RunbookActionConfig"
+    RunbookVersionCreateRequest:
+      type: object
+      required: [sopMarkdown]
+      additionalProperties: false
+      properties:
+        targetId:
+          type: integer
+          format: int64
+          minimum: 1
+        actionKind:
+          type: string
+          enum: [sop_only, webhook_call, k8s_rollout_restart, k8s_scale_deployment, k8s_cordon_node, k8s_uncordon_node, ci_dispatch]
+        sopMarkdown:
+          type: string
+          minLength: 1
+        parametersSchema:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/RunbookParamSchema"
+        actionConfig:
+          $ref: "#/components/schemas/RunbookActionConfig"
+    RunbookPublishRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          minimum: 1
+    RunbookDryRunRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeOwnerId:
+          type: integer
+          format: int64
+          minimum: 1
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+        params:
+          type: object
+          additionalProperties: true
+    RunbookDryRunBlastRadiusSummary:
+      type: object
+      required: [rootResourceId, hardImpactCount, degradedImpactCount, riskImpactCount, affectedEnvironments, affectedTeams, restrictedCount, hasProductionResources]
+      additionalProperties: false
+      properties:
+        rootResourceId:
+          type: integer
+          format: int64
+        hardImpactCount:
+          type: integer
+        degradedImpactCount:
+          type: integer
+        riskImpactCount:
+          type: integer
+        affectedEnvironments:
+          type: integer
+        affectedTeams:
+          type: integer
+        restrictedCount:
+          type: integer
+        hasProductionResources:
+          type: boolean
+    RunbookDryRunResponse:
+      type: object
+      required: [runbookId, runbookSlug, runbookVersion, actionKind, targetId, validatedParams, paramsSha256, resolvedResource, blastRadius, activeBlockingFreezes, blockedByFreeze, requiresApproval, approvalPolicy, requiresProductionMfa, actionPreview]
+      additionalProperties: false
+      properties:
+        runbookId:
+          type: integer
+          format: int64
+        runbookSlug:
+          type: string
+        runbookVersion:
+          type: integer
+        actionKind:
+          type: string
+        targetId:
+          type: integer
+          format: int64
+          nullable: true
+        targetName:
+          type: string
+          nullable: true
+        targetType:
+          type: string
+          nullable: true
+        targetVersion:
+          type: integer
+          format: int64
+          nullable: true
+        validatedParams:
+          type: object
+          additionalProperties: true
+        paramsSha256:
+          type: string
+        resolvedResource:
+          oneOf:
+            - $ref: "#/components/schemas/IncidentResourceSummary"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        blastRadius:
+          oneOf:
+            - $ref: "#/components/schemas/RunbookDryRunBlastRadiusSummary"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        activeBlockingFreezes:
+          type: array
+          items:
+            $ref: "#/components/schemas/GovernanceWindowSummary"
+        blockedByFreeze:
+          type: boolean
+        requiresApproval:
+          type: boolean
+        approvalPolicy:
+          type: string
+        requiresProductionMfa:
+          type: boolean
+        actionPreview:
+          type: object
+          additionalProperties: true
+    RunbookExecution:
+      type: object
+      required: [id, executionKey, runbookId, runbookVersion, targetId, targetVersion, resourceId, scopeEnvironmentId, scopeOwnerId, owningTeamId, linkedIncidentId, linkedChangeId, dryRun, params, paramsSha256, status, requestedByUserId, approvedByUserId, approvedAt, approvalExpiresAt, rejectedByUserId, rejectionReason, executedByUserId, freezeOverride, freezeOverrideWindowId, freezeOverrideByUserId, freezeOverrideReason, freezeOverrideAt, leaseExpiresAt, httpStatus, outputSummary, errorCode, startedAt, completedAt, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        executionKey:
+          type: string
+        runbookId:
+          type: integer
+          format: int64
+        runbookSlug:
+          type: string
+        runbookName:
+          type: string
+        actionKind:
+          type: string
+        runbookVersion:
+          type: integer
+        targetId:
+          type: integer
+          format: int64
+          nullable: true
+        targetVersion:
+          type: integer
+          format: int64
+          nullable: true
+        resourceId:
+          type: integer
+          format: int64
+          nullable: true
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          nullable: true
+        scopeOwnerId:
+          type: integer
+          format: int64
+          nullable: true
+        owningTeamId:
+          type: integer
+          format: int64
+          nullable: true
+        linkedIncidentId:
+          type: integer
+          format: int64
+          nullable: true
+        linkedChangeId:
+          type: integer
+          format: int64
+          nullable: true
+        dryRun:
+          type: boolean
+        params:
+          type: object
+          additionalProperties: true
+        paramsSha256:
+          type: string
+        status:
+          type: string
+          enum: [pending_approval, approved, running, succeeded, failed, rejected, cancelled, unknown]
+        requestedByUserId:
+          type: integer
+          format: int64
+        approvedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        approvedAt:
+          type: string
+          format: date-time
+          nullable: true
+        approvalExpiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        rejectedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        rejectionReason:
+          type: string
+          nullable: true
+        executedByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        freezeOverride:
+          type: boolean
+        freezeOverrideWindowId:
+          type: integer
+          format: int64
+          nullable: true
+        freezeOverrideByUserId:
+          type: integer
+          format: int64
+          nullable: true
+        freezeOverrideReason:
+          type: string
+          nullable: true
+        freezeOverrideAt:
+          type: string
+          format: date-time
+          nullable: true
+        leaseExpiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        httpStatus:
+          type: integer
+          nullable: true
+        outputSummary:
+          type: string
+          nullable: true
+        errorCode:
+          type: string
+          nullable: true
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    RunbookExecutionCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeOwnerId:
+          type: integer
+          format: int64
+          minimum: 1
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+        linkedIncidentId:
+          type: integer
+          format: int64
+          minimum: 1
+        linkedChangeId:
+          type: integer
+          format: int64
+          minimum: 1
+        params:
+          type: object
+          additionalProperties: true
+    RunbookExecutionApproveRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        approvalTtlHours:
+          type: integer
+          minimum: 1
+          maximum: 168
+    RunbookExecutionRejectRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+    RunbookExecutionExecuteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        freezeOverride:
+          type: boolean
+        freezeOverrideReason:
+          type: string
+          minLength: 10
+          maxLength: 500
+    RunbookExecutionListResponse:
+      type: object
+      required: [items, pageInfo]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunbookExecution"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"

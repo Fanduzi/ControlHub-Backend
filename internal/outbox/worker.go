@@ -42,6 +42,7 @@ type Event struct {
 	ID               uint64
 	EventUUID        string
 	EventType        string
+	AggregateType    string
 	AggregateID      uint64
 	AggregateVersion uint64
 	DedupeKey        string
@@ -318,8 +319,9 @@ func (w *Worker) processClaimedEvent(ctx context.Context, row Event) {
 		return
 	}
 
-	// Send-time incident staleness check ([W1-P0-16]): avoid paging stale triggered/escalated events.
-	if row.AggregateID > 0 && strings.HasPrefix(row.EventType, "incident.") {
+	// Send-time incident staleness check ([W1-P0-16], [W1-P0-11]): avoid paging stale
+	// triggered/escalated incident events, strictly gated by aggregate_type == incident.
+	if (row.AggregateType == "" || row.AggregateType == "incident") && row.AggregateID > 0 && strings.HasPrefix(row.EventType, "incident.") {
 		curStatus, _, exists, stErr := w.store.GetIncidentState(ctx, row.AggregateID)
 		if stErr == nil && (!exists || isSupersededIncidentEvent(row.EventType, curStatus)) {
 			_, _ = w.store.CompleteWithFence(finishCtx, row.ID, row.LeaseToken, "superseded", 0, "")
@@ -612,6 +614,74 @@ func MarshalSanitizedIncidentPayload(in IncidentPayloadInput) (string, error) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return "", fmt.Errorf("marshal sanitized outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
+// GovernancePayloadInput supplies strictly allowlisted non-secret metadata for
+// change_request, runbook_execution, and governance_window outbox events.
+// NEVER place raw request payloads, runbook params, secrets, or emails in Summary.
+type GovernancePayloadInput struct {
+	EventType        string
+	OccurredAt       time.Time
+	ActorUserID      *uint64
+	TargetResourceID *uint64
+	EntityType       string
+	EntityID         uint64
+	EntityKey        string
+	Title            string
+	Status           string
+	RiskLevel        string
+	WindowKind       string
+	FreezeOverride   bool
+	ConsolePath      string
+}
+
+// MarshalSanitizedGovernancePayload builds an allowlist-only JSON payload for
+// change.*, runbook.*, and governance_window.* outbox events.
+func MarshalSanitizedGovernancePayload(in GovernancePayloadInput) (string, error) {
+	if !model.IsSupportedGovernanceWebhookEvent(in.EventType) {
+		return "", fmt.Errorf("unsupported outbox event type %q", in.EventType)
+	}
+	occurredAt := in.OccurredAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+	summary := map[string]any{
+		"entityType": sanitizeBoundedText(in.EntityType, 32),
+		"entityId":   in.EntityID,
+	}
+	if in.EntityKey != "" {
+		summary["entityKey"] = sanitizeBoundedText(in.EntityKey, 64)
+	}
+	if in.Title != "" {
+		summary["title"] = sanitizeBoundedText(in.Title, maxOutboxTitleRunes)
+	}
+	if in.Status != "" {
+		summary["status"] = sanitizeBoundedText(in.Status, 32)
+	}
+	if in.RiskLevel != "" {
+		summary["riskLevel"] = sanitizeBoundedText(in.RiskLevel, 16)
+	}
+	if in.WindowKind != "" {
+		summary["windowKind"] = sanitizeBoundedText(in.WindowKind, 32)
+	}
+	if in.FreezeOverride {
+		summary["freezeOverride"] = true
+	}
+	if in.ConsolePath != "" {
+		summary["consolePath"] = sanitizeBoundedText(in.ConsolePath, 128)
+	}
+	ev := model.GovernanceWebhookEvent{
+		EventType:        in.EventType,
+		OccurredAt:       occurredAt,
+		ActorUserID:      in.ActorUserID,
+		TargetResourceID: in.TargetResourceID,
+		Summary:          summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized governance outbox payload: %w", err)
 	}
 	return string(raw), nil
 }

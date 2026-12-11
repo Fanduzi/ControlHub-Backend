@@ -118,6 +118,9 @@ func handleGetIncident(svc incidentAPI) http.HandlerFunc {
 			writeIncidentError(w, err)
 			return
 		}
+		if detail.SuggestedRunbooks == nil {
+			detail.SuggestedRunbooks = []model.SuggestedRunbookSummary{}
+		}
 		writeJSON(w, http.StatusOK, detail)
 	}
 }

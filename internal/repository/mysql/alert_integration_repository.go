@@ -376,7 +376,7 @@ func (r *AlertIntegrationRepository) ListActiveSilencesAt(ctx context.Context, n
 	rows, err := r.db.QueryContext(ctx, `
 		select `+alertSilenceSelectCols+`
 		from alert_silences s
-		where s.expired_at is null and s.starts_at <= ? and s.ends_at > ?
+		where s.kind = 'silence' and s.expired_at is null and s.starts_at <= ? and s.ends_at > ?
 		order by s.id asc
 	`, nowUTC, nowUTC)
 	if err != nil {
@@ -475,11 +475,28 @@ func (r *AlertIntegrationRepository) CreateAlertSilenceWithAudit(
 	if err := validateIntegrationRefsTx(ctx, tx, scopeEnvID, scopeOwnerID, nil, req.TeamID); err != nil {
 		return model.AlertSilence{}, err
 	}
-	if scopeOwnerID == nil && req.TeamID != nil {
+	if req.TeamID != nil {
 		var teamOwner sql.Null[uint64]
 		if err := tx.QueryRowContext(ctx, `select owner_id from teams where id = ? and archived_at is null`, *req.TeamID).Scan(&teamOwner); err == nil && teamOwner.Valid {
 			v := teamOwner.V
-			scopeOwnerID = &v
+			if scopeOwnerID != nil && *scopeOwnerID != v {
+				return model.AlertSilence{}, fmt.Errorf("%w: scopeOwnerId does not match team owner", service.ErrValidationFailed)
+			}
+			if scopeOwnerID == nil {
+				scopeOwnerID = &v
+			}
+		}
+	}
+	// [W1-P0-3]: Enforce strict AccessScope rule containment on resolved (env, owner)
+	// whenever caller supplied env/owner or omitted both teamId and resourceId.
+	if scope, ok := model.AccessScopeFromContext(ctx); ok && scope.IsRestricted() {
+		if req.TeamID != nil && !scope.HasTeam(*req.TeamID) {
+			return model.AlertSilence{}, service.ErrAlertSilenceNotFound
+		}
+		if req.ResourceID == nil && (req.TeamID == nil || req.ScopeEnvironmentID != nil || req.ScopeOwnerID != nil) {
+			if !scope.AllowsExplicitScopeDimensions(scopeEnvID, scopeOwnerID) {
+				return model.AlertSilence{}, service.ErrQueryCredentialForbidden
+			}
 		}
 	}
 

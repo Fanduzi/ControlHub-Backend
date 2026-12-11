@@ -43,71 +43,36 @@ type eligiblePageTarget struct {
 	DisplayName string
 }
 
-// ProcessDueEscalations claims due triggered incidents using strict lock order:
-// incidents FIRST, then incident_escalation_state via FOR UPDATE OF i, s SKIP LOCKED ([W2-P0-5]).
-// Resolves target eligibility (active + team member + live AccessScope, [W2-P0-4]),
-// falls through steps or to fallback_webhook_id so pages are never dropped,
-// advances escalation state using DB NOW(6), appends a timeline entry, and
-// enqueues incident.escalated into ops_event_outbox in the SAME transaction.
+// ProcessDueEscalations runs a non-locking candidate scan for due escalations,
+// then processes EACH incident inside its own isolated READ COMMITTED transaction
+// obeying strict lock order: incidents FIRST (`FOR UPDATE OF i SKIP LOCKED`),
+// then incident_escalation_state SECOND (`FOR UPDATE OF s SKIP LOCKED`) ([W1-P0-12]).
+// A failure on one poisoned incident rolls back only that incident and never
+// prevents healthy sibling incidents in the batch from escalating.
 func (r *EscalationRepository) ProcessDueEscalations(ctx context.Context, limit int) (int, error) {
 	if r == nil || r.db == nil || limit <= 0 {
 		return 0, nil
 	}
 
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return 0, fmt.Errorf("begin escalation tick tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `
-		select i.id, i.incident_key, i.title, i.severity, i.status, i.source, i.version,
-		       i.resource_id, i.scope_environment_id, i.scope_owner_id, i.owning_team_id,
-		       coalesce(e.slug, ''), coalesce(t.slug, ''), coalesce(r.display_name, ''),
-		       s.policy_id, s.current_step_order, s.repeat_iteration,
-		       p.repeat_count, p.active, p.fallback_webhook_id,
-		       now(6)
-		from incidents i
-		join incident_escalation_state s on s.incident_id = i.id
-		join escalation_policies p on p.id = s.policy_id
-		left join environments e on e.id = i.scope_environment_id
-		left join teams t on t.id = i.owning_team_id
-		left join resources r on r.id = i.resource_id
-		where i.status = 'triggered'
-		  and s.active = 1
-		  and s.next_escalation_at <= now(6)
-		order by s.next_escalation_at asc, i.id asc
+	// Step 1 (non-locking read): collect candidate due incident IDs.
+	rows, err := r.db.QueryContext(ctx, `
+		select incident_id
+		from incident_escalation_state
+		where active = 1 and next_escalation_at <= now(6)
+		order by next_escalation_at asc, incident_id asc
 		limit ?
-		for update of i, s skip locked
 	`, limit)
 	if err != nil {
-		return 0, fmt.Errorf("claim due escalations: %w", err)
+		return 0, fmt.Errorf("scan due escalation candidates: %w", err)
 	}
-
-	due := make([]dueEscalationRow, 0, limit)
+	candidateIDs := make([]uint64, 0, limit)
 	for rows.Next() {
-		var item dueEscalationRow
-		var resID, envID, ownID, teamID, fallbackWH sql.Null[uint64]
-		var activeInt int
-		if scanErr := rows.Scan(
-			&item.IncidentID, &item.IncidentKey, &item.Title, &item.Severity, &item.Status, &item.Source, &item.Version,
-			&resID, &envID, &ownID, &teamID,
-			&item.EnvSlug, &item.TeamSlug, &item.ResourceDisplayName,
-			&item.PolicyID, &item.CurrentStepOrder, &item.RepeatIteration,
-			&item.RepeatCount, &activeInt, &fallbackWH,
-			&item.DBNow,
-		); scanErr != nil {
+		var incID uint64
+		if scanErr := rows.Scan(&incID); scanErr != nil {
 			_ = rows.Close()
-			return 0, fmt.Errorf("scan due escalation: %w", scanErr)
+			return 0, fmt.Errorf("scan due escalation candidate id: %w", scanErr)
 		}
-		item.ResourceID = nullUint64ToPtr(resID)
-		item.ScopeEnvironmentID = nullUint64ToPtr(envID)
-		item.ScopeOwnerID = nullUint64ToPtr(ownID)
-		item.OwningTeamID = nullUint64ToPtr(teamID)
-		item.PolicyActive = activeInt != 0
-		item.FallbackWebhookID = nullUint64ToPtr(fallbackWH)
-		item.DBNow = item.DBNow.UTC()
-		due = append(due, item)
+		candidateIDs = append(candidateIDs, incID)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -115,24 +80,95 @@ func (r *EscalationRepository) ProcessDueEscalations(ctx context.Context, limit 
 	}
 	_ = rows.Close()
 
-	if len(due) == 0 {
-		if err := tx.Commit(); err != nil {
-			return 0, err
-		}
+	if len(candidateIDs) == 0 {
 		return 0, nil
 	}
 
+	// Step 2: process each candidate in its own isolated READ COMMITTED tx.
 	processed := 0
-	for _, row := range due {
-		if err := r.executeOneEscalationTx(ctx, tx, row); err != nil {
-			return processed, err
+	var batchErrs []error
+	for _, incidentID := range candidateIDs {
+		didProcess, procErr := r.processOneIncidentEscalation(ctx, incidentID)
+		if procErr != nil {
+			batchErrs = append(batchErrs, fmt.Errorf("incident %d: %w", incidentID, procErr))
+			continue
 		}
-		processed++
+		if didProcess {
+			processed++
+		}
+	}
+	return processed, errors.Join(batchErrs...)
+}
+
+func (r *EscalationRepository) processOneIncidentEscalation(ctx context.Context, incidentID uint64) (bool, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin escalation tick tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Statement 1: lock incidents ONLY FIRST (matches TransitionIncidentWithAudit & ingestResolvedAlertTx).
+	var item dueEscalationRow
+	var resID, envID, ownID, teamID sql.Null[uint64]
+	err = tx.QueryRowContext(ctx, `
+		select i.id, i.incident_key, i.title, i.severity, i.status, i.source, i.version,
+		       i.resource_id, i.scope_environment_id, i.scope_owner_id, i.owning_team_id,
+		       coalesce(e.slug, ''), coalesce(t.slug, ''), coalesce(r.display_name, ''),
+		       now(6)
+		from incidents i
+		left join environments e on e.id = i.scope_environment_id
+		left join teams t on t.id = i.owning_team_id
+		left join resources r on r.id = i.resource_id
+		where i.id = ? and i.status = 'triggered'
+		for update of i skip locked
+	`, incidentID).Scan(
+		&item.IncidentID, &item.IncidentKey, &item.Title, &item.Severity, &item.Status, &item.Source, &item.Version,
+		&resID, &envID, &ownID, &teamID,
+		&item.EnvSlug, &item.TeamSlug, &item.ResourceDisplayName,
+		&item.DBNow,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock incident for escalation: %w", err)
+	}
+	item.ResourceID = nullUint64ToPtr(resID)
+	item.ScopeEnvironmentID = nullUint64ToPtr(envID)
+	item.ScopeOwnerID = nullUint64ToPtr(ownID)
+	item.OwningTeamID = nullUint64ToPtr(teamID)
+	item.DBNow = item.DBNow.UTC()
+
+	// Statement 2: lock incident_escalation_state SECOND after incidents lock is held.
+	var activeInt int
+	var fallbackWH sql.Null[uint64]
+	err = tx.QueryRowContext(ctx, `
+		select s.policy_id, s.current_step_order, s.repeat_iteration,
+		       p.repeat_count, p.active, p.fallback_webhook_id
+		from incident_escalation_state s
+		join escalation_policies p on p.id = s.policy_id
+		where s.incident_id = ? and s.active = 1 and s.next_escalation_at <= now(6)
+		for update of s skip locked
+	`, incidentID).Scan(
+		&item.PolicyID, &item.CurrentStepOrder, &item.RepeatIteration,
+		&item.RepeatCount, &activeInt, &fallbackWH,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock escalation state: %w", err)
+	}
+	item.PolicyActive = activeInt != 0
+	item.FallbackWebhookID = nullUint64ToPtr(fallbackWH)
+
+	if err := r.executeOneEscalationTx(ctx, tx, item); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit escalation tick tx: %w", err)
+		return false, fmt.Errorf("commit incident escalation tx: %w", err)
 	}
-	return processed, nil
+	return true, nil
 }
 
 func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *sql.Tx, row dueEscalationRow) error {
@@ -390,11 +426,15 @@ func resolveScheduleOnCallUserIDsTx(ctx context.Context, tx *sql.Tx, scheduleID 
 	if err != nil {
 		return nil, err
 	}
+	specVersions, err := loadOncallSpecVersions(ctx, tx, scheduleID)
+	if err != nil {
+		return nil, err
+	}
 	overrides, err := loadOncallOverrides(ctx, tx, scheduleID)
 	if err != nil {
 		return nil, err
 	}
-	seg, _ := service.ResolveCurrentOnCall(spec, membersMap[scheduleID], overrides, atUTC)
+	seg, _ := service.ResolveVersionedCurrentOnCall(specVersions, spec, membersMap[scheduleID], overrides, atUTC)
 	if seg == nil || seg.UserID == 0 {
 		return nil, nil
 	}

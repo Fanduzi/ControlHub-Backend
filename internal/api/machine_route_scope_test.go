@@ -213,6 +213,39 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"escalation policy detail stays operator session only", http.MethodGet, "/escalation-policies/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"escalation policy update stays operator session only", http.MethodPatch, "/escalation-policies/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"escalation policy delete stays operator session only", http.MethodDelete, "/escalation-policies/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"governance windows list stays operator session only", http.MethodGet, "/governance-windows", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"governance windows create stays operator session only", http.MethodPost, "/governance-windows", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"governance window detail stays operator session only", http.MethodGet, "/governance-windows/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"governance window cancel stays operator session only", http.MethodPost, "/governance-windows/1/cancel", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"changes list stays operator session only", http.MethodGet, "/changes", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"changes create stays operator session only", http.MethodPost, "/changes", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change detail stays operator session only", http.MethodGet, "/changes/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change patch stays operator session only", http.MethodPatch, "/changes/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change submit stays operator session only", http.MethodPost, "/changes/1/submit", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change approve stays operator session only", http.MethodPost, "/changes/1/approve", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change reject stays operator session only", http.MethodPost, "/changes/1/reject", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change start stays operator session only", http.MethodPost, "/changes/1/start", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change complete stays operator session only", http.MethodPost, "/changes/1/complete", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change cancel stays operator session only", http.MethodPost, "/changes/1/cancel", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin runbook targets list stays operator session only", http.MethodGet, "/admin/runbook-targets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin runbook targets create stays operator session only", http.MethodPost, "/admin/runbook-targets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin runbook target detail stays operator session only", http.MethodGet, "/admin/runbook-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin runbook target update stays operator session only", http.MethodPatch, "/admin/runbook-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin runbook target delete stays operator session only", http.MethodDelete, "/admin/runbook-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbooks list stays operator session only", http.MethodGet, "/runbooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbooks create stays operator session only", http.MethodPost, "/runbooks", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook detail stays operator session only", http.MethodGet, "/runbooks/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook versions create stays operator session only", http.MethodPost, "/runbooks/1/versions", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook publish stays operator session only", http.MethodPost, "/runbooks/1/publish", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook archive stays operator session only", http.MethodPost, "/runbooks/1/archive", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook dry-run stays operator session only", http.MethodPost, "/runbooks/1/dry-run", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook execution create stays operator session only", http.MethodPost, "/runbooks/1/executions", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook executions list stays operator session only", http.MethodGet, "/runbook-executions", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook execution detail stays operator session only", http.MethodGet, "/runbook-executions/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook execution approve stays operator session only", http.MethodPost, "/runbook-executions/1/approve", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook execution reject stays operator session only", http.MethodPost, "/runbook-executions/1/reject", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook execution execute stays operator session only", http.MethodPost, "/runbook-executions/1/execute", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"runbook execution cancel stays operator session only", http.MethodPost, "/runbook-executions/1/cancel", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -238,6 +271,11 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.EscalationPolicyService = &stubEscalationPolicyBoundaryAPI{}
 			server.deps.BlastRadiusService = &stubBlastRadiusBoundaryAPI{}
 			server.deps.ProbeConfigService = &stubProbeConfigBoundaryAPI{}
+			server.deps.GovernanceWindowService = &stubGovernanceWindowBoundaryAPI{}
+			server.deps.ChangeRequestService = &stubChangeRequestBoundaryAPI{}
+			server.deps.RunbookTargetService = &stubRunbookTargetBoundaryAPI{}
+			server.deps.RunbookService = &stubRunbookBoundaryAPI{}
+			server.deps.RunbookExecutionService = &stubRunbookExecutionBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

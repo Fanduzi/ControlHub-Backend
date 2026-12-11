@@ -134,14 +134,19 @@ func (r *OncallRepository) GetOncallScheduleSnapshot(ctx context.Context, id uin
 	if err != nil {
 		return nil, err
 	}
+	specVersions, err := loadOncallSpecVersions(ctx, r.db, sched.ID)
+	if err != nil {
+		return nil, err
+	}
 	overrides, err := loadOncallOverrides(ctx, r.db, sched.ID)
 	if err != nil {
 		return nil, err
 	}
 	return &service.OncallScheduleSnapshot{
-		Schedule:   sched,
-		AllMembers: membersBySched[sched.ID],
-		Overrides:  overrides,
+		Schedule:     sched,
+		SpecVersions: specVersions,
+		AllMembers:   membersBySched[sched.ID],
+		Overrides:    overrides,
 	}, nil
 }
 
@@ -198,6 +203,14 @@ func (r *OncallRepository) CreateOncallScheduleWithAudit(
 			return model.OncallSchedule{}, fmt.Errorf("insert rotation member: %w", err)
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `
+		insert into oncall_schedule_spec_versions (
+			schedule_id, timezone, rotation_start_date, handoff_time, shift_length_days,
+			effective_from, effective_to, created_at
+		) values (?, ?, ?, ?, ?, ?, null, ?)
+	`, scheduleID, req.Timezone, req.RotationStartDate, req.HandoffTime, req.ShiftLengthDays, effFrom, nowUTC); err != nil {
+		return model.OncallSchedule{}, fmt.Errorf("insert initial schedule spec version: %w", err)
+	}
 
 	changes := []model.AuditChange{
 		{Field: "oncallSchedule.id", Operation: model.AuditChangeAdd, After: scheduleID},
@@ -233,10 +246,12 @@ func (r *OncallRepository) UpdateOncallScheduleWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	teamID, prevName, err := lockScopedOncallScheduleTx(ctx, tx, id)
+	curRow, err := lockScopedOncallScheduleTx(ctx, tx, id)
 	if err != nil {
 		return model.OncallSchedule{}, err
 	}
+	teamID := curRow.teamID
+	prevName := curRow.name
 
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	setClauses := []string{"updated_at = ?"}
@@ -244,6 +259,12 @@ func (r *OncallRepository) UpdateOncallScheduleWithAudit(
 	changes := []model.AuditChange{
 		{Field: "oncallSchedule.id", Operation: model.AuditChangeUpdate, After: id},
 	}
+
+	nextTZ := curRow.timezone
+	nextStart := curRow.rotationStartDate
+	nextHandoff := curRow.handoffTime
+	nextShiftDays := curRow.shiftLengthDays
+	specChanged := false
 
 	if req.Name != nil {
 		setClauses = append(setClauses, "name = ?")
@@ -253,21 +274,29 @@ func (r *OncallRepository) UpdateOncallScheduleWithAudit(
 	if req.Timezone != nil {
 		setClauses = append(setClauses, "timezone = ?")
 		args = append(args, *req.Timezone)
+		nextTZ = *req.Timezone
+		specChanged = true
 		changes = append(changes, model.AuditChange{Field: "oncallSchedule.timezone", Operation: model.AuditChangeUpdate, After: *req.Timezone})
 	}
 	if req.RotationStartDate != nil {
 		setClauses = append(setClauses, "rotation_start_date = ?")
 		args = append(args, *req.RotationStartDate)
+		nextStart = *req.RotationStartDate
+		specChanged = true
 		changes = append(changes, model.AuditChange{Field: "oncallSchedule.rotationStartDate", Operation: model.AuditChangeUpdate, After: *req.RotationStartDate})
 	}
 	if req.HandoffTime != nil {
 		setClauses = append(setClauses, "handoff_time = ?")
 		args = append(args, *req.HandoffTime)
+		nextHandoff = *req.HandoffTime
+		specChanged = true
 		changes = append(changes, model.AuditChange{Field: "oncallSchedule.handoffTime", Operation: model.AuditChangeUpdate, After: *req.HandoffTime})
 	}
 	if req.ShiftLengthDays != nil {
 		setClauses = append(setClauses, "shift_length_days = ?")
 		args = append(args, *req.ShiftLengthDays)
+		nextShiftDays = *req.ShiftLengthDays
+		specChanged = true
 		changes = append(changes, model.AuditChange{Field: "oncallSchedule.shiftLengthDays", Operation: model.AuditChangeUpdate, After: *req.ShiftLengthDays})
 	}
 	if req.Active != nil {
@@ -286,6 +315,39 @@ func (r *OncallRepository) UpdateOncallScheduleWithAudit(
 			return model.OncallSchedule{}, conflict
 		}
 		return model.OncallSchedule{}, fmt.Errorf("update on-call schedule: %w", err)
+	}
+
+	// [W1-P0-12]: Version schedule civil-time spec edits at cutover so past shifts
+	// and the active shift remain immutable until the next scheduled handoff.
+	if specChanged {
+		cutover := nowUTC
+		if cutoverAt != nil && !cutoverAt.IsZero() {
+			cutover = cutoverAt.UTC().Truncate(time.Microsecond)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			delete from oncall_schedule_spec_versions
+			where schedule_id = ? and effective_from >= ?
+		`, id, cutover); err != nil {
+			return model.OncallSchedule{}, fmt.Errorf("clear pending future spec version: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update oncall_schedule_spec_versions
+			set effective_to = ?
+			where schedule_id = ? and (effective_to is null or effective_to > ?)
+		`, cutover, id, cutover); err != nil {
+			return model.OncallSchedule{}, fmt.Errorf("close prior spec version: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			insert into oncall_schedule_spec_versions (
+				schedule_id, timezone, rotation_start_date, handoff_time, shift_length_days,
+				effective_from, effective_to, created_at
+			) values (?, ?, ?, ?, ?, ?, null, ?)
+		`, id, nextTZ, nextStart, nextHandoff, nextShiftDays, cutover, nowUTC); err != nil {
+			return model.OncallSchedule{}, fmt.Errorf("insert versioned schedule spec: %w", err)
+		}
+		changes = append(changes, model.AuditChange{
+			Field: "oncallSchedule.specVersionEffectiveFrom", Operation: model.AuditChangeUpdate, After: cutover.Format(time.RFC3339),
+		})
 	}
 
 	// [W2-P0-2]: Version rotation member updates starting at next civil handoff so
@@ -348,10 +410,11 @@ func (r *OncallRepository) DeleteOncallScheduleWithAudit(ctx context.Context, ac
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, prevName, err := lockScopedOncallScheduleTx(ctx, tx, id)
+	locked, err := lockScopedOncallScheduleTx(ctx, tx, id)
 	if err != nil {
 		return err
 	}
+	prevName := locked.name
 
 	var refCount int
 	if err := tx.QueryRowContext(ctx, `
@@ -393,10 +456,11 @@ func (r *OncallRepository) CreateOncallOverrideWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	teamID, _, err := lockScopedOncallScheduleTx(ctx, tx, scheduleID)
+	locked, err := lockScopedOncallScheduleTx(ctx, tx, scheduleID)
 	if err != nil {
 		return model.OncallOverride{}, err
 	}
+	teamID := locked.teamID
 	if err := ensureActiveTeamMembersTx(ctx, tx, teamID, []uint64{req.UserID}); err != nil {
 		return model.OncallOverride{}, err
 	}
@@ -460,7 +524,7 @@ func (r *OncallRepository) DeleteOncallOverrideWithAudit(ctx context.Context, ac
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, _, err := lockScopedOncallScheduleTx(ctx, tx, scheduleID); err != nil {
+	if _, err := lockScopedOncallScheduleTx(ctx, tx, scheduleID); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `delete from oncall_overrides where id = ? and schedule_id = ?`, overrideID, scheduleID)
@@ -484,23 +548,31 @@ func (r *OncallRepository) DeleteOncallOverrideWithAudit(ctx context.Context, ac
 	return tx.Commit()
 }
 
-func lockScopedOncallScheduleTx(ctx context.Context, tx *sql.Tx, id uint64) (uint64, string, error) {
-	query := `select s.team_id, s.name from oncall_schedules s where s.id = ?`
+type lockedOncallSchedule struct {
+	teamID            uint64
+	name              string
+	timezone          string
+	rotationStartDate string
+	handoffTime       string
+	shiftLengthDays   uint32
+}
+
+func lockScopedOncallScheduleTx(ctx context.Context, tx *sql.Tx, id uint64) (lockedOncallSchedule, error) {
+	query := `select s.team_id, s.name, s.timezone, date_format(s.rotation_start_date, '%Y-%m-%d'), s.handoff_time, s.shift_length_days from oncall_schedules s where s.id = ?`
 	args := []any{id}
 	if pred, predArgs, restricted := teamScopePredicate(ctx, "s.team_id"); restricted {
 		query += " and (" + pred + ")"
 		args = append(args, predArgs...)
 	}
 	query += " for update"
-	var teamID uint64
-	var name string
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(&teamID, &name); err != nil {
+	var out lockedOncallSchedule
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&out.teamID, &out.name, &out.timezone, &out.rotationStartDate, &out.handoffTime, &out.shiftLengthDays); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, "", service.ErrOncallScheduleNotFound
+			return lockedOncallSchedule{}, service.ErrOncallScheduleNotFound
 		}
-		return 0, "", err
+		return lockedOncallSchedule{}, err
 	}
-	return teamID, name, nil
+	return out, nil
 }
 
 func ensureActiveTeamTx(ctx context.Context, tx *sql.Tx, teamID uint64) error {
@@ -586,6 +658,35 @@ func loadOncallMembersBatch(ctx context.Context, q sqlQuerier, scheduleIDs []uin
 		item.EffectiveFrom = item.EffectiveFrom.UTC()
 		item.EffectiveTo = nullTimeToPtr(effTo)
 		out[item.ScheduleID] = append(out[item.ScheduleID], item)
+	}
+	return out, rows.Err()
+}
+
+func loadOncallSpecVersions(ctx context.Context, q sqlQuerier, scheduleID uint64) ([]model.OncallScheduleSpecVersion, error) {
+	rows, err := q.QueryContext(ctx, `
+		select id, schedule_id, timezone, date_format(rotation_start_date, '%Y-%m-%d'),
+		       handoff_time, shift_length_days, effective_from, effective_to
+		from oncall_schedule_spec_versions
+		where schedule_id = ?
+		order by effective_from asc, id asc
+	`, scheduleID)
+	if err != nil {
+		return nil, fmt.Errorf("load on-call spec versions: %w", err)
+	}
+	defer rows.Close()
+	out := make([]model.OncallScheduleSpecVersion, 0)
+	for rows.Next() {
+		var item model.OncallScheduleSpecVersion
+		var effTo sql.NullTime
+		if err := rows.Scan(
+			&item.ID, &item.ScheduleID, &item.Timezone, &item.RotationStartDate,
+			&item.HandoffTime, &item.ShiftLengthDays, &item.EffectiveFrom, &effTo,
+		); err != nil {
+			return nil, err
+		}
+		item.EffectiveFrom = item.EffectiveFrom.UTC()
+		item.EffectiveTo = nullTimeToPtr(effTo)
+		out = append(out, item)
 	}
 	return out, rows.Err()
 }

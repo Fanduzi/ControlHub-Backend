@@ -61,6 +61,22 @@ func requireMFAForProductionTarget(ctx context.Context, target model.QueryTarget
 	return nil
 }
 
+// RequireMFAForProductionTier enforces require_mfa_for_production_access for
+// change governance, change freezes, emergency overrides, and runbook actions.
+// Fail-closed: an empty or nil environmentTier (global/all-environments scope)
+// is treated as production-impacting and requires MFA enrollment when policy
+// enforces production MFA.
+func RequireMFAForProductionTier(ctx context.Context, environmentTier *string) error {
+	state, ok := ActorMFAStateFromContext(ctx)
+	if !ok || !state.RequireForProductionAccess || state.Enrolled {
+		return nil
+	}
+	if environmentTier == nil || *environmentTier == "" || *environmentTier == model.EnvironmentTierProduction {
+		return ErrMFAEnrollmentRequired
+	}
+	return nil
+}
+
 // SecurityPolicyRepository persists the singleton security_policies row (id=1)
 // and records atomic security_policy.updated audits.
 type SecurityPolicyRepository interface {
