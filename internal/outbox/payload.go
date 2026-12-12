@@ -190,6 +190,57 @@ func MarshalSanitizedGovernancePayload(in GovernancePayloadInput) (string, error
 	return string(raw), nil
 }
 
+// ExpiryPayloadInput supplies strictly allowlisted non-secret fields serialized
+// into ops_event_outbox.payload_json for expiry.warning and expiry.critical
+// events (ADR-6 / W1-P0-11). NEVER include emails, tokens, hashes, or raw PEMs.
+type ExpiryPayloadInput struct {
+	EventType        string
+	OccurredAt       time.Time
+	TargetResourceID *uint64
+	ItemKind         string
+	ItemID           uint64
+	DisplayName      string
+	Bucket           string
+	ExpiresAt        time.Time
+	DaysRemaining    int
+	EnvironmentSlug  string
+}
+
+// MarshalSanitizedExpiryPayload builds an allowlist-only JSON payload for
+// expiry.warning and expiry.critical governance outbox events.
+func MarshalSanitizedExpiryPayload(in ExpiryPayloadInput) (string, error) {
+	if in.EventType != model.WebhookEventExpiryWarning && in.EventType != model.WebhookEventExpiryCritical {
+		return "", fmt.Errorf("unsupported expiry outbox event type %q", in.EventType)
+	}
+	occurredAt := in.OccurredAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+	summary := map[string]any{
+		"itemKind":      sanitizeBoundedText(in.ItemKind, 32),
+		"itemId":        in.ItemID,
+		"displayName":   sanitizeBoundedText(in.DisplayName, 160),
+		"bucket":        sanitizeBoundedText(in.Bucket, 16),
+		"expiresAt":     in.ExpiresAt.UTC().Format(time.RFC3339),
+		"daysRemaining": in.DaysRemaining,
+		"consolePath":   "/expiry-radar",
+	}
+	if in.EnvironmentSlug != "" {
+		summary["environmentSlug"] = sanitizeBoundedText(in.EnvironmentSlug, 64)
+	}
+	ev := model.GovernanceWebhookEvent{
+		EventType:        in.EventType,
+		OccurredAt:       occurredAt,
+		TargetResourceID: in.TargetResourceID,
+		Summary:          summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized expiry outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
 func extractPreferredWebhookID(summary map[string]any) uint64 {
 	if len(summary) == 0 {
 		return 0

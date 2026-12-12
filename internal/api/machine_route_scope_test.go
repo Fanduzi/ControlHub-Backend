@@ -298,6 +298,14 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"admin compliance posture stays operator session only", http.MethodGet, "/admin/compliance/posture", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin compliance exports list stays operator session only", http.MethodGet, "/admin/compliance/evidence-packs", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin compliance evidence pack export stays operator session only", http.MethodPost, "/admin/compliance/evidence-packs", model.MachineScopeAuditRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"scheduled jobs list stays operator session only", http.MethodGet, "/ops/schedules", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"scheduled jobs create stays operator session only", http.MethodPost, "/ops/schedules", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"scheduled job detail stays operator session only", http.MethodGet, "/ops/schedules/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"scheduled job update stays operator session only", http.MethodPatch, "/ops/schedules/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"scheduled job delete stays operator session only", http.MethodDelete, "/ops/schedules/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"scheduled job runs stays operator session only", http.MethodGet, "/ops/schedules/1/runs", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"scheduled job trigger stays operator session only", http.MethodPost, "/ops/schedules/1/trigger", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"expiry radar stays operator session only", http.MethodGet, "/ops/expiry-radar", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -336,6 +344,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
 			server.deps.KMSSecurityService = &stubKMSSecurityBoundaryAPI{}
 			server.deps.ComplianceService = &stubComplianceBoundaryAPI{}
+			server.deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
+			server.deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

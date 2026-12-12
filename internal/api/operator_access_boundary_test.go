@@ -74,6 +74,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
 	deps.KMSSecurityService = &stubKMSSecurityBoundaryAPI{}
 	deps.ComplianceService = &stubComplianceBoundaryAPI{}
+	deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
+	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -321,6 +323,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.CIIntegrationService = &stubCIIntegrationBoundaryAPI{}
 	deps.KMSSecurityService = &stubKMSSecurityBoundaryAPI{}
 	deps.ComplianceService = &stubComplianceBoundaryAPI{}
+	deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
+	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -379,6 +383,10 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/ops/discovery-runs", ""},
 		{http.MethodGet, "/ops/metrics/sre", ""},
 		{http.MethodGet, "/ops/metrics/sre/trends", ""},
+		{http.MethodGet, "/ops/schedules", ""},
+		{http.MethodGet, "/ops/schedules/1", ""},
+		{http.MethodGet, "/ops/schedules/1/runs", ""},
+		{http.MethodGet, "/ops/expiry-radar", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 	}
@@ -439,6 +447,10 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPost, "/runbook-executions/1/reject", `{}`},
 		{http.MethodPost, "/runbook-executions/1/execute", `{}`},
 		{http.MethodPost, "/runbook-executions/1/cancel", ""},
+		{http.MethodPost, "/ops/schedules", `{"name":"Viewer Job","jobKind":"active_health_probe","cronExpr":"*/5 * * * *","timezone":"UTC","scopeEnvironmentId":1,"configJson":{}}`},
+		{http.MethodPatch, "/ops/schedules/1", `{"version":1,"enabled":false}`},
+		{http.MethodDelete, "/ops/schedules/1", ""},
+		{http.MethodPost, "/ops/schedules/1/trigger", ""},
 	}
 	for _, tc := range blockedMutations {
 		t.Run("viewer blocks "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -644,6 +656,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"resourceId":1,"name":"Boundary Avail SLO","sliKind":"probe_availability","targetValue":99.9,"windowDays":30}`
 	case "PATCH /ops/slos/{id}":
 		return `{"name":"Boundary Avail SLO Updated","targetValue":99.5}`
+	case "POST /ops/schedules":
+		return `{"name":"Boundary Probe Schedule","jobKind":"active_health_probe","cronExpr":"*/5 * * * *","timezone":"UTC","scopeEnvironmentId":1,"configJson":{}}`
+	case "PATCH /ops/schedules/{id}":
+		return `{"version":1,"name":"Boundary Probe Schedule Updated"}`
 	case "POST /incidents/{id}/link-investigation":
 		return `{"investigationRunId":1}`
 	case "POST /oncall/schedules":
@@ -1485,4 +1501,35 @@ func (*stubComplianceBoundaryAPI) ExportEvidencePack(context.Context, service.Au
 		},
 		ZipBytes: []byte("PK\x05\x06" + strings.Repeat("\x00", 18)),
 	}, nil
+}
+
+type stubScheduledJobBoundaryAPI struct{}
+
+func (*stubScheduledJobBoundaryAPI) List(context.Context, service.AuthenticatedUser, model.ScheduledJobListQuery) (model.ScheduledJobListResponse, error) {
+	return model.ScheduledJobListResponse{Items: []model.ScheduledJob{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*stubScheduledJobBoundaryAPI) Get(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ScheduledJob, error) {
+	return model.ScheduledJob{ID: id, Name: "Boundary Job", JobKind: model.ScheduledJobKindActiveHealthProbe, CronExpr: "*/5 * * * *", Timezone: "UTC", Enabled: true, Status: model.ScheduledJobStatusIdle, ConfigJSON: json.RawMessage("{}"), Version: 1}, nil
+}
+func (*stubScheduledJobBoundaryAPI) ListRuns(context.Context, service.AuthenticatedUser, uint64, model.ScheduledJobRunListQuery) (model.ScheduledJobRunListResponse, error) {
+	return model.ScheduledJobRunListResponse{Items: []model.ScheduledJobRun{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*stubScheduledJobBoundaryAPI) Create(_ context.Context, actor service.AuthenticatedUser, req model.ScheduledJobCreateRequest) (model.ScheduledJob, error) {
+	return model.ScheduledJob{ID: 1, Name: req.Name, JobKind: req.JobKind, CronExpr: req.CronExpr, Timezone: "UTC", Enabled: true, Status: model.ScheduledJobStatusIdle, ConfigJSON: json.RawMessage("{}"), Version: 1, CreatedByUserID: actor.ID}, nil
+}
+func (*stubScheduledJobBoundaryAPI) Update(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.ScheduledJobPatchRequest) (model.ScheduledJob, error) {
+	u := actor.ID
+	return model.ScheduledJob{ID: id, Name: "Updated Job", JobKind: model.ScheduledJobKindActiveHealthProbe, CronExpr: "*/5 * * * *", Timezone: "UTC", Enabled: true, Status: model.ScheduledJobStatusIdle, ConfigJSON: json.RawMessage("{}"), Version: 2, UpdatedByUserID: &u}, nil
+}
+func (*stubScheduledJobBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubScheduledJobBoundaryAPI) Trigger(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ScheduledJobTriggerResponse, error) {
+	return model.ScheduledJobTriggerResponse{JobID: id, Queued: true, ClaimableAt: time.Date(2026, 6, 22, 8, 0, 0, 0, time.UTC)}, nil
+}
+
+type stubExpiryRadarBoundaryAPI struct{}
+
+func (*stubExpiryRadarBoundaryAPI) List(context.Context, service.AuthenticatedUser, model.ExpiryRadarListQuery) (model.ExpiryRadarListResponse, error) {
+	return model.ExpiryRadarListResponse{Items: []model.ExpiryRadarItem{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
 }

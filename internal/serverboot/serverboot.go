@@ -53,6 +53,10 @@ type Parts struct {
 	// AuditGroupCommitter owns the synchronous execution+audit batch committer.
 	// Drained and stopped cleanly by Close().
 	AuditGroupCommitter *mysql.AuditGroupCommitter
+	// BuiltinScheduler runs multi-replica HA scheduled jobs (active probes, TLS scans,
+	// expiry radar sweeps, read-only runbook dry-runs). Closed STRICTLY BEFORE
+	// OutboxWorker, WebhookDispatcher, ControlPlaneStore, and DB (ADR-3 / W1-P0-6).
+	BuiltinScheduler *service.BuiltinScheduler
 	// EscalationTicker polls triggered incidents for multi-tier HA escalations.
 	// Closed strictly BEFORE OutboxWorker, WebhookDispatcher, and DB ([W2-P0-5]).
 	EscalationTicker *service.EscalationTicker
@@ -88,6 +92,9 @@ func (p Parts) Close() {
 	}
 	if p.LoginRateLimiter != nil {
 		p.LoginRateLimiter.Close()
+	}
+	if p.BuiltinScheduler != nil {
+		p.BuiltinScheduler.Close()
 	}
 	if p.EscalationTicker != nil {
 		p.EscalationTicker.Close()
@@ -438,6 +445,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			CIIntegrationService:           ops.ciIntegrationSvc,
 			KMSSecurityService:             kmsSecuritySvc,
 			ComplianceService:              complianceSvc,
+			ScheduledJobService:            ops.scheduledJobSvc,
+			ExpiryRadarService:             ops.expiryRadarSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,
@@ -483,6 +492,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			TargetPools:           targetPools,
 			ControlPlaneStore:     cpStore,
 			AuditGroupCommitter:   auditCommitter,
+			BuiltinScheduler:      ops.builtinScheduler,
 			EscalationTicker:      ops.escalationTicker,
 			OutboxWorker:          ops.outboxWorker,
 			WebhookDispatcher:     webhookDispatcher,

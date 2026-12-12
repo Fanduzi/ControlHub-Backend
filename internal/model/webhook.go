@@ -30,6 +30,8 @@ const (
 	WebhookEventRunbookExecuted             = "runbook.executed"
 	WebhookEventGovernanceWindowCreated     = "governance_window.created"
 	WebhookEventGovernanceWindowCancelled   = "governance_window.cancelled"
+	WebhookEventExpiryWarning               = "expiry.warning"
+	WebhookEventExpiryCritical              = "expiry.critical"
 	WebhookEventTestPing                    = "webhook.test"
 )
 
@@ -63,6 +65,8 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventRunbookExecuted,
 		WebhookEventGovernanceWindowCreated,
 		WebhookEventGovernanceWindowCancelled,
+		WebhookEventExpiryWarning,
+		WebhookEventExpiryCritical,
 	}
 }
 
@@ -95,7 +99,9 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventRunbookApprovalRequested,
 		WebhookEventRunbookExecuted,
 		WebhookEventGovernanceWindowCreated,
-		WebhookEventGovernanceWindowCancelled:
+		WebhookEventGovernanceWindowCancelled,
+		WebhookEventExpiryWarning,
+		WebhookEventExpiryCritical:
 		return true
 	default:
 		return false

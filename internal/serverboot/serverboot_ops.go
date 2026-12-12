@@ -32,6 +32,9 @@ type opsSubsystems struct {
 	serviceSLOSvc       *service.ServiceSLOService
 	imCallbackSvc       *service.IMCallbackService
 	ciIntegrationSvc    *service.CIIntegrationService
+	scheduledJobSvc     *service.ScheduledJobService
+	expiryRadarSvc      *service.ExpiryRadarService
+	builtinScheduler    *service.BuiltinScheduler
 	escalationTicker    *service.EscalationTicker
 	outboxWorker        *outbox.Worker
 }
@@ -97,6 +100,8 @@ func buildOpsSubsystems(
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
 
+	sched := buildSchedulerSubsystems(db, cfg, replicaID, resourceRepo, runbookSvc)
+
 	var escalationTicker *service.EscalationTicker
 	if db != nil {
 		var onEscalation func(string)
@@ -118,11 +123,13 @@ func buildOpsSubsystems(
 			onOutboxEvent = metricsRegistry.RecordOutboxEvent
 		}
 		outboxWorker = outbox.NewWorker(outboxRepo, webhookRepo, webhookDispatcher, outbox.WorkerOptions{
-			ReplicaID:         replicaID,
-			RateLimitPruner:   alertRateLimitRepo.PruneExpired,
-			ProbeBucketPruner: resourceRepo.PruneProbeBuckets,
-			IMNoncePruner:     imCallbackRepo.PruneExpiredIMCallbackNonces,
-			OnEvent:           onOutboxEvent,
+			ReplicaID:            replicaID,
+			RateLimitPruner:      alertRateLimitRepo.PruneExpired,
+			ProbeBucketPruner:    resourceRepo.PruneProbeBuckets,
+			IMNoncePruner:        imCallbackRepo.PruneExpiredIMCallbackNonces,
+			ScheduledRunPruner:   sched.scheduledRunPruner,
+			ExpiryDispatchPruner: sched.expiryDispatchPruner,
+			OnEvent:              onOutboxEvent,
 		})
 		outboxWorker.Start()
 	}
@@ -146,6 +153,9 @@ func buildOpsSubsystems(
 		serviceSLOSvc:       serviceSLOSvc,
 		imCallbackSvc:       imCallbackSvc,
 		ciIntegrationSvc:    ciIntegrationSvc,
+		scheduledJobSvc:     sched.scheduledJobSvc,
+		expiryRadarSvc:      sched.expiryRadarSvc,
+		builtinScheduler:    sched.builtinScheduler,
 		escalationTicker:    escalationTicker,
 		outboxWorker:        outboxWorker,
 	}

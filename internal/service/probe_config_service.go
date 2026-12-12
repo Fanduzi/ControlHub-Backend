@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/netprobe"
 )
 
 // ErrProbeConfigNotFound indicates a visible resource has no configured probe config.
@@ -150,6 +152,20 @@ func normalizeAndValidateProbeConfigUpsert(req model.ResourceProbeConfigUpsertRe
 		}
 	}
 
+	var targetHost *string
+	if req.TargetHost != nil {
+		validatedHost, err := model.ValidateProbeTargetHost(*req.TargetHost)
+		if err != nil {
+			fields["targetHost"] = err.Error()
+		} else if addr, parseErr := netip.ParseAddr(validatedHost); parseErr == nil && netprobe.IsAlwaysDeniedAddr(addr) {
+			fields["targetHost"] = "targetHost IP address is forbidden by SSRF policy"
+		} else if parseErr != nil && netprobe.IsDeniedHostname(validatedHost) {
+			fields["targetHost"] = "targetHost hostname is forbidden by SSRF policy"
+		} else {
+			targetHost = &validatedHost
+		}
+	}
+
 	if len(fields) > 0 {
 		return model.ResourceProbeConfigUpsertRequest{}, &ValidationError{
 			Message: "invalid resource probe configuration",
@@ -168,6 +184,7 @@ func normalizeAndValidateProbeConfigUpsert(req model.ResourceProbeConfigUpsertRe
 		Path:           path,
 		ExpectedStatus: expectedStatus,
 		TLSServerName:  tlsServerName,
+		TargetHost:     targetHost,
 		Enabled:        &enabled,
 	}, nil
 }

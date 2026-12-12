@@ -41,7 +41,7 @@ func (r *ProbeConfigRepository) ListProbeConfigs(ctx context.Context, envID *uin
 
 	rows, err := r.db.QueryContext(ctx, `
 		select pc.resource_id, r.resource_type, r.name, r.environment_id,
-		       pc.protocol, pc.port, pc.path, pc.expected_status, pc.tls_server_name,
+		       pc.protocol, pc.port, pc.path, pc.expected_status, pc.tls_server_name, pc.target_host,
 		       pc.enabled, pc.updated_by, pc.created_at, pc.updated_at
 		from resource_probe_configs pc
 		join resources r on r.id = pc.resource_id
@@ -88,7 +88,7 @@ func (r *ProbeConfigRepository) GetProbeConfig(ctx context.Context, resourceID u
 
 	row := r.db.QueryRowContext(ctx, `
 		select pc.resource_id, r.resource_type, r.name, r.environment_id,
-		       pc.protocol, pc.port, pc.path, pc.expected_status, pc.tls_server_name,
+		       pc.protocol, pc.port, pc.path, pc.expected_status, pc.tls_server_name, pc.target_host,
 		       pc.enabled, pc.updated_by, pc.created_at, pc.updated_at
 		from resource_probe_configs pc
 		join resources r on r.id = pc.resource_id
@@ -114,7 +114,8 @@ func (r *ProbeConfigRepository) UpsertProbeConfigWithAudit(ctx context.Context, 
 	defer tx.Rollback()
 
 	var archivedAt sql.NullTime
-	if err := tx.QueryRowContext(ctx, `select archived_at from resources where id = ? for update`, resourceID).Scan(&archivedAt); err != nil {
+	var resourceType string
+	if err := tx.QueryRowContext(ctx, `select archived_at, resource_type from resources where id = ? for update`, resourceID).Scan(&archivedAt, &resourceType); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.ResourceProbeConfig{}, service.ErrResourceNotFound
 		}
@@ -122,6 +123,14 @@ func (r *ProbeConfigRepository) UpsertProbeConfigWithAudit(ctx context.Context, 
 	}
 	if archivedAt.Valid {
 		return model.ResourceProbeConfig{}, service.ErrResourceArchived
+	}
+	if req.TargetHost != nil && !model.AllowsProbeConfigTargetHost(model.ResourceType(resourceType)) {
+		return model.ResourceProbeConfig{}, &service.ValidationError{
+			Message: "invalid resource probe configuration",
+			Fields: map[string]string{
+				"targetHost": "targetHost is only supported for service, database_cluster, and control_plane_component resources",
+			},
+		}
 	}
 
 	enabled := true
@@ -134,7 +143,7 @@ func (r *ProbeConfigRepository) UpsertProbeConfigWithAudit(ctx context.Context, 
 		enabledInt = 1
 	}
 
-	var portArg, pathArg, expectedStatusArg, tlsServerNameArg any
+	var portArg, pathArg, expectedStatusArg, tlsServerNameArg, targetHostArg any
 	if req.Port != nil {
 		portArg = *req.Port
 	}
@@ -147,20 +156,24 @@ func (r *ProbeConfigRepository) UpsertProbeConfigWithAudit(ctx context.Context, 
 	if req.TLSServerName != nil {
 		tlsServerNameArg = *req.TLSServerName
 	}
+	if req.TargetHost != nil {
+		targetHostArg = *req.TargetHost
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		insert into resource_probe_configs (
-			resource_id, protocol, port, path, expected_status, tls_server_name, enabled, updated_by
-		) values (?, ?, ?, ?, ?, ?, ?, ?)
+			resource_id, protocol, port, path, expected_status, tls_server_name, target_host, enabled, updated_by
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		on duplicate key update
 			protocol = values(protocol),
 			port = values(port),
 			path = values(path),
 			expected_status = values(expected_status),
 			tls_server_name = values(tls_server_name),
+			target_host = values(target_host),
 			enabled = values(enabled),
 			updated_by = values(updated_by)
-	`, resourceID, string(req.Protocol), portArg, pathArg, expectedStatusArg, tlsServerNameArg, enabledInt, actorUserID); err != nil {
+	`, resourceID, string(req.Protocol), portArg, pathArg, expectedStatusArg, tlsServerNameArg, targetHostArg, enabledInt, actorUserID); err != nil {
 		return model.ResourceProbeConfig{}, fmt.Errorf("upsert resource probe config: %w", err)
 	}
 
@@ -181,13 +194,16 @@ func (r *ProbeConfigRepository) UpsertProbeConfigWithAudit(ctx context.Context, 
 	if req.TLSServerName != nil {
 		changes = append(changes, model.AuditChange{Field: "probeConfig.tlsServerName", Operation: model.AuditChangeUpdate, After: *req.TLSServerName})
 	}
+	if req.TargetHost != nil {
+		changes = append(changes, model.AuditChange{Field: "probeConfig.targetHost", Operation: model.AuditChangeUpdate, After: *req.TargetHost})
+	}
 	if err := insertOperationalAuditTx(ctx, tx, actorUserID, &resourceID, "resource.probe_config.upserted", changes); err != nil {
 		return model.ResourceProbeConfig{}, err
 	}
 
 	cfg, err := scanResourceProbeConfig(tx.QueryRowContext(ctx, `
 		select pc.resource_id, r.resource_type, r.name, r.environment_id,
-		       pc.protocol, pc.port, pc.path, pc.expected_status, pc.tls_server_name,
+		       pc.protocol, pc.port, pc.path, pc.expected_status, pc.tls_server_name, pc.target_host,
 		       pc.enabled, pc.updated_by, pc.created_at, pc.updated_at
 		from resource_probe_configs pc
 		join resources r on r.id = pc.resource_id
@@ -253,12 +269,13 @@ func scanResourceProbeConfig(s interface{ Scan(...any) error }) (model.ResourceP
 		path           sql.NullString
 		expectedStatus sql.NullInt64
 		tlsServerName  sql.NullString
+		targetHost     sql.NullString
 		enabled        int
 		updatedBy      sql.NullInt64
 	)
 	if err := s.Scan(
 		&cfg.ResourceID, &resourceType, &cfg.ResourceName, &cfg.EnvironmentID,
-		&protocol, &port, &path, &expectedStatus, &tlsServerName,
+		&protocol, &port, &path, &expectedStatus, &tlsServerName, &targetHost,
 		&enabled, &updatedBy, &cfg.CreatedAt, &cfg.UpdatedAt,
 	); err != nil {
 		return model.ResourceProbeConfig{}, err
@@ -281,6 +298,10 @@ func scanResourceProbeConfig(s interface{ Scan(...any) error }) (model.ResourceP
 	if tlsServerName.Valid {
 		v := tlsServerName.String
 		cfg.TLSServerName = &v
+	}
+	if targetHost.Valid {
+		v := targetHost.String
+		cfg.TargetHost = &v
 	}
 	if updatedBy.Valid && updatedBy.Int64 > 0 {
 		v := uint64(updatedBy.Int64)

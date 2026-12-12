@@ -1,0 +1,376 @@
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/netprobe"
+	"github.com/fan/controlhub/internal/service"
+)
+
+// SchedulerProbeRepository loads in-scope probe/TLS targets and persists TLS
+// certificate snapshots and batched health observations for built-in scheduled jobs.
+type SchedulerProbeRepository struct {
+	db           *sql.DB
+	resourceRepo *ResourceRepository
+}
+
+// NewSchedulerProbeRepository constructs a SchedulerProbeRepository.
+func NewSchedulerProbeRepository(db *sql.DB, resourceRepo *ResourceRepository) *SchedulerProbeRepository {
+	return &SchedulerProbeRepository{
+		db:           db,
+		resourceRepo: resourceRepo,
+	}
+}
+
+// UpsertHealthObservationNoNotify delegates to ResourceRepository's single-TX
+// observation + hourly SLO bucket writer without per-row RCU notifications.
+func (r *SchedulerProbeRepository) UpsertHealthObservationNoNotify(ctx context.Context, resourceID uint64, obs model.HealthObservation) error {
+	if r.resourceRepo == nil {
+		return fmt.Errorf("resource repository unavailable")
+	}
+	return r.resourceRepo.UpsertHealthObservationNoNotify(ctx, resourceID, obs)
+}
+
+// NotifyReadModelOnce emits at most one RCU control-plane refresh per batch.
+func (r *SchedulerProbeRepository) NotifyReadModelOnce(ctx context.Context) {
+	if r.resourceRepo != nil {
+		r.resourceRepo.NotifyReadModelOnce(ctx)
+	}
+}
+
+// ListActiveProbeTargets loads non-archived in-scope resources with enabled
+// resource_probe_configs (plus default database_instance/database_proxy/domain_name
+// targets when includeDefaultTargets is true). Never reads service.repository_url.
+func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, includeDefaultTargets bool, maxTargets int) ([]service.SchedulerProbeTarget, error) {
+	if maxTargets <= 0 || maxTargets > model.MaxScheduledJobTargetsPerRun {
+		maxTargets = model.MaxScheduledJobTargetsPerRun
+	}
+
+	conds := []string{"r.archived_at is null"}
+	var args []any
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		conds = append(conds, "("+pred+")")
+		args = append(args, predArgs...)
+	}
+	if includeDefaultTargets {
+		conds = append(conds, `(pc.enabled = 1 or (pc.resource_id is null and r.resource_type in ('database_instance','database_proxy','domain_name')))`)
+	} else {
+		conds = append(conds, `pc.enabled = 1`)
+	}
+	args = append(args, maxTargets)
+
+	rows, err := r.db.QueryContext(ctx, `
+		select r.id, r.resource_type, r.name, r.display_name, r.environment_id, r.owner_id,
+		       pc.resource_id, pc.protocol, pc.port, pc.path, pc.expected_status,
+		       pc.tls_server_name, pc.target_host, pc.enabled,
+		       dbi.host, dbi.port,
+		       dbp.host, dbp.port,
+		       h.hostname, h.ip_address,
+		       vip.ip_address,
+		       dn.fqdn
+		from resources r
+		left join resource_probe_configs pc on pc.resource_id = r.id
+		left join resource_profiles_database_instance dbi on dbi.resource_id = r.id
+		left join resource_profiles_database_proxy dbp on dbp.resource_id = r.id
+		left join resource_profiles_host h on h.resource_id = r.id
+		left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
+		left join resource_profiles_domain_name dn on dn.resource_id = r.id
+		where `+strings.Join(conds, " and ")+`
+		order by r.id asc
+		limit ?
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list scheduler active probe targets: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]service.SchedulerProbeTarget, 0)
+	for rows.Next() {
+		var (
+			res          model.Resource
+			resType      string
+			ownerID      sql.Null[uint64]
+			pcResID      sql.Null[uint64]
+			pcProto      sql.NullString
+			pcPort       sql.NullInt64
+			pcPath       sql.NullString
+			pcExpStatus  sql.NullInt64
+			pcTLSName    sql.NullString
+			pcTargetHost sql.NullString
+			pcEnabled    sql.NullInt64
+			dbiHost      sql.NullString
+			dbiPort      sql.NullInt64
+			dbpHost      sql.NullString
+			dbpPort      sql.NullInt64
+			hostName     sql.NullString
+			hostIP       sql.NullString
+			vipIP        sql.NullString
+			domainFQDN   sql.NullString
+		)
+		if err := rows.Scan(
+			&res.ID, &resType, &res.Name, &res.DisplayName, &res.EnvironmentID, &ownerID,
+			&pcResID, &pcProto, &pcPort, &pcPath, &pcExpStatus,
+			&pcTLSName, &pcTargetHost, &pcEnabled,
+			&dbiHost, &dbiPort,
+			&dbpHost, &dbpPort,
+			&hostName, &hostIP,
+			&vipIP,
+			&domainFQDN,
+		); err != nil {
+			return nil, fmt.Errorf("scan scheduler active probe target: %w", err)
+		}
+		res.ResourceType = model.ResourceType(resType)
+		if ownerID.Valid && ownerID.V > 0 {
+			res.OwnerID = ownerID.V
+		}
+
+		profile := buildSafeProfileMap(res.ResourceType, dbiHost, dbiPort, dbpHost, dbpPort, hostName, hostIP, vipIP, domainFQDN)
+		var cfg *model.ResourceProbeConfig
+		if pcResID.Valid && pcProto.Valid {
+			c := model.ResourceProbeConfig{
+				ResourceID:    res.ID,
+				ResourceType:  res.ResourceType,
+				ResourceName:  res.Name,
+				EnvironmentID: res.EnvironmentID,
+				Protocol:      model.ProbeProtocol(pcProto.String),
+				Enabled:       pcEnabled.Valid && pcEnabled.Int64 != 0,
+			}
+			if pcPort.Valid {
+				v := int(pcPort.Int64)
+				c.Port = &v
+			}
+			if pcPath.Valid {
+				v := pcPath.String
+				c.Path = &v
+			}
+			if pcExpStatus.Valid {
+				v := int(pcExpStatus.Int64)
+				c.ExpectedStatus = &v
+			}
+			if pcTLSName.Valid {
+				v := pcTLSName.String
+				c.TLSServerName = &v
+			}
+			if pcTargetHost.Valid {
+				v := pcTargetHost.String
+				c.TargetHost = &v
+			}
+			cfg = &c
+		}
+
+		out = append(out, service.SchedulerProbeTarget{
+			Resource:    res,
+			Profile:     profile,
+			ProbeConfig: cfg,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate scheduler active probe targets: %w", err)
+	}
+	return out, nil
+}
+
+// ListTLSScanTargets loads in-scope active domain_name CIs and resources with
+// enabled https/tls resource_probe_configs (including service CIs using target_host).
+func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTargets int) ([]service.SchedulerTLSTarget, error) {
+	if maxTargets <= 0 || maxTargets > model.MaxScheduledJobTargetsPerRun {
+		maxTargets = model.MaxScheduledJobTargetsPerRun
+	}
+
+	conds := []string{
+		"r.archived_at is null",
+		`((pc.enabled = 1 and pc.protocol in ('https','tls')) or (r.resource_type = 'domain_name' and dn.fqdn is not null and dn.fqdn <> '' and (pc.resource_id is null or pc.enabled = 1)))`,
+	}
+	var args []any
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		conds = append(conds, "("+pred+")")
+		args = append(args, predArgs...)
+	}
+	args = append(args, maxTargets)
+
+	rows, err := r.db.QueryContext(ctx, `
+		select r.id, r.resource_type,
+		       pc.protocol, pc.port, pc.tls_server_name, pc.target_host, pc.enabled,
+		       dbi.host, dbp.host, h.hostname, h.ip_address, vip.ip_address, dn.fqdn
+		from resources r
+		left join resource_probe_configs pc on pc.resource_id = r.id
+		left join resource_profiles_database_instance dbi on dbi.resource_id = r.id
+		left join resource_profiles_database_proxy dbp on dbp.resource_id = r.id
+		left join resource_profiles_host h on h.resource_id = r.id
+		left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
+		left join resource_profiles_domain_name dn on dn.resource_id = r.id
+		where `+strings.Join(conds, " and ")+`
+		order by r.id asc
+		limit ?
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list scheduler TLS scan targets: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]service.SchedulerTLSTarget, 0)
+	for rows.Next() {
+		var (
+			resID        uint64
+			resTypeRaw   string
+			pcProto      sql.NullString
+			pcPort       sql.NullInt64
+			pcTLSName    sql.NullString
+			pcTargetHost sql.NullString
+			pcEnabled    sql.NullInt64
+			dbiHost      sql.NullString
+			dbpHost      sql.NullString
+			hostName     sql.NullString
+			hostIP       sql.NullString
+			vipIP        sql.NullString
+			domainFQDN   sql.NullString
+		)
+		if err := rows.Scan(
+			&resID, &resTypeRaw,
+			&pcProto, &pcPort, &pcTLSName, &pcTargetHost, &pcEnabled,
+			&dbiHost, &dbpHost, &hostName, &hostIP, &vipIP, &domainFQDN,
+		); err != nil {
+			return nil, fmt.Errorf("scan scheduler TLS target: %w", err)
+		}
+		rt := model.ResourceType(resTypeRaw)
+		profile := buildSafeProfileMap(rt, dbiHost, sql.NullInt64{}, dbpHost, sql.NullInt64{}, hostName, hostIP, vipIP, domainFQDN)
+
+		host := ""
+		if pcTargetHost.Valid && strings.TrimSpace(pcTargetHost.String) != "" && netprobe.AllowsConfigTargetHost(rt) {
+			host = strings.TrimSpace(pcTargetHost.String)
+		} else if h, _, ok := netprobe.ExtractSafeProfileHostPort(rt, profile); ok {
+			host = h
+		}
+		if host == "" {
+			continue
+		}
+
+		port := 443
+		if pcEnabled.Valid && pcEnabled.Int64 != 0 && pcProto.Valid &&
+			(pcProto.String == string(model.ProbeProtocolHTTPS) || pcProto.String == string(model.ProbeProtocolTLS)) &&
+			pcPort.Valid && pcPort.Int64 >= 1 && pcPort.Int64 <= 65535 {
+			port = int(pcPort.Int64)
+		}
+		serverName := host
+		if pcTLSName.Valid && strings.TrimSpace(pcTLSName.String) != "" {
+			serverName = strings.TrimSpace(pcTLSName.String)
+		}
+		out = append(out, service.SchedulerTLSTarget{
+			ResourceID: resID,
+			TargetHost: host,
+			Port:       port,
+			ServerName: serverName,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate scheduler TLS targets: %w", err)
+	}
+	return out, nil
+}
+
+// UpsertResourceTLSCertificate persists the latest handshake-only TLS metadata
+// snapshot for resource_id into resource_tls_certificates.
+func (r *SchedulerProbeRepository) UpsertResourceTLSCertificate(ctx context.Context, cert model.ResourceTLSCertificate) error {
+	var notBeforeArg, notAfterArg, lastErrArg any
+	if cert.NotBefore != nil {
+		notBeforeArg = cert.NotBefore.UTC().Truncate(time.Microsecond)
+	}
+	if cert.NotAfter != nil {
+		notAfterArg = cert.NotAfter.UTC().Truncate(time.Microsecond)
+	}
+	if cert.LastError != nil && strings.TrimSpace(*cert.LastError) != "" {
+		s := strings.TrimSpace(*cert.LastError)
+		if len(s) > 255 {
+			s = s[:255]
+		}
+		lastErrArg = s
+	}
+	scannedAt := cert.ScannedAt.UTC().Truncate(time.Microsecond)
+	if scannedAt.IsZero() {
+		scannedAt = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	scanStatus := cert.ScanStatus
+	if scanStatus != "ok" {
+		scanStatus = "error"
+	}
+
+	_, err := r.db.ExecContext(ctx, `
+		insert into resource_tls_certificates (
+			resource_id, target_host, port, server_name,
+			subject_cn, issuer_cn, serial_hex, fingerprint_sha256, tls_version,
+			not_before, not_after, chain_verified, scan_status, last_error,
+			scanned_at, updated_at
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		on duplicate key update
+			target_host = values(target_host),
+			port = values(port),
+			server_name = values(server_name),
+			subject_cn = values(subject_cn),
+			issuer_cn = values(issuer_cn),
+			serial_hex = values(serial_hex),
+			fingerprint_sha256 = values(fingerprint_sha256),
+			tls_version = values(tls_version),
+			not_before = values(not_before),
+			not_after = values(not_after),
+			chain_verified = values(chain_verified),
+			scan_status = values(scan_status),
+			last_error = values(last_error),
+			scanned_at = values(scanned_at),
+			updated_at = values(updated_at)
+	`, cert.ResourceID, cert.TargetHost, cert.Port, cert.ServerName,
+		cert.SubjectCN, cert.IssuerCN, cert.SerialHex, cert.FingerprintSHA256, cert.TLSVersion,
+		notBeforeArg, notAfterArg, boolToTinyInt(cert.ChainVerified), scanStatus, lastErrArg,
+		scannedAt, scannedAt)
+	if err != nil {
+		return fmt.Errorf("upsert resource tls certificate %d: %w", cert.ResourceID, err)
+	}
+	return nil
+}
+
+func buildSafeProfileMap(
+	rt model.ResourceType,
+	dbiHost sql.NullString, dbiPort sql.NullInt64,
+	dbpHost sql.NullString, dbpPort sql.NullInt64,
+	hostName, hostIP, vipIP, domainFQDN sql.NullString,
+) map[string]any {
+	m := make(map[string]any, 2)
+	switch rt {
+	case model.ResourceTypeDatabaseInstance:
+		if dbiHost.Valid && dbiHost.String != "" {
+			m["host"] = dbiHost.String
+		}
+		if dbiPort.Valid && dbiPort.Int64 > 0 {
+			m["port"] = int(dbiPort.Int64)
+		}
+	case model.ResourceTypeDatabaseProxy:
+		if dbpHost.Valid && dbpHost.String != "" {
+			m["host"] = dbpHost.String
+		}
+		if dbpPort.Valid && dbpPort.Int64 > 0 {
+			m["port"] = int(dbpPort.Int64)
+		}
+	case model.ResourceTypeHost:
+		if hostIP.Valid && hostIP.String != "" {
+			m["ipAddress"] = hostIP.String
+		}
+		if hostName.Valid && hostName.String != "" {
+			m["hostname"] = hostName.String
+		}
+	case model.ResourceTypeVirtualIP:
+		if vipIP.Valid && vipIP.String != "" {
+			m["ipAddress"] = vipIP.String
+		}
+	case model.ResourceTypeDomainName:
+		if domainFQDN.Valid && domainFQDN.String != "" {
+			m["fqdn"] = domainFQDN.String
+		}
+	}
+	return m
+}
+
+var _ service.SchedulerProbeStore = (*SchedulerProbeRepository)(nil)

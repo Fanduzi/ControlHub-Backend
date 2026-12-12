@@ -14526,6 +14526,461 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /ops/schedules:
+    get:
+      summary: List built-in HA scheduled jobs
+      description: >
+        Lists scheduled jobs visible to the authenticated operator under live
+        AccessScope. Global jobs (including expiry_radar_sweep) are visible to
+        administrators only; non-admin scoped users see only in-scope non-global jobs.
+        Operator session only (machine credentials return 403 machine_scope_denied).
+      operationId: listScheduledJobs
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: jobKind
+          required: false
+          schema:
+            $ref: "#/components/schemas/ScheduledJobKind"
+        - in: query
+          name: enabled
+          required: false
+          schema:
+            type: boolean
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated scheduled jobs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduledJobListResponse"
+        "400":
+          description: Invalid query filter or pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a built-in HA scheduled job
+      description: >
+        Creates a scheduled job for one of the four closed job kinds
+        (active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run).
+        Enforces strict 5-field POSIX cron syntax, IANA timezone validation (Local
+        forbidden), per-kind minimum cadence floors (60s for active_health_probe;
+        5m for others), workspace cap of 100 jobs, and atomic audit logging.
+        Global jobs, expiry_radar_sweep, and production-touching jobs require admin
+        role plus production MFA when workspace policy requires it.
+      operationId: createScheduledJob
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScheduledJobCreateRequest"
+      responses:
+        "201":
+          description: Scheduled job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduledJob"
+        "400":
+          description: Invalid cron expression, timezone, cadence floor, scope, or configJson
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden for viewer role, global/production policy restriction, missing production MFA enrollment, or machine credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced scope entity, runbook, or resource not found or out of scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate job name, workspace cap reached, or unpublished runbook
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/schedules/{id}:
+    get:
+      summary: Get one built-in HA scheduled job
+      description: >
+        Returns one scheduled job visible to the authenticated operator under live
+        AccessScope (out-of-scope or missing jobs return 404 scheduled_job_not_found).
+      operationId: getScheduledJob
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Scheduled job detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduledJob"
+        "400":
+          description: Invalid schedule id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Scheduled job not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update a built-in HA scheduled job
+      description: >
+        Updates mutable fields (name, description, cronExpr, timezone, enabled,
+        configJson) with optimistic version fencing and atomic audit logging.
+        jobKind and scope bindings are immutable after creation.
+      operationId: updateScheduledJob
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScheduledJobPatchRequest"
+      responses:
+        "200":
+          description: Scheduled job updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduledJob"
+        "400":
+          description: Invalid field, cron expression, cadence floor, or configJson
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden for viewer role, global/production policy restriction, missing production MFA enrollment, or machine credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Scheduled job or referenced runbook/resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict, duplicate name, or unpublished runbook
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete a built-in HA scheduled job
+      description: >
+        Deletes a scheduled job and its execution history atomically with audit
+        logging. Enforces admin role and production MFA on global or production jobs.
+      operationId: deleteScheduledJob
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Scheduled job deleted
+        "400":
+          description: Invalid schedule id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden for viewer role, global/production policy restriction, missing production MFA enrollment, or machine credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Scheduled job not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/schedules/{id}/runs:
+    get:
+      summary: List recent execution runs for a scheduled job
+      description: >
+        Returns paginated bounded execution history (retained for 30 days) with
+        sanitized counts-only summaryJson for one visible scheduled job.
+      operationId: listScheduledJobRuns
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated scheduled job runs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduledJobRunListResponse"
+        "400":
+          description: Invalid schedule id or pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Scheduled job not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/schedules/{id}/trigger:
+    post:
+      summary: Queue an immediate manual run for a scheduled job
+      description: >
+        Atomically queues an immediate execution via the HA SKIP LOCKED scheduler
+        pipeline by advancing claimable_at to NOW(6) and recording an atomic audit
+        entry. Rejects running jobs or jobs triggered within the 15s cooldown with
+        409 scheduled_job_already_running.
+      operationId: triggerScheduledJob
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "202":
+          description: Scheduled job queued for immediate HA claim
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduledJobTriggerResponse"
+        "400":
+          description: Invalid schedule id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden for viewer role, global/production policy restriction, missing production MFA enrollment, or machine credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Scheduled job not found or outside caller scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Job already running/in cooldown (scheduled_job_already_running) or disabled (scheduled_job_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ops/expiry-radar:
+    get:
+      summary: List unified expiring TLS certificates, machine credentials, and JIT query grants
+      description: >
+        Fresh Operator Session only (all active roles including viewer and scoped;
+        machine credentials rejected with 403 machine_scope_denied). Strictly
+        enforces caller isolation: TLS certificates follow live AccessScope;
+        non-admins see only their own active personal machine credentials and
+        their own in-scope approved query access grants. Never returns token
+        secrets, lookup IDs, password hashes, raw PEM keys, or other users' emails.
+      operationId: listExpiryRadar
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: itemKind
+          required: false
+          schema:
+            $ref: "#/components/schemas/ExpiryItemKind"
+        - in: query
+          name: bucket
+          required: false
+          schema:
+            $ref: "#/components/schemas/ExpiryBucket"
+        - in: query
+          name: environmentId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: horizonDays
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 30
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Scope-isolated unified expiry radar summary and paginated items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExpiryRadarListResponse"
+        "400":
+          description: Invalid filter, horizonDays, or pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     machineCredential:
@@ -17210,6 +17665,9 @@ components:
             - runbook_target_in_use
             - runbook_target_not_found
             - saved_statement_not_found
+            - scheduled_job_already_running
+            - scheduled_job_conflict
+            - scheduled_job_not_found
             - schema_backend_error
             - schema_definition_not_supported
             - schema_not_allowed
@@ -21127,6 +21585,13 @@ components:
           type: string
           maxLength: 255
           nullable: true
+        targetHost:
+          type: string
+          maxLength: 255
+          nullable: true
+          description: >
+            Optional admin-governed hostname or IP literal permitted only for
+            service, database_cluster, and control_plane_component CIs.
         enabled:
           type: boolean
         updatedBy:
@@ -21173,6 +21638,13 @@ components:
           type: string
           maxLength: 255
           nullable: true
+        targetHost:
+          type: string
+          maxLength: 255
+          nullable: true
+          description: >
+            Optional admin-governed hostname or IP literal permitted only for
+            service, database_cluster, and control_plane_component CIs.
         enabled:
           type: boolean
     GovernanceWindow:
@@ -23845,5 +24317,541 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ComplianceEvidenceExportRecord"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    ScheduledJobKind:
+      type: string
+      enum:
+        - active_health_probe
+        - tls_cert_scan
+        - expiry_radar_sweep
+        - runbook_dry_run
+    ScheduledJob:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - description
+        - jobKind
+        - cronExpr
+        - timezone
+        - enabled
+        - isGlobal
+        - scopeEnvironmentId
+        - scopeOwnerId
+        - owningTeamId
+        - configJson
+        - status
+        - nextRunAt
+        - lastRunId
+        - lastRunAt
+        - lastRunStatus
+        - lastRunDurationMs
+        - lastError
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 500
+        jobKind:
+          $ref: "#/components/schemas/ScheduledJobKind"
+        cronExpr:
+          type: string
+          minLength: 1
+          maxLength: 100
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        enabled:
+          type: boolean
+        isGlobal:
+          type: boolean
+        scopeEnvironmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        scopeOwnerId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        owningTeamId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        environmentName:
+          type: string
+        environmentTier:
+          type: string
+        teamName:
+          type: string
+        configJson:
+          type: object
+          additionalProperties: true
+        status:
+          type: string
+          enum: [idle, running]
+        nextRunAt:
+          type: string
+          format: date-time
+        lastRunId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastRunAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastRunStatus:
+          oneOf:
+            - type: string
+              enum: [running, succeeded, failed, lease_expired]
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastRunDurationMs:
+          oneOf:
+            - type: integer
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastError:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ScheduledJobListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pageInfo]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScheduledJob"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    ScheduledJobCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, jobKind, cronExpr]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 500
+        jobKind:
+          $ref: "#/components/schemas/ScheduledJobKind"
+        cronExpr:
+          type: string
+          minLength: 1
+          maxLength: 100
+        timezone:
+          type: string
+          maxLength: 64
+          default: UTC
+        enabled:
+          type: boolean
+        isGlobal:
+          type: boolean
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeOwnerId:
+          type: integer
+          format: int64
+          minimum: 1
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+        configJson:
+          type: object
+          additionalProperties: true
+    ScheduledJobPatchRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 500
+        cronExpr:
+          type: string
+          minLength: 1
+          maxLength: 100
+        timezone:
+          type: string
+          maxLength: 64
+        enabled:
+          type: boolean
+        configJson:
+          type: object
+          additionalProperties: true
+    ScheduledJobRun:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - jobId
+        - jobKind
+        - triggerSource
+        - triggeredByUserId
+        - replicaId
+        - status
+        - startedAt
+        - completedAt
+        - durationMs
+        - summaryJson
+        - errorCode
+        - errorSummary
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        jobId:
+          type: integer
+          format: int64
+          minimum: 1
+        jobKind:
+          $ref: "#/components/schemas/ScheduledJobKind"
+        triggerSource:
+          type: string
+          enum: [schedule, manual]
+        triggeredByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        replicaId:
+          type: string
+        status:
+          type: string
+          enum: [running, succeeded, failed, lease_expired]
+        startedAt:
+          type: string
+          format: date-time
+        completedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        durationMs:
+          oneOf:
+            - type: integer
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        summaryJson:
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorSummary:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ScheduledJobRunListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pageInfo]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScheduledJobRun"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    ScheduledJobTriggerResponse:
+      type: object
+      additionalProperties: false
+      required: [jobId, queued, claimableAt]
+      properties:
+        jobId:
+          type: integer
+          format: int64
+          minimum: 1
+        queued:
+          type: boolean
+        claimableAt:
+          type: string
+          format: date-time
+    ExpiryItemKind:
+      type: string
+      enum:
+        - tls_cert
+        - machine_credential
+        - query_access_grant
+    ExpiryBucket:
+      type: string
+      enum:
+        - expired
+        - 1d
+        - 7d
+        - 14d
+        - 30d
+        - expiring_1h
+        - healthy
+    ExpiryRadarTLSMetadata:
+      type: object
+      additionalProperties: false
+      required:
+        - targetHost
+        - port
+        - serverName
+        - subjectCn
+        - issuerCn
+        - serialHex
+        - fingerprintSha256
+        - tlsVersion
+        - notBefore
+        - chainVerified
+        - scanStatus
+        - lastError
+        - scannedAt
+      properties:
+        targetHost:
+          type: string
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        serverName:
+          type: string
+        subjectCn:
+          type: string
+        issuerCn:
+          type: string
+        serialHex:
+          type: string
+        fingerprintSha256:
+          type: string
+        tlsVersion:
+          type: string
+        notBefore:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        chainVerified:
+          type: boolean
+        scanStatus:
+          type: string
+          enum: [ok, error]
+        lastError:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        scannedAt:
+          type: string
+          format: date-time
+    ExpiryRadarCredentialMetadata:
+      type: object
+      additionalProperties: false
+      required: [principalId, principalName, principalKind, scopes, lastUsedAt]
+      properties:
+        principalId:
+          type: integer
+          format: int64
+          minimum: 1
+        principalName:
+          type: string
+        principalKind:
+          type: string
+          enum: [personal, service]
+        scopes:
+          type: array
+          items:
+            type: string
+        lastUsedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    ExpiryRadarQueryGrantMetadata:
+      type: object
+      additionalProperties: false
+      required: [grantKind, databaseName, approvedDurationMinutes]
+      properties:
+        grantKind:
+          type: string
+          enum: [target_access, export_exception]
+        databaseName:
+          type: string
+        approvedDurationMinutes:
+          type: integer
+          minimum: 1
+    ExpiryRadarItem:
+      type: object
+      additionalProperties: false
+      required:
+        - itemKind
+        - itemId
+        - displayName
+        - resourceId
+        - resourceType
+        - environmentId
+        - environmentSlug
+        - environmentTier
+        - ownerName
+        - bucket
+        - expiresAt
+        - daysRemaining
+        - hoursRemaining
+      properties:
+        itemKind:
+          $ref: "#/components/schemas/ExpiryItemKind"
+        itemId:
+          type: integer
+          format: int64
+          minimum: 1
+        displayName:
+          type: string
+        resourceId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        resourceType:
+          oneOf:
+            - $ref: "#/components/schemas/ResourceType"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        environmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        environmentSlug:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        environmentTier:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        ownerName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        bucket:
+          $ref: "#/components/schemas/ExpiryBucket"
+        expiresAt:
+          type: string
+          format: date-time
+        daysRemaining:
+          type: integer
+        hoursRemaining:
+          type: integer
+        tls:
+          $ref: "#/components/schemas/ExpiryRadarTLSMetadata"
+        credential:
+          $ref: "#/components/schemas/ExpiryRadarCredentialMetadata"
+        queryGrant:
+          $ref: "#/components/schemas/ExpiryRadarQueryGrantMetadata"
+    ExpiryRadarSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - expired
+        - critical
+        - warning
+        - healthy
+        - tlsCerts
+        - machineCredentials
+        - queryAccessGrants
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        expired:
+          type: integer
+          minimum: 0
+        critical:
+          type: integer
+          minimum: 0
+        warning:
+          type: integer
+          minimum: 0
+        healthy:
+          type: integer
+          minimum: 0
+        tlsCerts:
+          type: integer
+          minimum: 0
+        machineCredentials:
+          type: integer
+          minimum: 0
+        queryAccessGrants:
+          type: integer
+          minimum: 0
+    ExpiryRadarListResponse:
+      type: object
+      additionalProperties: false
+      required: [summary, items, pageInfo]
+      properties:
+        summary:
+          $ref: "#/components/schemas/ExpiryRadarSummary"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExpiryRadarItem"
         pageInfo:
           $ref: "#/components/schemas/PageInfo"
