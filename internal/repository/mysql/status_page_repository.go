@@ -212,6 +212,34 @@ func (r *StatusPageRepository) UpdateStatusPageComponentWithAudit(
 		return model.StatusPageComponent{}, fmt.Errorf("lock status component %d: %w", id, err)
 	}
 
+	nextPublished := cur.IsPublished
+	if req.IsPublished != nil {
+		nextPublished = *req.IsPublished
+	}
+	if nextPublished {
+		var (
+			resType    string
+			archivedAt sql.NullTime
+		)
+		if err := tx.QueryRowContext(ctx, `
+			select resource_type, archived_at
+			from resources
+			where id = ?
+			for share
+		`, cur.ResourceID).Scan(&resType, &archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return model.StatusPageComponent{}, fmt.Errorf("%w: status page component resource no longer exists", service.ErrValidationFailed)
+			}
+			return model.StatusPageComponent{}, fmt.Errorf("verify status component resource %d: %w", cur.ResourceID, err)
+		}
+		if archivedAt.Valid {
+			return model.StatusPageComponent{}, fmt.Errorf("%w: cannot publish a status page component for an archived service (unpublish or delete it instead)", service.ErrValidationFailed)
+		}
+		if resType != string(model.ResourceTypeService) {
+			return model.StatusPageComponent{}, fmt.Errorf("%w: status page component resourceId must reference an active service CI", service.ErrValidationFailed)
+		}
+	}
+
 	setClauses := []string{"updated_by_user_id = ?", "updated_at = utc_timestamp(6)"}
 	args := []any{actorUserID}
 	changes := []model.AuditChange{

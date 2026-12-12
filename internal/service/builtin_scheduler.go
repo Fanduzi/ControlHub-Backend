@@ -213,7 +213,9 @@ func (s *BuiltinScheduler) executeClaimed(parentCtx context.Context, claimed mod
 		case completeErr != nil:
 			s.onRunOutcome(claimed.Job.JobKind, model.ScheduledJobRunStatusFailed, elapsed)
 		case !applied:
-			s.onRunOutcome(claimed.Job.JobKind, model.ScheduledJobRunStatusLeaseExpired, elapsed)
+			// The committed lease_expired transition was already recorded once
+			// when the lease was reclaimed in ClaimDueJobs or reaped in
+			// ReapExpiredDisabledLeases; do not double-count on late completion.
 		default:
 			s.onRunOutcome(claimed.Job.JobKind, runStatus, elapsed)
 		}

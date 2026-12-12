@@ -6,7 +6,7 @@ Turnkey, hardened single-host production deployment kit for ControlHub (`v1.6.0`
 - **`migrate`**: one-shot init service running `/controlhub migrate up` (`restart: "no"`). The API server never auto-migrates on startup.
 - **`controlhub`** (`ghcr.io/fanduzi/controlhub:v1.6.0`): non-root (`65532:65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, built-in `/controlhub healthcheck` probing `/readyz`, 35s graceful query drain, and authenticated zero-DB-scrape `/metrics`.
 - **`caddy`** (`caddy:2.9-alpine`): automatic HTTPS reverse proxy (`Caddyfile`) with security headers and external `/metrics` denial.
-- **Optional `--profile observability`**: `prometheus:v3.2.1` (mounting all 20 ControlHub alert rules via `deploy/observability/prometheus-rules.yml`), `alertmanager:v0.28.1` (ready to route back to `/api/v1/alert-webhooks/{integrationKey}`), and `grafana:11.6.0` (auto-provisioning the Prometheus datasource and all 23 panels from `deploy/observability/grafana-dashboard.json` — zero manual JSON import).
+- **Optional `--profile observability`**: `prometheus:v3.2.1` (mounting all 23 ControlHub alert rules via `deploy/observability/prometheus-rules.yml`), `alertmanager:v0.28.1` (ready to route back to `/api/v1/alert-webhooks/{integrationKey}`), and `grafana:11.6.0` (auto-provisioning the Prometheus datasource and all 27 panels from `deploy/observability/grafana-dashboard.json` — zero manual JSON import).
 - **Optional `--profile vault`**: non-production HashiCorp Vault dev server demonstrating how to wire external Vault Transit envelope KMS (`ev1.`) without Kubernetes.
 
 ---
@@ -52,7 +52,7 @@ docker compose --profile observability up -d
 
 Observability UIs bind strictly to host loopback (`127.0.0.1`):
 - Grafana: `http://127.0.0.1:3000` (auto-provisioned **ControlHub → ControlHub Operations, SRE & Compliance** dashboard)
-- Prometheus: `http://127.0.0.1:9090` (scraping `controlhub:8080/metrics` with 20 alert rules loaded)
+- Prometheus: `http://127.0.0.1:9090` (scraping `controlhub:8080/metrics` with 23 alert rules loaded)
 - Alertmanager: `http://127.0.0.1:9093`
 
 ---

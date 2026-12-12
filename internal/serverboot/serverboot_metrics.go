@@ -71,7 +71,6 @@ func wireOpsMetrics(
 	if ops.ciIntegrationSvc != nil {
 		ops.ciIntegrationSvc.WithMetricsObserver(reg.RecordCIWebhook)
 	}
-	if ops.expiryRadarSvc != nil {
-		ops.expiryRadarSvc.WithMetricsObserver(reg.RecordExpiryAlert)
-	}
+	// Note: ops.expiryRadarSvc metrics observer is wired inside
+	// buildSchedulerSubsystems before builtinScheduler.Start() (P2-6).
 }

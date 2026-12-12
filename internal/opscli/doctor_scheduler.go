@@ -92,7 +92,7 @@ func checkDoctorBuiltinScheduler(ctx context.Context, getenv func(string) string
 		return DoctorCheck{
 			Name:    "builtin_scheduler",
 			Status:  DoctorWarn,
-			Message: fmt.Sprintf("built-in scheduler has %d stuck expired lease(s) across %d enabled job(s); inspect replica health and /ops/schedules", stuckExpiredLeases, enabledJobs),
+			Message: fmt.Sprintf("built-in scheduler has %d stuck expired lease(s) across %d total job(s) (%d enabled, including any disabled jobs); inspect replica health and /ops/schedules", stuckExpiredLeases, totalJobs, enabledJobs),
 			Details: details,
 		}
 	}

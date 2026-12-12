@@ -19,7 +19,7 @@ ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-roo
 
 ### Option 1: Zero-K8s Production Docker Compose Stack (Recommended)
 
-Use the turnkey hardened Compose kit under [deploy/compose](deploy/compose/) (`mysql:8.0` internal-only, one-shot `migrate`, read-only non-root `controlhub`, Caddy automatic HTTPS, and optional `--profile observability` for Prometheus + Alertmanager + auto-provisioned 23-panel Grafana):
+Use the turnkey hardened Compose kit under [deploy/compose](deploy/compose/) (`mysql:8.0` internal-only, one-shot `migrate`, read-only non-root `controlhub`, Caddy automatic HTTPS, and optional `--profile observability` for Prometheus + Alertmanager + auto-provisioned 27-panel Grafana):
 
 ```bash
 cd deploy/compose

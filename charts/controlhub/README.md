@@ -142,4 +142,4 @@ For Kubernetes Vault Agent Injector sidecars, set `kms.vault.tokenFile=/vault/se
 
 ## Observability Pack
 
-Pair this chart with the Prometheus alerting rules (6 groups / 20 rules) and Grafana dashboard (`version: 2`, 23 panels across 5 collapsible rows) in `deploy/observability/`.
+Pair this chart with the Prometheus alerting rules (7 groups / 23 rules) and Grafana dashboard (`version: 3`, 27 panels across 6 collapsible rows) in `deploy/observability/`.

@@ -956,13 +956,19 @@ func TestSinglePortRoutingAndPageGate(t *testing.T) {
 			}
 		}
 
-		// /status/overview is a REST API route and must NEVER be hijacked by the SPA pure-route gate.
-		apiReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/status/overview", nil)
-		apiReq.Header.Set("Accept", "application/json")
-		apiRec := httptest.NewRecorder()
-		h.ServeHTTP(apiRec, apiReq)
-		if apiRec.Code != http.StatusOK || apiRec.Header().Get("X-Handler") != "api" {
-			t.Fatalf("/status/overview must reach API router, got status=%d handler=%q body=%s", apiRec.Code, apiRec.Header().Get("X-Handler"), apiRec.Body.String())
+		// /status/overview is a direct REST API route and must NEVER fall through
+		// to the SPA handler regardless of Accept header (including browser HTML navigation).
+		for _, accept := range []string{"text/html,application/xhtml+xml", "application/json", "*/*", ""} {
+			apiReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/status/overview", nil)
+			if accept != "" {
+				apiReq.Header.Set("Accept", accept)
+			}
+			apiRec := httptest.NewRecorder()
+			h.ServeHTTP(apiRec, apiReq)
+			if apiRec.Code != http.StatusOK || apiRec.Header().Get("X-Handler") != "api" {
+				t.Fatalf("/status/overview (Accept=%q) must reach API router, got status=%d handler=%q body=%s",
+					accept, apiRec.Code, apiRec.Header().Get("X-Handler"), apiRec.Body.String())
+			}
 		}
 	})
 

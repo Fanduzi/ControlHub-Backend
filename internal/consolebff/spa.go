@@ -24,6 +24,7 @@ func applySecurityHeaders(h http.Header) {
 func isDirectAPIRoute(p string) bool {
 	switch p {
 	case "/health", "/readyz", "/metrics", "/openapi.yaml", "/docs", "/e2e",
+		"/status/overview",
 		"/__health", "/__cancel-forwarding", "/__recorded-requests", "/__reset-recorded-requests":
 		return true
 	}

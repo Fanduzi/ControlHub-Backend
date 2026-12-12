@@ -48,6 +48,10 @@ func buildSchedulerSubsystems(
 		onRunOutcome = metricsRegistry.RecordSchedulerRun
 		onProbeResult = metricsRegistry.RecordActiveProbe
 		onTLSScan = metricsRegistry.RecordTLSScan
+		// Register expiry alert observer BEFORE starting builtinScheduler so
+		// the background goroutine has a race-free happens-before view on the
+		// very first sweep tick (P2-6).
+		expiryRadarSvc.WithMetricsObserver(metricsRegistry.RecordExpiryAlert)
 		schedRepo.WithLeaseExpiredObserver(func(jobKind string) {
 			metricsRegistry.RecordSchedulerRun(jobKind, model.ScheduledJobRunStatusLeaseExpired, 0)
 		})

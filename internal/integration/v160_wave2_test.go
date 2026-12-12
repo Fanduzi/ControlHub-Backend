@@ -8,8 +8,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -827,5 +829,472 @@ func TestV160Wave2_SchedulerMetricsAndDoctorCheck11_RealMySQL(t *testing.T) {
 	reaped, err := schedRepo.ReapExpiredDisabledLeases(context.Background(), 4)
 	if err != nil || reaped != 1 || len(reapedKinds) != 1 || reapedKinds[0] != model.ScheduledJobKindExpiryRadarSweep {
 		t.Fatalf("ReapExpiredDisabledLeases = (%d, %v, kinds=%v), want (1, nil, [expiry_radar_sweep])", reaped, err, reapedKinds)
+	}
+}
+
+func TestV160Wave2_ActiveOutageNotDisplacedBy500ResolvedUpdates(t *testing.T) {
+	db := setupIsolatedV160DB(t, "ch_v160_w2_active_outage_501")
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret: "v160-wave2-p11-jwt-secret-0123456789abcdef",
+		Scheduler: config.SchedulerConfig{Enabled: false},
+	})
+	t.Cleanup(parts.Close)
+	router := api.NewRouter(deps)
+
+	adminID := insertAuthzTestUser(t, db, "w2-p11-admin@example.com", "admin")
+	_ = insertAuthzTestUser(t, db, "w2-p11-viewer@example.com", "viewer")
+	viewerToken := mustLogin(t, router, "w2-p11-viewer@example.com", "secret123")
+
+	var envID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+
+	svcID := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-p11-payments", "Payments Core", "")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Published component with healthy probe observation (so ONLY the active outage can drive major_outage).
+	compRes, err := db.Exec(`
+		INSERT INTO status_page_components (
+			resource_id, display_name, component_group, description, display_order, is_published,
+			created_by_user_id, created_at, updated_at
+		) VALUES (?, 'Payments API', 'Core Services', '', 1, 1, ?, ?, ?)
+	`, svcID, adminID, now, now)
+	if err != nil {
+		t.Fatalf("seed component: %v", err)
+	}
+	compID64, _ := compRes.LastInsertId()
+	compID := uint64(compID64)
+	if _, err := db.Exec(`
+		INSERT INTO resource_health_observations (resource_id, observer, health_status, observed_at)
+		VALUES (?, 'active-probe', 'healthy', ?)
+	`, svcID, now.Add(-2*time.Minute)); err != nil {
+		t.Fatalf("seed healthy observation: %v", err)
+	}
+
+	// 1 live critical outage with 1 update from yesterday (24h ago).
+	liveAt := now.Add(-24 * time.Hour)
+	liveIncRes, err := db.Exec(`
+		INSERT INTO incidents (
+			incident_key, title, severity, status, source,
+			resource_id, scope_environment_id, scope_owner_id,
+			triggered_at, created_by_user_id, version, created_at, updated_at
+		) VALUES ('INC-LIVE-501', 'Live Critical DB Outage', 'p1', 'triggered', 'manual', ?, ?, ?, ?, ?, 1, ?, ?)
+	`, svcID, envID, ownerID, liveAt, adminID, liveAt, liveAt)
+	if err != nil {
+		t.Fatalf("seed live incident: %v", err)
+	}
+	liveIncID64, _ := liveIncRes.LastInsertId()
+	if _, err := db.Exec(`
+		INSERT INTO incident_status_updates (
+			incident_id, status_phase, impact_level, headline, message,
+			is_published, author_user_id, created_at, updated_at
+		) VALUES (?, 'investigating', 'critical', 'Ongoing Payments Outage', 'Engineers are mitigating.', 1, ?, ?, ?)
+	`, liveIncID64, adminID, liveAt, liveAt); err != nil {
+		t.Fatalf("seed live incident update: %v", err)
+	}
+
+	// 50 resolved incidents x 10 newer updates each = 500 newer updates (501 total rows!).
+	for i := 1; i <= 50; i++ {
+		incStart := now.Add(-time.Duration(12*60-i*10) * time.Minute)
+		incEnd := incStart.Add(5 * time.Minute)
+		resInc, err := db.Exec(`
+			INSERT INTO incidents (
+				incident_key, title, severity, status, source,
+				resource_id, scope_environment_id, scope_owner_id,
+				triggered_at, resolved_at, created_by_user_id, version, created_at, updated_at
+			) VALUES (?, ?, 'p3', 'resolved', 'manual', ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		`, fmt.Sprintf("INC-RES-%03d", i), fmt.Sprintf("Resolved chatter %d", i), svcID, envID, ownerID, incStart, incEnd, adminID, incStart, incEnd)
+		if err != nil {
+			t.Fatalf("seed resolved incident %d: %v", i, err)
+		}
+		resIncID, _ := resInc.LastInsertId()
+		for j := 1; j <= 10; j++ {
+			updAt := incStart.Add(time.Duration(j*20) * time.Second)
+			phase := "monitoring"
+			if j == 10 {
+				phase = "resolved"
+			}
+			if _, err := db.Exec(`
+				INSERT INTO incident_status_updates (
+					incident_id, status_phase, impact_level, headline, message,
+					is_published, author_user_id, created_at, updated_at
+				) VALUES (?, ?, 'minor', ?, 'Resolved chatter update', 1, ?, ?, ?)
+			`, resIncID, phase, fmt.Sprintf("Resolved chatter %d #%d", i, j), adminID, updAt, updAt); err != nil {
+				t.Fatalf("seed resolved update %d/%d: %v", i, j, err)
+			}
+		}
+	}
+
+	rec := doBearerWithBody(t, router, http.MethodGet, "/status/overview", viewerToken, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /status/overview = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var overview model.StatusOverviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &overview); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if len(overview.ActiveIncidents) != 1 || overview.ActiveIncidents[0].Headline != "Ongoing Payments Outage" {
+		t.Fatalf("live critical outage displaced! activeIncidents=%+v", overview.ActiveIncidents)
+	}
+	if overview.OverallStatus != model.StatusPageStatusMajorOutage {
+		t.Fatalf("overallStatus = %q, want major_outage", overview.OverallStatus)
+	}
+	if len(overview.Groups) != 1 || len(overview.Groups[0].Components) != 1 ||
+		overview.Groups[0].Components[0].ID != compID ||
+		overview.Groups[0].Components[0].Status != model.StatusPageStatusMajorOutage {
+		t.Fatalf("component status must reflect live critical outage, got %+v", overview.Groups)
+	}
+	if len(overview.RecentIncidents) != 50 {
+		t.Fatalf("expected 50 bounded recent resolved incidents, got %d", len(overview.RecentIncidents))
+	}
+}
+
+func TestV160Wave2_IncidentSLOSessionTimezoneAndProbeWindowBoundaries(t *testing.T) {
+	const dbName = "ch_v160_w2_slo_tz_windows"
+	db := setupIsolatedV160DB(t, dbName)
+
+	adminID := insertAuthzTestUser(t, db, "w2-tz-admin@example.com", "admin")
+	var envID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+
+	// 1. P1-2: Real resource creation under BOTH -05:00 and +08:00 MySQL session offsets
+	// must honor the 1-hour incident_availability insufficient_data boundary accurately.
+	for _, tc := range []struct {
+		name string
+		tz   string
+	}{
+		{"negative_offset_minus0500", "-05:00"},
+		{"positive_offset_plus0800", "+08:00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawDSN := dsnForDatabase(dbName) + "&time_zone=" + url.QueryEscape("'"+tc.tz+"'")
+			normDSN, err := config.NormalizeControlPlaneDSN(rawDSN)
+			if err != nil {
+				t.Fatalf("NormalizeControlPlaneDSN(%s): %v", tc.tz, err)
+			}
+			tzDB, err := sql.Open("mysql", normDSN)
+			if err != nil {
+				t.Fatalf("sql.Open(%s): %v", tc.tz, err)
+			}
+			defer tzDB.Close()
+
+			resRepo := mysql.NewResourceRepository(tzDB)
+			createdRes, err := resRepo.CreateResource(context.Background(), model.ResourceCreateInput{
+				ResourceType:    model.ResourceTypeService,
+				ResourceSubtype: "http",
+				Name:            "w2-tz-svc-" + tc.name,
+				DisplayName:     "TZ Service " + tc.name,
+				EnvironmentID:   envID,
+				OwnerID:         ownerID,
+				LifecycleStatus: model.LifecycleStatusRunning,
+				HealthStatus:    model.HealthStatusHealthy,
+				Source:          "manual",
+				Labels:          map[string]string{},
+			})
+			if err != nil {
+				t.Fatalf("CreateResource(%s): %v", tc.tz, err)
+			}
+
+			statusRepo := mysql.NewStatusPageRepository(tzDB)
+			comp, err := statusRepo.CreateStatusPageComponentWithAudit(context.Background(), adminID, model.StatusPageComponentCreateRequest{
+				ResourceID:  createdRes.ID,
+				DisplayName: "TZ Component " + tc.name,
+			})
+			if err != nil {
+				t.Fatalf("CreateStatusPageComponent: %v", err)
+			}
+			defer func() { _ = statusRepo.DeleteStatusPageComponentWithAudit(context.Background(), adminID, comp.ID) }()
+
+			sloRepo := mysql.NewServiceSLORepository(tzDB)
+			fast, slow := 14.4, 6.0
+			createdSLO, err := sloRepo.CreateServiceSLOWithAudit(context.Background(), adminID, model.ServiceSLOCreateRequest{
+				ResourceID:            createdRes.ID,
+				Name:                  "TZ Incident Avail 30d",
+				SLIKind:               model.SLIKindIncidentAvailability,
+				TargetValue:           99.5,
+				WindowDays:            30,
+				SeverityFilter:        model.SLOSeverityFilterAll,
+				BurnRateFastThreshold: &fast,
+				BurnRateSlowThreshold: &slow,
+			}, time.Now().UTC())
+			if err != nil {
+				t.Fatalf("CreateServiceSLOWithAudit: %v", err)
+			}
+
+			// Brand-new resource (< 1h old): BOTH ServiceSLORepository and GetStatusOverview MUST return insufficient_data (actualPercent == nil)!
+			if createdSLO.Evaluation.DataStatus != model.SLODataStatusInsufficientData || createdSLO.Evaluation.ActualPercent != nil {
+				t.Fatalf("[%s] fresh resource ServiceSLO = %+v, want insufficient_data / nil actualPercent", tc.tz, createdSLO.Evaluation)
+			}
+			overviewFresh, err := statusRepo.GetStatusOverview(context.Background())
+			if err != nil {
+				t.Fatalf("[%s] GetStatusOverview fresh: %v", tc.tz, err)
+			}
+			var freshSLO *model.StatusOverviewSLOSummary
+			for _, g := range overviewFresh.Groups {
+				for _, c := range g.Components {
+					if c.ID == comp.ID {
+						freshSLO = c.SLO30d
+					}
+				}
+			}
+			if freshSLO == nil || freshSLO.DataStatus != model.SLODataStatusInsufficientData || freshSLO.ActualPercent != nil {
+				t.Fatalf("[%s] fresh resource StatusOverview SLO = %+v, want insufficient_data / nil actualPercent", tc.tz, freshSLO)
+			}
+
+			// Age resource by 2 hours in the session's native clock -> BOTH readers must now report ok / 100.0%.
+			if _, err := tzDB.Exec(`UPDATE resources SET created_at = NOW() - INTERVAL 2 HOUR WHERE id = ?`, createdRes.ID); err != nil {
+				t.Fatalf("[%s] age resource: %v", tc.tz, err)
+			}
+			agedSLO, err := sloRepo.GetServiceSLOByID(context.Background(), createdSLO.ServiceSLO.ID, time.Now().UTC())
+			if err != nil {
+				t.Fatalf("[%s] GetServiceSLOByID aged: %v", tc.tz, err)
+			}
+			if agedSLO.Evaluation.DataStatus != model.SLODataStatusOK || agedSLO.Evaluation.ActualPercent == nil || math.Abs(*agedSLO.Evaluation.ActualPercent-100.0) > 1e-6 {
+				t.Fatalf("[%s] aged resource ServiceSLO = %+v, want ok / 100.0%%", tc.tz, agedSLO.Evaluation)
+			}
+			overviewAged, err := statusRepo.GetStatusOverview(context.Background())
+			if err != nil {
+				t.Fatalf("[%s] GetStatusOverview aged: %v", tc.tz, err)
+			}
+			var agedOverviewSLO *model.StatusOverviewSLOSummary
+			for _, g := range overviewAged.Groups {
+				for _, c := range g.Components {
+					if c.ID == comp.ID {
+						agedOverviewSLO = c.SLO30d
+					}
+				}
+			}
+			if agedOverviewSLO == nil || agedOverviewSLO.DataStatus != model.SLODataStatusOK || agedOverviewSLO.ActualPercent == nil || math.Abs(*agedOverviewSLO.ActualPercent-100.0) > 1e-6 {
+				t.Fatalf("[%s] aged resource StatusOverview SLO = %+v, want ok / 100.0%%", tc.tz, agedOverviewSLO)
+			}
+		})
+	}
+
+	// 2. P1-3 & P2-8: Probe availability window boundaries (stale-only, boundary, 1h/6h burn windows)
+	// and multi-component batched overview evaluation.
+	t.Run("probe_availability_boundaries_and_multi_component_batch", func(t *testing.T) {
+		sloRepo := mysql.NewServiceSLORepository(db)
+		statusRepo := mysql.NewStatusPageRepository(db)
+		fast, slow := 14.4, 6.0
+
+		svcBoundary := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-probe-boundary", "Probe Boundary Svc", "")
+		svcMultiA := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-probe-multi-a", "Probe Multi A", "")
+		svcMultiB := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-probe-multi-b", "Probe Multi B", "")
+
+		evalNow := time.Date(2026, 12, 12, 12, 30, 0, 0, time.UTC)
+		createdSLO, err := sloRepo.CreateServiceSLOWithAudit(context.Background(), adminID, model.ServiceSLOCreateRequest{
+			ResourceID:            svcBoundary,
+			Name:                  "Boundary Probe 30d",
+			SLIKind:               model.SLIKindProbeAvailability,
+			TargetValue:           99.0,
+			WindowDays:            30,
+			SeverityFilter:        model.SLOSeverityFilterAll,
+			BurnRateFastThreshold: &fast,
+			BurnRateSlowThreshold: &slow,
+		}, evalNow)
+		if err != nil {
+			t.Fatalf("create boundary SLO: %v", err)
+		}
+
+		// (a) Stale-only sample 20m before 30d cutoff (2026-11-12 12:10 -> bucket 12:00) MUST NOT count.
+		staleBucket := time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC)
+		if _, err := db.Exec(`
+			INSERT INTO resource_health_probe_buckets (resource_id, bucket_start, total_count, healthy_count, warning_count, critical_count, unknown_count)
+			VALUES (?, ?, 10, 10, 0, 0, 0)
+		`, svcBoundary, staleBucket); err != nil {
+			t.Fatalf("seed stale bucket: %v", err)
+		}
+		evStale, err := sloRepo.GetServiceSLOByID(context.Background(), createdSLO.ServiceSLO.ID, evalNow)
+		if err != nil {
+			t.Fatalf("eval stale-only SLO: %v", err)
+		}
+		if evStale.Evaluation.DataStatus != model.SLODataStatusInsufficientData || evStale.Evaluation.ActualPercent != nil {
+			t.Fatalf("stale-only 12:10 bucket must yield insufficient_data / nil, got %+v", evStale.Evaluation)
+		}
+
+		// (b) Bucket inside boundary (2026-11-12 13:00) MUST count -> 100%, burn1h/burn6h still nil.
+		inBoundaryBucket := time.Date(2026, 11, 12, 13, 0, 0, 0, time.UTC)
+		if _, err := db.Exec(`
+			INSERT INTO resource_health_probe_buckets (resource_id, bucket_start, total_count, healthy_count, warning_count, critical_count, unknown_count)
+			VALUES (?, ?, 10, 10, 0, 0, 0)
+		`, svcBoundary, inBoundaryBucket); err != nil {
+			t.Fatalf("seed in-boundary bucket: %v", err)
+		}
+		evBound, err := sloRepo.GetServiceSLOByID(context.Background(), createdSLO.ServiceSLO.ID, evalNow)
+		if err != nil {
+			t.Fatalf("eval in-boundary SLO: %v", err)
+		}
+		if evBound.Evaluation.DataStatus != model.SLODataStatusOK || evBound.Evaluation.ActualPercent == nil || math.Abs(*evBound.Evaluation.ActualPercent-100.0) > 1e-6 ||
+			evBound.Evaluation.BurnRate6h != nil || evBound.Evaluation.BurnRate1h != nil {
+			t.Fatalf("in-boundary eval = %+v, want 100%% with nil 1h/6h burn rates", evBound.Evaluation)
+		}
+
+		// (c) 6h and 1h burn-window boundary checks:
+		// 06:00 (6h20m ago) must stay excluded from BurnRate6h; 07:00 included in BurnRate6h;
+		// 11:00 (1h20m ago) excluded from BurnRate1h; 12:00 included in BurnRate1h.
+		if _, err := db.Exec(`
+			INSERT INTO resource_health_probe_buckets (resource_id, bucket_start, total_count, healthy_count, warning_count, critical_count, unknown_count)
+			VALUES (?, ?, 10, 0, 0, 10, 0)
+		`, svcBoundary, time.Date(2026, 12, 12, 6, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatalf("seed 06:00 bucket: %v", err)
+		}
+		evPre6h, err := sloRepo.GetServiceSLOByID(context.Background(), createdSLO.ServiceSLO.ID, evalNow)
+		if err != nil {
+			t.Fatalf("eval pre-6h SLO: %v", err)
+		}
+		if evPre6h.Evaluation.BurnRate6h != nil {
+			t.Fatalf("06:00 bucket (6h20m ago) must NOT enter 6h burn window, got BurnRate6h=%v", *evPre6h.Evaluation.BurnRate6h)
+		}
+		if _, err := db.Exec(`
+			INSERT INTO resource_health_probe_buckets (resource_id, bucket_start, total_count, healthy_count, warning_count, critical_count, unknown_count)
+			VALUES (?, ?, 10, 9, 0, 1, 0), (?, ?, 10, 10, 0, 0, 0)
+		`, svcBoundary, time.Date(2026, 12, 12, 7, 0, 0, 0, time.UTC),
+			svcBoundary, time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatalf("seed 07:00 and 11:00 buckets: %v", err)
+		}
+		evIn6hPre1h, err := sloRepo.GetServiceSLOByID(context.Background(), createdSLO.ServiceSLO.ID, evalNow)
+		if err != nil {
+			t.Fatalf("eval in-6h pre-1h SLO: %v", err)
+		}
+		if evIn6hPre1h.Evaluation.BurnRate6h == nil || evIn6hPre1h.Evaluation.BurnRate1h != nil {
+			t.Fatalf("07:00+11:00 buckets must populate BurnRate6h only (BurnRate1h nil), got 6h=%v 1h=%v",
+				evIn6hPre1h.Evaluation.BurnRate6h, evIn6hPre1h.Evaluation.BurnRate1h)
+		}
+		if _, err := db.Exec(`
+			INSERT INTO resource_health_probe_buckets (resource_id, bucket_start, total_count, healthy_count, warning_count, critical_count, unknown_count)
+			VALUES (?, ?, 10, 8, 0, 2, 0)
+		`, svcBoundary, time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatalf("seed 12:00 bucket: %v", err)
+		}
+		evIn1h, err := sloRepo.GetServiceSLOByID(context.Background(), createdSLO.ServiceSLO.ID, evalNow)
+		if err != nil {
+			t.Fatalf("eval in-1h SLO: %v", err)
+		}
+		if evIn1h.Evaluation.BurnRate1h == nil || math.Abs(*evIn1h.Evaluation.BurnRate1h-20.0) > 1e-6 {
+			t.Fatalf("12:00 bucket must populate BurnRate1h=20.0 (20%% bad / 1%% allowed), got %v", evIn1h.Evaluation.BurnRate1h)
+		}
+
+		// (d) Live multi-component batched GetStatusOverview (P2-8):
+		// svcMultiA: stale-only bucket (31d ago) -> nil actualPercent.
+		// svcMultiB: current-hour 95/100 -> 95.0%.
+		liveNow := time.Now().UTC().Truncate(time.Hour)
+		order1, order2 := 1, 2
+		compA, err := statusRepo.CreateStatusPageComponentWithAudit(context.Background(), adminID, model.StatusPageComponentCreateRequest{
+			ResourceID: svcMultiA, DisplayName: "Multi Probe A", DisplayOrder: &order1,
+		})
+		if err != nil {
+			t.Fatalf("create compA: %v", err)
+		}
+		compB, err := statusRepo.CreateStatusPageComponentWithAudit(context.Background(), adminID, model.StatusPageComponentCreateRequest{
+			ResourceID: svcMultiB, DisplayName: "Multi Probe B", DisplayOrder: &order2,
+		})
+		if err != nil {
+			t.Fatalf("create compB: %v", err)
+		}
+		if _, err := sloRepo.CreateServiceSLOWithAudit(context.Background(), adminID, model.ServiceSLOCreateRequest{
+			ResourceID: svcMultiA, Name: "Multi A 30d", SLIKind: model.SLIKindProbeAvailability, TargetValue: 99.9, WindowDays: 30,
+			SeverityFilter: model.SLOSeverityFilterAll, BurnRateFastThreshold: &fast, BurnRateSlowThreshold: &slow,
+		}, liveNow); err != nil {
+			t.Fatalf("create SLO A: %v", err)
+		}
+		if _, err := sloRepo.CreateServiceSLOWithAudit(context.Background(), adminID, model.ServiceSLOCreateRequest{
+			ResourceID: svcMultiB, Name: "Multi B 30d", SLIKind: model.SLIKindProbeAvailability, TargetValue: 99.0, WindowDays: 30,
+			SeverityFilter: model.SLOSeverityFilterAll, BurnRateFastThreshold: &fast, BurnRateSlowThreshold: &slow,
+		}, liveNow); err != nil {
+			t.Fatalf("create SLO B: %v", err)
+		}
+		if _, err := db.Exec(`
+			INSERT INTO resource_health_probe_buckets (resource_id, bucket_start, total_count, healthy_count, warning_count, critical_count, unknown_count)
+			VALUES (?, ?, 20, 20, 0, 0, 0), (?, ?, 100, 95, 0, 5, 0)
+		`, svcMultiA, liveNow.Add(-31*24*time.Hour), svcMultiB, liveNow); err != nil {
+			t.Fatalf("seed multi probe buckets: %v", err)
+		}
+
+		overview, err := statusRepo.GetStatusOverview(context.Background())
+		if err != nil {
+			t.Fatalf("GetStatusOverview multi-component: %v", err)
+		}
+		sloByComp := make(map[uint64]*model.StatusOverviewSLOSummary)
+		for _, g := range overview.Groups {
+			for _, c := range g.Components {
+				sloByComp[c.ID] = c.SLO30d
+			}
+		}
+		if sloByComp[compA.ID] == nil || sloByComp[compA.ID].ActualPercent != nil || sloByComp[compA.ID].DataStatus != model.SLODataStatusInsufficientData {
+			t.Fatalf("compA stale-only SLO = %+v, want nil / insufficient_data", sloByComp[compA.ID])
+		}
+		if sloByComp[compB.ID] == nil || sloByComp[compB.ID].ActualPercent == nil || math.Abs(*sloByComp[compB.ID].ActualPercent-95.0) > 1e-6 {
+			t.Fatalf("compB live SLO = %+v, want 95.0%%", sloByComp[compB.ID])
+		}
+	})
+}
+
+func TestV160Wave2_ArchivedServiceComponentCannotBePublishedButAllowsCleanup(t *testing.T) {
+	db := setupIsolatedV160DB(t, "ch_v160_w2_archived_publish")
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret: "v160-wave2-p27-jwt-secret-0123456789abcdef",
+		Scheduler: config.SchedulerConfig{Enabled: false},
+	})
+	t.Cleanup(parts.Close)
+	router := api.NewRouter(deps)
+
+	_ = insertAuthzTestUser(t, db, "w2-arch-admin@example.com", "admin")
+	adminToken := mustLogin(t, router, "w2-arch-admin@example.com", "secret123")
+
+	var envID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+
+	svcID := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-arch-svc", "Archivable Service", "")
+
+	// 1. Create published component for active service.
+	createRec := doBearerWithBody(t, router, http.MethodPost, "/admin/status-page/components", adminToken,
+		fmt.Sprintf(`{"resourceId":%d,"displayName":"Archivable API","isPublished":true}`, svcID))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create component = %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var comp model.StatusPageComponent
+	if err := json.Unmarshal(createRec.Body.Bytes(), &comp); err != nil {
+		t.Fatalf("decode component: %v", err)
+	}
+
+	// 2. Archive the underlying service resource.
+	if _, err := db.Exec(`UPDATE resources SET archived_at = NOW(), updated_at = NOW() WHERE id = ?`, svcID); err != nil {
+		t.Fatalf("archive service: %v", err)
+	}
+
+	// 3. PATCH with isPublished=true MUST be rejected (400 validation_error).
+	recPub := doBearerWithBody(t, router, http.MethodPatch, fmt.Sprintf("/admin/status-page/components/%d", comp.ID), adminToken,
+		`{"isPublished":true}`)
+	if recPub.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH isPublished=true on archived service = %d body=%s, want 400", recPub.Code, recPub.Body.String())
+	}
+
+	// 4. PATCH keeping isPublished=true implicitly MUST also be rejected (400 validation_error).
+	recKeep := doBearerWithBody(t, router, http.MethodPatch, fmt.Sprintf("/admin/status-page/components/%d", comp.ID), adminToken,
+		`{"displayName":"Still Published"}`)
+	if recKeep.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH implicit published on archived service = %d body=%s, want 400", recKeep.Code, recKeep.Body.String())
+	}
+
+	// 5. PATCH unpublishing (isPublished=false) MUST succeed for cleanup!
+	recUnpub := doBearerWithBody(t, router, http.MethodPatch, fmt.Sprintf("/admin/status-page/components/%d", comp.ID), adminToken,
+		`{"isPublished":false}`)
+	if recUnpub.Code != http.StatusOK {
+		t.Fatalf("PATCH isPublished=false on archived service = %d body=%s, want 200", recUnpub.Code, recUnpub.Body.String())
+	}
+	var unpublished model.StatusPageComponent
+	if err := json.Unmarshal(recUnpub.Body.Bytes(), &unpublished); err != nil {
+		t.Fatalf("decode unpublished: %v", err)
+	}
+	if unpublished.IsPublished {
+		t.Fatalf("expected isPublished=false after cleanup patch")
+	}
+
+	// 6. DELETE MUST succeed for cleanup!
+	recDel := doBearerWithBody(t, router, http.MethodDelete, fmt.Sprintf("/admin/status-page/components/%d", comp.ID), adminToken, "")
+	if recDel.Code != http.StatusNoContent {
+		t.Fatalf("DELETE archived component = %d body=%s, want 204", recDel.Code, recDel.Body.String())
 	}
 }

@@ -124,9 +124,9 @@ scrape_configs:
 ```
 
 Pre-built Prometheus alerting rules and a Grafana dashboard targeting ControlHub's exported metrics are provided in `deploy/observability/`:
-- `deploy/observability/prometheus-alerts.yaml` (`PrometheusRule` CRD — 6 rule groups / 20 rules for availability, DB pool, governance/compliance, SRE pipeline, zero-trust integrations, and external KMS)
+- `deploy/observability/prometheus-alerts.yaml` (`PrometheusRule` CRD — 7 rule groups / 23 rules for availability, DB pool, governance/compliance, SRE pipeline, zero-trust integrations, external KMS, and built-in scheduler/expiry radar)
 - `deploy/observability/prometheus-rules.yml` (standalone Prometheus `rule_files` mirror kept in exact parity with `prometheus-alerts.yaml` and mounted automatically by `deploy/compose/` `--profile observability`)
-- `deploy/observability/grafana-dashboard.json` (Grafana dashboard `controlhub-ops`, `version: 2`, 23 panels across 5 collapsible rows; auto-provisioned by `deploy/compose/` `--profile observability`)
+- `deploy/observability/grafana-dashboard.json` (Grafana dashboard `controlhub-ops`, `version: 3`, 27 panels across 6 collapsible rows; auto-provisioned by `deploy/compose/` `--profile observability`)
 
 ## 6. Turnkey Zero-K8s Compose, Linux VM `systemd` & Kubernetes Helm
 
