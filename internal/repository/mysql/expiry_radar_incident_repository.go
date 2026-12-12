@@ -120,7 +120,7 @@ func upsertProdTLSExpiryIncidentTx(
 	}
 	incID := uint64(id64)
 	incKey := fmt.Sprintf("INC-%06d", incID)
-	if _, err := tx.ExecContext(ctx, `update incidents set incident_key = ? where id = ?`, incKey, incID); err != nil {
+	if _, err := tx.ExecContext(ctx, `update incidents set incident_key = ?, updated_at = utc_timestamp(6) where id = ?`, incKey, incID); err != nil {
 		return 0, false, false, fmt.Errorf("assign tls incident key: %w", err)
 	}
 
@@ -203,9 +203,9 @@ func lookupAndUpgradeOpenTLSIncidentTx(
 	if existingSev == "p3" && targetSev == "p2" {
 		if _, updErr := tx.ExecContext(ctx, `
 			update incidents
-			set severity = 'p2', version = version + 1, updated_at = ?
+			set severity = 'p2', version = version + 1, updated_at = utc_timestamp(6)
 			where id = ?
-		`, nowUTC, existingID); updErr != nil {
+		`, existingID); updErr != nil {
 			return 0, false, false, fmt.Errorf("upgrade tls expiry incident %d to p2: %w", existingID, updErr)
 		}
 		metaJSON, _ := json.Marshal(map[string]any{

@@ -38,10 +38,11 @@ type ExpiryRadarPageResult struct {
 // GET /ops/expiry-radar and deduplicated expiry_radar_sweep alerting.
 type ExpiryRadarRepository interface {
 	ListVisibleExpiryPage(ctx context.Context, actor AuthenticatedUser, q model.ExpiryRadarListQuery, now time.Time) (ExpiryRadarPageResult, error)
-	ListSweepCandidateIDs(ctx context.Context, horizonDays int, now time.Time) ([]ExpirySweepCandidateRef, error)
+	ListSweepCandidateIDs(ctx context.Context, horizonDays int, autoCreateProdTLSIncidents bool, now time.Time) ([]ExpirySweepCandidateRef, error)
 	ProcessSweepCandidate(
 		ctx context.Context,
 		ref ExpirySweepCandidateRef,
+		horizonDays int,
 		autoCreateProdTLSIncidents bool,
 		now time.Time,
 	) (ExpiryAlertOutcome, error)
@@ -138,19 +139,18 @@ func (s *ExpiryRadarService) RunSweep(ctx context.Context, cfg model.ExpiryRadar
 		cfg.HorizonDays = model.DefaultExpiryHorizonDays
 	}
 	nowUTC := s.clock.Now().UTC().Truncate(time.Microsecond)
-	refs, err := s.repo.ListSweepCandidateIDs(ctx, cfg.HorizonDays, nowUTC)
+	refs, err := s.repo.ListSweepCandidateIDs(ctx, cfg.HorizonDays, cfg.AutoCreateProdTLSIncidents, nowUTC)
 	if err != nil {
 		return ExpirySweepSummary{}, err
 	}
 
 	var summary ExpirySweepSummary
-	summary.Evaluated = len(refs)
-
 	for _, ref := range refs {
 		if ctx.Err() != nil {
 			return summary, ctx.Err()
 		}
-		outcome, err := s.repo.ProcessSweepCandidate(ctx, ref, cfg.AutoCreateProdTLSIncidents, nowUTC)
+		summary.Evaluated++
+		outcome, err := s.repo.ProcessSweepCandidate(ctx, ref, cfg.HorizonDays, cfg.AutoCreateProdTLSIncidents, nowUTC)
 		if err != nil {
 			summary.Errors++
 			continue

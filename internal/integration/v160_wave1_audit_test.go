@@ -224,17 +224,28 @@ func TestV160Wave1Audit_TLSScopeTransferNoLeakAndReopenConflict(t *testing.T) {
 		t.Fatalf("resolve incident B failed: %d body=%s", resolveBRec.Code, resolveBRec.Body.String())
 	}
 	incRepo := mysql.NewIncidentRepository(db)
-	var wg sync.WaitGroup
+	var (
+		wg        sync.WaitGroup
+		reopenErr error
+		sweepErr  error
+	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = incRepo.TransitionIncidentWithAudit(context.Background(), adminID, teamBIncBID, model.IncidentStatusTriggered, "race reopen", time.Now().UTC())
+		_, reopenErr = incRepo.TransitionIncidentWithAudit(context.Background(), adminID, teamBIncBID, model.IncidentStatusTriggered, "race reopen", time.Now().UTC())
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = expirySvc.RunSweep(context.Background(), sweepCfg)
+		_, sweepErr = expirySvc.RunSweep(context.Background(), sweepCfg)
 	}()
 	wg.Wait()
+
+	if sweepErr != nil {
+		t.Fatalf("concurrent sweep returned unexpected error: %v", sweepErr)
+	}
+	if reopenErr != nil && !errors.Is(reopenErr, service.ErrIncidentInvalidTransition) {
+		t.Fatalf("concurrent reopen returned unexpected error (want nil or ErrIncidentInvalidTransition): %v", reopenErr)
+	}
 
 	if err := db.QueryRow(`SELECT COUNT(*) FROM incidents WHERE resource_id = ? AND owning_team_id = ? AND status <> 'resolved'`, resID, teamBID).Scan(&openTeamBCount); err != nil {
 		t.Fatalf("count open Team B incidents after race: %v", err)
@@ -395,7 +406,7 @@ func TestV160Wave1Audit_StaleDiscoveryBarrierRenewalRevokeArchive(t *testing.T) 
 
 	repo := mysql.NewExpiryRadarRepository(db)
 	// Step 1: Discover candidates BEFORE mutations (barrier!).
-	refs, err := repo.ListSweepCandidateIDs(context.Background(), 30, now)
+	refs, err := repo.ListSweepCandidateIDs(context.Background(), 30, true, now)
 	if err != nil {
 		t.Fatalf("ListSweepCandidateIDs: %v", err)
 	}
@@ -416,7 +427,7 @@ func TestV160Wave1Audit_StaleDiscoveryBarrierRenewalRevokeArchive(t *testing.T) 
 
 	// Step 3: Resume dispatch on stale candidate list -> EVERY item must abort cleanly!
 	for _, ref := range refs {
-		out, err := repo.ProcessSweepCandidate(context.Background(), ref, true, now)
+		out, err := repo.ProcessSweepCandidate(context.Background(), ref, 30, true, now)
 		if err != nil {
 			t.Fatalf("ProcessSweepCandidate(%+v): %v", ref, err)
 		}
@@ -428,12 +439,34 @@ func TestV160Wave1Audit_StaleDiscoveryBarrierRenewalRevokeArchive(t *testing.T) 
 		}
 	}
 
+	// Step 4 (Astra #3): Configured horizonDays=1 must be re-applied under the lock!
+	// Discover verified prod cert expiring in 12h with horizonDays=1 -> renew to 6d before
+	// ProcessSweepCandidate -> must discard cleanly (0 ledger, 0 outbox, 0 incidents).
+	if _, err := db.Exec(`UPDATE resource_tls_certificates SET not_after = ?, chain_verified = 1 WHERE resource_id = ?`, now.Add(12*time.Hour), res1ID); err != nil {
+		t.Fatalf("set 12h expiry on res1: %v", err)
+	}
+	h1Refs, err := repo.ListSweepCandidateIDs(context.Background(), 1, true, now)
+	if err != nil || len(h1Refs) != 1 || h1Refs[0].ItemID != res1ID {
+		t.Fatalf("expected 1 horizonDays=1 candidate for res1, got refs=%+v err=%v", h1Refs, err)
+	}
+	// Renew to 6d (still within 7d bucket, but OUTSIDE configured horizonDays=1!).
+	if _, err := db.Exec(`UPDATE resource_tls_certificates SET not_after = ?, chain_verified = 1 WHERE resource_id = ?`, now.Add(6*24*time.Hour), res1ID); err != nil {
+		t.Fatalf("renew res1 to 6d: %v", err)
+	}
+	h1Out, err := repo.ProcessSweepCandidate(context.Background(), h1Refs[0], 1, true, now)
+	if err != nil {
+		t.Fatalf("ProcessSweepCandidate(horizonDays=1): %v", err)
+	}
+	if !h1Out.StaleSkipped || h1Out.AlertDispatched || h1Out.IncidentCreated || h1Out.IncidentUpgraded {
+		t.Fatalf("expected 6d renewal to be discarded under horizonDays=1, got %+v", h1Out)
+	}
+
 	var ledgerCnt, outboxCnt, incCnt int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM expiry_alert_dispatches`).Scan(&ledgerCnt)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE aggregate_type = 'expiry_radar'`).Scan(&outboxCnt)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM incidents WHERE resource_id IN (?, ?)`, res1ID, res2ID).Scan(&incCnt)
 	if ledgerCnt != 0 || outboxCnt != 0 || incCnt != 0 {
-		t.Fatalf("expected zero ledger/outbox/incidents after stale barrier, got ledger=%d outbox=%d inc=%d", ledgerCnt, outboxCnt, incCnt)
+		t.Fatalf("expected zero ledger/outbox/incidents after stale & horizon barriers, got ledger=%d outbox=%d inc=%d", ledgerCnt, outboxCnt, incCnt)
 	}
 }
 
@@ -446,6 +479,7 @@ func TestV160Wave1Audit_StaleDiscoveryBarrierRenewalRevokeArchive(t *testing.T) 
 //   - Out-of-range MySQL DATETIME(6) years (<1000 or >9999) are NULL-guarded cleanly.
 func TestV160Wave1Audit_MonotonicTLSUpsertAndDateTimeBounds(t *testing.T) {
 	db := setupIsolatedV160DB(t, "ch_v160_audit_tls_upsert")
+	adminID := insertAuthzTestUser(t, db, "v160-aud5-admin@example.com", "admin")
 	var prodEnvID uint64
 	_ = db.QueryRow(`SELECT id FROM environments WHERE tier = 'production' ORDER BY id ASC LIMIT 1`).Scan(&prodEnvID)
 	svcRes, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('tls-mono-svc', 'TLS Mono Svc', 'service', 'api', ?, 1, 'active', 'manual', JSON_OBJECT())`, prodEnvID)
@@ -454,6 +488,18 @@ func TestV160Wave1Audit_MonotonicTLSUpsertAndDateTimeBounds(t *testing.T) {
 	}
 	resID64, _ := svcRes.LastInsertId()
 	resID := uint64(resID64)
+
+	setProbeEndpoint := func(host string, port int) {
+		t.Helper()
+		if _, err := db.Exec(`
+			INSERT INTO resource_probe_configs (resource_id, protocol, port, target_host, enabled, updated_by)
+			VALUES (?, 'https', ?, ?, 1, ?)
+			ON DUPLICATE KEY UPDATE port = VALUES(port), target_host = VALUES(target_host), enabled = 1
+		`, resID, port, host, adminID); err != nil {
+			t.Fatalf("set probe endpoint %s:%d: %v", host, port, err)
+		}
+	}
+	setProbeEndpoint("api.example.com", 443)
 
 	probeRepo := mysql.NewSchedulerProbeRepository(db, mysql.NewResourceRepository(db))
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -510,13 +556,14 @@ func TestV160Wave1Audit_MonotonicTLSUpsertAndDateTimeBounds(t *testing.T) {
 	}
 	// Still visible in Expiry Radar!
 	expiryRepo := mysql.NewExpiryRadarRepository(db)
-	refs, err := expiryRepo.ListSweepCandidateIDs(context.Background(), 30, now)
+	refs, err := expiryRepo.ListSweepCandidateIDs(context.Background(), 30, true, now)
 	if err != nil || len(refs) != 1 || refs[0].ItemID != resID {
 		t.Fatalf("expected expiring cert still visible in sweep after transient timeout, got refs=%+v err=%v", refs, err)
 	}
 
-	// 3. Endpoint changed + failed scan clears unrelated old metadata.
+	// 3. Endpoint changed in probe_config + failed scan for NEW endpoint clears unrelated old metadata.
 	t5 := t4.Add(time.Minute)
+	setProbeEndpoint("new-host.example.com", 8443)
 	if err := probeRepo.UpsertResourceTLSCertificate(context.Background(), model.ResourceTLSCertificate{
 		ResourceID: resID, TargetHost: "new-host.example.com", Port: 8443, ServerName: "new-host.example.com",
 		ScanStatus: "error", LastError: &errMsg, ScannedAt: t5,
@@ -528,8 +575,43 @@ func TestV160Wave1Audit_MonotonicTLSUpsertAndDateTimeBounds(t *testing.T) {
 		t.Fatalf("changed-endpoint failure must clear old metadata, got status=%q cn=%q not_after=%+v", gotStatus, gotCN, gotNA)
 	}
 
-	// 4. Out-of-bounds MySQL DATETIME(6) year (year 10000 / year 500) does not trigger Error 1292.
-	t6 := t5.Add(time.Minute)
+	// 4. Astra #5: Delayed scan of superseded endpoint X (with LATER scanned_at) must NEVER
+	// overwrite or clear current endpoint Y's committed cert snapshot (both ok and error outcomes)!
+	tY := t5.Add(time.Minute)
+	tLateXOK := tY.Add(30 * time.Second)
+	tLateXErr := tY.Add(60 * time.Second)
+	yExpiry := now.Add(45 * 24 * time.Hour)
+	setProbeEndpoint("y.example.com", 443)
+	if err := probeRepo.UpsertResourceTLSCertificate(context.Background(), model.ResourceTLSCertificate{
+		ResourceID: resID, TargetHost: "y.example.com", Port: 443, ServerName: "y.example.com",
+		SubjectCN: "y.example.com", IssuerCN: "CA", SerialHex: "77", FingerprintSHA256: strings.Repeat("7", 64),
+		TLSVersion: "TLS 1.3", NotBefore: &nb, NotAfter: &yExpiry, ChainVerified: true, ScanStatus: "ok", ScannedAt: tY,
+	}); err != nil {
+		t.Fatalf("commit endpoint Y cert: %v", err)
+	}
+	// Delayed Job A finishes scanning old endpoint X (both ok and error) AFTER Y committed!
+	if err := probeRepo.UpsertResourceTLSCertificate(context.Background(), model.ResourceTLSCertificate{
+		ResourceID: resID, TargetHost: "api.example.com", Port: 443, ServerName: "api.example.com",
+		SubjectCN: "stale-x.example.com", IssuerCN: "CA", SerialHex: "88", FingerprintSHA256: strings.Repeat("8", 64),
+		TLSVersion: "TLS 1.3", NotBefore: &nb, NotAfter: &nearExpiry, ChainVerified: false, ScanStatus: "ok", ScannedAt: tLateXOK,
+	}); err != nil {
+		t.Fatalf("delayed X ok upsert: %v", err)
+	}
+	if err := probeRepo.UpsertResourceTLSCertificate(context.Background(), model.ResourceTLSCertificate{
+		ResourceID: resID, TargetHost: "api.example.com", Port: 443, ServerName: "api.example.com",
+		ScanStatus: "error", LastError: &errMsg, ScannedAt: tLateXErr,
+	}); err != nil {
+		t.Fatalf("delayed X error upsert: %v", err)
+	}
+	var gotHost string
+	_ = db.QueryRow(`SELECT target_host, subject_cn, not_after, scan_status FROM resource_tls_certificates WHERE resource_id = ?`, resID).Scan(&gotHost, &gotCN, &gotNA, &gotStatus)
+	if gotHost != "y.example.com" || gotCN != "y.example.com" || gotStatus != "ok" || !gotNA.Valid || !gotNA.Time.UTC().Equal(yExpiry) {
+		t.Fatalf("delayed superseded endpoint X corrupted Y's snapshot! host=%q cn=%q status=%q not_after=%v", gotHost, gotCN, gotStatus, gotNA)
+	}
+
+	// 5. Out-of-bounds MySQL DATETIME(6) year (year 10000 / year 500) does not trigger Error 1292.
+	t6 := tLateXErr.Add(time.Minute)
+	setProbeEndpoint("weird.example.com", 443)
 	tooOld := time.Date(500, 1, 1, 0, 0, 0, 0, time.UTC)
 	tooFar := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 	if err := probeRepo.UpsertResourceTLSCertificate(context.Background(), model.ResourceTLSCertificate{
@@ -712,8 +794,10 @@ func TestV160Wave1Audit_Rotation201TargetsAnd501ExpiryItemsAndNegativeGrants(t *
 		t.Fatalf("unfiltered summary/total truncated: summary=%+v pageInfo=%+v", respAll.Summary, respAll.PageInfo)
 	}
 
-	// Keyset-paginated sweep must discover and alert on BOTH #501 items beyond row 500!
-	refs, err := expiryRepo.ListSweepCandidateIDs(context.Background(), 30, now)
+	// Keyset-paginated sweep must discover and alert on BOTH #501 items beyond row 500,
+	// AND after a mid-sweep cancellation following a committed prefix, the next sweep must
+	// skip the committed prefix in SQL and enqueue both tail events (Astra #6b)!
+	refs, err := expiryRepo.ListSweepCandidateIDs(context.Background(), 30, true, now)
 	if err != nil {
 		t.Fatalf("ListSweepCandidateIDs: %v", err)
 	}
@@ -730,6 +814,41 @@ func TestV160Wave1Audit_Rotation201TargetsAnd501ExpiryItemsAndNegativeGrants(t *
 		t.Fatalf("sweep discovery missed #501 items: seenTLS501=%t seenGrant501=%t (total=%d)", seenTLS501, seenGrant501, len(refs))
 	}
 
+	// Simulate mid-sweep timeout after committing the first 25 items via a canceling wrapper repo.
+	cancelCtx, cancelSweep := context.WithCancel(context.Background())
+	cancelingRepo := &cancelAfterNExpiryRepo{
+		ExpiryRadarRepository: expiryRepo,
+		limit:                 25,
+		cancel:                cancelSweep,
+	}
+	cancelingSvc := service.NewExpiryRadarService(cancelingRepo, nil)
+	partialSum, cancelErr := cancelingSvc.RunSweep(cancelCtx, model.ExpiryRadarSweepJobConfig{HorizonDays: 30})
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled after prefix commit, got err=%v sum=%+v", cancelErr, partialSum)
+	}
+	if partialSum.Evaluated != 25 || partialSum.AlertsDispatched != 25 {
+		t.Fatalf("expected Evaluated=25 & AlertsDispatched=25 before cancel, got %+v", partialSum)
+	}
+
+	// Next sweep skips the 25 committed items in SQL and finishes the remaining 477 items (including BOTH tail #501 events)!
+	resumeSum, err := expirySvc.RunSweep(context.Background(), model.ExpiryRadarSweepJobConfig{HorizonDays: 30})
+	if err != nil {
+		t.Fatalf("follow-up resume sweep failed: %v (sum=%+v)", err, resumeSum)
+	}
+	if resumeSum.Evaluated != len(refs)-25 || resumeSum.AlertsDispatched != len(refs)-25 {
+		t.Fatalf("expected follow-up sweep to skip 25 committed prefix items and dispatch remaining %d, got %+v", len(refs)-25, resumeSum)
+	}
+	var tailTLSEvents, tailGrantEvents int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE dedupe_key LIKE ?`, fmt.Sprintf("expiry:tls_cert:%d:%%", tls501ID)).Scan(&tailTLSEvents); err != nil {
+		t.Fatalf("count tail tls outbox: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE dedupe_key LIKE ?`, fmt.Sprintf("expiry:query_access_grant:%d:%%", grant501ID)).Scan(&tailGrantEvents); err != nil {
+		t.Fatalf("count tail grant outbox: %v", err)
+	}
+	if tailTLSEvents != 1 || tailGrantEvents != 1 {
+		t.Fatalf("expected both tail #501 events enqueued after resume, got tls=%d grant=%d", tailTLSEvents, tailGrantEvents)
+	}
+
 	// --- Part C: Negative query-grant visibility fixtures (foreign in-scope + own out-of-scope) ---
 	ownRes, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('neg-grant-prod', 'Neg Grant Prod', 'service', 'api', ?, 1, 'active', 'manual', JSON_OBJECT())`, prodEnvID)
 	if err != nil {
@@ -738,11 +857,15 @@ func TestV160Wave1Audit_Rotation201TargetsAnd501ExpiryItemsAndNegativeGrants(t *
 	prodResID64, _ := ownRes.LastInsertId()
 	prodResID := uint64(prodResID64)
 	// Foreign in-scope grant (requester = editorB on staging targetIDs[0])
-	_, _ = db.Exec(`INSERT INTO query_access_requests (kind, target_resource_id, database_name, requester_user_id, reason, requested_duration_minutes, status, reviewer_user_id, approved_duration_minutes, approved_at, expires_at, created_at, updated_at) VALUES ('target_access', ?, 'orders', ?, 'foreign in-scope', 1440, 'approved', ?, 1440, ?, ?, ?, ?)`,
-		targetIDs[0], editorBID, adminID, now.Add(-23*time.Hour), now.Add(30*time.Minute), now, now)
+	if _, err := db.Exec(`INSERT INTO query_access_requests (kind, target_resource_id, database_name, requester_user_id, reason, requested_duration_minutes, status, reviewer_user_id, approved_duration_minutes, approved_at, expires_at, created_at, updated_at) VALUES ('target_access', ?, 'orders', ?, 'foreign in-scope', 1440, 'approved', ?, 1440, ?, ?, ?, ?)`,
+		targetIDs[0], editorBID, adminID, now.Add(-23*time.Hour), now.Add(30*time.Minute), now, now); err != nil {
+		t.Fatalf("insert foreign in-scope grant: %v", err)
+	}
 	// Own out-of-scope grant (requester = editorA on prod prodResID)
-	_, _ = db.Exec(`INSERT INTO query_access_requests (kind, target_resource_id, database_name, requester_user_id, reason, requested_duration_minutes, status, reviewer_user_id, approved_duration_minutes, approved_at, expires_at, created_at, updated_at) VALUES ('target_access', ?, 'orders', ?, 'own out-of-scope', 1440, 'approved', ?, 1440, ?, ?, ?, ?)`,
-		prodResID, editorAID, adminID, now.Add(-23*time.Hour), now.Add(30*time.Minute), now, now)
+	if _, err := db.Exec(`INSERT INTO query_access_requests (kind, target_resource_id, database_name, requester_user_id, reason, requested_duration_minutes, status, reviewer_user_id, approved_duration_minutes, approved_at, expires_at, created_at, updated_at) VALUES ('target_access', ?, 'orders', ?, 'own out-of-scope', 1440, 'approved', ?, 1440, ?, ?, ?, ?)`,
+		prodResID, editorAID, adminID, now.Add(-23*time.Hour), now.Add(30*time.Minute), now, now); err != nil {
+		t.Fatalf("insert own out-of-scope grant: %v", err)
+	}
 
 	// Scoped Editor A (can ONLY see stgEnvID) must see 0 grants in items AND 0 in summary!
 	edACtx := model.WithAccessScope(context.Background(), model.ScopedAccessScope([]model.AccessScopeRule{{EnvironmentID: &stgEnvID}}))
@@ -964,22 +1087,14 @@ func TestV160Wave1Audit_PatchDuringRun_NonUTCSession_DuplicateTrigger_ReapDisabl
 //     published v1 when omitted, and fails dry-run (valid=false) when webhook target is disabled.
 func TestV160Wave1Audit_OutboxFIFO_PostPruneDedupe_SameBucketRenewal_RunbookPinning(t *testing.T) {
 	db := setupIsolatedV160DB(t, "ch_v160_audit_fifo_dedupe_rb")
-	cfg := config.Config{
-		JWTSecret: "v160-audit-fifo-jwt-secret-0123456789abcdef",
-		Scheduler: config.SchedulerConfig{Enabled: false},
-	}
-	deps, parts := serverboot.Build(db, cfg)
-	t.Cleanup(parts.Close)
-	router := api.NewRouter(deps)
-
 	adminID := insertAuthzTestUser(t, db, "v160-aud19-admin@example.com", "admin")
-	adminToken := mustLogin(t, router, "v160-aud19-admin@example.com", "secret123")
 	var stgEnvID uint64
 	_ = db.QueryRow(`SELECT id FROM environments WHERE tier <> 'production' ORDER BY id ASC LIMIT 1`).Scan(&stgEnvID)
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
-	// --- 1. Same numeric ID (id=4242) across tls_cert and machine_credential must not FIFO-block ---
+	// --- 1. Kind-tagged FIFO (Astra #15) with ZERO background outbox worker running ---
+	// Seed tls_cert#4242 at 10d (14d warning) and machine_credential#4242 at 5d (7d critical).
 	const sharedID uint64 = 4242
 	if _, err := db.Exec(`
 		INSERT INTO resources (id, name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels)
@@ -993,10 +1108,13 @@ func TestV160Wave1Audit_OutboxFIFO_PostPruneDedupe_SameBucketRenewal_RunbookPinn
 			serial_hex, fingerprint_sha256, tls_version, not_before, not_after,
 			chain_verified, scan_status, scanned_at, updated_at
 		) VALUES (?, 'fifo.example.com', 443, 'fifo.example.com', 'fifo.example.com', 'CA', 'ff', ?, 'TLS 1.3', ?, ?, 1, 'ok', ?, ?)
-	`, sharedID, strings.Repeat("f", 64), now.Add(-10*24*time.Hour), now.Add(5*24*time.Hour), now, now); err != nil {
+	`, sharedID, strings.Repeat("f", 64), now.Add(-10*24*time.Hour), now.Add(10*24*time.Hour), now, now); err != nil {
 		t.Fatalf("insert tls cert %d: %v", sharedID, err)
 	}
-	pRes, _ := db.Exec(`INSERT INTO machine_principals (name, created_by_user_id, created_at) VALUES ('ops@example.invalid', ?, ?)`, adminID, now)
+	pRes, err := db.Exec(`INSERT INTO machine_principals (name, created_by_user_id, created_at) VALUES ('ops@example.invalid', ?, ?)`, adminID, now)
+	if err != nil {
+		t.Fatalf("insert principal: %v", err)
+	}
 	pID, _ := pRes.LastInsertId()
 	if _, err := db.Exec(`
 		INSERT INTO machine_principal_credentials (id, machine_principal_id, lookup_id, secret_hash, scopes, expires_at, created_by_user_id, created_at)
@@ -1020,27 +1138,62 @@ func TestV160Wave1Audit_OutboxFIFO_PostPruneDedupe_SameBucketRenewal_RunbookPinn
 		t.Fatalf("credential outbox payload leaked email or missing safe label: %s", credPayload)
 	}
 
-	// Put the earlier outbox row into leased retry backoff (future claimable_at) and verify ClaimDue STILL claims the second!
+	// Put tls_cert#4242's 14d warning row into leased retry backoff (future claimable_at).
 	if _, err := db.Exec(`
 		UPDATE ops_event_outbox
 		SET status = 'leased', claimable_at = DATE_ADD(NOW(6), INTERVAL 10 MINUTE)
-		WHERE dedupe_key LIKE 'expiry:tls_cert:4242:%'
+		WHERE dedupe_key LIKE 'expiry:tls_cert:4242:14d:%'
 	`); err != nil {
-		t.Fatalf("lease tls outbox row: %v", err)
+		t.Fatalf("lease tls warning outbox row: %v", err)
 	}
+
+	// Advance tls_cert#4242 into 7d critical bucket -> enqueues a second event for the SAME item!
+	if _, err := db.Exec(`UPDATE resource_tls_certificates SET not_after = ? WHERE resource_id = ?`, now.Add(5*24*time.Hour), sharedID); err != nil {
+		t.Fatalf("advance tls cert to 7d critical: %v", err)
+	}
+	sCrit, err := expirySvc.RunSweep(context.Background(), model.ExpiryRadarSweepJobConfig{HorizonDays: 30})
+	if err != nil || sCrit.AlertsDispatched != 1 {
+		t.Fatalf("sweep for tls_cert#4242 critical = (%+v, %v), want AlertsDispatched=1", sCrit, err)
+	}
+
 	outboxRepo := mysql.NewOutboxRepository(db)
 	claimedOutbox, err := outboxRepo.ClaimDue(context.Background(), "worker-fifo", 30*time.Second, 10)
 	if err != nil {
 		t.Fatalf("ClaimDue: %v", err)
 	}
 	foundCredEvent := false
+	foundTLSCritEarly := false
 	for _, ev := range claimedOutbox {
 		if strings.HasPrefix(ev.DedupeKey, "expiry:machine_credential:4242:") {
 			foundCredEvent = true
 		}
+		if strings.HasPrefix(ev.DedupeKey, "expiry:tls_cert:4242:7d:") {
+			foundTLSCritEarly = true
+		}
 	}
 	if !foundCredEvent {
-		t.Fatalf("FIFO head-of-line blocking! machine_credential#4242 was blocked by leased tls_cert#4242 (claimed=%+v)", claimedOutbox)
+		t.Fatalf("cross-kind FIFO blocking! machine_credential#4242 blocked by leased tls_cert#4242 (claimed=%+v)", claimedOutbox)
+	}
+	if foundTLSCritEarly {
+		t.Fatalf("same-item FIFO violated! tls_cert#4242 7d critical overtook leased 14d warning (claimed=%+v)", claimedOutbox)
+	}
+
+	// Once tls_cert#4242's 14d warning is delivered, its 7d critical event MUST be claimed immediately!
+	if _, err := db.Exec(`UPDATE ops_event_outbox SET status = 'delivered' WHERE dedupe_key LIKE 'expiry:tls_cert:4242:14d:%'`); err != nil {
+		t.Fatalf("mark tls warning delivered: %v", err)
+	}
+	claimedAfterDelivery, err := outboxRepo.ClaimDue(context.Background(), "worker-fifo", 30*time.Second, 10)
+	if err != nil {
+		t.Fatalf("ClaimDue after delivery: %v", err)
+	}
+	foundTLSCritAfter := false
+	for _, ev := range claimedAfterDelivery {
+		if strings.HasPrefix(ev.DedupeKey, "expiry:tls_cert:4242:7d:") {
+			foundTLSCritAfter = true
+		}
+	}
+	if !foundTLSCritAfter {
+		t.Fatalf("expected tls_cert#4242 7d critical claimed once 14d warning delivered, got %+v", claimedAfterDelivery)
 	}
 
 	// --- 2. Same-bucket renewal (5d -> 6d, both in 7d bucket!) MUST dispatch a fresh alert (Astra P2-19) ---
@@ -1087,6 +1240,14 @@ func TestV160Wave1Audit_OutboxFIFO_PostPruneDedupe_SameBucketRenewal_RunbookPinn
 	}
 
 	// --- 4. Runbook version pinning & disabled webhook target rejection (Astra P2-12 / Internal P2-5) ---
+	cfg := config.Config{
+		JWTSecret: "v160-audit-fifo-jwt-secret-0123456789abcdef",
+		Scheduler: config.SchedulerConfig{Enabled: false},
+	}
+	deps, parts := serverboot.Build(db, cfg)
+	t.Cleanup(parts.Close)
+	router := api.NewRouter(deps)
+	adminToken := mustLogin(t, router, "v160-aud19-admin@example.com", "secret123")
 	targetRec := doBearerWithBody(t, router, http.MethodPost, "/admin/runbook-targets", adminToken, fmt.Sprintf(`{
 		"name": "audit-stg-webhook",
 		"targetType": "webhook",
@@ -1175,5 +1336,198 @@ func TestV160Wave1Audit_OutboxFIFO_PostPruneDedupe_SameBucketRenewal_RunbookPinn
 	}
 	if err := json.Unmarshal([]byte(execRes.SummaryJSON), &drySum); err != nil || drySum.Valid {
 		t.Fatalf("expected valid=false summary on disabled target, got %s (err=%v)", execRes.SummaryJSON, err)
+	}
+}
+
+type cancelAfterNExpiryRepo struct {
+	*mysql.ExpiryRadarRepository
+	limit  int
+	done   int
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterNExpiryRepo) ProcessSweepCandidate(
+	ctx context.Context,
+	ref service.ExpirySweepCandidateRef,
+	horizonDays int,
+	autoCreateProdTLSIncidents bool,
+	now time.Time,
+) (service.ExpiryAlertOutcome, error) {
+	out, err := c.ExpiryRadarRepository.ProcessSweepCandidate(ctx, ref, horizonDays, autoCreateProdTLSIncidents, now)
+	if err == nil {
+		c.done++
+		if c.done >= c.limit && c.cancel != nil {
+			c.cancel()
+		}
+	}
+	return out, err
+}
+
+// TestV160Wave1Audit_SkippedTargetsNeverStarveValidTargets verifies Astra #6a:
+// An enabled HTTPS service without targetHost (lowest ID) must NEVER consume
+// the LIMIT maxTargets budget or starve a valid second service for either
+// active_health_probe or tls_cert_scan.
+func TestV160Wave1Audit_SkippedTargetsNeverStarveValidTargets(t *testing.T) {
+	db := setupIsolatedV160DB(t, "ch_v160_audit_skip_starve")
+	adminID := insertAuthzTestUser(t, db, "v160-aud6a-admin@example.com", "admin")
+	var stgEnvID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier <> 'production' ORDER BY id ASC LIMIT 1`).Scan(&stgEnvID); err != nil {
+		t.Fatalf("lookup non-prod env: %v", err)
+	}
+
+	// Service #1 (lowest ID): enabled HTTPS probe config WITHOUT target_host (unresolvable).
+	r1, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('svc-no-host', 'Svc No Host', 'service', 'api', ?, 1, 'active', 'manual', JSON_OBJECT())`, stgEnvID)
+	if err != nil {
+		t.Fatalf("insert svc1: %v", err)
+	}
+	svc1ID64, _ := r1.LastInsertId()
+	svc1ID := uint64(svc1ID64)
+	if _, err := db.Exec(`INSERT INTO resource_probe_configs (resource_id, protocol, port, target_host, enabled, updated_by) VALUES (?, 'https', 443, NULL, 1, ?)`, svc1ID, adminID); err != nil {
+		t.Fatalf("insert svc1 probe config: %v", err)
+	}
+
+	// Service #2 (higher ID): enabled HTTPS probe config WITH valid target_host.
+	r2, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('svc-valid-host', 'Svc Valid Host', 'service', 'api', ?, 1, 'active', 'manual', JSON_OBJECT())`, stgEnvID)
+	if err != nil {
+		t.Fatalf("insert svc2: %v", err)
+	}
+	svc2ID64, _ := r2.LastInsertId()
+	svc2ID := uint64(svc2ID64)
+	if _, err := db.Exec(`INSERT INTO resource_probe_configs (resource_id, protocol, port, target_host, enabled, updated_by) VALUES (?, 'https', 443, 'valid.example.com', 1, ?)`, svc2ID, adminID); err != nil {
+		t.Fatalf("insert svc2 probe config: %v", err)
+	}
+
+	probeRepo := mysql.NewSchedulerProbeRepository(db, mysql.NewResourceRepository(db))
+
+	activeTargets, err := probeRepo.ListActiveProbeTargets(context.Background(), false, 1)
+	if err != nil {
+		t.Fatalf("ListActiveProbeTargets: %v", err)
+	}
+	if len(activeTargets) != 1 || activeTargets[0].Resource.ID != svc2ID {
+		t.Fatalf("active_health_probe starved valid service #2 (%d)! got %+v", svc2ID, activeTargets)
+	}
+
+	tlsTargets, err := probeRepo.ListTLSScanTargets(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("ListTLSScanTargets: %v", err)
+	}
+	if len(tlsTargets) != 1 || tlsTargets[0].ResourceID != svc2ID {
+		t.Fatalf("tls_cert_scan starved valid service #2 (%d)! got %+v", svc2ID, tlsTargets)
+	}
+}
+
+// TestV160Wave1Audit_DailyScheduleUnderNonUTCSessionAndDriverLoc verifies Astra #9:
+// Varying MySQL session time_zone ('+08:00') AND go-sql-driver/mysql loc ('Asia/Shanghai')
+// independently (and together) against a daily 09:00Z schedule never shifts stored UTC
+// wall times, never fires early or 8h late, and completes back to exact 09:00:00 UTC.
+func TestV160Wave1Audit_DailyScheduleUnderNonUTCSessionAndDriverLoc(t *testing.T) {
+	db := setupIsolatedV160DB(t, "ch_v160_audit_driver_loc")
+	adminID := insertAuthzTestUser(t, db, "v160-aud9-admin@example.com", "admin")
+	admin := service.AuthenticatedUser{ID: adminID, Role: "admin"}
+
+	cases := []struct {
+		name      string
+		extraDSN  string
+		expectTZ  string
+		jobSuffix string
+	}{
+		{
+			name:      "session_+0800_driver_UTC",
+			extraDSN:  "&time_zone=%27%2B08%3A00%27",
+			expectTZ:  "+08:00",
+			jobSuffix: "sess8-drvutc",
+		},
+		{
+			name:      "session_UTC_driver_AsiaShanghai",
+			extraDSN:  "&time_zone=%27%2B00%3A00%27&loc=Asia%2FShanghai",
+			expectTZ:  "+00:00",
+			jobSuffix: "sess0-drvsh",
+		},
+		{
+			name:      "session_+0800_driver_AsiaShanghai",
+			extraDSN:  "&time_zone=%27%2B08%3A00%27&loc=Asia%2FShanghai",
+			expectTZ:  "+08:00",
+			jobSuffix: "sess8-drvsh",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawDSN := dsnForDatabase("ch_v160_audit_driver_loc") + tc.extraDSN
+			caseDB, err := sql.Open("mysql", rawDSN)
+			if err != nil {
+				t.Fatalf("open %s db: %v", tc.name, err)
+			}
+			defer caseDB.Close()
+
+			var sessTZ string
+			if err := caseDB.QueryRow(`SELECT @@session.time_zone`).Scan(&sessTZ); err != nil || sessTZ != tc.expectTZ {
+				t.Fatalf("session time_zone = %q (err=%v), want %q", sessTZ, err, tc.expectTZ)
+			}
+
+			repo := mysql.NewScheduledJobRepository(caseDB)
+			svc := service.NewScheduledJobService(repo, nil)
+			ctx := service.WithActorMFAState(context.Background(), true, true)
+
+			created, err := svc.Create(ctx, admin, model.ScheduledJobCreateRequest{
+				Name:     "Daily 09Z " + tc.jobSuffix,
+				JobKind:  model.ScheduledJobKindTLSCertScan,
+				CronExpr: "0 9 * * *",
+				Timezone: "UTC",
+				IsGlobal: true,
+			})
+			if err != nil {
+				t.Fatalf("create daily 09Z job: %v", err)
+			}
+			if created.NextRunAt.UTC().Hour() != 9 || created.NextRunAt.UTC().Minute() != 0 {
+				t.Fatalf("created.NextRunAt = %s, want 09:00 UTC", created.NextRunAt.UTC().Format(time.RFC3339))
+			}
+
+			var storedHMS string
+			if err := caseDB.QueryRow(`SELECT DATE_FORMAT(next_run_at, '%H:%i:%s') FROM ops_scheduled_jobs WHERE id = ?`, created.ID).Scan(&storedHMS); err != nil {
+				t.Fatalf("read stored next_run_at: %v", err)
+			}
+			if storedHMS != "09:00:00" {
+				t.Fatalf("stored DB next_run_at wall time = %q, want 09:00:00 (driver loc shifted write!)", storedHMS)
+			}
+
+			// Future daily job must NOT be claimed early!
+			early, err := repo.ClaimDueJobs(ctx, "replica-"+tc.jobSuffix, 60*time.Second, 4)
+			if err != nil {
+				t.Fatalf("ClaimDueJobs early: %v", err)
+			}
+			if len(early) != 0 {
+				t.Fatalf("future daily 09Z job claimed early under %s: %+v", tc.name, early)
+			}
+
+			// Advance claimable_at into the past (UTC) -> claim -> complete -> next_run_at must stay exact 09:00:00 UTC!
+			if _, err := caseDB.Exec(`UPDATE ops_scheduled_jobs SET claimable_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 2 SECOND) WHERE id = ?`, created.ID); err != nil {
+				t.Fatalf("make job due: %v", err)
+			}
+			claimed, err := repo.ClaimDueJobs(ctx, "replica-"+tc.jobSuffix, 60*time.Second, 4)
+			if err != nil || len(claimed) != 1 || claimed[0].Job.ID != created.ID {
+				t.Fatalf("expected claim of job %d, got claimed=%+v err=%v", created.ID, claimed, err)
+			}
+			applied, err := repo.CompleteJobRunWithFence(ctx, service.ScheduledJobCompletionInput{
+				JobID:      created.ID,
+				RunID:      claimed[0].RunID,
+				LeaseToken: claimed[0].LeaseToken,
+				RunStatus:  model.ScheduledJobRunStatusSucceeded,
+			})
+			if err != nil || !applied {
+				t.Fatalf("CompleteJobRunWithFence = (%t, %v), want (true, nil)", applied, err)
+			}
+			if err := caseDB.QueryRow(`SELECT DATE_FORMAT(next_run_at, '%H:%i:%s') FROM ops_scheduled_jobs WHERE id = ?`, created.ID).Scan(&storedHMS); err != nil {
+				t.Fatalf("read post-complete next_run_at: %v", err)
+			}
+			if storedHMS != "09:00:00" {
+				t.Fatalf("post-complete DB next_run_at wall time = %q, want 09:00:00", storedHMS)
+			}
+
+			// Clean up row so subsequent subcases don't interfere with ClaimDueJobs.
+			if err := svc.Delete(ctx, admin, created.ID); err != nil {
+				t.Fatalf("delete job %d: %v", created.ID, err)
+			}
+		})
 	}
 }

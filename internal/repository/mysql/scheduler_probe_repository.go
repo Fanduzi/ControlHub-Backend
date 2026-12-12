@@ -44,15 +44,28 @@ func (r *SchedulerProbeRepository) NotifyReadModelOnce(ctx context.Context) {
 	}
 }
 
-// ListActiveProbeTargets loads non-archived in-scope resources with enabled
-// resource_probe_configs (plus default database_instance/database_proxy/domain_name
-// targets when includeDefaultTargets is true). Never reads service.repository_url.
+// resolvableProbeTargetHostSQL filters out resources whose profile/config lacks
+// a resolvable target host BEFORE applying LIMIT maxTargets so unresolvable
+// rows (e.g. an enabled service probe without target_host) cannot starve valid
+// targets behind the oldest-attempt sort order (Astra #6a).
+const resolvableProbeTargetHostSQL = `(
+	(r.resource_type in ('service','database_cluster','control_plane_component') and nullif(trim(pc.target_host), '') is not null)
+	or (r.resource_type = 'database_instance' and nullif(trim(dbi.host), '') is not null)
+	or (r.resource_type = 'database_proxy' and nullif(trim(dbp.host), '') is not null)
+	or (r.resource_type = 'host' and (nullif(trim(h.ip_address), '') is not null or nullif(trim(h.hostname), '') is not null))
+	or (r.resource_type = 'virtual_ip' and nullif(trim(vip.ip_address), '') is not null)
+	or (r.resource_type = 'domain_name' and nullif(trim(dn.fqdn), '') is not null)
+)`
+
+// ListActiveProbeTargets loads non-archived in-scope resolvable resources with
+// enabled resource_probe_configs (plus default database_instance/database_proxy/
+// domain_name targets when includeDefaultTargets is true). Never reads service.repository_url.
 func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, includeDefaultTargets bool, maxTargets int) ([]service.SchedulerProbeTarget, error) {
 	if maxTargets <= 0 || maxTargets > model.MaxScheduledJobTargetsPerRun {
 		maxTargets = model.MaxScheduledJobTargetsPerRun
 	}
 
-	conds := []string{"r.archived_at is null"}
+	conds := []string{"r.archived_at is null", resolvableProbeTargetHostSQL}
 	args := []any{service.BuiltinSchedulerObserver}
 	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
 		conds = append(conds, "("+pred+")")
@@ -186,6 +199,7 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 
 	conds := []string{
 		"r.archived_at is null",
+		resolvableProbeTargetHostSQL,
 		`((pc.enabled = 1 and pc.protocol in ('https','tls')) or (r.resource_type = 'domain_name' and dn.fqdn is not null and dn.fqdn <> '' and (pc.resource_id is null or pc.enabled = 1)))`,
 	}
 	var args []any
@@ -242,26 +256,9 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 		}
 		rt := model.ResourceType(resTypeRaw)
 		profile := buildSafeProfileMap(rt, dbiHost, sql.NullInt64{}, dbpHost, sql.NullInt64{}, hostName, hostIP, vipIP, domainFQDN)
-
-		host := ""
-		if pcTargetHost.Valid && strings.TrimSpace(pcTargetHost.String) != "" && netprobe.AllowsConfigTargetHost(rt) {
-			host = strings.TrimSpace(pcTargetHost.String)
-		} else if h, _, ok := netprobe.ExtractSafeProfileHostPort(rt, profile); ok {
-			host = h
-		}
-		if host == "" {
+		host, port, serverName, ok := deriveTLSEndpoint(rt, profile, pcProto, pcPort, pcTLSName, pcTargetHost, pcEnabled)
+		if !ok {
 			continue
-		}
-
-		port := 443
-		if pcEnabled.Valid && pcEnabled.Int64 != 0 && pcProto.Valid &&
-			(pcProto.String == string(model.ProbeProtocolHTTPS) || pcProto.String == string(model.ProbeProtocolTLS)) &&
-			pcPort.Valid && pcPort.Int64 >= 1 && pcPort.Int64 <= 65535 {
-			port = int(pcPort.Int64)
-		}
-		serverName := host
-		if pcTLSName.Valid && strings.TrimSpace(pcTLSName.String) != "" {
-			serverName = strings.TrimSpace(pcTLSName.String)
 		}
 		out = append(out, service.SchedulerTLSTarget{
 			ResourceID: resID,
@@ -315,6 +312,19 @@ func (r *SchedulerProbeRepository) UpsertResourceTLSCertificate(ctx context.Cont
 	scannedAt := cert.ScannedAt.UTC().Truncate(time.Microsecond)
 	if scannedAt.IsZero() {
 		scannedAt = dbNowUTC
+	}
+
+	// Verify the resource is still active and its live effective TLS endpoint
+	// matches the scanned (target_host, port, server_name) inside the locked TX
+	// so delayed scans of a superseded endpoint cannot overwrite or clear the
+	// current endpoint's certificate snapshot (Astra #5). Lock order: resources
+	// (FOR SHARE) -> resource_tls_certificates (FOR UPDATE).
+	liveHost, livePort, liveSNI, liveOK, err := loadCurrentEffectiveTLSEndpointTx(ctx, tx, cert.ResourceID)
+	if err != nil {
+		return err
+	}
+	if !liveOK || liveHost != cert.TargetHost || livePort != cert.Port || liveSNI != cert.ServerName {
+		return tx.Commit()
 	}
 
 	var (
@@ -419,6 +429,97 @@ func clampMySQLDateTimePtr(t *time.Time) any {
 		return nil
 	}
 	return u
+}
+
+func deriveTLSEndpoint(
+	rt model.ResourceType,
+	profile map[string]any,
+	pcProto sql.NullString,
+	pcPort sql.NullInt64,
+	pcTLSName sql.NullString,
+	pcTargetHost sql.NullString,
+	pcEnabled sql.NullInt64,
+) (host string, port int, serverName string, ok bool) {
+	if pcTargetHost.Valid && strings.TrimSpace(pcTargetHost.String) != "" && netprobe.AllowsConfigTargetHost(rt) {
+		host = strings.TrimSpace(pcTargetHost.String)
+	} else if h, _, extracted := netprobe.ExtractSafeProfileHostPort(rt, profile); extracted {
+		host = h
+	}
+	if host == "" {
+		return "", 0, "", false
+	}
+	port = 443
+	if pcEnabled.Valid && pcEnabled.Int64 != 0 && pcProto.Valid &&
+		(pcProto.String == string(model.ProbeProtocolHTTPS) || pcProto.String == string(model.ProbeProtocolTLS)) &&
+		pcPort.Valid && pcPort.Int64 >= 1 && pcPort.Int64 <= 65535 {
+		port = int(pcPort.Int64)
+	}
+	serverName = host
+	if pcTLSName.Valid && strings.TrimSpace(pcTLSName.String) != "" {
+		serverName = strings.TrimSpace(pcTLSName.String)
+	}
+	return host, port, serverName, true
+}
+
+func loadCurrentEffectiveTLSEndpointTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	resourceID uint64,
+) (host string, port int, serverName string, eligible bool, err error) {
+	var (
+		resTypeRaw   string
+		archivedAt   sql.NullTime
+		pcResID      sql.Null[uint64]
+		pcProto      sql.NullString
+		pcPort       sql.NullInt64
+		pcTLSName    sql.NullString
+		pcTargetHost sql.NullString
+		pcEnabled    sql.NullInt64
+		dbiHost      sql.NullString
+		dbpHost      sql.NullString
+		hostName     sql.NullString
+		hostIP       sql.NullString
+		vipIP        sql.NullString
+		domainFQDN   sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `
+		select r.resource_type, r.archived_at,
+		       pc.resource_id, pc.protocol, pc.port, pc.tls_server_name, pc.target_host, pc.enabled,
+		       dbi.host, dbp.host, h.hostname, h.ip_address, vip.ip_address, dn.fqdn
+		from resources r
+		left join resource_probe_configs pc on pc.resource_id = r.id
+		left join resource_profiles_database_instance dbi on dbi.resource_id = r.id
+		left join resource_profiles_database_proxy dbp on dbp.resource_id = r.id
+		left join resource_profiles_host h on h.resource_id = r.id
+		left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
+		left join resource_profiles_domain_name dn on dn.resource_id = r.id
+		where r.id = ?
+		for share of r
+	`, resourceID).Scan(
+		&resTypeRaw, &archivedAt,
+		&pcResID, &pcProto, &pcPort, &pcTLSName, &pcTargetHost, &pcEnabled,
+		&dbiHost, &dbpHost, &hostName, &hostIP, &vipIP, &domainFQDN,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, "", false, nil
+	}
+	if err != nil {
+		return "", 0, "", false, fmt.Errorf("load live tls endpoint for resource %d: %w", resourceID, err)
+	}
+	if archivedAt.Valid {
+		return "", 0, "", false, nil
+	}
+	rt := model.ResourceType(resTypeRaw)
+	hasEnabledTLS := pcResID.Valid && pcEnabled.Valid && pcEnabled.Int64 != 0 && pcProto.Valid &&
+		(pcProto.String == string(model.ProbeProtocolHTTPS) || pcProto.String == string(model.ProbeProtocolTLS))
+	isEligibleDomain := rt == model.ResourceTypeDomainName && domainFQDN.Valid && strings.TrimSpace(domainFQDN.String) != "" &&
+		(!pcResID.Valid || (pcEnabled.Valid && pcEnabled.Int64 != 0))
+	if !hasEnabledTLS && !isEligibleDomain {
+		return "", 0, "", false, nil
+	}
+	profile := buildSafeProfileMap(rt, dbiHost, sql.NullInt64{}, dbpHost, sql.NullInt64{}, hostName, hostIP, vipIP, domainFQDN)
+	h, p, sni, ok := deriveTLSEndpoint(rt, profile, pcProto, pcPort, pcTLSName, pcTargetHost, pcEnabled)
+	return h, p, sni, ok, nil
 }
 
 func buildSafeProfileMap(

@@ -507,6 +507,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	v160Phase2Indexes := []struct{ table, name string }{
 		{"machine_principal_credentials", "idx_mpc_revoked_expires"},
 		{"query_access_requests", "idx_qar_status_expires"},
+		{"incidents", "uk_incidents_open_internal_group"},
 	}
 	verifyV160Phase2Schema := func(stage string) {
 		t.Helper()
@@ -522,6 +523,9 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 		}
 		if !columnExists(t, upgradeDB, "resource_probe_configs", "target_host") {
 			t.Fatalf("%s: expected resource_probe_configs.target_host to exist", stage)
+		}
+		if !columnExists(t, upgradeDB, "incidents", "open_internal_group_key") {
+			t.Fatalf("%s: expected incidents.open_internal_group_key to exist", stage)
 		}
 	}
 	verifyV160Phase2Schema("after v1.6.0 Phase 2 upgrade (60)")
@@ -586,6 +590,12 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	}
 	if columnExists(t, upgradeDB, "resource_probe_configs", "target_host") {
 		t.Fatal("resource_probe_configs.target_host must be dropped on DownTo(59)")
+	}
+	if columnExists(t, upgradeDB, "incidents", "open_internal_group_key") {
+		t.Fatal("incidents.open_internal_group_key must be dropped on DownTo(59)")
+	}
+	if indexExists(t, upgradeDB, "incidents", "uk_incidents_open_internal_group") {
+		t.Fatal("incidents.uk_incidents_open_internal_group must be dropped on DownTo(59)")
 	}
 	if err := goose.UpTo(upgradeDB, ".", 60); err != nil {
 		t.Fatalf("goose re-up 59 -> 60: %v", err)

@@ -19,12 +19,39 @@ type lockedScheduledJob struct {
 	LeaseExpiresAt         *time.Time
 }
 
+const mysqlUTCDateTimeLayout = "2006-01-02 15:04:05.000000"
+
+func formatMySQLUTC(t time.Time) string {
+	return t.UTC().Truncate(time.Microsecond).Format(mysqlUTCDateTimeLayout)
+}
+
+func parseMySQLUTCString(raw string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	for _, layout := range []string{mysqlUTCDateTimeLayout, "2006-01-02 15:04:05"} {
+		if parsed, err := time.ParseInLocation(layout, trimmed, time.UTC); err == nil {
+			return parsed.UTC().Truncate(time.Microsecond), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("parse MySQL UTC datetime %q", raw)
+}
+
+func parseNullMySQLUTCString(raw sql.NullString) (*time.Time, error) {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return nil, nil
+	}
+	t, err := parseMySQLUTCString(raw.String)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
 func queryDBUTCNowTx(ctx context.Context, q sqlQuerier) (time.Time, error) {
-	var dbNow time.Time
-	if err := q.QueryRowContext(ctx, `select utc_timestamp(6)`).Scan(&dbNow); err != nil {
+	var raw string
+	if err := q.QueryRowContext(ctx, `select date_format(utc_timestamp(6), '%Y-%m-%d %H:%i:%s.%f')`).Scan(&raw); err != nil {
 		return time.Time{}, fmt.Errorf("query db utc_timestamp(6): %w", err)
 	}
-	return dbNow.UTC().Truncate(time.Microsecond), nil
+	return parseMySQLUTCString(raw)
 }
 
 func computeCronNextUTC(
@@ -85,27 +112,30 @@ func lockVisibleScheduledJobTx(ctx context.Context, tx *sql.Tx, actor service.Au
 		envTier        sql.NullString
 		teamName       sql.NullString
 		configRaw      []byte
+		nextRunAtRaw   string
 		lastRunID      sql.Null[uint64]
-		lastRunAt      sql.NullTime
+		lastRunAtRaw   sql.NullString
 		lastRunStatus  sql.NullString
 		lastRunDurMs   sql.NullInt64
 		lastErr        sql.NullString
 		updatedBy      sql.Null[uint64]
+		createdAtRaw   string
+		updatedAtRaw   string
 		pendingTrigger sql.Null[uint64]
-		leaseExpiresAt sql.NullTime
+		leaseExpRaw    sql.NullString
 	)
 	err := tx.QueryRowContext(ctx, `
-		select `+scheduledJobSelectCols+`, j.pending_trigger_by_user_id, j.lease_expires_at`+scheduledJobFrom+`
+		select `+scheduledJobSelectCols+`, j.pending_trigger_by_user_id, date_format(j.lease_expires_at, '%Y-%m-%d %H:%i:%s.%f')`+scheduledJobFrom+`
 		where `+strings.Join(conds, " and ")+`
 		for update of j
 	`, args...).Scan(
 		&j.ID, &j.Name, &j.Description, &j.JobKind, &j.CronExpr, &j.Timezone,
 		&enabledInt, &isGlobalInt, &scopeEnvID, &scopeOwnerID, &owningTeamID,
 		&envName, &envTier, &teamName,
-		&configRaw, &j.Status, &j.NextRunAt,
-		&lastRunID, &lastRunAt, &lastRunStatus, &lastRunDurMs, &lastErr,
-		&j.Version, &j.CreatedByUserID, &updatedBy, &j.CreatedAt, &j.UpdatedAt,
-		&pendingTrigger, &leaseExpiresAt,
+		&configRaw, &j.Status, &nextRunAtRaw,
+		&lastRunID, &lastRunAtRaw, &lastRunStatus, &lastRunDurMs, &lastErr,
+		&j.Version, &j.CreatedByUserID, &updatedBy, &createdAtRaw, &updatedAtRaw,
+		&pendingTrigger, &leaseExpRaw,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -113,18 +143,20 @@ func lockVisibleScheduledJobTx(ctx context.Context, tx *sql.Tx, actor service.Au
 		}
 		return lockedScheduledJob{}, fmt.Errorf("lock scheduled job %d: %w", id, err)
 	}
-	populateScheduledJobFields(&j, enabledInt, isGlobalInt, scopeEnvID, scopeOwnerID, owningTeamID,
-		envName, envTier, teamName, configRaw, lastRunID, lastRunAt, lastRunStatus, lastRunDurMs, lastErr, updatedBy)
+	if err := populateScheduledJobFields(&j, enabledInt, isGlobalInt, scopeEnvID, scopeOwnerID, owningTeamID,
+		envName, envTier, teamName, configRaw, nextRunAtRaw, lastRunID, lastRunAtRaw, lastRunStatus, lastRunDurMs, lastErr, updatedBy, createdAtRaw, updatedAtRaw); err != nil {
+		return lockedScheduledJob{}, err
+	}
 
-	out := lockedScheduledJob{
+	leaseExpPtr, err := parseNullMySQLUTCString(leaseExpRaw)
+	if err != nil {
+		return lockedScheduledJob{}, err
+	}
+	return lockedScheduledJob{
 		ScheduledJob:           j,
 		PendingTriggerByUserID: nullUint64ToPtr(pendingTrigger),
-	}
-	if leaseExpiresAt.Valid {
-		t := leaseExpiresAt.Time.UTC()
-		out.LeaseExpiresAt = &t
-	}
-	return out, nil
+		LeaseExpiresAt:         leaseExpPtr,
+	}, nil
 }
 
 // enforceScheduledJobMutationAuthTx enforces write authority on a locked
@@ -333,25 +365,30 @@ func scanScheduledJob(s interface{ Scan(...any) error }) (model.ScheduledJob, er
 		envTier       sql.NullString
 		teamName      sql.NullString
 		configRaw     []byte
+		nextRunAtRaw  string
 		lastRunID     sql.Null[uint64]
-		lastRunAt     sql.NullTime
+		lastRunAtRaw  sql.NullString
 		lastRunStatus sql.NullString
 		lastRunDurMs  sql.NullInt64
 		lastErr       sql.NullString
 		updatedBy     sql.Null[uint64]
+		createdAtRaw  string
+		updatedAtRaw  string
 	)
 	if err := s.Scan(
 		&j.ID, &j.Name, &j.Description, &j.JobKind, &j.CronExpr, &j.Timezone,
 		&enabledInt, &isGlobalInt, &scopeEnvID, &scopeOwnerID, &owningTeamID,
 		&envName, &envTier, &teamName,
-		&configRaw, &j.Status, &j.NextRunAt,
-		&lastRunID, &lastRunAt, &lastRunStatus, &lastRunDurMs, &lastErr,
-		&j.Version, &j.CreatedByUserID, &updatedBy, &j.CreatedAt, &j.UpdatedAt,
+		&configRaw, &j.Status, &nextRunAtRaw,
+		&lastRunID, &lastRunAtRaw, &lastRunStatus, &lastRunDurMs, &lastErr,
+		&j.Version, &j.CreatedByUserID, &updatedBy, &createdAtRaw, &updatedAtRaw,
 	); err != nil {
 		return model.ScheduledJob{}, err
 	}
-	populateScheduledJobFields(&j, enabledInt, isGlobalInt, scopeEnvID, scopeOwnerID, owningTeamID,
-		envName, envTier, teamName, configRaw, lastRunID, lastRunAt, lastRunStatus, lastRunDurMs, lastErr, updatedBy)
+	if err := populateScheduledJobFields(&j, enabledInt, isGlobalInt, scopeEnvID, scopeOwnerID, owningTeamID,
+		envName, envTier, teamName, configRaw, nextRunAtRaw, lastRunID, lastRunAtRaw, lastRunStatus, lastRunDurMs, lastErr, updatedBy, createdAtRaw, updatedAtRaw); err != nil {
+		return model.ScheduledJob{}, err
+	}
 	return j, nil
 }
 
@@ -361,13 +398,32 @@ func populateScheduledJobFields(
 	scopeEnvID, scopeOwnerID, owningTeamID sql.Null[uint64],
 	envName, envTier, teamName sql.NullString,
 	configRaw []byte,
+	nextRunAtRaw string,
 	lastRunID sql.Null[uint64],
-	lastRunAt sql.NullTime,
+	lastRunAtRaw sql.NullString,
 	lastRunStatus sql.NullString,
 	lastRunDurMs sql.NullInt64,
 	lastErr sql.NullString,
 	updatedBy sql.Null[uint64],
-) {
+	createdAtRaw, updatedAtRaw string,
+) error {
+	nextRunAt, err := parseMySQLUTCString(nextRunAtRaw)
+	if err != nil {
+		return err
+	}
+	createdAt, err := parseMySQLUTCString(createdAtRaw)
+	if err != nil {
+		return err
+	}
+	updatedAt, err := parseMySQLUTCString(updatedAtRaw)
+	if err != nil {
+		return err
+	}
+	lastRunAtPtr, err := parseNullMySQLUTCString(lastRunAtRaw)
+	if err != nil {
+		return err
+	}
+
 	j.Enabled = enabledInt != 0
 	j.IsGlobal = isGlobalInt != 0
 	j.ScopeEnvironmentID = nullUint64ToPtr(scopeEnvID)
@@ -390,12 +446,9 @@ func populateScheduledJobFields(
 	} else {
 		j.ConfigJSON = json.RawMessage(append([]byte(nil), configRaw...))
 	}
-	j.NextRunAt = j.NextRunAt.UTC()
+	j.NextRunAt = nextRunAt
 	j.LastRunID = nullUint64ToPtr(lastRunID)
-	if lastRunAt.Valid {
-		t := lastRunAt.Time.UTC()
-		j.LastRunAt = &t
-	}
+	j.LastRunAt = lastRunAtPtr
 	if lastRunStatus.Valid {
 		v := lastRunStatus.String
 		j.LastRunStatus = &v
@@ -409,15 +462,17 @@ func populateScheduledJobFields(
 		j.LastError = &v
 	}
 	j.UpdatedByUserID = nullUint64ToPtr(updatedBy)
-	j.CreatedAt = j.CreatedAt.UTC()
-	j.UpdatedAt = j.UpdatedAt.UTC()
+	j.CreatedAt = createdAt
+	j.UpdatedAt = updatedAt
+	return nil
 }
 
 func scanScheduledJobRun(s interface{ Scan(...any) error }) (model.ScheduledJobRun, error) {
 	var (
 		run          model.ScheduledJobRun
 		triggeredBy  sql.Null[uint64]
-		completedAt  sql.NullTime
+		startedRaw   string
+		completedRaw sql.NullString
 		durationMs   sql.NullInt64
 		summaryRaw   []byte
 		errorCode    sql.NullString
@@ -425,16 +480,21 @@ func scanScheduledJobRun(s interface{ Scan(...any) error }) (model.ScheduledJobR
 	)
 	if err := s.Scan(
 		&run.ID, &run.JobID, &run.JobKind, &run.TriggerSource, &triggeredBy, &run.ReplicaID,
-		&run.Status, &run.StartedAt, &completedAt, &durationMs, &summaryRaw, &errorCode, &errorSummary,
+		&run.Status, &startedRaw, &completedRaw, &durationMs, &summaryRaw, &errorCode, &errorSummary,
 	); err != nil {
 		return model.ScheduledJobRun{}, err
 	}
-	run.TriggeredByUserID = nullUint64ToPtr(triggeredBy)
-	run.StartedAt = run.StartedAt.UTC()
-	if completedAt.Valid {
-		t := completedAt.Time.UTC()
-		run.CompletedAt = &t
+	startedAt, err := parseMySQLUTCString(startedRaw)
+	if err != nil {
+		return model.ScheduledJobRun{}, err
 	}
+	completedAt, err := parseNullMySQLUTCString(completedRaw)
+	if err != nil {
+		return model.ScheduledJobRun{}, err
+	}
+	run.TriggeredByUserID = nullUint64ToPtr(triggeredBy)
+	run.StartedAt = startedAt
+	run.CompletedAt = completedAt
 	if durationMs.Valid && durationMs.Int64 >= 0 {
 		v := uint32(durationMs.Int64)
 		run.DurationMs = &v

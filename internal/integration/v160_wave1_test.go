@@ -731,7 +731,7 @@ func TestV160Wave1_ExpiryRadar_Dedupe_ProdIncidentConcurrency_ScopeIsolation_And
 	}
 
 	// Outbox routing check: tls_cert event has team_id = teamAID; machine_credential & query_access_grant have team_id IS NULL!
-	// All expiry_radar outbox events use aggregate_id = 0 to avoid cross-kind FIFO blocking.
+	// Expiry outbox events use injective kind-tagged aggregate_id ((tag<<56)|itemID) for cross-kind independence + per-item FIFO.
 	var tlsOutboxTeam sql.Null[uint64]
 	var tlsAggID uint64
 	if err := db.QueryRow(`
@@ -743,8 +743,9 @@ func TestV160Wave1_ExpiryRadar_Dedupe_ProdIncidentConcurrency_ScopeIsolation_And
 	`, fmt.Sprintf("expiry:tls_cert:%d:%%", prodSvcID)).Scan(&tlsOutboxTeam, &tlsAggID); err != nil {
 		t.Fatalf("query tls outbox row: %v", err)
 	}
-	if !tlsOutboxTeam.Valid || tlsOutboxTeam.V != teamAID || tlsAggID != 0 {
-		t.Fatalf("tls outbox team_id=%+v agg_id=%d, want team=%d agg_id=0", tlsOutboxTeam, tlsAggID, teamAID)
+	wantTLSAggID := (uint64(1) << 56) | prodSvcID
+	if !tlsOutboxTeam.Valid || tlsOutboxTeam.V != teamAID || tlsAggID != wantTLSAggID {
+		t.Fatalf("tls outbox team_id=%+v agg_id=%d, want team=%d agg_id=%d", tlsOutboxTeam, tlsAggID, teamAID, wantTLSAggID)
 	}
 	var credOutboxTeam sql.Null[uint64]
 	var credAggID uint64
@@ -757,8 +758,9 @@ func TestV160Wave1_ExpiryRadar_Dedupe_ProdIncidentConcurrency_ScopeIsolation_And
 	`, fmt.Sprintf("expiry:machine_credential:%d:%%", svcCredID)).Scan(&credOutboxTeam, &credAggID); err != nil {
 		t.Fatalf("query cred outbox row: %v", err)
 	}
-	if credOutboxTeam.Valid || credAggID != 0 {
-		t.Fatalf("machine_credential outbox must route strictly to global webhooks (team_id IS NULL, agg_id=0), got team=%+v agg=%d", credOutboxTeam, credAggID)
+	wantCredAggID := (uint64(2) << 56) | svcCredID
+	if credOutboxTeam.Valid || credAggID != wantCredAggID {
+		t.Fatalf("machine_credential outbox must route strictly to global webhooks (team_id IS NULL, agg_id=%d), got team=%+v agg=%d", wantCredAggID, credOutboxTeam, credAggID)
 	}
 	// Verify ONLY the 30m expiring_1h query grant alerted (NOT the 20h healthy grant!).
 	var grantDispatchCount int
@@ -769,13 +771,13 @@ func TestV160Wave1_ExpiryRadar_Dedupe_ProdIncidentConcurrency_ScopeIsolation_And
 		t.Fatalf("expected exactly 1 query_access_grant alert dispatch (expiring_1h only), got %d", grantDispatchCount)
 	}
 
-	// 3. Second sweep immediately produces ZERO new dispatches & ZERO new incidents!
+	// 3. Second sweep immediately skips already-dispatched items in SQL -> ZERO new dispatches & ZERO new incidents!
 	s3, err := expirySvc.RunSweep(context.Background(), sweepCfg)
 	if err != nil {
 		t.Fatalf("second sweep: %v", err)
 	}
-	if s3.AlertsDispatched != 0 || s3.IncidentsCreated != 0 || s3.AlertsDedupeHits == 0 {
-		t.Fatalf("expected 0 new dispatches/incidents on repeat sweep, got %+v", s3)
+	if s3.AlertsDispatched != 0 || s3.IncidentsCreated != 0 || s3.Evaluated != 0 {
+		t.Fatalf("expected 0 evaluated/dispatches/incidents on repeat sweep (SQL prefix skip), got %+v", s3)
 	}
 
 	// 4. Advance prod TLS cert to expired -> upgrades existing p3 incident to p2 without duplicate!

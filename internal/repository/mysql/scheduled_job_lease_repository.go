@@ -46,9 +46,12 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 	rows, err := tx.QueryContext(ctx, `
 		select j.id, j.name, j.description, j.job_kind, j.cron_expr, j.timezone,
 		       j.enabled, j.is_global, j.scope_environment_id, j.scope_owner_id, j.owning_team_id,
-		       j.config_json, j.status, j.next_run_at,
+		       j.config_json, j.status, date_format(j.next_run_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       j.pending_trigger_by_user_id, j.last_run_id, j.version,
-		       j.created_by_user_id, j.created_at, j.updated_at, utc_timestamp(6)
+		       j.created_by_user_id,
+		       date_format(j.created_at, '%Y-%m-%d %H:%i:%s.%f'),
+		       date_format(j.updated_at, '%Y-%m-%d %H:%i:%s.%f'),
+		       date_format(utc_timestamp(6), '%Y-%m-%d %H:%i:%s.%f')
 		from ops_scheduled_jobs j
 		where j.enabled = 1
 		  and j.status in ('idle', 'running')
@@ -78,18 +81,39 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 			scopeOwnerID     sql.Null[uint64]
 			owningTeamID     sql.Null[uint64]
 			configRaw        []byte
+			nextRunRaw       string
 			pendingTriggerBy sql.Null[uint64]
 			lastRunID        sql.Null[uint64]
+			createdAtRaw     string
+			updatedAtRaw     string
+			dbNowRaw         string
 		)
 		if scanErr := rows.Scan(
 			&pc.job.ID, &pc.job.Name, &pc.job.Description, &pc.job.JobKind, &pc.job.CronExpr, &pc.job.Timezone,
 			&enabledInt, &isGlobalInt, &scopeEnvID, &scopeOwnerID, &owningTeamID,
-			&configRaw, &pc.priorStatus, &pc.job.NextRunAt,
+			&configRaw, &pc.priorStatus, &nextRunRaw,
 			&pendingTriggerBy, &lastRunID, &pc.job.Version,
-			&pc.job.CreatedByUserID, &pc.job.CreatedAt, &pc.job.UpdatedAt, &pc.dbNow,
+			&pc.job.CreatedByUserID, &createdAtRaw, &updatedAtRaw, &dbNowRaw,
 		); scanErr != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan claimed scheduled job: %w", scanErr)
+		}
+		var parseErr error
+		if pc.job.NextRunAt, parseErr = parseMySQLUTCString(nextRunRaw); parseErr != nil {
+			rows.Close()
+			return nil, parseErr
+		}
+		if pc.job.CreatedAt, parseErr = parseMySQLUTCString(createdAtRaw); parseErr != nil {
+			rows.Close()
+			return nil, parseErr
+		}
+		if pc.job.UpdatedAt, parseErr = parseMySQLUTCString(updatedAtRaw); parseErr != nil {
+			rows.Close()
+			return nil, parseErr
+		}
+		if pc.dbNow, parseErr = parseMySQLUTCString(dbNowRaw); parseErr != nil {
+			rows.Close()
+			return nil, parseErr
 		}
 		pc.job.Enabled = enabledInt != 0
 		pc.job.IsGlobal = isGlobalInt != 0
@@ -97,9 +121,6 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 		pc.job.ScopeOwnerID = nullUint64ToPtr(scopeOwnerID)
 		pc.job.OwningTeamID = nullUint64ToPtr(owningTeamID)
 		pc.job.Status = model.ScheduledJobStatusRunning
-		pc.job.NextRunAt = pc.job.NextRunAt.UTC()
-		pc.job.CreatedAt = pc.job.CreatedAt.UTC()
-		pc.job.UpdatedAt = pc.job.UpdatedAt.UTC()
 		if len(configRaw) == 0 {
 			pc.job.ConfigJSON = json.RawMessage("{}")
 		} else {
@@ -107,7 +128,6 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 		}
 		pc.pendingTriggerBy = nullUint64ToPtr(pendingTriggerBy)
 		pc.priorRunID = nullUint64ToPtr(lastRunID)
-		pc.dbNow = pc.dbNow.UTC().Truncate(time.Microsecond)
 		candidates = append(candidates, pc)
 	}
 	if err := rows.Err(); err != nil {
@@ -295,19 +315,20 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 		tzName         string
 		pendingTrigger sql.Null[uint64]
 		triggerSource  sql.NullString
-		runStartedAt   sql.NullTime
-		dbNow          time.Time
+		runStartedRaw  sql.NullString
+		dbNowRaw       string
 	)
 	err = tx.QueryRowContext(ctx, `
 		select j.job_kind, j.cron_expr, j.timezone, j.pending_trigger_by_user_id,
-		       r.trigger_source, r.started_at, utc_timestamp(6)
+		       r.trigger_source, date_format(r.started_at, '%Y-%m-%d %H:%i:%s.%f'),
+		       date_format(utc_timestamp(6), '%Y-%m-%d %H:%i:%s.%f')
 		from ops_scheduled_jobs j
 		left join ops_scheduled_job_runs r on r.id = ?
 		where j.id = ? and j.lease_token = ?
 		for update of j
 	`, in.RunID, in.JobID, in.LeaseToken).Scan(
 		&jobKind, &cronExpr, &tzName, &pendingTrigger,
-		&triggerSource, &runStartedAt, &dbNow,
+		&triggerSource, &runStartedRaw, &dbNowRaw,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -316,11 +337,18 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 		return false, fmt.Errorf("lock scheduled job %d for completion: %w", in.JobID, err)
 	}
 
-	dbNowUTC := dbNow.UTC().Truncate(time.Microsecond)
+	dbNowUTC, err := parseMySQLUTCString(dbNowRaw)
+	if err != nil {
+		return false, err
+	}
+	runStartedPtr, err := parseNullMySQLUTCString(runStartedRaw)
+	if err != nil {
+		return false, err
+	}
 	var prevSlotUTC time.Time
 	enforceMinCadence := false
-	if triggerSource.Valid && triggerSource.String == model.ScheduledJobTriggerSchedule && runStartedAt.Valid {
-		prevSlotUTC = runStartedAt.Time.UTC().Truncate(time.Minute)
+	if triggerSource.Valid && triggerSource.String == model.ScheduledJobTriggerSchedule && runStartedPtr != nil {
+		prevSlotUTC = runStartedPtr.UTC().Truncate(time.Minute)
 		enforceMinCadence = true
 	}
 
@@ -352,6 +380,9 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 		summaryArg = in.SummaryJSON
 	}
 
+	nextUTCStr := formatMySQLUTC(nextUTC)
+	claimableUTCStr := formatMySQLUTC(claimableUTC)
+	dbNowUTCStr := formatMySQLUTC(dbNowUTC)
 	res, err := tx.ExecContext(ctx, `
 		update ops_scheduled_jobs
 		set status = 'idle',
@@ -366,7 +397,7 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 		    last_error = ?,
 		    updated_at = ?
 		where id = ? and lease_token = ?
-	`, nextUTC, claimableUTC, dbNowUTC, in.RunStatus, in.DurationMs, lastErrArg, dbNowUTC, in.JobID, in.LeaseToken)
+	`, nextUTCStr, claimableUTCStr, dbNowUTCStr, in.RunStatus, in.DurationMs, lastErrArg, dbNowUTCStr, in.JobID, in.LeaseToken)
 	if err != nil {
 		return false, fmt.Errorf("complete scheduled job %d with fence: %w", in.JobID, err)
 	}
@@ -387,7 +418,7 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 		    error_code = ?,
 		    error_summary = ?
 		where id = ? and status = 'running'
-	`, in.RunStatus, dbNowUTC, in.DurationMs, summaryArg, errCodeArg, lastErrArg, in.RunID); err != nil {
+	`, in.RunStatus, dbNowUTCStr, in.DurationMs, summaryArg, errCodeArg, lastErrArg, in.RunID); err != nil {
 		return false, fmt.Errorf("complete scheduled job run %d: %w", in.RunID, err)
 	}
 

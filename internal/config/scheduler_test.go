@@ -3,6 +3,8 @@ package config
 import (
 	"testing"
 	"time"
+
+	gomysql "github.com/go-sql-driver/mysql"
 )
 
 func TestParseSchedulerConfig(t *testing.T) {
@@ -72,5 +74,48 @@ func TestParseSchedulerConfig(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestNormalizeControlPlaneDSN(t *testing.T) {
+	norm, err := NormalizeControlPlaneDSN("user:pass@tcp(127.0.0.1:3306)/controlhub?loc=Asia%2FShanghai")
+	if err != nil {
+		t.Fatalf("NormalizeControlPlaneDSN: %v", err)
+	}
+	parsed, err := gomysql.ParseDSN(norm)
+	if err != nil {
+		t.Fatalf("ParseDSN normalized: %v", err)
+	}
+	if !parsed.ParseTime {
+		t.Fatal("expected ParseTime=true")
+	}
+	if parsed.Loc != time.UTC {
+		t.Fatalf("Loc = %v, want UTC", parsed.Loc)
+	}
+	if parsed.Params["time_zone"] != "'+00:00'" {
+		t.Fatalf("default time_zone = %q, want \"'+00:00'\"", parsed.Params["time_zone"])
+	}
+
+	// Explicit time_zone is preserved while driver loc is still forced to UTC.
+	normExplicit, err := NormalizeControlPlaneDSN("user:pass@tcp(127.0.0.1:3306)/controlhub?loc=Local&time_zone=%27%2B08%3A00%27")
+	if err != nil {
+		t.Fatalf("NormalizeControlPlaneDSN explicit tz: %v", err)
+	}
+	parsedExplicit, err := gomysql.ParseDSN(normExplicit)
+	if err != nil {
+		t.Fatalf("ParseDSN explicit: %v", err)
+	}
+	if parsedExplicit.Loc != time.UTC {
+		t.Fatalf("explicit Loc = %v, want UTC", parsedExplicit.Loc)
+	}
+	if parsedExplicit.Params["time_zone"] != "'+08:00'" {
+		t.Fatalf("explicit time_zone = %q, want \"'+08:00'\"", parsedExplicit.Params["time_zone"])
+	}
+
+	if _, err := NormalizeControlPlaneDSN(""); err == nil {
+		t.Fatal("expected error for empty DSN")
+	}
+	if _, err := NormalizeControlPlaneDSN("://not-a-mysql-dsn"); err == nil {
+		t.Fatal("expected error for invalid DSN")
 	}
 }

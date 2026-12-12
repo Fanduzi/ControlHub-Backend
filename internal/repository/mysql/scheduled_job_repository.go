@@ -29,9 +29,10 @@ const scheduledJobSelectCols = `
 	j.id, j.name, j.description, j.job_kind, j.cron_expr, j.timezone,
 	j.enabled, j.is_global, j.scope_environment_id, j.scope_owner_id, j.owning_team_id,
 	e.name, e.tier, t.name,
-	j.config_json, j.status, j.next_run_at,
-	j.last_run_id, j.last_run_at, j.last_run_status, j.last_run_duration_ms, j.last_error,
-	j.version, j.created_by_user_id, j.updated_by_user_id, j.created_at, j.updated_at
+	j.config_json, j.status, date_format(j.next_run_at, '%Y-%m-%d %H:%i:%s.%f'),
+	j.last_run_id, date_format(j.last_run_at, '%Y-%m-%d %H:%i:%s.%f'), j.last_run_status, j.last_run_duration_ms, j.last_error,
+	j.version, j.created_by_user_id, j.updated_by_user_id,
+	date_format(j.created_at, '%Y-%m-%d %H:%i:%s.%f'), date_format(j.updated_at, '%Y-%m-%d %H:%i:%s.%f')
 `
 
 const scheduledJobFrom = `
@@ -123,7 +124,9 @@ func (r *ScheduledJobRepository) ListScheduledJobRuns(ctx context.Context, actor
 	offset := (q.Page - 1) * q.PageSize
 	rows, err := r.db.QueryContext(ctx, `
 		select id, job_id, job_kind, trigger_source, triggered_by_user_id, replica_id,
-		       status, started_at, completed_at, duration_ms, summary_json, error_code, error_summary
+		       status, date_format(started_at, '%Y-%m-%d %H:%i:%s.%f'),
+		       date_format(completed_at, '%Y-%m-%d %H:%i:%s.%f'),
+		       duration_ms, summary_json, error_code, error_summary
 		from ops_scheduled_job_runs
 		where job_id = ?
 		order by started_at desc, id desc
@@ -219,6 +222,8 @@ func (r *ScheduledJobRepository) CreateScheduledJobWithAudit(
 		enabled = *req.Enabled
 	}
 
+	nextUTCStr := formatMySQLUTC(nextUTC)
+	dbNowUTCStr := formatMySQLUTC(dbNowUTC)
 	res, err := tx.ExecContext(ctx, `
 		insert into ops_scheduled_jobs (
 			name, description, job_kind, cron_expr, timezone, enabled, is_global,
@@ -228,7 +233,7 @@ func (r *ScheduledJobRepository) CreateScheduledJobWithAudit(
 	`, req.Name, req.Description, req.JobKind, req.CronExpr, req.Timezone,
 		boolToTinyInt(enabled), boolToTinyInt(req.IsGlobal),
 		nullableUint64Ptr(resolved.EnvironmentID), nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
-		canonicalConfig, nextUTC, nextUTC, actor.ID, dbNowUTC, dbNowUTC)
+		canonicalConfig, nextUTCStr, nextUTCStr, actor.ID, dbNowUTCStr, dbNowUTCStr)
 	if err != nil {
 		if isMySQLDuplicateKey(err) {
 			return model.ScheduledJob{}, fmt.Errorf("%w: scheduled job name already exists", service.ErrScheduledJobConflict)
@@ -334,8 +339,9 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 		}
 	}
 
+	dbNowUTCStr := formatMySQLUTC(dbNowUTC)
 	setClauses := []string{"version = version + 1", "updated_by_user_id = ?", "updated_at = ?"}
-	args := []any{actor.ID, dbNowUTC}
+	args := []any{actor.ID, dbNowUTCStr}
 	changes := []model.AuditChange{
 		{Field: "scheduledJob.id", Operation: model.AuditChangeUpdate, After: id},
 	}
@@ -353,7 +359,7 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 				    error_code = 'scheduler_lease_expired',
 				    error_summary = 'scheduler lease expired while job was disabled'
 				where id = ? and status = 'running'
-			`, dbNowUTC, *cur.LastRunID); rErr != nil {
+			`, dbNowUTCStr, *cur.LastRunID); rErr != nil {
 				return model.ScheduledJob{}, fmt.Errorf("reap abandoned paused run %d: %w", *cur.LastRunID, rErr)
 			}
 		}
@@ -408,7 +414,7 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 		}
 		computedNext = &nextUTC
 		setClauses = append(setClauses, "next_run_at = ?")
-		args = append(args, nextUTC)
+		args = append(args, formatMySQLUTC(nextUTC))
 	}
 
 	// Pending manual trigger & claimable_at handling (Astra P1-10 / Internal P2-4 / Astra P2-18):
@@ -420,15 +426,15 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 		setClauses = append(setClauses, "pending_trigger_by_user_id = null")
 		if effectiveStatus == model.ScheduledJobStatusIdle && computedNext != nil {
 			setClauses = append(setClauses, "claimable_at = ?")
-			args = append(args, *computedNext)
+			args = append(args, formatMySQLUTC(*computedNext))
 		}
 	} else if effectiveStatus == model.ScheduledJobStatusIdle {
 		if cur.Enabled && effectiveEnabled && cur.PendingTriggerByUserID != nil {
 			setClauses = append(setClauses, "claimable_at = ?")
-			args = append(args, dbNowUTC)
+			args = append(args, dbNowUTCStr)
 		} else if computedNext != nil {
 			setClauses = append(setClauses, "claimable_at = ?")
-			args = append(args, *computedNext)
+			args = append(args, formatMySQLUTC(*computedNext))
 		}
 	}
 
@@ -521,32 +527,36 @@ func (r *ScheduledJobRepository) TriggerScheduledJobWithAudit(
 		return model.ScheduledJobTriggerResponse{}, service.ErrScheduledJobAlreadyRunning
 	}
 
-	var dbNow time.Time
+	var dbNowRaw string
 	var inCooldown int
 	cooldownMicros := cooldown.Microseconds()
 	if cooldownMicros <= 0 {
 		cooldownMicros = model.ManualScheduledJobTriggerCooldown.Microseconds()
 	}
 	if err := tx.QueryRowContext(ctx, `
-		select utc_timestamp(6),
+		select date_format(utc_timestamp(6), '%Y-%m-%d %H:%i:%s.%f'),
 		       case when last_run_at is not null and last_run_at > date_sub(utc_timestamp(6), interval ? microsecond) then 1 else 0 end
 		from ops_scheduled_jobs
 		where id = ?
-	`, cooldownMicros, id).Scan(&dbNow, &inCooldown); err != nil {
+	`, cooldownMicros, id).Scan(&dbNowRaw, &inCooldown); err != nil {
 		return model.ScheduledJobTriggerResponse{}, fmt.Errorf("check trigger cooldown: %w", err)
 	}
 	if inCooldown != 0 {
 		return model.ScheduledJobTriggerResponse{}, service.ErrScheduledJobAlreadyRunning
 	}
 
-	dbNowUTC := dbNow.UTC().Truncate(time.Microsecond)
+	dbNowUTC, err := parseMySQLUTCString(dbNowRaw)
+	if err != nil {
+		return model.ScheduledJobTriggerResponse{}, err
+	}
+	dbNowUTCStr := formatMySQLUTC(dbNowUTC)
 	res, err := tx.ExecContext(ctx, `
 		update ops_scheduled_jobs
 		set claimable_at = ?,
 		    pending_trigger_by_user_id = ?,
 		    updated_at = ?
 		where id = ? and status = 'idle' and pending_trigger_by_user_id is null
-	`, dbNowUTC, actor.ID, dbNowUTC, id)
+	`, dbNowUTCStr, actor.ID, dbNowUTCStr, id)
 	if err != nil {
 		return model.ScheduledJobTriggerResponse{}, fmt.Errorf("queue manual scheduled job trigger: %w", err)
 	}

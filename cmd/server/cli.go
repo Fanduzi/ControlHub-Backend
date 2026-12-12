@@ -426,9 +426,9 @@ func executeMigrateCommand(ctx context.Context, rawDSN string, action opscli.Mig
 }
 
 func executeBootstrapAdminCommand(ctx context.Context, rawDSN string, cfg opscli.BootstrapAdminConfig, out io.Writer) error {
-	dsn := strings.TrimSpace(rawDSN)
-	if dsn == "" {
-		return fmt.Errorf("DATABASE_DSN is not set (set it in .env or export it)")
+	dsn, err := opscli.NormalizeMySQLDSNForMigrations(rawDSN)
+	if err != nil {
+		return err
 	}
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {

@@ -14,40 +14,133 @@ import (
 
 const expirySweepCandidatePageSize = 500
 
-// ListSweepCandidateIDs discovers all global expiring candidate IDs across TLS
+func normalizeSweepHorizonDays(horizonDays int) int {
+	if horizonDays <= 0 || horizonDays > model.MaxExpiryHorizonDays {
+		return model.DefaultExpiryHorizonDays
+	}
+	return horizonDays
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// expiryOutboxAggregateID encodes an injective kind-tagged aggregate_id so:
+//   - unrelated item kinds sharing a numeric ID never FIFO head-of-line block each other; and
+//   - sequential threshold alerts (e.g. warning -> critical) for the SAME item preserve strict FIFO order.
+func expiryOutboxAggregateID(itemKind string, itemID uint64) uint64 {
+	var tag uint64
+	switch itemKind {
+	case model.ExpiryItemKindTLSCert:
+		tag = 1
+	case model.ExpiryItemKindMachineCredential:
+		tag = 2
+	case model.ExpiryItemKindQueryAccessGrant:
+		tag = 3
+	}
+	return (tag << 56) | (itemID & 0x00ffffffffffffff)
+}
+
+// ListSweepCandidateIDs discovers pending expiring candidate IDs across TLS
 // certificates, machine credentials, and approved query access grants using
-// bounded keyset pagination (id > lastID ORDER BY id ASC LIMIT 500) so sweeps
-// never stall behind a fixed 500-row prefix (Astra P1-3 / Astra P1-6).
+// bounded keyset pagination (id > lastID ORDER BY id ASC LIMIT 500) while
+// skipping rows whose current (bucket, expires_at) is already in
+// expiry_alert_dispatches (preserving production TLS auto-incident eligibility),
+// guaranteeing bounded forward progress across timeouts (Astra #6b).
 func (r *ExpiryRadarRepository) ListSweepCandidateIDs(
 	ctx context.Context,
 	horizonDays int,
+	autoCreateProdTLSIncidents bool,
 	_ time.Time,
 ) ([]service.ExpirySweepCandidateRef, error) {
+	horizonDays = normalizeSweepHorizonDays(horizonDays)
 	nowUTC, err := queryDBUTCNowTx(ctx, r.db)
 	if err != nil {
 		return nil, err
 	}
 	horizonEnd := nowUTC.Add(time.Duration(horizonDays) * 24 * time.Hour)
+	d1 := nowUTC.Add(24 * time.Hour)
+	d7 := nowUTC.Add(7 * 24 * time.Hour)
+	d14 := nowUTC.Add(14 * 24 * time.Hour)
+	d30 := nowUTC.Add(30 * 24 * time.Hour)
+	alertCeiling := minTime(horizonEnd, d30)
+	prodIncCeiling := minTime(horizonEnd, d7)
+	grantCeiling := minTime(horizonEnd, nowUTC.Add(time.Hour))
 	out := make([]service.ExpirySweepCandidateRef, 0)
 
-	// 1. Active resource TLS certificates (also include unverified prod certs even if > horizonDays).
+	// 1. Active TLS certificates needing a new threshold alert or a production TLS incident/upgrade.
 	var lastTLSID uint64
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		rows, err := r.db.QueryContext(ctx, `
+		tlsQuery := `
 			select c.resource_id
 			from resource_tls_certificates c
 			join resources r on r.id = c.resource_id
 			join environments e on e.id = r.environment_id
 			where r.archived_at is null
 			  and c.not_after is not null
-			  and (c.not_after <= ? or (c.chain_verified = 0 and e.tier = 'production'))
+			  and (
+			      (
+			          c.not_after <= ?
+			          and not exists (
+			              select 1 from expiry_alert_dispatches d
+			              where d.item_kind = 'tls_cert'
+			                and d.item_id = c.resource_id
+			                and d.target_expires_at = c.not_after
+			                and d.threshold_bucket = (
+			                    case
+			                        when c.not_after <= ? then 'expired'
+			                        when c.not_after <= ? then '1d'
+			                        when c.not_after <= ? then '7d'
+			                        when c.not_after <= ? then '14d'
+			                        else '30d'
+			                    end
+			                )
+			          )
+			      )`
+		tlsArgs := []any{
+			formatMySQLUTC(alertCeiling),
+			formatMySQLUTC(nowUTC),
+			formatMySQLUTC(d1),
+			formatMySQLUTC(d7),
+			formatMySQLUTC(d14),
+		}
+		if autoCreateProdTLSIncidents {
+			tlsQuery += `
+			      or (
+			          e.tier = 'production'
+			          and (c.not_after <= ? or c.chain_verified = 0)
+			          and not exists (
+			              select 1 from incidents i
+			              where i.open_internal_group_key = unhex(sha2(concat(
+			                  'controlhub:tls_expiry:', c.resource_id,
+			                  ':env:', coalesce(r.environment_id, 0),
+			                  ':owner:', coalesce(r.owner_id, 0),
+			                  ':team:', coalesce((
+			                      select t.id from teams t
+			                      where t.owner_id = r.owner_id and t.archived_at is null
+			                      order by t.id asc limit 1
+			                  ), 0)
+			              ), 256))
+			                and (c.not_after > ? or i.severity in ('p1','p2'))
+			          )
+			      )`
+			tlsArgs = append(tlsArgs, formatMySQLUTC(prodIncCeiling), formatMySQLUTC(nowUTC))
+		}
+		tlsQuery += `
+			  )
 			  and c.resource_id > ?
 			order by c.resource_id asc
 			limit ?
-		`, horizonEnd, lastTLSID, expirySweepCandidatePageSize)
+		`
+		tlsArgs = append(tlsArgs, lastTLSID, expirySweepCandidatePageSize)
+
+		rows, err := r.db.QueryContext(ctx, tlsQuery, tlsArgs...)
 		if err != nil {
 			return nil, fmt.Errorf("list sweep tls candidate ids: %w", err)
 		}
@@ -75,7 +168,7 @@ func (r *ExpiryRadarRepository) ListSweepCandidateIDs(
 		}
 	}
 
-	// 2. Active non-revoked, non-owner-invalidated machine principal credentials.
+	// 2. Active non-revoked, non-owner-invalidated machine credentials pending alert dispatch.
 	credWindowStart := nowUTC.Add(-30 * 24 * time.Hour)
 	var lastCredID uint64
 	for {
@@ -91,10 +184,25 @@ func (r *ExpiryRadarRepository) ListSweepCandidateIDs(
 			  and c.expires_at >= ?
 			  and c.expires_at <= ?
 			  and (p.owner_user_id is null or (u.id is not null and u.is_active = 1 and u.authorization_version = p.owner_authorization_version))
+			  and not exists (
+			      select 1 from expiry_alert_dispatches d
+			      where d.item_kind = 'machine_credential'
+			        and d.item_id = c.id
+			        and d.target_expires_at = c.expires_at
+			        and d.threshold_bucket = (
+			            case
+			                when c.expires_at <= ? then 'expired'
+			                when c.expires_at <= ? then '1d'
+			                when c.expires_at <= ? then '7d'
+			                when c.expires_at <= ? then '14d'
+			                else '30d'
+			            end
+			        )
+			  )
 			  and c.id > ?
 			order by c.id asc
 			limit ?
-		`, credWindowStart, horizonEnd, lastCredID, expirySweepCandidatePageSize)
+		`, formatMySQLUTC(credWindowStart), formatMySQLUTC(alertCeiling), formatMySQLUTC(nowUTC), formatMySQLUTC(d1), formatMySQLUTC(d7), formatMySQLUTC(d14), lastCredID, expirySweepCandidatePageSize)
 		if err != nil {
 			return nil, fmt.Errorf("list sweep credential candidate ids: %w", err)
 		}
@@ -122,8 +230,7 @@ func (r *ExpiryRadarRepository) ListSweepCandidateIDs(
 		}
 	}
 
-	// 3. Approved JIT query access grants within 24h window.
-	grantWindowStart := nowUTC.Add(-24 * time.Hour)
+	// 3. Approved >=4h JIT query access grants entering the 1h warning window without a dispatch row.
 	var lastGrantID uint64
 	for {
 		if ctx.Err() != nil {
@@ -135,13 +242,21 @@ func (r *ExpiryRadarRepository) ListSweepCandidateIDs(
 			join resources r on r.id = qar.target_resource_id
 			where qar.status = 'approved'
 			  and qar.expires_at is not null
-			  and qar.expires_at >= ?
+			  and qar.expires_at > ?
 			  and qar.expires_at <= ?
+			  and coalesce(qar.approved_duration_minutes, 60) >= 240
 			  and r.archived_at is null
+			  and not exists (
+			      select 1 from expiry_alert_dispatches d
+			      where d.item_kind = 'query_access_grant'
+			        and d.item_id = qar.id
+			        and d.threshold_bucket = 'expiring_1h'
+			        and d.target_expires_at = qar.expires_at
+			  )
 			  and qar.id > ?
 			order by qar.id asc
 			limit ?
-		`, grantWindowStart, horizonEnd, lastGrantID, expirySweepCandidatePageSize)
+		`, formatMySQLUTC(nowUTC), formatMySQLUTC(grantCeiling), lastGrantID, expirySweepCandidatePageSize)
 		if err != nil {
 			return nil, fmt.Errorf("list sweep query grant candidate ids: %w", err)
 		}
@@ -173,16 +288,18 @@ func (r *ExpiryRadarRepository) ListSweepCandidateIDs(
 }
 
 // ProcessSweepCandidate locks and re-reads the current authoritative row inside
-// a short READ COMMITTED transaction, re-classifies urgency against DB
-// UTC_TIMESTAMP(6), and atomically persists deduplicated expiry_alert_dispatches,
-// non-blocking ops_event_outbox rows (aggregate_id = 0), and optional scoped
-// production TLS auto-incidents (ADR-6, ADR-7, Astra P1-1/P1-3/P1-4/P2-15/P2-19).
+// a short READ COMMITTED transaction, re-applies the configured horizonDays
+// window against DB UTC_TIMESTAMP(6), and atomically persists deduplicated
+// expiry_alert_dispatches, kind-tagged FIFO ops_event_outbox rows, and optional
+// scoped production TLS auto-incidents (ADR-6, ADR-7, Astra #1/#3/#4/#15/#19).
 func (r *ExpiryRadarRepository) ProcessSweepCandidate(
 	ctx context.Context,
 	ref service.ExpirySweepCandidateRef,
+	horizonDays int,
 	autoCreateProdTLSIncidents bool,
 	_ time.Time,
 ) (service.ExpiryAlertOutcome, error) {
+	horizonDays = normalizeSweepHorizonDays(horizonDays)
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return service.ExpiryAlertOutcome{}, fmt.Errorf("begin expiry sweep candidate tx: %w", err)
@@ -193,14 +310,15 @@ func (r *ExpiryRadarRepository) ProcessSweepCandidate(
 	if err != nil {
 		return service.ExpiryAlertOutcome{}, err
 	}
+	horizonEnd := nowUTC.Add(time.Duration(horizonDays) * 24 * time.Hour)
 
 	switch ref.ItemKind {
 	case model.ExpiryItemKindTLSCert:
-		return r.processTLSSweepCandidateTx(ctx, tx, ref.ItemID, autoCreateProdTLSIncidents, nowUTC)
+		return r.processTLSSweepCandidateTx(ctx, tx, ref.ItemID, horizonEnd, autoCreateProdTLSIncidents, nowUTC)
 	case model.ExpiryItemKindMachineCredential:
-		return r.processCredentialSweepCandidateTx(ctx, tx, ref.ItemID, nowUTC)
+		return r.processCredentialSweepCandidateTx(ctx, tx, ref.ItemID, horizonEnd, nowUTC)
 	case model.ExpiryItemKindQueryAccessGrant:
-		return r.processQueryGrantSweepCandidateTx(ctx, tx, ref.ItemID, nowUTC)
+		return r.processQueryGrantSweepCandidateTx(ctx, tx, ref.ItemID, horizonEnd, nowUTC)
 	default:
 		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
 	}
@@ -210,10 +328,11 @@ func (r *ExpiryRadarRepository) processTLSSweepCandidateTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	resourceID uint64,
+	horizonEnd time.Time,
 	autoCreateProdTLSIncidents bool,
 	nowUTC time.Time,
 ) (service.ExpiryAlertOutcome, error) {
-	// Lock resource_tls_certificates FIRST for ALL TLS alert & incident paths (Astra P1-3).
+	// Lock resource_tls_certificates FIRST for ALL TLS alert & incident paths (Astra #3).
 	var (
 		lockedResID uint64
 		notAfter    sql.NullTime
@@ -253,12 +372,23 @@ func (r *ExpiryRadarRepository) processTLSSweepCandidateTx(
 
 	targetExpiresUTC := notAfter.Time.UTC().Truncate(time.Microsecond)
 	chainVerified := verifiedInt != 0
+	withinHorizon := !targetExpiresUTC.After(horizonEnd)
+	unverifiedProd := envTier == model.EnvironmentTierProduction && !chainVerified
+	if !withinHorizon && !unverifiedProd {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+
 	bucket, eventType, shouldAlert := model.ClassifyExpiryBucket(model.ExpiryItemKindTLSCert, targetExpiresUTC, nowUTC, 0)
+	if !withinHorizon {
+		// Unverified production certs outside horizonDays still qualify for
+		// auto-incident creation, but do not emit an out-of-horizon expiry alert.
+		shouldAlert = false
+	}
 	needsProdIncident := autoCreateProdTLSIncidents &&
 		envTier == model.EnvironmentTierProduction &&
-		(bucket == model.ExpiryBucketExpired ||
+		((withinHorizon && (bucket == model.ExpiryBucketExpired ||
 			bucket == model.ExpiryBucket1d ||
-			bucket == model.ExpiryBucket7d ||
+			bucket == model.ExpiryBucket7d)) ||
 			!chainVerified)
 
 	if !shouldAlert && !needsProdIncident {
@@ -325,6 +455,7 @@ func (r *ExpiryRadarRepository) processCredentialSweepCandidateTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	credID uint64,
+	horizonEnd time.Time,
 	nowUTC time.Time,
 ) (service.ExpiryAlertOutcome, error) {
 	var (
@@ -360,6 +491,9 @@ func (r *ExpiryRadarRepository) processCredentialSweepCandidateTx(
 	}
 
 	targetExpiresUTC := expiresAt.UTC().Truncate(time.Microsecond)
+	if targetExpiresUTC.Before(nowUTC.Add(-30*24*time.Hour)) || targetExpiresUTC.After(horizonEnd) {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
 	bucket, eventType, shouldAlert := model.ClassifyExpiryBucket(model.ExpiryItemKindMachineCredential, targetExpiresUTC, nowUTC, 0)
 	if !shouldAlert {
 		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
@@ -391,6 +525,7 @@ func (r *ExpiryRadarRepository) processQueryGrantSweepCandidateTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	grantID uint64,
+	horizonEnd time.Time,
 	nowUTC time.Time,
 ) (service.ExpiryAlertOutcome, error) {
 	var (
@@ -423,6 +558,9 @@ func (r *ExpiryRadarRepository) processQueryGrantSweepCandidateTx(
 	}
 
 	targetExpiresUTC := expiresAt.Time.UTC().Truncate(time.Microsecond)
+	if !targetExpiresUTC.After(nowUTC) || targetExpiresUTC.After(horizonEnd) {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
 	bucket, eventType, shouldAlert := model.ClassifyExpiryBucket(model.ExpiryItemKindQueryAccessGrant, targetExpiresUTC, nowUTC, durationMin)
 	if !shouldAlert {
 		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
@@ -495,7 +633,7 @@ func enqueueExpiryAlertTx(ctx context.Context, tx *sql.Tx, in expiryAlertEnqueue
 
 	dedupeKey := fmt.Sprintf("expiry:%s:%d:%s:%d", in.ItemKind, in.ItemID, in.Bucket, in.TargetExpiresUTC.UnixMicro())
 	// Check whether ops_event_outbox already holds this dedupe_key (e.g. after 180d
-	// ledger pruning of an expired certificate, Astra P2-19) so we accurately report
+	// ledger pruning of an expired certificate, Astra #19) so we accurately report
 	// a dedupe hit rather than inflating AlertsDispatched.
 	var existingOutboxID uint64
 	obErr := tx.QueryRowContext(ctx, `select id from ops_event_outbox where dedupe_key = ? limit 1`, dedupeKey).Scan(&existingOutboxID)
@@ -521,10 +659,11 @@ func enqueueExpiryAlertTx(ctx context.Context, tx *sql.Tx, in expiryAlertEnqueue
 	if pErr != nil {
 		return false, false, pErr
 	}
-	// Pass aggregateID = 0 so unrelated asset tables (tls_cert, machine_credential,
-	// query_access_grant) sharing numeric IDs never FIFO head-of-line block each
-	// other in OutboxRepository.ClaimDue (Astra P2-15 / Internal P1-4).
-	if oErr := insertOutboxEventWithTypeTx(ctx, tx, "expiry_radar", in.EventType, 0, 1, dedupeKey, in.OutboxTeamID, payloadJSON); oErr != nil {
+	// Use an injective kind-tagged aggregate_id so unrelated kinds sharing numeric
+	// IDs never head-of-line block each other while sequential alerts for the same
+	// item preserve strict FIFO order (Astra #15).
+	aggID := expiryOutboxAggregateID(in.ItemKind, in.ItemID)
+	if oErr := insertOutboxEventWithTypeTx(ctx, tx, "expiry_radar", in.EventType, aggID, 1, dedupeKey, in.OutboxTeamID, payloadJSON); oErr != nil {
 		return false, false, oErr
 	}
 	return true, false, nil

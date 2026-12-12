@@ -81,11 +81,11 @@ func (f *fakeExpiryRepo) ListVisibleExpiryPage(context.Context, AuthenticatedUse
 	return ExpiryRadarPageResult{}, nil
 }
 
-func (f *fakeExpiryRepo) ListSweepCandidateIDs(context.Context, int, time.Time) ([]ExpirySweepCandidateRef, error) {
+func (f *fakeExpiryRepo) ListSweepCandidateIDs(context.Context, int, bool, time.Time) ([]ExpirySweepCandidateRef, error) {
 	return f.refs, nil
 }
 
-func (f *fakeExpiryRepo) ProcessSweepCandidate(_ context.Context, ref ExpirySweepCandidateRef, _ bool, _ time.Time) (ExpiryAlertOutcome, error) {
+func (f *fakeExpiryRepo) ProcessSweepCandidate(_ context.Context, ref ExpirySweepCandidateRef, _ int, _ bool, _ time.Time) (ExpiryAlertOutcome, error) {
 	if err := f.failItemIDs[ref.ItemID]; err != nil {
 		return ExpiryAlertOutcome{}, err
 	}

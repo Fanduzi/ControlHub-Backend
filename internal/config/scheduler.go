@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
+
 	"github.com/fan/controlhub/internal/netprobe"
 )
 
@@ -113,4 +115,29 @@ func (c SchedulerConfig) ProbeSSRFPolicy() netprobe.SSRFPolicy {
 		AllowPrivate: c.ProbeAllowPrivate,
 		AllowCIDRs:   c.ProbeAllowCIDRs,
 	}
+}
+
+// NormalizeControlPlaneDSN parses a MySQL control-plane DSN and normalizes
+// driver time handling to UTC (Loc=time.UTC, ParseTime=true) with a default
+// session time_zone='+00:00' when unset so Go time conversion and MySQL
+// session/UTC clocks agree across scheduler, outbox, and escalation workers
+// (Astra #9).
+func NormalizeControlPlaneDSN(rawDSN string) (string, error) {
+	trimmed := strings.TrimSpace(rawDSN)
+	if trimmed == "" {
+		return "", errors.New("DATABASE_DSN is not set")
+	}
+	cfg, err := gomysql.ParseDSN(trimmed)
+	if err != nil {
+		return "", errors.New("DATABASE_DSN is not a valid MySQL DSN")
+	}
+	cfg.ParseTime = true
+	cfg.Loc = time.UTC
+	if cfg.Params == nil {
+		cfg.Params = map[string]string{}
+	}
+	if strings.TrimSpace(cfg.Params["time_zone"]) == "" {
+		cfg.Params["time_zone"] = "'+00:00'"
+	}
+	return cfg.FormatDSN(), nil
 }
