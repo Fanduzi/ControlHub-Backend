@@ -552,7 +552,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 		if report.HasFailure() {
 			t.Fatalf("%s: doctor report has failure: %+v", stage, report)
 		}
-		var schemaOK, haOK, secOK, kmsOK bool
+		var schemaOK, haOK, secOK, kmsOK, schedOK bool
 		for _, c := range report.Checks {
 			if c.Name == "schema" && c.Status == opscli.DoctorOK {
 				schemaOK = true
@@ -566,9 +566,12 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 			if c.Name == "kms_provider" && c.Status == opscli.DoctorOK {
 				kmsOK = true
 			}
+			if c.Name == "builtin_scheduler" && c.Status == opscli.DoctorOK {
+				schedOK = true
+			}
 		}
-		if !schemaOK || !haOK || !secOK || !kmsOK {
-			t.Fatalf("%s: expected schema, ha_readiness, security_policy, and kms_provider checks ok (schema=%v ha=%v sec=%v kms=%v): %+v", stage, schemaOK, haOK, secOK, kmsOK, report.Checks)
+		if !schemaOK || !haOK || !secOK || !kmsOK || !schedOK {
+			t.Fatalf("%s: expected schema, ha_readiness, security_policy, kms_provider, and builtin_scheduler checks ok (schema=%v ha=%v sec=%v kms=%v sched=%v): %+v", stage, schemaOK, haOK, secOK, kmsOK, schedOK, report.Checks)
 		}
 	}
 	verifyDoctorOK("after v1.6.0 Phase 2 upgrade (60)")

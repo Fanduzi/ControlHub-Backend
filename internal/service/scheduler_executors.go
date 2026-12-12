@@ -210,7 +210,7 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 		Now:       func() time.Time { return e.clock.Now().UTC() },
 		RootCAs:   e.tlsRootCAs,
 		Limiter:   e.hostLimiter,
-		UserAgent: "ControlHub-Builtin-Scheduler/1.5.1",
+		UserAgent: "ControlHub-Builtin-Scheduler/1.6.0",
 	}
 
 	workers := e.concurrency
@@ -242,6 +242,15 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 					mu.Lock()
 					summary.Skipped++
 					mu.Unlock()
+					if e.onProbeResult != nil {
+						skipProto := "tcp"
+						if item.ProbeConfig != nil && item.ProbeConfig.Protocol != "" {
+							skipProto = string(item.ProbeConfig.Protocol)
+						} else if item.Resource.ResourceType == model.ResourceTypeDomainName {
+							skipProto = string(model.ProbeProtocolDNS)
+						}
+						e.onProbeResult(skipProto, "skipped")
+					}
 					continue
 				}
 				status, _, _ := exec.Execute(ctx, resolved)
@@ -271,7 +280,14 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 				mu.Unlock()
 
 				if e.onProbeResult != nil {
-					e.onProbeResult(string(resolved.Protocol), string(status))
+					probeResult := "unhealthy"
+					switch status {
+					case model.HealthStatusHealthy:
+						probeResult = "healthy"
+					case model.HealthStatusWarning:
+						probeResult = "degraded"
+					}
+					e.onProbeResult(string(resolved.Protocol), probeResult)
 				}
 			}
 		}()
@@ -407,7 +423,7 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 					summary.Scanned++
 					if inspectRes.ChainVerified {
 						summary.Verified++
-						metricResult = "ok"
+						metricResult = "verified"
 					} else {
 						summary.Unverified++
 						metricResult = "unverified"

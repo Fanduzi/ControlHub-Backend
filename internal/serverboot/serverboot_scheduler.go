@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/metrics"
+	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/service"
 )
@@ -13,6 +15,7 @@ import (
 type schedulerSubsystems struct {
 	scheduledJobSvc      *service.ScheduledJobService
 	expiryRadarSvc       *service.ExpiryRadarService
+	statusPageSvc        *service.StatusPageService
 	builtinScheduler     *service.BuiltinScheduler
 	scheduledRunPruner   func(ctx context.Context, cutoff time.Time) error
 	expiryDispatchPruner func(ctx context.Context, cutoff time.Time) error
@@ -26,6 +29,7 @@ func buildSchedulerSubsystems(
 	replicaID string,
 	resourceRepo *mysql.ResourceRepository,
 	runbookSvc *service.RunbookService,
+	metricsRegistry *metrics.Registry,
 ) schedulerSubsystems {
 	schedRepo := mysql.NewScheduledJobRepository(db)
 	probeRepo := mysql.NewSchedulerProbeRepository(db, resourceRepo)
@@ -33,6 +37,25 @@ func buildSchedulerSubsystems(
 
 	scheduledJobSvc := service.NewScheduledJobService(schedRepo, RealClock{})
 	expiryRadarSvc := service.NewExpiryRadarService(expiryRepo, RealClock{})
+	statusPageSvc := service.NewStatusPageService(mysql.NewStatusPageRepository(db))
+
+	var (
+		onRunOutcome  func(jobKind, result string, duration time.Duration)
+		onProbeResult func(protocol, result string)
+		onTLSScan     func(result string)
+	)
+	if metricsRegistry != nil {
+		onRunOutcome = metricsRegistry.RecordSchedulerRun
+		onProbeResult = metricsRegistry.RecordActiveProbe
+		onTLSScan = metricsRegistry.RecordTLSScan
+		// Register expiry alert observer BEFORE starting builtinScheduler so
+		// the background goroutine has a race-free happens-before view on the
+		// very first sweep tick (P2-6).
+		expiryRadarSvc.WithMetricsObserver(metricsRegistry.RecordExpiryAlert)
+		schedRepo.WithLeaseExpiredObserver(func(jobKind string) {
+			metricsRegistry.RecordSchedulerRun(jobKind, model.ScheduledJobRunStatusLeaseExpired, 0)
+		})
+	}
 
 	var builtinScheduler *service.BuiltinScheduler
 	if db != nil && cfg.Scheduler.Enabled {
@@ -44,12 +67,15 @@ func buildSchedulerSubsystems(
 			SSRFPolicy:    cfg.Scheduler.ProbeSSRFPolicy(),
 			Concurrency:   cfg.Scheduler.Concurrency,
 			Clock:         RealClock{},
+			OnProbeResult: onProbeResult,
+			OnTLSScan:     onTLSScan,
 		})
 		builtinScheduler = service.NewBuiltinScheduler(schedRepo, executors, service.BuiltinSchedulerOptions{
 			ReplicaID:     replicaID,
 			PollInterval:  cfg.Scheduler.PollInterval,
 			LeaseDuration: cfg.Scheduler.LeaseDuration,
 			Clock:         RealClock{},
+			OnRunOutcome:  onRunOutcome,
 		})
 		builtinScheduler.Start()
 	}
@@ -57,6 +83,7 @@ func buildSchedulerSubsystems(
 	return schedulerSubsystems{
 		scheduledJobSvc:      scheduledJobSvc,
 		expiryRadarSvc:       expiryRadarSvc,
+		statusPageSvc:        statusPageSvc,
 		builtinScheduler:     builtinScheduler,
 		scheduledRunPruner:   schedRepo.PruneScheduledJobRuns,
 		expiryDispatchPruner: expiryRepo.PruneExpiryAlertDispatches,

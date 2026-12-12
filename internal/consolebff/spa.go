@@ -24,6 +24,7 @@ func applySecurityHeaders(h http.Header) {
 func isDirectAPIRoute(p string) bool {
 	switch p {
 	case "/health", "/readyz", "/metrics", "/openapi.yaml", "/docs", "/e2e",
+		"/status/overview",
 		"/__health", "/__cancel-forwarding", "/__recorded-requests", "/__reset-recorded-requests":
 		return true
 	}
@@ -35,7 +36,8 @@ func isDirectAPIRoute(p string) bool {
 // unauthenticated GET/HEAD requests regardless of Accept header.
 func isPureConsoleRoute(p string) bool {
 	switch p {
-	case "/", "/login", "/overview", "/cmdb", "/databases", "/query", "/topology", "/audits", "/settings":
+	case "/", "/login", "/overview", "/cmdb", "/databases", "/query", "/topology", "/audits", "/settings",
+		"/status", "/schedules", "/expiry-radar":
 		return true
 	}
 	return strings.HasPrefix(p, "/settings/")

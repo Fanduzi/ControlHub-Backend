@@ -113,6 +113,28 @@ spec:
             - name: CONTROLHUB_CATALOG_COLLECTOR_ID
               value: {{ .Values.catalogCollectorId | quote }}
             {{- end }}
+            {{- if .Values.builtinScheduler }}
+            - name: CONTROLHUB_BUILTIN_SCHEDULER
+              value: {{ ternary "on" "off" .Values.builtinScheduler.enabled | quote }}
+            {{- if .Values.builtinScheduler.pollInterval }}
+            - name: CONTROLHUB_SCHEDULER_POLL_INTERVAL
+              value: {{ .Values.builtinScheduler.pollInterval | quote }}
+            {{- end }}
+            {{- if .Values.builtinScheduler.leaseDuration }}
+            - name: CONTROLHUB_SCHEDULER_LEASE_DURATION
+              value: {{ .Values.builtinScheduler.leaseDuration | quote }}
+            {{- end }}
+            {{- if .Values.builtinScheduler.concurrency }}
+            - name: CONTROLHUB_SCHEDULER_CONCURRENCY
+              value: {{ .Values.builtinScheduler.concurrency | toString | quote }}
+            {{- end }}
+            - name: CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE
+              value: {{ ternary "on" "off" .Values.builtinScheduler.probeAllowPrivate | quote }}
+            {{- if .Values.builtinScheduler.probeAllowCidrs }}
+            - name: CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS
+              value: {{ .Values.builtinScheduler.probeAllowCidrs | quote }}
+            {{- end }}
+            {{- end }}
             {{- if and .Values.kms .Values.kms.provider (ne .Values.kms.provider "env") }}
             - name: CONTROLHUB_KMS_PROVIDER
               value: {{ .Values.kms.provider | quote }}

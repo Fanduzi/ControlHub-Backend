@@ -443,6 +443,9 @@ func (r *ExpiryRadarRepository) processTLSSweepCandidateTx(
 		}
 		outcome.AlertDispatched = dispatched
 		outcome.AlertDedupeHit = dedupeHit
+		if dispatched {
+			outcome.AlertBucket = bucket
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -515,10 +518,14 @@ func (r *ExpiryRadarRepository) processCredentialSweepCandidateTx(
 	if err := tx.Commit(); err != nil {
 		return service.ExpiryAlertOutcome{}, fmt.Errorf("commit credential expiry dispatch tx: %w", err)
 	}
-	return service.ExpiryAlertOutcome{
+	outcome := service.ExpiryAlertOutcome{
 		AlertDispatched: dispatched,
 		AlertDedupeHit:  dedupeHit,
-	}, nil
+	}
+	if dispatched {
+		outcome.AlertBucket = bucket
+	}
+	return outcome, nil
 }
 
 func (r *ExpiryRadarRepository) processQueryGrantSweepCandidateTx(
@@ -585,10 +592,14 @@ func (r *ExpiryRadarRepository) processQueryGrantSweepCandidateTx(
 	if err := tx.Commit(); err != nil {
 		return service.ExpiryAlertOutcome{}, fmt.Errorf("commit query grant expiry dispatch tx: %w", err)
 	}
-	return service.ExpiryAlertOutcome{
+	outcome := service.ExpiryAlertOutcome{
 		AlertDispatched: dispatched,
 		AlertDedupeHit:  dedupeHit,
-	}, nil
+	}
+	if dispatched {
+		outcome.AlertBucket = bucket
+	}
+	return outcome, nil
 }
 
 type expiryAlertEnqueueInput struct {

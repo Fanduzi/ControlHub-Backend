@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.5.1.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.6.0.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.5.1" || chartMeta.AppVersion != "1.5.1" {
+		chartMeta.Version != "1.6.0" || chartMeta.AppVersion != "1.6.0" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -150,7 +150,15 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 			Enabled *bool `yaml:"enabled"`
 		} `yaml:"pgLockEvidence"`
 		CatalogCollectorID string `yaml:"catalogCollectorId"`
-		KMS                struct {
+		BuiltinScheduler   struct {
+			Enabled           *bool  `yaml:"enabled"`
+			PollInterval      string `yaml:"pollInterval"`
+			LeaseDuration     string `yaml:"leaseDuration"`
+			Concurrency       int    `yaml:"concurrency"`
+			ProbeAllowPrivate *bool  `yaml:"probeAllowPrivate"`
+			ProbeAllowCidrs   string `yaml:"probeAllowCidrs"`
+		} `yaml:"builtinScheduler"`
+		KMS struct {
 			Provider       string `yaml:"provider"`
 			LegacyProvider string `yaml:"legacyProvider"`
 			KeyID          string `yaml:"keyId"`
@@ -243,6 +251,14 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	if values.CatalogCollectorID != "" {
 		t.Fatalf("values.yaml must default catalogCollectorId to empty, got %q", values.CatalogCollectorID)
 	}
+	if values.BuiltinScheduler.Enabled == nil || !*values.BuiltinScheduler.Enabled ||
+		values.BuiltinScheduler.PollInterval != "10s" ||
+		values.BuiltinScheduler.LeaseDuration != "60s" ||
+		values.BuiltinScheduler.Concurrency != 8 ||
+		values.BuiltinScheduler.ProbeAllowPrivate == nil || *values.BuiltinScheduler.ProbeAllowPrivate ||
+		values.BuiltinScheduler.ProbeAllowCidrs != "" {
+		t.Fatalf("unexpected builtinScheduler defaults in values.yaml: %+v", values.BuiltinScheduler)
+	}
 	if values.KMS.Provider != "env" || values.KMS.LegacyProvider != "" || values.KMS.KeyID != "" ||
 		values.KMS.UnwrapCacheTTL != "60s" || values.KMS.CAFile != "" ||
 		values.KMS.AllowLoopback == nil || *values.KMS.AllowLoopback ||
@@ -311,6 +327,12 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		"CONTROLHUB_PERSONAL_QUERY_TOKENS",
 		"CONTROLHUB_PG_LOCK_EVIDENCE",
 		"CONTROLHUB_CATALOG_COLLECTOR_ID",
+		"CONTROLHUB_BUILTIN_SCHEDULER",
+		"CONTROLHUB_SCHEDULER_POLL_INTERVAL",
+		"CONTROLHUB_SCHEDULER_LEASE_DURATION",
+		"CONTROLHUB_SCHEDULER_CONCURRENCY",
+		"CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE",
+		"CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS",
 		"CONTROLHUB_KMS_PROVIDER",
 		"CONTROLHUB_KMS_KEY_ID",
 		"CONTROLHUB_KMS_UNWRAP_CACHE_TTL",

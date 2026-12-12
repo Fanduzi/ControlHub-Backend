@@ -1,22 +1,23 @@
 # ControlHub Observability Pack
 
-Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly with the zero-DB-scrape metrics exported by `GET /metrics` (`internal/metrics/metrics.go` and `internal/metrics/metrics_ops.go`).
+Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly with the zero-DB-scrape metrics exported by `GET /metrics` (`internal/metrics/metrics.go`, `internal/metrics/metrics_ops.go`, and `internal/metrics/metrics_scheduler.go`).
 
 ## Files
 
-- `prometheus-alerts.yaml`: Prometheus Operator `PrometheusRule` with **6 rule groups / 20 rules**:
+- `prometheus-alerts.yaml`: Prometheus Operator `PrometheusRule` with **7 rule groups / 23 rules**:
   - `controlhub.availability`: instance down, HTTP 5xx error ratio, HTTP P95 latency.
   - `controlhub.database`: control-plane MySQL pool saturation & connection waits.
   - `controlhub.governance`: auth audit / query evidence persistence failures, webhook queue drops & delivery failure rate, compliance evidence pack export failures.
   - `controlhub.sre_pipeline`: durable outbox dead-letters & claim errors, escalation ticker errors, runbook unknown-lease stalls & high failure rate, CMDB discovery run failures.
   - `controlhub.integrations`: alert intake auth/rate-limit spikes, IM callback auth/replay/production-bypass spikes, CI/CD webhook auth/correlation/freeze-block spikes.
   - `controlhub.kms`: envelope KMS / credential vault operation errors (`critical`) and backend P95 latency > 500ms (`warning`, excluding in-memory unwrap cache hits).
+  - `controlhub.scheduler`: built-in HA scheduler run failures, expired lease reclaims/reaps, and critical expiry radar alerts (`7d`/`1d`/`expired`).
 - `prometheus-rules.yml`: Standalone Prometheus `rule_files` mirror of `prometheus-alerts.yaml` (`spec.groups`), mounted directly by `deploy/compose/` (`--profile observability`) and kept in exact structural parity by `internal/opscli/compose_systemd_artifacts_test.go`.
-- `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 2`, 23 visualization panels across 5 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, and External Envelope KMS & Compliance Exports.
+- `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 3`, 27 visualization panels across 6 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, External Envelope KMS & Compliance Exports, and Built-in Scheduler, Active Probes, TLS Scans & Expiry Radar.
 
 ## Cardinality & Scrape Safety
 
-- `GET /metrics` executes **zero SQL queries**; all 12 `v1.2–v1.5` operational metric families are pre-seeded in-process with strictly closed-enum labels (`provider`, `result`, `severity`, `action`, `status`, `aggregate_type`, `source`, `operation`) and never emit high-cardinality IDs (`resource_id`, `user_id`, `team_id`, `key_id`, `incident_key`, etc.).
+- `GET /metrics` executes **zero SQL queries**; all 17 `v1.2–v1.6` operational metric families are pre-seeded in-process with strictly closed-enum labels (`provider`, `result`, `severity`, `action`, `status`, `aggregate_type`, `source`, `operation`, `job_kind`, `protocol`, `item_kind`, `bucket`) and never emit high-cardinality IDs (`resource_id`, `user_id`, `team_id`, `key_id`, `incident_key`, etc.).
 - `internal/opscli/observability_artifacts_test.go` verifies metric-name parity, PromQL label-key parity, balanced syntax, rule metadata, Grafana panel uniqueness, and forbidden high-cardinality label guards on every CI run.
 
 ## Usage

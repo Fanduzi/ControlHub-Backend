@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.1 \
+  --version 1.6.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.1 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.6.0 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -98,7 +98,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.1 \
+  --version 1.6.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true
@@ -114,7 +114,7 @@ To continuously reconcile Kubernetes nodes (`host`), Deployments/StatefulSets (`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.1 \
+  --version 1.6.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set k8sDiscoveryCollector.enabled=true \
@@ -129,7 +129,7 @@ ControlHub supports envelope-encrypted data keys (`ev1.`) backed by HashiCorp Va
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.1 \
+  --version 1.6.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set kms.provider=vault_transit \
@@ -142,4 +142,4 @@ For Kubernetes Vault Agent Injector sidecars, set `kms.vault.tokenFile=/vault/se
 
 ## Observability Pack
 
-Pair this chart with the Prometheus alerting rules (6 groups / 20 rules) and Grafana dashboard (`version: 2`, 23 panels across 5 collapsible rows) in `deploy/observability/`.
+Pair this chart with the Prometheus alerting rules (7 groups / 23 rules) and Grafana dashboard (`version: 3`, 27 panels across 6 collapsible rows) in `deploy/observability/`.

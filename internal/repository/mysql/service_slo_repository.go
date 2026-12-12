@@ -32,7 +32,7 @@ const serviceSLOSelectCols = `
 	s.name, s.description, s.sli_kind, s.target_value, s.window_days, s.severity_filter,
 	s.burn_rate_fast_threshold, s.burn_rate_slow_threshold, s.is_active, s.version,
 	s.created_by_user_id, s.updated_by_user_id, s.created_at, s.updated_at,
-	r.created_at
+	` + resourceAgeSecondsSQL + `
 `
 
 const serviceSLOBaseFrom = `
@@ -42,8 +42,8 @@ const serviceSLOBaseFrom = `
 `
 
 type serviceSLORow struct {
-	slo               model.ServiceSLO
-	resourceCreatedAt time.Time
+	slo            model.ServiceSLO
+	resourceAgeSec int64
 }
 
 func scanServiceSLORow(s interface{ Scan(dest ...any) error }) (serviceSLORow, error) {
@@ -57,14 +57,13 @@ func scanServiceSLORow(s interface{ Scan(dest ...any) error }) (serviceSLORow, e
 		&row.slo.Name, &row.slo.Description, &row.slo.SLIKind, &row.slo.TargetValue, &row.slo.WindowDays, &row.slo.SeverityFilter,
 		&row.slo.BurnRateFastThreshold, &row.slo.BurnRateSlowThreshold, &isActive, &row.slo.Version,
 		&row.slo.CreatedByUserID, &row.slo.UpdatedByUserID, &row.slo.CreatedAt, &row.slo.UpdatedAt,
-		&row.resourceCreatedAt,
+		&row.resourceAgeSec,
 	); err != nil {
 		return serviceSLORow{}, err
 	}
 	row.slo.IsActive = isActive != 0
 	row.slo.CreatedAt = row.slo.CreatedAt.UTC()
 	row.slo.UpdatedAt = row.slo.UpdatedAt.UTC()
-	row.resourceCreatedAt = row.resourceCreatedAt.UTC()
 	return row, nil
 }
 
@@ -135,7 +134,8 @@ func (r *ServiceSLORepository) ListServiceSLOs(ctx context.Context, q model.Serv
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	items := make([]model.ServiceSLOWithEvaluation, 0, len(baseRows))
 	for _, row := range baseRows {
-		eval, evalErr := r.evaluateSLO(ctx, row.slo, row.resourceCreatedAt, nowUTC)
+		resCreated := resourceCreatedAtUTCFromAgeSeconds(nowUTC, row.resourceAgeSec)
+		eval, evalErr := r.evaluateSLO(ctx, row.slo, resCreated, nowUTC)
 		if evalErr != nil {
 			return nil, 0, evalErr
 		}
@@ -171,7 +171,9 @@ func (r *ServiceSLORepository) GetServiceSLOByID(ctx context.Context, id uint64,
 	if err := service.RequirePersonalMFAForProductionTier(ctx, &tier); err != nil {
 		return model.ServiceSLOWithEvaluation{}, err
 	}
-	eval, err := r.evaluateSLO(ctx, row.slo, row.resourceCreatedAt, now.UTC().Truncate(time.Microsecond))
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	resCreated := resourceCreatedAtUTCFromAgeSeconds(nowUTC, row.resourceAgeSec)
+	eval, err := r.evaluateSLO(ctx, row.slo, resCreated, nowUTC)
 	if err != nil {
 		return model.ServiceSLOWithEvaluation{}, err
 	}
@@ -269,7 +271,8 @@ func (r *ServiceSLORepository) CreateServiceSLOWithAudit(
 	if err := tx.Commit(); err != nil {
 		return model.ServiceSLOWithEvaluation{}, fmt.Errorf("commit create service slo tx: %w", err)
 	}
-	eval, err := r.evaluateSLO(ctx, row.slo, row.resourceCreatedAt, nowUTC)
+	resCreated := resourceCreatedAtUTCFromAgeSeconds(nowUTC, row.resourceAgeSec)
+	eval, err := r.evaluateSLO(ctx, row.slo, resCreated, nowUTC)
 	if err != nil {
 		return model.ServiceSLOWithEvaluation{}, err
 	}
@@ -401,7 +404,8 @@ func (r *ServiceSLORepository) UpdateServiceSLOWithAudit(
 	if err := tx.Commit(); err != nil {
 		return model.ServiceSLOWithEvaluation{}, fmt.Errorf("commit update service slo tx: %w", err)
 	}
-	eval, err := r.evaluateSLO(ctx, updated.slo, updated.resourceCreatedAt, nowUTC)
+	resCreated := resourceCreatedAtUTCFromAgeSeconds(nowUTC, updated.resourceAgeSec)
+	eval, err := r.evaluateSLO(ctx, updated.slo, resCreated, nowUTC)
 	if err != nil {
 		return model.ServiceSLOWithEvaluation{}, err
 	}
@@ -487,38 +491,12 @@ func (r *ServiceSLORepository) evaluateSLO(ctx context.Context, slo model.Servic
 }
 
 func (r *ServiceSLORepository) evalProbeAvailability(ctx context.Context, slo model.ServiceSLO, winStart, winEnd time.Time) (model.ServiceSLOEvaluation, error) {
-	queryRange := func(start, end time.Time) (model.ProbeBucketCounts, error) {
-		var c model.ProbeBucketCounts
-		if err := r.db.QueryRowContext(ctx, `
-			select
-				coalesce(sum(healthy_count), 0),
-				coalesce(sum(warning_count), 0),
-				coalesce(sum(critical_count), 0),
-				coalesce(sum(unknown_count), 0)
-			from resource_health_probe_buckets
-			where resource_id = ?
-			  and bucket_start >= ?
-			  and bucket_start <= ?
-		`, slo.ResourceID, start.UTC().Truncate(time.Hour), end.UTC().Truncate(time.Hour)).Scan(
-			&c.Healthy, &c.Warning, &c.Critical, &c.Unknown,
-		); err != nil {
-			return model.ProbeBucketCounts{}, fmt.Errorf("query probe buckets: %w", err)
-		}
-		return c, nil
-	}
-	winCounts, err := queryRange(winStart, winEnd)
+	aggByRes, err := queryBatchedProbeSLOAggregates(ctx, r.db, []uint64{slo.ResourceID}, winStart, winEnd)
 	if err != nil {
 		return model.ServiceSLOEvaluation{}, err
 	}
-	counts1h, err := queryRange(winEnd.Add(-1*time.Hour), winEnd)
-	if err != nil {
-		return model.ServiceSLOEvaluation{}, err
-	}
-	counts6h, err := queryRange(winEnd.Add(-6*time.Hour), winEnd)
-	if err != nil {
-		return model.ServiceSLOEvaluation{}, err
-	}
-	return model.EvaluateProbeAvailabilitySLO(slo, winStart, winEnd, winCounts, counts1h, counts6h), nil
+	agg := aggByRes[slo.ResourceID]
+	return model.EvaluateProbeAvailabilitySLO(slo, winStart, winEnd, agg.Window, agg.Last1h, agg.Last6h), nil
 }
 
 func sloSeverityClause(filter string) string {

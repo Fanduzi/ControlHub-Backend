@@ -447,6 +447,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ComplianceService:              complianceSvc,
 			ScheduledJobService:            ops.scheduledJobSvc,
 			ExpiryRadarService:             ops.expiryRadarSvc,
+			StatusPageService:              ops.statusPageSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

@@ -941,6 +941,37 @@ func TestSinglePortRoutingAndPageGate(t *testing.T) {
 		}
 	})
 
+	t.Run("v1.6.0 pure Console routes (/status, /schedules, /expiry-radar) redirect 307 while /status/overview stays API-proxied", func(t *testing.T) {
+		for _, pathWithQuery := range []string{"/status", "/schedules?tab=active", "/expiry-radar?bucket=7d"} {
+			req := httptest.NewRequest(http.MethodGet, testLocalOrigin+pathWithQuery, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusTemporaryRedirect {
+				t.Fatalf("%s: status = %d, want 307", pathWithQuery, rec.Code)
+			}
+			assertSecurityHeaders(t, rec.Header())
+			loc, err := url.Parse(rec.Header().Get("Location"))
+			if err != nil || loc.Path != "/login" || loc.Query().Get("from") != pathWithQuery || loc.Query().Get("reason") != "" {
+				t.Fatalf("%s: unexpected redirect Location: %q", pathWithQuery, rec.Header().Get("Location"))
+			}
+		}
+
+		// /status/overview is a direct REST API route and must NEVER fall through
+		// to the SPA handler regardless of Accept header (including browser HTML navigation).
+		for _, accept := range []string{"text/html,application/xhtml+xml", "application/json", "*/*", ""} {
+			apiReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/status/overview", nil)
+			if accept != "" {
+				apiReq.Header.Set("Accept", accept)
+			}
+			apiRec := httptest.NewRecorder()
+			h.ServeHTTP(apiRec, apiReq)
+			if apiRec.Code != http.StatusOK || apiRec.Header().Get("X-Handler") != "api" {
+				t.Fatalf("/status/overview (Accept=%q) must reach API router, got status=%d handler=%q body=%s",
+					accept, apiRec.Code, apiRec.Header().Get("X-Handler"), apiRec.Body.String())
+			}
+		}
+	})
+
 	t.Run("invalid cookie on protected Console route redirects with reason=session-expired and clears cookie", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/overview", nil)
 		req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "bad-cookie"})

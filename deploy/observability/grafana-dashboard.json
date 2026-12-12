@@ -1,10 +1,10 @@
 {
   "uid": "controlhub-ops",
   "title": "ControlHub Operations, SRE & Compliance",
-  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, and compliance exports.",
-  "tags": ["controlhub", "governance", "sre", "kms", "prometheus"],
+  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, compliance exports, built-in HA scheduler, active health probes, TLS scans, and expiry radar.",
+  "tags": ["controlhub", "governance", "sre", "kms", "scheduler", "prometheus"],
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "30s",
   "time": {
     "from": "now-1h",
@@ -517,6 +517,92 @@
           "refId": "A",
           "expr": "sum by (result) (increase(controlhub_compliance_exports_total[1h]))",
           "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 600,
+      "type": "row",
+      "title": "Built-In Scheduler, Active Probing & Expiry Radar",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 81 },
+      "panels": []
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Scheduler Runs by Job Kind & Result",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 82 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (job_kind, result) (increase(controlhub_scheduler_runs_total[15m]))",
+          "legendFormat": "{{job_kind}} / {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Scheduler Run Duration P95 by Job Kind",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 82 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, job_kind) (rate(controlhub_scheduler_run_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{job_kind}}"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Active Health Probes & TLS Certificate Scans",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 90 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (protocol, result) (increase(controlhub_active_probes_total[15m]))",
+          "legendFormat": "probe {{protocol}} / {{result}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (result) (increase(controlhub_tls_scans_total[15m]))",
+          "legendFormat": "tls {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Expiry Radar Alerts by Item Kind & Bucket",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 90 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (item_kind, bucket) (increase(controlhub_expiry_alerts_total[1h]))",
+          "legendFormat": "{{item_kind}} / {{bucket}}"
         }
       ]
     }

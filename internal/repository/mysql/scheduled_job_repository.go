@@ -17,12 +17,22 @@ import (
 // UTC DB clock scheduling, optimistic concurrency, atomic audit trails, and HA
 // FOR UPDATE SKIP LOCKED lease claiming (ADR-3 / ADR-4).
 type ScheduledJobRepository struct {
-	db *sql.DB
+	db                     *sql.DB
+	onDisabledLeaseExpired func(jobKind string)
 }
 
 // NewScheduledJobRepository constructs a MySQL-backed ScheduledJobRepository.
 func NewScheduledJobRepository(db *sql.DB) *ScheduledJobRepository {
 	return &ScheduledJobRepository{db: db}
+}
+
+// WithLeaseExpiredObserver attaches an optional callback invoked after a
+// disabled job's expired lease is durably reaped.
+func (r *ScheduledJobRepository) WithLeaseExpiredObserver(fn func(jobKind string)) *ScheduledJobRepository {
+	if r != nil {
+		r.onDisabledLeaseExpired = fn
+	}
+	return r
 }
 
 const scheduledJobSelectCols = `

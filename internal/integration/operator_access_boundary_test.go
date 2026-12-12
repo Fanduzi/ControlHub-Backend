@@ -79,6 +79,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		ComplianceService:            &boundaryComplianceStub{},
 		ScheduledJobService:          &boundaryScheduledJobStub{},
 		ExpiryRadarService:           &boundaryExpiryRadarStub{},
+		StatusPageService:            &boundaryStatusPageStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -595,6 +596,14 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Boundary GitHub CI","provider":"github_actions"}`
 	case "PATCH /admin/ci-integrations/{id}":
 		return `{"name":"Boundary GitHub CI Updated"}`
+	case "POST /incidents/{id}/status-updates":
+		return `{"statusPhase":"investigating","impactLevel":"minor","headline":"Boundary Status Update","message":"Investigating elevated latency."}`
+	case "PATCH /incidents/{id}/status-updates/{updateId}":
+		return `{"statusPhase":"monitoring","message":"Mitigation deployed."}`
+	case "POST /admin/status-page/components":
+		return `{"resourceId":1,"displayName":"Checkout API","componentGroup":"Core Services","description":"Customer checkout service"}`
+	case "PATCH /admin/status-page/components/{id}":
+		return `{"displayName":"Checkout API v2","isPublished":true}`
 	default:
 		return ""
 	}
@@ -1400,4 +1409,44 @@ type boundaryExpiryRadarStub struct{}
 
 func (*boundaryExpiryRadarStub) List(context.Context, service.AuthenticatedUser, model.ExpiryRadarListQuery) (model.ExpiryRadarListResponse, error) {
 	return model.ExpiryRadarListResponse{Items: []model.ExpiryRadarItem{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+
+type boundaryStatusPageStub struct{}
+
+func (*boundaryStatusPageStub) ListComponents(context.Context, service.AuthenticatedUser) (model.StatusPageComponentListResponse, error) {
+	return model.StatusPageComponentListResponse{Items: []model.StatusPageComponent{}}, nil
+}
+func (*boundaryStatusPageStub) CreateComponent(_ context.Context, actor service.AuthenticatedUser, req model.StatusPageComponentCreateRequest) (model.StatusPageComponent, error) {
+	now := time.Now().UTC()
+	return model.StatusPageComponent{ID: 1, ResourceID: req.ResourceID, ResourceName: "svc-boundary", EnvironmentSlug: "prod", EnvironmentTier: "production", DisplayName: req.DisplayName, ComponentGroup: model.DefaultStatusComponentGroup, IsPublished: true, CreatedByUserID: actor.ID, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryStatusPageStub) UpdateComponent(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.StatusPageComponentPatchRequest) (model.StatusPageComponent, error) {
+	now := time.Now().UTC()
+	u := actor.ID
+	return model.StatusPageComponent{ID: id, ResourceID: 1, ResourceName: "svc-boundary", EnvironmentSlug: "prod", EnvironmentTier: "production", DisplayName: "Updated", ComponentGroup: model.DefaultStatusComponentGroup, IsPublished: true, CreatedByUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryStatusPageStub) DeleteComponent(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*boundaryStatusPageStub) ListIncidentUpdates(context.Context, service.AuthenticatedUser, uint64) (model.IncidentStatusUpdateListResponse, error) {
+	return model.IncidentStatusUpdateListResponse{Items: []model.IncidentStatusUpdate{}}, nil
+}
+func (*boundaryStatusPageStub) CreateIncidentUpdate(_ context.Context, actor service.AuthenticatedUser, incidentID uint64, req model.IncidentStatusUpdateCreateRequest) (model.IncidentStatusUpdate, error) {
+	now := time.Now().UTC()
+	return model.IncidentStatusUpdate{ID: 1, IncidentID: incidentID, StatusPhase: req.StatusPhase, ImpactLevel: req.ImpactLevel, Headline: req.Headline, Message: req.Message, IsPublished: true, AuthorUserID: actor.ID, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryStatusPageStub) UpdateIncidentUpdate(_ context.Context, actor service.AuthenticatedUser, incidentID, updateID uint64, _ model.IncidentStatusUpdatePatchRequest) (model.IncidentStatusUpdate, error) {
+	now := time.Now().UTC()
+	u := actor.ID
+	return model.IncidentStatusUpdate{ID: updateID, IncidentID: incidentID, StatusPhase: model.StatusUpdatePhaseMonitoring, ImpactLevel: model.StatusUpdateImpactMinor, Headline: "Updated", Message: "Updated", IsPublished: true, AuthorUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryStatusPageStub) GetOverview(context.Context, service.AuthenticatedUser) (model.StatusOverviewResponse, error) {
+	return model.StatusOverviewResponse{
+		OverallStatus:      model.StatusPageStatusOperational,
+		GeneratedAt:        time.Now().UTC(),
+		Groups:             []model.StatusOverviewComponentGroup{},
+		ActiveIncidents:    []model.StatusOverviewIncident{},
+		RecentIncidents:    []model.StatusOverviewIncident{},
+		MaintenanceWindows: []model.StatusOverviewMaintenanceWindow{},
+	}, nil
 }

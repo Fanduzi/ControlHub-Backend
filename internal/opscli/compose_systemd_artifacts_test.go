@@ -81,10 +81,10 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		}
 	}
 
-	// One-shot migrate service: v1.5.1, restart: "no", hardened non-root read-only.
+	// One-shot migrate service: v1.6.0, restart: "no", hardened non-root read-only.
 	migSvc := composeDoc.Services["migrate"]
-	if !strings.Contains(migSvc.Image, "ghcr.io/fanduzi/controlhub:v1.5.1") {
-		t.Fatalf("migrate image = %q, must pin ghcr.io/fanduzi/controlhub:v1.5.1", migSvc.Image)
+	if !strings.Contains(migSvc.Image, "ghcr.io/fanduzi/controlhub:v1.6.0") {
+		t.Fatalf("migrate image = %q, must pin ghcr.io/fanduzi/controlhub:v1.6.0", migSvc.Image)
 	}
 	if migSvc.Restart != "no" {
 		t.Fatalf("migrate restart = %q, want \"no\"", migSvc.Restart)
@@ -94,10 +94,10 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	}
 	assertComposeContainerHardened(t, "migrate", migSvc)
 
-	// ControlHub API/Console service: v1.5.1, depends_on migrate completed, hardened, healthcheck /readyz, zero hardcoded secrets.
+	// ControlHub API/Console service: v1.6.0, depends_on migrate completed, hardened, healthcheck /readyz, zero hardcoded secrets.
 	chSvc := composeDoc.Services["controlhub"]
-	if !strings.Contains(chSvc.Image, "ghcr.io/fanduzi/controlhub:v1.5.1") {
-		t.Fatalf("controlhub image = %q, must pin ghcr.io/fanduzi/controlhub:v1.5.1", chSvc.Image)
+	if !strings.Contains(chSvc.Image, "ghcr.io/fanduzi/controlhub:v1.6.0") {
+		t.Fatalf("controlhub image = %q, must pin ghcr.io/fanduzi/controlhub:v1.6.0", chSvc.Image)
 	}
 	if len(chSvc.Ports) != 0 {
 		t.Fatalf("controlhub should stay internal behind caddy TLS (no public host ports), got %v", chSvc.Ports)
@@ -126,6 +126,19 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		val := chSvc.Environment[secretEnv]
 		if !strings.HasPrefix(val, "${") {
 			t.Fatalf("controlhub.%s must use env interpolation (zero hardcoded secrets), got %q", secretEnv, val)
+		}
+	}
+	for _, schedEnv := range []string{
+		"CONTROLHUB_BUILTIN_SCHEDULER",
+		"CONTROLHUB_SCHEDULER_POLL_INTERVAL",
+		"CONTROLHUB_SCHEDULER_LEASE_DURATION",
+		"CONTROLHUB_SCHEDULER_CONCURRENCY",
+		"CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE",
+		"CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS",
+	} {
+		val := chSvc.Environment[schedEnv]
+		if !strings.HasPrefix(val, "${"+schedEnv+":") {
+			t.Fatalf("controlhub.%s must forward optional scheduler env var, got %q", schedEnv, val)
 		}
 	}
 
@@ -335,8 +348,8 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	composeEnvExamplePath := filepath.Join(composeDir, ".env.example")
 	composeEnvExample := parseEnvFile(t, composeEnvExamplePath)
 	assertEnvFileSourcesInPOSIXShell(t, composeEnvExamplePath, composeEnvExample["DATABASE_DSN"])
-	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.5.1" {
-		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.5.1", composeEnvExample["CONTROLHUB_IMAGE"])
+	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.6.0" {
+		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.6.0", composeEnvExample["CONTROLHUB_IMAGE"])
 	}
 	for _, k := range []string{"MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD", "JWT_SECRET", "CONTROLHUB_BFF_SESSION_KEY", "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", "CONTROLHUB_METRICS_TOKEN", "GRAFANA_ADMIN_PASSWORD"} {
 		if !strings.HasPrefix(composeEnvExample[k], "REPLACE_ME") {

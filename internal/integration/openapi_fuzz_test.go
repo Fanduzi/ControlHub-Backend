@@ -181,6 +181,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 	)
 	scheduledJobSvc := service.NewScheduledJobService(mysql.NewScheduledJobRepository(db), wallClock{})
 	expiryRadarSvc := service.NewExpiryRadarService(mysql.NewExpiryRadarRepository(db), wallClock{})
+	statusPageSvc := service.NewStatusPageService(mysql.NewStatusPageRepository(db))
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -221,6 +222,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ComplianceService:              complianceSvc,
 		ScheduledJobService:            scheduledJobSvc,
 		ExpiryRadarService:             expiryRadarSvc,
+		StatusPageService:              statusPageSvc,
 		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,

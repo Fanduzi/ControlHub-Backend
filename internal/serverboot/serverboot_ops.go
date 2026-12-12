@@ -34,6 +34,7 @@ type opsSubsystems struct {
 	ciIntegrationSvc    *service.CIIntegrationService
 	scheduledJobSvc     *service.ScheduledJobService
 	expiryRadarSvc      *service.ExpiryRadarService
+	statusPageSvc       *service.StatusPageService
 	builtinScheduler    *service.BuiltinScheduler
 	escalationTicker    *service.EscalationTicker
 	outboxWorker        *outbox.Worker
@@ -100,7 +101,7 @@ func buildOpsSubsystems(
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
 
-	sched := buildSchedulerSubsystems(db, cfg, replicaID, resourceRepo, runbookSvc)
+	sched := buildSchedulerSubsystems(db, cfg, replicaID, resourceRepo, runbookSvc, metricsRegistry)
 
 	var escalationTicker *service.EscalationTicker
 	if db != nil {
@@ -155,6 +156,7 @@ func buildOpsSubsystems(
 		ciIntegrationSvc:    ciIntegrationSvc,
 		scheduledJobSvc:     sched.scheduledJobSvc,
 		expiryRadarSvc:      sched.expiryRadarSvc,
+		statusPageSvc:       sched.statusPageSvc,
 		builtinScheduler:    sched.builtinScheduler,
 		escalationTicker:    escalationTicker,
 		outboxWorker:        outboxWorker,

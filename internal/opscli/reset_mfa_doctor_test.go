@@ -147,6 +147,12 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"engine", "c"}))
 		mock.ExpectQuery(`select require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users\s+from security_policies\s+where id = 1`).
 			WillReturnRows(sqlmock.NewRows([]string{"a", "p", "u"}).AddRow(0, 0, 0))
+		mock.ExpectQuery(`select\s+count\(\*\).*from ops_scheduled_jobs`).
+			WillReturnRows(sqlmock.NewRows([]string{"total", "enabled", "stuck"}).AddRow(0, 0, 0))
+		mock.ExpectQuery(`select count\(\*\) from resource_tls_certificates`).
+			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
+		mock.ExpectQuery(`select count\(\*\) from expiry_alert_dispatches`).
+			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
 
 		env := map[string]string{
 			"DATABASE_DSN":                                 rawDSN,
@@ -157,7 +163,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			"CONTROLHUB_REPLICA_ID":                        "replica-a",
 		}
 		report := RunDoctor(context.Background(), func(k string) string { return env[k] }, DoctorOptions{DB: db})
-		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 10 {
+		if report.Status != DoctorOK || report.HasFailure() || len(report.Checks) != 11 {
 			t.Fatalf("unexpected report: %+v", report)
 		}
 
@@ -210,6 +216,12 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"engine", "c"}))
 		mock.ExpectQuery(`select require_mfa_for_admins, require_mfa_for_production_access, require_mfa_for_all_users\s+from security_policies\s+where id = 1`).
 			WillReturnRows(sqlmock.NewRows([]string{"a", "p", "u"}).AddRow(0, 0, 0))
+		mock.ExpectQuery(`select\s+count\(\*\).*from ops_scheduled_jobs`).
+			WillReturnRows(sqlmock.NewRows([]string{"total", "enabled", "stuck"}).AddRow(0, 0, 0))
+		mock.ExpectQuery(`select count\(\*\) from resource_tls_certificates`).
+			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
+		mock.ExpectQuery(`select count\(\*\) from expiry_alert_dispatches`).
+			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(0))
 
 		env := map[string]string{
 			"CONTROLHUB_ENVIRONMENT":            "nonproduction",

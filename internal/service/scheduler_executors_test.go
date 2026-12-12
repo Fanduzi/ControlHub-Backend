@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,11 +15,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/netprobe"
 )
@@ -90,7 +93,24 @@ func (f *fakeExpiryRepo) ProcessSweepCandidate(_ context.Context, ref ExpirySwee
 		return ExpiryAlertOutcome{}, err
 	}
 	f.dispatched.Add(1)
-	return ExpiryAlertOutcome{AlertDispatched: true}, nil
+	return ExpiryAlertOutcome{AlertDispatched: true, AlertBucket: model.ExpiryBucket7d}, nil
+}
+
+type oneShotExpiryJobStore struct {
+	fakeSchedulerJobStore
+	claimedOnce *atomic.Bool
+	job         model.ClaimedScheduledJob
+}
+
+func (s *oneShotExpiryJobStore) ClaimDueJobs(context.Context, string, time.Duration, int) ([]model.ClaimedScheduledJob, error) {
+	if s.claimedOnce.CompareAndSwap(false, true) {
+		return []model.ClaimedScheduledJob{s.job}, nil
+	}
+	return nil, nil
+}
+
+func (s *oneShotExpiryJobStore) CompleteJobRunWithFence(context.Context, ScheduledJobCompletionInput) (bool, error) {
+	return true, nil
 }
 
 type fakeSchedulerJobStore struct {
@@ -384,14 +404,16 @@ func TestSchedulerExecutors_PersistenceFailuresVsNegativeProbesAndLostFence(t *t
 		}}
 
 		for _, tc := range []struct {
-			name        string
-			applied     bool
-			completeErr error
-			wantOutcome string
+			name         string
+			applied      bool
+			completeErr  error
+			wantOutcomes []string
 		}{
-			{"lost fence", false, nil, model.ScheduledJobRunStatusLeaseExpired},
-			{"completion error", false, errors.New("commit failed"), model.ScheduledJobRunStatusFailed},
-			{"committed applied", true, nil, model.ScheduledJobRunStatusSucceeded},
+			// Late completion after another replica already reclaimed/reaped the lease
+			// must NOT emit a second lease_expired metric (P2-5).
+			{"lost fence emits no duplicate outcome", false, nil, nil},
+			{"completion error", false, errors.New("commit failed"), []string{model.ScheduledJobRunStatusFailed}},
+			{"committed applied", true, nil, []string{model.ScheduledJobRunStatusSucceeded}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var outcomes []string
@@ -407,10 +429,122 @@ func TestSchedulerExecutors_PersistenceFailuresVsNegativeProbesAndLostFence(t *t
 				if store.reapCalled.Load() != 1 {
 					t.Fatalf("expected ReapExpiredDisabledLeases called once, got %d", store.reapCalled.Load())
 				}
-				if len(outcomes) != 1 || outcomes[0] != tc.wantOutcome {
-					t.Fatalf("outcomes = %v, want [%s]", outcomes, tc.wantOutcome)
+				if len(outcomes) != len(tc.wantOutcomes) {
+					t.Fatalf("outcomes = %v, want %v", outcomes, tc.wantOutcomes)
+				}
+				for i := range outcomes {
+					if outcomes[i] != tc.wantOutcomes[i] {
+						t.Fatalf("outcomes[%d] = %q, want %q", i, outcomes[i], tc.wantOutcomes[i])
+					}
 				}
 			})
+		}
+	})
+
+	t.Run("reclaimed expired lease counted strictly once across two registries", func(t *testing.T) {
+		exec := NewSchedulerExecutors(SchedulerExecutorsOptions{ProbeStore: &fakeSchedulerProbeStore{}})
+		priorRunID := uint64(10)
+
+		regA := metrics.NewRegistry("1.6.0")
+		regB := metrics.NewRegistry("1.6.0")
+
+		// Replica B reclaims A's expired lease (ReclaimedPriorID = 10) and completes cleanly.
+		storeB := &fakeSchedulerJobStore{
+			claimed: []model.ClaimedScheduledJob{{
+				Job:              model.ScheduledJob{ID: 1, JobKind: model.ScheduledJobKindActiveHealthProbe, IsGlobal: true, ConfigJSON: json.RawMessage(`{}`)},
+				RunID:            11,
+				LeaseToken:       "tok-b",
+				ReclaimedPriorID: &priorRunID,
+			}},
+			completeOK: true,
+		}
+		schedB := NewBuiltinScheduler(storeB, exec, BuiltinSchedulerOptions{
+			ReplicaID:    "replica-b",
+			OnRunOutcome: regB.RecordSchedulerRun,
+		})
+		if _, err := schedB.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("replica B ProcessOnce: %v", err)
+		}
+
+		// Replica A finishes late and loses the fencing token (applied == false, err == nil).
+		storeA := &fakeSchedulerJobStore{
+			claimed: []model.ClaimedScheduledJob{{
+				Job:        model.ScheduledJob{ID: 1, JobKind: model.ScheduledJobKindActiveHealthProbe, IsGlobal: true, ConfigJSON: json.RawMessage(`{}`)},
+				RunID:      priorRunID,
+				LeaseToken: "tok-a-stale",
+			}},
+			completeOK: false,
+		}
+		schedA := NewBuiltinScheduler(storeA, exec, BuiltinSchedulerOptions{
+			ReplicaID:    "replica-a",
+			OnRunOutcome: regA.RecordSchedulerRun,
+		})
+		if _, err := schedA.ProcessOnce(context.Background()); err != nil {
+			t.Fatalf("replica A ProcessOnce: %v", err)
+		}
+
+		var bufA, bufB bytes.Buffer
+		regA.WritePrometheus(&bufA)
+		regB.WritePrometheus(&bufB)
+		outA, outB := bufA.String(), bufB.String()
+
+		if !strings.Contains(outA, `controlhub_scheduler_runs_total{job_kind="active_health_probe",result="lease_expired"} 0`) {
+			t.Fatalf("replica A late completion must NOT increment lease_expired:\n%s", outA)
+		}
+		if !strings.Contains(outA, `controlhub_scheduler_runs_total{job_kind="active_health_probe",result="succeeded"} 0`) {
+			t.Fatalf("replica A lost fence must NOT increment succeeded:\n%s", outA)
+		}
+		if !strings.Contains(outB, `controlhub_scheduler_runs_total{job_kind="active_health_probe",result="lease_expired"} 1`) {
+			t.Fatalf("replica B reclaim must increment lease_expired once:\n%s", outB)
+		}
+		if !strings.Contains(outB, `controlhub_scheduler_runs_total{job_kind="active_health_probe",result="succeeded"} 1`) {
+			t.Fatalf("replica B committed completion must increment succeeded once:\n%s", outB)
+		}
+	})
+
+	t.Run("expiry alert observer registered before BuiltinScheduler.Start fires race-free on first tick", func(t *testing.T) {
+		expiryRepo := &fakeExpiryRepo{
+			refs: []ExpirySweepCandidateRef{{ItemKind: model.ExpiryItemKindTLSCert, ItemID: 77}},
+		}
+		expirySvc := NewExpiryRadarService(expiryRepo, nil)
+		alertObserved := make(chan string, 1)
+		// Register observer strictly BEFORE Start() (P2-6).
+		expirySvc.WithMetricsObserver(func(itemKind, bucket string) {
+			select {
+			case alertObserved <- itemKind + ":" + bucket:
+			default:
+			}
+		})
+
+		var claimedOnce atomic.Bool
+		oneShotStore := &oneShotExpiryJobStore{
+			claimedOnce: &claimedOnce,
+			job: model.ClaimedScheduledJob{
+				Job: model.ScheduledJob{
+					ID:         99,
+					JobKind:    model.ScheduledJobKindExpiryRadarSweep,
+					IsGlobal:   true,
+					ConfigJSON: json.RawMessage(`{"horizonDays":30}`),
+				},
+				RunID:      1,
+				LeaseToken: "tok-first-tick",
+			},
+		}
+		exec := NewSchedulerExecutors(SchedulerExecutorsOptions{ExpiryService: expirySvc})
+		sched := NewBuiltinScheduler(oneShotStore, exec, BuiltinSchedulerOptions{
+			ReplicaID:    "replica-race-check",
+			PollInterval: 5 * time.Millisecond,
+		})
+		sched.Start()
+		defer sched.Close()
+
+		select {
+		case got := <-alertObserved:
+			if got != model.ExpiryItemKindTLSCert+":"+model.ExpiryBucket7d {
+				t.Fatalf("observed alert = %q, want tls_cert:7d", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for first scheduled expiry_radar_sweep tick alert")
 		}
 	})
 }
