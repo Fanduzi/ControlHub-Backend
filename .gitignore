@@ -2,6 +2,8 @@
 /.worktrees/
 .env
 .env.compose
+controlhub.env
+prometheus-metrics.token
 .query-e2e-mysql.env
 .playwright-mcp/
 .gitnexus

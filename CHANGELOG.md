@@ -4,6 +4,32 @@ All notable changes to ControlHub Backend are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-12
+
+### Added
+- **Turnkey Zero-K8s Production Stack (`deploy/compose/`)** (#378):
+  - Added production-hardened Docker Compose stack under `deploy/compose/` with internal-only `mysql:8.0` (`utf8mb4`, `mysqladmin ping` healthcheck, zero hardcoded passwords or host port exposure), explicit one-shot `migrate` (`restart: "no"`), non-root `read_only: true` `cap_drop: [ALL]` `no-new-privileges:true` `controlhub` (`ghcr.io/fanduzi/controlhub:v1.5.1`, `/readyz` built-in healthcheck, authenticated `/metrics`), and automatic HTTPS `caddy:2.9-alpine` reverse proxy (`Caddyfile` with security headers and external `/metrics` denial).
+  - Added opt-in `observability` profile (`docker compose --profile observability up -d`) bundling loopback-bound `prom/prometheus:v3.2.1` (mounting standalone rule mirror `deploy/observability/prometheus-rules.yml` verified structurally identical to `prometheus-alerts.yaml`), `prom/alertmanager:v0.28.1` (with documented ControlHub alert intake webhook template), and `grafana/grafana:11.6.0` auto-provisioning the Prometheus datasource and all 23 panels from `deploy/observability/grafana-dashboard.json` with zero manual JSON import.
+  - Added opt-in non-production `vault` profile (`--profile vault`) demonstrating external Vault Transit KMS wiring without Kubernetes, plus `.env.example` (zero real secrets) and `deploy/compose/README.md`.
+- **Hardened Single-Binary Linux VM `systemd` Packaging (`deploy/systemd/`)** (#378):
+  - Added hardened `deploy/systemd/controlhub.service` (`User=controlhub`, `EnvironmentFile=/etc/controlhub/controlhub.env`, `ExecStartPre=/usr/local/bin/controlhub doctor`, `ExecStart=/usr/local/bin/controlhub serve`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `ProtectKernelTunables=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`), `deploy/systemd/controlhub.env.example`, and `deploy/systemd/README.md`.
+- **Pure-Go `controlhub init` CLI** (#378):
+  - Added `controlhub init` (`cmd/server/cli_init.go`, `internal/opscli/init_config.go`) supporting `--out`, `--mode <compose|systemd|env>`, `--console-origin` (strict origin validation enforcing HTTPS in production), `--dsn`, `--environment <production|nonproduction>`, `--with-observability`, and `--force`.
+  - Generates CSPRNG (`crypto/rand`) `JWT_SECRET`, `CONTROLHUB_BFF_SESSION_KEY`, `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`, `MYSQL_ROOT_PASSWORD`, `MYSQL_PASSWORD`, `CONTROLHUB_METRICS_TOKEN`, and `GRAFANA_ADMIN_PASSWORD`, writes `.env`/`controlhub.env`, `prometheus-metrics.token`, and `controlhub.service` atomically with `0600` permissions, refuses to overwrite existing files without `--force`, and never prints secret values to stdout or stderr.
+- **Static Compose/systemd Validation & Concurrent Metrics Race Test** (#378):
+  - Added `internal/opscli/compose_systemd_artifacts_test.go` verifying Compose hardening, zero hardcoded secrets, rule parity between `prometheus-alerts.yaml` and `prometheus-rules.yml`, Grafana provisioning, and byte-for-byte `systemd` unit parity with `opscli.RenderSystemdUnit()`.
+  - Added `TestOpsMetrics_ConcurrentRecordAndWritePrometheus` (`P2-4`) hammering all operational metric writers concurrently alongside `WritePrometheus()` under `-race`.
+
+### Fixed
+- **v1.5.0 Wave 2 Audit P2 Hardening Sweep** (#378):
+  - **`P2-1` (Escalation Ticker Telemetry)**: `EscalationRepository.ProcessDueEscalations` now returns only the count of escalation steps actually dispatched; disabling an inactive, empty-step, or out-of-range escalation policy emits `controlhub_escalations_total{result="exhausted"}` without double-counting `result="dispatched"`.
+  - **`P2-2` (Compliance Export Sanitization)**: Required a non-alphanumeric boundary before `cv1.`/`ev1.`/`wh1.` in `scrubComplianceString` so benign hostnames/filenames (`dev1.example.com`, `rev1.yaml`) are not over-redacted, while redacting embedded `http://`/`https://` URLs appearing after leading free text.
+  - **`P2-3` (Helm KMS Cache TTL & Volume Mounts)**: Updated `charts/controlhub/templates/deployment.yaml` so bare integer `kms.unwrapCacheTtl: 0` renders `CONTROLHUB_KMS_UNWRAP_CACHE_TTL="0"` cleanly (and omits `null`/empty), and added optional `extraVolumes` / `extraVolumeMounts` to `values.yaml` and `deployment.yaml` for mounting CA/mTLS certificates.
+  - **`P2-5` (Alert Intake & Compliance Telemetry Accuracy)**: Emitted `controlhub_incidents_total{action="resolved"}` on alert-driven incident auto-resolution and `controlhub_alert_intake_total{result="rejected"}` on `IngestAlertTx` DB failures; deferred `ComplianceService.ExportEvidencePack` failure telemetry until after client-side `400` validation so operator typos do not fire `ControlHubComplianceExportFailures`.
+
+### Changed
+- **Release Prep (`1.5.1`)**: Bumped OpenAPI (`internal/openapi/openapi.yaml`), Helm chart (`charts/controlhub/Chart.yaml`), Compose defaults, agent bridge (`internal/agentbridge`), webhook user-agent (`ControlHub-Webhook/1.5.1`), and collector user-agents to `1.5.1` with zero new DB migrations (schema remains `59`).
+
 ## [1.5.0] - 2026-12-12
 
 ### Added

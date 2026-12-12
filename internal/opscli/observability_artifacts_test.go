@@ -33,7 +33,7 @@ var forbiddenHighCardinalityLabels = []string{
 func exportedControlHubMetricSchemas(t *testing.T) (string, map[string]map[string]struct{}) {
 	t.Helper()
 	zero := func() int64 { return 0 }
-	reg := metrics.NewRegistry("1.5.0").
+	reg := metrics.NewRegistry("1.5.1").
 		WithDBStats(stubDeployDBStats{}).
 		WithAuditCounters(zero, zero, zero).
 		WithWebhookCounters(zero, zero, zero)

@@ -2,9 +2,21 @@
 
 This guide covers deploying the single-binary ControlHub container (`ghcr.io/fanduzi/controlhub`) behind a TLS-terminating reverse proxy with explicit database migrations, optional OIDC/SSO login, readiness probes, and Prometheus metrics.
 
-## 1. Security Baseline
+## 1. Security Baseline & Automated Secret Initialization (`controlhub init`)
 
-When `CONTROLHUB_ENVIRONMENT` is unset (production default):
+Use the built-in pure-Go `controlhub init` subcommand to generate `0600` CSPRNG secrets (`JWT_SECRET`, `CONTROLHUB_BFF_SESSION_KEY`, `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`, MySQL credentials, and Prometheus scrape bearer token) without ever printing secrets to stdout or stderr:
+
+```bash
+# Turnkey Docker Compose kit (deploy/compose/.env + prometheus-metrics.token)
+controlhub init --mode compose --out deploy/compose --console-origin https://controlhub.example.com
+
+# Hardened Linux VM systemd kit (controlhub.env + controlhub.service)
+controlhub init --mode systemd --out ./controlhub-systemd --console-origin https://controlhub.example.com
+```
+
+`controlhub init` refuses to overwrite existing files unless `--force` is supplied explicitly so live vault encryption keys are never accidentally clobbered.
+
+When `CONTROLHUB_ENVIRONMENT` is unset or `production` (default):
 - `CONTROLHUB_BFF_CONSOLE_ORIGIN` **must** use `https://` and match the exact external browser origin (no trailing slash or path).
 - `CONTROLHUB_BFF_SECURE_COOKIES` **must** be `true` (unset defaults to `true`; `false` is rejected at startup).
 - `JWT_SECRET` must be at least 32 UTF-8 bytes of non-placeholder random material (`openssl rand -hex 32`).
@@ -112,16 +124,19 @@ scrape_configs:
 ```
 
 Pre-built Prometheus alerting rules and a Grafana dashboard targeting ControlHub's exported metrics are provided in `deploy/observability/`:
-- `deploy/observability/prometheus-alerts.yaml` (`PrometheusRule` for availability, 5xx ratio, P95 latency, DB pool saturation, audit/evidence persistence failures, and webhook queue drops/failures)
-- `deploy/observability/grafana-dashboard.json` (Grafana dashboard `controlhub-ops`)
+- `deploy/observability/prometheus-alerts.yaml` (`PrometheusRule` CRD — 6 rule groups / 20 rules for availability, DB pool, governance/compliance, SRE pipeline, zero-trust integrations, and external KMS)
+- `deploy/observability/prometheus-rules.yml` (standalone Prometheus `rule_files` mirror kept in exact parity with `prometheus-alerts.yaml` and mounted automatically by `deploy/compose/` `--profile observability`)
+- `deploy/observability/grafana-dashboard.json` (Grafana dashboard `controlhub-ops`, `version: 2`, 23 panels across 5 collapsible rows; auto-provisioned by `deploy/compose/` `--profile observability`)
 
-## 6. Kubernetes OCI Helm Chart
+## 6. Turnkey Zero-K8s Compose, Linux VM `systemd` & Kubernetes Helm
 
-Deploy ControlHub on Kubernetes using the published OCI chart (`oci://ghcr.io/fanduzi/charts/controlhub`, source in `charts/controlhub/`: non-root read-only container, `/health` and `/readyz` probes, `PodDisruptionBudget`, optional `HorizontalPodAutoscaler` and `ServiceMonitor`, and a `pre-install,pre-upgrade` Helm hook Job running `/controlhub migrate up`):
+- **Zero-K8s Production Docker Compose (`deploy/compose/`)**: Run `controlhub init --mode compose --out deploy/compose --console-origin https://controlhub.example.com` followed by `docker compose up -d` (or `docker compose --profile observability up -d` for Prometheus + Alertmanager + pre-provisioned Grafana). See [deploy/compose/README.md](../deploy/compose/README.md).
+- **Hardened Linux VM `systemd` (`deploy/systemd/`)**: Single-binary deployment under dedicated unprivileged user `controlhub` with `ExecStartPre=/usr/local/bin/controlhub doctor`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, and `PrivateTmp=yes`. See [deploy/systemd/README.md](../deploy/systemd/README.md).
+- **Kubernetes OCI Helm Chart (`charts/controlhub/`)**: Deploy ControlHub on Kubernetes using the published OCI chart (`oci://ghcr.io/fanduzi/charts/controlhub`, non-root read-only container, `/health` and `/readyz` probes, `PodDisruptionBudget`, optional `HorizontalPodAutoscaler`, `extraVolumes`/`extraVolumeMounts` for CA/mTLS certs, `ServiceMonitor`, and `pre-install,pre-upgrade` Helm hook Job running `/controlhub migrate up`):
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.0.0 \
+  --version 1.5.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -163,27 +178,27 @@ Verify release binaries, OCI Helm charts, and container images before deployment
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # 2. Verify SLSA Build Provenance and SPDX SBOM for a release tarball
-gh attestation verify controlhub_v1.0.0_linux_amd64.tar.gz \
+gh attestation verify controlhub_v1.5.1_linux_amd64.tar.gz \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify controlhub_v1.0.0_linux_amd64.tar.gz \
+gh attestation verify controlhub_v1.5.1_linux_amd64.tar.gz \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
 
 # 3. Verify SLSA Build Provenance for the OCI Helm chart (and downloaded .tgz)
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.0.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.1 \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify controlhub-1.0.0.tgz \
+gh attestation verify controlhub-1.5.1.tgz \
   --repo Fanduzi/ControlHub-Backend
 
 # 4. Verify SLSA Build Provenance and SPDX SBOM for the GHCR container image
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.0.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.0.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
 
 # 5. Verify keyless Sigstore Cosign signature for the GHCR container image
-cosign verify ghcr.io/fanduzi/controlhub:v1.0.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.5.1 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 ```
@@ -193,7 +208,7 @@ cosign verify ghcr.io/fanduzi/controlhub:v1.0.0 \
 1. Take a consistent logical/snapshot backup of the ControlHub metadata MySQL database.
 2. Run read-only preflight checks: `controlhub doctor` (or `controlhub doctor --json`).
 3. Check and apply migrations explicitly: `controlhub migrate status` then `controlhub migrate up`.
-4. Roll the `controlhub` deployment to the new release (e.g., `helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub --version 1.0.0 ...`) and verify `GET /readyz` reports `status: "ready"` with matching `schemaVersion` and `expectedSchemaVersion`.
+4. Roll the `controlhub` deployment to the new release (e.g., `helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub --version 1.5.1 ...`) and verify `GET /readyz` reports `status: "ready"` with matching `schemaVersion` and `expectedSchemaVersion`.
 5. Keep the prior release tag available for application rollback; schema downgrades (`controlhub migrate down-one`) are explicit operator actions and require separate review.
 6. For emergency break-glass operator MFA recovery (e.g., lost TOTP authenticator and recovery codes), run `controlhub reset-mfa --email=<operator-email>`.
 

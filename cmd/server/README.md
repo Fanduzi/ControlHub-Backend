@@ -6,7 +6,9 @@ Application bootstrap and manual dependency injection.
 | File | Responsibility |
 |------|---------------|
 | main.go | Dispatch explicit CLI subcommands via `cli.go`, then load config, validate JWT_SECRET, build the shared production dependency graph via internal/serverboot.Build (PostgreSQL HTTP entries stay closed unless `CONTROLHUB_PG_HTTP_ENTRIES=on` — the Parts capabilities are discarded; see `internal/config/README.md` for the exact accepted spellings), optionally validate & wire OIDC/SSO (`internal/oidc`), wrap `api.NewRouter` with `internal/consolebff` when `CONTROLHUB_CONSOLE_DIR` or `-tags console_embed` (`internal/consoleassets`) is enabled, start HTTP server |
-| cli.go | Explicit operator subcommands (`serve`, `migrate <up\|status\|down-one>`, `bootstrap-admin`, `reset-mfa`, `doctor`, `vault rewrap`, `audit prune`, `healthcheck`, `collect health`, `version`, `help`) backed by `internal/opscli` and embedded `migrations.FS`; unknown subcommands fail closed (exit 2) and default/`serve` startup never auto-migrates |
+| cli.go | Explicit operator subcommands (`serve`, `init`, `migrate <up\|status\|down-one>`, `bootstrap-admin`, `reset-mfa`, `security-policy reset`, `doctor`, `vault rewrap`, `audit prune`, `outbox prune`, `healthcheck`, `collect <health\|k8s\|host\|cloud>`, `version`, `help`) backed by `internal/opscli` and embedded `migrations.FS`; unknown subcommands fail closed (exit 2) and default/`serve` startup never auto-migrates |
+| cli_init.go | Dispatch helper for `controlhub init` (`ParseInitFlags` / `RunInit`), returning exit code `2` on invalid flags/origins and `1` on overwrite refusal or I/O errors |
+| cli_collect_cloud.go | Dispatch helper for `controlhub collect cloud` |
 | main_test.go | Production dependency assertions for resource/profile, query workspace/private statement routes, Console BFF hosting modes, and CLI subcommand dispatch |
 | shutdown.go | Graceful drain seam: serve until SIGTERM/SIGINT, stop new traffic and drain in-flight handlers for at most a fixed ten seconds (Issue #37) |
 

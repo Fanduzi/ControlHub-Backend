@@ -130,9 +130,9 @@ spec:
               value: {{ .Values.kms.legacyKeyId | quote }}
             {{- end }}
             {{- if and .Values.kms (or (and .Values.kms.provider (ne .Values.kms.provider "env")) .Values.kms.legacyProvider) }}
-            {{- if .Values.kms.unwrapCacheTtl }}
+            {{- if and (not (kindIs "invalid" .Values.kms.unwrapCacheTtl)) (ne (toString .Values.kms.unwrapCacheTtl) "") }}
             - name: CONTROLHUB_KMS_UNWRAP_CACHE_TTL
-              value: {{ .Values.kms.unwrapCacheTtl | quote }}
+              value: {{ .Values.kms.unwrapCacheTtl | toString | quote }}
             {{- end }}
             {{- if .Values.kms.caFile }}
             - name: CONTROLHUB_KMS_CA_FILE
@@ -222,6 +222,14 @@ spec:
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- with .Values.extraVolumeMounts }}
+          volumeMounts:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.extraVolumes }}
+      volumes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

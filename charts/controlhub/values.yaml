@@ -129,6 +129,8 @@ env:
   CONTROLHUB_BFF_SECURE_COOKIES: "true"
 
 extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
 
 metrics:
   enabled: true
@@ -168,9 +170,9 @@ kms:
   legacyKeyId: ""
   # Bounded in-memory DEK unwrap cache TTL (0s disables caching; max 300s).
   unwrapCacheTtl: "60s"
-  # Optional mounted custom CA certificate bundle path (must be an absolute path).
+  # Optional mounted custom CA certificate bundle path (must be an absolute path; mount via extraVolumes/extraVolumeMounts).
   caFile: ""
-  # Optional mounted mTLS client certificate & key paths (must both be absolute paths).
+  # Optional mounted mTLS client certificate & key paths (must both be absolute paths; mount via extraVolumes/extraVolumeMounts).
   clientCertFile: ""
   clientKeyFile: ""
   # Set true only for loopback KMS sidecars (e.g. Vault Agent Injector on 127.0.0.1).

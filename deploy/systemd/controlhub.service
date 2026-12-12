@@ -1,0 +1,40 @@
+[Unit]
+Description=ControlHub Governed Infrastructure Control Plane & Query Workbench
+Documentation=https://github.com/Fanduzi/ControlHub-Backend
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=controlhub
+Group=controlhub
+EnvironmentFile=/etc/controlhub/controlhub.env
+WorkingDirectory=/var/lib/controlhub
+ExecStartPre=/usr/local/bin/controlhub doctor
+ExecStart=/usr/local/bin/controlhub serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=35s
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

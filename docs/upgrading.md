@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1 -> v1.4.0 -> v1.5.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1 -> v1.4.0 -> v1.5.0 -> v1.5.1`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,11 +27,17 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.4.0 -> v1.5.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.5.0 -> v1.5.1`)
 
-ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056` -> `v1.4.0` `00057` + `00058` -> `v1.5.0` `00059`), verified against real MySQL 8.0/8.4 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `59 -> 54 -> 59`, `59 -> 52 -> 59`, `59 -> 50 -> 59`, and `controlhub doctor --json`).
+ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056` -> `v1.4.0` `00057` + `00058` -> `v1.5.0` `00059` -> `v1.5.1` `00059`), verified against real MySQL 8.0/8.4 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `59 -> 54 -> 59`, `59 -> 52 -> 59`, `59 -> 50 -> 59`, and `controlhub doctor --json`).
 
-### What Changes in `v1.5.0` (`00059`)
+### What Changes in `v1.5.1` (Zero New Schema Migrations — Schema Remains `59`)
+
+- **Drop-In Patch Upgrade from `v1.5.0`**: `v1.5.1` introduces **zero new SQL migrations** (`schemaVersion` remains `59`) and zero breaking API/CLI/Helm changes. Replicas can roll forward or back seamlessly between `v1.5.0` and `v1.5.1`.
+- **Zero-K8s Turnkey Deployment & `controlhub init`**: Adds the hardened production Docker Compose kit (`deploy/compose/` with Caddy TLS, standalone `deploy/observability/prometheus-rules.yml`, and optional `--profile observability` + `--profile vault`), hardened Linux VM `systemd` packaging (`deploy/systemd/`), and pure-Go `controlhub init` CLI for generating `0600` CSPRNG secrets without ever printing secrets to stdout/stderr.
+- **Helm & Telemetry Hardening (`P2-1`..`P2-5`)**: Supports bare integer `kms.unwrapCacheTtl: 0` plus `extraVolumes`/`extraVolumeMounts` in `charts/controlhub`, refines escalation/alert/compliance telemetry counters (excluding `400` compliance export validation typos from `result="failed"`), and tightens compliance string sanitization boundaries (`dev1.*`/`rev1.*` preserved while embedded free-text HTTP(S) URLs are redacted).
+
+### Historical Notes: `v1.5.0` (`00059`)
 
 - **SOC2 / ISO27001 Enterprise Compliance Audit Center (`00059`)**:
   - Adds immutable `compliance_evidence_exports` export ledger (`ON DELETE RESTRICT`, SHA-256 `CHAR(64)` digest columns, guarded `Down` procedure `guard_v150_compliance_down`) and time-leading export indexes `query_executions.idx_query_executions_created (created_at, id)` and `query_access_requests.idx_qar_created (created_at, id)`.
@@ -133,16 +139,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.5.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.5.1 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.1 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -185,7 +191,7 @@ controlhub migrate up
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.5.0` Application Replicas
+### Step 5: Roll Out `v1.5.1` Application Replicas
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -193,15 +199,15 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.0 \
+  --version 1.5.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
 ```
 
-#### Docker Compose / Single Binary
+#### Docker Compose / Single Binary (`systemd`)
 
-Update the image tag to `ghcr.io/fanduzi/controlhub:v1.5.0` (or replace the `controlhub` binary), restart replicas one by one, and wait for readiness on each node.
+Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.5.1` in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 

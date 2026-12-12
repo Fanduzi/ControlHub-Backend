@@ -227,3 +227,82 @@ func TestBuildComplianceEvidencePackZIP_InlineBoundedWriterAbort(t *testing.T) {
 		t.Fatalf("expected ErrComplianceExportTooLarge, got %v", err)
 	}
 }
+
+func TestComplianceService_MetricsExcludeClientValidationErrors(t *testing.T) {
+	kr, _ := credvault.NewKeyring("k1", bytes.Repeat([]byte{0x33}, credvault.KeySizeBytes), nil)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	repo := &fakeComplianceRepo{
+		tabular: map[string]ComplianceTabularArtifact{
+			model.ComplianceArtifactAuditEvents: {
+				Header:       []string{"id", "event_type"},
+				Rows:         [][]string{{"1", "auth.login"}},
+				TotalMatched: 1,
+			},
+		},
+	}
+
+	var events []string
+	svc := NewComplianceService(repo, kr, nil, nil, fixedComplianceClock{now: now}).
+		WithMetricsObserver(func(result string) {
+			events = append(events, result)
+		})
+
+	admin := AuthenticatedUser{ID: 1, Role: "admin", AccessScope: model.UnrestrictedAccessScope()}
+	editor := AuthenticatedUser{ID: 2, Role: "editor", AccessScope: model.UnrestrictedAccessScope()}
+
+	// 1. Forbidden non-admin & client-side 400 validation errors must NOT emit "failed".
+	if _, err := svc.ExportEvidencePack(context.Background(), editor, model.ComplianceEvidencePackRequest{}); !errors.Is(err, ErrQueryCredentialForbidden) {
+		t.Fatalf("expected ErrQueryCredentialForbidden, got %v", err)
+	}
+	tooOld := now.AddDate(0, 0, -91)
+	if _, err := svc.ExportEvidencePack(context.Background(), admin, model.ComplianceEvidencePackRequest{From: &tooOld, To: &now}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("91-day window expected ErrValidationFailed, got %v", err)
+	}
+	afterNow := now.Add(time.Hour)
+	if _, err := svc.ExportEvidencePack(context.Background(), admin, model.ComplianceEvidencePackRequest{From: &afterNow, To: &now}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("inverted range expected ErrValidationFailed, got %v", err)
+	}
+	if _, err := svc.ExportEvidencePack(context.Background(), admin, model.ComplianceEvidencePackRequest{Artifacts: []string{"nonexistent_artifact"}}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("unknown artifact expected ErrValidationFailed, got %v", err)
+	}
+	if _, err := svc.ExportEvidencePack(context.Background(), admin, model.ComplianceEvidencePackRequest{MaxRowsPerArtifact: model.MaxComplianceExportMaxRows + 1}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("oversized maxRows expected ErrValidationFailed, got %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("validation/auth errors must NOT record compliance export metrics, got %v", events)
+	}
+
+	// 2. Valid non-truncated export emits "succeeded".
+	from := now.AddDate(0, 0, -7)
+	validReq := model.ComplianceEvidencePackRequest{
+		From:      &from,
+		To:        &now,
+		Artifacts: []string{model.ComplianceArtifactAuditEvents},
+	}
+	if _, err := svc.ExportEvidencePack(context.Background(), admin, validReq); err != nil {
+		t.Fatalf("valid export: %v", err)
+	}
+
+	// 3. 413 ErrComplianceExportTooLarge DOES emit "failed".
+	svc.WithMaxArchiveBytes(16)
+	if _, err := svc.ExportEvidencePack(context.Background(), admin, validReq); !errors.Is(err, ErrComplianceExportTooLarge) {
+		t.Fatalf("expected ErrComplianceExportTooLarge, got %v", err)
+	}
+	svc.WithMaxArchiveBytes(model.MaxComplianceExportArchiveBytes)
+
+	// 4. Ledger write DB error DOES emit "failed".
+	repo.recordErr = errors.New("ledger write failed")
+	if _, err := svc.ExportEvidencePack(context.Background(), admin, validReq); err == nil {
+		t.Fatal("expected ledger write error")
+	}
+
+	want := []string{"succeeded", "failed", "failed"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events[%d] = %q, want %q (all=%v)", i, events[i], want[i], events)
+		}
+	}
+}

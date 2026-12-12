@@ -85,19 +85,26 @@ func (r *EscalationRepository) ProcessDueEscalations(ctx context.Context, limit 
 	}
 
 	// Step 2: process each candidate in its own isolated READ COMMITTED tx.
-	processed := 0
+	// Only count incidents where an escalation step actually executed (excluding
+	// incidents whose escalation state was disabled/exhausted without dispatch).
+	dispatched := 0
 	var batchErrs []error
 	for _, incidentID := range candidateIDs {
-		didProcess, procErr := r.processOneIncidentEscalation(ctx, incidentID)
+		didDispatch, procErr := r.processOneIncidentEscalation(ctx, incidentID)
 		if procErr != nil {
 			batchErrs = append(batchErrs, fmt.Errorf("incident %d: %w", incidentID, procErr))
 			continue
 		}
-		if didProcess {
-			processed++
+		if didDispatch {
+			dispatched++
 		}
 	}
-	return processed, errors.Join(batchErrs...)
+	return dispatched, errors.Join(batchErrs...)
+}
+
+type escalationExecOutcome struct {
+	dispatched bool
+	exhausted  bool
 }
 
 func (r *EscalationRepository) processOneIncidentEscalation(ctx context.Context, incidentID uint64) (bool, error) {
@@ -162,31 +169,31 @@ func (r *EscalationRepository) processOneIncidentEscalation(ctx context.Context,
 	item.PolicyActive = activeInt != 0
 	item.FallbackWebhookID = nullUint64ToPtr(fallbackWH)
 
-	exhausted, err := r.executeOneEscalationTx(ctx, tx, item)
+	outcome, err := r.executeOneEscalationTx(ctx, tx, item)
 	if err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit incident escalation tx: %w", err)
 	}
-	if exhausted && r.onOutcome != nil {
+	if outcome.exhausted && r.onOutcome != nil {
 		r.onOutcome("exhausted")
 	}
-	return true, nil
+	return outcome.dispatched, nil
 }
 
-func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *sql.Tx, row dueEscalationRow) (bool, error) {
+func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *sql.Tx, row dueEscalationRow) (escalationExecOutcome, error) {
 	if !row.PolicyActive {
-		return true, disableIncidentEscalationTx(ctx, tx, row.IncidentID)
+		return escalationExecOutcome{exhausted: true}, disableIncidentEscalationTx(ctx, tx, row.IncidentID)
 	}
 
 	stepsMap, err := loadEscalationStepsBatch(ctx, tx, []uint64{row.PolicyID})
 	if err != nil {
-		return false, err
+		return escalationExecOutcome{}, err
 	}
 	steps := stepsMap[row.PolicyID]
 	if len(steps) == 0 {
-		return true, disableIncidentEscalationTx(ctx, tx, row.IncidentID)
+		return escalationExecOutcome{exhausted: true}, disableIncidentEscalationTx(ctx, tx, row.IncidentID)
 	}
 
 	startIdx := 0
@@ -199,7 +206,7 @@ func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *s
 		}
 	}
 	if !found {
-		return true, disableIncidentEscalationTx(ctx, tx, row.IncidentID)
+		return escalationExecOutcome{exhausted: true}, disableIncidentEscalationTx(ctx, tx, row.IncidentID)
 	}
 
 	var (
@@ -224,7 +231,7 @@ func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *s
 			if st.TargetID != nil && *st.TargetID > 0 {
 				targets, eligErr := filterEligiblePageTargetsTx(ctx, tx, row, []uint64{*st.TargetID})
 				if eligErr != nil {
-					return false, eligErr
+					return escalationExecOutcome{}, eligErr
 				}
 				if len(targets) > 0 {
 					executedIdx = idx
@@ -240,11 +247,11 @@ func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *s
 			if st.TargetID != nil && *st.TargetID > 0 {
 				candidateIDs, schedErr := resolveScheduleOnCallUserIDsTx(ctx, tx, *st.TargetID, row.DBNow)
 				if schedErr != nil {
-					return false, schedErr
+					return escalationExecOutcome{}, schedErr
 				}
 				targets, eligErr := filterEligiblePageTargetsTx(ctx, tx, row, candidateIDs)
 				if eligErr != nil {
-					return false, eligErr
+					return escalationExecOutcome{}, eligErr
 				}
 				if len(targets) > 0 {
 					executedIdx = idx
@@ -306,7 +313,7 @@ func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *s
 			    updated_at = now(6)
 			where incident_id = ?
 		`, nextStepOrder, nextRepeatIter, *nextDelayMins, row.IncidentID); err != nil {
-			return false, fmt.Errorf("advance incident escalation state %d: %w", row.IncidentID, err)
+			return escalationExecOutcome{}, fmt.Errorf("advance incident escalation state %d: %w", row.IncidentID, err)
 		}
 	} else {
 		if _, err := tx.ExecContext(ctx, `
@@ -319,13 +326,13 @@ func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *s
 			    updated_at = now(6)
 			where incident_id = ?
 		`, nextStepOrder, nextRepeatIter, row.IncidentID); err != nil {
-			return false, fmt.Errorf("finalize incident escalation state %d: %w", row.IncidentID, err)
+			return escalationExecOutcome{}, fmt.Errorf("finalize incident escalation state %d: %w", row.IncidentID, err)
 		}
 	}
 
 	nextVersion := row.Version + 1
 	if _, err := tx.ExecContext(ctx, `update incidents set version = ?, updated_at = now(6) where id = ?`, nextVersion, row.IncidentID); err != nil {
-		return false, fmt.Errorf("bump incident version on escalation %d: %w", row.IncidentID, err)
+		return escalationExecOutcome{}, fmt.Errorf("bump incident version on escalation %d: %w", row.IncidentID, err)
 	}
 
 	targetUserIDs := make([]uint64, 0, len(resolvedTargets))
@@ -367,7 +374,7 @@ func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *s
 		msg = fmt.Sprintf("Escalated step %d (cycle %d) to %d responder(s)", executedStep.StepOrder, row.RepeatIteration, len(targetUserIDs))
 	}
 	if err := insertIncidentTimelineTx(ctx, tx, row.IncidentID, model.IncidentTimelineEscalated, nil, msg, string(metaJSON), row.DBNow); err != nil {
-		return false, err
+		return escalationExecOutcome{}, err
 	}
 
 	// Allowlist-only sanitized payload ([W1-P0-18], [W2-P0-5]): NEVER include raw
@@ -401,13 +408,13 @@ func (r *EscalationRepository) executeOneEscalationTx(ctx context.Context, tx *s
 		PreferredWebhookID:  preferredWebhookID,
 	})
 	if err != nil {
-		return false, err
+		return escalationExecOutcome{}, err
 	}
 	dedupeKey := fmt.Sprintf("incident:%d:escalated:r%d:s%d:v%d", row.IncidentID, row.RepeatIteration, executedStep.StepOrder, nextVersion)
 	if err := insertOutboxEventTx(ctx, tx, model.WebhookEventIncidentEscalated, row.IncidentID, nextVersion, dedupeKey, row.OwningTeamID, payloadJSON); err != nil {
-		return false, err
+		return escalationExecOutcome{}, err
 	}
-	return nextActive == 0, nil
+	return escalationExecOutcome{dispatched: true, exhausted: nextActive == 0}, nil
 }
 
 func resolveScheduleOnCallUserIDsTx(ctx context.Context, tx *sql.Tx, scheduleID uint64, atUTC time.Time) ([]uint64, error) {

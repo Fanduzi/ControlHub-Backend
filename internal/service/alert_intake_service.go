@@ -282,6 +282,7 @@ func (s *AlertIntakeService) Ingest(
 			Now:              now,
 		})
 		if txErr != nil {
+			s.recordIntake(rec.Provider, "rejected")
 			return model.AlertIngestResult{}, txErr
 		}
 		result.Processed++
@@ -293,6 +294,8 @@ func (s *AlertIntakeService) Ingest(
 			if s.onIncident != nil {
 				s.onIncident(cappedSev, "created")
 			}
+		} else if outcome.Resolved {
+			s.recordIntake(rec.Provider, "accepted")
 		} else if outcome.IncidentUpdated || outcome.StormCapped {
 			s.recordIntake(rec.Provider, "deduplicated")
 		} else {
@@ -300,6 +303,9 @@ func (s *AlertIntakeService) Ingest(
 		}
 		if outcome.Resolved {
 			result.Resolved++
+			if s.onIncident != nil && outcome.IncidentKey != "" {
+				s.onIncident(cappedSev, "resolved")
+			}
 		}
 		if outcome.IncidentCreated {
 			result.IncidentsCreated++

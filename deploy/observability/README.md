@@ -11,6 +11,7 @@ Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly
   - `controlhub.sre_pipeline`: durable outbox dead-letters & claim errors, escalation ticker errors, runbook unknown-lease stalls & high failure rate, CMDB discovery run failures.
   - `controlhub.integrations`: alert intake auth/rate-limit spikes, IM callback auth/replay/production-bypass spikes, CI/CD webhook auth/correlation/freeze-block spikes.
   - `controlhub.kms`: envelope KMS / credential vault operation errors (`critical`) and backend P95 latency > 500ms (`warning`, excluding in-memory unwrap cache hits).
+- `prometheus-rules.yml`: Standalone Prometheus `rule_files` mirror of `prometheus-alerts.yaml` (`spec.groups`), mounted directly by `deploy/compose/` (`--profile observability`) and kept in exact structural parity by `internal/opscli/compose_systemd_artifacts_test.go`.
 - `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 2`, 23 visualization panels across 5 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, and External Envelope KMS & Compliance Exports.
 
 ## Cardinality & Scrape Safety
@@ -29,5 +30,5 @@ Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly
    ```bash
    kubectl apply -f deploy/observability/prometheus-alerts.yaml
    ```
-   For standalone Prometheus, extract `spec.groups` into your Prometheus `rule_files`.
+   For standalone Prometheus (or `deploy/compose/` `--profile observability`), mount `deploy/observability/prometheus-rules.yml` directly into `rule_files`.
 3. Import `deploy/observability/grafana-dashboard.json` in Grafana (**Dashboards → Import**) and select your Prometheus datasource.

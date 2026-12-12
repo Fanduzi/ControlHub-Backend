@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.0 \
+  --version 1.5.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.1 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -52,6 +52,7 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.0 \
 | `image.tag` | `""` (chart `appVersion`) | Container image tag override |
 | `replicaCount` | `2` | Static replica count when HPA is disabled |
 | `existingSecret` | `""` | Kubernetes Secret loaded via `envFrom` |
+| `extraVolumes` / `extraVolumeMounts` | `[]` | Optional custom volumes and container mounts (for example KMS CA bundles or mTLS client cert/key Secrets) |
 | `migrationJob.enabled` | `true` | Run `pre-install,pre-upgrade` `/controlhub migrate up` hook Job |
 | `podDisruptionBudget.enabled` | `true` | Create PDB (`minAvailable: 1`) |
 | `autoscaling.enabled` | `false` | Create `HorizontalPodAutoscaler` (`autoscaling/v2`) |
@@ -62,8 +63,8 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.0 \
 | `oidc.adminGroups` / `editorGroups` / `viewerGroups` | `""` | Comma-separated IdP group names mapped to ControlHub roles (`admin` > `editor` > `viewer`) |
 | `kms.provider` | `"env"` | Credential vault KMS provider (`env`, `vault_transit`, `aws_kms`, `http_kms`); all KMS credentials stay strictly in `existingSecret` |
 | `kms.keyId` / `kms.legacyProvider` / `kms.legacyKeyId` | `""` | Optional logical key ID (`^[a-zA-Z0-9_-]{1,64}$`) and rollback legacy KMS provider for zero-downtime `ev1 -> cv1` rewrap |
-| `kms.unwrapCacheTtl` | `"60s"` | Bounded in-memory DEK unwrap cache TTL (`0s..300s`) |
-| `kms.caFile` / `kms.allowLoopback` | `""` / `false` | Optional custom CA bundle path and loopback sidecar opt-in (e.g. Vault Agent Injector) |
+| `kms.unwrapCacheTtl` | `"60s"` | Bounded in-memory DEK unwrap cache TTL (`0s..300s`; bare integer `0` disables caching) |
+| `kms.caFile` / `kms.allowLoopback` | `""` / `false` | Optional custom CA bundle path (mount via `extraVolumes`/`extraVolumeMounts`) and loopback sidecar opt-in (e.g. Vault Agent Injector) |
 | `kms.vault.*` / `kms.aws.*` / `kms.http.*` | `""` (`vault.mount: transit`) | Non-secret Vault Transit (`addr`, `mount`, `key`, `namespace`, `tokenFile`, `derived`), AWS KMS (`region`, `keyId`, `endpoint`), and HTTP KMS (`endpoint`, `keyId`) configuration |
 | `healthCollector.enabled` | `false` | Deploy optional `batch/v1` `CronJob` running `/controlhub collect health` (read-only multi-protocol probes: TCP/HTTP/HTTPS/DNS/TLS) |
 | `healthCollector.schedule` | `"*/5 * * * *"` | Cron schedule for health collection runs |
@@ -97,7 +98,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.0 \
+  --version 1.5.1 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true
@@ -113,7 +114,7 @@ To continuously reconcile Kubernetes nodes (`host`), Deployments/StatefulSets (`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.0 \
+  --version 1.5.1 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set k8sDiscoveryCollector.enabled=true \
@@ -128,7 +129,7 @@ ControlHub supports envelope-encrypted data keys (`ev1.`) backed by HashiCorp Va
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.0 \
+  --version 1.5.1 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set kms.provider=vault_transit \
