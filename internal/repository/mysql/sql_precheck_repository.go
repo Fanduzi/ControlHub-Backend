@@ -230,14 +230,15 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 		}
 	}
 
-	// Prevent silently swapping different SQL text after submission (pending_approval).
-	// Re-running live impact inspection for the identical sql_sha256 remains permitted.
+	// While pending_approval, attaching a first precheck or swapping to a different
+	// sql_sha256 is refused; only re-running precheck evidence for the already-attached
+	// sql_sha256 is permitted.
 	if cur.Status == model.ChangeStatusPendingApproval {
 		prev, pErr := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
 		if pErr != nil {
 			return model.ChangeSQLPrecheck{}, pErr
 		}
-		if prev != nil && prev.SQLSHA256 != in.SQLSHA256 {
+		if prev == nil || prev.SQLSHA256 != in.SQLSHA256 {
 			return model.ChangeSQLPrecheck{}, service.ErrChangeInvalidTransition
 		}
 	}

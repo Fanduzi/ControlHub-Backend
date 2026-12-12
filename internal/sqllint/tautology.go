@@ -503,9 +503,10 @@ func evalPGConst(node *pg.Node) constVal {
 			case "*":
 				return constVal{kind: constNum, num: new(big.Rat).Mul(lv.num, rv.num)}
 			case "/":
-				if rv.num.Sign() != 0 {
-					return constVal{kind: constNum, num: new(big.Rat).Quo(lv.num, rv.num)}
-				}
+				// PostgreSQL integer division truncates toward zero (e.g. 1 / 2 == 0)
+				// while numeric/float division keeps fractions; return unknown so
+				// dialect division semantics never emit false-positive tautologies.
+				return constVal{}
 			}
 		}
 	}

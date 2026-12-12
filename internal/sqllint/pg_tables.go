@@ -152,7 +152,9 @@ func collectPGNodeTables(node *pg.Node, idx int, parentCTEs map[string]bool) []T
 		}
 		refs = append(refs, collectPGSublinkTables(s.GetTargetList(), idx, ctes)...)
 		refs = append(refs, collectPGSublinkNodeTables(s.GetWhereClause(), idx, ctes)...)
+		refs = append(refs, collectPGSublinkTables(s.GetGroupClause(), idx, ctes)...)
 		refs = append(refs, collectPGSublinkNodeTables(s.GetHavingClause(), idx, ctes)...)
+		refs = append(refs, collectPGSublinkTables(s.GetSortClause(), idx, ctes)...)
 		if s.GetLarg() != nil {
 			refs = append(refs, collectPGNodeTables(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetLarg()}}, idx, ctes)...)
 		}
@@ -294,10 +296,20 @@ func collectPGSublinkNodeTables(node *pg.Node, idx int, ctes map[string]bool) []
 		return nil
 	}
 	var refs []TableRef
-	walkProtoMessages(node.ProtoReflect(), func(m protoreflect.Message) {
-		if sl, ok := m.Interface().(*pg.SubLink); ok && sl.GetSubselect() != nil {
-			refs = append(refs, collectPGNodeTables(sl.GetSubselect(), idx, ctes)...)
+	walkProtoMessagesStop(node.ProtoReflect(), func(m protoreflect.Message) bool {
+		if sl, ok := m.Interface().(*pg.SubLink); ok {
+			// Inspect Testexpr under the current CTE scope, and delegate Subselect
+			// exclusively to collectPGNodeTables so nested WITH scopes are never
+			// re-visited under outer CTE scopes.
+			if sl.GetTestexpr() != nil {
+				refs = append(refs, collectPGSublinkNodeTables(sl.GetTestexpr(), idx, ctes)...)
+			}
+			if sl.GetSubselect() != nil {
+				refs = append(refs, collectPGNodeTables(sl.GetSubselect(), idx, ctes)...)
+			}
+			return false
 		}
+		return true
 	})
 	return refs
 }
@@ -375,22 +387,31 @@ func pgDefElemBoolDefaultTrue(de *pg.DefElem) bool {
 }
 
 func walkProtoMessages(m protoreflect.Message, fn func(protoreflect.Message)) {
+	walkProtoMessagesStop(m, func(msg protoreflect.Message) bool {
+		fn(msg)
+		return true
+	})
+}
+
+func walkProtoMessagesStop(m protoreflect.Message, fn func(protoreflect.Message) bool) {
 	if !m.IsValid() {
 		return
 	}
-	fn(m)
+	if !fn(m) {
+		return
+	}
 	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		if fd.IsList() {
 			if fd.Kind() == protoreflect.MessageKind {
 				list := v.List()
 				for i := 0; i < list.Len(); i++ {
-					walkProtoMessages(list.Get(i).Message(), fn)
+					walkProtoMessagesStop(list.Get(i).Message(), fn)
 				}
 			}
 			return true
 		}
 		if fd.Kind() == protoreflect.MessageKind {
-			walkProtoMessages(v.Message(), fn)
+			walkProtoMessagesStop(v.Message(), fn)
 		}
 		return true
 	})

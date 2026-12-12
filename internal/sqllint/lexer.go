@@ -75,7 +75,10 @@ func skipMySQLExecVersionDigits(s string, pos int) int {
 // single/double/backtick/dollar quotes and SQL comments. In MySQL mode,
 // executable comments (/*!...*/) are NEVER stripped silently: their body is
 // unpacked into the effective SQL stream and flagged on every statement they touch.
-func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
+// When a lexical error occurs (e.g. an unclosed quote/comment in a trailing
+// statement), all completed prefix statements are still returned alongside the
+// raw malformed tail so callers run full AST analysis on every completed prefix.
+func splitStatements(sqlText, engine string) ([]lexedStatement, string, error) {
 	n := len(sqlText)
 	var (
 		out         []lexedStatement
@@ -84,6 +87,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 		hasExec     bool
 		inExecBlock bool
 		prevByte    byte
+		stmtStart   int
 	)
 
 	flush := func() {
@@ -166,7 +170,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 				i++
 			}
 			if depth > 0 {
-				return nil, errors.New("unterminated block comment")
+				return out, sqlText[stmtStart:], errors.New("unterminated block comment")
 			}
 			buf.WriteByte(' ')
 			prevByte = ' '
@@ -210,7 +214,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 				i++
 			}
 			if !closed {
-				return nil, errors.New("unterminated single-quoted string literal")
+				return out, sqlText[stmtStart:], errors.New("unterminated single-quoted string literal")
 			}
 			prevByte = '\''
 			continue
@@ -245,7 +249,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 				i++
 			}
 			if !closed {
-				return nil, errors.New("unterminated double-quoted identifier or string")
+				return out, sqlText[stmtStart:], errors.New("unterminated double-quoted identifier or string")
 			}
 			prevByte = '"'
 			continue
@@ -274,7 +278,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 				i++
 			}
 			if !closed {
-				return nil, errors.New("unterminated backtick identifier")
+				return out, sqlText[stmtStart:], errors.New("unterminated backtick identifier")
 			}
 			prevByte = '`'
 			continue
@@ -288,7 +292,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 				i += len(tag)
 				endIdx := strings.Index(sqlText[i:], tag)
 				if endIdx < 0 {
-					return nil, errors.New("unterminated dollar-quoted string literal")
+					return out, sqlText[stmtStart:], errors.New("unterminated dollar-quoted string literal")
 				}
 				buf.WriteString(sqlText[i : i+endIdx+len(tag)])
 				i += endIdx + len(tag)
@@ -301,6 +305,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 		if ch == ';' {
 			flush()
 			i++
+			stmtStart = i
 			prevByte = ';'
 			continue
 		}
@@ -314,10 +319,10 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 	}
 
 	if inExecBlock {
-		return nil, errors.New("unterminated MySQL executable comment")
+		return out, sqlText[stmtStart:], errors.New("unterminated MySQL executable comment")
 	}
 	flush()
-	return out, nil
+	return out, "", nil
 }
 
 type tokenKind int

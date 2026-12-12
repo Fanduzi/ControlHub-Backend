@@ -142,8 +142,10 @@ func (s *SQLPrecheckService) List(ctx context.Context, changeID uint64, page, pa
 		return model.ChangeSQLPrecheckListResponse{}, err
 	}
 	for _, item := range items {
-		if err := RequireMFAForProductionTier(ctx, item.TargetEnvironmentTier); err != nil {
-			return model.ChangeSQLPrecheckListResponse{}, err
+		if item.TargetResourceID != nil || item.TargetEnvironmentTier != nil {
+			if err := RequireMFAForProductionTier(ctx, item.TargetEnvironmentTier); err != nil {
+				return model.ChangeSQLPrecheckListResponse{}, err
+			}
 		}
 	}
 	if items == nil {
@@ -167,8 +169,10 @@ func (s *SQLPrecheckService) Get(ctx context.Context, changeID, precheckID uint6
 	if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
-	if err := RequireMFAForProductionTier(ctx, item.TargetEnvironmentTier); err != nil {
-		return model.ChangeSQLPrecheck{}, err
+	if item.TargetResourceID != nil || item.TargetEnvironmentTier != nil {
+		if err := RequireMFAForProductionTier(ctx, item.TargetEnvironmentTier); err != nil {
+			return model.ChangeSQLPrecheck{}, err
+		}
 	}
 	return item, nil
 }
@@ -241,7 +245,7 @@ func (s *SQLPrecheckService) Attach(
 		}
 		return model.ChangeSQLPrecheck{}, err
 	}
-	if parent.Status == model.ChangeStatusPendingApproval && parent.LatestSQLSHA256 != nil && *parent.LatestSQLSHA256 != lintRes.SQLSHA256 {
+	if parent.Status == model.ChangeStatusPendingApproval && (parent.LatestSQLSHA256 == nil || *parent.LatestSQLSHA256 != lintRes.SQLSHA256) {
 		s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)
 		return model.ChangeSQLPrecheck{}, ErrChangeInvalidTransition
 	}

@@ -221,13 +221,13 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 	if requestedDB != "" && isMySQLSystemSchema(requestedDB) {
 		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database cannot target a MySQL system schema", ErrValidationFailed)
 	}
-	if boundDB != "" && requestedDB != "" && !strings.EqualFold(requestedDB, boundDB) {
-		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database must match the bound MySQL connection database", ErrValidationFailed)
+	if requestedDB != "" && boundDB == "" {
+		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database selector cannot be set when the bound MySQL connection has no default database", ErrValidationFailed)
 	}
-	dbName := requestedDB
-	if dbName == "" {
-		dbName = boundDB
+	if boundDB != "" && requestedDB != "" && requestedDB != boundDB {
+		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database must match the bound MySQL connection database exactly", ErrValidationFailed)
 	}
+	dbName := boundDB
 	if dbName != "" && isMySQLSystemSchema(dbName) {
 		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: target database cannot be a MySQL system schema", ErrValidationFailed)
 	}

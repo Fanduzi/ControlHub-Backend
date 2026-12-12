@@ -237,8 +237,17 @@ func (s *TeamSQLSnippetService) Update(ctx context.Context, actor AuthenticatedU
 		req.Statement = &trimmed
 	}
 	// Pre-initialize the PG WASM parser before opening a FOR UPDATE transaction
-	// so cold WASM compilation never holds a MySQL row lock.
-	if (req.EngineType != nil && *req.EngineType == model.SnippetEnginePostgreSQL) || req.Statement != nil {
+	// strictly when this PATCH targets PostgreSQL, so cold WASM compilation never
+	// holds a MySQL row lock and non-PostgreSQL PATCHes do not pay WASM startup.
+	needsPGInit := false
+	if req.EngineType != nil {
+		needsPGInit = *req.EngineType == model.SnippetEnginePostgreSQL
+	} else if req.Statement != nil {
+		if existing, gErr := s.repo.GetTeamSQLSnippetByID(ctx, id); gErr == nil && existing.EngineType == model.SnippetEnginePostgreSQL {
+			needsPGInit = true
+		}
+	}
+	if needsPGInit {
 		if err := pgsql.EnsureInitialized(); err != nil {
 			return model.TeamSQLSnippet{}, fmt.Errorf("initialize postgresql parser: %w", err)
 		}
@@ -461,7 +470,7 @@ func containsMySQLExecutableComment(s string) bool {
 				}
 				i++
 			}
-		case ch == '-' && i+1 < n && s[i+1] == '-':
+		case ch == '-' && i+1 < n && s[i+1] == '-' && (i+2 >= n || isMySQLCommentSpace(s[i+2])):
 			i += 2
 			for i < n && s[i] != '\n' {
 				i++
@@ -578,4 +587,8 @@ func isASCIIIdentStart(ch byte) bool {
 
 func isASCIIIdentCont(ch byte) bool {
 	return isASCIIIdentStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+func isMySQLCommentSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v'
 }

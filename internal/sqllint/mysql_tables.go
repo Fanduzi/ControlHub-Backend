@@ -52,9 +52,31 @@ func collectMySQLUpdateRefs(u *sqlparser.Update, idx int) []TableRef {
 		return nil
 	}
 	refs, ctes := collectMySQLWithRefs(u.With, idx, nil)
-	refs = append(refs, collectMySQLTableExprs(u.TableExprs, idx, ctes, true, true)...)
+	mutatedTargets := make(map[string]bool)
+	hasUnqualified := len(u.Exprs) == 0
+	for _, expr := range u.Exprs {
+		if expr == nil || expr.Name == nil {
+			hasUnqualified = true
+			continue
+		}
+		if expr.Name.Qualifier.IsEmpty() {
+			hasUnqualified = true
+			continue
+		}
+		for _, k := range mysqlTableNameKeys(expr.Name.Qualifier) {
+			mutatedTargets[k] = true
+		}
+	}
+	isMutating := func(ate *sqlparser.AliasedTableExpr, tn sqlparser.TableName) bool {
+		if hasUnqualified {
+			return true
+		}
+		return mysqlAliasedTableMatchesKeys(ate, tn, mutatedTargets)
+	}
+	refs = append(refs, collectMySQLTableExprsPred(u.TableExprs, idx, ctes, isMutating, true)...)
 	refs = append(refs, collectMySQLSubqueries(u.Exprs, idx, ctes)...)
 	refs = append(refs, collectMySQLSubqueries(u.Where, idx, ctes)...)
+	refs = append(refs, collectMySQLSubqueries(u.OrderBy, idx, ctes)...)
 	return refs
 }
 
@@ -63,9 +85,48 @@ func collectMySQLDeleteRefs(d *sqlparser.Delete, idx int) []TableRef {
 		return nil
 	}
 	refs, ctes := collectMySQLWithRefs(d.With, idx, nil)
-	refs = append(refs, collectMySQLTableExprs(d.TableExprs, idx, ctes, true, true)...)
+	var isMutating func(*sqlparser.AliasedTableExpr, sqlparser.TableName) bool
+	if len(d.Targets) == 0 {
+		isMutating = func(*sqlparser.AliasedTableExpr, sqlparser.TableName) bool { return true }
+	} else {
+		targetKeys := make(map[string]bool, len(d.Targets)*2)
+		for _, tn := range d.Targets {
+			for _, k := range mysqlTableNameKeys(tn) {
+				targetKeys[k] = true
+			}
+		}
+		isMutating = func(ate *sqlparser.AliasedTableExpr, tn sqlparser.TableName) bool {
+			return mysqlAliasedTableMatchesKeys(ate, tn, targetKeys)
+		}
+	}
+	refs = append(refs, collectMySQLTableExprsPred(d.TableExprs, idx, ctes, isMutating, true)...)
 	refs = append(refs, collectMySQLSubqueries(d.Where, idx, ctes)...)
+	refs = append(refs, collectMySQLSubqueries(d.OrderBy, idx, ctes)...)
 	return refs
+}
+
+func mysqlTableNameKeys(tn sqlparser.TableName) []string {
+	name := strings.ToLower(strings.TrimSpace(tn.Name.String()))
+	if name == "" {
+		return nil
+	}
+	qual := strings.ToLower(strings.TrimSpace(tn.Qualifier.String()))
+	if qual != "" {
+		return []string{qual + "." + name}
+	}
+	return []string{name}
+}
+
+func mysqlAliasedTableMatchesKeys(ate *sqlparser.AliasedTableExpr, tn sqlparser.TableName, keys map[string]bool) bool {
+	if ate != nil && !ate.As.IsEmpty() {
+		return keys[strings.ToLower(strings.TrimSpace(ate.As.String()))]
+	}
+	name := strings.ToLower(strings.TrimSpace(tn.Name.String()))
+	qual := strings.ToLower(strings.TrimSpace(tn.Qualifier.String()))
+	if qual != "" && keys[qual+"."+name] {
+		return true
+	}
+	return keys[name]
 }
 
 func collectMySQLInsertRefs(ins *sqlparser.Insert, idx int) []TableRef {
@@ -97,11 +158,13 @@ func collectMySQLTableStatementRefs(ts sqlparser.TableStatement, idx int, parent
 		refs = append(refs, collectMySQLSubqueries(s.SelectExprs, idx, ctes)...)
 		refs = append(refs, collectMySQLSubqueries(s.Where, idx, ctes)...)
 		refs = append(refs, collectMySQLSubqueries(s.Having, idx, ctes)...)
+		refs = append(refs, collectMySQLSubqueries(s.OrderBy, idx, ctes)...)
 		return refs
 	case *sqlparser.Union:
 		refs, ctes := collectMySQLWithRefs(s.With, idx, parentCTEs)
 		refs = append(refs, collectMySQLTableStatementRefs(s.Left, idx, ctes)...)
 		refs = append(refs, collectMySQLTableStatementRefs(s.Right, idx, ctes)...)
+		refs = append(refs, collectMySQLSubqueries(s.OrderBy, idx, ctes)...)
 		return refs
 	default:
 		return collectMySQLAliasedTablesOnly(ts, idx, parentCTEs, false, true)
@@ -109,14 +172,32 @@ func collectMySQLTableStatementRefs(ts sqlparser.TableStatement, idx int, parent
 }
 
 func collectMySQLTableExprs(exprs sqlparser.TableExprs, idx int, ctes map[string]bool, mutating, expectsExisting bool) []TableRef {
+	return collectMySQLTableExprsPred(exprs, idx, ctes, func(*sqlparser.AliasedTableExpr, sqlparser.TableName) bool {
+		return mutating
+	}, expectsExisting)
+}
+
+func collectMySQLTableExprsPred(
+	exprs sqlparser.TableExprs,
+	idx int,
+	ctes map[string]bool,
+	isMutating func(*sqlparser.AliasedTableExpr, sqlparser.TableName) bool,
+	expectsExisting bool,
+) []TableRef {
 	var refs []TableRef
 	for _, te := range exprs {
-		refs = append(refs, collectMySQLTableExpr(te, idx, ctes, mutating, expectsExisting)...)
+		refs = append(refs, collectMySQLTableExprPred(te, idx, ctes, isMutating, expectsExisting)...)
 	}
 	return refs
 }
 
-func collectMySQLTableExpr(te sqlparser.TableExpr, idx int, ctes map[string]bool, mutating, expectsExisting bool) []TableRef {
+func collectMySQLTableExprPred(
+	te sqlparser.TableExpr,
+	idx int,
+	ctes map[string]bool,
+	isMutating func(*sqlparser.AliasedTableExpr, sqlparser.TableName) bool,
+	expectsExisting bool,
+) []TableRef {
 	if te == nil {
 		return nil
 	}
@@ -127,17 +208,19 @@ func collectMySQLTableExpr(te sqlparser.TableExpr, idx int, ctes map[string]bool
 			if inner.Qualifier.IsEmpty() && ctes[strings.ToLower(strings.TrimSpace(inner.Name.String()))] {
 				return nil
 			}
-			return appendMySQLTableRef(nil, inner, idx, mutating, expectsExisting)
+			return appendMySQLTableRef(nil, inner, idx, isMutating(n, inner), expectsExisting)
 		case *sqlparser.DerivedTable:
 			return collectMySQLTableStatementRefs(inner.Select, idx, ctes)
 		}
 	case *sqlparser.JoinTableExpr:
-		refs := collectMySQLTableExpr(n.LeftExpr, idx, ctes, mutating, expectsExisting)
-		refs = append(refs, collectMySQLTableExpr(n.RightExpr, idx, ctes, mutating, expectsExisting)...)
-		refs = append(refs, collectMySQLSubqueries(n.Condition.On, idx, ctes)...)
+		refs := collectMySQLTableExprPred(n.LeftExpr, idx, ctes, isMutating, expectsExisting)
+		refs = append(refs, collectMySQLTableExprPred(n.RightExpr, idx, ctes, isMutating, expectsExisting)...)
+		if n.Condition != nil {
+			refs = append(refs, collectMySQLSubqueries(n.Condition.On, idx, ctes)...)
+		}
 		return refs
 	case *sqlparser.ParenTableExpr:
-		return collectMySQLTableExprs(n.Exprs, idx, ctes, mutating, expectsExisting)
+		return collectMySQLTableExprsPred(n.Exprs, idx, ctes, isMutating, expectsExisting)
 	}
 	return nil
 }

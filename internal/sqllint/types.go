@@ -188,58 +188,21 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 	sum := sha256.Sum256([]byte(sqlText))
 	sqlSHA := hex.EncodeToString(sum[:])
 
-	stmts, lexErr := splitStatements(sqlText, engine)
+	stmts, tail, lexErr := splitStatements(sqlText, engine)
+	totalStmts := len(stmts)
 	if lexErr != nil {
-		// Unclosed quotes or comments fail closed as a single statement with SQL_PARSE_ERROR
-		// plus fallback token scan so crafted unclosed payloads never hide critical commands.
-		var findings []Finding
-		if engine == EngineMySQL && containsExecutableComment(sqlText) {
-			findings = append(findings, Finding{
-				RuleCode:       RuleMySQLExecutableComment,
-				Severity:       SeverityHigh,
-				Category:       CategorySecurity,
-				StatementIndex: 1,
-				Message:        "MySQL version-conditional executable comment (/*!...*/) detected",
-				Suggestion:     "Write standard SQL directly instead of hiding statements inside executable comments.",
-			})
-		}
-		findings = append(findings, scanFallbackTokens(sqlText, engine, 1)...)
-		findings = append(findings, Finding{
-			RuleCode:       RuleSQLParseError,
-			Severity:       SeverityHigh,
-			Category:       CategorySyntax,
-			StatementIndex: 1,
-			Message:        "SQL lexical analysis failed: " + lexErr.Error(),
-			Suggestion:     "Fix unterminated quotes or comments and re-run precheck.",
-		})
-		out := Result{
-			Engine:         engine,
-			SQLSHA256:      sqlSHA,
-			StatementCount: 1,
-			Statements: []StatementSummary{{
-				Index: 1,
-				Kind:  StatementKindOther,
-				Candidate: ExplainCandidate{
-					StatementIndex: 1,
-					Kind:           "other",
-					SkipReason:     ExplainSkipUnsupported,
-				},
-			}},
-		}
-		out.Findings, out.RiskLevel, out.HasCriticalFindings, out.FindingsTruncated = FinalizeFindings(findings)
-		return out, nil
+		totalStmts++
 	}
-
-	if len(stmts) == 0 {
+	if totalStmts == 0 {
 		return Result{}, fmt.Errorf("%w: sql contains no executable statements", ErrInvalidInput)
 	}
-	if len(stmts) > MaxSQLPrecheckStatements {
+	if totalStmts > MaxSQLPrecheckStatements {
 		return Result{}, fmt.Errorf("%w: sql exceeds maximum of %d statements", ErrInvalidInput, MaxSQLPrecheckStatements)
 	}
 
 	var (
 		allFindings   []Finding
-		summaries     = make([]StatementSummary, 0, len(stmts))
+		summaries     = make([]StatementSummary, 0, totalStmts)
 		tableIdx      = make(map[string]int)
 		createdTables = make(map[string]bool)
 		tables        = make([]TableRef, 0)
@@ -312,6 +275,41 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 		}
 	}
 
+	if lexErr != nil {
+		// Analyze the malformed tail fail-closed while preserving full AST findings
+		// from every completed prefix statement so trailing syntax errors never
+		// suppress critical findings in earlier statements.
+		tailIdx := len(stmts) + 1
+		if engine == EngineMySQL && containsExecutableComment(tail) {
+			allFindings = append(allFindings, Finding{
+				RuleCode:       RuleMySQLExecutableComment,
+				Severity:       SeverityHigh,
+				Category:       CategorySecurity,
+				StatementIndex: tailIdx,
+				Message:        "MySQL version-conditional executable comment (/*!...*/) detected",
+				Suggestion:     "Write standard SQL directly instead of hiding statements inside executable comments.",
+			})
+		}
+		allFindings = append(allFindings, scanFallbackTokens(tail, engine, tailIdx)...)
+		allFindings = append(allFindings, Finding{
+			RuleCode:       RuleSQLParseError,
+			Severity:       SeverityHigh,
+			Category:       CategorySyntax,
+			StatementIndex: tailIdx,
+			Message:        "SQL lexical analysis failed: " + lexErr.Error(),
+			Suggestion:     "Fix unterminated quotes or comments and re-run precheck.",
+		})
+		summaries = append(summaries, StatementSummary{
+			Index: tailIdx,
+			Kind:  StatementKindOther,
+			Candidate: ExplainCandidate{
+				StatementIndex: tailIdx,
+				Kind:           "other",
+				SkipReason:     ExplainSkipUnsupported,
+			},
+		})
+	}
+
 	if hasDDL && hasDML {
 		allFindings = append(allFindings, Finding{
 			RuleCode:       RuleMultiStatementDDLDMLMix,
@@ -321,13 +319,13 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 			Message:        "Multi-statement script mixes DDL and DML statements (DDL causes implicit commits in MySQL)",
 			Suggestion:     "Separate schema DDL and data backfill DML into distinct change requests.",
 		})
-	} else if len(stmts) > 1 {
+	} else if len(summaries) > 1 {
 		allFindings = append(allFindings, Finding{
 			RuleCode:       RuleMultiStatementScript,
 			Severity:       SeverityMedium,
 			Category:       CategoryTransaction,
 			StatementIndex: 0,
-			Message:        fmt.Sprintf("Script contains %d statements; review transactional atomicity and rollback order", len(stmts)),
+			Message:        fmt.Sprintf("Script contains %d statements; review transactional atomicity and rollback order", len(summaries)),
 			Suggestion:     "Verify idempotency and rollback plan for each statement in the batch.",
 		})
 	}
@@ -336,7 +334,7 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 	return Result{
 		Engine:              engine,
 		SQLSHA256:           sqlSHA,
-		StatementCount:      len(stmts),
+		StatementCount:      len(summaries),
 		RiskLevel:           riskLevel,
 		HasCriticalFindings: hasCritical,
 		FindingsTruncated:   truncated,

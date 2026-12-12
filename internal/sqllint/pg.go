@@ -312,6 +312,20 @@ func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary 
 			},
 		)
 
+	case *pg.Node_ReassignOwnedStmt:
+		if isRoot {
+			summary.Kind = StatementKindDCL
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
+		findings = append(findings, Finding{
+			RuleCode:       RulePrivilegeEscalation,
+			Severity:       SeverityCritical,
+			Category:       CategorySecurity,
+			StatementIndex: idx,
+			Message:        "REASSIGN OWNED BY transfers object ownership across database roles",
+			Suggestion:     "Manage database role ownership transfers through dedicated IAM governance.",
+		})
+
 	case *pg.Node_VariableSetStmt:
 		if isRoot {
 			summary.Kind = StatementKindDCL

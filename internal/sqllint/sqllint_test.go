@@ -721,4 +721,152 @@ func TestLint_ReviewAuditRedTeamAndParserRegressions(t *testing.T) {
 			t.Fatalf("SELECT INTO must not be eligible for Tier B EXPLAIN, got %+v", res.Statements[0].Candidate)
 		}
 	})
+
+	// [d0f46ad9 P0-2] Completed prefix statements must still run full AST analysis when a trailing statement has a lex error.
+	t.Run("completed_prefix_statements_preserved_on_trailing_lex_error", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			engine string
+			sql    string
+			rule   string
+		}{
+			{"mysql_tautology_prefix_trailing_unclosed_quote", EngineMySQL, "DELETE FROM users WHERE 1=1; SELECT '", RuleDMLTautologyWhere},
+			{"pg_tautology_prefix_trailing_unclosed_quote", EnginePostgreSQL, "DELETE FROM users WHERE 1=1; SELECT '", RuleDMLTautologyWhere},
+			{"pg_writable_cte_prefix_trailing_unclosed_quote", EnginePostgreSQL, "WITH d AS (DELETE FROM users RETURNING *) SELECT 1; SELECT '", RuleDMLMissingWhere},
+			{"pg_explain_analyze_delete_prefix_trailing_quote", EnginePostgreSQL, "EXPLAIN ANALYZE DELETE FROM users; SELECT '", RuleDMLMissingWhere},
+			{"pg_copy_delete_prefix_trailing_quote", EnginePostgreSQL, "COPY (DELETE FROM users RETURNING *) TO STDOUT; SELECT '", RuleDMLMissingWhere},
+			{"mysql_cte_delete_prefix_trailing_quote", EngineMySQL, "WITH c AS (SELECT 1) DELETE FROM users; SELECT '", RuleDMLMissingWhere},
+			{"pg_rule_truncate_prefix_trailing_quote", EnginePostgreSQL, "CREATE RULE r AS ON SELECT TO v DO INSTEAD TRUNCATE users; SELECT '", RuleDestructiveDropOrTruncate},
+			// Single malformed statement fallback coverage (TRUNCATE / embedded writable CTE / EXPLAIN ANALYZE).
+			{"pg_single_malformed_with_delete", EnginePostgreSQL, "WITH d AS (DELETE FROM users RETURNING *) SELECT '", RuleDMLMissingWhere},
+			{"pg_single_malformed_rule_truncate", EnginePostgreSQL, "CREATE RULE r AS ON SELECT TO v DO INSTEAD TRUNCATE users '", RuleDestructiveDropOrTruncate},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := Lint(tc.engine, tc.sql)
+				if err != nil {
+					t.Fatalf("Lint(%s) err = %v", tc.engine, err)
+				}
+				if !res.HasCriticalFindings {
+					t.Fatalf("expected hasCriticalFindings=true for %q, got risk=%s findings=%+v", tc.sql, res.RiskLevel, res.Findings)
+				}
+				if !hasRule(res, tc.rule) {
+					t.Fatalf("expected %s for %q, got %+v", tc.rule, tc.sql, res.Findings)
+				}
+				if !hasRule(res, RuleSQLParseError) {
+					t.Fatalf("expected SQL_PARSE_ERROR for trailing lex error %q, got %+v", tc.sql, res.Findings)
+				}
+			})
+		}
+	})
+
+	// [pi P1] MySQL NATURAL JOIN has nil Condition; must not panic and must extract both tables.
+	t.Run("mysql_natural_join_no_panic_extracts_both_tables", func(t *testing.T) {
+		res, err := Lint(EngineMySQL, "SELECT * FROM orders NATURAL JOIN customers LIMIT 10")
+		if err != nil {
+			t.Fatalf("Lint NATURAL JOIN: %v", err)
+		}
+		got := map[string]bool{}
+		for _, r := range res.ReferencedTables {
+			got[r.Table] = true
+		}
+		if !got["orders"] || !got["customers"] || len(res.ReferencedTables) != 2 {
+			t.Fatalf("expected [orders, customers], got %+v", res.ReferencedTables)
+		}
+	})
+
+	// [pi P1] ORDER BY subqueries in MySQL and PG + PG nested CTE scope isolation.
+	t.Run("order_by_subquery_and_pg_nested_cte_scope", func(t *testing.T) {
+		for _, eng := range []string{EngineMySQL, EnginePostgreSQL} {
+			res, err := Lint(eng, "SELECT o.id FROM orders o ORDER BY (SELECT max(t.priority) FROM tasks t WHERE t.order_id = o.id) LIMIT 10")
+			if err != nil {
+				t.Fatalf("Lint(%s) ORDER BY subquery: %v", eng, err)
+			}
+			got := map[string]bool{}
+			for _, r := range res.ReferencedTables {
+				got[r.Table] = true
+			}
+			if !got["orders"] || !got["tasks"] || len(res.ReferencedTables) != 2 {
+				t.Fatalf("%s ORDER BY subquery expected [orders, tasks], got %+v", eng, res.ReferencedTables)
+			}
+		}
+
+		resNested, err := Lint(EnginePostgreSQL, `
+			SELECT 1 WHERE EXISTS (
+				WITH recent AS (SELECT id FROM orders)
+				SELECT 1 WHERE EXISTS (SELECT id FROM recent)
+			)
+		`)
+		if err != nil {
+			t.Fatalf("Lint PG nested CTE: %v", err)
+		}
+		if len(resNested.ReferencedTables) != 1 || resNested.ReferencedTables[0].Table != "orders" {
+			t.Fatalf("PG nested CTE leaked CTE name: want strictly [orders], got %+v", resNested.ReferencedTables)
+		}
+	})
+
+	// [pi P1] MySQL joined UPDATE / DELETE marks only mutated targets as Mutating=true.
+	t.Run("mysql_joined_update_and_delete_mutating_attribution", func(t *testing.T) {
+		resUpd, err := Lint(EngineMySQL, "UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.status = 'queued' WHERE o.id = 1")
+		if err != nil {
+			t.Fatalf("Lint joined UPDATE: %v", err)
+		}
+		byName := map[string]TableRef{}
+		for _, r := range resUpd.ReferencedTables {
+			byName[r.Table] = r
+		}
+		if !byName["orders"].Mutating || byName["customers"].Mutating {
+			t.Fatalf("joined UPDATE attribution = %+v, want orders.Mutating=true customers.Mutating=false", byName)
+		}
+
+		resDel, err := Lint(EngineMySQL, "DELETE o FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.id = 1")
+		if err != nil {
+			t.Fatalf("Lint joined DELETE: %v", err)
+		}
+		byNameDel := map[string]TableRef{}
+		for _, r := range resDel.ReferencedTables {
+			byNameDel[r.Table] = r
+		}
+		if !byNameDel["orders"].Mutating || byNameDel["customers"].Mutating {
+			t.Fatalf("joined DELETE attribution = %+v, want orders.Mutating=true customers.Mutating=false", byNameDel)
+		}
+
+		// Unqualified column in joined UPDATE stays conservatively mutating on all joined tables.
+		resUnqual, err := Lint(EngineMySQL, "UPDATE orders o JOIN customers c ON c.id = o.customer_id SET status = 'queued' WHERE o.id = 1")
+		if err != nil {
+			t.Fatalf("Lint unqualified joined UPDATE: %v", err)
+		}
+		for _, r := range resUnqual.ReferencedTables {
+			if !r.Mutating {
+				t.Fatalf("unqualified joined UPDATE must conservatively mark %s Mutating=true", r.Table)
+			}
+		}
+	})
+
+	// [pi P1] PG integer division truncation (1 / 2 == 0) must not emit false critical tautology.
+	t.Run("pg_integer_division_not_false_tautology", func(t *testing.T) {
+		res, err := Lint(EnginePostgreSQL, "UPDATE t SET x = 1 WHERE (1 / 2) NOT IN (0, 2)")
+		if err != nil {
+			t.Fatalf("Lint PG integer division: %v", err)
+		}
+		if res.HasCriticalFindings || hasRule(res, RuleDMLTautologyWhere) {
+			t.Fatalf("PG (1 / 2) NOT IN (0, 2) must not trigger false tautology, got %+v", res.Findings)
+		}
+	})
+
+	// [Polish] PG REASSIGN OWNED BY flagged as PRIVILEGE_ESCALATION (AST and fallback).
+	t.Run("pg_reassign_owned_privilege_escalation", func(t *testing.T) {
+		for _, sql := range []string{
+			"REASSIGN OWNED BY app_user TO postgres",
+			"REASSIGN OWNED BY app_user TO '",
+		} {
+			res, err := Lint(EnginePostgreSQL, sql)
+			if err != nil {
+				t.Fatalf("Lint PG REASSIGN OWNED: %v", err)
+			}
+			if !res.HasCriticalFindings || !hasRule(res, RulePrivilegeEscalation) {
+				t.Fatalf("expected PRIVILEGE_ESCALATION for %q, got %+v", sql, res.Findings)
+			}
+		}
+	})
 }

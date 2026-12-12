@@ -356,12 +356,35 @@ func TestSQLPrecheckInspector_SecurityGuards(t *testing.T) {
 		}); !errors.Is(err, ErrValidationFailed) {
 			t.Fatalf("mismatched database err = %v, want ErrValidationFailed", err)
 		}
+		// Exact case-sensitive match required (Orders_DB != orders_db).
+		if _, err := inspector.Inspect(ctx, SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: "Orders_DB",
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("case-mismatched database err = %v, want ErrValidationFailed", err)
+		}
 		for _, sysDB := range []string{"mysql", "information_schema", "performance_schema", "sys"} {
 			if _, err := inspector.Inspect(ctx, SQLPrecheckInspectionInput{
 				Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: sysDB,
 			}); !errors.Is(err, ErrValidationFailed) {
 				t.Fatalf("system schema %q err = %v, want ErrValidationFailed", sysDB, err)
 			}
+		}
+
+		// Empty DSN default database + non-empty selector must be rejected so Tier A & Tier B cannot diverge.
+		emptyDBAccess := NewTargetAccessResolver(
+			precheckFakeTargetRepo{targets: []model.QueryTarget{stagingTarget}},
+			precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+				22: {ResourceID: 22, Engine: "mysql", CredentialRef: "NO_DB_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+			}},
+			precheckFakeResolver{dsns: map[string]string{
+				"NO_DB_DSN": "ro_user:secret@tcp(127.0.0.1:3306)/",
+			}},
+		)
+		emptyDBInspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), emptyDBAccess, nil, nil, nil)
+		if _, err := emptyDBInspector.Inspect(ctx, SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: "orders_db",
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("empty bound DSN with non-empty database selector err = %v, want ErrValidationFailed", err)
 		}
 	})
 
@@ -497,6 +520,64 @@ func TestSQLPrecheckInspector_SecurityGuards(t *testing.T) {
 		f := outcome.LiveFindings[0]
 		if f.RuleCode != sqllint.RuleLiveTargetTableMissing || f.StatementIndex != 3 {
 			t.Fatalf("finding = %+v, want LIVE_TARGET_TABLE_MISSING at statementIndex 3", f)
+		}
+	})
+
+	t.Run("joined MySQL UPDATE ignores 500k-row read-only join source for LIVE_IMPACT_HIGH_ROWS", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock.New: %v", err)
+		}
+		defer db.Close()
+		mock.ExpectBegin()
+		// Mutated target: orders (100 rows -> below threshold)
+		mock.ExpectQuery(`SELECT TABLE_SCHEMA, TABLE_NAME`).
+			WithArgs("orders_db", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}).
+				AddRow("orders_db", "orders", "InnoDB", 100, 16384, 16384))
+		mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COALESCE\(COLUMN_NAME, ''\)`).
+			WithArgs("orders_db", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME"}))
+		// Read-only joined source: customers (500,000 rows, Mutating=false -> NO LIVE_IMPACT_HIGH_ROWS)
+		mock.ExpectQuery(`SELECT TABLE_SCHEMA, TABLE_NAME`).
+			WithArgs("orders_db", "customers").
+			WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}).
+				AddRow("orders_db", "customers", "InnoDB", 500000, 104857600, 16384))
+		mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COALESCE\(COLUMN_NAME, ''\)`).
+			WithArgs("orders_db", "customers").
+			WillReturnRows(sqlmock.NewRows([]string{"INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME"}))
+		mock.ExpectRollback()
+
+		stagingTarget := mysqlTarget
+		stagingTarget.EnvironmentTier = model.EnvironmentTierStaging
+		stagingTarget.ConnectionContext.Environment = "staging"
+		access := NewTargetAccessResolver(
+			precheckFakeTargetRepo{targets: []model.QueryTarget{stagingTarget}},
+			precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+				22: {ResourceID: 22, Engine: "mysql", CredentialRef: "RO_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+			}},
+			precheckFakeResolver{dsns: map[string]string{"RO_DSN": "ro_user:secret@tcp(127.0.0.1:3306)/orders_db"}},
+		)
+		inspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), access, nil, nil, nil)
+		inspector.mysqlDBOpener = func(dsn string) (*sql.DB, func(), error) { return db, func() {}, nil }
+
+		lintRes, err := sqllint.Lint(sqllint.EngineMySQL, "UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.status = 'queued' WHERE o.id = 1")
+		if err != nil {
+			t.Fatalf("sqllint.Lint: %v", err)
+		}
+		outcome, err := inspector.Inspect(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: "orders_db",
+		})
+		if err != nil {
+			t.Fatalf("Inspect unexpected err = %v", err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations: %v", err)
+		}
+		for _, f := range outcome.LiveFindings {
+			if f.RuleCode == sqllint.RuleLiveImpactHighRows {
+				t.Fatalf("read-only joined customers table must not trigger LIVE_IMPACT_HIGH_ROWS, got %+v", outcome.LiveFindings)
+			}
 		}
 	})
 }

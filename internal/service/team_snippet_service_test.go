@@ -122,6 +122,7 @@ func TestTeamSQLSnippetService_ReadOnlyASTAndAuthValidation(t *testing.T) {
 		{"mysql", "SELECT 1; DROP TABLE orders"},
 		{"mysql", "SELECT SLEEP(10)"},
 		{"mysql", "SELECT /*!50000 1 */ FROM orders LIMIT 1"},
+		{"mysql", "SELECT 1--1/*!90000 INTO OUTFILE '/tmp/pwn' */"},
 		{"tidb", "SELECT /*!40100 1 */ FROM orders LIMIT 1"},
 		{"tidb", "UPDATE orders SET status = 'x' WHERE id = 1"},
 		{"postgresql", "UPDATE orders SET status = 'x' WHERE id = 1"},

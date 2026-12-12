@@ -401,10 +401,14 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 		t.Fatalf("expected critical ack metadata in change.approved audit, got %s", approvedAuditDetails)
 	}
 
-	// 4. Change C with ZERO prechecks approves 100% unchanged (v1.3.0 backward compatibility)!
+	// 4. Change C with ZERO prechecks approves 100% unchanged (v1.3.0 backward compatibility),
+	// and attempting to attach a FIRST precheck post-submit (pending_approval) is refused with 409!
 	changeC := createChange("Zero Precheck Standard Change")
 	if rec := doBearer(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", changeC.ID), editorReqTok); rec.Code != http.StatusOK {
 		t.Fatalf("submit change C = %d", rec.Code)
+	}
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeC.ID), editorReqTok, `{"engine":"mysql","sql":"SELECT 1"}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "change_invalid_transition") {
+		t.Fatalf("first precheck attach on pending_approval = %d body=%s, want 409 change_invalid_transition", rec.Code, rec.Body.String())
 	}
 	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", changeC.ID), editorRevTok, `{}`); rec.Code != http.StatusOK {
 		t.Fatalf("approve zero-precheck change C = %d, want 200; body=%s", rec.Code, rec.Body.String())
@@ -526,6 +530,27 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 		if !strings.Contains(mBody, want) {
 			t.Fatalf("GET /metrics missing %q", want)
 		}
+	}
+
+	// 6. Staging lint-only precheck MFA regression guard: with require_mfa_for_production_access = 1,
+	// a non-MFA staging operator attaching a lint-only precheck (targetResourceId == nil) MUST be able
+	// to read both GET /changes/{id}/sql-prechecks and GET /changes/{id}/sql-prechecks/{precheckId} (200 OK).
+	mustExec(t, db, `UPDATE security_policies SET require_mfa_for_production_access = 1 WHERE id = 1`)
+	changeMFA := createChange("Staging Lint-Only Under Prod MFA Policy")
+	rec = doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeMFA.ID), editorReqTok, `{"engine":"mysql","sql":"UPDATE orders SET status = 'archived' WHERE id = 1 LIMIT 1"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("non-MFA staging lint-only attach under prod MFA policy = %d, want 201; body=%s", rec.Code, rec.Body.String())
+	}
+	var preMFA model.ChangeSQLPrecheck
+	_ = json.Unmarshal(rec.Body.Bytes(), &preMFA)
+	if preMFA.TargetResourceID != nil || preMFA.TargetEnvironmentTier != nil {
+		t.Fatalf("expected lint-only precheck with nil target fields, got targetID=%v tier=%v", preMFA.TargetResourceID, preMFA.TargetEnvironmentTier)
+	}
+	if rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/changes/%d/sql-prechecks", changeMFA.ID), editorReqTok); rec.Code != http.StatusOK {
+		t.Fatalf("non-MFA staging list lint-only prechecks under prod MFA policy = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/changes/%d/sql-prechecks/%d", changeMFA.ID, preMFA.ID), editorReqTok); rec.Code != http.StatusOK {
+		t.Fatalf("non-MFA staging get lint-only precheck under prod MFA policy = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
 }
 

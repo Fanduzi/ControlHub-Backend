@@ -15493,8 +15493,9 @@ paths:
         target impact inspection (Tier A catalog metadata + Tier B double-guarded
         synthesized SELECT EXPLAIN) outside the control-plane DB transaction,
         then persists an append-only change_sql_prechecks record and atomic
-        change.sql_precheck.attached audit event. Allowed only while change
-        status is draft or pending_approval.
+        change.sql_precheck.attached audit event. Allowed for any SQL while change
+        status is draft; while pending_approval, allowed strictly to re-run
+        precheck evidence for an already-attached sqlSha256.
       operationId: attachChangeSQLPrecheck
       security:
         - bearerAuth: []
@@ -15544,7 +15545,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Change request is not in draft/pending_approval or target engine is unsupported
+          description: Change request is not in draft (or pending_approval re-run of an already-attached sqlSha256), or target engine is unsupported
           content:
             application/json:
               schema:

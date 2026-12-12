@@ -104,7 +104,7 @@ func scanFallbackSegment(toks []sqlToken, engine string, stmtIdx int) []Finding 
 				Suggestion:     "Remove LOAD statements from governed change scripts.",
 			})
 		}
-		if first == "COPY" {
+		if first == "COPY" || hasSeq("COPY") {
 			for i, tk := range toks {
 				if tk.kind == tokWord && tk.upper == "PROGRAM" {
 					findings = append(findings, Finding{
@@ -168,7 +168,7 @@ func scanFallbackSegment(toks []sqlToken, engine string, stmtIdx int) []Finding 
 		hasSeq("SET", "GLOBAL") || hasSeq("SET", "PERSIST") || hasSeq("SET", "PERSIST_ONLY") ||
 		hasSeq("SECURITY", "DEFINER") || hasSeq("SET", "ROLE") || hasSeq("RESET", "ROLE") ||
 		hasSeq("SET", "SESSION", "AUTHORIZATION") ||
-		hasSeq("ALTER", "DEFAULT", "PRIVILEGES") || hasSeq("OWNER", "TO") || hasSeq("DROP", "OWNED")
+		hasSeq("ALTER", "DEFAULT", "PRIVILEGES") || hasSeq("OWNER", "TO") || hasSeq("DROP", "OWNED") || hasSeq("REASSIGN", "OWNED")
 	if !privEscalation && engine == EngineMySQL && (first == "CREATE" || first == "ALTER") && hasSeq("DEFINER") && !hasSeq("SQL", "SECURITY", "INVOKER") {
 		privEscalation = true
 	}
@@ -205,7 +205,7 @@ func scanFallbackSegment(toks []sqlToken, engine string, stmtIdx int) []Finding 
 
 	// 4. Destructive DROP TABLE / DROP PARTITION / DROP OWNED / TRUNCATE (critical)
 	if hasSeq("DROP", "TABLE") || hasSeq("DROP", "TEMPORARY", "TABLE") || hasSeq("DROP", "PARTITION") ||
-		hasSeq("DROP", "OWNED") || first == "TRUNCATE" {
+		hasSeq("DROP", "OWNED") || hasSeq("TRUNCATE") {
 		findings = append(findings, Finding{
 			RuleCode:       RuleDestructiveDropOrTruncate,
 			Severity:       SeverityCritical,
@@ -216,25 +216,60 @@ func scanFallbackSegment(toks []sqlToken, engine string, stmtIdx int) []Finding 
 		})
 	}
 
-	// 5. Unfiltered UPDATE / DELETE (critical)
-	if first == "UPDATE" || first == "DELETE" {
-		hasWhere := false
-		for _, tk := range toks[1:] {
-			if tk.kind == tokWord && tk.upper == "WHERE" {
-				hasWhere = true
+	// 5. Unfiltered UPDATE / DELETE (critical), including embedded DML inside malformed
+	// WITH / EXPLAIN ANALYZE / COPY (...) / CREATE RULE wrappers.
+	if first == "UPDATE" || first == "DELETE" || first == "WITH" || first == "EXPLAIN" || first == "COPY" || first == "CREATE" {
+		for i, tk := range toks {
+			if tk.kind != tokWord || (tk.upper != "UPDATE" && tk.upper != "DELETE") {
+				continue
+			}
+			// Ignore ON DELETE / ON UPDATE referential clauses and RULE triggers (ON DELETE TO).
+			if i > 0 && toks[i-1].kind == tokWord && toks[i-1].upper == "ON" {
+				continue
+			}
+			// Check whether a WHERE clause exists within the same parenthesized scope (or remainder).
+			depth := 0
+			hasWhere := false
+			for j := i + 1; j < len(toks); j++ {
+				if toks[j].kind == tokSymbol && toks[j].raw == "(" {
+					depth++
+					continue
+				}
+				if toks[j].kind == tokSymbol && toks[j].raw == ")" {
+					if depth == 0 {
+						break
+					}
+					depth--
+					continue
+				}
+				if depth == 0 && toks[j].kind == tokWord && toks[j].upper == "WHERE" {
+					hasWhere = true
+					break
+				}
+			}
+			if !hasWhere {
+				findings = append(findings, Finding{
+					RuleCode:       RuleDMLMissingWhere,
+					Severity:       SeverityCritical,
+					Category:       CategoryDestructive,
+					StatementIndex: stmtIdx,
+					Message:        tk.upper + " statement is missing a WHERE clause and will affect every row",
+					Suggestion:     "Add an explicit indexed WHERE filter predicate before running this DML change.",
+				})
 				break
 			}
 		}
-		if !hasWhere {
-			findings = append(findings, Finding{
-				RuleCode:       RuleDMLMissingWhere,
-				Severity:       SeverityCritical,
-				Category:       CategoryDestructive,
-				StatementIndex: stmtIdx,
-				Message:        first + " statement is missing a WHERE clause and will affect every row",
-				Suggestion:     "Add an explicit indexed WHERE filter predicate before running this DML change.",
-			})
-		}
+	}
+	if first == "EXPLAIN" && hasSeq("ANALYZE") &&
+		(hasSeq("INSERT") || hasSeq("UPDATE") || hasSeq("DELETE") || hasSeq("MERGE") || hasSeq("CREATE") || hasSeq("ALTER") || hasSeq("DROP") || hasSeq("TRUNCATE")) {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDDLLockRisk,
+			Severity:       SeverityHigh,
+			Category:       CategoryDestructive,
+			StatementIndex: stmtIdx,
+			Message:        "EXPLAIN ANALYZE actually executes the wrapped mutating statement on the target database",
+			Suggestion:     "Remove ANALYZE from EXPLAIN before reviewing mutating SQL statements.",
+		})
 	}
 
 	// 6. Dynamic SQL / DO block (high)
