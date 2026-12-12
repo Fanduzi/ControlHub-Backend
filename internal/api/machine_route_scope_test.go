@@ -306,6 +306,14 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"scheduled job runs stays operator session only", http.MethodGet, "/ops/schedules/1/runs", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"scheduled job trigger stays operator session only", http.MethodPost, "/ops/schedules/1/trigger", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"expiry radar stays operator session only", http.MethodGet, "/ops/expiry-radar", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"status overview stays operator session only", http.MethodGet, "/status/overview", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incident status updates list stays operator session only", http.MethodGet, "/incidents/1/status-updates", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incident status updates create stays operator session only", http.MethodPost, "/incidents/1/status-updates", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"incident status updates update stays operator session only", http.MethodPatch, "/incidents/1/status-updates/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin status components list stays operator session only", http.MethodGet, "/admin/status-page/components", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin status components create stays operator session only", http.MethodPost, "/admin/status-page/components", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin status components update stays operator session only", http.MethodPatch, "/admin/status-page/components/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"admin status components delete stays operator session only", http.MethodDelete, "/admin/status-page/components/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -346,6 +354,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.ComplianceService = &stubComplianceBoundaryAPI{}
 			server.deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
 			server.deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
+			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

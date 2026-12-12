@@ -11,9 +11,9 @@ import (
 )
 
 func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
-	reg := NewRegistry("1.5.1")
+	reg := NewRegistry("1.6.0")
 
-	// Before any event fires, all 12 v1.2–v1.5 metric families must already be
+	// Before any event fires, all v1.2–v1.6 metric families must already be
 	// deterministically emitted with zero values (zero cold-start blind spots).
 	var preBuf bytes.Buffer
 	reg.WritePrometheus(&preBuf)
@@ -33,6 +33,13 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		"controlhub_kms_operation_duration_seconds_sum",
 		"controlhub_kms_operation_duration_seconds_count",
 		"controlhub_compliance_exports_total",
+		"controlhub_scheduler_runs_total",
+		"controlhub_scheduler_run_duration_seconds_bucket",
+		"controlhub_scheduler_run_duration_seconds_sum",
+		"controlhub_scheduler_run_duration_seconds_count",
+		"controlhub_active_probes_total",
+		"controlhub_tls_scans_total",
+		"controlhub_expiry_alerts_total",
 	} {
 		if !strings.Contains(pre, family) {
 			t.Fatalf("pre-seeded WritePrometheus output missing %q", family)
@@ -63,6 +70,21 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 	reg.RecordComplianceExport("succeeded")
 	reg.RecordComplianceExport("truncated")
 	reg.RecordComplianceExport("failed")
+	reg.RecordSchedulerRun("active_health_probe", "succeeded", 200*time.Millisecond)
+	reg.RecordSchedulerRun("tls_cert_scan", "lease_expired", 0)
+	reg.RecordSchedulerRun("evil_job_id_42", "succeeded", time.Second)
+	reg.RecordActiveProbe("https", "healthy")
+	reg.RecordActiveProbe("tcp", "warning")  // normalizes to degraded
+	reg.RecordActiveProbe("tls", "critical") // normalizes to unhealthy
+	reg.RecordActiveProbe("dns", "skipped")
+	reg.RecordActiveProbe("ftp_evil", "healthy")
+	reg.RecordTLSScan("verified")
+	reg.RecordTLSScan("ok") // normalizes to verified
+	reg.RecordTLSScan("expired")
+	reg.RecordTLSScan("bogus_cert_host")
+	reg.RecordExpiryAlert("tls_cert", "7d")
+	reg.RecordExpiryAlert("query_access_grant", "expiring_1h")
+	reg.RecordExpiryAlert("machine_credential", "evil_bucket")
 
 	var buf bytes.Buffer
 	reg.WritePrometheus(&buf)
@@ -97,13 +119,28 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		`controlhub_compliance_exports_total{result="succeeded"} 1`,
 		`controlhub_compliance_exports_total{result="truncated"} 1`,
 		`controlhub_compliance_exports_total{result="failed"} 1`,
+		`controlhub_scheduler_runs_total{job_kind="active_health_probe",result="succeeded"} 1`,
+		`controlhub_scheduler_runs_total{job_kind="tls_cert_scan",result="lease_expired"} 1`,
+		`controlhub_scheduler_run_duration_seconds_count{job_kind="active_health_probe"} 1`,
+		`controlhub_scheduler_run_duration_seconds_bucket{job_kind="active_health_probe",le="0.25"} 1`,
+		`controlhub_scheduler_run_duration_seconds_bucket{job_kind="active_health_probe",le="0.1"} 0`,
+		// Lease expirations must NOT skew scheduler duration histograms.
+		`controlhub_scheduler_run_duration_seconds_count{job_kind="tls_cert_scan"} 0`,
+		`controlhub_active_probes_total{protocol="https",result="healthy"} 1`,
+		`controlhub_active_probes_total{protocol="tcp",result="degraded"} 1`,
+		`controlhub_active_probes_total{protocol="tls",result="unhealthy"} 1`,
+		`controlhub_active_probes_total{protocol="dns",result="skipped"} 1`,
+		`controlhub_tls_scans_total{result="verified"} 2`,
+		`controlhub_tls_scans_total{result="expired"} 1`,
+		`controlhub_expiry_alerts_total{item_kind="tls_cert",bucket="7d"} 1`,
+		`controlhub_expiry_alerts_total{item_kind="query_access_grant",bucket="expiring_1h"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("WritePrometheus missing %q", want)
 		}
 	}
 
-	for _, forbidden := range []string{"evil_user_resource_123", "bogus_status", "p99_invalid", "spoofed_tenant_99"} {
+	for _, forbidden := range []string{"evil_user_resource_123", "bogus_status", "p99_invalid", "spoofed_tenant_99", "evil_job_id_42", "ftp_evil", "bogus_cert_host", "evil_bucket"} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("WritePrometheus leaked unbounded label %q", forbidden)
 		}
@@ -111,7 +148,7 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 }
 
 func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
-	reg := NewRegistry("1.5.1")
+	reg := NewRegistry("1.6.0")
 
 	const (
 		writers    = 8
@@ -156,6 +193,11 @@ func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
 				reg.RecordKMSOperation("vault_transit", "wrap", "ok", time.Duration(1+id)*time.Millisecond)
 				reg.RecordKMSOperation("vault_transit", "unwrap", "cache_hit", time.Microsecond)
 				reg.RecordComplianceExport("succeeded")
+				reg.RecordSchedulerRun("active_health_probe", "succeeded", time.Duration(10+id)*time.Millisecond)
+				reg.RecordSchedulerRun("tls_cert_scan", "lease_expired", 0)
+				reg.RecordActiveProbe("https", "healthy")
+				reg.RecordTLSScan("verified")
+				reg.RecordExpiryAlert("tls_cert", "7d")
 			}
 		}(w)
 	}
@@ -183,6 +225,13 @@ func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
 		fmt.Sprintf(`controlhub_kms_operation_duration_seconds_count{provider="vault_transit",operation="wrap"} %d`, total),
 		`controlhub_kms_operation_duration_seconds_count{provider="vault_transit",operation="unwrap"} 0`,
 		fmt.Sprintf(`controlhub_compliance_exports_total{result="succeeded"} %d`, total),
+		fmt.Sprintf(`controlhub_scheduler_runs_total{job_kind="active_health_probe",result="succeeded"} %d`, total),
+		fmt.Sprintf(`controlhub_scheduler_runs_total{job_kind="tls_cert_scan",result="lease_expired"} %d`, total),
+		fmt.Sprintf(`controlhub_scheduler_run_duration_seconds_count{job_kind="active_health_probe"} %d`, total),
+		`controlhub_scheduler_run_duration_seconds_count{job_kind="tls_cert_scan"} 0`,
+		fmt.Sprintf(`controlhub_active_probes_total{protocol="https",result="healthy"} %d`, total),
+		fmt.Sprintf(`controlhub_tls_scans_total{result="verified"} %d`, total),
+		fmt.Sprintf(`controlhub_expiry_alerts_total{item_kind="tls_cert",bucket="7d"} %d`, total),
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("final WritePrometheus missing %q", want)

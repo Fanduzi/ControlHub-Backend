@@ -222,7 +222,7 @@ func (r *ScheduledJobRepository) ReapExpiredDisabledLeases(ctx context.Context, 
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		select j.id, j.last_run_id
+		select j.id, j.job_kind, j.last_run_id
 		from ops_scheduled_jobs j
 		where j.enabled = 0
 		  and j.status = 'running'
@@ -236,14 +236,15 @@ func (r *ScheduledJobRepository) ReapExpiredDisabledLeases(ctx context.Context, 
 	}
 
 	type staleDisabled struct {
-		jobID uint64
-		runID *uint64
+		jobID   uint64
+		jobKind string
+		runID   *uint64
 	}
 	var stale []staleDisabled
 	for rows.Next() {
 		var item staleDisabled
 		var lastRun sql.Null[uint64]
-		if scanErr := rows.Scan(&item.jobID, &lastRun); scanErr != nil {
+		if scanErr := rows.Scan(&item.jobID, &item.jobKind, &lastRun); scanErr != nil {
 			rows.Close()
 			return 0, fmt.Errorf("scan expired disabled lease: %w", scanErr)
 		}
@@ -291,6 +292,11 @@ func (r *ScheduledJobRepository) ReapExpiredDisabledLeases(ctx context.Context, 
 
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit reap expired disabled leases tx: %w", err)
+	}
+	if r.onDisabledLeaseExpired != nil {
+		for _, item := range stale {
+			r.onDisabledLeaseExpired(item.jobKind)
+		}
 	}
 	return len(stale), nil
 }

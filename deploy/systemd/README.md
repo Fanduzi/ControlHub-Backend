@@ -9,7 +9,7 @@ Hardened single-binary Linux deployment for operators running ControlHub directl
 Download the `linux_amd64` or `linux_arm64` release tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Fanduzi/ControlHub-Backend/releases), verify checksums and SLSA provenance, and install `/usr/local/bin/controlhub`:
 
 ```bash
-VERSION="v1.5.1"
+VERSION="v1.6.0"
 ARCH="amd64" # or arm64
 
 sha256sum -c SHA256SUMS.txt --ignore-missing

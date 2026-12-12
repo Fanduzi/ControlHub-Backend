@@ -33,4 +33,28 @@ func registerPhase2Routes(
 	if deps.ExpiryRadarService != nil {
 		router.With(requireUser).Get("/ops/expiry-radar", handleListExpiryRadar(deps.ExpiryRadarService))
 	}
+	if deps.StatusPageService != nil {
+		// Authenticated zero-trust company status page: accessible to ALL active
+		// authenticated users (admin, editor, viewer, global, and scoped).
+		router.With(requireUser).Get("/status/overview", handleGetStatusOverview(deps.StatusPageService))
+
+		// Curated stakeholder incident updates (live AccessScope on parent incident).
+		router.With(requireUser).Get("/incidents/{id}/status-updates", handleListIncidentStatusUpdates(deps.StatusPageService))
+		router.Group(func(r chi.Router) {
+			r.Use(requireUser)
+			r.Use(requireNonViewerActor(emitter))
+			r.Post("/incidents/{id}/status-updates", handleCreateIncidentStatusUpdate(deps.StatusPageService))
+			r.Patch("/incidents/{id}/status-updates/{updateId}", handleUpdateIncidentStatusUpdate(deps.StatusPageService))
+		})
+
+		// Global admin-only status page component curation (RouterAdmin).
+		router.Group(func(r chi.Router) {
+			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/status-page/components", handleListStatusPageComponents(deps.StatusPageService))
+			r.Post("/admin/status-page/components", handleCreateStatusPageComponent(deps.StatusPageService))
+			r.Patch("/admin/status-page/components/{id}", handleUpdateStatusPageComponent(deps.StatusPageService))
+			r.Delete("/admin/status-page/components/{id}", handleDeleteStatusPageComponent(deps.StatusPageService))
+		})
+	}
 }

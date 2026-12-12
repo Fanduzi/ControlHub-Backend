@@ -48,6 +48,7 @@ type Dependencies struct {
 	ComplianceService       complianceAPI
 	ScheduledJobService     scheduledJobAPI
 	ExpiryRadarService      expiryRadarAPI
+	StatusPageService       statusPageAPI
 	PersonalQueryBudget     service.PersonalQueryBudget
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry

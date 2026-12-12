@@ -26,7 +26,7 @@ const (
 	MaxProbeBodyBytes       = 4 << 10 // 4 KiB cap, discarded without reporting
 	TLSWarningExpiryWindow  = 14 * 24 * time.Hour
 	TLSCriticalExpiryWindow = 3 * 24 * time.Hour
-	DefaultUserAgent        = "ControlHub-Health-Probe/1.5.1"
+	DefaultUserAgent        = "ControlHub-Health-Probe/1.6.0"
 )
 
 // ResolvedTarget is a validated read-only health probe target derived strictly

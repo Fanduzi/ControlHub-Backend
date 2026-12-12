@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.5.1
+  version: 1.6.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -14981,6 +14981,399 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /status/overview:
+    get:
+      summary: Get authenticated company service status overview
+      description: >
+        Returns the strictly redacted company-wide service status overview for
+        ALL active authenticated operator sessions (admin, editor, viewer,
+        global, and scoped; anonymous receives 401, machine credentials receive
+        403 machine_scope_denied). Projects ONLY admin-curated published
+        status_page_components with derived operational status and optional 30d
+        availability SLO summaries, active and recent (7d) incidents carrying
+        published human-curated stakeholder updates, and active/upcoming (14d)
+        maintenance_window rows with internal reasons stripped. Never discloses
+        unpublished services, raw incident titles/summaries, postmortems, alerts,
+        internal timeline notes, user emails/IDs, hostnames/IPs, repository URLs,
+        or change_freeze windows.
+      operationId: getStatusOverview
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Authenticated zero-trust company service status overview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusOverviewResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /incidents/{id}/status-updates:
+    get:
+      summary: List curated stakeholder status updates for an incident
+      description: >
+        Returns stakeholder status updates authored for an incident within the
+        caller's live AccessScope (out-of-scope or missing incidents return 404
+        incident_not_found). Never discloses author email addresses.
+      operationId: listIncidentStatusUpdates
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Curated stakeholder status updates ordered newest-first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentStatusUpdateListResponse"
+        "400":
+          description: Invalid incident path parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident not found or outside caller AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a curated stakeholder status update for an incident
+      description: >
+        Authors a plain-text stakeholder update on an in-scope incident and
+        atomically appends incident_timeline_events and audit_events entries.
+        Read-only viewers are rejected with 403 forbidden.
+      operationId: createIncidentStatusUpdate
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IncidentStatusUpdateCreateRequest"
+      responses:
+        "201":
+          description: Curated stakeholder status update created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentStatusUpdate"
+        "400":
+          description: Validation error (invalid phase, impact, or non-plain-text payload)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot author stakeholder status updates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident not found or outside caller AccessScope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /incidents/{id}/status-updates/{updateId}:
+    patch:
+      summary: Edit or retract a curated stakeholder status update
+      description: >
+        Updates plain-text fields, phase/impact, or publication state
+        (isPublished: false retracts the update immediately from /status/overview)
+        on an in-scope incident with atomic audit and timeline records.
+      operationId: updateIncidentStatusUpdate
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: updateId
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IncidentStatusUpdatePatchRequest"
+      responses:
+        "200":
+          description: Curated stakeholder status update updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentStatusUpdate"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Read-only viewer role cannot edit or retract stakeholder status updates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Incident or status update not found (including mismatched incident_id)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/status-page/components:
+    get:
+      summary: List admin-curated status page components
+      description: >
+        Global administrator operator-session-only listing of all curated
+        status_page_components bound to CMDB service CIs (machine credentials
+        rejected with 403 machine_scope_denied).
+      operationId: listStatusPageComponents
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Curated status page components ordered by displayOrder ASC, id ASC
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusPageComponentListResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create an opt-in status page component
+      description: >
+        Global administrator operator-session-only creation binding an active
+        non-archived service CI to a stakeholder-safe status page component with
+        atomic status_component.created audit trail.
+      operationId: createStatusPageComponent
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StatusPageComponentCreateRequest"
+      responses:
+        "201":
+          description: Status page component created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusPageComponent"
+        "400":
+          description: Validation error (non-service CI or invalid plain-text field)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target service CI not found or archived
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Service CI is already registered as a status page component or workspace cap reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/status-page/components/{id}:
+    patch:
+      summary: Update an admin-curated status page component
+      description: >
+        Global administrator operator-session-only partial update of curated
+        display metadata, grouping, ordering, or publication flag with atomic
+        status_component.updated audit trail.
+      operationId: updateStatusPageComponent
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StatusPageComponentPatchRequest"
+      responses:
+        "200":
+          description: Status page component updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusPageComponent"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Status page component not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an admin-curated status page component
+      description: >
+        Global administrator operator-session-only removal of a curated status
+        page component with atomic status_component.deleted audit trail.
+      operationId: deleteStatusPageComponent
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Status page component deleted
+        "400":
+          description: Invalid component id path parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Status page component not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     machineCredential:
@@ -17681,6 +18074,9 @@ components:
             - service_unavailable
             - slo_conflict
             - slo_not_found
+            - status_component_conflict
+            - status_component_not_found
+            - status_update_not_found
             - target_version_changed
             - team_archived
             - team_member_not_found
@@ -24855,3 +25251,421 @@ components:
             $ref: "#/components/schemas/ExpiryRadarItem"
         pageInfo:
           $ref: "#/components/schemas/PageInfo"
+    StatusPageOperationalStatus:
+      type: string
+      enum: [operational, degraded, partial_outage, major_outage, maintenance]
+    StatusUpdatePhase:
+      type: string
+      enum: [investigating, identified, monitoring, resolved]
+    StatusUpdateImpactLevel:
+      type: string
+      enum: [none, minor, major, critical]
+    StatusPageComponent:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - resourceId
+        - resourceName
+        - environmentSlug
+        - environmentTier
+        - displayName
+        - componentGroup
+        - description
+        - displayOrder
+        - isPublished
+        - createdByUserId
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        environmentSlug:
+          type: string
+        environmentTier:
+          type: string
+        displayName:
+          type: string
+          maxLength: 120
+        componentGroup:
+          type: string
+          maxLength: 80
+        description:
+          type: string
+          maxLength: 500
+        displayOrder:
+          type: integer
+        isPublished:
+          type: boolean
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    StatusPageComponentListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusPageComponent"
+    StatusPageComponentCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [resourceId, displayName]
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 120
+        componentGroup:
+          type: string
+          minLength: 1
+          maxLength: 80
+          default: Core Services
+        description:
+          type: string
+          maxLength: 500
+        displayOrder:
+          type: integer
+          minimum: -100000
+          maximum: 100000
+        isPublished:
+          type: boolean
+          default: true
+    StatusPageComponentPatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 120
+        componentGroup:
+          type: string
+          minLength: 1
+          maxLength: 80
+        description:
+          type: string
+          maxLength: 500
+        displayOrder:
+          type: integer
+          minimum: -100000
+          maximum: 100000
+        isPublished:
+          type: boolean
+    IncidentStatusUpdate:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - incidentId
+        - statusPhase
+        - impactLevel
+        - headline
+        - message
+        - isPublished
+        - authorUserId
+        - authorDisplayName
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        incidentId:
+          type: integer
+          format: int64
+          minimum: 1
+        statusPhase:
+          $ref: "#/components/schemas/StatusUpdatePhase"
+        impactLevel:
+          $ref: "#/components/schemas/StatusUpdateImpactLevel"
+        headline:
+          type: string
+          minLength: 1
+          maxLength: 160
+        message:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        isPublished:
+          type: boolean
+        authorUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        authorDisplayName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    IncidentStatusUpdateListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/IncidentStatusUpdate"
+    IncidentStatusUpdateCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [statusPhase, impactLevel, headline, message]
+      properties:
+        statusPhase:
+          $ref: "#/components/schemas/StatusUpdatePhase"
+        impactLevel:
+          $ref: "#/components/schemas/StatusUpdateImpactLevel"
+        headline:
+          type: string
+          minLength: 1
+          maxLength: 160
+        message:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        isPublished:
+          type: boolean
+          default: true
+    IncidentStatusUpdatePatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        statusPhase:
+          $ref: "#/components/schemas/StatusUpdatePhase"
+        impactLevel:
+          $ref: "#/components/schemas/StatusUpdateImpactLevel"
+        headline:
+          type: string
+          minLength: 1
+          maxLength: 160
+        message:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        isPublished:
+          type: boolean
+    StatusOverviewSLOSummary:
+      type: object
+      additionalProperties: false
+      required: [sliKind, targetPercent, actualPercent, budgetStatus, dataStatus]
+      properties:
+        sliKind:
+          type: string
+          enum: [probe_availability, incident_availability]
+        targetPercent:
+          type: number
+        actualPercent:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        budgetStatus:
+          type: string
+          enum: [healthy, warning, critical, exhausted, insufficient_data]
+        dataStatus:
+          type: string
+          enum: [ok, insufficient_data]
+    StatusOverviewComponent:
+      type: object
+      additionalProperties: false
+      required: [id, displayName, componentGroup, description, displayOrder, status, slo30d]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        displayName:
+          type: string
+        componentGroup:
+          type: string
+        description:
+          type: string
+        displayOrder:
+          type: integer
+        status:
+          $ref: "#/components/schemas/StatusPageOperationalStatus"
+        slo30d:
+          oneOf:
+            - $ref: "#/components/schemas/StatusOverviewSLOSummary"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    StatusOverviewComponentGroup:
+      type: object
+      additionalProperties: false
+      required: [name, status, components]
+      properties:
+        name:
+          type: string
+        status:
+          $ref: "#/components/schemas/StatusPageOperationalStatus"
+        components:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusOverviewComponent"
+    StatusOverviewIncidentUpdate:
+      type: object
+      additionalProperties: false
+      required: [id, statusPhase, impactLevel, headline, message, createdAt, updatedAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        statusPhase:
+          $ref: "#/components/schemas/StatusUpdatePhase"
+        impactLevel:
+          $ref: "#/components/schemas/StatusUpdateImpactLevel"
+        headline:
+          type: string
+        message:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    StatusOverviewIncident:
+      type: object
+      additionalProperties: false
+      required:
+        - incidentId
+        - incidentKey
+        - status
+        - severity
+        - currentPhase
+        - currentImpact
+        - headline
+        - latestUpdateAt
+        - affectedComponentIds
+        - updates
+      properties:
+        incidentId:
+          type: integer
+          format: int64
+          minimum: 1
+        incidentKey:
+          type: string
+        status:
+          type: string
+          enum: [triggered, acknowledged, mitigated, resolved]
+        severity:
+          type: string
+          enum: [p1, p2, p3, p4]
+        currentPhase:
+          $ref: "#/components/schemas/StatusUpdatePhase"
+        currentImpact:
+          $ref: "#/components/schemas/StatusUpdateImpactLevel"
+        headline:
+          type: string
+        latestUpdateAt:
+          type: string
+          format: date-time
+        affectedComponentIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        updates:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusOverviewIncidentUpdate"
+    StatusOverviewMaintenanceWindow:
+      type: object
+      additionalProperties: false
+      required: [id, name, status, startsAt, endsAt, affectedComponentIds]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+        status:
+          type: string
+          enum: [in_progress, scheduled]
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        affectedComponentIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+    StatusOverviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - overallStatus
+        - generatedAt
+        - groups
+        - activeIncidents
+        - recentIncidents
+        - maintenanceWindows
+      properties:
+        overallStatus:
+          $ref: "#/components/schemas/StatusPageOperationalStatus"
+        generatedAt:
+          type: string
+          format: date-time
+        groups:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusOverviewComponentGroup"
+        activeIncidents:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusOverviewIncident"
+        recentIncidents:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusOverviewIncident"
+        maintenanceWindows:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatusOverviewMaintenanceWindow"

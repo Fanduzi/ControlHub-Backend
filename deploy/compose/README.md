@@ -1,10 +1,10 @@
 # ControlHub Zero-K8s Production Stack (Docker Compose)
 
-Turnkey, hardened single-host production deployment kit for ControlHub (`v1.5.1`) with **zero Kubernetes required**:
+Turnkey, hardened single-host production deployment kit for ControlHub (`v1.6.0`) with **zero Kubernetes required**:
 
 - **`mysql`** (`mysql:8.0`): `utf8mb4` + named volume, bound strictly to the internal Docker network (`controlhub_internal`, zero host ports exposed).
 - **`migrate`**: one-shot init service running `/controlhub migrate up` (`restart: "no"`). The API server never auto-migrates on startup.
-- **`controlhub`** (`ghcr.io/fanduzi/controlhub:v1.5.1`): non-root (`65532:65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, built-in `/controlhub healthcheck` probing `/readyz`, 35s graceful query drain, and authenticated zero-DB-scrape `/metrics`.
+- **`controlhub`** (`ghcr.io/fanduzi/controlhub:v1.6.0`): non-root (`65532:65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, built-in `/controlhub healthcheck` probing `/readyz`, 35s graceful query drain, and authenticated zero-DB-scrape `/metrics`.
 - **`caddy`** (`caddy:2.9-alpine`): automatic HTTPS reverse proxy (`Caddyfile`) with security headers and external `/metrics` denial.
 - **Optional `--profile observability`**: `prometheus:v3.2.1` (mounting all 20 ControlHub alert rules via `deploy/observability/prometheus-rules.yml`), `alertmanager:v0.28.1` (ready to route back to `/api/v1/alert-webhooks/{integrationKey}`), and `grafana:11.6.0` (auto-provisioning the Prometheus datasource and all 23 panels from `deploy/observability/grafana-dashboard.json` — zero manual JSON import).
 - **Optional `--profile vault`**: non-production HashiCorp Vault dev server demonstrating how to wire external Vault Transit envelope KMS (`ev1.`) without Kubernetes.
@@ -23,7 +23,7 @@ controlhub init --mode compose --out . --console-origin https://controlhub.examp
 
 # Or via Docker (no local Go toolchain required):
 docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
-  ghcr.io/fanduzi/controlhub:v1.5.1 \
+  ghcr.io/fanduzi/controlhub:v1.6.0 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 ```
 

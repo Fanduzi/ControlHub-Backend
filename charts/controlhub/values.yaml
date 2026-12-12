@@ -210,6 +210,20 @@ pgLockEvidence:
 # Positive Machine Principal ID with exclusive inventory:catalog-sync scope (empty disables git catalog sync).
 catalogCollectorId: ""
 
+# Built-in multi-replica HA scheduler (active_health_probe, tls_cert_scan,
+# expiry_radar_sweep, read-only runbook_dry_run). Zero secrets belong here.
+builtinScheduler:
+  enabled: true
+  pollInterval: "10s"
+  leaseDuration: "60s"
+  concurrency: 8
+  # Fail-closed inside the API server pod (blocks RFC1918/ULA/CGNAT by default).
+  # Prefer probeAllowCidrs for least-privilege internal VPC probing.
+  probeAllowPrivate: false
+  # Optional comma-separated CIDR allowlist. When non-empty, acts as a STRICT
+  # EXCLUSIVE allowlist (still never overriding always-denied loopback/metadata/link-local ranges).
+  probeAllowCidrs: ""
+
 healthCollector:
   enabled: false
   schedule: "*/5 * * * *"

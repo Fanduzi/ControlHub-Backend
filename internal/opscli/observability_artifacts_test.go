@@ -33,7 +33,7 @@ var forbiddenHighCardinalityLabels = []string{
 func exportedControlHubMetricSchemas(t *testing.T) (string, map[string]map[string]struct{}) {
 	t.Helper()
 	zero := func() int64 { return 0 }
-	reg := metrics.NewRegistry("1.5.1").
+	reg := metrics.NewRegistry("1.6.0").
 		WithDBStats(stubDeployDBStats{}).
 		WithAuditCounters(zero, zero, zero).
 		WithWebhookCounters(zero, zero, zero)
@@ -190,6 +190,13 @@ func TestObservabilityRegistry_V12ToV15FamiliesAndCardinalityGuard(t *testing.T)
 		"controlhub_kms_operation_duration_seconds_sum":    {"provider", "operation"},
 		"controlhub_kms_operation_duration_seconds_count":  {"provider", "operation"},
 		"controlhub_compliance_exports_total":              {"result"},
+		"controlhub_scheduler_runs_total":                  {"job_kind", "result"},
+		"controlhub_scheduler_run_duration_seconds_bucket": {"job_kind", "le"},
+		"controlhub_scheduler_run_duration_seconds_sum":    {"job_kind"},
+		"controlhub_scheduler_run_duration_seconds_count":  {"job_kind"},
+		"controlhub_active_probes_total":                   {"protocol", "result"},
+		"controlhub_tls_scans_total":                       {"result"},
+		"controlhub_expiry_alerts_total":                   {"item_kind", "bucket"},
 	}
 
 	for metricName, wantLabels := range requiredFamilies {
@@ -256,6 +263,7 @@ func TestPrometheusAlerts_StrictSchemaPromQLAndLabelParity(t *testing.T) {
 		"controlhub.sre_pipeline": false,
 		"controlhub.integrations": false,
 		"controlhub.kms":          false,
+		"controlhub.scheduler":    false,
 	}
 	durationRe := regexp.MustCompile(`^\d+[smhd]$`)
 	validSeverity := map[string]bool{"critical": true, "warning": true, "info": true}
@@ -304,8 +312,13 @@ func TestPrometheusAlerts_StrictSchemaPromQLAndLabelParity(t *testing.T) {
 	if !hasComplianceAlert {
 		t.Fatal("controlhub.governance group must include ControlHubComplianceExportFailures")
 	}
-	if totalRules < 18 {
-		t.Fatalf("expected >= 18 alert rules across 6 groups, got %d", totalRules)
+	for _, wantAlert := range []string{"ControlHubSchedulerRunFailures", "ControlHubSchedulerLeaseExpirations", "ControlHubExpiryCriticalAlerts"} {
+		if _, ok := seenAlerts[wantAlert]; !ok {
+			t.Fatalf("controlhub.scheduler group missing required alert %q", wantAlert)
+		}
+	}
+	if totalRules < 21 {
+		t.Fatalf("expected >= 21 alert rules across 7 groups, got %d", totalRules)
 	}
 }
 
@@ -392,14 +405,14 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 	}
 	inspect(dash.Panels)
 
-	if rowCount < 5 {
-		t.Fatalf("expected >= 5 collapsible rows in grafana-dashboard.json, got %d", rowCount)
+	if rowCount < 6 {
+		t.Fatalf("expected >= 6 collapsible rows in grafana-dashboard.json, got %d", rowCount)
 	}
-	if vizCount < 20 {
-		t.Fatalf("expected >= 20 visualization panels in grafana-dashboard.json, got %d", vizCount)
+	if vizCount < 24 {
+		t.Fatalf("expected >= 24 visualization panels in grafana-dashboard.json, got %d", vizCount)
 	}
 
-	// Confirm every new v1.2–v1.5 operational metric family is visualized on the dashboard.
+	// Confirm every v1.2–v1.6 operational metric family is visualized on the dashboard.
 	for _, mustVisualize := range []string{
 		"controlhub_alert_intake_total",
 		"controlhub_incidents_total",
@@ -413,6 +426,11 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 		"controlhub_kms_operations_total",
 		"controlhub_kms_operation_duration_seconds_bucket",
 		"controlhub_compliance_exports_total",
+		"controlhub_scheduler_runs_total",
+		"controlhub_scheduler_run_duration_seconds_bucket",
+		"controlhub_active_probes_total",
+		"controlhub_tls_scans_total",
+		"controlhub_expiry_alerts_total",
 	} {
 		if _, ok := referencedMetrics[mustVisualize]; !ok {
 			t.Fatalf("grafana-dashboard.json must visualize metric %q", mustVisualize)

@@ -76,6 +76,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.ComplianceService = &stubComplianceBoundaryAPI{}
 	deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
 	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
+	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -325,6 +326,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.ComplianceService = &stubComplianceBoundaryAPI{}
 	deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
 	deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
+	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -387,6 +389,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/ops/schedules/1", ""},
 		{http.MethodGet, "/ops/schedules/1/runs", ""},
 		{http.MethodGet, "/ops/expiry-radar", ""},
+		{http.MethodGet, "/status/overview", ""},
+		{http.MethodGet, "/incidents/1/status-updates", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 	}
@@ -451,6 +455,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodPatch, "/ops/schedules/1", `{"version":1,"enabled":false}`},
 		{http.MethodDelete, "/ops/schedules/1", ""},
 		{http.MethodPost, "/ops/schedules/1/trigger", ""},
+		{http.MethodPost, "/incidents/1/status-updates", `{"statusPhase":"investigating","impactLevel":"minor","headline":"Viewer Update","message":"Should be blocked"}`},
+		{http.MethodPatch, "/incidents/1/status-updates/1", `{"isPublished":false}`},
 	}
 	for _, tc := range blockedMutations {
 		t.Run("viewer blocks "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -700,6 +706,14 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{}`
 	case "POST /runbook-executions/{id}/approve", "POST /runbook-executions/{id}/reject", "POST /runbook-executions/{id}/execute":
 		return `{}`
+	case "POST /incidents/{id}/status-updates":
+		return `{"statusPhase":"investigating","impactLevel":"minor","headline":"Boundary Status Update","message":"Investigating elevated latency."}`
+	case "PATCH /incidents/{id}/status-updates/{updateId}":
+		return `{"statusPhase":"monitoring","message":"Mitigation deployed."}`
+	case "POST /admin/status-page/components":
+		return `{"resourceId":1,"displayName":"Checkout API","componentGroup":"Core Services","description":"Customer checkout service"}`
+	case "PATCH /admin/status-page/components/{id}":
+		return `{"displayName":"Checkout API v2","isPublished":true}`
 	default:
 		return ""
 	}
@@ -1532,4 +1546,44 @@ type stubExpiryRadarBoundaryAPI struct{}
 
 func (*stubExpiryRadarBoundaryAPI) List(context.Context, service.AuthenticatedUser, model.ExpiryRadarListQuery) (model.ExpiryRadarListResponse, error) {
 	return model.ExpiryRadarListResponse{Items: []model.ExpiryRadarItem{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+
+type stubStatusPageBoundaryAPI struct{}
+
+func (*stubStatusPageBoundaryAPI) ListComponents(context.Context, service.AuthenticatedUser) (model.StatusPageComponentListResponse, error) {
+	return model.StatusPageComponentListResponse{Items: []model.StatusPageComponent{}}, nil
+}
+func (*stubStatusPageBoundaryAPI) CreateComponent(_ context.Context, actor service.AuthenticatedUser, req model.StatusPageComponentCreateRequest) (model.StatusPageComponent, error) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	return model.StatusPageComponent{ID: 1, ResourceID: req.ResourceID, ResourceName: "svc-boundary", EnvironmentSlug: "prod", EnvironmentTier: "production", DisplayName: req.DisplayName, ComponentGroup: model.DefaultStatusComponentGroup, IsPublished: true, CreatedByUserID: actor.ID, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubStatusPageBoundaryAPI) UpdateComponent(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.StatusPageComponentPatchRequest) (model.StatusPageComponent, error) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	u := actor.ID
+	return model.StatusPageComponent{ID: id, ResourceID: 1, ResourceName: "svc-boundary", EnvironmentSlug: "prod", EnvironmentTier: "production", DisplayName: "Updated", ComponentGroup: model.DefaultStatusComponentGroup, IsPublished: true, CreatedByUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubStatusPageBoundaryAPI) DeleteComponent(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubStatusPageBoundaryAPI) ListIncidentUpdates(context.Context, service.AuthenticatedUser, uint64) (model.IncidentStatusUpdateListResponse, error) {
+	return model.IncidentStatusUpdateListResponse{Items: []model.IncidentStatusUpdate{}}, nil
+}
+func (*stubStatusPageBoundaryAPI) CreateIncidentUpdate(_ context.Context, actor service.AuthenticatedUser, incidentID uint64, req model.IncidentStatusUpdateCreateRequest) (model.IncidentStatusUpdate, error) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	return model.IncidentStatusUpdate{ID: 1, IncidentID: incidentID, StatusPhase: req.StatusPhase, ImpactLevel: req.ImpactLevel, Headline: req.Headline, Message: req.Message, IsPublished: true, AuthorUserID: actor.ID, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubStatusPageBoundaryAPI) UpdateIncidentUpdate(_ context.Context, actor service.AuthenticatedUser, incidentID, updateID uint64, _ model.IncidentStatusUpdatePatchRequest) (model.IncidentStatusUpdate, error) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	u := actor.ID
+	return model.IncidentStatusUpdate{ID: updateID, IncidentID: incidentID, StatusPhase: model.StatusUpdatePhaseMonitoring, ImpactLevel: model.StatusUpdateImpactMinor, Headline: "Updated", Message: "Updated", IsPublished: true, AuthorUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubStatusPageBoundaryAPI) GetOverview(context.Context, service.AuthenticatedUser) (model.StatusOverviewResponse, error) {
+	return model.StatusOverviewResponse{
+		OverallStatus:      model.StatusPageStatusOperational,
+		GeneratedAt:        time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC),
+		Groups:             []model.StatusOverviewComponentGroup{},
+		ActiveIncidents:    []model.StatusOverviewIncident{},
+		RecentIncidents:    []model.StatusOverviewIncident{},
+		MaintenanceWindows: []model.StatusOverviewMaintenanceWindow{},
+	}, nil
 }

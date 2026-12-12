@@ -15,8 +15,8 @@ func TestOpenAPIV130Wave2DiscoveryAndSREContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.5.1" {
-		t.Fatalf("info.version = %q, want 1.5.1", doc.Info.Version)
+	if doc.Info == nil || doc.Info.Version != "1.6.0" {
+		t.Fatalf("info.version = %q, want 1.6.0", doc.Info.Version)
 	}
 
 	// Admin vault rewrap endpoints must remain strictly operator-session-only (never machineCredential).

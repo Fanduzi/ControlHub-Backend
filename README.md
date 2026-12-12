@@ -25,7 +25,7 @@ Use the turnkey hardened Compose kit under [deploy/compose](deploy/compose/) (`m
 cd deploy/compose
 # Generate 0600 CSPRNG secrets & prometheus-metrics.token (never prints secrets)
 docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
-  ghcr.io/fanduzi/controlhub:v1.5.1 \
+  ghcr.io/fanduzi/controlhub:v1.6.0 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 
 # Core stack (or add `--profile observability` for Prometheus + Alertmanager + Grafana;
@@ -49,7 +49,7 @@ See [deploy/compose/README.md](deploy/compose/README.md) for local `localhost` e
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.1 \
+  --version 1.6.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -63,10 +63,10 @@ Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub
 
 ```bash
 # Verify SLSA provenance & SPDX SBOM attestation (binary archive, OCI Helm chart, or GHCR image)
-gh attestation verify controlhub_v1.5.1_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.1 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 --repo Fanduzi/ControlHub-Backend
-cosign verify ghcr.io/fanduzi/controlhub:v1.5.1 \
+gh attestation verify controlhub_v1.6.0_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.6.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.6.0 --repo Fanduzi/ControlHub-Backend
+cosign verify ghcr.io/fanduzi/controlhub:v1.6.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 

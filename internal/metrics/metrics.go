@@ -69,6 +69,7 @@ type Registry struct {
 	httpTotal     map[routeStatusKey]uint64
 	httpDurations map[routeKey]*histogramValue
 	ops           *opsMetrics
+	scheduler     *schedulerMetrics
 }
 
 // NewRegistry creates a Registry initialized with the given build version.
@@ -84,6 +85,7 @@ func NewRegistry(buildVersion string) *Registry {
 		httpTotal:     make(map[routeStatusKey]uint64),
 		httpDurations: make(map[routeKey]*histogramValue),
 		ops:           newOpsMetrics(),
+		scheduler:     newSchedulerMetrics(),
 	}
 }
 
@@ -312,6 +314,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	r.mu.RUnlock()
 
 	r.ops.writePrometheus(&b)
+	r.scheduler.writePrometheus(&b)
 
 	_, _ = io.WriteString(w, b.String())
 }

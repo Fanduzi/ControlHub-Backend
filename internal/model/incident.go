@@ -46,6 +46,8 @@ const (
 	IncidentTimelineStormOverflow       = "storm_overflow"
 	IncidentTimelineRunbookExecuted     = "runbook_executed"
 	IncidentTimelineChangeLinked        = "change_linked"
+	IncidentTimelineStatusUpdatePosted  = "status_update_posted"
+	IncidentTimelineStatusUpdateUpdated = "status_update_updated"
 )
 
 // Generic incident link types (§3 v1.3.0 forward-compat).

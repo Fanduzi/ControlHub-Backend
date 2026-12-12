@@ -71,4 +71,7 @@ func wireOpsMetrics(
 	if ops.ciIntegrationSvc != nil {
 		ops.ciIntegrationSvc.WithMetricsObserver(reg.RecordCIWebhook)
 	}
+	if ops.expiryRadarSvc != nil {
+		ops.expiryRadarSvc.WithMetricsObserver(reg.RecordExpiryAlert)
+	}
 }

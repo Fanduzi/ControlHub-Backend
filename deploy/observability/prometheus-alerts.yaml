@@ -231,3 +231,33 @@ spec:
           annotations:
             summary: "ControlHub KMS {{ $labels.operation }} P95 latency exceeds 500ms ({{ $labels.provider }})"
             description: "Backend KMS {{ $labels.operation }} latency on {{ $labels.provider }} (excluding in-memory unwrap cache hits) exceeded 0.5s P95 for 5 minutes."
+
+    - name: controlhub.scheduler
+      interval: 30s
+      rules:
+        - alert: ControlHubSchedulerRunFailures
+          expr: sum by (job_kind) (increase(controlhub_scheduler_runs_total{result="failed"}[15m])) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Built-in scheduler job {{ $labels.job_kind }} failing repeatedly"
+            description: "At least 3 built-in HA scheduler runs for {{ $labels.job_kind }} failed over the last 15 minutes; inspect /ops/schedules run history and controlhub doctor."
+
+        - alert: ControlHubSchedulerLeaseExpirations
+          expr: sum by (job_kind) (increase(controlhub_scheduler_runs_total{result="lease_expired"}[15m])) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Built-in scheduler lease expired on {{ $labels.job_kind }}"
+            description: "One or more built-in HA scheduler leases expired before completion for {{ $labels.job_kind }} over the last 15 minutes; check replica crashes, probe timeouts, or lease duration."
+
+        - alert: ControlHubExpiryCriticalAlerts
+          expr: sum by (item_kind, bucket) (increase(controlhub_expiry_alerts_total{bucket=~"expired|1d|7d"}[15m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Critical expiry radar alert on {{ $labels.item_kind }} ({{ $labels.bucket }})"
+            description: "Expiry radar emitted a critical ({{ $labels.bucket }}) alert for {{ $labels.item_kind }}; review /expiry-radar to renew certificates or rotate credentials before outage."

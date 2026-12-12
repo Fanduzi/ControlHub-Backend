@@ -85,7 +85,7 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 		ctx = context.Background()
 	}
 
-	checks := make([]DoctorCheck, 0, 10)
+	checks := make([]DoctorCheck, 0, 11)
 
 	// 1. jwt_secret
 	checks = append(checks, checkDoctorJWTSecret(getenv))
@@ -120,6 +120,9 @@ func RunDoctor(ctx context.Context, getenv func(string) string, opts DoctorOptio
 
 	// 10. kms_provider (v1.5.0 external envelope KMS reachability & security policy)
 	checks = append(checks, checkDoctorKMSProvider(ctx, getenv))
+
+	// 11. builtin_scheduler (v1.6.0 HA scheduler config, schema tables & stuck lease check)
+	checks = append(checks, checkDoctorBuiltinScheduler(ctx, getenv, db))
 
 	overall := DoctorOK
 	for _, c := range checks {

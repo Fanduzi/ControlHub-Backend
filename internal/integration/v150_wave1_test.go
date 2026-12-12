@@ -726,10 +726,10 @@ func TestV150Wave1_Doctor10Checks_KMSPassAndFail(t *testing.T) {
 	}
 	getenv := func(k string) string { return envMap[k] }
 
-	// 1. Healthy HTTP KMS -> 10 checks, kms_provider == ok, zero secret leaks.
+	// 1. Healthy HTTP KMS -> 11 checks, kms_provider == ok, zero secret leaks.
 	reportOK := opscli.RunDoctor(context.Background(), getenv, opscli.DoctorOptions{DB: db})
-	if len(reportOK.Checks) != 10 {
-		t.Fatalf("expected 10 doctor checks, got %d: %+v", len(reportOK.Checks), reportOK.Checks)
+	if len(reportOK.Checks) != 11 {
+		t.Fatalf("expected 11 doctor checks, got %d: %+v", len(reportOK.Checks), reportOK.Checks)
 	}
 	if reportOK.HasFailure() {
 		t.Fatalf("expected doctor healthy with live mock HTTP KMS, got %+v", reportOK)
@@ -760,7 +760,7 @@ func TestV150Wave1_Doctor10Checks_KMSPassAndFail(t *testing.T) {
 	// 2. Stop mock HTTP KMS -> doctor MUST fail kms_provider without leaking token.
 	kmsSrv.Close()
 	reportFail := opscli.RunDoctor(context.Background(), getenv, opscli.DoctorOptions{DB: db})
-	if len(reportFail.Checks) != 10 || !reportFail.HasFailure() {
+	if len(reportFail.Checks) != 11 || !reportFail.HasFailure() {
 		t.Fatalf("expected doctor failure when KMS endpoint is down, got %+v", reportFail)
 	}
 	rawFail, _ := json.Marshal(reportFail)

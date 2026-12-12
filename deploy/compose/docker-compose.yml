@@ -1,4 +1,4 @@
-# Turnkey Zero-K8s Production Stack for ControlHub (`v1.5.1`).
+# Turnkey Zero-K8s Production Stack for ControlHub (`v1.6.0`).
 #
 # Quick start:
 #   1. Generate 0600 CSPRNG secrets (NEVER prints secrets to stdout):
@@ -44,7 +44,7 @@ services:
 
   # Explicit one-shot migration service; ControlHub server NEVER auto-migrates on boot.
   migrate:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.5.1}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.6.0}"
     restart: "no"
     depends_on:
       mysql:
@@ -62,7 +62,7 @@ services:
       - controlhub_internal
 
   controlhub:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.5.1}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.6.0}"
     restart: unless-stopped
     depends_on:
       migrate:
@@ -110,6 +110,12 @@ services:
       CONTROLHUB_KMS_VAULT_TOKEN: "${CONTROLHUB_KMS_VAULT_TOKEN:-}"
       CONTROLHUB_KMS_VAULT_DERIVED: "${CONTROLHUB_KMS_VAULT_DERIVED:-off}"
       CONTROLHUB_KMS_ALLOW_INSECURE_HTTP: "${CONTROLHUB_KMS_ALLOW_INSECURE_HTTP:-off}"
+      CONTROLHUB_BUILTIN_SCHEDULER: "${CONTROLHUB_BUILTIN_SCHEDULER:-on}"
+      CONTROLHUB_SCHEDULER_POLL_INTERVAL: "${CONTROLHUB_SCHEDULER_POLL_INTERVAL:-10s}"
+      CONTROLHUB_SCHEDULER_LEASE_DURATION: "${CONTROLHUB_SCHEDULER_LEASE_DURATION:-60s}"
+      CONTROLHUB_SCHEDULER_CONCURRENCY: "${CONTROLHUB_SCHEDULER_CONCURRENCY:-8}"
+      CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE: "${CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE:-off}"
+      CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS: "${CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS:-}"
     healthcheck:
       test: ["CMD", "/controlhub", "healthcheck", "--url", "http://127.0.0.1:8080/readyz"]
       interval: 10s

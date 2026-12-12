@@ -136,7 +136,7 @@ Pre-built Prometheus alerting rules and a Grafana dashboard targeting ControlHub
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.5.1 \
+  --version 1.6.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -178,27 +178,27 @@ Verify release binaries, OCI Helm charts, and container images before deployment
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # 2. Verify SLSA Build Provenance and SPDX SBOM for a release tarball
-gh attestation verify controlhub_v1.5.1_linux_amd64.tar.gz \
+gh attestation verify controlhub_v1.6.0_linux_amd64.tar.gz \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify controlhub_v1.5.1_linux_amd64.tar.gz \
+gh attestation verify controlhub_v1.6.0_linux_amd64.tar.gz \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
 
 # 3. Verify SLSA Build Provenance for the OCI Helm chart (and downloaded .tgz)
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.1 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.6.0 \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify controlhub-1.5.1.tgz \
+gh attestation verify controlhub-1.6.0.tgz \
   --repo Fanduzi/ControlHub-Backend
 
 # 4. Verify SLSA Build Provenance and SPDX SBOM for the GHCR container image
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.6.0 \
   --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.6.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
 
 # 5. Verify keyless Sigstore Cosign signature for the GHCR container image
-cosign verify ghcr.io/fanduzi/controlhub:v1.5.1 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.6.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 ```
@@ -208,7 +208,7 @@ cosign verify ghcr.io/fanduzi/controlhub:v1.5.1 \
 1. Take a consistent logical/snapshot backup of the ControlHub metadata MySQL database.
 2. Run read-only preflight checks: `controlhub doctor` (or `controlhub doctor --json`).
 3. Check and apply migrations explicitly: `controlhub migrate status` then `controlhub migrate up`.
-4. Roll the `controlhub` deployment to the new release (e.g., `helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub --version 1.5.1 ...`) and verify `GET /readyz` reports `status: "ready"` with matching `schemaVersion` and `expectedSchemaVersion`.
+4. Roll the `controlhub` deployment to the new release (e.g., `helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub --version 1.6.0 ...`) and verify `GET /readyz` reports `status: "ready"` with matching `schemaVersion` and `expectedSchemaVersion`.
 5. Keep the prior release tag available for application rollback; schema downgrades (`controlhub migrate down-one`) are explicit operator actions and require separate review.
 6. For emergency break-glass operator MFA recovery (e.g., lost TOTP authenticator and recovery codes), run `controlhub reset-mfa --email=<operator-email>`.
 

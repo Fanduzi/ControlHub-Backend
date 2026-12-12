@@ -22,6 +22,7 @@ type ExpiryAlertOutcome struct {
 	StaleSkipped     bool
 	AlertDispatched  bool
 	AlertDedupeHit   bool
+	AlertBucket      string
 	IncidentCreated  bool
 	IncidentUpgraded bool
 }
@@ -51,8 +52,9 @@ type ExpiryRadarRepository interface {
 // ExpiryRadarService serves the unified scope-isolated expiry radar read API
 // and executes deduplicated expiry_radar_sweep evaluations (ADR-6, ADR-7).
 type ExpiryRadarService struct {
-	repo  ExpiryRadarRepository
-	clock Clock
+	repo          ExpiryRadarRepository
+	clock         Clock
+	onExpiryAlert func(itemKind, bucket string)
 }
 
 // NewExpiryRadarService constructs an ExpiryRadarService.
@@ -61,6 +63,15 @@ func NewExpiryRadarService(repo ExpiryRadarRepository, clock Clock) *ExpiryRadar
 		clock = realSystemClock{}
 	}
 	return &ExpiryRadarService{repo: repo, clock: clock}
+}
+
+// WithMetricsObserver attaches a low-cardinality Prometheus observer fired
+// strictly when a new deduplicated expiry alert is committed to outbox.
+func (s *ExpiryRadarService) WithMetricsObserver(fn func(itemKind, bucket string)) *ExpiryRadarService {
+	if s != nil {
+		s.onExpiryAlert = fn
+	}
+	return s
 }
 
 // List returns scope-isolated expiring TLS certificates, machine credentials,
@@ -157,6 +168,9 @@ func (s *ExpiryRadarService) RunSweep(ctx context.Context, cfg model.ExpiryRadar
 		}
 		if outcome.AlertDispatched {
 			summary.AlertsDispatched++
+			if s.onExpiryAlert != nil && outcome.AlertBucket != "" {
+				s.onExpiryAlert(ref.ItemKind, outcome.AlertBucket)
+			}
 		} else if outcome.AlertDedupeHit {
 			summary.AlertsDedupeHits++
 		}
