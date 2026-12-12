@@ -1396,17 +1396,20 @@ func TestV160Wave1Audit_SkippedTargetsNeverStarveValidTargets(t *testing.T) {
 		t.Fatalf("insert tcp probe config: %v", err)
 	}
 
-	// Database instance #1c: enabled HTTPS probe config whose profile host contains a port ('db.example.com:3306', rejected by Go host validation).
-	rDBI, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('dbi-bad-host', 'DBI Bad Host', 'database_instance', 'mysql', ?, 1, 'active', 'manual', JSON_OBJECT())`, stgEnvID)
-	if err != nil {
-		t.Fatalf("insert dbi bad host: %v", err)
-	}
-	dbiID64, _ := rDBI.LastInsertId()
-	if _, err := db.Exec(`INSERT INTO resource_profiles_database_instance (resource_id, engine, version, host, port, role, spec) VALUES (?, 'mysql', '8.0', 'db.example.com:3306', 3306, 'primary', JSON_OBJECT())`, uint64(dbiID64)); err != nil {
-		t.Fatalf("insert dbi profile: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO resource_probe_configs (resource_id, protocol, port, enabled, updated_by) VALUES (?, 'https', 443, 1, ?)`, uint64(dbiID64), adminID); err != nil {
-		t.Fatalf("insert dbi probe config: %v", err)
+	// 55 database instances whose profile host contains a port ('db.example.com:3306', rejected by Go host validation)
+	// forcing keyset pagination to cross the 50-row page boundary before reaching valid svc2!
+	for i := 1; i <= 55; i++ {
+		rDBI, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES (?, ?, 'database_instance', 'mysql', ?, 1, 'active', 'manual', JSON_OBJECT())`, fmt.Sprintf("dbi-bad-host-%02d", i), fmt.Sprintf("DBI Bad Host %02d", i), stgEnvID)
+		if err != nil {
+			t.Fatalf("insert dbi bad host %d: %v", i, err)
+		}
+		dbiID64, _ := rDBI.LastInsertId()
+		if _, err := db.Exec(`INSERT INTO resource_profiles_database_instance (resource_id, engine, version, host, port, role, spec) VALUES (?, 'mysql', '8.0', 'db.example.com:3306', 3306, 'primary', JSON_OBJECT())`, uint64(dbiID64)); err != nil {
+			t.Fatalf("insert dbi profile %d: %v", i, err)
+		}
+		if _, err := db.Exec(`INSERT INTO resource_probe_configs (resource_id, protocol, port, enabled, updated_by) VALUES (?, 'https', 443, 1, ?)`, uint64(dbiID64), adminID); err != nil {
+			t.Fatalf("insert dbi probe config %d: %v", i, err)
+		}
 	}
 
 	// Service #2 (higher ID): enabled HTTPS probe config WITH valid target_host.

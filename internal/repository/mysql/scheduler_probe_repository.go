@@ -92,13 +92,16 @@ func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, i
 	hasCursor := false
 	cursorTS := ""
 	var cursorID uint64
-	const maxPages = 200
+	const epochDT = `cast('1970-01-01 00:00:00.000000' as datetime(6))`
 
-	for page := 0; page < maxPages && len(out) < maxTargets; page++ {
+	for len(out) < maxTargets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		conds := append([]string(nil), baseConds...)
 		args := append([]any(nil), baseArgs...)
 		if hasCursor {
-			conds = append(conds, `(coalesce(obs.observed_at, '1970-01-01 00:00:00') > ? or (coalesce(obs.observed_at, '1970-01-01 00:00:00') = ? and r.id > ?))`)
+			conds = append(conds, `(coalesce(obs.observed_at, `+epochDT+`) > cast(? as datetime(6)) or (coalesce(obs.observed_at, `+epochDT+`) = cast(? as datetime(6)) and r.id > ?))`)
 			args = append(args, cursorTS, cursorTS, cursorID)
 		}
 		args = append(args, batchSize)
@@ -112,7 +115,7 @@ func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, i
 			       h.hostname, h.ip_address,
 			       vip.ip_address,
 			       dn.fqdn,
-			       date_format(coalesce(obs.observed_at, '1970-01-01 00:00:00'), '%Y-%m-%d %H:%i:%s.%f')
+			       date_format(coalesce(obs.observed_at, `+epochDT+`), '%Y-%m-%d %H:%i:%s.%f')
 			from resources r
 			left join resource_health_observations obs on obs.resource_id = r.id and obs.observer = ?
 			left join resource_probe_configs pc on pc.resource_id = r.id
@@ -122,7 +125,7 @@ func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, i
 			left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
 			left join resource_profiles_domain_name dn on dn.resource_id = r.id
 			where `+strings.Join(conds, " and ")+`
-			order by coalesce(obs.observed_at, '1970-01-01 00:00:00') asc, r.id asc
+			order by coalesce(obs.observed_at, `+epochDT+`) asc, r.id asc
 			limit ?
 		`, args...)
 		if err != nil {
@@ -266,13 +269,16 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 	hasCursor := false
 	cursorTS := ""
 	var cursorID uint64
-	const maxPages = 200
+	const epochDT = `cast('1970-01-01 00:00:00.000000' as datetime(6))`
 
-	for page := 0; page < maxPages && len(out) < maxTargets; page++ {
+	for len(out) < maxTargets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		conds := append([]string(nil), baseConds...)
 		args := append([]any(nil), baseArgs...)
 		if hasCursor {
-			conds = append(conds, `(coalesce(cert.scanned_at, '1970-01-01 00:00:00') > ? or (coalesce(cert.scanned_at, '1970-01-01 00:00:00') = ? and r.id > ?))`)
+			conds = append(conds, `(coalesce(cert.scanned_at, `+epochDT+`) > cast(? as datetime(6)) or (coalesce(cert.scanned_at, `+epochDT+`) = cast(? as datetime(6)) and r.id > ?))`)
 			args = append(args, cursorTS, cursorTS, cursorID)
 		}
 		args = append(args, batchSize)
@@ -281,7 +287,7 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 			select r.id, r.resource_type,
 			       pc.protocol, pc.port, pc.tls_server_name, pc.target_host, pc.enabled,
 			       dbi.host, dbp.host, h.hostname, h.ip_address, vip.ip_address, dn.fqdn,
-			       date_format(coalesce(cert.scanned_at, '1970-01-01 00:00:00'), '%Y-%m-%d %H:%i:%s.%f')
+			       date_format(coalesce(cert.scanned_at, `+epochDT+`), '%Y-%m-%d %H:%i:%s.%f')
 			from resources r
 			left join resource_tls_certificates cert on cert.resource_id = r.id
 			left join resource_probe_configs pc on pc.resource_id = r.id
@@ -291,7 +297,7 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 			left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
 			left join resource_profiles_domain_name dn on dn.resource_id = r.id
 			where `+strings.Join(conds, " and ")+`
-			order by coalesce(cert.scanned_at, '1970-01-01 00:00:00') asc, r.id asc
+			order by coalesce(cert.scanned_at, `+epochDT+`) asc, r.id asc
 			limit ?
 		`, args...)
 		if err != nil {
