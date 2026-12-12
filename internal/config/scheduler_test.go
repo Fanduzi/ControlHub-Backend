@@ -92,8 +92,8 @@ func TestNormalizeControlPlaneDSN(t *testing.T) {
 	if parsed.Loc != time.UTC {
 		t.Fatalf("Loc = %v, want UTC", parsed.Loc)
 	}
-	if parsed.Params["time_zone"] != "'+00:00'" {
-		t.Fatalf("default time_zone = %q, want \"'+00:00'\"", parsed.Params["time_zone"])
+	if parsed.Params["time_zone"] != "" {
+		t.Fatalf("omitted time_zone should remain unset to preserve existing server session clock on upgrade, got %q", parsed.Params["time_zone"])
 	}
 
 	// Explicit time_zone is preserved while driver loc is still forced to UTC.

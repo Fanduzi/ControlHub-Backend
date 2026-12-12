@@ -1386,6 +1386,29 @@ func TestV160Wave1Audit_SkippedTargetsNeverStarveValidTargets(t *testing.T) {
 		t.Fatalf("insert svc1 probe config: %v", err)
 	}
 
+	// Service #1b: enabled TCP service WITH valid target_host but omitted port (Go ResolveTarget rejects port=0).
+	rTCP, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('svc-tcp-noport', 'Svc TCP No Port', 'service', 'api', ?, 1, 'active', 'manual', JSON_OBJECT())`, stgEnvID)
+	if err != nil {
+		t.Fatalf("insert tcp svc: %v", err)
+	}
+	tcpID64, _ := rTCP.LastInsertId()
+	if _, err := db.Exec(`INSERT INTO resource_probe_configs (resource_id, protocol, port, target_host, enabled, updated_by) VALUES (?, 'tcp', NULL, 'tcp-no-port.example.com', 1, ?)`, uint64(tcpID64), adminID); err != nil {
+		t.Fatalf("insert tcp probe config: %v", err)
+	}
+
+	// Database instance #1c: enabled HTTPS probe config whose profile host contains a port ('db.example.com:3306', rejected by Go host validation).
+	rDBI, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('dbi-bad-host', 'DBI Bad Host', 'database_instance', 'mysql', ?, 1, 'active', 'manual', JSON_OBJECT())`, stgEnvID)
+	if err != nil {
+		t.Fatalf("insert dbi bad host: %v", err)
+	}
+	dbiID64, _ := rDBI.LastInsertId()
+	if _, err := db.Exec(`INSERT INTO resource_profiles_database_instance (resource_id, engine, version, host, port, role, spec) VALUES (?, 'mysql', '8.0', 'db.example.com:3306', 3306, 'primary', JSON_OBJECT())`, uint64(dbiID64)); err != nil {
+		t.Fatalf("insert dbi profile: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO resource_probe_configs (resource_id, protocol, port, enabled, updated_by) VALUES (?, 'https', 443, 1, ?)`, uint64(dbiID64), adminID); err != nil {
+		t.Fatalf("insert dbi probe config: %v", err)
+	}
+
 	// Service #2 (higher ID): enabled HTTPS probe config WITH valid target_host.
 	r2, err := db.Exec(`INSERT INTO resources (name, display_name, resource_type, resource_subtype, environment_id, owner_id, lifecycle_status, origin, labels) VALUES ('svc-valid-host', 'Svc Valid Host', 'service', 'api', ?, 1, 'active', 'manual', JSON_OBJECT())`, stgEnvID)
 	if err != nil {
@@ -1530,4 +1553,55 @@ func TestV160Wave1Audit_DailyScheduleUnderNonUTCSessionAndDriverLoc(t *testing.T
 			}
 		})
 	}
+
+	// Upgrade continuity: an old v1.5.1 writer on a +08:00 session enqueuing an outbox
+	// row via NOW(6) must remain immediately claimable by an upgraded v1.6.0 reader
+	// normalized via config.NormalizeControlPlaneDSN (zero 8-hour upgrade delay).
+	t.Run("upgrade_outbox_continuity_plus0800_session", func(t *testing.T) {
+		oldDSN := dsnForDatabase("ch_v160_audit_driver_loc") + "&time_zone=%27%2B08%3A00%27"
+		oldDB, err := sql.Open("mysql", oldDSN)
+		if err != nil {
+			t.Fatalf("open old +08:00 db: %v", err)
+		}
+		defer oldDB.Close()
+
+		upgradedDSN, err := config.NormalizeControlPlaneDSN(oldDSN + "&loc=Asia%2FShanghai")
+		if err != nil {
+			t.Fatalf("NormalizeControlPlaneDSN: %v", err)
+		}
+		upgradedDB, err := sql.Open("mysql", upgradedDSN)
+		if err != nil {
+			t.Fatalf("open upgraded db: %v", err)
+		}
+		defer upgradedDB.Close()
+
+		if _, err := oldDB.Exec(`
+			INSERT INTO ops_event_outbox (
+				event_uuid, event_type, aggregate_type, aggregate_id, aggregate_version,
+				dedupe_key, team_id, payload_json, status, attempts, max_attempts,
+				claimable_at, created_at
+			) VALUES (
+				'00000000-0000-4000-8000-000000009901', 'incident.triggered', 'incident', 9901, 1,
+				'upgrade-tz-continuity-9901', NULL, '{"ok":true}', 'pending', 0, 5,
+				NOW(6), NOW(6)
+			)
+		`); err != nil {
+			t.Fatalf("old writer insert outbox row: %v", err)
+		}
+
+		claimed, err := mysql.NewOutboxRepository(upgradedDB).ClaimDue(context.Background(), "upgraded-v160", 30*time.Second, 10)
+		if err != nil {
+			t.Fatalf("upgraded reader ClaimDue: %v", err)
+		}
+		found := false
+		for _, ev := range claimed {
+			if ev.DedupeKey == "upgrade-tz-continuity-9901" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("upgraded v1.6.0 reader failed to claim old +08:00 outbox row immediately (got %d rows)", len(claimed))
+		}
+	})
 }

@@ -118,10 +118,10 @@ func (c SchedulerConfig) ProbeSSRFPolicy() netprobe.SSRFPolicy {
 }
 
 // NormalizeControlPlaneDSN parses a MySQL control-plane DSN and normalizes
-// driver time handling to UTC (Loc=time.UTC, ParseTime=true) with a default
-// session time_zone='+00:00' when unset so Go time conversion and MySQL
-// session/UTC clocks agree across scheduler, outbox, and escalation workers
-// (Astra #9).
+// driver time conversion to UTC (Loc=time.UTC, ParseTime=true) while preserving
+// any configured or server-default MySQL session time_zone so existing outbox
+// and escalation queues using NOW(6) are never delayed across upgrades on
+// non-UTC MySQL servers (Astra #9).
 func NormalizeControlPlaneDSN(rawDSN string) (string, error) {
 	trimmed := strings.TrimSpace(rawDSN)
 	if trimmed == "" {
@@ -133,11 +133,5 @@ func NormalizeControlPlaneDSN(rawDSN string) (string, error) {
 	}
 	cfg.ParseTime = true
 	cfg.Loc = time.UTC
-	if cfg.Params == nil {
-		cfg.Params = map[string]string{}
-	}
-	if strings.TrimSpace(cfg.Params["time_zone"]) == "" {
-		cfg.Params["time_zone"] = "'+00:00'"
-	}
 	return cfg.FormatDSN(), nil
 }
