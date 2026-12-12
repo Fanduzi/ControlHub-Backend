@@ -19,7 +19,7 @@ const (
 	MaxSchedulerLeaseDuration     = 300 * time.Second
 	DefaultSchedulerConcurrency   = 8
 	MinSchedulerConcurrency       = 1
-	MaxSchedulerConcurrency       = 16
+	MaxSchedulerConcurrency       = 8
 )
 
 // SchedulerConfig governs the built-in multi-replica HA scheduler and its
@@ -75,7 +75,7 @@ func ParseSchedulerConfig(getenv func(string) string) (SchedulerConfig, error) {
 	if raw := strings.TrimSpace(getenv("CONTROLHUB_SCHEDULER_CONCURRENCY")); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < MinSchedulerConcurrency || n > MaxSchedulerConcurrency {
-			return SchedulerConfig{}, errors.New("CONTROLHUB_SCHEDULER_CONCURRENCY must be an integer between 1 and 16")
+			return SchedulerConfig{}, errors.New("CONTROLHUB_SCHEDULER_CONCURRENCY must be an integer between 1 and 8")
 		}
 		concurrency = n
 	}

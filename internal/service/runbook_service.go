@@ -363,8 +363,10 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 	}
 
 	var targetRec *model.RunbookTargetRecord
+	var targetErr error
 	if ver.TargetID != nil && s.targets != nil {
 		rec, tErr := s.targets.GetRunbookTargetByID(ctx, *ver.TargetID)
+		targetErr = tErr
 		if tErr == nil && rec != nil {
 			targetRec = rec
 			nameCopy := rec.Name
@@ -472,42 +474,53 @@ func (s *RunbookService) DryRun(ctx context.Context, runbookID uint64, req model
 		}
 	}
 
+	if ver.ActionKind != model.RunbookActionSOPOnly && ver.TargetID != nil && s.targets != nil {
+		if targetErr != nil || targetRec == nil {
+			return model.RunbookDryRunResponse{}, ErrRunbookTargetNotFound
+		}
+		if !targetRec.Enabled {
+			return model.RunbookDryRunResponse{}, ErrRunbookTargetDisabled
+		}
+	}
+
 	if ver.ActionKind != model.RunbookActionSOPOnly && s.windows != nil {
 		now := s.clock.Now().UTC().Truncate(time.Microsecond)
-		if freezes, fErr := s.windows.ListActiveChangeFreezesAt(ctx, now); fErr == nil {
-			execScope := model.ScopeTuple{
-				EnvironmentID: effEnv,
-				OwnerID:       effOwner,
-				TeamID:        effTeam,
-				ResourceID:    req.ResourceID,
+		freezes, fErr := s.windows.ListActiveChangeFreezesAt(ctx, now)
+		if fErr != nil {
+			return model.RunbookDryRunResponse{}, fmt.Errorf("check active change freezes: %w", fErr)
+		}
+		execScope := model.ScopeTuple{
+			EnvironmentID: effEnv,
+			OwnerID:       effOwner,
+			TeamID:        effTeam,
+			ResourceID:    req.ResourceID,
+		}
+		for _, w := range freezes {
+			blocked := model.FreezeBlocksScope(w.Scope(), execScope)
+			if !blocked && targetRec != nil && effEnv != nil &&
+				(targetRec.ScopeEnvironmentID == nil || *targetRec.ScopeEnvironmentID != *effEnv) {
+				blocked = model.FreezeBlocksScope(w.Scope(), model.ScopeTuple{
+					EnvironmentID: targetRec.ScopeEnvironmentID,
+					OwnerID:       effOwner,
+					TeamID:        effTeam,
+				})
 			}
-			for _, w := range freezes {
-				blocked := model.FreezeBlocksScope(w.Scope(), execScope)
-				if !blocked && targetRec != nil && effEnv != nil &&
-					(targetRec.ScopeEnvironmentID == nil || *targetRec.ScopeEnvironmentID != *effEnv) {
-					blocked = model.FreezeBlocksScope(w.Scope(), model.ScopeTuple{
-						EnvironmentID: targetRec.ScopeEnvironmentID,
-						OwnerID:       effOwner,
-						TeamID:        effTeam,
-					})
-				}
-				if !blocked {
-					continue
-				}
-				resp.BlockedByFreeze = true
-				if !restricted || w.IsGlobal() || scope.AllowsDenormalizedScope(w.ScopeEnvironmentID, w.ScopeOwnerID, w.TeamID) {
-					resp.ActiveBlockingFreezes = append(resp.ActiveBlockingFreezes, model.GovernanceWindowSummary{
-						ID:                     w.ID,
-						WindowKind:             w.WindowKind,
-						Name:                   w.Name,
-						Reason:                 w.Reason,
-						AllowEmergencyOverride: w.AllowEmergencyOverride,
-						StartsAt:               w.StartsAt,
-						EndsAt:                 w.EndsAt,
-					})
-				} else {
-					resp.HiddenBlockingFreezeCount++
-				}
+			if !blocked {
+				continue
+			}
+			resp.BlockedByFreeze = true
+			if !restricted || w.IsGlobal() || scope.AllowsDenormalizedScope(w.ScopeEnvironmentID, w.ScopeOwnerID, w.TeamID) {
+				resp.ActiveBlockingFreezes = append(resp.ActiveBlockingFreezes, model.GovernanceWindowSummary{
+					ID:                     w.ID,
+					WindowKind:             w.WindowKind,
+					Name:                   w.Name,
+					Reason:                 w.Reason,
+					AllowEmergencyOverride: w.AllowEmergencyOverride,
+					StartsAt:               w.StartsAt,
+					EndsAt:                 w.EndsAt,
+				})
+			} else {
+				resp.HiddenBlockingFreezeCount++
 			}
 		}
 	}

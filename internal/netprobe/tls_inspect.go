@@ -191,17 +191,24 @@ func InspectTLS(ctx context.Context, opts TLSInspectOptions) TLSInspectResult {
 	// Close immediately without writing or reading any application payload.
 	_ = tlsConn.Close()
 
+	// Handshake failures strictly take precedence over any partial VerifyConnection
+	// snapshot (e.g., peer sent a certificate then aborted before TLS 1.3 Finished).
+	// Never return ScanStatus="ok" or ChainVerified=true on a failed handshake.
+	if handshakeErr != nil {
+		res.ScanStatus = "error"
+		res.ChainVerified = false
+		res.VerificationError = ""
+		res.LastError = classifyTLSScanDialError(handshakeErr)
+		return res
+	}
+
 	mu.Lock()
 	snap := captured
 	mu.Unlock()
 	if snap != nil {
 		return *snap
 	}
-	if handshakeErr != nil {
-		res.LastError = classifyTLSScanDialError(handshakeErr)
-	} else {
-		res.LastError = "missing peer certificate"
-	}
+	res.LastError = "missing peer certificate"
 	return res
 }
 

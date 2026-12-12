@@ -14,6 +14,13 @@ ALTER TABLE machine_principal_credentials
 ALTER TABLE query_access_requests
     ADD KEY idx_qar_status_expires (status, expires_at, id);
 
+ALTER TABLE incidents
+    ADD COLUMN open_internal_group_key VARBINARY(32)
+        GENERATED ALWAYS AS (IF(integration_id IS NULL AND status <> 'resolved', group_key_sha256, NULL)) STORED
+        COMMENT 'Partial-unique generated key enforcing at most one open non-integrated incident per group_key_sha256'
+        AFTER open_group_key,
+    ADD UNIQUE KEY uk_incidents_open_internal_group (open_internal_group_key);
+
 CREATE TABLE IF NOT EXISTS ops_scheduled_jobs (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT 'Surrogate scheduled job primary key',
     name VARCHAR(128) NOT NULL COMMENT 'Workspace-unique scheduled job display name',
@@ -195,6 +202,10 @@ DROP TABLE IF EXISTS expiry_alert_dispatches;
 DROP TABLE IF EXISTS resource_tls_certificates;
 DROP TABLE IF EXISTS ops_scheduled_job_runs;
 DROP TABLE IF EXISTS ops_scheduled_jobs;
+
+ALTER TABLE incidents
+    DROP INDEX uk_incidents_open_internal_group,
+    DROP COLUMN open_internal_group_key;
 
 ALTER TABLE query_access_requests
     DROP INDEX idx_qar_status_expires;

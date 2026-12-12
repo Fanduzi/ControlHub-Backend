@@ -262,6 +262,9 @@ func (r *IncidentRepository) TransitionIncidentWithAudit(ctx context.Context, ac
 	}
 
 	if _, err := tx.ExecContext(ctx, updateSQL, updateArgs...); err != nil {
+		if targetStatus == model.IncidentStatusTriggered && isMySQLDuplicateKey(err) {
+			return model.Incident{}, fmt.Errorf("%w: another open incident already exists for this group", service.ErrIncidentInvalidTransition)
+		}
 		return model.Incident{}, fmt.Errorf("transition incident %d: %w", incidentID, err)
 	}
 

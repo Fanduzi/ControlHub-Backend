@@ -89,7 +89,10 @@ func (r *ResourceRepository) UpsertHealthObservationNoNotify(ctx context.Context
 	}
 
 	if isNewer {
-		nowUTC := time.Now().UTC()
+		nowUTC, err := queryDBUTCNowTx(ctx, tx)
+		if err != nil {
+			return err
+		}
 		if !observedAtUTC.Before(nowUTC.Add(-90*24*time.Hour)) && !observedAtUTC.After(nowUTC.Add(5*time.Minute)) {
 			bucketStart := observedAtUTC.Truncate(time.Hour)
 			var healthyInc, warningInc, criticalInc, unknownInc uint32

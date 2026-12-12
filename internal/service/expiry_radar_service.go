@@ -3,47 +3,45 @@ package service
 import (
 	"context"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
 
-// ExpirySweepCandidate is one active expiring entity evaluated during an
-// expiry_radar_sweep background run.
-type ExpirySweepCandidate struct {
-	ItemKind                string
-	ItemID                  uint64
-	DisplayName             string
-	ExpiresAt               time.Time
-	ResourceID              *uint64
-	EnvironmentID           *uint64
-	EnvironmentSlug         string
-	EnvironmentTier         string
-	OwnerID                 *uint64
-	TeamID                  *uint64
-	ChainVerified           bool
-	ApprovedDurationMinutes int
+// ExpirySweepCandidateRef identifies one candidate entity discovered during an
+// expiry_radar_sweep run. Eligibility, scope, and bucket classification are
+// always re-evaluated from the locked row inside the per-item dispatch TX
+// (Astra P1-3).
+type ExpirySweepCandidateRef struct {
+	ItemKind string
+	ItemID   uint64
 }
 
 // ExpiryAlertOutcome reports the atomic result of processing one sweep candidate.
 type ExpiryAlertOutcome struct {
+	StaleSkipped     bool
 	AlertDispatched  bool
+	AlertDedupeHit   bool
 	IncidentCreated  bool
 	IncidentUpgraded bool
+}
+
+// ExpiryRadarPageResult carries exact SQL-computed scope-honest summary counts,
+// total matching rows, and the globally ordered page slice for GET /ops/expiry-radar.
+type ExpiryRadarPageResult struct {
+	Summary model.ExpiryRadarSummary
+	Items   []model.ExpiryRadarItem
+	Total   int
 }
 
 // ExpiryRadarRepository is the consumer-owned persistence contract for
 // GET /ops/expiry-radar and deduplicated expiry_radar_sweep alerting.
 type ExpiryRadarRepository interface {
-	ListVisibleExpiryItems(ctx context.Context, actor AuthenticatedUser, q model.ExpiryRadarListQuery, now time.Time) ([]model.ExpiryRadarItem, error)
-	ListSweepCandidates(ctx context.Context, horizonDays int, now time.Time) ([]ExpirySweepCandidate, error)
-	DispatchExpiryAlertAndIncident(
+	ListVisibleExpiryPage(ctx context.Context, actor AuthenticatedUser, q model.ExpiryRadarListQuery, now time.Time) (ExpiryRadarPageResult, error)
+	ListSweepCandidateIDs(ctx context.Context, horizonDays int, now time.Time) ([]ExpirySweepCandidateRef, error)
+	ProcessSweepCandidate(
 		ctx context.Context,
-		cand ExpirySweepCandidate,
-		bucket string,
-		eventType string,
-		shouldAlert bool,
+		ref ExpirySweepCandidateRef,
 		autoCreateProdTLSIncidents bool,
 		now time.Time,
 	) (ExpiryAlertOutcome, error)
@@ -65,7 +63,8 @@ func NewExpiryRadarService(repo ExpiryRadarRepository, clock Clock) *ExpiryRadar
 }
 
 // List returns scope-isolated expiring TLS certificates, machine credentials,
-// and approved query access grants with dynamic countdowns and urgency summary.
+// and approved query access grants with exact summary counts and global urgency
+// pagination (never dropping rows behind an early prefix limit).
 func (s *ExpiryRadarService) List(ctx context.Context, actor AuthenticatedUser, q model.ExpiryRadarListQuery) (model.ExpiryRadarListResponse, error) {
 	if actor.ID == 0 {
 		return model.ExpiryRadarListResponse{}, ErrQueryCredentialForbidden
@@ -104,71 +103,18 @@ func (s *ExpiryRadarService) List(ctx context.Context, actor AuthenticatedUser, 
 	q.PageSize = pageSize
 
 	nowUTC := s.clock.Now().UTC().Truncate(time.Microsecond)
-	allItems, err := s.repo.ListVisibleExpiryItems(ctx, actor, q, nowUTC)
+	res, err := s.repo.ListVisibleExpiryPage(ctx, actor, q, nowUTC)
 	if err != nil {
 		return model.ExpiryRadarListResponse{}, err
 	}
-
-	summary := model.ExpiryRadarSummary{}
-	filtered := make([]model.ExpiryRadarItem, 0, len(allItems))
-	for _, item := range allItems {
-		if q.Bucket != "" && item.Bucket != q.Bucket {
-			continue
-		}
-		filtered = append(filtered, item)
-		summary.Total++
-		switch item.Bucket {
-		case model.ExpiryBucketExpired:
-			summary.Expired++
-		case model.ExpiryBucket1d, model.ExpiryBucket7d:
-			summary.Critical++
-		case model.ExpiryBucket14d, model.ExpiryBucket30d, model.ExpiryBucketExpiring1h:
-			summary.Warning++
-		default:
-			summary.Healthy++
-		}
-		switch item.ItemKind {
-		case model.ExpiryItemKindTLSCert:
-			summary.TLSCerts++
-		case model.ExpiryItemKindMachineCredential:
-			summary.MachineCredentials++
-		case model.ExpiryItemKindQueryAccessGrant:
-			summary.QueryAccessGrants++
-		}
-	}
-
-	sort.Slice(filtered, func(i, j int) bool {
-		ri := model.ExpiryBucketRank(filtered[i].Bucket)
-		rj := model.ExpiryBucketRank(filtered[j].Bucket)
-		if ri != rj {
-			return ri < rj
-		}
-		if !filtered[i].ExpiresAt.Equal(filtered[j].ExpiresAt) {
-			return filtered[i].ExpiresAt.Before(filtered[j].ExpiresAt)
-		}
-		if filtered[i].ItemKind != filtered[j].ItemKind {
-			return filtered[i].ItemKind < filtered[j].ItemKind
-		}
-		return filtered[i].ItemID < filtered[j].ItemID
-	})
-
-	total := len(filtered)
-	start := (page - 1) * pageSize
-	if start >= total {
-		return model.ExpiryRadarListResponse{
-			Summary:  summary,
-			Items:    []model.ExpiryRadarItem{},
-			PageInfo: model.NewPageInfo(page, pageSize, total),
-		}, nil
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
+	items := res.Items
+	if items == nil {
+		items = []model.ExpiryRadarItem{}
 	}
 	return model.ExpiryRadarListResponse{
-		Summary:  summary,
-		Items:    filtered[start:end],
-		PageInfo: model.NewPageInfo(page, pageSize, total),
+		Summary:  res.Summary,
+		Items:    items,
+		PageInfo: model.NewPageInfo(page, pageSize, res.Total),
 	}, nil
 }
 
@@ -183,57 +129,36 @@ type ExpirySweepSummary struct {
 	Errors            int `json:"errors"`
 }
 
-// RunSweep evaluates active expiring TLS certs, machine credentials, and
-// approved query access grants, emitting deduplicated outbox alerts and
-// optional race-free production TLS expiry incidents (ADR-6, ADR-7).
+// RunSweep discovers candidate IDs via keyset pagination, re-locks and
+// re-evaluates each candidate inside a short TX, emits deduplicated outbox
+// alerts and optional production TLS auto-incidents, and fails the run when any
+// persistence error occurs while preserving per-item isolation (ADR-6, ADR-7).
 func (s *ExpiryRadarService) RunSweep(ctx context.Context, cfg model.ExpiryRadarSweepJobConfig) (ExpirySweepSummary, error) {
 	if cfg.HorizonDays <= 0 || cfg.HorizonDays > model.MaxExpiryHorizonDays {
 		cfg.HorizonDays = model.DefaultExpiryHorizonDays
 	}
 	nowUTC := s.clock.Now().UTC().Truncate(time.Microsecond)
-	candidates, err := s.repo.ListSweepCandidates(ctx, cfg.HorizonDays, nowUTC)
+	refs, err := s.repo.ListSweepCandidateIDs(ctx, cfg.HorizonDays, nowUTC)
 	if err != nil {
 		return ExpirySweepSummary{}, err
 	}
 
 	var summary ExpirySweepSummary
-	summary.Evaluated = len(candidates)
+	summary.Evaluated = len(refs)
 
-	for _, cand := range candidates {
+	for _, ref := range refs {
 		if ctx.Err() != nil {
 			return summary, ctx.Err()
 		}
-		bucket, eventType, shouldAlert := model.ClassifyExpiryBucket(
-			cand.ItemKind,
-			cand.ExpiresAt,
-			nowUTC,
-			cand.ApprovedDurationMinutes,
-		)
-		needsProdIncident := cfg.AutoCreateProdTLSIncidents &&
-			cand.ItemKind == model.ExpiryItemKindTLSCert &&
-			cand.EnvironmentTier == model.EnvironmentTierProduction &&
-			(bucket == model.ExpiryBucketExpired ||
-				bucket == model.ExpiryBucket1d ||
-				bucket == model.ExpiryBucket7d ||
-				!cand.ChainVerified)
-
-		if !shouldAlert && !needsProdIncident {
-			continue
-		}
-
-		outcome, err := s.repo.DispatchExpiryAlertAndIncident(
-			ctx, cand, bucket, eventType, shouldAlert, needsProdIncident, nowUTC,
-		)
+		outcome, err := s.repo.ProcessSweepCandidate(ctx, ref, cfg.AutoCreateProdTLSIncidents, nowUTC)
 		if err != nil {
 			summary.Errors++
 			continue
 		}
-		if shouldAlert {
-			if outcome.AlertDispatched {
-				summary.AlertsDispatched++
-			} else {
-				summary.AlertsDedupeHits++
-			}
+		if outcome.AlertDispatched {
+			summary.AlertsDispatched++
+		} else if outcome.AlertDedupeHit {
+			summary.AlertsDedupeHits++
 		}
 		if outcome.IncidentCreated {
 			summary.IncidentsCreated++
@@ -241,6 +166,9 @@ func (s *ExpiryRadarService) RunSweep(ctx context.Context, cfg model.ExpiryRadar
 		if outcome.IncidentUpgraded {
 			summary.IncidentsUpgraded++
 		}
+	}
+	if summary.Errors > 0 {
+		return summary, fmt.Errorf("expiry radar sweep encountered %d persistence error(s)", summary.Errors)
 	}
 	return summary, nil
 }

@@ -3,7 +3,6 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,8 +13,9 @@ import (
 )
 
 // ScheduledJobRepository persists ops_scheduled_jobs and ops_scheduled_job_runs
-// with live AccessScope filtering, optimistic concurrency, atomic audit trails,
-// and HA FOR UPDATE SKIP LOCKED lease claiming (ADR-3 / ADR-4).
+// with live AccessScope filtering, explicit mutation write-scope containment,
+// UTC DB clock scheduling, optimistic concurrency, atomic audit trails, and HA
+// FOR UPDATE SKIP LOCKED lease claiming (ADR-3 / ADR-4).
 type ScheduledJobRepository struct {
 	db *sql.DB
 }
@@ -39,20 +39,6 @@ const scheduledJobFrom = `
 	left join environments e on e.id = j.scope_environment_id
 	left join teams t on t.id = j.owning_team_id
 `
-
-func scheduledJobVisibilityPredicate(ctx context.Context, actor service.AuthenticatedUser) ([]string, []any) {
-	var conds []string
-	var args []any
-	if actor.Role != "admin" {
-		// Global scheduled jobs (e.g. expiry_radar_sweep) are admin-only (ADR-4).
-		conds = append(conds, "j.is_global = 0")
-	}
-	if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "j.scope_environment_id", "j.scope_owner_id", "j.owning_team_id"); restricted {
-		conds = append(conds, "("+pred+")")
-		args = append(args, predArgs...)
-	}
-	return conds, args
-}
 
 // ListScheduledJobs returns paginated scheduled jobs visible to actor.
 func (r *ScheduledJobRepository) ListScheduledJobs(ctx context.Context, actor service.AuthenticatedUser, q model.ScheduledJobListQuery) ([]model.ScheduledJob, int, error) {
@@ -160,14 +146,15 @@ func (r *ScheduledJobRepository) ListScheduledJobRuns(ctx context.Context, actor
 }
 
 // CreateScheduledJobWithAudit enforces workspace cap, scope/RBAC/MFA, runbook
-// published checks, persists ops_scheduled_jobs, and records atomic audit.
+// published/version-pin checks, computes authoritative next_run_at from DB
+// UTC_TIMESTAMP(6), persists ops_scheduled_jobs, and records atomic audit.
 func (r *ScheduledJobRepository) CreateScheduledJobWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
 	req model.ScheduledJobCreateRequest,
 	canonicalConfig string,
-	nextRunAt time.Time,
-	now time.Time,
+	_ time.Time,
+	_ time.Time,
 ) (model.ScheduledJob, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -211,17 +198,26 @@ func (r *ScheduledJobRepository) CreateScheduledJobWithAudit(
 	}
 
 	if req.JobKind == model.ScheduledJobKindRunbookDryRun {
-		if err := validateRunbookDryRunConfigTx(ctx, tx, actor, canonicalConfig, req.IsGlobal, resolved); err != nil {
-			return model.ScheduledJob{}, err
+		pinnedCfg, vErr := validateAndPinRunbookDryRunConfigTx(ctx, tx, actor, canonicalConfig, req.IsGlobal, resolved)
+		if vErr != nil {
+			return model.ScheduledJob{}, vErr
 		}
+		canonicalConfig = pinnedCfg
+	}
+
+	dbNowUTC, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.ScheduledJob{}, err
+	}
+	nextUTC, err := computeCronNextUTC(req.CronExpr, req.Timezone, req.JobKind, dbNowUTC, time.Time{}, false)
+	if err != nil {
+		return model.ScheduledJob{}, err
 	}
 
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	nowUTC := now.UTC().Truncate(time.Microsecond)
-	nextUTC := nextRunAt.UTC().Truncate(time.Microsecond)
 
 	res, err := tx.ExecContext(ctx, `
 		insert into ops_scheduled_jobs (
@@ -232,7 +228,7 @@ func (r *ScheduledJobRepository) CreateScheduledJobWithAudit(
 	`, req.Name, req.Description, req.JobKind, req.CronExpr, req.Timezone,
 		boolToTinyInt(enabled), boolToTinyInt(req.IsGlobal),
 		nullableUint64Ptr(resolved.EnvironmentID), nullableUint64Ptr(resolved.OwnerID), nullableUint64Ptr(resolved.TeamID),
-		canonicalConfig, nextUTC, nextUTC, actor.ID, nowUTC, nowUTC)
+		canonicalConfig, nextUTC, nextUTC, actor.ID, dbNowUTC, dbNowUTC)
 	if err != nil {
 		if isMySQLDuplicateKey(err) {
 			return model.ScheduledJob{}, fmt.Errorf("%w: scheduled job name already exists", service.ErrScheduledJobConflict)
@@ -269,15 +265,17 @@ func (r *ScheduledJobRepository) CreateScheduledJobWithAudit(
 }
 
 // UpdateScheduledJobWithAudit mutates editable fields with optimistic version
-// check, RBAC/MFA validation, and atomic audit logging.
+// check, explicit write-scope containment, UTC DB clock next_run_at recomputation,
+// pending trigger preservation/clearing, abandoned disabled lease reaping on
+// re-enable, and atomic audit logging.
 func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
 	id uint64,
 	req model.ScheduledJobPatchRequest,
 	canonicalConfig *string,
-	nextRunAt *time.Time,
-	now time.Time,
+	_ *time.Time,
+	_ time.Time,
 ) (model.ScheduledJob, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -289,7 +287,7 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 	if err != nil {
 		return model.ScheduledJob{}, err
 	}
-	if err := enforceScheduledJobMutationAuthTx(ctx, tx, actor, cur); err != nil {
+	if err := enforceScheduledJobMutationAuthTx(ctx, tx, actor, cur.ScheduledJob); err != nil {
 		return model.ScheduledJob{}, err
 	}
 	if cur.Version != req.Version {
@@ -303,16 +301,72 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 			TeamID:          cur.OwningTeamID,
 			EnvironmentTier: cur.EnvironmentTier,
 		}
-		if err := validateRunbookDryRunConfigTx(ctx, tx, actor, *canonicalConfig, cur.IsGlobal, resolved); err != nil {
-			return model.ScheduledJob{}, err
+		pinnedCfg, vErr := validateAndPinRunbookDryRunConfigTx(ctx, tx, actor, *canonicalConfig, cur.IsGlobal, resolved)
+		if vErr != nil {
+			return model.ScheduledJob{}, vErr
+		}
+		canonicalConfig = &pinnedCfg
+	}
+
+	dbNowUTC, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.ScheduledJob{}, err
+	}
+
+	effectiveCron := cur.CronExpr
+	effectiveTZ := cur.Timezone
+	effectiveEnabled := cur.Enabled
+	effectiveStatus := cur.Status
+	recomputeNext := false
+
+	if req.CronExpr != nil {
+		effectiveCron = *req.CronExpr
+		recomputeNext = true
+	}
+	if req.Timezone != nil {
+		effectiveTZ = *req.Timezone
+		recomputeNext = true
+	}
+	if req.Enabled != nil {
+		effectiveEnabled = *req.Enabled
+		if effectiveEnabled && !cur.Enabled {
+			recomputeNext = true
 		}
 	}
 
 	setClauses := []string{"version = version + 1", "updated_by_user_id = ?", "updated_at = ?"}
-	nowUTC := now.UTC().Truncate(time.Microsecond)
-	args := []any{actor.ID, nowUTC}
+	args := []any{actor.ID, dbNowUTC}
 	changes := []model.AuditChange{
 		{Field: "scheduledJob.id", Operation: model.AuditChangeUpdate, After: id},
+	}
+
+	// If a disabled job still holds an already-expired abandoned lease when re-enabled,
+	// reap that expired run atomically so re-enabling schedules strictly from the next
+	// future slot and rejects late old-token completions (Astra P2-18).
+	if effectiveStatus == model.ScheduledJobStatusRunning && !cur.Enabled && effectiveEnabled &&
+		cur.LeaseExpiresAt != nil && !cur.LeaseExpiresAt.After(dbNowUTC) {
+		if cur.LastRunID != nil {
+			if _, rErr := tx.ExecContext(ctx, `
+				update ops_scheduled_job_runs
+				set status = 'lease_expired',
+				    completed_at = ?,
+				    error_code = 'scheduler_lease_expired',
+				    error_summary = 'scheduler lease expired while job was disabled'
+				where id = ? and status = 'running'
+			`, dbNowUTC, *cur.LastRunID); rErr != nil {
+				return model.ScheduledJob{}, fmt.Errorf("reap abandoned paused run %d: %w", *cur.LastRunID, rErr)
+			}
+		}
+		setClauses = append(setClauses,
+			"status = 'idle'",
+			"lease_token = null",
+			"lease_owner = null",
+			"lease_expires_at = null",
+			"last_run_status = 'lease_expired'",
+			"last_error = 'scheduler lease expired while job was disabled'",
+		)
+		effectiveStatus = model.ScheduledJobStatusIdle
+		recomputeNext = true
 	}
 
 	if req.Name != nil {
@@ -345,13 +399,36 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 		args = append(args, *canonicalConfig)
 		changes = append(changes, model.AuditChange{Field: "scheduledJob.configJson", Operation: model.AuditChangeUpdate, After: "updated"})
 	}
-	if nextRunAt != nil {
-		nextUTC := nextRunAt.UTC().Truncate(time.Microsecond)
+
+	var computedNext *time.Time
+	if recomputeNext {
+		nextUTC, nErr := computeCronNextUTC(effectiveCron, effectiveTZ, cur.JobKind, dbNowUTC, time.Time{}, false)
+		if nErr != nil {
+			return model.ScheduledJob{}, nErr
+		}
+		computedNext = &nextUTC
 		setClauses = append(setClauses, "next_run_at = ?")
 		args = append(args, nextUTC)
-		if cur.Status == model.ScheduledJobStatusIdle {
+	}
+
+	// Pending manual trigger & claimable_at handling (Astra P1-10 / Internal P2-4 / Astra P2-18):
+	// - Disabling clears any un-claimed manual trigger.
+	// - Keeping enabled on an idle job with a pending manual trigger preserves
+	//   immediate claimable_at = UTC_TIMESTAMP(6) eligibility through schedule edits.
+	// - Otherwise, an idle job's claimable_at follows its freshly computed next_run_at.
+	if req.Enabled != nil && !*req.Enabled {
+		setClauses = append(setClauses, "pending_trigger_by_user_id = null")
+		if effectiveStatus == model.ScheduledJobStatusIdle && computedNext != nil {
 			setClauses = append(setClauses, "claimable_at = ?")
-			args = append(args, nextUTC)
+			args = append(args, *computedNext)
+		}
+	} else if effectiveStatus == model.ScheduledJobStatusIdle {
+		if cur.Enabled && effectiveEnabled && cur.PendingTriggerByUserID != nil {
+			setClauses = append(setClauses, "claimable_at = ?")
+			args = append(args, dbNowUTC)
+		} else if computedNext != nil {
+			setClauses = append(setClauses, "claimable_at = ?")
+			args = append(args, *computedNext)
 		}
 	}
 
@@ -381,8 +458,9 @@ func (r *ScheduledJobRepository) UpdateScheduledJobWithAudit(
 	return updated, nil
 }
 
-// DeleteScheduledJobWithAudit removes one visible scheduled job atomically with audit.
-func (r *ScheduledJobRepository) DeleteScheduledJobWithAudit(ctx context.Context, actor service.AuthenticatedUser, id uint64, now time.Time) error {
+// DeleteScheduledJobWithAudit removes one visible scheduled job atomically with
+// explicit write-scope containment and audit.
+func (r *ScheduledJobRepository) DeleteScheduledJobWithAudit(ctx context.Context, actor service.AuthenticatedUser, id uint64, _ time.Time) error {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return fmt.Errorf("begin delete scheduled job tx: %w", err)
@@ -393,7 +471,7 @@ func (r *ScheduledJobRepository) DeleteScheduledJobWithAudit(ctx context.Context
 	if err != nil {
 		return err
 	}
-	if err := enforceScheduledJobMutationAuthTx(ctx, tx, actor, cur); err != nil {
+	if err := enforceScheduledJobMutationAuthTx(ctx, tx, actor, cur.ScheduledJob); err != nil {
 		return err
 	}
 
@@ -413,8 +491,9 @@ func (r *ScheduledJobRepository) DeleteScheduledJobWithAudit(ctx context.Context
 }
 
 // TriggerScheduledJobWithAudit atomically queues an immediate HA execution by
-// setting claimable_at = NOW(6) and pending_trigger_by_user_id = actor.ID.
-// Rejects running jobs or jobs within the 15s cooldown with ErrScheduledJobAlreadyRunning.
+// setting claimable_at = UTC_TIMESTAMP(6) and pending_trigger_by_user_id = actor.ID.
+// Rejects running jobs, jobs with an un-claimed pending trigger, or jobs within
+// the 15s cooldown with ErrScheduledJobAlreadyRunning and zero audit rows.
 func (r *ScheduledJobRepository) TriggerScheduledJobWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
@@ -432,13 +511,13 @@ func (r *ScheduledJobRepository) TriggerScheduledJobWithAudit(
 	if err != nil {
 		return model.ScheduledJobTriggerResponse{}, err
 	}
-	if err := enforceScheduledJobMutationAuthTx(ctx, tx, actor, cur); err != nil {
+	if err := enforceScheduledJobMutationAuthTx(ctx, tx, actor, cur.ScheduledJob); err != nil {
 		return model.ScheduledJobTriggerResponse{}, err
 	}
 	if !cur.Enabled {
 		return model.ScheduledJobTriggerResponse{}, fmt.Errorf("%w: disabled scheduled job cannot be triggered", service.ErrScheduledJobConflict)
 	}
-	if cur.Status == model.ScheduledJobStatusRunning {
+	if cur.Status == model.ScheduledJobStatusRunning || cur.PendingTriggerByUserID != nil {
 		return model.ScheduledJobTriggerResponse{}, service.ErrScheduledJobAlreadyRunning
 	}
 
@@ -449,8 +528,8 @@ func (r *ScheduledJobRepository) TriggerScheduledJobWithAudit(
 		cooldownMicros = model.ManualScheduledJobTriggerCooldown.Microseconds()
 	}
 	if err := tx.QueryRowContext(ctx, `
-		select now(6),
-		       case when last_run_at is not null and last_run_at > date_sub(now(6), interval ? microsecond) then 1 else 0 end
+		select utc_timestamp(6),
+		       case when last_run_at is not null and last_run_at > date_sub(utc_timestamp(6), interval ? microsecond) then 1 else 0 end
 		from ops_scheduled_jobs
 		where id = ?
 	`, cooldownMicros, id).Scan(&dbNow, &inCooldown); err != nil {
@@ -460,14 +539,19 @@ func (r *ScheduledJobRepository) TriggerScheduledJobWithAudit(
 		return model.ScheduledJobTriggerResponse{}, service.ErrScheduledJobAlreadyRunning
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	dbNowUTC := dbNow.UTC().Truncate(time.Microsecond)
+	res, err := tx.ExecContext(ctx, `
 		update ops_scheduled_jobs
-		set claimable_at = now(6),
+		set claimable_at = ?,
 		    pending_trigger_by_user_id = ?,
-		    updated_at = now(6)
-		where id = ? and status = 'idle'
-	`, actor.ID, id); err != nil {
+		    updated_at = ?
+		where id = ? and status = 'idle' and pending_trigger_by_user_id is null
+	`, dbNowUTC, actor.ID, dbNowUTC, id)
+	if err != nil {
 		return model.ScheduledJobTriggerResponse{}, fmt.Errorf("queue manual scheduled job trigger: %w", err)
+	}
+	if affected, _ := res.RowsAffected(); affected != 1 {
+		return model.ScheduledJobTriggerResponse{}, service.ErrScheduledJobAlreadyRunning
 	}
 
 	changes := []model.AuditChange{
@@ -484,256 +568,6 @@ func (r *ScheduledJobRepository) TriggerScheduledJobWithAudit(
 	return model.ScheduledJobTriggerResponse{
 		JobID:       id,
 		Queued:      true,
-		ClaimableAt: dbNow.UTC().Truncate(time.Microsecond),
+		ClaimableAt: dbNowUTC,
 	}, nil
-}
-
-func lockVisibleScheduledJobTx(ctx context.Context, tx *sql.Tx, actor service.AuthenticatedUser, id uint64) (model.ScheduledJob, error) {
-	conds, args := scheduledJobVisibilityPredicate(ctx, actor)
-	conds = append(conds, "j.id = ?")
-	args = append(args, id)
-
-	item, err := scanScheduledJob(tx.QueryRowContext(ctx, `
-		select `+scheduledJobSelectCols+scheduledJobFrom+`
-		where `+strings.Join(conds, " and ")+`
-		for update of j
-	`, args...))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return model.ScheduledJob{}, service.ErrScheduledJobNotFound
-		}
-		return model.ScheduledJob{}, fmt.Errorf("lock scheduled job %d: %w", id, err)
-	}
-	return item, nil
-}
-
-func enforceScheduledJobMutationAuthTx(ctx context.Context, tx *sql.Tx, actor service.AuthenticatedUser, job model.ScheduledJob) error {
-	if job.IsGlobal || job.JobKind == model.ScheduledJobKindExpiryRadarSweep {
-		if actor.Role != "admin" {
-			return service.ErrQueryCredentialForbidden
-		}
-		return service.RequireMFAForProductionTier(ctx, nil)
-	}
-	tier := job.EnvironmentTier
-	if tier == nil && job.ScopeEnvironmentID != nil {
-		var err error
-		tier, err = loadEnvironmentTierTx(ctx, tx, job.ScopeEnvironmentID)
-		if err != nil {
-			return err
-		}
-	}
-	if isProdOrGlobalTier(tier) {
-		if actor.Role != "admin" {
-			return service.ErrQueryCredentialForbidden
-		}
-		return service.RequireMFAForProductionTier(ctx, tier)
-	}
-	return nil
-}
-
-func validateRunbookDryRunConfigTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	actor service.AuthenticatedUser,
-	canonicalConfig string,
-	isGlobal bool,
-	resolved resolvedGovernanceScope,
-) error {
-	var cfg model.RunbookDryRunJobConfig
-	if err := json.Unmarshal([]byte(canonicalConfig), &cfg); err != nil {
-		return fmt.Errorf("%w: invalid runbook_dry_run configJson", service.ErrValidationFailed)
-	}
-	rbQuery := `
-		select rb.status, rb.published_version, rb.scope_environment_id, rb.scope_owner_id, rb.owning_team_id, e.tier
-		from runbooks rb
-		left join environments e on e.id = rb.scope_environment_id
-		where rb.id = ?
-	`
-	rbArgs := []any{cfg.RunbookID}
-	if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "rb.scope_environment_id", "rb.scope_owner_id", "rb.owning_team_id"); restricted {
-		rbQuery += " and (" + pred + ")"
-		rbArgs = append(rbArgs, predArgs...)
-	}
-	var (
-		status    string
-		pubVer    sql.NullInt64
-		rbEnvID   sql.Null[uint64]
-		rbOwnerID sql.Null[uint64]
-		rbTeamID  sql.Null[uint64]
-		rbEnvTier sql.NullString
-	)
-	if err := tx.QueryRowContext(ctx, rbQuery, rbArgs...).Scan(&status, &pubVer, &rbEnvID, &rbOwnerID, &rbTeamID, &rbEnvTier); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return service.ErrRunbookNotFound
-		}
-		return fmt.Errorf("validate runbook_dry_run runbook: %w", err)
-	}
-	if status != model.RunbookStatusPublished || !pubVer.Valid {
-		return service.ErrRunbookNotPublished
-	}
-	var tierPtr *string
-	if rbEnvTier.Valid {
-		v := rbEnvTier.String
-		tierPtr = &v
-	}
-	if isProdOrGlobalTier(tierPtr) {
-		if actor.Role != "admin" {
-			return service.ErrQueryCredentialForbidden
-		}
-		if err := service.RequireMFAForProductionTier(ctx, tierPtr); err != nil {
-			return err
-		}
-	}
-	// Ensure non-global job scope does not conflict with pinned runbook scope.
-	if !isGlobal {
-		if rbEnvID.Valid && resolved.EnvironmentID != nil && rbEnvID.V != *resolved.EnvironmentID {
-			return fmt.Errorf("%w: job scopeEnvironmentId conflicts with runbook scope", service.ErrValidationFailed)
-		}
-		if rbOwnerID.Valid && resolved.OwnerID != nil && rbOwnerID.V != *resolved.OwnerID {
-			return fmt.Errorf("%w: job scopeOwnerId conflicts with runbook scope", service.ErrValidationFailed)
-		}
-		if rbTeamID.Valid && resolved.TeamID != nil && rbTeamID.V != *resolved.TeamID {
-			return fmt.Errorf("%w: job owningTeamId conflicts with runbook scope", service.ErrValidationFailed)
-		}
-	}
-	if cfg.ResourceID != nil {
-		resQuery := `select r.environment_id, r.owner_id from resources r where r.id = ? and r.archived_at is null`
-		resArgs := []any{*cfg.ResourceID}
-		if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
-			resQuery += " and (" + pred + ")"
-			resArgs = append(resArgs, predArgs...)
-		}
-		var rEnv uint64
-		var rOwner sql.Null[uint64]
-		if err := tx.QueryRowContext(ctx, resQuery, resArgs...).Scan(&rEnv, &rOwner); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return service.ErrResourceNotFound
-			}
-			return fmt.Errorf("validate runbook_dry_run resource: %w", err)
-		}
-		if !isGlobal {
-			if resolved.EnvironmentID != nil && *resolved.EnvironmentID != rEnv {
-				return fmt.Errorf("%w: configJson.resourceId is outside job environment scope", service.ErrValidationFailed)
-			}
-			if resolved.OwnerID != nil && (!rOwner.Valid || rOwner.V != *resolved.OwnerID) {
-				return fmt.Errorf("%w: configJson.resourceId is outside job owner scope", service.ErrValidationFailed)
-			}
-		}
-	}
-	return nil
-}
-
-func scanScheduledJob(s interface{ Scan(...any) error }) (model.ScheduledJob, error) {
-	var (
-		j             model.ScheduledJob
-		enabledInt    int
-		isGlobalInt   int
-		scopeEnvID    sql.Null[uint64]
-		scopeOwnerID  sql.Null[uint64]
-		owningTeamID  sql.Null[uint64]
-		envName       sql.NullString
-		envTier       sql.NullString
-		teamName      sql.NullString
-		configRaw     []byte
-		lastRunID     sql.Null[uint64]
-		lastRunAt     sql.NullTime
-		lastRunStatus sql.NullString
-		lastRunDurMs  sql.NullInt64
-		lastErr       sql.NullString
-		updatedBy     sql.Null[uint64]
-	)
-	if err := s.Scan(
-		&j.ID, &j.Name, &j.Description, &j.JobKind, &j.CronExpr, &j.Timezone,
-		&enabledInt, &isGlobalInt, &scopeEnvID, &scopeOwnerID, &owningTeamID,
-		&envName, &envTier, &teamName,
-		&configRaw, &j.Status, &j.NextRunAt,
-		&lastRunID, &lastRunAt, &lastRunStatus, &lastRunDurMs, &lastErr,
-		&j.Version, &j.CreatedByUserID, &updatedBy, &j.CreatedAt, &j.UpdatedAt,
-	); err != nil {
-		return model.ScheduledJob{}, err
-	}
-	j.Enabled = enabledInt != 0
-	j.IsGlobal = isGlobalInt != 0
-	j.ScopeEnvironmentID = nullUint64ToPtr(scopeEnvID)
-	j.ScopeOwnerID = nullUint64ToPtr(scopeOwnerID)
-	j.OwningTeamID = nullUint64ToPtr(owningTeamID)
-	if envName.Valid {
-		v := envName.String
-		j.EnvironmentName = &v
-	}
-	if envTier.Valid {
-		v := envTier.String
-		j.EnvironmentTier = &v
-	}
-	if teamName.Valid {
-		v := teamName.String
-		j.TeamName = &v
-	}
-	if len(configRaw) == 0 {
-		j.ConfigJSON = json.RawMessage("{}")
-	} else {
-		j.ConfigJSON = json.RawMessage(append([]byte(nil), configRaw...))
-	}
-	j.NextRunAt = j.NextRunAt.UTC()
-	j.LastRunID = nullUint64ToPtr(lastRunID)
-	if lastRunAt.Valid {
-		t := lastRunAt.Time.UTC()
-		j.LastRunAt = &t
-	}
-	if lastRunStatus.Valid {
-		v := lastRunStatus.String
-		j.LastRunStatus = &v
-	}
-	if lastRunDurMs.Valid && lastRunDurMs.Int64 >= 0 {
-		v := uint32(lastRunDurMs.Int64)
-		j.LastRunDurationMs = &v
-	}
-	if lastErr.Valid {
-		v := lastErr.String
-		j.LastError = &v
-	}
-	j.UpdatedByUserID = nullUint64ToPtr(updatedBy)
-	j.CreatedAt = j.CreatedAt.UTC()
-	j.UpdatedAt = j.UpdatedAt.UTC()
-	return j, nil
-}
-
-func scanScheduledJobRun(s interface{ Scan(...any) error }) (model.ScheduledJobRun, error) {
-	var (
-		run          model.ScheduledJobRun
-		triggeredBy  sql.Null[uint64]
-		completedAt  sql.NullTime
-		durationMs   sql.NullInt64
-		summaryRaw   []byte
-		errorCode    sql.NullString
-		errorSummary sql.NullString
-	)
-	if err := s.Scan(
-		&run.ID, &run.JobID, &run.JobKind, &run.TriggerSource, &triggeredBy, &run.ReplicaID,
-		&run.Status, &run.StartedAt, &completedAt, &durationMs, &summaryRaw, &errorCode, &errorSummary,
-	); err != nil {
-		return model.ScheduledJobRun{}, err
-	}
-	run.TriggeredByUserID = nullUint64ToPtr(triggeredBy)
-	run.StartedAt = run.StartedAt.UTC()
-	if completedAt.Valid {
-		t := completedAt.Time.UTC()
-		run.CompletedAt = &t
-	}
-	if durationMs.Valid && durationMs.Int64 >= 0 {
-		v := uint32(durationMs.Int64)
-		run.DurationMs = &v
-	}
-	if len(summaryRaw) > 0 {
-		run.SummaryJSON = json.RawMessage(append([]byte(nil), summaryRaw...))
-	}
-	if errorCode.Valid {
-		v := errorCode.String
-		run.ErrorCode = &v
-	}
-	if errorSummary.Valid {
-		v := errorSummary.String
-		run.ErrorSummary = &v
-	}
-	return run, nil
 }

@@ -163,5 +163,36 @@ func ValidateProbeTargetHost(raw string) (string, error) {
 	if err := ValidateProbeTLSServerName(trimmed); err != nil {
 		return "", errors.New("targetHost must be a valid RFC-1123 hostname or IP address")
 	}
-	return strings.ToLower(trimmed), nil
+	lower := strings.ToLower(trimmed)
+	labels := strings.Split(lower, ".")
+	lastLabel := labels[len(labels)-1]
+	if isAllASCIIDigits(lastLabel) || isHexIntegerLiteral(lower) {
+		return "", errors.New("targetHost must not be a numeric or obfuscated IP hostname")
+	}
+	return lower, nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexIntegerLiteral(s string) bool {
+	if len(s) < 3 || !strings.HasPrefix(s, "0x") {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

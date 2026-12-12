@@ -62,6 +62,7 @@ func TestParseSchedulerConfig(t *testing.T) {
 		{"poll too slow", map[string]string{"CONTROLHUB_SCHEDULER_POLL_INTERVAL": "5m"}},
 		{"lease too short", map[string]string{"CONTROLHUB_SCHEDULER_LEASE_DURATION": "10s"}},
 		{"concurrency zero", map[string]string{"CONTROLHUB_SCHEDULER_CONCURRENCY": "0"}},
+		{"concurrency above replica cap 8", map[string]string{"CONTROLHUB_SCHEDULER_CONCURRENCY": "9"}},
 		{"concurrency too high", map[string]string{"CONTROLHUB_SCHEDULER_CONCURRENCY": "32"}},
 		{"invalid cidr", map[string]string{"CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS": "not-a-cidr"}},
 	}

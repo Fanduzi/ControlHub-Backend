@@ -122,3 +122,68 @@ func TestCronSchedule_PerKindCadenceFloors(t *testing.T) {
 		}
 	}
 }
+
+func TestCronSchedule_DSTSpringForwardCadenceFloorAndMidnightWraparound(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation(America/New_York): %v", err)
+	}
+
+	// Astra P2-11: On Jan 1, 2026, `0,59 1,3 * * *` in America/New_York has 59m gaps
+	// across the first 128 ticks, then collapses to 60s on March 8 (01:59 EST -> 03:00 EDT).
+	dstTrap, err := ParseCronSchedule("0,59 1,3 * * *")
+	if err != nil {
+		t.Fatalf("ParseCronSchedule: %v", err)
+	}
+	jan1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := dstTrap.ValidateMinCadence(5*time.Minute, ny, jan1); err == nil {
+		t.Fatal("expected ValidateMinCadence to reject DST spring-forward 60s gap for 0,59 1,3 * * * in America/New_York")
+	}
+
+	// Runtime enforcement: NextMinCadence skips 03:00 EDT (07:00Z, only 60s after 01:59 EST = 06:59Z)
+	// and advances to 03:59 EDT (07:59Z).
+	prevSlot := time.Date(2026, 3, 8, 6, 59, 0, 0, time.UTC)
+	completedAt := time.Date(2026, 3, 8, 6, 59, 5, 0, time.UTC)
+	nextSlot, err := dstTrap.NextMinCadence(completedAt, prevSlot, ny, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("NextMinCadence: %v", err)
+	}
+	wantNext := time.Date(2026, 3, 8, 7, 59, 0, 0, time.UTC)
+	if !nextSlot.Equal(wantNext) {
+		t.Fatalf("NextMinCadence across DST jump = %s, want %s", nextSlot.Format(time.RFC3339), wantNext.Format(time.RFC3339))
+	}
+
+	// Normal */5 schedule must NOT skip the +5m slot when run took 40s after prevSlot.
+	every5, _ := ParseCronSchedule("*/5 * * * *")
+	normPrev := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	normDone := time.Date(2026, 6, 1, 10, 0, 40, 0, time.UTC)
+	normNext, err := every5.NextMinCadence(normDone, normPrev, time.UTC, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("normal NextMinCadence: %v", err)
+	}
+	if !normNext.Equal(time.Date(2026, 6, 1, 10, 5, 0, 0, time.UTC)) {
+		t.Fatalf("normal */5 NextMinCadence = %s, want 10:05:00Z", normNext.Format(time.RFC3339))
+	}
+
+	// Internal P2-1: Sparse midnight-wraparound expression beyond 128 ticks must be rejected statically.
+	sparseWrap, err := ParseCronSchedule("0,5,10,15,20,25,30,35,40,45,50,59 0-20/2,23 * * 0,2,4,6")
+	if err != nil {
+		t.Fatalf("ParseCronSchedule sparseWrap: %v", err)
+	}
+	if err := sparseWrap.ValidateMinCadence(5*time.Minute, time.UTC, jan1); err == nil {
+		t.Fatal("expected ValidateMinCadence to reject sparse 23:59->00:00 wraparound cadence violation")
+	}
+}
+
+func TestValidateProbeTargetHost_RejectsObfuscatedNumericHosts(t *testing.T) {
+	for _, bad := range []string{"2130706433", "0177.0.0.1", "127.1", "0x7f000001"} {
+		if _, err := ValidateProbeTargetHost(bad); err == nil {
+			t.Errorf("ValidateProbeTargetHost(%q) succeeded, want error", bad)
+		}
+	}
+	for _, good := range []string{"payments-api.internal", "svc-1", "10.20.1.5", "2001:db8::1"} {
+		if _, err := ValidateProbeTargetHost(good); err != nil {
+			t.Errorf("ValidateProbeTargetHost(%q) failed: %v", good, err)
+		}
+	}
+}

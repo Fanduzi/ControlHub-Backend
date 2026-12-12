@@ -731,19 +731,34 @@ func TestV160Wave1_ExpiryRadar_Dedupe_ProdIncidentConcurrency_ScopeIsolation_And
 	}
 
 	// Outbox routing check: tls_cert event has team_id = teamAID; machine_credential & query_access_grant have team_id IS NULL!
+	// All expiry_radar outbox events use aggregate_id = 0 to avoid cross-kind FIFO blocking.
 	var tlsOutboxTeam sql.Null[uint64]
-	if err := db.QueryRow(`SELECT team_id FROM ops_event_outbox WHERE aggregate_type = 'expiry_radar' AND event_type = 'expiry.critical' AND aggregate_id = ?`, prodSvcID).Scan(&tlsOutboxTeam); err != nil {
+	var tlsAggID uint64
+	if err := db.QueryRow(`
+		SELECT team_id, aggregate_id
+		FROM ops_event_outbox
+		WHERE aggregate_type = 'expiry_radar'
+		  AND event_type = 'expiry.critical'
+		  AND dedupe_key LIKE ?
+	`, fmt.Sprintf("expiry:tls_cert:%d:%%", prodSvcID)).Scan(&tlsOutboxTeam, &tlsAggID); err != nil {
 		t.Fatalf("query tls outbox row: %v", err)
 	}
-	if !tlsOutboxTeam.Valid || tlsOutboxTeam.V != teamAID {
-		t.Fatalf("tls outbox team_id = %+v, want %d", tlsOutboxTeam, teamAID)
+	if !tlsOutboxTeam.Valid || tlsOutboxTeam.V != teamAID || tlsAggID != 0 {
+		t.Fatalf("tls outbox team_id=%+v agg_id=%d, want team=%d agg_id=0", tlsOutboxTeam, tlsAggID, teamAID)
 	}
 	var credOutboxTeam sql.Null[uint64]
-	if err := db.QueryRow(`SELECT team_id FROM ops_event_outbox WHERE aggregate_type = 'expiry_radar' AND aggregate_id = ? AND event_type = 'expiry.critical'`, svcCredID).Scan(&credOutboxTeam); err != nil {
+	var credAggID uint64
+	if err := db.QueryRow(`
+		SELECT team_id, aggregate_id
+		FROM ops_event_outbox
+		WHERE aggregate_type = 'expiry_radar'
+		  AND event_type = 'expiry.critical'
+		  AND dedupe_key LIKE ?
+	`, fmt.Sprintf("expiry:machine_credential:%d:%%", svcCredID)).Scan(&credOutboxTeam, &credAggID); err != nil {
 		t.Fatalf("query cred outbox row: %v", err)
 	}
-	if credOutboxTeam.Valid {
-		t.Fatalf("machine_credential outbox must route strictly to global webhooks (team_id IS NULL), got %d", credOutboxTeam.V)
+	if credOutboxTeam.Valid || credAggID != 0 {
+		t.Fatalf("machine_credential outbox must route strictly to global webhooks (team_id IS NULL, agg_id=0), got team=%+v agg=%d", credOutboxTeam, credAggID)
 	}
 	// Verify ONLY the 30m expiring_1h query grant alerted (NOT the 20h healthy grant!).
 	var grantDispatchCount int

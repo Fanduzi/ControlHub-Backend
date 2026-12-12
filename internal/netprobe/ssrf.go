@@ -22,14 +22,18 @@ var (
 	// ipv4Broadcast is the limited IPv4 broadcast address.
 	ipv4Broadcast = netip.MustParseAddr("255.255.255.255")
 
-	// Special-purpose, NAT64, and tunneling prefixes unconditionally blocked.
-	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
-	nat64LocalUse  = netip.MustParsePrefix("64:ff9b:1::/48")
-	thisNetworkV4  = netip.MustParsePrefix("0.0.0.0/8")
-	reservedV4     = netip.MustParsePrefix("240.0.0.0/4")
-	discardV6      = netip.MustParsePrefix("100::/64")
-	sixToFourV6    = netip.MustParsePrefix("2002::/16")
-	teredoV6       = netip.MustParsePrefix("2001::/32")
+	// Special-purpose, NAT64, deprecated IPv6, and tunneling prefixes unconditionally blocked.
+	nat64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUse    = netip.MustParsePrefix("64:ff9b:1::/48")
+	thisNetworkV4    = netip.MustParsePrefix("0.0.0.0/8")
+	reservedV4       = netip.MustParsePrefix("240.0.0.0/4")
+	relay6to4V4      = netip.MustParsePrefix("192.88.99.0/24")
+	discardV6        = netip.MustParsePrefix("100::/64")
+	sixToFourV6      = netip.MustParsePrefix("2002::/16")
+	teredoV6         = netip.MustParsePrefix("2001::/32")
+	siteLocalV6      = netip.MustParsePrefix("fec0::/10")
+	ipv4CompatV6     = netip.MustParsePrefix("::/96")
+	siitTranslatedV6 = netip.MustParsePrefix("::ffff:0:0:0/96")
 
 	// Private / non-public prefixes blocked by default in in-process server mode
 	// (AllowPrivate == false and no matching AllowCIDRs).
@@ -141,9 +145,13 @@ func IsAlwaysDeniedAddr(addr netip.Addr) bool {
 	}
 	if thisNetworkV4.Contains(addr) ||
 		reservedV4.Contains(addr) ||
+		relay6to4V4.Contains(addr) ||
 		discardV6.Contains(addr) ||
 		sixToFourV6.Contains(addr) ||
-		teredoV6.Contains(addr) {
+		teredoV6.Contains(addr) ||
+		siteLocalV6.Contains(addr) ||
+		ipv4CompatV6.Contains(addr) ||
+		siitTranslatedV6.Contains(addr) {
 		return true
 	}
 	return false

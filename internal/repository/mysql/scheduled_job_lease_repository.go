@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -15,9 +16,10 @@ import (
 )
 
 // ClaimDueJobs acquires up to limit due or lease-expired scheduled jobs inside
-// one short READ COMMITTED transaction using FOR UPDATE SKIP LOCKED (ADR-3).
-// Reclaimed abandoned running jobs mark their prior ops_scheduled_job_runs row
-// as lease_expired before creating a fresh fenced run.
+// one short READ COMMITTED transaction using FOR UPDATE SKIP LOCKED and DB
+// UTC_TIMESTAMP(6) (ADR-3 / Astra P1-9). Reclaimed abandoned running jobs mark
+// their prior ops_scheduled_job_runs row as lease_expired before creating a
+// fresh fenced run.
 func (r *ScheduledJobRepository) ClaimDueJobs(
 	ctx context.Context,
 	replicaID string,
@@ -46,11 +48,11 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 		       j.enabled, j.is_global, j.scope_environment_id, j.scope_owner_id, j.owning_team_id,
 		       j.config_json, j.status, j.next_run_at,
 		       j.pending_trigger_by_user_id, j.last_run_id, j.version,
-		       j.created_by_user_id, j.created_at, j.updated_at, now(6)
+		       j.created_by_user_id, j.created_at, j.updated_at, utc_timestamp(6)
 		from ops_scheduled_jobs j
 		where j.enabled = 1
 		  and j.status in ('idle', 'running')
-		  and j.claimable_at <= now(6)
+		  and j.claimable_at <= utc_timestamp(6)
 		order by j.claimable_at asc, j.id asc
 		limit ?
 		for update skip locked
@@ -105,7 +107,7 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 		}
 		pc.pendingTriggerBy = nullUint64ToPtr(pendingTriggerBy)
 		pc.priorRunID = nullUint64ToPtr(lastRunID)
-		pc.dbNow = pc.dbNow.UTC()
+		pc.dbNow = pc.dbNow.UTC().Truncate(time.Microsecond)
 		candidates = append(candidates, pc)
 	}
 	if err := rows.Err(); err != nil {
@@ -125,7 +127,7 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 			if _, err := tx.ExecContext(ctx, `
 				update ops_scheduled_job_runs
 				set status = 'lease_expired',
-				    completed_at = now(6),
+				    completed_at = utc_timestamp(6),
 				    error_code = 'scheduler_lease_expired',
 				    error_summary = 'scheduler lease expired before completion'
 				where id = ? and status = 'running'
@@ -143,7 +145,7 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 		runRes, err := tx.ExecContext(ctx, `
 			insert into ops_scheduled_job_runs (
 				job_id, job_kind, trigger_source, triggered_by_user_id, replica_id, status, started_at
-			) values (?, ?, ?, ?, ?, 'running', now(6))
+			) values (?, ?, ?, ?, ?, 'running', utc_timestamp(6))
 		`, pc.job.ID, pc.job.JobKind, triggerSource, nullableUint64Ptr(pc.pendingTriggerBy), replicaID)
 		if err != nil {
 			return nil, fmt.Errorf("insert scheduled job run for job %d: %w", pc.job.ID, err)
@@ -160,11 +162,11 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 			set status = 'running',
 			    lease_token = ?,
 			    lease_owner = ?,
-			    lease_expires_at = date_add(now(6), interval ? microsecond),
-			    claimable_at = date_add(now(6), interval ? microsecond),
+			    lease_expires_at = date_add(utc_timestamp(6), interval ? microsecond),
+			    claimable_at = date_add(utc_timestamp(6), interval ? microsecond),
 			    pending_trigger_by_user_id = null,
 			    last_run_id = ?,
-			    updated_at = now(6)
+			    updated_at = utc_timestamp(6)
 			where id = ?
 		`, leaseToken, replicaID, leaseMicros, leaseMicros, runID, pc.job.ID); err != nil {
 			return nil, fmt.Errorf("update claimed scheduled job %d: %w", pc.job.ID, err)
@@ -186,9 +188,100 @@ func (r *ScheduledJobRepository) ClaimDueJobs(
 	return claimed, nil
 }
 
+// ReapExpiredDisabledLeases cleans up abandoned running leases on disabled
+// (enabled = 0) jobs without launching a new execution, clearing lease_token so
+// late completions from crashed workers are rejected cleanly (Astra P2-18).
+func (r *ScheduledJobRepository) ReapExpiredDisabledLeases(ctx context.Context, limit int) (int, error) {
+	if limit <= 0 {
+		limit = service.MaxBuiltinSchedulerBatchSize
+	}
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("begin reap expired disabled leases tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		select j.id, j.last_run_id
+		from ops_scheduled_jobs j
+		where j.enabled = 0
+		  and j.status = 'running'
+		  and j.claimable_at <= utc_timestamp(6)
+		order by j.claimable_at asc, j.id asc
+		limit ?
+		for update skip locked
+	`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("select expired disabled leases: %w", err)
+	}
+
+	type staleDisabled struct {
+		jobID uint64
+		runID *uint64
+	}
+	var stale []staleDisabled
+	for rows.Next() {
+		var item staleDisabled
+		var lastRun sql.Null[uint64]
+		if scanErr := rows.Scan(&item.jobID, &lastRun); scanErr != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan expired disabled lease: %w", scanErr)
+		}
+		item.runID = nullUint64ToPtr(lastRun)
+		stale = append(stale, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(stale) == 0 {
+		return 0, nil
+	}
+
+	for _, item := range stale {
+		if item.runID != nil {
+			if _, err := tx.ExecContext(ctx, `
+				update ops_scheduled_job_runs
+				set status = 'lease_expired',
+				    completed_at = utc_timestamp(6),
+				    error_code = 'scheduler_lease_expired',
+				    error_summary = 'scheduler lease expired while job was disabled'
+				where id = ? and status = 'running'
+			`, *item.runID); err != nil {
+				return 0, fmt.Errorf("mark disabled lease_expired run %d: %w", *item.runID, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update ops_scheduled_jobs
+			set status = 'idle',
+			    lease_token = null,
+			    lease_owner = null,
+			    lease_expires_at = null,
+			    pending_trigger_by_user_id = null,
+			    last_run_status = 'lease_expired',
+			    last_error = 'scheduler lease expired while job was disabled',
+			    updated_at = utc_timestamp(6)
+			where id = ?
+		`, item.jobID); err != nil {
+			return 0, fmt.Errorf("clear expired disabled job %d lease: %w", item.jobID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit reap expired disabled leases tx: %w", err)
+	}
+	return len(stale), nil
+}
+
 // CompleteJobRunWithFence writes the terminal outcome of a claimed run strictly
-// fenced by WHERE id = ? AND lease_token = ? (ADR-3). Returns false cleanly if
-// another replica already reclaimed the expired lease.
+// fenced by WHERE id = ? AND lease_token = ? (ADR-3).
+//
+// Inside the transaction, the job row is locked FOR UPDATE together with fresh
+// DB UTC_TIMESTAMP(6) so next_run_at is computed from the locked row's CURRENT
+// cron_expr and timezone (preserving in-flight PATCH edits, Astra P1-8) and
+// enforces the runtime minimum cadence floor on scheduled runs (Astra P2-11).
 func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in service.ScheduledJobCompletionInput) (bool, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -196,7 +289,50 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	nextUTC := in.NextRunAt.UTC().Truncate(time.Microsecond)
+	var (
+		jobKind        string
+		cronExpr       string
+		tzName         string
+		pendingTrigger sql.Null[uint64]
+		triggerSource  sql.NullString
+		runStartedAt   sql.NullTime
+		dbNow          time.Time
+	)
+	err = tx.QueryRowContext(ctx, `
+		select j.job_kind, j.cron_expr, j.timezone, j.pending_trigger_by_user_id,
+		       r.trigger_source, r.started_at, utc_timestamp(6)
+		from ops_scheduled_jobs j
+		left join ops_scheduled_job_runs r on r.id = ?
+		where j.id = ? and j.lease_token = ?
+		for update of j
+	`, in.RunID, in.JobID, in.LeaseToken).Scan(
+		&jobKind, &cronExpr, &tzName, &pendingTrigger,
+		&triggerSource, &runStartedAt, &dbNow,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lock scheduled job %d for completion: %w", in.JobID, err)
+	}
+
+	dbNowUTC := dbNow.UTC().Truncate(time.Microsecond)
+	var prevSlotUTC time.Time
+	enforceMinCadence := false
+	if triggerSource.Valid && triggerSource.String == model.ScheduledJobTriggerSchedule && runStartedAt.Valid {
+		prevSlotUTC = runStartedAt.Time.UTC().Truncate(time.Minute)
+		enforceMinCadence = true
+	}
+
+	nextUTC, nErr := computeCronNextUTC(cronExpr, tzName, jobKind, dbNowUTC, prevSlotUTC, enforceMinCadence)
+	if nErr != nil {
+		nextUTC = dbNowUTC.Add(5 * time.Minute).Truncate(time.Microsecond)
+	}
+	claimableUTC := nextUTC
+	if pendingTrigger.Valid {
+		claimableUTC = dbNowUTC
+	}
+
 	var lastErrArg, errCodeArg, summaryArg any
 	if strings.TrimSpace(in.ErrorSummary) != "" {
 		s := strings.TrimSpace(in.ErrorSummary)
@@ -222,15 +358,15 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 		    lease_token = null,
 		    lease_owner = null,
 		    lease_expires_at = null,
-		    next_run_at = greatest(?, date_add(now(6), interval 1 second)),
-		    claimable_at = if(pending_trigger_by_user_id is not null, now(6), greatest(?, date_add(now(6), interval 1 second))),
-		    last_run_at = now(6),
+		    next_run_at = ?,
+		    claimable_at = ?,
+		    last_run_at = ?,
 		    last_run_status = ?,
 		    last_run_duration_ms = ?,
 		    last_error = ?,
-		    updated_at = now(6)
+		    updated_at = ?
 		where id = ? and lease_token = ?
-	`, nextUTC, nextUTC, in.RunStatus, in.DurationMs, lastErrArg, in.JobID, in.LeaseToken)
+	`, nextUTC, claimableUTC, dbNowUTC, in.RunStatus, in.DurationMs, lastErrArg, dbNowUTC, in.JobID, in.LeaseToken)
 	if err != nil {
 		return false, fmt.Errorf("complete scheduled job %d with fence: %w", in.JobID, err)
 	}
@@ -245,13 +381,13 @@ func (r *ScheduledJobRepository) CompleteJobRunWithFence(ctx context.Context, in
 	if _, err := tx.ExecContext(ctx, `
 		update ops_scheduled_job_runs
 		set status = ?,
-		    completed_at = now(6),
+		    completed_at = ?,
 		    duration_ms = ?,
 		    summary_json = ?,
 		    error_code = ?,
 		    error_summary = ?
 		where id = ? and status = 'running'
-	`, in.RunStatus, in.DurationMs, summaryArg, errCodeArg, lastErrArg, in.RunID); err != nil {
+	`, in.RunStatus, dbNowUTC, in.DurationMs, summaryArg, errCodeArg, lastErrArg, in.RunID); err != nil {
 		return false, fmt.Errorf("complete scheduled job run %d: %w", in.RunID, err)
 	}
 

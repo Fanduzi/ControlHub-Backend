@@ -90,6 +90,10 @@ func TestSSRFPolicy_ServerDefaultFailClosedOnPrivateAndAlwaysDenied(t *testing.T
 		"255.255.255.255",
 		"224.0.0.1",
 		"ff02::1",
+		"fec0::1",
+		"::10.0.0.1",
+		"::ffff:0:169.254.169.254",
+		"192.88.99.1",
 	}
 	for _, raw := range alwaysDenied {
 		addr := netip.MustParseAddr(raw)

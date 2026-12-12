@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -52,7 +53,7 @@ func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, i
 	}
 
 	conds := []string{"r.archived_at is null"}
-	var args []any
+	args := []any{service.BuiltinSchedulerObserver}
 	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
 		conds = append(conds, "("+pred+")")
 		args = append(args, predArgs...)
@@ -74,6 +75,7 @@ func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, i
 		       vip.ip_address,
 		       dn.fqdn
 		from resources r
+		left join resource_health_observations obs on obs.resource_id = r.id and obs.observer = ?
 		left join resource_probe_configs pc on pc.resource_id = r.id
 		left join resource_profiles_database_instance dbi on dbi.resource_id = r.id
 		left join resource_profiles_database_proxy dbp on dbp.resource_id = r.id
@@ -81,7 +83,7 @@ func (r *SchedulerProbeRepository) ListActiveProbeTargets(ctx context.Context, i
 		left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
 		left join resource_profiles_domain_name dn on dn.resource_id = r.id
 		where `+strings.Join(conds, " and ")+`
-		order by r.id asc
+		order by coalesce(obs.observed_at, '1970-01-01 00:00:00') asc, r.id asc
 		limit ?
 	`, args...)
 	if err != nil {
@@ -198,6 +200,7 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 		       pc.protocol, pc.port, pc.tls_server_name, pc.target_host, pc.enabled,
 		       dbi.host, dbp.host, h.hostname, h.ip_address, vip.ip_address, dn.fqdn
 		from resources r
+		left join resource_tls_certificates cert on cert.resource_id = r.id
 		left join resource_probe_configs pc on pc.resource_id = r.id
 		left join resource_profiles_database_instance dbi on dbi.resource_id = r.id
 		left join resource_profiles_database_proxy dbp on dbp.resource_id = r.id
@@ -205,7 +208,7 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 		left join resource_profiles_virtual_ip vip on vip.resource_id = r.id
 		left join resource_profiles_domain_name dn on dn.resource_id = r.id
 		where `+strings.Join(conds, " and ")+`
-		order by r.id asc
+		order by coalesce(cert.scanned_at, '1970-01-01 00:00:00') asc, r.id asc
 		limit ?
 	`, args...)
 	if err != nil {
@@ -273,16 +276,20 @@ func (r *SchedulerProbeRepository) ListTLSScanTargets(ctx context.Context, maxTa
 	return out, nil
 }
 
-// UpsertResourceTLSCertificate persists the latest handshake-only TLS metadata
-// snapshot for resource_id into resource_tls_certificates.
+// UpsertResourceTLSCertificate persists a handshake-only TLS metadata snapshot
+// monotonically by scanned_at (Astra P1-5, Internal P1-1, Internal P2-2):
+//   - Stale observations (scanned_at < existing scanned_at) are ignored.
+//   - Failed scans on the SAME endpoint (target_host, port, server_name)
+//     preserve last-known certificate metadata (not_before, not_after, subject,
+//     issuer, serial, fingerprint, tls_version, chain_verified) so expiring
+//     certs never disappear from Expiry Radar during transient outages.
+//   - Failed scans on a CHANGED endpoint clear unrelated previous cert metadata.
+//   - Peer certificate timestamps outside MySQL DATETIME(6) bounds [1000..9999]
+//     are safely NULL-guarded so malformed certs cannot trigger MySQL 1292.
 func (r *SchedulerProbeRepository) UpsertResourceTLSCertificate(ctx context.Context, cert model.ResourceTLSCertificate) error {
-	var notBeforeArg, notAfterArg, lastErrArg any
-	if cert.NotBefore != nil {
-		notBeforeArg = cert.NotBefore.UTC().Truncate(time.Microsecond)
-	}
-	if cert.NotAfter != nil {
-		notAfterArg = cert.NotAfter.UTC().Truncate(time.Microsecond)
-	}
+	notBeforeArg := clampMySQLDateTimePtr(cert.NotBefore)
+	notAfterArg := clampMySQLDateTimePtr(cert.NotAfter)
+	var lastErrArg any
 	if cert.LastError != nil && strings.TrimSpace(*cert.LastError) != "" {
 		s := strings.TrimSpace(*cert.LastError)
 		if len(s) > 255 {
@@ -290,46 +297,128 @@ func (r *SchedulerProbeRepository) UpsertResourceTLSCertificate(ctx context.Cont
 		}
 		lastErrArg = s
 	}
-	scannedAt := cert.ScannedAt.UTC().Truncate(time.Microsecond)
-	if scannedAt.IsZero() {
-		scannedAt = time.Now().UTC().Truncate(time.Microsecond)
-	}
 	scanStatus := cert.ScanStatus
 	if scanStatus != "ok" {
 		scanStatus = "error"
 	}
 
-	_, err := r.db.ExecContext(ctx, `
-		insert into resource_tls_certificates (
-			resource_id, target_host, port, server_name,
-			subject_cn, issuer_cn, serial_hex, fingerprint_sha256, tls_version,
-			not_before, not_after, chain_verified, scan_status, last_error,
-			scanned_at, updated_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		on duplicate key update
-			target_host = values(target_host),
-			port = values(port),
-			server_name = values(server_name),
-			subject_cn = values(subject_cn),
-			issuer_cn = values(issuer_cn),
-			serial_hex = values(serial_hex),
-			fingerprint_sha256 = values(fingerprint_sha256),
-			tls_version = values(tls_version),
-			not_before = values(not_before),
-			not_after = values(not_after),
-			chain_verified = values(chain_verified),
-			scan_status = values(scan_status),
-			last_error = values(last_error),
-			scanned_at = values(scanned_at),
-			updated_at = values(updated_at)
-	`, cert.ResourceID, cert.TargetHost, cert.Port, cert.ServerName,
-		cert.SubjectCN, cert.IssuerCN, cert.SerialHex, cert.FingerprintSHA256, cert.TLSVersion,
-		notBeforeArg, notAfterArg, boolToTinyInt(cert.ChainVerified), scanStatus, lastErrArg,
-		scannedAt, scannedAt)
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return fmt.Errorf("upsert resource tls certificate %d: %w", cert.ResourceID, err)
+		return fmt.Errorf("begin upsert resource tls certificate tx %d: %w", cert.ResourceID, err)
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }()
+
+	dbNowUTC, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	scannedAt := cert.ScannedAt.UTC().Truncate(time.Microsecond)
+	if scannedAt.IsZero() {
+		scannedAt = dbNowUTC
+	}
+
+	var (
+		existingHost   string
+		existingPort   int
+		existingSNI    string
+		existingScanAt time.Time
+	)
+	exists := true
+	err = tx.QueryRowContext(ctx, `
+		select target_host, port, server_name, scanned_at
+		from resource_tls_certificates
+		where resource_id = ?
+		for update
+	`, cert.ResourceID).Scan(&existingHost, &existingPort, &existingSNI, &existingScanAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+	} else if err != nil {
+		return fmt.Errorf("lock resource tls certificate %d: %w", cert.ResourceID, err)
+	}
+
+	if !exists {
+		_, insErr := tx.ExecContext(ctx, `
+			insert into resource_tls_certificates (
+				resource_id, target_host, port, server_name,
+				subject_cn, issuer_cn, serial_hex, fingerprint_sha256, tls_version,
+				not_before, not_after, chain_verified, scan_status, last_error,
+				scanned_at, updated_at
+			) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, cert.ResourceID, cert.TargetHost, cert.Port, cert.ServerName,
+			cert.SubjectCN, cert.IssuerCN, cert.SerialHex, cert.FingerprintSHA256, cert.TLSVersion,
+			notBeforeArg, notAfterArg, boolToTinyInt(cert.ChainVerified), scanStatus, lastErrArg,
+			scannedAt, dbNowUTC)
+		if insErr == nil {
+			return tx.Commit()
+		}
+		if !isMySQLDuplicateKey(insErr) {
+			return fmt.Errorf("insert resource tls certificate %d: %w", cert.ResourceID, insErr)
+		}
+		// Concurrent insert race: re-lock and apply monotonic update rules.
+		if err := tx.QueryRowContext(ctx, `
+			select target_host, port, server_name, scanned_at
+			from resource_tls_certificates
+			where resource_id = ?
+			for update
+		`, cert.ResourceID).Scan(&existingHost, &existingPort, &existingSNI, &existingScanAt); err != nil {
+			return fmt.Errorf("relock resource tls certificate %d: %w", cert.ResourceID, err)
+		}
+	}
+
+	if scannedAt.Before(existingScanAt.UTC()) {
+		// Stale out-of-order observation: preserve newer snapshot untouched.
+		return tx.Commit()
+	}
+
+	sameEndpoint := existingHost == cert.TargetHost && existingPort == cert.Port && existingSNI == cert.ServerName
+	switch {
+	case scanStatus == "ok":
+		_, err = tx.ExecContext(ctx, `
+			update resource_tls_certificates
+			set target_host = ?, port = ?, server_name = ?,
+			    subject_cn = ?, issuer_cn = ?, serial_hex = ?, fingerprint_sha256 = ?, tls_version = ?,
+			    not_before = ?, not_after = ?, chain_verified = ?,
+			    scan_status = 'ok', last_error = ?, scanned_at = ?, updated_at = ?
+			where resource_id = ?
+		`, cert.TargetHost, cert.Port, cert.ServerName,
+			cert.SubjectCN, cert.IssuerCN, cert.SerialHex, cert.FingerprintSHA256, cert.TLSVersion,
+			notBeforeArg, notAfterArg, boolToTinyInt(cert.ChainVerified),
+			lastErrArg, scannedAt, dbNowUTC, cert.ResourceID)
+	case sameEndpoint:
+		// Transient failure on same endpoint: preserve last-known certificate
+		// metadata so expiring/expired certs remain visible in Expiry Radar.
+		_, err = tx.ExecContext(ctx, `
+			update resource_tls_certificates
+			set scan_status = 'error', last_error = ?, scanned_at = ?, updated_at = ?
+			where resource_id = ?
+		`, lastErrArg, scannedAt, dbNowUTC, cert.ResourceID)
+	default:
+		// Endpoint changed and scan failed: clear unrelated previous cert metadata.
+		_, err = tx.ExecContext(ctx, `
+			update resource_tls_certificates
+			set target_host = ?, port = ?, server_name = ?,
+			    subject_cn = '', issuer_cn = '', serial_hex = '', fingerprint_sha256 = '', tls_version = '',
+			    not_before = null, not_after = null, chain_verified = 0,
+			    scan_status = 'error', last_error = ?, scanned_at = ?, updated_at = ?
+			where resource_id = ?
+		`, cert.TargetHost, cert.Port, cert.ServerName,
+			lastErrArg, scannedAt, dbNowUTC, cert.ResourceID)
+	}
+	if err != nil {
+		return fmt.Errorf("update resource tls certificate %d: %w", cert.ResourceID, err)
+	}
+	return tx.Commit()
+}
+
+func clampMySQLDateTimePtr(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC().Truncate(time.Microsecond)
+	if u.Year() < 1000 || u.Year() > 9999 {
+		return nil
+	}
+	return u
 }
 
 func buildSafeProfileMap(

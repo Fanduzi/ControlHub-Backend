@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/fan/controlhub/internal/model"
 )
+
+var outboundEmailTokenRegexp = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
 
 // IncidentPayloadInput supplies strictly allowlisted non-secret fields serialized
 // into ops_event_outbox.payload_json ([W1-P0-18]).
@@ -216,10 +219,11 @@ func MarshalSanitizedExpiryPayload(in ExpiryPayloadInput) (string, error) {
 	if occurredAt.IsZero() {
 		occurredAt = time.Now().UTC()
 	}
+	displayName := safeExpiryOutboundDisplayName(in.ItemKind, in.ItemID, in.DisplayName)
 	summary := map[string]any{
 		"itemKind":      sanitizeBoundedText(in.ItemKind, 32),
 		"itemId":        in.ItemID,
-		"displayName":   sanitizeBoundedText(in.DisplayName, 160),
+		"displayName":   displayName,
 		"bucket":        sanitizeBoundedText(in.Bucket, 16),
 		"expiresAt":     in.ExpiresAt.UTC().Format(time.RFC3339),
 		"daysRemaining": in.DaysRemaining,
@@ -283,6 +287,17 @@ func decodeOutboxWebhookEvent(row Event) (model.GovernanceWebhookEvent, error) {
 		ev.OccurredAt = row.CreatedAt.UTC()
 	}
 	return ev, nil
+}
+
+func safeExpiryOutboundDisplayName(itemKind string, itemID uint64, raw string) string {
+	if itemKind == model.ExpiryItemKindMachineCredential {
+		return fmt.Sprintf("credential#%d", itemID)
+	}
+	cleaned := sanitizeBoundedText(outboundEmailTokenRegexp.ReplaceAllString(raw, "[redacted]"), 160)
+	if cleaned == "" {
+		return fmt.Sprintf("%s#%d", sanitizeBoundedText(itemKind, 32), itemID)
+	}
+	return cleaned
 }
 
 func sanitizeBoundedText(raw string, maxRunes int) string {

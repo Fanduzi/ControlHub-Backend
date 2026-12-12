@@ -64,8 +64,12 @@ type SchedulerExecutionResult struct {
 	ErrorSummary string
 }
 
+const maxReplicaSchedulerConcurrency = 8
+
 // SchedulerExecutors dispatches the four closed built-in scheduled job kinds
 // (active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run).
+// It enforces one shared per-replica worker semaphore and one shared per-host
+// concurrency limiter across all active_health_probe and tls_cert_scan runs (ADR-3).
 type SchedulerExecutors struct {
 	probeStore    SchedulerProbeStore
 	scopeResolver SchedulerScopeResolver
@@ -73,6 +77,8 @@ type SchedulerExecutors struct {
 	runbookSvc    SchedulerRunbookDryRunner
 	ssrfPolicy    netprobe.SSRFPolicy
 	concurrency   int
+	workerSem     chan struct{}
+	hostLimiter   *netprobe.HostLimiter
 	tlsRootCAs    *x509.CertPool
 	clock         Clock
 	onProbeResult func(protocol, result string)
@@ -97,10 +103,10 @@ type SchedulerExecutorsOptions struct {
 func NewSchedulerExecutors(opts SchedulerExecutorsOptions) *SchedulerExecutors {
 	conc := opts.Concurrency
 	if conc <= 0 {
-		conc = 8
+		conc = maxReplicaSchedulerConcurrency
 	}
-	if conc > 16 {
-		conc = 16
+	if conc > maxReplicaSchedulerConcurrency {
+		conc = maxReplicaSchedulerConcurrency
 	}
 	clk := opts.Clock
 	if clk == nil {
@@ -113,10 +119,24 @@ func NewSchedulerExecutors(opts SchedulerExecutorsOptions) *SchedulerExecutors {
 		runbookSvc:    opts.RunbookSvc,
 		ssrfPolicy:    opts.SSRFPolicy,
 		concurrency:   conc,
+		workerSem:     make(chan struct{}, conc),
+		hostLimiter:   netprobe.NewHostLimiter(),
 		tlsRootCAs:    opts.TLSRootCAs,
 		clock:         clk,
 		onProbeResult: opts.OnProbeResult,
 		onTLSScan:     opts.OnTLSScan,
+	}
+}
+
+func (e *SchedulerExecutors) acquireWorkerSlot(ctx context.Context) (func(), bool) {
+	if e.workerSem == nil {
+		return func() {}, true
+	}
+	select {
+	case e.workerSem <- struct{}{}:
+		return func() { <-e.workerSem }, true
+	case <-ctx.Done():
+		return func() {}, false
 	}
 }
 
@@ -189,7 +209,7 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 		Timeout:   time.Duration(cfg.TimeoutSeconds) * time.Second,
 		Now:       func() time.Time { return e.clock.Now().UTC() },
 		RootCAs:   e.tlsRootCAs,
-		Limiter:   netprobe.NewHostLimiter(),
+		Limiter:   e.hostLimiter,
 		UserAgent: "ControlHub-Builtin-Scheduler/1.5.1",
 	}
 
@@ -199,9 +219,10 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 	}
 
 	var (
-		mu   sync.Mutex
-		wg   sync.WaitGroup
-		jobs = make(chan SchedulerProbeTarget)
+		mu            sync.Mutex
+		wg            sync.WaitGroup
+		persistErrors int
+		jobs          = make(chan SchedulerProbeTarget)
 	)
 	for range workers {
 		wg.Add(1)
@@ -211,8 +232,13 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 				if ctx.Err() != nil {
 					return
 				}
+				releaseSlot, acquired := e.acquireWorkerSlot(ctx)
+				if !acquired {
+					return
+				}
 				resolved, _, ok := netprobe.ResolveTarget(item.Resource, item.Profile, item.ProbeConfig)
 				if !ok {
+					releaseSlot()
 					mu.Lock()
 					summary.Skipped++
 					mu.Unlock()
@@ -225,9 +251,11 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 					Observer:   BuiltinSchedulerObserver,
 				}
 				persistErr := e.probeStore.UpsertHealthObservationNoNotify(ctx, item.Resource.ID, obs)
+				releaseSlot()
 
 				mu.Lock()
 				if persistErr != nil {
+					persistErrors++
 					summary.Errors++
 				} else {
 					summary.Probed++
@@ -249,11 +277,12 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 		}()
 	}
 
+dispatchLoop:
 	for _, t := range targets {
 		select {
 		case jobs <- t:
 		case <-ctx.Done():
-			break
+			break dispatchLoop
 		}
 	}
 	close(jobs)
@@ -266,6 +295,9 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 
 	if ctx.Err() != nil {
 		return failExecWithSummary("scheduler_execution_timeout", "active_health_probe run exceeded timeout", summary)
+	}
+	if persistErrors > 0 {
+		return failExecWithSummary("probe_persistence_failed", "one or more active health probe observations failed to persist", summary)
 	}
 	return succeedExec(summary)
 }
@@ -305,7 +337,6 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 		return succeedExec(summary)
 	}
 
-	limiter := netprobe.NewHostLimiter()
 	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	workers := e.concurrency
 	if workers > len(targets) {
@@ -313,9 +344,10 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 	}
 
 	var (
-		mu   sync.Mutex
-		wg   sync.WaitGroup
-		jobs = make(chan SchedulerTLSTarget)
+		mu            sync.Mutex
+		wg            sync.WaitGroup
+		persistErrors int
+		jobs          = make(chan SchedulerTLSTarget)
 	)
 	for range workers {
 		wg.Add(1)
@@ -323,6 +355,10 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 			defer wg.Done()
 			for item := range jobs {
 				if ctx.Err() != nil {
+					return
+				}
+				releaseSlot, acquired := e.acquireWorkerSlot(ctx)
+				if !acquired {
 					return
 				}
 				inspectRes := netprobe.InspectTLS(ctx, netprobe.TLSInspectOptions{
@@ -333,7 +369,7 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 					Timeout:    timeout,
 					RootCAs:    e.tlsRootCAs,
 					Now:        func() time.Time { return e.clock.Now().UTC() },
-					Limiter:    limiter,
+					Limiter:    e.hostLimiter,
 				})
 				var lastErrPtr *string
 				if inspectRes.LastError != "" {
@@ -358,10 +394,14 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 					ScannedAt:         inspectRes.ScannedAt,
 				}
 				persistErr := e.probeStore.UpsertResourceTLSCertificate(ctx, cert)
+				releaseSlot()
 
 				metricResult := "error"
 				mu.Lock()
-				if persistErr != nil || inspectRes.ScanStatus != "ok" {
+				if persistErr != nil {
+					persistErrors++
+					summary.Errors++
+				} else if inspectRes.ScanStatus != "ok" {
 					summary.Errors++
 				} else {
 					summary.Scanned++
@@ -391,11 +431,12 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 		}()
 	}
 
+dispatchLoop:
 	for _, t := range targets {
 		select {
 		case jobs <- t:
 		case <-ctx.Done():
-			break
+			break dispatchLoop
 		}
 	}
 	close(jobs)
@@ -403,6 +444,9 @@ func (e *SchedulerExecutors) runTLSCertScan(ctx context.Context, job model.Sched
 
 	if ctx.Err() != nil {
 		return failExecWithSummary("scheduler_execution_timeout", "tls_cert_scan run exceeded timeout", summary)
+	}
+	if persistErrors > 0 {
+		return failExecWithSummary("tls_persistence_failed", "one or more TLS certificate scan snapshots failed to persist", summary)
 	}
 	return succeedExec(summary)
 }
@@ -420,7 +464,7 @@ func (e *SchedulerExecutors) runExpiryRadarSweep(ctx context.Context, job model.
 	}
 	summary, err := e.expirySvc.RunSweep(ctx, cfg)
 	if err != nil {
-		return failExecWithSummary("expiry_sweep_failed", "expiry radar sweep failed", summary)
+		return failExecWithSummary("expiry_sweep_failed", sanitizeSchedulerError(err.Error()), summary)
 	}
 	return succeedExec(summary)
 }
@@ -448,10 +492,21 @@ func (e *SchedulerExecutors) runRunbookDryRun(ctx context.Context, job model.Sch
 		return failExec("runbook_not_found", "pinned runbook is missing or out of job scope")
 	}
 	if detail.Runbook.Status != model.RunbookStatusPublished || detail.Runbook.PublishedVersion == nil {
-		return failExec("runbook_not_published", "runbook_dry_run requires a published runbook")
+		return failExecWithSummary("runbook_not_published", "runbook_dry_run requires a published runbook", runbookDryRunSummary{
+			RunbookID: cfg.RunbookID,
+			Valid:     false,
+		})
+	}
+	pubVer := *detail.Runbook.PublishedVersion
+	if cfg.Version != nil && *cfg.Version != pubVer {
+		return failExecWithSummary("runbook_not_published", "scheduled runbook version does not match published version", runbookDryRunSummary{
+			RunbookID:      cfg.RunbookID,
+			RunbookVersion: *cfg.Version,
+			Valid:          false,
+		})
 	}
 	req := model.RunbookDryRunRequest{
-		Version:            cfg.Version,
+		Version:            &pubVer,
 		ResourceID:         cfg.ResourceID,
 		ScopeEnvironmentID: job.ScopeEnvironmentID,
 		ScopeOwnerID:       job.ScopeOwnerID,
@@ -460,7 +515,11 @@ func (e *SchedulerExecutors) runRunbookDryRun(ctx context.Context, job model.Sch
 	}
 	resp, err := e.runbookSvc.DryRun(ctx, cfg.RunbookID, req)
 	if err != nil {
-		return failExec("runbook_dry_run_failed", sanitizeSchedulerError(err.Error()))
+		return failExecWithSummary("runbook_dry_run_failed", sanitizeSchedulerError(err.Error()), runbookDryRunSummary{
+			RunbookID:      cfg.RunbookID,
+			RunbookVersion: pubVer,
+			Valid:          false,
+		})
 	}
 	blastCount := 0
 	if resp.BlastRadius != nil {

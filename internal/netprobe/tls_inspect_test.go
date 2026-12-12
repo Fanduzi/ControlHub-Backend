@@ -238,4 +238,101 @@ func TestInspectTLS_CapturesValidExpiredSelfSignedAndZeroAppBytes(t *testing.T) 
 			t.Fatalf("expected SSRF block error, got %+v", res)
 		}
 	})
+
+	t.Run("aborted TLS handshake after valid cert never returns ok or verified", func(t *testing.T) {
+		cert, pool := generateTestCertChain(
+			t, "abort.internal.example", []string{"abort.internal.example"}, nil,
+			now.Add(-24*time.Hour), now.Add(60*24*time.Hour), false,
+		)
+
+		// Subcase 1: TLS 1.2 server aborts after VerifyConnection when client lacks mTLS cert.
+		ln12, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tls12: %v", err)
+		}
+		defer ln12.Close()
+		go func() {
+			raw, aErr := ln12.Accept()
+			if aErr != nil {
+				return
+			}
+			defer raw.Close()
+			_ = raw.SetDeadline(time.Now().Add(2 * time.Second))
+			srv := tls.Server(raw, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+				MaxVersion:   tls.VersionTLS12,
+				ClientAuth:   tls.RequireAnyClientCert,
+			})
+			_ = srv.Handshake()
+		}()
+		res12 := InspectTLS(context.Background(), TLSInspectOptions{
+			Host:       "127.0.0.1",
+			Port:       ln12.Addr().(*net.TCPAddr).Port,
+			ServerName: "abort.internal.example",
+			Policy:     loopbackPolicy,
+			RootCAs:    pool,
+			Now:        func() time.Time { return now },
+		})
+		if res12.ScanStatus != "error" || res12.ChainVerified || res12.LastError == "" {
+			t.Fatalf("expected ScanStatus=error & ChainVerified=false on aborted TLS 1.2 handshake, got %+v", res12)
+		}
+
+		// Subcase 2: TLS 1.3 server sends valid certificate flight then truncates Finished and closes.
+		ln13, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tls13: %v", err)
+		}
+		defer ln13.Close()
+		go func() {
+			raw, aErr := ln13.Accept()
+			if aErr != nil {
+				return
+			}
+			defer raw.Close()
+			_ = raw.SetDeadline(time.Now().Add(2 * time.Second))
+			trunc := &tls13DropFinishedConn{Conn: raw}
+			srv := tls.Server(trunc, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS13,
+				MaxVersion:   tls.VersionTLS13,
+			})
+			_ = srv.Handshake()
+		}()
+		res13 := InspectTLS(context.Background(), TLSInspectOptions{
+			Host:       "127.0.0.1",
+			Port:       ln13.Addr().(*net.TCPAddr).Port,
+			ServerName: "abort.internal.example",
+			Policy:     loopbackPolicy,
+			RootCAs:    pool,
+			Now:        func() time.Time { return now },
+		})
+		if res13.ScanStatus != "error" || res13.ChainVerified || res13.LastError == "" {
+			t.Fatalf("expected ScanStatus=error & ChainVerified=false on truncated TLS 1.3 handshake, got %+v", res13)
+		}
+	})
+}
+
+// tls13DropFinishedConn forwards the TLS 1.3 ServerHello/Certificate flight while
+// stripping the trailing Finished record and closing the socket so the client
+// runs VerifyConnection on the valid cert before HandshakeContext fails.
+type tls13DropFinishedConn struct {
+	net.Conn
+	aborted bool
+}
+
+func (c *tls13DropFinishedConn) Write(p []byte) (int, error) {
+	if c.aborted {
+		return 0, net.ErrClosed
+	}
+	// Go's TLS 1.3 server flushes ServerHello+CCS+EncryptedExtensions+Cert+CertVerify+Finished
+	// in a single large buffer (>400 bytes). Drop the final 48 bytes (Finished record) and close.
+	if len(p) > 400 {
+		c.aborted = true
+		cut := len(p) - 48
+		_, _ = c.Conn.Write(p[:cut])
+		_ = c.Conn.Close()
+		return cut, net.ErrClosed
+	}
+	return c.Conn.Write(p)
 }

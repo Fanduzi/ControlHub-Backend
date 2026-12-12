@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,8 +14,9 @@ import (
 )
 
 // ExpiryRadarRepository powers scope-isolated GET /ops/expiry-radar queries,
-// global expiry_radar_sweep candidate loading, idempotent alert dispatch
-// deduplication, serialized production TLS auto-incidents, and 180d pruning.
+// keyset-paginated expiry_radar_sweep candidate discovery, fresh-lock per-item
+// alert dispatch deduplication, serialized production TLS auto-incidents, and
+// 180d ledger pruning.
 type ExpiryRadarRepository struct {
 	db *sql.DB
 }
@@ -24,52 +26,164 @@ func NewExpiryRadarRepository(db *sql.DB) *ExpiryRadarRepository {
 	return &ExpiryRadarRepository{db: db}
 }
 
-// ListVisibleExpiryItems loads expiring TLS certs, machine credentials, and
-// approved query access grants strictly isolated to actor and live AccessScope (ADR-6).
-func (r *ExpiryRadarRepository) ListVisibleExpiryItems(
+type kindSummaryCounts struct {
+	total    int
+	expired  int
+	critical int
+	warning  int
+	healthy  int
+}
+
+// ListVisibleExpiryPage computes exact SQL-aggregated scope-honest summary
+// counts and globally urgency-ordered pagination across visible TLS certs,
+// machine credentials, and approved query access grants without dropping items
+// behind an early prefix LIMIT (ADR-6 / Astra P1-6).
+func (r *ExpiryRadarRepository) ListVisibleExpiryPage(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
 	q model.ExpiryRadarListQuery,
-	now time.Time,
-) ([]model.ExpiryRadarItem, error) {
-	nowUTC := now.UTC().Truncate(time.Microsecond)
+	_ time.Time,
+) (service.ExpiryRadarPageResult, error) {
+	nowUTC, err := queryDBUTCNowTx(ctx, r.db)
+	if err != nil {
+		return service.ExpiryRadarPageResult{}, err
+	}
 	horizonEnd := nowUTC.Add(time.Duration(q.HorizonDays) * 24 * time.Hour)
-	out := make([]model.ExpiryRadarItem, 0)
+	need := (q.Page-1)*q.PageSize + q.PageSize
+
+	var (
+		summary model.ExpiryRadarSummary
+		merged  []model.ExpiryRadarItem
+	)
 
 	if q.ItemKind == "" || q.ItemKind == model.ExpiryItemKindTLSCert {
-		tlsItems, err := r.listVisibleTLSCertItems(ctx, q.EnvironmentID, horizonEnd, nowUTC)
+		counts, items, err := r.queryVisibleTLSCerts(ctx, q.EnvironmentID, q.Bucket, horizonEnd, nowUTC, need)
 		if err != nil {
-			return nil, err
+			return service.ExpiryRadarPageResult{}, err
 		}
-		out = append(out, tlsItems...)
+		summary.Total += counts.total
+		summary.Expired += counts.expired
+		summary.Critical += counts.critical
+		summary.Warning += counts.warning
+		summary.Healthy += counts.healthy
+		summary.TLSCerts += counts.total
+		merged = append(merged, items...)
 	}
 
 	// Machine credentials are workspace/user scoped (not environment-bound), so skip
 	// them cleanly when an explicit environmentId filter is requested.
 	if (q.ItemKind == "" || q.ItemKind == model.ExpiryItemKindMachineCredential) && q.EnvironmentID == nil {
-		credItems, err := r.listVisibleMachineCredentialItems(ctx, actor, horizonEnd, nowUTC)
+		counts, items, err := r.queryVisibleMachineCredentials(ctx, actor, q.Bucket, horizonEnd, nowUTC, need)
 		if err != nil {
-			return nil, err
+			return service.ExpiryRadarPageResult{}, err
 		}
-		out = append(out, credItems...)
+		summary.Total += counts.total
+		summary.Expired += counts.expired
+		summary.Critical += counts.critical
+		summary.Warning += counts.warning
+		summary.Healthy += counts.healthy
+		summary.MachineCredentials += counts.total
+		merged = append(merged, items...)
 	}
 
 	if q.ItemKind == "" || q.ItemKind == model.ExpiryItemKindQueryAccessGrant {
-		grantItems, err := r.listVisibleQueryAccessGrantItems(ctx, actor, q.EnvironmentID, horizonEnd, nowUTC)
+		counts, items, err := r.queryVisibleQueryAccessGrants(ctx, actor, q.EnvironmentID, q.Bucket, horizonEnd, nowUTC, need)
 		if err != nil {
-			return nil, err
+			return service.ExpiryRadarPageResult{}, err
 		}
-		out = append(out, grantItems...)
+		summary.Total += counts.total
+		summary.Expired += counts.expired
+		summary.Critical += counts.critical
+		summary.Warning += counts.warning
+		summary.Healthy += counts.healthy
+		summary.QueryAccessGrants += counts.total
+		merged = append(merged, items...)
 	}
 
-	return out, nil
+	sort.Slice(merged, func(i, j int) bool {
+		ri := model.ExpiryBucketRank(merged[i].Bucket)
+		rj := model.ExpiryBucketRank(merged[j].Bucket)
+		if ri != rj {
+			return ri < rj
+		}
+		if !merged[i].ExpiresAt.Equal(merged[j].ExpiresAt) {
+			return merged[i].ExpiresAt.Before(merged[j].ExpiresAt)
+		}
+		if merged[i].ItemKind != merged[j].ItemKind {
+			return merged[i].ItemKind < merged[j].ItemKind
+		}
+		return merged[i].ItemID < merged[j].ItemID
+	})
+
+	start := (q.Page - 1) * q.PageSize
+	if start >= len(merged) {
+		return service.ExpiryRadarPageResult{
+			Summary: summary,
+			Items:   []model.ExpiryRadarItem{},
+			Total:   summary.Total,
+		}, nil
+	}
+	end := start + q.PageSize
+	if end > len(merged) {
+		end = len(merged)
+	}
+	return service.ExpiryRadarPageResult{
+		Summary: summary,
+		Items:   merged[start:end],
+		Total:   summary.Total,
+	}, nil
 }
 
-func (r *ExpiryRadarRepository) listVisibleTLSCertItems(
+func appendStandardBucketFilter(col, bucket string, nowUTC time.Time, conds []string, args []any) ([]string, []any, bool) {
+	if bucket == "" {
+		return conds, args, true
+	}
+	switch bucket {
+	case model.ExpiryBucketExpired:
+		return append(conds, col+" <= ?"), append(args, nowUTC), true
+	case model.ExpiryBucket1d:
+		return append(conds, col+" > ?", col+" <= ?"), append(args, nowUTC, nowUTC.Add(24*time.Hour)), true
+	case model.ExpiryBucket7d:
+		return append(conds, col+" > ?", col+" <= ?"), append(args, nowUTC.Add(24*time.Hour), nowUTC.Add(7*24*time.Hour)), true
+	case model.ExpiryBucket14d:
+		return append(conds, col+" > ?", col+" <= ?"), append(args, nowUTC.Add(7*24*time.Hour), nowUTC.Add(14*24*time.Hour)), true
+	case model.ExpiryBucket30d:
+		return append(conds, col+" > ?", col+" <= ?"), append(args, nowUTC.Add(14*24*time.Hour), nowUTC.Add(30*24*time.Hour)), true
+	case model.ExpiryBucketHealthy:
+		return append(conds, col+" > ?"), append(args, nowUTC.Add(30*24*time.Hour)), true
+	default:
+		// e.g. expiring_1h never applies to TLS certs or machine credentials.
+		return conds, args, false
+	}
+}
+
+func appendGrantBucketFilter(bucket string, nowUTC time.Time, conds []string, args []any) ([]string, []any, bool) {
+	if bucket == "" {
+		return conds, args, true
+	}
+	oneHour := nowUTC.Add(time.Hour)
+	switch bucket {
+	case model.ExpiryBucketExpired:
+		return append(conds, "qar.expires_at <= ?"), append(args, nowUTC), true
+	case model.ExpiryBucketExpiring1h:
+		return append(conds, "qar.expires_at > ?", "qar.expires_at <= ?", "coalesce(qar.approved_duration_minutes, 60) >= 240"),
+			append(args, nowUTC, oneHour), true
+	case model.ExpiryBucketHealthy:
+		return append(conds, "qar.expires_at > ?", "not (qar.expires_at <= ? and coalesce(qar.approved_duration_minutes, 60) >= 240)"),
+			append(args, nowUTC, oneHour), true
+	default:
+		// 1d, 7d, 14d, 30d never apply to 24h query access grants.
+		return conds, args, false
+	}
+}
+
+func (r *ExpiryRadarRepository) queryVisibleTLSCerts(
 	ctx context.Context,
 	envID *uint64,
+	bucket string,
 	horizonEnd, nowUTC time.Time,
-) ([]model.ExpiryRadarItem, error) {
+	need int,
+) (kindSummaryCounts, []model.ExpiryRadarItem, error) {
 	conds := []string{
 		"r.archived_at is null",
 		"c.not_after is not null",
@@ -84,7 +198,34 @@ func (r *ExpiryRadarRepository) listVisibleTLSCertItems(
 		conds = append(conds, "r.environment_id = ?")
 		args = append(args, *envID)
 	}
+	var possible bool
+	conds, args, possible = appendStandardBucketFilter("c.not_after", bucket, nowUTC, conds, args)
+	if !possible {
+		return kindSummaryCounts{}, nil, nil
+	}
 
+	whereSQL := strings.Join(conds, " and ")
+	d7 := nowUTC.Add(7 * 24 * time.Hour)
+	d30 := nowUTC.Add(30 * 24 * time.Hour)
+	sumArgs := append([]any{nowUTC, nowUTC, d7, d7, d30, d30}, args...)
+	var counts kindSummaryCounts
+	if err := r.db.QueryRowContext(ctx, `
+		select
+			count(*),
+			coalesce(sum(case when c.not_after <= ? then 1 else 0 end), 0),
+			coalesce(sum(case when c.not_after > ? and c.not_after <= ? then 1 else 0 end), 0),
+			coalesce(sum(case when c.not_after > ? and c.not_after <= ? then 1 else 0 end), 0),
+			coalesce(sum(case when c.not_after > ? then 1 else 0 end), 0)
+		from resource_tls_certificates c
+		join resources r on r.id = c.resource_id
+		where `+whereSQL, sumArgs...).Scan(&counts.total, &counts.expired, &counts.critical, &counts.warning, &counts.healthy); err != nil {
+		return kindSummaryCounts{}, nil, fmt.Errorf("count expiry radar tls certs: %w", err)
+	}
+	if counts.total == 0 {
+		return counts, nil, nil
+	}
+
+	listArgs := append(append([]any{}, args...), need)
 	rows, err := r.db.QueryContext(ctx, `
 		select c.resource_id, r.display_name, r.name, r.resource_type,
 		       r.environment_id, e.slug, e.tier, o.name,
@@ -95,12 +236,12 @@ func (r *ExpiryRadarRepository) listVisibleTLSCertItems(
 		join resources r on r.id = c.resource_id
 		join environments e on e.id = r.environment_id
 		left join owners o on o.id = r.owner_id
-		where `+strings.Join(conds, " and ")+`
+		where `+whereSQL+`
 		order by c.not_after asc, c.resource_id asc
-		limit 500
-	`, args...)
+		limit ?
+	`, listArgs...)
 	if err != nil {
-		return nil, fmt.Errorf("list expiry radar tls certs: %w", err)
+		return kindSummaryCounts{}, nil, fmt.Errorf("list expiry radar tls certs: %w", err)
 	}
 	defer rows.Close()
 
@@ -137,13 +278,13 @@ func (r *ExpiryRadarRepository) listVisibleTLSCertItems(
 			&serialHex, &fpSHA256, &tlsVersion,
 			&notBefore, &notAfter, &chainVerInt, &scanStatus, &lastErr, &scannedAt,
 		); err != nil {
-			return nil, fmt.Errorf("scan expiry radar tls cert: %w", err)
+			return kindSummaryCounts{}, nil, fmt.Errorf("scan expiry radar tls cert: %w", err)
 		}
 		if strings.TrimSpace(displayName) == "" {
 			displayName = resName
 		}
 		notAfterUTC := notAfter.UTC()
-		bucket, _, _ := model.ClassifyExpiryBucket(model.ExpiryItemKindTLSCert, notAfterUTC, nowUTC, 0)
+		itemBucket, _, _ := model.ClassifyExpiryBucket(model.ExpiryItemKindTLSCert, notAfterUTC, nowUTC, 0)
 		rt := model.ResourceType(resTypeRaw)
 		resIDCopy := resID
 		eIDCopy := eID
@@ -164,7 +305,6 @@ func (r *ExpiryRadarRepository) listVisibleTLSCertItems(
 			v := lastErr.String
 			lastErrPtr = &v
 		}
-
 		items = append(items, model.ExpiryRadarItem{
 			ItemKind:        model.ExpiryItemKindTLSCert,
 			ItemID:          resID,
@@ -175,7 +315,7 @@ func (r *ExpiryRadarRepository) listVisibleTLSCertItems(
 			EnvironmentSlug: &envSlugCopy,
 			EnvironmentTier: &envTierCopy,
 			OwnerName:       ownerPtr,
-			Bucket:          bucket,
+			Bucket:          itemBucket,
 			ExpiresAt:       notAfterUTC,
 			DaysRemaining:   model.ExpiryDaysRemaining(notAfterUTC, nowUTC),
 			HoursRemaining:  model.ExpiryHoursRemaining(notAfterUTC, nowUTC),
@@ -196,14 +336,16 @@ func (r *ExpiryRadarRepository) listVisibleTLSCertItems(
 			},
 		})
 	}
-	return items, rows.Err()
+	return counts, items, rows.Err()
 }
 
-func (r *ExpiryRadarRepository) listVisibleMachineCredentialItems(
+func (r *ExpiryRadarRepository) queryVisibleMachineCredentials(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
+	bucket string,
 	horizonEnd, nowUTC time.Time,
-) ([]model.ExpiryRadarItem, error) {
+	need int,
+) (kindSummaryCounts, []model.ExpiryRadarItem, error) {
 	windowStart := nowUTC.Add(-30 * 24 * time.Hour)
 	conds := []string{
 		"c.revoked_at is null",
@@ -217,19 +359,47 @@ func (r *ExpiryRadarRepository) listVisibleMachineCredentialItems(
 		conds = append(conds, "p.owner_user_id = ?")
 		args = append(args, actor.ID)
 	}
+	var possible bool
+	conds, args, possible = appendStandardBucketFilter("c.expires_at", bucket, nowUTC, conds, args)
+	if !possible {
+		return kindSummaryCounts{}, nil, nil
+	}
+
+	whereSQL := strings.Join(conds, " and ")
+	d7 := nowUTC.Add(7 * 24 * time.Hour)
+	d30 := nowUTC.Add(30 * 24 * time.Hour)
+	sumArgs := append([]any{nowUTC, nowUTC, d7, d7, d30, d30}, args...)
+	var counts kindSummaryCounts
+	if err := r.db.QueryRowContext(ctx, `
+		select
+			count(*),
+			coalesce(sum(case when c.expires_at <= ? then 1 else 0 end), 0),
+			coalesce(sum(case when c.expires_at > ? and c.expires_at <= ? then 1 else 0 end), 0),
+			coalesce(sum(case when c.expires_at > ? and c.expires_at <= ? then 1 else 0 end), 0),
+			coalesce(sum(case when c.expires_at > ? then 1 else 0 end), 0)
+		from machine_principal_credentials c
+		join machine_principals p on p.id = c.machine_principal_id
+		left join users u on u.id = p.owner_user_id
+		where `+whereSQL, sumArgs...).Scan(&counts.total, &counts.expired, &counts.critical, &counts.warning, &counts.healthy); err != nil {
+		return kindSummaryCounts{}, nil, fmt.Errorf("count expiry radar machine credentials: %w", err)
+	}
+	if counts.total == 0 {
+		return counts, nil, nil
+	}
 
 	// Strictly NEVER select lookup_id, secret_hash, or owner emails.
+	listArgs := append(append([]any{}, args...), need)
 	rows, err := r.db.QueryContext(ctx, `
 		select c.id, p.id, p.name, p.owner_user_id, c.scopes, c.expires_at, c.last_used_at
 		from machine_principal_credentials c
 		join machine_principals p on p.id = c.machine_principal_id
 		left join users u on u.id = p.owner_user_id
-		where `+strings.Join(conds, " and ")+`
+		where `+whereSQL+`
 		order by c.expires_at asc, c.id asc
-		limit 500
-	`, args...)
+		limit ?
+	`, listArgs...)
 	if err != nil {
-		return nil, fmt.Errorf("list expiry radar machine credentials: %w", err)
+		return kindSummaryCounts{}, nil, fmt.Errorf("list expiry radar machine credentials: %w", err)
 	}
 	defer rows.Close()
 
@@ -245,7 +415,7 @@ func (r *ExpiryRadarRepository) listVisibleMachineCredentialItems(
 			lastUsedAt    sql.NullTime
 		)
 		if err := rows.Scan(&credID, &principalID, &principalName, &ownerUserID, &scopesRaw, &expiresAt, &lastUsedAt); err != nil {
-			return nil, fmt.Errorf("scan expiry radar machine credential: %w", err)
+			return kindSummaryCounts{}, nil, fmt.Errorf("scan expiry radar machine credential: %w", err)
 		}
 		var scopes []string
 		_ = json.Unmarshal(scopesRaw, &scopes)
@@ -257,7 +427,7 @@ func (r *ExpiryRadarRepository) listVisibleMachineCredentialItems(
 			kind = "personal"
 		}
 		expiresUTC := expiresAt.UTC()
-		bucket, _, _ := model.ClassifyExpiryBucket(model.ExpiryItemKindMachineCredential, expiresUTC, nowUTC, 0)
+		itemBucket, _, _ := model.ClassifyExpiryBucket(model.ExpiryItemKindMachineCredential, expiresUTC, nowUTC, 0)
 		var lastUsedPtr *time.Time
 		if lastUsedAt.Valid {
 			t := lastUsedAt.Time.UTC()
@@ -267,7 +437,7 @@ func (r *ExpiryRadarRepository) listVisibleMachineCredentialItems(
 			ItemKind:       model.ExpiryItemKindMachineCredential,
 			ItemID:         credID,
 			DisplayName:    principalName,
-			Bucket:         bucket,
+			Bucket:         itemBucket,
 			ExpiresAt:      expiresUTC,
 			DaysRemaining:  model.ExpiryDaysRemaining(expiresUTC, nowUTC),
 			HoursRemaining: model.ExpiryHoursRemaining(expiresUTC, nowUTC),
@@ -280,15 +450,17 @@ func (r *ExpiryRadarRepository) listVisibleMachineCredentialItems(
 			},
 		})
 	}
-	return items, rows.Err()
+	return counts, items, rows.Err()
 }
 
-func (r *ExpiryRadarRepository) listVisibleQueryAccessGrantItems(
+func (r *ExpiryRadarRepository) queryVisibleQueryAccessGrants(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
 	envID *uint64,
+	bucket string,
 	horizonEnd, nowUTC time.Time,
-) ([]model.ExpiryRadarItem, error) {
+	need int,
+) (kindSummaryCounts, []model.ExpiryRadarItem, error) {
 	windowStart := nowUTC.Add(-24 * time.Hour)
 	conds := []string{
 		"qar.status = 'approved'",
@@ -310,7 +482,33 @@ func (r *ExpiryRadarRepository) listVisibleQueryAccessGrantItems(
 		conds = append(conds, "r.environment_id = ?")
 		args = append(args, *envID)
 	}
+	var possible bool
+	conds, args, possible = appendGrantBucketFilter(bucket, nowUTC, conds, args)
+	if !possible {
+		return kindSummaryCounts{}, nil, nil
+	}
 
+	whereSQL := strings.Join(conds, " and ")
+	oneHour := nowUTC.Add(time.Hour)
+	sumArgs := append([]any{nowUTC, nowUTC, oneHour, nowUTC, oneHour}, args...)
+	var counts kindSummaryCounts
+	if err := r.db.QueryRowContext(ctx, `
+		select
+			count(*),
+			coalesce(sum(case when qar.expires_at <= ? then 1 else 0 end), 0),
+			0,
+			coalesce(sum(case when qar.expires_at > ? and qar.expires_at <= ? and coalesce(qar.approved_duration_minutes, 60) >= 240 then 1 else 0 end), 0),
+			coalesce(sum(case when qar.expires_at > ? and not (qar.expires_at <= ? and coalesce(qar.approved_duration_minutes, 60) >= 240) then 1 else 0 end), 0)
+		from query_access_requests qar
+		join resources r on r.id = qar.target_resource_id
+		where `+whereSQL, sumArgs...).Scan(&counts.total, &counts.expired, &counts.critical, &counts.warning, &counts.healthy); err != nil {
+		return kindSummaryCounts{}, nil, fmt.Errorf("count expiry radar query access grants: %w", err)
+	}
+	if counts.total == 0 {
+		return counts, nil, nil
+	}
+
+	listArgs := append(append([]any{}, args...), nowUTC, oneHour, need)
 	rows, err := r.db.QueryContext(ctx, `
 		select qar.id, qar.kind, qar.database_name, coalesce(qar.approved_duration_minutes, 60),
 		       qar.expires_at, qar.target_resource_id,
@@ -320,12 +518,19 @@ func (r *ExpiryRadarRepository) listVisibleQueryAccessGrantItems(
 		join resources r on r.id = qar.target_resource_id
 		join environments e on e.id = r.environment_id
 		left join owners o on o.id = r.owner_id
-		where `+strings.Join(conds, " and ")+`
-		order by qar.expires_at asc, qar.id asc
-		limit 500
-	`, args...)
+		where `+whereSQL+`
+		order by
+			case
+				when qar.expires_at <= ? then 0
+				when qar.expires_at <= ? and coalesce(qar.approved_duration_minutes, 60) >= 240 then 1
+				else 6
+			end asc,
+			qar.expires_at asc,
+			qar.id asc
+		limit ?
+	`, listArgs...)
 	if err != nil {
-		return nil, fmt.Errorf("list expiry radar query access grants: %w", err)
+		return kindSummaryCounts{}, nil, fmt.Errorf("list expiry radar query access grants: %w", err)
 	}
 	defer rows.Close()
 
@@ -352,13 +557,13 @@ func (r *ExpiryRadarRepository) listVisibleQueryAccessGrantItems(
 			&displayName, &resName, &resTypeRaw,
 			&eID, &envSlug, &envTier, &ownerName,
 		); err != nil {
-			return nil, fmt.Errorf("scan expiry radar query access grant: %w", err)
+			return kindSummaryCounts{}, nil, fmt.Errorf("scan expiry radar query access grant: %w", err)
 		}
 		if strings.TrimSpace(displayName) == "" {
 			displayName = resName
 		}
 		expiresUTC := expiresAt.UTC()
-		bucket, _, _ := model.ClassifyExpiryBucket(model.ExpiryItemKindQueryAccessGrant, expiresUTC, nowUTC, durationMin)
+		itemBucket, _, _ := model.ClassifyExpiryBucket(model.ExpiryItemKindQueryAccessGrant, expiresUTC, nowUTC, durationMin)
 		rt := model.ResourceType(resTypeRaw)
 		resIDCopy := resID
 		eIDCopy := eID
@@ -379,7 +584,7 @@ func (r *ExpiryRadarRepository) listVisibleQueryAccessGrantItems(
 			EnvironmentSlug: &envSlugCopy,
 			EnvironmentTier: &envTierCopy,
 			OwnerName:       ownerPtr,
-			Bucket:          bucket,
+			Bucket:          itemBucket,
 			ExpiresAt:       expiresUTC,
 			DaysRemaining:   model.ExpiryDaysRemaining(expiresUTC, nowUTC),
 			HoursRemaining:  model.ExpiryHoursRemaining(expiresUTC, nowUTC),
@@ -390,5 +595,5 @@ func (r *ExpiryRadarRepository) listVisibleQueryAccessGrantItems(
 			},
 		})
 	}
-	return items, rows.Err()
+	return counts, items, rows.Err()
 }

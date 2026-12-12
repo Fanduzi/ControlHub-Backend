@@ -29,6 +29,7 @@ type ScheduledJobRepository interface {
 	DeleteScheduledJobWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, now time.Time) error
 	TriggerScheduledJobWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, cooldown time.Duration, now time.Time) (model.ScheduledJobTriggerResponse, error)
 	ClaimDueJobs(ctx context.Context, replicaID string, leaseTTL time.Duration, limit int) ([]model.ClaimedScheduledJob, error)
+	ReapExpiredDisabledLeases(ctx context.Context, limit int) (int, error)
 	CompleteJobRunWithFence(ctx context.Context, in ScheduledJobCompletionInput) (bool, error)
 }
 

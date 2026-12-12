@@ -308,6 +308,8 @@ func writeScheduledJobError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "resource_not_found", "resource not found")
 	case errors.Is(err, service.ErrRunbookNotFound):
 		writeJSONError(w, http.StatusNotFound, "runbook_not_found", "runbook not found")
+	case errors.Is(err, service.ErrRunbookTargetNotFound):
+		writeJSONError(w, http.StatusNotFound, "runbook_target_not_found", "runbook target not found")
 	case errors.Is(err, service.ErrEnvironmentNotFound):
 		writeJSONError(w, http.StatusNotFound, "environment_not_found", "environment not found")
 	case errors.Is(err, service.ErrOwnerNotFound):
@@ -316,6 +318,8 @@ func writeScheduledJobError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "team_not_found", "team not found")
 	case errors.Is(err, service.ErrRunbookNotPublished):
 		writeJSONError(w, http.StatusConflict, "runbook_not_published", "runbook must be published before scheduling dry-run checks")
+	case errors.Is(err, service.ErrRunbookTargetDisabled):
+		writeJSONError(w, http.StatusConflict, "runbook_target_disabled", "runbook target is disabled")
 	case errors.Is(err, service.ErrScheduledJobAlreadyRunning):
 		writeJSONError(w, http.StatusConflict, "scheduled_job_already_running", service.ErrScheduledJobAlreadyRunning.Error())
 	case errors.Is(err, service.ErrScheduledJobConflict):

@@ -2,9 +2,7 @@ package mysql
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -14,192 +12,278 @@ import (
 	"github.com/fan/controlhub/internal/service"
 )
 
-// ListSweepCandidates loads all global expiring items within horizonDays for
-// global admin expiry_radar_sweep background execution.
-func (r *ExpiryRadarRepository) ListSweepCandidates(ctx context.Context, horizonDays int, now time.Time) ([]service.ExpirySweepCandidate, error) {
-	nowUTC := now.UTC().Truncate(time.Microsecond)
+const expirySweepCandidatePageSize = 500
+
+// ListSweepCandidateIDs discovers all global expiring candidate IDs across TLS
+// certificates, machine credentials, and approved query access grants using
+// bounded keyset pagination (id > lastID ORDER BY id ASC LIMIT 500) so sweeps
+// never stall behind a fixed 500-row prefix (Astra P1-3 / Astra P1-6).
+func (r *ExpiryRadarRepository) ListSweepCandidateIDs(
+	ctx context.Context,
+	horizonDays int,
+	_ time.Time,
+) ([]service.ExpirySweepCandidateRef, error) {
+	nowUTC, err := queryDBUTCNowTx(ctx, r.db)
+	if err != nil {
+		return nil, err
+	}
 	horizonEnd := nowUTC.Add(time.Duration(horizonDays) * 24 * time.Hour)
-	out := make([]service.ExpirySweepCandidate, 0)
+	out := make([]service.ExpirySweepCandidateRef, 0)
 
 	// 1. Active resource TLS certificates (also include unverified prod certs even if > horizonDays).
-	tlsRows, err := r.db.QueryContext(ctx, `
-		select c.resource_id, coalesce(nullif(r.display_name, ''), r.name),
-		       c.not_after, c.chain_verified,
+	var lastTLSID uint64
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rows, err := r.db.QueryContext(ctx, `
+			select c.resource_id
+			from resource_tls_certificates c
+			join resources r on r.id = c.resource_id
+			join environments e on e.id = r.environment_id
+			where r.archived_at is null
+			  and c.not_after is not null
+			  and (c.not_after <= ? or (c.chain_verified = 0 and e.tier = 'production'))
+			  and c.resource_id > ?
+			order by c.resource_id asc
+			limit ?
+		`, horizonEnd, lastTLSID, expirySweepCandidatePageSize)
+		if err != nil {
+			return nil, fmt.Errorf("list sweep tls candidate ids: %w", err)
+		}
+		count := 0
+		for rows.Next() {
+			var resID uint64
+			if scanErr := rows.Scan(&resID); scanErr != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan sweep tls candidate id: %w", scanErr)
+			}
+			out = append(out, service.ExpirySweepCandidateRef{
+				ItemKind: model.ExpiryItemKindTLSCert,
+				ItemID:   resID,
+			})
+			lastTLSID = resID
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		if count < expirySweepCandidatePageSize {
+			break
+		}
+	}
+
+	// 2. Active non-revoked, non-owner-invalidated machine principal credentials.
+	credWindowStart := nowUTC.Add(-30 * 24 * time.Hour)
+	var lastCredID uint64
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rows, err := r.db.QueryContext(ctx, `
+			select c.id
+			from machine_principal_credentials c
+			join machine_principals p on p.id = c.machine_principal_id
+			left join users u on u.id = p.owner_user_id
+			where c.revoked_at is null
+			  and c.expires_at >= ?
+			  and c.expires_at <= ?
+			  and (p.owner_user_id is null or (u.id is not null and u.is_active = 1 and u.authorization_version = p.owner_authorization_version))
+			  and c.id > ?
+			order by c.id asc
+			limit ?
+		`, credWindowStart, horizonEnd, lastCredID, expirySweepCandidatePageSize)
+		if err != nil {
+			return nil, fmt.Errorf("list sweep credential candidate ids: %w", err)
+		}
+		count := 0
+		for rows.Next() {
+			var credID uint64
+			if scanErr := rows.Scan(&credID); scanErr != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan sweep credential candidate id: %w", scanErr)
+			}
+			out = append(out, service.ExpirySweepCandidateRef{
+				ItemKind: model.ExpiryItemKindMachineCredential,
+				ItemID:   credID,
+			})
+			lastCredID = credID
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		if count < expirySweepCandidatePageSize {
+			break
+		}
+	}
+
+	// 3. Approved JIT query access grants within 24h window.
+	grantWindowStart := nowUTC.Add(-24 * time.Hour)
+	var lastGrantID uint64
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rows, err := r.db.QueryContext(ctx, `
+			select qar.id
+			from query_access_requests qar
+			join resources r on r.id = qar.target_resource_id
+			where qar.status = 'approved'
+			  and qar.expires_at is not null
+			  and qar.expires_at >= ?
+			  and qar.expires_at <= ?
+			  and r.archived_at is null
+			  and qar.id > ?
+			order by qar.id asc
+			limit ?
+		`, grantWindowStart, horizonEnd, lastGrantID, expirySweepCandidatePageSize)
+		if err != nil {
+			return nil, fmt.Errorf("list sweep query grant candidate ids: %w", err)
+		}
+		count := 0
+		for rows.Next() {
+			var grantID uint64
+			if scanErr := rows.Scan(&grantID); scanErr != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan sweep query grant candidate id: %w", scanErr)
+			}
+			out = append(out, service.ExpirySweepCandidateRef{
+				ItemKind: model.ExpiryItemKindQueryAccessGrant,
+				ItemID:   grantID,
+			})
+			lastGrantID = grantID
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		if count < expirySweepCandidatePageSize {
+			break
+		}
+	}
+
+	return out, nil
+}
+
+// ProcessSweepCandidate locks and re-reads the current authoritative row inside
+// a short READ COMMITTED transaction, re-classifies urgency against DB
+// UTC_TIMESTAMP(6), and atomically persists deduplicated expiry_alert_dispatches,
+// non-blocking ops_event_outbox rows (aggregate_id = 0), and optional scoped
+// production TLS auto-incidents (ADR-6, ADR-7, Astra P1-1/P1-3/P1-4/P2-15/P2-19).
+func (r *ExpiryRadarRepository) ProcessSweepCandidate(
+	ctx context.Context,
+	ref service.ExpirySweepCandidateRef,
+	autoCreateProdTLSIncidents bool,
+	_ time.Time,
+) (service.ExpiryAlertOutcome, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return service.ExpiryAlertOutcome{}, fmt.Errorf("begin expiry sweep candidate tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowUTC, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return service.ExpiryAlertOutcome{}, err
+	}
+
+	switch ref.ItemKind {
+	case model.ExpiryItemKindTLSCert:
+		return r.processTLSSweepCandidateTx(ctx, tx, ref.ItemID, autoCreateProdTLSIncidents, nowUTC)
+	case model.ExpiryItemKindMachineCredential:
+		return r.processCredentialSweepCandidateTx(ctx, tx, ref.ItemID, nowUTC)
+	case model.ExpiryItemKindQueryAccessGrant:
+		return r.processQueryGrantSweepCandidateTx(ctx, tx, ref.ItemID, nowUTC)
+	default:
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+}
+
+func (r *ExpiryRadarRepository) processTLSSweepCandidateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	resourceID uint64,
+	autoCreateProdTLSIncidents bool,
+	nowUTC time.Time,
+) (service.ExpiryAlertOutcome, error) {
+	// Lock resource_tls_certificates FIRST for ALL TLS alert & incident paths (Astra P1-3).
+	var (
+		lockedResID uint64
+		notAfter    sql.NullTime
+		verifiedInt int
+		archivedAt  sql.NullTime
+		displayName string
+		envID       uint64
+		envSlug     string
+		envTier     string
+		ownerID     sql.Null[uint64]
+		teamID      sql.Null[uint64]
+	)
+	err := tx.QueryRowContext(ctx, `
+		select c.resource_id, c.not_after, c.chain_verified,
+		       r.archived_at, coalesce(nullif(r.display_name, ''), r.name),
 		       r.environment_id, e.slug, e.tier, r.owner_id,
 		       (select t.id from teams t where t.owner_id = r.owner_id and t.archived_at is null order by t.id asc limit 1)
 		from resource_tls_certificates c
 		join resources r on r.id = c.resource_id
 		join environments e on e.id = r.environment_id
-		where r.archived_at is null
-		  and c.not_after is not null
-		  and (c.not_after <= ? or (c.chain_verified = 0 and e.tier = 'production'))
-		order by c.not_after asc, c.resource_id asc
-		limit 500
-	`, horizonEnd)
-	if err != nil {
-		return nil, fmt.Errorf("list sweep tls candidates: %w", err)
+		where c.resource_id = ?
+		for update of c
+	`, resourceID).Scan(
+		&lockedResID, &notAfter, &verifiedInt,
+		&archivedAt, &displayName,
+		&envID, &envSlug, &envTier, &ownerID, &teamID,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
 	}
-	for tlsRows.Next() {
-		var (
-			resID    uint64
-			disp     string
-			notAfter time.Time
-			verified int
-			envID    uint64
-			envSlug  string
-			envTier  string
-			ownerID  sql.Null[uint64]
-			teamID   sql.Null[uint64]
-		)
-		if scanErr := tlsRows.Scan(&resID, &disp, &notAfter, &verified, &envID, &envSlug, &envTier, &ownerID, &teamID); scanErr != nil {
-			tlsRows.Close()
-			return nil, fmt.Errorf("scan sweep tls candidate: %w", scanErr)
-		}
-		resIDCopy := resID
-		envIDCopy := envID
-		out = append(out, service.ExpirySweepCandidate{
-			ItemKind:        model.ExpiryItemKindTLSCert,
-			ItemID:          resID,
-			DisplayName:     disp,
-			ExpiresAt:       notAfter.UTC(),
-			ResourceID:      &resIDCopy,
+	if err != nil {
+		return service.ExpiryAlertOutcome{}, fmt.Errorf("lock tls cert candidate %d: %w", resourceID, err)
+	}
+	if archivedAt.Valid || !notAfter.Valid {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+
+	targetExpiresUTC := notAfter.Time.UTC().Truncate(time.Microsecond)
+	chainVerified := verifiedInt != 0
+	bucket, eventType, shouldAlert := model.ClassifyExpiryBucket(model.ExpiryItemKindTLSCert, targetExpiresUTC, nowUTC, 0)
+	needsProdIncident := autoCreateProdTLSIncidents &&
+		envTier == model.EnvironmentTierProduction &&
+		(bucket == model.ExpiryBucketExpired ||
+			bucket == model.ExpiryBucket1d ||
+			bucket == model.ExpiryBucket7d ||
+			!chainVerified)
+
+	if !shouldAlert && !needsProdIncident {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+
+	var outcome service.ExpiryAlertOutcome
+	var linkedIncidentID *uint64
+	envIDCopy := envID
+	resIDCopy := lockedResID
+	ownerPtr := nullUint64ToPtr(ownerID)
+	teamPtr := nullUint64ToPtr(teamID)
+
+	if needsProdIncident {
+		incID, created, upgraded, err := upsertProdTLSExpiryIncidentTx(ctx, tx, lockedProdTLSCandidate{
+			ResourceID:      lockedResID,
+			DisplayName:     displayName,
+			ExpiresAt:       targetExpiresUTC,
+			ChainVerified:   chainVerified,
 			EnvironmentID:   &envIDCopy,
 			EnvironmentSlug: envSlug,
 			EnvironmentTier: envTier,
-			OwnerID:         nullUint64ToPtr(ownerID),
-			TeamID:          nullUint64ToPtr(teamID),
-			ChainVerified:   verified != 0,
-		})
-	}
-	if err := tlsRows.Err(); err != nil {
-		tlsRows.Close()
-		return nil, err
-	}
-	tlsRows.Close()
-
-	// 2. Active non-revoked, non-owner-invalidated machine principal credentials.
-	credRows, err := r.db.QueryContext(ctx, `
-		select c.id, p.name, c.expires_at
-		from machine_principal_credentials c
-		join machine_principals p on p.id = c.machine_principal_id
-		left join users u on u.id = p.owner_user_id
-		where c.revoked_at is null
-		  and c.expires_at >= ?
-		  and c.expires_at <= ?
-		  and (p.owner_user_id is null or (u.id is not null and u.is_active = 1 and u.authorization_version = p.owner_authorization_version))
-		order by c.expires_at asc, c.id asc
-		limit 500
-	`, nowUTC.Add(-30*24*time.Hour), horizonEnd)
-	if err != nil {
-		return nil, fmt.Errorf("list sweep credential candidates: %w", err)
-	}
-	for credRows.Next() {
-		var (
-			credID    uint64
-			pName     string
-			expiresAt time.Time
-		)
-		if scanErr := credRows.Scan(&credID, &pName, &expiresAt); scanErr != nil {
-			credRows.Close()
-			return nil, fmt.Errorf("scan sweep credential candidate: %w", scanErr)
-		}
-		out = append(out, service.ExpirySweepCandidate{
-			ItemKind:    model.ExpiryItemKindMachineCredential,
-			ItemID:      credID,
-			DisplayName: pName,
-			ExpiresAt:   expiresAt.UTC(),
-		})
-	}
-	if err := credRows.Err(); err != nil {
-		credRows.Close()
-		return nil, err
-	}
-	credRows.Close()
-
-	// 3. Approved JIT query access grants within 24h window.
-	grantRows, err := r.db.QueryContext(ctx, `
-		select qar.id, coalesce(nullif(r.display_name, ''), r.name),
-		       qar.expires_at, coalesce(qar.approved_duration_minutes, 60),
-		       qar.target_resource_id, r.environment_id, e.slug, e.tier
-		from query_access_requests qar
-		join resources r on r.id = qar.target_resource_id
-		join environments e on e.id = r.environment_id
-		where qar.status = 'approved'
-		  and qar.expires_at is not null
-		  and qar.expires_at >= ?
-		  and qar.expires_at <= ?
-		  and r.archived_at is null
-		order by qar.expires_at asc, qar.id asc
-		limit 500
-	`, nowUTC.Add(-24*time.Hour), horizonEnd)
-	if err != nil {
-		return nil, fmt.Errorf("list sweep query grant candidates: %w", err)
-	}
-	for grantRows.Next() {
-		var (
-			grantID     uint64
-			disp        string
-			expiresAt   time.Time
-			durationMin int
-			resID       uint64
-			envID       uint64
-			envSlug     string
-			envTier     string
-		)
-		if scanErr := grantRows.Scan(&grantID, &disp, &expiresAt, &durationMin, &resID, &envID, &envSlug, &envTier); scanErr != nil {
-			grantRows.Close()
-			return nil, fmt.Errorf("scan sweep query grant candidate: %w", scanErr)
-		}
-		resIDCopy := resID
-		envIDCopy := envID
-		out = append(out, service.ExpirySweepCandidate{
-			ItemKind:                model.ExpiryItemKindQueryAccessGrant,
-			ItemID:                  grantID,
-			DisplayName:             disp,
-			ExpiresAt:               expiresAt.UTC(),
-			ResourceID:              &resIDCopy,
-			EnvironmentID:           &envIDCopy,
-			EnvironmentSlug:         envSlug,
-			EnvironmentTier:         envTier,
-			ApprovedDurationMinutes: durationMin,
-		})
-	}
-	if err := grantRows.Err(); err != nil {
-		grantRows.Close()
-		return nil, err
-	}
-	grantRows.Close()
-
-	return out, nil
-}
-
-// DispatchExpiryAlertAndIncident atomically serializes production TLS incident
-// dedupe (locking resource_tls_certificates FOR UPDATE to close MySQL's NULL
-// unique-key hole per ADR-7) and writes deduplicated expiry_alert_dispatches +
-// ops_event_outbox rows (ADR-6).
-func (r *ExpiryRadarRepository) DispatchExpiryAlertAndIncident(
-	ctx context.Context,
-	cand service.ExpirySweepCandidate,
-	bucket string,
-	eventType string,
-	shouldAlert bool,
-	autoCreateProdTLSIncidents bool,
-	now time.Time,
-) (service.ExpiryAlertOutcome, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return service.ExpiryAlertOutcome{}, fmt.Errorf("begin expiry dispatch tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	nowUTC := now.UTC().Truncate(time.Microsecond)
-	targetExpiresUTC := cand.ExpiresAt.UTC().Truncate(time.Microsecond)
-	var outcome service.ExpiryAlertOutcome
-	var linkedIncidentID *uint64
-
-	if autoCreateProdTLSIncidents && cand.ItemKind == model.ExpiryItemKindTLSCert &&
-		cand.EnvironmentTier == model.EnvironmentTierProduction && cand.ResourceID != nil {
-		incID, created, upgraded, err := upsertProdTLSExpiryIncidentTx(ctx, tx, cand, bucket, nowUTC)
+			OwnerID:         ownerPtr,
+			TeamID:          teamPtr,
+		}, bucket, nowUTC)
 		if err != nil {
 			return service.ExpiryAlertOutcome{}, err
 		}
@@ -211,206 +295,239 @@ func (r *ExpiryRadarRepository) DispatchExpiryAlertAndIncident(
 	}
 
 	if shouldAlert {
-		var existingDispatchID uint64
-		err := tx.QueryRowContext(ctx, `
-			select id from expiry_alert_dispatches
-			where item_kind = ? and item_id = ? and threshold_bucket = ? and target_expires_at = ?
-			for update
-		`, cand.ItemKind, cand.ItemID, bucket, targetExpiresUTC).Scan(&existingDispatchID)
-		if errors.Is(err, sql.ErrNoRows) {
-			_, insErr := tx.ExecContext(ctx, `
-				insert into expiry_alert_dispatches (
-					item_kind, item_id, threshold_bucket, target_expires_at, event_type, linked_incident_id, dispatched_at
-				) values (?, ?, ?, ?, ?, ?, ?)
-			`, cand.ItemKind, cand.ItemID, bucket, targetExpiresUTC, eventType, nullableUint64Ptr(linkedIncidentID), nowUTC)
-			if insErr != nil {
-				if !isMySQLDuplicateKey(insErr) {
-					return service.ExpiryAlertOutcome{}, fmt.Errorf("insert expiry alert dispatch: %w", insErr)
-				}
-			} else {
-				payloadJSON, pErr := outbox.MarshalSanitizedExpiryPayload(outbox.ExpiryPayloadInput{
-					EventType:        eventType,
-					OccurredAt:       nowUTC,
-					TargetResourceID: cand.ResourceID,
-					ItemKind:         cand.ItemKind,
-					ItemID:           cand.ItemID,
-					DisplayName:      cand.DisplayName,
-					Bucket:           bucket,
-					ExpiresAt:        targetExpiresUTC,
-					DaysRemaining:    model.ExpiryDaysRemaining(targetExpiresUTC, nowUTC),
-					EnvironmentSlug:  cand.EnvironmentSlug,
-				})
-				if pErr != nil {
-					return service.ExpiryAlertOutcome{}, pErr
-				}
-				// Team routing (ADR-6): tls_cert routes to owning team + global webhooks;
-				// machine_credential and query_access_grant route strictly to global webhooks (team_id=NULL).
-				var outboxTeamID *uint64
-				if cand.ItemKind == model.ExpiryItemKindTLSCert {
-					outboxTeamID = cand.TeamID
-				}
-				dedupeKey := fmt.Sprintf("expiry:%s:%d:%s:%d", cand.ItemKind, cand.ItemID, bucket, targetExpiresUTC.UnixMicro())
-				if oErr := insertOutboxEventWithTypeTx(ctx, tx, "expiry_radar", eventType, cand.ItemID, 1, dedupeKey, outboxTeamID, payloadJSON); oErr != nil {
-					return service.ExpiryAlertOutcome{}, oErr
-				}
-				outcome.AlertDispatched = true
-			}
-		} else if err != nil {
-			return service.ExpiryAlertOutcome{}, fmt.Errorf("check existing expiry dispatch: %w", err)
+		dispatched, dedupeHit, err := enqueueExpiryAlertTx(ctx, tx, expiryAlertEnqueueInput{
+			ItemKind:         model.ExpiryItemKindTLSCert,
+			ItemID:           lockedResID,
+			DisplayName:      displayName,
+			Bucket:           bucket,
+			EventType:        eventType,
+			TargetExpiresUTC: targetExpiresUTC,
+			TargetResourceID: &resIDCopy,
+			EnvironmentSlug:  envSlug,
+			OutboxTeamID:     teamPtr,
+			LinkedIncidentID: linkedIncidentID,
+			NowUTC:           nowUTC,
+		})
+		if err != nil {
+			return service.ExpiryAlertOutcome{}, err
 		}
+		outcome.AlertDispatched = dispatched
+		outcome.AlertDedupeHit = dedupeHit
 	}
 
 	if err := tx.Commit(); err != nil {
-		return service.ExpiryAlertOutcome{}, fmt.Errorf("commit expiry dispatch tx: %w", err)
+		return service.ExpiryAlertOutcome{}, fmt.Errorf("commit tls expiry dispatch tx: %w", err)
 	}
 	return outcome, nil
 }
 
-func upsertProdTLSExpiryIncidentTx(
+func (r *ExpiryRadarRepository) processCredentialSweepCandidateTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	cand service.ExpirySweepCandidate,
-	bucket string,
+	credID uint64,
 	nowUTC time.Time,
-) (incidentID uint64, created bool, upgraded bool, err error) {
-	resID := *cand.ResourceID
-	// Lock the deterministic certificate row FIRST to serialize concurrent sweeps
-	// and eliminate MySQL's UNIQUE KEY (NULL, open_group_key) race (ADR-7 / W1-P0-12).
-	var lockedResID uint64
-	if err := tx.QueryRowContext(ctx, `select resource_id from resource_tls_certificates where resource_id = ? for update`, resID).Scan(&lockedResID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, false, false, nil
-		}
-		return 0, false, false, fmt.Errorf("lock tls cert row for prod incident: %w", err)
-	}
-
-	groupKey := sha256.Sum256([]byte(fmt.Sprintf("controlhub:tls_expiry:%d", resID)))
-	targetSev := "p3"
-	if bucket == model.ExpiryBucketExpired {
-		targetSev = "p2"
-	}
-
+) (service.ExpiryAlertOutcome, error) {
 	var (
-		existingID  uint64
-		existingKey string
-		existingSev string
+		expiresAt     time.Time
+		revokedAt     sql.NullTime
+		ownerUserID   sql.Null[uint64]
+		ownerActive   sql.NullInt64
+		ownerAuthVer  sql.NullInt64
+		pOwnerAuthVer sql.NullInt64
 	)
-	err = tx.QueryRowContext(ctx, `
-		select id, incident_key, severity
-		from incidents
-		where integration_id is null
-		  and status <> 'resolved'
-		  and group_key_sha256 = ?
-		order by id asc
-		limit 1
-		for update
-	`, groupKey[:]).Scan(&existingID, &existingKey, &existingSev)
-	if err == nil {
-		if existingSev == "p3" && targetSev == "p2" {
-			if _, updErr := tx.ExecContext(ctx, `
-				update incidents
-				set severity = 'p2', version = version + 1, updated_at = ?
-				where id = ?
-			`, nowUTC, existingID); updErr != nil {
-				return 0, false, false, fmt.Errorf("upgrade tls expiry incident %d to p2: %w", existingID, updErr)
-			}
-			metaJSON, _ := json.Marshal(map[string]any{
-				"source":        "expiry_radar",
-				"resourceId":    resID,
-				"bucket":        bucket,
-				"chainVerified": cand.ChainVerified,
-			})
-			if _, tlErr := tx.ExecContext(ctx, `
-				insert into incident_timeline_events (incident_id, event_type, actor_user_id, message, metadata_json, created_at)
-				values (?, 'severity_upgraded', null, ?, ?, ?)
-			`, existingID, fmt.Sprintf("Production TLS certificate expired for %s; upgraded severity p3 -> p2", cand.DisplayName), string(metaJSON), nowUTC); tlErr != nil {
-				return 0, false, false, fmt.Errorf("append tls upgrade timeline: %w", tlErr)
-			}
-			return existingID, false, true, nil
+	err := tx.QueryRowContext(ctx, `
+		select c.expires_at, c.revoked_at,
+		       p.owner_user_id, u.is_active, u.authorization_version, p.owner_authorization_version
+		from machine_principal_credentials c
+		join machine_principals p on p.id = c.machine_principal_id
+		left join users u on u.id = p.owner_user_id
+		where c.id = ?
+		for share of c
+	`, credID).Scan(&expiresAt, &revokedAt, &ownerUserID, &ownerActive, &ownerAuthVer, &pOwnerAuthVer)
+	if errors.Is(err, sql.ErrNoRows) {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+	if err != nil {
+		return service.ExpiryAlertOutcome{}, fmt.Errorf("re-read machine credential candidate %d: %w", credID, err)
+	}
+	if revokedAt.Valid {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+	if ownerUserID.Valid && ownerUserID.V > 0 {
+		if !ownerActive.Valid || ownerActive.Int64 != 1 || !ownerAuthVer.Valid || !pOwnerAuthVer.Valid || ownerAuthVer.Int64 != pOwnerAuthVer.Int64 {
+			return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
 		}
-		return existingID, false, false, nil
+	}
+
+	targetExpiresUTC := expiresAt.UTC().Truncate(time.Microsecond)
+	bucket, eventType, shouldAlert := model.ClassifyExpiryBucket(model.ExpiryItemKindMachineCredential, targetExpiresUTC, nowUTC, 0)
+	if !shouldAlert {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+
+	dispatched, dedupeHit, err := enqueueExpiryAlertTx(ctx, tx, expiryAlertEnqueueInput{
+		ItemKind:         model.ExpiryItemKindMachineCredential,
+		ItemID:           credID,
+		DisplayName:      fmt.Sprintf("credential#%d", credID),
+		Bucket:           bucket,
+		EventType:        eventType,
+		TargetExpiresUTC: targetExpiresUTC,
+		OutboxTeamID:     nil, // strictly global webhooks only (ADR-6)
+		NowUTC:           nowUTC,
+	})
+	if err != nil {
+		return service.ExpiryAlertOutcome{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return service.ExpiryAlertOutcome{}, fmt.Errorf("commit credential expiry dispatch tx: %w", err)
+	}
+	return service.ExpiryAlertOutcome{
+		AlertDispatched: dispatched,
+		AlertDedupeHit:  dedupeHit,
+	}, nil
+}
+
+func (r *ExpiryRadarRepository) processQueryGrantSweepCandidateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	grantID uint64,
+	nowUTC time.Time,
+) (service.ExpiryAlertOutcome, error) {
+	var (
+		status      string
+		expiresAt   sql.NullTime
+		durationMin int
+		resID       uint64
+		archivedAt  sql.NullTime
+		displayName string
+		envSlug     string
+	)
+	err := tx.QueryRowContext(ctx, `
+		select qar.status, qar.expires_at, coalesce(qar.approved_duration_minutes, 60),
+		       qar.target_resource_id, r.archived_at,
+		       coalesce(nullif(r.display_name, ''), r.name), e.slug
+		from query_access_requests qar
+		join resources r on r.id = qar.target_resource_id
+		join environments e on e.id = r.environment_id
+		where qar.id = ?
+		for share of qar
+	`, grantID).Scan(&status, &expiresAt, &durationMin, &resID, &archivedAt, &displayName, &envSlug)
+	if errors.Is(err, sql.ErrNoRows) {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+	if err != nil {
+		return service.ExpiryAlertOutcome{}, fmt.Errorf("re-read query grant candidate %d: %w", grantID, err)
+	}
+	if status != "approved" || !expiresAt.Valid || archivedAt.Valid {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+
+	targetExpiresUTC := expiresAt.Time.UTC().Truncate(time.Microsecond)
+	bucket, eventType, shouldAlert := model.ClassifyExpiryBucket(model.ExpiryItemKindQueryAccessGrant, targetExpiresUTC, nowUTC, durationMin)
+	if !shouldAlert {
+		return service.ExpiryAlertOutcome{StaleSkipped: true}, nil
+	}
+
+	resIDCopy := resID
+	dispatched, dedupeHit, err := enqueueExpiryAlertTx(ctx, tx, expiryAlertEnqueueInput{
+		ItemKind:         model.ExpiryItemKindQueryAccessGrant,
+		ItemID:           grantID,
+		DisplayName:      displayName,
+		Bucket:           bucket,
+		EventType:        eventType,
+		TargetExpiresUTC: targetExpiresUTC,
+		TargetResourceID: &resIDCopy,
+		EnvironmentSlug:  envSlug,
+		OutboxTeamID:     nil, // strictly global webhooks only (ADR-6)
+		NowUTC:           nowUTC,
+	})
+	if err != nil {
+		return service.ExpiryAlertOutcome{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return service.ExpiryAlertOutcome{}, fmt.Errorf("commit query grant expiry dispatch tx: %w", err)
+	}
+	return service.ExpiryAlertOutcome{
+		AlertDispatched: dispatched,
+		AlertDedupeHit:  dedupeHit,
+	}, nil
+}
+
+type expiryAlertEnqueueInput struct {
+	ItemKind         string
+	ItemID           uint64
+	DisplayName      string
+	Bucket           string
+	EventType        string
+	TargetExpiresUTC time.Time
+	TargetResourceID *uint64
+	EnvironmentSlug  string
+	OutboxTeamID     *uint64
+	LinkedIncidentID *uint64
+	NowUTC           time.Time
+}
+
+func enqueueExpiryAlertTx(ctx context.Context, tx *sql.Tx, in expiryAlertEnqueueInput) (dispatched bool, dedupeHit bool, err error) {
+	var existingDispatchID uint64
+	err = tx.QueryRowContext(ctx, `
+		select id from expiry_alert_dispatches
+		where item_kind = ? and item_id = ? and threshold_bucket = ? and target_expires_at = ?
+		for update
+	`, in.ItemKind, in.ItemID, in.Bucket, in.TargetExpiresUTC).Scan(&existingDispatchID)
+	if err == nil {
+		return false, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, false, false, fmt.Errorf("lookup open tls expiry incident: %w", err)
+		return false, false, fmt.Errorf("check existing expiry dispatch: %w", err)
 	}
 
-	var owningTeamSlug string
-	if cand.TeamID != nil && *cand.TeamID > 0 {
-		_ = tx.QueryRowContext(ctx, `select slug from teams where id = ? and archived_at is null`, *cand.TeamID).Scan(&owningTeamSlug)
+	_, insErr := tx.ExecContext(ctx, `
+		insert into expiry_alert_dispatches (
+			item_kind, item_id, threshold_bucket, target_expires_at, event_type, linked_incident_id, dispatched_at
+		) values (?, ?, ?, ?, ?, ?, ?)
+	`, in.ItemKind, in.ItemID, in.Bucket, in.TargetExpiresUTC, in.EventType, nullableUint64Ptr(in.LinkedIncidentID), in.NowUTC)
+	if insErr != nil {
+		if isMySQLDuplicateKey(insErr) {
+			return false, true, nil
+		}
+		return false, false, fmt.Errorf("insert expiry alert dispatch: %w", insErr)
 	}
 
-	title := model.CleanAlertText(fmt.Sprintf("Production TLS certificate %s: %s", bucket, cand.DisplayName), 200, false)
-	if !cand.ChainVerified && bucket == model.ExpiryBucketHealthy {
-		title = model.CleanAlertText(fmt.Sprintf("Production TLS certificate verification failed: %s", cand.DisplayName), 200, false)
+	dedupeKey := fmt.Sprintf("expiry:%s:%d:%s:%d", in.ItemKind, in.ItemID, in.Bucket, in.TargetExpiresUTC.UnixMicro())
+	// Check whether ops_event_outbox already holds this dedupe_key (e.g. after 180d
+	// ledger pruning of an expired certificate, Astra P2-19) so we accurately report
+	// a dedupe hit rather than inflating AlertsDispatched.
+	var existingOutboxID uint64
+	obErr := tx.QueryRowContext(ctx, `select id from ops_event_outbox where dedupe_key = ? limit 1`, dedupeKey).Scan(&existingOutboxID)
+	if obErr == nil {
+		return false, true, nil
 	}
-	summary := model.CleanAlertText(
-		fmt.Sprintf("Automated Expiry Radar detected production TLS certificate risk (%s, chainVerified=%t, expiresAt=%s)",
-			bucket, cand.ChainVerified, cand.ExpiresAt.UTC().Format(time.RFC3339)),
-		500, false,
-	)
-
-	tmpKey := newTempEntityKey("TMPINC")
-	res, err := tx.ExecContext(ctx, `
-		insert into incidents (
-			incident_key, integration_id, title, summary, severity, status, source,
-			group_key_sha256, resource_id, scope_environment_id, scope_owner_id, owning_team_id,
-			triggered_at, created_by_user_id, version, created_at, updated_at
-		) values (?, null, ?, ?, ?, 'triggered', 'alert', ?, ?, ?, ?, ?, ?, null, 1, ?, ?)
-	`, tmpKey, title, summary, targetSev, groupKey[:], resID,
-		nullableUint64Ptr(cand.EnvironmentID), nullableUint64Ptr(cand.OwnerID), nullableUint64Ptr(cand.TeamID),
-		nowUTC, nowUTC, nowUTC)
-	if err != nil {
-		return 0, false, false, fmt.Errorf("insert tls expiry incident: %w", err)
-	}
-	id64, err := res.LastInsertId()
-	if err != nil {
-		return 0, false, false, err
-	}
-	incID := uint64(id64)
-	incKey := fmt.Sprintf("INC-%06d", incID)
-	if _, err := tx.ExecContext(ctx, `update incidents set incident_key = ? where id = ?`, incKey, incID); err != nil {
-		return 0, false, false, fmt.Errorf("assign tls incident key: %w", err)
+	if !errors.Is(obErr, sql.ErrNoRows) {
+		return false, false, fmt.Errorf("check existing expiry outbox dedupe key: %w", obErr)
 	}
 
-	if err := attachDefaultEscalationPolicyTx(ctx, tx, incID, cand.TeamID); err != nil {
-		return 0, false, false, err
-	}
-
-	metaJSON, _ := json.Marshal(map[string]any{
-		"source":        "expiry_radar",
-		"resourceId":    resID,
-		"bucket":        bucket,
-		"chainVerified": cand.ChainVerified,
+	payloadJSON, pErr := outbox.MarshalSanitizedExpiryPayload(outbox.ExpiryPayloadInput{
+		EventType:        in.EventType,
+		OccurredAt:       in.NowUTC,
+		TargetResourceID: in.TargetResourceID,
+		ItemKind:         in.ItemKind,
+		ItemID:           in.ItemID,
+		DisplayName:      in.DisplayName,
+		Bucket:           in.Bucket,
+		ExpiresAt:        in.TargetExpiresUTC,
+		DaysRemaining:    model.ExpiryDaysRemaining(in.TargetExpiresUTC, in.NowUTC),
+		EnvironmentSlug:  in.EnvironmentSlug,
 	})
-	if _, err := tx.ExecContext(ctx, `
-		insert into incident_timeline_events (incident_id, event_type, actor_user_id, message, metadata_json, created_at)
-		values (?, 'incident_triggered', null, ?, ?, ?)
-	`, incID, summary, string(metaJSON), nowUTC); err != nil {
-		return 0, false, false, fmt.Errorf("insert tls incident timeline: %w", err)
+	if pErr != nil {
+		return false, false, pErr
 	}
-
-	payloadJSON, err := outbox.MarshalSanitizedIncidentPayload(outbox.IncidentPayloadInput{
-		EventType:           model.WebhookEventIncidentTriggered,
-		OccurredAt:          nowUTC,
-		IncidentID:          incID,
-		IncidentKey:         incKey,
-		Title:               title,
-		Priority:            targetSev,
-		State:               model.IncidentStatusTriggered,
-		StateVersion:        1,
-		TeamSlug:            owningTeamSlug,
-		EnvironmentSlug:     cand.EnvironmentSlug,
-		ResourceID:          &resID,
-		ResourceDisplayName: cand.DisplayName,
-	})
-	if err != nil {
-		return 0, false, false, err
+	// Pass aggregateID = 0 so unrelated asset tables (tls_cert, machine_credential,
+	// query_access_grant) sharing numeric IDs never FIFO head-of-line block each
+	// other in OutboxRepository.ClaimDue (Astra P2-15 / Internal P1-4).
+	if oErr := insertOutboxEventWithTypeTx(ctx, tx, "expiry_radar", in.EventType, 0, 1, dedupeKey, in.OutboxTeamID, payloadJSON); oErr != nil {
+		return false, false, oErr
 	}
-	dedupeKey := fmt.Sprintf("incident:%d:triggered:v1", incID)
-	if err := insertOutboxEventTx(ctx, tx, model.WebhookEventIncidentTriggered, incID, 1, dedupeKey, cand.TeamID, payloadJSON); err != nil {
-		return 0, false, false, err
-	}
-	return incID, true, false, nil
+	return true, false, nil
 }
 
 // PruneExpiryAlertDispatches deletes historical expiry_alert_dispatches rows

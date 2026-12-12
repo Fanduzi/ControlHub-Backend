@@ -143,12 +143,17 @@ func (s *BuiltinScheduler) Close() {
 	}
 }
 
-// ProcessOnce claims up to batchSize due or lease-expired scheduled jobs,
-// executes each outside any DB transaction, and writes fenced completions.
+// ProcessOnce reaps any abandoned expired leases on disabled jobs, claims up
+// to batchSize due or lease-expired enabled jobs, executes each outside any DB
+// transaction, and writes fenced completions.
 func (s *BuiltinScheduler) ProcessOnce(ctx context.Context) (int, error) {
 	if s == nil || s.store == nil || s.executors == nil {
 		return 0, nil
 	}
+	reapCtx, cancelReap := context.WithTimeout(ctx, 5*time.Second)
+	_, _ = s.store.ReapExpiredDisabledLeases(reapCtx, s.batchSize)
+	cancelReap()
+
 	claimCtx, cancelClaim := context.WithTimeout(ctx, 10*time.Second)
 	claimed, err := s.store.ClaimDueJobs(claimCtx, s.replicaID, s.leaseDuration, s.batchSize)
 	cancelClaim()
@@ -187,21 +192,14 @@ func (s *BuiltinScheduler) executeClaimed(parentCtx context.Context, claimed mod
 		runStatus = model.ScheduledJobRunStatusFailed
 	}
 
-	// Compute strictly future next_run_at > max(dbNow, clockNow) so downtime never causes catch-up storms.
-	anchor := s.clock.Now().UTC()
-	if claimed.ClaimedAtDBNow.After(anchor) {
-		anchor = claimed.ClaimedAtDBNow
-	}
-	nextRunAt := computeNextFutureRun(claimed.Job.CronExpr, claimed.Job.Timezone, anchor)
-
-	// Use a short detached timeout for fenced completion unless parentCtx was not yet canceled;
-	// even during shutdown drain, attempt up to 5s to record the finished run cleanly.
+	// CompleteJobRunWithFence locks the current DB row and computes next_run_at
+	// strictly from its committed cron_expr, timezone, and DB UTC_TIMESTAMP(6).
+	// Even during shutdown drain, allow up to 5s to commit fenced completion.
 	completeCtx, cancelComplete := context.WithTimeout(context.Background(), 5*time.Second)
-	_, _ = s.store.CompleteJobRunWithFence(completeCtx, ScheduledJobCompletionInput{
+	applied, completeErr := s.store.CompleteJobRunWithFence(completeCtx, ScheduledJobCompletionInput{
 		JobID:        claimed.Job.ID,
 		RunID:        claimed.RunID,
 		LeaseToken:   claimed.LeaseToken,
-		NextRunAt:    nextRunAt,
 		RunStatus:    runStatus,
 		DurationMs:   durationMs,
 		SummaryJSON:  res.SummaryJSON,
@@ -211,22 +209,15 @@ func (s *BuiltinScheduler) executeClaimed(parentCtx context.Context, claimed mod
 	cancelComplete()
 
 	if s.onRunOutcome != nil {
-		s.onRunOutcome(claimed.Job.JobKind, runStatus, elapsed)
-	}
-}
-
-func computeNextFutureRun(cronExpr, tzName string, anchor time.Time) time.Time {
-	_, loc, tzErr := model.ValidateIANAName(tzName)
-	if tzErr != nil {
-		loc = time.UTC
-	}
-	sched, err := model.ParseCronSchedule(cronExpr)
-	if err == nil {
-		if next, nErr := sched.Next(anchor.UTC(), loc); nErr == nil {
-			return next
+		switch {
+		case completeErr != nil:
+			s.onRunOutcome(claimed.Job.JobKind, model.ScheduledJobRunStatusFailed, elapsed)
+		case !applied:
+			s.onRunOutcome(claimed.Job.JobKind, model.ScheduledJobRunStatusLeaseExpired, elapsed)
+		default:
+			s.onRunOutcome(claimed.Job.JobKind, runStatus, elapsed)
 		}
 	}
-	return anchor.UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
 }
 
 func (s *BuiltinScheduler) loop() {

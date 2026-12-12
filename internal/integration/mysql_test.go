@@ -242,6 +242,12 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if !columnExists(t, db, "resource_probe_configs", "target_host") {
 		t.Fatal("expected column resource_probe_configs.target_host after migration 00060")
 	}
+	if !columnExists(t, db, "incidents", "open_internal_group_key") {
+		t.Fatal("expected column incidents.open_internal_group_key after migration 00060")
+	}
+	if !indexExists(t, db, "incidents", "uk_incidents_open_internal_group") {
+		t.Fatal("expected unique index uk_incidents_open_internal_group on incidents after migration 00060")
+	}
 
 	expectedTables := []string{
 		"roles", "users", "environments", "owners", "resources",

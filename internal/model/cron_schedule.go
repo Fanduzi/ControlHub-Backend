@@ -213,20 +213,48 @@ func (s CronSchedule) Next(after time.Time, loc *time.Location) (time.Time, erro
 	return time.Time{}, errors.New("cronExpr has no valid occurrence within 5 years")
 }
 
+// NextMinCadence returns the next strictly future UTC occurrence (> after)
+// evaluated in loc that is also at least minInterval after prevSlot (when
+// prevSlot is non-zero and minInterval > 0). This enforces the runtime minimum
+// cadence floor even across future DST spring-forward transitions.
+func (s CronSchedule) NextMinCadence(after, prevSlot time.Time, loc *time.Location, minInterval time.Duration) (time.Time, error) {
+	next, err := s.Next(after, loc)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if minInterval <= 0 || prevSlot.IsZero() {
+		return next, nil
+	}
+	minAllowed := prevSlot.UTC().Add(minInterval)
+	for next.Before(minAllowed) {
+		next, err = s.Next(next, loc)
+		if err != nil {
+			return time.Time{}, err
+		}
+	}
+	return next, nil
+}
+
 // ValidateMinCadence verifies that the schedule produces at least one valid
 // occurrence within the 5-year horizon (rejecting impossible dates like Feb 31)
-// and that consecutive occurrences over the next 128 ticks are separated by at
-// least minInterval.
+// and that consecutive occurrences are separated by at least minInterval across:
+//  1. O(1) static minute-mask and consecutive-hour (including 23->00) wraparound,
+//  2. the next 128 ticks from now, and
+//  3. every DST transition window in the next 366 days for loc.
 func (s CronSchedule) ValidateMinCadence(minInterval time.Duration, loc *time.Location, now time.Time) error {
 	if loc == nil {
 		loc = time.UTC
 	}
-	prev, err := s.Next(now.UTC(), loc)
+	nowUTC := now.UTC()
+	prev, err := s.Next(nowUTC, loc)
 	if err != nil {
 		return err
 	}
 	if minInterval <= 0 {
 		return nil
+	}
+	if err := s.validateStaticMinuteMaskCadence(minInterval); err != nil {
+		return err
 	}
 	for i := 1; i < cronCadenceSampleCount; i++ {
 		next, err := s.Next(prev, loc)
@@ -239,6 +267,100 @@ func (s CronSchedule) ValidateMinCadence(minInterval time.Duration, loc *time.Lo
 			return fmt.Errorf("cronExpr cadence (%s) is shorter than minimum allowed interval (%s)", gap, minInterval)
 		}
 		prev = next
+	}
+	// Check every DST offset transition in the upcoming 366 days so spring-forward
+	// gaps (e.g. 01:59 -> 03:00 in America/New_York = 60s) beyond the 128-tick
+	// prefix are also rejected at schedule validation time.
+	if err := s.validateDSTTransitionCadence(minInterval, loc, nowUTC); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s CronSchedule) validateStaticMinuteMaskCadence(minInterval time.Duration) error {
+	minGapMinutes := int((minInterval + time.Minute - 1) / time.Minute)
+	if minGapMinutes <= 1 {
+		return nil
+	}
+	firstMin, lastMin, prevMin := -1, -1, -1
+	for m := 0; m < 60; m++ {
+		if (s.minuteMask & (uint64(1) << uint(m))) == 0 {
+			continue
+		}
+		if firstMin == -1 {
+			firstMin = m
+		}
+		if prevMin != -1 && (m-prevMin) < minGapMinutes {
+			return fmt.Errorf("cronExpr cadence (%s) is shorter than minimum allowed interval (%s)",
+				time.Duration(m-prevMin)*time.Minute, minInterval)
+		}
+		prevMin = m
+		lastMin = m
+	}
+	if firstMin == -1 || lastMin == -1 {
+		return nil
+	}
+	wrapGap := (60 - lastMin) + firstMin
+	if wrapGap >= minGapMinutes {
+		return nil
+	}
+	// Check consecutive same-day hours h -> h+1.
+	for h := 0; h < 23; h++ {
+		if (s.hourMask&(uint32(1)<<uint(h))) != 0 && (s.hourMask&(uint32(1)<<uint(h+1))) != 0 {
+			return fmt.Errorf("cronExpr cadence (%s) across hour boundary is shorter than minimum allowed interval (%s)",
+				time.Duration(wrapGap)*time.Minute, minInterval)
+		}
+	}
+	// Check midnight wraparound 23:lastMin -> 00:firstMin when consecutive days can match.
+	if (s.hourMask&(uint32(1)<<23)) != 0 && (s.hourMask&1) != 0 && s.hasConsecutiveMatchingDays() {
+		return fmt.Errorf("cronExpr cadence (%s) across midnight boundary is shorter than minimum allowed interval (%s)",
+			time.Duration(wrapGap)*time.Minute, minInterval)
+	}
+	return nil
+}
+
+func (s CronSchedule) hasConsecutiveMatchingDays() bool {
+	// Check across a 400-day span covering leap/non-leap month boundaries.
+	base := time.Date(2024, time.January, 1, 12, 0, 0, 0, time.UTC)
+	prevMatched := false
+	for i := 0; i < 400; i++ {
+		cur := base.AddDate(0, 0, i)
+		y, m, d := cur.Date()
+		matched := (s.monthMask&(uint16(1)<<uint(m))) != 0 && s.matchesDay(y, m, d)
+		if matched && prevMatched {
+			return true
+		}
+		prevMatched = matched
+	}
+	return false
+}
+
+func (s CronSchedule) validateDSTTransitionCadence(minInterval time.Duration, loc *time.Location, nowUTC time.Time) error {
+	if loc == nil || loc == time.UTC {
+		return nil
+	}
+	dayStart := nowUTC.Truncate(24 * time.Hour)
+	_, prevOff := dayStart.In(loc).Zone()
+	for i := 1; i <= 366; i++ {
+		cur := dayStart.AddDate(0, 0, i)
+		_, curOff := cur.In(loc).Zone()
+		if curOff != prevOff {
+			// Inspect consecutive ticks across [cur-24h, cur+24h].
+			winStart := cur.Add(-24 * time.Hour)
+			winEnd := cur.Add(24 * time.Hour)
+			p, err := s.Next(winStart, loc)
+			for err == nil && !p.After(winEnd) {
+				n, nErr := s.Next(p, loc)
+				if nErr != nil {
+					break
+				}
+				if gap := n.Sub(p); gap < minInterval {
+					return fmt.Errorf("cronExpr cadence (%s) across DST transition is shorter than minimum allowed interval (%s)", gap, minInterval)
+				}
+				p = n
+			}
+		}
+		prevOff = curOff
 	}
 	return nil
 }
