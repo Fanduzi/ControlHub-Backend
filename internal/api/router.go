@@ -46,6 +46,8 @@ type Dependencies struct {
 	CIIntegrationService    ciIntegrationAPI
 	KMSSecurityService      kmsSecurityAPI
 	ComplianceService       complianceAPI
+	ScheduledJobService     scheduledJobAPI
+	ExpiryRadarService      expiryRadarAPI
 	PersonalQueryBudget     service.PersonalQueryBudget
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry
@@ -521,6 +523,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		})
 	}
 	registerOpsRoutes(router, deps, requireUser, emitter)
+	registerPhase2Routes(router, deps, requireUser, emitter)
 	registerComplianceAndKMSSecurityRoutes(router, deps, emitter)
 	if deps.QueryCredentialSecretService != nil {
 		router.Group(func(r chi.Router) {

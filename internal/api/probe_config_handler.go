@@ -26,6 +26,7 @@ var upsertProbeConfigAllowedFields = map[string][]string{
 	"path":           nil,
 	"expectedStatus": nil,
 	"tlsServerName":  nil,
+	"targetHost":     nil,
 	"enabled":        nil,
 }
 

@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -40,6 +41,7 @@ type ResourceProbeConfig struct {
 	Path           *string       `json:"path,omitempty"`
 	ExpectedStatus *int          `json:"expectedStatus,omitempty"`
 	TLSServerName  *string       `json:"tlsServerName,omitempty"`
+	TargetHost     *string       `json:"targetHost,omitempty"`
 	Enabled        bool          `json:"enabled"`
 	UpdatedBy      *uint64       `json:"updatedBy,omitempty"`
 	CreatedAt      time.Time     `json:"createdAt"`
@@ -58,6 +60,7 @@ type ResourceProbeConfigUpsertRequest struct {
 	Path           *string       `json:"path,omitempty"`
 	ExpectedStatus *int          `json:"expectedStatus,omitempty"`
 	TLSServerName  *string       `json:"tlsServerName,omitempty"`
+	TargetHost     *string       `json:"targetHost,omitempty"`
 	Enabled        *bool         `json:"enabled,omitempty"`
 }
 
@@ -114,4 +117,82 @@ func ValidateProbeTLSServerName(name string) error {
 		}
 	}
 	return nil
+}
+
+// AllowsProbeConfigTargetHost reports whether a resource type is permitted to
+// configure an explicit admin-governed targetHost on resource_probe_configs
+// (ADR-2: only CI types whose typed profile lacks a direct host/IP/FQDN column).
+func AllowsProbeConfigTargetHost(rt ResourceType) bool {
+	switch rt {
+	case ResourceTypeService,
+		ResourceTypeDatabaseCluster,
+		ResourceTypeControlPlaneComponent:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateProbeTargetHost validates an admin-governed probe targetHost value:
+// either a clean RFC-1123 DNS hostname (<= 255 ASCII chars, no leading/trailing
+// dot, no scheme/path/port/userinfo/whitespace/control chars) or an unzoned
+// IPv4/IPv6 literal.
+func ValidateProbeTargetHost(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", errors.New("targetHost must not be empty when provided")
+	}
+	if len(trimmed) > 255 {
+		return "", errors.New("targetHost must be at most 255 characters")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '%' {
+			return "", errors.New("targetHost must be a bare hostname or IP literal without scheme, path, userinfo, zone, or whitespace")
+		}
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if addr.Zone() != "" {
+			return "", errors.New("targetHost must not include an IPv6 zone identifier")
+		}
+		return addr.Unmap().String(), nil
+	}
+	if strings.Contains(trimmed, ":") {
+		return "", errors.New("targetHost must not include a port or invalid IPv6 literal")
+	}
+	if err := ValidateProbeTLSServerName(trimmed); err != nil {
+		return "", errors.New("targetHost must be a valid RFC-1123 hostname or IP address")
+	}
+	lower := strings.ToLower(trimmed)
+	labels := strings.Split(lower, ".")
+	lastLabel := labels[len(labels)-1]
+	if isAllASCIIDigits(lastLabel) || isHexIntegerLiteral(lower) {
+		return "", errors.New("targetHost must not be a numeric or obfuscated IP hostname")
+	}
+	return lower, nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexIntegerLiteral(s string) bool {
+	if len(s) < 3 || !strings.HasPrefix(s, "0x") {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

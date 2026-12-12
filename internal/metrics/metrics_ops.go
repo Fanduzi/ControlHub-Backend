@@ -23,7 +23,7 @@ var (
 	incidentSeverities      = []string{"p1", "p2", "p3", "p4"}
 	incidentActions         = []string{"acknowledged", "created", "mitigated", "reopened", "resolved"}
 	escalationResults       = []string{"dispatched", "error", "exhausted"}
-	outboxAggregateTypes    = []string{"change_request", "incident", "runbook_execution"}
+	outboxAggregateTypes    = []string{"change_request", "expiry_radar", "governance_window", "incident", "runbook_execution"}
 	outboxResults           = []string{"claim_error", "dead_letter", "delivered", "retried", "superseded"}
 	changeActions           = []string{"approved", "completed", "failed", "freeze_blocked", "freeze_overridden", "rejected", "rolled_back", "started", "submitted"}
 	runbookStatuses         = []string{"cancelled", "failed", "freeze_blocked", "rejected", "succeeded", "unknown"}

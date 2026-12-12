@@ -77,6 +77,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		CIIntegrationService:         &boundaryCIIntegrationStub{},
 		KMSSecurityService:           &boundaryKMSSecurityStub{},
 		ComplianceService:            &boundaryComplianceStub{},
+		ScheduledJobService:          &boundaryScheduledJobStub{},
+		ExpiryRadarService:           &boundaryExpiryRadarStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -541,6 +543,10 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"resourceId":1,"name":"Boundary Avail SLO","sliKind":"probe_availability","targetValue":99.9,"windowDays":30}`
 	case "PATCH /ops/slos/{id}":
 		return `{"name":"Boundary Avail SLO Updated","targetValue":99.5}`
+	case "POST /ops/schedules":
+		return `{"name":"Boundary Probe Schedule","jobKind":"active_health_probe","cronExpr":"*/5 * * * *","timezone":"UTC","scopeEnvironmentId":1,"configJson":{}}`
+	case "PATCH /ops/schedules/{id}":
+		return `{"version":1,"name":"Boundary Probe Schedule Updated"}`
 	case "POST /incidents/{id}/link-investigation":
 		return `{"investigationRunId":1}`
 	case "POST /oncall/schedules":
@@ -1363,4 +1369,35 @@ func (*boundaryComplianceStub) ExportEvidencePack(context.Context, service.Authe
 		Record:   model.ComplianceEvidenceExportRecord{ID: 1, ExportKey: "exp-boundary", ArchiveSHA256: strings.Repeat("a", 64), ManifestSHA256: strings.Repeat("b", 64)},
 		ZipBytes: []byte("PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
 	}, nil
+}
+
+type boundaryScheduledJobStub struct{}
+
+func (*boundaryScheduledJobStub) List(context.Context, service.AuthenticatedUser, model.ScheduledJobListQuery) (model.ScheduledJobListResponse, error) {
+	return model.ScheduledJobListResponse{Items: []model.ScheduledJob{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*boundaryScheduledJobStub) Get(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ScheduledJob, error) {
+	return model.ScheduledJob{ID: id, Name: "Boundary Job", JobKind: model.ScheduledJobKindActiveHealthProbe, CronExpr: "*/5 * * * *", Timezone: "UTC", Enabled: true, Status: model.ScheduledJobStatusIdle, ConfigJSON: json.RawMessage("{}"), Version: 1}, nil
+}
+func (*boundaryScheduledJobStub) ListRuns(context.Context, service.AuthenticatedUser, uint64, model.ScheduledJobRunListQuery) (model.ScheduledJobRunListResponse, error) {
+	return model.ScheduledJobRunListResponse{Items: []model.ScheduledJobRun{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
+}
+func (*boundaryScheduledJobStub) Create(_ context.Context, actor service.AuthenticatedUser, req model.ScheduledJobCreateRequest) (model.ScheduledJob, error) {
+	return model.ScheduledJob{ID: 1, Name: req.Name, JobKind: req.JobKind, CronExpr: req.CronExpr, Timezone: "UTC", Enabled: true, Status: model.ScheduledJobStatusIdle, ConfigJSON: json.RawMessage("{}"), Version: 1, CreatedByUserID: actor.ID}, nil
+}
+func (*boundaryScheduledJobStub) Update(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.ScheduledJobPatchRequest) (model.ScheduledJob, error) {
+	u := actor.ID
+	return model.ScheduledJob{ID: id, Name: "Updated Job", JobKind: model.ScheduledJobKindActiveHealthProbe, CronExpr: "*/5 * * * *", Timezone: "UTC", Enabled: true, Status: model.ScheduledJobStatusIdle, ConfigJSON: json.RawMessage("{}"), Version: 2, UpdatedByUserID: &u}, nil
+}
+func (*boundaryScheduledJobStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*boundaryScheduledJobStub) Trigger(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.ScheduledJobTriggerResponse, error) {
+	return model.ScheduledJobTriggerResponse{JobID: id, Queued: true, ClaimableAt: time.Now().UTC()}, nil
+}
+
+type boundaryExpiryRadarStub struct{}
+
+func (*boundaryExpiryRadarStub) List(context.Context, service.AuthenticatedUser, model.ExpiryRadarListQuery) (model.ExpiryRadarListResponse, error) {
+	return model.ExpiryRadarListResponse{Items: []model.ExpiryRadarItem{}, PageInfo: model.NewPageInfo(1, 20, 0)}, nil
 }

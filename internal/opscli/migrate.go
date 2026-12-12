@@ -53,6 +53,13 @@ func NormalizeMySQLDSNForMigrations(rawDSN string) (string, error) {
 		return "", errors.New("DATABASE_DSN is not a valid MySQL DSN")
 	}
 	cfg.ParseTime = true
+	cfg.Loc = time.UTC
+	if cfg.Params == nil {
+		cfg.Params = map[string]string{}
+	}
+	if strings.TrimSpace(cfg.Params["time_zone"]) == "" {
+		cfg.Params["time_zone"] = "'+00:00'"
+	}
 	return cfg.FormatDSN(), nil
 }
 

@@ -90,18 +90,22 @@ type Deliverer interface {
 
 // WorkerOptions configures the durable outbox background worker.
 type WorkerOptions struct {
-	ReplicaID         string
-	PollInterval      time.Duration
-	LeaseTTL          time.Duration
-	BatchSize         int
-	MaxEventAge       time.Duration
-	RateLimitPruner   func(ctx context.Context, cutoff time.Time) error
-	ProbeBucketPruner func(ctx context.Context, cutoff time.Time) error
-	IMNoncePruner     func(ctx context.Context, cutoff time.Time) error
-	PruneInterval     time.Duration
-	RateLimitMaxAge   time.Duration
-	ProbeBucketMaxAge time.Duration
-	OnEvent           func(aggregateType, result string)
+	ReplicaID            string
+	PollInterval         time.Duration
+	LeaseTTL             time.Duration
+	BatchSize            int
+	MaxEventAge          time.Duration
+	RateLimitPruner      func(ctx context.Context, cutoff time.Time) error
+	ProbeBucketPruner    func(ctx context.Context, cutoff time.Time) error
+	IMNoncePruner        func(ctx context.Context, cutoff time.Time) error
+	ScheduledRunPruner   func(ctx context.Context, cutoff time.Time) error
+	ExpiryDispatchPruner func(ctx context.Context, cutoff time.Time) error
+	PruneInterval        time.Duration
+	RateLimitMaxAge      time.Duration
+	ProbeBucketMaxAge    time.Duration
+	ScheduledRunMaxAge   time.Duration
+	ExpiryDispatchMaxAge time.Duration
+	OnEvent              func(aggregateType, result string)
 }
 
 // Worker polls ops_event_outbox and delivers due or lease-expired events.

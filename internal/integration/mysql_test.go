@@ -70,6 +70,11 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"incident_postmortem_drafts":       {"id", "incident_id", "owner_user_id", "actor_machine_principal_id"},
 		"service_slos":                     {"id", "resource_id", "version", "created_by_user_id", "updated_by_user_id"},
 		"compliance_evidence_exports":      {"id", "exported_by_user_id", "total_rows", "archive_bytes"},
+		"ops_scheduled_jobs":               {"id", "scope_environment_id", "scope_owner_id", "owning_team_id", "pending_trigger_by_user_id", "last_run_id", "version", "created_by_user_id", "updated_by_user_id"},
+		"ops_scheduled_job_runs":           {"id", "job_id", "triggered_by_user_id"},
+		"expiry_alert_dispatches":          {"id", "item_id", "linked_incident_id"},
+		"status_page_components":           {"id", "resource_id", "created_by_user_id", "updated_by_user_id"},
+		"incident_status_updates":          {"id", "incident_id", "author_user_id", "updated_by_user_id"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
 		assertUnsignedBigintColumn(t, db, "collector_ci_scan_states", columnName)
@@ -116,6 +121,10 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 	// resource_health_probe_buckets is keyed by (resource_id, bucket_start).
 	assertUnsignedBigintColumn(t, db, "resource_health_probe_buckets", "resource_id")
 	assertPrimaryKeyColumns(t, db, "resource_health_probe_buckets", "resource_id", "bucket_start")
+
+	// resource_tls_certificates is keyed by resource_id (bigint unsigned).
+	assertUnsignedBigintColumn(t, db, "resource_tls_certificates", "resource_id")
+	assertPrimaryKeyColumns(t, db, "resource_tls_certificates", "resource_id")
 
 	for _, tableName := range []string{
 		"roles",
@@ -203,8 +212,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 59 {
-		t.Fatalf("migration version = %d, want 59", maxVersion)
+	if maxVersion != 60 {
+		t.Fatalf("migration version = %d, want 60", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -217,10 +226,27 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"query_executions", "idx_query_executions_created"},
 		{"query_access_requests", "idx_qar_created"},
 		{"compliance_evidence_exports", "idx_compliance_exports_created"},
+		{"machine_principal_credentials", "idx_mpc_revoked_expires"},
+		{"query_access_requests", "idx_qar_status_expires"},
+		{"ops_scheduled_jobs", "idx_sched_jobs_claim"},
+		{"ops_scheduled_job_runs", "idx_sched_runs_job_started"},
+		{"resource_tls_certificates", "idx_res_tls_certs_not_after"},
+		{"expiry_alert_dispatches", "uk_expiry_dispatch"},
+		{"status_page_components", "idx_status_comp_pub_order"},
+		{"incident_status_updates", "idx_inc_status_upd_pub"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
 		}
+	}
+	if !columnExists(t, db, "resource_probe_configs", "target_host") {
+		t.Fatal("expected column resource_probe_configs.target_host after migration 00060")
+	}
+	if !columnExists(t, db, "incidents", "open_internal_group_key") {
+		t.Fatal("expected column incidents.open_internal_group_key after migration 00060")
+	}
+	if !indexExists(t, db, "incidents", "uk_incidents_open_internal_group") {
+		t.Fatal("expected unique index uk_incidents_open_internal_group on incidents after migration 00060")
 	}
 
 	expectedTables := []string{
@@ -259,6 +285,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"incident_postmortem_drafts", "resource_health_probe_buckets", "service_slos",
 		"user_im_identities", "im_callback_configs", "im_callback_nonces", "ci_integrations",
 		"compliance_evidence_exports",
+		"ops_scheduled_jobs", "ops_scheduled_job_runs", "resource_tls_certificates",
+		"expiry_alert_dispatches", "status_page_components", "incident_status_updates",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

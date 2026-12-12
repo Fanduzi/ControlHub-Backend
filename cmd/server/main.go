@@ -92,7 +92,11 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	db, err := sql.Open("mysql", cfg.DatabaseDSN)
+	dsn, err := config.NormalizeControlPlaneDSN(cfg.DatabaseDSN)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		log.Fatal(err)
 	}
