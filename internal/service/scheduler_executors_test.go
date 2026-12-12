@@ -218,10 +218,13 @@ func TestSchedulerExecutors_SharedReplicaConcurrencyAndHostLimiter(t *testing.T)
 				defer c.Close()
 				recordEnter(true)
 				time.Sleep(25 * time.Millisecond)
-				srv := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}})
-				_ = srv.Handshake()
+				// Decrement before completing TLS handshake (matching httpSrv above) so the
+				// client cannot finish HandshakeContext and release HostLimiter before the
+				// server goroutine decrements its counter.
 				activeHost.Add(-1)
 				activeTotal.Add(-1)
+				srv := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}})
+				_ = srv.Handshake()
 			}(raw)
 		}
 	}()
