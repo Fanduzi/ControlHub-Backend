@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -266,13 +267,23 @@ func ValidateStatusPlainText(field, raw string, minRunes, maxRunes int, allowNew
 		}
 		return "", fmt.Errorf("%s must be between %d and %d characters", field, minRunes, maxRunes)
 	}
+	hasVisible := false
 	for _, r := range trimmed {
 		if r == '<' || r == '>' {
 			return "", fmt.Errorf("%s must be plain text without HTML angle brackets", field)
 		}
-		if r == 0x7f || (r < 0x20 && (!allowNewlines || (r != '\n' && r != '\t'))) {
+		if unicode.IsControl(r) && (!allowNewlines || (r != '\n' && r != '\t')) {
 			return "", fmt.Errorf("%s must not contain control characters", field)
 		}
+		if unicode.Is(unicode.Cf, r) {
+			return "", fmt.Errorf("%s must not contain invisible format characters", field)
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			hasVisible = true
+		}
+	}
+	if minRunes > 0 && !hasVisible {
+		return "", fmt.Errorf("%s must contain at least one visible character", field)
 	}
 	return trimmed, nil
 }

@@ -175,6 +175,27 @@ func TestStatusPageService_ValidationAndAuth(t *testing.T) {
 	}); !errors.Is(err, ErrValidationFailed) {
 		t.Fatalf("HTML in message err = %v, want ErrValidationFailed", err)
 	}
+	// Reject Unicode C1 control chars (\u0098), invisible format chars (\u200b),
+	// and combining-mark-only strings (\u05af) which MySQL utf8mb4_0900_ai_ci
+	// compares equal to '' (triggering CHECK constraint 3819 if unvalidated).
+	for _, bad := range []string{"\u0098", "\u200b", "\u05af", "abc\u0098def"} {
+		if _, err := svc.CreateIncidentUpdate(context.Background(), editor, 5, model.IncidentStatusUpdateCreateRequest{
+			StatusPhase: "investigating",
+			ImpactLevel: "none",
+			Headline:    bad,
+			Message:     "Body",
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("bad headline %q err = %v, want ErrValidationFailed", bad, err)
+		}
+	}
+	if _, err := svc.CreateIncidentUpdate(context.Background(), editor, 5, model.IncidentStatusUpdateCreateRequest{
+		StatusPhase: "investigating",
+		ImpactLevel: "none",
+		Headline:    "数据库主库切换完成",
+		Message:     "\u05af!",
+	}); err != nil {
+		t.Fatalf("valid multilingual headline/message err = %v", err)
+	}
 
 	upd, err := svc.CreateIncidentUpdate(context.Background(), editor, 5, model.IncidentStatusUpdateCreateRequest{
 		StatusPhase: "INVESTIGATING",
