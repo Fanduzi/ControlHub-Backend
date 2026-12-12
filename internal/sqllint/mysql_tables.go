@@ -123,10 +123,21 @@ func mysqlAliasedTableMatchesKeys(ate *sqlparser.AliasedTableExpr, tn sqlparser.
 	}
 	name := strings.ToLower(strings.TrimSpace(tn.Name.String()))
 	qual := strings.ToLower(strings.TrimSpace(tn.Qualifier.String()))
-	if qual != "" && keys[qual+"."+name] {
+	if qual != "" {
+		return keys[qual+"."+name] || keys[name]
+	}
+	if keys[name] {
 		return true
 	}
-	return keys[name]
+	// Match schema-qualified assignment against an unqualified base table
+	// (e.g., `UPDATE orders JOIN customers c ... SET shop.orders.status = ...`).
+	suffix := "." + name
+	for k := range keys {
+		if strings.HasSuffix(k, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectMySQLInsertRefs(ins *sqlparser.Insert, idx int) []TableRef {

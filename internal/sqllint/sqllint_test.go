@@ -831,6 +831,19 @@ func TestLint_ReviewAuditRedTeamAndParserRegressions(t *testing.T) {
 			t.Fatalf("joined DELETE attribution = %+v, want orders.Mutating=true customers.Mutating=false", byNameDel)
 		}
 
+		// Schema-qualified SET target against unqualified base table must still mark base table Mutating=true.
+		resQual, err := Lint(EngineMySQL, "UPDATE orders JOIN customers c ON c.id = orders.customer_id SET shop.orders.status = 'queued' WHERE orders.id = 1")
+		if err != nil {
+			t.Fatalf("Lint schema-qualified joined UPDATE: %v", err)
+		}
+		byNameQual := map[string]TableRef{}
+		for _, r := range resQual.ReferencedTables {
+			byNameQual[r.Table] = r
+		}
+		if !byNameQual["orders"].Mutating || byNameQual["customers"].Mutating {
+			t.Fatalf("schema-qualified joined UPDATE attribution = %+v, want orders.Mutating=true customers.Mutating=false", byNameQual)
+		}
+
 		// Unqualified column in joined UPDATE stays conservatively mutating on all joined tables.
 		resUnqual, err := Lint(EngineMySQL, "UPDATE orders o JOIN customers c ON c.id = o.customer_id SET status = 'queued' WHERE o.id = 1")
 		if err != nil {

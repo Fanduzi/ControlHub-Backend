@@ -50,12 +50,14 @@ func (f precheckFakeResolver) Resolve(_ context.Context, ref string) (string, er
 }
 
 type captureExplainExec struct {
+	dsns        []string
 	wrappedSQLs []string
 	rawJSON     string
 	err         error
 }
 
-func (c *captureExplainExec) Explain(_ context.Context, _ string, stmt ExplainStatement) (ExplainRawPlan, error) {
+func (c *captureExplainExec) Explain(_ context.Context, dsn string, stmt ExplainStatement) (ExplainRawPlan, error) {
+	c.dsns = append(c.dsns, dsn)
 	c.wrappedSQLs = append(c.wrappedSQLs, stmt.WrappedSQL())
 	if c.err != nil {
 		return ExplainRawPlan{}, c.err
@@ -127,7 +129,10 @@ func TestSQLPrecheckInspector_ZeroWriteReadOnlyTierAAndTierB(t *testing.T) {
 		NewExplainNormalizer(),
 		nil,
 	).WithActiveQueryRegistry(activeReg)
+	const wantDSN = "ro_user:secret@tcp(127.0.0.1:3306)/orders_db"
+	var tierADSN string
 	inspector.mysqlDBOpener = func(dsn string) (*sql.DB, func(), error) {
+		tierADSN = dsn
 		return db, func() {}, nil
 	}
 
@@ -148,14 +153,17 @@ func TestSQLPrecheckInspector_ZeroWriteReadOnlyTierAAndTierB(t *testing.T) {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("sqlmock expectations failed: %v", err)
 	}
+	if tierADSN != wantDSN {
+		t.Fatalf("Tier A DSN = %q, want %q", tierADSN, wantDSN)
+	}
 	if outcome.LiveCheckStatus != model.LiveCheckStatusSucceeded {
 		t.Fatalf("liveCheckStatus = %q, want succeeded", outcome.LiveCheckStatus)
 	}
 	if len(outcome.Impact.Tables) != 1 || !outcome.Impact.Tables[0].Exists || outcome.Impact.Tables[0].EstimatedRows != 150000 || outcome.Impact.Tables[0].IndexCount != 2 {
 		t.Fatalf("unexpected Tier A table summary: %+v", outcome.Impact.Tables)
 	}
-	if len(explainCap.wrappedSQLs) != 1 {
-		t.Fatalf("expected 1 EXPLAIN call, got %d", len(explainCap.wrappedSQLs))
+	if len(explainCap.wrappedSQLs) != 1 || len(explainCap.dsns) != 1 || explainCap.dsns[0] != wantDSN {
+		t.Fatalf("expected 1 EXPLAIN call on %q, got sqls=%d dsns=%v", wantDSN, len(explainCap.wrappedSQLs), explainCap.dsns)
 	}
 	dispatched := explainCap.wrappedSQLs[0]
 	if !strings.HasPrefix(dispatched, "EXPLAIN FORMAT=JSON select 1 from orders where ") {
@@ -385,6 +393,23 @@ func TestSQLPrecheckInspector_SecurityGuards(t *testing.T) {
 			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: "orders_db",
 		}); !errors.Is(err, ErrValidationFailed) {
 			t.Fatalf("empty bound DSN with non-empty database selector err = %v, want ErrValidationFailed", err)
+		}
+
+		// Lossy trimming of encoded whitespace in DSN DBName (/%20shop vs selector "shop") must fail closed.
+		spacedDBAccess := NewTargetAccessResolver(
+			precheckFakeTargetRepo{targets: []model.QueryTarget{stagingTarget}},
+			precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+				22: {ResourceID: 22, Engine: "mysql", CredentialRef: "SPACED_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+			}},
+			precheckFakeResolver{dsns: map[string]string{
+				"SPACED_DSN": "ro_user:secret@tcp(127.0.0.1:3306)/%20shop",
+			}},
+		)
+		spacedDBInspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), spacedDBAccess, nil, nil, nil)
+		if _, err := spacedDBInspector.Inspect(ctx, SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: "shop",
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("encoded-space DSN DBName with trimmed selector err = %v, want ErrValidationFailed", err)
 		}
 	})
 

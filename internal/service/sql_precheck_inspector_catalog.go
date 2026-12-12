@@ -53,9 +53,9 @@ func (s *SQLPrecheckInspector) fetchMySQLTableMetadata(
 	for _, ref := range refs {
 		schema := strings.TrimSpace(ref.Schema)
 		if schema == "" {
-			schema = strings.TrimSpace(defaultDB)
+			schema = defaultDB
 		}
-		if schema == "" || isMySQLSystemSchema(schema) {
+		if schema == "" || isMySQLSystemSchema(strings.TrimSpace(schema)) {
 			continue
 		}
 		queryable = append(queryable, ref)

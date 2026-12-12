@@ -217,7 +217,7 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 	}
 
 	requestedDB := strings.TrimSpace(in.Database)
-	boundDB := strings.TrimSpace(dsnCfg.DBName)
+	boundDB := dsnCfg.DBName
 	if requestedDB != "" && isMySQLSystemSchema(requestedDB) {
 		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database cannot target a MySQL system schema", ErrValidationFailed)
 	}
@@ -228,7 +228,7 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database must match the bound MySQL connection database exactly", ErrValidationFailed)
 	}
 	dbName := boundDB
-	if dbName != "" && isMySQLSystemSchema(dbName) {
+	if dbName != "" && isMySQLSystemSchema(strings.TrimSpace(dbName)) {
 		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: target database cannot be a MySQL system schema", ErrValidationFailed)
 	}
 	envTier := targetEnvTierString(boundTarget)
