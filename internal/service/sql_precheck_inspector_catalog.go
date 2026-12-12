@@ -30,38 +30,59 @@ func (s *SQLPrecheckInspector) openMySQLReadDB(dsn string) (*sql.DB, func(), err
 	return db, func() { _ = db.Close() }, nil
 }
 
+func isMySQLSystemSchema(schema string) bool {
+	switch strings.ToLower(strings.TrimSpace(schema)) {
+	case "mysql", "information_schema", "performance_schema", "sys":
+		return true
+	default:
+		return false
+	}
+}
+
 // fetchMySQLTableMetadata executes strictly parameterized read-only catalog
 // SELECT queries inside ReadOnly:true + Rollback(). Never calls tx.Exec.
+// System schemas and empty schemas are excluded before querying so they never
+// leak catalog data or fabricate false missing-table observations.
 func (s *SQLPrecheckInspector) fetchMySQLTableMetadata(
 	ctx context.Context,
 	dsn, defaultDB string,
 	refs []sqllint.TableRef,
-) ([]model.TableImpactSummary, error) {
+) ([]model.TableImpactSummary, []sqllint.TableRef, error) {
+	queryable := make([]sqllint.TableRef, 0, len(refs))
+	schemas := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		schema := strings.TrimSpace(ref.Schema)
+		if schema == "" {
+			schema = strings.TrimSpace(defaultDB)
+		}
+		if schema == "" || isMySQLSystemSchema(schema) {
+			continue
+		}
+		queryable = append(queryable, ref)
+		schemas = append(schemas, schema)
+	}
+	if len(queryable) == 0 {
+		return []model.TableImpactSummary{}, nil, nil
+	}
+
 	db, release, err := s.openMySQLReadDB(dsn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer release()
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	out := make([]model.TableImpactSummary, 0, len(refs))
-	for _, ref := range refs {
-		schema := ref.Schema
-		if schema == "" {
-			schema = defaultDB
-		}
+	out := make([]model.TableImpactSummary, 0, len(queryable))
+	for i, ref := range queryable {
+		schema := schemas[i]
 		sum := model.TableImpactSummary{
 			Schema:    schema,
 			TableName: ref.Table,
-		}
-		if schema == "" {
-			out = append(out, sum)
-			continue
 		}
 
 		var (
@@ -80,7 +101,7 @@ func (s *SQLPrecheckInspector) fetchMySQLTableMetadata(
 			continue
 		}
 		if rowErr != nil {
-			return nil, rowErr
+			return nil, nil, rowErr
 		}
 		sum.Schema = tblSchema
 		sum.TableName = tblName
@@ -91,23 +112,24 @@ func (s *SQLPrecheckInspector) fetchMySQLTableMetadata(
 		sum.IndexBytes = max(idxLen, 0)
 
 		idxRows, idxErr := tx.QueryContext(ctx, `
-			SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME
+			SELECT INDEX_NAME, NON_UNIQUE, COALESCE(COLUMN_NAME, '')
 			FROM information_schema.STATISTICS
 			WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 			ORDER BY INDEX_NAME ASC, SEQ_IN_INDEX ASC
 			LIMIT 256
 		`, tblSchema, tblName)
 		if idxErr != nil {
-			return nil, idxErr
+			return nil, nil, idxErr
 		}
 		byIdx := make(map[string]*model.TableIndexSummary)
 		order := make([]string, 0)
 		for idxRows.Next() {
-			var idxName, colName string
+			var idxName string
 			var nonUnique int
+			var colName sql.NullString
 			if scanErr := idxRows.Scan(&idxName, &nonUnique, &colName); scanErr != nil {
 				_ = idxRows.Close()
-				return nil, scanErr
+				return nil, nil, scanErr
 			}
 			entry, ok := byIdx[idxName]
 			if !ok {
@@ -122,13 +144,13 @@ func (s *SQLPrecheckInspector) fetchMySQLTableMetadata(
 				byIdx[idxName] = entry
 				order = append(order, idxName)
 			}
-			if colName != "" {
-				entry.Columns = append(entry.Columns, colName)
+			if colName.Valid && colName.String != "" {
+				entry.Columns = append(entry.Columns, colName.String)
 			}
 		}
 		if rErr := idxRows.Err(); rErr != nil {
 			_ = idxRows.Close()
-			return nil, rErr
+			return nil, nil, rErr
 		}
 		_ = idxRows.Close()
 		for _, name := range order {
@@ -137,7 +159,7 @@ func (s *SQLPrecheckInspector) fetchMySQLTableMetadata(
 		sum.IndexCount = len(sum.Indexes)
 		out = append(out, sum)
 	}
-	return out, nil
+	return out, queryable, nil
 }
 
 // fetchPGTableMetadata executes strictly parameterized read-only pg_catalog
@@ -147,10 +169,27 @@ func (s *SQLPrecheckInspector) fetchPGTableMetadata(
 	cfg *pgx.ConnConfig,
 	pinnedSchema string,
 	refs []sqllint.TableRef,
-) ([]model.TableImpactSummary, error) {
+) ([]model.TableImpactSummary, []sqllint.TableRef, error) {
 	if cfg == nil {
-		return nil, ErrQueryBackendFailure
+		return nil, nil, ErrQueryBackendFailure
 	}
+	queryable := make([]sqllint.TableRef, 0, len(refs))
+	schemas := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		schema := strings.TrimSpace(ref.Schema)
+		if schema == "" {
+			schema = strings.TrimSpace(pinnedSchema)
+		}
+		if schema == "" || slices.Contains(pgExcludedSchemas(), strings.ToLower(schema)) || strings.HasPrefix(strings.ToLower(schema), "pg_") {
+			continue
+		}
+		queryable = append(queryable, ref)
+		schemas = append(schemas, schema)
+	}
+	if len(queryable) == 0 {
+		return []model.TableImpactSummary{}, nil, nil
+	}
+
 	var (
 		pool    *pgxpool.Pool
 		release func()
@@ -171,19 +210,19 @@ func (s *SQLPrecheckInspector) fetchPGTableMetadata(
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer release()
 
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer conn.Release()
 
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), pgExecCleanupWindow)
@@ -192,28 +231,21 @@ func (s *SQLPrecheckInspector) fetchPGTableMetadata(
 	}()
 
 	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('search_path', $1, true)`, pgQuoteIdent(pinnedSchema)+",pg_catalog"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('TimeZone', 'UTC', true)`); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := armExplainStatementTimeout(ctx, tx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	out := make([]model.TableImpactSummary, 0, len(refs))
-	for _, ref := range refs {
-		schema := ref.Schema
-		if schema == "" {
-			schema = pinnedSchema
-		}
+	out := make([]model.TableImpactSummary, 0, len(queryable))
+	for i, ref := range queryable {
+		schema := schemas[i]
 		sum := model.TableImpactSummary{
 			Schema:    schema,
 			TableName: ref.Table,
-		}
-		if slices.Contains(pgExcludedSchemas(), strings.ToLower(schema)) || strings.HasPrefix(strings.ToLower(schema), "pg_") {
-			out = append(out, sum)
-			continue
 		}
 
 		var (
@@ -236,7 +268,7 @@ func (s *SQLPrecheckInspector) fetchPGTableMetadata(
 			continue
 		}
 		if rowErr != nil {
-			return nil, rowErr
+			return nil, nil, rowErr
 		}
 		sum.TableName = relName
 		sum.Exists = true
@@ -254,14 +286,14 @@ func (s *SQLPrecheckInspector) fetchPGTableMetadata(
 			LIMIT $2
 		`, oid, model.MaxLiveTableIndexes)
 		if idxErr != nil {
-			return nil, idxErr
+			return nil, nil, idxErr
 		}
 		for idxRows.Next() {
 			var idxName string
 			var isUnique, isPrimary bool
 			if scanErr := idxRows.Scan(&idxName, &isUnique, &isPrimary); scanErr != nil {
 				idxRows.Close()
-				return nil, scanErr
+				return nil, nil, scanErr
 			}
 			sum.Indexes = append(sum.Indexes, model.TableIndexSummary{
 				Name:    idxName,
@@ -271,13 +303,13 @@ func (s *SQLPrecheckInspector) fetchPGTableMetadata(
 		}
 		if rErr := idxRows.Err(); rErr != nil {
 			idxRows.Close()
-			return nil, rErr
+			return nil, nil, rErr
 		}
 		idxRows.Close()
 		sum.IndexCount = len(sum.Indexes)
 		out = append(out, sum)
 	}
-	return out, nil
+	return out, queryable, nil
 }
 
 func (s *SQLPrecheckInspector) registerActivePrecheck(
@@ -322,33 +354,33 @@ func targetEnvTierString(t model.QueryTarget) string {
 	}
 }
 
-func evaluateTierAFindings(lintRes sqllint.Result, tables []model.TableImpactSummary) []sqllint.Finding {
+func evaluateTierAFindings(refs []sqllint.TableRef, tables []model.TableImpactSummary) []sqllint.Finding {
 	var findings []sqllint.Finding
-	hasMutating := false
-	for _, st := range lintRes.Statements {
-		if st.Kind == sqllint.StatementKindDDL || st.Kind == sqllint.StatementKindDML {
-			hasMutating = true
-			break
+	for i, tbl := range tables {
+		var ref sqllint.TableRef
+		if i < len(refs) {
+			ref = refs[i]
 		}
-	}
-	for _, tbl := range tables {
 		if !tbl.Exists {
+			if !ref.ExpectsExisting {
+				continue
+			}
 			findings = append(findings, sqllint.Finding{
 				RuleCode:       sqllint.RuleLiveTargetTableMissing,
 				Severity:       sqllint.SeverityMedium,
 				Category:       sqllint.CategorySchema,
-				StatementIndex: 0,
+				StatementIndex: ref.StmtIndex,
 				Message:        fmt.Sprintf("Referenced base table %q was not found in target catalog", tbl.TableName),
 				Suggestion:     "Verify target database/schema selection and table name spelling.",
 			})
 			continue
 		}
-		if hasMutating && tbl.EstimatedRows >= precheckHighRowsThresh {
+		if ref.Mutating && tbl.EstimatedRows >= precheckHighRowsThresh {
 			findings = append(findings, sqllint.Finding{
 				RuleCode:       sqllint.RuleLiveImpactHighRows,
 				Severity:       sqllint.SeverityHigh,
 				Category:       sqllint.CategoryPerformance,
-				StatementIndex: 0,
+				StatementIndex: ref.StmtIndex,
 				Message:        fmt.Sprintf("Target table %q has approximately %d estimated rows; DDL/DML impact is high", tbl.TableName, tbl.EstimatedRows),
 				Suggestion:     "Schedule during a low-traffic window, verify index selectivity, and batch writes.",
 			})

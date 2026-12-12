@@ -236,6 +236,13 @@ func (s *TeamSQLSnippetService) Update(ctx context.Context, actor AuthenticatedU
 		trimmed := strings.TrimSpace(*req.Statement)
 		req.Statement = &trimmed
 	}
+	// Pre-initialize the PG WASM parser before opening a FOR UPDATE transaction
+	// so cold WASM compilation never holds a MySQL row lock.
+	if (req.EngineType != nil && *req.EngineType == model.SnippetEnginePostgreSQL) || req.Statement != nil {
+		if err := pgsql.EnsureInitialized(); err != nil {
+			return model.TeamSQLSnippet{}, fmt.Errorf("initialize postgresql parser: %w", err)
+		}
+	}
 
 	updated, err := s.repo.UpdateTeamSQLSnippetWithAudit(ctx, actor, id, req, func(engineType, statement string) error {
 		_, vErr := s.ValidateReadOnlySnippetSQL(engineType, statement)
@@ -274,6 +281,9 @@ func (s *TeamSQLSnippetService) ValidateReadOnlySnippetSQL(engineType, statement
 
 	switch engineType {
 	case model.SnippetEngineMySQL, model.SnippetEngineTiDB:
+		if containsMySQLExecutableComment(trimmed) {
+			return "", fmt.Errorf("%w: mysql/tidb snippet must not contain MySQL executable comments (/*!...*/)", ErrValidationFailed)
+		}
 		clean, err := s.guard.GuardSavedStatement(trimmed)
 		if err != nil {
 			return "", fmt.Errorf("%w: mysql/tidb snippet must be a single read-only SELECT (%v)", ErrValidationFailed, err)
@@ -363,9 +373,9 @@ var forbiddenClickHouseSnippetFuncs = map[string]bool{
 }
 
 func validateClickHouseReadOnlySnippet(statement string) error {
-	// Reject INTO OUTFILE defensively before AST parse.
-	upper := strings.ToUpper(statement)
-	if strings.Contains(upper, "INTO OUTFILE") {
+	// Token/quote/comment-aware INTO OUTFILE check so string literals like
+	// SELECT 'INTO OUTFILE' AS label are permitted while real INTO OUTFILE fails.
+	if containsClickHouseIntoOutfile(statement) {
 		return fmt.Errorf("clickhouse snippet must not contain INTO OUTFILE")
 	}
 	stmts, err := ast.NewParser(statement).ParseStmts()
@@ -376,6 +386,9 @@ func validateClickHouseReadOnlySnippet(statement string) error {
 	if !ok {
 		return fmt.Errorf("clickhouse snippet must be a SELECT statement")
 	}
+	if sel.Settings != nil || sel.Format != nil {
+		return fmt.Errorf("clickhouse SETTINGS and FORMAT clauses are not allowed in governed snippets")
+	}
 
 	var forbiddenErr error
 	visitor := &ast.DefaultASTVisitor{}
@@ -384,14 +397,14 @@ func validateClickHouseReadOnlySnippet(statement string) error {
 			return forbiddenErr
 		}
 		switch n := expr.(type) {
-		case *ast.TableFunctionExpr:
-			if id, ok := n.Name.(*ast.Ident); ok {
-				name := strings.ToLower(strings.TrimSpace(id.Name))
-				if forbiddenClickHouseSnippetFuncs[name] {
-					forbiddenErr = fmt.Errorf("clickhouse external/unsafe table function %q is not allowed", id.Name)
-					return forbiddenErr
-				}
+		case *ast.SelectQuery:
+			if n.Settings != nil || n.Format != nil {
+				forbiddenErr = fmt.Errorf("clickhouse SETTINGS and FORMAT clauses are not allowed in governed snippets")
+				return forbiddenErr
 			}
+		case *ast.TableFunctionExpr:
+			forbiddenErr = fmt.Errorf("clickhouse table functions are not allowed in governed snippets")
+			return forbiddenErr
 		case *ast.FunctionExpr:
 			if n.Name != nil {
 				name := strings.ToLower(strings.TrimSpace(n.Name.Name))
@@ -407,4 +420,162 @@ func validateClickHouseReadOnlySnippet(statement string) error {
 		return err
 	}
 	return forbiddenErr
+}
+
+// containsMySQLExecutableComment reports whether s contains an unquoted MySQL
+// executable comment (/*!...*/), skipping string literals, quoted identifiers,
+// and standard line/block comments.
+func containsMySQLExecutableComment(s string) bool {
+	n := len(s)
+	for i := 0; i < n; {
+		ch := s[i]
+		switch {
+		case ch == '\'' || ch == '"':
+			quote := ch
+			i++
+			for i < n {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == quote {
+					if i+1 < n && s[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		case ch == '`':
+			i++
+			for i < n {
+				if s[i] == '`' {
+					if i+1 < n && s[i+1] == '`' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		case ch == '-' && i+1 < n && s[i+1] == '-':
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		case ch == '#':
+			i++
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < n && s[i+1] == '*':
+			if i+2 < n && s[i+2] == '!' {
+				return true
+			}
+			i += 2
+			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+// containsClickHouseIntoOutfile checks for adjacent unquoted INTO OUTFILE tokens
+// while skipping string literals, quoted identifiers, and comments.
+func containsClickHouseIntoOutfile(s string) bool {
+	n := len(s)
+	prevWord := ""
+	for i := 0; i < n; {
+		ch := s[i]
+		switch {
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v':
+			i++
+		case ch == '\'' || ch == '"':
+			quote := ch
+			i++
+			for i < n {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == quote {
+					if i+1 < n && s[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			prevWord = ""
+		case ch == '`':
+			i++
+			for i < n {
+				if s[i] == '`' {
+					if i+1 < n && s[i+1] == '`' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			prevWord = ""
+		case ch == '-' && i+1 < n && s[i+1] == '-':
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < n && s[i+1] == '*':
+			i += 2
+			depth := 1
+			for i+1 < n && depth > 0 {
+				if s[i] == '/' && s[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if s[i] == '*' && s[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
+				i++
+			}
+		case isASCIIIdentStart(ch):
+			start := i
+			i++
+			for i < n && isASCIIIdentCont(s[i]) {
+				i++
+			}
+			word := strings.ToUpper(s[start:i])
+			if prevWord == "INTO" && word == "OUTFILE" {
+				return true
+			}
+			prevWord = word
+		default:
+			prevWord = ""
+			i++
+		}
+	}
+	return false
+}
+
+func isASCIIIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+func isASCIIIdentCont(ch byte) bool {
+	return isASCIIIdentStart(ch) || (ch >= '0' && ch <= '9')
 }

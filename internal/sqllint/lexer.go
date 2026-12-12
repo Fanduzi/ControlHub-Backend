@@ -50,6 +50,27 @@ func containsExecutableComment(sqlText string) bool {
 	return strings.Contains(sqlText, "/*!")
 }
 
+// skipMySQLExecVersionDigits advances past a valid MySQL version prefix inside
+// /*! ... */ matching MySQL/Vitess rules: skip 5 digits (e.g. /*!50000 ...*/),
+// or 6 digits strictly for MySQL 8.0.34+ 08xxxx/09xxxx format. If fewer than 5
+// consecutive digits follow /*! (e.g. /*!1*/ or /*!1=1*/), returns pos unchanged
+// so the digits remain in the effective SQL stream.
+func skipMySQLExecVersionDigits(s string, pos int) int {
+	n := len(s)
+	end := pos
+	for end < n && s[end] >= '0' && s[end] <= '9' && end-pos < 6 {
+		end++
+	}
+	count := end - pos
+	if count < 5 {
+		return pos
+	}
+	if count == 6 && s[pos] == '0' && s[pos+1] >= '8' {
+		return pos + 6
+	}
+	return pos + 5
+}
+
 // splitStatements splits a SQL script into individual statements while respecting
 // single/double/backtick/dollar quotes and SQL comments. In MySQL mode,
 // executable comments (/*!...*/) are NEVER stripped silently: their body is
@@ -123,12 +144,7 @@ func splitStatements(sqlText, engine string) ([]lexedStatement, error) {
 				// MySQL executable comment: unpack body and flag it.
 				hasExec = true
 				inExecBlock = true
-				i += 3
-				// Skip optional 5- or 6-digit MySQL version number (e.g. /*!50000 ... */).
-				digitStart := i
-				for i < n && sqlText[i] >= '0' && sqlText[i] <= '9' && i-digitStart < 6 {
-					i++
-				}
+				i = skipMySQLExecVersionDigits(sqlText, i+3)
 				buf.WriteByte(' ')
 				prevByte = ' '
 				continue
@@ -349,11 +365,7 @@ func tokenizeSQL(sqlText, engine string) []sqlToken {
 		}
 		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
 			if engine == EngineMySQL && i+2 < n && sqlText[i+2] == '!' {
-				i += 3
-				digitStart := i
-				for i < n && sqlText[i] >= '0' && sqlText[i] <= '9' && i-digitStart < 6 {
-					i++
-				}
+				i = skipMySQLExecVersionDigits(sqlText, i+3)
 				continue
 			}
 			depth := 1
@@ -377,12 +389,18 @@ func tokenizeSQL(sqlText, engine string) []sqlToken {
 			i += 2
 			continue
 		}
-		// Single-quoted string
+		// Single-quoted string (with MySQL backslash escapes and PG E'...' escape strings)
 		if ch == '\'' {
+			backslashEscapes := engine == EngineMySQL
+			if engine == EnginePostgreSQL && i > 0 && (sqlText[i-1] == 'E' || sqlText[i-1] == 'e') {
+				if i == 1 || !isIdentPart(sqlText[i-2]) {
+					backslashEscapes = true
+				}
+			}
 			start := i
 			i++
 			for i < n {
-				if engine == EngineMySQL && sqlText[i] == '\\' && i+1 < n {
+				if backslashEscapes && sqlText[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}
@@ -415,12 +433,16 @@ func tokenizeSQL(sqlText, engine string) []sqlToken {
 				continue
 			}
 		}
-		// Backtick or double-quoted identifier
+		// Backtick or double-quoted identifier / MySQL double-quoted string
 		if ch == '"' || (engine == EngineMySQL && ch == '`') {
 			quote := ch
 			i++
 			start := i
 			for i < n {
+				if engine == EngineMySQL && quote == '"' && sqlText[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
 				if sqlText[i] == quote {
 					if i+1 < n && sqlText[i+1] == quote {
 						i += 2

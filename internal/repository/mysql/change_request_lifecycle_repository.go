@@ -55,6 +55,11 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 	}
 	var approvedPrecheckID *uint64
 	if latestPrecheck != nil {
+		// Separation of duties: the operator who authored/attached the latest SQL
+		// precheck cannot approve their own SQL change payload.
+		if latestPrecheck.CreatedByUserID == actor.ID {
+			return model.ChangeRequest{}, service.ErrSelfApprovalForbidden
+		}
 		if latestPrecheck.HasCriticalFindings {
 			if actor.Role != "admin" {
 				return model.ChangeRequest{}, service.ErrQueryCredentialForbidden

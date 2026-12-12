@@ -15474,6 +15474,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Change request not found or outside operator scope
           content:
@@ -15526,13 +15532,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Non-viewer operator session, MFA enrollment, or target query policy denied
+          description: Non-viewer operator session, MFA enrollment, target query policy, query_connection_disabled, or dsn_binding_mismatch denied
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Change request or target resource not found or outside scope
+          description: Change request, target resource, or PostgreSQL query connection (query_connection_not_found) not found or outside scope
           content:
             application/json:
               schema:
@@ -15594,6 +15600,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required)
           content:
             application/json:
               schema:
@@ -26258,6 +26270,7 @@ components:
           $ref: "#/components/schemas/SQLPrecheckEngine"
         sql:
           type: string
+          description: Raw SQL script to statically lint (maximum 65536 UTF-8 bytes; max 50 statements).
           minLength: 1
           maxLength: 65536
     SQLLintResponse:
@@ -26541,6 +26554,7 @@ components:
           $ref: "#/components/schemas/SQLPrecheckEngine"
         sql:
           type: string
+          description: Raw SQL script to precheck and attach immutably (maximum 65536 UTF-8 bytes; max 50 statements).
           minLength: 1
           maxLength: 65536
         targetResourceId:
@@ -26667,6 +26681,7 @@ components:
           $ref: "#/components/schemas/TeamSQLSnippetEngine"
         statement:
           type: string
+          description: Read-only SELECT SQL statement validated by engine AST (maximum 16384 UTF-8 bytes).
           minLength: 1
           maxLength: 16384
         tags:
@@ -26712,6 +26727,7 @@ components:
           $ref: "#/components/schemas/TeamSQLSnippetEngine"
         statement:
           type: string
+          description: Updated read-only SELECT SQL statement validated by engine AST (maximum 16384 UTF-8 bytes).
           minLength: 1
           maxLength: 16384
         tags:

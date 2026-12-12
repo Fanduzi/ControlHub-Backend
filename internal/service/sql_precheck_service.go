@@ -14,11 +14,14 @@ import (
 // ChangePrecheckParent carries scoped parent metadata required before running
 // out-of-transaction live target inspection.
 type ChangePrecheckParent struct {
-	ID              uint64
-	Status          string
-	SpecSHA256      string
-	ResourceID      *uint64
-	EnvironmentTier *string
+	ID                 uint64
+	Status             string
+	SpecSHA256         string
+	ResourceID         *uint64
+	ScopeEnvironmentID *uint64
+	ScopeOwnerID       *uint64
+	EnvironmentTier    *string
+	LatestSQLSHA256    *string
 }
 
 // AttachSQLPrecheckInput holds the immutable fields persisted by
@@ -44,6 +47,7 @@ type AttachSQLPrecheckInput struct {
 // under live AccessScope and atomic change.sql_precheck.attached auditing.
 type SQLPrecheckRepository interface {
 	GetChangeRequestPrecheckParent(ctx context.Context, changeID uint64) (ChangePrecheckParent, error)
+	ValidatePrecheckTargetBinding(ctx context.Context, parent ChangePrecheckParent, targetResourceID uint64) error
 	ListChangeSQLPrechecks(ctx context.Context, changeID uint64, page, pageSize int) ([]model.ChangeSQLPrecheck, int, error)
 	GetChangeSQLPrecheckByID(ctx context.Context, changeID, precheckID uint64) (model.ChangeSQLPrecheck, *string, error)
 	AttachChangeSQLPrecheckWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, in AttachSQLPrecheckInput) (model.ChangeSQLPrecheck, error)
@@ -137,6 +141,11 @@ func (s *SQLPrecheckService) List(ctx context.Context, changeID uint64, page, pa
 	if err != nil {
 		return model.ChangeSQLPrecheckListResponse{}, err
 	}
+	for _, item := range items {
+		if err := RequireMFAForProductionTier(ctx, item.TargetEnvironmentTier); err != nil {
+			return model.ChangeSQLPrecheckListResponse{}, err
+		}
+	}
 	if items == nil {
 		items = []model.ChangeSQLPrecheck{}
 	}
@@ -156,6 +165,9 @@ func (s *SQLPrecheckService) Get(ctx context.Context, changeID, precheckID uint6
 		return model.ChangeSQLPrecheck{}, err
 	}
 	if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+		return model.ChangeSQLPrecheck{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, item.TargetEnvironmentTier); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
 	return item, nil
@@ -213,6 +225,11 @@ func (s *SQLPrecheckService) Attach(
 	if err := RequireMFAForProductionTier(ctx, parent.EnvironmentTier); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
+	if req.TargetResourceID != nil {
+		if err := s.repo.ValidatePrecheckTargetBinding(ctx, parent, *req.TargetResourceID); err != nil {
+			return model.ChangeSQLPrecheck{}, err
+		}
+	}
 
 	lintRes, err := sqllint.Lint(req.Engine, req.SQL)
 	if err != nil {
@@ -223,6 +240,10 @@ func (s *SQLPrecheckService) Attach(
 			return model.ChangeSQLPrecheck{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 		}
 		return model.ChangeSQLPrecheck{}, err
+	}
+	if parent.Status == model.ChangeStatusPendingApproval && parent.LatestSQLSHA256 != nil && *parent.LatestSQLSHA256 != lintRes.SQLSHA256 {
+		s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)
+		return model.ChangeSQLPrecheck{}, ErrChangeInvalidTransition
 	}
 
 	liveStatus := model.LiveCheckStatusNotRequested
@@ -307,10 +328,14 @@ func (s *SQLPrecheckService) Attach(
 
 	resultMetric := "lint_only"
 	if req.TargetResourceID != nil {
-		if liveStatus == model.LiveCheckStatusSucceeded {
+		switch liveStatus {
+		case model.LiveCheckStatusSucceeded:
 			resultMetric = "live_succeeded"
-		} else {
+		case model.LiveCheckStatusFailedTarget:
 			resultMetric = "live_failed"
+		default:
+			// skipped_unsupported stays out of both live_succeeded and failure counters.
+			resultMetric = "lint_only"
 		}
 	}
 	s.recordPrecheck(lintRes.Engine, riskLevel, resultMetric, mode, started)

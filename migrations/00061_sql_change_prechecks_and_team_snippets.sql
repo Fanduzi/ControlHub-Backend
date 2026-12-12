@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS change_sql_prechecks (
     change_request_id BIGINT UNSIGNED NOT NULL COMMENT 'Parent change_requests.id that owns this immutable precheck evidence row',
     change_spec_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'Lowercase 64-hex SHA-256 snapshot of change_requests.spec_sha256 at precheck creation',
     engine VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'SQL dialect engine linted (mysql or postgresql)',
-    target_resource_id BIGINT UNSIGNED NULL COMMENT 'Optional target database resources.id inspected read-only for live impact (NULL for lint-only or if target deleted)',
+    target_resource_id BIGINT UNSIGNED NULL COMMENT 'Optional target database resources.id inspected read-only for live impact (NULL for lint-only)',
     target_environment_tier VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL COMMENT 'Immutable environment tier snapshot of target_resource_id at precheck runtime',
     database_name VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'Optional target database name inspected during live impact precheck',
     schema_name VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'Optional target PostgreSQL schema name inspected during live impact precheck',
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS change_sql_prechecks (
     impact_json JSON NULL COMMENT 'Optional sanitized Tier A table metadata and Tier B EXPLAIN plan summary JSON (zero raw literals or secrets)',
     created_by_user_id BIGINT UNSIGNED NOT NULL COMMENT 'Operator users.id who attached this immutable precheck',
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT 'UTC timestamp when this immutable precheck was persisted',
+    KEY idx_csp_change_id (change_request_id, id),
     KEY idx_csp_change_created (change_request_id, created_at, id),
     KEY idx_csp_change_sha (change_request_id, sql_sha256),
     KEY idx_csp_target (target_resource_id),
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS change_sql_prechecks (
     CONSTRAINT chk_csp_sql_sha CHECK (CHAR_LENGTH(sql_sha256) = 64),
     CONSTRAINT chk_csp_stmt_count CHECK (statement_count >= 1 AND statement_count <= 50),
     CONSTRAINT fk_csp_change_request FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE RESTRICT,
-    CONSTRAINT fk_csp_target_resource FOREIGN KEY (target_resource_id) REFERENCES resources(id) ON DELETE SET NULL,
+    CONSTRAINT fk_csp_target_resource FOREIGN KEY (target_resource_id) REFERENCES resources(id) ON DELETE RESTRICT,
     CONSTRAINT fk_csp_created_by FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Append-only immutable SQL lint and read-only target impact precheck evidence attached to governed change requests';
 

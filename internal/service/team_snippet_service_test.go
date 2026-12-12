@@ -99,12 +99,14 @@ func TestTeamSQLSnippetService_ReadOnlyASTAndAuthValidation(t *testing.T) {
 		}
 	}
 
-	// Valid read-only SELECT across all 4 engines passes.
+	// Valid read-only SELECT across all 4 engines passes (including string literals containing INTO OUTFILE or /*! ).
 	validCases := []struct{ engine, sql string }{
 		{"mysql", "SELECT id, status FROM orders WHERE id = 1 LIMIT 10"},
+		{"mysql", "SELECT '/*!50000 literal*/' AS marker FROM orders LIMIT 1"},
 		{"tidb", "SELECT id FROM orders LIMIT 5"},
 		{"postgresql", "SELECT id, status FROM public.orders LIMIT 10"},
 		{"clickhouse", "SELECT toDate(ts) AS day, count() FROM events WHERE tenant = 'a' GROUP BY day LIMIT 20"},
+		{"clickhouse", "SELECT 'INTO OUTFILE' AS label FROM events LIMIT 5"},
 	}
 	for _, tc := range validCases {
 		if _, err := svc.Create(globalCtx, admin, model.TeamSQLSnippetCreateRequest{
@@ -119,6 +121,8 @@ func TestTeamSQLSnippetService_ReadOnlyASTAndAuthValidation(t *testing.T) {
 		{"mysql", "DELETE FROM orders WHERE id = 1"},
 		{"mysql", "SELECT 1; DROP TABLE orders"},
 		{"mysql", "SELECT SLEEP(10)"},
+		{"mysql", "SELECT /*!50000 1 */ FROM orders LIMIT 1"},
+		{"tidb", "SELECT /*!40100 1 */ FROM orders LIMIT 1"},
 		{"tidb", "UPDATE orders SET status = 'x' WHERE id = 1"},
 		{"postgresql", "UPDATE orders SET status = 'x' WHERE id = 1"},
 		{"postgresql", "SELECT pg_sleep(5)"},
@@ -127,6 +131,10 @@ func TestTeamSQLSnippetService_ReadOnlyASTAndAuthValidation(t *testing.T) {
 		{"clickhouse", "DROP TABLE events"},
 		{"clickhouse", "SELECT 1; SELECT 2"},
 		{"clickhouse", "SELECT * FROM events INTO OUTFILE '/tmp/pwn.csv'"},
+		{"clickhouse", "SELECT * FROM events INTO /*comment*/ OUTFILE '/tmp/pwn.csv'"},
+		{"clickhouse", "SELECT * FROM numbers(1000000)"},
+		{"clickhouse", "SELECT id FROM events SETTINGS max_threads = 1"},
+		{"clickhouse", "SELECT id FROM events FORMAT JSON"},
 		{"clickhouse", "SELECT * FROM url('http://169.254.169.254/latest/meta-data', 'RawBlob')"},
 		{"clickhouse", "SELECT * FROM file('/etc/passwd', 'LineAsString')"},
 		{"clickhouse", "SELECT * FROM s3('https://bucket.s3.amazonaws.com/k', 'CSV')"},

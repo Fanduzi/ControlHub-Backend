@@ -3,9 +3,12 @@ package service
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -77,7 +80,7 @@ func TestSQLPrecheckInspector_ZeroWriteReadOnlyTierAAndTierB(t *testing.T) {
 		WithArgs("orders_db", "orders").
 		WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}).
 			AddRow("orders_db", "orders", "InnoDB", 150000, 10485760, 2097152))
-	mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME`).
+	mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COALESCE\(COLUMN_NAME, ''\)`).
 		WithArgs("orders_db", "orders").
 		WillReturnRows(sqlmock.NewRows([]string{"INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME"}).
 			AddRow("PRIMARY", 0, "id").
@@ -242,7 +245,7 @@ func TestSQLPrecheckInspector_SecurityGuards(t *testing.T) {
 			WithArgs("orders_db", "orders").
 			WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}).
 				AddRow("orders_db", "orders", "InnoDB", 100, 16384, 16384))
-		mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME`).
+		mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COALESCE\(COLUMN_NAME, ''\)`).
 			WithArgs("orders_db", "orders").
 			WillReturnRows(sqlmock.NewRows([]string{"INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME"}))
 		mock.ExpectRollback()
@@ -330,4 +333,304 @@ func TestSQLPrecheckInspector_SecurityGuards(t *testing.T) {
 			t.Fatalf("slot 3 err = %v, want ErrQueryRateLimited", err)
 		}
 	})
+
+	t.Run("rejects MySQL database mismatch and system schemas before target IO", func(t *testing.T) {
+		stagingTarget := mysqlTarget
+		stagingTarget.EnvironmentTier = model.EnvironmentTierStaging
+		stagingTarget.ConnectionContext.Environment = "staging"
+		access := NewTargetAccessResolver(
+			precheckFakeTargetRepo{targets: []model.QueryTarget{stagingTarget}},
+			precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+				22: {ResourceID: 22, Engine: "mysql", CredentialRef: "RO_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+			}},
+			precheckFakeResolver{dsns: map[string]string{
+				"RO_DSN": "ro_user:secret@tcp(127.0.0.1:3306)/orders_db",
+			}},
+		)
+		inspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), access, nil, nil, nil)
+		lintRes, _ := sqllint.Lint(sqllint.EngineMySQL, "SELECT id FROM orders LIMIT 1")
+		ctx := model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope())
+
+		if _, err := inspector.Inspect(ctx, SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: "other_db",
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("mismatched database err = %v, want ErrValidationFailed", err)
+		}
+		for _, sysDB := range []string{"mysql", "information_schema", "performance_schema", "sys"} {
+			if _, err := inspector.Inspect(ctx, SQLPrecheckInspectionInput{
+				Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22, Database: sysDB,
+			}); !errors.Is(err, ErrValidationFailed) {
+				t.Fatalf("system schema %q err = %v, want ErrValidationFailed", sysDB, err)
+			}
+		}
+	})
+
+	t.Run("zero-observation TiDB SELECT 1 records skipped_unsupported instead of succeeded", func(t *testing.T) {
+		tidbTarget := mysqlTarget
+		tidbTarget.EnvironmentTier = model.EnvironmentTierStaging
+		tidbTarget.ConnectionContext.Environment = "staging"
+		tidbTarget.ConnectionContext.Engine = "tidb"
+		tidbTarget.ConnectionContext.Port = 4000
+		access := NewTargetAccessResolver(
+			precheckFakeTargetRepo{targets: []model.QueryTarget{tidbTarget}},
+			precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+				22: {ResourceID: 22, Engine: "tidb", CredentialRef: "TIDB_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+			}},
+			precheckFakeResolver{dsns: map[string]string{
+				"TIDB_DSN": "ro_user:secret@tcp(127.0.0.1:4000)/orders_db",
+			}},
+		)
+		inspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), access, nil, nil, nil)
+		lintRes, _ := sqllint.Lint(sqllint.EngineMySQL, "SELECT 1")
+		outcome, err := inspector.Inspect(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22,
+		})
+		if err != nil {
+			t.Fatalf("TiDB SELECT 1 unexpected err = %v", err)
+		}
+		if outcome.LiveCheckStatus != model.LiveCheckStatusSkippedUnsupported {
+			t.Fatalf("liveCheckStatus = %q, want %q", outcome.LiveCheckStatus, model.LiveCheckStatusSkippedUnsupported)
+		}
+	})
+
+	t.Run("handles MySQL 8 functional indexes with NULL COLUMN_NAME cleanly", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock.New: %v", err)
+		}
+		defer db.Close()
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT TABLE_SCHEMA, TABLE_NAME`).
+			WithArgs("orders_db", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}).
+				AddRow("orders_db", "orders", "InnoDB", 200, 16384, 16384))
+		mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COALESCE\(COLUMN_NAME, ''\)`).
+			WithArgs("orders_db", "orders").
+			WillReturnRows(sqlmock.NewRows([]string{"INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME"}).
+				AddRow("PRIMARY", 0, "id").
+				AddRow("idx_lower_email", 0, nil).
+				AddRow("idx_expr_empty", 1, ""))
+		mock.ExpectRollback()
+
+		stagingTarget := mysqlTarget
+		stagingTarget.EnvironmentTier = model.EnvironmentTierStaging
+		stagingTarget.ConnectionContext.Environment = "staging"
+		access := NewTargetAccessResolver(
+			precheckFakeTargetRepo{targets: []model.QueryTarget{stagingTarget}},
+			precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+				22: {ResourceID: 22, Engine: "mysql", CredentialRef: "RO_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+			}},
+			precheckFakeResolver{dsns: map[string]string{"RO_DSN": "ro_user:secret@tcp(127.0.0.1:3306)/orders_db"}},
+		)
+		inspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), access, nil, nil, nil)
+		inspector.mysqlDBOpener = func(dsn string) (*sql.DB, func(), error) { return db, func() {}, nil }
+
+		lintRes, _ := sqllint.Lint(sqllint.EngineMySQL, "ALTER TABLE orders ADD COLUMN tag VARCHAR(32)")
+		outcome, err := inspector.Inspect(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22,
+		})
+		if err != nil {
+			t.Fatalf("functional index inspect err = %v", err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations: %v", err)
+		}
+		if len(outcome.Impact.Tables) != 1 || outcome.Impact.Tables[0].IndexCount != 3 {
+			t.Fatalf("expected 3 indexes (including functional indexes), got %+v", outcome.Impact.Tables)
+		}
+		if idx := outcome.Impact.Tables[0].Indexes[1]; idx.Name != "idx_lower_email" || !idx.Unique || len(idx.Columns) != 0 {
+			t.Fatalf("unexpected functional index summary: %+v", idx)
+		}
+	})
+
+	t.Run("attributes Tier A findings per table role and statement index", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock.New: %v", err)
+		}
+		defer db.Close()
+		mock.ExpectBegin()
+		// Stmt 0: SELECT from big_read_tbl (500k rows, non-mutating -> NO LIVE_IMPACT_HIGH_ROWS)
+		mock.ExpectQuery(`SELECT TABLE_SCHEMA, TABLE_NAME`).
+			WithArgs("orders_db", "big_read_tbl").
+			WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}).
+				AddRow("orders_db", "big_read_tbl", "InnoDB", 500000, 104857600, 16384))
+		mock.ExpectQuery(`SELECT INDEX_NAME, NON_UNIQUE, COALESCE\(COLUMN_NAME, ''\)`).
+			WithArgs("orders_db", "big_read_tbl").
+			WillReturnRows(sqlmock.NewRows([]string{"INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME"}))
+		// Stmt 1: CREATE TABLE new_audit_tbl (missing, ExpectsExisting=false -> NO LIVE_TARGET_TABLE_MISSING)
+		mock.ExpectQuery(`SELECT TABLE_SCHEMA, TABLE_NAME`).
+			WithArgs("orders_db", "new_audit_tbl").
+			WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}))
+		// Stmt 2: ALTER TABLE missing_tbl (missing, ExpectsExisting=true -> LIVE_TARGET_TABLE_MISSING @ stmt 2)
+		mock.ExpectQuery(`SELECT TABLE_SCHEMA, TABLE_NAME`).
+			WithArgs("orders_db", "missing_tbl").
+			WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"}))
+		mock.ExpectRollback()
+
+		stagingTarget := mysqlTarget
+		stagingTarget.EnvironmentTier = model.EnvironmentTierStaging
+		stagingTarget.ConnectionContext.Environment = "staging"
+		access := NewTargetAccessResolver(
+			precheckFakeTargetRepo{targets: []model.QueryTarget{stagingTarget}},
+			precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+				22: {ResourceID: 22, Engine: "mysql", CredentialRef: "RO_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+			}},
+			precheckFakeResolver{dsns: map[string]string{"RO_DSN": "ro_user:secret@tcp(127.0.0.1:3306)/orders_db"}},
+		)
+		inspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), access, nil, nil, nil)
+		inspector.mysqlDBOpener = func(dsn string) (*sql.DB, func(), error) { return db, func() {}, nil }
+
+		lintRes, _ := sqllint.Lint(sqllint.EngineMySQL, "SELECT id FROM big_read_tbl LIMIT 1; CREATE TABLE new_audit_tbl (id INT); ALTER TABLE missing_tbl ADD COLUMN x INT")
+		outcome, err := inspector.Inspect(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), SQLPrecheckInspectionInput{
+			Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22,
+		})
+		if err != nil {
+			t.Fatalf("Inspect unexpected err = %v", err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock expectations: %v", err)
+		}
+		if len(outcome.LiveFindings) != 1 {
+			t.Fatalf("expected exactly 1 Tier A finding (missing_tbl at stmt 2), got %+v", outcome.LiveFindings)
+		}
+		f := outcome.LiveFindings[0]
+		if f.RuleCode != sqllint.RuleLiveTargetTableMissing || f.StatementIndex != 3 {
+			t.Fatalf("finding = %+v, want LIVE_TARGET_TABLE_MISSING at statementIndex 3", f)
+		}
+	})
+}
+
+// txSpyState records driver-level transaction options and execution calls to
+// prove Tier A opens ReadOnly:true transactions, never commits, and never executes writes.
+type txSpyState struct {
+	mu           sync.Mutex
+	beginOpts    []driver.TxOptions
+	execCalls    int
+	commitCalls  int
+	rollbackCall int
+	queries      []string
+}
+
+type txSpyConnector struct{ state *txSpyState }
+
+func (c *txSpyConnector) Connect(context.Context) (driver.Conn, error) {
+	return &txSpyConn{state: c.state}, nil
+}
+func (c *txSpyConnector) Driver() driver.Driver { return nil }
+
+type txSpyConn struct{ state *txSpyState }
+
+func (c *txSpyConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
+func (c *txSpyConn) Close() error                        { return nil }
+func (c *txSpyConn) Begin() (driver.Tx, error)           { return nil, errors.New("BeginTx required") }
+func (c *txSpyConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.state.mu.Lock()
+	c.state.beginOpts = append(c.state.beginOpts, opts)
+	c.state.mu.Unlock()
+	return &txSpyTx{state: c.state}, nil
+}
+func (c *txSpyConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	c.state.mu.Lock()
+	c.state.execCalls++
+	c.state.mu.Unlock()
+	return nil, errors.New("writes are strictly forbidden in Tier A")
+}
+func (c *txSpyConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.state.mu.Lock()
+	c.state.queries = append(c.state.queries, query)
+	c.state.mu.Unlock()
+	if strings.Contains(query, "information_schema.TABLES") {
+		return &txSpyRows{
+			cols: []string{"TABLE_SCHEMA", "TABLE_NAME", "ENGINE", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"},
+			data: [][]driver.Value{{"orders_db", "orders", "InnoDB", int64(42), int64(16384), int64(16384)}},
+		}, nil
+	}
+	return &txSpyRows{
+		cols: []string{"INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME"},
+		data: [][]driver.Value{{"PRIMARY", int64(0), "id"}},
+	}, nil
+}
+
+type txSpyTx struct{ state *txSpyState }
+
+func (t *txSpyTx) Commit() error {
+	t.state.mu.Lock()
+	t.state.commitCalls++
+	t.state.mu.Unlock()
+	return nil
+}
+func (t *txSpyTx) Rollback() error {
+	t.state.mu.Lock()
+	t.state.rollbackCall++
+	t.state.mu.Unlock()
+	return nil
+}
+
+type txSpyRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (r *txSpyRows) Columns() []string { return r.cols }
+func (r *txSpyRows) Close() error      { return nil }
+func (r *txSpyRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestSQLPrecheckInspector_MySQLTierAEnforcesReadOnlyTxOptions(t *testing.T) {
+	state := &txSpyState{}
+	spyDB := sql.OpenDB(&txSpyConnector{state: state})
+	defer spyDB.Close()
+
+	target := model.QueryTarget{
+		ResourceID:      22,
+		ResourceName:    "orders-mysql-staging",
+		EnvironmentID:   2,
+		EnvironmentTier: model.EnvironmentTierStaging,
+		ConnectionContext: model.QueryTargetConnectionContext{
+			Environment: "staging",
+			Engine:      "mysql",
+			Host:        "127.0.0.1",
+			Port:        3306,
+		},
+	}
+	access := NewTargetAccessResolver(
+		precheckFakeTargetRepo{targets: []model.QueryTarget{target}},
+		precheckFakeCredReader{creds: map[uint64]model.QueryCredentialMetadata{
+			22: {ResourceID: 22, Engine: "mysql", CredentialRef: "RO_DSN", Enabled: true, EnvironmentPolicy: model.QueryEnvPolicyNonProdOnly},
+		}},
+		precheckFakeResolver{dsns: map[string]string{"RO_DSN": "ro_user:secret@tcp(127.0.0.1:3306)/orders_db"}},
+	)
+	inspector := NewSQLPrecheckInspector(NewQueryGuard(QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500}), access, nil, nil, nil)
+	inspector.mysqlDBOpener = func(dsn string) (*sql.DB, func(), error) { return spyDB, func() {}, nil }
+
+	lintRes, err := sqllint.Lint(sqllint.EngineMySQL, "ALTER TABLE orders ADD COLUMN note VARCHAR(32)")
+	if err != nil {
+		t.Fatalf("sqllint.Lint: %v", err)
+	}
+	outcome, err := inspector.Inspect(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), SQLPrecheckInspectionInput{
+		Actor: AuthenticatedUser{ID: 1, Role: "admin"}, LintResult: lintRes, TargetResourceID: 22,
+	})
+	if err != nil {
+		t.Fatalf("Inspect unexpected err: %v", err)
+	}
+	if outcome.LiveCheckStatus != model.LiveCheckStatusSucceeded {
+		t.Fatalf("liveCheckStatus = %q, want succeeded", outcome.LiveCheckStatus)
+	}
+	if len(state.beginOpts) != 1 || !state.beginOpts[0].ReadOnly {
+		t.Fatalf("expected exactly 1 BeginTx with ReadOnly=true, got %+v", state.beginOpts)
+	}
+	if state.execCalls != 0 {
+		t.Fatalf("expected 0 ExecContext calls, got %d", state.execCalls)
+	}
+	if state.commitCalls != 0 || state.rollbackCall != 1 {
+		t.Fatalf("expected 0 commits and 1 rollback, got commits=%d rollbacks=%d", state.commitCalls, state.rollbackCall)
+	}
 }

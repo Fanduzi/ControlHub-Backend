@@ -2,6 +2,7 @@ package openapi_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -124,6 +125,46 @@ func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
 	} {
 		if !slices.Contains(errEnum, code) {
 			t.Fatalf("ErrorResponse.error enum missing %v", code)
+		}
+	}
+
+	// Verify MFA 403 documentation on GET /changes/{id}/sql-prechecks* and PG connection sentinels on POST.
+	for _, p := range []string{"/changes/{id}/sql-prechecks", "/changes/{id}/sql-prechecks/{precheckId}"} {
+		op := doc.Paths.Find(p).Get
+		resp403 := op.Responses.Value("403")
+		if resp403 == nil || resp403.Value == nil || resp403.Value.Description == nil {
+			t.Fatalf("GET %s must document 403 ErrorResponse for production MFA enforcement", p)
+		}
+		if !strings.Contains(strings.ToLower(*resp403.Value.Description), "mfa") {
+			t.Fatalf("GET %s 403 description must document MFA requirement, got %q", p, *resp403.Value.Description)
+		}
+	}
+	postPrecheck := doc.Paths.Find("/changes/{id}/sql-prechecks").Post
+	post403Desc := *postPrecheck.Responses.Value("403").Value.Description
+	for _, sentinel := range []string{"query_connection_disabled", "dsn_binding_mismatch"} {
+		if !strings.Contains(post403Desc, sentinel) {
+			t.Fatalf("POST /changes/{id}/sql-prechecks 403 description must mention %s, got %q", sentinel, post403Desc)
+		}
+	}
+	post404Desc := *postPrecheck.Responses.Value("404").Value.Description
+	if !strings.Contains(post404Desc, "query_connection_not_found") {
+		t.Fatalf("POST /changes/{id}/sql-prechecks 404 description must mention query_connection_not_found, got %q", post404Desc)
+	}
+
+	// Verify UTF-8 byte ceiling documentation on all 4 SQL fields.
+	for _, tc := range []struct {
+		schema string
+		prop   string
+		want   string
+	}{
+		{"SQLLintRequest", "sql", "65536 UTF-8 bytes"},
+		{"ChangeSQLPrecheckCreateRequest", "sql", "65536 UTF-8 bytes"},
+		{"TeamSQLSnippetCreateRequest", "statement", "16384 UTF-8 bytes"},
+		{"TeamSQLSnippetPatchRequest", "statement", "16384 UTF-8 bytes"},
+	} {
+		desc := doc.Components.Schemas[tc.schema].Value.Properties[tc.prop].Value.Description
+		if !strings.Contains(desc, tc.want) {
+			t.Fatalf("%s.%s description %q must document %q", tc.schema, tc.prop, desc, tc.want)
 		}
 	}
 }

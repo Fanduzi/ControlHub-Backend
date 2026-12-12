@@ -198,7 +198,7 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 	// Seed global admin, two editors, and a viewer.
 	adminID := seedV160W2UserWithAccessMode(t, db, "v170-admin@example.com", "Admin Reviewer", "admin", "global")
 	_ = seedV160W2UserWithAccessMode(t, db, "v170-editor-req@example.com", "Editor Requester", "editor", "global")
-	_ = seedV160W2UserWithAccessMode(t, db, "v170-editor-rev@example.com", "Editor Reviewer", "editor", "global")
+	editorRevID := seedV160W2UserWithAccessMode(t, db, "v170-editor-rev@example.com", "Editor Reviewer", "editor", "global")
 	_ = seedV160W2UserWithAccessMode(t, db, "v170-viewer@example.com", "Viewer User", "viewer", "global")
 
 	adminTok := mustLogin(t, router, "v170-admin@example.com", "secret123")
@@ -344,6 +344,12 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 		t.Fatalf("admin approve without ack = %d body=%s, want 409 change_sql_critical_ack_required", rec.Code, rec.Body.String())
 	}
 
+	// Admin with acknowledgeCriticalSql=true but omitted criticalPrecheckId -> 409 change_sql_critical_ack_required (ADR-4).
+	rec = doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", changeB.ID), adminTok, `{"acknowledgeCriticalSql":true}`)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "change_sql_critical_ack_required") {
+		t.Fatalf("admin approve incomplete ack = %d body=%s, want 409 change_sql_critical_ack_required", rec.Code, rec.Body.String())
+	}
+
 	// Admin with stale/wrong criticalPrecheckId (anti-TOCTOU) -> 409 change_sql_critical_ack_required.
 	rec = doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", changeB.ID), adminTok, fmt.Sprintf(`{"acknowledgeCriticalSql":true,"criticalPrecheckId":%d}`, preB.ID+999))
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "change_sql_critical_ack_required") {
@@ -402,6 +408,103 @@ func TestV170Wave1_SQLPrecheck_LiveMySQLReadOnly_AndCriticalApprovalGate(t *test
 	}
 	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", changeC.ID), editorRevTok, `{}`); rec.Code != http.StatusOK {
 		t.Fatalf("approve zero-precheck change C = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4b. Separation of Duties: precheck author cannot approve their own SQL payload via HTTP or IM!
+	changeD := createChange("SoD Precheck Author Gate")
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeD.ID), editorRevTok, `{"engine":"mysql","sql":"UPDATE orders SET status = 'archived' WHERE id = 2 LIMIT 1"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("editorRev attach precheck D = %d; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doBearer(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", changeD.ID), editorReqTok); rec.Code != http.StatusOK {
+		t.Fatalf("submit change D = %d", rec.Code)
+	}
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", changeD.ID), editorRevTok, `{}`); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "self_approval_forbidden") {
+		t.Fatalf("precheck author HTTP self-approve = %d body=%s, want 403 self_approval_forbidden", rec.Code, rec.Body.String())
+	}
+	if _, err := imRepo.ProcessIMChangeDecision(
+		context.Background(),
+		service.AuthenticatedUser{ID: editorRevID, Role: "editor"},
+		changeD.ID, "approve", "",
+		service.IMApprovalAuditContext{Provider: "slack", CallbackConfigID: 1, ExternalUserIDHash: strings.Repeat("d", 64)},
+		time.Now().UTC(),
+	); !errors.Is(err, service.ErrSelfApprovalForbidden) {
+		t.Fatalf("precheck author IM self-approve err = %v, want ErrSelfApprovalForbidden", err)
+	}
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", changeD.ID), adminTok, `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("independent admin approve change D = %d; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4c. Post-submit SQL swap is rejected (409), while re-running identical sql_sha256 succeeds
+	// and blocks IM one-click approval so Console review is required.
+	changeE := createChange("Post-Submit Swap and IM Guard")
+	const sqlE = "UPDATE orders SET status = 'archived' WHERE id = 2 LIMIT 1"
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeE.ID), editorReqTok, fmt.Sprintf(`{"engine":"mysql","sql":%q}`, sqlE)); rec.Code != http.StatusCreated {
+		t.Fatalf("attach initial precheck E = %d; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doBearer(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", changeE.ID), editorReqTok); rec.Code != http.StatusOK {
+		t.Fatalf("submit change E = %d", rec.Code)
+	}
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeE.ID), editorReqTok, `{"engine":"mysql","sql":"UPDATE orders SET status = 'archived' WHERE id = 3 LIMIT 1"}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "change_invalid_transition") {
+		t.Fatalf("post-submit SQL swap = %d body=%s, want 409 change_invalid_transition", rec.Code, rec.Body.String())
+	}
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeE.ID), editorReqTok, fmt.Sprintf(`{"engine":"mysql","sql":%q}`, sqlE)); rec.Code != http.StatusCreated {
+		t.Fatalf("post-submit identical sql_sha256 re-check = %d body=%s, want 201", rec.Code, rec.Body.String())
+	}
+	if _, err := imRepo.ProcessIMChangeDecision(
+		context.Background(),
+		service.AuthenticatedUser{ID: editorRevID, Role: "editor"},
+		changeE.ID, "approve", "",
+		service.IMApprovalAuditContext{Provider: "slack", CallbackConfigID: 1, ExternalUserIDHash: strings.Repeat("e", 64)},
+		time.Now().UTC(),
+	); !errors.Is(err, service.ErrChangeSQLCriticalAckRequired) {
+		t.Fatalf("IM approve after post-submit precheck err = %v, want ErrChangeSQLCriticalAckRequired", err)
+	}
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", changeE.ID), editorRevTok, `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("Console approve change E after post-submit recheck = %d; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4d. Target binding enforcement: mismatched resourceId on bound change AND prod target on non-prod change -> 400!
+	otherResIns, err := db.Exec(`
+		INSERT INTO resources (
+			resource_type, resource_subtype, name, display_name,
+			environment_id, owner_id, lifecycle_status, health_status,
+			origin, labels, created_at, updated_at
+		) VALUES ('database_instance', 'mysql', 'v170-other-staging-db', 'Other Staging DB', ?, ?, 'running', 'healthy', 'manual', JSON_OBJECT(), ?, ?)
+	`, stagingEnvID, ownerID, now, now)
+	if err != nil {
+		t.Fatalf("insert other staging db: %v", err)
+	}
+	otherStagingID, _ := otherResIns.LastInsertId()
+
+	var prodEnvID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier = 'production' ORDER BY id ASC LIMIT 1`).Scan(&prodEnvID); err != nil {
+		t.Fatalf("lookup prod env: %v", err)
+	}
+	prodResIns, err := db.Exec(`
+		INSERT INTO resources (
+			resource_type, resource_subtype, name, display_name,
+			environment_id, owner_id, lifecycle_status, health_status,
+			origin, labels, created_at, updated_at
+		) VALUES ('database_instance', 'mysql', 'v170-prod-db', 'Prod DB', ?, ?, 'running', 'healthy', 'manual', JSON_OBJECT(), ?, ?)
+	`, prodEnvID, ownerID, now, now)
+	if err != nil {
+		t.Fatalf("insert prod db: %v", err)
+	}
+	prodTargetID, _ := prodResIns.LastInsertId()
+
+	changeBound := createChange("Bound Target Check")
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeBound.ID), editorReqTok, fmt.Sprintf(`{"engine":"mysql","sql":"SELECT 1","targetResourceId":%d}`, otherStagingID)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched targetResourceId on bound change = %d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	unboundPayload := fmt.Sprintf(`{"title":"Unbound Staging Change","description":"desc","changeType":"database_ddl","riskLevel":"low","scopeEnvironmentId":%d,"scopeOwnerId":%d}`, stagingEnvID, ownerID)
+	unboundRec := doBearerWithBody(t, router, http.MethodPost, "/changes", editorReqTok, unboundPayload)
+	if unboundRec.Code != http.StatusCreated {
+		t.Fatalf("create unbound staging change = %d; body=%s", unboundRec.Code, unboundRec.Body.String())
+	}
+	var changeUnbound model.ChangeRequest
+	_ = json.Unmarshal(unboundRec.Body.Bytes(), &changeUnbound)
+	if rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", changeUnbound.ID), editorReqTok, fmt.Sprintf(`{"engine":"mysql","sql":"SELECT 1","targetResourceId":%d}`, prodTargetID)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("prod target on non-prod change = %d body=%s, want 400", rec.Code, rec.Body.String())
 	}
 
 	// 5. Verify /metrics exposes Phase 3 SQL precheck counters and histograms after real calls!
@@ -610,5 +713,112 @@ func TestV170Wave1_TeamSQLSnippets_GovernanceUniquenessAndOptimisticLock(t *test
 		if !strings.Contains(mBody, want) {
 			t.Fatalf("GET /metrics missing %q", want)
 		}
+	}
+}
+
+func TestV170Wave1_SQLPrecheck_LivePostgreSQLReadOnly(t *testing.T) {
+	db := setupIsolatedV160DB(t, "ch_v170_w1_pg_precheck")
+	pg := newPGDiscFixture(t)
+
+	const pgCredRef = "V170_PG_PRECHECK_RO"
+	t.Setenv("CONTROLHUB_QUERY_CREDENTIAL_"+pgCredRef,
+		pgKeywordDSN(pg.host, pg.port, pg.db, pgDiscRole, pgStmtPassword, 5))
+
+	cfg := config.Config{
+		JWTSecret:      "v170-wave1-pg-precheck-jwt-secret-0123456789abcdef",
+		BuildVersion:   "1.7.0",
+		PGHTTPEntries:  true,
+		MetricsEnabled: true,
+		MetricsToken:   "v170-pg-metrics-token",
+		Scheduler:      config.SchedulerConfig{Enabled: false},
+	}
+	deps, parts := serverboot.Build(db, cfg)
+	t.Cleanup(parts.Close)
+	router := api.NewRouter(deps)
+
+	var stagingEnvID, ownerID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier <> 'production' ORDER BY id ASC LIMIT 1`).Scan(&stagingEnvID); err != nil {
+		t.Fatalf("lookup non-prod env: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("lookup owner: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	resIns, err := db.Exec(`
+		INSERT INTO resources (
+			resource_type, resource_subtype, name, display_name,
+			environment_id, owner_id, lifecycle_status, health_status,
+			origin, labels, created_at, updated_at
+		) VALUES ('database_instance', 'postgresql', 'v170-pg-orders-staging', 'PG Orders Staging', ?, ?, 'running', 'healthy', 'manual', JSON_OBJECT(), ?, ?)
+	`, stagingEnvID, ownerID, now, now)
+	if err != nil {
+		t.Fatalf("insert pg resource: %v", err)
+	}
+	pgTargetID64, _ := resIns.LastInsertId()
+	pgTargetID := uint64(pgTargetID64)
+	mustExec(t, db, `INSERT INTO resource_profiles_database_instance (resource_id, engine, version, host, port, role, spec) VALUES (?, 'postgresql', '16', ?, ?, 'primary', '{}')`, pgTargetID, pg.host, pg.port)
+	insertPGCredential(t, db, pgTargetID, pg.db, "app", pgCredRef, true, string(model.QueryEnvPolicyNonProdOnly))
+
+	_ = seedV160W2UserWithAccessMode(t, db, "v170-pg-editor@example.com", "PG Editor", "editor", "global")
+	editorTok := mustLogin(t, router, "v170-pg-editor@example.com", "secret123")
+
+	// Create a change request bound to the PostgreSQL staging resource.
+	crRec := doBearerWithBody(t, router, http.MethodPost, "/changes", editorTok, fmt.Sprintf(
+		`{"title":"PG Live Precheck Update","description":"Verify PG Tier A + Tier B read-only","changeType":"database_ddl","riskLevel":"medium","resourceId":%d,"scopeEnvironmentId":%d,"scopeOwnerId":%d}`,
+		pgTargetID, stagingEnvID, ownerID,
+	))
+	if crRec.Code != http.StatusCreated {
+		t.Fatalf("create PG change = %d; body=%s", crRec.Code, crRec.Body.String())
+	}
+	var cr model.ChangeRequest
+	_ = json.Unmarshal(crRec.Body.Bytes(), &cr)
+
+	// 1. Live PostgreSQL read-only precheck with SELECT-only ro_disc role:
+	// Tier A inspects pg_catalog for app.orders; Tier B runs synthesized SELECT EXPLAIN.
+	attachBody := fmt.Sprintf(
+		`{"engine":"postgresql","sql":"UPDATE app.orders SET note = 'mutated' WHERE id = 1","targetResourceId":%d,"database":%q,"schema":"app"}`,
+		pgTargetID, pg.db,
+	)
+	rec := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", cr.ID), editorTok, attachBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST PG sql-precheck = %d, want 201; body=%s", rec.Code, rec.Body.String())
+	}
+	var pre model.ChangeSQLPrecheck
+	if err := json.Unmarshal(rec.Body.Bytes(), &pre); err != nil {
+		t.Fatalf("decode PG precheck: %v", err)
+	}
+	if pre.LiveCheckStatus != model.LiveCheckStatusSucceeded || pre.Impact == nil {
+		t.Fatalf("PG precheck liveCheckStatus = %q impact=%+v, want succeeded", pre.LiveCheckStatus, pre.Impact)
+	}
+	if pre.Impact.TargetEngine != "postgresql" || pre.Impact.DatabaseName != pg.db || pre.Impact.SchemaName != "app" {
+		t.Fatalf("unexpected PG impact target context: %+v", pre.Impact)
+	}
+	if len(pre.Impact.Tables) != 1 || !pre.Impact.Tables[0].Exists || pre.Impact.Tables[0].Engine != "postgresql" || pre.Impact.Tables[0].TableName != "orders" || pre.Impact.Tables[0].IndexCount < 1 {
+		t.Fatalf("unexpected PG Tier A table metadata: %+v", pre.Impact.Tables)
+	}
+	if len(pre.Impact.Explains) != 1 || pre.Impact.Explains[0].Status != model.ExplainImpactStatusSucceeded || len(pre.Impact.Explains[0].Nodes) == 0 {
+		t.Fatalf("expected PG Tier B normalized EXPLAIN succeeded, got %+v", pre.Impact.Explains)
+	}
+
+	// 2. Prove ZERO rows were modified in real PostgreSQL app.orders!
+	pgAdmin := connectPG(t, pg.host, pg.port, pg.db, pgMetaAdminUser, pgMetaAdminPassword)
+	defer pgAdmin.Close(context.Background())
+	var note string
+	if err := pgAdmin.QueryRow(context.Background(), `SELECT note FROM app.orders WHERE id = 1`).Scan(&note); err != nil {
+		t.Fatalf("verify PG app.orders untouched: %v", err)
+	}
+	if note != "n1" {
+		t.Fatalf("PG ZERO-WRITE INVARIANT VIOLATED: app.orders.id=1 note mutated to %q!", note)
+	}
+
+	// 3. Unbound PostgreSQL database returns controlled 404 query_connection_not_found (never HTTP 500).
+	missingDBBody := fmt.Sprintf(
+		`{"engine":"postgresql","sql":"SELECT id FROM app.orders LIMIT 1","targetResourceId":%d,"database":"nonexistent_db","schema":"app"}`,
+		pgTargetID,
+	)
+	rec = doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", cr.ID), editorTok, missingDBBody)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "query_connection_not_found") {
+		t.Fatalf("missing PG connection = %d body=%s, want 404 query_connection_not_found", rec.Code, rec.Body.String())
 	}
 }

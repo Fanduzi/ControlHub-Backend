@@ -373,12 +373,22 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 		return model.ChangeRequest{}, service.ErrChangeInvalidTransition
 	}
 
-	nowUTC := now.UTC().Truncate(time.Microsecond)
+	latestPrecheck, lErr := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
+	if lErr != nil {
+		return model.ChangeRequest{}, lErr
+	}
+	nowUTC, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	if latestPrecheck != nil && nowUTC.Before(latestPrecheck.CreatedAt) {
+		nowUTC = latestPrecheck.CreatedAt
+	}
 	if _, err := tx.ExecContext(ctx, `
 		update change_requests
 		set status = 'pending_approval', version = version + 1, updated_at = ?
 		where id = ?
-	`, nowUTC, cur.ID); err != nil {
+	`, formatMySQLUTC(nowUTC), cur.ID); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("submit change request: %w", err)
 	}
 	changes := []model.AuditChange{
@@ -399,12 +409,8 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	imEligible := updated.ScopeEnvironmentID != nil &&
 		model.IsNonProductionEnvironmentTier(updated.EnvironmentTier) &&
 		(updated.RiskLevel == model.ChangeRiskLow || updated.RiskLevel == model.ChangeRiskMedium)
-	if imEligible {
-		if latest, lErr := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID); lErr != nil {
-			return model.ChangeRequest{}, lErr
-		} else if latest != nil && latest.HasCriticalFindings {
-			imEligible = false
-		}
+	if imEligible && latestPrecheck != nil && latestPrecheck.HasCriticalFindings {
+		imEligible = false
 	}
 	actorID := actor.ID
 	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{

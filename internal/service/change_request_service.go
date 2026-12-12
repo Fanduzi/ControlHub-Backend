@@ -282,9 +282,6 @@ func (s *ChangeRequestService) Approve(ctx context.Context, actor AuthenticatedU
 	if req.CriticalPrecheckID != nil && *req.CriticalPrecheckID == 0 {
 		return model.ChangeRequest{}, fmt.Errorf("%w: criticalPrecheckId must be positive", ErrValidationFailed)
 	}
-	if req.AcknowledgeCriticalSQL && req.CriticalPrecheckID == nil {
-		return model.ChangeRequest{}, fmt.Errorf("%w: criticalPrecheckId is required when acknowledgeCriticalSql is true", ErrValidationFailed)
-	}
 	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, req, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange("approved")

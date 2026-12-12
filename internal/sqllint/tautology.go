@@ -134,16 +134,31 @@ func evalMySQLPred(expr sqlparser.Expr) triVal {
 	case *sqlparser.NotExpr:
 		return triNot(evalMySQLPred(e.Expr))
 	case *sqlparser.IsExpr:
-		inner := evalMySQLPred(e.Left)
 		switch e.Right {
 		case sqlparser.IsTrueOp:
-			return inner
+			return evalMySQLPred(e.Left)
 		case sqlparser.IsNotTrueOp:
-			return triNot(inner)
+			return triNot(evalMySQLPred(e.Left))
 		case sqlparser.IsFalseOp:
-			return triNot(inner)
+			return triNot(evalMySQLPred(e.Left))
 		case sqlparser.IsNotFalseOp:
-			return inner
+			return evalMySQLPred(e.Left)
+		case sqlparser.IsNotNullOp:
+			if _, isNull := e.Left.(*sqlparser.NullVal); isNull {
+				return tvFalse
+			}
+			if evalMySQLConst(e.Left).kind != constNone {
+				return tvTrue
+			}
+			return tvUnknown
+		case sqlparser.IsNullOp:
+			if _, isNull := e.Left.(*sqlparser.NullVal); isNull {
+				return tvTrue
+			}
+			if evalMySQLConst(e.Left).kind != constNone {
+				return tvFalse
+			}
+			return tvUnknown
 		default:
 			return tvUnknown
 		}
@@ -164,17 +179,31 @@ func evalMySQLPred(expr sqlparser.Expr) triVal {
 		return tvUnknown
 	case *sqlparser.ComparisonExpr:
 		op := e.Operator.ToString()
-		if e.Operator == sqlparser.InOp {
+		if e.Operator == sqlparser.InOp || e.Operator == sqlparser.NotInOp {
 			lv := evalMySQLConst(e.Left)
 			if lv.kind == constNone {
 				return tvUnknown
 			}
-			if tuple, ok := e.Right.(sqlparser.ValTuple); ok {
+			if tuple, ok := e.Right.(sqlparser.ValTuple); ok && len(tuple) > 0 {
+				allKnownDiff := true
 				for _, item := range tuple {
 					rv := evalMySQLConst(item)
-					if compareConst("=", lv, rv) == tvTrue {
-						return tvTrue
+					cmp := compareConst("=", lv, rv)
+					if cmp == tvTrue {
+						if e.Operator == sqlparser.InOp {
+							return tvTrue
+						}
+						return tvFalse
 					}
+					if cmp != tvFalse {
+						allKnownDiff = false
+					}
+				}
+				if e.Operator == sqlparser.NotInOp && allKnownDiff {
+					return tvTrue
+				}
+				if e.Operator == sqlparser.InOp && allKnownDiff {
+					return tvFalse
 				}
 			}
 			return tvUnknown
@@ -309,6 +338,28 @@ func evalPGPred(node *pg.Node) triVal {
 			return tvUnknown
 		}
 	}
+	if nt := node.GetNullTest(); nt != nil {
+		arg := nt.GetArg()
+		isNullLit := arg.GetAConst() != nil && arg.GetAConst().GetIsnull()
+		isNonNullConst := evalPGConst(arg).kind != constNone
+		switch nt.GetNulltesttype() {
+		case pg.NullTestType_IS_NOT_NULL:
+			if isNullLit {
+				return tvFalse
+			}
+			if isNonNullConst {
+				return tvTrue
+			}
+		case pg.NullTestType_IS_NULL:
+			if isNullLit {
+				return tvTrue
+			}
+			if isNonNullConst {
+				return tvFalse
+			}
+		}
+		return tvUnknown
+	}
 	if ae := node.GetAExpr(); ae != nil {
 		op := pgOpName(ae.GetName())
 		switch ae.GetKind() {
@@ -325,16 +376,30 @@ func evalPGPred(node *pg.Node) triVal {
 			}
 			return compareConst(op, evalPGConst(ae.GetLexpr()), evalPGConst(ae.GetRexpr()))
 		case pg.A_Expr_Kind_AEXPR_IN:
-			if op == "=" {
+			if op == "=" || op == "<>" {
 				lv := evalPGConst(ae.GetLexpr())
 				if lv.kind == constNone {
 					return tvUnknown
 				}
-				if list := ae.GetRexpr().GetList(); list != nil {
+				if list := ae.GetRexpr().GetList(); list != nil && len(list.GetItems()) > 0 {
+					allKnownDiff := true
 					for _, item := range list.GetItems() {
-						if compareConst("=", lv, evalPGConst(item)) == tvTrue {
-							return tvTrue
+						cmp := compareConst("=", lv, evalPGConst(item))
+						if cmp == tvTrue {
+							if op == "=" {
+								return tvTrue
+							}
+							return tvFalse
 						}
+						if cmp != tvFalse {
+							allKnownDiff = false
+						}
+					}
+					if op == "<>" && allKnownDiff {
+						return tvTrue
+					}
+					if op == "=" && allKnownDiff {
+						return tvFalse
 					}
 				}
 			}
@@ -382,7 +447,9 @@ func pgColKey(node *pg.Node) (string, bool) {
 		if s == nil {
 			return "", false
 		}
-		parts = append(parts, strings.ToLower(s.GetSval()))
+		// Preserve exact PostgreSQL parser case: unquoted identifiers are already
+		// folded to lowercase by libpg_query while quoted identifiers keep case.
+		parts = append(parts, s.GetSval())
 	}
 	return strings.Join(parts, "."), true
 }

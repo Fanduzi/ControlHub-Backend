@@ -98,9 +98,15 @@ type Finding struct {
 }
 
 // TableRef is one normalized referenced base table extracted from the SQL AST.
+// StmtIndex, Mutating, and ExpectsExisting are internal metadata used by Tier A
+// live impact evaluation so read-only SELECTs or CREATE TABLEs do not trigger
+// false-positive large-table or missing-table findings.
 type TableRef struct {
-	Schema string `json:"schema,omitempty"`
-	Table  string `json:"table"`
+	Schema          string `json:"schema,omitempty"`
+	Table           string `json:"table"`
+	StmtIndex       int    `json:"-"`
+	Mutating        bool   `json:"-"`
+	ExpectsExisting bool   `json:"-"`
 }
 
 // ExplainCandidate holds an AST-synthesized read-only SELECT candidate for Tier B
@@ -232,12 +238,13 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 	}
 
 	var (
-		allFindings []Finding
-		summaries   = make([]StatementSummary, 0, len(stmts))
-		tableSet    = make(map[string]struct{})
-		tables      = make([]TableRef, 0)
-		hasDDL      bool
-		hasDML      bool
+		allFindings   []Finding
+		summaries     = make([]StatementSummary, 0, len(stmts))
+		tableIdx      = make(map[string]int)
+		createdTables = make(map[string]bool)
+		tables        = make([]TableRef, 0)
+		hasDDL        bool
+		hasDML        bool
 	)
 
 	for i, st := range stmts {
@@ -275,9 +282,31 @@ func Lint(rawEngine, sqlText string) (Result, error) {
 			if isSystemTableRef(engine, ref) || ref.Table == "" {
 				continue
 			}
-			key := strings.ToLower(ref.Schema) + "." + strings.ToLower(ref.Table)
-			if _, seen := tableSet[key]; !seen && len(tables) < MaxReferencedTables {
-				tableSet[key] = struct{}{}
+			if ref.StmtIndex == 0 {
+				ref.StmtIndex = idx
+			}
+			key := tableRefDedupKey(engine, ref)
+			if !ref.ExpectsExisting {
+				createdTables[key] = true
+			}
+			if existingIdx, seen := tableIdx[key]; seen {
+				cur := &tables[existingIdx]
+				if ref.Mutating && !cur.Mutating {
+					cur.Mutating = true
+					cur.StmtIndex = ref.StmtIndex
+				} else if cur.StmtIndex == 0 {
+					cur.StmtIndex = ref.StmtIndex
+				}
+				if ref.ExpectsExisting && !createdTables[key] {
+					cur.ExpectsExisting = true
+				}
+				continue
+			}
+			if len(tables) < MaxReferencedTables {
+				if createdTables[key] {
+					ref.ExpectsExisting = false
+				}
+				tableIdx[key] = len(tables)
 				tables = append(tables, ref)
 			}
 		}
@@ -360,6 +389,15 @@ func FinalizeFindings(raw []Finding) (findings []Finding, riskLevel string, hasC
 		truncated = true
 	}
 	return dedup, riskLevel, hasCritical, truncated
+}
+
+func tableRefDedupKey(engine string, ref TableRef) string {
+	if engine == EnginePostgreSQL {
+		// PostgreSQL parser already folds unquoted identifiers to lowercase while
+		// preserving quoted identifier case (e.g. "Orders" vs orders).
+		return ref.Schema + "\x00" + ref.Table
+	}
+	return strings.ToLower(ref.Schema) + "\x00" + strings.ToLower(ref.Table)
 }
 
 func isSystemTableRef(engine string, ref TableRef) bool {

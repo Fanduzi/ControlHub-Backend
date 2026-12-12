@@ -542,3 +542,183 @@ func TestFinalizeFindings_TruncationPreservesCritical(t *testing.T) {
 		t.Fatalf("expected critical finding sorted first, got %+v", findings[0])
 	}
 }
+
+func TestLint_ReviewAuditRedTeamAndParserRegressions(t *testing.T) {
+	// [Red-Team P0-1] PG writable CTEs & unhandled critical AST nodes.
+	pgCriticalCases := []struct {
+		name     string
+		sql      string
+		wantRule string
+	}{
+		{"pg_writable_cte_delete_no_where", "WITH d AS (DELETE FROM users RETURNING *) SELECT 1", RuleDMLMissingWhere},
+		{"pg_writable_cte_update_tautology", "WITH u AS (UPDATE users SET role='admin' WHERE 1=1 RETURNING id) SELECT * FROM u LIMIT 1", RuleDMLTautologyWhere},
+		{"pg_writable_cte_inside_insert", "WITH d AS (DELETE FROM users RETURNING id) INSERT INTO audit_log(user_id) SELECT id FROM d", RuleDMLMissingWhere},
+		{"pg_explain_analyze_delete", "EXPLAIN ANALYZE DELETE FROM users", RuleDMLMissingWhere},
+		{"pg_explain_analyze_filtered_dml", "EXPLAIN (ANALYZE) UPDATE users SET active = false WHERE id = 1", RuleDynamicSQLOrDoBlock},
+		{"pg_copy_query_writable_cte", "COPY (WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d) TO STDOUT", RuleDMLMissingWhere},
+		{"pg_rule_stmt_unfiltered_delete", "CREATE RULE wipe_users AS ON INSERT TO audit DO ALSO DELETE FROM users", RuleDMLMissingWhere},
+		{"pg_load_shared_lib", "LOAD '/tmp/evil.so'", RuleRCEFileExfil},
+		{"pg_create_language", "CREATE LANGUAGE plpython3u", RuleRCEFileExfil},
+		{"pg_alter_function_security_definer", "ALTER FUNCTION app.helper(int) SECURITY DEFINER", RulePrivilegeEscalation},
+		{"pg_alter_default_privileges", "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO app_user", RulePrivilegeEscalation},
+		{"pg_alter_owner_table", "ALTER TABLE orders OWNER TO super_role", RulePrivilegeEscalation},
+		{"pg_alter_owner_schema", "ALTER SCHEMA app OWNER TO super_role", RulePrivilegeEscalation},
+		{"pg_drop_owned", "DROP OWNED BY app_role CASCADE", RuleDestructiveDropOrTruncate},
+		{"pg_merge_tautology_delete", "MERGE INTO orders o USING staging s ON 1 = 1 WHEN MATCHED THEN DELETE", RuleDMLTautologyWhere},
+		// [Red-Team P0-2] Multi-statement fallback scanner bypass + PG E'...' escape desync.
+		{"pg_unclosed_quote_copy_program", "SELECT 1; COPY users TO PROGRAM 'id'; '", RuleRCEFileExfil},
+		{"pg_escape_string_then_copy_program", "SELECT E'escaped\\'quote'; COPY users TO PROGRAM 'id'; '", RuleRCEFileExfil},
+		// [Red-Team P2-4] NotInOp & IS NOT NULL tautology in PG.
+		{"pg_not_in_tautology", "DELETE FROM users WHERE 1 NOT IN (2, 3)", RuleDMLTautologyWhere},
+		{"pg_is_not_null_tautology", "UPDATE users SET active = false WHERE 1 IS NOT NULL", RuleDMLTautologyWhere},
+	}
+	for _, tc := range pgCriticalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Lint(EnginePostgreSQL, tc.sql)
+			if err != nil {
+				t.Fatalf("Lint(%q) unexpected err: %v", tc.sql, err)
+			}
+			if !res.HasCriticalFindings || res.RiskLevel != SeverityCritical {
+				t.Fatalf("expected critical risk for %q, got risk=%s findings=%+v", tc.sql, res.RiskLevel, res.Findings)
+			}
+			if !hasRule(res, tc.wantRule) {
+				t.Fatalf("expected rule %s for %q, got %+v", tc.wantRule, tc.sql, res.Findings)
+			}
+		})
+	}
+
+	// [Red-Team P0-2 + P1-3 + P2-4] MySQL multi-statement fallback, executable comment version digits, DEFINER view, tautologies.
+	mysqlCriticalCases := []struct {
+		name     string
+		sql      string
+		wantRule string
+	}{
+		{"mysql_unclosed_quote_delete_no_where", "SELECT 1; DELETE FROM users; SELECT '", RuleDMLMissingWhere},
+		{"mysql_double_quote_escape_then_drop", `SELECT "escaped\"quote"; DROP TABLE users; '`, RuleDestructiveDropOrTruncate},
+		{"mysql_rename_user_fallback", "SELECT 1; RENAME USER 'a'@'%' TO 'b'@'%'; '", RulePrivilegeEscalation},
+		{"mysql_set_default_role_fallback", "SELECT 1; SET DEFAULT ROLE ALL TO 'a'@'%'; '", RulePrivilegeEscalation},
+		{"mysql_exec_comment_short_1", "DELETE FROM users WHERE /*!1*/", RuleDMLTautologyWhere},
+		{"mysql_exec_comment_short_1eq1", "DELETE FROM users WHERE /*!1=1*/", RuleDMLTautologyWhere},
+		{"mysql_exec_comment_500001eq1", "DELETE FROM users WHERE /*!500001=1*/", RuleDMLTautologyWhere},
+		{"mysql_exec_comment_6digit_080034", "/*!080034 DROP TABLE users */", RuleDestructiveDropOrTruncate},
+		{"mysql_create_definer_view", "CREATE DEFINER='root'@'%' VIEW v_users AS SELECT id FROM users", RulePrivilegeEscalation},
+		{"mysql_not_in_tautology", "DELETE FROM users WHERE 1 NOT IN (2, 3)", RuleDMLTautologyWhere},
+		{"mysql_is_not_null_tautology", "UPDATE users SET active = 0 WHERE 1 IS NOT NULL", RuleDMLTautologyWhere},
+	}
+	for _, tc := range mysqlCriticalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Lint(EngineMySQL, tc.sql)
+			if err != nil {
+				t.Fatalf("Lint(%q) unexpected err: %v", tc.sql, err)
+			}
+			if !res.HasCriticalFindings || res.RiskLevel != SeverityCritical {
+				t.Fatalf("expected critical risk for %q, got risk=%s findings=%+v", tc.sql, res.RiskLevel, res.Findings)
+			}
+			if !hasRule(res, tc.wantRule) {
+				t.Fatalf("expected rule %s for %q, got %+v", tc.wantRule, tc.sql, res.Findings)
+			}
+		})
+	}
+
+	// [Red-Team P2-4] PG VACUUM (FULL FALSE) must NOT fire DDL_LOCK_RISK; REINDEX (CONCURRENTLY FALSE) MUST fire DDL_LOCK_RISK!
+	t.Run("pg_vacuum_full_false_and_reindex_concurrently_false", func(t *testing.T) {
+		resVac, err := Lint(EnginePostgreSQL, "VACUUM (FULL FALSE) orders")
+		if err != nil {
+			t.Fatalf("Lint VACUUM (FULL FALSE): %v", err)
+		}
+		if hasRule(resVac, RuleDDLLockRisk) {
+			t.Fatalf("VACUUM (FULL FALSE) must NOT trigger DDL_LOCK_RISK, got %+v", resVac.Findings)
+		}
+		resReidx, err := Lint(EnginePostgreSQL, "REINDEX (CONCURRENTLY FALSE) TABLE orders")
+		if err != nil {
+			t.Fatalf("Lint REINDEX (CONCURRENTLY FALSE): %v", err)
+		}
+		if !hasRule(resReidx, RuleDDLLockRisk) {
+			t.Fatalf("REINDEX (CONCURRENTLY FALSE) MUST trigger DDL_LOCK_RISK, got %+v", resReidx.Findings)
+		}
+	})
+
+	// [pi #5] PG quoted identifier case sensitivity: "Code" = "code" is NOT a tautology,
+	// and public."Orders" vs public.orders remain distinct ReferencedTables!
+	t.Run("pg_quoted_identifier_case_sensitivity", func(t *testing.T) {
+		res, err := Lint(EnginePostgreSQL, `UPDATE orders SET active = false WHERE "Code" = "code"`)
+		if err != nil {
+			t.Fatalf("Lint PG quoted col: %v", err)
+		}
+		if hasRule(res, RuleDMLTautologyWhere) {
+			t.Fatalf(`WHERE "Code" = "code" must NOT be flagged as tautology, got %+v`, res.Findings)
+		}
+		resTbl, err := Lint(EnginePostgreSQL, `SELECT 1 FROM public."Orders" o JOIN public.orders l ON o.id = l.id LIMIT 5`)
+		if err != nil {
+			t.Fatalf("Lint PG quoted tables: %v", err)
+		}
+		if len(resTbl.ReferencedTables) != 2 {
+			t.Fatalf("expected 2 distinct case-sensitive PG tables, got %+v", resTbl.ReferencedTables)
+		}
+	})
+
+	// [pi #6 & #7] Physical table extraction: ignore table aliases & CTEs, record Mutating / ExpectsExisting / StmtIndex.
+	t.Run("mysql_and_pg_physical_tables_exclude_aliases_and_ctes", func(t *testing.T) {
+		resMy, err := Lint(EngineMySQL, `
+			WITH recent AS (SELECT u.id FROM orders u WHERE u.status = 'active')
+			SELECT r.id FROM recent r LIMIT 10;
+			CREATE TABLE new_archive (id BIGINT PRIMARY KEY);
+			UPDATE orders o SET o.status = 'archived' WHERE o.id = 1 LIMIT 1
+		`)
+		if err != nil {
+			t.Fatalf("Lint MySQL multi-stmt: %v", err)
+		}
+		if len(resMy.ReferencedTables) != 2 {
+			t.Fatalf("expected strictly 2 physical tables (orders, new_archive), got %+v", resMy.ReferencedTables)
+		}
+		byName := map[string]TableRef{}
+		for _, r := range resMy.ReferencedTables {
+			byName[r.Table] = r
+		}
+		if _, hasAlias := byName["u"]; hasAlias {
+			t.Fatalf("table alias 'u' leaked into ReferencedTables: %+v", resMy.ReferencedTables)
+		}
+		if _, hasCTE := byName["recent"]; hasCTE {
+			t.Fatalf("CTE 'recent' leaked into ReferencedTables: %+v", resMy.ReferencedTables)
+		}
+		if !byName["orders"].Mutating || !byName["orders"].ExpectsExisting || byName["orders"].StmtIndex != 3 {
+			t.Fatalf("orders ref = %+v, want Mutating=true ExpectsExisting=true StmtIndex=3", byName["orders"])
+		}
+		if !byName["new_archive"].Mutating || byName["new_archive"].ExpectsExisting || byName["new_archive"].StmtIndex != 2 {
+			t.Fatalf("new_archive ref = %+v, want Mutating=true ExpectsExisting=false StmtIndex=2", byName["new_archive"])
+		}
+
+		resPG, err := Lint(EnginePostgreSQL, `
+			WITH active_cte AS (SELECT o.id FROM app.orders o WHERE o.status = 'active')
+			SELECT id FROM active_cte LIMIT 10
+		`)
+		if err != nil {
+			t.Fatalf("Lint PG CTE: %v", err)
+		}
+		if len(resPG.ReferencedTables) != 1 || resPG.ReferencedTables[0].Table != "orders" || resPG.ReferencedTables[0].Mutating {
+			t.Fatalf("expected single non-mutating table app.orders (excluding active_cte), got %+v", resPG.ReferencedTables)
+		}
+	})
+
+	// [Red-Team P2-4] MySQL INSERT ... WITH CTE must not synthesize bare SELECT without CTE.
+	t.Run("mysql_insert_with_cte_not_explain_candidate", func(t *testing.T) {
+		res, err := Lint(EngineMySQL, `INSERT INTO archive_orders (id) WITH cte AS (SELECT id FROM orders WHERE id = 1) SELECT id FROM cte`)
+		if err != nil {
+			t.Fatalf("Lint MySQL insert with CTE: %v", err)
+		}
+		if len(res.Statements) != 1 || res.Statements[0].Candidate.SynthesizedSelectSQL != "" {
+			t.Fatalf("expected CTE-based INSERT SELECT to skip Tier B synthesis, got %+v", res.Statements)
+		}
+	})
+
+	// [Red-Team P0-1] PG SELECT ... INTO must not be eligible for Tier B EXPLAIN.
+	t.Run("pg_select_into_not_explain_candidate", func(t *testing.T) {
+		res, err := Lint(EnginePostgreSQL, `SELECT id INTO TEMP TABLE tmp_ids FROM orders WHERE id = 1`)
+		if err != nil {
+			t.Fatalf("Lint PG SELECT INTO: %v", err)
+		}
+		if res.Statements[0].Candidate.SynthesizedSelectSQL != "" {
+			t.Fatalf("SELECT INTO must not be eligible for Tier B EXPLAIN, got %+v", res.Statements[0].Candidate)
+		}
+	})
+}

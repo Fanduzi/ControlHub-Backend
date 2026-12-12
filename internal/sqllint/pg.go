@@ -5,7 +5,6 @@ import (
 
 	pg "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
-	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/fan/controlhub/internal/pgsql"
 )
@@ -76,12 +75,55 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 	root := tree.Stmts[0].GetStmt()
 	var findings []Finding
 	findings = append(findings, inspectPGCommonFuncs(tree, idx)...)
-	summary.Tables = collectPGRangeVars(tree)
+	summary.Tables = collectPGTables(root, idx)
 
-	switch n := root.Node.(type) {
-	case *pg.Node_CopyStmt:
-		summary.Kind = StatementKindDML
+	findings = append(findings, inspectPGNode(root, stmtSQL, idx, true, &summary)...)
+	return summary, findings
+}
+
+func inspectPGWithClause(wc *pg.WithClause, idx int, summary *StatementSummary) (findings []Finding, hasWritableCTE bool) {
+	if wc == nil {
+		return nil, false
+	}
+	for _, cteNode := range wc.GetCtes() {
+		cte := cteNode.GetCommonTableExpr()
+		if cte == nil || cte.GetCtequery() == nil {
+			continue
+		}
+		q := cte.GetCtequery()
+		switch q.Node.(type) {
+		case *pg.Node_UpdateStmt, *pg.Node_DeleteStmt, *pg.Node_InsertStmt, *pg.Node_MergeStmt:
+			hasWritableCTE = true
+		}
+		subSummary := StatementSummary{Index: idx}
+		subFindings := inspectPGNode(q, "", idx, false, &subSummary)
+		findings = append(findings, subFindings...)
+		if subSummary.Kind == StatementKindDML || subSummary.Kind == StatementKindDDL {
+			hasWritableCTE = true
+		}
+	}
+	if hasWritableCTE && summary != nil {
+		if summary.Kind == StatementKindSelect || summary.Kind == StatementKindOther {
+			summary.Kind = StatementKindDML
+		}
+		summary.Candidate.SynthesizedSelectSQL = ""
 		summary.Candidate.SkipReason = ExplainSkipUnsupported
+	}
+	return findings, hasWritableCTE
+}
+
+func inspectPGNode(node *pg.Node, stmtSQL string, idx int, isRoot bool, summary *StatementSummary) []Finding {
+	if node == nil {
+		return nil
+	}
+	var findings []Finding
+
+	switch n := node.Node.(type) {
+	case *pg.Node_CopyStmt:
+		if isRoot {
+			summary.Kind = StatementKindDML
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
 		if n.CopyStmt.GetIsProgram() || strings.TrimSpace(n.CopyStmt.GetFilename()) != "" {
 			findings = append(findings, Finding{
 				RuleCode:       RuleRCEFileExfil,
@@ -92,10 +134,80 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 				Suggestion:     "Remove PROGRAM and server-side filesystem paths from COPY.",
 			})
 		}
+		if n.CopyStmt.GetQuery() != nil {
+			sub := StatementSummary{Index: idx}
+			findings = append(findings, inspectPGNode(n.CopyStmt.GetQuery(), "", idx, false, &sub)...)
+		}
+
+	case *pg.Node_ExplainStmt:
+		isAnalyze := false
+		for _, opt := range n.ExplainStmt.GetOptions() {
+			if de := opt.GetDefElem(); de != nil && strings.EqualFold(de.GetDefname(), "analyze") && pgDefElemBoolDefaultTrue(de) {
+				isAnalyze = true
+				break
+			}
+		}
+		sub := StatementSummary{Index: idx}
+		innerFindings := inspectPGNode(n.ExplainStmt.GetQuery(), "", idx, true, &sub)
+		findings = append(findings, innerFindings...)
+		if isRoot {
+			summary.Kind = sub.Kind
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
+		if isAnalyze && (sub.Kind == StatementKindDML || sub.Kind == StatementKindDDL || sub.Kind == StatementKindDCL) {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDynamicSQLOrDoBlock,
+				Severity:       SeverityCritical,
+				Category:       CategoryDestructive,
+				StatementIndex: idx,
+				Message:        "PostgreSQL EXPLAIN ANALYZE actually executes the wrapped mutating statement",
+				Suggestion:     "Remove EXPLAIN ANALYZE on mutating statements; use read-only EXPLAIN without ANALYZE.",
+			})
+		}
+
+	case *pg.Node_RuleStmt:
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
+		for _, act := range n.RuleStmt.GetActions() {
+			sub := StatementSummary{Index: idx}
+			findings = append(findings, inspectPGNode(act, "", idx, false, &sub)...)
+		}
+
+	case *pg.Node_LoadStmt:
+		if isRoot {
+			summary.Kind = StatementKindOther
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
+		findings = append(findings, Finding{
+			RuleCode:       RuleRCEFileExfil,
+			Severity:       SeverityCritical,
+			Category:       CategorySecurity,
+			StatementIndex: idx,
+			Message:        "PostgreSQL LOAD loads arbitrary native shared libraries into the server process",
+			Suggestion:     "Remove LOAD statements from governed change scripts.",
+		})
+
+	case *pg.Node_CreatePlangStmt:
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
+		findings = append(findings, Finding{
+			RuleCode:       RuleRCEFileExfil,
+			Severity:       SeverityCritical,
+			Category:       CategorySecurity,
+			StatementIndex: idx,
+			Message:        "CREATE LANGUAGE installs a server-side procedural language handler",
+			Suggestion:     "Provision procedural languages via controlled infrastructure rather than change scripts.",
+		})
 
 	case *pg.Node_CreateFunctionStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		for _, opt := range n.CreateFunctionStmt.GetOptions() {
 			de := opt.GetDefElem()
 			if de == nil {
@@ -128,9 +240,29 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 			}
 		}
 
+	case *pg.Node_AlterFunctionStmt:
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
+		for _, act := range n.AlterFunctionStmt.GetActions() {
+			if de := act.GetDefElem(); de != nil && strings.EqualFold(de.GetDefname(), "security") && pgDefElemBool(de) {
+				findings = append(findings, Finding{
+					RuleCode:       RulePrivilegeEscalation,
+					Severity:       SeverityCritical,
+					Category:       CategorySecurity,
+					StatementIndex: idx,
+					Message:        "ALTER FUNCTION ... SECURITY DEFINER escalates execution privileges to the function owner",
+					Suggestion:     "Keep functions SECURITY INVOKER unless explicitly approved by an administrator.",
+				})
+			}
+		}
+
 	case *pg.Node_CreateExtensionStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		findings = append(findings, Finding{
 			RuleCode:       RuleRCEFileExfil,
 			Severity:       SeverityCritical,
@@ -141,21 +273,50 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		})
 
 	case *pg.Node_GrantStmt, *pg.Node_GrantRoleStmt, *pg.Node_CreateRoleStmt,
-		*pg.Node_AlterRoleStmt, *pg.Node_DropRoleStmt, *pg.Node_AlterRoleSetStmt, *pg.Node_AlterSystemStmt:
-		summary.Kind = StatementKindDCL
-		summary.Candidate.SkipReason = ExplainSkipUnsupported
+		*pg.Node_AlterRoleStmt, *pg.Node_DropRoleStmt, *pg.Node_AlterRoleSetStmt,
+		*pg.Node_AlterSystemStmt, *pg.Node_AlterDefaultPrivilegesStmt, *pg.Node_AlterOwnerStmt:
+		if isRoot {
+			summary.Kind = StatementKindDCL
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
 		findings = append(findings, Finding{
 			RuleCode:       RulePrivilegeEscalation,
 			Severity:       SeverityCritical,
 			Category:       CategorySecurity,
 			StatementIndex: idx,
-			Message:        "Statement modifies PostgreSQL roles, privileges, or system configuration",
-			Suggestion:     "Manage database roles and ALTER SYSTEM parameters through dedicated IAM/config governance.",
+			Message:        "Statement modifies PostgreSQL roles, privileges, ownership, or system configuration",
+			Suggestion:     "Manage database roles, ownership, and ALTER SYSTEM parameters through dedicated IAM/config governance.",
 		})
 
+	case *pg.Node_DropOwnedStmt:
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
+		findings = append(findings,
+			Finding{
+				RuleCode:       RuleDestructiveDropOrTruncate,
+				Severity:       SeverityCritical,
+				Category:       CategoryDestructive,
+				StatementIndex: idx,
+				Message:        "DROP OWNED BY permanently drops all database objects owned by the target role(s)",
+				Suggestion:     "Reassign ownership explicitly and audit owned objects before dropping.",
+			},
+			Finding{
+				RuleCode:       RulePrivilegeEscalation,
+				Severity:       SeverityCritical,
+				Category:       CategorySecurity,
+				StatementIndex: idx,
+				Message:        "DROP OWNED BY revokes privileges and alters role-owned objects across the database",
+				Suggestion:     "Manage role lifecycle through dedicated IAM governance.",
+			},
+		)
+
 	case *pg.Node_VariableSetStmt:
-		summary.Kind = StatementKindDCL
-		summary.Candidate.SkipReason = ExplainSkipUnsupported
+		if isRoot {
+			summary.Kind = StatementKindDCL
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
 		vname := strings.ToLower(n.VariableSetStmt.GetName())
 		if vname == "role" || vname == "session_authorization" {
 			findings = append(findings, Finding{
@@ -169,8 +330,10 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_DropdbStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		findings = append(findings, Finding{
 			RuleCode:       RuleDestructiveDropDatabase,
 			Severity:       SeverityCritical,
@@ -181,8 +344,10 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		})
 
 	case *pg.Node_DropStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		switch n.DropStmt.GetRemoveType() {
 		case pg.ObjectType_OBJECT_SCHEMA:
 			findings = append(findings, Finding{
@@ -194,7 +359,6 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 				Suggestion:     "Confirm backup snapshot before dropping schemas.",
 			})
 		case pg.ObjectType_OBJECT_TABLE:
-			summary.Tables = appendPGDropTables(summary.Tables, n.DropStmt)
 			findings = append(findings, Finding{
 				RuleCode:       RuleDestructiveDropOrTruncate,
 				Severity:       SeverityCritical,
@@ -217,8 +381,10 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_TruncateStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		findings = append(findings, Finding{
 			RuleCode:       RuleDestructiveDropOrTruncate,
 			Severity:       SeverityCritical,
@@ -229,8 +395,10 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		})
 
 	case *pg.Node_IndexStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		if !n.IndexStmt.GetConcurrent() {
 			findings = append(findings, Finding{
 				RuleCode:       RuleDDLLockRisk,
@@ -243,14 +411,25 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_AlterTableStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		for _, cmdNode := range n.AlterTableStmt.GetCmds() {
 			cmd := cmdNode.GetAlterTableCmd()
 			if cmd == nil {
 				continue
 			}
 			switch cmd.GetSubtype() {
+			case pg.AlterTableType_AT_ChangeOwner:
+				findings = append(findings, Finding{
+					RuleCode:       RulePrivilegeEscalation,
+					Severity:       SeverityCritical,
+					Category:       CategorySecurity,
+					StatementIndex: idx,
+					Message:        "ALTER TABLE ... OWNER TO transfers table ownership and privileges to another role",
+					Suggestion:     "Manage database object ownership through dedicated IAM governance.",
+				})
 			case pg.AlterTableType_AT_DropColumn, pg.AlterTableType_AT_DropConstraint:
 				findings = append(findings, Finding{
 					RuleCode:       RuleDDLDropColumnOrIndex,
@@ -287,10 +466,12 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_VacuumStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		for _, opt := range n.VacuumStmt.GetOptions() {
-			if de := opt.GetDefElem(); de != nil && strings.EqualFold(de.GetDefname(), "full") {
+			if de := opt.GetDefElem(); de != nil && strings.EqualFold(de.GetDefname(), "full") && pgDefElemBoolDefaultTrue(de) {
 				findings = append(findings, Finding{
 					RuleCode:       RuleDDLLockRisk,
 					Severity:       SeverityHigh,
@@ -304,8 +485,10 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_ClusterStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		findings = append(findings, Finding{
 			RuleCode:       RuleDDLLockRisk,
 			Severity:       SeverityHigh,
@@ -316,11 +499,13 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		})
 
 	case *pg.Node_ReindexStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 		concurrent := false
 		for _, opt := range n.ReindexStmt.GetParams() {
-			if de := opt.GetDefElem(); de != nil && strings.EqualFold(de.GetDefname(), "concurrently") {
+			if de := opt.GetDefElem(); de != nil && strings.EqualFold(de.GetDefname(), "concurrently") && pgDefElemBoolDefaultTrue(de) {
 				concurrent = true
 				break
 			}
@@ -337,12 +522,16 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_CreateStmt, *pg.Node_ViewStmt, *pg.Node_RenameStmt:
-		summary.Kind = StatementKindDDL
-		summary.Candidate.SkipReason = ExplainSkipDDL
+		if isRoot {
+			summary.Kind = StatementKindDDL
+			summary.Candidate.SkipReason = ExplainSkipDDL
+		}
 
 	case *pg.Node_DoStmt, *pg.Node_ExecuteStmt, *pg.Node_PrepareStmt, *pg.Node_CallStmt:
-		summary.Kind = StatementKindOther
-		summary.Candidate.SkipReason = ExplainSkipUnsupported
+		if isRoot {
+			summary.Kind = StatementKindOther
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
 		findings = append(findings, Finding{
 			RuleCode:       RuleDynamicSQLOrDoBlock,
 			Severity:       SeverityHigh,
@@ -353,11 +542,17 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		})
 
 	case *pg.Node_UpdateStmt:
-		summary.Kind = StatementKindDML
-		summary.Candidate.Kind = "update"
 		u := n.UpdateStmt
+		if isRoot {
+			summary.Kind = StatementKindDML
+			summary.Candidate.Kind = "update"
+		}
+		cteFindings, _ := inspectPGWithClause(u.GetWithClause(), idx, summary)
+		findings = append(findings, cteFindings...)
 		if u.GetWhereClause() == nil {
-			summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			if isRoot {
+				summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			}
 			findings = append(findings, Finding{
 				RuleCode:       RuleDMLMissingWhere,
 				Severity:       SeverityCritical,
@@ -367,7 +562,9 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 				Suggestion:     "Add an explicit selective WHERE predicate before running this UPDATE.",
 			})
 		} else if isPGTautology(u.GetWhereClause()) {
-			summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			if isRoot {
+				summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			}
 			findings = append(findings, Finding{
 				RuleCode:       RuleDMLTautologyWhere,
 				Severity:       SeverityCritical,
@@ -376,7 +573,7 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 				Message:        "UPDATE WHERE predicate is a tautology (always true) and will match every row",
 				Suggestion:     "Replace the tautological WHERE condition with a selective filter.",
 			})
-		} else if u.GetWithClause() == nil && len(u.GetFromClause()) == 0 && u.GetRelation() != nil {
+		} else if isRoot && u.GetWithClause() == nil && len(u.GetFromClause()) == 0 && u.GetRelation() != nil {
 			if synth, ok := synthesizePGFilteredSelect(u.GetRelation(), u.GetWhereClause()); ok {
 				summary.Candidate.SynthesizedSelectSQL = synth
 				summary.Candidate.SkipReason = ""
@@ -386,11 +583,17 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_DeleteStmt:
-		summary.Kind = StatementKindDML
-		summary.Candidate.Kind = "delete"
 		d := n.DeleteStmt
+		if isRoot {
+			summary.Kind = StatementKindDML
+			summary.Candidate.Kind = "delete"
+		}
+		cteFindings, _ := inspectPGWithClause(d.GetWithClause(), idx, summary)
+		findings = append(findings, cteFindings...)
 		if d.GetWhereClause() == nil {
-			summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			if isRoot {
+				summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			}
 			findings = append(findings, Finding{
 				RuleCode:       RuleDMLMissingWhere,
 				Severity:       SeverityCritical,
@@ -400,7 +603,9 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 				Suggestion:     "Add an explicit selective WHERE predicate before running this DELETE.",
 			})
 		} else if isPGTautology(d.GetWhereClause()) {
-			summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			if isRoot {
+				summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
+			}
 			findings = append(findings, Finding{
 				RuleCode:       RuleDMLTautologyWhere,
 				Severity:       SeverityCritical,
@@ -409,7 +614,7 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 				Message:        "DELETE WHERE predicate is a tautology (always true) and will delete every row",
 				Suggestion:     "Replace the tautological WHERE condition with a selective filter.",
 			})
-		} else if d.GetWithClause() == nil && len(d.GetUsingClause()) == 0 && d.GetRelation() != nil {
+		} else if isRoot && d.GetWithClause() == nil && len(d.GetUsingClause()) == 0 && d.GetRelation() != nil {
 			if synth, ok := synthesizePGFilteredSelect(d.GetRelation(), d.GetWhereClause()); ok {
 				summary.Candidate.SynthesizedSelectSQL = synth
 				summary.Candidate.SkipReason = ""
@@ -419,10 +624,18 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 		}
 
 	case *pg.Node_InsertStmt:
-		summary.Kind = StatementKindDML
 		ins := n.InsertStmt
-		if ins.GetWithClause() == nil && ins.GetSelectStmt() != nil {
-			if innerSel := ins.GetSelectStmt().GetSelectStmt(); innerSel != nil && len(innerSel.GetValuesLists()) == 0 {
+		if isRoot {
+			summary.Kind = StatementKindDML
+		}
+		cteFindings, _ := inspectPGWithClause(ins.GetWithClause(), idx, summary)
+		findings = append(findings, cteFindings...)
+		if ins.GetSelectStmt() != nil {
+			sub := StatementSummary{Index: idx}
+			findings = append(findings, inspectPGNode(ins.GetSelectStmt(), "", idx, false, &sub)...)
+		}
+		if isRoot && ins.GetWithClause() == nil && ins.GetSelectStmt() != nil {
+			if innerSel := ins.GetSelectStmt().GetSelectStmt(); innerSel != nil && len(innerSel.GetValuesLists()) == 0 && innerSel.GetWithClause() == nil {
 				if deparsed, dErr := pgquery.Deparse(&pg.ParseResult{
 					Stmts: []*pg.RawStmt{{Stmt: ins.GetSelectStmt()}},
 				}); dErr == nil && strings.TrimSpace(deparsed) != "" {
@@ -433,18 +646,82 @@ func analyzePGStatement(stmtSQL string, idx int) (StatementSummary, []Finding) {
 			}
 		}
 
+	case *pg.Node_MergeStmt:
+		m := n.MergeStmt
+		if isRoot {
+			summary.Kind = StatementKindDML
+			summary.Candidate.SkipReason = ExplainSkipUnsupported
+		}
+		cteFindings, _ := inspectPGWithClause(m.GetWithClause(), idx, summary)
+		findings = append(findings, cteFindings...)
+		if m.GetJoinCondition() == nil || isPGTautology(m.GetJoinCondition()) {
+			for _, wcNode := range m.GetMergeWhenClauses() {
+				wc := wcNode.GetMergeWhenClause()
+				if wc == nil {
+					continue
+				}
+				if (wc.GetCommandType() == pg.CmdType_CMD_DELETE || wc.GetCommandType() == pg.CmdType_CMD_UPDATE) &&
+					(wc.GetCondition() == nil || isPGTautology(wc.GetCondition())) {
+					findings = append(findings, Finding{
+						RuleCode:       RuleDMLTautologyWhere,
+						Severity:       SeverityCritical,
+						Category:       CategoryDestructive,
+						StatementIndex: idx,
+						Message:        "MERGE statement applies an unconditional or tautological UPDATE/DELETE across the target table",
+						Suggestion:     "Restrict MERGE join and WHEN conditions with selective predicates.",
+					})
+					break
+				}
+			}
+		}
+
 	case *pg.Node_SelectStmt:
-		summary.Kind = StatementKindSelect
-		summary.Candidate.Kind = "select"
-		summary.Candidate.SynthesizedSelectSQL = stmtSQL
-		summary.Candidate.SkipReason = ""
-		findings = append(findings, inspectPGSelectStyle(n.SelectStmt, idx)...)
+		s := n.SelectStmt
+		if isRoot {
+			summary.Kind = StatementKindSelect
+			summary.Candidate.Kind = "select"
+			summary.Candidate.SynthesizedSelectSQL = stmtSQL
+			summary.Candidate.SkipReason = ""
+		}
+		cteFindings, hasWritableCTE := inspectPGWithClause(s.GetWithClause(), idx, summary)
+		findings = append(findings, cteFindings...)
+		if s.GetIntoClause() != nil {
+			if isRoot {
+				summary.Kind = StatementKindDDL
+				summary.Candidate.SynthesizedSelectSQL = ""
+				summary.Candidate.SkipReason = ExplainSkipDDL
+			}
+			findings = append(findings, Finding{
+				RuleCode:       RuleDDLLockRisk,
+				Severity:       SeverityMedium,
+				Category:       CategorySchema,
+				StatementIndex: idx,
+				Message:        "SELECT ... INTO creates a new table directly from query output",
+				Suggestion:     "Use explicit CREATE TABLE + bounded INSERT statements for clear schema governance.",
+			})
+		}
+		if s.GetLarg() != nil {
+			sub := StatementSummary{Index: idx}
+			findings = append(findings, inspectPGNode(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetLarg()}}, "", idx, false, &sub)...)
+		}
+		if s.GetRarg() != nil {
+			sub := StatementSummary{Index: idx}
+			findings = append(findings, inspectPGNode(&pg.Node{Node: &pg.Node_SelectStmt{SelectStmt: s.GetRarg()}}, "", idx, false, &sub)...)
+		}
+		if isRoot && !hasWritableCTE && s.GetIntoClause() == nil {
+			findings = append(findings, inspectPGSelectStyle(s, idx)...)
+		}
 
 	default:
-		summary.Kind = inferStatementKindFromTokens(stmtSQL, EnginePostgreSQL)
+		if isRoot {
+			summary.Kind = inferStatementKindFromTokens(stmtSQL, EnginePostgreSQL)
+		}
+		if stmtSQL != "" {
+			findings = append(findings, scanFallbackTokens(stmtSQL, EnginePostgreSQL, idx)...)
+		}
 	}
 
-	return summary, findings
+	return findings
 }
 
 func inspectPGSelectStyle(sel *pg.SelectStmt, idx int) []Finding {
@@ -488,160 +765,4 @@ func inspectPGSelectStyle(sel *pg.SelectStmt, idx int) []Finding {
 		})
 	}
 	return findings
-}
-
-func synthesizePGFilteredSelect(rel *pg.RangeVar, where *pg.Node) (string, bool) {
-	if rel == nil || where == nil || strings.TrimSpace(rel.GetRelname()) == "" {
-		return "", false
-	}
-	pr := &pg.ParseResult{
-		Stmts: []*pg.RawStmt{{
-			Stmt: &pg.Node{
-				Node: &pg.Node_SelectStmt{
-					SelectStmt: &pg.SelectStmt{
-						TargetList: []*pg.Node{{
-							Node: &pg.Node_ResTarget{
-								ResTarget: &pg.ResTarget{
-									Val: &pg.Node{
-										Node: &pg.Node_AConst{
-											AConst: &pg.A_Const{
-												Val: &pg.A_Const_Ival{Ival: &pg.Integer{Ival: 1}},
-											},
-										},
-									},
-								},
-							},
-						}},
-						FromClause: []*pg.Node{{
-							Node: &pg.Node_RangeVar{RangeVar: rel},
-						}},
-						WhereClause: where,
-					},
-				},
-			},
-		}},
-	}
-	deparsed, err := pgquery.Deparse(pr)
-	if err != nil || strings.TrimSpace(deparsed) == "" {
-		return "", false
-	}
-	return deparsed, true
-}
-
-func inspectPGCommonFuncs(tree *pg.ParseResult, idx int) []Finding {
-	var findings []Finding
-	walkProtoMessages(tree.ProtoReflect(), func(m protoreflect.Message) {
-		if fc, ok := m.Interface().(*pg.FuncCall); ok {
-			parts := fc.GetFuncname()
-			if len(parts) == 0 {
-				return
-			}
-			if s := parts[len(parts)-1].GetString_(); s != nil {
-				name := strings.ToLower(s.GetSval())
-				if pgRCEFuncs[name] {
-					findings = append(findings, Finding{
-						RuleCode:       RuleRCEFileExfil,
-						Severity:       SeverityCritical,
-						Category:       CategorySecurity,
-						StatementIndex: idx,
-						Message:        "PostgreSQL function " + name + "() accesses server files or remote hosts",
-						Suggestion:     "Remove server-side file I/O and dblink function calls.",
-					})
-				}
-			}
-		}
-	})
-	return findings
-}
-
-func collectPGRangeVars(tree *pg.ParseResult) []TableRef {
-	var refs []TableRef
-	walkProtoMessages(tree.ProtoReflect(), func(m protoreflect.Message) {
-		if rv, ok := m.Interface().(*pg.RangeVar); ok {
-			name := strings.TrimSpace(rv.GetRelname())
-			if name != "" {
-				refs = append(refs, TableRef{
-					Schema: strings.TrimSpace(rv.GetSchemaname()),
-					Table:  name,
-				})
-			}
-		}
-	})
-	return refs
-}
-
-func appendPGDropTables(refs []TableRef, drop *pg.DropStmt) []TableRef {
-	for _, obj := range drop.GetObjects() {
-		list := obj.GetList()
-		if list == nil || len(list.GetItems()) == 0 {
-			continue
-		}
-		items := list.GetItems()
-		var parts []string
-		for _, it := range items {
-			if s := it.GetString_(); s != nil {
-				parts = append(parts, strings.TrimSpace(s.GetSval()))
-			}
-		}
-		switch len(parts) {
-		case 1:
-			if parts[0] != "" {
-				refs = append(refs, TableRef{Table: parts[0]})
-			}
-		case 2:
-			if parts[1] != "" {
-				refs = append(refs, TableRef{Schema: parts[0], Table: parts[1]})
-			}
-		case 3:
-			if parts[2] != "" {
-				refs = append(refs, TableRef{Schema: parts[1], Table: parts[2]})
-			}
-		}
-	}
-	return refs
-}
-
-func pgDefElemString(de *pg.DefElem) string {
-	if de == nil || de.GetArg() == nil {
-		return ""
-	}
-	if s := de.GetArg().GetString_(); s != nil {
-		return s.GetSval()
-	}
-	return ""
-}
-
-func pgDefElemBool(de *pg.DefElem) bool {
-	if de == nil || de.GetArg() == nil {
-		return false
-	}
-	if b := de.GetArg().GetBoolean(); b != nil {
-		return b.GetBoolval()
-	}
-	if iv := de.GetArg().GetInteger(); iv != nil {
-		return iv.GetIval() != 0
-	}
-	return false
-}
-
-func walkProtoMessages(m protoreflect.Message, fn func(protoreflect.Message)) {
-	if !m.IsValid() {
-		return
-	}
-	fn(m)
-	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		if fd.IsList() {
-			if fd.Kind() == protoreflect.MessageKind {
-				list := v.List()
-				for i := 0; i < list.Len(); i++ {
-					walkProtoMessages(list.Get(i).Message(), fn)
-				}
-			}
-			return true
-		}
-		if fd.Kind() == protoreflect.MessageKind {
-			walkProtoMessages(v.Message(), fn)
-		}
-		return true
-	})
 }

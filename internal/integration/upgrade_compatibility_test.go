@@ -545,6 +545,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	v170Phase3Indexes := []struct{ table, name string }{
 		{"change_requests", "idx_cr_approved_sql_precheck"},
 		{"change_sql_prechecks", "idx_csp_change_created"},
+		{"change_sql_prechecks", "idx_csp_change_id"},
 		{"team_sql_snippets", "uk_team_snippets_scope_name"},
 	}
 	verifyV170Phase3Schema := func(stage string) {

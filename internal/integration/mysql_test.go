@@ -237,6 +237,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"status_page_components", "idx_status_comp_pub_order"},
 		{"incident_status_updates", "idx_inc_status_upd_pub"},
 		{"change_sql_prechecks", "idx_csp_change_created"},
+		{"change_sql_prechecks", "idx_csp_change_id"},
 		{"change_sql_prechecks", "idx_csp_change_sha"},
 		{"change_requests", "idx_cr_approved_sql_precheck"},
 		{"team_sql_snippets", "uk_team_snippets_scope_name"},

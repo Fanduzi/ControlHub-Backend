@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
@@ -35,7 +36,9 @@ const sqlPrecheckSelectCols = `
 // running out-of-transaction live target inspection.
 func (r *SQLPrecheckRepository) GetChangeRequestPrecheckParent(ctx context.Context, changeID uint64) (service.ChangePrecheckParent, error) {
 	query := `
-		select c.id, c.status, lower(hex(c.spec_sha256)), c.resource_id, e.tier
+		select c.id, c.status, lower(hex(c.spec_sha256)), c.resource_id,
+		       c.scope_environment_id, c.scope_owner_id, e.tier,
+		       (select p.sql_sha256 from change_sql_prechecks p where p.change_request_id = c.id order by p.id desc limit 1)
 		from change_requests c
 		left join environments e on e.id = c.scope_environment_id
 		where c.id = ?
@@ -46,12 +49,15 @@ func (r *SQLPrecheckRepository) GetChangeRequestPrecheckParent(ctx context.Conte
 		args = append(args, predArgs...)
 	}
 	var (
-		out     service.ChangePrecheckParent
-		specHex string
-		resID   sql.Null[uint64]
-		envTier sql.NullString
+		out      service.ChangePrecheckParent
+		specHex  string
+		resID    sql.Null[uint64]
+		envID    sql.Null[uint64]
+		ownerID  sql.Null[uint64]
+		envTier  sql.NullString
+		latestSH sql.NullString
 	)
-	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Status, &specHex, &resID, &envTier); err != nil {
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Status, &specHex, &resID, &envID, &ownerID, &envTier, &latestSH); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return service.ChangePrecheckParent{}, service.ErrChangeRequestNotFound
 		}
@@ -59,14 +65,81 @@ func (r *SQLPrecheckRepository) GetChangeRequestPrecheckParent(ctx context.Conte
 	}
 	out.SpecSHA256 = specHex
 	out.ResourceID = nullUint64ToPtr(resID)
+	out.ScopeEnvironmentID = nullUint64ToPtr(envID)
+	out.ScopeOwnerID = nullUint64ToPtr(ownerID)
 	out.EnvironmentTier = nullStringToPtr(envTier)
+	out.LatestSQLSHA256 = nullStringToPtr(latestSH)
 	return out, nil
 }
 
-// ListChangeSQLPrechecks returns paginated immutable SQL prechecks for changeID newest-first.
+// ValidatePrecheckTargetBinding enforces change-to-target resource, scope, and
+// environment-tier binding before out-of-transaction live target inspection.
+func (r *SQLPrecheckRepository) ValidatePrecheckTargetBinding(ctx context.Context, parent service.ChangePrecheckParent, targetResourceID uint64) error {
+	return validatePrecheckTargetBindingQ(ctx, r.db, parent.ResourceID, parent.ScopeEnvironmentID, parent.ScopeOwnerID, parent.EnvironmentTier, targetResourceID)
+}
+
+func validatePrecheckTargetBindingQ(
+	ctx context.Context,
+	q sqlQuerier,
+	parentResourceID, parentEnvID, parentOwnerID *uint64,
+	parentEnvTier *string,
+	targetResourceID uint64,
+) error {
+	if parentResourceID != nil && *parentResourceID != targetResourceID {
+		return fmt.Errorf("%w: targetResourceId must match the change request's bound resource", service.ErrValidationFailed)
+	}
+	query := `
+		select r.environment_id, r.owner_id, e.tier
+		from resources r
+		join environments e on e.id = r.environment_id
+		where r.id = ? and r.archived_at is null
+	`
+	args := []any{targetResourceID}
+	if pred, predArgs, restricted := accessScopePredicate(ctx, "r"); restricted {
+		query += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+	var (
+		rEnv   uint64
+		rOwner sql.Null[uint64]
+		rTier  string
+	)
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&rEnv, &rOwner, &rTier); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrResourceNotFound
+		}
+		return fmt.Errorf("resolve precheck target resource %d: %w", targetResourceID, err)
+	}
+	if parentResourceID == nil {
+		if parentEnvID != nil && rEnv != *parentEnvID {
+			return fmt.Errorf("%w: targetResourceId environment does not match change request scope", service.ErrValidationFailed)
+		}
+		if parentOwnerID != nil && (!rOwner.Valid || rOwner.V != *parentOwnerID) {
+			return fmt.Errorf("%w: targetResourceId owner does not match change request scope", service.ErrValidationFailed)
+		}
+		if model.IsNonProductionEnvironmentTier(parentEnvTier) && !model.IsNonProductionEnvironmentTier(&rTier) {
+			return fmt.Errorf("%w: production targetResourceId cannot be attached to a non-production change request", service.ErrValidationFailed)
+		}
+	}
+	return nil
+}
+
+// ListChangeSQLPrechecks returns paginated immutable SQL prechecks for changeID newest-first
+// with live AccessScope enforced directly on the joined parent change_requests row.
 func (r *SQLPrecheckRepository) ListChangeSQLPrechecks(ctx context.Context, changeID uint64, page, pageSize int) ([]model.ChangeSQLPrecheck, int, error) {
+	whereClause := `
+		from change_sql_prechecks p
+		join change_requests c on c.id = p.change_request_id
+		where p.change_request_id = ?
+	`
+	args := []any{changeID}
+	if pred, predArgs, restricted := denormalizedScopePredicate(ctx, "c.scope_environment_id", "c.scope_owner_id", "c.owning_team_id"); restricted {
+		whereClause += " and (" + pred + ")"
+		args = append(args, predArgs...)
+	}
+
 	var total int
-	if err := r.db.QueryRowContext(ctx, `select count(*) from change_sql_prechecks where change_request_id = ?`, changeID).Scan(&total); err != nil {
+	if err := r.db.QueryRowContext(ctx, `select count(*) `+whereClause, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count change sql prechecks: %w", err)
 	}
 	if total == 0 {
@@ -74,13 +147,12 @@ func (r *SQLPrecheckRepository) ListChangeSQLPrechecks(ctx context.Context, chan
 	}
 
 	offset := (page - 1) * pageSize
+	listArgs := append(append([]any{}, args...), pageSize, offset)
 	rows, err := r.db.QueryContext(ctx, `
-		select `+sqlPrecheckSelectCols+`
-		from change_sql_prechecks p
-		where p.change_request_id = ?
+		select `+sqlPrecheckSelectCols+whereClause+`
 		order by p.created_at desc, p.id desc
 		limit ? offset ?
-	`, changeID, pageSize, offset)
+	`, listArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list change sql prechecks: %w", err)
 	}
@@ -149,10 +221,35 @@ func (r *SQLPrecheckRepository) AttachChangeSQLPrecheckWithAudit(
 	if err := service.RequireMFAForProductionTier(ctx, cur.EnvironmentTier); err != nil {
 		return model.ChangeSQLPrecheck{}, err
 	}
+	if in.TargetResourceID != nil {
+		if err := validatePrecheckTargetBindingQ(ctx, tx, cur.ResourceID, cur.ScopeEnvironmentID, cur.ScopeOwnerID, cur.EnvironmentTier, *in.TargetResourceID); err != nil {
+			return model.ChangeSQLPrecheck{}, err
+		}
+		if err := service.RequireMFAForProductionTier(ctx, in.TargetEnvironmentTier); err != nil {
+			return model.ChangeSQLPrecheck{}, err
+		}
+	}
+
+	// Prevent silently swapping different SQL text after submission (pending_approval).
+	// Re-running live impact inspection for the identical sql_sha256 remains permitted.
+	if cur.Status == model.ChangeStatusPendingApproval {
+		prev, pErr := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
+		if pErr != nil {
+			return model.ChangeSQLPrecheck{}, pErr
+		}
+		if prev != nil && prev.SQLSHA256 != in.SQLSHA256 {
+			return model.ChangeSQLPrecheck{}, service.ErrChangeInvalidTransition
+		}
+	}
 
 	dbNowUTC, err := queryDBUTCNowTx(ctx, tx)
 	if err != nil {
 		return model.ChangeSQLPrecheck{}, err
+	}
+	// Guarantee strictly monotonic post-submit created_at > cur.UpdatedAt so IM
+	// one-click callbacks always detect prechecks attached after submission.
+	if cur.Status == model.ChangeStatusPendingApproval && !dbNowUTC.After(cur.UpdatedAt) {
+		dbNowUTC = cur.UpdatedAt.Add(time.Microsecond)
 	}
 	dbNowStr := formatMySQLUTC(dbNowUTC)
 
@@ -214,6 +311,8 @@ type latestChangeSQLPrecheckRow struct {
 	ID                  uint64
 	SQLSHA256           string
 	HasCriticalFindings bool
+	CreatedByUserID     uint64
+	CreatedAt           time.Time
 }
 
 // loadLatestChangeSQLPrecheckForShareTx locks and returns the latest immutable
@@ -222,22 +321,29 @@ func loadLatestChangeSQLPrecheckForShareTx(ctx context.Context, tx *sql.Tx, chan
 	var (
 		row        latestChangeSQLPrecheckRow
 		hasCritInt int
+		createdRaw string
 	)
 	err := tx.QueryRowContext(ctx, `
-		select id, sql_sha256, has_critical_findings
+		select id, sql_sha256, has_critical_findings, created_by_user_id,
+		       date_format(created_at, '%Y-%m-%d %H:%i:%s.%f')
 		from change_sql_prechecks
 		where change_request_id = ?
 		order by id desc
 		limit 1
 		for share
-	`, changeID).Scan(&row.ID, &row.SQLSHA256, &hasCritInt)
+	`, changeID).Scan(&row.ID, &row.SQLSHA256, &hasCritInt, &row.CreatedByUserID, &createdRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("load latest sql precheck for change %d: %w", changeID, err)
 	}
+	createdAt, err := parseMySQLUTCString(createdRaw)
+	if err != nil {
+		return nil, err
+	}
 	row.HasCriticalFindings = hasCritInt != 0
+	row.CreatedAt = createdAt
 	return &row, nil
 }
 

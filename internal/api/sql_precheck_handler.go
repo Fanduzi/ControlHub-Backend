@@ -157,6 +157,12 @@ func writeSQLPrecheckError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusTooManyRequests, "query_rate_limited", "live SQL precheck concurrency limit reached; retry shortly")
 	case errors.Is(err, service.ErrQueryNotAllowed):
 		writeJSONError(w, http.StatusForbidden, "query_not_allowed", err.Error())
+	case errors.Is(err, service.ErrSchemaConnectionNotFound):
+		writeJSONError(w, http.StatusNotFound, "query_connection_not_found", "query connection not found")
+	case errors.Is(err, service.ErrSchemaConnectionDisabled):
+		writeJSONError(w, http.StatusForbidden, "query_connection_disabled", "query connection disabled")
+	case errors.Is(err, service.ErrSchemaBindingMismatch):
+		writeJSONError(w, http.StatusForbidden, "dsn_binding_mismatch", "dsn binding mismatch")
 	default:
 		writeGovernanceError(w, err)
 	}

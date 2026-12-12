@@ -17,16 +17,34 @@ var pgUntrustedLanguages = map[string]bool{
 // scanFallbackTokens runs a fail-closed, comment-stripped token scan for critical
 // and high-severity security/destructive constructs. Used both when an engine
 // parser rejects vendor syntax (e.g. INSTALL PLUGIN, LOAD DATA INFILE, GRANT,
-// CREATE USER) and as a defense-in-depth pass on opaque AST nodes.
+// CREATE USER) and on unclosed/multi-statement payloads by partitioning on ';'
+// so every segment is evaluated independently.
 func scanFallbackTokens(sqlText, engine string, stmtIdx int) []Finding {
 	toks := tokenizeSQL(sqlText, engine)
 	if len(toks) == 0 {
 		return nil
 	}
 	var findings []Finding
+	segStart := 0
+	for i := 0; i <= len(toks); i++ {
+		if i == len(toks) || (toks[i].kind == tokSymbol && toks[i].raw == ";") {
+			if i > segStart {
+				findings = append(findings, scanFallbackSegment(toks[segStart:i], engine, stmtIdx)...)
+			}
+			segStart = i + 1
+		}
+	}
+	return findings
+}
+
+func scanFallbackSegment(toks []sqlToken, engine string, stmtIdx int) []Finding {
+	if len(toks) == 0 {
+		return nil
+	}
+	var findings []Finding
 	first := toks[0].upper
 
-	// Helper for consecutive word matches anywhere in token stream.
+	// Helper for consecutive word matches anywhere in segment.
 	hasSeq := func(words ...string) bool {
 		if len(words) == 0 || len(toks) < len(words) {
 			return false
@@ -76,6 +94,16 @@ func scanFallbackTokens(sqlText, engine string, stmtIdx int) []Finding {
 			})
 		}
 	} else {
+		if first == "LOAD" && len(toks) >= 2 && toks[1].kind == tokString {
+			findings = append(findings, Finding{
+				RuleCode:       RuleRCEFileExfil,
+				Severity:       SeverityCritical,
+				Category:       CategorySecurity,
+				StatementIndex: stmtIdx,
+				Message:        "PostgreSQL LOAD loads arbitrary shared libraries into the database server process",
+				Suggestion:     "Remove LOAD statements from governed change scripts.",
+			})
+		}
 		if first == "COPY" {
 			for i, tk := range toks {
 				if tk.kind == tokWord && tk.upper == "PROGRAM" {
@@ -102,15 +130,16 @@ func scanFallbackTokens(sqlText, engine string, stmtIdx int) []Finding {
 				}
 			}
 		}
-		if hasSeq("CREATE", "EXTENSION") ||
+		if hasSeq("CREATE", "EXTENSION") || hasSeq("CREATE", "LANGUAGE") || hasSeq("CREATE", "TRUSTED", "LANGUAGE") ||
+			hasSeq("CREATE", "PROCEDURAL", "LANGUAGE") || hasSeq("CREATE", "TRUSTED", "PROCEDURAL", "LANGUAGE") ||
 			hasFuncCall("LO_IMPORT", "LO_EXPORT", "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE", "DBLINK", "DBLINK_EXEC") {
 			findings = append(findings, Finding{
 				RuleCode:       RuleRCEFileExfil,
 				Severity:       SeverityCritical,
 				Category:       CategorySecurity,
 				StatementIndex: stmtIdx,
-				Message:        "Statement invokes PostgreSQL file I/O, extension installation, or remote execution primitive",
-				Suggestion:     "Remove extension installation and server-side filesystem/dblink calls.",
+				Message:        "Statement invokes PostgreSQL file I/O, extension/language installation, or remote execution primitive",
+				Suggestion:     "Remove extension/language installation and server-side filesystem/dblink calls.",
 			})
 		}
 		for i := 0; i+1 < len(toks); i++ {
@@ -133,12 +162,16 @@ func scanFallbackTokens(sqlText, engine string, stmtIdx int) []Finding {
 
 	// 2. Privilege Escalation (critical)
 	privEscalation := first == "GRANT" || first == "REVOKE" ||
-		hasSeq("CREATE", "USER") || hasSeq("ALTER", "USER") || hasSeq("DROP", "USER") ||
+		hasSeq("CREATE", "USER") || hasSeq("ALTER", "USER") || hasSeq("DROP", "USER") || hasSeq("RENAME", "USER") ||
 		hasSeq("CREATE", "ROLE") || hasSeq("ALTER", "ROLE") || hasSeq("DROP", "ROLE") ||
-		hasSeq("SET", "PASSWORD") || hasSeq("ALTER", "SYSTEM") ||
+		hasSeq("SET", "DEFAULT", "ROLE") || hasSeq("SET", "PASSWORD") || hasSeq("ALTER", "SYSTEM") ||
 		hasSeq("SET", "GLOBAL") || hasSeq("SET", "PERSIST") || hasSeq("SET", "PERSIST_ONLY") ||
 		hasSeq("SECURITY", "DEFINER") || hasSeq("SET", "ROLE") || hasSeq("RESET", "ROLE") ||
-		hasSeq("SET", "SESSION", "AUTHORIZATION")
+		hasSeq("SET", "SESSION", "AUTHORIZATION") ||
+		hasSeq("ALTER", "DEFAULT", "PRIVILEGES") || hasSeq("OWNER", "TO") || hasSeq("DROP", "OWNED")
+	if !privEscalation && engine == EngineMySQL && (first == "CREATE" || first == "ALTER") && hasSeq("DEFINER") && !hasSeq("SQL", "SECURITY", "INVOKER") {
+		privEscalation = true
+	}
 	if !privEscalation && first == "SET" {
 		for _, tk := range toks[1:] {
 			if tk.kind == tokWord && (strings.HasPrefix(tk.upper, "@@GLOBAL") || strings.HasPrefix(tk.upper, "@@PERSIST")) {
@@ -170,14 +203,15 @@ func scanFallbackTokens(sqlText, engine string, stmtIdx int) []Finding {
 		})
 	}
 
-	// 4. Destructive DROP TABLE / DROP PARTITION / TRUNCATE (critical)
-	if hasSeq("DROP", "TABLE") || hasSeq("DROP", "TEMPORARY", "TABLE") || hasSeq("DROP", "PARTITION") || first == "TRUNCATE" {
+	// 4. Destructive DROP TABLE / DROP PARTITION / DROP OWNED / TRUNCATE (critical)
+	if hasSeq("DROP", "TABLE") || hasSeq("DROP", "TEMPORARY", "TABLE") || hasSeq("DROP", "PARTITION") ||
+		hasSeq("DROP", "OWNED") || first == "TRUNCATE" {
 		findings = append(findings, Finding{
 			RuleCode:       RuleDestructiveDropOrTruncate,
 			Severity:       SeverityCritical,
 			Category:       CategoryDestructive,
 			StatementIndex: stmtIdx,
-			Message:        "Statement drops a table/partition or truncates all rows destructively",
+			Message:        "Statement drops a table/partition/owned objects or truncates all rows destructively",
 			Suggestion:     "Confirm backup snapshot and rollback strategy before approving destructive table operations.",
 		})
 	}

@@ -75,15 +75,19 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 		if !verifyChangeSpecHash(cur, storedHash) {
 			return "", service.ErrChangeSpecChanged
 		}
-		// ADR-4: Block IM one-click approval whenever the latest SQL precheck
-		// has critical findings, forcing explicit human Admin acknowledgement in Console.
+		// ADR-4: Enforce separation of duties on the latest SQL precheck, block IM
+		// one-click approval whenever critical findings exist, and refuse IM approval
+		// if a new SQL precheck was attached after submission / IM card dispatch.
 		latestPrecheck, err := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
 		if err != nil {
 			return "", err
 		}
 		var approvedPrecheckID *uint64
 		if latestPrecheck != nil {
-			if latestPrecheck.HasCriticalFindings {
+			if latestPrecheck.CreatedByUserID == actor.ID {
+				return "", service.ErrSelfApprovalForbidden
+			}
+			if latestPrecheck.HasCriticalFindings || latestPrecheck.CreatedAt.After(cur.UpdatedAt) {
 				return "", service.ErrChangeSQLCriticalAckRequired
 			}
 			pid := latestPrecheck.ID

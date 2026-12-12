@@ -82,7 +82,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 		summary.Kind = StatementKindDDL
 		summary.Candidate.SkipReason = ExplainSkipDDL
 		for _, tn := range s.FromTables {
-			summary.Tables = appendMySQLTableRef(summary.Tables, tn)
+			summary.Tables = appendMySQLTableRef(summary.Tables, tn, idx, true, true)
 		}
 		findings = append(findings, Finding{
 			RuleCode:       RuleDestructiveDropOrTruncate,
@@ -96,7 +96,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 	case *sqlparser.TruncateTable:
 		summary.Kind = StatementKindDDL
 		summary.Candidate.SkipReason = ExplainSkipDDL
-		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table)
+		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table, idx, true, true)
 		findings = append(findings, Finding{
 			RuleCode:       RuleDestructiveDropOrTruncate,
 			Severity:       SeverityCritical,
@@ -109,24 +109,68 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 	case *sqlparser.AlterTable:
 		summary.Kind = StatementKindDDL
 		summary.Candidate.SkipReason = ExplainSkipDDL
-		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table)
+		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table, idx, true, true)
 		findings = append(findings, inspectMySQLAlterTable(s, idx)...)
 
 	case *sqlparser.CreateTable:
 		summary.Kind = StatementKindDDL
 		summary.Candidate.SkipReason = ExplainSkipDDL
-		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table)
+		summary.Tables = appendMySQLTableRef(summary.Tables, s.Table, idx, true, false)
+		if s.Select != nil {
+			summary.Tables = append(summary.Tables, collectMySQLTableStatementRefs(s.Select, idx, nil)...)
+		}
 
-	case *sqlparser.CreateView, *sqlparser.AlterView, *sqlparser.DropView, *sqlparser.RenameTable:
+	case *sqlparser.CreateView:
 		summary.Kind = StatementKindDDL
 		summary.Candidate.SkipReason = ExplainSkipDDL
-		summary.Tables = collectMySQLTableRefs(stmt)
+		summary.Tables = collectMySQLTableStatementRefs(s.Select, idx, nil)
+		if (s.Definer != nil && !strings.EqualFold(s.Security, "invoker")) || strings.EqualFold(s.Security, "definer") {
+			findings = append(findings, Finding{
+				RuleCode:       RulePrivilegeEscalation,
+				Severity:       SeverityCritical,
+				Category:       CategorySecurity,
+				StatementIndex: idx,
+				Message:        "CREATE VIEW with explicit DEFINER or SQL SECURITY DEFINER executes with definer privileges",
+				Suggestion:     "Use SQL SECURITY INVOKER and omit privileged DEFINER accounts on views.",
+			})
+		}
 		findings = append(findings, scanFallbackSecurityOnly(stmtSQL, EngineMySQL, idx)...)
+
+	case *sqlparser.AlterView:
+		summary.Kind = StatementKindDDL
+		summary.Candidate.SkipReason = ExplainSkipDDL
+		summary.Tables = collectMySQLTableStatementRefs(s.Select, idx, nil)
+		if (s.Definer != nil && !strings.EqualFold(s.Security, "invoker")) || strings.EqualFold(s.Security, "definer") {
+			findings = append(findings, Finding{
+				RuleCode:       RulePrivilegeEscalation,
+				Severity:       SeverityCritical,
+				Category:       CategorySecurity,
+				StatementIndex: idx,
+				Message:        "ALTER VIEW with explicit DEFINER or SQL SECURITY DEFINER executes with definer privileges",
+				Suggestion:     "Use SQL SECURITY INVOKER and omit privileged DEFINER accounts on views.",
+			})
+		}
+		findings = append(findings, scanFallbackSecurityOnly(stmtSQL, EngineMySQL, idx)...)
+
+	case *sqlparser.DropView:
+		summary.Kind = StatementKindDDL
+		summary.Candidate.SkipReason = ExplainSkipDDL
+
+	case *sqlparser.RenameTable:
+		summary.Kind = StatementKindDDL
+		summary.Candidate.SkipReason = ExplainSkipDDL
+		for _, pair := range s.TablePairs {
+			if pair == nil {
+				continue
+			}
+			summary.Tables = appendMySQLTableRef(summary.Tables, pair.FromTable, idx, true, true)
+			summary.Tables = appendMySQLTableRef(summary.Tables, pair.ToTable, idx, true, false)
+		}
 
 	case *sqlparser.Update:
 		summary.Kind = StatementKindDML
 		summary.Candidate.Kind = "update"
-		summary.Tables = collectMySQLTableRefs(s)
+		summary.Tables = collectMySQLUpdateRefs(s, idx)
 		if s.Where == nil {
 			summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
 			findings = append(findings, Finding{
@@ -169,7 +213,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 	case *sqlparser.Delete:
 		summary.Kind = StatementKindDML
 		summary.Candidate.Kind = "delete"
-		summary.Tables = collectMySQLTableRefs(s)
+		summary.Tables = collectMySQLDeleteRefs(s, idx)
 		if s.Where == nil {
 			summary.Candidate.SkipReason = ExplainSkipUnfilteredDML
 			findings = append(findings, Finding{
@@ -211,8 +255,8 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 
 	case *sqlparser.Insert:
 		summary.Kind = StatementKindDML
-		summary.Tables = collectMySQLTableRefs(s)
-		if sel, ok := s.Rows.(*sqlparser.Select); ok {
+		summary.Tables = collectMySQLInsertRefs(s, idx)
+		if sel, ok := s.Rows.(*sqlparser.Select); ok && sel.With == nil {
 			summary.Candidate.Kind = "insert_select"
 			summary.Candidate.SynthesizedSelectSQL = sqlparser.String(sel)
 			summary.Candidate.SkipReason = ""
@@ -223,7 +267,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 	case *sqlparser.Select:
 		summary.Kind = StatementKindSelect
 		summary.Candidate.Kind = "select"
-		summary.Tables = collectMySQLTableRefs(s)
+		summary.Tables = collectMySQLTableStatementRefs(s, idx, nil)
 		summary.Candidate.SynthesizedSelectSQL = sqlparser.String(s)
 		summary.Candidate.SkipReason = ""
 		findings = append(findings, inspectMySQLSelectStyle(s, idx)...)
@@ -231,7 +275,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 	case *sqlparser.Union:
 		summary.Kind = StatementKindSelect
 		summary.Candidate.Kind = "select"
-		summary.Tables = collectMySQLTableRefs(s)
+		summary.Tables = collectMySQLTableStatementRefs(s, idx, nil)
 		summary.Candidate.SkipReason = ExplainSkipUnsupported
 
 	case *sqlparser.Set:
@@ -279,7 +323,7 @@ func analyzeMySQLStatement(stmtSQL string, idx int) (StatementSummary, []Finding
 
 	default:
 		summary.Kind = inferStatementKindFromTokens(stmtSQL, EngineMySQL)
-		summary.Tables = collectMySQLTableRefs(stmt)
+		summary.Tables = collectMySQLAliasedTablesOnly(stmt, idx, nil, false, true)
 		findings = append(findings, scanFallbackTokens(stmtSQL, EngineMySQL, idx)...)
 	}
 
@@ -520,30 +564,6 @@ func synthesizeMySQLDeleteExplain(d *sqlparser.Delete) (string, bool) {
 		Where: d.Where,
 	}
 	return sqlparser.String(synth), true
-}
-
-func collectMySQLTableRefs(node sqlparser.SQLNode) []TableRef {
-	var refs []TableRef
-	_ = sqlparser.Walk(func(n sqlparser.SQLNode) (bool, error) {
-		switch t := n.(type) {
-		case sqlparser.TableName:
-			refs = appendMySQLTableRef(refs, t)
-		}
-		return true, nil
-	}, node)
-	return refs
-}
-
-func appendMySQLTableRef(refs []TableRef, tn sqlparser.TableName) []TableRef {
-	name := strings.TrimSpace(tn.Name.String())
-	if name == "" || strings.EqualFold(name, "dual") {
-		return refs
-	}
-	refs = append(refs, TableRef{
-		Schema: strings.TrimSpace(tn.Qualifier.String()),
-		Table:  name,
-	})
-	return refs
 }
 
 func scanFallbackSecurityOnly(stmtSQL, engine string, idx int) []Finding {

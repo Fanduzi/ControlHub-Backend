@@ -201,6 +201,14 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 		return SQLPrecheckInspectionOutcome{}, ErrQueryNotAllowed
 	}
 	boundTarget := access.Target
+	boundEngine := normalizeEngineName(boundTarget.ConnectionContext.Engine)
+	if boundEngine != "mysql" && boundEngine != "tidb" {
+		return SQLPrecheckInspectionOutcome{}, ErrSQLPrecheckTargetUnsupported
+	}
+	if err := requireMFAForProductionTarget(ctx, boundTarget); err != nil {
+		return SQLPrecheckInspectionOutcome{}, err
+	}
+	targetEngine = boundEngine
 
 	// ADR-2 Fail-Closed Multi-Statement DSN Guard: never open a connection with MultiStatements=true.
 	dsnCfg, parseErr := mysqldriver.ParseDSN(access.dsn)
@@ -208,9 +216,20 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: target DSN fails multi-statement safety check", ErrQueryNotAllowed)
 	}
 
-	dbName := strings.TrimSpace(in.Database)
+	requestedDB := strings.TrimSpace(in.Database)
+	boundDB := strings.TrimSpace(dsnCfg.DBName)
+	if requestedDB != "" && isMySQLSystemSchema(requestedDB) {
+		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database cannot target a MySQL system schema", ErrValidationFailed)
+	}
+	if boundDB != "" && requestedDB != "" && !strings.EqualFold(requestedDB, boundDB) {
+		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: database must match the bound MySQL connection database", ErrValidationFailed)
+	}
+	dbName := requestedDB
 	if dbName == "" {
-		dbName = strings.TrimSpace(dsnCfg.DBName)
+		dbName = boundDB
+	}
+	if dbName != "" && isMySQLSystemSchema(dbName) {
+		return SQLPrecheckInspectionOutcome{}, fmt.Errorf("%w: target database cannot be a MySQL system schema", ErrValidationFailed)
 	}
 	envTier := targetEnvTierString(boundTarget)
 
@@ -240,10 +259,11 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 	}
 
 	var liveFindings []sqllint.Finding
+	observedTables := 0
 	// Tier A: Parameterized read-only catalog metadata inspection (up to 5 tables).
 	refs := limitTableRefs(in.LintResult.ReferencedTables, model.MaxLiveImpactTables)
 	if len(refs) > 0 {
-		tables, metaErr := s.fetchMySQLTableMetadata(execCtx, access.dsn, dbName, refs)
+		tables, queriedRefs, metaErr := s.fetchMySQLTableMetadata(execCtx, access.dsn, dbName, refs)
 		if metaErr != nil {
 			code, summary := classifyLivePrecheckFailure(execCtx, metaErr)
 			impact.FailureCode = code
@@ -256,7 +276,8 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 			}, nil
 		}
 		impact.Tables = tables
-		liveFindings = append(liveFindings, evaluateTierAFindings(in.LintResult, tables)...)
+		observedTables = len(tables)
+		liveFindings = append(liveFindings, evaluateTierAFindings(queriedRefs, tables)...)
 	}
 
 	// Tier B: Double-guarded synthesized SELECT EXPLAIN (capped at 5 statements).
@@ -314,8 +335,12 @@ func (s *SQLPrecheckInspector) inspectMySQL(
 	}
 
 	status := model.LiveCheckStatusSucceeded
-	if len(impact.Tables) == 0 && succeededExplains == 0 && impact.FailureCode != "" {
-		status = model.LiveCheckStatusFailedTarget
+	if observedTables == 0 && succeededExplains == 0 {
+		if impact.FailureCode != "" {
+			status = model.LiveCheckStatusFailedTarget
+		} else {
+			status = model.LiveCheckStatusSkippedUnsupported
+		}
 	}
 	return SQLPrecheckInspectionOutcome{
 		LiveCheckStatus:       status,
@@ -346,6 +371,12 @@ func (s *SQLPrecheckInspector) inspectPG(
 		return SQLPrecheckInspectionOutcome{}, pgAccessRefusalError(err)
 	}
 	boundTarget := access.Target
+	if !isPGEngine(normalizeEngineName(boundTarget.ConnectionContext.Engine)) {
+		return SQLPrecheckInspectionOutcome{}, ErrSQLPrecheckTargetUnsupported
+	}
+	if err := requireMFAForProductionTarget(ctx, boundTarget); err != nil {
+		return SQLPrecheckInspectionOutcome{}, err
+	}
 	pinnedSchema := strings.TrimSpace(in.Schema)
 	if pinnedSchema == "" {
 		pinnedSchema = strings.TrimSpace(access.Credential.DefaultSchema)
@@ -382,9 +413,10 @@ func (s *SQLPrecheckInspector) inspectPG(
 	}
 
 	var liveFindings []sqllint.Finding
+	observedTables := 0
 	refs := limitTableRefs(in.LintResult.ReferencedTables, model.MaxLiveImpactTables)
 	if len(refs) > 0 {
-		tables, metaErr := s.fetchPGTableMetadata(execCtx, access.pgConfig, pinnedSchema, refs)
+		tables, queriedRefs, metaErr := s.fetchPGTableMetadata(execCtx, access.pgConfig, pinnedSchema, refs)
 		if metaErr != nil {
 			code, summary := classifyLivePrecheckFailure(execCtx, metaErr)
 			impact.FailureCode = code
@@ -398,7 +430,8 @@ func (s *SQLPrecheckInspector) inspectPG(
 			}, nil
 		}
 		impact.Tables = tables
-		liveFindings = append(liveFindings, evaluateTierAFindings(in.LintResult, tables)...)
+		observedTables = len(tables)
+		liveFindings = append(liveFindings, evaluateTierAFindings(queriedRefs, tables)...)
 	}
 
 	explained := 0
@@ -447,8 +480,12 @@ func (s *SQLPrecheckInspector) inspectPG(
 	}
 
 	status := model.LiveCheckStatusSucceeded
-	if len(impact.Tables) == 0 && succeededExplains == 0 && impact.FailureCode != "" {
-		status = model.LiveCheckStatusFailedTarget
+	if observedTables == 0 && succeededExplains == 0 {
+		if impact.FailureCode != "" {
+			status = model.LiveCheckStatusFailedTarget
+		} else {
+			status = model.LiveCheckStatusSkippedUnsupported
+		}
 	}
 	return SQLPrecheckInspectionOutcome{
 		LiveCheckStatus:       status,
