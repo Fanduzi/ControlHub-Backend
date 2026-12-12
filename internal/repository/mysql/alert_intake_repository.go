@@ -483,6 +483,8 @@ func ingestResolvedAlertTx(ctx context.Context, tx *sql.Tx, in service.IngestAle
 		if err := insertOutboxEventTx(ctx, tx, model.WebhookEventIncidentMitigated, incidentID.V, nextVersion, dedupeKey, nullUint64ToPtr(incTeamID), payloadJSON); err != nil {
 			return outcome, err
 		}
+		outcome.IncidentMitigated = true
+		outcome.IncidentSeverity = incSev
 	}
 
 	return outcome, nil

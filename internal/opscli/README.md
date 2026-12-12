@@ -5,6 +5,9 @@ Explicit, operator-invoked database maintenance commands shared by `controlhub` 
 ## Files
 | File | Responsibility |
 |------|---------------|
+| init_config.go | Pure-Go deployment initializer (`controlhub init`) generating CSPRNG `0600` `.env`/`controlhub.env`, `prometheus-metrics.token`, and `controlhub.service` (`--mode compose\|systemd\|env`) with strict origin validation, refuse-overwrite unless `--force`, and zero secret stdout/stderr printing |
+| init_config_test.go | Unit tests verifying `controlhub init` passes `config.Load()` and `consolebff.LoadConfig()` in production mode, enforces `0600` file perms, refuses overwrite without `--force`, leaks zero secrets, and rejects invalid `--console-origin` values |
+| compose_systemd_artifacts_test.go | Static validation of `deploy/compose/` (Compose hardening, zero hardcoded secrets, `v1.5.1` tags, Prometheus/Alertmanager/Grafana provisioning, `prometheus-rules.yml` parity with `prometheus-alerts.yaml`) and `deploy/systemd/controlhub.service` parity with `RenderSystemdUnit()` |
 | migrate.go | Strict `MigrateAction` parser (`up`, `status`, `down-one`), password-safe MySQL DSN normalization (`parseTime=true`), and non-global `goose.NewProvider` execution against embedded `migrations.FS` |
 | bootstrap_admin.go | Operator-supplied `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` validation, Argon2id upsert with `authorization_version` rotation, and password-safe reporting |
 | reset_mfa.go | Rescue CLI (`controlhub reset-mfa`) that deletes `user_mfa_totp` and `user_mfa_recovery_codes`, bumps `users.authorization_version`, and emits a secret-free `user.mfa_reset` audit event inside one transaction |
@@ -27,6 +30,7 @@ Explicit, operator-invoked database maintenance commands shared by `controlhub` 
 - `RunBootstrapAdmin` never invents default credentials and never echoes passwords, hashes, or raw DSNs in errors or reports.
 - `RunCollectHealth` reads bearer tokens strictly from the environment variable named by `--token-env` (never a CLI flag), never opens SQL sessions or accesses DB credentials, and never echoes tokens in output or errors.
 - `RunDoctor` is strictly read-only (never mutates the database or runs migrations) and never echoes raw DSNs, passwords, JWT secrets, vault keys, BFF keys, or CA PEMs.
+- `RunInit` writes generated secret files atomically with `0600` permissions, refuses to overwrite existing files unless `--force` is passed explicitly, and never echoes generated secret values to stdout, stderr, or errors.
 - `RunResetMFA` executes atomically in a single transaction, increments `authorization_version` to revoke all active sessions immediately, and never echoes secrets or recovery codes.
 
 ## Dependencies

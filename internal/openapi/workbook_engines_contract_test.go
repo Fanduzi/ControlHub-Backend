@@ -15,8 +15,8 @@ func TestOpenAPIWorkbookEnginesContractAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load OpenAPI: %v", err)
 	}
-	if doc.Info == nil || doc.Info.Version != "1.5.0" {
-		t.Fatalf("info.version = %q, want 1.5.0", doc.Info.Version)
+	if doc.Info == nil || doc.Info.Version != "1.5.1" {
+		t.Fatalf("info.version = %q, want 1.5.1", doc.Info.Version)
 	}
 
 	op := operationAt(t, doc, "/ops/workbook-engines", "GET")

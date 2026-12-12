@@ -38,6 +38,7 @@ type cliRunners struct {
 	runResetMFA            func(ctx context.Context, rawDSN, email string, out io.Writer) error
 	runSecurityPolicyReset func(ctx context.Context, rawDSN string, out io.Writer) error
 	runDoctor              func(ctx context.Context, getenv func(string) string, opts opscli.DoctorOptions, out io.Writer) (opscli.DoctorReport, error)
+	runInit                func(cfg opscli.InitConfig, out io.Writer) (opscli.InitResult, error)
 }
 
 func defaultCLIRunners(getenv func(string) string) cliRunners {
@@ -63,6 +64,7 @@ func defaultCLIRunners(getenv func(string) string) cliRunners {
 		runResetMFA:            executeResetMFACommand,
 		runSecurityPolicyReset: executeSecurityPolicyResetCommand,
 		runDoctor:              executeDoctorCommand,
+		runInit:                opscli.RunInit,
 	}
 }
 
@@ -89,6 +91,9 @@ func dispatchCommand(args []string, stdout, stderr io.Writer, runners cliRunners
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return true, 0
+
+	case "init":
+		return dispatchInit(args[1:], stdout, stderr, runners)
 
 	case "migrate":
 		action, err := opscli.ParseMigrateAction(args[1:])
@@ -618,6 +623,7 @@ func formatVersionString() string {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  controlhub [serve]               Start ControlHub HTTP server (never auto-migrates)")
+	fmt.Fprintln(w, "  controlhub init                  Generate 0600 CSPRNG deployment secrets & config (--mode compose|systemd|env)")
 	fmt.Fprintln(w, "  controlhub migrate <action>      Run embedded SQL migrations explicitly (up | status | down-one)")
 	fmt.Fprintln(w, "  controlhub bootstrap-admin       Create or reactivate admin user from BOOTSTRAP_ADMIN_* env vars")
 	fmt.Fprintln(w, "  controlhub reset-mfa             Disable MFA, clear recovery codes, and revoke sessions (--email or RESET_MFA_EMAIL)")

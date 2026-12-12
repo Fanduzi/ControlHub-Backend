@@ -13,52 +13,64 @@ ControlHub ships as a single static pure-Go binary (`CGO_ENABLED=0`) and non-roo
 | **Enterprise Auth, MFA, RBAC & Governance** | Local Argon2id + RFC 6238 TOTP MFA with 8 one-time recovery codes + `controlhub reset-mfa` break-glass CLI + multi-replica shared login rate limiter + OIDC/SSO (Authorization Code + PKCE `S256` + JWKS `RS256`/`ES256`, optional opt-in group-to-role sync), `admin` / `editor` / `viewer` RBAC, controlled CSV/JSON audit export, `controlhub audit prune`, and SSRF-protected HMAC-SHA256 outbound webhooks (ControlHub JSON, Slack, Feishu, DingTalk) with persistent delivery log & 1-click replay. |
 | **CMDB, Topology & Investigations** | Typed CI profiles, relations & dependency topology, bulk mutation preview/confirm, Git-backed service catalog, deployment receipts, Prometheus latency/error-rate investigation runs, and team-shared evidence handoffs. |
 | **BYOA MCP & Local Agent Bridge** | `controlhub-mcp` (full-stack governed read-only MCP server) + `controlhub-agent-bridge` (loopback-only daemon connecting Console to local Codex / ACP agents without hosting LLMs or exposing DB credentials). |
-| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub doctor`, `controlhub healthcheck`, `controlhub collect health`, `/health`, `/readyz`, authenticated Prometheus `/metrics`), `docker-compose.yml`, OCI Kubernetes Helm chart (`oci://ghcr.io/fanduzi/charts/controlhub`, [charts/controlhub](charts/controlhub/)) with optional health-collector CronJob, ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)), and SLSA Build Provenance + SPDX SBOM + keyless Cosign release attestations. |
+| **Production Delivery & Observability** | Single binary + `FROM scratch` image (`controlhub init`, `controlhub doctor`, `controlhub healthcheck`, `controlhub collect health`, `/health`, `/readyz`, authenticated Prometheus `/metrics`), turnkey Zero-K8s Production Docker Compose stack ([deploy/compose](deploy/compose/)) with Caddy TLS and optional `--profile observability` (Prometheus + Alertmanager + auto-provisioned Grafana), hardened Linux VM `systemd` packaging ([deploy/systemd](deploy/systemd/)), OCI Kubernetes Helm chart (`oci://ghcr.io/fanduzi/charts/controlhub`, [charts/controlhub](charts/controlhub/)), ready-to-import Prometheus alerts + Grafana dashboard ([deploy/observability](deploy/observability/)), and SLSA Build Provenance + SPDX SBOM + keyless Cosign release attestations. |
 
 ## 60-Second Self-Hosted Quickstart
 
-### Option 1: Docker Compose (Recommended)
+### Option 1: Zero-K8s Production Docker Compose Stack (Recommended)
+
+Use the turnkey hardened Compose kit under [deploy/compose](deploy/compose/) (`mysql:8.0` internal-only, one-shot `migrate`, read-only non-root `controlhub`, Caddy automatic HTTPS, and optional `--profile observability` for Prometheus + Alertmanager + auto-provisioned 23-panel Grafana):
 
 ```bash
-cp .env.compose.example .env.compose
-# Set MYSQL_PASSWORD, MYSQL_ROOT_PASSWORD, JWT_SECRET, CONTROLHUB_BFF_SESSION_KEY
-docker compose --env-file .env.compose up -d
+cd deploy/compose
+# Generate 0600 CSPRNG secrets & prometheus-metrics.token (never prints secrets)
+docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
+  ghcr.io/fanduzi/controlhub:v1.5.1 \
+  init --mode compose --out /out --console-origin https://controlhub.example.com
+
+# Core stack (or add `--profile observability` for Prometheus + Alertmanager + Grafana;
+# on Linux hosts, grant Prometheus UID 65534 read-only access to the token file first:
+#   sudo chown 65534:65534 prometheus-metrics.token && sudo chmod 0400 prometheus-metrics.token)
+docker compose up -d
 
 # Create the initial admin operator explicitly (no default passwords ship with ControlHub)
 BOOTSTRAP_ADMIN_EMAIL="admin@example.com" \
 BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" \
-  docker compose --env-file .env.compose run --rm --no-deps \
+  docker compose run --rm --no-deps \
     -e BOOTSTRAP_ADMIN_EMAIL -e BOOTSTRAP_ADMIN_PASSWORD \
     controlhub bootstrap-admin
+
+docker compose exec controlhub /controlhub doctor --json
 ```
 
-Open `http://localhost:8080` (API + embedded Console on one port).
+See [deploy/compose/README.md](deploy/compose/README.md) for local `localhost` evaluation, Alertmanager self-routing, Vault Transit KMS evaluation, backups, and upgrades. (A minimal local dev compose file also remains at repo root `docker-compose.yml`.)
 
 ### Option 2: Kubernetes OCI Helm Chart
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.0.0 \
+  --version 1.5.1 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
 ```
 
-See [charts/controlhub/README.md](charts/controlhub/README.md), [deploy/observability/README.md](deploy/observability/README.md), the [Production Deployment Guide](docs/deployment-production.md), and the [Upgrading & Operations Recovery Guide](docs/upgrading.md) for TLS reverse proxies, OIDC/SSO, managed credential encryption keys, `controlhub doctor`, `controlhub reset-mfa`, and Prometheus/Grafana setup.
+See [charts/controlhub/README.md](charts/controlhub/README.md), [deploy/compose/README.md](deploy/compose/README.md), [deploy/systemd/README.md](deploy/systemd/README.md), [deploy/observability/README.md](deploy/observability/README.md), the [Production Deployment Guide](docs/deployment-production.md), and the [Upgrading & Operations Recovery Guide](docs/upgrading.md) for TLS reverse proxies, OIDC/SSO, external KMS, `controlhub init`, `controlhub doctor`, `controlhub reset-mfa`, and Prometheus/Grafana setup.
 
-### Option 3: Single Binary (`controlhub`, `controlhub-mcp`, `controlhub-agent-bridge`)
+### Option 3: Single Binary & Hardened Linux VM `systemd` (`controlhub`, `controlhub-mcp`, `controlhub-agent-bridge`)
 
-Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub Releases](https://github.com/Fanduzi/ControlHub-Backend/releases), verify `SHA256SUMS.txt` and attestations, and run:
+Download the release tarball for `linux`/`darwin` (`amd64`/`arm64`) from [GitHub Releases](https://github.com/Fanduzi/ControlHub-Backend/releases), verify `SHA256SUMS.txt` and attestations, and run directly or install the hardened systemd unit ([deploy/systemd](deploy/systemd/)):
 
 ```bash
 # Verify SLSA provenance & SPDX SBOM attestation (binary archive, OCI Helm chart, or GHCR image)
-gh attestation verify controlhub_v1.0.0_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.0.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.0.0 --repo Fanduzi/ControlHub-Backend
-cosign verify ghcr.io/fanduzi/controlhub:v1.0.0 \
+gh attestation verify controlhub_v1.5.1_linux_amd64.tar.gz --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.5.1 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.5.1 --repo Fanduzi/ControlHub-Backend
+cosign verify ghcr.io/fanduzi/controlhub:v1.5.1 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
+./controlhub init --mode systemd --out ./controlhub-deploy --console-origin https://controlhub.example.com
 DATABASE_DSN="controlhub:controlhub_dev@tcp(127.0.0.1:3306)/controlhub?parseTime=true&charset=utf8mb4" ./controlhub migrate up
 DATABASE_DSN="..." ./controlhub doctor
 DATABASE_DSN="..." BOOTSTRAP_ADMIN_EMAIL="admin@example.com" BOOTSTRAP_ADMIN_PASSWORD="<strong-password>" ./controlhub bootstrap-admin

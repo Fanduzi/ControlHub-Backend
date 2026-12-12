@@ -1,0 +1,26 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+rule_files:
+  - /etc/prometheus/rules/controlhub-alerts.yml
+
+scrape_configs:
+  - job_name: controlhub
+    metrics_path: /metrics
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/controlhub_metrics_token
+    static_configs:
+      - targets:
+          - controlhub:8080
+        labels:
+          service: controlhub

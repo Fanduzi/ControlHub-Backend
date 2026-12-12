@@ -16,6 +16,8 @@ const (
 
 // EscalationTickStore executes one HA-safe, SKIP LOCKED escalation tick in MySQL
 // obeying strict lock order: incidents FIRST, then incident_escalation_state ([W2-P0-5]).
+// ProcessDueEscalations returns the number of escalation steps actually dispatched
+// (excluding incidents whose escalation state was disabled/exhausted without executing a step).
 type EscalationTickStore interface {
 	ProcessDueEscalations(ctx context.Context, limit int) (int, error)
 }

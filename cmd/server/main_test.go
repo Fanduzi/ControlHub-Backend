@@ -558,3 +558,31 @@ func TestDispatchCollectK8sAndHostSubcommands(t *testing.T) {
 		t.Fatalf("collect unknown dispatch: handled=%v code=%d, want true/2", handled, code)
 	}
 }
+
+func TestDispatchInitSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	handled, code := dispatchCommand([]string{"init", "--out", dir, "--console-origin", "https://hub.example.com"}, &out, &errBuf, defaultCLIRunners(func(string) string { return "" }))
+	if !handled || code != 0 {
+		t.Fatalf("init dispatch = (handled=%v, code=%d), err=%q", handled, code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "docker compose up -d") {
+		t.Fatalf("init output missing next-step hint: %q", out.String())
+	}
+
+	// Second run without --force exits 1 (refuses overwrite).
+	out.Reset()
+	errBuf.Reset()
+	handled, code = dispatchCommand([]string{"init", "--out", dir, "--console-origin", "https://hub.example.com"}, &out, &errBuf, defaultCLIRunners(func(string) string { return "" }))
+	if !handled || code != 1 {
+		t.Fatalf("init overwrite refusal = (handled=%v, code=%d), want (true, 1)", handled, code)
+	}
+
+	// Usage error (invalid --console-origin in production) exits 2.
+	out.Reset()
+	errBuf.Reset()
+	handled, code = dispatchCommand([]string{"init", "--out", dir, "--console-origin", "http://insecure.example.com"}, &out, &errBuf, defaultCLIRunners(func(string) string { return "" }))
+	if !handled || code != 2 {
+		t.Fatalf("init usage error = (handled=%v, code=%d), want (true, 2)", handled, code)
+	}
+}

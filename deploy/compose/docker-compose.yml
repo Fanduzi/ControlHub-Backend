@@ -1,0 +1,260 @@
+# Turnkey Zero-K8s Production Stack for ControlHub (`v1.5.1`).
+#
+# Quick start:
+#   1. Generate 0600 CSPRNG secrets (NEVER prints secrets to stdout):
+#        controlhub init --mode compose --out deploy/compose --console-origin https://controlhub.example.com
+#   2. Start core stack (MySQL 8.0 + one-shot migrate + ControlHub + Caddy TLS):
+#        docker compose up -d
+#      Or start full stack with Prometheus + Alertmanager + pre-provisioned Grafana
+#      (on Linux hosts, grant UID 65534 read-only access to the token file first):
+#        sudo chown 65534:65534 prometheus-metrics.token && sudo chmod 0400 prometheus-metrics.token
+#        docker compose --profile observability up -d
+#   3. Create the initial admin operator explicitly (no default passwords exist):
+#        BOOTSTRAP_ADMIN_EMAIL=admin@example.com BOOTSTRAP_ADMIN_PASSWORD='<strong-password>' \
+#          docker compose run --rm --no-deps -e BOOTSTRAP_ADMIN_EMAIL -e BOOTSTRAP_ADMIN_PASSWORD \
+#          controlhub bootstrap-admin
+#   4. Verify deployment health:
+#        docker compose exec controlhub /controlhub doctor --json
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    # utf8mb4 defaults + log-bin-trust-function-creators=1 so non-SUPER user `controlhub`
+    # can apply embedded Goose migrations that create guarded Down procedures.
+    command:
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_unicode_ci"
+      - "--log-bin-trust-function-creators=1"
+    environment:
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-controlhub}"
+      MYSQL_USER: "${MYSQL_USER:-controlhub}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:?set MYSQL_PASSWORD via controlhub init}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD via controlhub init}"
+    volumes:
+      - controlhub_mysql_data:/var/lib/mysql
+    networks:
+      - controlhub_internal
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  # Explicit one-shot migration service; ControlHub server NEVER auto-migrates on boot.
+  migrate:
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.5.1}"
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
+    environment:
+      DATABASE_DSN: "${DATABASE_DSN:?set DATABASE_DSN via controlhub init}"
+    command: ["migrate", "up"]
+    networks:
+      - controlhub_internal
+
+  controlhub:
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.5.1}"
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
+    stop_grace_period: 35s
+    expose:
+      - "8080"
+    environment:
+      APP_PORT: "8080"
+      DATABASE_DSN: "${DATABASE_DSN:?set DATABASE_DSN via controlhub init}"
+      JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET via controlhub init}"
+      CONTROLHUB_ENVIRONMENT: "${CONTROLHUB_ENVIRONMENT:-production}"
+      CONTROLHUB_REPLICA_ID: "${CONTROLHUB_REPLICA_ID:-controlhub-1}"
+      CONTROLHUB_BFF_SESSION_KEY: "${CONTROLHUB_BFF_SESSION_KEY:?set CONTROLHUB_BFF_SESSION_KEY via controlhub init}"
+      CONTROLHUB_BFF_CONSOLE_ORIGIN: "${CONTROLHUB_BFF_CONSOLE_ORIGIN:?set CONTROLHUB_BFF_CONSOLE_ORIGIN via controlhub init}"
+      CONTROLHUB_BFF_SECURE_COOKIES: "${CONTROLHUB_BFF_SECURE_COOKIES:-true}"
+      CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID: "${CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY_ID:-k1}"
+      CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY: "${CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY:?set CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY via controlhub init}"
+      CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS: "${CONTROLHUB_CREDENTIAL_ENCRYPTION_LEGACY_KEYS:-}"
+      CONTROLHUB_METRICS_ENABLED: "${CONTROLHUB_METRICS_ENABLED:-on}"
+      CONTROLHUB_METRICS_TOKEN: "${CONTROLHUB_METRICS_TOKEN:-}"
+      CONTROLHUB_OIDC_ISSUER: "${CONTROLHUB_OIDC_ISSUER:-}"
+      CONTROLHUB_OIDC_CLIENT_ID: "${CONTROLHUB_OIDC_CLIENT_ID:-}"
+      CONTROLHUB_OIDC_CLIENT_SECRET: "${CONTROLHUB_OIDC_CLIENT_SECRET:-}"
+      CONTROLHUB_OIDC_DISPLAY_NAME: "${CONTROLHUB_OIDC_DISPLAY_NAME:-}"
+      CONTROLHUB_OIDC_GROUPS_CLAIM: "${CONTROLHUB_OIDC_GROUPS_CLAIM:-}"
+      CONTROLHUB_OIDC_ADMIN_GROUPS: "${CONTROLHUB_OIDC_ADMIN_GROUPS:-}"
+      CONTROLHUB_OIDC_EDITOR_GROUPS: "${CONTROLHUB_OIDC_EDITOR_GROUPS:-}"
+      CONTROLHUB_OIDC_VIEWER_GROUPS: "${CONTROLHUB_OIDC_VIEWER_GROUPS:-}"
+      CONTROLHUB_KMS_PROVIDER: "${CONTROLHUB_KMS_PROVIDER:-env}"
+      CONTROLHUB_KMS_LEGACY_PROVIDER: "${CONTROLHUB_KMS_LEGACY_PROVIDER:-}"
+      CONTROLHUB_KMS_KEY_ID: "${CONTROLHUB_KMS_KEY_ID:-}"
+      CONTROLHUB_KMS_LEGACY_KEY_ID: "${CONTROLHUB_KMS_LEGACY_KEY_ID:-}"
+      CONTROLHUB_KMS_UNWRAP_CACHE_TTL: "${CONTROLHUB_KMS_UNWRAP_CACHE_TTL:-60s}"
+      CONTROLHUB_KMS_VAULT_ADDR: "${CONTROLHUB_KMS_VAULT_ADDR:-}"
+      CONTROLHUB_KMS_VAULT_MOUNT: "${CONTROLHUB_KMS_VAULT_MOUNT:-transit}"
+      CONTROLHUB_KMS_VAULT_KEY: "${CONTROLHUB_KMS_VAULT_KEY:-}"
+      CONTROLHUB_KMS_VAULT_NAMESPACE: "${CONTROLHUB_KMS_VAULT_NAMESPACE:-}"
+      CONTROLHUB_KMS_VAULT_TOKEN: "${CONTROLHUB_KMS_VAULT_TOKEN:-}"
+      CONTROLHUB_KMS_VAULT_DERIVED: "${CONTROLHUB_KMS_VAULT_DERIVED:-off}"
+      CONTROLHUB_KMS_ALLOW_INSECURE_HTTP: "${CONTROLHUB_KMS_ALLOW_INSECURE_HTTP:-off}"
+    healthcheck:
+      test: ["CMD", "/controlhub", "healthcheck", "--url", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - controlhub_internal
+
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      controlhub:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      CONTROLHUB_DOMAIN: "${CONTROLHUB_DOMAIN:-localhost}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - controlhub_caddy_data:/data
+      - controlhub_caddy_config:/config
+    networks:
+      - controlhub_internal
+
+  # On Linux hosts, ensure ./prometheus-metrics.token was generated via `controlhub init`
+  # and owned by UID 65534 (`sudo chown 65534:65534 prometheus-metrics.token && sudo chmod 0400 prometheus-metrics.token`)
+  # before starting `--profile observability`.
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: ["observability"]
+    restart: unless-stopped
+    depends_on:
+      controlhub:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65534:65534"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../observability/prometheus-rules.yml:/etc/prometheus/rules/controlhub-alerts.yml:ro
+      - ./prometheus-metrics.token:/etc/prometheus/secrets/controlhub_metrics_token:ro
+      - controlhub_prometheus_data:/prometheus
+    networks:
+      - controlhub_internal
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    profiles: ["observability"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65534:65534"
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - controlhub_alertmanager_data:/alertmanager
+    networks:
+      - controlhub_internal
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?run controlhub init}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./grafana/provisioning/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ../observability/grafana-dashboard.json:/etc/grafana/dashboards/controlhub.json:ro
+      - controlhub_grafana_data:/var/lib/grafana
+    networks:
+      - controlhub_internal
+
+  # Optional non-production Vault Transit dev server for local KMS evaluation.
+  # Runs directly as non-root UID 100 (`entrypoint: ["vault"]`) so `cap_drop: [ALL]`
+  # + `no-new-privileges:true` works without root `CAP_SETFCAP` in docker-entrypoint.sh.
+  # For production external KMS, point CONTROLHUB_KMS_VAULT_ADDR at your
+  # TLS-enabled HA Vault cluster instead of enabling this dev profile.
+  vault:
+    image: hashicorp/vault:1.18
+    profiles: ["vault"]
+    restart: unless-stopped
+    user: "100:1000"
+    entrypoint: ["vault"]
+    cap_drop:
+      - ALL
+    cap_add:
+      - IPC_LOCK
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${VAULT_PORT:-8200}:8200"
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: "${VAULT_DEV_ROOT_TOKEN_ID:-}"
+      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+    command: ["server", "-dev"]
+    networks:
+      - controlhub_internal
+
+networks:
+  controlhub_internal:
+    driver: bridge
+
+volumes:
+  controlhub_mysql_data:
+  controlhub_caddy_data:
+  controlhub_caddy_config:
+  controlhub_prometheus_data:
+  controlhub_alertmanager_data:
+  controlhub_grafana_data:

@@ -271,20 +271,6 @@ func (s *ComplianceService) ExportEvidencePack(
 	if err := requireGlobalAdminActor(actor); err != nil {
 		return model.ComplianceEvidencePackOutput{}, err
 	}
-	defer func() {
-		if s == nil || s.onExport == nil {
-			return
-		}
-		if retErr != nil {
-			s.onExport("failed")
-			return
-		}
-		if out.Record.Truncated {
-			s.onExport("truncated")
-			return
-		}
-		s.onExport("succeeded")
-	}()
 	now := s.now().UTC().Truncate(time.Microsecond)
 
 	windowTo := now
@@ -317,6 +303,24 @@ func (s *ComplianceService) ExportEvidencePack(
 	if maxRows < 1 || maxRows > model.MaxComplianceExportMaxRows {
 		return model.ComplianceEvidencePackOutput{}, fmt.Errorf("%w: maxRowsPerArtifact must be between 1 and %d", ErrValidationFailed, model.MaxComplianceExportMaxRows)
 	}
+
+	// Arm export telemetry strictly after client-side 400 validation so operator
+	// typos never trigger ControlHubComplianceExportFailures; server/DB/413
+	// failures below still record result="failed".
+	defer func() {
+		if s == nil || s.onExport == nil {
+			return
+		}
+		if retErr != nil {
+			s.onExport("failed")
+			return
+		}
+		if out.Record.Truncated {
+			s.onExport("truncated")
+			return
+		}
+		s.onExport("succeeded")
+	}()
 
 	payloads := make([]ComplianceArtifactPayload, 0, len(artifacts))
 	var totalRows uint64

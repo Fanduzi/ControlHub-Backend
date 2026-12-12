@@ -92,14 +92,18 @@ func scrubComplianceJSONValue(parentKey string, v any) any {
 	}
 }
 
-var complianceSensitiveValueMarkers = []string{
+var complianceBoundedSensitivePrefixes = []string{
 	"cv1.",
 	"ev1.",
 	"wh1.",
+}
+
+var complianceSensitiveValueMarkers = []string{
 	"$argon2",
 	"$2a$",
 	"$2b$",
 	"$2y$",
+	"chai_",
 	"chmp_",
 	"chci_",
 	"mysql://",
@@ -116,6 +120,11 @@ func scrubComplianceString(key, val string) string {
 	trimmed := strings.TrimSpace(val)
 	lowerVal := strings.ToLower(trimmed)
 
+	for _, prefix := range complianceBoundedSensitivePrefixes {
+		if containsBoundedMarker(lowerVal, prefix) {
+			return "[redacted]"
+		}
+	}
 	for _, marker := range complianceSensitiveValueMarkers {
 		if strings.Contains(lowerVal, marker) {
 			return "[redacted]"
@@ -125,6 +134,9 @@ func scrubComplianceString(key, val string) string {
 		if !strings.ContainsAny(trimmed, " \t\r\n") {
 			return redactComplianceWebhookOrigin(trimmed)
 		}
+		return "[redacted]"
+	}
+	if strings.Contains(lowerVal, "http://") || strings.Contains(lowerVal, "https://") {
 		return "[redacted]"
 	}
 	if containsURIWithUserinfo(trimmed) {
@@ -139,6 +151,28 @@ func scrubComplianceString(key, val string) string {
 		return redactComplianceWebhookOrigin(trimmed)
 	}
 	return val
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// containsBoundedMarker reports whether s contains marker at index 0 or
+// immediately preceded by a non-alphanumeric boundary so benign hostnames and
+// filenames like dev1.example.com or rev1.yaml are not over-redacted.
+func containsBoundedMarker(s, marker string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], marker)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		if pos == 0 || !isASCIIAlphaNum(s[pos-1]) {
+			return true
+		}
+		offset = pos + len(marker)
+	}
 }
 
 // containsURIWithUserinfo reports whether s contains any scheme://... authority
