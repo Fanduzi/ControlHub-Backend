@@ -41,11 +41,16 @@ func (s stubAlertIntegrationRepo) RotateAlertIntegrationSecretWithAudit(context.
 }
 
 type stubAlertIntakeMetricsRepo struct {
-	outcome IngestAlertTxOutcome
-	txErr   error
+	outcome      IngestAlertTxOutcome
+	correlateErr error
+	silencesErr  error
+	txErr        error
 }
 
 func (s stubAlertIntakeMetricsRepo) CorrelateAlertBatch(_ context.Context, _ model.AlertIntegrationRecord, alerts []NormalizedAlert) ([]AlertCorrelation, error) {
+	if s.correlateErr != nil {
+		return nil, s.correlateErr
+	}
 	out := make([]AlertCorrelation, len(alerts))
 	for i := range out {
 		out[i].EnvironmentTier = model.EnvironmentTierProduction
@@ -53,6 +58,9 @@ func (s stubAlertIntakeMetricsRepo) CorrelateAlertBatch(_ context.Context, _ mod
 	return out, nil
 }
 func (s stubAlertIntakeMetricsRepo) ListActiveSilencesAt(context.Context, time.Time) ([]model.AlertSilence, error) {
+	if s.silencesErr != nil {
+		return nil, s.silencesErr
+	}
 	return nil, nil
 }
 func (s stubAlertIntakeMetricsRepo) IngestAlertTx(context.Context, IngestAlertTxInput) (IngestAlertTxOutcome, error) {
@@ -68,7 +76,19 @@ func (s stubAlertIntakeMetricsRepo) ExpireAlertSilenceWithAudit(context.Context,
 	return nil
 }
 
-func TestAlertIntakeService_MetricsOnAutoResolveAndTxError(t *testing.T) {
+type failingMaintenanceReader struct{ err error }
+
+func (f failingMaintenanceReader) ListActiveMaintenanceWindowsAt(context.Context, time.Time) ([]model.GovernanceWindow, error) {
+	return nil, f.err
+}
+
+type failingPagingGate struct{ err error }
+
+func (f failingPagingGate) Decide(context.Context, PagingDecisionInput) (PagingDecision, error) {
+	return PagingDecision{}, f.err
+}
+
+func TestAlertIntakeService_MetricsOnAutoMitigatePartialResolveAndErrors(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	const (
 		intKey = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
@@ -87,15 +107,18 @@ func TestAlertIntakeService_MetricsOnAutoResolveAndTxError(t *testing.T) {
 		},
 	}
 	intSvc := NewAlertIntegrationService(intRepo, nil, fixedClock{now: now})
-	resolvedPayload := []byte(`{"status":"resolved","alerts":[{"status":"resolved","labels":{"alertname":"DBDown","severity":"critical"},"annotations":{"summary":"recovered"}}]}`)
+	resolvedWarningPayload := []byte(`{"status":"resolved","alerts":[{"status":"resolved","labels":{"alertname":"DBDown","severity":"warning"},"annotations":{"summary":"recovered"}}]}`)
+	firingPayload := []byte(`{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"DBDown","severity":"critical"},"annotations":{"summary":"down"}}]}`)
 
-	t.Run("alert-driven incident auto-resolution emits accepted and incident resolved", func(t *testing.T) {
+	t.Run("full auto-mitigation emits mitigated with persisted incident severity and never resolved", func(t *testing.T) {
 		var intakeEvents, incidentEvents []string
 		svc := NewAlertIntakeService(intSvc, stubAlertIntakeMetricsRepo{
 			outcome: IngestAlertTxOutcome{
-				Resolved:        true,
-				IncidentUpdated: true,
-				IncidentKey:     "INC-20261212-0009",
+				Resolved:          true,
+				IncidentUpdated:   true,
+				IncidentMitigated: true,
+				IncidentSeverity:  model.IncidentSeverityP1,
+				IncidentKey:       "INC-20261212-0009",
 			},
 		}, nil, fixedClock{now: now}).
 			WithAlertIntakeObserver(func(provider, result string) {
@@ -105,7 +128,7 @@ func TestAlertIntakeService_MetricsOnAutoResolveAndTxError(t *testing.T) {
 				incidentEvents = append(incidentEvents, severity+":"+action)
 			})
 
-		res, err := svc.Ingest(context.Background(), "203.0.113.10", intKey, secret, "", "", resolvedPayload)
+		res, err := svc.Ingest(context.Background(), "203.0.113.10", intKey, secret, "", "", resolvedWarningPayload)
 		if err != nil {
 			t.Fatalf("Ingest: %v", err)
 		}
@@ -115,12 +138,40 @@ func TestAlertIntakeService_MetricsOnAutoResolveAndTxError(t *testing.T) {
 		if !slices.Equal(intakeEvents, []string{"alertmanager:accepted"}) {
 			t.Fatalf("intakeEvents = %v, want [alertmanager:accepted]", intakeEvents)
 		}
-		if !slices.Equal(incidentEvents, []string{"p1:resolved"}) {
-			t.Fatalf("incidentEvents = %v, want [p1:resolved]", incidentEvents)
+		if !slices.Equal(incidentEvents, []string{"p1:mitigated"}) {
+			t.Fatalf("incidentEvents = %v, want [p1:mitigated]", incidentEvents)
 		}
 	})
 
-	t.Run("orphan resolved alert without incident does not emit incident resolved", func(t *testing.T) {
+	t.Run("partial alert resolution on multi-alert incident emits zero incident metrics", func(t *testing.T) {
+		var intakeEvents, incidentEvents []string
+		svc := NewAlertIntakeService(intSvc, stubAlertIntakeMetricsRepo{
+			outcome: IngestAlertTxOutcome{
+				Resolved:          true,
+				IncidentUpdated:   true,
+				IncidentMitigated: false,
+				IncidentKey:       "INC-20261212-0010",
+			},
+		}, nil, fixedClock{now: now}).
+			WithAlertIntakeObserver(func(provider, result string) {
+				intakeEvents = append(intakeEvents, provider+":"+result)
+			}).
+			WithIncidentObserver(func(severity, action string) {
+				incidentEvents = append(incidentEvents, severity+":"+action)
+			})
+
+		if _, err := svc.Ingest(context.Background(), "203.0.113.10", intKey, secret, "", "", resolvedWarningPayload); err != nil {
+			t.Fatalf("Ingest: %v", err)
+		}
+		if !slices.Equal(intakeEvents, []string{"alertmanager:accepted"}) {
+			t.Fatalf("intakeEvents = %v, want [alertmanager:accepted]", intakeEvents)
+		}
+		if len(incidentEvents) != 0 {
+			t.Fatalf("partial resolution must NOT emit incident metric, got %v", incidentEvents)
+		}
+	})
+
+	t.Run("orphan or already-resolved alert emits zero incident metrics", func(t *testing.T) {
 		var intakeEvents, incidentEvents []string
 		svc := NewAlertIntakeService(intSvc, stubAlertIntakeMetricsRepo{
 			outcome: IngestAlertTxOutcome{
@@ -134,7 +185,7 @@ func TestAlertIntakeService_MetricsOnAutoResolveAndTxError(t *testing.T) {
 				incidentEvents = append(incidentEvents, severity+":"+action)
 			})
 
-		if _, err := svc.Ingest(context.Background(), "203.0.113.10", intKey, secret, "", "", resolvedPayload); err != nil {
+		if _, err := svc.Ingest(context.Background(), "203.0.113.10", intKey, secret, "", "", resolvedWarningPayload); err != nil {
 			t.Fatalf("Ingest: %v", err)
 		}
 		if !slices.Equal(intakeEvents, []string{"alertmanager:accepted"}) {
@@ -145,21 +196,63 @@ func TestAlertIntakeService_MetricsOnAutoResolveAndTxError(t *testing.T) {
 		}
 	})
 
-	t.Run("IngestAlertTx DB error emits alert_intake rejected", func(t *testing.T) {
-		var intakeEvents []string
-		dbErr := errors.New("deadlock detected")
-		svc := NewAlertIntakeService(intSvc, stubAlertIntakeMetricsRepo{
-			txErr: dbErr,
-		}, nil, fixedClock{now: now}).
-			WithAlertIntakeObserver(func(provider, result string) {
-				intakeEvents = append(intakeEvents, provider+":"+result)
-			})
+	errorCases := []struct {
+		name    string
+		repo    stubAlertIntakeMetricsRepo
+		maint   ActiveMaintenanceWindowReader
+		gate    PagingGate
+		payload []byte
+		wantErr error
+	}{
+		{
+			name:    "CorrelateAlertBatch error",
+			repo:    stubAlertIntakeMetricsRepo{correlateErr: errors.New("correlate db error")},
+			payload: firingPayload,
+		},
+		{
+			name:    "ListActiveSilencesAt error",
+			repo:    stubAlertIntakeMetricsRepo{silencesErr: errors.New("silences db error")},
+			payload: firingPayload,
+		},
+		{
+			name:    "ListActiveMaintenanceWindowsAt error",
+			repo:    stubAlertIntakeMetricsRepo{},
+			maint:   failingMaintenanceReader{err: errors.New("maint db error")},
+			payload: firingPayload,
+		},
+		{
+			name:    "pagingGate.Decide error",
+			repo:    stubAlertIntakeMetricsRepo{},
+			gate:    failingPagingGate{err: errors.New("gate error")},
+			payload: firingPayload,
+		},
+		{
+			name:    "IngestAlertTx DB error",
+			repo:    stubAlertIntakeMetricsRepo{txErr: errors.New("deadlock detected")},
+			payload: resolvedWarningPayload,
+		},
+	}
 
-		if _, err := svc.Ingest(context.Background(), "203.0.113.10", intKey, secret, "", "", resolvedPayload); !errors.Is(err, dbErr) {
-			t.Fatalf("expected dbErr, got %v", err)
-		}
-		if !slices.Equal(intakeEvents, []string{"alertmanager:rejected"}) {
-			t.Fatalf("intakeEvents = %v, want [alertmanager:rejected]", intakeEvents)
-		}
-	})
+	for _, tc := range errorCases {
+		t.Run(tc.name+" emits alert_intake rejected", func(t *testing.T) {
+			var intakeEvents []string
+			svc := NewAlertIntakeService(intSvc, tc.repo, nil, fixedClock{now: now}).
+				WithAlertIntakeObserver(func(provider, result string) {
+					intakeEvents = append(intakeEvents, provider+":"+result)
+				})
+			if tc.maint != nil {
+				svc.WithMaintenanceWindowReader(tc.maint)
+			}
+			if tc.gate != nil {
+				svc.WithPagingGate(tc.gate)
+			}
+
+			if _, err := svc.Ingest(context.Background(), "203.0.113.10", intKey, secret, "", "", tc.payload); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !slices.Equal(intakeEvents, []string{"alertmanager:rejected"}) {
+				t.Fatalf("intakeEvents = %v, want [alertmanager:rejected]", intakeEvents)
+			}
+		})
+	}
 }

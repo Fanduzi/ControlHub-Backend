@@ -3,7 +3,9 @@ package opscli
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -165,10 +167,34 @@ func TestRunInit_ComposeProduction_ValidatesConfigPermsAndZeroSecretLeak(t *test
 			t.Fatalf("stdout/stderr leaked %s value!", secretKey)
 		}
 	}
-	for _, wantHint := range []string{"docker compose up -d", "bootstrap-admin", "doctor --json", "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY"} {
+	for _, wantHint := range []string{"docker compose up -d", "chown 65534:65534", "bootstrap-admin", "doctor --json", "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY"} {
 		if !strings.Contains(stdout.String(), wantHint) {
 			t.Fatalf("stdout missing expected operator guidance %q:\n%s", wantHint, stdout.String())
 		}
+	}
+
+	assertEnvFileSourcesInPOSIXShell(t, envPath, env["DATABASE_DSN"])
+}
+
+func assertEnvFileSourcesInPOSIXShell(t *testing.T, envPath, wantDSN string) {
+	t.Helper()
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", envPath, err)
+	}
+	if !strings.Contains(string(raw), "DATABASE_DSN='"+wantDSN+"'") {
+		t.Fatalf("%s must single-quote DATABASE_DSN='...' for safe POSIX sh/systemd/Compose parsing", envPath)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	cmd := exec.Command("sh", "-c", `set -a && . "$1" && set +a && printf '%s' "$DATABASE_DSN"`, "_", envPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("POSIX sh failed sourcing %s: %v (output=%q)", envPath, err, string(out))
+	}
+	if string(out) != wantDSN {
+		t.Fatalf("POSIX sh sourced DATABASE_DSN = %q, want %q", string(out), wantDSN)
 	}
 }
 
@@ -213,7 +239,7 @@ func TestRunInit_RefusesOverwriteWithoutForceAndRotatesWithForce(t *testing.T) {
 func TestRunInit_SystemdAndEnvModesAndNoObservability(t *testing.T) {
 	t.Run("systemd mode writes controlhub.env, controlhub.service, and token with 0600", func(t *testing.T) {
 		dir := t.TempDir()
-		customDSN := "chuser:SuperSecretDSNPass99@tcp(10.0.0.15:3306)/controlhub?parseTime=true&charset=utf8mb4"
+		customDSN := "chuser:Super$Secret&Pass99@tcp(10.0.0.15:3306)/controlhub?parseTime=true&charset=utf8mb4"
 		var stdout, stderr bytes.Buffer
 
 		cfg, err := ParseInitFlags([]string{
@@ -239,7 +265,8 @@ func TestRunInit_SystemdAndEnvModesAndNoObservability(t *testing.T) {
 		if env["DATABASE_DSN"] != customDSN {
 			t.Fatalf("DATABASE_DSN = %q, want custom DSN", env["DATABASE_DSN"])
 		}
-		if strings.Contains(stdout.String(), "SuperSecretDSNPass99") {
+		assertEnvFileSourcesInPOSIXShell(t, res.EnvFile, customDSN)
+		if strings.Contains(stdout.String(), "Super$Secret&Pass99") {
 			t.Fatal("stdout leaked custom DSN password!")
 		}
 		unitBytes, err := os.ReadFile(res.SystemdUnitFile)
@@ -293,6 +320,35 @@ func TestRunInit_SystemdAndEnvModesAndNoObservability(t *testing.T) {
 			t.Fatalf("expected nonproduction http origin secure cookies = false, got %q", env["CONTROLHUB_BFF_SECURE_COOKIES"])
 		}
 	})
+
+	t.Run("compose mode nonproduction http origin preserves scheme and port in CONTROLHUB_DOMAIN", func(t *testing.T) {
+		dir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+
+		cfg, err := ParseInitFlags([]string{
+			"--out", dir,
+			"--mode", "compose",
+			"--environment", "nonproduction",
+			"--console-origin", "http://localhost:8080",
+			"--with-observability=false",
+		}, &stderr)
+		if err != nil {
+			t.Fatalf("ParseInitFlags: %v", err)
+		}
+		res, err := RunInit(cfg, &stdout)
+		if err != nil {
+			t.Fatalf("RunInit: %v", err)
+		}
+		env := parseEnvFile(t, res.EnvFile)
+		assertEnvPassesProductionConfig(t, env, false)
+		if env["CONTROLHUB_DOMAIN"] != "http://localhost:8080" {
+			t.Fatalf("CONTROLHUB_DOMAIN = %q, want http://localhost:8080", env["CONTROLHUB_DOMAIN"])
+		}
+		if env["GRAFANA_ADMIN_PASSWORD"] == "" {
+			t.Fatal("compose mode must still populate random GRAFANA_ADMIN_PASSWORD so fail-closed Compose interpolation succeeds")
+		}
+		assertEnvFileSourcesInPOSIXShell(t, res.EnvFile, env["DATABASE_DSN"])
+	})
 }
 
 func TestParseInitFlags_RejectsInvalidConsoleOriginAndFlags(t *testing.T) {
@@ -312,6 +368,7 @@ func TestParseInitFlags_RejectsInvalidConsoleOriginAndFlags(t *testing.T) {
 		{"invalid mode", []string{"--mode", "kubernetes"}},
 		{"invalid environment", []string{"--environment", "staging"}},
 		{"newline in dsn", []string{"--dsn", "u:p@tcp(127.0.0.1:3306)/db\nEVIL=1"}},
+		{"single quote in dsn", []string{"--dsn", "u:p'$(id)@tcp(127.0.0.1:3306)/db"}},
 		{"unexpected positional arg", []string{"extra-arg"}},
 	}
 

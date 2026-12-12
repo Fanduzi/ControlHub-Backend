@@ -28,7 +28,9 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
   ghcr.io/fanduzi/controlhub:v1.5.1 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 
-# Core stack (or add `--profile observability` for Prometheus + Alertmanager + Grafana)
+# Core stack (or add `--profile observability` for Prometheus + Alertmanager + Grafana;
+# on Linux hosts, grant Prometheus UID 65534 read-only access to the token file first:
+#   sudo chown 65534:65534 prometheus-metrics.token && sudo chmod 0400 prometheus-metrics.token)
 docker compose up -d
 
 # Create the initial admin operator explicitly (no default passwords ship with ControlHub)

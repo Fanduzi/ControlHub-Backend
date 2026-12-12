@@ -60,7 +60,7 @@ sudo install -o root -g root -m 0644 "$TMP_INIT/controlhub.service" /etc/systemd
 rm -rf "$TMP_INIT"
 ```
 
-> Back up `/etc/controlhub/controlhub.env` securely offline (especially `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`).
+> Back up `/etc/controlhub/controlhub.env` securely offline (especially `CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY`). `controlhub init` writes `DATABASE_DSN='...'` single-quoted (and rejects `'` in `--dsn`) so both `systemd` `EnvironmentFile=` and POSIX `sh` sourcing (`set -a && . /etc/controlhub/controlhub.env && set +a`) parse safely without shell syntax errors or expansion.
 
 ---
 

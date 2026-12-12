@@ -15,7 +15,7 @@
 	}
 
 	# Keep Prometheus /metrics strictly internal (scraped directly over controlhub_internal).
-	@metrics path /metrics
+	@metrics path /metrics /metrics/*
 	respond @metrics 403
 
 	request_body {

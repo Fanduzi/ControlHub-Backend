@@ -103,6 +103,7 @@ var complianceSensitiveValueMarkers = []string{
 	"$2a$",
 	"$2b$",
 	"$2y$",
+	"chai_",
 	"chmp_",
 	"chci_",
 	"mysql://",

@@ -18,6 +18,7 @@ type composeServiceSpec struct {
 	Restart     string            `json:"restart"`
 	ReadOnly    bool              `json:"read_only"`
 	User        string            `json:"user"`
+	Entrypoint  []string          `json:"entrypoint"`
 	CapDrop     []string          `json:"cap_drop"`
 	SecurityOpt []string          `json:"security_opt"`
 	Ports       []string          `json:"ports"`
@@ -147,6 +148,7 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		"Strict-Transport-Security",
 		"X-Content-Type-Options",
 		"X-Frame-Options",
+		"@metrics path /metrics /metrics/*",
 		"respond @metrics 403",
 	} {
 		if !strings.Contains(caddyText, want) {
@@ -184,17 +186,23 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	if grafSvc.Image != "grafana/grafana:11.6.0" {
 		t.Fatalf("grafana image = %q, want grafana/grafana:11.6.0", grafSvc.Image)
 	}
-	if !strings.HasPrefix(grafSvc.Environment["GF_SECURITY_ADMIN_PASSWORD"], "${") {
-		t.Fatalf("grafana admin password must not be hardcoded")
+	if !strings.HasPrefix(grafSvc.Environment["GF_SECURITY_ADMIN_PASSWORD"], "${GRAFANA_ADMIN_PASSWORD:?") {
+		t.Fatalf("grafana admin password must fail closed via ${GRAFANA_ADMIN_PASSWORD:?...}, got %q", grafSvc.Environment["GF_SECURITY_ADMIN_PASSWORD"])
 	}
 	assertComposeVolumeReferencesExistingFile(t, composeDir, grafSvc.Volumes, "../observability/grafana-dashboard.json")
+	if !slices.Contains(grafSvc.Volumes, "../observability/grafana-dashboard.json:/etc/grafana/dashboards/controlhub.json:ro") {
+		t.Fatalf("grafana dashboard must mount outside /var/lib/grafana volume at /etc/grafana/dashboards/controlhub.json:ro, got %v", grafSvc.Volumes)
+	}
 	assertComposeVolumeReferencesExistingFile(t, composeDir, grafSvc.Volumes, "./grafana/provisioning/datasources/prometheus.yml")
 	assertComposeVolumeReferencesExistingFile(t, composeDir, grafSvc.Volumes, "./grafana/provisioning/dashboards/dashboards.yml")
 
-	// Vault dev profile: zero hardcoded token, loopback port only.
+	// Vault dev profile: non-root entrypoint bypassing CAP_SETFCAP, zero hardcoded token, loopback port only.
 	vaultSvc := composeDoc.Services["vault"]
 	if !slices.Contains(vaultSvc.Profiles, "vault") {
 		t.Fatalf("vault must belong to profiles: [vault], got %v", vaultSvc.Profiles)
+	}
+	if vaultSvc.User != "100:1000" || !slices.Equal(vaultSvc.Entrypoint, []string{"vault"}) {
+		t.Fatalf("vault must run as user 100:1000 with entrypoint [vault] to avoid CAP_SETFCAP failure under cap_drop: [ALL], got user=%q entrypoint=%v", vaultSvc.User, vaultSvc.Entrypoint)
 	}
 	if !strings.HasPrefix(vaultSvc.Environment["VAULT_DEV_ROOT_TOKEN_ID"], "${") {
 		t.Fatalf("vault root token must not be hardcoded, got %q", vaultSvc.Environment["VAULT_DEV_ROOT_TOKEN_ID"])
@@ -272,8 +280,14 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	if err := yaml.Unmarshal(amBytes, &amCfg); err != nil {
 		t.Fatalf("parse alertmanager.yml: %v", err)
 	}
-	if !strings.Contains(string(amBytes), "http://controlhub:8080/api/v1/alert-webhooks/${CONTROLHUB_ALERTMANAGER_INTEGRATION_KEY}") {
-		t.Fatalf("alertmanager.yml missing documented ControlHub alert webhook receiver template")
+	if !strings.Contains(string(amBytes), "http://controlhub:8080/api/v1/alert-webhooks/<REPLACE_WITH_INTEGRATION_KEY>") {
+		t.Fatalf("alertmanager.yml missing documented ControlHub alert webhook receiver literal placeholder")
+	}
+	if strings.Contains(string(amBytes), "${CONTROLHUB_ALERTMANAGER_") {
+		t.Fatalf("alertmanager.yml must not use non-expanded ${...} env syntax")
+	}
+	if !strings.Contains(string(amBytes), "chown 65534:65534") {
+		t.Fatalf("alertmanager.yml must document Linux UID 65534 ownership for token file")
 	}
 
 	dsBytes, err := os.ReadFile(filepath.Join(composeDir, "grafana", "provisioning", "datasources", "prometheus.yml"))
@@ -313,12 +327,14 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	if err := yaml.Unmarshal(dashProvBytes, &dashProvCfg); err != nil {
 		t.Fatalf("parse grafana dashboards yaml: %v", err)
 	}
-	if dashProvCfg.APIVersion != 1 || len(dashProvCfg.Providers) != 1 || dashProvCfg.Providers[0].Options["path"] != "/var/lib/grafana/dashboards" {
+	if dashProvCfg.APIVersion != 1 || len(dashProvCfg.Providers) != 1 || dashProvCfg.Providers[0].Options["path"] != "/etc/grafana/dashboards" {
 		t.Fatalf("unexpected grafana dashboard provider config: %+v", dashProvCfg)
 	}
 
-	// 3. Validate deploy/compose/.env.example and deploy/systemd/controlhub.env.example have zero real secrets.
-	composeEnvExample := parseEnvFile(t, filepath.Join(composeDir, ".env.example"))
+	// 3. Validate deploy/compose/.env.example and deploy/systemd/controlhub.env.example have zero real secrets and single-quoted DATABASE_DSN.
+	composeEnvExamplePath := filepath.Join(composeDir, ".env.example")
+	composeEnvExample := parseEnvFile(t, composeEnvExamplePath)
+	assertEnvFileSourcesInPOSIXShell(t, composeEnvExamplePath, composeEnvExample["DATABASE_DSN"])
 	if composeEnvExample["CONTROLHUB_IMAGE"] != "ghcr.io/fanduzi/controlhub:v1.5.1" {
 		t.Fatalf("deploy/compose/.env.example CONTROLHUB_IMAGE = %q, want ghcr.io/fanduzi/controlhub:v1.5.1", composeEnvExample["CONTROLHUB_IMAGE"])
 	}
@@ -328,7 +344,8 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 		}
 	}
 
-	systemdEnvBytes, err := os.ReadFile(filepath.Join(systemdDir, "controlhub.env.example"))
+	systemdEnvExamplePath := filepath.Join(systemdDir, "controlhub.env.example")
+	systemdEnvBytes, err := os.ReadFile(systemdEnvExamplePath)
 	if err != nil {
 		t.Fatalf("read deploy/systemd/controlhub.env.example: %v", err)
 	}
@@ -336,6 +353,7 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse deploy/systemd/controlhub.env.example: %v", err)
 	}
+	assertEnvFileSourcesInPOSIXShell(t, systemdEnvExamplePath, systemdEnvExample["DATABASE_DSN"])
 	for _, k := range []string{"JWT_SECRET", "CONTROLHUB_BFF_SESSION_KEY", "CONTROLHUB_CREDENTIAL_ENCRYPTION_KEY", "CONTROLHUB_METRICS_TOKEN"} {
 		if !strings.HasPrefix(systemdEnvExample[k], "REPLACE_ME") {
 			t.Fatalf("deploy/systemd/controlhub.env.example %s must be a REPLACE_ME placeholder, got %q", k, systemdEnvExample[k])

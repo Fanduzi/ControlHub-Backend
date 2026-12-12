@@ -43,9 +43,10 @@ docker compose up -d
 
 ### Full Stack with Prometheus + Alertmanager + Pre-Provisioned Grafana
 
-On rootful Linux Docker hosts, ensure Prometheus (`uid 65534`) can read `prometheus-metrics.token` (for example `sudo chown 65534:65534 prometheus-metrics.token && sudo chmod 0400 prometheus-metrics.token`) before starting the observability profile:
+Ensure `./prometheus-metrics.token` exists (created by `controlhub init`; do **not** start `--profile observability` before running `controlhub init` or Docker will create an empty directory at that path). On Linux Docker hosts, grant Prometheus (`uid 65534`) read-only access to the `0600` token file before starting:
 
 ```bash
+sudo chown 65534:65534 prometheus-metrics.token && sudo chmod 0400 prometheus-metrics.token
 docker compose --profile observability up -d
 ```
 
@@ -82,9 +83,13 @@ All 10 read-only checks (`jwt_secret`, `database`, `schema`, `credential_vault`,
 
 ## 5. Optional: Route Alertmanager Alerts Back to ControlHub
 
-1. Sign in to ControlHub and create an **`alertmanager`** integration under **Settings → Alert Integrations**.
-2. Save the one-time `chai_` secret into `./alertmanager-controlhub.token` (`chmod 0600`) and mount it into `alertmanager` at `/etc/alertmanager/secrets/controlhub_alertmanager_token:ro`.
-3. Uncomment the `controlhub-incidents` receiver in `deploy/compose/alertmanager.yml`, insert your `integrationKey`, and switch `route.receiver` from `default-noop` to `controlhub-incidents`.
+1. Sign in to ControlHub and create an **`alertmanager`** integration (Bearer auth mode, HMAC disabled) under **Settings → Alert Integrations**.
+2. Save the one-time `chai_` secret into `./alertmanager-controlhub.token` (`chmod 0600`). On Linux Docker hosts, grant Alertmanager (`uid 65534`) read-only ownership before starting:
+   ```bash
+   sudo chown 65534:65534 alertmanager-controlhub.token && sudo chmod 0400 alertmanager-controlhub.token
+   ```
+   Mount `./alertmanager-controlhub.token:/etc/alertmanager/secrets/controlhub_alertmanager_token:ro` under `services.alertmanager.volumes` in `deploy/compose/docker-compose.yml`.
+3. Uncomment the `controlhub-incidents` receiver in `deploy/compose/alertmanager.yml`, replace `<REPLACE_WITH_INTEGRATION_KEY>` literally with your `integrationKey` (Alertmanager does not expand `${ENV_VAR}` in YAML), and switch `route.receiver` from `default-noop` to `controlhub-incidents`.
 4. Reload Alertmanager: `docker compose --profile observability restart alertmanager`.
 
 ---
@@ -94,9 +99,10 @@ All 10 read-only checks (`jwt_secret`, `database`, `schema`, `credential_vault`,
 For local **non-production** testing of `ev1.` external envelope KMS without Kubernetes:
 
 1. Set `CONTROLHUB_ENVIRONMENT=nonproduction`, `CONTROLHUB_KMS_ALLOW_INSECURE_HTTP=on`, and `VAULT_DEV_ROOT_TOKEN_ID=<random-dev-token>` in `.env`.
-2. Start Vault alongside the core stack:
+2. Start Vault alongside the core stack, source `.env` (safe because `DATABASE_DSN='...'` is single-quoted), and initialize the Transit key:
    ```bash
    docker compose --profile vault up -d
+   set -a && . ./.env && set +a
    docker compose exec -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN="$VAULT_DEV_ROOT_TOKEN_ID" \
      vault vault secrets enable transit
    docker compose exec -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN="$VAULT_DEV_ROOT_TOKEN_ID" \
@@ -111,6 +117,8 @@ For local **non-production** testing of `ev1.` external envelope KMS without Kub
 ## 7. Upgrades & Backups
 
 ### Consistent MySQL Backup
+
+Because `controlhub init` single-quotes `DATABASE_DSN='...'`, `. ./.env` sources safely in POSIX `sh` / `bash`:
 
 ```bash
 set -a && . ./.env && set +a

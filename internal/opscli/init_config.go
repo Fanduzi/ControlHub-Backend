@@ -136,8 +136,8 @@ func validateInitConfig(cfg InitConfig) (InitConfig, error) {
 	cfg.ConsoleOrigin = normOrigin
 
 	if cfg.DSN != "" {
-		if hasInitControlChar(cfg.DSN) {
-			return InitConfig{}, errors.New("--dsn must not contain newlines or control characters")
+		if hasInitControlChar(cfg.DSN) || strings.ContainsRune(cfg.DSN, '\'') {
+			return InitConfig{}, errors.New("--dsn must not contain single quotes, newlines, or control characters")
 		}
 		if _, err := NormalizeMySQLDSNForMigrations(cfg.DSN); err != nil {
 			return InitConfig{}, fmt.Errorf("invalid --dsn: %w", err)
@@ -349,15 +349,14 @@ func generateInitSecrets(withObs, withGrafana bool) (initSecrets, error) {
 		}
 		defer clear(tokRaw)
 		out.metricsToken = hex.EncodeToString(tokRaw)
-
-		if withGrafana {
-			grafRaw, err := randomBytes(18)
-			if err != nil {
-				return initSecrets{}, err
-			}
-			defer clear(grafRaw)
-			out.grafanaAdminPass = base64.RawURLEncoding.EncodeToString(grafRaw)
+	}
+	if withGrafana {
+		grafRaw, err := randomBytes(18)
+		if err != nil {
+			return initSecrets{}, err
 		}
+		defer clear(grafRaw)
+		out.grafanaAdminPass = base64.RawURLEncoding.EncodeToString(grafRaw)
 	}
 
 	return out, nil
@@ -375,6 +374,11 @@ func extractOriginDomain(consoleOrigin string) string {
 	u, err := url.Parse(consoleOrigin)
 	if err != nil || u == nil {
 		return "localhost"
+	}
+	// Preserve explicit http:// scheme (and port) for nonproduction HTTP origins
+	// so Caddy does not upgrade to HTTPS and mismatch CONTROLHUB_BFF_CONSOLE_ORIGIN.
+	if strings.EqualFold(u.Scheme, "http") {
+		return consoleOrigin
 	}
 	if strings.EqualFold(u.Scheme, "https") && u.Port() != "" && u.Port() != "443" {
 		return u.Host
@@ -424,8 +428,8 @@ func renderInitEnvFile(cfg InitConfig, sec initSecrets) string {
 		b.WriteString("APP_PORT=8080\n")
 	}
 
-	b.WriteString("# Core ControlHub runtime configuration\n")
-	b.WriteString("DATABASE_DSN=" + dsn + "\n")
+	b.WriteString("# Core ControlHub runtime configuration (DATABASE_DSN is single-quoted for safe POSIX sh/systemd/Compose parsing)\n")
+	b.WriteString("DATABASE_DSN='" + dsn + "'\n")
 	b.WriteString("CONTROLHUB_ENVIRONMENT=" + cfg.Environment + "\n")
 	if cfg.Mode == InitModeSystemd {
 		b.WriteString("CONTROLHUB_REPLICA_ID=controlhub-vm-1\n")
@@ -445,16 +449,14 @@ func renderInitEnvFile(cfg InitConfig, sec initSecrets) string {
 	if cfg.WithObservability {
 		b.WriteString("CONTROLHUB_METRICS_ENABLED=on\n")
 		b.WriteString("CONTROLHUB_METRICS_TOKEN=" + sec.metricsToken + "\n")
-		if cfg.Mode == InitModeCompose {
-			b.WriteString("\n# Optional observability profile (--profile observability)\n")
-			b.WriteString("GRAFANA_ADMIN_USER=admin\n")
-			b.WriteString("GRAFANA_ADMIN_PASSWORD=" + sec.grafanaAdminPass + "\n")
-			b.WriteString("# Optional Alertmanager -> ControlHub alert intake webhook routing:\n")
-			b.WriteString("# CONTROLHUB_ALERTMANAGER_INTEGRATION_KEY=\n")
-			b.WriteString("# CONTROLHUB_ALERTMANAGER_BEARER_TOKEN=\n")
-		}
 	} else {
 		b.WriteString("CONTROLHUB_METRICS_ENABLED=off\n")
+	}
+	if cfg.Mode == InitModeCompose {
+		b.WriteString("\n# Optional observability profile (--profile observability; Grafana password never defaults to 'admin')\n")
+		b.WriteString("GRAFANA_ADMIN_USER=admin\n")
+		b.WriteString("GRAFANA_ADMIN_PASSWORD=" + sec.grafanaAdminPass + "\n")
+		b.WriteString("# To route Alertmanager alerts back into ControlHub, edit deploy/compose/alertmanager.yml (see deploy/compose/README.md).\n")
 	}
 
 	b.WriteString("\n# Optional OIDC / SSO login (disabled when CONTROLHUB_OIDC_ISSUER is unset)\n")
@@ -576,6 +578,8 @@ func printInitSummary(out io.Writer, cfg InitConfig, res InitResult) {
 		fmt.Fprintln(out, "       docker compose up -d")
 		if cfg.WithObservability {
 			fmt.Fprintln(out, "     Or include Prometheus + Alertmanager + pre-provisioned Grafana:")
+			fmt.Fprintf(out, "       # On Linux hosts, grant Prometheus (UID 65534) read-only access to the bearer token first:\n")
+			fmt.Fprintf(out, "       sudo chown 65534:65534 %s && sudo chmod 0400 %s\n", res.MetricsTokenFile, res.MetricsTokenFile)
 			fmt.Fprintln(out, "       docker compose --profile observability up -d")
 		}
 		fmt.Fprintln(out, "  2. Bootstrap the first admin operator (password is never stored in .env):")

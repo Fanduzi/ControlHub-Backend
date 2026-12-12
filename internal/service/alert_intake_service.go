@@ -46,12 +46,14 @@ type IngestAlertTxInput struct {
 
 // IngestAlertTxOutcome reports the atomic outcome of persisting one alert.
 type IngestAlertTxOutcome struct {
-	Suppressed      bool
-	Resolved        bool
-	IncidentCreated bool
-	IncidentUpdated bool
-	StormCapped     bool
-	IncidentKey     string
+	Suppressed        bool
+	Resolved          bool
+	IncidentCreated   bool
+	IncidentUpdated   bool
+	IncidentMitigated bool
+	IncidentSeverity  string
+	StormCapped       bool
+	IncidentKey       string
 }
 
 // AlertIngestRateLimitStore backs multi-replica shared rate limiting for both
@@ -217,16 +219,19 @@ func (s *AlertIntakeService) Ingest(
 	// Single batched correlation pass + single active-silences query per request ([W1-P0-6]).
 	correlations, err := s.repo.CorrelateAlertBatch(ctx, *rec, alerts)
 	if err != nil {
+		s.recordIntake(rec.Provider, "rejected")
 		return model.AlertIngestResult{}, err
 	}
 	activeSilences, err := s.repo.ListActiveSilencesAt(ctx, now)
 	if err != nil {
+		s.recordIntake(rec.Provider, "rejected")
 		return model.AlertIngestResult{}, err
 	}
 	var activeMaintWindows []model.GovernanceWindow
 	if s.maintWindows != nil {
 		activeMaintWindows, err = s.maintWindows.ListActiveMaintenanceWindowsAt(ctx, now)
 		if err != nil {
+			s.recordIntake(rec.Provider, "rejected")
 			return model.AlertIngestResult{}, err
 		}
 	}
@@ -260,6 +265,7 @@ func (s *AlertIntakeService) Ingest(
 				ActiveMaintenanceWindows: activeMaintWindows,
 			})
 			if gateErr != nil {
+				s.recordIntake(rec.Provider, "rejected")
 				return model.AlertIngestResult{}, gateErr
 			}
 			if !decision.Page {
@@ -303,9 +309,15 @@ func (s *AlertIntakeService) Ingest(
 		}
 		if outcome.Resolved {
 			result.Resolved++
-			if s.onIncident != nil && outcome.IncidentKey != "" {
-				s.onIncident(cappedSev, "resolved")
+		}
+		// [W1-P1-2]: alerts never auto-resolve incidents; only emit mitigated when
+		// the final linked firing alert clears and transitions the incident.
+		if outcome.IncidentMitigated && s.onIncident != nil {
+			sev := outcome.IncidentSeverity
+			if sev == "" {
+				sev = cappedSev
 			}
+			s.onIncident(sev, "mitigated")
 		}
 		if outcome.IncidentCreated {
 			result.IncidentsCreated++

@@ -17,6 +17,7 @@ func TestScrubComplianceString_RedactsTrimmedAndEmbeddedSecrets(t *testing.T) {
 		{"embedded wh1", "note", "legacy webhook wh1.v1.deadbeef"},
 		{"embedded argon2", "note", "hash=$argon2id$v=19$m=65536,t=3,p=2$abc$def"},
 		{"embedded bcrypt", "note", "legacy $2a$10$abcdefghijklmnopqrstuv"},
+		{"embedded chai token", "note", "invalid alert integration secret chai_live_secret_777"},
 		{"embedded chmp token", "note", "invalid machine credential chmp_live_secret_999"},
 		{"embedded chci token", "note", "bad ci receipt token chci_secret_abc123"},
 		{"embedded mysql dsn", "note", "connect mysql://root:s3cr3t@10.0.0.5:3306/app"},
