@@ -74,3 +74,21 @@ func wireOpsMetrics(
 	// Note: ops.expiryRadarSvc metrics observer is wired inside
 	// buildSchedulerSubsystems before builtinScheduler.Start() (P2-6).
 }
+
+// wirePhase3Metrics connects v1.7.0 Phase 3 SQL precheck and team snippet
+// services to the zero-DB-scrape Prometheus registry (ADR-6 / W1-P0-6).
+func wirePhase3Metrics(
+	reg *metrics.Registry,
+	sqlPrecheckSvc *service.SQLPrecheckService,
+	teamSnippetSvc *service.TeamSQLSnippetService,
+) {
+	if reg == nil {
+		return
+	}
+	if sqlPrecheckSvc != nil {
+		sqlPrecheckSvc.WithMetricsObserver(reg.RecordSQLPrecheck)
+	}
+	if teamSnippetSvc != nil {
+		teamSnippetSvc.WithMetricsObserver(reg.RecordTeamSnippet)
+	}
+}

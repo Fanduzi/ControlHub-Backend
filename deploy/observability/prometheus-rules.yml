@@ -255,3 +255,24 @@ groups:
         annotations:
           summary: "Critical expiry radar alert on {{ $labels.item_kind }} ({{ $labels.bucket }})"
           description: "Expiry radar emitted a critical ({{ $labels.bucket }}) alert for {{ $labels.item_kind }}; review /expiry-radar to renew certificates or rotate credentials before outage."
+
+  - name: controlhub.sql_precheck
+    interval: 30s
+    rules:
+      - alert: ControlHubSQLPrecheckLiveFailures
+        expr: sum by (engine) (increase(controlhub_sql_prechecks_total{result="live_failed"}[15m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQL change live target prechecks failing on {{ $labels.engine }}"
+          description: "At least 3 live read-only target SQL change prechecks failed for {{ $labels.engine }} over the last 15 minutes; check target read-only credentials, connectivity, and timeouts."
+
+      - alert: ControlHubSQLPrecheckCriticalSpike
+        expr: sum by (engine) (increase(controlhub_sql_prechecks_total{risk_level="critical"}[15m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in critical-risk SQL change prechecks on {{ $labels.engine }}"
+          description: "At least 5 SQL change prechecks were flagged with critical risk on {{ $labels.engine }} over the last 15 minutes; review pending /changes requests carefully before admin acknowledgement."

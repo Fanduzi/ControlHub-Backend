@@ -241,6 +241,16 @@ func writeGovernanceError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "change_approval_expired", err.Error())
 	case errors.Is(err, service.ErrChangeFreezeActive):
 		writeJSONError(w, http.StatusConflict, "change_freeze_active", err.Error())
+	case errors.Is(err, service.ErrChangeSQLCriticalAckRequired):
+		writeJSONError(w, http.StatusConflict, "change_sql_critical_ack_required", err.Error())
+	case errors.Is(err, service.ErrSQLPrecheckNotFound):
+		writeJSONError(w, http.StatusNotFound, "sql_precheck_not_found", err.Error())
+	case errors.Is(err, service.ErrSQLPrecheckTargetUnsupported):
+		writeJSONError(w, http.StatusConflict, "sql_precheck_target_unsupported", err.Error())
+	case errors.Is(err, service.ErrTeamSnippetNotFound):
+		writeJSONError(w, http.StatusNotFound, "team_snippet_not_found", err.Error())
+	case errors.Is(err, service.ErrTeamSnippetConflict):
+		writeJSONError(w, http.StatusConflict, "team_snippet_conflict", err.Error())
 	case errors.Is(err, service.ErrRunbookTargetNotFound):
 		writeJSONError(w, http.StatusNotFound, "runbook_target_not_found", err.Error())
 	case errors.Is(err, service.ErrRunbookTargetConflict):

@@ -695,7 +695,7 @@ func TestV130Wave2AuditFollowUps_RewrapDBClockAndDelegatedScope(t *testing.T) {
 			t.Fatalf("submit change: %v", err)
 		}
 		// Approve with skewedPast (-2h) and 1h TTL: if Go clock had been used, approval_expires_at would ALREADY be expired (-1h)!
-		approved, err := crRepo.ApproveChangeRequestWithAudit(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), service.AuthenticatedUser{ID: appUserID, Role: "editor"}, created.ID, 1*time.Hour, skewedPast)
+		approved, err := crRepo.ApproveChangeRequestWithAudit(model.WithAccessScope(context.Background(), model.UnrestrictedAccessScope()), service.AuthenticatedUser{ID: appUserID, Role: "editor"}, created.ID, 1*time.Hour, model.ChangeRequestApproveRequest{}, skewedPast)
 		if err != nil {
 			t.Fatalf("approve change: %v", err)
 		}

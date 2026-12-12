@@ -49,8 +49,18 @@ func TestOpenAPIUsesTheOperatorAccessBoundary(t *testing.T) {
 		}
 		switch op.Class {
 		case operatoraccess.AuthenticatedRead:
-			if operation.Responses.Value("403") != nil {
-				t.Fatalf("%s %s must not document a role-only 403 (editor-readable)", op.Method, op.Path)
+			if resp := operation.Responses.Value("403"); resp != nil {
+				desc := ""
+				if resp.Value != nil && resp.Value.Description != nil {
+					desc = strings.ToLower(*resp.Value.Description)
+				}
+				if !strings.Contains(desc, "mfa") ||
+					strings.Contains(desc, "admin") ||
+					strings.Contains(desc, "editor") ||
+					strings.Contains(desc, "viewer") ||
+					strings.Contains(desc, "role") {
+					t.Fatalf("%s %s must not document a role-only 403 (editor-readable), got %q", op.Method, op.Path, desc)
+				}
 			}
 		case operatoraccess.FreshAnyRole:
 			if resp := operation.Responses.Value("403"); resp != nil && resp.Value != nil && resp.Value.Description != nil &&

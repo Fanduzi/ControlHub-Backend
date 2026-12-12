@@ -80,6 +80,8 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		ScheduledJobService:          &boundaryScheduledJobStub{},
 		ExpiryRadarService:           &boundaryExpiryRadarStub{},
 		StatusPageService:            &boundaryStatusPageStub{},
+		SQLPrecheckService:           &boundarySQLPrecheckStub{},
+		TeamSQLSnippetService:        &boundaryTeamSnippetStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -604,6 +606,14 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"resourceId":1,"displayName":"Checkout API","componentGroup":"Core Services","description":"Customer checkout service"}`
 	case "PATCH /admin/status-page/components/{id}":
 		return `{"displayName":"Checkout API v2","isPublished":true}`
+	case "POST /changes/sql-lint":
+		return `{"engine":"mysql","sql":"SELECT 1"}`
+	case "POST /changes/{id}/sql-prechecks":
+		return `{"engine":"mysql","sql":"SELECT 1"}`
+	case "POST /query/team-snippets":
+		return `{"name":"Boundary Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`
+	case "PATCH /query/team-snippets/{id}":
+		return `{"expectedVersion":1,"name":"Boundary Snippet v2"}`
 	default:
 		return ""
 	}
@@ -1449,4 +1459,77 @@ func (*boundaryStatusPageStub) GetOverview(context.Context, service.Authenticate
 		RecentIncidents:    []model.StatusOverviewIncident{},
 		MaintenanceWindows: []model.StatusOverviewMaintenanceWindow{},
 	}, nil
+}
+
+type boundarySQLPrecheckStub struct{}
+
+func (*boundarySQLPrecheckStub) LintPreview(_ context.Context, _ service.AuthenticatedUser, req model.SQLLintRequest) (model.SQLLintResponse, error) {
+	return model.SQLLintResponse{
+		Engine:         req.Engine,
+		SQLSHA256:      strings.Repeat("a", 64),
+		StatementCount: 1,
+		RiskLevel:      "low",
+		Findings:       []model.SQLPrecheckFinding{},
+	}, nil
+}
+func (*boundarySQLPrecheckStub) List(_ context.Context, _ uint64, page, pageSize int) (model.ChangeSQLPrecheckListResponse, error) {
+	p, ps := model.NormalizePagination(page, pageSize)
+	return model.ChangeSQLPrecheckListResponse{Items: []model.ChangeSQLPrecheck{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+func (*boundarySQLPrecheckStub) Get(_ context.Context, changeID, precheckID uint64) (model.ChangeSQLPrecheck, error) {
+	return model.ChangeSQLPrecheck{
+		ID:               precheckID,
+		ChangeRequestID:  changeID,
+		ChangeSpecSHA256: strings.Repeat("b", 64),
+		Engine:           "mysql",
+		SQLText:          "SELECT 1",
+		SQLSHA256:        strings.Repeat("a", 64),
+		StatementCount:   1,
+		RiskLevel:        "low",
+		Findings:         []model.SQLPrecheckFinding{},
+		LiveCheckStatus:  model.LiveCheckStatusNotRequested,
+		CreatedByUserID:  1,
+		CreatedAt:        time.Now().UTC(),
+	}, nil
+}
+func (*boundarySQLPrecheckStub) Attach(_ context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLPrecheckCreateRequest) (model.ChangeSQLPrecheck, error) {
+	return model.ChangeSQLPrecheck{
+		ID:               1,
+		ChangeRequestID:  changeID,
+		ChangeSpecSHA256: strings.Repeat("b", 64),
+		Engine:           req.Engine,
+		SQLText:          req.SQL,
+		SQLSHA256:        strings.Repeat("a", 64),
+		StatementCount:   1,
+		RiskLevel:        "low",
+		Findings:         []model.SQLPrecheckFinding{},
+		LiveCheckStatus:  model.LiveCheckStatusNotRequested,
+		CreatedByUserID:  actor.ID,
+		CreatedAt:        time.Now().UTC(),
+	}, nil
+}
+
+type boundaryTeamSnippetStub struct{}
+
+func (*boundaryTeamSnippetStub) List(_ context.Context, q model.TeamSQLSnippetListQuery) (model.TeamSQLSnippetListResponse, error) {
+	p, ps := model.NormalizePagination(q.Page, q.PageSize)
+	return model.TeamSQLSnippetListResponse{Items: []model.TeamSQLSnippet{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+func (*boundaryTeamSnippetStub) Get(_ context.Context, id uint64) (model.TeamSQLSnippet, error) {
+	now := time.Now().UTC()
+	teamID := uint64(1)
+	return model.TeamSQLSnippet{ID: id, Name: "Boundary Snippet", EngineType: model.SnippetEngineMySQL, Statement: "SELECT 1", Tags: []string{}, OwningTeamID: &teamID, Version: 1, CreatedByUserID: 1, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryTeamSnippetStub) Create(_ context.Context, actor service.AuthenticatedUser, req model.TeamSQLSnippetCreateRequest) (model.TeamSQLSnippet, error) {
+	now := time.Now().UTC()
+	return model.TeamSQLSnippet{ID: 1, Name: req.Name, EngineType: req.EngineType, Statement: req.Statement, Tags: []string{}, IsGlobal: req.IsGlobal, OwningTeamID: req.OwningTeamID, Version: 1, CreatedByUserID: actor.ID, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryTeamSnippetStub) Update(_ context.Context, actor service.AuthenticatedUser, id uint64, req model.TeamSQLSnippetPatchRequest) (model.TeamSQLSnippet, error) {
+	now := time.Now().UTC()
+	teamID := uint64(1)
+	u := actor.ID
+	return model.TeamSQLSnippet{ID: id, Name: "Boundary Snippet v2", EngineType: model.SnippetEngineMySQL, Statement: "SELECT 1", Tags: []string{}, OwningTeamID: &teamID, Version: req.ExpectedVersion + 1, CreatedByUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryTeamSnippetStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
 }
