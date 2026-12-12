@@ -1,0 +1,333 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/sqllint"
+)
+
+// ChangePrecheckParent carries scoped parent metadata required before running
+// out-of-transaction live target inspection.
+type ChangePrecheckParent struct {
+	ID              uint64
+	Status          string
+	SpecSHA256      string
+	ResourceID      *uint64
+	EnvironmentTier *string
+}
+
+// AttachSQLPrecheckInput holds the immutable fields persisted by
+// SQLPrecheckRepository.AttachChangeSQLPrecheckWithAudit.
+type AttachSQLPrecheckInput struct {
+	Engine                string
+	TargetResourceID      *uint64
+	TargetEnvironmentTier *string
+	DatabaseName          string
+	SchemaName            string
+	SQLText               string
+	SQLSHA256             string
+	StatementCount        int
+	RiskLevel             string
+	HasCriticalFindings   bool
+	FindingsTruncated     bool
+	FindingsJSON          json.RawMessage
+	LiveCheckStatus       string
+	ImpactJSON            json.RawMessage
+}
+
+// SQLPrecheckRepository persists append-only change_sql_prechecks evidence
+// under live AccessScope and atomic change.sql_precheck.attached auditing.
+type SQLPrecheckRepository interface {
+	GetChangeRequestPrecheckParent(ctx context.Context, changeID uint64) (ChangePrecheckParent, error)
+	ListChangeSQLPrechecks(ctx context.Context, changeID uint64, page, pageSize int) ([]model.ChangeSQLPrecheck, int, error)
+	GetChangeSQLPrecheckByID(ctx context.Context, changeID, precheckID uint64) (model.ChangeSQLPrecheck, *string, error)
+	AttachChangeSQLPrecheckWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, in AttachSQLPrecheckInput) (model.ChangeSQLPrecheck, error)
+}
+
+// SQLPrecheckMetricsObserver records low-cardinality SQL precheck counters and latencies.
+type SQLPrecheckMetricsObserver func(engine, riskLevel, result, mode string, duration time.Duration)
+
+// SQLPrecheckService orchestrates stateless SQL lint previews, immutable change
+// precheck attachment, and out-of-transaction read-only live target inspection.
+type SQLPrecheckService struct {
+	repo       SQLPrecheckRepository
+	inspector  *SQLPrecheckInspector
+	clock      Clock
+	onPrecheck SQLPrecheckMetricsObserver
+}
+
+// NewSQLPrecheckService constructs a SQLPrecheckService.
+func NewSQLPrecheckService(repo SQLPrecheckRepository, inspector *SQLPrecheckInspector, clock Clock) *SQLPrecheckService {
+	if clock == nil {
+		clock = realSystemClock{}
+	}
+	return &SQLPrecheckService{
+		repo:      repo,
+		inspector: inspector,
+		clock:     clock,
+	}
+}
+
+// WithMetricsObserver attaches a bounded-cardinality metrics hook (ADR-6).
+func (s *SQLPrecheckService) WithMetricsObserver(fn SQLPrecheckMetricsObserver) *SQLPrecheckService {
+	if s != nil {
+		s.onPrecheck = fn
+	}
+	return s
+}
+
+func (s *SQLPrecheckService) recordPrecheck(engine, riskLevel, result, mode string, started time.Time) {
+	if s != nil && s.onPrecheck != nil {
+		s.onPrecheck(engine, riskLevel, result, mode, s.clock.Now().Sub(started))
+	}
+}
+
+// LintPreview runs pure-Go static SQL lint without touching any database.
+func (s *SQLPrecheckService) LintPreview(_ context.Context, actor AuthenticatedUser, req model.SQLLintRequest) (model.SQLLintResponse, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.SQLLintResponse{}, ErrQueryCredentialForbidden
+	}
+	started := s.clock.Now()
+	res, err := sqllint.Lint(req.Engine, req.SQL)
+	if err != nil {
+		if normEng, nErr := sqllint.NormalizeEngine(req.Engine); nErr == nil {
+			s.recordPrecheck(normEng, sqllint.SeverityLow, "rejected", "lint_only", started)
+		}
+		if errors.Is(err, sqllint.ErrInvalidInput) {
+			return model.SQLLintResponse{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		return model.SQLLintResponse{}, err
+	}
+	s.recordPrecheck(res.Engine, res.RiskLevel, "lint_only", "lint_only", started)
+	return model.SQLLintResponse{
+		Engine:              res.Engine,
+		SQLSHA256:           res.SQLSHA256,
+		StatementCount:      res.StatementCount,
+		RiskLevel:           res.RiskLevel,
+		HasCriticalFindings: res.HasCriticalFindings,
+		FindingsTruncated:   res.FindingsTruncated,
+		Findings:            toModelFindings(res.Findings),
+	}, nil
+}
+
+// List returns paginated immutable SQL prechecks for changeID newest-first.
+func (s *SQLPrecheckService) List(ctx context.Context, changeID uint64, page, pageSize int) (model.ChangeSQLPrecheckListResponse, error) {
+	if changeID == 0 {
+		return model.ChangeSQLPrecheckListResponse{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	if pageSize > model.MaxSQLPrecheckListPageSize {
+		pageSize = model.MaxSQLPrecheckListPageSize
+	}
+	page, pageSize = model.NormalizePagination(page, pageSize)
+
+	parent, err := s.repo.GetChangeRequestPrecheckParent(ctx, changeID)
+	if err != nil {
+		return model.ChangeSQLPrecheckListResponse{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, parent.EnvironmentTier); err != nil {
+		return model.ChangeSQLPrecheckListResponse{}, err
+	}
+
+	items, total, err := s.repo.ListChangeSQLPrechecks(ctx, changeID, page, pageSize)
+	if err != nil {
+		return model.ChangeSQLPrecheckListResponse{}, err
+	}
+	if items == nil {
+		items = []model.ChangeSQLPrecheck{}
+	}
+	return model.ChangeSQLPrecheckListResponse{
+		Items:    items,
+		PageInfo: model.NewPageInfo(page, pageSize, total),
+	}, nil
+}
+
+// Get retrieves one immutable SQL precheck by (changeID, precheckID).
+func (s *SQLPrecheckService) Get(ctx context.Context, changeID, precheckID uint64) (model.ChangeSQLPrecheck, error) {
+	if changeID == 0 || precheckID == 0 {
+		return model.ChangeSQLPrecheck{}, fmt.Errorf("%w: change id and precheck id must be positive", ErrValidationFailed)
+	}
+	item, envTier, err := s.repo.GetChangeSQLPrecheckByID(ctx, changeID, precheckID)
+	if err != nil {
+		return model.ChangeSQLPrecheck{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, envTier); err != nil {
+		return model.ChangeSQLPrecheck{}, err
+	}
+	return item, nil
+}
+
+// Attach runs static lint, executes optional read-only live target impact
+// inspection strictly outside the control-plane DB transaction, then persists
+// one append-only change_sql_prechecks row and atomic audit event.
+func (s *SQLPrecheckService) Attach(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLPrecheckCreateRequest,
+) (model.ChangeSQLPrecheck, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeSQLPrecheck{}, ErrQueryCredentialForbidden
+	}
+	if changeID == 0 {
+		return model.ChangeSQLPrecheck{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	if err := validateOptionalPositiveID("targetResourceId", req.TargetResourceID); err != nil {
+		return model.ChangeSQLPrecheck{}, err
+	}
+
+	var dbName, schemaName string
+	if req.Database != nil {
+		v, err := model.ValidatePlainTextInput("database", *req.Database, 0, model.MaxSQLPrecheckIdentifier, false)
+		if err != nil {
+			return model.ChangeSQLPrecheck{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		dbName = v
+	}
+	if req.Schema != nil {
+		v, err := model.ValidatePlainTextInput("schema", *req.Schema, 0, model.MaxSQLPrecheckIdentifier, false)
+		if err != nil {
+			return model.ChangeSQLPrecheck{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		schemaName = v
+	}
+
+	started := s.clock.Now()
+	mode := "lint_only"
+	if req.TargetResourceID != nil {
+		mode = "live_impact"
+	}
+
+	// Pre-flight check on parent change BEFORE spending target DB round-trips.
+	parent, err := s.repo.GetChangeRequestPrecheckParent(ctx, changeID)
+	if err != nil {
+		return model.ChangeSQLPrecheck{}, err
+	}
+	if parent.Status != model.ChangeStatusDraft && parent.Status != model.ChangeStatusPendingApproval {
+		return model.ChangeSQLPrecheck{}, ErrChangeInvalidTransition
+	}
+	if err := RequireMFAForProductionTier(ctx, parent.EnvironmentTier); err != nil {
+		return model.ChangeSQLPrecheck{}, err
+	}
+
+	lintRes, err := sqllint.Lint(req.Engine, req.SQL)
+	if err != nil {
+		if normEng, nErr := sqllint.NormalizeEngine(req.Engine); nErr == nil {
+			s.recordPrecheck(normEng, sqllint.SeverityLow, "rejected", mode, started)
+		}
+		if errors.Is(err, sqllint.ErrInvalidInput) {
+			return model.ChangeSQLPrecheck{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		return model.ChangeSQLPrecheck{}, err
+	}
+
+	liveStatus := model.LiveCheckStatusNotRequested
+	var (
+		targetTierPtr *string
+		impactPtr     *model.SQLPrecheckImpact
+		allFindings   = append([]sqllint.Finding(nil), lintRes.Findings...)
+	)
+
+	if req.TargetResourceID != nil {
+		if s.inspector == nil {
+			s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)
+			return model.ChangeSQLPrecheck{}, ErrSQLPrecheckTargetUnsupported
+		}
+		outcome, inspErr := s.inspector.Inspect(ctx, SQLPrecheckInspectionInput{
+			Actor:            actor,
+			LintResult:       lintRes,
+			TargetResourceID: *req.TargetResourceID,
+			Database:         dbName,
+			Schema:           schemaName,
+		})
+		if inspErr != nil {
+			s.recordPrecheck(lintRes.Engine, lintRes.RiskLevel, "rejected", mode, started)
+			return model.ChangeSQLPrecheck{}, inspErr
+		}
+		liveStatus = outcome.LiveCheckStatus
+		if outcome.TargetEnvironmentTier != "" {
+			tier := outcome.TargetEnvironmentTier
+			targetTierPtr = &tier
+		}
+		dbName = outcome.DatabaseName
+		schemaName = outcome.SchemaName
+		impactPtr = outcome.Impact
+		if len(outcome.LiveFindings) > 0 {
+			allFindings = append(allFindings, outcome.LiveFindings...)
+		}
+	}
+
+	finalFindings, riskLevel, hasCritical, truncated := sqllint.FinalizeFindings(allFindings)
+	if lintRes.HasCriticalFindings {
+		hasCritical = true
+		riskLevel = sqllint.SeverityCritical
+	}
+	if lintRes.FindingsTruncated {
+		truncated = true
+	}
+
+	modelFindings := toModelFindings(finalFindings)
+	findingsBytes, err := json.Marshal(modelFindings)
+	if err != nil {
+		return model.ChangeSQLPrecheck{}, fmt.Errorf("marshal sql precheck findings: %w", err)
+	}
+	var impactBytes json.RawMessage
+	if impactPtr != nil {
+		b, mErr := json.Marshal(impactPtr)
+		if mErr != nil {
+			return model.ChangeSQLPrecheck{}, fmt.Errorf("marshal sql precheck impact: %w", mErr)
+		}
+		impactBytes = b
+	}
+
+	saved, err := s.repo.AttachChangeSQLPrecheckWithAudit(ctx, actor, changeID, AttachSQLPrecheckInput{
+		Engine:                lintRes.Engine,
+		TargetResourceID:      req.TargetResourceID,
+		TargetEnvironmentTier: targetTierPtr,
+		DatabaseName:          dbName,
+		SchemaName:            schemaName,
+		SQLText:               req.SQL,
+		SQLSHA256:             lintRes.SQLSHA256,
+		StatementCount:        lintRes.StatementCount,
+		RiskLevel:             riskLevel,
+		HasCriticalFindings:   hasCritical,
+		FindingsTruncated:     truncated,
+		FindingsJSON:          findingsBytes,
+		LiveCheckStatus:       liveStatus,
+		ImpactJSON:            impactBytes,
+	})
+	if err != nil {
+		s.recordPrecheck(lintRes.Engine, riskLevel, "rejected", mode, started)
+		return model.ChangeSQLPrecheck{}, err
+	}
+
+	resultMetric := "lint_only"
+	if req.TargetResourceID != nil {
+		if liveStatus == model.LiveCheckStatusSucceeded {
+			resultMetric = "live_succeeded"
+		} else {
+			resultMetric = "live_failed"
+		}
+	}
+	s.recordPrecheck(lintRes.Engine, riskLevel, resultMetric, mode, started)
+	return saved, nil
+}
+
+func toModelFindings(in []sqllint.Finding) []model.SQLPrecheckFinding {
+	out := make([]model.SQLPrecheckFinding, len(in))
+	for i, f := range in {
+		out[i] = model.SQLPrecheckFinding{
+			RuleCode:       f.RuleCode,
+			Severity:       f.Severity,
+			Category:       f.Category,
+			StatementIndex: f.StatementIndex,
+			Message:        f.Message,
+			Suggestion:     f.Suggestion,
+		}
+	}
+	return out
+}

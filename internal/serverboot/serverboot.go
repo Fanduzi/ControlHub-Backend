@@ -401,6 +401,10 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		RealClock{},
 	)
 	wireOpsMetrics(metricsRegistry, complianceSvc, ops)
+	phase3 := buildPhase3Subsystems(
+		db, cfg, queryGuard, accessResolver, targetPools,
+		queryExecutionSvc.ActiveQueryRegistry(), metricsRegistry,
+	)
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
@@ -448,6 +452,8 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ScheduledJobService:            ops.scheduledJobSvc,
 			ExpiryRadarService:             ops.expiryRadarSvc,
 			StatusPageService:              ops.statusPageSvc,
+			SQLPrecheckService:             phase3.sqlPrecheckSvc,
+			TeamSQLSnippetService:          phase3.teamSQLSnippetSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

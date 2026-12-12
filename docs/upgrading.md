@@ -1,6 +1,6 @@
 # Upgrading & Operations Recovery Guide
 
-This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1 -> v1.4.0 -> v1.5.0 -> v1.5.1 -> v1.6.0`), and break-glass operator recovery runbooks.
+This document defines ControlHub's `v1.x` General Availability (GA) compatibility policy, zero-downtime rolling upgrade procedure (`v0.8.0 -> v0.9.0 -> v1.0.0 -> v1.1.0 -> v1.2.0 -> v1.3.0 -> v1.3.1 -> v1.4.0 -> v1.5.0 -> v1.5.1 -> v1.6.0 -> v1.7.0`), and break-glass operator recovery runbooks.
 
 ## 1. GA Compatibility Policy (`v1.x`)
 
@@ -27,11 +27,25 @@ Starting with `v1.0.0`, ControlHub adheres strictly to [Semantic Versioning 2.0.
 
 ---
 
-## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.5.1 -> v1.6.0`)
+## 2. Zero-Downtime Rolling Upgrade Runbook (`v1.6.0 -> v1.7.0`)
 
-ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056` -> `v1.4.0` `00057` + `00058` -> `v1.5.0` `00059` -> `v1.5.1` `00059` -> `v1.6.0` `00060`), verified against real MySQL 8.0/8.4 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `60 -> 59 -> 60`, `60 -> 54 -> 60`, `60 -> 52 -> 60`, `60 -> 50 -> 60`, and `controlhub doctor --json`).
+ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` `00048` -> `v0.9.0` `00049` -> `v1.0.0` `00050` -> `v1.1.0` `00051` + `00052` -> `v1.2.0` `00053` + `00054` -> `v1.3.0` `00055` + `00056` -> `v1.3.1` `00056` -> `v1.4.0` `00057` + `00058` -> `v1.5.0` `00059` -> `v1.5.1` `00059` -> `v1.6.0` `00060` -> `v1.7.0` `00061`), verified against real MySQL 8.0/8.4 in `TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback` (including `61 -> 60 -> 61`, `61 -> 59 -> 61`, `61 -> 54 -> 61`, `61 -> 52 -> 61`, `61 -> 50 -> 61`, and `controlhub doctor --json`).
 
-### What Changes in `v1.6.0` (`00060`)
+### What Changes in `v1.7.0` (`00061`)
+
+- **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**:
+  - Migration `00061_sql_change_prechecks_and_team_snippets.sql` creates `change_sql_prechecks` and `team_sql_snippets` and adds nullable `change_requests.approved_sql_precheck_id` (`FK -> change_sql_prechecks(id) ON DELETE RESTRICT`). Existing `change_requests.spec_sha256` calculation is completely untouched so all `v1.3.0..v1.6.0` change requests upgrade cleanly. Because MySQL DDL is non-transactional, take a consistent logical/snapshot backup (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up`.
+- **SQL Change Lint & Two-Tier Zero-Write Read-Only Impact Precheck (`00061`)**:
+  - Adds operator-session-only `POST /changes/sql-lint`, `GET/POST /changes/{id}/sql-prechecks`, and `GET /changes/{id}/sql-prechecks/{precheckId}`. Static linting is pure-Go (`vitess/sqlparser` for MySQL/TiDB, WASM `wasilibs/go-pgquery` for PostgreSQL); optional live target impact inspection runs strictly read-only (`ReadOnly: true` + `Rollback()`) outside the control-plane DB transaction (Tier A parameterized `information_schema`/`pg_catalog` metadata + Tier B double-guarded synthesized `SELECT 1 FROM ... WHERE ...` `EXPLAIN FORMAT=JSON`; raw DDL/DML and `EXPLAIN ANALYZE` are never sent to target DBs).
+  - Enforces an admin-only anti-TOCTOU critical-finding approval gate (`acknowledgeCriticalSql: true` + exact `criticalPrecheckId`, else `409 change_sql_critical_ack_required`) when a change's latest SQL precheck carries critical findings (automatically blocking one-click IM approval of critical SQL changes while preserving 100% `v1.3.0` behavior for changes without prechecks).
+- **Governed Team SQL Snippet Library (`00061`)**:
+  - Adds `team_sql_snippets` with generated `scope_uniqueness_key = COALESCE(owning_team_id, 0)` (eliminating MySQL `NULL != NULL` duplicate global names), optimistic `version` locking (`409 team_snippet_conflict`), live `AccessScope` isolation, global-admin-only `isGlobal`, and mandatory read-only single-`SELECT` AST validation across `mysql`, `tidb`, `postgresql`, and `clickhouse`. Zero rows are auto-seeded during migration.
+- **Zero-DB-Scrape Metrics & Observability Pack**:
+  - Adds 3 closed-enum Prometheus metric families (`controlhub_sql_prechecks_total`, `controlhub_sql_precheck_duration_seconds`, `controlhub_team_snippets_total`), rule group `controlhub.sql_precheck` (2 rules identically in `deploy/observability/prometheus-alerts.yaml` and `deploy/observability/prometheus-rules.yml`, totaling 8 groups / 25 rules), and Grafana dashboard `version: 4` (29 panels across 7 rows).
+- **Guarded Rollback (`00061 -> 00060`)**:
+  - Roll all application replicas back to `v1.6.0` **before** attempting schema rollback. `guard_v170_phase3_down` refuses rollback with `SQLSTATE '45000'` while any row exists in `change_sql_prechecks` or `team_sql_snippets`, or while any `change_requests.approved_sql_precheck_id IS NOT NULL`. Reconcile or restore from your pre-upgrade backup instead of bypassing the guard.
+
+### Historical Notes: `v1.6.0` (`00060`)
 
 - **Pre-Upgrade Backup Requirement (Non-Transactional MySQL DDL)**:
   - Migration `00060_scheduler_expiry_radar_and_status_page.sql` executes multiple MySQL DDL statements (`ALTER TABLE` on `resource_probe_configs`, `machine_principal_credentials`, `query_access_requests`, and `incidents` plus 6 `CREATE TABLE` statements). Because MySQL DDL causes implicit commits and is **non-transactional**, operators **MUST take a consistent pre-upgrade snapshot or logical backup** (`mysqldump --single-transaction --routines --triggers`) before running `controlhub migrate up` so recovery is clean if a migration is interrupted mid-flight.
@@ -153,16 +167,16 @@ ControlHub supports direct sequential schema upgrades across versions (`v0.8.0` 
 
 ```bash
 # Verify GHCR container image SLSA provenance, SPDX SBOM, and keyless Cosign signature
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.6.0 --repo Fanduzi/ControlHub-Backend
-gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.6.0 \
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.7.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/controlhub:v1.7.0 \
   --repo Fanduzi/ControlHub-Backend \
   --predicate-type https://spdx.dev/Document/v2.3
-cosign verify ghcr.io/fanduzi/controlhub:v1.6.0 \
+cosign verify ghcr.io/fanduzi/controlhub:v1.7.0 \
   --certificate-identity-regexp='^https://github\.com/Fanduzi/ControlHub-Backend/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 
 # Verify OCI Helm chart SLSA provenance
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.6.0 --repo Fanduzi/ControlHub-Backend
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.7.0 --repo Fanduzi/ControlHub-Backend
 ```
 
 ### Step 2: Back Up the ControlHub Metadata MySQL Database
@@ -203,10 +217,11 @@ controlhub migrate up
 - `00058` adds `user_im_identities`, `im_callback_configs`, `im_callback_nonces`, `ci_integrations`, `service_deployments.actor_ci_integration_id` (3-way actor check + `VARCHAR(512)` `source_url`), and `'cloud'` in `discovery_runs.source`.
 - `00059` adds `compliance_evidence_exports` plus time-leading compliance export indexes `query_executions.idx_query_executions_created` and `query_access_requests.idx_qar_created`.
 - `00060` adds `resource_probe_configs.target_host`, expiry indexes on `machine_principal_credentials` and `query_access_requests`, `incidents.open_internal_group_key`, `ops_scheduled_jobs`, `ops_scheduled_job_runs`, `resource_tls_certificates`, `expiry_alert_dispatches`, `status_page_components`, and `incident_status_updates`.
+- `00061` adds `change_sql_prechecks`, nullable `change_requests.approved_sql_precheck_id`, and `team_sql_snippets` (with generated `scope_uniqueness_key`).
 
 All prior tables and encrypted ciphertexts (`users`, `query_credential_secrets`, `audit_events`, `governance_webhooks`, `user_mfa_totp`, `user_mfa_recovery_codes`, `active_query_leases`) remain untouched.
 
-### Step 5: Roll Out `v1.6.0` Application Replicas
+### Step 5: Roll Out `v1.7.0` Application Replicas
 
 #### Kubernetes (OCI Helm Chart — Recommended)
 
@@ -214,7 +229,7 @@ The default `migrationJob.enabled=true` runs `/controlhub migrate up` as a `pre-
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.6.0 \
+  --version 1.7.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com
@@ -222,14 +237,14 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 #### Docker Compose / Single Binary (`systemd`)
 
-Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.6.0` in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
+Update `CONTROLHUB_IMAGE=ghcr.io/fanduzi/controlhub:v1.7.0` in `deploy/compose/.env` (or replace `/usr/local/bin/controlhub` for `deploy/systemd/`), restart replicas one by one, and wait for readiness on each node.
 
 ### Step 6: Verify Post-Upgrade Health
 
-1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 60` / `expectedSchemaVersion: 60`.
+1. Confirm `GET /readyz` returns `200 OK` with `"status": "ready"` and matching `schemaVersion: 61` / `expectedSchemaVersion: 61`.
 2. Re-run `controlhub doctor` (or `controlhub doctor --json`) and verify exit code `0` across all 11 checks (`schema`, `credential_vault`, `ha_readiness`, `security_policy`, `kms_provider`, and `builtin_scheduler` reporting `OK`).
 3. Run `controlhub vault rewrap` (or invoke `POST /admin/security/vault/rewrap` as a fresh global administrator) to re-encrypt any secrets sealed under legacy vault keys across all 7 secret tables.
-4. Apply the updated observability rules (`deploy/observability/prometheus-alerts.yaml` / `deploy/observability/prometheus-rules.yml`) and import `deploy/observability/grafana-dashboard.json` (`version: 3`).
+4. Apply the updated observability rules (`deploy/observability/prometheus-alerts.yaml` / `deploy/observability/prometheus-rules.yml`) and import `deploy/observability/grafana-dashboard.json` (`version: 4`).
 
 ### Application Rollback Procedure
 

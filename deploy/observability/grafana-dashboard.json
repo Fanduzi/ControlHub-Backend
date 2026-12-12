@@ -1,10 +1,10 @@
 {
   "uid": "controlhub-ops",
   "title": "ControlHub Operations, SRE & Compliance",
-  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, compliance exports, built-in HA scheduler, active health probes, TLS scans, and expiry radar.",
-  "tags": ["controlhub", "governance", "sre", "kms", "scheduler", "prometheus"],
+  "description": "End-to-end operational telemetry for ControlHub HTTP API, MySQL pool, durable outbox, governance webhooks, SRE incident/change/runbook pipelines, zero-trust integrations, external envelope KMS, compliance exports, built-in HA scheduler, active health probes, TLS scans, expiry radar, SQL change prechecks, and team SQL snippets.",
+  "tags": ["controlhub", "governance", "sre", "kms", "scheduler", "sql-precheck", "prometheus"],
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "refresh": "30s",
   "time": {
     "from": "now-1h",
@@ -603,6 +603,53 @@
           "refId": "A",
           "expr": "sum by (item_kind, bucket) (increase(controlhub_expiry_alerts_total[1h]))",
           "legendFormat": "{{item_kind}} / {{bucket}}"
+        }
+      ]
+    },
+    {
+      "id": 700,
+      "type": "row",
+      "title": "SQL Change Prechecks & Team SQL Snippet Library",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 98 },
+      "panels": []
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "SQL Change Prechecks by Engine, Risk & Result",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 99 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (engine, risk_level, result) (increase(controlhub_sql_prechecks_total[15m]))",
+          "legendFormat": "{{engine}} / {{risk_level}} / {{result}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, engine, mode) (rate(controlhub_sql_precheck_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{engine}} ({{mode}})"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "Team SQL Snippet Library Activity",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 99 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (action, engine) (increase(controlhub_team_snippets_total[1h]))",
+          "legendFormat": "{{action}} / {{engine}}"
         }
       ]
     }

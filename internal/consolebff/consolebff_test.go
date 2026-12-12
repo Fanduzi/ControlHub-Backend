@@ -972,6 +972,52 @@ func TestSinglePortRoutingAndPageGate(t *testing.T) {
 		}
 	})
 
+	t.Run("v1.7.0 /changes/42 deep link routes HTML to Console SPA, Bearer to REST API, and proxies Phase 3 paths", func(t *testing.T) {
+		// 1. Unauthenticated browser navigation to /changes/42 -> 307 /login?from=%2Fchanges%2F42
+		unauthReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/changes/42", nil)
+		unauthReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+		unauthRec := httptest.NewRecorder()
+		h.ServeHTTP(unauthRec, unauthReq)
+		if unauthRec.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("unauth GET /changes/42 HTML status = %d, want 307", unauthRec.Code)
+		}
+		loc, err := url.Parse(unauthRec.Header().Get("Location"))
+		if err != nil || loc.Path != "/login" || loc.Query().Get("from") != "/changes/42" {
+			t.Fatalf("unauth GET /changes/42 redirect Location = %q, want /login?from=/changes/42", unauthRec.Header().Get("Location"))
+		}
+
+		// 2. Authenticated browser navigation to /changes/42 -> 200 SPA index.html
+		authHTMLReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/changes/42", nil)
+		authHTMLReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+		authHTMLReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		authHTMLRec := httptest.NewRecorder()
+		h.ServeHTTP(authHTMLRec, authHTMLReq)
+		if authHTMLRec.Code != http.StatusOK || !strings.Contains(authHTMLRec.Header().Get("Content-Type"), "text/html") || !strings.Contains(authHTMLRec.Body.String(), "controlhub-spa") {
+			t.Fatalf("auth GET /changes/42 HTML = %d ct=%q body=%q, want 200 SPA", authHTMLRec.Code, authHTMLRec.Header().Get("Content-Type"), authHTMLRec.Body.String())
+		}
+
+		// 3. Direct REST API call with Authorization: Bearer -> reaches apiHandler
+		bearerReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/changes/42", nil)
+		bearerReq.Header.Set("Accept", "text/html,application/json")
+		bearerReq.Header.Set("Authorization", "Bearer backend-jwt-token")
+		bearerRec := httptest.NewRecorder()
+		h.ServeHTTP(bearerRec, bearerReq)
+		if bearerRec.Code != http.StatusOK || bearerRec.Header().Get("X-Handler") != "api" {
+			t.Fatalf("Bearer GET /changes/42 = %d handler=%q, want 200 api", bearerRec.Code, bearerRec.Header().Get("X-Handler"))
+		}
+
+		// 4. BFF proxy forwards /api/proxy/changes/42/sql-prechecks & /api/proxy/query/team-snippets
+		for _, proxyPath := range []string{"/api/proxy/changes/42/sql-prechecks", "/api/proxy/query/team-snippets"} {
+			pReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+proxyPath, nil)
+			pReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+			pRec := httptest.NewRecorder()
+			h.ServeHTTP(pRec, pReq)
+			if pRec.Code != http.StatusOK || pRec.Header().Get("X-Handler") != "api" {
+				t.Fatalf("proxy GET %s = %d handler=%q body=%s, want 200 api", proxyPath, pRec.Code, pRec.Header().Get("X-Handler"), pRec.Body.String())
+			}
+		}
+	})
+
 	t.Run("invalid cookie on protected Console route redirects with reason=session-expired and clears cookie", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/overview", nil)
 		req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "bad-cookie"})

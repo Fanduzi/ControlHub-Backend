@@ -30,6 +30,13 @@ func IsInitialized() bool {
 	return wazeroInitReady.Load()
 }
 
+// EnsureInitialized compiles the shared wazero libpg_query WASM runtime once
+// process-wide so downstream packages (e.g. internal/sqllint) reuse the exact
+// single-threaded initialization barrier without duplicate compilation races.
+func EnsureInitialized() error {
+	return ensureWazeroInitialized()
+}
+
 // ensureWazeroInitialized performs one single-threaded pg_query Parse+Deparse
 // before any concurrent WASM runtime usage so wazero compiles the shared
 // libpg_query module once, then returns the transient compiler IR heap to the OS.

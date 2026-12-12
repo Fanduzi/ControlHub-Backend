@@ -1,0 +1,238 @@
+package sqllint
+
+import "strings"
+
+var pgUntrustedLanguages = map[string]bool{
+	"C":          true,
+	"INTERNAL":   true,
+	"PLPYTHONU":  true,
+	"PLPYTHON2U": true,
+	"PLPYTHON3U": true,
+	"PLPERLU":    true,
+	"PLSH":       true,
+	"SH":         true,
+	"PLTCLU":     true,
+}
+
+// scanFallbackTokens runs a fail-closed, comment-stripped token scan for critical
+// and high-severity security/destructive constructs. Used both when an engine
+// parser rejects vendor syntax (e.g. INSTALL PLUGIN, LOAD DATA INFILE, GRANT,
+// CREATE USER) and as a defense-in-depth pass on opaque AST nodes.
+func scanFallbackTokens(sqlText, engine string, stmtIdx int) []Finding {
+	toks := tokenizeSQL(sqlText, engine)
+	if len(toks) == 0 {
+		return nil
+	}
+	var findings []Finding
+	first := toks[0].upper
+
+	// Helper for consecutive word matches anywhere in token stream.
+	hasSeq := func(words ...string) bool {
+		if len(words) == 0 || len(toks) < len(words) {
+			return false
+		}
+		for i := 0; i <= len(toks)-len(words); i++ {
+			ok := true
+			for j, w := range words {
+				if toks[i+j].kind != tokWord || toks[i+j].upper != w {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Helper for funcName( call pattern.
+	hasFuncCall := func(names ...string) bool {
+		set := make(map[string]bool, len(names))
+		for _, n := range names {
+			set[n] = true
+		}
+		for i := 0; i+1 < len(toks); i++ {
+			if toks[i].kind == tokWord && set[toks[i].upper] && toks[i+1].kind == tokSymbol && toks[i+1].raw == "(" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. RCE / File Exfiltration (critical)
+	if engine == EngineMySQL {
+		if (first == "LOAD" && (hasSeq("LOAD", "DATA") || hasSeq("LOAD", "XML"))) ||
+			hasSeq("INTO", "OUTFILE") || hasSeq("INTO", "DUMPFILE") ||
+			hasSeq("INSTALL", "PLUGIN") || hasSeq("INSTALL", "COMPONENT") ||
+			hasFuncCall("LOAD_FILE") {
+			findings = append(findings, Finding{
+				RuleCode:       RuleRCEFileExfil,
+				Severity:       SeverityCritical,
+				Category:       CategorySecurity,
+				StatementIndex: stmtIdx,
+				Message:        "Statement attempts server-side file I/O or plugin loading (RCE/exfiltration risk)",
+				Suggestion:     "Remove LOAD DATA/OUTFILE/DUMPFILE/LOAD_FILE/INSTALL PLUGIN constructs.",
+			})
+		}
+	} else {
+		if first == "COPY" {
+			for i, tk := range toks {
+				if tk.kind == tokWord && tk.upper == "PROGRAM" {
+					findings = append(findings, Finding{
+						RuleCode:       RuleRCEFileExfil,
+						Severity:       SeverityCritical,
+						Category:       CategorySecurity,
+						StatementIndex: stmtIdx,
+						Message:        "PostgreSQL COPY ... PROGRAM executes arbitrary OS commands on the database host",
+						Suggestion:     "Remove COPY ... PROGRAM; use client-side STDIN/STDOUT streaming instead.",
+					})
+					break
+				}
+				if tk.kind == tokWord && (tk.upper == "TO" || tk.upper == "FROM") && i+1 < len(toks) && toks[i+1].kind == tokString {
+					findings = append(findings, Finding{
+						RuleCode:       RuleRCEFileExfil,
+						Severity:       SeverityCritical,
+						Category:       CategorySecurity,
+						StatementIndex: stmtIdx,
+						Message:        "PostgreSQL server-side COPY TO/FROM file path accesses host filesystem",
+						Suggestion:     "Remove server-side file paths from COPY statements.",
+					})
+					break
+				}
+			}
+		}
+		if hasSeq("CREATE", "EXTENSION") ||
+			hasFuncCall("LO_IMPORT", "LO_EXPORT", "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE", "DBLINK", "DBLINK_EXEC") {
+			findings = append(findings, Finding{
+				RuleCode:       RuleRCEFileExfil,
+				Severity:       SeverityCritical,
+				Category:       CategorySecurity,
+				StatementIndex: stmtIdx,
+				Message:        "Statement invokes PostgreSQL file I/O, extension installation, or remote execution primitive",
+				Suggestion:     "Remove extension installation and server-side filesystem/dblink calls.",
+			})
+		}
+		for i := 0; i+1 < len(toks); i++ {
+			if toks[i].kind == tokWord && toks[i].upper == "LANGUAGE" {
+				lang := strings.Trim(toks[i+1].upper, "'\"")
+				if pgUntrustedLanguages[lang] {
+					findings = append(findings, Finding{
+						RuleCode:       RuleRCEFileExfil,
+						Severity:       SeverityCritical,
+						Category:       CategorySecurity,
+						StatementIndex: stmtIdx,
+						Message:        "Untrusted PostgreSQL procedural language (" + lang + ") poses host RCE risk",
+						Suggestion:     "Use trusted SQL or PL/pgSQL functions instead of untrusted C/Python/Perl/shell languages.",
+					})
+					break
+				}
+			}
+		}
+	}
+
+	// 2. Privilege Escalation (critical)
+	privEscalation := first == "GRANT" || first == "REVOKE" ||
+		hasSeq("CREATE", "USER") || hasSeq("ALTER", "USER") || hasSeq("DROP", "USER") ||
+		hasSeq("CREATE", "ROLE") || hasSeq("ALTER", "ROLE") || hasSeq("DROP", "ROLE") ||
+		hasSeq("SET", "PASSWORD") || hasSeq("ALTER", "SYSTEM") ||
+		hasSeq("SET", "GLOBAL") || hasSeq("SET", "PERSIST") || hasSeq("SET", "PERSIST_ONLY") ||
+		hasSeq("SECURITY", "DEFINER") || hasSeq("SET", "ROLE") || hasSeq("RESET", "ROLE") ||
+		hasSeq("SET", "SESSION", "AUTHORIZATION")
+	if !privEscalation && first == "SET" {
+		for _, tk := range toks[1:] {
+			if tk.kind == tokWord && (strings.HasPrefix(tk.upper, "@@GLOBAL") || strings.HasPrefix(tk.upper, "@@PERSIST")) {
+				privEscalation = true
+				break
+			}
+		}
+	}
+	if privEscalation {
+		findings = append(findings, Finding{
+			RuleCode:       RulePrivilegeEscalation,
+			Severity:       SeverityCritical,
+			Category:       CategorySecurity,
+			StatementIndex: stmtIdx,
+			Message:        "Statement modifies database privileges, roles, global settings, or SECURITY DEFINER context",
+			Suggestion:     "Manage database accounts, roles, and server-wide parameters through dedicated IAM/parameter governance.",
+		})
+	}
+
+	// 3. Destructive DROP DATABASE / DROP SCHEMA (critical)
+	if hasSeq("DROP", "DATABASE") || hasSeq("DROP", "SCHEMA") {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDestructiveDropDatabase,
+			Severity:       SeverityCritical,
+			Category:       CategoryDestructive,
+			StatementIndex: stmtIdx,
+			Message:        "Statement drops an entire database or schema",
+			Suggestion:     "Verify target environment and backups; database/schema drops require explicit admin acknowledgement.",
+		})
+	}
+
+	// 4. Destructive DROP TABLE / DROP PARTITION / TRUNCATE (critical)
+	if hasSeq("DROP", "TABLE") || hasSeq("DROP", "TEMPORARY", "TABLE") || hasSeq("DROP", "PARTITION") || first == "TRUNCATE" {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDestructiveDropOrTruncate,
+			Severity:       SeverityCritical,
+			Category:       CategoryDestructive,
+			StatementIndex: stmtIdx,
+			Message:        "Statement drops a table/partition or truncates all rows destructively",
+			Suggestion:     "Confirm backup snapshot and rollback strategy before approving destructive table operations.",
+		})
+	}
+
+	// 5. Unfiltered UPDATE / DELETE (critical)
+	if first == "UPDATE" || first == "DELETE" {
+		hasWhere := false
+		for _, tk := range toks[1:] {
+			if tk.kind == tokWord && tk.upper == "WHERE" {
+				hasWhere = true
+				break
+			}
+		}
+		if !hasWhere {
+			findings = append(findings, Finding{
+				RuleCode:       RuleDMLMissingWhere,
+				Severity:       SeverityCritical,
+				Category:       CategoryDestructive,
+				StatementIndex: stmtIdx,
+				Message:        first + " statement is missing a WHERE clause and will affect every row",
+				Suggestion:     "Add an explicit indexed WHERE filter predicate before running this DML change.",
+			})
+		}
+	}
+
+	// 6. Dynamic SQL / DO block (high)
+	if first == "PREPARE" || first == "EXECUTE" || first == "CALL" || (engine == EnginePostgreSQL && first == "DO") {
+		findings = append(findings, Finding{
+			RuleCode:       RuleDynamicSQLOrDoBlock,
+			Severity:       SeverityHigh,
+			Category:       CategorySecurity,
+			StatementIndex: stmtIdx,
+			Message:        "Dynamic SQL execution, stored procedure CALL, or DO block hides effective statements from static review",
+			Suggestion:     "Expand dynamic SQL or anonymous DO blocks into explicit reviewable statements.",
+		})
+	}
+
+	return findings
+}
+
+func inferStatementKindFromTokens(sqlText, engine string) StatementKind {
+	toks := tokenizeSQL(sqlText, engine)
+	if len(toks) == 0 {
+		return StatementKindOther
+	}
+	switch toks[0].upper {
+	case "CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "VACUUM", "CLUSTER", "REINDEX":
+		return StatementKindDDL
+	case "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE":
+		return StatementKindDML
+	case "SELECT", "WITH", "TABLE", "VALUES":
+		return StatementKindSelect
+	case "GRANT", "REVOKE", "SET":
+		return StatementKindDCL
+	default:
+		return StatementKindOther
+	}
+}

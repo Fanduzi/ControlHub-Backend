@@ -314,6 +314,15 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"admin status components create stays operator session only", http.MethodPost, "/admin/status-page/components", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin status components update stays operator session only", http.MethodPatch, "/admin/status-page/components/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"admin status components delete stays operator session only", http.MethodDelete, "/admin/status-page/components/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"sql change lint preview stays operator session only", http.MethodPost, "/changes/sql-lint", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql prechecks list stays operator session only", http.MethodGet, "/changes/1/sql-prechecks", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql prechecks attach stays operator session only", http.MethodPost, "/changes/1/sql-prechecks", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql precheck detail stays operator session only", http.MethodGet, "/changes/1/sql-prechecks/1", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"team sql snippets list stays operator session only", http.MethodGet, "/query/team-snippets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"team sql snippets create stays operator session only", http.MethodPost, "/query/team-snippets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"team sql snippet detail stays operator session only", http.MethodGet, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"team sql snippet update stays operator session only", http.MethodPatch, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"team sql snippet delete stays operator session only", http.MethodDelete, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -355,6 +364,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.ScheduledJobService = &stubScheduledJobBoundaryAPI{}
 			server.deps.ExpiryRadarService = &stubExpiryRadarBoundaryAPI{}
 			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
+			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
+			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)
@@ -514,6 +525,8 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.DiscoveryRunService = &stubDiscoveryRunBoundaryAPI{}
 		server.deps.SREMetricsService = &stubSREMetricsBoundaryAPI{}
 		server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
+		server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
+		server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 		return NewRouter(server.deps)
 	}
 
@@ -607,6 +620,15 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodPost, "/ops/slos", model.MachineScopeOpsRead},
 		{http.MethodPatch, "/ops/slos/1", model.MachineScopeOpsRead},
 		{http.MethodDelete, "/ops/slos/1", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/sql-lint", model.MachineScopeOpsRead},
+		{http.MethodGet, "/changes/1/sql-prechecks", model.MachineScopeOpsRead},
+		{http.MethodPost, "/changes/1/sql-prechecks", model.MachineScopeOpsRead},
+		{http.MethodGet, "/changes/1/sql-prechecks/1", model.MachineScopeOpsRead},
+		{http.MethodGet, "/query/team-snippets", model.MachineScopeOpsRead},
+		{http.MethodPost, "/query/team-snippets", model.MachineScopeOpsRead},
+		{http.MethodGet, "/query/team-snippets/1", model.MachineScopeOpsRead},
+		{http.MethodPatch, "/query/team-snippets/1", model.MachineScopeOpsRead},
+		{http.MethodDelete, "/query/team-snippets/1", model.MachineScopeOpsRead},
 	}
 	for _, tc := range forbiddenCases {
 		t.Run("forbidden/"+tc.method+"_"+tc.path+"_"+string(tc.scope), func(t *testing.T) {

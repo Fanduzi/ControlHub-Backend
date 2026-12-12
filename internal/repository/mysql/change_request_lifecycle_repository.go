@@ -20,6 +20,7 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 	actor service.AuthenticatedUser,
 	id uint64,
 	ttl time.Duration,
+	req model.ChangeRequestApproveRequest,
 	now time.Time,
 ) (model.ChangeRequest, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -45,6 +46,27 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		return model.ChangeRequest{}, service.ErrChangeSpecChanged
 	}
 
+	// ADR-4: Check optional latest SQL change precheck under FOR SHARE.
+	// Zero prechecks -> 100% unchanged v1.3.0 behavior (approved_sql_precheck_id = NULL).
+	// Critical precheck -> requires admin role AND anti-TOCTOU criticalPrecheckId == latest.ID.
+	latestPrecheck, err := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
+	if err != nil {
+		return model.ChangeRequest{}, err
+	}
+	var approvedPrecheckID *uint64
+	if latestPrecheck != nil {
+		if latestPrecheck.HasCriticalFindings {
+			if actor.Role != "admin" {
+				return model.ChangeRequest{}, service.ErrQueryCredentialForbidden
+			}
+			if !req.AcknowledgeCriticalSQL || req.CriticalPrecheckID == nil || *req.CriticalPrecheckID != latestPrecheck.ID {
+				return model.ChangeRequest{}, service.ErrChangeSQLCriticalAckRequired
+			}
+		}
+		pid := latestPrecheck.ID
+		approvedPrecheckID = &pid
+	}
+
 	ttlSeconds := int64(ttl / time.Second)
 	if ttlSeconds < 1 {
 		ttlSeconds = 1
@@ -53,13 +75,14 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 	if _, err := tx.ExecContext(ctx, `
 		update change_requests
 		set status = 'approved',
+		    approved_sql_precheck_id = ?,
 		    approved_by_user_id = ?,
 		    approved_at = now(6),
 		    approval_expires_at = date_add(now(6), interval ? second),
 		    version = ?,
 		    updated_at = now(6)
 		where id = ?
-	`, actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
+	`, nullableUint64Ptr(approvedPrecheckID), actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("approve change request: %w", err)
 	}
 
@@ -81,6 +104,18 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		{Field: "change.key", Operation: model.AuditChangeUpdate, After: cur.ChangeKey},
 		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusApproved},
 		{Field: "change.approvalExpiresAt", Operation: model.AuditChangeAdd, After: expiresAtStr},
+	}
+	if latestPrecheck != nil {
+		changes = append(changes,
+			model.AuditChange{Field: "change.approvedSqlPrecheckId", Operation: model.AuditChangeAdd, After: latestPrecheck.ID},
+			model.AuditChange{Field: "change.approvedSqlSha256", Operation: model.AuditChangeAdd, After: latestPrecheck.SQLSHA256},
+		)
+		if latestPrecheck.HasCriticalFindings {
+			changes = append(changes,
+				model.AuditChange{Field: "change.acknowledgedCriticalPrecheckId", Operation: model.AuditChangeAdd, After: latestPrecheck.ID},
+				model.AuditChange{Field: "change.acknowledgedCriticalSqlSha256", Operation: model.AuditChangeAdd, After: latestPrecheck.SQLSHA256},
+			)
+		}
 	}
 	if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.approved", changes); err != nil {
 		return model.ChangeRequest{}, err

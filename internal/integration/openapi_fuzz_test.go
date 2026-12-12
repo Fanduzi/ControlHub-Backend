@@ -182,6 +182,16 @@ func TestOpenAPIFuzz(t *testing.T) {
 	scheduledJobSvc := service.NewScheduledJobService(mysql.NewScheduledJobRepository(db), wallClock{})
 	expiryRadarSvc := service.NewExpiryRadarService(mysql.NewExpiryRadarRepository(db), wallClock{})
 	statusPageSvc := service.NewStatusPageService(mysql.NewStatusPageRepository(db))
+	phase3Guard := service.NewQueryGuard(service.QueryGuardConfig{DefaultMaxRows: 100, HardMaxRows: 500})
+	sqlPrecheckInspector := service.NewSQLPrecheckInspector(
+		phase3Guard,
+		accessResolver,
+		service.NewMySQLExplainExecutor(),
+		service.NewExplainNormalizer(),
+		wallClock{},
+	)
+	sqlPrecheckSvc := service.NewSQLPrecheckService(mysql.NewSQLPrecheckRepository(db), sqlPrecheckInspector, wallClock{})
+	teamSnippetSvc := service.NewTeamSQLSnippetService(mysql.NewTeamSQLSnippetRepository(db), phase3Guard)
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -223,6 +233,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		ScheduledJobService:            scheduledJobSvc,
 		ExpiryRadarService:             expiryRadarSvc,
 		StatusPageService:              statusPageSvc,
+		SQLPrecheckService:             sqlPrecheckSvc,
+		TeamSQLSnippetService:          teamSnippetSvc,
 		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
@@ -411,6 +423,15 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/admin/compliance/posture"},
 		{http.MethodGet, "/admin/compliance/evidence-packs"},
 		{http.MethodPost, "/admin/compliance/evidence-packs"},
+		{http.MethodPost, "/changes/sql-lint"},
+		{http.MethodGet, "/changes/1/sql-prechecks"},
+		{http.MethodPost, "/changes/1/sql-prechecks"},
+		{http.MethodGet, "/changes/1/sql-prechecks/1"},
+		{http.MethodGet, "/query/team-snippets"},
+		{http.MethodPost, "/query/team-snippets"},
+		{http.MethodGet, "/query/team-snippets/1"},
+		{http.MethodPatch, "/query/team-snippets/1"},
+		{http.MethodDelete, "/query/team-snippets/1"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

@@ -1,4 +1,4 @@
-# Turnkey Zero-K8s Production Stack for ControlHub (`v1.6.0`).
+# Turnkey Zero-K8s Production Stack for ControlHub (`v1.7.0`).
 #
 # Quick start:
 #   1. Generate 0600 CSPRNG secrets (NEVER prints secrets to stdout):
@@ -44,7 +44,7 @@ services:
 
   # Explicit one-shot migration service; ControlHub server NEVER auto-migrates on boot.
   migrate:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.6.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.7.0}"
     restart: "no"
     depends_on:
       mysql:
@@ -62,7 +62,7 @@ services:
       - controlhub_internal
 
   controlhub:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.6.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.7.0}"
     restart: unless-stopped
     depends_on:
       migrate:

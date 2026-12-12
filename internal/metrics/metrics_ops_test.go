@@ -11,7 +11,7 @@ import (
 )
 
 func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
-	reg := NewRegistry("1.6.0")
+	reg := NewRegistry("1.7.0")
 
 	// Before any event fires, all v1.2–v1.6 metric families must already be
 	// deterministically emitted with zero values (zero cold-start blind spots).
@@ -40,6 +40,11 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		"controlhub_active_probes_total",
 		"controlhub_tls_scans_total",
 		"controlhub_expiry_alerts_total",
+		"controlhub_sql_prechecks_total",
+		"controlhub_sql_precheck_duration_seconds_bucket",
+		"controlhub_sql_precheck_duration_seconds_sum",
+		"controlhub_sql_precheck_duration_seconds_count",
+		"controlhub_team_snippets_total",
 	} {
 		if !strings.Contains(pre, family) {
 			t.Fatalf("pre-seeded WritePrometheus output missing %q", family)
@@ -85,6 +90,13 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 	reg.RecordExpiryAlert("tls_cert", "7d")
 	reg.RecordExpiryAlert("query_access_grant", "expiring_1h")
 	reg.RecordExpiryAlert("machine_credential", "evil_bucket")
+	reg.RecordSQLPrecheck("mysql", "critical", "live_succeeded", "live_impact", 180*time.Millisecond)
+	reg.RecordSQLPrecheck("postgresql", "low", "lint_only", "lint_only", 15*time.Millisecond)
+	reg.RecordSQLPrecheck("oracle_evil", "critical", "lint_only", "lint_only", time.Millisecond)
+	reg.RecordTeamSnippet("created", "mysql")
+	reg.RecordTeamSnippet("updated", "clickhouse")
+	reg.RecordTeamSnippet("deleted", "postgresql")
+	reg.RecordTeamSnippet("evil_action", "tidb")
 
 	var buf bytes.Buffer
 	reg.WritePrometheus(&buf)
@@ -134,13 +146,22 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		`controlhub_tls_scans_total{result="expired"} 1`,
 		`controlhub_expiry_alerts_total{item_kind="tls_cert",bucket="7d"} 1`,
 		`controlhub_expiry_alerts_total{item_kind="query_access_grant",bucket="expiring_1h"} 1`,
+		`controlhub_sql_prechecks_total{engine="mysql",risk_level="critical",result="live_succeeded"} 1`,
+		`controlhub_sql_prechecks_total{engine="postgresql",risk_level="low",result="lint_only"} 1`,
+		`controlhub_sql_precheck_duration_seconds_count{engine="mysql",mode="live_impact"} 1`,
+		`controlhub_sql_precheck_duration_seconds_bucket{engine="mysql",mode="live_impact",le="0.25"} 1`,
+		`controlhub_sql_precheck_duration_seconds_bucket{engine="mysql",mode="live_impact",le="0.1"} 0`,
+		`controlhub_sql_precheck_duration_seconds_count{engine="postgresql",mode="lint_only"} 1`,
+		`controlhub_team_snippets_total{action="created",engine="mysql"} 1`,
+		`controlhub_team_snippets_total{action="updated",engine="clickhouse"} 1`,
+		`controlhub_team_snippets_total{action="deleted",engine="postgresql"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("WritePrometheus missing %q", want)
 		}
 	}
 
-	for _, forbidden := range []string{"evil_user_resource_123", "bogus_status", "p99_invalid", "spoofed_tenant_99", "evil_job_id_42", "ftp_evil", "bogus_cert_host", "evil_bucket"} {
+	for _, forbidden := range []string{"evil_user_resource_123", "bogus_status", "p99_invalid", "spoofed_tenant_99", "evil_job_id_42", "ftp_evil", "bogus_cert_host", "evil_bucket", "oracle_evil", "evil_action"} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("WritePrometheus leaked unbounded label %q", forbidden)
 		}
@@ -148,7 +169,7 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 }
 
 func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
-	reg := NewRegistry("1.6.0")
+	reg := NewRegistry("1.7.0")
 
 	const (
 		writers    = 8
@@ -198,6 +219,8 @@ func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
 				reg.RecordActiveProbe("https", "healthy")
 				reg.RecordTLSScan("verified")
 				reg.RecordExpiryAlert("tls_cert", "7d")
+				reg.RecordSQLPrecheck("mysql", "high", "live_succeeded", "live_impact", time.Duration(5+id)*time.Millisecond)
+				reg.RecordTeamSnippet("created", "mysql")
 			}
 		}(w)
 	}
@@ -232,6 +255,9 @@ func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
 		fmt.Sprintf(`controlhub_active_probes_total{protocol="https",result="healthy"} %d`, total),
 		fmt.Sprintf(`controlhub_tls_scans_total{result="verified"} %d`, total),
 		fmt.Sprintf(`controlhub_expiry_alerts_total{item_kind="tls_cert",bucket="7d"} %d`, total),
+		fmt.Sprintf(`controlhub_sql_prechecks_total{engine="mysql",risk_level="high",result="live_succeeded"} %d`, total),
+		fmt.Sprintf(`controlhub_sql_precheck_duration_seconds_count{engine="mysql",mode="live_impact"} %d`, total),
+		fmt.Sprintf(`controlhub_team_snippets_total{action="created",engine="mysql"} %d`, total),
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("final WritePrometheus missing %q", want)

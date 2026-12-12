@@ -17,7 +17,7 @@ type ChangeRequestRepository interface {
 	CreateChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, req model.ChangeRequestCreateRequest, now time.Time) (model.ChangeRequest, error)
 	PatchChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, req model.ChangeRequestPatchRequest, now time.Time) (model.ChangeRequest, error)
 	SubmitChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, now time.Time) (model.ChangeRequest, error)
-	ApproveChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, ttl time.Duration, now time.Time) (model.ChangeRequest, error)
+	ApproveChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, ttl time.Duration, req model.ChangeRequestApproveRequest, now time.Time) (model.ChangeRequest, error)
 	RejectChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, reason string, now time.Time) (model.ChangeRequest, error)
 	StartChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, req model.ChangeRequestStartRequest) (model.ChangeRequest, error)
 	CompleteChangeRequestWithAudit(ctx context.Context, actor AuthenticatedUser, id uint64, outcome, summary string, now time.Time) (model.ChangeRequest, error)
@@ -279,7 +279,13 @@ func (s *ChangeRequestService) Approve(ctx context.Context, actor AuthenticatedU
 		}
 		ttl = time.Duration(*req.ApprovalTTLHours) * time.Hour
 	}
-	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, s.clock.Now().UTC().Truncate(time.Microsecond))
+	if req.CriticalPrecheckID != nil && *req.CriticalPrecheckID == 0 {
+		return model.ChangeRequest{}, fmt.Errorf("%w: criticalPrecheckId must be positive", ErrValidationFailed)
+	}
+	if req.AcknowledgeCriticalSQL && req.CriticalPrecheckID == nil {
+		return model.ChangeRequest{}, fmt.Errorf("%w: criticalPrecheckId is required when acknowledgeCriticalSql is true", ErrValidationFailed)
+	}
+	cr, err := s.repo.ApproveChangeRequestWithAudit(ctx, actor, id, ttl, req, s.clock.Now().UTC().Truncate(time.Microsecond))
 	if err == nil {
 		s.recordChange("approved")
 	}

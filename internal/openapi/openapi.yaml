@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.6.0
+  version: 1.7.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -12952,7 +12952,9 @@ paths:
       description: >
         Enforces two-person separation of duties (requester cannot approve own
         request), anti-TOCTOU spec SHA-256 verification, bounded approval TTL
-        (<= 7 days), and live MFA policy on production/global scopes.
+        (<= 7 days), live MFA policy on production/global scopes, and mandatory
+        administrator acknowledgement pinned to the latest immutable SQL precheck
+        when critical findings are present.
       operationId: approveChange
       security:
         - bearerAuth: []
@@ -13002,7 +13004,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Invalid lifecycle transition or spec changed
+          description: Invalid lifecycle transition, spec changed, or critical SQL precheck acknowledgement required (change_sql_critical_ack_required)
           content:
             application/json:
               schema:
@@ -15370,6 +15372,517 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Status page component not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/sql-lint:
+    post:
+      summary: Stateless SQL change lint preview
+      description: >
+        Runs the pure-Go two-pass SQL change linter (MySQL/TiDB or PostgreSQL)
+        without touching any database or persisting evidence. Operator session
+        only (non-viewer).
+      operationId: lintChangeSQL
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SQLLintRequest"
+      responses:
+        "200":
+          description: Static SQL lint preview result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SQLLintResponse"
+        "400":
+          description: Invalid engine, malformed JSON, empty SQL, or size/statement cap exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/sql-prechecks:
+    get:
+      summary: List immutable SQL change prechecks
+      description: >
+        Returns newest-first append-only SQL precheck evidence records attached
+        to a change request under live AccessScope and production MFA policy.
+      operationId: listChangeSQLPrechecks
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        "200":
+          description: Paginated immutable SQL prechecks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLPrecheckListResponse"
+        "400":
+          description: Invalid path or query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request not found or outside operator scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Run and attach an immutable SQL change precheck
+      description: >
+        Runs static SQL lint and optional two-tier strictly read-only live
+        target impact inspection (Tier A catalog metadata + Tier B double-guarded
+        synthesized SELECT EXPLAIN) outside the control-plane DB transaction,
+        then persists an append-only change_sql_prechecks record and atomic
+        change.sql_precheck.attached audit event. Allowed only while change
+        status is draft or pending_approval.
+      operationId: attachChangeSQLPrecheck
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLPrecheckCreateRequest"
+      responses:
+        "201":
+          description: Immutable SQL precheck created and attached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLPrecheck"
+        "400":
+          description: Invalid payload, SQL bounds violation, or invalid identifier
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Non-viewer operator session, MFA enrollment, or target query policy denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or target resource not found or outside scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Change request is not in draft/pending_approval or target engine is unsupported
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Live SQL precheck concurrency limit reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/sql-prechecks/{precheckId}:
+    get:
+      summary: Get one immutable SQL change precheck
+      description: >
+        Retrieves one append-only SQL change precheck record scoped to the
+        parent change request under live AccessScope and production MFA policy.
+      operationId: getChangeSQLPrecheck
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: path
+          name: precheckId
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Immutable SQL precheck record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLPrecheck"
+        "400":
+          description: Invalid change or precheck id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: SQL precheck not found or outside operator scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query/team-snippets:
+    get:
+      summary: List governed team and global SQL snippets
+      description: >
+        Returns paginated global snippets and team-scoped read-only SQL snippets
+        visible under the caller's live AccessScope. Operator session only.
+      operationId: listTeamSQLSnippets
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: engine
+          required: false
+          schema:
+            $ref: "#/components/schemas/TeamSQLSnippetEngine"
+        - in: query
+          name: teamId
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: query
+          name: tag
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: "^[a-z0-9][a-z0-9_-]{0,31}$"
+        - in: query
+          name: q
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: pageSize
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated governed SQL snippets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamSQLSnippetListResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a governed read-only SQL snippet
+      description: >
+        Creates a team-scoped or global read-only SQL snippet after mandatory
+        engine-specific read-only SELECT AST validation, live scope containment
+        checks, and atomic team_snippet.created auditing. Global snippets
+        require an unrestricted global administrator session.
+      operationId: createTeamSQLSnippet
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamSQLSnippetCreateRequest"
+      responses:
+        "201":
+          description: Governed SQL snippet created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamSQLSnippet"
+        "400":
+          description: Invalid payload, non-read-only SQL statement, or scope violation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or global snippet scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced team, environment, or owner not found or outside scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate snippet name within the same scope and engine
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /query/team-snippets/{id}:
+    get:
+      summary: Get one governed SQL snippet
+      description: >
+        Retrieves one global or in-scope team SQL snippet. Returns 404
+        team_snippet_not_found when missing or outside operator scope.
+      operationId: getTeamSQLSnippet
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Governed SQL snippet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamSQLSnippet"
+        "400":
+          description: Invalid snippet id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team SQL snippet not found or outside scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update a governed SQL snippet with optimistic concurrency
+      description: >
+        Partially updates a governed SQL snippet under FOR UPDATE version
+        verification (expectedVersion), re-validates read-only SELECT AST
+        against the effective engine, and emits atomic team_snippet.updated
+        auditing. Global snippets may be updated strictly by unrestricted
+        global administrators.
+      operationId: updateTeamSQLSnippet
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamSQLSnippetPatchRequest"
+      responses:
+        "200":
+          description: Governed SQL snippet updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamSQLSnippet"
+        "400":
+          description: Invalid payload, missing expectedVersion, or non-read-only SQL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or global snippet scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team SQL snippet not found or outside scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic expectedVersion conflict or duplicate scope/engine name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete a governed SQL snippet
+      description: >
+        Removes a governed SQL snippet with live scope/role authorization and
+        atomic team_snippet.deleted auditing. Global snippets may be deleted
+        strictly by unrestricted global administrators.
+      operationId: deleteTeamSQLSnippet
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Governed SQL snippet deleted
+        "400":
+          description: Invalid snippet id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Action forbidden by role or global snippet scope policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Team SQL snippet not found or outside scope
           content:
             application/json:
               schema:
@@ -17957,6 +18470,7 @@ components:
             - change_not_found
             - change_scope_mismatch
             - change_spec_changed
+            - change_sql_critical_ack_required
             - ci_correlation_failed
             - ci_integration_in_use
             - ci_integration_not_found
@@ -18074,6 +18588,8 @@ components:
             - service_unavailable
             - slo_conflict
             - slo_not_found
+            - sql_precheck_not_found
+            - sql_precheck_target_unsupported
             - status_component_conflict
             - status_component_not_found
             - status_update_not_found
@@ -18083,6 +18599,8 @@ components:
             - team_not_found
             - team_owner_conflict
             - team_slug_conflict
+            - team_snippet_conflict
+            - team_snippet_not_found
             - unauthorized
             - unsupported_limit_offset_form
             - unsupported_media_type
@@ -22246,6 +22764,16 @@ components:
           nullable: true
         specSha256:
           type: string
+        approvedSqlPrecheckId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        latestSqlPrecheck:
+          oneOf:
+            - $ref: "#/components/schemas/ChangeSQLPrecheckSummary"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         requesterUserId:
           type: integer
           format: int64
@@ -22415,6 +22943,12 @@ components:
           type: integer
           minimum: 1
           maximum: 168
+        acknowledgeCriticalSql:
+          type: boolean
+        criticalPrecheckId:
+          type: integer
+          format: int64
+          minimum: 1
     ChangeRequestRejectRequest:
       type: object
       additionalProperties: false
@@ -25669,3 +26203,533 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/StatusOverviewMaintenanceWindow"
+    SQLPrecheckEngine:
+      type: string
+      enum: [mysql, postgresql]
+    SQLPrecheckRiskLevel:
+      type: string
+      enum: [low, medium, high, critical]
+    SQLPrecheckLiveCheckStatus:
+      type: string
+      enum: [not_requested, succeeded, skipped_unsupported, failed_target]
+    SQLPrecheckFinding:
+      type: object
+      additionalProperties: false
+      required: [ruleCode, severity, category, statementIndex, message]
+      properties:
+        ruleCode:
+          type: string
+          enum:
+            - RCE_FILE_EXFIL
+            - PRIVILEGE_ESCALATION
+            - DESTRUCTIVE_DROP_DATABASE
+            - DESTRUCTIVE_DROP_OR_TRUNCATE
+            - DML_MISSING_WHERE
+            - DML_TAUTOLOGY_WHERE
+            - DDL_LOCK_RISK
+            - MYSQL_EXECUTABLE_COMMENT
+            - DYNAMIC_SQL_OR_DO_BLOCK
+            - SQL_PARSE_ERROR
+            - MULTI_STATEMENT_DDL_DML_MIX
+            - LIVE_IMPACT_HIGH_ROWS
+            - MULTI_STATEMENT_SCRIPT
+            - DDL_DROP_COLUMN_OR_INDEX
+            - DML_UNBOUNDED_BATCH
+            - LIVE_TARGET_TABLE_MISSING
+            - SELECT_STAR_OR_MISSING_LIMIT
+        severity:
+          $ref: "#/components/schemas/SQLPrecheckRiskLevel"
+        category:
+          type: string
+          enum: [security, destructive, availability, syntax, transaction, compatibility, performance, schema]
+        statementIndex:
+          type: integer
+          minimum: 0
+        message:
+          type: string
+        suggestion:
+          type: string
+    SQLLintRequest:
+      type: object
+      additionalProperties: false
+      required: [engine, sql]
+      properties:
+        engine:
+          $ref: "#/components/schemas/SQLPrecheckEngine"
+        sql:
+          type: string
+          minLength: 1
+          maxLength: 65536
+    SQLLintResponse:
+      type: object
+      additionalProperties: false
+      required: [engine, sqlSha256, statementCount, riskLevel, hasCriticalFindings, findingsTruncated, findings]
+      properties:
+        engine:
+          $ref: "#/components/schemas/SQLPrecheckEngine"
+        sqlSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        statementCount:
+          type: integer
+          minimum: 1
+          maximum: 50
+        riskLevel:
+          $ref: "#/components/schemas/SQLPrecheckRiskLevel"
+        hasCriticalFindings:
+          type: boolean
+        findingsTruncated:
+          type: boolean
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLPrecheckFinding"
+    TableIndexSummary:
+      type: object
+      additionalProperties: false
+      required: [name, unique, primary]
+      properties:
+        name:
+          type: string
+        unique:
+          type: boolean
+        primary:
+          type: boolean
+        columns:
+          type: array
+          items:
+            type: string
+    TableImpactSummary:
+      type: object
+      additionalProperties: false
+      required: [tableName, exists, estimatedRows, dataBytes, indexBytes, indexCount]
+      properties:
+        schema:
+          type: string
+        tableName:
+          type: string
+        exists:
+          type: boolean
+        engine:
+          type: string
+        estimatedRows:
+          type: integer
+          format: int64
+          minimum: 0
+        dataBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        indexBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        indexCount:
+          type: integer
+          minimum: 0
+        indexes:
+          type: array
+          items:
+            $ref: "#/components/schemas/TableIndexSummary"
+    StatementExplainImpact:
+      type: object
+      additionalProperties: false
+      required: [statementIndex, kind, status, fullTableScan, truncated]
+      properties:
+        statementIndex:
+          type: integer
+          minimum: 1
+        kind:
+          type: string
+          enum: [update, delete, insert_select, select, other]
+        status:
+          type: string
+          enum: [succeeded, failed_target, skipped_ddl, skipped_unfiltered_dml, skipped_unsupported, skipped_forbidden_expr, skipped_cap]
+        estimatedRows:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        fullTableScan:
+          type: boolean
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExplainNode"
+        risks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExplainRisk"
+        truncated:
+          type: boolean
+    SQLPrecheckImpact:
+      type: object
+      additionalProperties: false
+      required: [targetResourceId, targetEngine, targetEnvironmentTier, tables, explains]
+      properties:
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetEngine:
+          type: string
+          enum: [mysql, postgresql, tidb]
+        targetEnvironmentTier:
+          type: string
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        failureCode:
+          type: string
+          enum: [timeout, connect_error, query_error]
+        failureSummary:
+          type: string
+        tables:
+          type: array
+          items:
+            $ref: "#/components/schemas/TableImpactSummary"
+        explains:
+          type: array
+          items:
+            $ref: "#/components/schemas/StatementExplainImpact"
+    ChangeSQLPrecheck:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - changeRequestId
+        - changeSpecSha256
+        - engine
+        - targetResourceId
+        - targetEnvironmentTier
+        - databaseName
+        - schemaName
+        - sqlText
+        - sqlSha256
+        - statementCount
+        - riskLevel
+        - hasCriticalFindings
+        - findingsTruncated
+        - findings
+        - liveCheckStatus
+        - impact
+        - createdByUserId
+        - createdAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        changeRequestId:
+          type: integer
+          format: int64
+          minimum: 1
+        changeSpecSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        engine:
+          $ref: "#/components/schemas/SQLPrecheckEngine"
+        targetResourceId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        targetEnvironmentTier:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        databaseName:
+          type: string
+        schemaName:
+          type: string
+        sqlText:
+          type: string
+        sqlSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        statementCount:
+          type: integer
+          minimum: 1
+          maximum: 50
+        riskLevel:
+          $ref: "#/components/schemas/SQLPrecheckRiskLevel"
+        hasCriticalFindings:
+          type: boolean
+        findingsTruncated:
+          type: boolean
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLPrecheckFinding"
+        liveCheckStatus:
+          $ref: "#/components/schemas/SQLPrecheckLiveCheckStatus"
+        impact:
+          oneOf:
+            - $ref: "#/components/schemas/SQLPrecheckImpact"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+    ChangeSQLPrecheckSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - engine
+        - sqlSha256
+        - statementCount
+        - riskLevel
+        - hasCriticalFindings
+        - findingCount
+        - liveCheckStatus
+        - targetResourceId
+        - createdByUserId
+        - createdAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/SQLPrecheckEngine"
+        sqlSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        statementCount:
+          type: integer
+          minimum: 1
+          maximum: 50
+        riskLevel:
+          $ref: "#/components/schemas/SQLPrecheckRiskLevel"
+        hasCriticalFindings:
+          type: boolean
+        findingCount:
+          type: integer
+          minimum: 0
+        liveCheckStatus:
+          $ref: "#/components/schemas/SQLPrecheckLiveCheckStatus"
+        targetResourceId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+    ChangeSQLPrecheckCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [engine, sql]
+      properties:
+        engine:
+          $ref: "#/components/schemas/SQLPrecheckEngine"
+        sql:
+          type: string
+          minLength: 1
+          maxLength: 65536
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        database:
+          type: string
+          maxLength: 128
+        schema:
+          type: string
+          maxLength: 128
+    ChangeSQLPrecheckListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pageInfo]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChangeSQLPrecheck"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    TeamSQLSnippetEngine:
+      type: string
+      enum: [mysql, postgresql, tidb, clickhouse]
+    TeamSQLSnippet:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - description
+        - engineType
+        - statement
+        - tags
+        - isGlobal
+        - owningTeamId
+        - scopeEnvironmentId
+        - scopeOwnerId
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+        description:
+          type: string
+        engineType:
+          $ref: "#/components/schemas/TeamSQLSnippetEngine"
+        statement:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        isGlobal:
+          type: boolean
+        owningTeamId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        scopeEnvironmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        scopeOwnerId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        teamName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        environmentName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    TeamSQLSnippetCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, engineType, statement]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        engineType:
+          $ref: "#/components/schemas/TeamSQLSnippetEngine"
+        statement:
+          type: string
+          minLength: 1
+          maxLength: 16384
+        tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: "^[a-z0-9][a-z0-9_-]{0,31}$"
+        isGlobal:
+          type: boolean
+          default: false
+        owningTeamId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        scopeOwnerId:
+          type: integer
+          format: int64
+          minimum: 1
+    TeamSQLSnippetPatchRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedVersion]
+      properties:
+        expectedVersion:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        engineType:
+          $ref: "#/components/schemas/TeamSQLSnippetEngine"
+        statement:
+          type: string
+          minLength: 1
+          maxLength: 16384
+        tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: "^[a-z0-9][a-z0-9_-]{0,31}$"
+    TeamSQLSnippetListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pageInfo]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamSQLSnippet"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"

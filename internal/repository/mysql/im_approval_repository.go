@@ -75,18 +75,33 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 		if !verifyChangeSpecHash(cur, storedHash) {
 			return "", service.ErrChangeSpecChanged
 		}
+		// ADR-4: Block IM one-click approval whenever the latest SQL precheck
+		// has critical findings, forcing explicit human Admin acknowledgement in Console.
+		latestPrecheck, err := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID)
+		if err != nil {
+			return "", err
+		}
+		var approvedPrecheckID *uint64
+		if latestPrecheck != nil {
+			if latestPrecheck.HasCriticalFindings {
+				return "", service.ErrChangeSQLCriticalAckRequired
+			}
+			pid := latestPrecheck.ID
+			approvedPrecheckID = &pid
+		}
 		ttlSeconds := int64(model.DefaultChangeApprovalTTL / time.Second)
 		nextVersion := cur.Version + 1
 		if _, err := tx.ExecContext(ctx, `
 			update change_requests
 			set status = 'approved',
+			    approved_sql_precheck_id = ?,
 			    approved_by_user_id = ?,
 			    approved_at = now(6),
 			    approval_expires_at = date_add(now(6), interval ? second),
 			    version = ?,
 			    updated_at = now(6)
 			where id = ?
-		`, actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
+		`, nullableUint64Ptr(approvedPrecheckID), actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
 			return "", fmt.Errorf("im approve change request: %w", err)
 		}
 		updated, err := loadChangeRequestTx(ctx, tx, cur.ID)
@@ -103,6 +118,12 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 			{Field: "change.status", Operation: model.AuditChangeUpdate, Before: cur.Status, After: model.ChangeStatusApproved},
 			{Field: "change.approvalExpiresAt", Operation: model.AuditChangeAdd, After: expiresAtStr},
 		}, imAuditChannelChanges(auditCtx)...)
+		if latestPrecheck != nil {
+			changes = append(changes,
+				model.AuditChange{Field: "change.approvedSqlPrecheckId", Operation: model.AuditChangeAdd, After: latestPrecheck.ID},
+				model.AuditChange{Field: "change.approvedSqlSha256", Operation: model.AuditChangeAdd, After: latestPrecheck.SQLSHA256},
+			)
+		}
 		if err := insertOperationalAuditTx(ctx, tx, actor.ID, cur.ResourceID, "change.approved", changes); err != nil {
 			return "", err
 		}

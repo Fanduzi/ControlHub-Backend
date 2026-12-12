@@ -30,7 +30,7 @@ func NewChangeRequestRepository(db *sql.DB) *ChangeRequestRepository {
 const changeRequestSelectCols = `
 	c.id, c.change_key, c.title, c.description, c.change_type, c.risk_level, c.status,
 	c.resource_id, c.scope_environment_id, c.scope_owner_id, c.owning_team_id,
-	c.planned_start_at, c.planned_end_at, c.rollback_plan, c.spec_sha256,
+	c.planned_start_at, c.planned_end_at, c.rollback_plan, c.spec_sha256, c.approved_sql_precheck_id,
 	c.requester_user_id, c.approved_by_user_id, c.approved_at, c.approval_expires_at,
 	c.rejected_by_user_id, c.rejection_reason,
 	c.freeze_override, c.freeze_override_window_id, c.freeze_override_by_user_id,
@@ -148,6 +148,11 @@ func (r *ChangeRequestRepository) GetChangeRequestByID(ctx context.Context, id u
 		}
 		return nil, fmt.Errorf("get change request: %w", err)
 	}
+	latestPrecheck, pErr := loadLatestChangeSQLPrecheckSummary(ctx, r.db, item.ID)
+	if pErr != nil {
+		return nil, pErr
+	}
+	item.LatestSQLPrecheck = latestPrecheck
 	return &item, nil
 }
 
@@ -394,6 +399,13 @@ func (r *ChangeRequestRepository) SubmitChangeRequestWithAudit(ctx context.Conte
 	imEligible := updated.ScopeEnvironmentID != nil &&
 		model.IsNonProductionEnvironmentTier(updated.EnvironmentTier) &&
 		(updated.RiskLevel == model.ChangeRiskLow || updated.RiskLevel == model.ChangeRiskMedium)
+	if imEligible {
+		if latest, lErr := loadLatestChangeSQLPrecheckForShareTx(ctx, tx, cur.ID); lErr != nil {
+			return model.ChangeRequest{}, lErr
+		} else if latest != nil && latest.HasCriticalFindings {
+			imEligible = false
+		}
+	}
 	actorID := actor.ID
 	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
 		EventType:          model.WebhookEventChangeSubmitted,
@@ -450,6 +462,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	var c model.ChangeRequest
 	var (
 		resID, envID, ownerID, teamID                  sql.Null[uint64]
+		approvedSQLPrecheckID                          sql.Null[uint64]
 		approvedBy, rejectedBy, freezeWinID, freezeBy  sql.Null[uint64]
 		linkedIncID                                    sql.Null[uint64]
 		plannedStart, plannedEnd, approvedAt           sql.NullTime
@@ -462,7 +475,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	if err := s.Scan(
 		&c.ID, &c.ChangeKey, &c.Title, &c.Description, &c.ChangeType, &c.RiskLevel, &c.Status,
 		&resID, &envID, &ownerID, &teamID,
-		&plannedStart, &plannedEnd, &rollbackPlan, &specHash,
+		&plannedStart, &plannedEnd, &rollbackPlan, &specHash, &approvedSQLPrecheckID,
 		&c.RequesterUserID, &approvedBy, &approvedAt, &approvalExp,
 		&rejectedBy, &rejReason,
 		&freezeOverrideInt, &freezeWinID, &freezeBy,
@@ -481,6 +494,7 @@ func scanChangeRequest(s alertRowScanner) (model.ChangeRequest, []byte, error) {
 	c.PlannedEndAt = nullTimeToPtr(plannedEnd)
 	c.RollbackPlan = nullStringToPtr(rollbackPlan)
 	c.SpecSHA256 = hex.EncodeToString(specHash)
+	c.ApprovedSQLPrecheckID = nullUint64ToPtr(approvedSQLPrecheckID)
 	c.ApprovedByUserID = nullUint64ToPtr(approvedBy)
 	c.ApprovedAt = nullTimeToPtr(approvedAt)
 	c.ApprovalExpiresAt = nullTimeToPtr(approvalExp)

@@ -75,6 +75,8 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 		"expiry_alert_dispatches":          {"id", "item_id", "linked_incident_id"},
 		"status_page_components":           {"id", "resource_id", "created_by_user_id", "updated_by_user_id"},
 		"incident_status_updates":          {"id", "incident_id", "author_user_id", "updated_by_user_id"},
+		"change_sql_prechecks":             {"id", "change_request_id", "target_resource_id", "created_by_user_id"},
+		"team_sql_snippets":                {"id", "owning_team_id", "scope_environment_id", "scope_owner_id", "scope_uniqueness_key", "version", "created_by_user_id", "updated_by_user_id"},
 	}
 	for _, columnName := range []string{"machine_principal_id", "resource_id"} {
 		assertUnsignedBigintColumn(t, db, "collector_ci_scan_states", columnName)
@@ -212,8 +214,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 60 {
-		t.Fatalf("migration version = %d, want 60", maxVersion)
+	if maxVersion != 61 {
+		t.Fatalf("migration version = %d, want 61", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -234,6 +236,11 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"expiry_alert_dispatches", "uk_expiry_dispatch"},
 		{"status_page_components", "idx_status_comp_pub_order"},
 		{"incident_status_updates", "idx_inc_status_upd_pub"},
+		{"change_sql_prechecks", "idx_csp_change_created"},
+		{"change_sql_prechecks", "idx_csp_change_sha"},
+		{"change_requests", "idx_cr_approved_sql_precheck"},
+		{"team_sql_snippets", "uk_team_snippets_scope_name"},
+		{"team_sql_snippets", "idx_team_snippets_scope"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
@@ -247,6 +254,12 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	}
 	if !indexExists(t, db, "incidents", "uk_incidents_open_internal_group") {
 		t.Fatal("expected unique index uk_incidents_open_internal_group on incidents after migration 00060")
+	}
+	if !columnExists(t, db, "change_requests", "approved_sql_precheck_id") {
+		t.Fatal("expected column change_requests.approved_sql_precheck_id after migration 00061")
+	}
+	if !columnExists(t, db, "team_sql_snippets", "scope_uniqueness_key") {
+		t.Fatal("expected generated column team_sql_snippets.scope_uniqueness_key after migration 00061")
 	}
 
 	expectedTables := []string{
@@ -287,6 +300,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"compliance_evidence_exports",
 		"ops_scheduled_jobs", "ops_scheduled_job_runs", "resource_tls_certificates",
 		"expiry_alert_dispatches", "status_page_components", "incident_status_updates",
+		"change_sql_prechecks", "team_sql_snippets",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {
@@ -359,7 +373,7 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if !indexExists(t, db, "auth_login_rate_limits", "idx_auth_login_rate_limits_updated") {
 		t.Error("expected idx_auth_login_rate_limits_updated on auth_login_rate_limits")
 	}
-	for _, tbl := range []string{"user_mfa_recovery_codes", "auth_login_rate_limits"} {
+	for _, tbl := range []string{"user_mfa_recovery_codes", "auth_login_rate_limits", "change_sql_prechecks", "team_sql_snippets"} {
 		var tableComment string
 		if err := db.QueryRow(`
 			select table_comment

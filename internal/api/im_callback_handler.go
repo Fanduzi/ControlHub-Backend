@@ -387,6 +387,8 @@ func writeIMCallbackError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "change_invalid_transition", err.Error())
 	case errors.Is(err, service.ErrChangeSpecChanged):
 		writeJSONError(w, http.StatusConflict, "change_spec_changed", err.Error())
+	case errors.Is(err, service.ErrChangeSQLCriticalAckRequired):
+		writeJSONError(w, http.StatusConflict, "change_sql_critical_ack_required", err.Error())
 	case errors.Is(err, service.ErrRunbookExecutionInvalidState):
 		writeJSONError(w, http.StatusConflict, "runbook_execution_invalid_state", err.Error())
 	case errors.Is(err, service.ErrRunbookTargetVersionChanged):
