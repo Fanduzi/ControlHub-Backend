@@ -32,7 +32,7 @@ const serviceSLOSelectCols = `
 	s.name, s.description, s.sli_kind, s.target_value, s.window_days, s.severity_filter,
 	s.burn_rate_fast_threshold, s.burn_rate_slow_threshold, s.is_active, s.version,
 	s.created_by_user_id, s.updated_by_user_id, s.created_at, s.updated_at,
-	timestampdiff(second, r.created_at, now())
+	` + resourceAgeSecondsSQL + `
 `
 
 const serviceSLOBaseFrom = `

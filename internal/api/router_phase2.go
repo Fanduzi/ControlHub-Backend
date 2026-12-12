@@ -51,6 +51,7 @@ func registerPhase2Routes(
 		router.Group(func(r chi.Router) {
 			r.Use(requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter))
 			r.Use(requireAdminActor(emitter))
+			r.Use(requireGlobalAdminActor(emitter))
 			r.Get("/admin/status-page/components", handleListStatusPageComponents(deps.StatusPageService))
 			r.Post("/admin/status-page/components", handleCreateStatusPageComponent(deps.StatusPageService))
 			r.Patch("/admin/status-page/components/{id}", handleUpdateStatusPageComponent(deps.StatusPageService))

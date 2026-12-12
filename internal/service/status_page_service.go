@@ -54,6 +54,13 @@ func requireGlobalAdminStatusPageActor(ctx context.Context, actor AuthenticatedU
 	return nil
 }
 
+// IsGlobalAdminStatusPageActor reports whether actor is an unrestricted global
+// administrator eligible for workspace-wide status page curation and publishing
+// uncorrelated (resource_id IS NULL) incident status updates (Security P0-1).
+func IsGlobalAdminStatusPageActor(ctx context.Context, actor AuthenticatedUser) bool {
+	return requireGlobalAdminStatusPageActor(ctx, actor) == nil
+}
+
 // ListComponents returns all curated status page components (global admin only).
 func (s *StatusPageService) ListComponents(ctx context.Context, actor AuthenticatedUser) (model.StatusPageComponentListResponse, error) {
 	if err := requireGlobalAdminStatusPageActor(ctx, actor); err != nil {

@@ -1298,3 +1298,379 @@ func TestV160Wave2_ArchivedServiceComponentCannotBePublishedButAllowsCleanup(t *
 		t.Fatalf("DELETE archived component = %d body=%s, want 204", recDel.Code, recDel.Body.String())
 	}
 }
+
+func TestV160Wave2_SecurityVisibilityHardening_GlobalAdminGate_Unpublish_Archive_Demotion_And_Audit(t *testing.T) {
+	db := setupIsolatedV160DB(t, "ch_v160_w2_sec_hardening")
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret: "v160-wave2-sec-hardening-jwt-secret-0123456789abcdef",
+		Scheduler: config.SchedulerConfig{Enabled: false},
+	})
+	t.Cleanup(parts.Close)
+	router := api.NewRouter(deps)
+
+	var envID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+
+	admin1ID := seedV160W2UserWithAccessMode(t, db, "w2-sec-admin1@example.com", "Global Admin 1", "admin", "global")
+	_ = seedV160W2UserWithAccessMode(t, db, "w2-sec-admin2@example.com", "Global Admin 2", "admin", "global")
+	scopedAdminID := seedV160W2UserWithAccessMode(t, db, "w2-sec-scoped-admin@example.com", "Scoped Admin", "admin", "scoped")
+	editorID := seedV160W2UserWithAccessMode(t, db, "w2-sec-editor@example.com", "Global Editor", "editor", "global")
+	_ = seedV160W2UserWithAccessMode(t, db, "w2-sec-viewer@example.com", "Global Viewer", "viewer", "global")
+	_ = seedV160W2TeamWithScope(t, db, "w2-sec-scoped-team", "Scoped Sec Team", ownerID, envID, scopedAdminID)
+
+	admin1Tok := mustLogin(t, router, "w2-sec-admin1@example.com", "secret123")
+	admin2Tok := mustLogin(t, router, "w2-sec-admin2@example.com", "secret123")
+	scopedAdminTok := mustLogin(t, router, "w2-sec-scoped-admin@example.com", "secret123")
+	editorTok := mustLogin(t, router, "w2-sec-editor@example.com", "secret123")
+	viewerTok := mustLogin(t, router, "w2-sec-viewer@example.com", "secret123")
+
+	fetchOverview := func() model.StatusOverviewResponse {
+		t.Helper()
+		rec := doBearerWithBody(t, router, http.MethodGet, "/status/overview", viewerTok, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /status/overview = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var out model.StatusOverviewResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode overview: %v", err)
+		}
+		return out
+	}
+
+	// 1. P2-2: Scoped admin hitting /admin/status-page/components gets 403 AND emits auth.authorization denied audit.
+	var deniedBefore int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event_type = 'auth.authorization' AND actor_user_id = ?`, scopedAdminID).Scan(&deniedBefore)
+	recScoped := doBearerWithBody(t, router, http.MethodGet, "/admin/status-page/components", scopedAdminTok, "")
+	if recScoped.Code != http.StatusForbidden {
+		t.Fatalf("scoped admin GET /admin/status-page/components = %d, want 403", recScoped.Code)
+	}
+	var deniedAfter int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event_type = 'auth.authorization' AND actor_user_id = ?`, scopedAdminID).Scan(&deniedAfter)
+	if deniedAfter <= deniedBefore {
+		t.Fatalf("expected auth.authorization denied audit for scoped admin, before=%d after=%d", deniedBefore, deniedAfter)
+	}
+
+	// 2. P0-1: Workspace-wide (resource_id IS NULL) incident status updates strictly require Global Admin!
+	rec := doBearerWithBody(t, router, http.MethodPost, "/incidents", admin1Tok, `{"title":"Global Network Event","severity":"p1"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create workspace incident = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var wsInc model.Incident
+	_ = json.Unmarshal(rec.Body.Bytes(), &wsInc)
+
+	// Admin creates one draft and one published update on the workspace-wide incident.
+	recDraft := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/incidents/%d/status-updates", wsInc.ID), admin1Tok,
+		`{"statusPhase":"investigating","impactLevel":"major","headline":"Admin Workspace Draft","message":"Draft only.","isPublished":false}`)
+	if recDraft.Code != http.StatusCreated {
+		t.Fatalf("admin create draft = %d body=%s", recDraft.Code, recDraft.Body.String())
+	}
+	var wsDraft model.IncidentStatusUpdate
+	_ = json.Unmarshal(recDraft.Body.Bytes(), &wsDraft)
+
+	recPub := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/incidents/%d/status-updates", wsInc.ID), admin1Tok,
+		`{"statusPhase":"identified","impactLevel":"minor","headline":"Workspace SSO Latency","message":"Investigating regional latency.","isPublished":true}`)
+	if recPub.Code != http.StatusCreated {
+		t.Fatalf("admin create published = %d body=%s", recPub.Code, recPub.Body.String())
+	}
+	var wsPub model.IncidentStatusUpdate
+	_ = json.Unmarshal(recPub.Body.Bytes(), &wsPub)
+
+	// Global editor CANNOT POST published update, CANNOT publish admin draft, CANNOT edit/retract published workspace update.
+	for _, attempt := range []struct {
+		name   string
+		method string
+		path   string
+		tok    string
+		body   string
+	}{
+		{"editor POST published on resource_id=NULL", http.MethodPost, fmt.Sprintf("/incidents/%d/status-updates", wsInc.ID), editorTok,
+			`{"statusPhase":"investigating","impactLevel":"critical","headline":"Editor Hijack","message":"Boom","isPublished":true}`},
+		{"editor PATCH admin draft to published", http.MethodPatch, fmt.Sprintf("/incidents/%d/status-updates/%d", wsInc.ID, wsDraft.ID), editorTok,
+			`{"isPublished":true,"impactLevel":"critical"}`},
+		{"editor PATCH admin published headline", http.MethodPatch, fmt.Sprintf("/incidents/%d/status-updates/%d", wsInc.ID, wsPub.ID), editorTok,
+			`{"headline":"Tampered By Editor"}`},
+		{"editor PATCH retract admin published", http.MethodPatch, fmt.Sprintf("/incidents/%d/status-updates/%d", wsInc.ID, wsPub.ID), editorTok,
+			`{"isPublished":false}`},
+	} {
+		r := doBearerWithBody(t, router, attempt.method, attempt.path, attempt.tok, attempt.body)
+		if r.Code != http.StatusForbidden {
+			t.Fatalf("%s: status = %d body=%s, want 403", attempt.name, r.Code, r.Body.String())
+		}
+	}
+
+	// 3. P1-2 (Demotion): Demoting admin1 to viewer MUST NOT drop the published workspace-wide outage!
+	if _, err := db.Exec(`UPDATE users SET role_id = (SELECT id FROM roles WHERE name = 'viewer') WHERE id = ?`, admin1ID); err != nil {
+		t.Fatalf("demote admin1: %v", err)
+	}
+	ov := fetchOverview()
+	if len(ov.ActiveIncidents) != 1 || ov.ActiveIncidents[0].Headline != "Workspace SSO Latency" {
+		t.Fatalf("demoting admin1 silently dropped workspace-wide incident! got %+v", ov.ActiveIncidents)
+	}
+	// Another global admin can cleanly retract the workspace-wide update.
+	if r := doBearerWithBody(t, router, http.MethodPatch, fmt.Sprintf("/incidents/%d/status-updates/%d", wsInc.ID, wsPub.ID), admin2Tok, `{"isPublished":false}`); r.Code != http.StatusOK {
+		t.Fatalf("admin2 retract ws update = %d body=%s", r.Code, r.Body.String())
+	}
+	if ov2 := fetchOverview(); len(ov2.ActiveIncidents) != 0 || ov2.OverallStatus != model.StatusPageStatusOperational {
+		t.Fatalf("expected clean operational state after retract, got status=%s active=%+v", ov2.OverallStatus, ov2.ActiveIncidents)
+	}
+
+	// 4. P1-1 & P1-2 (Unpublished confidential service): Admin update AND editor->admin promotion MUST NEVER leak!
+	secretSvcID := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-sec-confidential", "Confidential Vault", "")
+	rec = doBearerWithBody(t, router, http.MethodPost, "/incidents", admin2Tok,
+		fmt.Sprintf(`{"title":"Confidential Outage","severity":"p1","resourceId":%d}`, secretSvcID))
+	var secInc model.Incident
+	_ = json.Unmarshal(rec.Body.Bytes(), &secInc)
+	if r := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/incidents/%d/status-updates", secInc.ID), admin2Tok,
+		`{"statusPhase":"investigating","impactLevel":"critical","headline":"SECRET_ADMIN_UNPUB_LEAK","message":"Should NEVER appear","isPublished":true}`); r.Code != http.StatusCreated {
+		t.Fatalf("admin update on unpublished svc = %d body=%s", r.Code, r.Body.String())
+	}
+	if r := doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/incidents/%d/status-updates", secInc.ID), editorTok,
+		`{"statusPhase":"investigating","impactLevel":"critical","headline":"SECRET_EDITOR_PROMOTED_LEAK","message":"Should NEVER appear","isPublished":true}`); r.Code != http.StatusCreated {
+		t.Fatalf("editor update on unpublished svc = %d body=%s", r.Code, r.Body.String())
+	}
+	// Promote editor -> admin!
+	if _, err := db.Exec(`UPDATE users SET role_id = (SELECT id FROM roles WHERE name = 'admin') WHERE id = ?`, editorID); err != nil {
+		t.Fatalf("promote editor: %v", err)
+	}
+	if ovSec := fetchOverview(); len(ovSec.ActiveIncidents) != 0 || ovSec.OverallStatus != model.StatusPageStatusOperational {
+		t.Fatalf("unpublished service incident leaked onto /status/overview! status=%s active=%+v", ovSec.OverallStatus, ovSec.ActiveIncidents)
+	}
+
+	// 5. P1-1 (Unpublish, Archive, Delete): Admin-authored incident on published component hides IMMEDIATELY!
+	pubSvcA := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-sec-pub-a", "Pub Service A", "")
+	pubSvcB := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-sec-pub-b", "Pub Service B", "")
+
+	recCompA := doBearerWithBody(t, router, http.MethodPost, "/admin/status-page/components", admin2Tok,
+		fmt.Sprintf(`{"resourceId":%d,"displayName":"Public API A","isPublished":true}`, pubSvcA))
+	var compA model.StatusPageComponent
+	_ = json.Unmarshal(recCompA.Body.Bytes(), &compA)
+
+	recCompB := doBearerWithBody(t, router, http.MethodPost, "/admin/status-page/components", admin2Tok,
+		fmt.Sprintf(`{"resourceId":%d,"displayName":"Public API B","isPublished":true}`, pubSvcB))
+	var compB model.StatusPageComponent
+	_ = json.Unmarshal(recCompB.Body.Bytes(), &compB)
+
+	recIncA := doBearerWithBody(t, router, http.MethodPost, "/incidents", admin2Tok,
+		fmt.Sprintf(`{"title":"Pub A Outage","severity":"p1","resourceId":%d}`, pubSvcA))
+	var incA model.Incident
+	_ = json.Unmarshal(recIncA.Body.Bytes(), &incA)
+	_ = doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/incidents/%d/status-updates", incA.ID), admin2Tok,
+		`{"statusPhase":"investigating","impactLevel":"critical","headline":"API A Major Outage","message":"Down.","isPublished":true}`)
+
+	// Visible while published:
+	if ovA := fetchOverview(); ovA.OverallStatus != model.StatusPageStatusMajorOutage || len(ovA.ActiveIncidents) != 1 {
+		t.Fatalf("expected API A outage visible while published, got status=%s active=%d", ovA.OverallStatus, len(ovA.ActiveIncidents))
+	}
+	// Unpublish component A -> IMMEDIATELY hidden!
+	if r := doBearerWithBody(t, router, http.MethodPatch, fmt.Sprintf("/admin/status-page/components/%d", compA.ID), admin2Tok, `{"isPublished":false}`); r.Code != http.StatusOK {
+		t.Fatalf("unpublish compA = %d", r.Code)
+	}
+	if ovUnpub := fetchOverview(); ovUnpub.OverallStatus != model.StatusPageStatusOperational || len(ovUnpub.ActiveIncidents) != 0 {
+		t.Fatalf("admin-authored incident stayed visible after unpublishing compA! status=%s active=%+v", ovUnpub.OverallStatus, ovUnpub.ActiveIncidents)
+	}
+	// Re-publish A, then archive pubSvcA -> IMMEDIATELY hidden!
+	_ = doBearerWithBody(t, router, http.MethodPatch, fmt.Sprintf("/admin/status-page/components/%d", compA.ID), admin2Tok, `{"isPublished":true}`)
+	if _, err := db.Exec(`UPDATE resources SET archived_at = NOW() WHERE id = ?`, pubSvcA); err != nil {
+		t.Fatalf("archive pubSvcA: %v", err)
+	}
+	if ovArch := fetchOverview(); ovArch.OverallStatus != model.StatusPageStatusOperational || len(ovArch.ActiveIncidents) != 0 {
+		t.Fatalf("admin-authored incident stayed visible after archiving pubSvcA! status=%s active=%+v", ovArch.OverallStatus, ovArch.ActiveIncidents)
+	}
+	// Publish admin incident on B, then DELETE compB -> IMMEDIATELY hidden!
+	recIncB := doBearerWithBody(t, router, http.MethodPost, "/incidents", admin2Tok,
+		fmt.Sprintf(`{"title":"Pub B Outage","severity":"p1","resourceId":%d}`, pubSvcB))
+	var incB model.Incident
+	_ = json.Unmarshal(recIncB.Body.Bytes(), &incB)
+	_ = doBearerWithBody(t, router, http.MethodPost, fmt.Sprintf("/incidents/%d/status-updates", incB.ID), admin2Tok,
+		`{"statusPhase":"investigating","impactLevel":"critical","headline":"API B Major Outage","message":"Down.","isPublished":true}`)
+	if r := doBearerWithBody(t, router, http.MethodDelete, fmt.Sprintf("/admin/status-page/components/%d", compB.ID), admin2Tok, ""); r.Code != http.StatusNoContent {
+		t.Fatalf("delete compB = %d", r.Code)
+	}
+	if ovDel := fetchOverview(); ovDel.OverallStatus != model.StatusPageStatusOperational || len(ovDel.ActiveIncidents) != 0 {
+		t.Fatalf("admin-authored incident stayed visible after deleting compB! status=%s active=%+v", ovDel.OverallStatus, ovDel.ActiveIncidents)
+	}
+
+	// 6. P2-1: Maintenance window name strips HTML angle brackets on projection.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := db.Exec(`
+		INSERT INTO governance_windows (
+			window_kind, name, reason, suppress_alerts, block_changes, allow_emergency_override,
+			starts_at, ends_at, created_by_user_id, created_at, updated_at
+		) VALUES ('maintenance_window', 'Core <script>DB</script> Upgrade', 'internal reason', 1, 1, 1, ?, ?, ?, ?, ?)
+	`, now.Add(time.Hour), now.Add(2*time.Hour), admin1ID, now, now); err != nil {
+		t.Fatalf("seed angle-bracket maintenance window: %v", err)
+	}
+	ovMaint := fetchOverview()
+	if len(ovMaint.MaintenanceWindows) != 1 || strings.ContainsAny(ovMaint.MaintenanceWindows[0].Name, "<>") ||
+		ovMaint.MaintenanceWindows[0].Name != "Core scriptDB/script Upgrade" {
+		t.Fatalf("maintenance window name must strip < and >, got %+v", ovMaint.MaintenanceWindows)
+	}
+}
+
+func TestV160Wave2_OverviewRepeatableReadSnapshot_And_DSTElapsedAge(t *testing.T) {
+	const dbName = "ch_v160_w2_snapshot_dst"
+	db := setupIsolatedV160DB(t, dbName)
+
+	adminID := insertAuthzTestUser(t, db, "w2-snap-admin@example.com", "admin")
+	var envID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+
+	// 1. Concurrent resolve/reopen snapshot consistency (pi P2):
+	// Under REPEATABLE READ, GetStatusOverview MUST see each incident in EXACTLY ONE
+	// bucket (active OR recent, NEVER 0 and NEVER duplicated) with ZERO duplicate updates.
+	svcID := seedV160W2ServiceResource(t, db, envID, ownerID, "w2-snap-svc", "Snapshot Svc", "")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := db.Exec(`
+		INSERT INTO status_page_components (
+			resource_id, display_name, component_group, description, display_order, is_published,
+			created_by_user_id, created_at, updated_at
+		) VALUES (?, 'Snapshot API', 'Core Services', '', 1, 1, ?, ?, ?)
+	`, svcID, adminID, now, now); err != nil {
+		t.Fatalf("seed snapshot component: %v", err)
+	}
+	incRes, err := db.Exec(`
+		INSERT INTO incidents (
+			incident_key, title, severity, status, source,
+			resource_id, scope_environment_id, scope_owner_id,
+			triggered_at, created_by_user_id, version, created_at, updated_at
+		) VALUES ('INC-SNAP-001', 'Toggle Incident', 'p1', 'triggered', 'manual', ?, ?, ?, ?, ?, 1, ?, ?)
+	`, svcID, envID, ownerID, now.Add(-time.Hour), adminID, now.Add(-time.Hour), now)
+	if err != nil {
+		t.Fatalf("seed toggle incident: %v", err)
+	}
+	incID64, _ := incRes.LastInsertId()
+	for i := 1; i <= 5; i++ {
+		updAt := now.Add(-time.Duration(10-i) * time.Minute)
+		if _, err := db.Exec(`
+			INSERT INTO incident_status_updates (
+				incident_id, status_phase, impact_level, headline, message,
+				is_published, author_user_id, created_at, updated_at
+			) VALUES (?, 'investigating', 'major', ?, 'Snapshot check', 1, ?, ?, ?)
+		`, incID64, fmt.Sprintf("Update #%d", i), adminID, updAt, updAt); err != nil {
+			t.Fatalf("seed snapshot update %d: %v", i, err)
+		}
+	}
+
+	stopFlip := make(chan struct{})
+	flipDone := make(chan struct{})
+	go func() {
+		defer close(flipDone)
+		resolved := false
+		for {
+			select {
+			case <-stopFlip:
+				return
+			default:
+				resolved = !resolved
+				if resolved {
+					_, _ = db.Exec(`UPDATE incidents SET status = 'resolved', resolved_at = UTC_TIMESTAMP(6) WHERE id = ?`, incID64)
+				} else {
+					_, _ = db.Exec(`UPDATE incidents SET status = 'triggered', resolved_at = NULL WHERE id = ?`, incID64)
+				}
+			}
+		}
+	}()
+
+	statusRepo := mysql.NewStatusPageRepository(db)
+	for iter := 0; iter < 40; iter++ {
+		ov, err := statusRepo.GetStatusOverview(context.Background())
+		if err != nil {
+			close(stopFlip)
+			<-flipDone
+			t.Fatalf("GetStatusOverview iter %d: %v", iter, err)
+		}
+		totalMatches := len(ov.ActiveIncidents) + len(ov.RecentIncidents)
+		if totalMatches != 1 {
+			close(stopFlip)
+			<-flipDone
+			t.Fatalf("snapshot tear at iter %d: active=%d recent=%d (must sum to 1)", iter, len(ov.ActiveIncidents), len(ov.RecentIncidents))
+		}
+		var updates []model.StatusOverviewIncidentUpdate
+		if len(ov.ActiveIncidents) == 1 {
+			updates = ov.ActiveIncidents[0].Updates
+		} else {
+			updates = ov.RecentIncidents[0].Updates
+		}
+		if len(updates) != 5 {
+			close(stopFlip)
+			<-flipDone
+			t.Fatalf("snapshot tear at iter %d: expected 5 unique updates, got %d", iter, len(updates))
+		}
+		seen := make(map[uint64]bool, len(updates))
+		for _, u := range updates {
+			if seen[u.ID] {
+				close(stopFlip)
+				<-flipDone
+				t.Fatalf("duplicate update id %d at iter %d", u.ID, iter)
+			}
+			seen[u.ID] = true
+		}
+	}
+	close(stopFlip)
+	<-flipDone
+
+	// 2. DST spring-forward & fall-back elapsed age (pi P1-2):
+	// Verify UNIX_TIMESTAMP() - UNIX_TIMESTAMP(r.created_at) computes exact UTC
+	// elapsed seconds across America/New_York spring-forward (01:50 -> 03:10 = 1200s, NOT 4800s!)
+	// and fall-back (00:50 EDT -> second 01:10 EST = 4800s, NOT 1200s!).
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `SET time_zone = 'America/New_York'`); err != nil {
+		// Stock mysql:8.0 image may ship without loaded named tz tables; verify fixed-offset UTC epoch subtraction as fallback.
+		t.Logf("named timezone America/New_York unavailable in MySQL container (%v); verifying fixed-offset session epoch subtraction", err)
+		if _, err := conn.ExecContext(context.Background(), `SET time_zone = '-05:00'`); err != nil {
+			t.Fatalf("SET time_zone -05:00: %v", err)
+		}
+		if _, err := conn.ExecContext(context.Background(), `SET timestamp = 1772953800`); err != nil {
+			t.Fatalf("SET timestamp: %v", err)
+		}
+		defer func() { _, _ = conn.ExecContext(context.Background(), `SET timestamp = DEFAULT`) }()
+		var ageSec int64
+		if err := conn.QueryRowContext(context.Background(), `
+			SELECT CAST(UNIX_TIMESTAMP() AS SIGNED) - CAST(UNIX_TIMESTAMP('2026-03-08 01:50:00') AS SIGNED)
+		`).Scan(&ageSec); err != nil {
+			t.Fatalf("query epoch age: %v", err)
+		}
+		if ageSec != 1200 {
+			t.Fatalf("fixed-offset ageSec = %d, want 1200", ageSec)
+		}
+		return
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `SET timestamp = DEFAULT`)
+		_, _ = conn.ExecContext(context.Background(), `SET time_zone = DEFAULT`)
+	}()
+
+	// Spring-forward: 2026-03-08 01:50:00 EST (06:50 UTC) -> 03:10:00 EDT (07:10 UTC, epoch 1772953800) => 1200s exact!
+	if _, err := conn.ExecContext(context.Background(), `SET timestamp = 1772953800`); err != nil {
+		t.Fatalf("SET spring-forward timestamp: %v", err)
+	}
+	var springAge int64
+	if err := conn.QueryRowContext(context.Background(), `
+		SELECT CAST(UNIX_TIMESTAMP() AS SIGNED) - CAST(UNIX_TIMESTAMP('2026-03-08 01:50:00') AS SIGNED)
+	`).Scan(&springAge); err != nil {
+		t.Fatalf("query spring-forward age: %v", err)
+	}
+	if springAge != 1200 {
+		t.Fatalf("DST spring-forward elapsed seconds = %d, want 1200 (20m, NOT 4800s)", springAge)
+	}
+
+	// Fall-back: 2026-11-01 00:50:00 EDT (04:50 UTC) -> second 01:10:00 EST (06:10 UTC, epoch 1793513400) => 4800s exact!
+	if _, err := conn.ExecContext(context.Background(), `SET timestamp = 1793513400`); err != nil {
+		t.Fatalf("SET fall-back timestamp: %v", err)
+	}
+	var fallAge int64
+	if err := conn.QueryRowContext(context.Background(), `
+		SELECT CAST(UNIX_TIMESTAMP() AS SIGNED) - CAST(UNIX_TIMESTAMP('2026-11-01 00:50:00') AS SIGNED)
+	`).Scan(&fallAge); err != nil {
+		t.Fatalf("query fall-back age: %v", err)
+	}
+	if fallAge != 4800 {
+		t.Fatalf("DST fall-back elapsed seconds = %d, want 4800 (80m, NOT 1200s)", fallAge)
+	}
+}

@@ -11,7 +11,7 @@ Ready-to-import Prometheus alerting rules and Grafana dashboard aligned directly
   - `controlhub.sre_pipeline`: durable outbox dead-letters & claim errors, escalation ticker errors, runbook unknown-lease stalls & high failure rate, CMDB discovery run failures.
   - `controlhub.integrations`: alert intake auth/rate-limit spikes, IM callback auth/replay/production-bypass spikes, CI/CD webhook auth/correlation/freeze-block spikes.
   - `controlhub.kms`: envelope KMS / credential vault operation errors (`critical`) and backend P95 latency > 500ms (`warning`, excluding in-memory unwrap cache hits).
-  - `controlhub.scheduler`: built-in HA scheduler run failures, expired lease reclaims/reaps, and critical expiry radar alerts (`1d`/`expired`/`expiring_1h`).
+  - `controlhub.scheduler`: built-in HA scheduler run failures, expired lease reclaims/reaps, and critical expiry radar alerts (`7d`/`1d`/`expired`).
 - `prometheus-rules.yml`: Standalone Prometheus `rule_files` mirror of `prometheus-alerts.yaml` (`spec.groups`), mounted directly by `deploy/compose/` (`--profile observability`) and kept in exact structural parity by `internal/opscli/compose_systemd_artifacts_test.go`.
 - `grafana-dashboard.json`: Grafana dashboard (`uid: controlhub-ops`, `version: 3`, 27 visualization panels across 6 collapsible rows) covering Core Availability/HTTP/MySQL, Durable Outbox/Webhooks/Audit, SRE Incident/Escalation/Change/Runbook pipelines, Zero-Trust Integrations & Discovery, External Envelope KMS & Compliance Exports, and Built-in Scheduler, Active Probes, TLS Scans & Expiry Radar.
 

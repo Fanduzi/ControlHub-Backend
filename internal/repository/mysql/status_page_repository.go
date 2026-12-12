@@ -439,6 +439,13 @@ func (r *StatusPageRepository) CreateIncidentStatusUpdateWithAudit(
 	if req.IsPublished != nil {
 		isPublished = *req.IsPublished
 	}
+	// Security P0-1 / P1-1: Publishing a workspace-wide (resource_id IS NULL)
+	// status update is strictly restricted to unrestricted Global Admins at
+	// write time; resource-bound updates only appear on /status/overview when
+	// their bound service CI has a published status_page_component.
+	if locked.ResourceID == nil && isPublished && !service.IsGlobalAdminStatusPageActor(ctx, actor) {
+		return model.IncidentStatusUpdate{}, service.ErrQueryCredentialForbidden
+	}
 
 	res, err := tx.ExecContext(ctx, `
 		insert into incident_status_updates (
@@ -535,6 +542,15 @@ func (r *StatusPageRepository) UpdateIncidentStatusUpdateWithAudit(
 	nextImpact := cur.ImpactLevel
 	nextHeadline := cur.Headline
 	nextPublished := cur.IsPublished
+	if req.IsPublished != nil {
+		nextPublished = *req.IsPublished
+	}
+	// Security P0-1: Prevent non-global-admins (editors or scoped admins) from
+	// publishing, editing, or retracting published workspace-wide
+	// (resource_id IS NULL) status updates or hijacking admin drafts.
+	if locked.ResourceID == nil && (cur.IsPublished || nextPublished) && !service.IsGlobalAdminStatusPageActor(ctx, actor) {
+		return model.IncidentStatusUpdate{}, service.ErrQueryCredentialForbidden
+	}
 
 	setClauses := []string{"updated_by_user_id = ?", "updated_at = ?"}
 	args := []any{actor.ID, nowUTCStr}

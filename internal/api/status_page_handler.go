@@ -24,6 +24,30 @@ type statusPageAPI interface {
 	GetOverview(ctx context.Context, actor service.AuthenticatedUser) (model.StatusOverviewResponse, error)
 }
 
+// requireGlobalAdminActor enforces that the authenticated admin actor is not
+// restricted to scoped access_mode/AccessScope, emitting an auth.authorization
+// denied audit event on rejection (Security P2-2).
+func requireGlobalAdminActor(emitter service.AuthAuditEmitter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			actor, ok := actorFromContext(r.Context())
+			if !ok {
+				writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+				return
+			}
+			if !isGlobalAdminActor(actor) {
+				if emitter != nil {
+					actorID := actor.ID
+					emitter.EmitAuthAudit("auth.authorization", "denied", &actorID, nil)
+				}
+				writeJSONError(w, http.StatusForbidden, "forbidden", "global administrator role required")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func handleGetStatusOverview(svc statusPageAPI) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

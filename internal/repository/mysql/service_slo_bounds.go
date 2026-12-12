@@ -2,7 +2,6 @@ package mysql
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"time"
 
@@ -32,12 +31,21 @@ func probeBucketWindowBounds(windowStart, windowEnd time.Time) (startBucket, end
 	return startBucket, endBucket
 }
 
+// resourceAgeSecondsSQL computes elapsed UTC seconds for session-local
+// resources.created_at (written with NOW() across v0.1-v1.6 databases).
+// Subtracting UNIX_TIMESTAMP(r.created_at) from unambiguous UTC UNIX_TIMESTAMP()
+// handles fixed offsets (-05:00/+08:00), spring-forward DST, and fall-back
+// evaluations cleanly while staying compatible with pre-v1.6.0 rows. (A row
+// created strictly during the once-a-year repeated local fall-back hour remains
+// inherently ambiguous in MySQL DATETIME without rebuilding resources.)
+const resourceAgeSecondsSQL = `case
+	when unix_timestamp(r.created_at) > 0 and unix_timestamp() > 0
+		then cast(unix_timestamp() as signed) - cast(unix_timestamp(r.created_at) as signed)
+	else timestampdiff(second, r.created_at, now())
+end`
+
 // resourceCreatedAtUTCFromAgeSeconds reconstructs a UTC creation instant from
-// MySQL's session-consistent elapsed age (`TIMESTAMPDIFF(SECOND, r.created_at, NOW())`).
-// Because resources.created_at is written with MySQL NOW() (session timezone)
-// across v0.1-v1.6 databases, measuring age relative to NOW() stays accurate
-// for both newly created and pre-existing rows under negative, UTC, or positive
-// MySQL session offsets.
+// elapsed UTC age seconds computed by resourceAgeSecondsSQL.
 func resourceCreatedAtUTCFromAgeSeconds(nowUTC time.Time, ageSeconds int64) time.Time {
 	if ageSeconds < 0 {
 		ageSeconds = 0
@@ -54,7 +62,7 @@ func formatMySQLHourUTC(t time.Time) string {
 // shared probeBucketWindowBounds convention.
 func queryBatchedProbeSLOAggregates(
 	ctx context.Context,
-	db *sql.DB,
+	q sqlQuerier,
 	resIDs []uint64,
 	winStart, winEnd time.Time,
 ) (map[uint64]probeWindowAggregate, error) {
@@ -95,7 +103,7 @@ func queryBatchedProbeSLOAggregates(
 	}
 	args = append(args, minStartStr, endStr)
 
-	rows, err := db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		select
 			resource_id,
 			coalesce(sum(case when bucket_start >= ? then healthy_count else 0 end), 0),

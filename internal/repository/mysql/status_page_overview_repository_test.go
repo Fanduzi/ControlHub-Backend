@@ -75,12 +75,24 @@ func TestResourceCreatedAtUTCFromAgeSeconds(t *testing.T) {
 	}
 }
 
+func TestSanitizeStatusMaintenanceName(t *testing.T) {
+	if got := sanitizeStatusMaintenanceName("  DB Patch <v2.1>\t\n "); got != "DB Patch v2.1" {
+		t.Fatalf("sanitizeStatusMaintenanceName = %q, want %q", got, "DB Patch v2.1")
+	}
+	if got := sanitizeStatusMaintenanceName("<> \x00\x1f"); got != "Scheduled Maintenance" {
+		t.Fatalf("all-stripped fallback = %q, want %q", got, "Scheduled Maintenance")
+	}
+}
+
 func TestStatusOverviewBatchesProbeSLOQueriesIntoSingleQuery(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
 	defer db.Close()
+
+	// Must run all reads inside ONE read-only REPEATABLE READ transaction (pi P2).
+	mock.ExpectBegin()
 
 	nowStr := "2026-12-12 12:30:00.000000"
 	// 1. DB UTC clock
@@ -122,25 +134,28 @@ func TestStatusOverviewBatchesProbeSLOQueriesIntoSingleQuery(t *testing.T) {
 			AddRow(101, 99, 0, 1, 0, 10, 0, 0, 0, 5, 0, 0, 0).
 			AddRow(102, 50, 0, 0, 0, 10, 0, 0, 0, 5, 0, 0, 0))
 
-	// 6. Active open incidents pass
+	// 6. Active open incidents pass (zero users/roles join)
 	mock.ExpectQuery(`with ranked as`).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "incident_id", "incident_key", "status", "severity", "resource_id",
 			"resolved_raw", "status_phase", "impact_level", "headline", "message",
-			"created_raw", "updated_raw", "author_role",
+			"created_raw", "updated_raw",
 		}))
 
-	// 7. Recent resolved incidents pass
+	// 7. Recent resolved incidents pass (zero users/roles join)
 	mock.ExpectQuery(`with eligible as`).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "incident_id", "incident_key", "status", "severity", "resource_id",
 			"resolved_raw", "status_phase", "impact_level", "headline", "message",
-			"created_raw", "updated_raw", "author_role",
+			"created_raw", "updated_raw",
 		}))
 
-	// 8. Maintenance windows
+	// 8. Maintenance windows (including HTML angle brackets to verify P2-1 sanitization)
 	mock.ExpectQuery(`from governance_windows w`).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "starts_at", "ends_at", "resource_id"}))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "starts_at", "ends_at", "resource_id"}).
+			AddRow(55, "DB Upgrade <prod>", "2026-12-12 14:00:00.000000", "2026-12-12 15:00:00.000000", 101))
+
+	mock.ExpectRollback()
 
 	repo := NewStatusPageRepository(db)
 	overview, err := repo.GetStatusOverview(context.Background())
@@ -149,6 +164,9 @@ func TestStatusOverviewBatchesProbeSLOQueriesIntoSingleQuery(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unexpected query count or unmet SQL expectations: %v", err)
+	}
+	if len(overview.MaintenanceWindows) != 1 || overview.MaintenanceWindows[0].Name != "DB Upgrade prod" {
+		t.Fatalf("maintenance window name sanitization failed: %+v", overview.MaintenanceWindows)
 	}
 	if len(overview.Groups) != 1 || len(overview.Groups[0].Components) != 3 {
 		t.Fatalf("expected 1 group with 3 components, got %+v", overview.Groups)

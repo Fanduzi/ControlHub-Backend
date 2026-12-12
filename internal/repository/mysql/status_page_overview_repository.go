@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -32,13 +33,29 @@ type publishedComponentMeta struct {
 // author user IDs, hostnames/IPs/ports/FQDNs, repository_url, change_freeze
 // windows, or governance_windows.reason.
 func (r *StatusPageRepository) GetStatusOverview(ctx context.Context) (model.StatusOverviewResponse, error) {
-	nowUTC, err := queryDBUTCNowTx(ctx, r.db)
+	// Execute all status overview reads inside a single read-only REPEATABLE READ
+	// snapshot so components, health, SLOs, active/recent incidents, and
+	// maintenance windows never tear across concurrent mutations (pi P2).
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return model.StatusOverviewResponse{}, fmt.Errorf("begin status overview read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	return r.getStatusOverviewTx(ctx, tx)
+}
+
+func (r *StatusPageRepository) getStatusOverviewTx(ctx context.Context, q sqlQuerier) (model.StatusOverviewResponse, error) {
+	nowUTC, err := queryDBUTCNowTx(ctx, q)
 	if err != nil {
 		return model.StatusOverviewResponse{}, err
 	}
 
 	// 1. Load ONLY published status_page_components joined to active service CIs.
-	comps, err := r.loadPublishedStatusComponents(ctx, nowUTC)
+	comps, err := r.loadPublishedStatusComponents(ctx, q, nowUTC)
 	if err != nil {
 		return model.StatusOverviewResponse{}, err
 	}
@@ -53,7 +70,7 @@ func (r *StatusPageRepository) GetStatusOverview(ctx context.Context) (model.Sta
 
 	// 2. Derive baseline health status from latest resource_health_observations.
 	if len(resIDs) > 0 {
-		obsByResID, err := r.loadStatusComponentHealthObservations(ctx, resIDs)
+		obsByResID, err := r.loadStatusComponentHealthObservations(ctx, q, resIDs)
 		if err != nil {
 			return model.StatusOverviewResponse{}, err
 		}
@@ -64,7 +81,7 @@ func (r *StatusPageRepository) GetStatusOverview(ctx context.Context) (model.Sta
 		}
 
 		// 3. Evaluate optional 30d availability SLO summaries (honest nullable actualPercent).
-		sloByResID, err := r.loadStatusComponentSLO30d(ctx, resIDs, compByResID, nowUTC)
+		sloByResID, err := r.loadStatusComponentSLO30d(ctx, q, resIDs, compByResID, nowUTC)
 		if err != nil {
 			return model.StatusOverviewResponse{}, err
 		}
@@ -75,7 +92,7 @@ func (r *StatusPageRepository) GetStatusOverview(ctx context.Context) (model.Sta
 	}
 
 	// 4. Load active and recent (7d) curated stakeholder incidents (published updates ONLY).
-	activeIncidents, recentIncidents, err := r.loadStatusOverviewIncidents(ctx, compByResID, nowUTC)
+	activeIncidents, recentIncidents, err := r.loadStatusOverviewIncidents(ctx, q, compByResID, nowUTC)
 	if err != nil {
 		return model.StatusOverviewResponse{}, err
 	}
@@ -97,7 +114,7 @@ func (r *StatusPageRepository) GetStatusOverview(ctx context.Context) (model.Sta
 	}
 
 	// 5. Load active & upcoming (14d) maintenance_window rows (NEVER change_freeze, reason stripped).
-	maintWindows, err := r.loadStatusOverviewMaintenanceWindows(ctx, resIDs, compByResID, nowUTC)
+	maintWindows, err := r.loadStatusOverviewMaintenanceWindows(ctx, q, resIDs, compByResID, nowUTC)
 	if err != nil {
 		return model.StatusOverviewResponse{}, err
 	}
@@ -150,10 +167,10 @@ func (r *StatusPageRepository) GetStatusOverview(ctx context.Context) (model.Sta
 	}, nil
 }
 
-func (r *StatusPageRepository) loadPublishedStatusComponents(ctx context.Context, nowUTC time.Time) ([]publishedComponentMeta, error) {
-	rows, err := r.db.QueryContext(ctx, `
+func (r *StatusPageRepository) loadPublishedStatusComponents(ctx context.Context, q sqlQuerier, nowUTC time.Time) ([]publishedComponentMeta, error) {
+	rows, err := q.QueryContext(ctx, `
 		select c.id, c.resource_id, c.display_name, c.component_group, c.description, c.display_order,
-		       r.health_status, timestampdiff(second, r.created_at, now())
+		       r.health_status, `+resourceAgeSecondsSQL+`
 		from status_page_components c
 		join resources r on r.id = c.resource_id
 		where c.is_published = 1
@@ -193,13 +210,14 @@ func (r *StatusPageRepository) loadPublishedStatusComponents(ctx context.Context
 
 func (r *StatusPageRepository) loadStatusComponentHealthObservations(
 	ctx context.Context,
+	q sqlQuerier,
 	resIDs []uint64,
 ) (map[uint64][]model.HealthObservation, error) {
 	args := make([]any, 0, len(resIDs))
 	for _, id := range resIDs {
 		args = append(args, id)
 	}
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		select resource_id, health_status, date_format(observed_at, '%Y-%m-%d %H:%i:%s.%f'), observer
 		from resource_health_observations
 		where resource_id in (`+buildInClause(len(resIDs))+`)
@@ -235,6 +253,7 @@ func (r *StatusPageRepository) loadStatusComponentHealthObservations(
 
 func (r *StatusPageRepository) loadStatusComponentSLO30d(
 	ctx context.Context,
+	q sqlQuerier,
 	resIDs []uint64,
 	compByResID map[uint64]*publishedComponentMeta,
 	nowUTC time.Time,
@@ -243,7 +262,7 @@ func (r *StatusPageRepository) loadStatusComponentSLO30d(
 	for _, id := range resIDs {
 		args = append(args, id)
 	}
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		select s.id, s.resource_id, s.sli_kind, s.target_value, s.window_days, s.severity_filter,
 		       s.burn_rate_fast_threshold, s.burn_rate_slow_threshold
 		from service_slos s
@@ -286,7 +305,7 @@ func (r *StatusPageRepository) loadStatusComponentSLO30d(
 			probeResIDs = append(probeResIDs, resID)
 		}
 	}
-	probeAggByRes, err := queryBatchedProbeSLOAggregates(ctx, r.db, probeResIDs, winStart, winEnd)
+	probeAggByRes, err := queryBatchedProbeSLOAggregates(ctx, q, probeResIDs, winStart, winEnd)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +319,7 @@ func (r *StatusPageRepository) loadStatusComponentSLO30d(
 			eval = model.EvaluateProbeAvailabilitySLO(slo, winStart, winEnd, agg.Window, agg.Last1h, agg.Last6h)
 		case model.SLIKindIncidentAvailability:
 			resCreated := compByResID[resID].resourceCreatedAt
-			eval, err = r.evalStatusIncidentAvailabilitySLO(ctx, slo, winStart, winEnd, resCreated)
+			eval, err = r.evalStatusIncidentAvailabilitySLO(ctx, q, slo, winStart, winEnd, resCreated)
 		default:
 			continue
 		}
@@ -320,10 +339,11 @@ func (r *StatusPageRepository) loadStatusComponentSLO30d(
 
 func (r *StatusPageRepository) evalStatusIncidentAvailabilitySLO(
 	ctx context.Context,
+	q sqlQuerier,
 	slo model.ServiceSLO,
 	winStart, winEnd, resourceCreatedAt time.Time,
 ) (model.ServiceSLOEvaluation, error) {
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		select date_format(i.triggered_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       date_format(i.resolved_at, '%Y-%m-%d %H:%i:%s.%f')
 		from incidents i
@@ -367,9 +387,17 @@ const (
 	maxStatusOverviewUpdatesPerIncident = 20
 	maxStatusOverviewRecentIncidents    = 50
 
+	// Visibility predicate (Security P0-1 / P1-1 / P1-2):
+	// An incident update is visible on /status/overview ONLY when u.is_published = 1
+	// AND either:
+	//   (a) the incident is bound to an active, non-archived, published service
+	//       status_page_component, OR
+	//   (b) the incident is workspace-wide (i.resource_id IS NULL), which is
+	//       strictly gated to Global Admins at write time.
+	// Never couple read-time visibility to mutable users/roles state.
 	statusOverviewVisibilitySQL = `
 		(
-			ar.name = 'admin'
+			i.resource_id is null
 			or exists (
 				select 1
 				from status_page_components spc
@@ -394,6 +422,7 @@ type statusOverviewIncidentAcc struct {
 
 func (r *StatusPageRepository) loadStatusOverviewIncidents(
 	ctx context.Context,
+	q sqlQuerier,
 	compByResID map[uint64]*publishedComponentMeta,
 	nowUTC time.Time,
 ) ([]model.StatusOverviewIncident, []model.StatusOverviewIncident, error) {
@@ -401,30 +430,28 @@ func (r *StatusPageRepository) loadStatusOverviewIncidents(
 
 	accByID := make(map[uint64]*statusOverviewIncidentAcc)
 	accOrder := make([]uint64, 0)
+	seenUpdateIDs := make(map[uint64]struct{})
 
 	// Pass 1: Load ALL open (status <> 'resolved') eligible incidents with their
 	// newest bounded updates per incident so resolved chatter can NEVER displace
 	// an ongoing outage (P1-1).
-	activeRows, err := r.db.QueryContext(ctx, `
+	activeRows, err := q.QueryContext(ctx, `
 		with ranked as (
 			select u.id, u.incident_id, i.incident_key, i.status, i.severity, i.resource_id,
 			       date_format(i.resolved_at, '%Y-%m-%d %H:%i:%s.%f') as resolved_raw,
 			       u.status_phase, u.impact_level, u.headline, u.message,
 			       date_format(u.created_at, '%Y-%m-%d %H:%i:%s.%f') as created_raw,
 			       date_format(u.updated_at, '%Y-%m-%d %H:%i:%s.%f') as updated_raw,
-			       ar.name as author_role,
 			       row_number() over (partition by u.incident_id order by u.created_at desc, u.id desc) as rn
 			from incident_status_updates u
 			join incidents i on i.id = u.incident_id
-			join users au on au.id = u.author_user_id
-			join roles ar on ar.id = au.role_id
 			where u.is_published = 1
 			  and i.status <> 'resolved'
 			  and `+statusOverviewVisibilitySQL+`
 		)
 		select id, incident_id, incident_key, status, severity, resource_id,
 		       resolved_raw, status_phase, impact_level, headline, message,
-		       created_raw, updated_raw, author_role
+		       created_raw, updated_raw
 		from ranked
 		where rn <= ?
 		order by incident_id asc, rn asc
@@ -432,16 +459,17 @@ func (r *StatusPageRepository) loadStatusOverviewIncidents(
 	if err != nil {
 		return nil, nil, fmt.Errorf("load active status overview incidents: %w", err)
 	}
-	err = scanStatusOverviewIncidentRows(activeRows, compByResID, accByID, &accOrder)
+	err = scanStatusOverviewIncidentRows(activeRows, compByResID, accByID, &accOrder, seenUpdateIDs)
 	_ = activeRows.Close()
 	if err != nil {
 		return nil, nil, err
 	}
 
 	// Pass 2: Load recent 7-day resolved eligible incidents under their own
-	// separate incident cap and per-incident update bound.
+	// separate incident cap and per-incident update bound within the same
+	// REPEATABLE READ snapshot.
 	recentCutoffStr := formatMySQLUTC(recentCutoff)
-	recentRows, err := r.db.QueryContext(ctx, `
+	recentRows, err := q.QueryContext(ctx, `
 		with eligible as (
 			select u.id, u.incident_id, i.incident_key, i.status, i.severity, i.resource_id,
 			       i.resolved_at,
@@ -450,12 +478,9 @@ func (r *StatusPageRepository) loadStatusOverviewIncidents(
 			       u.created_at, u.updated_at,
 			       date_format(u.created_at, '%Y-%m-%d %H:%i:%s.%f') as created_raw,
 			       date_format(u.updated_at, '%Y-%m-%d %H:%i:%s.%f') as updated_raw,
-			       ar.name as author_role,
 			       row_number() over (partition by u.incident_id order by u.created_at desc, u.id desc) as rn
 			from incident_status_updates u
 			join incidents i on i.id = u.incident_id
-			join users au on au.id = u.author_user_id
-			join roles ar on ar.id = au.role_id
 			where u.is_published = 1
 			  and i.status = 'resolved'
 			  and (i.resolved_at is null or i.resolved_at >= ?)
@@ -471,7 +496,7 @@ func (r *StatusPageRepository) loadStatusOverviewIncidents(
 		)
 		select e.id, e.incident_id, e.incident_key, e.status, e.severity, e.resource_id,
 		       e.resolved_raw, e.status_phase, e.impact_level, e.headline, e.message,
-		       e.created_raw, e.updated_raw, e.author_role
+		       e.created_raw, e.updated_raw
 		from eligible e
 		join recent_incidents ri on ri.incident_id = e.incident_id
 		where e.rn <= ?
@@ -480,7 +505,7 @@ func (r *StatusPageRepository) loadStatusOverviewIncidents(
 	if err != nil {
 		return nil, nil, fmt.Errorf("load recent resolved status overview incidents: %w", err)
 	}
-	err = scanStatusOverviewIncidentRows(recentRows, compByResID, accByID, &accOrder)
+	err = scanStatusOverviewIncidentRows(recentRows, compByResID, accByID, &accOrder, seenUpdateIDs)
 	_ = recentRows.Close()
 	if err != nil {
 		return nil, nil, err
@@ -567,6 +592,7 @@ func scanStatusOverviewIncidentRows(
 	compByResID map[uint64]*publishedComponentMeta,
 	accByID map[uint64]*statusOverviewIncidentAcc,
 	accOrder *[]uint64,
+	seenUpdateIDs map[uint64]struct{},
 ) error {
 	for rows.Next() {
 		var (
@@ -583,25 +609,29 @@ func scanStatusOverviewIncidentRows(
 			message     string
 			createdRaw  string
 			updatedRaw  string
-			authorRole  string
 		)
 		if err := rows.Scan(
 			&updID, &incID, &incKey, &incStatus, &incSeverity, &incResID, &resolvedRaw,
-			&phase, &impact, &headline, &message, &createdRaw, &updatedRaw, &authorRole,
+			&phase, &impact, &headline, &message, &createdRaw, &updatedRaw,
 		); err != nil {
 			return fmt.Errorf("scan status overview incident update: %w", err)
 		}
 
-		// Defense-in-depth visibility guardrail (W2-P0-3 / W2-P0-4):
-		// Surface ONLY published updates linked to a published component OR
-		// authored by an admin for workspace-wide visibility.
+		// Defense-in-depth visibility guardrail (Security P0-1 / P1-1 / P1-2):
+		// Resource-bound incidents surface ONLY if bound to an active published
+		// service component; workspace-wide (resource_id IS NULL) incidents are
+		// strictly gated to Global Admins at write time.
 		var comp *publishedComponentMeta
 		if incResID.Valid {
 			comp = compByResID[incResID.V]
+			if comp == nil {
+				continue
+			}
 		}
-		if comp == nil && authorRole != "admin" {
+		if _, dup := seenUpdateIDs[updID]; dup {
 			continue
 		}
+		seenUpdateIDs[updID] = struct{}{}
 
 		createdAt, err := parseMySQLUTCString(createdRaw)
 		if err != nil {
@@ -649,6 +679,7 @@ func scanStatusOverviewIncidentRows(
 
 func (r *StatusPageRepository) loadStatusOverviewMaintenanceWindows(
 	ctx context.Context,
+	q sqlQuerier,
 	resIDs []uint64,
 	compByResID map[uint64]*publishedComponentMeta,
 	nowUTC time.Time,
@@ -667,7 +698,7 @@ func (r *StatusPageRepository) loadStatusOverviewMaintenanceWindows(
 	args = append(args, nowStr)
 
 	// Deliberately NEVER select w.reason or change_freeze windows (ADR-8 / W2-P0-4).
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		select w.id, w.name,
 		       date_format(w.starts_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       date_format(w.ends_at, '%Y-%m-%d %H:%i:%s.%f'),
@@ -720,7 +751,7 @@ func (r *StatusPageRepository) loadStatusOverviewMaintenanceWindows(
 		}
 		out = append(out, model.StatusOverviewMaintenanceWindow{
 			ID:                   id,
-			Name:                 name,
+			Name:                 sanitizeStatusMaintenanceName(name),
 			Status:               status,
 			StartsAt:             startsAt,
 			EndsAt:               endsAt,
@@ -728,4 +759,23 @@ func (r *StatusPageRepository) loadStatusOverviewMaintenanceWindows(
 		})
 	}
 	return out, rows.Err()
+}
+
+// sanitizeStatusMaintenanceName enforces the plain-text guarantee on projected
+// governance_windows.name values (Security P2-1), stripping HTML angle brackets
+// and ASCII control characters without mutating stored governance records.
+func sanitizeStatusMaintenanceName(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == '<' || r == '>' || r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return "Scheduled Maintenance"
+	}
+	return cleaned
 }
