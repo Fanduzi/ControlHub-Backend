@@ -372,27 +372,37 @@ func (f *fakeDBDiagRepo) ListSnapshots(_ context.Context, resourceID, targetGen 
 }
 
 type fakeDBDiagCollector struct {
-	probeFn    func(ctx context.Context, dsn, kind string, policy dbdiag.DSNPolicy) (dbdiag.ProbeResult, error)
-	overviewFn func(ctx context.Context, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, thresholds model.DBDiagThresholds) (dbdiag.OverviewResult, error)
+	probeFn     func(ctx context.Context, dsn, kind string, policy dbdiag.DSNPolicy) (dbdiag.ProbeResult, error)
+	overviewFn  func(ctx context.Context, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, thresholds model.DBDiagThresholds) (dbdiag.OverviewResult, error)
+	remediateFn func(ctx context.Context, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, in dbdiag.RemediationInput) (dbdiag.RemediationOutcome, error)
 
 	probeRes    dbdiag.ProbeResult
 	probeErr    error
 	overviewRes dbdiag.OverviewResult
 	overviewErr error
+	remRes      dbdiag.RemediationOutcome
+	remErr      error
 }
 
-func (f *fakeDBDiagCollector) ProbeCredential(ctx context.Context, dsn, kind string, policy dbdiag.DSNPolicy) (dbdiag.ProbeResult, error) {
+func (f *fakeDBDiagCollector) ProbeCredential(ctx context.Context, _, dsn, kind string, policy dbdiag.DSNPolicy) (dbdiag.ProbeResult, error) {
 	if f.probeFn != nil {
 		return f.probeFn(ctx, dsn, kind, policy)
 	}
 	return f.probeRes, f.probeErr
 }
 
-func (f *fakeDBDiagCollector) CollectOverview(ctx context.Context, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, thresholds model.DBDiagThresholds) (dbdiag.OverviewResult, error) {
+func (f *fakeDBDiagCollector) CollectOverview(ctx context.Context, _, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, thresholds model.DBDiagThresholds, _ dbdiag.CollectOptions) (dbdiag.OverviewResult, error) {
 	if f.overviewFn != nil {
 		return f.overviewFn(ctx, dsn, policy, pin, thresholds)
 	}
 	return f.overviewRes, f.overviewErr
+}
+
+func (f *fakeDBDiagCollector) ExecuteRemediation(ctx context.Context, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, in dbdiag.RemediationInput) (dbdiag.RemediationOutcome, error) {
+	if f.remediateFn != nil {
+		return f.remediateFn(ctx, dsn, policy, pin, in)
+	}
+	return f.remRes, f.remErr
 }
 
 func makeFullThresholdsInput(lockWarn, lockCrit, trxWarn, trxCrit uint64, lagWarn, lagCrit int64, blkWarn, blkCrit, dlWarn, dlCrit uint64) *model.DBDiagThresholdsInput {

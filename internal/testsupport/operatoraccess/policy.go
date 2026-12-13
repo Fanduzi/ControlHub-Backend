@@ -288,6 +288,8 @@ func All() []Operation {
 		{RouterAdmin, "DELETE", "/admin/db-diagnostic-targets/{id}", "/admin/db-diagnostic-targets/1"},
 		{FreshAnyRole, "GET", "/databases/{id}/diagnostics/overview", "/databases/22/diagnostics/overview"},
 		{FreshAnyRole, "GET", "/databases/{id}/diagnostics/history", "/databases/22/diagnostics/history"},
+		{FreshAnyRole, "GET", "/databases/{id}/remediations", "/databases/22/remediations"},
+		{FreshAnyRole, "POST", "/databases/{id}/remediations", "/databases/22/remediations"},
 		{RouterAdmin, "GET", "/admin/query-credential-secrets", "/admin/query-credential-secrets"},
 		{RouterAdmin, "POST", "/admin/query-credential-secrets/rewrap", "/admin/query-credential-secrets/rewrap"},
 		{RouterAdmin, "PUT", "/admin/query-credential-secrets/{credentialRef}", "/admin/query-credential-secrets/ORDER_MYSQL_RO"},

@@ -17,7 +17,8 @@ import (
 // TotalCount=nil instead of fabricating 0.
 func CollectMySQLDeadlocks(ctx context.Context, db *sql.DB, info ServerInfo) (model.DBDiagDeadlocksSummary, error) {
 	out := model.DBDiagDeadlocksSummary{
-		Status: model.DBDiagCapUnknown,
+		Status:          model.DBDiagCapUnknown,
+		ObservationMode: model.DBDiagDeadlockModeCumulativeDelta,
 	}
 
 	var count sql.NullInt64

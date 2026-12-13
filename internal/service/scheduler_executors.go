@@ -56,6 +56,12 @@ type SchedulerRunbookDryRunner interface {
 	DryRun(ctx context.Context, runbookID uint64, req model.RunbookDryRunRequest) (model.RunbookDryRunResponse, error)
 }
 
+// SchedulerDBDiagnosticsSweeper runs bounded read-only database diagnostics
+// sweeps inside the scheduled job's immutable AccessScope.
+type SchedulerDBDiagnosticsSweeper interface {
+	RunSweep(ctx context.Context, cfg model.DBDiagnosticsSweepJobConfig) (DBDiagSweepSummary, error)
+}
+
 // SchedulerExecutionResult captures the sanitized outcome of one scheduled run.
 type SchedulerExecutionResult struct {
 	Succeeded    bool
@@ -71,32 +77,34 @@ const maxReplicaSchedulerConcurrency = 8
 // It enforces one shared per-replica worker semaphore and one shared per-host
 // concurrency limiter across all active_health_probe and tls_cert_scan runs (ADR-3).
 type SchedulerExecutors struct {
-	probeStore    SchedulerProbeStore
-	scopeResolver SchedulerScopeResolver
-	expirySvc     *ExpiryRadarService
-	runbookSvc    SchedulerRunbookDryRunner
-	ssrfPolicy    netprobe.SSRFPolicy
-	concurrency   int
-	workerSem     chan struct{}
-	hostLimiter   *netprobe.HostLimiter
-	tlsRootCAs    *x509.CertPool
-	clock         Clock
-	onProbeResult func(protocol, result string)
-	onTLSScan     func(result string)
+	probeStore       SchedulerProbeStore
+	scopeResolver    SchedulerScopeResolver
+	expirySvc        *ExpiryRadarService
+	runbookSvc       SchedulerRunbookDryRunner
+	dbDiagnosticsSvc SchedulerDBDiagnosticsSweeper
+	ssrfPolicy       netprobe.SSRFPolicy
+	concurrency      int
+	workerSem        chan struct{}
+	hostLimiter      *netprobe.HostLimiter
+	tlsRootCAs       *x509.CertPool
+	clock            Clock
+	onProbeResult    func(protocol, result string)
+	onTLSScan        func(result string)
 }
 
 // SchedulerExecutorsOptions configures SchedulerExecutors.
 type SchedulerExecutorsOptions struct {
-	ProbeStore    SchedulerProbeStore
-	ScopeResolver SchedulerScopeResolver
-	ExpiryService *ExpiryRadarService
-	RunbookSvc    SchedulerRunbookDryRunner
-	SSRFPolicy    netprobe.SSRFPolicy
-	Concurrency   int
-	TLSRootCAs    *x509.CertPool
-	Clock         Clock
-	OnProbeResult func(protocol, result string)
-	OnTLSScan     func(result string)
+	ProbeStore       SchedulerProbeStore
+	ScopeResolver    SchedulerScopeResolver
+	ExpiryService    *ExpiryRadarService
+	RunbookSvc       SchedulerRunbookDryRunner
+	DBDiagnosticsSvc SchedulerDBDiagnosticsSweeper
+	SSRFPolicy       netprobe.SSRFPolicy
+	Concurrency      int
+	TLSRootCAs       *x509.CertPool
+	Clock            Clock
+	OnProbeResult    func(protocol, result string)
+	OnTLSScan        func(result string)
 }
 
 // NewSchedulerExecutors constructs a SchedulerExecutors dispatcher.
@@ -113,18 +121,19 @@ func NewSchedulerExecutors(opts SchedulerExecutorsOptions) *SchedulerExecutors {
 		clk = realSystemClock{}
 	}
 	return &SchedulerExecutors{
-		probeStore:    opts.ProbeStore,
-		scopeResolver: opts.ScopeResolver,
-		expirySvc:     opts.ExpiryService,
-		runbookSvc:    opts.RunbookSvc,
-		ssrfPolicy:    opts.SSRFPolicy,
-		concurrency:   conc,
-		workerSem:     make(chan struct{}, conc),
-		hostLimiter:   netprobe.NewHostLimiter(),
-		tlsRootCAs:    opts.TLSRootCAs,
-		clock:         clk,
-		onProbeResult: opts.OnProbeResult,
-		onTLSScan:     opts.OnTLSScan,
+		probeStore:       opts.ProbeStore,
+		scopeResolver:    opts.ScopeResolver,
+		expirySvc:        opts.ExpiryService,
+		runbookSvc:       opts.RunbookSvc,
+		dbDiagnosticsSvc: opts.DBDiagnosticsSvc,
+		ssrfPolicy:       opts.SSRFPolicy,
+		concurrency:      conc,
+		workerSem:        make(chan struct{}, conc),
+		hostLimiter:      netprobe.NewHostLimiter(),
+		tlsRootCAs:       opts.TLSRootCAs,
+		clock:            clk,
+		onProbeResult:    opts.OnProbeResult,
+		onTLSScan:        opts.OnTLSScan,
 	}
 }
 
@@ -164,6 +173,8 @@ func (e *SchedulerExecutors) Execute(ctx context.Context, job model.ScheduledJob
 		return e.runExpiryRadarSweep(ctx, job)
 	case model.ScheduledJobKindRunbookDryRun:
 		return e.runRunbookDryRun(execCtx, job)
+	case model.ScheduledJobKindDBDiagnosticsSweep:
+		return e.runDBDiagnosticsSweep(execCtx, job)
 	default:
 		return failExec("unsupported_job_kind", "unsupported scheduled job kind")
 	}
@@ -210,7 +221,7 @@ func (e *SchedulerExecutors) runActiveHealthProbe(ctx context.Context, job model
 		Now:       func() time.Time { return e.clock.Now().UTC() },
 		RootCAs:   e.tlsRootCAs,
 		Limiter:   e.hostLimiter,
-		UserAgent: "ControlHub-Builtin-Scheduler/1.7.0",
+		UserAgent: "ControlHub-Builtin-Scheduler/1.8.0",
 	}
 
 	workers := e.concurrency
@@ -550,6 +561,23 @@ func (e *SchedulerExecutors) runRunbookDryRun(ctx context.Context, job model.Sch
 		BlastRadiusCount:  blastCount,
 		Valid:             true,
 	})
+}
+
+func (e *SchedulerExecutors) runDBDiagnosticsSweep(ctx context.Context, job model.ScheduledJob) SchedulerExecutionResult {
+	if e.dbDiagnosticsSvc == nil {
+		return failExec("scheduler_unconfigured", "database diagnostics service is unavailable")
+	}
+	var cfg model.DBDiagnosticsSweepJobConfig
+	if len(job.ConfigJSON) > 0 {
+		if err := json.Unmarshal(job.ConfigJSON, &cfg); err != nil {
+			return failExec("invalid_job_config", "invalid db_diagnostics_sweep configJson")
+		}
+	}
+	summary, err := e.dbDiagnosticsSvc.RunSweep(ctx, cfg)
+	if err != nil {
+		return failExecWithSummary("db_diagnostics_sweep_failed", sanitizeSchedulerError(err.Error()), summary)
+	}
+	return succeedExec(summary)
 }
 
 func succeedExec(summary any) SchedulerExecutionResult {

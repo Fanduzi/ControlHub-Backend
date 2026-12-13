@@ -1,4 +1,4 @@
-# Turnkey Zero-K8s Production Stack for ControlHub (`v1.7.0`).
+# Turnkey Zero-K8s Production Stack for ControlHub (`v1.8.0`).
 #
 # Quick start:
 #   1. Generate 0600 CSPRNG secrets (NEVER prints secrets to stdout):
@@ -44,7 +44,7 @@ services:
 
   # Explicit one-shot migration service; ControlHub server NEVER auto-migrates on boot.
   migrate:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.7.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.8.0}"
     restart: "no"
     depends_on:
       mysql:
@@ -62,7 +62,7 @@ services:
       - controlhub_internal
 
   controlhub:
-    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.7.0}"
+    image: "${CONTROLHUB_IMAGE:-ghcr.io/fanduzi/controlhub:v1.8.0}"
     restart: unless-stopped
     depends_on:
       migrate:
@@ -116,6 +116,12 @@ services:
       CONTROLHUB_SCHEDULER_CONCURRENCY: "${CONTROLHUB_SCHEDULER_CONCURRENCY:-8}"
       CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE: "${CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE:-off}"
       CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS: "${CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS:-}"
+      CONTROLHUB_DB_DIAG_ALLOW_PRIVATE: "${CONTROLHUB_DB_DIAG_ALLOW_PRIVATE:-on}"
+      CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE: "${CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE:-off}"
+      CONTROLHUB_DB_DIAG_ALLOW_CIDRS: "${CONTROLHUB_DB_DIAG_ALLOW_CIDRS:-}"
+      CONTROLHUB_BINLOG_SERVER_AUTH_HEADER: "${CONTROLHUB_BINLOG_SERVER_AUTH_HEADER:-}"
+      CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN: "${CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN:-}"
+      CONTROLHUB_TICDC_BEARER_TOKEN: "${CONTROLHUB_TICDC_BEARER_TOKEN:-}"
     healthcheck:
       test: ["CMD", "/controlhub", "healthcheck", "--url", "http://127.0.0.1:8080/readyz"]
       interval: 10s

@@ -335,6 +335,51 @@ func (r *UserMFARepository) AdvanceLoginStep(ctx context.Context, userID uint64,
 	return n == 1, nil
 }
 
+// ConsumeStepUpStep atomically locks user_mfa_totp FOR UPDATE and advances
+// last_used_step only when MFA is enabled and matchedStep > last_used_step,
+// guaranteeing single-use step-up TOTP enforcement across concurrent replicas.
+func (r *UserMFARepository) ConsumeStepUpStep(ctx context.Context, userID uint64, matchedStep int64) (bool, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin mfa step-up consume tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		enabledInt int
+		lastStep   sql.NullInt64
+	)
+	err = tx.QueryRowContext(ctx, `
+		select enabled, last_used_step
+		from user_mfa_totp
+		where user_id = ?
+		for update
+	`, userID).Scan(&enabledInt, &lastStep)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, service.ErrMFANotEnabled
+		}
+		return false, fmt.Errorf("lock user mfa totp for step-up: %w", err)
+	}
+	if enabledInt == 0 {
+		return false, service.ErrMFANotEnabled
+	}
+	if lastStep.Valid && matchedStep <= lastStep.Int64 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		update user_mfa_totp
+		set last_used_step = ?
+		where user_id = ?
+	`, matchedStep, userID); err != nil {
+		return false, fmt.Errorf("advance user mfa step-up step: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit mfa step-up consume tx: %w", err)
+	}
+	return true, nil
+}
+
 // DisableWithAudit atomically deletes the user's enabled TOTP row and records
 // an auth.mfa.disabled audit event.
 func (r *UserMFARepository) DisableWithAudit(ctx context.Context, userID uint64) error {

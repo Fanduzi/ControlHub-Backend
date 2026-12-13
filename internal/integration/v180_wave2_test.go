@@ -1,0 +1,889 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pressly/goose/v3"
+	"github.com/testcontainers/testcontainers-go"
+	pgc "github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/fan/controlhub/internal/api"
+	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/repository/mysql"
+	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
+	"github.com/fan/controlhub/internal/totp"
+	"github.com/fan/controlhub/migrations"
+)
+
+type v180StepClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *v180StepClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *v180StepClock) Advance(d time.Duration) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	return c.now
+}
+
+func enrollAdminTOTP(t *testing.T, router http.Handler, token string, clk *v180StepClock) string {
+	t.Helper()
+	enrRec := doWave2JSON(t, router, http.MethodPost, "/me/mfa/totp/enroll", token, map[string]any{})
+	if enrRec.Code != http.StatusOK {
+		t.Fatalf("enroll TOTP = %d %s", enrRec.Code, enrRec.Body.String())
+	}
+	var enr model.UserMFATOTPEnrollResponse
+	if err := json.Unmarshal(enrRec.Body.Bytes(), &enr); err != nil || enr.Secret == "" {
+		t.Fatalf("decode enroll response: %v %s", err, enrRec.Body.String())
+	}
+	code0, err := totp.GenerateCode(enr.Secret, clk.Now())
+	if err != nil {
+		t.Fatalf("GenerateCode(enroll): %v", err)
+	}
+	verRec := doWave2JSON(t, router, http.MethodPost, "/me/mfa/totp/verify", token, map[string]any{"code": code0})
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("verify TOTP = %d %s", verRec.Code, verRec.Body.String())
+	}
+	return enr.Secret
+}
+
+func nextStepTOTPCode(t *testing.T, secret string, clk *v180StepClock) string {
+	t.Helper()
+	clk.Advance(35 * time.Second)
+	code, err := totp.GenerateCode(secret, clk.Now())
+	if err != nil {
+		t.Fatalf("GenerateCode: %v", err)
+	}
+	return code
+}
+
+func TestV180Wave2_PostgreSQLLiveDiagnostics_And_ControlledRemediation(t *testing.T) {
+	ctx := context.Background()
+	startCtx, startCancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer startCancel()
+
+	// Spin up real PostgreSQL 16 container with logical replication slots enabled.
+	container, err := pgc.Run(startCtx, "postgres:16-alpine",
+		pgc.WithDatabase("diagpg"),
+		pgc.WithUsername("pgadmin"),
+		pgc.WithPassword("pgadmin_secret_123"),
+		testcontainers.WithCmd("postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=4"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).WithStartupTimeout(90*time.Second),
+		),
+	)
+	if err != nil {
+		t.Fatalf("start postgres:16-alpine: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stopCancel()
+		_ = container.Terminate(stopCtx)
+	})
+
+	pgHost, err := container.Host(startCtx)
+	if err != nil {
+		t.Fatalf("pg host: %v", err)
+	}
+	pgMapped, err := container.MappedPort(startCtx, "5432/tcp")
+	if err != nil {
+		t.Fatalf("pg port: %v", err)
+	}
+	pgPort, _ := strconv.Atoi(pgMapped.Port())
+
+	pgAdminDSN := fmt.Sprintf("postgres://pgadmin:pgadmin_secret_123@%s:%d/diagpg?sslmode=disable", pgHost, pgPort)
+	pgAdminConn, err := pgx.Connect(ctx, pgAdminDSN)
+	if err != nil {
+		t.Fatalf("connect pg admin: %v", err)
+	}
+	defer func() { _ = pgAdminConn.Close(ctx) }()
+
+	const (
+		pgQuerySentinel  = "SECRET_PG_QUERY_SENTINEL_V180_XYZ"
+		pgReasonSentinel = "OPERATOR_SECRET_PG_REASON_DO_NOT_LEAK_777"
+	)
+
+	// Provision least-privilege diag_ro, remediation rem_kill, overprivileged super_ro, and app_user.
+	setupSQL := []string{
+		`CREATE ROLE diag_ro LOGIN PASSWORD 'diag_ro_pass_123' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
+		`GRANT pg_monitor TO diag_ro`,
+		`CREATE ROLE rem_kill LOGIN PASSWORD 'rem_kill_pass_123' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
+		`GRANT pg_monitor, pg_signal_backend TO rem_kill`,
+		`CREATE ROLE super_ro LOGIN PASSWORD 'super_ro_pass_123' SUPERUSER`,
+		`CREATE ROLE app_user LOGIN PASSWORD 'app_user_pass_123' NOSUPERUSER NOCREATEDB NOCREATEROLE`,
+		`CREATE TABLE public.lock_demo (id INT PRIMARY KEY, payload TEXT NOT NULL)`,
+		`INSERT INTO public.lock_demo (id, payload) VALUES (1, 'row-one')`,
+		`GRANT SELECT, UPDATE, INSERT ON public.lock_demo TO app_user`,
+		`REVOKE ALL ON public.lock_demo FROM PUBLIC`,
+		`REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
+		// Create one inactive logical replication slot so pg_replication_slots reports it!
+		`SELECT pg_create_logical_replication_slot('ch_v180_inactive_slot', 'test_decoding')`,
+	}
+	for _, stmt := range setupSQL {
+		if _, err := pgAdminConn.Exec(ctx, stmt); err != nil {
+			t.Fatalf("pg setup %q: %v", stmt, err)
+		}
+	}
+
+	// Boot isolated ControlHub database and server.
+	db := setupIsolatedV160DB(t, "ch_v180_w2_pg_live")
+	adminEmail := "v180-w2-pg-admin@example.com"
+	_ = insertAuthzTestUser(t, db, adminEmail, "admin")
+
+	var prodEnvID, ownerID uint64
+	if err := db.QueryRow(`SELECT id FROM environments WHERE tier = 'production' ORDER BY id ASC LIMIT 1`).Scan(&prodEnvID); err != nil {
+		t.Fatalf("select prod env: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("select owner: %v", err)
+	}
+
+	resRepo := mysql.NewResourceRepository(db)
+	pgRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name:            "v180-w2-pg-prod",
+		ResourceType:    "database_instance",
+		EnvironmentID:   prodEnvID,
+		OwnerID:         ownerID,
+		LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateResource(pg): %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, pgRes.ID, "postgresql", "16", pgHost, pgPort, "primary"); err != nil {
+		t.Fatalf("UpsertDatabaseInstanceProfile(pg): %v", err)
+	}
+
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret: authzIntegrationSecret,
+		DBDiagnostics: config.DBDiagnosticsConfig{
+			IsProduction:       false, // allow loopback sslmode=disable to Testcontainers PG while target CMDB env tier is production!
+			AllowPrivate:       true,
+			AllowLoopback:      true,
+			AllowHardTerminate: false,
+		},
+	})
+	defer parts.Close()
+
+	clk := &v180StepClock{now: time.Now().UTC()}
+	parts.UserMFAService.WithClock(clk)
+	router := api.NewRouter(deps)
+	adminToken := mustLogin(t, router, adminEmail, "secret123")
+	totpSecret := enrollAdminTOTP(t, router, adminToken, clk)
+
+	// 1. Register diag_ro, rem_kill, and super_ro credentials and probe capabilities.
+	diagDSN := fmt.Sprintf("postgres://diag_ro:diag_ro_pass_123@%s:%d/diagpg?sslmode=disable", pgHost, pgPort)
+	remDSN := fmt.Sprintf("postgres://rem_kill:rem_kill_pass_123@%s:%d/diagpg?sslmode=disable", pgHost, pgPort)
+	superDSN := fmt.Sprintf("postgres://super_ro:super_ro_pass_123@%s:%d/diagpg?sslmode=disable", pgHost, pgPort)
+
+	createDiagCred := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-credentials", adminToken, map[string]any{
+		"name": "w2-pg-diag-ro", "engine": "postgresql", "credentialKind": "diagnostic_ro", "dsn": diagDSN,
+	})
+	if createDiagCred.Code != http.StatusCreated {
+		t.Fatalf("create pg diag cred = %d %s", createDiagCred.Code, createDiagCred.Body.String())
+	}
+	var diagCred model.DBDiagCredential
+	_ = json.Unmarshal(createDiagCred.Body.Bytes(), &diagCred)
+
+	testDiagRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/admin/db-diagnostic-credentials/%d/test", diagCred.ID), adminToken, map[string]any{})
+	if testDiagRec.Code != http.StatusOK {
+		t.Fatalf("test pg diag cred = %d %s", testDiagRec.Code, testDiagRec.Body.String())
+	}
+	var diagTestRes model.DBDiagCredentialTestResult
+	_ = json.Unmarshal(testDiagRec.Body.Bytes(), &diagTestRes)
+	if !diagTestRes.Reachable || diagTestRes.Overprivileged ||
+		diagTestRes.Capabilities.Sessions != model.DBDiagCapAvailable ||
+		diagTestRes.Capabilities.Locks != model.DBDiagCapAvailable ||
+		diagTestRes.Capabilities.Slots != model.DBDiagCapAvailable ||
+		diagTestRes.Capabilities.Bloat != model.DBDiagCapAvailable ||
+		diagTestRes.Capabilities.Deadlocks != model.DBDiagCapAvailable {
+		t.Fatalf("unexpected PG diag_ro test result: %+v", diagTestRes)
+	}
+
+	createSuperCred := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-credentials", adminToken, map[string]any{
+		"name": "w2-pg-super-ro", "engine": "postgresql", "credentialKind": "diagnostic_ro", "dsn": superDSN,
+	})
+	var superCred model.DBDiagCredential
+	_ = json.Unmarshal(createSuperCred.Body.Bytes(), &superCred)
+	testSuperRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/admin/db-diagnostic-credentials/%d/test", superCred.ID), adminToken, map[string]any{})
+	var superTestRes model.DBDiagCredentialTestResult
+	_ = json.Unmarshal(testSuperRec.Body.Bytes(), &superTestRes)
+	if !superTestRes.Overprivileged || len(superTestRes.Warnings) == 0 {
+		t.Fatalf("expected PG superuser diagnostic_ro to be flagged overprivileged: %+v", superTestRes)
+	}
+
+	createRemCred := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-credentials", adminToken, map[string]any{
+		"name": "w2-pg-rem-kill", "engine": "postgresql", "credentialKind": "remediation_kill", "dsn": remDSN,
+	})
+	if createRemCred.Code != http.StatusCreated {
+		t.Fatalf("create pg rem cred = %d %s", createRemCred.Code, createRemCred.Body.String())
+	}
+	var remCred model.DBDiagCredential
+	_ = json.Unmarshal(createRemCred.Body.Bytes(), &remCred)
+
+	// Bind PG target with BOTH diag_ro and remediation_kill credentials.
+	bindRec := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-targets", adminToken, map[string]any{
+		"resourceId":              pgRes.ID,
+		"engine":                  "postgresql",
+		"diagCredentialId":        diagCred.ID,
+		"remediationCredentialId": remCred.ID,
+	})
+	if bindRec.Code != http.StatusCreated {
+		t.Fatalf("bind pg target = %d %s", bindRec.Code, bindRec.Body.String())
+	}
+
+	// 2. Create live two-session PG row-lock blocking tree with a secret query sentinel!
+	appDSN := fmt.Sprintf("postgres://app_user:app_user_pass_123@%s:%d/diagpg?sslmode=disable", pgHost, pgPort)
+	connA, err := pgx.Connect(ctx, appDSN)
+	if err != nil {
+		t.Fatalf("connect app connA: %v", err)
+	}
+	defer func() { _ = connA.Close(ctx) }()
+	connB, err := pgx.Connect(ctx, appDSN)
+	if err != nil {
+		t.Fatalf("connect app connB: %v", err)
+	}
+	defer func() { _ = connB.Close(ctx) }()
+
+	var pidA, pidB int32
+	if err := connA.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pidA); err != nil {
+		t.Fatalf("pidA: %v", err)
+	}
+	if err := connB.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pidB); err != nil {
+		t.Fatalf("pidB: %v", err)
+	}
+
+	if _, err := connA.Exec(ctx, `BEGIN`); err != nil {
+		t.Fatalf("connA BEGIN: %v", err)
+	}
+	if _, err := connA.Exec(ctx, fmt.Sprintf(`/* %s */ UPDATE public.lock_demo SET payload = 'held' WHERE id = 1`, pgQuerySentinel)); err != nil {
+		t.Fatalf("connA UPDATE: %v", err)
+	}
+
+	blockCtx, blockCancel := context.WithTimeout(ctx, 20*time.Second)
+	defer blockCancel()
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, uErr := connB.Exec(blockCtx, fmt.Sprintf(`/* %s */ UPDATE public.lock_demo SET payload = 'waiting' WHERE id = 1`, pgQuerySentinel))
+		waiterDone <- uErr
+	}()
+
+	// Poll until PG shows connB blocked by connA.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var blockers []int32
+		if err := pgAdminConn.QueryRow(ctx, `SELECT pg_blocking_pids($1)`, pidB).Scan(&blockers); err == nil && len(blockers) > 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	ovRec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/diagnostics/overview", pgRes.ID), adminToken)
+	if ovRec.Code != http.StatusOK {
+		t.Fatalf("GET PG overview = %d %s", ovRec.Code, ovRec.Body.String())
+	}
+	ovRaw := ovRec.Body.String()
+	if strings.Contains(ovRaw, pgQuerySentinel) {
+		t.Fatalf("HARD PRIVACY VIOLATION: PG overview leaked raw query sentinel %q!", pgQuerySentinel)
+	}
+
+	var ov model.DBDiagOverviewResponse
+	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode PG overview: %v", err)
+	}
+	if ov.Engine != model.DBDiagEnginePostgreSQL || ov.ServerFlavor != model.DBDiagFlavorPostgreSQL {
+		t.Fatalf("unexpected PG engine/flavor: %s / %s", ov.Engine, ov.ServerFlavor)
+	}
+	if ov.Locks.BlockedSessions == nil || *ov.Locks.BlockedSessions < 1 || ov.Locks.RootBlockerCount == nil || *ov.Locks.RootBlockerCount < 1 {
+		t.Fatalf("expected live PG blocking tree counts >= 1, got blocked=%v roots=%v", ov.Locks.BlockedSessions, ov.Locks.RootBlockerCount)
+	}
+	if len(ov.Locks.BlockingWaits) == 0 {
+		t.Fatalf("expected non-empty PG blockingWaits edges: %+v", ov.Locks)
+	}
+	if ov.Replication.PGInactiveSlotCount == nil || *ov.Replication.PGInactiveSlotCount < 1 || len(ov.Replication.PGSlots) == 0 {
+		t.Fatalf("expected ch_v180_inactive_slot in PGSlots, got count=%v slots=%+v", ov.Replication.PGInactiveSlotCount, ov.Replication.PGSlots)
+	}
+	if ov.PGBloatAndXID == nil || !ov.PGBloatAndXID.DeadTuplesEstimated || len(ov.PGBloatAndXID.Databases) == 0 ||
+		ov.PGBloatAndXID.MaxXIDFreezeRatioPct == nil || ov.PGBloatAndXID.MaxXIDWraparoundPct == nil {
+		t.Fatalf("expected dual-denominator XID & estimated dead tuples, got %+v", ov.PGBloatAndXID)
+	}
+	if !ov.RemediationAvailable {
+		t.Fatal("expected remediationAvailable=true for admin with bound remediation_kill credential")
+	}
+
+	// Release the lock-demo transaction.
+	_, _ = connA.Exec(ctx, `ROLLBACK`)
+	<-waiterDone
+
+	// 3. Verify stats_reset-aware PG deadlock delta:
+	//    2nd overview yields delta == 0; after pg_stat_reset(), 3rd overview suppresses delta (nil)!
+	ov2Rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/diagnostics/overview", pgRes.ID), adminToken)
+	var ov2 model.DBDiagOverviewResponse
+	_ = json.Unmarshal(ov2Rec.Body.Bytes(), &ov2)
+	if ov2.Deadlocks.Delta == nil || *ov2.Deadlocks.Delta != 0 {
+		t.Fatalf("expected second PG overview deadlock delta = 0, got %v", ov2.Deadlocks.Delta)
+	}
+	if _, err := pgAdminConn.Exec(ctx, `SELECT pg_stat_reset()`); err != nil {
+		t.Fatalf("pg_stat_reset: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	ov3Rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/diagnostics/overview", pgRes.ID), adminToken)
+	var ov3 model.DBDiagOverviewResponse
+	_ = json.Unmarshal(ov3Rec.Body.Bytes(), &ov3)
+	if ov3.Deadlocks.Delta != nil {
+		t.Fatalf("expected PG deadlock delta to be nil after pg_stat_reset(), got %d", *ov3.Deadlocks.Delta)
+	}
+
+	// Verify snapshots summary_json never leaked raw query sentinel!
+	var leakedSnapCnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE summary_json LIKE ?`, "%"+pgQuerySentinel+"%").Scan(&leakedSnapCnt); err != nil || leakedSnapCnt != 0 {
+		t.Fatalf("snapshot leak check: count=%d err=%v", leakedSnapCnt, err)
+	}
+
+	// 4. Real live pg_cancel_backend remediation with Step-Up TOTP, hard-terminate disabled, handle replay, and stale session!
+	sleepConn, err := pgx.Connect(ctx, appDSN)
+	if err != nil {
+		t.Fatalf("connect sleepConn: %v", err)
+	}
+	defer func() { _ = sleepConn.Close(ctx) }()
+	var sleepPID int32
+	_ = sleepConn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&sleepPID)
+
+	sleepDone := make(chan error, 1)
+	go func() {
+		_, sErr := sleepConn.Exec(ctx, `SELECT pg_sleep(30)`)
+		sleepDone <- sErr
+	}()
+
+	// Wait until pg_sleep(30) shows active in overview and grab its sealed observationHandle.
+	sleepPIDStr := strconv.Itoa(int(sleepPID))
+	var sleepHandle string
+	for tries := 0; tries < 20; tries++ {
+		rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/diagnostics/overview", pgRes.ID), adminToken)
+		var o model.DBDiagOverviewResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &o)
+		for _, s := range o.Locks.Sessions {
+			if s.SessionID == sleepPIDStr && s.ObservationHandle != nil && *s.ObservationHandle != "" {
+				sleepHandle = *s.ObservationHandle
+				break
+			}
+		}
+		if sleepHandle != "" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if sleepHandle == "" {
+		t.Fatalf("failed to obtain sealed observationHandle for active PG PID %s", sleepPIDStr)
+	}
+
+	// 4a. Production target without totpCode -> 403 db_remediation_step_up_required.
+	noTOTPRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", pgRes.ID), adminToken, map[string]any{
+		"actionKind": "pg_cancel_backend", "observationHandle": sleepHandle,
+		"reason": "cancel pg_sleep without totp", "idempotencyKey": "pg-no-totp",
+	})
+	if noTOTPRec.Code != http.StatusForbidden || !strings.Contains(noTOTPRec.Body.String(), `"error":"db_remediation_step_up_required"`) {
+		t.Fatalf("missing totp on prod = %d %s, want 403 db_remediation_step_up_required", noTOTPRec.Code, noTOTPRec.Body.String())
+	}
+
+	// 4b. Hard terminate disabled by default -> 403 db_remediation_action_disabled.
+	hardDisRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", pgRes.ID), adminToken, map[string]any{
+		"actionKind": "pg_terminate_backend", "observationHandle": sleepHandle,
+		"reason": "attempt disabled hard terminate", "idempotencyKey": "pg-hard-dis",
+		"totpCode": nextStepTOTPCode(t, totpSecret, clk),
+	})
+	if hardDisRec.Code != http.StatusForbidden || !strings.Contains(hardDisRec.Body.String(), `"error":"db_remediation_action_disabled"`) {
+		t.Fatalf("hard terminate disabled = %d %s, want 403 db_remediation_action_disabled", hardDisRec.Code, hardDisRec.Body.String())
+	}
+
+	// 4c. Live pg_cancel_backend with valid Step-Up TOTP -> 201 Created and pg_sleep(30) is ACTUALLY cancelled (SQLSTATE 57014)!
+	cancelRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", pgRes.ID), adminToken, map[string]any{
+		"actionKind":        "pg_cancel_backend",
+		"observationHandle": sleepHandle,
+		"reason":            "Emergency cancel: " + pgReasonSentinel,
+		"idempotencyKey":    "pg-cancel-live-1",
+		"totpCode":          nextStepTOTPCode(t, totpSecret, clk),
+	})
+	if cancelRec.Code != http.StatusCreated {
+		t.Fatalf("live pg_cancel_backend = %d %s, want 201", cancelRec.Code, cancelRec.Body.String())
+	}
+	var cancelAct model.DBRemediationAction
+	_ = json.Unmarshal(cancelRec.Body.Bytes(), &cancelAct)
+	if !strings.HasPrefix(cancelAct.ActionKey, "REM-") ||
+		(cancelAct.Status != model.DBRemStatusObservedEnded && cancelAct.Status != model.DBRemStatusDelivered) {
+		t.Fatalf("unexpected PG cancel action: %+v", cancelAct)
+	}
+
+	select {
+	case sErr := <-sleepDone:
+		var pgErr *pgconn.PgError
+		if sErr == nil || !errorsAsPG(sErr, &pgErr) || pgErr.Code != "57014" {
+			t.Fatalf("expected pg_sleep to abort with SQLSTATE 57014 (query_canceled), got %v", sErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pg_sleep(30) was NOT cancelled within 5s after pg_cancel_backend")
+	}
+
+	// Verify atomic audit_events & ops_event_outbox exist AND contain ZERO raw reason sentinel!
+	var auditCnt, outboxCnt int
+	var auditLeak, outboxLeak int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event_type = 'db.remediation.executed'`).Scan(&auditCnt)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE aggregate_type = 'db_remediation' AND event_type = 'db.remediation.executed'`).Scan(&outboxCnt)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE changes_json LIKE ?`, "%"+pgReasonSentinel+"%").Scan(&auditLeak)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE payload_json LIKE ?`, "%"+pgReasonSentinel+"%").Scan(&outboxLeak)
+	if auditCnt < 1 || outboxCnt < 1 || auditLeak != 0 || outboxLeak != 0 {
+		t.Fatalf("audit/outbox check failed: auditCnt=%d outboxCnt=%d auditLeak=%d outboxLeak=%d", auditCnt, outboxCnt, auditLeak, outboxLeak)
+	}
+
+	// 4d. Handle replay with fresh idempotencyKey + next TOTP step -> 400 db_remediation_handle_invalid!
+	replayRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", pgRes.ID), adminToken, map[string]any{
+		"actionKind":        "pg_cancel_backend",
+		"observationHandle": sleepHandle,
+		"reason":            "attempt handle replay",
+		"idempotencyKey":    "pg-cancel-replay-2",
+		"totpCode":          nextStepTOTPCode(t, totpSecret, clk),
+	})
+	if replayRec.Code != http.StatusBadRequest || !strings.Contains(replayRec.Body.String(), `"error":"db_remediation_handle_invalid"`) {
+		t.Fatalf("handle replay = %d %s, want 400 db_remediation_handle_invalid", replayRec.Code, replayRec.Body.String())
+	}
+
+	// 4e. Stale session check: observe a brief pg_sleep(1), wait for it to finish (now idle), submit handle -> 409 db_session_changed!
+	shortDone := make(chan error, 1)
+	go func() {
+		_, sErr := sleepConn.Exec(ctx, `SELECT pg_sleep(0.6)`)
+		shortDone <- sErr
+	}()
+	var staleHandle string
+	for tries := 0; tries < 20; tries++ {
+		rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/diagnostics/overview", pgRes.ID), adminToken)
+		var o model.DBDiagOverviewResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &o)
+		for _, s := range o.Locks.Sessions {
+			if s.SessionID == sleepPIDStr && s.State == "active" && s.ObservationHandle != nil && *s.ObservationHandle != "" {
+				staleHandle = *s.ObservationHandle
+				break
+			}
+		}
+		if staleHandle != "" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	<-shortDone
+	if staleHandle == "" {
+		t.Fatal("failed to capture handle for short pg_sleep")
+	}
+	staleRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", pgRes.ID), adminToken, map[string]any{
+		"actionKind":        "pg_cancel_backend",
+		"observationHandle": staleHandle,
+		"reason":            "stale session after query finished",
+		"idempotencyKey":    "pg-cancel-stale-3",
+		"totpCode":          nextStepTOTPCode(t, totpSecret, clk),
+	})
+	if staleRec.Code != http.StatusConflict || !strings.Contains(staleRec.Body.String(), `"error":"db_session_changed"`) {
+		t.Fatalf("stale session cancel = %d %s, want 409 db_session_changed", staleRec.Code, staleRec.Body.String())
+	}
+
+	// 4f. GET /databases/{id}/remediations lists both persisted actions (observed_ended + rejected_stale).
+	listRec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/remediations", pgRes.ID), adminToken)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET PG remediations = %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp model.DBRemediationListResponse
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.Items) < 2 {
+		t.Fatalf("expected >= 2 PG remediation records, got %d", len(listResp.Items))
+	}
+}
+
+func errorsAsPG(err error, target **pgconn.PgError) bool {
+	if err == nil {
+		return false
+	}
+	pe, ok := err.(*pgconn.PgError)
+	if ok {
+		*target = pe
+		return true
+	}
+	return false
+}
+
+func TestV180Wave2_MySQLRemediation_SweepAutoIncident_Retention_And_BinlogServer(t *testing.T) {
+	ctx := context.Background()
+	db := setupIsolatedV160DB(t, "ch_v180_w2_mysql_live")
+	adminDB := setupTestDB(t)
+
+	const (
+		targetSchema  = "ch_v180_w2_mysql_target"
+		roUser        = "v180_w2_ro"
+		roPass        = "w2-ro-pass-123"
+		remUser       = "v180_w2_rem"
+		remPass       = "w2-rem-pass-123"
+		appUser       = "v180_w2_app"
+		appPass       = "w2-app-pass-123"
+		binlogSecret  = "binlog-api-key-secret-888"
+		binlogErrLeak = "BINLOG_RAW_INTERNAL_ERROR_PATH_SECRET_999"
+	)
+
+	dropDatabase(t, adminDB, targetSchema)
+	createDatabase(t, adminDB, targetSchema)
+	t.Cleanup(func() { dropDatabase(t, adminDB, targetSchema) })
+	mustExec(t, adminDB, fmt.Sprintf(`CREATE TABLE %s.lock_tbl (id INT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB`, targetSchema))
+	mustExec(t, adminDB, fmt.Sprintf(`INSERT INTO %s.lock_tbl VALUES (1, 'init')`, targetSchema))
+
+	for _, u := range []struct{ user, pass string }{{roUser, roPass}, {remUser, remPass}, {appUser, appPass}} {
+		mustExec(t, adminDB, fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, u.user))
+		mustExec(t, adminDB, fmt.Sprintf(`CREATE USER '%s'@'%%' IDENTIFIED BY '%s'`, u.user, u.pass))
+		uName := u.user
+		t.Cleanup(func() { _, _ = adminDB.Exec(fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, uName)) })
+	}
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT PROCESS, REPLICATION CLIENT ON *.* TO '%s'@'%%'`, roUser))
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT ON performance_schema.* TO '%s'@'%%'`, roUser))
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT PROCESS, CONNECTION_ADMIN ON *.* TO '%s'@'%%'`, remUser))
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT ON performance_schema.* TO '%s'@'%%'`, remUser))
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT, UPDATE, INSERT ON %s.* TO '%s'@'%%'`, targetSchema, appUser))
+
+	dsnCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatalf("parse global dsn: %v", err)
+	}
+	dsnHost, dsnPortStr, _ := net.SplitHostPort(dsnCfg.Addr)
+	dsnPort, _ := strconv.Atoi(dsnPortStr)
+
+	mkDSN := func(user, pass, dbName string) string {
+		c := *dsnCfg
+		c.User = user
+		c.Passwd = pass
+		c.DBName = dbName
+		c.MultiStatements = false
+		return c.FormatDSN()
+	}
+
+	// Mock BinlogServer HTTP endpoint verifying X-API-Key header and returning sanitized + adversarial fields.
+	binlogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != binlogSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/sources/lookup":
+			_, _ = w.Write([]byte(`{"taskId":"task-mysql-w2"}`))
+		case "/api/tasks/task-mysql-w2/replication":
+			_, _ = w.Write([]byte(`{"state":"running","workerId":"worker-1","lagSeconds":2,"lastEventAt":"2026-12-13T10:00:00Z","uploadFailureCount":1,"lastError":"` + binlogErrLeak + `"}`))
+		case "/api/tasks/task-mysql-w2/window":
+			_, _ = w.Write([]byte(`{"windowStartAt":"2026-12-01T00:00:00Z","windowEndAt":"2026-12-13T10:00:00Z"}`))
+		case "/api/tasks/task-mysql-w2/findings":
+			_, _ = w.Write([]byte(`{"items":[{"severity":"warning","status":"open","message":"` + binlogErrLeak + `"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer binlogSrv.Close()
+
+	adminEmail := "v180-w2-mysql-admin@example.com"
+	_ = insertAuthzTestUser(t, db, adminEmail, "admin")
+	var prodEnvID, ownerID uint64
+	_ = db.QueryRow(`SELECT id FROM environments WHERE tier = 'production' ORDER BY id ASC LIMIT 1`).Scan(&prodEnvID)
+	_ = db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID)
+
+	resRepo := mysql.NewResourceRepository(db)
+	mysqlRes, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "v180-w2-mysql-prod", ResourceType: "database_instance",
+		EnvironmentID: prodEnvID, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateResource(mysql): %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, mysqlRes.ID, "mysql", "8.4", dsnHost, dsnPort, "primary"); err != nil {
+		t.Fatalf("UpsertDatabaseInstanceProfile: %v", err)
+	}
+
+	deps, parts := serverboot.Build(db, config.Config{
+		JWTSecret: authzIntegrationSecret,
+		DBDiagnostics: config.DBDiagnosticsConfig{
+			IsProduction:           false,
+			AllowPrivate:           true,
+			AllowLoopback:          true,
+			AllowHardTerminate:     false,
+			BinlogServerAuthToken:  binlogSecret,
+			BinlogServerAuthHeader: "X-API-Key",
+		},
+	})
+	defer parts.Close()
+
+	clk := &v180StepClock{now: time.Now().UTC()}
+	parts.UserMFAService.WithClock(clk)
+	router := api.NewRouter(deps)
+	adminToken := mustLogin(t, router, adminEmail, "secret123")
+	totpSecret := enrollAdminTOTP(t, router, adminToken, clk)
+
+	cRO := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-credentials", adminToken, map[string]any{
+		"name": "w2-mysql-ro", "engine": "mysql", "credentialKind": "diagnostic_ro", "dsn": mkDSN(roUser, roPass, ""),
+	})
+	var roCred model.DBDiagCredential
+	_ = json.Unmarshal(cRO.Body.Bytes(), &roCred)
+
+	cRem := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-credentials", adminToken, map[string]any{
+		"name": "w2-mysql-rem", "engine": "mysql", "credentialKind": "remediation_kill", "dsn": mkDSN(remUser, remPass, ""),
+	})
+	var remCred model.DBDiagCredential
+	_ = json.Unmarshal(cRem.Body.Bytes(), &remCred)
+
+	bindRec := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-targets", adminToken, map[string]any{
+		"resourceId":              mysqlRes.ID,
+		"engine":                  "mysql",
+		"diagCredentialId":        roCred.ID,
+		"remediationCredentialId": remCred.ID,
+		"binlogServerConfig":      map[string]any{"baseUrl": binlogSrv.URL, "lookupHost": dsnHost, "lookupPort": dsnPort},
+		"autoIncidentEnabled":     true,
+		"thresholds": map[string]any{
+			"lockWaitWarningMs": 50, "lockWaitCriticalMs": 100,
+			"trxAgeWarningSec": 60, "trxAgeCriticalSec": 300,
+			"replicationLagWarningMs": 5000, "replicationLagCriticalMs": 30000,
+			"blockedSessionsWarning": 1, "blockedSessionsCritical": 1,
+			"deadlockDeltaWarning": 1, "deadlockDeltaCritical": 10,
+		},
+	})
+	if bindRec.Code != http.StatusCreated {
+		t.Fatalf("bind mysql target = %d %s", bindRec.Code, bindRec.Body.String())
+	}
+
+	// 1. Live overview includes sanitized BinlogServer backup summary (zero raw error/token leak!).
+	appDB, err := sql.Open("mysql", mkDSN(appUser, appPass, targetSchema))
+	if err != nil {
+		t.Fatalf("open appDB: %v", err)
+	}
+	defer appDB.Close()
+
+	sleepConn, err := appDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("sleepConn: %v", err)
+	}
+	defer sleepConn.Close()
+	var sleepID uint64
+	_ = sleepConn.QueryRowContext(ctx, `SELECT CONNECTION_ID()`).Scan(&sleepID)
+	sleepIDStr := strconv.FormatUint(sleepID, 10)
+
+	sleepResCh := make(chan int, 1)
+	go func() {
+		var ret int
+		if qErr := sleepConn.QueryRowContext(ctx, `SELECT SLEEP(30)`).Scan(&ret); qErr != nil {
+			sleepResCh <- -1
+			return
+		}
+		sleepResCh <- ret // MySQL returns 1 when SLEEP() is interrupted by KILL QUERY!
+	}()
+
+	var mysqlHandle string
+	for tries := 0; tries < 20; tries++ {
+		rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/diagnostics/overview", mysqlRes.ID), adminToken)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET mysql overview = %d %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), binlogErrLeak) || strings.Contains(rec.Body.String(), binlogSecret) {
+			t.Fatalf("MySQL overview leaked BinlogServer raw error or token: %s", rec.Body.String())
+		}
+		var o model.DBDiagOverviewResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &o)
+		if o.BinlogBackup == nil || o.BinlogBackup.Status != model.DBDiagExtStatusAvailable || o.BinlogBackup.TaskID != "task-mysql-w2" || o.BinlogBackup.OpenFindingsCount != 1 {
+			t.Fatalf("unexpected BinlogBackup summary: %+v", o.BinlogBackup)
+		}
+		for _, s := range o.Locks.Sessions {
+			if s.SessionID == sleepIDStr && s.ObservationHandle != nil && *s.ObservationHandle != "" {
+				mysqlHandle = *s.ObservationHandle
+				break
+			}
+		}
+		if mysqlHandle != "" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if mysqlHandle == "" {
+		t.Fatalf("failed to obtain sealed observationHandle for MySQL SLEEP session %s", sleepIDStr)
+	}
+
+	// 2. Live mysql_kill_query with Step-Up TOTP cancels SLEEP(30) via remediation_kill credential!
+	killRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", mysqlRes.ID), adminToken, map[string]any{
+		"actionKind":        "mysql_kill_query",
+		"observationHandle": mysqlHandle,
+		"reason":            "Cancel long MySQL sleep query safely",
+		"idempotencyKey":    "mysql-kill-1",
+		"totpCode":          nextStepTOTPCode(t, totpSecret, clk),
+	})
+	if killRec.Code != http.StatusCreated {
+		t.Fatalf("live mysql_kill_query = %d %s", killRec.Code, killRec.Body.String())
+	}
+	select {
+	case sleepRet := <-sleepResCh:
+		if sleepRet == 0 {
+			t.Fatal("MySQL SLEEP(30) completed normally instead of being cancelled by KILL QUERY")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("MySQL SLEEP(30) did not abort within 5s after mysql_kill_query")
+	}
+
+	// 3. Stale MySQL statement rejection: observe a short SLEEP(0.5), wait for completion, submit handle -> 409 db_session_changed!
+	shortDone := make(chan struct{})
+	go func() {
+		defer close(shortDone)
+		var v int
+		_ = sleepConn.QueryRowContext(ctx, `SELECT SLEEP(0.5)`).Scan(&v)
+	}()
+	var staleMySQLHandle string
+	for tries := 0; tries < 20; tries++ {
+		rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/databases/%d/diagnostics/overview", mysqlRes.ID), adminToken)
+		var o model.DBDiagOverviewResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &o)
+		for _, s := range o.Locks.Sessions {
+			if s.SessionID == sleepIDStr && strings.EqualFold(s.Command, "Query") && s.ObservationHandle != nil && *s.ObservationHandle != "" {
+				staleMySQLHandle = *s.ObservationHandle
+				break
+			}
+		}
+		if staleMySQLHandle != "" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	<-shortDone
+	if staleMySQLHandle == "" {
+		t.Fatal("failed to capture handle for short MySQL SLEEP")
+	}
+	staleRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", mysqlRes.ID), adminToken, map[string]any{
+		"actionKind":        "mysql_kill_query",
+		"observationHandle": staleMySQLHandle,
+		"reason":            "stale mysql statement test",
+		"idempotencyKey":    "mysql-kill-stale-2",
+		"totpCode":          nextStepTOTPCode(t, totpSecret, clk),
+	})
+	if staleRec.Code != http.StatusConflict || !strings.Contains(staleRec.Body.String(), `"error":"db_session_changed"`) {
+		t.Fatalf("stale mysql kill = %d %s, want 409 db_session_changed", staleRec.Code, staleRec.Body.String())
+	}
+
+	// 4. HA db_diagnostics_sweep scheduler run + retention prune + SINGLE deduplicated auto-incident across repeated sweeps!
+	// Seed a 45-day-old snapshot to verify retention pruning.
+	if _, err := db.Exec(`
+		INSERT INTO db_diagnostic_snapshots (
+			resource_id, target_generation, engine, server_flavor, captured_at, status, summary_json
+		) VALUES (?, 1, 'mysql', 'mysql_84', DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 45 DAY), 'healthy', JSON_OBJECT('status','healthy'))
+	`, mysqlRes.ID); err != nil {
+		t.Fatalf("insert expired snapshot: %v", err)
+	}
+
+	// Hold a real InnoDB row lock so blockedSessions >= 1 crosses critical threshold.
+	lockConnA, err := appDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("lockConnA: %v", err)
+	}
+	defer lockConnA.Close()
+	lockConnB, err := appDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("lockConnB: %v", err)
+	}
+	defer lockConnB.Close()
+	_, _ = lockConnA.ExecContext(ctx, `BEGIN`)
+	_, _ = lockConnA.ExecContext(ctx, `UPDATE lock_tbl SET v = 'locked' WHERE id = 1`)
+	lockWaitCh := make(chan error, 1)
+	go func() {
+		lCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_, uErr := lockConnB.ExecContext(lCtx, `UPDATE lock_tbl SET v = 'blocked' WHERE id = 1`)
+		lockWaitCh <- uErr
+	}()
+	time.Sleep(250 * time.Millisecond)
+
+	schedExec := service.NewSchedulerExecutors(service.SchedulerExecutorsOptions{
+		DBDiagnosticsSvc: parts.DBDiagnosticsService,
+	})
+	sweepJob := model.ScheduledJob{
+		ID:         99,
+		JobKind:    model.ScheduledJobKindDBDiagnosticsSweep,
+		IsGlobal:   true,
+		ConfigJSON: json.RawMessage(`{"maxTargetsPerRun":20,"retentionDays":30}`),
+	}
+	run1 := schedExec.Execute(ctx, sweepJob)
+	run2 := schedExec.Execute(ctx, sweepJob)
+
+	_, _ = lockConnA.ExecContext(ctx, `ROLLBACK`)
+	<-lockWaitCh
+
+	if !run1.Succeeded || !run2.Succeeded {
+		t.Fatalf("db_diagnostics_sweep runs failed: run1=%+v run2=%+v", run1, run2)
+	}
+	var sum1, sum2 service.DBDiagSweepSummary
+	_ = json.Unmarshal([]byte(run1.SummaryJSON), &sum1)
+	_ = json.Unmarshal([]byte(run2.SummaryJSON), &sum2)
+	if sum1.PrunedSnapshots < 1 {
+		t.Fatalf("expected >= 1 old snapshot pruned on run1, got %+v", sum1)
+	}
+	if sum1.IncidentsCreated != 1 || sum2.IncidentsCreated != 0 {
+		t.Fatalf("expected exactly 1 auto-incident created on run1 and 0 duplicates on run2: run1=%+v run2=%+v", sum1, sum2)
+	}
+
+	// Verify exact group_key_sha256 = sha256("dbdiag:<resource_id>:lock_wait_storm") and integration_id IS NULL!
+	expectedGroup := sha256.Sum256([]byte(fmt.Sprintf("dbdiag:%d:lock_wait_storm", mysqlRes.ID)))
+	var openIncCount int
+	if err := db.QueryRow(`
+		SELECT COUNT(*) FROM incidents
+		WHERE integration_id IS NULL
+		  AND group_key_sha256 = ?
+		  AND status <> 'resolved'
+	`, expectedGroup[:]).Scan(&openIncCount); err != nil || openIncCount != 1 {
+		t.Fatalf("expected exactly 1 open deduplicated internal incident for lock_wait_storm, got count=%d err=%v", openIncCount, err)
+	}
+}
+
+func TestV180Wave2_CrossVersionUpgrade61To62AndRollback(t *testing.T) {
+	db := setupIsolatedV160DB(t, "ch_v180_w2_upgrade_61_62")
+	goose.SetBaseFS(migrations.FS)
+	defer goose.SetBaseFS(nil)
+	if err := goose.SetDialect("mysql"); err != nil {
+		t.Fatalf("goose.SetDialect: %v", err)
+	}
+
+	// Verify 62 -> 61 -> 62 -> 61 -> 62 roundtrip works cleanly!
+	for round := 1; round <= 2; round++ {
+		if err := goose.DownTo(db, ".", 61); err != nil {
+			t.Fatalf("round %d DownTo(61): %v", round, err)
+		}
+		ver, err := goose.GetDBVersion(db)
+		if err != nil || ver != 61 {
+			t.Fatalf("round %d version after down = (%d, %v), want 61", round, ver, err)
+		}
+		if err := goose.UpTo(db, ".", 62); err != nil {
+			t.Fatalf("round %d UpTo(62): %v", round, err)
+		}
+		ver, err = goose.GetDBVersion(db)
+		if err != nil || ver != 62 {
+			t.Fatalf("round %d version after up = (%d, %v), want 62", round, ver, err)
+		}
+	}
+}

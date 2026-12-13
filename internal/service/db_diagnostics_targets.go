@@ -320,18 +320,19 @@ func (s *DBDiagnosticsService) validateReplicaResourceIDs(ctx context.Context, p
 }
 
 type safeSnapshotSummary struct {
-	Status             string                   `json:"status"`
-	ReplicationRole    string                   `json:"replicationRole"`
-	ChannelCount       int                      `json:"channelCount"`
-	RootBlockerCount   *uint64                  `json:"rootBlockerCount,omitempty"`
-	DeadlockTotal      *uint64                  `json:"deadlockTotal,omitempty"`
-	DeadlockMeasuredAt string                   `json:"deadlockMeasuredAt,omitempty"`
-	GaleraActive       bool                     `json:"galeraActive"`
-	Capabilities       model.DBDiagCapabilities `json:"capabilities"`
+	Status               string                   `json:"status"`
+	ReplicationRole      string                   `json:"replicationRole"`
+	ChannelCount         int                      `json:"channelCount"`
+	RootBlockerCount     *uint64                  `json:"rootBlockerCount,omitempty"`
+	DeadlockTotal        *uint64                  `json:"deadlockTotal,omitempty"`
+	DeadlockMeasuredAt   string                   `json:"deadlockMeasuredAt,omitempty"`
+	DeadlockStatsResetAt string                   `json:"deadlockStatsResetAt,omitempty"`
+	GaleraActive         bool                     `json:"galeraActive"`
+	Capabilities         model.DBDiagCapabilities `json:"capabilities"`
 }
 
 func buildSafeSnapshotSummaryJSON(ov dbdiag.OverviewResult) string {
-	var measuredAtStr string
+	var measuredAtStr, statsResetStr string
 	if ov.Deadlocks.TotalCount != nil {
 		if ov.Deadlocks.MeasuredAt != nil && !ov.Deadlocks.MeasuredAt.IsZero() {
 			measuredAtStr = FormatDBDiagMeasuredAt(*ov.Deadlocks.MeasuredAt)
@@ -339,15 +340,19 @@ func buildSafeSnapshotSummaryJSON(ov dbdiag.OverviewResult) string {
 			measuredAtStr = FormatDBDiagMeasuredAt(ov.CapturedAt)
 		}
 	}
+	if ov.Deadlocks.StatsResetAt != nil && !ov.Deadlocks.StatsResetAt.IsZero() {
+		statsResetStr = FormatDBDiagMeasuredAt(*ov.Deadlocks.StatsResetAt)
+	}
 	s := safeSnapshotSummary{
-		Status:             ov.Status,
-		ReplicationRole:    ov.Replication.Role,
-		ChannelCount:       len(ov.Replication.Channels),
-		RootBlockerCount:   ov.Locks.RootBlockerCount,
-		DeadlockTotal:      ov.Deadlocks.TotalCount,
-		DeadlockMeasuredAt: measuredAtStr,
-		GaleraActive:       ov.Server.GaleraActive,
-		Capabilities:       ov.Capabilities,
+		Status:               ov.Status,
+		ReplicationRole:      ov.Replication.Role,
+		ChannelCount:         len(ov.Replication.Channels),
+		RootBlockerCount:     ov.Locks.RootBlockerCount,
+		DeadlockTotal:        ov.Deadlocks.TotalCount,
+		DeadlockMeasuredAt:   measuredAtStr,
+		DeadlockStatsResetAt: statsResetStr,
+		GaleraActive:         ov.Server.GaleraActive,
+		Capabilities:         ov.Capabilities,
 	}
 	raw, err := json.Marshal(s)
 	if err != nil {
@@ -367,6 +372,19 @@ func ExtractDeadlockMeasurementFromSummary(raw json.RawMessage) (uint64, string,
 		return 0, "", false
 	}
 	return *s.DeadlockTotal, s.DeadlockMeasuredAt, true
+}
+
+// ExtractDeadlockStatsResetAtFromSummary parses the optional PostgreSQL
+// stats_reset timestamp recorded inside db_diagnostic_snapshots.summary_json.
+func ExtractDeadlockStatsResetAtFromSummary(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s safeSnapshotSummary
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return s.DeadlockStatsResetAt
 }
 
 // ExtractDeadlockTotalFromSummary parses the sanitized deadlockTotal field

@@ -54,6 +54,9 @@ func ClassifyMySQLFlavor(rawVersion, rawComment string, galeraActive bool) Serve
 	switch {
 	case strings.Contains(lowerVer, "tidb") || strings.Contains(lowerComment, "tidb"):
 		info.Flavor = model.DBDiagFlavorTiDB
+		if tmaj, tmin, tpat, ok := ParseTiDBSemver(ver); ok {
+			info.Major, info.Minor, info.Patch = tmaj, tmin, tpat
+		}
 	case strings.Contains(lowerVer, "mariadb") || strings.Contains(lowerComment, "mariadb"):
 		info.Flavor = model.DBDiagFlavorMariaDB
 	case strings.Contains(lowerComment, "percona") || strings.Contains(lowerVer, "percona"):
@@ -153,6 +156,22 @@ func parseLeadingSemver(v string) (int, int, int) {
 		}
 	}
 	return nums[0], nums[1], nums[2]
+}
+
+// ParseTiDBSemver extracts the TiDB release triple (e.g. 7.5.2 or 8.5.0) from a
+// TiDB @@version string such as "8.0.11-TiDB-v8.5.0" or "5.7.25-TiDB-v7.5.2".
+func ParseTiDBSemver(rawVersion string) (int, int, int, bool) {
+	lower := strings.ToLower(rawVersion)
+	idx := strings.Index(lower, "tidb")
+	if idx < 0 {
+		return 0, 0, 0, false
+	}
+	sub := rawVersion[idx+len("tidb"):]
+	maj, min, pat := parseLeadingSemver(sub)
+	if maj == 0 && min == 0 && pat == 0 {
+		return 0, 0, 0, false
+	}
+	return maj, min, pat, true
 }
 
 func sanitizeBoundedText(s string, maxLen int) string {

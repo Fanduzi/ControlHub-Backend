@@ -1,6 +1,7 @@
 // Package dbdiag implements pure-Go, safe-by-construction database diagnostics
-// collectors, DSN SSRF/TLS/host-pinning guards, and least-privilege capability
-// probes for MySQL/Percona 5.7/8.0/8.4 and MariaDB 10.6-11.8.
+// collectors, DSN SSRF/TLS/host-pinning guards, least-privilege capability
+// probes, optional BinlogServer/TiCDC HTTP integrations, and governed session
+// remediation executors for MySQL/Percona, MariaDB, PostgreSQL 14-17, and TiDB.
 package dbdiag
 
 import (
@@ -60,6 +61,7 @@ type ServerInfo struct {
 	Minor          int
 	Patch          int
 	GaleraActive   bool
+	GlobalKill     *bool
 }
 
 // ProbeResult carries the sanitized outcome of an explicit credential probe.
@@ -70,19 +72,32 @@ type ProbeResult struct {
 	Warnings       []string
 }
 
+// CollectOptions supplies optional non-secret target integration configs and
+// server-side HTTP credentials (never persisted in target JSON).
+type CollectOptions struct {
+	TiCDCConfig            []byte
+	BinlogServerConfig     []byte
+	TiCDCBearerToken       string
+	BinlogServerAuthToken  string
+	BinlogServerAuthHeader string
+}
+
 // OverviewResult carries the full read-only diagnostics snapshot collected from
-// one live MySQL/Percona/MariaDB target.
+// one live MySQL/Percona/MariaDB, PostgreSQL, or TiDB target.
 type OverviewResult struct {
-	Server       ServerInfo
-	Status       string
-	CapturedAt   time.Time
-	Capabilities model.DBDiagCapabilities
-	Locks        model.DBDiagLockSummary
-	Replication  model.DBDiagReplicationSummary
-	Deadlocks    model.DBDiagDeadlocksSummary
-	SlowDigests  model.DBDiagSlowDigestsSummary
-	ErrorCode    *string
-	ErrorSummary *string
+	Server        ServerInfo
+	Status        string
+	CapturedAt    time.Time
+	Capabilities  model.DBDiagCapabilities
+	Locks         model.DBDiagLockSummary
+	Replication   model.DBDiagReplicationSummary
+	Deadlocks     model.DBDiagDeadlocksSummary
+	SlowDigests   model.DBDiagSlowDigestsSummary
+	PGBloatAndXID *model.DBDiagPGBloatXIDSummary
+	TiDBDDLJobs   *model.DBDiagTiDBDDLJobs
+	BinlogBackup  *model.DBDiagBinlogBackup
+	ErrorCode     *string
+	ErrorSummary  *string
 }
 
 // MySQLCollector collects safe-by-construction diagnostics from MySQL, Percona

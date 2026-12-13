@@ -253,13 +253,14 @@ func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWa
 	for _, p := range procs {
 		sid := strconv.FormatUint(p.sessionID, 10)
 		bySession[p.sessionID] = &model.DBDiagSessionItem{
-			SessionID: sid,
-			DBUser:    p.dbUser,
-			Host:      p.host,
-			DBName:    p.dbName,
-			Command:   p.command,
-			State:     p.state,
-			TimeSec:   p.timeSec,
+			SessionID:  sid,
+			DBUser:     p.dbUser,
+			Host:       p.host,
+			DBName:     p.dbName,
+			Command:    p.command,
+			State:      p.state,
+			TimeSec:    p.timeSec,
+			Actionable: isMySQLSessionActionable(p.sessionID, p.dbUser, p.command),
 		}
 	}
 
@@ -454,6 +455,24 @@ func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWa
 		BlockingWaits:     edges,
 		MetadataLockWaits: []model.DBDiagMetadataLockItem{},
 	}
+}
+
+func isMySQLSessionActionable(sessionID uint64, dbUser, command string) bool {
+	if sessionID == 0 {
+		return false
+	}
+	u := strings.ToLower(strings.TrimSpace(dbUser))
+	if u == "system user" || u == "event_scheduler" {
+		return false
+	}
+	cmd := strings.ToLower(strings.TrimSpace(command))
+	if cmd == "daemon" || cmd == "connect" || cmd == "connect out" ||
+		strings.HasPrefix(cmd, "binlog dump") ||
+		strings.HasPrefix(cmd, "replica") ||
+		strings.HasPrefix(cmd, "slave") {
+		return false
+	}
+	return true
 }
 
 func isSessionActive(item model.DBDiagSessionItem, isWaiting bool) bool {

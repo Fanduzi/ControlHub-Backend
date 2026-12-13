@@ -11,7 +11,7 @@ import (
 )
 
 func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
-	reg := NewRegistry("1.7.0")
+	reg := NewRegistry("1.8.0")
 
 	// Before any event fires, all v1.2–v1.6 metric families must already be
 	// deterministically emitted with zero values (zero cold-start blind spots).
@@ -45,6 +45,11 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		"controlhub_sql_precheck_duration_seconds_sum",
 		"controlhub_sql_precheck_duration_seconds_count",
 		"controlhub_team_snippets_total",
+		"controlhub_db_diagnostics_polls_total",
+		"controlhub_db_diagnostics_poll_duration_seconds_bucket",
+		"controlhub_db_diagnostics_poll_duration_seconds_sum",
+		"controlhub_db_diagnostics_poll_duration_seconds_count",
+		"controlhub_db_remediations_total",
 	} {
 		if !strings.Contains(pre, family) {
 			t.Fatalf("pre-seeded WritePrometheus output missing %q", family)
@@ -97,6 +102,14 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 	reg.RecordTeamSnippet("updated", "clickhouse")
 	reg.RecordTeamSnippet("deleted", "postgresql")
 	reg.RecordTeamSnippet("evil_action", "tidb")
+	reg.RecordSchedulerRun("db_diagnostics_sweep", "succeeded", 400*time.Millisecond)
+	reg.RecordOutboxEvent("db_remediation", "delivered")
+	reg.RecordDBDiagPoll("postgresql", "healthy", 120*time.Millisecond)
+	reg.RecordDBDiagPoll("mysql", "critical", 850*time.Millisecond)
+	reg.RecordDBDiagPoll("oracle_evil", "evil_outcome", time.Millisecond)
+	reg.RecordDBRemediation("postgresql", "pg_cancel_backend", "observed_ended")
+	reg.RecordDBRemediation("mysql", "mysql_kill_query", "unknown")
+	reg.RecordDBRemediation("evil_db", "evil_kill", "evil_status")
 
 	var buf bytes.Buffer
 	reg.WritePrometheus(&buf)
@@ -155,13 +168,22 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		`controlhub_team_snippets_total{action="created",engine="mysql"} 1`,
 		`controlhub_team_snippets_total{action="updated",engine="clickhouse"} 1`,
 		`controlhub_team_snippets_total{action="deleted",engine="postgresql"} 1`,
+		`controlhub_scheduler_runs_total{job_kind="db_diagnostics_sweep",result="succeeded"} 1`,
+		`controlhub_outbox_events_total{aggregate_type="db_remediation",result="delivered"} 1`,
+		`controlhub_db_diagnostics_polls_total{engine="postgresql",outcome="healthy"} 1`,
+		`controlhub_db_diagnostics_polls_total{engine="mysql",outcome="critical"} 1`,
+		`controlhub_db_diagnostics_poll_duration_seconds_count{engine="postgresql"} 1`,
+		`controlhub_db_diagnostics_poll_duration_seconds_bucket{engine="postgresql",le="0.25"} 1`,
+		`controlhub_db_diagnostics_poll_duration_seconds_bucket{engine="postgresql",le="0.1"} 0`,
+		`controlhub_db_remediations_total{engine="postgresql",action_kind="pg_cancel_backend",outcome="observed_ended"} 1`,
+		`controlhub_db_remediations_total{engine="mysql",action_kind="mysql_kill_query",outcome="unknown"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("WritePrometheus missing %q", want)
 		}
 	}
 
-	for _, forbidden := range []string{"evil_user_resource_123", "bogus_status", "p99_invalid", "spoofed_tenant_99", "evil_job_id_42", "ftp_evil", "bogus_cert_host", "evil_bucket", "oracle_evil", "evil_action"} {
+	for _, forbidden := range []string{"evil_user_resource_123", "bogus_status", "p99_invalid", "spoofed_tenant_99", "evil_job_id_42", "ftp_evil", "bogus_cert_host", "evil_bucket", "oracle_evil", "evil_action", "evil_outcome", "evil_db", "evil_kill", "evil_status"} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("WritePrometheus leaked unbounded label %q", forbidden)
 		}
@@ -169,7 +191,7 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 }
 
 func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
-	reg := NewRegistry("1.7.0")
+	reg := NewRegistry("1.8.0")
 
 	const (
 		writers    = 8
@@ -221,6 +243,8 @@ func TestOpsMetrics_ConcurrentRecordAndWritePrometheus(t *testing.T) {
 				reg.RecordExpiryAlert("tls_cert", "7d")
 				reg.RecordSQLPrecheck("mysql", "high", "live_succeeded", "live_impact", time.Duration(5+id)*time.Millisecond)
 				reg.RecordTeamSnippet("created", "mysql")
+				reg.RecordDBDiagPoll("postgresql", "healthy", time.Duration(5+id)*time.Millisecond)
+				reg.RecordDBRemediation("postgresql", "pg_cancel_backend", "delivered")
 			}
 		}(w)
 	}

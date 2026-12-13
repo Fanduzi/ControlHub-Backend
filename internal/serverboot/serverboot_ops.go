@@ -53,6 +53,7 @@ func buildOpsSubsystems(
 	credKeyring *credvault.Keyring,
 	webhookRepo *mysql.WebhookRepository,
 	webhookDispatcher *webhook.Dispatcher,
+	dbDiagnosticsSvc *service.DBDiagnosticsService,
 	metricsRegistry *metrics.Registry,
 ) opsSubsystems {
 	alertIntegrationRepo := mysql.NewAlertIntegrationRepository(db).WithReadModel(cpStore)
@@ -101,7 +102,7 @@ func buildOpsSubsystems(
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
 
-	sched := buildSchedulerSubsystems(db, cfg, replicaID, resourceRepo, runbookSvc, metricsRegistry)
+	sched := buildSchedulerSubsystems(db, cfg, replicaID, resourceRepo, runbookSvc, dbDiagnosticsSvc, metricsRegistry)
 
 	var escalationTicker *service.EscalationTicker
 	if db != nil {

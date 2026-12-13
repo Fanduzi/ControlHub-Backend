@@ -334,6 +334,8 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"db diag target delete stays operator session only", http.MethodDelete, "/admin/db-diagnostic-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db diag overview stays operator session only", http.MethodGet, "/databases/22/diagnostics/overview", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db diag history stays operator session only", http.MethodGet, "/databases/22/diagnostics/history", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db remediations list stays operator session only", http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db remediations execute stays operator session only", http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -653,6 +655,8 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodDelete, "/admin/db-diagnostic-targets/1", model.MachineScopeOpsRead},
 		{http.MethodGet, "/databases/22/diagnostics/overview", model.MachineScopeOpsRead},
 		{http.MethodGet, "/databases/22/diagnostics/history", model.MachineScopeOpsRead},
+		{http.MethodGet, "/databases/22/remediations", model.MachineScopeOpsRead},
+		{http.MethodPost, "/databases/22/remediations", model.MachineScopeOpsRead},
 	}
 	for _, tc := range forbiddenCases {
 		t.Run("forbidden/"+tc.method+"_"+tc.path+"_"+string(tc.scope), func(t *testing.T) {

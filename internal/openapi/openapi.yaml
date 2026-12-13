@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ControlHub API
-  version: 1.7.0
+  version: 1.8.0
   description: >
     The Operator Access Boundary requires a Backend Bearer Credential for all
     operational APIs. Authenticated editors can read Inventory and use governed
@@ -16486,6 +16486,159 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/remediations:
+    get:
+      operationId: listDatabaseRemediations
+      summary: List generation-isolated governed database remediation actions
+      description: >
+        Fresh operator-session-only paginated ledger of controlled database
+        session remediation actions filtered strictly by (resource_id, current
+        targetGeneration). Enforces live AccessScope (404 out-of-scope) and
+        fail-closed production MFA (403 mfa_enrollment_required).
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: pageSize
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated generation-isolated governed remediation actions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBRemediationListResponse"
+        "400":
+          description: Invalid database id or pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      operationId: executeDatabaseRemediation
+      summary: Execute a governed two-phase database session cancel or termination
+      description: >
+        Fresh operator-session-only governed remediation endpoint requiring a
+        single-use sealed observationHandle from GET /databases/{id}/diagnostics/overview,
+        mandatory business reason (10..500 chars), per-actor idempotencyKey,
+        single-use Step-Up TOTP (unconditionally required on production or
+        unknown tier), and a dedicated remediation_kill credential. Soft cancel
+        actions are allowed for admins and global editors; hard connection
+        termination actions are strictly admin-only and disabled by default
+        (CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE=on). Commits Phase 1 intent
+        before signaling the target DB and emits sanitized audit_events and
+        ops_event_outbox (db.remediation.executed) in Phase 3 without raw reason
+        or SQL.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBRemediationCreateRequest"
+      responses:
+        "201":
+          description: Governed remediation ledger record (delivered, observed_ended, failed, or unknown)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBRemediationAction"
+        "400":
+          description: Validation error, malformed JSON, invalid/expired/replayed observation handle (db_remediation_handle_invalid), or target unsupported (db_diag_target_unsupported)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing/invalid operator session or invalid/replayed Step-Up TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden role/scope, Step-Up TOTP required (db_remediation_step_up_required), hard termination disabled (db_remediation_action_disabled), or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound/out-of-scope (db_diag_target_not_found) or target session already exited (db_remediation_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target endpoint drifted (db_diag_target_drift), live session identity changed before signal (db_session_changed), or idempotency conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Concurrency limit reached (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database unreachable before remediation dispatch (db_diag_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     machineCredential:
@@ -19087,6 +19240,11 @@ components:
             - db_diag_target_not_found
             - db_diag_target_unsupported
             - db_diag_unreachable
+            - db_remediation_action_disabled
+            - db_remediation_handle_invalid
+            - db_remediation_not_found
+            - db_remediation_step_up_required
+            - db_session_changed
             - disclosure_policy_conflict
             - disclosure_policy_not_found
             - dsn_binding_mismatch
@@ -25864,6 +26022,7 @@ components:
         - tls_cert_scan
         - expiry_radar_sweep
         - runbook_dry_run
+        - db_diagnostics_sweep
     ScheduledJob:
       type: object
       additionalProperties: false
@@ -27354,6 +27513,9 @@ components:
     DBDiagCapabilityStatus:
       type: string
       enum: [available, denied, unsupported, disabled, unknown]
+    DBDiagExternalStatus:
+      type: string
+      enum: [available, unconfigured, not_found, denied, unreachable, unsupported, disabled, unknown]
     DBDiagHealthStatus:
       type: string
       enum: [healthy, warning, critical, unreachable]
@@ -27374,6 +27536,18 @@ components:
           $ref: "#/components/schemas/DBDiagCapabilityStatus"
         galera:
           $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        slots:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        bloat:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        ddlJobs:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        ticdc:
+          $ref: "#/components/schemas/DBDiagExternalStatus"
+        binlogBackup:
+          $ref: "#/components/schemas/DBDiagExternalStatus"
+        globalKill:
+          type: boolean
     DBDiagCredential:
       type: object
       additionalProperties: false
@@ -27824,6 +27998,7 @@ components:
         - isRootBlocker
         - blockedCount
         - waitAgeMs
+        - actionable
       properties:
         sessionId:
           type: string
@@ -27908,6 +28083,43 @@ components:
               format: int64
               minimum: 0
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        actionable:
+          type: boolean
+        observationHandle:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        datid:
+          type: integer
+          format: int64
+          minimum: 0
+        usesysid:
+          type: integer
+          format: int64
+          minimum: 0
+        applicationName:
+          type: string
+        waitEventType:
+          type: string
+        waitEvent:
+          type: string
+        backendType:
+          type: string
+        backendStart:
+          type: string
+          format: date-time
+        xactStart:
+          type: string
+          format: date-time
+        queryStart:
+          type: string
+          format: date-time
+        blockingPids:
+          type: array
+          items:
+            type: string
+        instance:
+          type: string
     DBDiagLockWaitEdge:
       type: object
       additionalProperties: false
@@ -28139,7 +28351,7 @@ components:
           $ref: "#/components/schemas/DBDiagCapabilityStatus"
         role:
           type: string
-          enum: [standalone, replica, group_replication, galera, unknown]
+          enum: [standalone, replica, primary, standby, cluster, group_replication, galera, unknown]
         maxLagMs:
           oneOf:
             - type: integer
@@ -28158,6 +28370,26 @@ components:
           oneOf:
             - $ref: "#/components/schemas/DBDiagGaleraStatus"
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        pgReplicas:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagPGReplicaItem"
+        pgWalReceiver:
+          $ref: "#/components/schemas/DBDiagPGWalReceiver"
+        pgSlots:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagPGSlotItem"
+        pgInactiveSlotCount:
+          type: integer
+          format: int64
+          minimum: 0
+        pgMaxSlotRetainedBytes:
+          type: integer
+          format: int64
+          minimum: 0
+        ticdc:
+          $ref: "#/components/schemas/DBDiagTiCDCSummary"
     DBDiagDeadlocksSummary:
       type: object
       additionalProperties: false
@@ -28179,6 +28411,16 @@ components:
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         metricEnabled:
           type: boolean
+        observationMode:
+          type: string
+          enum: [cumulative_delta, bounded_events]
+        statsResetAt:
+          type: string
+          format: date-time
+        observedEvents:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagDeadlockEvent"
     DBDiagSlowDigestItem:
       type: object
       additionalProperties: false
@@ -28232,6 +28474,22 @@ components:
           type: integer
           format: int64
           minimum: 0
+        sharedBlksRead:
+          type: integer
+          format: int64
+          minimum: 0
+        sharedBlksHit:
+          type: integer
+          format: int64
+          minimum: 0
+        copTaskCount:
+          type: integer
+          format: int64
+          minimum: 0
+        avgProcessedKeys:
+          type: number
+        scope:
+          type: string
     DBDiagSlowDigestsSummary:
       type: object
       additionalProperties: false
@@ -28261,6 +28519,7 @@ components:
         - replication
         - deadlocks
         - slowDigests
+        - remediationAvailable
         - errorCode
         - errorSummary
       properties:
@@ -28297,6 +28556,14 @@ components:
           $ref: "#/components/schemas/DBDiagDeadlocksSummary"
         slowDigests:
           $ref: "#/components/schemas/DBDiagSlowDigestsSummary"
+        pgBloatAndXid:
+          $ref: "#/components/schemas/DBDiagPGBloatXIDSummary"
+        tidbDdlJobs:
+          $ref: "#/components/schemas/DBDiagTiDBDDLJobs"
+        binlogBackup:
+          $ref: "#/components/schemas/DBDiagBinlogBackup"
+        remediationAvailable:
+          type: boolean
         errorCode:
           oneOf:
             - type: string
@@ -28417,5 +28684,456 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DBDiagSnapshotRecord"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    DBDiagPGReplicaItem:
+      type: object
+      additionalProperties: false
+      required: [applicationName, state, syncState, syncPriority, replayLagBytes, writeLagMs, flushLagMs, replayLagMs, caughtUpIdle]
+      properties:
+        applicationName:
+          type: string
+        state:
+          type: string
+        syncState:
+          type: string
+        syncPriority:
+          type: integer
+        replayLagBytes:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        writeLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        flushLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        replayLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        caughtUpIdle:
+          type: boolean
+    DBDiagPGWalReceiver:
+      type: object
+      additionalProperties: false
+      required: [status, senderHost, senderPort, receiveLagBytes, replayLagBytes, lastXactReplayAt, replayAgeMs, caughtUpIdle]
+      properties:
+        status:
+          type: string
+        senderHost:
+          type: string
+        senderPort:
+          oneOf:
+            - type: integer
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        receiveLagBytes:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        replayLagBytes:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastXactReplayAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        replayAgeMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        caughtUpIdle:
+          type: boolean
+    DBDiagPGSlotItem:
+      type: object
+      additionalProperties: false
+      required: [slotName, slotType, active, walStatus, retainedWalBytes]
+      properties:
+        slotName:
+          type: string
+        slotType:
+          type: string
+        active:
+          type: boolean
+        walStatus:
+          type: string
+        retainedWalBytes:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagPGTableBloatItem:
+      type: object
+      additionalProperties: false
+      required: [schemaName, tableName, deadTuples, liveTuples, deadRatioPct, lastAutovacuum, lastVacuum]
+      properties:
+        schemaName:
+          type: string
+        tableName:
+          type: string
+        deadTuples:
+          type: integer
+          format: int64
+          minimum: 0
+        liveTuples:
+          type: integer
+          format: int64
+          minimum: 0
+        deadRatioPct:
+          type: number
+        lastAutovacuum:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastVacuum:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagPGDatabaseXIDItem:
+      type: object
+      additionalProperties: false
+      required: [datname, xidAge, autovacuumFreezeMaxAge, xidFreezeRatioPct, xidWraparoundPct]
+      properties:
+        datname:
+          type: string
+        xidAge:
+          type: integer
+          format: int64
+          minimum: 0
+        autovacuumFreezeMaxAge:
+          type: integer
+          format: int64
+          minimum: 1
+        xidFreezeRatioPct:
+          type: number
+        xidWraparoundPct:
+          type: number
+    DBDiagPGBloatXIDSummary:
+      type: object
+      additionalProperties: false
+      required: [status, deadTuplesEstimated, topDeadTupleTables, databases, maxXidFreezeRatioPct, maxXidWraparoundPct]
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        deadTuplesEstimated:
+          type: boolean
+        topDeadTupleTables:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagPGTableBloatItem"
+        databases:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagPGDatabaseXIDItem"
+        maxXidFreezeRatioPct:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxXidWraparoundPct:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagDeadlockEvent:
+      type: object
+      additionalProperties: false
+      required: [instance, deadlockId, occurTime, tryLockTrxId, trxHoldingLock, currentSqlDigest, edgeCount]
+      properties:
+        instance:
+          type: string
+        deadlockId:
+          type: integer
+          format: int64
+          minimum: 0
+        occurTime:
+          type: string
+          format: date-time
+        tryLockTrxId:
+          type: string
+        trxHoldingLock:
+          type: string
+        currentSqlDigest:
+          type: string
+        edgeCount:
+          type: integer
+          minimum: 0
+    DBDiagTiDBDDLJobItem:
+      type: object
+      additionalProperties: false
+      required: [jobId, dbName, tableName, jobType, schemaState, state, rowCount, startTime, endTime]
+      properties:
+        jobId:
+          type: integer
+          format: int64
+        dbName:
+          type: string
+        tableName:
+          type: string
+        jobType:
+          type: string
+        schemaState:
+          type: string
+        state:
+          type: string
+        rowCount:
+          type: integer
+          format: int64
+          minimum: 0
+        startTime:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        endTime:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagTiDBDDLJobs:
+      type: object
+      additionalProperties: false
+      required: [status, items]
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagTiDBDDLJobItem"
+    DBDiagTiCDCChangefeed:
+      type: object
+      additionalProperties: false
+      required: [changefeedId, namespace, state, checkpointTso, checkpointPhysicalAt, lagMs, clockSkewDetected]
+      properties:
+        changefeedId:
+          type: string
+        namespace:
+          type: string
+        state:
+          type: string
+        checkpointTso:
+          type: string
+        checkpointPhysicalAt:
+          type: string
+          format: date-time
+        lagMs:
+          type: integer
+          format: int64
+          minimum: 0
+        clockSkewDetected:
+          type: boolean
+    DBDiagTiCDCSummary:
+      type: object
+      additionalProperties: false
+      required: [status, maxLagMs, changefeeds]
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagExternalStatus"
+        maxLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        changefeeds:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagTiCDCChangefeed"
+    DBDiagBinlogBackup:
+      type: object
+      additionalProperties: false
+      required: [status, lagSeconds, lastEventAt, windowStartAt, windowEndAt, openFindingsCount, criticalFindingsCount, uploadFailureCount]
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagExternalStatus"
+        taskId:
+          type: string
+        taskState:
+          type: string
+        workerId:
+          type: string
+        lagSeconds:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastEventAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        windowStartAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        windowEndAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        openFindingsCount:
+          type: integer
+          minimum: 0
+        criticalFindingsCount:
+          type: integer
+          minimum: 0
+        uploadFailureCount:
+          type: integer
+          minimum: 0
+    DBRemediationActionKind:
+      type: string
+      enum:
+        - mysql_kill_query
+        - mysql_kill_connection
+        - tidb_kill_query
+        - tidb_kill_connection
+        - pg_cancel_backend
+        - pg_terminate_backend
+    DBRemediationStatus:
+      type: string
+      enum:
+        - intent_committed
+        - rejected_stale
+        - delivered
+        - observed_ended
+        - not_found
+        - failed
+        - unknown
+    DBRemediationCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [actionKind, observationHandle, reason, idempotencyKey]
+      properties:
+        actionKind:
+          $ref: "#/components/schemas/DBRemediationActionKind"
+        observationHandle:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        reason:
+          type: string
+          minLength: 10
+          maxLength: 500
+        idempotencyKey:
+          type: string
+          minLength: 1
+          maxLength: 64
+        totpCode:
+          type: string
+          writeOnly: true
+          minLength: 6
+          maxLength: 6
+        linkedIncidentId:
+          type: integer
+          format: int64
+          minimum: 1
+    DBRemediationAction:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - actionKey
+        - idempotencyKey
+        - resourceId
+        - targetGeneration
+        - engine
+        - actionKind
+        - targetSessionRef
+        - fingerprintJson
+        - reason
+        - actorUserId
+        - stepUpProofRef
+        - status
+        - outcomeCode
+        - outcomeSummary
+        - linkedIncidentId
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        actionKey:
+          type: string
+        idempotencyKey:
+          type: string
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        actionKind:
+          $ref: "#/components/schemas/DBRemediationActionKind"
+        targetSessionRef:
+          type: string
+        fingerprintJson:
+          type: object
+          additionalProperties: true
+        reason:
+          type: string
+        actorUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        stepUpProofRef:
+          type: string
+        status:
+          $ref: "#/components/schemas/DBRemediationStatus"
+        outcomeCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        outcomeSummary:
+          type: string
+        linkedIncidentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DBRemediationListResponse:
+      type: object
+      additionalProperties: false
+      required: [resourceId, targetGeneration, items, pageInfo]
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBRemediationAction"
         pageInfo:
           $ref: "#/components/schemas/PageInfo"

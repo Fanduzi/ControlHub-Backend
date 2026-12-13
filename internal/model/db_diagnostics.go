@@ -39,9 +39,12 @@ const (
 	DBDiagStatusUnreachable = "unreachable"
 
 	DBDiagRoleStandalone       = "standalone"
+	DBDiagRolePrimary          = "primary"
+	DBDiagRoleStandby          = "standby"
 	DBDiagRoleReplica          = "replica"
 	DBDiagRoleGroupReplication = "group_replication"
 	DBDiagRoleGalera           = "galera"
+	DBDiagRoleCluster          = "cluster"
 	DBDiagRoleUnknown          = "unknown"
 
 	MaxDBDiagCredentialNameLen = 128
@@ -52,12 +55,18 @@ const (
 
 // DBDiagCapabilities reports honest per-panel least-privilege readiness.
 type DBDiagCapabilities struct {
-	Sessions    string `json:"sessions"`
-	Locks       string `json:"locks"`
-	Replication string `json:"replication"`
-	Deadlocks   string `json:"deadlocks"`
-	SlowDigests string `json:"slowDigests"`
-	Galera      string `json:"galera"`
+	Sessions     string `json:"sessions"`
+	Locks        string `json:"locks"`
+	Replication  string `json:"replication"`
+	Deadlocks    string `json:"deadlocks"`
+	SlowDigests  string `json:"slowDigests"`
+	Galera       string `json:"galera"`
+	Slots        string `json:"slots,omitempty"`
+	Bloat        string `json:"bloat,omitempty"`
+	DDLJobs      string `json:"ddlJobs,omitempty"`
+	TiCDC        string `json:"ticdc,omitempty"`
+	BinlogBackup string `json:"binlogBackup,omitempty"`
+	GlobalKill   *bool  `json:"globalKill,omitempty"`
 }
 
 // UnknownDBDiagCapabilities returns an initialized capability map where every
@@ -302,28 +311,44 @@ type DBDiagTargetUpdateRequest struct {
 // DBDiagSessionItem is one sanitized session/transaction row. It strictly
 // omits raw SQL text, statement samples, and InnoDB LOCK_DATA values.
 type DBDiagSessionItem struct {
-	SessionID         string  `json:"sessionId"`
-	ThreadID          *uint64 `json:"threadId"`
-	DBUser            string  `json:"dbUser"`
-	Host              string  `json:"host"`
-	DBName            string  `json:"dbName"`
-	Command           string  `json:"command"`
-	State             string  `json:"state"`
-	TimeSec           uint64  `json:"timeSec"`
-	TrxID             *string `json:"trxId"`
-	TrxAgeSec         *uint64 `json:"trxAgeSec"`
-	RowsLocked        *uint64 `json:"rowsLocked"`
-	RowsModified      *uint64 `json:"rowsModified"`
-	LockType          *string `json:"lockType"`
-	LockMode          *string `json:"lockMode"`
-	LockStatus        *string `json:"lockStatus"`
-	ObjectSchema      *string `json:"objectSchema"`
-	ObjectName        *string `json:"objectName"`
-	IndexName         *string `json:"indexName"`
-	BlockingSessionID *string `json:"blockingSessionId"`
-	IsRootBlocker     bool    `json:"isRootBlocker"`
-	BlockedCount      int     `json:"blockedCount"`
-	WaitAgeMs         *uint64 `json:"waitAgeMs"`
+	SessionID         string     `json:"sessionId"`
+	ThreadID          *uint64    `json:"threadId"`
+	DBUser            string     `json:"dbUser"`
+	Host              string     `json:"host"`
+	DBName            string     `json:"dbName"`
+	Command           string     `json:"command"`
+	State             string     `json:"state"`
+	TimeSec           uint64     `json:"timeSec"`
+	TrxID             *string    `json:"trxId"`
+	TrxAgeSec         *uint64    `json:"trxAgeSec"`
+	RowsLocked        *uint64    `json:"rowsLocked"`
+	RowsModified      *uint64    `json:"rowsModified"`
+	LockType          *string    `json:"lockType"`
+	LockMode          *string    `json:"lockMode"`
+	LockStatus        *string    `json:"lockStatus"`
+	ObjectSchema      *string    `json:"objectSchema"`
+	ObjectName        *string    `json:"objectName"`
+	IndexName         *string    `json:"indexName"`
+	BlockingSessionID *string    `json:"blockingSessionId"`
+	IsRootBlocker     bool       `json:"isRootBlocker"`
+	BlockedCount      int        `json:"blockedCount"`
+	WaitAgeMs         *uint64    `json:"waitAgeMs"`
+	Actionable        bool       `json:"actionable"`
+	ObservationHandle *string    `json:"observationHandle,omitempty"`
+	DatID             *uint32    `json:"datid,omitempty"`
+	UseSysID          *uint32    `json:"usesysid,omitempty"`
+	ApplicationName   *string    `json:"applicationName,omitempty"`
+	WaitEventType     *string    `json:"waitEventType,omitempty"`
+	WaitEvent         *string    `json:"waitEvent,omitempty"`
+	BackendType       *string    `json:"backendType,omitempty"`
+	BackendStart      *time.Time `json:"backendStart,omitempty"`
+	XactStart         *time.Time `json:"xactStart,omitempty"`
+	QueryStart        *time.Time `json:"queryStart,omitempty"`
+	BlockingPids      []string   `json:"blockingPids,omitempty"`
+	Instance          *string    `json:"instance,omitempty"`
+	// Internal non-serialized live fingerprint aids sealed inside ObservationHandle.
+	EventID  *uint64 `json:"-"`
+	TxnStart string  `json:"-"`
 }
 
 // DBDiagLockWaitEdge represents one waiter -> blocker edge in the blocking tree.
@@ -396,22 +421,33 @@ type DBDiagGaleraStatus struct {
 	LocalSendQueue    *uint64  `json:"localSendQueue"`
 }
 
-// DBDiagReplicationSummary aggregates replication channels, GR, and Galera state.
+// DBDiagReplicationSummary aggregates replication channels, GR, Galera, PG
+// streaming/slot replication, and optional TiCDC changefeed lag.
 type DBDiagReplicationSummary struct {
-	Status       string                         `json:"status"`
-	Role         string                         `json:"role"`
-	MaxLagMs     *int64                         `json:"maxLagMs"`
-	Channels     []DBDiagReplicaChannel         `json:"channels"`
-	GroupMembers []DBDiagGroupReplicationMember `json:"groupMembers"`
-	Galera       *DBDiagGaleraStatus            `json:"galera"`
+	Status                 string                         `json:"status"`
+	Role                   string                         `json:"role"`
+	MaxLagMs               *int64                         `json:"maxLagMs"`
+	Channels               []DBDiagReplicaChannel         `json:"channels"`
+	GroupMembers           []DBDiagGroupReplicationMember `json:"groupMembers"`
+	Galera                 *DBDiagGaleraStatus            `json:"galera"`
+	PGReplicas             []DBDiagPGReplicaItem          `json:"pgReplicas,omitempty"`
+	PGWalReceiver          *DBDiagPGWalReceiver           `json:"pgWalReceiver,omitempty"`
+	PGSlots                []DBDiagPGSlotItem             `json:"pgSlots,omitempty"`
+	PGInactiveSlotCount    *uint64                        `json:"pgInactiveSlotCount,omitempty"`
+	PGMaxSlotRetainedBytes *uint64                        `json:"pgMaxSlotRetainedBytes,omitempty"`
+	TiCDC                  *DBDiagTiCDCSummary            `json:"ticdc,omitempty"`
 }
 
-// DBDiagDeadlocksSummary reports InnoDB deadlock counter evidence.
+// DBDiagDeadlocksSummary reports InnoDB/PG deadlock counter evidence or TiDB
+// bounded observed deadlock events.
 type DBDiagDeadlocksSummary struct {
-	Status        string  `json:"status"`
-	TotalCount    *uint64 `json:"totalCount"`
-	Delta         *uint64 `json:"delta"`
-	MetricEnabled bool    `json:"metricEnabled"`
+	Status          string                `json:"status"`
+	TotalCount      *uint64               `json:"totalCount"`
+	Delta           *uint64               `json:"delta"`
+	MetricEnabled   bool                  `json:"metricEnabled"`
+	ObservationMode string                `json:"observationMode,omitempty"`
+	StatsResetAt    *time.Time            `json:"statsResetAt,omitempty"`
+	ObservedEvents  []DBDiagDeadlockEvent `json:"observedEvents,omitempty"`
 	// MeasuredAt records the target server's UTC microsecond timestamp captured
 	// in the same SELECT as TotalCount so concurrent observations order strictly
 	// by target measurement time rather than pre-connect request start time.
@@ -421,18 +457,23 @@ type DBDiagDeadlocksSummary struct {
 // DBDiagSlowDigestItem reports one top-latency statement digest without raw SQL
 // samples or unnormalized literals.
 type DBDiagSlowDigestItem struct {
-	SchemaName           string  `json:"schemaName"`
-	Digest               string  `json:"digest"`
-	DigestText           *string `json:"digestText"`
-	TextUnavailable      bool    `json:"textUnavailable"`
-	CountStar            uint64  `json:"countStar"`
-	TotalLatencyMs       float64 `json:"totalLatencyMs"`
-	AvgLatencyMs         float64 `json:"avgLatencyMs"`
-	MaxLatencyMs         float64 `json:"maxLatencyMs"`
-	RowsExamined         uint64  `json:"rowsExamined"`
-	RowsSent             uint64  `json:"rowsSent"`
-	CreatedTmpDiskTables uint64  `json:"createdTmpDiskTables"`
-	FullScanCount        uint64  `json:"fullScanCount"`
+	SchemaName           string   `json:"schemaName"`
+	Digest               string   `json:"digest"`
+	DigestText           *string  `json:"digestText"`
+	TextUnavailable      bool     `json:"textUnavailable"`
+	CountStar            uint64   `json:"countStar"`
+	TotalLatencyMs       float64  `json:"totalLatencyMs"`
+	AvgLatencyMs         float64  `json:"avgLatencyMs"`
+	MaxLatencyMs         float64  `json:"maxLatencyMs"`
+	RowsExamined         uint64   `json:"rowsExamined"`
+	RowsSent             uint64   `json:"rowsSent"`
+	CreatedTmpDiskTables uint64   `json:"createdTmpDiskTables"`
+	FullScanCount        uint64   `json:"fullScanCount"`
+	SharedBlksRead       *uint64  `json:"sharedBlksRead,omitempty"`
+	SharedBlksHit        *uint64  `json:"sharedBlksHit,omitempty"`
+	CopTaskCount         *uint64  `json:"copTaskCount,omitempty"`
+	AvgProcessedKeys     *float64 `json:"avgProcessedKeys,omitempty"`
+	Scope                string   `json:"scope,omitempty"`
 }
 
 // DBDiagSlowDigestsSummary aggregates top-N statement digests.
@@ -457,6 +498,10 @@ type DBDiagOverviewResponse struct {
 	Replication           DBDiagReplicationSummary `json:"replication"`
 	Deadlocks             DBDiagDeadlocksSummary   `json:"deadlocks"`
 	SlowDigests           DBDiagSlowDigestsSummary `json:"slowDigests"`
+	PGBloatAndXID         *DBDiagPGBloatXIDSummary `json:"pgBloatAndXid,omitempty"`
+	TiDBDDLJobs           *DBDiagTiDBDDLJobs       `json:"tidbDdlJobs,omitempty"`
+	BinlogBackup          *DBDiagBinlogBackup      `json:"binlogBackup,omitempty"`
+	RemediationAvailable  bool                     `json:"remediationAvailable"`
 	ErrorCode             *string                  `json:"errorCode"`
 	ErrorSummary          *string                  `json:"errorSummary"`
 }

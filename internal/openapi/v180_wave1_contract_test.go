@@ -16,9 +16,9 @@ func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load openapi.yaml: %v", err)
 	}
-	// info.version stays 1.7.0 until Wave 2 completes the full v1.8.0 surface.
-	if doc.Info == nil || doc.Info.Version != "1.7.0" {
-		t.Fatalf("info.version = %v, want 1.7.0", doc.Info)
+	// v1.8.0 Wave 2 advances OpenAPI info.version to 1.8.0.
+	if doc.Info == nil || doc.Info.Version != "1.8.0" {
+		t.Fatalf("info.version = %v, want 1.8.0", doc.Info)
 	}
 
 	expectedRoutes := []struct {
@@ -80,10 +80,10 @@ func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
 		}
 	}
 
-	// Verify exact 162 controlled error codes including all 9 new Wave 1 db_diag_* codes.
+	// Verify exact 167 controlled error codes (162 from Wave 1 + 5 Wave 2 remediation codes).
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 162 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 162", len(errEnum))
+	if len(errEnum) != 167 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 167", len(errEnum))
 	}
 	for _, code := range []any{
 		"db_diag_credential_conflict",

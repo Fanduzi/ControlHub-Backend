@@ -8,7 +8,7 @@ func TestParseDBDiagnosticsConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseDBDiagnosticsConfig: %v", err)
 		}
-		if !cfg.IsProduction || !cfg.AllowPrivate || cfg.AllowLoopback || cfg.AllowUnixSocket || len(cfg.AllowCIDRs) != 0 {
+		if !cfg.IsProduction || !cfg.AllowPrivate || cfg.AllowLoopback || cfg.AllowUnixSocket || cfg.AllowHardTerminate || len(cfg.AllowCIDRs) != 0 {
 			t.Fatalf("unexpected defaults: %+v", cfg)
 		}
 		if cfg.SSRFPolicy().AllowLoopbackForTests {
@@ -60,11 +60,29 @@ func TestParseDBDiagnosticsConfig(t *testing.T) {
 			{"CONTROLHUB_DB_DIAG_ALLOW_PRIVATE": "true"},
 			{"CONTROLHUB_DB_DIAG_ALLOW_LOOPBACK": "yes"},
 			{"CONTROLHUB_DB_DIAG_ALLOW_UNIX_SOCKET": "1"},
+			{"CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE": "true"},
+			{"CONTROLHUB_BINLOG_SERVER_AUTH_HEADER": "Bad Header\r\n"},
 			{"CONTROLHUB_DB_DIAG_ALLOW_CIDRS": "not-a-cidr"},
 		} {
 			if _, err := ParseDBDiagnosticsConfig(func(k string) string { return bad[k] }); err == nil {
 				t.Fatalf("expected error for %v", bad)
 			}
+		}
+	})
+
+	t.Run("hard terminate and optional HTTP auth env vars", func(t *testing.T) {
+		env := map[string]string{
+			"CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE": "on",
+			"CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN":     "bs-tok",
+			"CONTROLHUB_BINLOG_SERVER_AUTH_HEADER":    "X-API-Key",
+			"CONTROLHUB_TICDC_BEARER_TOKEN":           "cdc-tok",
+		}
+		cfg, err := ParseDBDiagnosticsConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("ParseDBDiagnosticsConfig: %v", err)
+		}
+		if !cfg.AllowHardTerminate || cfg.BinlogServerAuthToken != "bs-tok" || cfg.BinlogServerAuthHeader != "X-API-Key" || cfg.TiCDCBearerToken != "cdc-tok" {
+			t.Fatalf("unexpected wave 2 cfg: %+v", cfg)
 		}
 	})
 }

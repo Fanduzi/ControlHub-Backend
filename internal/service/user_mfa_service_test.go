@@ -166,6 +166,22 @@ func (m *memoryUserMFAStore) AdvanceLoginStep(_ context.Context, userID uint64, 
 	return true, nil
 }
 
+func (m *memoryUserMFAStore) ConsumeStepUpStep(_ context.Context, userID uint64, matchedStep int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.records[userID]
+	if !ok || !rec.Enabled {
+		return false, ErrMFANotEnabled
+	}
+	if rec.LastUsedStep != nil && matchedStep <= *rec.LastUsedStep {
+		return false, nil
+	}
+	step := matchedStep
+	rec.LastUsedStep = &step
+	m.records[userID] = rec
+	return true, nil
+}
+
 func (m *memoryUserMFAStore) DisableWithAudit(_ context.Context, userID uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -417,5 +433,64 @@ func TestUserMFAService_LifecycleLoginReplayAndAdminReset(t *testing.T) {
 	resetResp, err := mfaSvc.AdminResetMFA(ctx, admin, alice.ID)
 	if err != nil || resetResp.Status != "mfa_reset" || !resetResp.SessionsRevoked {
 		t.Fatalf("AdminResetMFA = (%+v, %v)", resetResp, err)
+	}
+}
+
+func TestUserMFAService_VerifyStepUpTOTPSingleUse(t *testing.T) {
+	ctx := context.Background()
+	kr, err := credvault.NewKeyring("k1", bytes.Repeat([]byte{0x44}, credvault.KeySizeBytes), nil)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+	clk := &fakePoolClock{now: time.Date(2026, 12, 13, 12, 0, 15, 0, time.UTC)}
+	store := newMemoryUserMFAStore(10)
+	authSvc := NewAuthService(&fakeMFACredentialRepo{}, "test-signing-secret-0123456789abcdef").
+		WithClock(func() time.Time { return clk.Now() }).
+		WithMFATOTP(store, kr)
+	svc := NewUserMFAService(store, nil, authSvc, kr, clk)
+	actor := AuthenticatedUser{ID: 10, Role: "admin", Email: "ops@example.com"}
+
+	// Unenrolled user -> ErrDBRemediationStepUpRequired.
+	if enabled, err := svc.IsUserMFAEnabled(ctx, actor.ID); err != nil || enabled {
+		t.Fatalf("IsUserMFAEnabled before enroll = (%v, %v)", enabled, err)
+	}
+	if _, err := svc.VerifyStepUpTOTP(ctx, actor.ID, "123456"); !errors.Is(err, ErrDBRemediationStepUpRequired) {
+		t.Fatalf("unenrolled step-up err = %v, want ErrDBRemediationStepUpRequired", err)
+	}
+
+	// Enroll & verify.
+	enr, err := svc.Enroll(ctx, actor)
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	code0, _ := totp.GenerateCode(enr.Secret, clk.Now())
+	if _, err := svc.VerifyAndEnable(ctx, actor, model.UserMFATOTPVerifyRequest{Code: code0}); err != nil {
+		t.Fatalf("VerifyAndEnable: %v", err)
+	}
+	if enabled, err := svc.IsUserMFAEnabled(ctx, actor.ID); err != nil || !enabled {
+		t.Fatalf("IsUserMFAEnabled after enroll = (%v, %v)", enabled, err)
+	}
+
+	// Missing code -> ErrDBRemediationStepUpRequired.
+	if _, err := svc.VerifyStepUpTOTP(ctx, actor.ID, " "); !errors.Is(err, ErrDBRemediationStepUpRequired) {
+		t.Fatalf("missing code err = %v, want ErrDBRemediationStepUpRequired", err)
+	}
+	// Replaying enrollment step -> ErrInvalidMFACode.
+	if _, err := svc.VerifyStepUpTOTP(ctx, actor.ID, code0); !errors.Is(err, ErrInvalidMFACode) {
+		t.Fatalf("replayed enrollment code err = %v, want ErrInvalidMFACode", err)
+	}
+
+	// Next 30s window -> succeeds once with totp:<step>:<16-hex>, replay fails.
+	clk.now = clk.now.Add(30 * time.Second)
+	code1, _ := totp.GenerateCode(enr.Secret, clk.Now())
+	proof, err := svc.VerifyStepUpTOTP(ctx, actor.ID, code1)
+	if err != nil {
+		t.Fatalf("VerifyStepUpTOTP(code1): %v", err)
+	}
+	if !strings.HasPrefix(proof, "totp:") || len(strings.Split(proof, ":")) != 3 || len(strings.Split(proof, ":")[2]) != 16 {
+		t.Fatalf("unexpected step-up proof format: %q", proof)
+	}
+	if _, err := svc.VerifyStepUpTOTP(ctx, actor.ID, code1); !errors.Is(err, ErrInvalidMFACode) {
+		t.Fatalf("replay step-up code1 err = %v, want ErrInvalidMFACode", err)
 	}
 }

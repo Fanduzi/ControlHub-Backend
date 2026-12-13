@@ -11,10 +11,11 @@ import (
 
 // Closed scheduled job kind allowlist (ADR-4).
 const (
-	ScheduledJobKindActiveHealthProbe = "active_health_probe"
-	ScheduledJobKindTLSCertScan       = "tls_cert_scan"
-	ScheduledJobKindExpiryRadarSweep  = "expiry_radar_sweep"
-	ScheduledJobKindRunbookDryRun     = "runbook_dry_run"
+	ScheduledJobKindActiveHealthProbe  = "active_health_probe"
+	ScheduledJobKindTLSCertScan        = "tls_cert_scan"
+	ScheduledJobKindExpiryRadarSweep   = "expiry_radar_sweep"
+	ScheduledJobKindRunbookDryRun      = "runbook_dry_run"
+	ScheduledJobKindDBDiagnosticsSweep = "db_diagnostics_sweep"
 )
 
 // Closed scheduled job status and run lifecycle states.
@@ -54,17 +55,18 @@ func ValidateScheduledJobKind(raw string) (string, error) {
 	case ScheduledJobKindActiveHealthProbe,
 		ScheduledJobKindTLSCertScan,
 		ScheduledJobKindExpiryRadarSweep,
-		ScheduledJobKindRunbookDryRun:
+		ScheduledJobKindRunbookDryRun,
+		ScheduledJobKindDBDiagnosticsSweep:
 		return v, nil
 	default:
-		return "", errors.New("jobKind must be one of active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run")
+		return "", errors.New("jobKind must be one of active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run, db_diagnostics_sweep")
 	}
 }
 
 // MinCadenceForScheduledJobKind returns the mandatory minimum recurrence floor (ADR-4).
 func MinCadenceForScheduledJobKind(kind string) time.Duration {
 	switch kind {
-	case ScheduledJobKindActiveHealthProbe:
+	case ScheduledJobKindActiveHealthProbe, ScheduledJobKindDBDiagnosticsSweep:
 		return 60 * time.Second
 	case ScheduledJobKindTLSCertScan,
 		ScheduledJobKindExpiryRadarSweep,
@@ -102,6 +104,21 @@ type RunbookDryRunJobConfig struct {
 	ResourceID *uint64        `json:"resourceId,omitempty"`
 	Params     map[string]any `json:"params,omitempty"`
 }
+
+// DBDiagnosticsSweepJobConfig is the closed non-secret config schema for
+// db_diagnostics_sweep HA scheduled jobs.
+type DBDiagnosticsSweepJobConfig struct {
+	MaxTargetsPerRun int `json:"maxTargetsPerRun"`
+	RetentionDays    int `json:"retentionDays"`
+}
+
+const (
+	DefaultDBDiagSweepMaxTargets = 20
+	MaxDBDiagSweepTargetsPerRun  = 100
+	DefaultDBDiagRetentionDays   = 30
+	MinDBDiagRetentionDays       = 1
+	MaxDBDiagRetentionDays       = 365
+)
 
 // ValidateAndCanonicalizeScheduledJobConfig parses raw JSON strictly against
 // the closed schema for kind, applies safe defaults/bounds, and returns the
@@ -186,6 +203,26 @@ func ValidateAndCanonicalizeScheduledJobConfig(kind string, raw json.RawMessage)
 		}
 		if cfg.ResourceID != nil && *cfg.ResourceID == 0 {
 			return "", errors.New("configJson.resourceId must be a positive integer")
+		}
+		out, err := json.Marshal(cfg)
+		return string(out), err
+
+	case ScheduledJobKindDBDiagnosticsSweep:
+		var cfg DBDiagnosticsSweepJobConfig
+		if err := decodeStrictJSON(trimmed, &cfg); err != nil {
+			return "", fmt.Errorf("invalid db_diagnostics_sweep configJson: %w", err)
+		}
+		if cfg.MaxTargetsPerRun == 0 {
+			cfg.MaxTargetsPerRun = DefaultDBDiagSweepMaxTargets
+		}
+		if cfg.MaxTargetsPerRun < 1 || cfg.MaxTargetsPerRun > MaxDBDiagSweepTargetsPerRun {
+			return "", fmt.Errorf("configJson.maxTargetsPerRun must be between 1 and %d", MaxDBDiagSweepTargetsPerRun)
+		}
+		if cfg.RetentionDays == 0 {
+			cfg.RetentionDays = DefaultDBDiagRetentionDays
+		}
+		if cfg.RetentionDays < MinDBDiagRetentionDays || cfg.RetentionDays > MaxDBDiagRetentionDays {
+			return "", fmt.Errorf("configJson.retentionDays must be between %d and %d", MinDBDiagRetentionDays, MaxDBDiagRetentionDays)
 		}
 		out, err := json.Marshal(cfg)
 		return string(out), err

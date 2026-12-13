@@ -10,7 +10,6 @@ import (
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -24,7 +23,8 @@ func ValidateDiagnosticDSN(engine, rawDSN string, policy DSNPolicy, pin *TargetP
 		_, _, _, err := ParseAndHardenMySQLDSN(rawDSN, policy, pin)
 		return err
 	case model.DBDiagEnginePostgreSQL:
-		return validatePostgreSQLDiagnosticDSN(rawDSN, policy, pin)
+		_, _, _, err := ParseAndHardenPGDSN(rawDSN, policy, pin, true)
+		return err
 	default:
 		return ErrUnsupportedEngine
 	}
@@ -150,49 +150,6 @@ func ParseAndHardenMySQLDSN(rawDSN string, policy DSNPolicy, pin *TargetPin) (*m
 	}
 
 	return cfg, host, port, nil
-}
-
-func validatePostgreSQLDiagnosticDSN(rawDSN string, policy DSNPolicy, pin *TargetPin) error {
-	if rawDSN == "" || len(rawDSN) > model.MaxDBDiagDSNLen {
-		return fmt.Errorf("%w: dsn must be between 1 and %d bytes", ErrDSNInvalid, model.MaxDBDiagDSNLen)
-	}
-	if strings.TrimSpace(rawDSN) != rawDSN {
-		return fmt.Errorf("%w: dsn must not have leading or trailing whitespace", ErrDSNInvalid)
-	}
-	for _, r := range rawDSN {
-		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: dsn must not contain control characters", ErrDSNInvalid)
-		}
-	}
-	pgCfg, err := pgx.ParseConfig(rawDSN)
-	if err != nil {
-		return fmt.Errorf("%w: malformed postgresql dsn", ErrDSNInvalid)
-	}
-	if len(pgCfg.Fallbacks) > 0 {
-		return fmt.Errorf("%w: multi-host postgresql dsn is not allowed", ErrDSNInvalid)
-	}
-	host := strings.TrimSpace(pgCfg.Host)
-	if host == "" || strings.HasPrefix(host, "/") {
-		if policy.IsProduction || !policy.AllowUnixSocket || pin != nil {
-			return fmt.Errorf("%w: postgresql dsn requires explicit TCP host", ErrDSNInvalid)
-		}
-		return nil
-	}
-	if pgCfg.Port == 0 {
-		return fmt.Errorf("%w: postgresql dsn requires explicit port", ErrDSNInvalid)
-	}
-	if err := policy.SSRF.ValidateHostname(host); err != nil {
-		return fmt.Errorf("%w: host rejected by SSRF policy", ErrDSNTargetBlocked)
-	}
-	if policy.IsProduction && pgCfg.TLSConfig == nil {
-		return ErrDSNTLSRequired
-	}
-	if pin != nil {
-		if !strings.EqualFold(host, strings.TrimSpace(pin.Host)) || int(pgCfg.Port) != pin.Port {
-			return ErrDSNHostPortMismatch
-		}
-	}
-	return nil
 }
 
 func openHardenedMySQLDB(ctx context.Context, rawDSN string, policy DSNPolicy, pin *TargetPin) (*sql.DB, error) {

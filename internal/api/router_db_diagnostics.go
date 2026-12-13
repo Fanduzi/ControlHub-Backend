@@ -35,11 +35,14 @@ func registerDBDiagnosticsRoutes(
 		r.Delete("/admin/db-diagnostic-targets/{id}", handleDeleteDBDiagTarget(deps.DBDiagnosticsService))
 	})
 
-	// Operator-session-only live diagnostics reads (scoped live AccessScope,
-	// fail-closed production MFA, whole-instance detail redaction for scoped roles).
+	// Operator-session-only live diagnostics reads and controlled remediation
+	// (scoped live AccessScope, fail-closed production MFA / step-up TOTP,
+	// whole-instance detail redaction for scoped roles).
 	router.Group(func(r chi.Router) {
 		r.Use(fresh)
 		r.Get("/databases/{id}/diagnostics/overview", handleGetDatabaseDiagnosticsOverview(deps.DBDiagnosticsService))
 		r.Get("/databases/{id}/diagnostics/history", handleGetDatabaseDiagnosticsHistory(deps.DBDiagnosticsService))
+		r.Get("/databases/{id}/remediations", handleListDatabaseRemediations(deps.DBDiagnosticsService))
+		r.Post("/databases/{id}/remediations", handleCreateDatabaseRemediation(deps.DBDiagnosticsService))
 	})
 }

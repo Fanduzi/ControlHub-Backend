@@ -33,7 +33,7 @@ var forbiddenHighCardinalityLabels = []string{
 func exportedControlHubMetricSchemas(t *testing.T) (string, map[string]map[string]struct{}) {
 	t.Helper()
 	zero := func() int64 { return 0 }
-	reg := metrics.NewRegistry("1.7.0").
+	reg := metrics.NewRegistry("1.8.0").
 		WithDBStats(stubDeployDBStats{}).
 		WithAuditCounters(zero, zero, zero).
 		WithWebhookCounters(zero, zero, zero)
@@ -176,32 +176,37 @@ func TestObservabilityRegistry_V12ToV15FamiliesAndCardinalityGuard(t *testing.T)
 	_, schemas := exportedControlHubMetricSchemas(t)
 
 	requiredFamilies := map[string][]string{
-		"controlhub_alert_intake_total":                    {"provider", "result"},
-		"controlhub_incidents_total":                       {"severity", "action"},
-		"controlhub_escalations_total":                     {"result"},
-		"controlhub_outbox_events_total":                   {"aggregate_type", "result"},
-		"controlhub_changes_total":                         {"action"},
-		"controlhub_runbook_executions_total":              {"status"},
-		"controlhub_im_callbacks_total":                    {"provider", "result"},
-		"controlhub_ci_webhooks_total":                     {"provider", "result"},
-		"controlhub_discovery_runs_total":                  {"source", "status"},
-		"controlhub_kms_operations_total":                  {"provider", "operation", "result"},
-		"controlhub_kms_operation_duration_seconds_bucket": {"provider", "operation", "le"},
-		"controlhub_kms_operation_duration_seconds_sum":    {"provider", "operation"},
-		"controlhub_kms_operation_duration_seconds_count":  {"provider", "operation"},
-		"controlhub_compliance_exports_total":              {"result"},
-		"controlhub_scheduler_runs_total":                  {"job_kind", "result"},
-		"controlhub_scheduler_run_duration_seconds_bucket": {"job_kind", "le"},
-		"controlhub_scheduler_run_duration_seconds_sum":    {"job_kind"},
-		"controlhub_scheduler_run_duration_seconds_count":  {"job_kind"},
-		"controlhub_active_probes_total":                   {"protocol", "result"},
-		"controlhub_tls_scans_total":                       {"result"},
-		"controlhub_expiry_alerts_total":                   {"item_kind", "bucket"},
-		"controlhub_sql_prechecks_total":                   {"engine", "risk_level", "result"},
-		"controlhub_sql_precheck_duration_seconds_bucket":  {"engine", "mode", "le"},
-		"controlhub_sql_precheck_duration_seconds_sum":     {"engine", "mode"},
-		"controlhub_sql_precheck_duration_seconds_count":   {"engine", "mode"},
-		"controlhub_team_snippets_total":                   {"action", "engine"},
+		"controlhub_alert_intake_total":                          {"provider", "result"},
+		"controlhub_incidents_total":                             {"severity", "action"},
+		"controlhub_escalations_total":                           {"result"},
+		"controlhub_outbox_events_total":                         {"aggregate_type", "result"},
+		"controlhub_changes_total":                               {"action"},
+		"controlhub_runbook_executions_total":                    {"status"},
+		"controlhub_im_callbacks_total":                          {"provider", "result"},
+		"controlhub_ci_webhooks_total":                           {"provider", "result"},
+		"controlhub_discovery_runs_total":                        {"source", "status"},
+		"controlhub_kms_operations_total":                        {"provider", "operation", "result"},
+		"controlhub_kms_operation_duration_seconds_bucket":       {"provider", "operation", "le"},
+		"controlhub_kms_operation_duration_seconds_sum":          {"provider", "operation"},
+		"controlhub_kms_operation_duration_seconds_count":        {"provider", "operation"},
+		"controlhub_compliance_exports_total":                    {"result"},
+		"controlhub_scheduler_runs_total":                        {"job_kind", "result"},
+		"controlhub_scheduler_run_duration_seconds_bucket":       {"job_kind", "le"},
+		"controlhub_scheduler_run_duration_seconds_sum":          {"job_kind"},
+		"controlhub_scheduler_run_duration_seconds_count":        {"job_kind"},
+		"controlhub_active_probes_total":                         {"protocol", "result"},
+		"controlhub_tls_scans_total":                             {"result"},
+		"controlhub_expiry_alerts_total":                         {"item_kind", "bucket"},
+		"controlhub_sql_prechecks_total":                         {"engine", "risk_level", "result"},
+		"controlhub_sql_precheck_duration_seconds_bucket":        {"engine", "mode", "le"},
+		"controlhub_sql_precheck_duration_seconds_sum":           {"engine", "mode"},
+		"controlhub_sql_precheck_duration_seconds_count":         {"engine", "mode"},
+		"controlhub_team_snippets_total":                         {"action", "engine"},
+		"controlhub_db_diagnostics_polls_total":                  {"engine", "outcome"},
+		"controlhub_db_diagnostics_poll_duration_seconds_bucket": {"engine", "le"},
+		"controlhub_db_diagnostics_poll_duration_seconds_sum":    {"engine"},
+		"controlhub_db_diagnostics_poll_duration_seconds_count":  {"engine"},
+		"controlhub_db_remediations_total":                       {"engine", "action_kind", "outcome"},
 	}
 
 	for metricName, wantLabels := range requiredFamilies {
@@ -262,14 +267,15 @@ func TestPrometheusAlerts_StrictSchemaPromQLAndLabelParity(t *testing.T) {
 	}
 
 	requiredGroups := map[string]bool{
-		"controlhub.availability": false,
-		"controlhub.database":     false,
-		"controlhub.governance":   false,
-		"controlhub.sre_pipeline": false,
-		"controlhub.integrations": false,
-		"controlhub.kms":          false,
-		"controlhub.scheduler":    false,
-		"controlhub.sql_precheck": false,
+		"controlhub.availability":   false,
+		"controlhub.database":       false,
+		"controlhub.governance":     false,
+		"controlhub.sre_pipeline":   false,
+		"controlhub.integrations":   false,
+		"controlhub.kms":            false,
+		"controlhub.scheduler":      false,
+		"controlhub.sql_precheck":   false,
+		"controlhub.db_diagnostics": false,
 	}
 	durationRe := regexp.MustCompile(`^\d+[smhd]$`)
 	validSeverity := map[string]bool{"critical": true, "warning": true, "info": true}
@@ -324,13 +330,16 @@ func TestPrometheusAlerts_StrictSchemaPromQLAndLabelParity(t *testing.T) {
 		"ControlHubExpiryCriticalAlerts",
 		"ControlHubSQLPrecheckLiveFailures",
 		"ControlHubSQLPrecheckCriticalSpike",
+		"ControlHubDBDiagnosticsPollFailures",
+		"ControlHubDBDiagnosticsPollSlow",
+		"ControlHubDBRemediationUnknownOutcome",
 	} {
 		if _, ok := seenAlerts[wantAlert]; !ok {
 			t.Fatalf("prometheus-alerts.yaml missing required alert %q", wantAlert)
 		}
 	}
-	if totalRules < 25 {
-		t.Fatalf("expected >= 25 alert rules across 8 groups, got %d", totalRules)
+	if totalRules < 28 {
+		t.Fatalf("expected >= 28 alert rules across 9 groups, got %d", totalRules)
 	}
 }
 
@@ -369,7 +378,7 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 	if err := json.Unmarshal(raw, &dash); err != nil {
 		t.Fatalf("parse grafana-dashboard.json: %v", err)
 	}
-	if dash.UID != "controlhub-ops" || dash.Version < 4 || dash.Title == "" {
+	if dash.UID != "controlhub-ops" || dash.Version < 5 || dash.Title == "" {
 		t.Fatalf("unexpected dashboard metadata: uid=%q version=%d title=%q", dash.UID, dash.Version, dash.Title)
 	}
 
@@ -417,11 +426,11 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 	}
 	inspect(dash.Panels)
 
-	if rowCount < 7 {
-		t.Fatalf("expected >= 7 collapsible rows in grafana-dashboard.json, got %d", rowCount)
+	if rowCount < 8 {
+		t.Fatalf("expected >= 8 collapsible rows in grafana-dashboard.json, got %d", rowCount)
 	}
-	if vizCount < 29 {
-		t.Fatalf("expected >= 29 visualization panels in grafana-dashboard.json, got %d", vizCount)
+	if vizCount < 31 {
+		t.Fatalf("expected >= 31 visualization panels in grafana-dashboard.json, got %d", vizCount)
 	}
 
 	// Confirm every v1.2–v1.7 operational metric family is visualized on the dashboard.
@@ -446,6 +455,9 @@ func TestGrafanaDashboard_StrictVersionRowsPanelsAndPromQLParity(t *testing.T) {
 		"controlhub_sql_prechecks_total",
 		"controlhub_sql_precheck_duration_seconds_bucket",
 		"controlhub_team_snippets_total",
+		"controlhub_db_diagnostics_polls_total",
+		"controlhub_db_diagnostics_poll_duration_seconds_bucket",
+		"controlhub_db_remediations_total",
 	} {
 		if _, ok := referencedMetrics[mustVisualize]; !ok {
 			t.Fatalf("grafana-dashboard.json must visualize metric %q", mustVisualize)

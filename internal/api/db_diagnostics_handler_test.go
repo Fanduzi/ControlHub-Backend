@@ -52,6 +52,12 @@ func (f *fakeDBDiagErrorAPI) UpdateTarget(_ context.Context, _ service.Authentic
 func (f *fakeDBDiagErrorAPI) GetOverview(context.Context, service.AuthenticatedUser, uint64) (model.DBDiagOverviewResponse, error) {
 	return model.DBDiagOverviewResponse{}, f.err
 }
+func (f *fakeDBDiagErrorAPI) ExecuteRemediation(context.Context, service.AuthenticatedUser, uint64, model.DBRemediationCreateRequest) (model.DBRemediationAction, error) {
+	return model.DBRemediationAction{}, f.err
+}
+func (f *fakeDBDiagErrorAPI) ListRemediations(context.Context, service.AuthenticatedUser, uint64, int, int) (model.DBRemediationListResponse, error) {
+	return model.DBRemediationListResponse{}, f.err
+}
 
 func TestDBDiagnosticsHandlers_ErrorMappingAndStrictDecoding(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -93,6 +99,14 @@ func TestDBDiagnosticsHandlers_ErrorMappingAndStrictDecoding(t *testing.T) {
 		{"unreachable", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrDBDiagUnreachable, http.StatusBadGateway, "db_diag_unreachable"},
 		{"mfa required", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrMFAEnrollmentRequired, http.StatusForbidden, "mfa_enrollment_required"},
 		{"rate limited", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrQueryRateLimited, http.StatusTooManyRequests, "query_rate_limited"},
+		{"rem step up required", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1"}`, service.ErrDBRemediationStepUpRequired, http.StatusForbidden, "db_remediation_step_up_required"},
+		{"rem invalid mfa", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1","totpCode":"123456"}`, service.ErrInvalidMFACode, http.StatusUnauthorized, "invalid_mfa_code"},
+		{"rem hard terminate disabled", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_terminate_backend","observationHandle":"h","reason":"terminate stuck reporting session","idempotencyKey":"k1"}`, service.ErrDBRemediationActionDisabled, http.StatusForbidden, "db_remediation_action_disabled"},
+		{"rem handle invalid", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1"}`, service.ErrDBRemediationHandleInvalid, http.StatusBadRequest, "db_remediation_handle_invalid"},
+		{"rem not found", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1"}`, service.ErrDBRemediationNotFound, http.StatusNotFound, "db_remediation_not_found"},
+		{"rem session changed", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1"}`, service.ErrDBSessionChanged, http.StatusConflict, "db_session_changed"},
+		{"rem forbidden", http.MethodPost, "/databases/22/remediations", `{"actionKind":"pg_cancel_backend","observationHandle":"h","reason":"cancel stuck reporting query","idempotencyKey":"k1"}`, service.ErrDBRemediationForbidden, http.StatusForbidden, "forbidden"},
+		{"rem list not found", http.MethodGet, "/databases/22/remediations", "", service.ErrDBDiagTargetNotFound, http.StatusNotFound, "db_diag_target_not_found"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
