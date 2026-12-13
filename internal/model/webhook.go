@@ -32,6 +32,7 @@ const (
 	WebhookEventGovernanceWindowCancelled   = "governance_window.cancelled"
 	WebhookEventExpiryWarning               = "expiry.warning"
 	WebhookEventExpiryCritical              = "expiry.critical"
+	WebhookEventDBRemediationExecuted       = "db.remediation.executed"
 	WebhookEventTestPing                    = "webhook.test"
 )
 
@@ -67,6 +68,7 @@ func SupportedGovernanceWebhookEvents() []string {
 		WebhookEventGovernanceWindowCancelled,
 		WebhookEventExpiryWarning,
 		WebhookEventExpiryCritical,
+		WebhookEventDBRemediationExecuted,
 	}
 }
 
@@ -101,7 +103,8 @@ func IsSupportedGovernanceWebhookEvent(eventType string) bool {
 		WebhookEventGovernanceWindowCreated,
 		WebhookEventGovernanceWindowCancelled,
 		WebhookEventExpiryWarning,
-		WebhookEventExpiryCritical:
+		WebhookEventExpiryCritical,
+		WebhookEventDBRemediationExecuted:
 		return true
 	default:
 		return false

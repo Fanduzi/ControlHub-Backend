@@ -68,7 +68,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	root := repoRootDir(t)
 	chartDir := filepath.Join(root, "charts", "controlhub")
 
-	// 1. Chart.yaml must be valid YAML v2 matching version 1.7.0.
+	// 1. Chart.yaml must be valid YAML v2 matching version 1.8.0.
 	chartBytes, err := os.ReadFile(filepath.Join(chartDir, "Chart.yaml"))
 	if err != nil {
 		t.Fatalf("read Chart.yaml: %v", err)
@@ -84,7 +84,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		t.Fatalf("parse Chart.yaml: %v", err)
 	}
 	if chartMeta.APIVersion != "v2" || chartMeta.Name != "controlhub" || chartMeta.Type != "application" ||
-		chartMeta.Version != "1.7.0" || chartMeta.AppVersion != "1.7.0" {
+		chartMeta.Version != "1.8.0" || chartMeta.AppVersion != "1.8.0" {
 		t.Fatalf("unexpected Chart.yaml metadata: %+v", chartMeta)
 	}
 
@@ -158,6 +158,11 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 			ProbeAllowPrivate *bool  `yaml:"probeAllowPrivate"`
 			ProbeAllowCidrs   string `yaml:"probeAllowCidrs"`
 		} `yaml:"builtinScheduler"`
+		DBDiagnostics struct {
+			AllowPrivate       *bool  `yaml:"allowPrivate"`
+			AllowHardTerminate *bool  `yaml:"allowHardTerminate"`
+			AllowCidrs         string `yaml:"allowCidrs"`
+		} `yaml:"dbDiagnostics"`
 		KMS struct {
 			Provider       string `yaml:"provider"`
 			LegacyProvider string `yaml:"legacyProvider"`
@@ -259,6 +264,11 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		values.BuiltinScheduler.ProbeAllowCidrs != "" {
 		t.Fatalf("unexpected builtinScheduler defaults in values.yaml: %+v", values.BuiltinScheduler)
 	}
+	if values.DBDiagnostics.AllowPrivate == nil || !*values.DBDiagnostics.AllowPrivate ||
+		values.DBDiagnostics.AllowHardTerminate == nil || *values.DBDiagnostics.AllowHardTerminate ||
+		values.DBDiagnostics.AllowCidrs != "" {
+		t.Fatalf("unexpected dbDiagnostics defaults in values.yaml: %+v", values.DBDiagnostics)
+	}
 	if values.KMS.Provider != "env" || values.KMS.LegacyProvider != "" || values.KMS.KeyID != "" ||
 		values.KMS.UnwrapCacheTTL != "60s" || values.KMS.CAFile != "" ||
 		values.KMS.AllowLoopback == nil || *values.KMS.AllowLoopback ||
@@ -282,6 +292,14 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 						t.Fatalf("values.yaml kms.%s must NEVER expose secret field %q (keep strictly in existingSecret)", section, k)
 					}
 				}
+			}
+		}
+	}
+	if dbDiagRaw, ok := rawValues["dbDiagnostics"].(map[string]any); ok {
+		for k := range dbDiagRaw {
+			lk := strings.ToLower(k)
+			if strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "dsn") || strings.Contains(lk, "password") {
+				t.Fatalf("values.yaml dbDiagnostics must NEVER expose secret field %q (keep strictly in existingSecret)", k)
 			}
 		}
 	}
@@ -333,6 +351,9 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		"CONTROLHUB_SCHEDULER_CONCURRENCY",
 		"CONTROLHUB_SCHEDULER_PROBE_ALLOW_PRIVATE",
 		"CONTROLHUB_SCHEDULER_PROBE_ALLOW_CIDRS",
+		"CONTROLHUB_DB_DIAG_ALLOW_PRIVATE",
+		"CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE",
+		"CONTROLHUB_DB_DIAG_ALLOW_CIDRS",
 		"CONTROLHUB_KMS_PROVIDER",
 		"CONTROLHUB_KMS_KEY_ID",
 		"CONTROLHUB_KMS_UNWRAP_CACHE_TTL",

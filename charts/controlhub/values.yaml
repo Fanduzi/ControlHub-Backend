@@ -224,6 +224,19 @@ builtinScheduler:
   # EXCLUSIVE allowlist (still never overriding always-denied loopback/metadata/link-local ranges).
   probeAllowCidrs: ""
 
+# Database diagnostics & controlled remediation non-secret policy settings.
+# Optional integration tokens (CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN,
+# CONTROLHUB_TICDC_BEARER_TOKEN) MUST be provided strictly via existingSecret.
+dbDiagnostics:
+  # Allow RFC1918/ULA private enterprise VPC database addresses (default true).
+  allowPrivate: true
+  # Fail-closed admin-only gate for hard connection termination actions
+  # (mysql_kill_connection, tidb_kill_connection, pg_terminate_backend).
+  allowHardTerminate: false
+  # Optional comma-separated CIDR allowlist restricting reachable DB targets
+  # (still never overriding always-denied loopback/metadata/link-local ranges).
+  allowCidrs: ""
+
 healthCollector:
   enabled: false
   schedule: "*/5 * * * *"

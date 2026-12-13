@@ -193,13 +193,16 @@ func TestOpenAPIFuzz(t *testing.T) {
 	)
 	sqlPrecheckSvc := service.NewSQLPrecheckService(mysql.NewSQLPrecheckRepository(db), sqlPrecheckInspector, wallClock{})
 	teamSnippetSvc := service.NewTeamSQLSnippetService(mysql.NewTeamSQLSnippetRepository(db), phase3Guard)
+	dbDiagRepo := mysql.NewDBDiagnosticsRepository(db)
 	dbDiagnosticsSvc := service.NewDBDiagnosticsService(
-		mysql.NewDBDiagnosticsRepository(db),
+		dbDiagRepo,
 		credKeyring,
 		nil,
 		config.DBDiagnosticsConfig{IsProduction: true, AllowPrivate: false},
 		wallClock{},
-	)
+	).WithStepUpVerifier(userMFAService).
+		WithRemediationRepo(dbDiagRepo).
+		WithSweepRepo(dbDiagRepo)
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -452,6 +455,8 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodDelete, "/admin/db-diagnostic-targets/1"},
 		{http.MethodGet, "/databases/1/diagnostics/overview"},
 		{http.MethodGet, "/databases/1/diagnostics/history"},
+		{http.MethodGet, "/databases/1/remediations"},
+		{http.MethodPost, "/databases/1/remediations"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

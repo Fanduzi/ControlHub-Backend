@@ -16,12 +16,13 @@ import (
 func (r *DBDiagnosticsRepository) GetLiveResourceInfo(ctx context.Context, resourceID uint64) (*service.DBDiagLiveResourceInfo, error) {
 	var info service.DBDiagLiveResourceInfo
 	var archivedAt sql.NullTime
-	var ownerID sql.Null[uint64]
+	var ownerID, teamID sql.Null[uint64]
 	var profEngine, profHost sql.NullString
 	var profPort sql.NullInt64
 	err := r.db.QueryRowContext(ctx, `
 		select r.id, r.name, r.resource_type, r.archived_at,
-		       r.environment_id, e.name, e.tier, r.owner_id,
+		       r.environment_id, e.name, e.slug, e.tier, r.owner_id,
+		       (select t.id from teams t where t.owner_id = r.owner_id and t.archived_at is null order by t.id asc limit 1),
 		       p.engine, p.host, p.port
 		from resources r
 		join environments e on e.id = r.environment_id
@@ -29,7 +30,7 @@ func (r *DBDiagnosticsRepository) GetLiveResourceInfo(ctx context.Context, resou
 		where r.id = ?
 	`, resourceID).Scan(
 		&info.ResourceID, &info.ResourceName, &info.ResourceType, &archivedAt,
-		&info.EnvironmentID, &info.EnvironmentName, &info.EnvironmentTier, &ownerID,
+		&info.EnvironmentID, &info.EnvironmentName, &info.EnvironmentSlug, &info.EnvironmentTier, &ownerID, &teamID,
 		&profEngine, &profHost, &profPort,
 	)
 	if err != nil {
@@ -40,6 +41,7 @@ func (r *DBDiagnosticsRepository) GetLiveResourceInfo(ctx context.Context, resou
 	}
 	info.Archived = archivedAt.Valid
 	info.OwnerID = nullUint64ToPtr(ownerID)
+	info.OwningTeamID = nullUint64ToPtr(teamID)
 	if profEngine.Valid {
 		info.ProfileEngine = profEngine.String
 	}
@@ -124,10 +126,19 @@ func (r *DBDiagnosticsRepository) GetTargetWithLiveStateByResourceID(ctx context
 	if err != nil {
 		return nil, err
 	}
+	var remCred *model.DBDiagCredentialRecord
+	if target.RemediationCredentialID != nil && *target.RemediationCredentialID > 0 {
+		rc, rErr := r.GetCredentialByID(ctx, *target.RemediationCredentialID)
+		if rErr != nil {
+			return nil, rErr
+		}
+		remCred = rc
+	}
 	return &service.DBDiagTargetWithLiveState{
 		Target:   target,
 		Live:     *live,
 		DiagCred: *cred,
+		RemCred:  remCred,
 	}, nil
 }
 
@@ -431,9 +442,16 @@ func (r *DBDiagnosticsRepository) RecordOverviewSnapshot(
 				return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("read prior deadlock baseline snapshot: %w", prevErr)
 			}
 			if prevErr == nil {
-				if prevTotal, _, ok := service.ExtractDeadlockMeasurementFromSummary(prevSummaryRaw); ok && *snap.DeadlockTotal >= prevTotal {
-					d := *snap.DeadlockTotal - prevTotal
-					delta = &d
+				var curResetStr string
+				if snap.DeadlockStatsResetAt != nil && !snap.DeadlockStatsResetAt.IsZero() {
+					curResetStr = service.FormatDBDiagMeasuredAt(*snap.DeadlockStatsResetAt)
+				}
+				prevResetStr := service.ExtractDeadlockStatsResetAtFromSummary(prevSummaryRaw)
+				if curResetStr == prevResetStr {
+					if prevTotal, _, ok := service.ExtractDeadlockMeasurementFromSummary(prevSummaryRaw); ok && *snap.DeadlockTotal >= prevTotal {
+						d := *snap.DeadlockTotal - prevTotal
+						delta = &d
+					}
 				}
 			}
 		}

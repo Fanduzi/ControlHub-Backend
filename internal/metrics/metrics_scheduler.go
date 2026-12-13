@@ -20,7 +20,7 @@ var DefaultSchedulerDurationBuckets = []float64{
 // active probe, TLS scan, and expiry radar telemetry (ADR-10 / W2-P0-6).
 // Sorted lexicographically so Prometheus exposition stays 100% deterministic.
 var (
-	schedulerJobKinds    = []string{"active_health_probe", "expiry_radar_sweep", "runbook_dry_run", "tls_cert_scan"}
+	schedulerJobKinds    = []string{"active_health_probe", "db_diagnostics_sweep", "expiry_radar_sweep", "runbook_dry_run", "tls_cert_scan"}
 	schedulerRunResults  = []string{"failed", "lease_expired", "succeeded"}
 	activeProbeProtocols = []string{"dns", "http", "https", "tcp", "tls"}
 	activeProbeResults   = []string{"degraded", "healthy", "skipped", "unhealthy"}

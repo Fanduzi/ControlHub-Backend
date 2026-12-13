@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -31,6 +33,7 @@ type UserMFATOTPStore interface {
 	UpsertPendingEnrollment(ctx context.Context, userID uint64, secretCiphertext string, now time.Time) (model.UserMFATOTPRecord, error)
 	EnableWithAudit(ctx context.Context, userID uint64, matchedStep int64, recoveryCodeHashes []string, now time.Time) (model.UserMFATOTPRecord, error)
 	RegenerateRecoveryCodesWithAudit(ctx context.Context, userID uint64, matchedStep int64, recoveryCodeHashes []string, now time.Time) (int, error)
+	ConsumeStepUpStep(ctx context.Context, userID uint64, matchedStep int64) (bool, error)
 	DisableWithAudit(ctx context.Context, userID uint64) error
 	AdminResetMFAWithAudit(ctx context.Context, adminUserID, targetUserID uint64) error
 }
@@ -485,6 +488,77 @@ func (s *UserMFAService) AdminResetMFA(
 		Status:          "mfa_reset",
 		SessionsRevoked: true,
 	}, nil
+}
+
+// IsUserMFAEnabled reports whether userID currently has an active TOTP enrollment.
+func (s *UserMFAService) IsUserMFAEnabled(ctx context.Context, userID uint64) (bool, error) {
+	if s == nil || s.store == nil || userID == 0 {
+		return false, nil
+	}
+	rec, err := s.store.GetByUserID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return rec != nil && rec.Enabled, nil
+}
+
+// VerifyStepUpTOTP verifies a single-use RFC 6238 TOTP code for governed
+// high-risk operations (such as database remediation), atomically advances
+// last_used_step under FOR UPDATE so the matched 30s step can never be replayed,
+// and returns a non-secret step_up_proof_ref ("totp:<step>:<16-hex-nonce>").
+func (s *UserMFAService) VerifyStepUpTOTP(ctx context.Context, userID uint64, code string) (string, error) {
+	if userID == 0 {
+		return "", ErrDBRemediationStepUpRequired
+	}
+	if s == nil || s.store == nil || s.keyring == nil {
+		return "", errors.New("step-up mfa verifier is not configured")
+	}
+
+	rec, err := s.store.GetByUserID(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if rec == nil || !rec.Enabled {
+		return "", ErrDBRemediationStepUpRequired
+	}
+
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return "", ErrDBRemediationStepUpRequired
+	}
+	validatedCode, err := validateTOTPCodeFormat(trimmed)
+	if err != nil {
+		return "", ErrInvalidMFACode
+	}
+
+	secret, err := s.keyring.Decrypt(mfaTOTPAAD(userID), rec.SecretCiphertext)
+	if err != nil {
+		return "", errors.New("failed to decrypt mfa secret")
+	}
+	matchedStep, ok, err := totp.VerifyCode(secret, validatedCode, s.now().UTC(), rec.LastUsedStep)
+	if err != nil {
+		return "", errors.New("failed to verify mfa code")
+	}
+	if !ok {
+		return "", ErrInvalidMFACode
+	}
+
+	consumed, err := s.store.ConsumeStepUpStep(ctx, userID, matchedStep)
+	if err != nil {
+		if errors.Is(err, ErrMFANotEnabled) {
+			return "", ErrDBRemediationStepUpRequired
+		}
+		return "", err
+	}
+	if !consumed {
+		return "", ErrInvalidMFACode
+	}
+
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", errors.New("failed to generate step-up proof reference")
+	}
+	return fmt.Sprintf("totp:%d:%s", matchedStep, hex.EncodeToString(raw[:])), nil
 }
 
 func (s *UserMFAService) now() time.Time {

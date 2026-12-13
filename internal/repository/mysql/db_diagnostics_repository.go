@@ -19,12 +19,20 @@ import (
 // (secret table #8), host/port-pinned db_diagnostic_targets, and
 // generation-scoped db_diagnostic_snapshots with fail-closed audits.
 type DBDiagnosticsRepository struct {
-	db *sql.DB
+	db                      *sql.DB
+	beforeScopedPruneDelete func(ctx context.Context, candidateIDs []uint64)
 }
 
 // NewDBDiagnosticsRepository constructs a MySQL-backed DBDiagnosticsRepository.
 func NewDBDiagnosticsRepository(db *sql.DB) *DBDiagnosticsRepository {
 	return &DBDiagnosticsRepository{db: db}
+}
+
+// SetBeforeScopedPruneDeleteHook registers an optional deterministic test hook
+// invoked between scoped snapshot candidate selection and the atomic joined
+// DELETE so integration tests can interleave concurrent resource reassignment.
+func (r *DBDiagnosticsRepository) SetBeforeScopedPruneDeleteHook(fn func(ctx context.Context, candidateIDs []uint64)) {
+	r.beforeScopedPruneDelete = fn
 }
 
 const dbDiagCredSelectCols = `

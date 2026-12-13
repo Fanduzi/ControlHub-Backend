@@ -30,6 +30,8 @@ type dbDiagnosticsAPI interface {
 
 	GetOverview(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64) (model.DBDiagOverviewResponse, error)
 	GetHistory(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error)
+	ExecuteRemediation(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBRemediationCreateRequest) (model.DBRemediationAction, error)
+	ListRemediations(ctx context.Context, actor service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBRemediationListResponse, error)
 }
 
 func handleListDBDiagCredentials(svc dbDiagnosticsAPI) http.HandlerFunc {
@@ -333,6 +335,63 @@ func handleGetDatabaseDiagnosticsHistory(svc dbDiagnosticsAPI) http.HandlerFunc 
 	}
 }
 
+func handleCreateDatabaseRemediation(svc dbDiagnosticsAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		resourceID, err := parseUint64IDParam(chi.URLParam(r, "id"), "database id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var req model.DBRemediationCreateRequest
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, dbDiagMaxBodyBytes, false, &req); !ok {
+			writeJSONError(w, status, code, msg)
+			return
+		}
+		act, err := svc.ExecuteRemediation(r.Context(), actor, resourceID, req)
+		if err != nil {
+			writeDBDiagnosticsError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, act)
+	}
+}
+
+func handleListDatabaseRemediations(svc dbDiagnosticsAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "authenticated actor missing")
+			return
+		}
+		resourceID, err := parseUint64IDParam(chi.URLParam(r, "id"), "database id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		page, pageSize, err := parseSimplePageQuery(r.URL.RawQuery)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		resp, err := svc.ListRemediations(r.Context(), actor, resourceID, page, pageSize)
+		if err != nil {
+			writeDBDiagnosticsError(w, err)
+			return
+		}
+		if resp.Items == nil {
+			resp.Items = []model.DBRemediationAction{}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
 func requireGlobalAdminContext(w http.ResponseWriter, r *http.Request) (service.AuthenticatedUser, bool) {
 	actor, ok := actorFromContext(r.Context())
 	if !ok {
@@ -383,16 +442,46 @@ func normalizeDBDiagOverviewResponse(resp *model.DBDiagOverviewResponse) {
 	if resp.SlowDigests.Items == nil {
 		resp.SlowDigests.Items = []model.DBDiagSlowDigestItem{}
 	}
+	if resp.Replication.TiCDC != nil && resp.Replication.TiCDC.Changefeeds == nil {
+		resp.Replication.TiCDC.Changefeeds = []model.DBDiagTiCDCChangefeed{}
+	}
+	if resp.PGBloatAndXID != nil {
+		if resp.PGBloatAndXID.TopDeadTupleTables == nil {
+			resp.PGBloatAndXID.TopDeadTupleTables = []model.DBDiagPGTableBloatItem{}
+		}
+		if resp.PGBloatAndXID.Databases == nil {
+			resp.PGBloatAndXID.Databases = []model.DBDiagPGDatabaseXIDItem{}
+		}
+	}
+	if resp.TiDBDDLJobs != nil && resp.TiDBDDLJobs.Items == nil {
+		resp.TiDBDDLJobs.Items = []model.DBDiagTiDBDDLJobItem{}
+	}
 }
 
 func writeDBDiagnosticsError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrQueryCredentialForbidden):
 		writeJSONError(w, http.StatusForbidden, "forbidden", "global admin role required")
+	case errors.Is(err, service.ErrDBRemediationForbidden):
+		writeJSONError(w, http.StatusForbidden, "forbidden", "operator is not permitted to perform this database remediation action")
+	case errors.Is(err, service.ErrDBRemediationStepUpRequired):
+		writeJSONError(w, http.StatusForbidden, "db_remediation_step_up_required", service.ErrDBRemediationStepUpRequired.Error())
+	case errors.Is(err, service.ErrDBRemediationActionDisabled):
+		writeJSONError(w, http.StatusForbidden, "db_remediation_action_disabled", service.ErrDBRemediationActionDisabled.Error())
+	case errors.Is(err, service.ErrInvalidMFACode):
+		writeJSONError(w, http.StatusUnauthorized, "invalid_mfa_code", "invalid or already used two-factor authentication code")
 	case errors.Is(err, service.ErrMFAEnrollmentRequired):
 		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", service.ErrMFAEnrollmentRequired.Error())
+	case errors.Is(err, service.ErrDBRemediationHandleInvalid):
+		writeJSONError(w, http.StatusBadRequest, "db_remediation_handle_invalid", service.ErrDBRemediationHandleInvalid.Error())
+	case errors.Is(err, service.ErrDBRemediationNotFound):
+		writeJSONError(w, http.StatusNotFound, "db_remediation_not_found", service.ErrDBRemediationNotFound.Error())
+	case errors.Is(err, service.ErrDBSessionChanged):
+		writeJSONError(w, http.StatusConflict, "db_session_changed", service.ErrDBSessionChanged.Error())
 	case errors.Is(err, service.ErrValidationFailed):
 		writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+	case errors.Is(err, service.ErrConflict):
+		writeJSONError(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, service.ErrDBDiagCredentialNotFound):
 		writeJSONError(w, http.StatusNotFound, "db_diag_credential_not_found", "database diagnostic credential not found")
 	case errors.Is(err, service.ErrDBDiagCredentialConflict):

@@ -24,13 +24,19 @@ const (
 )
 
 // DBDiagnosticsService orchestrates isolated Vault-sealed diagnostic
-// credentials, CMDB host/port-pinned targets, live MySQL/Percona/MariaDB
-// diagnostics overviews, and generation-isolated snapshot history.
+// credentials, CMDB host/port-pinned targets, live MySQL/Percona/MariaDB,
+// PostgreSQL, and TiDB diagnostics overviews, optional BinlogServer & TiCDC
+// read-only integrations, generation-isolated snapshot history, HA sweeps, and
+// controlled two-phase session remediation.
 //
 // By construction, it NEVER depends on QueryCredentialSecretRepository or
 // CompositeCredentialResolver.
 type DBDiagnosticsService struct {
 	repo      DBDiagnosticsRepository
+	remRepo   DBRemediationRepository
+	sweepRepo DBDiagSweepRepository
+	stepUp    DBDiagStepUpVerifier
+	metrics   DBDiagMetricsObserver
 	keyring   *credvault.Keyring
 	collector DBDiagCollector
 	cfg       config.DBDiagnosticsConfig
@@ -50,12 +56,12 @@ func NewDBDiagnosticsService(
 	clock Clock,
 ) *DBDiagnosticsService {
 	if collector == nil {
-		collector = dbdiag.NewMySQLCollector()
+		collector = dbdiag.NewMultiEngineCollector()
 	}
 	if clock == nil {
 		clock = realSystemClock{}
 	}
-	return &DBDiagnosticsService{
+	svc := &DBDiagnosticsService{
 		repo:           repo,
 		keyring:        keyring,
 		collector:      collector,
@@ -63,6 +69,47 @@ func NewDBDiagnosticsService(
 		clock:          clock,
 		targetInFlight: make(map[uint64]int),
 	}
+	if rr, ok := repo.(DBRemediationRepository); ok {
+		svc.remRepo = rr
+	}
+	if sr, ok := repo.(DBDiagSweepRepository); ok {
+		svc.sweepRepo = sr
+	}
+	return svc
+}
+
+// WithStepUpVerifier attaches the single-use step-up TOTP verifier used by
+// governed database session remediation.
+func (s *DBDiagnosticsService) WithStepUpVerifier(v DBDiagStepUpVerifier) *DBDiagnosticsService {
+	if s != nil {
+		s.stepUp = v
+	}
+	return s
+}
+
+// WithRemediationRepo attaches the durable Phase 1/Phase 3 remediation ledger repository.
+func (s *DBDiagnosticsService) WithRemediationRepo(r DBRemediationRepository) *DBDiagnosticsService {
+	if s != nil {
+		s.remRepo = r
+	}
+	return s
+}
+
+// WithSweepRepo attaches the HA scheduled sweep, retention prune, and
+// deduplicated auto-incident repository.
+func (s *DBDiagnosticsService) WithSweepRepo(r DBDiagSweepRepository) *DBDiagnosticsService {
+	if s != nil {
+		s.sweepRepo = r
+	}
+	return s
+}
+
+// WithMetricsObserver attaches the bounded Prometheus metrics observer.
+func (s *DBDiagnosticsService) WithMetricsObserver(m DBDiagMetricsObserver) *DBDiagnosticsService {
+	if s != nil {
+		s.metrics = m
+	}
+	return s
 }
 
 func isGlobalAdminUser(actor AuthenticatedUser) bool {
@@ -262,9 +309,6 @@ func (s *DBDiagnosticsService) TestCredential(ctx context.Context, actor Authent
 	if err != nil {
 		return model.DBDiagCredentialTestResult{}, err
 	}
-	if cred.Engine != model.DBDiagEngineMySQL {
-		return model.DBDiagCredentialTestResult{}, fmt.Errorf("%w: live diagnostics probe for engine %s is not enabled yet", ErrDBDiagTargetUnsupported, cred.Engine)
-	}
 
 	dsn, err := s.keyring.DecryptContext(ctx, DBDiagCredentialAAD(cred.CredentialKind, cred.SecretRef), cred.DSNCiphertext)
 	if err != nil {
@@ -276,7 +320,7 @@ func (s *DBDiagnosticsService) TestCredential(ctx context.Context, actor Authent
 	defer cancel()
 
 	now := s.clock.Now().UTC()
-	probeRes, probeErr := s.collector.ProbeCredential(probeCtx, dsn, cred.CredentialKind, s.dsnPolicy(dbDiagProdTimeout))
+	probeRes, probeErr := s.collector.ProbeCredential(probeCtx, cred.Engine, dsn, cred.CredentialKind, s.dsnPolicy(dbDiagProdTimeout))
 	if probeErr != nil {
 		if errors.Is(probeErr, dbdiag.ErrCredentialOverprivileged) {
 			capsCopy := probeRes.Capabilities
@@ -284,6 +328,9 @@ func (s *DBDiagnosticsService) TestCredential(ctx context.Context, actor Authent
 				return model.DBDiagCredentialTestResult{}, recErr
 			}
 			return model.DBDiagCredentialTestResult{}, ErrDBDiagCredentialOverprivileged
+		}
+		if errors.Is(probeErr, dbdiag.ErrUnsupportedEngine) {
+			return model.DBDiagCredentialTestResult{}, ErrDBDiagTargetUnsupported
 		}
 		if errors.Is(probeErr, dbdiag.ErrDSNInvalid) || errors.Is(probeErr, dbdiag.ErrDSNTargetBlocked) || errors.Is(probeErr, dbdiag.ErrDSNTLSRequired) {
 			return model.DBDiagCredentialTestResult{}, mapDSNValidationError(probeErr)
@@ -355,9 +402,6 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 	if !state.Target.Enabled {
 		return model.DBDiagOverviewResponse{}, fmt.Errorf("%w: database diagnostic target is disabled", ErrDBDiagTargetUnsupported)
 	}
-	if state.Target.Engine != model.DBDiagEngineMySQL {
-		return model.DBDiagOverviewResponse{}, fmt.Errorf("%w: live diagnostics for engine %s is not enabled yet", ErrDBDiagTargetUnsupported, state.Target.Engine)
-	}
 
 	release, err := s.acquireTargetSlot(resourceID)
 	if err != nil {
@@ -378,18 +422,29 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 	defer cancel()
 
 	pin := dbdiag.TargetPin{Host: state.Live.ProfileHost, Port: state.Live.ProfilePort}
-	ov, collectErr := s.collector.CollectOverview(execCtx, dsn, s.dsnPolicy(dbDiagProdTimeout), pin, state.Target.Thresholds)
+	opts := s.buildCollectOptions(state.Target)
+	start := time.Now()
+	ov, collectErr := s.collector.CollectOverview(execCtx, state.Target.Engine, dsn, s.dsnPolicy(dbDiagProdTimeout), pin, state.Target.Thresholds, opts)
+	elapsed := time.Since(start)
 	now := s.clock.Now().UTC()
 	if collectErr != nil {
 		if errors.Is(collectErr, dbdiag.ErrDSNHostPortMismatch) {
+			s.recordPollMetric(state.Target.Engine, "drift", elapsed)
 			return model.DBDiagOverviewResponse{}, ErrDBDiagTargetDrift
 		}
 		if errors.Is(collectErr, dbdiag.ErrUnsupportedEngine) {
+			s.recordPollMetric(state.Target.Engine, "unsupported", elapsed)
 			return model.DBDiagOverviewResponse{}, ErrDBDiagTargetUnsupported
 		}
+		if errors.Is(collectErr, dbdiag.ErrCredentialOverprivileged) {
+			s.recordPollMetric(state.Target.Engine, "rejected", elapsed)
+			return model.DBDiagOverviewResponse{}, ErrDBDiagCredentialOverprivileged
+		}
 		if errors.Is(collectErr, dbdiag.ErrDSNInvalid) || errors.Is(collectErr, dbdiag.ErrDSNTargetBlocked) || errors.Is(collectErr, dbdiag.ErrDSNTLSRequired) {
+			s.recordPollMetric(state.Target.Engine, "rejected", elapsed)
 			return model.DBDiagOverviewResponse{}, mapDSNValidationError(collectErr)
 		}
+		s.recordPollMetric(state.Target.Engine, "unreachable", elapsed)
 		// Record an unreachable snapshot with NULL metrics (never fabricate 0s!),
 		// guarded on expected generation and propagating storage failures.
 		errCode := "db_diag_unreachable"
@@ -410,7 +465,7 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 
 	// Ensure every measurable deadlock observation carries a normalized UTC
 	// microsecond measurement timestamp (preferring the target server clock read
-	// in the same SELECT as INNODB_METRICS.COUNT).
+	// in the same SELECT as INNODB_METRICS.COUNT or pg_stat_database).
 	var deadlockMeasuredAt *time.Time
 	if ov.Deadlocks.TotalCount != nil {
 		if ov.Deadlocks.MeasuredAt != nil && !ov.Deadlocks.MeasuredAt.IsZero() {
@@ -423,70 +478,193 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 		ov.Deadlocks.MeasuredAt = deadlockMeasuredAt
 	}
 
+	var pgXIDFreezeRatio *float64
+	if ov.PGBloatAndXID != nil && ov.PGBloatAndXID.MaxXIDFreezeRatioPct != nil {
+		v := *ov.PGBloatAndXID.MaxXIDFreezeRatioPct
+		pgXIDFreezeRatio = &v
+	}
+
 	// Atomically serialize deadlock-delta baseline resolution and snapshot
 	// persistence under the target row lock (strictly outside remote I/O).
 	// If the binding was deleted or rebound while collection was in flight,
 	// persistence is skipped cleanly without contaminating the new generation.
 	snapRes, recErr := s.repo.RecordOverviewSnapshot(ctx, DBDiagOverviewSnapshotWrite{
-		ResourceID:         state.Target.ResourceID,
-		ExpectedGeneration: state.Target.TargetGeneration,
-		Engine:             state.Target.Engine,
-		ServerFlavor:       ov.Server.Flavor,
-		CapturedAt:         ov.CapturedAt,
-		Status:             ov.Status,
-		ActiveSessions:     ov.Locks.ActiveSessions,
-		BlockedSessions:    ov.Locks.BlockedSessions,
-		MaxLockWaitMs:      ov.Locks.MaxLockWaitMs,
-		MaxTrxAgeSec:       ov.Locks.MaxTrxAgeSec,
-		ReplicationLagMs:   ov.Replication.MaxLagMs,
-		DeadlockTotal:      ov.Deadlocks.TotalCount,
-		DeadlockMeasuredAt: deadlockMeasuredAt,
-		SummaryJSON:        buildSafeSnapshotSummaryJSON(ov),
-		ErrorCode:          ov.ErrorCode,
+		ResourceID:           state.Target.ResourceID,
+		ExpectedGeneration:   state.Target.TargetGeneration,
+		Engine:               state.Target.Engine,
+		ServerFlavor:         ov.Server.Flavor,
+		CapturedAt:           ov.CapturedAt,
+		Status:               ov.Status,
+		ActiveSessions:       ov.Locks.ActiveSessions,
+		BlockedSessions:      ov.Locks.BlockedSessions,
+		MaxLockWaitMs:        ov.Locks.MaxLockWaitMs,
+		MaxTrxAgeSec:         ov.Locks.MaxTrxAgeSec,
+		ReplicationLagMs:     ov.Replication.MaxLagMs,
+		DeadlockTotal:        ov.Deadlocks.TotalCount,
+		DeadlockMeasuredAt:   deadlockMeasuredAt,
+		DeadlockStatsResetAt: ov.Deadlocks.StatsResetAt,
+		PGXIDFreezeRatioPct:  pgXIDFreezeRatio,
+		PGInactiveSlotCount:  ov.Replication.PGInactiveSlotCount,
+		SummaryJSON:          buildSafeSnapshotSummaryJSON(ov),
+		ErrorCode:            ov.ErrorCode,
 		FinalizeWithDelta: func(delta *uint64) (string, string) {
 			nextOv := ov
 			nextOv.Deadlocks.Delta = delta
-			nextOv.Status = dbdiag.EvaluateOverviewStatus(nextOv.Locks, nextOv.Replication, nextOv.Deadlocks, state.Target.Thresholds)
+			nextOv.Status = dbdiag.EvaluateOverviewStatusFull(nextOv.Locks, nextOv.Replication, nextOv.Deadlocks, nextOv.PGBloatAndXID, nextOv.BinlogBackup, state.Target.Thresholds)
 			return nextOv.Status, buildSafeSnapshotSummaryJSON(nextOv)
 		},
 	})
 	if recErr != nil {
+		s.recordPollMetric(state.Target.Engine, "error", elapsed)
 		return model.DBDiagOverviewResponse{}, recErr
 	}
 	if snapRes.Persisted {
 		ov.Deadlocks.Delta = snapRes.DeadlockDelta
 		ov.Status = snapRes.Status
 	}
+	s.recordPollMetric(state.Target.Engine, ov.Status, elapsed)
 
 	resp := model.DBDiagOverviewResponse{
-		ResourceID:       state.Target.ResourceID,
-		ResourceName:     state.Live.ResourceName,
-		TargetGeneration: state.Target.TargetGeneration,
-		Engine:           state.Target.Engine,
-		ServerFlavor:     ov.Server.Flavor,
-		ServerVersion:    ov.Server.Version,
-		Status:           ov.Status,
-		CapturedAt:       ov.CapturedAt,
-		Capabilities:     ov.Capabilities,
-		Locks:            ov.Locks,
-		Replication:      ov.Replication,
-		Deadlocks:        ov.Deadlocks,
-		SlowDigests:      ov.SlowDigests,
-		ErrorCode:        ov.ErrorCode,
-		ErrorSummary:     ov.ErrorSummary,
+		ResourceID:           state.Target.ResourceID,
+		ResourceName:         state.Live.ResourceName,
+		TargetGeneration:     state.Target.TargetGeneration,
+		Engine:               state.Target.Engine,
+		ServerFlavor:         ov.Server.Flavor,
+		ServerVersion:        ov.Server.Version,
+		Status:               ov.Status,
+		CapturedAt:           ov.CapturedAt,
+		Capabilities:         ov.Capabilities,
+		Locks:                ov.Locks,
+		Replication:          ov.Replication,
+		Deadlocks:            ov.Deadlocks,
+		SlowDigests:          ov.SlowDigests,
+		PGBloatAndXID:        ov.PGBloatAndXID,
+		TiDBDDLJobs:          ov.TiDBDDLJobs,
+		BinlogBackup:         ov.BinlogBackup,
+		RemediationAvailable: state.Target.RemediationCredentialID != nil && canExecuteSoftRemediation(actor),
+		ErrorCode:            ov.ErrorCode,
+		ErrorSummary:         ov.ErrorSummary,
 	}
 
-	// Whole-instance session detail protection (P0-1):
+	// Whole-instance session detail protection (P0-1 / P1-17):
 	// Scoped non-admin operators receive aggregate counts and instance health
-	// metrics with instance-wide session/blocker/digest rows redacted.
+	// metrics with ALL instance-wide detail arrays and peer endpoints redacted
+	// and zero observation handles issued.
 	if !canViewWholeInstanceSessionDetail(actor) {
-		resp.DetailRedactedByScope = true
-		resp.Locks.Sessions = []model.DBDiagSessionItem{}
-		resp.Locks.BlockingWaits = []model.DBDiagLockWaitEdge{}
-		resp.Locks.MetadataLockWaits = []model.DBDiagMetadataLockItem{}
-		resp.SlowDigests.Items = []model.DBDiagSlowDigestItem{}
+		redactOverviewForScopedViewer(&resp)
+		return resp, nil
+	}
+
+	// Issue short-lived locally-sealed multi-replica observationHandle ONLY on
+	// verifiably actionable sessions for operators authorized to remediate when
+	// a dedicated remediation_kill credential is bound to the target.
+	if resp.RemediationAvailable && len(resp.Locks.Sessions) > 0 {
+		allowHardForActor := canExecuteHardRemediation(actor) && s.cfg.AllowHardTerminate
+		sessions := make([]model.DBDiagSessionItem, len(resp.Locks.Sessions))
+		copy(sessions, resp.Locks.Sessions)
+		attempted := 0
+		failed := 0
+		for i := range sessions {
+			if !isSessionEligibleForObservationHandle(state.Target.Engine, sessions[i], allowHardForActor) {
+				continue
+			}
+			attempted++
+			handle, hErr := sealObservationHandle(ctx, s.keyring, actor.ID, state.Target, ov.Server.Flavor, sessions[i], now)
+			if hErr != nil {
+				failed++
+				continue
+			}
+			hCopy := handle
+			sessions[i].ObservationHandle = &hCopy
+		}
+		if failed > 0 {
+			resp.RemediationHandlesPartial = true
+			if failed == attempted {
+				resp.RemediationAvailable = false
+			}
+		}
+		resp.Locks.Sessions = sessions
 	}
 	return resp, nil
+}
+
+func redactOverviewForScopedViewer(resp *model.DBDiagOverviewResponse) {
+	resp.DetailRedactedByScope = true
+	resp.RemediationAvailable = false
+	resp.RemediationHandlesPartial = false
+	resp.Locks.Sessions = []model.DBDiagSessionItem{}
+	resp.Locks.BlockingWaits = []model.DBDiagLockWaitEdge{}
+	resp.Locks.MetadataLockWaits = []model.DBDiagMetadataLockItem{}
+	resp.SlowDigests.Items = []model.DBDiagSlowDigestItem{}
+	resp.Deadlocks.ObservedEvents = []model.DBDiagDeadlockEvent{}
+	resp.Replication.Channels = []model.DBDiagReplicaChannel{}
+	resp.Replication.GroupMembers = []model.DBDiagGroupReplicationMember{}
+	resp.Replication.PGReplicas = []model.DBDiagPGReplicaItem{}
+	resp.Replication.PGSlots = []model.DBDiagPGSlotItem{}
+	if resp.Replication.PGWalReceiver != nil {
+		cp := *resp.Replication.PGWalReceiver
+		cp.SenderHost = ""
+		cp.SenderPort = nil
+		resp.Replication.PGWalReceiver = &cp
+	}
+	if resp.Replication.TiCDC != nil {
+		cp := *resp.Replication.TiCDC
+		cp.Changefeeds = []model.DBDiagTiCDCChangefeed{}
+		resp.Replication.TiCDC = &cp
+	}
+	if resp.PGBloatAndXID != nil {
+		cp := *resp.PGBloatAndXID
+		cp.TopDeadTupleTables = []model.DBDiagPGTableBloatItem{}
+		cp.Databases = []model.DBDiagPGDatabaseXIDItem{}
+		resp.PGBloatAndXID = &cp
+	}
+	if resp.TiDBDDLJobs != nil {
+		cp := *resp.TiDBDDLJobs
+		cp.Items = []model.DBDiagTiDBDDLJobItem{}
+		resp.TiDBDDLJobs = &cp
+	}
+	if resp.BinlogBackup != nil {
+		cp := *resp.BinlogBackup
+		cp.TaskID = ""
+		cp.WorkerID = ""
+		resp.BinlogBackup = &cp
+	}
+}
+
+func isSessionEligibleForObservationHandle(engine string, sess model.DBDiagSessionItem, allowHardTerminate bool) bool {
+	if !sess.Actionable || strings.TrimSpace(sess.SessionID) == "" {
+		return false
+	}
+	switch engine {
+	case model.DBDiagEngineMySQL:
+		if sess.ThreadID == nil || *sess.ThreadID == 0 {
+			return false
+		}
+		isSleep := strings.EqualFold(strings.TrimSpace(sess.Command), "sleep")
+		if !isSleep && sess.EventID != nil && *sess.EventID > 0 {
+			return true
+		}
+		return allowHardTerminate
+	case model.DBDiagEnginePostgreSQL:
+		if sess.SessionID == "0" {
+			return false
+		}
+		if sess.BackendType != nil && !strings.EqualFold(strings.TrimSpace(*sess.BackendType), "client backend") {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(sess.State), "active") {
+			return true
+		}
+		return allowHardTerminate
+	case model.DBDiagEngineTiDB:
+		if sess.Instance == nil || strings.TrimSpace(*sess.Instance) == "" {
+			return false
+		}
+		isSleep := strings.EqualFold(strings.TrimSpace(sess.Command), "sleep")
+		return !isSleep || allowHardTerminate
+	default:
+		return false
+	}
 }
 
 // GetHistory returns paginated diagnostic snapshots strictly filtered by

@@ -282,3 +282,33 @@ spec:
           annotations:
             summary: "Spike in critical-risk SQL change prechecks on {{ $labels.engine }}"
             description: "At least 5 SQL change prechecks were flagged with critical risk on {{ $labels.engine }} over the last 15 minutes; review pending /changes requests carefully before admin acknowledgement."
+
+    - name: controlhub.db_diagnostics
+      interval: 30s
+      rules:
+        - alert: ControlHubDBDiagnosticsPollFailures
+          expr: sum by (engine) (increase(controlhub_db_diagnostics_polls_total{outcome=~"unreachable|error"}[15m])) >= 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Database diagnostic polls failing on {{ $labels.engine }}"
+            description: "At least 3 database diagnostic overview polls failed or were unreachable for {{ $labels.engine }} over the last 15 minutes; check target connectivity, TLS certificates, and diagnostic_ro credentials."
+
+        - alert: ControlHubDBDiagnosticsPollSlow
+          expr: histogram_quantile(0.95, sum by (le, engine) (rate(controlhub_db_diagnostics_poll_duration_seconds_bucket[5m]))) > 4
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Slow database diagnostic polls on {{ $labels.engine }}"
+            description: "P95 database diagnostic poll latency exceeded 4s on {{ $labels.engine }} for 5 minutes; check target database load or catalog query contention."
+
+        - alert: ControlHubDBRemediationUnknownOutcome
+          expr: sum by (engine) (increase(controlhub_db_remediations_total{outcome="unknown"}[15m])) > 0 or sum by (engine) (increase(controlhub_db_remediation_finalization_failures_total{phase="post_dispatch"}[15m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Database remediation outcome uncertain or unfinalized on {{ $labels.engine }}"
+            description: "One or more governed database session remediations experienced a transport/timeout error after signal dispatch or failed to finalize out of intent_committed; inspect GET /databases/{id}/remediations and verify target session state manually before taking further action."

@@ -223,6 +223,16 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- if .Values.dbDiagnostics }}
+            - name: CONTROLHUB_DB_DIAG_ALLOW_PRIVATE
+              value: {{ ternary "on" "off" .Values.dbDiagnostics.allowPrivate | quote }}
+            - name: CONTROLHUB_DB_DIAG_ALLOW_HARD_TERMINATE
+              value: {{ ternary "on" "off" .Values.dbDiagnostics.allowHardTerminate | quote }}
+            {{- if .Values.dbDiagnostics.allowCidrs }}
+            - name: CONTROLHUB_DB_DIAG_ALLOW_CIDRS
+              value: {{ .Values.dbDiagnostics.allowCidrs | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

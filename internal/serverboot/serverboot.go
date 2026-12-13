@@ -74,6 +74,8 @@ type Parts struct {
 	LoginRateLimiter *api.LoginRateLimiter
 	// UserMFAService exposes the concrete MFA service for deterministic test clock wiring.
 	UserMFAService *service.UserMFAService
+	// DBDiagnosticsService exposes the concrete database diagnostics & remediation service.
+	DBDiagnosticsService *service.DBDiagnosticsService
 	// CHPreview tracks active ClickHouse lease locks across single or multi-target
 	// directories; released cleanly by Close().
 	CHPreview *service.CHPreview
@@ -384,9 +386,29 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		resourceRepo.WithDiscoveryRunObserver(metricsRegistry.RecordDiscoveryRun)
 	}
 
+	var dbDiagnosticsSvc *service.DBDiagnosticsService
+	if credKeyring != nil {
+		dbDiagRepo := mysql.NewDBDiagnosticsRepository(db)
+		dbDiagnosticsSvc = service.NewDBDiagnosticsService(
+			dbDiagRepo,
+			credKeyring,
+			nil,
+			cfg.DBDiagnostics,
+			RealClock{},
+		).WithRemediationRepo(dbDiagRepo).
+			WithSweepRepo(dbDiagRepo)
+		if userMFASvc != nil {
+			dbDiagnosticsSvc.WithStepUpVerifier(userMFASvc)
+		}
+		if metricsRegistry != nil {
+			dbDiagnosticsSvc.WithMetricsObserver(metricsRegistry)
+		}
+	}
+
 	ops := buildOpsSubsystems(
 		db, cfg, replicaID, cpStore, resourceRepo, relationRepo, topology,
-		deploymentRepo, userRepo, credKeyring, webhookRepo, webhookDispatcher, metricsRegistry,
+		deploymentRepo, userRepo, credKeyring, webhookRepo, webhookDispatcher,
+		dbDiagnosticsSvc, metricsRegistry,
 	)
 
 	var kmsSecuritySvc *service.KMSSecurityService
@@ -405,16 +427,6 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		db, cfg, queryGuard, accessResolver, targetPools,
 		queryExecutionSvc.ActiveQueryRegistry(), metricsRegistry,
 	)
-	var dbDiagnosticsSvc *service.DBDiagnosticsService
-	if credKeyring != nil {
-		dbDiagnosticsSvc = service.NewDBDiagnosticsService(
-			mysql.NewDBDiagnosticsRepository(db),
-			credKeyring,
-			nil,
-			cfg.DBDiagnostics,
-			RealClock{},
-		)
-	}
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
@@ -517,6 +529,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			ActiveQueryRegistry:   queryExecutionSvc.ActiveQueryRegistry(),
 			LoginRateLimiter:      loginRateLimiter,
 			UserMFAService:        userMFASvc,
+			DBDiagnosticsService:  dbDiagnosticsSvc,
 			CHPreview:             preview,
 			VaultKeyring:          credKeyring,
 		}

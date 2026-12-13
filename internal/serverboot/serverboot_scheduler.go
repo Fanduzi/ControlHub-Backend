@@ -29,6 +29,7 @@ func buildSchedulerSubsystems(
 	replicaID string,
 	resourceRepo *mysql.ResourceRepository,
 	runbookSvc *service.RunbookService,
+	dbDiagnosticsSvc *service.DBDiagnosticsService,
 	metricsRegistry *metrics.Registry,
 ) schedulerSubsystems {
 	schedRepo := mysql.NewScheduledJobRepository(db)
@@ -59,16 +60,21 @@ func buildSchedulerSubsystems(
 
 	var builtinScheduler *service.BuiltinScheduler
 	if db != nil && cfg.Scheduler.Enabled {
+		var dbSweeper service.SchedulerDBDiagnosticsSweeper
+		if dbDiagnosticsSvc != nil {
+			dbSweeper = dbDiagnosticsSvc
+		}
 		executors := service.NewSchedulerExecutors(service.SchedulerExecutorsOptions{
-			ProbeStore:    probeRepo,
-			ScopeResolver: schedRepo,
-			ExpiryService: expiryRadarSvc,
-			RunbookSvc:    runbookSvc,
-			SSRFPolicy:    cfg.Scheduler.ProbeSSRFPolicy(),
-			Concurrency:   cfg.Scheduler.Concurrency,
-			Clock:         RealClock{},
-			OnProbeResult: onProbeResult,
-			OnTLSScan:     onTLSScan,
+			ProbeStore:       probeRepo,
+			ScopeResolver:    schedRepo,
+			ExpiryService:    expiryRadarSvc,
+			RunbookSvc:       runbookSvc,
+			DBDiagnosticsSvc: dbSweeper,
+			SSRFPolicy:       cfg.Scheduler.ProbeSSRFPolicy(),
+			Concurrency:      cfg.Scheduler.Concurrency,
+			Clock:            RealClock{},
+			OnProbeResult:    onProbeResult,
+			OnTLSScan:        onTLSScan,
 		})
 		builtinScheduler = service.NewBuiltinScheduler(schedRepo, executors, service.BuiltinSchedulerOptions{
 			ReplicaID:     replicaID,

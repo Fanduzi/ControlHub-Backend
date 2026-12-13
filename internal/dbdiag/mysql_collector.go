@@ -2,10 +2,12 @@ package dbdiag
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -80,6 +82,19 @@ func (c *MySQLCollector) CollectOverview(
 	if lockTransportErr != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
 	}
+	if len(locks.Sessions) > 0 {
+		if enrichErr := enrichMySQLActiveStatementEvents(ctx, db, &locks); enrichErr != nil && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(enrichErr)) {
+			return OverviewResult{}, ErrTargetUnreachable
+		}
+		// Any session whose performance_schema thread identity could not be
+		// observed cannot be safely verified before signaling; mark it
+		// non-actionable so operators are never given unverifiable handles.
+		for i := range locks.Sessions {
+			if locks.Sessions[i].ThreadID == nil || *locks.Sessions[i].ThreadID == 0 {
+				locks.Sessions[i].Actionable = false
+			}
+		}
+	}
 	replication, galeraCap, repTransportErr := CollectMySQLReplication(ctx, db, info)
 	if repTransportErr != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
@@ -115,67 +130,82 @@ func (c *MySQLCollector) CollectOverview(
 	}, nil
 }
 
-// EvaluateOverviewStatus computes healthy|warning|critical strictly from
-// observed non-nil metrics and explicit channel failures without collapsing
-// nil/unknown metrics into 0.
-func EvaluateOverviewStatus(
-	locks model.DBDiagLockSummary,
-	replication model.DBDiagReplicationSummary,
-	deadlocks model.DBDiagDeadlocksSummary,
-	thresholds model.DBDiagThresholds,
-) string {
-	status := model.DBDiagStatusHealthy
-	promote := func(next string) {
-		if next == model.DBDiagStatusCritical {
-			status = model.DBDiagStatusCritical
-		} else if next == model.DBDiagStatusWarning && status == model.DBDiagStatusHealthy {
-			status = model.DBDiagStatusWarning
+// enrichMySQLActiveStatementEvents attaches (ThreadID, EventID) from
+// performance_schema.threads + events_statements_current strictly filtered to
+// the exact sampled PROCESSLIST_IDs (never an unordered LIMIT scan that could
+// miss sampled sessions on busy servers, and strictly omitting SQL_TEXT /
+// DIGEST_TEXT). Sleeping sessions never receive an active EventID.
+func enrichMySQLActiveStatementEvents(ctx context.Context, db *sql.DB, locks *model.DBDiagLockSummary) error {
+	if locks == nil || len(locks.Sessions) == 0 {
+		return nil
+	}
+	pids := make([]any, 0, len(locks.Sessions))
+	placeholders := make([]string, 0, len(locks.Sessions))
+	seen := make(map[uint64]struct{}, len(locks.Sessions))
+	for _, s := range locks.Sessions {
+		pid, err := strconv.ParseUint(strings.TrimSpace(s.SessionID), 10, 64)
+		if err != nil || pid == 0 {
+			continue
 		}
+		if _, dup := seen[pid]; dup {
+			continue
+		}
+		seen[pid] = struct{}{}
+		pids = append(pids, pid)
+		placeholders = append(placeholders, "?")
+	}
+	if len(pids) == 0 {
+		return nil
 	}
 
-	if locks.BlockedSessions != nil {
-		if thresholds.BlockedSessionsCritical > 0 && *locks.BlockedSessions >= thresholds.BlockedSessionsCritical {
-			promote(model.DBDiagStatusCritical)
-		} else if thresholds.BlockedSessionsWarning > 0 && *locks.BlockedSessions >= thresholds.BlockedSessionsWarning {
-			promote(model.DBDiagStatusWarning)
-		}
+	query := `
+		SELECT t.PROCESSLIST_ID, t.THREAD_ID, esc.EVENT_ID
+		FROM performance_schema.threads t
+		LEFT JOIN performance_schema.events_statements_current esc
+		  ON esc.THREAD_ID = t.THREAD_ID AND esc.END_EVENT_ID IS NULL
+		WHERE t.PROCESSLIST_ID IN (` + strings.Join(placeholders, ",") + `)
+	`
+	rows, err := db.QueryContext(ctx, query, pids...)
+	if err != nil {
+		return err
 	}
-	if locks.MaxLockWaitMs != nil {
-		if thresholds.LockWaitCriticalMs > 0 && *locks.MaxLockWaitMs >= thresholds.LockWaitCriticalMs {
-			promote(model.DBDiagStatusCritical)
-		} else if thresholds.LockWaitWarningMs > 0 && *locks.MaxLockWaitMs >= thresholds.LockWaitWarningMs {
-			promote(model.DBDiagStatusWarning)
-		}
-	}
-	if locks.MaxTrxAgeSec != nil {
-		if thresholds.TrxAgeCriticalSec > 0 && *locks.MaxTrxAgeSec >= thresholds.TrxAgeCriticalSec {
-			promote(model.DBDiagStatusCritical)
-		} else if thresholds.TrxAgeWarningSec > 0 && *locks.MaxTrxAgeSec >= thresholds.TrxAgeWarningSec {
-			promote(model.DBDiagStatusWarning)
-		}
-	}
+	defer rows.Close()
 
-	for _, ch := range replication.Channels {
-		if ch.State == "error" || ch.State == "stopped" {
-			promote(model.DBDiagStatusCritical)
+	type threadEvent struct {
+		threadID uint64
+		eventID  *uint64
+	}
+	byPID := make(map[string]threadEvent, len(pids))
+	for rows.Next() {
+		var (
+			pid, tid uint64
+			evID     sql.Null[uint64]
+		)
+		if scanErr := rows.Scan(&pid, &tid, &evID); scanErr != nil {
+			return scanErr
+		}
+		te := threadEvent{threadID: tid}
+		if evID.Valid && evID.V > 0 {
+			v := evID.V
+			te.eventID = &v
+		}
+		byPID[strconv.FormatUint(pid, 10)] = te
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range locks.Sessions {
+		if te, ok := byPID[locks.Sessions[i].SessionID]; ok {
+			tCopy := te.threadID
+			locks.Sessions[i].ThreadID = &tCopy
+			if !strings.EqualFold(strings.TrimSpace(locks.Sessions[i].Command), "sleep") {
+				locks.Sessions[i].EventID = te.eventID
+			} else {
+				locks.Sessions[i].EventID = nil
+			}
 		}
 	}
-	if replication.MaxLagMs != nil {
-		if thresholds.ReplicationLagCriticalMs > 0 && *replication.MaxLagMs >= thresholds.ReplicationLagCriticalMs {
-			promote(model.DBDiagStatusCritical)
-		} else if thresholds.ReplicationLagWarningMs > 0 && *replication.MaxLagMs >= thresholds.ReplicationLagWarningMs {
-			promote(model.DBDiagStatusWarning)
-		}
-	}
-	if deadlocks.Delta != nil {
-		if thresholds.DeadlockDeltaCritical > 0 && *deadlocks.Delta >= thresholds.DeadlockDeltaCritical {
-			promote(model.DBDiagStatusCritical)
-		} else if thresholds.DeadlockDeltaWarning > 0 && *deadlocks.Delta >= thresholds.DeadlockDeltaWarning {
-			promote(model.DBDiagStatusWarning)
-		}
-	}
-
-	return status
+	return nil
 }
 
 func isMySQLTransportOrTimeoutError(err error) bool {

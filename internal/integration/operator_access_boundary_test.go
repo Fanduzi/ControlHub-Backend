@@ -625,6 +625,8 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"resourceId":22,"engine":"mysql","diagCredentialId":1}`
 	case "PUT /admin/db-diagnostic-targets/{id}":
 		return `{"enabled":true}`
+	case "POST /databases/{id}/remediations":
+		return `{"actionKind":"mysql_kill_query","observationHandle":"opaque-handle","reason":"clear runaway reporting lock","idempotencyKey":"idem-boundary-1"}`
 	default:
 		return ""
 	}
@@ -1594,4 +1596,19 @@ func (*boundaryDBDiagnosticsStub) GetOverview(_ context.Context, _ service.Authe
 func (*boundaryDBDiagnosticsStub) GetHistory(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error) {
 	p, ps := model.NormalizePagination(page, pageSize)
 	return model.DBDiagHistoryResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBDiagSnapshotRecord{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
+}
+func (*boundaryDBDiagnosticsStub) ExecuteRemediation(_ context.Context, actor service.AuthenticatedUser, resourceID uint64, req model.DBRemediationCreateRequest) (model.DBRemediationAction, error) {
+	now := time.Now().UTC()
+	oc := "delivered"
+	return model.DBRemediationAction{
+		ID: 1, ActionKey: "REM-000001", IdempotencyKey: req.IdempotencyKey, ResourceID: resourceID,
+		TargetGeneration: 1, Engine: model.DBDiagEngineMySQL, ActionKind: req.ActionKind,
+		TargetSessionRef: "42", FingerprintJSON: json.RawMessage(`{"sessionId":"42"}`), Reason: req.Reason,
+		ActorUserID: actor.ID, StepUpProofRef: "totp:1:0123456789abcdef", Status: model.DBRemStatusDelivered,
+		OutcomeCode: &oc, OutcomeSummary: "delivered", CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) ListRemediations(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBRemediationListResponse, error) {
+	p, ps := model.NormalizePagination(page, pageSize)
+	return model.DBRemediationListResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBRemediationAction{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
 }

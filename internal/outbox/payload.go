@@ -245,6 +245,56 @@ func MarshalSanitizedExpiryPayload(in ExpiryPayloadInput) (string, error) {
 	return string(raw), nil
 }
 
+// DBRemediationPayloadInput supplies strictly allowlisted non-secret fields
+// serialized into ops_event_outbox.payload_json for db.remediation.executed.
+// NEVER include free-form operator reason, raw SQL, credentials, or session text.
+type DBRemediationPayloadInput struct {
+	OccurredAt  time.Time
+	ActorUserID uint64
+	ResourceID  uint64
+	ActionKey   string
+	Engine      string
+	ActionKind  string
+	Status      string
+	OutcomeCode string
+}
+
+// MarshalSanitizedDBRemediationPayload builds an allowlist-only JSON payload
+// for db.remediation.executed governance outbox events (zero raw reason or SQL).
+func MarshalSanitizedDBRemediationPayload(in DBRemediationPayloadInput) (string, error) {
+	occurredAt := in.OccurredAt.UTC()
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	}
+	actorID := in.ActorUserID
+	resID := in.ResourceID
+	summary := map[string]any{
+		"actionKey":   sanitizeBoundedText(in.ActionKey, 32),
+		"resourceId":  resID,
+		"engine":      sanitizeBoundedText(in.Engine, 16),
+		"actionKind":  sanitizeBoundedText(in.ActionKind, 32),
+		"status":      sanitizeBoundedText(in.Status, 32),
+		"actorUserId": actorID,
+		"occurredAt":  occurredAt.Format(time.RFC3339),
+		"consolePath": fmt.Sprintf("/databases/%d/diagnostics", resID),
+	}
+	if in.OutcomeCode != "" {
+		summary["outcomeCode"] = sanitizeBoundedText(in.OutcomeCode, 64)
+	}
+	ev := model.GovernanceWebhookEvent{
+		EventType:        model.WebhookEventDBRemediationExecuted,
+		OccurredAt:       occurredAt,
+		ActorUserID:      &actorID,
+		TargetResourceID: &resID,
+		Summary:          summary,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return "", fmt.Errorf("marshal sanitized db remediation outbox payload: %w", err)
+	}
+	return string(raw), nil
+}
+
 func extractPreferredWebhookID(summary map[string]any) uint64 {
 	if len(summary) == 0 {
 		return 0
