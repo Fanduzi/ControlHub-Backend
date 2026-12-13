@@ -76,72 +76,106 @@ for (const track of film.querySelectorAll('track')) {
   });
 }
 
-// Cloudflare Pages can answer a byte-range request with the full movie. In
-// that case, use its body once as a seekable source for the chapter links.
+// Pages returns a whole MP4 even on byte-range requests. A segmented VOD
+// lets a chapter start immediately without fetching the earlier chapters.
 const loading = cinema.querySelector('.film-loading');
-let download;
-let cachedFilm;
+let player;
+let library;
+let playback;
 
-async function seekableSource(src, signal) {
-  try {
-    const response = await fetch(src, { signal, headers: { Range: 'bytes=0-0' } });
-    if (response.status === 200 && response.headers.get('Content-Type')?.startsWith('video/')) {
-      const file = await response.blob();
-      if (!signal.aborted) {
-        cachedFilm = { src, url: URL.createObjectURL(file) };
-        return cachedFilm.url;
-      }
-    }
-  } catch {
-    // An interrupted request is ignored below. Otherwise the native player can retry.
+function loadLibrary() {
+  if (!library) {
+    library = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'media/stream/hls-1.7.5.min.js';
+      script.onload = () => resolve(window.Hls);
+      script.onerror = () => { library = undefined; reject(new Error('HLS')); };
+      document.head.append(script);
+    });
   }
-  return src;
+  return library;
 }
 
-function releaseFilm() {
-  if (!cachedFilm) return;
+function resetMedia() {
+  player?.destroy();
+  player = undefined;
+  film.pause();
   film.removeAttribute('src');
   film.load();
-  URL.revokeObjectURL(cachedFilm.url);
-  cachedFilm = undefined;
+}
+
+function startMovie(run) {
+  if (run.signal.aborted || !cinema.open) return;
+  film.play().catch(error => {
+    if (run.signal.aborted || error.name === 'AbortError') return;
+    loading.hidden = true;
+    if (error.name !== 'NotAllowedError') failed.hidden = false;
+  });
 }
 
 async function openFilm(link) {
   const start = Number(link.dataset.start);
   const tall = vertical.matches;
   const src = tall ? 'media/controlhub-mobile.mp4' : 'media/controlhub.mp4';
+  const manifest = 'media/stream/' + (tall ? 'tall' : 'wide') + '/index.m3u8';
+  const run = new AbortController();
+  playback = run;
   returnTo = link;
   failed.hidden = true;
+  loading.hidden = false;
   direct.href = link.href;
   cinema.classList.toggle('tall', tall);
   cinema.showModal();
   updatePreview();
   film.poster = tall ? 'media/poster-mobile.webp' : 'media/poster.webp';
-  let playback = src;
-  if (location.hostname.endsWith('.pages.dev')) {
-    if (cachedFilm && (cachedFilm.src !== src || film.error)) releaseFilm();
-    if (cachedFilm) {
-      playback = cachedFilm.url;
-    } else {
-      download = new AbortController();
-      const { signal } = download;
-      loading.hidden = false;
-      film.controls = false;
-      playback = await seekableSource(src, signal);
-      if (signal.aborted || !cinema.open) return;
-      download = undefined;
-      loading.hidden = true;
-      film.controls = true;
+  const signal = run.signal;
+  film.addEventListener('playing', () => { loading.hidden = true; }, { once: true, signal });
+  const useSegments = location.protocol !== 'file:' && !location.hostname.endsWith('.github.io');
+  let fallback = false;
+  async function playFile() {
+    if (signal.aborted || fallback) return;
+    fallback = true;
+    resetMedia();
+    let target = src;
+    if (useSegments) {
+      try {
+        const res = await fetch(src, { signal, headers: { Range: 'bytes=0-0' } });
+        if (res.status === 200 && res.headers.get('Content-Type')?.startsWith('video/')) {
+          const data = await res.blob();
+          if (signal.aborted) return;
+          target = URL.createObjectURL(data);
+          signal.addEventListener('abort', () => URL.revokeObjectURL(target), { once: true });
+        }
+      } catch { /* Retry using the native player below. */ }
     }
+    if (signal.aborted) return;
+    film.src = target;
+    film.currentTime = start;
+    startMovie(run);
   }
-  if (film.getAttribute('src') !== playback || film.error) film.src = playback;
-  film.currentTime = start;
-  film.play().catch(error => {
-    if (cinema.open && error.name !== 'AbortError' && error.name !== 'NotAllowedError') {
-      failed.hidden = false;
-    }
-  });
+  film.addEventListener('error', () => {
+    if (signal.aborted || !cinema.open) return;
+    if (!fallback) { playFile(); return; }
+    loading.hidden = true;
+    failed.hidden = false;
+  }, { signal });
+  if (!useSegments) return playFile();
+  if (!window.MediaSource && film.canPlayType('application/vnd.apple.mpegurl')) {
+    film.src = manifest;
+    film.currentTime = start;
+    startMovie(run);
+    return;
+  }
+  const Hls = await loadLibrary().catch(() => null);
+  if (signal.aborted) return;
+  if (!Hls?.isSupported()) return playFile();
+  player = new Hls({ startPosition: start, startLevel: 0, maxBufferLength: 8, maxMaxBufferLength: 12, backBufferLength: 10 });
+  player.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) playFile(); });
+  player.on(Hls.Events.MANIFEST_PARSED, () => startMovie(run));
+  player.loadSource(manifest);
+  player.attachMedia(film);
 }
+
 if (typeof cinema.showModal === 'function') {
   for (const link of document.querySelectorAll('[data-start]')) {
     link.addEventListener('click', event => {
@@ -151,7 +185,6 @@ if (typeof cinema.showModal === 'function') {
     });
   }
 }
-film.addEventListener('error', () => { if (cinema.open) failed.hidden = false; });
 document.getElementById('close').addEventListener('click', () => cinema.close());
 cinema.addEventListener('click', event => {
   if (event.target !== cinema) return;
@@ -159,19 +192,10 @@ cinema.addEventListener('click', event => {
   if (event.clientY < box.top || event.clientY > box.bottom || event.clientX < box.left || event.clientX > box.right) cinema.close();
 });
 cinema.addEventListener('close', () => {
-  download?.abort();
-  download = undefined;
+  playback?.abort();
+  resetMedia();
   loading.hidden = true;
-  film.controls = true;
-  film.pause();
   selectFormat();
   returnTo?.focus({ preventScroll: true });
   updatePreview();
-});
-// Retain just the selected orientation while a visitor jumps between chapters.
-window.addEventListener('pagehide', event => {
-  if (!event.persisted) {
-    download?.abort();
-    releaseFilm();
-  }
 });
