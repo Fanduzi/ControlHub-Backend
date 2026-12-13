@@ -377,7 +377,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
-		server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
+			server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)

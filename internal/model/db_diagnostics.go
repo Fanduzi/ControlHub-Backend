@@ -408,10 +408,10 @@ type DBDiagReplicationSummary struct {
 
 // DBDiagDeadlocksSummary reports InnoDB deadlock counter evidence.
 type DBDiagDeadlocksSummary struct {
-	Status        string     `json:"status"`
-	TotalCount    *uint64    `json:"totalCount"`
-	Delta         *uint64    `json:"delta"`
-	MetricEnabled bool       `json:"metricEnabled"`
+	Status        string  `json:"status"`
+	TotalCount    *uint64 `json:"totalCount"`
+	Delta         *uint64 `json:"delta"`
+	MetricEnabled bool    `json:"metricEnabled"`
 	// MeasuredAt records the target server's UTC microsecond timestamp captured
 	// in the same SELECT as TotalCount so concurrent observations order strictly
 	// by target measurement time rather than pre-connect request start time.
