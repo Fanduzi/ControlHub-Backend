@@ -170,8 +170,23 @@ async function openFilm(link) {
   if (signal.aborted) return;
   if (!Hls?.isSupported()) return playFile();
   player = new Hls({ startPosition: start, startLevel: 0, maxBufferLength: 8, maxMaxBufferLength: 12, backBufferLength: 10 });
+  // A cached first fragment can overstate bandwidth. Allow an HD upgrade
+  // only after the current playback position has four seconds in reserve.
+  player.on(Hls.Events.FRAG_BUFFERED, () => {
+    if (!player || player.autoLevelCapping !== 0) return;
+    const ranges = film.buffered;
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= film.currentTime + 0.1 && ranges.end(i) - film.currentTime >= 4) {
+        player.autoLevelCapping = -1;
+        break;
+      }
+    }
+  });
   player.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) playFile(); });
-  player.on(Hls.Events.MANIFEST_PARSED, () => startMovie(run));
+  player.on(Hls.Events.MANIFEST_PARSED, () => {
+    player.autoLevelCapping = 0;
+    startMovie(run);
+  });
   player.loadSource(manifest);
   player.attachMedia(film);
 }
