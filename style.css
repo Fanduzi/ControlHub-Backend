@@ -102,6 +102,7 @@ dialog::backdrop{background:#040302ed}
 #film::cue{background:#100f0ee6;color:#fff9ef}
 .film-info{height:44px;font-size:13px;color:var(--muted)}
 .film-info a{gap:5px}
+.film-loading{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border-radius:9px;white-space:nowrap;background:#100f0ef0;color:var(--paper);padding:12px 20px;font-size:15px;pointer-events:none}
 #failed{color:#ffd092;padding:12px}
 @media(max-width:1050px){
   .wrap{width:90%}

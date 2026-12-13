@@ -76,7 +76,37 @@ for (const track of film.querySelectorAll('track')) {
   });
 }
 
-function openFilm(link) {
+// Cloudflare Pages can answer a byte-range request with the full movie. In
+// that case, use its body once as a seekable source for the chapter links.
+const loading = cinema.querySelector('.film-loading');
+let download;
+let cachedFilm;
+
+async function seekableSource(src, signal) {
+  try {
+    const response = await fetch(src, { signal, headers: { Range: 'bytes=0-0' } });
+    if (response.status === 200 && response.headers.get('Content-Type')?.startsWith('video/')) {
+      const file = await response.blob();
+      if (!signal.aborted) {
+        cachedFilm = { src, url: URL.createObjectURL(file) };
+        return cachedFilm.url;
+      }
+    }
+  } catch {
+    // An interrupted request is ignored below. Otherwise the native player can retry.
+  }
+  return src;
+}
+
+function releaseFilm() {
+  if (!cachedFilm) return;
+  film.removeAttribute('src');
+  film.load();
+  URL.revokeObjectURL(cachedFilm.url);
+  cachedFilm = undefined;
+}
+
+async function openFilm(link) {
   const start = Number(link.dataset.start);
   const tall = vertical.matches;
   const src = tall ? 'media/controlhub-mobile.mp4' : 'media/controlhub.mp4';
@@ -87,7 +117,24 @@ function openFilm(link) {
   cinema.showModal();
   updatePreview();
   film.poster = tall ? 'media/poster-mobile.webp' : 'media/poster.webp';
-  if (film.getAttribute('src') !== src || film.error) film.src = src;
+  let playback = src;
+  if (location.hostname.endsWith('.pages.dev')) {
+    if (cachedFilm && (cachedFilm.src !== src || film.error)) releaseFilm();
+    if (cachedFilm) {
+      playback = cachedFilm.url;
+    } else {
+      download = new AbortController();
+      const { signal } = download;
+      loading.hidden = false;
+      film.controls = false;
+      playback = await seekableSource(src, signal);
+      if (signal.aborted || !cinema.open) return;
+      download = undefined;
+      loading.hidden = true;
+      film.controls = true;
+    }
+  }
+  if (film.getAttribute('src') !== playback || film.error) film.src = playback;
   film.currentTime = start;
   film.play().catch(error => {
     if (cinema.open && error.name !== 'AbortError' && error.name !== 'NotAllowedError') {
@@ -112,8 +159,19 @@ cinema.addEventListener('click', event => {
   if (event.clientY < box.top || event.clientY > box.bottom || event.clientX < box.left || event.clientX > box.right) cinema.close();
 });
 cinema.addEventListener('close', () => {
+  download?.abort();
+  download = undefined;
+  loading.hidden = true;
+  film.controls = true;
   film.pause();
   selectFormat();
   returnTo?.focus({ preventScroll: true });
   updatePreview();
+});
+// Retain just the selected orientation while a visitor jumps between chapters.
+window.addEventListener('pagehide', event => {
+  if (!event.persisted) {
+    download?.abort();
+    releaseFilm();
+  }
 });
