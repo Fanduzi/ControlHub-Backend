@@ -19,11 +19,14 @@ func DetectMySQLFlavor(ctx context.Context, db *sql.DB) (ServerInfo, error) {
 	}
 
 	galeraActive := false
-	var statusName, statusVal sql.NullString
-	if err := db.QueryRowContext(ctx, `SHOW STATUS LIKE 'wsrep_on'`).Scan(&statusName, &statusVal); err == nil {
-		if strings.EqualFold(strings.TrimSpace(statusVal.String), "ON") {
+	var varName, varVal sql.NullString
+	if err := db.QueryRowContext(ctx, `SHOW VARIABLES LIKE 'wsrep_on'`).Scan(&varName, &varVal); err == nil {
+		v := strings.TrimSpace(varVal.String)
+		if strings.EqualFold(v, "ON") || v == "1" {
 			galeraActive = true
 		}
+	} else if err != sql.ErrNoRows && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(err)) {
+		return ServerInfo{Flavor: model.DBDiagFlavorUnknown}, err
 	}
 
 	return ClassifyMySQLFlavor(version.String, comment.String, galeraActive), nil
@@ -107,6 +110,13 @@ func (s ServerInfo) SupportsReplicaStatusSyntax() bool {
 // SHOW ALL REPLICAS STATUS is available (MariaDB >= 10.5.1).
 func (s ServerInfo) SupportsShowAllReplicasStatus() bool {
 	return s.Flavor == model.DBDiagFlavorMariaDB && versionAtLeast(s.Major, s.Minor, s.Patch, 10, 5, 1)
+}
+
+// SupportsGroupReplication57 reports whether the server uses the MySQL 5.7
+// replication_group_members schema (without MEMBER_ROLE or
+// COUNT_TRANSACTIONS_REMOTE_APPLIED).
+func (s ServerInfo) SupportsGroupReplication57() bool {
+	return s.Flavor == model.DBDiagFlavorMySQL57 || s.Flavor == model.DBDiagFlavorPercona57
 }
 
 func versionAtLeast(maj, min, pat, wantMaj, wantMin, wantPat int) bool {

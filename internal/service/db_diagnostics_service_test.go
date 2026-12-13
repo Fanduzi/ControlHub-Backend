@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,24 +16,35 @@ import (
 )
 
 type fakeDBDiagRepo struct {
-	creds     map[uint64]model.DBDiagCredentialRecord
-	targets   map[uint64]model.DBDiagTarget
-	resources map[uint64]DBDiagLiveResourceInfo
-	snapshots []model.DBDiagSnapshotRecord
-	nextID    uint64
-	outScope  bool
+	mu           sync.Mutex
+	creds        map[uint64]model.DBDiagCredentialRecord
+	targets      map[uint64]model.DBDiagTarget
+	generations  map[uint64]uint64
+	resources    map[uint64]DBDiagLiveResourceInfo
+	snapshots    []model.DBDiagSnapshotRecord
+	nextID       uint64
+	outScope     bool
+	testAuditCnt int
+
+	recordTestErr     error
+	recordSnapshotErr error
+	onBeforeUpdate    func()
+	onBeforeTestWrite func()
 }
 
 func newFakeDBDiagRepo() *fakeDBDiagRepo {
 	return &fakeDBDiagRepo{
-		creds:     make(map[uint64]model.DBDiagCredentialRecord),
-		targets:   make(map[uint64]model.DBDiagTarget),
-		resources: make(map[uint64]DBDiagLiveResourceInfo),
-		nextID:    1,
+		creds:       make(map[uint64]model.DBDiagCredentialRecord),
+		targets:     make(map[uint64]model.DBDiagTarget),
+		generations: make(map[uint64]uint64),
+		resources:   make(map[uint64]DBDiagLiveResourceInfo),
+		nextID:      1,
 	}
 }
 
 func (f *fakeDBDiagRepo) ListCredentials(context.Context) ([]model.DBDiagCredential, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := make([]model.DBDiagCredential, 0, len(f.creds))
 	for _, c := range f.creds {
 		out = append(out, c.DBDiagCredential)
@@ -41,6 +53,8 @@ func (f *fakeDBDiagRepo) ListCredentials(context.Context) ([]model.DBDiagCredent
 }
 
 func (f *fakeDBDiagRepo) GetCredentialByID(_ context.Context, id uint64) (*model.DBDiagCredentialRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	c, ok := f.creds[id]
 	if !ok {
 		return nil, ErrDBDiagCredentialNotFound
@@ -50,6 +64,8 @@ func (f *fakeDBDiagRepo) GetCredentialByID(_ context.Context, id uint64) (*model
 }
 
 func (f *fakeDBDiagRepo) CreateCredentialWithAudit(_ context.Context, _ uint64, rec model.DBDiagCredentialRecord, now time.Time) (model.DBDiagCredential, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	rec.ID = f.nextID
 	f.nextID++
 	rec.Version = 1
@@ -60,12 +76,17 @@ func (f *fakeDBDiagRepo) CreateCredentialWithAudit(_ context.Context, _ uint64, 
 	return rec.DBDiagCredential, nil
 }
 
-func (f *fakeDBDiagRepo) UpdateCredentialWithAudit(_ context.Context, actorUserID, id uint64, name string, newCT, newKeyID *string, expectedVersion *uint64, now time.Time) (model.DBDiagCredential, error) {
+func (f *fakeDBDiagRepo) UpdateCredentialWithAudit(_ context.Context, actorUserID, id uint64, name string, newCT, newKeyID *string, loadedVersion uint64, expectedVersion *uint64, now time.Time) (model.DBDiagCredential, error) {
+	if f.onBeforeUpdate != nil {
+		f.onBeforeUpdate()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	cur, ok := f.creds[id]
 	if !ok {
 		return model.DBDiagCredential{}, ErrDBDiagCredentialNotFound
 	}
-	if expectedVersion != nil && cur.Version != *expectedVersion {
+	if cur.Version != loadedVersion || (expectedVersion != nil && cur.Version != *expectedVersion) {
 		return model.DBDiagCredential{}, ErrDBDiagCredentialConflict
 	}
 	cur.Name = name
@@ -73,6 +94,10 @@ func (f *fakeDBDiagRepo) UpdateCredentialWithAudit(_ context.Context, actorUserI
 		cur.DSNCiphertext = *newCT
 		cur.KeyID = *newKeyID
 		cur.RotatedAt = now
+		cur.LastTestedAt = nil
+		cur.LastTestFlavor = nil
+		cur.LastTestVersion = nil
+		cur.LastCapabilities = nil
 	}
 	cur.Version++
 	u := actorUserID
@@ -83,6 +108,8 @@ func (f *fakeDBDiagRepo) UpdateCredentialWithAudit(_ context.Context, actorUserI
 }
 
 func (f *fakeDBDiagRepo) DeleteCredentialWithAudit(_ context.Context, _, id uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if _, ok := f.creds[id]; !ok {
 		return ErrDBDiagCredentialNotFound
 	}
@@ -95,27 +122,43 @@ func (f *fakeDBDiagRepo) DeleteCredentialWithAudit(_ context.Context, _, id uint
 	return nil
 }
 
-func (f *fakeDBDiagRepo) RecordCredentialTestWithAudit(_ context.Context, _, id uint64, flavor, version string, caps *model.DBDiagCapabilities, _, _ bool, now time.Time) error {
+func (f *fakeDBDiagRepo) RecordCredentialTestWithAudit(_ context.Context, _, id, expectedVersion uint64, flavor, version string, caps *model.DBDiagCapabilities, _, _ bool, now time.Time) error {
+	if f.onBeforeTestWrite != nil {
+		f.onBeforeTestWrite()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recordTestErr != nil {
+		return f.recordTestErr
+	}
 	cur, ok := f.creds[id]
 	if !ok {
 		return ErrDBDiagCredentialNotFound
 	}
+	if cur.Version != expectedVersion {
+		return ErrDBDiagCredentialConflict
+	}
 	t := now
 	cur.LastTestedAt = &t
+	cur.LastTestFlavor = nil
 	if flavor != "" {
 		fl := flavor
 		cur.LastTestFlavor = &fl
 	}
+	cur.LastTestVersion = nil
 	if version != "" {
 		v := version
 		cur.LastTestVersion = &v
 	}
 	cur.LastCapabilities = caps
 	f.creds[id] = cur
+	f.testAuditCnt++
 	return nil
 }
 
 func (f *fakeDBDiagRepo) GetLiveResourceInfo(_ context.Context, resourceID uint64) (*DBDiagLiveResourceInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	r, ok := f.resources[resourceID]
 	if !ok {
 		return nil, nil
@@ -125,6 +168,8 @@ func (f *fakeDBDiagRepo) GetLiveResourceInfo(_ context.Context, resourceID uint6
 }
 
 func (f *fakeDBDiagRepo) ListTargets(context.Context) ([]model.DBDiagTarget, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := make([]model.DBDiagTarget, 0, len(f.targets))
 	for _, t := range f.targets {
 		out = append(out, t)
@@ -133,6 +178,8 @@ func (f *fakeDBDiagRepo) ListTargets(context.Context) ([]model.DBDiagTarget, err
 }
 
 func (f *fakeDBDiagRepo) GetTargetByID(_ context.Context, id uint64) (*model.DBDiagTarget, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	t, ok := f.targets[id]
 	if !ok {
 		return nil, ErrDBDiagTargetNotFound
@@ -142,6 +189,8 @@ func (f *fakeDBDiagRepo) GetTargetByID(_ context.Context, id uint64) (*model.DBD
 }
 
 func (f *fakeDBDiagRepo) GetTargetWithLiveStateByResourceID(_ context.Context, resourceID uint64) (*DBDiagTargetWithLiveState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.outScope {
 		return &DBDiagTargetWithLiveState{OutOfScope: true}, nil
 	}
@@ -156,13 +205,18 @@ func (f *fakeDBDiagRepo) GetTargetWithLiveStateByResourceID(_ context.Context, r
 }
 
 func (f *fakeDBDiagRepo) CreateTargetWithAudit(_ context.Context, _ uint64, rec model.DBDiagTarget, now time.Time) (model.DBDiagTarget, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, existing := range f.targets {
 		if existing.ResourceID == rec.ResourceID {
 			return model.DBDiagTarget{}, ErrDBDiagTargetConflict
 		}
 	}
+	nextGen := f.generations[rec.ResourceID] + 1
+	f.generations[rec.ResourceID] = nextGen
 	rec.ID = f.nextID
 	f.nextID++
+	rec.TargetGeneration = nextGen
 	rec.Version = 1
 	rec.CreatedAt = now
 	rec.UpdatedAt = now
@@ -170,17 +224,28 @@ func (f *fakeDBDiagRepo) CreateTargetWithAudit(_ context.Context, _ uint64, rec 
 	return rec, nil
 }
 
-func (f *fakeDBDiagRepo) UpdateTargetWithAudit(_ context.Context, actorUserID uint64, rec model.DBDiagTarget, bumpGen bool, expectedVersion *uint64, now time.Time) (model.DBDiagTarget, error) {
+func (f *fakeDBDiagRepo) UpdateTargetWithAudit(_ context.Context, actorUserID uint64, rec model.DBDiagTarget, bumpGen bool, loadedVersion uint64, expectedVersion *uint64, now time.Time) (model.DBDiagTarget, error) {
+	if f.onBeforeUpdate != nil {
+		f.onBeforeUpdate()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	cur, ok := f.targets[rec.ID]
 	if !ok {
 		return model.DBDiagTarget{}, ErrDBDiagTargetNotFound
 	}
-	if expectedVersion != nil && cur.Version != *expectedVersion {
+	if cur.Version != loadedVersion || (expectedVersion != nil && cur.Version != *expectedVersion) {
 		return model.DBDiagTarget{}, ErrDBDiagTargetConflict
 	}
 	rec.TargetGeneration = cur.TargetGeneration
 	if bumpGen {
-		rec.TargetGeneration++
+		nextGen := f.generations[cur.ResourceID]
+		if cur.TargetGeneration > nextGen {
+			nextGen = cur.TargetGeneration
+		}
+		nextGen++
+		f.generations[cur.ResourceID] = nextGen
+		rec.TargetGeneration = nextGen
 	}
 	rec.Version = cur.Version + 1
 	u := actorUserID
@@ -191,6 +256,8 @@ func (f *fakeDBDiagRepo) UpdateTargetWithAudit(_ context.Context, actorUserID ui
 }
 
 func (f *fakeDBDiagRepo) DeleteTargetWithAudit(_ context.Context, _, id uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if _, ok := f.targets[id]; !ok {
 		return ErrDBDiagTargetNotFound
 	}
@@ -198,40 +265,91 @@ func (f *fakeDBDiagRepo) DeleteTargetWithAudit(_ context.Context, _, id uint64) 
 	return nil
 }
 
-func (f *fakeDBDiagRepo) GetLatestSnapshotSummary(_ context.Context, resourceID, targetGen uint64) (*model.DBDiagSnapshotRecord, error) {
-	for i := len(f.snapshots) - 1; i >= 0; i-- {
-		s := f.snapshots[i]
-		if s.ResourceID == resourceID && s.TargetGeneration == targetGen {
-			cp := s
-			return &cp, nil
+func (f *fakeDBDiagRepo) RecordOverviewSnapshot(_ context.Context, snap DBDiagOverviewSnapshotWrite) (DBDiagOverviewSnapshotWriteResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recordSnapshotErr != nil {
+		return DBDiagOverviewSnapshotWriteResult{}, f.recordSnapshotErr
+	}
+	var currentTarget *model.DBDiagTarget
+	for _, t := range f.targets {
+		if t.ResourceID == snap.ResourceID {
+			cp := t
+			currentTarget = &cp
+			break
 		}
 	}
-	return nil, nil
-}
+	if currentTarget == nil || currentTarget.TargetGeneration != snap.ExpectedGeneration {
+		return DBDiagOverviewSnapshotWriteResult{
+			Persisted:    false,
+			StaleBinding: true,
+			Status:       snap.Status,
+		}, nil
+	}
 
-func (f *fakeDBDiagRepo) InsertSnapshot(_ context.Context, snap DBDiagSnapshotInsert) (uint64, error) {
+	var delta *uint64
+	if snap.DeadlockTotal != nil {
+		hasNewer := false
+		var latestPrev *model.DBDiagSnapshotRecord
+		for i := range f.snapshots {
+			s := f.snapshots[i]
+			if s.ResourceID != snap.ResourceID || s.TargetGeneration != currentTarget.TargetGeneration {
+				continue
+			}
+			if s.CapturedAt.After(snap.CapturedAt) {
+				hasNewer = true
+				break
+			}
+			if _, ok := ExtractDeadlockTotalFromSummary(s.SummaryJSON); ok {
+				if latestPrev == nil || s.CapturedAt.After(latestPrev.CapturedAt) || (s.CapturedAt.Equal(latestPrev.CapturedAt) && s.ID > latestPrev.ID) {
+					cp := s
+					latestPrev = &cp
+				}
+			}
+		}
+		if !hasNewer && latestPrev != nil {
+			if prevTotal, ok := ExtractDeadlockTotalFromSummary(latestPrev.SummaryJSON); ok && *snap.DeadlockTotal >= prevTotal {
+				d := *snap.DeadlockTotal - prevTotal
+				delta = &d
+			}
+		}
+	}
+
+	status := snap.Status
+	summaryJSON := snap.SummaryJSON
+	if snap.FinalizeWithDelta != nil {
+		status, summaryJSON = snap.FinalizeWithDelta(delta)
+	}
 	id := uint64(len(f.snapshots) + 1)
 	f.snapshots = append(f.snapshots, model.DBDiagSnapshotRecord{
 		ID:               id,
 		ResourceID:       snap.ResourceID,
-		TargetGeneration: snap.TargetGeneration,
+		TargetGeneration: currentTarget.TargetGeneration,
 		Engine:           snap.Engine,
 		ServerFlavor:     snap.ServerFlavor,
 		CapturedAt:       snap.CapturedAt,
-		Status:           snap.Status,
+		Status:           status,
 		ActiveSessions:   snap.ActiveSessions,
 		BlockedSessions:  snap.BlockedSessions,
 		MaxLockWaitMs:    snap.MaxLockWaitMs,
 		MaxTrxAgeSec:     snap.MaxTrxAgeSec,
 		ReplicationLagMs: snap.ReplicationLagMs,
-		DeadlockDelta:    snap.DeadlockDelta,
-		SummaryJSON:      json.RawMessage(snap.SummaryJSON),
+		DeadlockDelta:    delta,
+		SummaryJSON:      json.RawMessage(summaryJSON),
 		ErrorCode:        snap.ErrorCode,
 	})
-	return id, nil
+	return DBDiagOverviewSnapshotWriteResult{
+		ID:            id,
+		Persisted:     true,
+		StaleBinding:  false,
+		Status:        status,
+		DeadlockDelta: delta,
+	}, nil
 }
 
 func (f *fakeDBDiagRepo) ListSnapshots(_ context.Context, resourceID, targetGen uint64, _, _ int) ([]model.DBDiagSnapshotRecord, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []model.DBDiagSnapshotRecord
 	for i := len(f.snapshots) - 1; i >= 0; i-- {
 		s := f.snapshots[i]
@@ -243,18 +361,42 @@ func (f *fakeDBDiagRepo) ListSnapshots(_ context.Context, resourceID, targetGen 
 }
 
 type fakeDBDiagCollector struct {
+	probeFn    func(ctx context.Context, dsn, kind string, policy dbdiag.DSNPolicy) (dbdiag.ProbeResult, error)
+	overviewFn func(ctx context.Context, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, thresholds model.DBDiagThresholds) (dbdiag.OverviewResult, error)
+
 	probeRes    dbdiag.ProbeResult
 	probeErr    error
 	overviewRes dbdiag.OverviewResult
 	overviewErr error
 }
 
-func (f *fakeDBDiagCollector) ProbeCredential(context.Context, string, string, dbdiag.DSNPolicy) (dbdiag.ProbeResult, error) {
+func (f *fakeDBDiagCollector) ProbeCredential(ctx context.Context, dsn, kind string, policy dbdiag.DSNPolicy) (dbdiag.ProbeResult, error) {
+	if f.probeFn != nil {
+		return f.probeFn(ctx, dsn, kind, policy)
+	}
 	return f.probeRes, f.probeErr
 }
 
-func (f *fakeDBDiagCollector) CollectOverview(context.Context, string, dbdiag.DSNPolicy, dbdiag.TargetPin, model.DBDiagThresholds) (dbdiag.OverviewResult, error) {
+func (f *fakeDBDiagCollector) CollectOverview(ctx context.Context, dsn string, policy dbdiag.DSNPolicy, pin dbdiag.TargetPin, thresholds model.DBDiagThresholds) (dbdiag.OverviewResult, error) {
+	if f.overviewFn != nil {
+		return f.overviewFn(ctx, dsn, policy, pin, thresholds)
+	}
 	return f.overviewRes, f.overviewErr
+}
+
+func makeFullThresholdsInput(lockWarn, lockCrit, trxWarn, trxCrit uint64, lagWarn, lagCrit int64, blkWarn, blkCrit, dlWarn, dlCrit uint64) *model.DBDiagThresholdsInput {
+	return &model.DBDiagThresholdsInput{
+		LockWaitWarningMs:        &lockWarn,
+		LockWaitCriticalMs:       &lockCrit,
+		TrxAgeWarningSec:         &trxWarn,
+		TrxAgeCriticalSec:        &trxCrit,
+		ReplicationLagWarningMs:  &lagWarn,
+		ReplicationLagCriticalMs: &lagCrit,
+		BlockedSessionsWarning:   &blkWarn,
+		BlockedSessionsCritical:  &blkCrit,
+		DeadlockDeltaWarning:     &dlWarn,
+		DeadlockDeltaCritical:    &dlCrit,
+	}
 }
 
 func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
@@ -300,7 +442,6 @@ func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
 	scopedAdmin := AuthenticatedUser{ID: 2, Role: "admin", AccessMode: model.AccessModeScoped, AccessScope: model.AccessScope{Unrestricted: false, TeamIDs: []uint64{1}}}
 	scopedEditor := AuthenticatedUser{ID: 3, Role: "editor", AccessMode: model.AccessModeScoped, AccessScope: model.AccessScope{Unrestricted: false, TeamIDs: []uint64{1}}}
 
-	// 1. Scoped admin and editor are rejected from admin credential creation.
 	for _, actor := range []AuthenticatedUser{scopedAdmin, scopedEditor} {
 		if _, err := svc.CreateCredential(context.Background(), actor, model.DBDiagCredentialCreateRequest{
 			Name: "bad", Engine: "mysql", CredentialKind: "diagnostic_ro", DSN: "diag:pw@tcp(10.0.1.10:3306)/?tls=true",
@@ -309,7 +450,6 @@ func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
 		}
 	}
 
-	// 2. Global admin creates credential & target; host mismatch refuses with drift.
 	cred, err := svc.CreateCredential(context.Background(), globalAdmin, model.DBDiagCredentialCreateRequest{
 		Name: "orders-ro", Engine: "mysql", CredentialKind: "diagnostic_ro", DSN: "diag:pw@tcp(10.0.1.10:3306)/?tls=true",
 	})
@@ -323,7 +463,6 @@ func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
 		t.Fatalf("CreateTarget: %v", err)
 	}
 
-	// 3. Production MFA enforced fail-closed on GetOverview & GetHistory.
 	mfaMissingCtx := WithActorMFAState(context.Background(), false, true)
 	if _, err := svc.GetOverview(mfaMissingCtx, globalAdmin, 10); !errors.Is(err, ErrMFAEnrollmentRequired) {
 		t.Fatalf("GetOverview without MFA expected ErrMFAEnrollmentRequired, got %v", err)
@@ -332,7 +471,6 @@ func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
 		t.Fatalf("GetHistory without MFA expected ErrMFAEnrollmentRequired, got %v", err)
 	}
 
-	// 4. Whole-instance session detail redaction: global admin sees rows; scoped editor sees aggregates only!
 	mfaOKCtx := WithActorMFAState(context.Background(), true, true)
 	adminOv, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
 	if err != nil {
@@ -353,7 +491,6 @@ func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
 		t.Fatalf("scoped editor must still receive aggregate counts: %+v", scopedOv.Locks)
 	}
 
-	// 5. Endpoint drift in live CMDB refuses overview with ErrDBDiagTargetDrift; rebinding bumps generation and isolates history.
 	live := repo.resources[10]
 	live.ProfileHost = "10.0.1.99"
 	repo.resources[10] = live
@@ -361,7 +498,6 @@ func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
 		t.Fatalf("drifted CMDB host expected ErrDBDiagTargetDrift, got %v", err)
 	}
 
-	// Rotate credential to new host and rebind endpoint -> generation increments from 1 to 2.
 	newDSN := "diag:pw@tcp(10.0.1.99:3306)/?tls=true"
 	if _, err := svc.UpdateCredential(context.Background(), globalAdmin, cred.ID, model.DBDiagCredentialUpdateRequest{DSN: &newDSN}); err != nil {
 		t.Fatalf("rotate cred DSN: %v", err)
@@ -381,9 +517,316 @@ func TestDBDiagnosticsService_SecurityAndScopeBoundaries(t *testing.T) {
 		t.Fatalf("expected 0 generation-1 snapshots leaked after rebind to generation 2, got %+v", histAfterRebind)
 	}
 
-	// 6. Out-of-scope target returns 404 (not existence leak).
 	repo.outScope = true
 	if _, err := svc.GetOverview(mfaOKCtx, scopedEditor, 10); !errors.Is(err, ErrDBDiagTargetNotFound) {
 		t.Fatalf("out-of-scope target expected ErrDBDiagTargetNotFound, got %v", err)
 	}
+}
+
+func TestDBDiagnosticsService_HardeningRegressions(t *testing.T) {
+	kr, err := credvault.NewKeyring("k1", bytes.Repeat([]byte{0x44}, credvault.KeySizeBytes), nil)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+	globalAdmin := AuthenticatedUser{ID: 1, Role: "admin", AccessMode: model.AccessModeGlobal, AccessScope: model.UnrestrictedAccessScope()}
+	mfaOKCtx := WithActorMFAState(context.Background(), true, true)
+
+	newFixture := func() (*DBDiagnosticsService, *fakeDBDiagRepo, *fakeDBDiagCollector, model.DBDiagCredential, model.DBDiagTarget) {
+		repo := newFakeDBDiagRepo()
+		repo.resources[10] = DBDiagLiveResourceInfo{
+			ResourceID: 10, ResourceName: "orders-db", ResourceType: "database_instance",
+			EnvironmentID: 1, EnvironmentName: "staging", EnvironmentTier: "staging",
+			ProfileEngine: "mysql", ProfileHost: "10.0.1.10", ProfilePort: 3306,
+		}
+		col := &fakeDBDiagCollector{
+			probeRes: dbdiag.ProbeResult{
+				Server:       dbdiag.ServerInfo{Flavor: model.DBDiagFlavorMySQL84, Version: "8.4.3"},
+				Capabilities: model.DBDiagCapabilities{Sessions: "available", Locks: "available", Replication: "available", Deadlocks: "available", SlowDigests: "available", Galera: "unsupported"},
+			},
+			overviewRes: dbdiag.OverviewResult{
+				Server:       dbdiag.ServerInfo{Flavor: model.DBDiagFlavorMySQL84, Version: "8.4.3"},
+				Status:       model.DBDiagStatusHealthy,
+				CapturedAt:   time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC),
+				Capabilities: model.DBDiagCapabilities{Sessions: "available", Locks: "available", Replication: "available", Deadlocks: "available", SlowDigests: "available", Galera: "unsupported"},
+				Locks:        model.DBDiagLockSummary{Status: "available"},
+				Replication:  model.DBDiagReplicationSummary{Status: "available", Role: "standalone"},
+				Deadlocks:    model.DBDiagDeadlocksSummary{Status: "available", MetricEnabled: true},
+				SlowDigests:  model.DBDiagSlowDigestsSummary{Status: "available"},
+			},
+		}
+		svc := NewDBDiagnosticsService(repo, kr, col, config.DBDiagnosticsConfig{IsProduction: false, AllowPrivate: true}, nil)
+		cred, err := svc.CreateCredential(context.Background(), globalAdmin, model.DBDiagCredentialCreateRequest{
+			Name: "ro-cred", Engine: "mysql", CredentialKind: "diagnostic_ro", DSN: "diag:pw@tcp(10.0.1.10:3306)/",
+		})
+		if err != nil {
+			t.Fatalf("CreateCredential: %v", err)
+		}
+		target, err := svc.CreateTarget(context.Background(), globalAdmin, model.DBDiagTargetCreateRequest{
+			ResourceID: 10, Engine: "mysql", DiagCredentialID: cred.ID,
+		})
+		if err != nil {
+			t.Fatalf("CreateTarget: %v", err)
+		}
+		return svc, repo, col, cred, target
+	}
+
+	t.Run("P0-1: delete + recreate advances generation even with 0 snapshots and drops late old-gen completion", func(t *testing.T) {
+		svc, repo, col, cred, target := newFixture()
+		if target.TargetGeneration != 1 {
+			t.Fatalf("initial generation = %d, want 1", target.TargetGeneration)
+		}
+		// Delete without writing any snapshot, then recreate -> generation MUST be 2!
+		if err := svc.DeleteTarget(context.Background(), globalAdmin, target.ID); err != nil {
+			t.Fatalf("DeleteTarget: %v", err)
+		}
+		recreated, err := svc.CreateTarget(context.Background(), globalAdmin, model.DBDiagTargetCreateRequest{
+			ResourceID: 10, Engine: "mysql", DiagCredentialID: cred.ID,
+		})
+		if err != nil {
+			t.Fatalf("recreate target: %v", err)
+		}
+		if recreated.TargetGeneration != 2 {
+			t.Fatalf("recreated generation after 0-snapshot delete = %d, want 2", recreated.TargetGeneration)
+		}
+
+		// Simulate an in-flight overview on generation 2 while target is deleted and recreated as generation 3.
+		dlTen := uint64(10)
+		col.overviewFn = func(context.Context, string, dbdiag.DSNPolicy, dbdiag.TargetPin, model.DBDiagThresholds) (dbdiag.OverviewResult, error) {
+			if err := svc.DeleteTarget(context.Background(), globalAdmin, recreated.ID); err != nil {
+				return dbdiag.OverviewResult{}, err
+			}
+			t3, err := svc.CreateTarget(context.Background(), globalAdmin, model.DBDiagTargetCreateRequest{
+				ResourceID: 10, Engine: "mysql", DiagCredentialID: cred.ID,
+			})
+			if err != nil {
+				return dbdiag.OverviewResult{}, err
+			}
+			if t3.TargetGeneration != 3 {
+				t.Errorf("generation 3 expected, got %d", t3.TargetGeneration)
+			}
+			ov := col.overviewRes
+			ov.Deadlocks.TotalCount = &dlTen
+			return ov, nil
+		}
+		if _, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10); err != nil {
+			t.Fatalf("in-flight GetOverview: %v", err)
+		}
+		// Late gen-2 completion must NOT have been persisted into gen 2 or gen 3!
+		if len(repo.snapshots) != 0 {
+			t.Fatalf("expected 0 snapshots persisted from stale gen-2 completion, got %+v", repo.snapshots)
+		}
+		// First observation on gen 3 must start with empty history and Delta=nil.
+		col.overviewFn = nil
+		dlEleven := uint64(11)
+		col.overviewRes.Deadlocks.TotalCount = &dlEleven
+		ov3, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+		if err != nil {
+			t.Fatalf("gen-3 first GetOverview: %v", err)
+		}
+		if ov3.TargetGeneration != 3 || ov3.Deadlocks.Delta != nil {
+			t.Fatalf("gen-3 first overview must have gen=3 and delta=nil, got gen=%d delta=%v", ov3.TargetGeneration, ov3.Deadlocks.Delta)
+		}
+	})
+
+	t.Run("P1-9: stale partial edit without expectedVersion returns conflict for both targets and credentials", func(t *testing.T) {
+		svc, repo, _, cred, target := newFixture()
+		enabledFalse := false
+		// Simulate concurrent target update advancing version from 1 -> 2 after read, before locked write.
+		repo.onBeforeUpdate = func() {
+			repo.mu.Lock()
+			cur := repo.targets[target.ID]
+			cur.Version++
+			repo.targets[target.ID] = cur
+			repo.mu.Unlock()
+		}
+		if _, err := svc.UpdateTarget(context.Background(), globalAdmin, target.ID, model.DBDiagTargetUpdateRequest{
+			Enabled: &enabledFalse,
+		}); !errors.Is(err, ErrDBDiagTargetConflict) {
+			t.Fatalf("stale partial target update without expectedVersion = %v, want ErrDBDiagTargetConflict", err)
+		}
+
+		// Simulate concurrent credential rotation advancing version from 1 -> 2 after read, before locked write.
+		repo.onBeforeUpdate = func() {
+			repo.mu.Lock()
+			cur := repo.creds[cred.ID]
+			cur.Version++
+			repo.creds[cred.ID] = cur
+			repo.mu.Unlock()
+		}
+		renamed := "renamed-stale"
+		if _, err := svc.UpdateCredential(context.Background(), globalAdmin, cred.ID, model.DBDiagCredentialUpdateRequest{
+			Name: &renamed,
+		}); !errors.Is(err, ErrDBDiagCredentialConflict) {
+			t.Fatalf("stale partial credential update without expectedVersion = %v, want ErrDBDiagCredentialConflict", err)
+		}
+	})
+
+	t.Run("P1-10: DSN rotation clears last-test metadata, rename preserves it, mid-probe rotation rejects stale test write", func(t *testing.T) {
+		svc, repo, col, cred, _ := newFixture()
+		if _, err := svc.TestCredential(context.Background(), globalAdmin, cred.ID); err != nil {
+			t.Fatalf("initial TestCredential: %v", err)
+		}
+		afterTest, _ := repo.GetCredentialByID(context.Background(), cred.ID)
+		if afterTest.LastTestedAt == nil || afterTest.LastTestFlavor == nil || afterTest.LastCapabilities == nil {
+			t.Fatalf("expected populated last-test metadata, got %+v", afterTest)
+		}
+
+		// Rename only preserves last-test metadata.
+		newName := "ro-cred-renamed"
+		renamed, err := svc.UpdateCredential(context.Background(), globalAdmin, cred.ID, model.DBDiagCredentialUpdateRequest{Name: &newName})
+		if err != nil {
+			t.Fatalf("rename credential: %v", err)
+		}
+		if renamed.LastTestedAt == nil || renamed.LastTestFlavor == nil {
+			t.Fatalf("rename should preserve last-test metadata, got %+v", renamed)
+		}
+
+		// DSN rotation clears all 4 last-test columns.
+		rotDSN := "diag2:pw2@tcp(10.0.1.10:3306)/"
+		rotated, err := svc.UpdateCredential(context.Background(), globalAdmin, cred.ID, model.DBDiagCredentialUpdateRequest{DSN: &rotDSN})
+		if err != nil {
+			t.Fatalf("rotate credential: %v", err)
+		}
+		if rotated.LastTestedAt != nil || rotated.LastTestFlavor != nil || rotated.LastTestVersion != nil || rotated.LastCapabilities != nil {
+			t.Fatalf("DSN rotation must clear all last-test columns, got %+v", rotated)
+		}
+
+		// Rotation while probe is in flight MUST NOT overwrite metadata or record stale audit.
+		auditBefore := repo.testAuditCnt
+		col.probeFn = func(context.Context, string, string, dbdiag.DSNPolicy) (dbdiag.ProbeResult, error) {
+			rot2 := "diag3:pw3@tcp(10.0.1.10:3306)/"
+			if _, rErr := svc.UpdateCredential(context.Background(), globalAdmin, cred.ID, model.DBDiagCredentialUpdateRequest{DSN: &rot2}); rErr != nil {
+				return dbdiag.ProbeResult{}, rErr
+			}
+			return col.probeRes, nil
+		}
+		if _, err := svc.TestCredential(context.Background(), globalAdmin, cred.ID); !errors.Is(err, ErrDBDiagCredentialConflict) {
+			t.Fatalf("in-flight rotated probe expected ErrDBDiagCredentialConflict, got %v", err)
+		}
+		afterRace, _ := repo.GetCredentialByID(context.Background(), cred.ID)
+		if afterRace.LastTestedAt != nil || repo.testAuditCnt != auditBefore {
+			t.Fatalf("stale probe must not write metadata or audit: cred=%+v audits=%d (was %d)", afterRace, repo.testAuditCnt, auditBefore)
+		}
+	})
+
+	t.Run("P1-11: persistence failures propagate on overview success, overview unreachable, and probe paths", func(t *testing.T) {
+		svc, repo, col, cred, _ := newFixture()
+		dbDown := errors.New("storage write failed")
+
+		repo.recordSnapshotErr = dbDown
+		if _, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10); !errors.Is(err, dbDown) {
+			t.Fatalf("overview success snapshot write failure swallowed: got %v, want %v", err, dbDown)
+		}
+
+		col.overviewErr = dbdiag.ErrTargetUnreachable
+		if _, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10); !errors.Is(err, dbDown) {
+			t.Fatalf("overview unreachable snapshot write failure swallowed: got %v, want %v", err, dbDown)
+		}
+
+		repo.recordTestErr = dbDown
+		col.probeErr = dbdiag.ErrTargetUnreachable
+		if _, err := svc.TestCredential(context.Background(), globalAdmin, cred.ID); !errors.Is(err, dbDown) {
+			t.Fatalf("failed probe metadata write failure swallowed: got %v, want %v", err, dbDown)
+		}
+	})
+
+	t.Run("P1-12: serialized deadlock delta handles simultaneous 11/11, out-of-order late sample, and counter reset", func(t *testing.T) {
+		svc, _, col, _, _ := newFixture()
+		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		t1 := t0.Add(5 * time.Second)
+		t2 := t0.Add(10 * time.Second)
+
+		// Baseline total = 10 -> first sample has Delta = nil.
+		dl10 := uint64(10)
+		col.overviewRes.CapturedAt = t0
+		col.overviewRes.Deadlocks.TotalCount = &dl10
+		ov0, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+		if err != nil || ov0.Deadlocks.Delta != nil {
+			t.Fatalf("baseline overview: ov=%+v err=%v", ov0.Deadlocks, err)
+		}
+
+		// Two simultaneous readings at t1 both seeing total=11 -> deltas MUST be 1 and 0 (never 1 and 1!).
+		dl11 := uint64(11)
+		col.overviewRes.CapturedAt = t1
+		col.overviewRes.Deadlocks.TotalCount = &dl11
+		ov1a, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+		if err != nil || ov1a.Deadlocks.Delta == nil || *ov1a.Deadlocks.Delta != 1 {
+			t.Fatalf("first 11 reading expected delta=1, got %+v err=%v", ov1a.Deadlocks, err)
+		}
+		ov1b, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+		if err != nil || ov1b.Deadlocks.Delta == nil || *ov1b.Deadlocks.Delta != 0 {
+			t.Fatalf("second simultaneous 11 reading expected delta=0, got %+v err=%v", ov1b.Deadlocks, err)
+		}
+
+		// Advance to t2 with total=15 (delta=4).
+		dl15 := uint64(15)
+		col.overviewRes.CapturedAt = t2
+		col.overviewRes.Deadlocks.TotalCount = &dl15
+		ov2, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+		if err != nil || ov2.Deadlocks.Delta == nil || *ov2.Deadlocks.Delta != 4 {
+			t.Fatalf("t2 reading expected delta=4, got %+v err=%v", ov2.Deadlocks, err)
+		}
+
+		// Out-of-order late sample at t1+2s with total=13 -> newer t2 already committed -> delta MUST be nil!
+		dl13 := uint64(13)
+		col.overviewRes.CapturedAt = t1.Add(2 * time.Second)
+		col.overviewRes.Deadlocks.TotalCount = &dl13
+		ovLate, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+		if err != nil || ovLate.Deadlocks.Delta != nil {
+			t.Fatalf("out-of-order late sample must leave delta=nil, got %+v err=%v", ovLate.Deadlocks, err)
+		}
+
+		// Counter reset at t2+5s with total=2 (< prior 15) -> delta MUST be nil!
+		dl2 := uint64(2)
+		col.overviewRes.CapturedAt = t2.Add(5 * time.Second)
+		col.overviewRes.Deadlocks.TotalCount = &dl2
+		ovReset, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+		if err != nil || ovReset.Deadlocks.Delta != nil {
+			t.Fatalf("counter reset below prior total must leave delta=nil, got %+v err=%v", ovReset.Deadlocks, err)
+		}
+	})
+
+	t.Run("P1-13: thresholds reject partial/null objects and preserve explicit zero when all 10 fields provided", func(t *testing.T) {
+		svc, _, _, cred, target := newFixture()
+		onlyOne := uint64(1000)
+
+		// Partial object on UpdateTarget -> ErrValidationFailed.
+		if _, err := svc.UpdateTarget(context.Background(), globalAdmin, target.ID, model.DBDiagTargetUpdateRequest{
+			Thresholds:    &model.DBDiagThresholdsInput{LockWaitWarningMs: &onlyOne},
+			ThresholdsSet: true,
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("partial thresholds on update expected ErrValidationFailed, got %v", err)
+		}
+
+		// Explicit null thresholds on UpdateTarget -> ErrValidationFailed.
+		if _, err := svc.UpdateTarget(context.Background(), globalAdmin, target.ID, model.DBDiagTargetUpdateRequest{
+			Thresholds:    nil,
+			ThresholdsSet: true,
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("null thresholds on update expected ErrValidationFailed, got %v", err)
+		}
+
+		// Complete 10-field object with intentional zeros succeeds and preserves zero!
+		updated, err := svc.UpdateTarget(context.Background(), globalAdmin, target.ID, model.DBDiagTargetUpdateRequest{
+			Thresholds:    makeFullThresholdsInput(0, 0, 60, 300, 0, 0, 1, 5, 1, 10),
+			ThresholdsSet: true,
+		})
+		if err != nil {
+			t.Fatalf("complete thresholds with explicit 0 failed: %v", err)
+		}
+		if updated.Thresholds.LockWaitWarningMs != 0 || updated.Thresholds.LockWaitCriticalMs != 0 || updated.Thresholds.TrxAgeWarningSec != 60 {
+			t.Fatalf("unexpected saved thresholds: %+v", updated.Thresholds)
+		}
+
+		// Partial object on CreateTarget -> ErrValidationFailed.
+		if _, err := svc.CreateTarget(context.Background(), globalAdmin, model.DBDiagTargetCreateRequest{
+			ResourceID:       10,
+			Engine:           "mysql",
+			DiagCredentialID: cred.ID,
+			Thresholds:       &model.DBDiagThresholdsInput{LockWaitWarningMs: &onlyOne},
+			ThresholdsSet:    true,
+		}); !errors.Is(err, ErrValidationFailed) {
+			t.Fatalf("partial thresholds on create expected ErrValidationFailed, got %v", err)
+		}
+	})
 }

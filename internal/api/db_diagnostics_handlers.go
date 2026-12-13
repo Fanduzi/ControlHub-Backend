@@ -173,11 +173,30 @@ func handleCreateDBDiagTarget(svc dbDiagnosticsAPI) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		var req model.DBDiagTargetCreateRequest
-		if status, code, msg, ok := decodeGovernanceJSONBody(r, dbDiagMaxBodyBytes, false, &req); !ok {
+		raw, status, code, msg, ok := readBoundedJSONBytes(r, dbDiagMaxBodyBytes)
+		if !ok {
 			writeJSONError(w, status, code, msg)
 			return
 		}
+		var keyPresence map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &keyPresence); err != nil || keyPresence == nil {
+			writeJSONError(w, http.StatusBadRequest, "malformed_json", "request body must be a JSON object")
+			return
+		}
+		var req model.DBDiagTargetCreateRequest
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", "invalid request payload")
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			writeJSONError(w, http.StatusBadRequest, "malformed_json", "multiple JSON values are not allowed")
+			return
+		}
+		_, req.ThresholdsSet = keyPresence["thresholds"]
+
 		created, err := svc.CreateTarget(r.Context(), actor, req)
 		if err != nil {
 			writeDBDiagnosticsError(w, err)
@@ -227,6 +246,7 @@ func handleUpdateDBDiagTarget(svc dbDiagnosticsAPI) http.HandlerFunc {
 		_, req.MonitoredReplicaResourceIDsSet = keyPresence["monitoredReplicaResourceIds"]
 		_, req.TiCDCConfigSet = keyPresence["ticdcConfig"]
 		_, req.BinlogServerConfigSet = keyPresence["binlogServerConfig"]
+		_, req.ThresholdsSet = keyPresence["thresholds"]
 
 		updated, err := svc.UpdateTarget(r.Context(), actor, id, req)
 		if err != nil {

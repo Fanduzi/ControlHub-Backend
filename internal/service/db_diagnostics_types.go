@@ -64,10 +64,12 @@ type DBDiagTargetWithLiveState struct {
 	OutOfScope bool
 }
 
-// DBDiagSnapshotInsert carries one sanitized snapshot row for persistence.
-type DBDiagSnapshotInsert struct {
+// DBDiagOverviewSnapshotWrite carries one sanitized snapshot observation to be
+// serialized per target binding in a short control-plane transaction AFTER
+// remote collection completes.
+type DBDiagOverviewSnapshotWrite struct {
 	ResourceID          uint64
-	TargetGeneration    uint64
+	ExpectedGeneration  uint64
 	Engine              string
 	ServerFlavor        string
 	CapturedAt          time.Time
@@ -77,11 +79,24 @@ type DBDiagSnapshotInsert struct {
 	MaxLockWaitMs       *uint64
 	MaxTrxAgeSec        *uint64
 	ReplicationLagMs    *int64
-	DeadlockDelta       *uint64
+	DeadlockTotal       *uint64
 	PGXIDFreezeRatioPct *float64
 	PGInactiveSlotCount *uint64
 	SummaryJSON         string
 	ErrorCode           *string
+	// FinalizeWithDelta recomputes (status, summaryJSON) once the serialized
+	// deadlock delta is resolved under the target row lock.
+	FinalizeWithDelta func(delta *uint64) (status string, summaryJSON string)
+}
+
+// DBDiagOverviewSnapshotWriteResult reports the outcome of a generation-guarded
+// transactional snapshot write.
+type DBDiagOverviewSnapshotWriteResult struct {
+	ID            uint64
+	Persisted     bool
+	StaleBinding  bool
+	Status        string
+	DeadlockDelta *uint64
 }
 
 // DBDiagCollector defines the pure-Go database probe/overview collector seam.
@@ -96,19 +111,18 @@ type DBDiagnosticsRepository interface {
 	ListCredentials(ctx context.Context) ([]model.DBDiagCredential, error)
 	GetCredentialByID(ctx context.Context, id uint64) (*model.DBDiagCredentialRecord, error)
 	CreateCredentialWithAudit(ctx context.Context, actorUserID uint64, rec model.DBDiagCredentialRecord, now time.Time) (model.DBDiagCredential, error)
-	UpdateCredentialWithAudit(ctx context.Context, actorUserID, id uint64, name string, newCiphertext, newKeyID *string, expectedVersion *uint64, now time.Time) (model.DBDiagCredential, error)
+	UpdateCredentialWithAudit(ctx context.Context, actorUserID, id uint64, name string, newCiphertext, newKeyID *string, loadedVersion uint64, expectedVersion *uint64, now time.Time) (model.DBDiagCredential, error)
 	DeleteCredentialWithAudit(ctx context.Context, actorUserID, id uint64) error
-	RecordCredentialTestWithAudit(ctx context.Context, actorUserID, id uint64, flavor, version string, caps *model.DBDiagCapabilities, reachable, overprivileged bool, now time.Time) error
+	RecordCredentialTestWithAudit(ctx context.Context, actorUserID, id, expectedVersion uint64, flavor, version string, caps *model.DBDiagCapabilities, reachable, overprivileged bool, now time.Time) error
 
 	GetLiveResourceInfo(ctx context.Context, resourceID uint64) (*DBDiagLiveResourceInfo, error)
 	ListTargets(ctx context.Context) ([]model.DBDiagTarget, error)
 	GetTargetByID(ctx context.Context, id uint64) (*model.DBDiagTarget, error)
 	GetTargetWithLiveStateByResourceID(ctx context.Context, resourceID uint64) (*DBDiagTargetWithLiveState, error)
 	CreateTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.DBDiagTarget, now time.Time) (model.DBDiagTarget, error)
-	UpdateTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.DBDiagTarget, bumpGeneration bool, expectedVersion *uint64, now time.Time) (model.DBDiagTarget, error)
+	UpdateTargetWithAudit(ctx context.Context, actorUserID uint64, rec model.DBDiagTarget, bumpGeneration bool, loadedVersion uint64, expectedVersion *uint64, now time.Time) (model.DBDiagTarget, error)
 	DeleteTargetWithAudit(ctx context.Context, actorUserID, id uint64) error
 
-	GetLatestSnapshotSummary(ctx context.Context, resourceID, targetGeneration uint64) (*model.DBDiagSnapshotRecord, error)
-	InsertSnapshot(ctx context.Context, snap DBDiagSnapshotInsert) (uint64, error)
+	RecordOverviewSnapshot(ctx context.Context, snap DBDiagOverviewSnapshotWrite) (DBDiagOverviewSnapshotWriteResult, error)
 	ListSnapshots(ctx context.Context, resourceID, targetGeneration uint64, page, pageSize int) ([]model.DBDiagSnapshotRecord, int, error)
 }

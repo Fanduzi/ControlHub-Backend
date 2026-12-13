@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -24,8 +23,8 @@ type rawProcessRow struct {
 type rawTrxRow struct {
 	trxID        string
 	sessionID    uint64
-	startedAt    *time.Time
-	waitStartAt  *time.Time
+	trxAgeSec    *uint64
+	waitAgeMs    *uint64
 	rowsLocked   uint64
 	rowsModified uint64
 }
@@ -49,9 +48,18 @@ type rawLockWaitRow struct {
 // root blockers, and optional metadata lock waits strictly without selecting
 // PROCESSLIST.INFO, INNODB_TRX.trx_query, data_locks.LOCK_DATA,
 // INNODB_LOCKS.lock_data, or SHOW ENGINE INNODB STATUS.
-// It returns both the lock summary (with Status reflecting lock-table access)
-// and the independent sessions capability status.
-func CollectMySQLLocks(ctx context.Context, db *sql.DB, info ServerInfo, now time.Time) (model.DBDiagLockSummary, string) {
+//
+// It requires verified instance-wide PROCESS visibility before reporting a
+// numeric ActiveSessions count, computes aggregate counts independently of the
+// 200-row detail sample caps, and returns any transport/timeout error so the
+// collector can classify a mid-collection timeout as unreachable.
+func CollectMySQLLocks(
+	ctx context.Context,
+	db *sql.DB,
+	info ServerInfo,
+	hasProcessPriv bool,
+	grantsErr error,
+) (model.DBDiagLockSummary, string, error) {
 	out := model.DBDiagLockSummary{
 		Status:            model.DBDiagCapUnknown,
 		Sessions:          []model.DBDiagSessionItem{},
@@ -59,44 +67,125 @@ func CollectMySQLLocks(ctx context.Context, db *sql.DB, info ServerInfo, now tim
 		MetadataLockWaits: []model.DBDiagMetadataLockItem{},
 	}
 
-	procs, procErr := queryMySQLProcesslistSafe(ctx, db)
-	if procErr != nil {
-		if isMySQLAccessDenied(procErr) {
-			out.Status = model.DBDiagCapDenied
-			return out, model.DBDiagCapDenied
-		}
-		if isMySQLTableOrSyntaxUnsupported(procErr) {
-			out.Status = model.DBDiagCapUnsupported
-			return out, model.DBDiagCapUnsupported
-		}
-		return out, model.DBDiagCapUnknown
-	}
+	// Verify instance-wide session visibility before reading PROCESSLIST so an
+	// account without global PROCESS never publishes a misleading self-only 0.
 	sessionsCap := model.DBDiagCapAvailable
+	var procs []rawProcessRow
+	var procsTruncated bool
+	if grantsErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(grantsErr) {
+			return out, model.DBDiagCapUnknown, grantsErr
+		}
+		if isMySQLAccessDenied(grantsErr) {
+			sessionsCap = model.DBDiagCapDenied
+		} else {
+			sessionsCap = model.DBDiagCapUnknown
+		}
+	} else if !hasProcessPriv {
+		sessionsCap = model.DBDiagCapDenied
+	} else {
+		var procErr error
+		procs, procsTruncated, procErr = queryMySQLProcesslistSafe(ctx, db)
+		if procErr != nil {
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(procErr) {
+				return out, model.DBDiagCapUnknown, procErr
+			}
+			if isMySQLAccessDenied(procErr) {
+				sessionsCap = model.DBDiagCapDenied
+			} else if isMySQLTableOrSyntaxUnsupported(procErr) {
+				sessionsCap = model.DBDiagCapUnsupported
+			} else {
+				sessionsCap = model.DBDiagCapUnknown
+			}
+		}
+	}
 
-	trxRows, trxErr := queryMySQLInnoDBTrxSafe(ctx, db)
-	if trxErr != nil && isMySQLAccessDenied(trxErr) {
-		summary := BuildLockSummary(procs, nil, nil, now)
-		summary.Status = model.DBDiagCapDenied
+	trxRows, trxsTruncated, trxErr := queryMySQLInnoDBTrxSafe(ctx, db)
+	if trxErr != nil && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(trxErr)) {
+		return out, sessionsCap, trxErr
+	}
+
+	// Compute instance-wide active session total independently of the 200-row sample.
+	var activeTotal *uint64
+	if sessionsCap == model.DBDiagCapAvailable {
+		cnt, cntErr := queryMySQLActiveSessionCountSafe(ctx, db, trxErr == nil)
+		if cntErr != nil {
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(cntErr) {
+				return out, sessionsCap, cntErr
+			}
+		} else {
+			activeTotal = &cnt
+		}
+	}
+
+	if trxErr != nil {
+		summary := BuildLockSummary(procs, nil, nil)
+		if sessionsCap == model.DBDiagCapAvailable {
+			summary.ActiveSessions = activeTotal
+		} else {
+			summary.ActiveSessions = nil
+		}
+		summary.PartialTree = summary.PartialTree || procsTruncated
+		switch {
+		case isMySQLAccessDenied(trxErr):
+			summary.Status = model.DBDiagCapDenied
+		case isMySQLTableOrSyntaxUnsupported(trxErr):
+			summary.Status = model.DBDiagCapUnsupported
+		default:
+			summary.Status = model.DBDiagCapUnknown
+		}
 		summary.BlockedSessions = nil
 		summary.RootBlockerCount = nil
 		summary.MaxLockWaitMs = nil
 		summary.MaxTrxAgeSec = nil
-		return summary, sessionsCap
+		return summary, sessionsCap, nil
+	}
+
+	aggMaxTrxAge, aggMaxWaitMs, trxAggErr := queryMySQLInnoDBTrxMaxAgesSafe(ctx, db)
+	if trxAggErr != nil && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(trxAggErr)) {
+		return out, sessionsCap, trxAggErr
 	}
 
 	var waitRows []rawLockWaitRow
+	var waitsTruncated bool
 	var waitErr error
+	var aggBlocked, aggRoots *uint64
 	lockStatus := model.DBDiagCapAvailable
 	if info.SupportsDataLocks() {
-		if !isPerformanceSchemaEnabled(ctx, db) {
+		psEnabled, psErr := isPerformanceSchemaEnabled(ctx, db)
+		if psErr != nil {
+			return out, sessionsCap, psErr
+		}
+		if !psEnabled {
 			lockStatus = model.DBDiagCapDisabled
 		} else {
-			waitRows, waitErr = queryMySQL8DataLockWaitsSafe(ctx, db)
+			waitRows, waitsTruncated, waitErr = queryMySQL8DataLockWaitsSafe(ctx, db)
+			if waitErr == nil {
+				b, r, aggErr := queryMySQL8LockWaitAggregateSafe(ctx, db)
+				if aggErr != nil {
+					waitErr = aggErr
+				} else {
+					aggBlocked = &b
+					aggRoots = &r
+				}
+			}
 		}
 	} else {
-		waitRows, waitErr = queryMySQL57InnoDBLockWaitsSafe(ctx, db)
+		waitRows, waitsTruncated, waitErr = queryMySQL57InnoDBLockWaitsSafe(ctx, db)
+		if waitErr == nil {
+			b, r, aggErr := queryMySQL57LockWaitAggregateSafe(ctx, db)
+			if aggErr != nil {
+				waitErr = aggErr
+			} else {
+				aggBlocked = &b
+				aggRoots = &r
+			}
+		}
 	}
 	if waitErr != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(waitErr) {
+			return out, sessionsCap, waitErr
+		}
 		switch {
 		case isMySQLAccessDenied(waitErr):
 			lockStatus = model.DBDiagCapDenied
@@ -107,30 +196,59 @@ func CollectMySQLLocks(ctx context.Context, db *sql.DB, info ServerInfo, now tim
 		}
 	}
 
-	out = BuildLockSummary(procs, trxRows, waitRows, now)
+	out = BuildLockSummary(procs, trxRows, waitRows)
 	out.Status = lockStatus
+	out.PartialTree = out.PartialTree || procsTruncated || trxsTruncated || waitsTruncated
+
+	if sessionsCap == model.DBDiagCapAvailable {
+		out.ActiveSessions = activeTotal
+	} else {
+		out.ActiveSessions = nil
+	}
+	if trxAggErr == nil {
+		out.MaxTrxAgeSec = aggMaxTrxAge
+	}
+
 	if lockStatus != model.DBDiagCapAvailable {
 		// Never fabricate 0 blocked sessions when lock-wait tables were denied/disabled.
 		out.BlockedSessions = nil
 		out.RootBlockerCount = nil
 		out.MaxLockWaitMs = nil
-	}
-	if info.SupportsDataLocks() && lockStatus == model.DBDiagCapAvailable {
-		if mdl, err := queryMySQLMetadataLockWaitsSafe(ctx, db); err == nil {
-			out.MetadataLockWaits = mdl
+	} else {
+		if aggBlocked != nil {
+			out.BlockedSessions = aggBlocked
+		}
+		if aggRoots != nil {
+			out.RootBlockerCount = aggRoots
+		}
+		if trxAggErr == nil && aggMaxWaitMs != nil {
+			if out.MaxLockWaitMs == nil || *aggMaxWaitMs > *out.MaxLockWaitMs {
+				v := *aggMaxWaitMs
+				out.MaxLockWaitMs = &v
+			}
 		}
 	}
-	return out, sessionsCap
+
+	if info.SupportsDataLocks() && lockStatus == model.DBDiagCapAvailable {
+		mdl, mdlTruncated, mdlErr := queryMySQLMetadataLockWaitsSafe(ctx, db)
+		if mdlErr != nil && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(mdlErr)) {
+			return out, sessionsCap, mdlErr
+		}
+		if mdlErr == nil {
+			out.MetadataLockWaits = mdl
+			if mdlTruncated {
+				out.PartialTree = true
+			}
+		}
+	}
+	return out, sessionsCap, nil
 }
 
 // BuildLockSummary builds a deterministic, cycle-safe blocking tree and summary
 // metrics from sanitized processlist, InnoDB transaction, and lock-wait rows.
-func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWaitRow, now time.Time) model.DBDiagLockSummary {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	nowUTC := now.UTC()
-
+// Waiter and root-blocker totals are derived directly from the wait graph so
+// waiters excluded from the processlist sample are never dropped to zero.
+func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWaitRow) model.DBDiagLockSummary {
 	bySession := make(map[uint64]*model.DBDiagSessionItem, len(procs))
 	for _, p := range procs {
 		sid := strconv.FormatUint(p.sessionID, 10)
@@ -146,23 +264,18 @@ func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWa
 	}
 
 	var maxTrxAge *uint64
-	waitStartBySession := make(map[uint64]time.Time)
+	waitAgeBySession := make(map[uint64]uint64)
 	for _, trx := range trxs {
-		var ageSec *uint64
-		if trx.startedAt != nil {
-			diff := nowUTC.Sub(trx.startedAt.UTC())
-			if diff < 0 {
-				diff = 0
-			}
-			sec := uint64(diff / time.Second)
-			ageSec = &sec
-			if maxTrxAge == nil || sec > *maxTrxAge {
-				v := sec
+		if trx.trxAgeSec != nil {
+			if maxTrxAge == nil || *trx.trxAgeSec > *maxTrxAge {
+				v := *trx.trxAgeSec
 				maxTrxAge = &v
 			}
 		}
-		if trx.waitStartAt != nil {
-			waitStartBySession[trx.sessionID] = trx.waitStartAt.UTC()
+		if trx.waitAgeMs != nil {
+			if prev, exists := waitAgeBySession[trx.sessionID]; !exists || *trx.waitAgeMs > prev {
+				waitAgeBySession[trx.sessionID] = *trx.waitAgeMs
+			}
 		}
 		item, exists := bySession[trx.sessionID]
 		if !exists {
@@ -172,7 +285,10 @@ func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWa
 		rlCopy := trx.rowsLocked
 		rmCopy := trx.rowsModified
 		item.TrxID = &idCopy
-		item.TrxAgeSec = ageSec
+		if trx.trxAgeSec != nil {
+			v := *trx.trxAgeSec
+			item.TrxAgeSec = &v
+		}
 		item.RowsLocked = &rlCopy
 		item.RowsModified = &rmCopy
 	}
@@ -194,16 +310,12 @@ func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWa
 		}
 
 		var waitMs *uint64
-		if ws, ok := waitStartBySession[w.waiterSessionID]; ok {
-			diff := nowUTC.Sub(ws)
-			if diff < 0 {
-				diff = 0
-			}
-			ms := uint64(diff / time.Millisecond)
-			waitMs = &ms
-			if maxLockWaitMs == nil || ms > *maxLockWaitMs {
-				v := ms
-				maxLockWaitMs = &v
+		if msVal, ok := waitAgeBySession[w.waiterSessionID]; ok {
+			v := msVal
+			waitMs = &v
+			if maxLockWaitMs == nil || v > *maxLockWaitMs {
+				cp := v
+				maxLockWaitMs = &cp
 			}
 		}
 
@@ -278,18 +390,24 @@ func BuildLockSummary(procs []rawProcessRow, trxs []rawTrxRow, waits []rawLockWa
 		partialTree = true
 	}
 
-	var activeCount, blockedCount, rootCount uint64
+	// Derive distinct waiter and root-blocker counts directly from the wait graph,
+	// independent of whether every endpoint appeared in the processlist sample.
+	blockedCount := uint64(len(waiterToBlockers))
+	var rootCount uint64
+	for blockerID := range blockerToWaiters {
+		if len(waiterToBlockers[blockerID]) == 0 {
+			rootCount++
+		}
+	}
+
+	var activeCount uint64
 	sessions := make([]model.DBDiagSessionItem, 0, len(bySession))
 	for sid, item := range bySession {
 		blockedSet := blockerToWaiters[sid]
 		item.BlockedCount = len(blockedSet)
 		isWaiting := len(waiterToBlockers[sid]) > 0
-		if isWaiting {
-			blockedCount++
-		}
 		if item.BlockedCount > 0 && !isWaiting {
 			item.IsRootBlocker = true
-			rootCount++
 		}
 		if isSessionActive(*item, isWaiting) {
 			activeCount++
@@ -375,236 +493,4 @@ func hasBlockingCycle(adj map[uint64]map[uint64]struct{}) bool {
 		}
 	}
 	return false
-}
-
-// queryMySQLProcesslistSafe NEVER selects the INFO column (raw SQL).
-func queryMySQLProcesslistSafe(ctx context.Context, db *sql.DB) ([]rawProcessRow, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT ID, COALESCE(USER, ''), COALESCE(HOST, ''), COALESCE(DB, ''),
-		       COALESCE(COMMAND, ''), COALESCE(STATE, ''), COALESCE(TIME, 0)
-		FROM information_schema.PROCESSLIST
-		WHERE ID <> CONNECTION_ID()
-		ORDER BY TIME DESC, ID ASC
-		LIMIT ?
-	`, maxSessionRows)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []rawProcessRow
-	for rows.Next() {
-		var r rawProcessRow
-		var timeSigned int64
-		if scanErr := rows.Scan(&r.sessionID, &r.dbUser, &r.host, &r.dbName, &r.command, &r.state, &timeSigned); scanErr != nil {
-			return nil, scanErr
-		}
-		if timeSigned > 0 {
-			r.timeSec = uint64(timeSigned)
-		}
-		r.dbUser = sanitizeBoundedText(r.dbUser, maxSanitizedFieldLength)
-		r.host = sanitizeBoundedText(r.host, maxSanitizedFieldLength)
-		r.dbName = sanitizeBoundedText(r.dbName, maxSanitizedFieldLength)
-		r.command = sanitizeBoundedText(r.command, 64)
-		r.state = sanitizeBoundedText(r.state, maxSanitizedFieldLength)
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// queryMySQLInnoDBTrxSafe NEVER selects trx_query (raw SQL).
-func queryMySQLInnoDBTrxSafe(ctx context.Context, db *sql.DB) ([]rawTrxRow, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT trx_id, trx_mysql_thread_id, trx_started, trx_wait_started,
-		       COALESCE(trx_rows_locked, 0), COALESCE(trx_rows_modified, 0)
-		FROM information_schema.INNODB_TRX
-		ORDER BY trx_started ASC
-		LIMIT ?
-	`, maxSessionRows)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []rawTrxRow
-	for rows.Next() {
-		var r rawTrxRow
-		var started, waitStarted sql.NullTime
-		if scanErr := rows.Scan(&r.trxID, &r.sessionID, &started, &waitStarted, &r.rowsLocked, &r.rowsModified); scanErr != nil {
-			return nil, scanErr
-		}
-		r.trxID = sanitizeBoundedText(r.trxID, 64)
-		if started.Valid {
-			t := started.Time.UTC()
-			r.startedAt = &t
-		}
-		if waitStarted.Valid {
-			t := waitStarted.Time.UTC()
-			r.waitStartAt = &t
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// queryMySQL8DataLockWaitsSafe joins performance_schema.data_lock_waits to
-// performance_schema.data_locks by (ENGINE, ENGINE_LOCK_ID) and strictly omits
-// LOCK_DATA (which contains raw indexed key/row values).
-func queryMySQL8DataLockWaitsSafe(ctx context.Context, db *sql.DB) ([]rawLockWaitRow, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT wt.PROCESSLIST_ID, bt.PROCESSLIST_ID, dlw.REQUESTING_THREAD_ID,
-		       wl.LOCK_TYPE, wl.LOCK_MODE, wl.LOCK_STATUS,
-		       wl.OBJECT_SCHEMA, wl.OBJECT_NAME, wl.INDEX_NAME,
-		       bl.LOCK_TYPE, bl.LOCK_MODE, bl.LOCK_STATUS
-		FROM performance_schema.data_lock_waits dlw
-		JOIN performance_schema.data_locks wl
-		  ON wl.ENGINE = dlw.ENGINE AND wl.ENGINE_LOCK_ID = dlw.REQUESTING_ENGINE_LOCK_ID
-		JOIN performance_schema.data_locks bl
-		  ON bl.ENGINE = dlw.ENGINE AND bl.ENGINE_LOCK_ID = dlw.BLOCKING_ENGINE_LOCK_ID
-		JOIN performance_schema.threads wt ON wt.THREAD_ID = dlw.REQUESTING_THREAD_ID
-		JOIN performance_schema.threads bt ON bt.THREAD_ID = dlw.BLOCKING_THREAD_ID
-		WHERE wt.PROCESSLIST_ID IS NOT NULL AND bt.PROCESSLIST_ID IS NOT NULL
-		LIMIT ?
-	`, maxLockWaitRows)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []rawLockWaitRow
-	for rows.Next() {
-		var r rawLockWaitRow
-		var wThread uint64
-		var wType, wMode, wStatus, schema, obj, idx, bType, bMode, bStatus sql.NullString
-		if scanErr := rows.Scan(
-			&r.waiterSessionID, &r.blockerSessionID, &wThread,
-			&wType, &wMode, &wStatus, &schema, &obj, &idx,
-			&bType, &bMode, &bStatus,
-		); scanErr != nil {
-			return nil, scanErr
-		}
-		r.waiterThreadID = &wThread
-		r.lockType = nullSanitizedStrPtr(wType, 32)
-		r.lockMode = nullSanitizedStrPtr(wMode, 32)
-		r.lockStatus = nullSanitizedStrPtr(wStatus, 32)
-		r.objectSchema = nullSanitizedStrPtr(schema, maxSanitizedFieldLength)
-		r.objectName = nullSanitizedStrPtr(obj, maxSanitizedFieldLength)
-		r.indexName = nullSanitizedStrPtr(idx, maxSanitizedFieldLength)
-		r.blockerLockType = nullSanitizedStrPtr(bType, 32)
-		r.blockerLockMode = nullSanitizedStrPtr(bMode, 32)
-		r.blockerStatus = nullSanitizedStrPtr(bStatus, 32)
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// queryMySQL57InnoDBLockWaitsSafe routes MySQL/Percona 5.7 and MariaDB
-// 10.6-11.8 to information_schema.INNODB_LOCK_WAITS + INNODB_LOCKS while
-// strictly omitting lock_data and trx_query.
-func queryMySQL57InnoDBLockWaitsSafe(ctx context.Context, db *sql.DB) ([]rawLockWaitRow, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT r.trx_mysql_thread_id, b.trx_mysql_thread_id,
-		       rl.lock_type, rl.lock_mode, rl.lock_table, rl.lock_index,
-		       bl.lock_type, bl.lock_mode
-		FROM information_schema.INNODB_LOCK_WAITS w
-		JOIN information_schema.INNODB_TRX r ON r.trx_id = w.requesting_trx_id
-		JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id
-		JOIN information_schema.INNODB_LOCKS rl ON rl.lock_id = w.requested_lock_id
-		JOIN information_schema.INNODB_LOCKS bl ON bl.lock_id = w.blocking_lock_id
-		LIMIT ?
-	`, maxLockWaitRows)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	waiting := "WAITING"
-	granted := "GRANTED"
-	var out []rawLockWaitRow
-	for rows.Next() {
-		var r rawLockWaitRow
-		var wType, wMode, lockTable, lockIdx, bType, bMode sql.NullString
-		if scanErr := rows.Scan(
-			&r.waiterSessionID, &r.blockerSessionID,
-			&wType, &wMode, &lockTable, &lockIdx,
-			&bType, &bMode,
-		); scanErr != nil {
-			return nil, scanErr
-		}
-		r.lockType = nullSanitizedStrPtr(wType, 32)
-		r.lockMode = nullSanitizedStrPtr(wMode, 32)
-		wCopy := waiting
-		r.lockStatus = &wCopy
-		schema, tbl := splitInnoDBLockTable(lockTable.String)
-		if schema != "" {
-			r.objectSchema = &schema
-		}
-		if tbl != "" {
-			r.objectName = &tbl
-		}
-		r.indexName = nullSanitizedStrPtr(lockIdx, maxSanitizedFieldLength)
-		r.blockerLockType = nullSanitizedStrPtr(bType, 32)
-		r.blockerLockMode = nullSanitizedStrPtr(bMode, 32)
-		gCopy := granted
-		r.blockerStatus = &gCopy
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-func queryMySQLMetadataLockWaitsSafe(ctx context.Context, db *sql.DB) ([]model.DBDiagMetadataLockItem, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT t.PROCESSLIST_ID, COALESCE(ml.OBJECT_TYPE, ''), COALESCE(ml.OBJECT_SCHEMA, ''),
-		       COALESCE(ml.OBJECT_NAME, ''), COALESCE(ml.LOCK_TYPE, ''),
-		       COALESCE(ml.LOCK_DURATION, ''), COALESCE(ml.LOCK_STATUS, '')
-		FROM performance_schema.metadata_locks ml
-		JOIN performance_schema.threads t ON t.THREAD_ID = ml.OWNER_THREAD_ID
-		WHERE ml.LOCK_STATUS = 'PENDING' AND t.PROCESSLIST_ID IS NOT NULL
-		LIMIT ?
-	`, maxMetadataLockRows)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]model.DBDiagMetadataLockItem, 0)
-	for rows.Next() {
-		var pid uint64
-		var item model.DBDiagMetadataLockItem
-		if scanErr := rows.Scan(&pid, &item.ObjectType, &item.ObjectSchema, &item.ObjectName, &item.LockType, &item.LockDuration, &item.LockStatus); scanErr != nil {
-			return nil, scanErr
-		}
-		item.SessionID = strconv.FormatUint(pid, 10)
-		item.ObjectType = sanitizeBoundedText(item.ObjectType, 64)
-		item.ObjectSchema = sanitizeBoundedText(item.ObjectSchema, maxSanitizedFieldLength)
-		item.ObjectName = sanitizeBoundedText(item.ObjectName, maxSanitizedFieldLength)
-		item.LockType = sanitizeBoundedText(item.LockType, 64)
-		item.LockDuration = sanitizeBoundedText(item.LockDuration, 64)
-		item.LockStatus = sanitizeBoundedText(item.LockStatus, 32)
-		out = append(out, item)
-	}
-	return out, rows.Err()
-}
-
-func splitInnoDBLockTable(raw string) (string, string) {
-	clean := strings.ReplaceAll(strings.TrimSpace(raw), "`", "")
-	if clean == "" {
-		return "", ""
-	}
-	schema, table, ok := strings.Cut(clean, ".")
-	if !ok {
-		return "", sanitizeBoundedText(clean, maxSanitizedFieldLength)
-	}
-	return sanitizeBoundedText(schema, maxSanitizedFieldLength), sanitizeBoundedText(table, maxSanitizedFieldLength)
-}
-
-func nullSanitizedStrPtr(v sql.NullString, maxLen int) *string {
-	if !v.Valid {
-		return nil
-	}
-	clean := sanitizeBoundedText(v.String, maxLen)
-	if clean == "" {
-		return nil
-	}
-	return &clean
 }

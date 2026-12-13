@@ -14279,12 +14279,12 @@ paths:
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
         reporting active envelope KMS metadata, non-mutating provider health, and
-        per-table primary vs legacy secret counts across all 7 Vault-sealed tables.
+        per-table primary vs legacy secret counts across all 8 Vault-sealed tables.
         Never exposes tokens, keys, ciphertexts, or raw URLs.
       operationId: getAdminSecurityKMSStatus
       responses:
         "200":
-          description: Active KMS provider status and 7-table secret inventory
+          description: Active KMS provider status and 8-table secret inventory
           content:
             application/json:
               schema:
@@ -14342,13 +14342,13 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/security/vault/rewrap:
     post:
-      summary: Rewrap all 7 Vault-sealed secret tables onto the active KMS primary key
+      summary: Rewrap all 8 Vault-sealed secret tables onto the active KMS primary key
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
-        performing lock-free optimistic CAS re-encryption across all 7 Vault-sealed
+        performing lock-free optimistic CAS re-encryption across all 8 Vault-sealed
         secret tables (query_credential_secrets, governance_webhooks, user_mfa_totp,
-        alert_integrations, runbook_targets, im_callback_configs, ci_integrations)
-        and recording counts-only vault rewrap audit events.
+        alert_integrations, runbook_targets, im_callback_configs, ci_integrations,
+        db_diagnostic_credentials) and recording counts-only vault rewrap audit events.
       operationId: postAdminSecurityVaultRewrap
       responses:
         "200":
@@ -28051,10 +28051,10 @@ components:
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         ioRunning:
           type: string
-          enum: [yes, no, connecting, unknown]
+          enum: ["yes", "no", "connecting", "unknown"]
         sqlRunning:
           type: string
-          enum: [yes, no, unknown]
+          enum: ["yes", "no", "unknown"]
         lagMs:
           oneOf:
             - type: integer

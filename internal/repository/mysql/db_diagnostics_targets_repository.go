@@ -131,6 +131,33 @@ func (r *DBDiagnosticsRepository) GetTargetWithLiveStateByResourceID(ctx context
 	}, nil
 }
 
+func allocateNextTargetGenerationTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	resourceID, minFloor uint64,
+	nowUTC time.Time,
+) (uint64, error) {
+	if _, err := tx.ExecContext(ctx, `
+		insert into db_diagnostic_target_generations (resource_id, last_generation, updated_at)
+		values (?, ?, ?)
+		on duplicate key update
+			last_generation = greatest(last_generation, ?) + 1,
+			updated_at = ?
+	`, resourceID, minFloor+1, nowUTC, minFloor, nowUTC); err != nil {
+		return 0, fmt.Errorf("allocate db diagnostic target generation: %w", err)
+	}
+	var nextGen uint64
+	if err := tx.QueryRowContext(ctx, `
+		select last_generation
+		from db_diagnostic_target_generations
+		where resource_id = ?
+		for update
+	`, resourceID).Scan(&nextGen); err != nil {
+		return 0, fmt.Errorf("read allocated db diagnostic target generation: %w", err)
+	}
+	return nextGen, nil
+}
+
 func (r *DBDiagnosticsRepository) CreateTargetWithAudit(
 	ctx context.Context,
 	actorUserID uint64,
@@ -149,6 +176,10 @@ func (r *DBDiagnosticsRepository) CreateTargetWithAudit(
 	defer func() { _ = tx.Rollback() }()
 
 	nowUTC := now.UTC().Truncate(time.Microsecond)
+	nextGen, err := allocateNextTargetGenerationTx(ctx, tx, rec.ResourceID, 0, nowUTC)
+	if err != nil {
+		return model.DBDiagTarget{}, err
+	}
 	res, err := tx.ExecContext(ctx, `
 		insert into db_diagnostic_targets (
 			resource_id, target_generation, engine, bound_host, bound_port,
@@ -156,8 +187,8 @@ func (r *DBDiagnosticsRepository) CreateTargetWithAudit(
 			monitored_replica_resource_ids_json, ticdc_config_json, binlog_server_config_json,
 			thresholds_json, auto_incident_enabled, enabled, version,
 			created_by_user_id, created_at, updated_at
-		) values (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-	`, rec.ResourceID, rec.Engine, rec.BoundHost, rec.BoundPort,
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+	`, rec.ResourceID, nextGen, rec.Engine, rec.BoundHost, rec.BoundPort,
 		rec.DiagCredentialID, nullableUint64Ptr(rec.RemediationCredentialID),
 		replicasArg, ticdcArg, binlogArg, string(threshRaw),
 		boolToTinyInt(rec.AutoIncidentEnabled), boolToTinyInt(rec.Enabled),
@@ -178,6 +209,7 @@ func (r *DBDiagnosticsRepository) CreateTargetWithAudit(
 	changes := []model.AuditChange{
 		{Field: "dbDiagTarget.id", Operation: model.AuditChangeAdd, After: targetID},
 		{Field: "dbDiagTarget.resourceId", Operation: model.AuditChangeAdd, After: rec.ResourceID},
+		{Field: "dbDiagTarget.targetGeneration", Operation: model.AuditChangeAdd, After: nextGen},
 		{Field: "dbDiagTarget.engine", Operation: model.AuditChangeAdd, After: rec.Engine},
 		{Field: "dbDiagTarget.boundHost", Operation: model.AuditChangeAdd, After: rec.BoundHost},
 		{Field: "dbDiagTarget.boundPort", Operation: model.AuditChangeAdd, After: rec.BoundPort},
@@ -203,6 +235,7 @@ func (r *DBDiagnosticsRepository) UpdateTargetWithAudit(
 	actorUserID uint64,
 	rec model.DBDiagTarget,
 	bumpGeneration bool,
+	loadedVersion uint64,
 	expectedVersion *uint64,
 	now time.Time,
 ) (model.DBDiagTarget, error) {
@@ -224,15 +257,18 @@ func (r *DBDiagnosticsRepository) UpdateTargetWithAudit(
 		}
 		return model.DBDiagTarget{}, err
 	}
-	if expectedVersion != nil && cur.Version != *expectedVersion {
+	if cur.Version != loadedVersion || (expectedVersion != nil && cur.Version != *expectedVersion) {
 		return model.DBDiagTarget{}, service.ErrDBDiagTargetConflict
 	}
 
+	nowUTC := now.UTC().Truncate(time.Microsecond)
 	nextGen := cur.TargetGeneration
 	if bumpGeneration {
-		nextGen++
+		nextGen, err = allocateNextTargetGenerationTx(ctx, tx, cur.ResourceID, cur.TargetGeneration, nowUTC)
+		if err != nil {
+			return model.DBDiagTarget{}, err
+		}
 	}
-	nowUTC := now.UTC().Truncate(time.Microsecond)
 	if _, err := tx.ExecContext(ctx, `
 		update db_diagnostic_targets
 		set target_generation = ?, bound_host = ?, bound_port = ?,
@@ -304,56 +340,127 @@ func (r *DBDiagnosticsRepository) DeleteTargetWithAudit(ctx context.Context, act
 	return tx.Commit()
 }
 
-func (r *DBDiagnosticsRepository) GetLatestSnapshotSummary(ctx context.Context, resourceID, targetGeneration uint64) (*model.DBDiagSnapshotRecord, error) {
-	rec, err := scanDBDiagSnapshot(r.db.QueryRowContext(ctx, `
-		select id, resource_id, target_generation, engine, server_flavor, captured_at, status,
-		       active_sessions, blocked_sessions, max_lock_wait_ms, max_trx_age_sec,
-		       replication_lag_ms, deadlock_delta, pg_xid_freeze_ratio_pct, pg_inactive_slot_count,
-		       summary_json, error_code
-		from db_diagnostic_snapshots
-		where resource_id = ? and target_generation = ?
-		order by captured_at desc, id desc
-		limit 1
-	`, resourceID, targetGeneration))
+// RecordOverviewSnapshot serializes deadlock-delta baseline resolution and
+// snapshot insertion under a short FOR UPDATE lock on db_diagnostic_targets
+// strictly AFTER remote collection completes. If the binding was deleted or
+// moved to a newer generation while collection was in flight, it skips
+// persistence cleanly (StaleBinding=true) without mixing histories.
+func (r *DBDiagnosticsRepository) RecordOverviewSnapshot(
+	ctx context.Context,
+	snap service.DBDiagOverviewSnapshotWrite,
+) (service.DBDiagOverviewSnapshotWriteResult, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get latest db diagnostic snapshot: %w", err)
+		return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("begin record db diagnostic snapshot tx: %w", err)
 	}
-	return &rec, nil
-}
+	defer func() { _ = tx.Rollback() }()
 
-func (r *DBDiagnosticsRepository) InsertSnapshot(ctx context.Context, snap service.DBDiagSnapshotInsert) (uint64, error) {
+	var lockedGen uint64
+	if err := tx.QueryRowContext(ctx, `
+		select target_generation
+		from db_diagnostic_targets
+		where resource_id = ?
+		for update
+	`, snap.ResourceID).Scan(&lockedGen); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.DBDiagOverviewSnapshotWriteResult{
+				Persisted:    false,
+				StaleBinding: true,
+				Status:       snap.Status,
+			}, nil
+		}
+		return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("lock db diagnostic target for snapshot: %w", err)
+	}
+	if lockedGen != snap.ExpectedGeneration {
+		return service.DBDiagOverviewSnapshotWriteResult{
+			Persisted:    false,
+			StaleBinding: true,
+			Status:       snap.Status,
+		}, nil
+	}
+
 	capturedAt := snap.CapturedAt.UTC().Truncate(time.Microsecond)
 	if capturedAt.IsZero() {
 		capturedAt = time.Now().UTC().Truncate(time.Microsecond)
 	}
-	summary := snap.SummaryJSON
-	if strings.TrimSpace(summary) == "" {
-		summary = "{}"
+
+	var delta *uint64
+	if snap.DeadlockTotal != nil {
+		var hasNewer bool
+		if err := tx.QueryRowContext(ctx, `
+			select exists(
+				select 1
+				from db_diagnostic_snapshots
+				where resource_id = ? and target_generation = ? and captured_at > ?
+				limit 1
+			)
+		`, snap.ResourceID, lockedGen, capturedAt).Scan(&hasNewer); err != nil {
+			return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("check newer db diagnostic snapshots: %w", err)
+		}
+		// Out-of-order late completions must not double-count deltas already
+		// accounted for by a newer committed snapshot.
+		if !hasNewer {
+			var prevSummaryRaw []byte
+			prevErr := tx.QueryRowContext(ctx, `
+				select summary_json
+				from db_diagnostic_snapshots
+				where resource_id = ? and target_generation = ?
+				  and captured_at <= ?
+				  and json_extract(summary_json, '$.deadlockTotal') is not null
+				order by captured_at desc, id desc
+				limit 1
+			`, snap.ResourceID, lockedGen, capturedAt).Scan(&prevSummaryRaw)
+			if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
+				return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("read prior deadlock baseline snapshot: %w", prevErr)
+			}
+			if prevErr == nil {
+				if prevTotal, ok := service.ExtractDeadlockTotalFromSummary(prevSummaryRaw); ok && *snap.DeadlockTotal >= prevTotal {
+					d := *snap.DeadlockTotal - prevTotal
+					delta = &d
+				}
+			}
+		}
 	}
-	res, err := r.db.ExecContext(ctx, `
+
+	finalStatus := snap.Status
+	finalSummary := snap.SummaryJSON
+	if snap.FinalizeWithDelta != nil {
+		finalStatus, finalSummary = snap.FinalizeWithDelta(delta)
+	}
+	if strings.TrimSpace(finalSummary) == "" {
+		finalSummary = "{}"
+	}
+
+	res, err := tx.ExecContext(ctx, `
 		insert into db_diagnostic_snapshots (
 			resource_id, target_generation, engine, server_flavor, captured_at, status,
 			active_sessions, blocked_sessions, max_lock_wait_ms, max_trx_age_sec,
 			replication_lag_ms, deadlock_delta, pg_xid_freeze_ratio_pct, pg_inactive_slot_count,
 			summary_json, error_code
 		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, snap.ResourceID, snap.TargetGeneration, snap.Engine, snap.ServerFlavor, capturedAt, snap.Status,
+	`, snap.ResourceID, lockedGen, snap.Engine, snap.ServerFlavor, capturedAt, finalStatus,
 		nullableUint64Ptr(snap.ActiveSessions), nullableUint64Ptr(snap.BlockedSessions),
 		nullableUint64Ptr(snap.MaxLockWaitMs), nullableUint64Ptr(snap.MaxTrxAgeSec),
-		nullableInt64Ptr(snap.ReplicationLagMs), nullableUint64Ptr(snap.DeadlockDelta),
+		nullableInt64Ptr(snap.ReplicationLagMs), nullableUint64Ptr(delta),
 		nullableFloat64Ptr(snap.PGXIDFreezeRatioPct), nullableUint64Ptr(snap.PGInactiveSlotCount),
-		summary, nullableStringPtr(snap.ErrorCode))
+		finalSummary, nullableStringPtr(snap.ErrorCode))
 	if err != nil {
-		return 0, fmt.Errorf("insert db diagnostic snapshot: %w", err)
+		return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("insert db diagnostic snapshot: %w", err)
 	}
 	id64, err := res.LastInsertId()
 	if err != nil {
-		return 0, err
+		return service.DBDiagOverviewSnapshotWriteResult{}, err
 	}
-	return uint64(id64), nil
+	if err := tx.Commit(); err != nil {
+		return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("commit db diagnostic snapshot tx: %w", err)
+	}
+	return service.DBDiagOverviewSnapshotWriteResult{
+		ID:            uint64(id64),
+		Persisted:     true,
+		StaleBinding:  false,
+		Status:        finalStatus,
+		DeadlockDelta: delta,
+	}, nil
 }
 
 func (r *DBDiagnosticsRepository) ListSnapshots(

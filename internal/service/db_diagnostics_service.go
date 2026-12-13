@@ -201,6 +201,9 @@ func (s *DBDiagnosticsService) UpdateCredential(ctx context.Context, actor Authe
 	if err != nil {
 		return model.DBDiagCredential{}, err
 	}
+	if req.ExpectedVersion != nil && cur.Version != *req.ExpectedVersion {
+		return model.DBDiagCredential{}, ErrDBDiagCredentialConflict
+	}
 
 	nextName := cur.Name
 	if req.Name != nil {
@@ -227,7 +230,7 @@ func (s *DBDiagnosticsService) UpdateCredential(ctx context.Context, actor Authe
 		newKeyID = &kID
 	}
 
-	return s.repo.UpdateCredentialWithAudit(ctx, actor.ID, id, nextName, newCT, newKeyID, req.ExpectedVersion, s.clock.Now().UTC())
+	return s.repo.UpdateCredentialWithAudit(ctx, actor.ID, id, nextName, newCT, newKeyID, cur.Version, req.ExpectedVersion, s.clock.Now().UTC())
 }
 
 // DeleteCredential removes an unreferenced diagnostic credential with audit.
@@ -277,18 +280,22 @@ func (s *DBDiagnosticsService) TestCredential(ctx context.Context, actor Authent
 	if probeErr != nil {
 		if errors.Is(probeErr, dbdiag.ErrCredentialOverprivileged) {
 			capsCopy := probeRes.Capabilities
-			_ = s.repo.RecordCredentialTestWithAudit(ctx, actor.ID, cred.ID, probeRes.Server.Flavor, probeRes.Server.Version, &capsCopy, true, true, now)
+			if recErr := s.repo.RecordCredentialTestWithAudit(ctx, actor.ID, cred.ID, cred.Version, probeRes.Server.Flavor, probeRes.Server.Version, &capsCopy, true, true, now); recErr != nil {
+				return model.DBDiagCredentialTestResult{}, recErr
+			}
 			return model.DBDiagCredentialTestResult{}, ErrDBDiagCredentialOverprivileged
 		}
 		if errors.Is(probeErr, dbdiag.ErrDSNInvalid) || errors.Is(probeErr, dbdiag.ErrDSNTargetBlocked) || errors.Is(probeErr, dbdiag.ErrDSNTLSRequired) {
 			return model.DBDiagCredentialTestResult{}, mapDSNValidationError(probeErr)
 		}
-		_ = s.repo.RecordCredentialTestWithAudit(ctx, actor.ID, cred.ID, model.DBDiagFlavorUnknown, "", nil, false, false, now)
+		if recErr := s.repo.RecordCredentialTestWithAudit(ctx, actor.ID, cred.ID, cred.Version, model.DBDiagFlavorUnknown, "", nil, false, false, now); recErr != nil {
+			return model.DBDiagCredentialTestResult{}, recErr
+		}
 		return model.DBDiagCredentialTestResult{}, ErrDBDiagUnreachable
 	}
 
 	capsCopy := probeRes.Capabilities
-	if err := s.repo.RecordCredentialTestWithAudit(ctx, actor.ID, cred.ID, probeRes.Server.Flavor, probeRes.Server.Version, &capsCopy, true, probeRes.Overprivileged, now); err != nil {
+	if err := s.repo.RecordCredentialTestWithAudit(ctx, actor.ID, cred.ID, cred.Version, probeRes.Server.Flavor, probeRes.Server.Version, &capsCopy, true, probeRes.Overprivileged, now); err != nil {
 		return model.DBDiagCredentialTestResult{}, err
 	}
 
@@ -383,50 +390,57 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 		if errors.Is(collectErr, dbdiag.ErrDSNInvalid) || errors.Is(collectErr, dbdiag.ErrDSNTargetBlocked) || errors.Is(collectErr, dbdiag.ErrDSNTLSRequired) {
 			return model.DBDiagOverviewResponse{}, mapDSNValidationError(collectErr)
 		}
-		// Record an unreachable snapshot with NULL metrics (never fabricate 0s!).
+		// Record an unreachable snapshot with NULL metrics (never fabricate 0s!),
+		// guarded on expected generation and propagating storage failures.
 		errCode := "db_diag_unreachable"
-		_, _ = s.repo.InsertSnapshot(ctx, DBDiagSnapshotInsert{
-			ResourceID:       state.Target.ResourceID,
-			TargetGeneration: state.Target.TargetGeneration,
-			Engine:           state.Target.Engine,
-			ServerFlavor:     model.DBDiagFlavorUnknown,
-			CapturedAt:       now,
-			Status:           model.DBDiagStatusUnreachable,
-			SummaryJSON:      `{"status":"unreachable"}`,
-			ErrorCode:        &errCode,
-		})
+		if _, recErr := s.repo.RecordOverviewSnapshot(ctx, DBDiagOverviewSnapshotWrite{
+			ResourceID:         state.Target.ResourceID,
+			ExpectedGeneration: state.Target.TargetGeneration,
+			Engine:             state.Target.Engine,
+			ServerFlavor:       model.DBDiagFlavorUnknown,
+			CapturedAt:         now,
+			Status:             model.DBDiagStatusUnreachable,
+			SummaryJSON:        `{"status":"unreachable"}`,
+			ErrorCode:          &errCode,
+		}); recErr != nil {
+			return model.DBDiagOverviewResponse{}, recErr
+		}
 		return model.DBDiagOverviewResponse{}, ErrDBDiagUnreachable
 	}
 
-	// Derive honest deadlock delta against latest prior snapshot in the SAME generation.
-	if ov.Deadlocks.TotalCount != nil {
-		if prev, pErr := s.repo.GetLatestSnapshotSummary(ctx, state.Target.ResourceID, state.Target.TargetGeneration); pErr == nil && prev != nil {
-			if prevTotal, ok := extractDeadlockTotalFromSummary(prev.SummaryJSON); ok && *ov.Deadlocks.TotalCount >= prevTotal {
-				delta := *ov.Deadlocks.TotalCount - prevTotal
-				ov.Deadlocks.Delta = &delta
-				ov.Status = dbdiag.EvaluateOverviewStatus(ov.Locks, ov.Replication, ov.Deadlocks, state.Target.Thresholds)
-			}
-		}
-	}
-
-	// Persist sanitized numeric/status snapshot (zero raw SQL / row values).
-	summaryPayload := buildSafeSnapshotSummaryJSON(ov)
-	_, _ = s.repo.InsertSnapshot(ctx, DBDiagSnapshotInsert{
-		ResourceID:       state.Target.ResourceID,
-		TargetGeneration: state.Target.TargetGeneration,
-		Engine:           state.Target.Engine,
-		ServerFlavor:     ov.Server.Flavor,
-		CapturedAt:       ov.CapturedAt,
-		Status:           ov.Status,
-		ActiveSessions:   ov.Locks.ActiveSessions,
-		BlockedSessions:  ov.Locks.BlockedSessions,
-		MaxLockWaitMs:    ov.Locks.MaxLockWaitMs,
-		MaxTrxAgeSec:     ov.Locks.MaxTrxAgeSec,
-		ReplicationLagMs: ov.Replication.MaxLagMs,
-		DeadlockDelta:    ov.Deadlocks.Delta,
-		SummaryJSON:      summaryPayload,
-		ErrorCode:        ov.ErrorCode,
+	// Atomically serialize deadlock-delta baseline resolution and snapshot
+	// persistence under the target row lock (strictly outside remote I/O).
+	// If the binding was deleted or rebound while collection was in flight,
+	// persistence is skipped cleanly without contaminating the new generation.
+	snapRes, recErr := s.repo.RecordOverviewSnapshot(ctx, DBDiagOverviewSnapshotWrite{
+		ResourceID:         state.Target.ResourceID,
+		ExpectedGeneration: state.Target.TargetGeneration,
+		Engine:             state.Target.Engine,
+		ServerFlavor:       ov.Server.Flavor,
+		CapturedAt:         ov.CapturedAt,
+		Status:             ov.Status,
+		ActiveSessions:     ov.Locks.ActiveSessions,
+		BlockedSessions:    ov.Locks.BlockedSessions,
+		MaxLockWaitMs:      ov.Locks.MaxLockWaitMs,
+		MaxTrxAgeSec:       ov.Locks.MaxTrxAgeSec,
+		ReplicationLagMs:   ov.Replication.MaxLagMs,
+		DeadlockTotal:      ov.Deadlocks.TotalCount,
+		SummaryJSON:        buildSafeSnapshotSummaryJSON(ov),
+		ErrorCode:          ov.ErrorCode,
+		FinalizeWithDelta: func(delta *uint64) (string, string) {
+			nextOv := ov
+			nextOv.Deadlocks.Delta = delta
+			nextOv.Status = dbdiag.EvaluateOverviewStatus(nextOv.Locks, nextOv.Replication, nextOv.Deadlocks, state.Target.Thresholds)
+			return nextOv.Status, buildSafeSnapshotSummaryJSON(nextOv)
+		},
 	})
+	if recErr != nil {
+		return model.DBDiagOverviewResponse{}, recErr
+	}
+	if snapRes.Persisted {
+		ov.Deadlocks.Delta = snapRes.DeadlockDelta
+		ov.Status = snapRes.Status
+	}
 
 	resp := model.DBDiagOverviewResponse{
 		ResourceID:       state.Target.ResourceID,

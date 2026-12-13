@@ -37,6 +37,9 @@ func TestParseAndHardenMySQLDSN_SecurityGuards(t *testing.T) {
 			t.Fatalf("hardening flags not enforced: multi=%v files=%v interp=%v dial=%v",
 				cfg.MultiStatements, cfg.AllowAllFiles, cfg.InterpolateParams, cfg.DialFunc != nil)
 		}
+		if cfg.Params["time_zone"] != "'SYSTEM'" {
+			t.Fatalf("expected session time_zone='SYSTEM' to match InnoDB host clock, got %q", cfg.Params["time_zone"])
+		}
 	})
 
 	t.Run("production rejects missing or weak TLS", func(t *testing.T) {

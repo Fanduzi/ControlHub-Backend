@@ -21,6 +21,7 @@ import (
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
 	"github.com/fan/controlhub/internal/serverboot"
+	"github.com/fan/controlhub/internal/service"
 	"github.com/fan/controlhub/migrations"
 )
 
@@ -89,6 +90,19 @@ func TestV180Wave1_Migration00062DownGuard(t *testing.T) {
 	}
 	assertDownBlocked("db_diagnostic_targets row", "db_diagnostic_targets")
 
+	// 2b. Remove target row so db_diagnostic_target_generations row is tested in isolation.
+	if _, err := db.Exec(`DELETE FROM db_diagnostic_targets`); err != nil {
+		t.Fatalf("clear targets before generation guard check: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO db_diagnostic_target_generations (
+			resource_id, last_generation, updated_at
+		) VALUES (?, 1, UTC_TIMESTAMP(6))
+	`, resID); err != nil {
+		t.Fatalf("insert target generation: %v", err)
+	}
+	assertDownBlocked("db_diagnostic_target_generations row", "db_diagnostic_target_generations")
+
 	// 3. db_diagnostic_snapshots row blocks downgrade.
 	if _, err := db.Exec(`
 		INSERT INTO db_diagnostic_snapshots (
@@ -112,11 +126,12 @@ func TestV180Wave1_Migration00062DownGuard(t *testing.T) {
 	}
 	assertDownBlocked("db_remediation_actions row", "db_remediation_actions")
 
-	// Clean all 4 new tables and test ops_scheduled_jobs / runs with db_diagnostics_sweep.
+	// Clean all 5 new tables and test ops_scheduled_jobs / runs with db_diagnostics_sweep.
 	for _, stmt := range []string{
 		`DELETE FROM db_remediation_actions`,
 		`DELETE FROM db_diagnostic_snapshots`,
 		`DELETE FROM db_diagnostic_targets`,
+		`DELETE FROM db_diagnostic_target_generations`,
 		`DELETE FROM db_diagnostic_credentials`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
@@ -342,13 +357,49 @@ func TestV180Wave1_MySQLLiveDiagnostics_BlockingTree_ZeroLeak_Drift_MFA_AndScope
 		t.Fatalf("expected nonprod overprivileged warning, got %+v", overNonProdRes)
 	}
 
-	// Verify production mode rejects overprivileged credential with 422 db_diag_credential_overprivileged.
-	// Note: Testcontainers MySQL supports tls=true or skip-verify; configure TLS=true on a second overprivileged cred test via service directly or prod config if TLS enabled.
-	// Let's also verify via a production-mode serverboot instance if MySQL server supports TLS.
-	var haveSSL string
-	if err := adminDB.QueryRow(`SELECT @@have_ssl`).Scan(&haveSSL); err == nil && strings.EqualFold(haveSSL, "YES") {
-		// In Testcontainers MySQL 8.0, self-signed certs fail system root verification under tls=true,
-		// so production overprivilege enforcement is already unit-proven in dbdiag & tested below with TLS policy.
+	// Verify production mode strictly rejects plaintext / skip-verify DSNs at credential creation.
+	prodDeps, prodParts := serverboot.Build(db, config.Config{
+		JWTSecret: authzIntegrationSecret,
+		DBDiagnostics: config.DBDiagnosticsConfig{
+			IsProduction:  true,
+			AllowPrivate:  true,
+			AllowLoopback: true,
+		},
+	})
+	defer prodParts.Close()
+	prodRouter := api.NewRouter(prodDeps)
+	for _, weakSuffix := range []string{"", "?tls=false", "?tls=skip-verify", "?tls=preferred"} {
+		weakRec := doWave2JSON(t, prodRouter, http.MethodPost, "/admin/db-diagnostic-credentials", adminToken, map[string]any{
+			"name": "v180-prod-weak-" + weakSuffix, "engine": "mysql", "credentialKind": "diagnostic_ro",
+			"dsn": fmt.Sprintf("%s:%s@tcp(%s:%d)/%s", roUser, roPass, dsnHost, dsnPort, weakSuffix),
+		})
+		if weakRec.Code != http.StatusBadRequest || !strings.Contains(weakRec.Body.String(), `"error":"validation_failed"`) {
+			t.Fatalf("prod weak TLS %q = %d %s, want 400 validation_failed", weakSuffix, weakRec.Code, weakRec.Body.String())
+		}
+	}
+
+	// Verify rename preserves last-test metadata, while DSN rotation clears all 4 last-test columns (P1-10).
+	renameRec := doWave2JSON(t, router, http.MethodPut, fmt.Sprintf("/admin/db-diagnostic-credentials/%d", roCred.ID), adminToken, map[string]any{
+		"name": "v180-live-ro-renamed",
+	})
+	if renameRec.Code != http.StatusOK {
+		t.Fatalf("rename ro cred = %d %s", renameRec.Code, renameRec.Body.String())
+	}
+	var renamedCred model.DBDiagCredential
+	_ = json.Unmarshal(renameRec.Body.Bytes(), &renamedCred)
+	if renamedCred.LastTestedAt == nil || renamedCred.LastTestFlavor == nil || renamedCred.LastCapabilities == nil {
+		t.Fatalf("rename must preserve last-test metadata, got %+v", renamedCred)
+	}
+	rotSameRec := doWave2JSON(t, router, http.MethodPut, fmt.Sprintf("/admin/db-diagnostic-credentials/%d", roCred.ID), adminToken, map[string]any{
+		"dsn": roDSN,
+	})
+	if rotSameRec.Code != http.StatusOK {
+		t.Fatalf("rotate ro cred = %d %s", rotSameRec.Code, rotSameRec.Body.String())
+	}
+	var rotatedCred model.DBDiagCredential
+	_ = json.Unmarshal(rotSameRec.Body.Bytes(), &rotatedCred)
+	if rotatedCred.LastTestedAt != nil || rotatedCred.LastTestFlavor != nil || rotatedCred.LastTestVersion != nil || rotatedCred.LastCapabilities != nil {
+		t.Fatalf("DSN rotation must clear last-test metadata, got %+v", rotatedCred)
 	}
 
 	// 3. Bind target CI to roCred.
@@ -590,5 +641,88 @@ func TestV180Wave1_MySQLLiveDiagnostics_BlockingTree_ZeroLeak_Drift_MFA_AndScope
 	_ = json.Unmarshal(histGen2Rec.Body.Bytes(), &histGen2)
 	if histGen2.TargetGeneration != 2 || len(histGen2.Items) != 0 {
 		t.Fatalf("expected 0 generation-1 snapshots visible after rebind to generation 2, got %+v", histGen2)
+	}
+
+	// 11. Partial thresholds object rejected with 400 validation_failed (P1-13).
+	partialThreshRec := doWave2JSON(t, router, http.MethodPut, fmt.Sprintf("/admin/db-diagnostic-targets/%d", target.ID), adminToken, map[string]any{
+		"thresholds": map[string]any{"lockWaitWarningMs": 1000},
+	})
+	if partialThreshRec.Code != http.StatusBadRequest || !strings.Contains(partialThreshRec.Body.String(), `"error":"validation_failed"`) {
+		t.Fatalf("partial thresholds update = %d %s, want 400 validation_failed", partialThreshRec.Code, partialThreshRec.Body.String())
+	}
+
+	// 12. P0-1: Delete + recreate target (even with 0 gen-2 snapshots!) MUST allocate generation 3, never reuse 1 or 2,
+	// and a late snapshot completion from stale generation 1 MUST NOT persist.
+	delTargetRec := doBearer(t, router, http.MethodDelete, fmt.Sprintf("/admin/db-diagnostic-targets/%d", target.ID), adminToken)
+	if delTargetRec.Code != http.StatusNoContent {
+		t.Fatalf("delete target = %d %s", delTargetRec.Code, delTargetRec.Body.String())
+	}
+	recreateTargetRec := doWave2JSON(t, router, http.MethodPost, "/admin/db-diagnostic-targets", adminToken, map[string]any{
+		"resourceId": createdRes.ID, "engine": "mysql", "diagCredentialId": roCred.ID,
+	})
+	if recreateTargetRec.Code != http.StatusCreated {
+		t.Fatalf("recreate target = %d %s", recreateTargetRec.Code, recreateTargetRec.Body.String())
+	}
+	var recreatedTarget model.DBDiagTarget
+	_ = json.Unmarshal(recreateTargetRec.Body.Bytes(), &recreatedTarget)
+	if recreatedTarget.TargetGeneration != 3 {
+		t.Fatalf("delete+recreate generation = %d, want 3 (must never reuse gen 1 or 2)", recreatedTarget.TargetGeneration)
+	}
+
+	diagRepo := mysql.NewDBDiagnosticsRepository(db)
+	staleWrite, err := diagRepo.RecordOverviewSnapshot(ctx, service.DBDiagOverviewSnapshotWrite{
+		ResourceID:         createdRes.ID,
+		ExpectedGeneration: 1,
+		Engine:             "mysql",
+		ServerFlavor:       model.DBDiagFlavorMySQL80,
+		CapturedAt:         time.Now().UTC(),
+		Status:             model.DBDiagStatusHealthy,
+		SummaryJSON:        `{"status":"healthy","deadlockTotal":99}`,
+	})
+	if err != nil {
+		t.Fatalf("stale RecordOverviewSnapshot: %v", err)
+	}
+	if staleWrite.Persisted || !staleWrite.StaleBinding {
+		t.Fatalf("stale gen-1 snapshot must be skipped cleanly, got %+v", staleWrite)
+	}
+
+	// 13. P1-12: Real MySQL serialized deadlock delta (10 -> 11/11 -> out-of-order -> reset).
+	baseT := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
+	dl10, dl11, dl15, dl13, dl2 := uint64(10), uint64(11), uint64(15), uint64(13), uint64(2)
+	writeDL := func(ts time.Time, total uint64) service.DBDiagOverviewSnapshotWriteResult {
+		t.Helper()
+		tot := total
+		res, wErr := diagRepo.RecordOverviewSnapshot(ctx, service.DBDiagOverviewSnapshotWrite{
+			ResourceID:         createdRes.ID,
+			ExpectedGeneration: 3,
+			Engine:             "mysql",
+			ServerFlavor:       model.DBDiagFlavorMySQL80,
+			CapturedAt:         ts,
+			Status:             model.DBDiagStatusHealthy,
+			DeadlockTotal:      &tot,
+			SummaryJSON:        fmt.Sprintf(`{"status":"healthy","deadlockTotal":%d}`, tot),
+		})
+		if wErr != nil {
+			t.Fatalf("RecordOverviewSnapshot(total=%d): %v", total, wErr)
+		}
+		return res
+	}
+	if r := writeDL(baseT, dl10); !r.Persisted || r.DeadlockDelta != nil {
+		t.Fatalf("first gen-3 deadlock snapshot expected delta=nil, got %+v", r)
+	}
+	if r := writeDL(baseT.Add(5*time.Second), dl11); r.DeadlockDelta == nil || *r.DeadlockDelta != 1 {
+		t.Fatalf("first 11 reading expected delta=1, got %+v", r)
+	}
+	if r := writeDL(baseT.Add(5*time.Second), dl11); r.DeadlockDelta == nil || *r.DeadlockDelta != 0 {
+		t.Fatalf("second simultaneous 11 reading expected delta=0, got %+v", r)
+	}
+	if r := writeDL(baseT.Add(10*time.Second), dl15); r.DeadlockDelta == nil || *r.DeadlockDelta != 4 {
+		t.Fatalf("15 reading expected delta=4, got %+v", r)
+	}
+	if r := writeDL(baseT.Add(7*time.Second), dl13); r.DeadlockDelta != nil {
+		t.Fatalf("out-of-order late 13 reading must leave delta=nil, got %+v", r)
+	}
+	if r := writeDL(baseT.Add(15*time.Second), dl2); r.DeadlockDelta != nil {
+		t.Fatalf("counter reset (2 < 15) must leave delta=nil, got %+v", r)
 	}
 }

@@ -71,6 +71,14 @@ CREATE TABLE IF NOT EXISTS db_diagnostic_targets (
     CONSTRAINT fk_db_diag_targets_updated_by FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Host/port-pinned bindings from CMDB database_instance CIs to isolated database diagnostic credentials';
 
+CREATE TABLE IF NOT EXISTS db_diagnostic_target_generations (
+    resource_id BIGINT UNSIGNED NOT NULL PRIMARY KEY COMMENT 'CMDB database_instance CI resources.id owning monotonic diagnostic target generations',
+    last_generation BIGINT UNSIGNED NOT NULL COMMENT 'Highest allocated target_generation for resource_id (survives target deletion to prevent history collision)',
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT 'UTC timestamp of the latest generation allocation',
+    CONSTRAINT chk_db_diag_tgen_positive CHECK (last_generation >= 1),
+    CONSTRAINT fk_db_diag_tgen_resource FOREIGN KEY (resource_id) REFERENCES resources(id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Durable per-resource monotonic generation counter surviving target delete and recreate so historical snapshots and remediation records never collide';
+
 CREATE TABLE IF NOT EXISTS db_diagnostic_snapshots (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT 'Surrogate database diagnostic snapshot primary key',
     resource_id BIGINT UNSIGNED NOT NULL COMMENT 'Target database_instance CI resources.id',
@@ -166,6 +174,9 @@ BEGIN
     IF EXISTS (SELECT 1 FROM db_diagnostic_targets LIMIT 1) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot drop db_diagnostic_targets while database diagnostic targets exist';
     END IF;
+    IF EXISTS (SELECT 1 FROM db_diagnostic_target_generations LIMIT 1) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot drop db_diagnostic_target_generations while database diagnostic target generation records exist';
+    END IF;
     IF EXISTS (SELECT 1 FROM db_diagnostic_credentials LIMIT 1) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot drop db_diagnostic_credentials while database diagnostic credentials exist';
     END IF;
@@ -191,4 +202,5 @@ ALTER TABLE ops_scheduled_jobs
 DROP TABLE IF EXISTS db_remediation_actions;
 DROP TABLE IF EXISTS db_diagnostic_snapshots;
 DROP TABLE IF EXISTS db_diagnostic_targets;
+DROP TABLE IF EXISTS db_diagnostic_target_generations;
 DROP TABLE IF EXISTS db_diagnostic_credentials;

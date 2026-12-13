@@ -128,6 +128,12 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 	assertUnsignedBigintColumn(t, db, "resource_tls_certificates", "resource_id")
 	assertPrimaryKeyColumns(t, db, "resource_tls_certificates", "resource_id")
 
+	// db_diagnostic_target_generations is keyed by resource_id (bigint unsigned).
+	for _, columnName := range []string{"resource_id", "last_generation"} {
+		assertUnsignedBigintColumn(t, db, "db_diagnostic_target_generations", columnName)
+	}
+	assertPrimaryKeyColumns(t, db, "db_diagnostic_target_generations", "resource_id")
+
 	for _, tableName := range []string{
 		"roles",
 		"users",

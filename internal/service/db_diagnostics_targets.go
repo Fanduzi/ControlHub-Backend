@@ -65,11 +65,15 @@ func (s *DBDiagnosticsService) CreateTarget(ctx context.Context, actor Authentic
 		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
 	thresholds := model.DefaultDBDiagThresholds()
-	if req.Thresholds != nil {
-		thresholds = *req.Thresholds
-	}
-	if err := model.ValidateDBDiagThresholds(thresholds); err != nil {
-		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	if req.ThresholdsSet || req.Thresholds != nil {
+		if req.Thresholds == nil {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: thresholds must be an object containing all required fields", ErrValidationFailed)
+		}
+		parsed, tErr := req.Thresholds.ToThresholds()
+		if tErr != nil {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, tErr)
+		}
+		thresholds = parsed
 	}
 
 	enabled := true
@@ -78,7 +82,6 @@ func (s *DBDiagnosticsService) CreateTarget(ctx context.Context, actor Authentic
 	}
 	rec := model.DBDiagTarget{
 		ResourceID:                  req.ResourceID,
-		TargetGeneration:            1,
 		Engine:                      engine,
 		BoundHost:                   live.ProfileHost,
 		BoundPort:                   live.ProfilePort,
@@ -111,6 +114,9 @@ func (s *DBDiagnosticsService) UpdateTarget(ctx context.Context, actor Authentic
 	cur, err := s.repo.GetTargetByID(ctx, id)
 	if err != nil {
 		return model.DBDiagTarget{}, err
+	}
+	if req.ExpectedVersion != nil && cur.Version != *req.ExpectedVersion {
+		return model.DBDiagTarget{}, ErrDBDiagTargetConflict
 	}
 	live, err := s.validateActiveDBResource(ctx, cur.ResourceID)
 	if err != nil {
@@ -172,11 +178,15 @@ func (s *DBDiagnosticsService) UpdateTarget(ctx context.Context, actor Authentic
 		}
 		next.BinlogServerConfig = cfg
 	}
-	if req.Thresholds != nil {
-		if err := model.ValidateDBDiagThresholds(*req.Thresholds); err != nil {
-			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	if req.ThresholdsSet || req.Thresholds != nil {
+		if req.Thresholds == nil {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: thresholds must be an object containing all required fields", ErrValidationFailed)
 		}
-		next.Thresholds = *req.Thresholds
+		parsed, tErr := req.Thresholds.ToThresholds()
+		if tErr != nil {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, tErr)
+		}
+		next.Thresholds = parsed
 	}
 	if req.AutoIncidentEnabled != nil {
 		next.AutoIncidentEnabled = *req.AutoIncidentEnabled
@@ -185,7 +195,7 @@ func (s *DBDiagnosticsService) UpdateTarget(ctx context.Context, actor Authentic
 		next.Enabled = *req.Enabled
 	}
 
-	return s.repo.UpdateTargetWithAudit(ctx, actor.ID, next, bumpGeneration, req.ExpectedVersion, s.clock.Now().UTC())
+	return s.repo.UpdateTargetWithAudit(ctx, actor.ID, next, bumpGeneration, cur.Version, req.ExpectedVersion, s.clock.Now().UTC())
 }
 
 // DeleteTarget removes a diagnostic target binding with audit.
@@ -326,7 +336,9 @@ func buildSafeSnapshotSummaryJSON(ov dbdiag.OverviewResult) string {
 	return string(raw)
 }
 
-func extractDeadlockTotalFromSummary(raw json.RawMessage) (uint64, bool) {
+// ExtractDeadlockTotalFromSummary parses the sanitized deadlockTotal field
+// stored inside db_diagnostic_snapshots.summary_json.
+func ExtractDeadlockTotalFromSummary(raw json.RawMessage) (uint64, bool) {
 	if len(raw) == 0 {
 		return 0, false
 	}

@@ -126,6 +126,40 @@ func AnalyzeMySQLGrants(grantLines []string, credKind string) (bool, []string) {
 	return overprivileged, warnings
 }
 
+// HasProcessPrivilege reports whether SHOW GRANTS lines include global PROCESS
+// (or ALL PRIVILEGES) required for instance-wide information_schema.PROCESSLIST
+// visibility across all accounts.
+func HasProcessPrivilege(grantLines []string) bool {
+	for _, raw := range grantLines {
+		line := strings.TrimSpace(raw)
+		upper := strings.ToUpper(line)
+		if !strings.HasPrefix(upper, "GRANT ") {
+			continue
+		}
+		onIdx := strings.Index(upper, " ON ")
+		if onIdx < 0 {
+			continue
+		}
+		privPart := strings.TrimSpace(upper[len("GRANT "):onIdx])
+		afterOn := upper[onIdx+len(" ON "):]
+		toIdx := strings.Index(afterOn, " TO ")
+		scopePart := afterOn
+		if toIdx >= 0 {
+			scopePart = strings.TrimSpace(afterOn[:toIdx])
+		}
+		if !isGlobalGrantScope(scopePart) {
+			continue
+		}
+		for _, rawToken := range strings.Split(privPart, ",") {
+			priv := normalizePrivilegeToken(rawToken)
+			if priv == "PROCESS" || priv == "ALL PRIVILEGES" || priv == "ALL" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ProbeMySQLCapabilities performs read-only grant inspection and per-panel
 // capability probing against a live MySQL/Percona/MariaDB connection.
 func ProbeMySQLCapabilities(ctx context.Context, db *sql.DB, info ServerInfo, credKind string) (ProbeResult, error) {
@@ -135,65 +169,128 @@ func ProbeMySQLCapabilities(ctx context.Context, db *sql.DB, info ServerInfo, cr
 
 	// Inspect CURRENT_USER() + SHOW GRANTS (read-only).
 	var currentUser sql.NullString
-	_ = db.QueryRowContext(ctx, `SELECT CURRENT_USER()`).Scan(&currentUser)
+	if err := db.QueryRowContext(ctx, `SELECT CURRENT_USER()`).Scan(&currentUser); err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return ProbeResult{}, err
+		}
+	}
 
-	if grantLines, gErr := fetchMySQLGrants(ctx, db); gErr == nil {
+	grantLines, gErr := fetchMySQLGrants(ctx, db)
+	if gErr != nil && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(gErr)) {
+		return ProbeResult{}, gErr
+	}
+	hasProcess := false
+	if gErr == nil {
 		overprivileged, warnings = AnalyzeMySQLGrants(grantLines, credKind)
+		hasProcess = HasProcessPrivilege(grantLines)
 	} else {
 		warnings = append(warnings, "unable to inspect SHOW GRANTS")
 	}
 
-	// 1. sessions panel (never selects PROCESSLIST.INFO)
-	caps.Sessions = probeSingleQueryCapability(ctx, db, `SELECT ID FROM information_schema.PROCESSLIST LIMIT 1`, false)
+	// 1. sessions panel (never selects PROCESSLIST.INFO; requires verified PROCESS visibility)
+	if gErr != nil {
+		if isMySQLAccessDenied(gErr) {
+			caps.Sessions = model.DBDiagCapDenied
+		} else {
+			caps.Sessions = model.DBDiagCapUnknown
+		}
+	} else if !hasProcess {
+		caps.Sessions = model.DBDiagCapDenied
+		warnings = append(warnings, "missing global PROCESS privilege; session list would be limited to collector account")
+	} else {
+		sc, sErr := probeSingleQueryCapability(ctx, db, `SELECT ID FROM information_schema.PROCESSLIST LIMIT 1`)
+		if sErr != nil {
+			return ProbeResult{}, sErr
+		}
+		caps.Sessions = sc
+	}
 
-	// 2. locks panel
+	// 2. locks panel — probe ALL table dependencies of the actual overview projection.
 	if info.SupportsDataLocks() {
-		psEnabled := isPerformanceSchemaEnabled(ctx, db)
+		psEnabled, psErr := isPerformanceSchemaEnabled(ctx, db)
+		if psErr != nil {
+			return ProbeResult{}, psErr
+		}
 		if !psEnabled {
 			caps.Locks = model.DBDiagCapDisabled
 		} else {
-			dlCap := probeSingleQueryCapability(ctx, db, `SELECT ENGINE_LOCK_ID FROM performance_schema.data_locks LIMIT 1`, false)
-			trxCap := probeSingleQueryCapability(ctx, db, `SELECT trx_id FROM information_schema.INNODB_TRX LIMIT 1`, false)
-			caps.Locks = combineCapabilities(dlCap, trxCap)
+			dlCap, err := probeSingleQueryCapability(ctx, db, `SELECT ENGINE_LOCK_ID FROM performance_schema.data_locks LIMIT 1`)
+			if err != nil {
+				return ProbeResult{}, err
+			}
+			dlwCap, err := probeSingleQueryCapability(ctx, db, `SELECT REQUESTING_ENGINE_LOCK_ID FROM performance_schema.data_lock_waits LIMIT 1`)
+			if err != nil {
+				return ProbeResult{}, err
+			}
+			thCap, err := probeSingleQueryCapability(ctx, db, `SELECT THREAD_ID FROM performance_schema.threads LIMIT 1`)
+			if err != nil {
+				return ProbeResult{}, err
+			}
+			trxCap, err := probeSingleQueryCapability(ctx, db, `SELECT trx_id FROM information_schema.INNODB_TRX LIMIT 1`)
+			if err != nil {
+				return ProbeResult{}, err
+			}
+			caps.Locks = combineAllCapabilities(dlCap, dlwCap, thCap, trxCap)
 		}
 	} else if info.Flavor == model.DBDiagFlavorTiDB {
 		caps.Locks = model.DBDiagCapUnsupported
 	} else {
-		trxCap := probeSingleQueryCapability(ctx, db, `SELECT trx_id FROM information_schema.INNODB_TRX LIMIT 1`, false)
-		lockCap := probeSingleQueryCapability(ctx, db, `SELECT lock_id FROM information_schema.INNODB_LOCKS LIMIT 1`, false)
-		caps.Locks = combineCapabilities(trxCap, lockCap)
+		trxCap, err := probeSingleQueryCapability(ctx, db, `SELECT trx_id FROM information_schema.INNODB_TRX LIMIT 1`)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+		lockCap, err := probeSingleQueryCapability(ctx, db, `SELECT lock_id FROM information_schema.INNODB_LOCKS LIMIT 1`)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+		waitCap, err := probeSingleQueryCapability(ctx, db, `SELECT requesting_trx_id FROM information_schema.INNODB_LOCK_WAITS LIMIT 1`)
+		if err != nil {
+			return ProbeResult{}, err
+		}
+		caps.Locks = combineAllCapabilities(trxCap, lockCap, waitCap)
 	}
 
-	// 3. replication panel
+	// 3. replication & 6. galera panels
 	if info.Flavor == model.DBDiagFlavorTiDB {
 		caps.Replication = model.DBDiagCapUnsupported
+		caps.Galera = model.DBDiagCapUnsupported
 	} else {
-		rep := CollectMySQLReplication(ctx, db, info)
+		rep, galeraCap, repErr := CollectMySQLReplication(ctx, db, info)
+		if repErr != nil {
+			return ProbeResult{}, repErr
+		}
 		caps.Replication = rep.Status
+		caps.Galera = galeraCap
 	}
 
 	// 4. deadlocks panel
 	if info.Flavor == model.DBDiagFlavorTiDB {
 		caps.Deadlocks = model.DBDiagCapUnsupported
 	} else {
-		dl := CollectMySQLDeadlocks(ctx, db)
+		dl, dlErr := CollectMySQLDeadlocks(ctx, db, info)
+		if dlErr != nil {
+			return ProbeResult{}, dlErr
+		}
 		caps.Deadlocks = dl.Status
 	}
 
 	// 5. slowDigests panel
 	if info.Flavor == model.DBDiagFlavorTiDB {
 		caps.SlowDigests = model.DBDiagCapUnsupported
-	} else if !isPerformanceSchemaEnabled(ctx, db) {
-		caps.SlowDigests = model.DBDiagCapDisabled
 	} else {
-		caps.SlowDigests = probeSingleQueryCapability(ctx, db, `SELECT DIGEST FROM performance_schema.events_statements_summary_by_digest LIMIT 1`, false)
-	}
-
-	// 6. galera panel
-	if info.GaleraActive {
-		caps.Galera = model.DBDiagCapAvailable
-	} else {
-		caps.Galera = model.DBDiagCapUnsupported
+		psEnabled, psErr := isPerformanceSchemaEnabled(ctx, db)
+		if psErr != nil {
+			return ProbeResult{}, psErr
+		}
+		if !psEnabled {
+			caps.SlowDigests = model.DBDiagCapDisabled
+		} else {
+			sdCap, err := probeSingleQueryCapability(ctx, db, `SELECT DIGEST FROM performance_schema.events_statements_summary_by_digest LIMIT 1`)
+			if err != nil {
+				return ProbeResult{}, err
+			}
+			caps.SlowDigests = sdCap
+		}
 	}
 
 	if warnings == nil {
@@ -224,36 +321,61 @@ func fetchMySQLGrants(ctx context.Context, db *sql.DB) ([]string, error) {
 	return lines, rows.Err()
 }
 
-func isPerformanceSchemaEnabled(ctx context.Context, db *sql.DB) bool {
+func isPerformanceSchemaEnabled(ctx context.Context, db *sql.DB) (bool, error) {
 	var raw sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT @@performance_schema`).Scan(&raw); err != nil {
-		// Fail open to direct probe when @@performance_schema cannot be read.
-		return true
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return false, err
+		}
+		// Fail open to direct probe when @@performance_schema variable is absent.
+		return true, nil
 	}
 	v := strings.ToLower(strings.TrimSpace(raw.String))
-	return v != "0" && v != "off" && v != "false"
+	return v != "0" && v != "off" && v != "false", nil
 }
 
-func probeSingleQueryCapability(ctx context.Context, db *sql.DB, query string, treatMissingAsUnsupported bool) string {
+func probeSingleQueryCapability(ctx context.Context, db *sql.DB, query string) (string, error) {
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return model.DBDiagCapUnknown, err
+		}
 		if isMySQLAccessDenied(err) {
-			return model.DBDiagCapDenied
+			return model.DBDiagCapDenied, nil
 		}
 		if isMySQLTableOrSyntaxUnsupported(err) {
-			if treatMissingAsUnsupported {
-				return model.DBDiagCapUnsupported
-			}
-			return model.DBDiagCapUnsupported
+			return model.DBDiagCapUnsupported, nil
 		}
-		return model.DBDiagCapUnknown
+		return model.DBDiagCapUnknown, nil
 	}
 	defer rows.Close()
 	for rows.Next() {
-		// Drain at most 1 row cleanly without touching values.
-		break
+		// Drain the at-most-1 row so rows.Err() surfaces any stream error.
 	}
-	return model.DBDiagCapAvailable
+	if err := rows.Err(); err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return model.DBDiagCapUnknown, err
+		}
+		if isMySQLAccessDenied(err) {
+			return model.DBDiagCapDenied, nil
+		}
+		if isMySQLTableOrSyntaxUnsupported(err) {
+			return model.DBDiagCapUnsupported, nil
+		}
+		return model.DBDiagCapUnknown, nil
+	}
+	return model.DBDiagCapAvailable, nil
+}
+
+func combineAllCapabilities(caps ...string) string {
+	if len(caps) == 0 {
+		return model.DBDiagCapUnknown
+	}
+	cur := caps[0]
+	for _, next := range caps[1:] {
+		cur = combineCapabilities(cur, next)
+	}
+	return cur
 }
 
 func combineCapabilities(a, b string) string {

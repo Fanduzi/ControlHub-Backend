@@ -11,18 +11,20 @@ import (
 
 // CollectMySQLReplication collects replication channel status (MySQL 5.7 /
 // 8.0 / 8.4, Percona, MariaDB multi-source), optional Group Replication member
-// state, and optional Galera wsrep status variables.
+// state (8.x and 5.7 projections), and optional Galera wsrep status variables
+// independently of asynchronous channel availability.
 //
 // It selects SHOW REPLICA STATUS vs SHOW SLAVE STATUS vs SHOW ALL REPLICAS
 // STATUS strictly by detected ServerInfo and NEVER retries an access-denied
 // error (1227) as legacy syntax.
-func CollectMySQLReplication(ctx context.Context, db *sql.DB, info ServerInfo) model.DBDiagReplicationSummary {
+func CollectMySQLReplication(ctx context.Context, db *sql.DB, info ServerInfo) (model.DBDiagReplicationSummary, string, error) {
 	out := model.DBDiagReplicationSummary{
 		Status:       model.DBDiagCapUnknown,
 		Role:         model.DBDiagRoleUnknown,
 		Channels:     []model.DBDiagReplicaChannel{},
 		GroupMembers: []model.DBDiagGroupReplicationMember{},
 	}
+	galeraCap := model.DBDiagCapUnsupported
 
 	stmt := selectReplicationStatusSQL(info)
 	channels, err := queryReplicationChannels(ctx, db, stmt)
@@ -33,38 +35,66 @@ func CollectMySQLReplication(ctx context.Context, db *sql.DB, info ServerInfo) m
 		}
 	}
 	if err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return out, galeraCap, err
+		}
 		if isMySQLAccessDenied(err) {
 			out.Status = model.DBDiagCapDenied
-			return out
-		}
-		if isMySQLTableOrSyntaxUnsupported(err) {
+		} else if isMySQLTableOrSyntaxUnsupported(err) {
 			out.Status = model.DBDiagCapUnsupported
-			return out
 		}
-		return out
-	}
-
-	out.Status = model.DBDiagCapAvailable
-	out.Channels = channels
-	var maxLag *int64
-	for _, ch := range channels {
-		if ch.LagMs != nil {
-			if maxLag == nil || *ch.LagMs > *maxLag {
-				v := *ch.LagMs
-				maxLag = &v
+	} else {
+		out.Status = model.DBDiagCapAvailable
+		out.Channels = channels
+		var maxLag *int64
+		for _, ch := range channels {
+			if ch.LagMs != nil {
+				if maxLag == nil || *ch.LagMs > *maxLag {
+					v := *ch.LagMs
+					maxLag = &v
+				}
 			}
 		}
+		out.MaxLagMs = maxLag
 	}
-	out.MaxLagMs = maxLag
 
 	if info.SupportsDataLocks() {
-		if grMembers, grErr := queryGroupReplicationMembers(ctx, db); grErr == nil && len(grMembers) > 0 {
+		grMembers, grErr := queryGroupReplicationMembers8x(ctx, db)
+		if grErr != nil {
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(grErr) {
+				return out, galeraCap, grErr
+			}
+		} else if len(grMembers) > 0 {
+			out.GroupMembers = grMembers
+		}
+	} else if info.SupportsGroupReplication57() {
+		grMembers, grErr := queryGroupReplicationMembers57(ctx, db)
+		if grErr != nil {
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(grErr) {
+				return out, galeraCap, grErr
+			}
+		} else if len(grMembers) > 0 {
 			out.GroupMembers = grMembers
 		}
 	}
 
+	// Collect Galera wsrep status independently of asynchronous channel status
+	// so Galera-only nodes never appear standalone or unsupported.
 	if info.GaleraActive {
-		if galera, gErr := queryGaleraStatus(ctx, db); gErr == nil {
+		galera, gErr := queryGaleraStatus(ctx, db)
+		if gErr != nil {
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(gErr) {
+				return out, model.DBDiagCapUnknown, gErr
+			}
+			if isMySQLAccessDenied(gErr) {
+				galeraCap = model.DBDiagCapDenied
+			} else if isMySQLTableOrSyntaxUnsupported(gErr) {
+				galeraCap = model.DBDiagCapUnsupported
+			} else {
+				galeraCap = model.DBDiagCapUnknown
+			}
+		} else {
+			galeraCap = model.DBDiagCapAvailable
 			out.Galera = &galera
 		}
 	}
@@ -72,14 +102,19 @@ func CollectMySQLReplication(ctx context.Context, db *sql.DB, info ServerInfo) m
 	switch {
 	case out.Galera != nil && out.Galera.Active:
 		out.Role = model.DBDiagRoleGalera
+		if out.Status == model.DBDiagCapUnsupported {
+			out.Status = model.DBDiagCapAvailable
+		}
 	case len(out.GroupMembers) > 0:
 		out.Role = model.DBDiagRoleGroupReplication
 	case len(out.Channels) > 0:
 		out.Role = model.DBDiagRoleReplica
-	default:
+	case out.Status == model.DBDiagCapAvailable:
 		out.Role = model.DBDiagRoleStandalone
+	default:
+		out.Role = model.DBDiagRoleUnknown
 	}
-	return out
+	return out, galeraCap, nil
 }
 
 func selectReplicationStatusSQL(info ServerInfo) string {
@@ -224,11 +259,11 @@ func normalizeReplicaThreadState(raw string) string {
 	}
 }
 
-func queryGroupReplicationMembers(ctx context.Context, db *sql.DB) ([]model.DBDiagGroupReplicationMember, error) {
+func queryGroupReplicationMembers8x(ctx context.Context, db *sql.DB) ([]model.DBDiagGroupReplicationMember, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT COALESCE(m.MEMBER_HOST, ''), COALESCE(m.MEMBER_PORT, 0),
 		       COALESCE(m.MEMBER_ROLE, ''), COALESCE(m.MEMBER_STATE, ''),
-		       s.COUNT_TRANSACTIONS_IN_QUEUE, s.COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE
+		       s.COUNT_TRANSACTIONS_IN_QUEUE, s.COUNT_TRANSACTIONS_REMOTE_APPLIED
 		FROM performance_schema.replication_group_members m
 		LEFT JOIN performance_schema.replication_group_member_stats s
 		  ON s.MEMBER_ID = m.MEMBER_ID AND s.CHANNEL_NAME = m.CHANNEL_NAME
@@ -243,8 +278,8 @@ func queryGroupReplicationMembers(ctx context.Context, db *sql.DB) ([]model.DBDi
 	out := make([]model.DBDiagGroupReplicationMember, 0)
 	for rows.Next() {
 		var m model.DBDiagGroupReplicationMember
-		var txQueue, txApplier sql.NullInt64
-		if scanErr := rows.Scan(&m.MemberHost, &m.MemberPort, &m.MemberRole, &m.MemberState, &txQueue, &txApplier); scanErr != nil {
+		var txQueue, txRemoteApplied sql.NullInt64
+		if scanErr := rows.Scan(&m.MemberHost, &m.MemberPort, &m.MemberRole, &m.MemberState, &txQueue, &txRemoteApplied); scanErr != nil {
 			return nil, scanErr
 		}
 		m.MemberHost = sanitizeBoundedText(m.MemberHost, maxSanitizedFieldLength)
@@ -254,9 +289,46 @@ func queryGroupReplicationMembers(ctx context.Context, db *sql.DB) ([]model.DBDi
 			v := uint64(txQueue.Int64)
 			m.TxInQueue = &v
 		}
-		if txApplier.Valid && txApplier.Int64 >= 0 {
-			v := uint64(txApplier.Int64)
+		if txRemoteApplied.Valid && txRemoteApplied.Int64 >= 0 {
+			v := uint64(txRemoteApplied.Int64)
 			m.TxRemoteApplied = &v
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// queryGroupReplicationMembers57 uses the MySQL 5.7 Group Replication
+// projection, which omits MEMBER_ROLE and COUNT_TRANSACTIONS_REMOTE_APPLIED.
+func queryGroupReplicationMembers57(ctx context.Context, db *sql.DB) ([]model.DBDiagGroupReplicationMember, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT COALESCE(m.MEMBER_HOST, ''), COALESCE(m.MEMBER_PORT, 0),
+		       COALESCE(m.MEMBER_STATE, ''),
+		       s.COUNT_TRANSACTIONS_IN_QUEUE
+		FROM performance_schema.replication_group_members m
+		LEFT JOIN performance_schema.replication_group_member_stats s
+		  ON s.MEMBER_ID = m.MEMBER_ID AND s.CHANNEL_NAME = m.CHANNEL_NAME
+		ORDER BY m.MEMBER_HOST ASC, m.MEMBER_PORT ASC
+		LIMIT 32
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]model.DBDiagGroupReplicationMember, 0)
+	for rows.Next() {
+		var m model.DBDiagGroupReplicationMember
+		var txQueue sql.NullInt64
+		if scanErr := rows.Scan(&m.MemberHost, &m.MemberPort, &m.MemberState, &txQueue); scanErr != nil {
+			return nil, scanErr
+		}
+		m.MemberHost = sanitizeBoundedText(m.MemberHost, maxSanitizedFieldLength)
+		m.MemberRole = "unknown"
+		m.MemberState = sanitizeBoundedText(m.MemberState, 32)
+		if txQueue.Valid && txQueue.Int64 >= 0 {
+			v := uint64(txQueue.Int64)
+			m.TxInQueue = &v
 		}
 		out = append(out, m)
 	}

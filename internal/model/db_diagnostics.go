@@ -205,37 +205,98 @@ type DBDiagTargetListResponse struct {
 	Items []DBDiagTarget `json:"items"`
 }
 
+// DBDiagThresholdsInput decodes a caller-supplied thresholds object with
+// pointer fields so partial objects missing any of the 10 required OpenAPI
+// keys are rejected instead of silently zeroing/disabling unrelated checks.
+type DBDiagThresholdsInput struct {
+	LockWaitWarningMs        *uint64 `json:"lockWaitWarningMs"`
+	LockWaitCriticalMs       *uint64 `json:"lockWaitCriticalMs"`
+	TrxAgeWarningSec         *uint64 `json:"trxAgeWarningSec"`
+	TrxAgeCriticalSec        *uint64 `json:"trxAgeCriticalSec"`
+	ReplicationLagWarningMs  *int64  `json:"replicationLagWarningMs"`
+	ReplicationLagCriticalMs *int64  `json:"replicationLagCriticalMs"`
+	BlockedSessionsWarning   *uint64 `json:"blockedSessionsWarning"`
+	BlockedSessionsCritical  *uint64 `json:"blockedSessionsCritical"`
+	DeadlockDeltaWarning     *uint64 `json:"deadlockDeltaWarning"`
+	DeadlockDeltaCritical    *uint64 `json:"deadlockDeltaCritical"`
+}
+
+// ToThresholds verifies that all 10 required threshold fields are present and
+// validates their ordering while preserving explicit zero values.
+func (in DBDiagThresholdsInput) ToThresholds() (DBDiagThresholds, error) {
+	switch {
+	case in.LockWaitWarningMs == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.lockWaitWarningMs is required")
+	case in.LockWaitCriticalMs == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.lockWaitCriticalMs is required")
+	case in.TrxAgeWarningSec == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.trxAgeWarningSec is required")
+	case in.TrxAgeCriticalSec == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.trxAgeCriticalSec is required")
+	case in.ReplicationLagWarningMs == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.replicationLagWarningMs is required")
+	case in.ReplicationLagCriticalMs == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.replicationLagCriticalMs is required")
+	case in.BlockedSessionsWarning == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.blockedSessionsWarning is required")
+	case in.BlockedSessionsCritical == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.blockedSessionsCritical is required")
+	case in.DeadlockDeltaWarning == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.deadlockDeltaWarning is required")
+	case in.DeadlockDeltaCritical == nil:
+		return DBDiagThresholds{}, errors.New("thresholds.deadlockDeltaCritical is required")
+	}
+	t := DBDiagThresholds{
+		LockWaitWarningMs:        *in.LockWaitWarningMs,
+		LockWaitCriticalMs:       *in.LockWaitCriticalMs,
+		TrxAgeWarningSec:         *in.TrxAgeWarningSec,
+		TrxAgeCriticalSec:        *in.TrxAgeCriticalSec,
+		ReplicationLagWarningMs:  *in.ReplicationLagWarningMs,
+		ReplicationLagCriticalMs: *in.ReplicationLagCriticalMs,
+		BlockedSessionsWarning:   *in.BlockedSessionsWarning,
+		BlockedSessionsCritical:  *in.BlockedSessionsCritical,
+		DeadlockDeltaWarning:     *in.DeadlockDeltaWarning,
+		DeadlockDeltaCritical:    *in.DeadlockDeltaCritical,
+	}
+	if err := ValidateDBDiagThresholds(t); err != nil {
+		return DBDiagThresholds{}, err
+	}
+	return t, nil
+}
+
 // DBDiagTargetCreateRequest binds an active database_instance CI to diagnostic
 // credentials.
 type DBDiagTargetCreateRequest struct {
-	ResourceID                  uint64            `json:"resourceId"`
-	Engine                      string            `json:"engine"`
-	DiagCredentialID            uint64            `json:"diagCredentialId"`
-	RemediationCredentialID     *uint64           `json:"remediationCredentialId,omitempty"`
-	MonitoredReplicaResourceIDs []uint64          `json:"monitoredReplicaResourceIds,omitempty"`
-	TiCDCConfig                 json.RawMessage   `json:"ticdcConfig,omitempty"`
-	BinlogServerConfig          json.RawMessage   `json:"binlogServerConfig,omitempty"`
-	Thresholds                  *DBDiagThresholds `json:"thresholds,omitempty"`
-	AutoIncidentEnabled         bool              `json:"autoIncidentEnabled"`
-	Enabled                     *bool             `json:"enabled,omitempty"`
+	ResourceID                  uint64                 `json:"resourceId"`
+	Engine                      string                 `json:"engine"`
+	DiagCredentialID            uint64                 `json:"diagCredentialId"`
+	RemediationCredentialID     *uint64                `json:"remediationCredentialId,omitempty"`
+	MonitoredReplicaResourceIDs []uint64               `json:"monitoredReplicaResourceIds,omitempty"`
+	TiCDCConfig                 json.RawMessage        `json:"ticdcConfig,omitempty"`
+	BinlogServerConfig          json.RawMessage        `json:"binlogServerConfig,omitempty"`
+	Thresholds                  *DBDiagThresholdsInput `json:"thresholds,omitempty"`
+	ThresholdsSet               bool                   `json:"-"`
+	AutoIncidentEnabled         bool                   `json:"autoIncidentEnabled"`
+	Enabled                     *bool                  `json:"enabled,omitempty"`
 }
 
 // DBDiagTargetUpdateRequest updates an existing diagnostic target binding.
 type DBDiagTargetUpdateRequest struct {
-	DiagCredentialID               *uint64           `json:"diagCredentialId,omitempty"`
-	RemediationCredentialID        *uint64           `json:"remediationCredentialId,omitempty"`
-	ClearRemediationCredential     bool              `json:"clearRemediationCredential,omitempty"`
-	MonitoredReplicaResourceIDs    []uint64          `json:"monitoredReplicaResourceIds,omitempty"`
-	MonitoredReplicaResourceIDsSet bool              `json:"-"`
-	TiCDCConfig                    json.RawMessage   `json:"ticdcConfig,omitempty"`
-	TiCDCConfigSet                 bool              `json:"-"`
-	BinlogServerConfig             json.RawMessage   `json:"binlogServerConfig,omitempty"`
-	BinlogServerConfigSet          bool              `json:"-"`
-	Thresholds                     *DBDiagThresholds `json:"thresholds,omitempty"`
-	AutoIncidentEnabled            *bool             `json:"autoIncidentEnabled,omitempty"`
-	Enabled                        *bool             `json:"enabled,omitempty"`
-	RebindEndpoint                 bool              `json:"rebindEndpoint,omitempty"`
-	ExpectedVersion                *uint64           `json:"expectedVersion,omitempty"`
+	DiagCredentialID               *uint64                `json:"diagCredentialId,omitempty"`
+	RemediationCredentialID        *uint64                `json:"remediationCredentialId,omitempty"`
+	ClearRemediationCredential     bool                   `json:"clearRemediationCredential,omitempty"`
+	MonitoredReplicaResourceIDs    []uint64               `json:"monitoredReplicaResourceIds,omitempty"`
+	MonitoredReplicaResourceIDsSet bool                   `json:"-"`
+	TiCDCConfig                    json.RawMessage        `json:"ticdcConfig,omitempty"`
+	TiCDCConfigSet                 bool                   `json:"-"`
+	BinlogServerConfig             json.RawMessage        `json:"binlogServerConfig,omitempty"`
+	BinlogServerConfigSet          bool                   `json:"-"`
+	Thresholds                     *DBDiagThresholdsInput `json:"thresholds,omitempty"`
+	ThresholdsSet                  bool                   `json:"-"`
+	AutoIncidentEnabled            *bool                  `json:"autoIncidentEnabled,omitempty"`
+	Enabled                        *bool                  `json:"enabled,omitempty"`
+	RebindEndpoint                 bool                   `json:"rebindEndpoint,omitempty"`
+	ExpectedVersion                *uint64                `json:"expectedVersion,omitempty"`
 }
 
 // DBDiagSessionItem is one sanitized session/transaction row. It strictly

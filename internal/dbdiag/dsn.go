@@ -131,6 +131,13 @@ func ParseAndHardenMySQLDSN(rawDSN string, policy DSNPolicy, pin *TargetPin) (*m
 	cfg.InterpolateParams = false
 	cfg.ParseTime = true
 	cfg.Loc = time.UTC
+	if cfg.Params == nil {
+		cfg.Params = make(map[string]string)
+	}
+	// Pin session time_zone to 'SYSTEM' so NOW()/NOW(6) shares InnoDB's host
+	// SYSTEM time basis when computing trx_started/trx_wait_started ages,
+	// even if @@global.time_zone or caller DSN params specify another offset.
+	cfg.Params["time_zone"] = "'SYSTEM'"
 	cfg.Timeout = clampDuration(cfg.Timeout, maxTimeout)
 	cfg.ReadTimeout = clampDuration(cfg.ReadTimeout, maxTimeout)
 	cfg.WriteTimeout = clampDuration(cfg.WriteTimeout, maxTimeout)

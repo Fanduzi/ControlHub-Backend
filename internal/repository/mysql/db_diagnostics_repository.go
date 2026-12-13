@@ -121,6 +121,7 @@ func (r *DBDiagnosticsRepository) UpdateCredentialWithAudit(
 	actorUserID, id uint64,
 	name string,
 	newCiphertext, newKeyID *string,
+	loadedVersion uint64,
 	expectedVersion *uint64,
 	now time.Time,
 ) (model.DBDiagCredential, error) {
@@ -137,7 +138,7 @@ func (r *DBDiagnosticsRepository) UpdateCredentialWithAudit(
 		}
 		return model.DBDiagCredential{}, err
 	}
-	if expectedVersion != nil && cur.Version != *expectedVersion {
+	if cur.Version != loadedVersion || (expectedVersion != nil && cur.Version != *expectedVersion) {
 		return model.DBDiagCredential{}, service.ErrDBDiagCredentialConflict
 	}
 
@@ -150,19 +151,31 @@ func (r *DBDiagnosticsRepository) UpdateCredentialWithAudit(
 		ct = *newCiphertext
 		keyID = *newKeyID
 		rotatedAt = nowUTC
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		update db_diagnostic_credentials
-		set name = ?, dsn_ciphertext = ?, key_id = ?,
-		    version = version + 1, updated_by_user_id = ?,
-		    rotated_at = ?, updated_at = ?
-		where id = ?
-	`, name, ct, keyID, actorUserID, rotatedAt, nowUTC, cur.ID); err != nil {
-		if mapped := classifyDBDiagError(err); mapped != nil {
-			return model.DBDiagCredential{}, mapped
+		if _, err := tx.ExecContext(ctx, `
+			update db_diagnostic_credentials
+			set name = ?, dsn_ciphertext = ?, key_id = ?,
+			    last_tested_at = null, last_test_flavor = null,
+			    last_test_version = null, last_capabilities_json = null,
+			    version = version + 1, updated_by_user_id = ?,
+			    rotated_at = ?, updated_at = ?
+			where id = ?
+		`, name, ct, keyID, actorUserID, rotatedAt, nowUTC, cur.ID); err != nil {
+			if mapped := classifyDBDiagError(err); mapped != nil {
+				return model.DBDiagCredential{}, mapped
+			}
+			return model.DBDiagCredential{}, fmt.Errorf("update rotated db diagnostic credential: %w", err)
 		}
-		return model.DBDiagCredential{}, fmt.Errorf("update db diagnostic credential: %w", err)
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			update db_diagnostic_credentials
+			set name = ?, version = version + 1, updated_by_user_id = ?, updated_at = ?
+			where id = ?
+		`, name, actorUserID, nowUTC, cur.ID); err != nil {
+			if mapped := classifyDBDiagError(err); mapped != nil {
+				return model.DBDiagCredential{}, mapped
+			}
+			return model.DBDiagCredential{}, fmt.Errorf("update db diagnostic credential: %w", err)
+		}
 	}
 
 	eventType := "db_diag.credential.updated"
@@ -237,7 +250,7 @@ func (r *DBDiagnosticsRepository) DeleteCredentialWithAudit(ctx context.Context,
 
 func (r *DBDiagnosticsRepository) RecordCredentialTestWithAudit(
 	ctx context.Context,
-	actorUserID, id uint64,
+	actorUserID, id, expectedVersion uint64,
 	flavor, version string,
 	caps *model.DBDiagCapabilities,
 	reachable, overprivileged bool,
@@ -248,6 +261,17 @@ func (r *DBDiagnosticsRepository) RecordCredentialTestWithAudit(
 		return fmt.Errorf("begin record db diag cred test tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var lockedVersion uint64
+	if err := tx.QueryRowContext(ctx, `select version from db_diagnostic_credentials where id = ? for update`, id).Scan(&lockedVersion); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrDBDiagCredentialNotFound
+		}
+		return fmt.Errorf("lock db diag credential for test metadata: %w", err)
+	}
+	if lockedVersion != expectedVersion {
+		return service.ErrDBDiagCredentialConflict
+	}
 
 	var capsArg any
 	if caps != nil {
@@ -268,13 +292,14 @@ func (r *DBDiagnosticsRepository) RecordCredentialTestWithAudit(
 	if _, err := tx.ExecContext(ctx, `
 		update db_diagnostic_credentials
 		set last_tested_at = ?, last_test_flavor = ?, last_test_version = ?, last_capabilities_json = ?
-		where id = ?
-	`, nowUTC, flavorArg, versionArg, capsArg, id); err != nil {
+		where id = ? and version = ?
+	`, nowUTC, flavorArg, versionArg, capsArg, id, expectedVersion); err != nil {
 		return fmt.Errorf("update db diag credential test metadata: %w", err)
 	}
 
 	changes := []model.AuditChange{
 		{Field: "dbDiagCredential.id", Operation: model.AuditChangeUpdate, After: id},
+		{Field: "dbDiagCredential.version", Operation: model.AuditChangeUpdate, After: expectedVersion},
 		{Field: "dbDiagCredential.reachable", Operation: model.AuditChangeUpdate, After: reachable},
 		{Field: "dbDiagCredential.flavor", Operation: model.AuditChangeUpdate, After: flavor},
 		{Field: "dbDiagCredential.overprivileged", Operation: model.AuditChangeUpdate, After: overprivileged},
@@ -336,13 +361,13 @@ func (r *DBDiagnosticsRepository) RewrapCredentialSecretsWithAudit(
 			execRes, err = r.db.ExecContext(ctx, `
 				update db_diagnostic_credentials
 				set dsn_ciphertext = ?, key_id = ?, updated_by_user_id = ?, updated_at = now(6)
-				where id = ? and dsn_ciphertext = ?
+				where id = ? and dsn_ciphertext collate utf8mb4_0900_bin = ?
 			`, newCT, newKeyID, actorUserID, it.ID, it.DSNCiphertext)
 		} else {
 			execRes, err = r.db.ExecContext(ctx, `
 				update db_diagnostic_credentials
 				set dsn_ciphertext = ?, key_id = ?, updated_at = now(6)
-				where id = ? and dsn_ciphertext = ?
+				where id = ? and dsn_ciphertext collate utf8mb4_0900_bin = ?
 			`, newCT, newKeyID, it.ID, it.DSNCiphertext)
 		}
 		if err != nil {

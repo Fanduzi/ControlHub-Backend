@@ -11,36 +11,49 @@ import (
 
 // CollectMySQLDeadlocks reads information_schema.INNODB_METRICS for
 // lock_deadlocks without ever running SHOW ENGINE INNODB STATUS.
-// When the metric is disabled, it honestly reports Status=disabled and
+// It branches between MySQL/Percona's STATUS column and MariaDB's numeric
+// ENABLED column. When disabled, it honestly reports Status=disabled and
 // TotalCount=nil instead of fabricating 0.
-func CollectMySQLDeadlocks(ctx context.Context, db *sql.DB) model.DBDiagDeadlocksSummary {
+func CollectMySQLDeadlocks(ctx context.Context, db *sql.DB, info ServerInfo) (model.DBDiagDeadlocksSummary, error) {
 	out := model.DBDiagDeadlocksSummary{
 		Status: model.DBDiagCapUnknown,
 	}
 
 	var count sql.NullInt64
-	var status sql.NullString
-	err := db.QueryRowContext(ctx, `
+	var stateCol sql.NullString
+	query := `
 		SELECT COUNT, STATUS
 		FROM information_schema.INNODB_METRICS
 		WHERE NAME = 'lock_deadlocks'
-	`).Scan(&count, &status)
+	`
+	if info.Flavor == model.DBDiagFlavorMariaDB {
+		query = `
+			SELECT COUNT, ENABLED
+			FROM information_schema.INNODB_METRICS
+			WHERE NAME = 'lock_deadlocks'
+		`
+	}
+	err := db.QueryRowContext(ctx, query).Scan(&count, &stateCol)
 	if err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return out, err
+		}
 		if err == sql.ErrNoRows || isMySQLTableOrSyntaxUnsupported(err) {
 			out.Status = model.DBDiagCapUnsupported
-			return out
+			return out, nil
 		}
 		if isMySQLAccessDenied(err) {
 			out.Status = model.DBDiagCapDenied
-			return out
+			return out, nil
 		}
-		return out
+		return out, nil
 	}
 
-	if !strings.EqualFold(strings.TrimSpace(status.String), "enabled") {
+	enabled := isInnoDBMetricEnabled(info.Flavor, stateCol)
+	if !enabled {
 		out.Status = model.DBDiagCapDisabled
 		out.MetricEnabled = false
-		return out
+		return out, nil
 	}
 
 	out.Status = model.DBDiagCapAvailable
@@ -49,22 +62,37 @@ func CollectMySQLDeadlocks(ctx context.Context, db *sql.DB) model.DBDiagDeadlock
 		v := uint64(count.Int64)
 		out.TotalCount = &v
 	}
-	return out
+	return out, nil
+}
+
+func isInnoDBMetricEnabled(flavor string, stateCol sql.NullString) bool {
+	if !stateCol.Valid {
+		return false
+	}
+	v := strings.TrimSpace(stateCol.String)
+	if flavor == model.DBDiagFlavorMariaDB {
+		return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on") || strings.EqualFold(v, "enabled")
+	}
+	return strings.EqualFold(v, "enabled")
 }
 
 // CollectMySQLSlowDigests queries the top 20 normalized statement digests from
 // performance_schema.events_statements_summary_by_digest ordered by total
 // latency, strictly omitting QUERY_SAMPLE_TEXT and withholding DIGEST_TEXT if
 // any comment or literal token appears.
-func CollectMySQLSlowDigests(ctx context.Context, db *sql.DB) model.DBDiagSlowDigestsSummary {
+func CollectMySQLSlowDigests(ctx context.Context, db *sql.DB) (model.DBDiagSlowDigestsSummary, error) {
 	out := model.DBDiagSlowDigestsSummary{
 		Status: model.DBDiagCapUnknown,
 		Items:  []model.DBDiagSlowDigestItem{},
 	}
 
-	if !isPerformanceSchemaEnabled(ctx, db) {
+	psEnabled, psErr := isPerformanceSchemaEnabled(ctx, db)
+	if psErr != nil {
+		return out, psErr
+	}
+	if !psEnabled {
 		out.Status = model.DBDiagCapDisabled
-		return out
+		return out, nil
 	}
 
 	rows, err := db.QueryContext(ctx, `
@@ -85,15 +113,18 @@ func CollectMySQLSlowDigests(ctx context.Context, db *sql.DB) model.DBDiagSlowDi
 		LIMIT ?
 	`, maxSlowDigestRows)
 	if err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return out, err
+		}
 		if isMySQLAccessDenied(err) {
 			out.Status = model.DBDiagCapDenied
-			return out
+			return out, nil
 		}
 		if isMySQLTableOrSyntaxUnsupported(err) {
 			out.Status = model.DBDiagCapUnsupported
-			return out
+			return out, nil
 		}
-		return out
+		return out, nil
 	}
 	defer rows.Close()
 
@@ -110,7 +141,10 @@ func CollectMySQLSlowDigests(ctx context.Context, db *sql.DB) model.DBDiagSlowDi
 			&countStar, &sumPico, &avgPico, &maxPico,
 			&rowsExamined, &rowsSent, &createdTmpDisk, &fullScanCount,
 		); scanErr != nil {
-			return out
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(scanErr) {
+				return out, scanErr
+			}
+			return out, nil
 		}
 		safeText, unavailable := SanitizeNativeDigestText(digestText.String, digestText.Valid)
 		items = append(items, model.DBDiagSlowDigestItem{
@@ -129,11 +163,14 @@ func CollectMySQLSlowDigests(ctx context.Context, db *sql.DB) model.DBDiagSlowDi
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return out
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return out, err
+		}
+		return out, nil
 	}
 	out.Status = model.DBDiagCapAvailable
 	out.Items = items
-	return out
+	return out, nil
 }
 
 // SanitizeNativeDigestText validates engine-native DIGEST_TEXT from

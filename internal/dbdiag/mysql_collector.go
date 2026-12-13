@@ -2,7 +2,10 @@ package dbdiag
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"io"
+	"net"
 	"strings"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -31,7 +34,10 @@ func (c *MySQLCollector) ProbeCredential(
 	}
 	res, err := ProbeMySQLCapabilities(ctx, db, info, credKind)
 	if err != nil {
-		return ProbeResult{}, err
+		return ProbeResult{}, ErrTargetUnreachable
+	}
+	if ctx.Err() != nil {
+		return ProbeResult{}, ErrTargetUnreachable
 	}
 	if policy.IsProduction && res.Overprivileged {
 		return res, ErrCredentialOverprivileged
@@ -57,17 +63,35 @@ func (c *MySQLCollector) CollectOverview(
 	defer func() { _ = db.Close() }()
 
 	info, err := DetectMySQLFlavor(ctx, db)
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
 	}
 	if info.Flavor == model.DBDiagFlavorTiDB {
 		return OverviewResult{}, ErrUnsupportedEngine
 	}
 
-	locks, sessionsCap := CollectMySQLLocks(ctx, db, info, now)
-	replication := CollectMySQLReplication(ctx, db, info)
-	deadlocks := CollectMySQLDeadlocks(ctx, db)
-	slowDigests := CollectMySQLSlowDigests(ctx, db)
+	grantLines, grantsErr := fetchMySQLGrants(ctx, db)
+	if ctx.Err() != nil || (grantsErr != nil && isMySQLTransportOrTimeoutError(grantsErr)) {
+		return OverviewResult{}, ErrTargetUnreachable
+	}
+	hasProcess := grantsErr == nil && HasProcessPrivilege(grantLines)
+
+	locks, sessionsCap, lockTransportErr := CollectMySQLLocks(ctx, db, info, hasProcess, grantsErr)
+	if lockTransportErr != nil || ctx.Err() != nil {
+		return OverviewResult{}, ErrTargetUnreachable
+	}
+	replication, galeraCap, repTransportErr := CollectMySQLReplication(ctx, db, info)
+	if repTransportErr != nil || ctx.Err() != nil {
+		return OverviewResult{}, ErrTargetUnreachable
+	}
+	deadlocks, dlTransportErr := CollectMySQLDeadlocks(ctx, db, info)
+	if dlTransportErr != nil || ctx.Err() != nil {
+		return OverviewResult{}, ErrTargetUnreachable
+	}
+	slowDigests, sdTransportErr := CollectMySQLSlowDigests(ctx, db)
+	if sdTransportErr != nil || ctx.Err() != nil {
+		return OverviewResult{}, ErrTargetUnreachable
+	}
 
 	caps := model.DBDiagCapabilities{
 		Sessions:    sessionsCap,
@@ -75,10 +99,7 @@ func (c *MySQLCollector) CollectOverview(
 		Replication: replication.Status,
 		Deadlocks:   deadlocks.Status,
 		SlowDigests: slowDigests.Status,
-		Galera:      model.DBDiagCapUnsupported,
-	}
-	if info.GaleraActive {
-		caps.Galera = model.DBDiagCapAvailable
+		Galera:      galeraCap,
 	}
 
 	status := EvaluateOverviewStatus(locks, replication, deadlocks, thresholds)
@@ -155,6 +176,21 @@ func EvaluateOverviewStatus(
 	}
 
 	return status
+}
+
+func isMySQLTransportOrTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	if errors.Is(err, mysqldriver.ErrInvalidConn) || errors.Is(err, driver.ErrBadConn) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func isMySQLAccessDenied(err error) bool {

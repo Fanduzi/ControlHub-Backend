@@ -109,4 +109,19 @@ func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
 			t.Fatalf("GET %s must document 403 production MFA enforcement", p)
 		}
 	}
+
+	// P2-16: Replication thread-state enums must be quoted YAML strings ("yes", "no") so YAML 1.1 parsers never coerce to bool.
+	yamlText := string(openapi.YAML)
+	if !strings.Contains(yamlText, `enum: ["yes", "no", "connecting", "unknown"]`) || !strings.Contains(yamlText, `enum: ["yes", "no", "unknown"]`) {
+		t.Fatal("DBDiagReplicaChannel ioRunning/sqlRunning enums must quote \"yes\" and \"no\"")
+	}
+	// P2-17: KMS status and vault rewrap descriptions must consistently report 8 Vault-sealed tables.
+	kmsOp := doc.Paths.Find("/admin/security/kms-status").Get
+	if !strings.Contains(kmsOp.Description, "8 Vault-sealed") || !strings.Contains(*kmsOp.Responses.Value("200").Value.Description, "8-table") {
+		t.Fatalf("/admin/security/kms-status must document 8 Vault-sealed tables, got desc=%q resp=%q", kmsOp.Description, *kmsOp.Responses.Value("200").Value.Description)
+	}
+	rewrapOp := doc.Paths.Find("/admin/security/vault/rewrap").Post
+	if !strings.Contains(rewrapOp.Summary, "8 Vault-sealed") || !strings.Contains(rewrapOp.Description, "db_diagnostic_credentials") {
+		t.Fatalf("/admin/security/vault/rewrap must document 8 Vault-sealed tables including db_diagnostic_credentials, got summary=%q desc=%q", rewrapOp.Summary, rewrapOp.Description)
+	}
 }

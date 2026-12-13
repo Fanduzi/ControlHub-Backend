@@ -580,6 +580,7 @@ func TestCrossVersionUpgrade_V080_To_V090_To_V100_AndRollback(t *testing.T) {
 	v180Wave1Tables := []string{
 		"db_diagnostic_credentials",
 		"db_diagnostic_targets",
+		"db_diagnostic_target_generations",
 		"db_diagnostic_snapshots",
 		"db_remediation_actions",
 	}

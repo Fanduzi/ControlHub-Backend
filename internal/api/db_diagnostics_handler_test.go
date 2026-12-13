@@ -14,7 +14,9 @@ import (
 
 type fakeDBDiagErrorAPI struct {
 	stubDBDiagnosticsBoundaryAPI
-	err error
+	err        error
+	lastCreate model.DBDiagTargetCreateRequest
+	lastUpdate model.DBDiagTargetUpdateRequest
 }
 
 func (f *fakeDBDiagErrorAPI) TestCredential(context.Context, service.AuthenticatedUser, uint64) (model.DBDiagCredentialTestResult, error) {
@@ -23,7 +25,28 @@ func (f *fakeDBDiagErrorAPI) TestCredential(context.Context, service.Authenticat
 func (f *fakeDBDiagErrorAPI) DeleteCredential(context.Context, service.AuthenticatedUser, uint64) error {
 	return f.err
 }
-func (f *fakeDBDiagErrorAPI) CreateTarget(context.Context, service.AuthenticatedUser, model.DBDiagTargetCreateRequest) (model.DBDiagTarget, error) {
+func (f *fakeDBDiagErrorAPI) CreateTarget(_ context.Context, _ service.AuthenticatedUser, req model.DBDiagTargetCreateRequest) (model.DBDiagTarget, error) {
+	f.lastCreate = req
+	if req.ThresholdsSet {
+		if req.Thresholds == nil {
+			return model.DBDiagTarget{}, service.ErrValidationFailed
+		}
+		if _, err := req.Thresholds.ToThresholds(); err != nil {
+			return model.DBDiagTarget{}, service.ErrValidationFailed
+		}
+	}
+	return model.DBDiagTarget{}, f.err
+}
+func (f *fakeDBDiagErrorAPI) UpdateTarget(_ context.Context, _ service.AuthenticatedUser, _ uint64, req model.DBDiagTargetUpdateRequest) (model.DBDiagTarget, error) {
+	f.lastUpdate = req
+	if req.ThresholdsSet {
+		if req.Thresholds == nil {
+			return model.DBDiagTarget{}, service.ErrValidationFailed
+		}
+		if _, err := req.Thresholds.ToThresholds(); err != nil {
+			return model.DBDiagTarget{}, service.ErrValidationFailed
+		}
+	}
 	return model.DBDiagTarget{}, f.err
 }
 func (f *fakeDBDiagErrorAPI) GetOverview(context.Context, service.AuthenticatedUser, uint64) (model.DBDiagOverviewResponse, error) {
@@ -86,6 +109,33 @@ func TestDBDiagnosticsHandlers_ErrorMappingAndStrictDecoding(t *testing.T) {
 			}
 			if w.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("missing Cache-Control: no-store, got %q", w.Header().Get("Cache-Control"))
+			}
+		})
+	}
+
+	// P1-13 HTTP decoding: partial and null thresholds return 400 validation_failed,
+	// while complete 10-field object with explicit 0 decodes cleanly.
+	errSvc.err = nil
+	for _, tc := range []struct {
+		name     string
+		method   string
+		path     string
+		body     string
+		wantCode int
+	}{
+		{"create partial thresholds", http.MethodPost, "/admin/db-diagnostic-targets", `{"resourceId":22,"engine":"mysql","diagCredentialId":1,"thresholds":{"lockWaitWarningMs":1000}}`, http.StatusBadRequest},
+		{"create null thresholds", http.MethodPost, "/admin/db-diagnostic-targets", `{"resourceId":22,"engine":"mysql","diagCredentialId":1,"thresholds":null}`, http.StatusBadRequest},
+		{"update partial thresholds", http.MethodPut, "/admin/db-diagnostic-targets/1", `{"thresholds":{"lockWaitWarningMs":1000}}`, http.StatusBadRequest},
+		{"update complete thresholds with zero", http.MethodPut, "/admin/db-diagnostic-targets/1", `{"thresholds":{"lockWaitWarningMs":0,"lockWaitCriticalMs":0,"trxAgeWarningSec":60,"trxAgeCriticalSec":300,"replicationLagWarningMs":5000,"replicationLagCriticalMs":30000,"blockedSessionsWarning":1,"blockedSessionsCritical":5,"deadlockDeltaWarning":1,"deadlockDeltaCritical":10}}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			r.Header.Set("Authorization", "Bearer "+token)
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != tc.wantCode {
+				t.Fatalf("%s: got %d %s, want %d", tc.name, w.Code, w.Body.String(), tc.wantCode)
 			}
 		})
 	}
