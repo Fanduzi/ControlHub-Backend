@@ -1,0 +1,41 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:03.450
+Which services depend on this host?
+
+00:00:03.450 --> 00:00:06.180
+Find db-host-07 in the CMDB.
+
+00:00:06.180 --> 00:00:08.900
+Check its environment, IP and owner.
+
+00:00:08.900 --> 00:00:11.200
+Two MySQL instances run on this host.
+
+00:00:11.200 --> 00:00:14.360
+Orders, payments and reconciliation.
+
+00:00:14.360 --> 00:00:17.410
+Three services. Two teams.
+
+00:00:17.410 --> 00:00:20.000
+Orders belong to the commerce team.
+
+00:00:20.000 --> 00:00:24.000
+One workbench for six databases.
+
+00:00:24.000 --> 00:00:26.120
+Check the last three orders in MySQL.
+
+00:00:26.120 --> 00:00:28.500 line:3%
+Policy masks emails and blocks copying.
+
+00:00:28.500 --> 00:00:32.000
+A second operator reviews the change.
+
+00:00:32.000 --> 00:00:35.000
+Follow the change in the audit trail.
+
+00:00:35.000 --> 00:00:37.750
+ControlHub · Open-source CMDB
+and operations platform.

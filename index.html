@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>ControlHub · 开源 CMDB、多库查询与变更治理</title>
+  <meta name="description" content="用 ControlHub 梳理主机、数据库与业务服务的依赖，在六种数据库上进行受控只读查询，追踪每次变更的审批与审计记录。观看 38 秒产品演示。">
+  <meta name="theme-color" content="#100f0e">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ControlHub · 开源 CMDB 与运维平台">
+  <meta property="og:description" content="维护一台主机，哪些服务会受影响？用 38 秒了解节点拓扑、多库查询和变更审批。">
+  <meta property="og:image" content="https://fanduzi.github.io/ControlHub-Backend/media/share.jpg">
+  <meta property="og:image:width" content="1920">
+  <meta property="og:image:height" content="1080">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" as="image" href="media/poster.webp">
+  <link rel="stylesheet" href="style.css">
+  <script src="page.js" defer></script>
+</head>
+<body id="top">
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="symbols">
+  <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="right" viewBox="0 0 24 24"><path d="M3 12h18m-8-8 8 8-8 8"/></symbol>
+  <symbol id="triangle" viewBox="0 0 24 24"><path d="M5.5 4.4c0-1.4 1.4-2.1 2.6-1.45l13 7.6c1.1.63 1.1 2.28 0 2.9l-13 7.6c-1.2.66-2.6-.05-2.6-1.45Z" stroke="none" fill="currentColor"/></symbol>
+  <symbol id="source" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M12 .8a11.55 11.55 0 0 0-3.65 22.5c.58.1.79-.25.79-.56l-.02-2.15c-3.21.7-3.89-1.36-3.89-1.36-.53-1.34-1.28-1.7-1.28-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.18 1.77 1.18 1.03 1.76 2.71 1.25 3.37.96.1-.75.4-1.26.73-1.55-2.57-.29-5.27-1.28-5.27-5.71 0-1.27.45-2.3 1.19-3.11-.12-.3-.52-1.48.11-3.07 0 0 .97-.31 3.18 1.19a10.94 10.94 0 0 1 5.79 0c2.21-1.5 3.18-1.19 3.18-1.19.63 1.59.23 2.77.11 3.07.74.81 1.19 1.84 1.19 3.11 0 4.44-2.71 5.41-5.28 5.7.42.36.78 1.06.78 2.14l-.02 3.19c0 .31.21.67.8.56A11.55 11.55 0 0 0 12 .8Z"/></symbol>
+</svg>
+<a class="skip" href="#main">跳到正文</a>
+<header>
+  <div class="wrap bar">
+    <a href="#top" class="wordmark">ControlHub</a>
+    <nav aria-label="主导航">
+      <a href="#tour">产品演示</a>
+      <a href="#deploy">部署方式</a>
+      <a href="https://github.com/Fanduzi/ControlHub-Backend/blob/main/docs/deployment-production.md">文档 <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg></a>
+    </nav>
+    <a class="source" href="https://github.com/Fanduzi/ControlHub-Backend"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#source"/></svg> GitHub <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg></a>
+  </div>
+</header>
+<main id="main">
+  <section class="hero wrap" aria-labelledby="headline">
+    <div class="intro">
+      <div class="overline"><i></i>开源 CMDB 与运维平台</div>
+      <h1 id="headline">看清依赖，<br><em>再做变更。</em></h1>
+      <p>维护一台主机，哪些服务会受影响？用 ControlHub 找到负责团队，只读核对业务数据，追踪变更审批和执行记录。</p>
+      <div class="actions">
+        <a class="cta" href="media/controlhub.mp4" data-start="0"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#triangle"/></svg>观看演示 <span>00:38</span></a>
+        <a class="link" href="#deploy">开始部署 <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#right"/></svg></a>
+      </div>
+    </div>
+    <div class="art">
+      <div class="art-crop">
+        <video id="loop" muted playsinline loop preload="none" poster="media/poster.webp" aria-hidden="true"></video>
+      </div>
+      <button id="motion" aria-label="暂停动画" title="暂停动画" hidden>
+        <svg class="pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14m6-14v14"/></svg><svg class="resume" viewBox="0 0 24 24" aria-hidden="true"><use href="#triangle"/></svg>
+      </button>
+    </div>
+  </section>
+  <section class="engines" aria-labelledby="supported">
+    <div class="wrap">
+      <h2 id="supported">只读查询支持</h2>
+      <ul>
+        <li><img src="media/engines/mysql.png" alt="">MySQL</li>
+        <li><img src="media/engines/postgresql.png" alt="">PostgreSQL</li>
+        <li><img src="media/engines/tidb.png" alt="">TiDB</li>
+        <li><img src="media/engines/clickhouse.png" alt="">ClickHouse</li>
+        <li><img src="media/engines/redis.png" alt="">Redis</li>
+        <li><img src="media/engines/mongodb.png" alt="">MongoDB</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="wrap tour" id="tour" aria-labelledby="chapters">
+    <div class="overline"><i></i>产品演示</div>
+    <div class="section-title">
+      <h2 id="chapters">一次主机维护的全过程</h2>
+      <a href="media/controlhub.mp4" data-start="0" class="link full"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#triangle"/></svg>完整播放 <span>00:38</span></a>
+    </div>
+    <div class="chapters">
+      <a data-start="3.45" href="media/controlhub.mp4#t=3.45">
+        <div class="still"><img src="media/chapters/cmdb.jpg" width="832" height="468" loading="lazy" alt=""><time datetime="PT3S">00:03</time><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#triangle"/></svg></div>
+        <h3>CMDB 资源清单</h3><p>搜索主机名或 IP，核对环境、负责人和配置来源。</p>
+      </a>
+      <a data-start="8.9" href="media/controlhub.mp4#t=8.9">
+        <div class="still"><img src="media/chapters/map.jpg" width="832" height="468" loading="lazy" alt=""><time datetime="PT9S">00:09</time><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#triangle"/></svg></div>
+        <h3>节点拓扑与影响面</h3><p>沿两层依赖找到三项业务服务，确认需要协调的团队。</p>
+      </a>
+      <a data-start="20" href="media/controlhub.mp4#t=20">
+        <div class="still"><img src="media/chapters/query.jpg" width="832" height="468" loading="lazy" alt=""><time datetime="PT20S">00:20</time><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#triangle"/></svg></div>
+        <h3>六库查询工作台</h3><p>用 MySQL 只读查询核对订单，按策略对邮箱列脱敏。</p>
+      </a>
+      <a data-start="28.5" href="media/controlhub.mp4#t=28.5">
+        <div class="still"><img src="media/chapters/change.jpg" width="832" height="468" loading="lazy" alt=""><time datetime="PT28S">00:28</time><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#triangle"/></svg></div>
+        <h3>变更审批与审计</h3><p>由另一位成员审批维护计划，回看从提交到完成的时间线。</p>
+      </a>
+    </div>
+  </section>
+  <section id="deploy" class="wrap deploy" aria-labelledby="start">
+    <div>
+      <div class="overline"><i></i>自托管</div>
+      <h2 id="start">部署到自己的环境</h2>
+      <p>控制台与 API 打包在同一个 Go 二进制文件中。<br>生产部署无需单独运行 Node.js。</p>
+      <a href="https://github.com/Fanduzi/ControlHub-Backend/releases/latest" class="link release">查看最新版本 <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg></a>
+    </div>
+    <div class="methods">
+      <a href="https://github.com/Fanduzi/ControlHub-Backend/tree/main/deploy/compose"><strong>Docker Compose</strong><span>单机部署指南</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg></a>
+      <a href="https://github.com/Fanduzi/ControlHub-Backend/tree/main/charts/controlhub"><strong>Kubernetes</strong><span>Helm Chart</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg></a>
+      <a href="https://github.com/Fanduzi/ControlHub-Backend/releases"><strong>Linux / macOS</strong><span>下载二进制文件</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg></a>
+    </div>
+  </section>
+</main>
+<footer><div class="wrap"><a href="#top" class="wordmark">ControlHub</a><a href="https://github.com/Fanduzi/ControlHub-Backend/blob/main/LICENSE">Apache-2.0</a><a href="https://github.com/Fanduzi/ControlHub-Backend">后端源码</a><a href="https://github.com/Fanduzi/ControlHub-Frontend">前端源码</a></div></footer>
+<dialog id="cinema" aria-labelledby="film-name">
+  <div class="filmbar">
+    <h2 id="film-name">ControlHub <span>维护之前</span></h2>
+    <button id="close" aria-label="关闭影片" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+  </div>
+  <video id="film" controls playsinline preload="none" aria-label="ControlHub 产品演示，38 秒">
+    <track kind="captions" srclang="zh-CN" src="media/zh-CN.vtt" label="中文">
+    <track kind="subtitles" srclang="en" src="media/en.vtt" label="English">
+  </video>
+  <div class="film-info"><span>演示数据 · 部分界面为动效示意</span><a id="direct" href="media/controlhub.mp4">打开视频文件 <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg></a></div>
+  <p role="alert" id="failed" hidden>视频未能加载，请尝试直接打开视频文件。</p>
+</dialog>
+</body>
+</html>
