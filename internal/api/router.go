@@ -53,6 +53,7 @@ type Dependencies struct {
 	TeamSQLSnippetService   teamSnippetAPI
 	DBDiagnosticsService    dbDiagnosticsAPI
 	DBExecCredentialService dbExecCredentialAPI
+	DBDDLRunnerService      dbDDLRunnerAPI
 	SQLExecPlanService      sqlExecPlanAPI
 	SQLExecService          sqlExecAPI
 	PersonalQueryBudget     service.PersonalQueryBudget
@@ -173,9 +174,11 @@ func NewRouter(deps Dependencies) *chi.Mux {
 		emitter,
 		limiter,
 	))
-	// Public secret/HMAC-authenticated inbound webhook intake routes.
+	// Public secret/HMAC-authenticated inbound webhook intake routes and
+	// chdr_*-authenticated pull-mode DDL runner protocol routes.
 	// Mounted strictly outside operator JWT middleware (verifyBearer).
 	registerPublicIntakeRoutes(router, deps)
+	registerDDLRunnerProtocolRoutes(router, deps)
 	router.Get("/openapi.yaml", handleOpenAPIYAML)
 	router.Get("/docs", handleDocs)
 	requireUser := requireAuthenticatedActor(deps.AuthService, deps.QueryExecutionAuth, emitter)

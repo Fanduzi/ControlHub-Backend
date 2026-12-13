@@ -94,6 +94,32 @@ func InspectTableSafety(
 	}
 }
 
+// InspectMySQLGhostSafety performs a dedicated read-only target inspection for
+// gh-ost pre-execution verification (identical checks to compile-time gating).
+func InspectMySQLGhostSafety(
+	ctx context.Context,
+	rawDSN, databaseName, tableName string,
+	policy DSNPolicy,
+	pin TargetPin,
+) (TableSafetyMetadata, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, clampDuration(policy.ConnectTimeout, defaultDriverTimeout))
+	defer cancel()
+	meta, err := inspectMySQLTableSafety(probeCtx, model.DBExecEngineMySQL, rawDSN, databaseName, tableName, policy, pin)
+	if err != nil {
+		return TableSafetyMetadata{}, err
+	}
+	if meta.WsrepProbeError != "" {
+		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrPlanRejected, meta.WsrepProbeError)
+	}
+	if meta.ReadOnlyProbeError != "" {
+		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrPlanRejected, meta.ReadOnlyProbeError)
+	}
+	if meta.ReplicaStatusProbeError != "" {
+		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrPlanRejected, meta.ReplicaStatusProbeError)
+	}
+	return meta, nil
+}
+
 func inspectMySQLTableSafety(
 	ctx context.Context,
 	engine, rawDSN, databaseName, tableName string,
@@ -152,9 +178,9 @@ func inspectMySQLTableSafetyOn(
 	meta.IsBaseTable = strings.EqualFold(tblType.String, "BASE TABLE")
 	meta.StorageEngine = storageEng.String
 
-	// 2. Columns & generated-column flags.
+	// 2. Columns, nullability & generated-column flags.
 	colRows, err := q.QueryContext(ctx, `
-		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, EXTRA, COALESCE(GENERATION_EXPRESSION, '')
+		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, EXTRA, COALESCE(GENERATION_EXPRESSION, ''), IS_NULLABLE
 		FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 		ORDER BY ORDINAL_POSITION ASC
@@ -166,8 +192,8 @@ func inspectMySQLTableSafetyOn(
 
 	colTypes := make(map[string]string)
 	for colRows.Next() {
-		var name, dataType, colType, extra, genExpr string
-		if sErr := colRows.Scan(&name, &dataType, &colType, &extra, &genExpr); sErr != nil {
+		var name, dataType, colType, extra, genExpr, isNullable string
+		if sErr := colRows.Scan(&name, &dataType, &colType, &extra, &genExpr, &isNullable); sErr != nil {
 			return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(sErr))
 		}
 		isGen := strings.Contains(strings.ToUpper(extra), "GENERATED") || strings.TrimSpace(genExpr) != ""
@@ -175,6 +201,7 @@ func inspectMySQLTableSafetyOn(
 			Name:      name,
 			DataType:  strings.ToLower(dataType),
 			Generated: isGen,
+			Nullable:  strings.EqualFold(strings.TrimSpace(isNullable), "YES"),
 		}
 		colTypes[strings.ToLower(name)] = strings.ToLower(colType)
 	}
@@ -237,6 +264,30 @@ func inspectMySQLTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
+	// 5b. Total inbound and outbound foreign keys (both directions required to be 0 for mysql_ghost).
+	if err := q.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM information_schema.REFERENTIAL_CONSTRAINTS
+		WHERE UNIQUE_CONSTRAINT_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
+	`, databaseName, meta.TableName).Scan(&meta.InboundFKCount); err != nil {
+		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
+	}
+	if err := q.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM information_schema.REFERENTIAL_CONSTRAINTS
+		WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?
+	`, databaseName, meta.TableName).Scan(&meta.OutboundFKCount); err != nil {
+		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
+	}
+
+	// 5c. Verified non-null, non-prefix PRIMARY and UNIQUE indexes (shared key requirement for mysql_ghost).
+	meta.NonNullUniqueKeys = inspectMySQLNonNullUniqueKeys(ctx, q, databaseName, meta.TableName)
+
+	// 5d. Best-effort binlog settings, Galera/PXC wsrep_on, and replica topology probes.
+	if !ident.IsTiDB {
+		inspectMySQLGhostServerFlags(ctx, q, ident, &meta)
+	}
+
 	// 6. MySQL/Percona 8.0.29+ / 8.4+ InnoDB INSTANT row version counter.
 	// Strictly gated off MariaDB, TiDB, and MySQL 5.7 where this column does not exist.
 	// If unreadable or NULL on >= 8.0.29, leave InnoDBTotalRowVers nil and record
@@ -260,6 +311,173 @@ func inspectMySQLTableSafetyOn(
 	}
 
 	return meta, nil
+}
+
+func inspectMySQLNonNullUniqueKeys(ctx context.Context, q mysqlSafetyQuerier, databaseName, tableName string) []UniqueKeyMeta {
+	rows, err := q.QueryContext(ctx, `
+		SELECT s.INDEX_NAME, s.COLUMN_NAME, c.IS_NULLABLE, COALESCE(s.SUB_PART, 0)
+		FROM information_schema.STATISTICS s
+		JOIN information_schema.COLUMNS c
+		  ON c.TABLE_SCHEMA = s.TABLE_SCHEMA
+		 AND c.TABLE_NAME = s.TABLE_NAME
+		 AND c.COLUMN_NAME = s.COLUMN_NAME
+		WHERE s.TABLE_SCHEMA = ? AND s.TABLE_NAME = ? AND s.NON_UNIQUE = 0
+		ORDER BY s.INDEX_NAME ASC, s.SEQ_IN_INDEX ASC
+	`, databaseName, tableName)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	type acc struct {
+		name  string
+		cols  []string
+		valid bool
+	}
+	var order []string
+	byName := make(map[string]*acc)
+	for rows.Next() {
+		var idxName, colName, isNullable string
+		var subPart int
+		if sErr := rows.Scan(&idxName, &colName, &isNullable, &subPart); sErr != nil {
+			return nil
+		}
+		entry, ok := byName[idxName]
+		if !ok {
+			entry = &acc{name: idxName, valid: true}
+			byName[idxName] = entry
+			order = append(order, idxName)
+		}
+		if strings.EqualFold(strings.TrimSpace(isNullable), "YES") || subPart > 0 {
+			entry.valid = false
+		}
+		entry.cols = append(entry.cols, colName)
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	out := make([]UniqueKeyMeta, 0, len(order))
+	for _, idxName := range order {
+		entry := byName[idxName]
+		if entry != nil && entry.valid && len(entry.cols) > 0 {
+			out = append(out, UniqueKeyMeta{
+				Name:    entry.name,
+				Columns: entry.cols,
+			})
+		}
+	}
+	return out
+}
+
+func inspectMySQLGhostServerFlags(ctx context.Context, q mysqlSafetyQuerier, ident ServerIdentity, meta *TableSafetyMetadata) {
+	var logBin, bf, bri sql.NullString
+	if err := q.QueryRowContext(ctx, `SELECT @@global.log_bin, @@global.binlog_format, @@global.binlog_row_image`).Scan(&logBin, &bf, &bri); err == nil {
+		lb := strings.ToUpper(strings.TrimSpace(logBin.String))
+		meta.LogBin = lb == "1" || lb == "ON" || lb == "TRUE"
+		meta.BinlogFormat = strings.ToUpper(strings.TrimSpace(bf.String))
+		meta.BinlogRowImage = strings.ToUpper(strings.TrimSpace(bri.String))
+	}
+
+	// P1 #13: Fail closed on wsrep_on probe errors; treat ONLY empty result (no wsrep_on variable) as non-Galera.
+	wsrepRows, wsrepErr := q.QueryContext(ctx, `SHOW VARIABLES LIKE 'wsrep_on'`)
+	if wsrepErr != nil {
+		meta.WsrepProbeError = "failed to query wsrep_on variable"
+	} else {
+		var varName, varVal sql.NullString
+		if wsrepRows.Next() {
+			if scanErr := wsrepRows.Scan(&varName, &varVal); scanErr != nil {
+				meta.WsrepProbeError = "failed to scan wsrep_on variable"
+			} else {
+				v := strings.ToUpper(strings.TrimSpace(varVal.String))
+				if v == "1" {
+					v = "ON"
+				}
+				meta.WsrepOn = v
+			}
+		}
+		if rErr := wsrepRows.Err(); rErr != nil && meta.WsrepProbeError == "" {
+			meta.WsrepProbeError = "failed to read wsrep_on variable"
+		}
+		_ = wsrepRows.Close()
+	}
+
+	// P0 #2: Verify writable primary posture (read_only=0, super_read_only=0).
+	var roVal sql.NullString
+	if err := q.QueryRowContext(ctx, `SELECT @@global.read_only`).Scan(&roVal); err != nil {
+		meta.ReadOnlyProbeError = "failed to verify global read_only posture"
+	} else {
+		v := strings.ToUpper(strings.TrimSpace(roVal.String))
+		meta.ReadOnly = v == "1" || v == "ON" || v == "TRUE"
+	}
+	if !ident.IsMariaDB && !ident.IsTiDB && meta.ReadOnlyProbeError == "" {
+		var sroVal sql.NullString
+		if err := q.QueryRowContext(ctx, `SELECT @@global.super_read_only`).Scan(&sroVal); err == nil {
+			v := strings.ToUpper(strings.TrimSpace(sroVal.String))
+			meta.SuperReadOnly = v == "1" || v == "ON" || v == "TRUE"
+		} else if ident.AtLeast(5, 7, 8) {
+			meta.ReadOnlyProbeError = "failed to verify global super_read_only posture"
+		}
+	}
+
+	// P0 #2: Check whether THIS approved target CI is itself a replica (fail closed if uncheckable).
+	replicaStatusStmts := []string{`SHOW SLAVE STATUS`, `SHOW REPLICA STATUS`}
+	if ident.UsesShowBinaryLogStatus() {
+		replicaStatusStmts = []string{`SHOW REPLICA STATUS`, `SHOW SLAVE STATUS`}
+	}
+	replicaStatusChecked := false
+	for _, stmt := range replicaStatusStmts {
+		rows, qErr := q.QueryContext(ctx, stmt)
+		if qErr != nil {
+			continue
+		}
+		hasRow := rows.Next()
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			continue
+		}
+		replicaStatusChecked = true
+		if hasRow {
+			meta.IsReplica = true
+		}
+		break
+	}
+	if !replicaStatusChecked {
+		if ident.IsMariaDB {
+			meta.ReplicaStatusProbeError = "failed to verify replica status (MariaDB REPLICA MONITOR privilege required)"
+		} else {
+			meta.ReplicaStatusProbeError = "failed to verify replica status (REPLICATION CLIENT privilege required)"
+		}
+	}
+
+	// P0 #2: Check connected DOWNSTREAM replicas on this primary (NEVER via SHOW REPLICA/SLAVE STATUS!).
+	if !ident.IsMariaDB && !ident.IsTiDB {
+		var memberCount int
+		if qErr := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM performance_schema.replication_group_member_stats`).Scan(&memberCount); qErr == nil && memberCount > 1 {
+			meta.HasReplica = true
+			return
+		}
+	}
+	downstreamStmts := []string{`SHOW SLAVE HOSTS`, `SHOW REPLICAS`}
+	if ident.UsesShowBinaryLogStatus() {
+		downstreamStmts = []string{`SHOW REPLICAS`, `SHOW SLAVE HOSTS`}
+	}
+	for _, stmt := range downstreamStmts {
+		rows, qErr := q.QueryContext(ctx, stmt)
+		if qErr != nil {
+			continue
+		}
+		hasRow := rows.Next()
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			continue
+		}
+		if hasRow {
+			meta.HasReplica = true
+		}
+		return
+	}
 }
 
 func inspectPGTableSafety(

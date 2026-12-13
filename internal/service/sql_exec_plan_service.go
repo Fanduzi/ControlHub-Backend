@@ -167,9 +167,6 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	if !model.IsValidSQLExecMode(mode) {
 		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: unsupported executionMode %q", ErrValidationFailed, req.ExecutionMode)
 	}
-	if mode == model.SQLExecModeMySQLGhost {
-		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution mode %q is not yet enabled in Wave 2", ErrSQLExecPlanRejected, mode)
-	}
 
 	parent, err := s.planRepo.GetPlanCompileParent(ctx, changeID, req.PrecheckID)
 	if err != nil {
@@ -286,7 +283,8 @@ func (s *SQLExecPlanService) CompileAndAttach(
 	}
 
 	// Resolve bounded execution caps strictly within credential ceiling.
-	bounds, err := resolveSQLExecPlanBounds(cred, mode, req)
+	isProd := isProductionOrUnknownTier(parent.EnvironmentTier, targetTier)
+	bounds, err := resolveSQLExecPlanBounds(cred, mode, req, isProd)
 	if err != nil {
 		return model.ChangeSQLExecutionPlan{}, err
 	}
@@ -337,6 +335,7 @@ func (s *SQLExecPlanService) CompileAndAttach(
 		SQL:          sqlText,
 		Bounds:       bounds,
 		TableMeta:    meta,
+		IsProduction: isProd,
 	})
 	if err != nil {
 		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
@@ -416,6 +415,7 @@ func resolveSQLExecPlanBounds(
 	cred *model.DBExecCredentialRecord,
 	mode string,
 	req model.ChangeSQLExecutionPlanCreateRequest,
+	isProd bool,
 ) (model.SQLExecPlanBounds, error) {
 	stmtTimeout := uint32(model.DefaultSQLExecStmtTimeoutSec)
 	if req.StatementTimeoutSec != nil {
@@ -560,6 +560,42 @@ func resolveSQLExecPlanBounds(
 		}
 		bounds.LockTimeoutSec = lockSec
 		bounds.MaxLockRetries = retries
+		return bounds, nil
+
+	case model.SQLExecModeMySQLGhost:
+		if req.EnableLocalRollback != nil && *req.EnableLocalRollback {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: enableLocalRollback is only supported for PostgreSQL dml_batched", ErrSQLExecPlanRejected)
+		}
+		chunkSize := uint32(model.DefaultSQLExecBatchSize)
+		if req.BatchSize != nil {
+			if *req.BatchSize < model.MinSQLExecBatchSize || *req.BatchSize > model.MaxSQLExecBatchSize {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: batchSize must be between %d and %d", ErrValidationFailed, model.MinSQLExecBatchSize, model.MaxSQLExecBatchSize)
+			}
+			chunkSize = *req.BatchSize
+		}
+		maxLagMs := uint32(model.DefaultSQLExecMaxLagMs)
+		if req.MaxLagMs != nil {
+			if *req.MaxLagMs > model.MaxSQLExecMaxLagMs {
+				return model.SQLExecPlanBounds{}, fmt.Errorf("%w: maxLagMs must be between 0 and %d", ErrValidationFailed, model.MaxSQLExecMaxLagMs)
+			}
+			maxLagMs = *req.MaxLagMs
+		}
+		critLoad, cErr := model.ValidateGhostCriticalLoad(req.CriticalLoad)
+		if cErr != nil {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: %v", ErrValidationFailed, cErr)
+		}
+		cutoverRequired := true
+		if req.CutoverRequired != nil {
+			cutoverRequired = *req.CutoverRequired
+		}
+		if isProd && !cutoverRequired {
+			return model.SQLExecPlanBounds{}, fmt.Errorf("%w: cutoverRequired must be true for mysql_ghost on production targets", ErrSQLExecPlanRejected)
+		}
+		bounds.BatchSize = chunkSize
+		bounds.MaxLagMs = maxLagMs
+		bounds.CutoverRequired = cutoverRequired
+		bounds.AllowOnMaster = req.AllowOnMaster != nil && *req.AllowOnMaster
+		bounds.CriticalLoad = critLoad
 		return bounds, nil
 
 	case model.SQLExecModeTiDBNative:

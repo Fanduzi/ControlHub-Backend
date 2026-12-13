@@ -341,13 +341,24 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"db exec credential update stays operator session only", http.MethodPut, "/admin/db-execution-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db exec credential delete stays operator session only", http.MethodDelete, "/admin/db-execution-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"db exec credential test stays operator session only", http.MethodPost, "/admin/db-execution-credentials/1/test", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db ddl runners list stays operator session only", http.MethodGet, "/admin/db-ddl-runners", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db ddl runners create stays operator session only", http.MethodPost, "/admin/db-ddl-runners", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db ddl runner update stays operator session only", http.MethodPut, "/admin/db-ddl-runners/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db ddl runner rotate-token stays operator session only", http.MethodPost, "/admin/db-ddl-runners/1/rotate-token", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db ddl runner delete stays operator session only", http.MethodDelete, "/admin/db-ddl-runners/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution plans list stays operator session only", http.MethodGet, "/changes/1/execution-plans", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution plan compile stays operator session only", http.MethodPost, "/changes/1/execution-plans", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution get stays operator session only", http.MethodGet, "/changes/1/execution", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution admit stays operator session only", http.MethodPost, "/changes/1/execution", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution control stays operator session only", http.MethodPost, "/changes/1/execution/control", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution cut-over stays operator session only", http.MethodPost, "/changes/1/execution/cut-over", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"change sql execution flashback-plan stays operator session only", http.MethodPost, "/changes/1/execution/flashback-plan", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution rollback stays operator session only", http.MethodPost, "/changes/1/execution/rollback", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"change sql execution reconcile stays operator session only", http.MethodPost, "/changes/1/execution/reconcile", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"ddl runner heartbeat rejects chmp machine token", http.MethodPost, "/ddl-runner/heartbeat", model.MachineScopeOpsRead, http.StatusUnauthorized, "unauthorized", false},
+		{"ddl runner claim rejects chmp machine token", http.MethodPost, "/ddl-runner/claim", model.MachineScopeOpsRead, http.StatusUnauthorized, "unauthorized", false},
+		{"ddl runner lease rejects chmp machine token", http.MethodPost, "/ddl-runner/executions/1/lease", model.MachineScopeOpsRead, http.StatusUnauthorized, "unauthorized", false},
+		{"ddl runner complete rejects chmp machine token", http.MethodPost, "/ddl-runner/executions/1/complete", model.MachineScopeOpsRead, http.StatusUnauthorized, "unauthorized", false},
 	}
 
 	for _, tc := range tests {
@@ -393,6 +404,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
 			server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 			server.deps.DBExecCredentialService = &stubDBExecCredentialBoundaryAPI{}
+			server.deps.DBDDLRunnerService = &stubDBDDLRunnerBoundaryAPI{}
 			server.deps.SQLExecPlanService = &stubSQLExecPlanBoundaryAPI{}
 			server.deps.SQLExecService = &stubSQLExecBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}

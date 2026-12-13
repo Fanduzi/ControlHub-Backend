@@ -261,10 +261,119 @@ func (s *SQLExecService) ControlExecution(
 	return s.repo.ControlExecutionWithAudit(ctx, actor, changeID, req)
 }
 
-// RollbackExecution executes governed CAS drift-safe target-local rollback for
-// a PostgreSQL dml_batched execution that captured _controlhub_rollback.rb_<key>.
-// Enforces fresh non-viewer operator session, live AccessScope, production
-// Step-Up TOTP, and live freeze checks before touching the target database.
+// ApproveCutover authorizes a waiting mysql_ghost execution (status=awaiting_cutover)
+// to proceed to final atomic table swap under live AccessScope, live CMDB/credential
+// checks, per-window freeze checks, and single-use Step-Up TOTP on production.
+func (s *SQLExecService) ApproveCutover(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLExecutionCutoverRequest,
+) (model.ChangeSQLExecution, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeSQLExecution{}, ErrQueryCredentialForbidden
+	}
+	if changeID == 0 {
+		return model.ChangeSQLExecution{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+
+	rbCtx, err := s.repo.GetRollbackContext(ctx, changeID)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, rbCtx.ParentEnvironmentTier); err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if rbCtx.TargetEnvironmentTier != "" {
+		tTier := rbCtx.TargetEnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &tTier); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	}
+	if rbCtx.LiveResource.EnvironmentTier != "" {
+		liveTier := rbCtx.LiveResource.EnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &liveTier); err != nil {
+			return model.ChangeSQLExecution{}, err
+		}
+	}
+	if rbCtx.Execution.Status != model.SQLExecStatusAwaitingCutover ||
+		rbCtx.Execution.ExecutionMode != model.SQLExecModeMySQLGhost {
+		return model.ChangeSQLExecution{}, ErrSQLExecInvalidState
+	}
+	if err := validateLiveRollbackTargetAndCred(rbCtx); err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	for _, bw := range rbCtx.BlockingFreezes {
+		if !rbCtx.Change.FreezeOverride ||
+			rbCtx.Change.FreezeOverrideWindowID == nil ||
+			bw.ID != *rbCtx.Change.FreezeOverrideWindowID ||
+			!bw.AllowEmergencyOverride {
+			return model.ChangeSQLExecution{}, ErrChangeFreezeActive
+		}
+	}
+
+	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, rbCtx.ParentEnvironmentTier, rbCtx.TargetEnvironmentTier, req.TOTPCode)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	return s.repo.ApproveCutoverWithAudit(ctx, actor, changeID, stepUpProof)
+}
+
+// RequestFlashbackPlan enqueues a read-only sanitized binlogviz flashback --plan
+// (--conflict guard) preview on an eligible active pull-mode DDL runner for a
+// completed MySQL/Percona/MariaDB DML execution (dml_single_tx or dml_batched).
+func (s *SQLExecService) RequestFlashbackPlan(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+) (model.ChangeSQLExecutionFlashbackPlanResponse, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeSQLExecutionFlashbackPlanResponse{}, ErrQueryCredentialForbidden
+	}
+	if changeID == 0 {
+		return model.ChangeSQLExecutionFlashbackPlanResponse{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	rbCtx, err := s.repo.GetRollbackContext(ctx, changeID)
+	if err != nil {
+		return model.ChangeSQLExecutionFlashbackPlanResponse{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, rbCtx.ParentEnvironmentTier); err != nil {
+		return model.ChangeSQLExecutionFlashbackPlanResponse{}, err
+	}
+	if rbCtx.TargetEnvironmentTier != "" {
+		tTier := rbCtx.TargetEnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &tTier); err != nil {
+			return model.ChangeSQLExecutionFlashbackPlanResponse{}, err
+		}
+	}
+	if rbCtx.LiveResource.EnvironmentTier != "" {
+		liveTier := rbCtx.LiveResource.EnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &liveTier); err != nil {
+			return model.ChangeSQLExecutionFlashbackPlanResponse{}, err
+		}
+	}
+	switch rbCtx.Execution.Status {
+	case model.SQLExecStatusSucceeded, model.SQLExecStatusCancelled, model.SQLExecStatusFailed:
+	default:
+		return model.ChangeSQLExecutionFlashbackPlanResponse{}, ErrSQLExecInvalidState
+	}
+	if rbCtx.Execution.Engine != model.DBExecEngineMySQL ||
+		(rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLSingleTX && rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLBatched) ||
+		rbCtx.Execution.RecoveryCoords == nil ||
+		(strings.TrimSpace(rbCtx.Execution.RecoveryCoords.MySQLGTID) == "" && strings.TrimSpace(rbCtx.Execution.RecoveryCoords.PreBinlogFile) == "") {
+		return model.ChangeSQLExecutionFlashbackPlanResponse{}, ErrSQLExecRollbackUnavailable
+	}
+	if err := validateLiveRollbackTargetAndCred(rbCtx); err != nil {
+		return model.ChangeSQLExecutionFlashbackPlanResponse{}, err
+	}
+	return s.repo.EnqueueFlashbackPlanWithAudit(ctx, actor, changeID)
+}
+
+// RollbackExecution executes governed drift-safe rollback:
+//   - PostgreSQL dml_batched: synchronous CAS target-local rollback via _controlhub_rollback.rb_<key>.
+//   - MySQL/Percona/MariaDB dml_single_tx / dml_batched: requires pinned expectedFlashbackPlanSha256
+//     from /flashback-plan, Step-Up TOTP, live freeze check, and dispatches lock-holding
+//     binlogviz flashback --conflict guard + verify apply to an authorized pull-mode DDL runner.
 func (s *SQLExecService) RollbackExecution(
 	ctx context.Context,
 	actor AuthenticatedUser,
@@ -304,14 +413,6 @@ func (s *SQLExecService) RollbackExecution(
 	default:
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecInvalidState
 	}
-	if rbCtx.Execution.Engine != model.DBExecEnginePostgreSQL ||
-		rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLBatched ||
-		rbCtx.Execution.RecoveryCoords == nil ||
-		rbCtx.Execution.RecoveryCoords.PGRollbackSchema != model.PGRollbackSchemaName ||
-		!model.IsValidPGRollbackTableName(rbCtx.Execution.RecoveryCoords.PGRollbackTable) ||
-		len(rbCtx.Plan.RenderedSteps) == 0 {
-		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
-	}
 
 	if rbCtx.LiveResource.EnvironmentTier != "" {
 		liveTier := rbCtx.LiveResource.EnvironmentTier
@@ -319,20 +420,24 @@ func (s *SQLExecService) RollbackExecution(
 			return model.ChangeSQLExecutionRollbackResponse{}, err
 		}
 	}
-	if !rbCtx.Credential.Enabled ||
-		rbCtx.LiveResource.Archived ||
-		rbCtx.LiveResource.ResourceType != "database_instance" ||
-		!strings.EqualFold(strings.TrimSpace(rbCtx.LiveResource.ProfileHost), strings.TrimSpace(rbCtx.Credential.BoundHost)) ||
-		rbCtx.LiveResource.ProfilePort != rbCtx.Credential.BoundPort ||
-		(rbCtx.Execution.ExecCredentialPolicyVersion > 0 && rbCtx.Credential.PolicyVersion != rbCtx.Execution.ExecCredentialPolicyVersion) ||
-		(rbCtx.LiveResource.EnvironmentTier != "" && rbCtx.Plan.TargetEnvironmentTier != "" && !strings.EqualFold(rbCtx.LiveResource.EnvironmentTier, rbCtx.Plan.TargetEnvironmentTier)) ||
-		(rbCtx.Credential.ResourceID > 0 && rbCtx.Plan.TargetResourceID > 0 && rbCtx.Credential.ResourceID != rbCtx.Plan.TargetResourceID) ||
-		(len(rbCtx.Credential.AllowedDatabases) > 0 && rbCtx.Plan.DatabaseName != "" && !containsFold(rbCtx.Credential.AllowedDatabases, rbCtx.Plan.DatabaseName)) ||
-		(len(rbCtx.Credential.AllowedModes) > 0 && rbCtx.Plan.ExecutionMode != "" && !containsFold(rbCtx.Credential.AllowedModes, rbCtx.Plan.ExecutionMode)) {
-		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecPlanMismatch
+	if err := validateLiveRollbackTargetAndCred(rbCtx); err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
 	}
 	if len(rbCtx.BlockingFreezes) > 0 {
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrChangeFreezeActive
+	}
+
+	if rbCtx.Execution.Engine == model.DBExecEngineMySQL {
+		return s.rollbackMySQLFlashback(ctx, actor, changeID, reason, req, rbCtx)
+	}
+
+	if rbCtx.Execution.Engine != model.DBExecEnginePostgreSQL ||
+		rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLBatched ||
+		rbCtx.Execution.RecoveryCoords == nil ||
+		rbCtx.Execution.RecoveryCoords.PGRollbackSchema != model.PGRollbackSchemaName ||
+		!model.IsValidPGRollbackTableName(rbCtx.Execution.RecoveryCoords.PGRollbackTable) ||
+		len(rbCtx.Plan.RenderedSteps) == 0 {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
 	}
 
 	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, rbCtx.ParentEnvironmentTier, rbCtx.TargetEnvironmentTier, req.TOTPCode)
@@ -496,6 +601,74 @@ func (s *SQLExecService) renewRollbackLeaseLoop(
 			safetyTimer.Reset(nextRem)
 		}
 	}
+}
+
+func (s *SQLExecService) rollbackMySQLFlashback(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	reason string,
+	req model.ChangeSQLExecutionRollbackRequest,
+	rbCtx *SQLExecRollbackContext,
+) (model.ChangeSQLExecutionRollbackResponse, error) {
+	if rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLSingleTX &&
+		rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLBatched {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
+	}
+	expectedSHA := strings.ToLower(strings.TrimSpace(req.ExpectedFlashbackPlanSHA256))
+	if !model.IsValidLowerHex64(expectedSHA) {
+		return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: expectedFlashbackPlanSha256 must be a 64-character lowercase hex SHA-256 digest for MySQL flashback rollback", ErrValidationFailed)
+	}
+	if rbCtx.Execution.RecoveryCoords == nil ||
+		rbCtx.Execution.RecoveryCoords.FlashbackPlan == nil ||
+		strings.TrimSpace(rbCtx.Execution.RecoveryCoords.FlashbackPlanSHA256) == "" ||
+		rbCtx.Execution.RecoveryCoords.FlashbackPlan.WouldRefuse {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
+	}
+	if !strings.EqualFold(rbCtx.Execution.RecoveryCoords.FlashbackPlanSHA256, expectedSHA) {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecPlanMismatch
+	}
+	hasRunner, err := s.repo.HasActiveRunnerForTarget(ctx, rbCtx.LiveResource.ResourceID, rbCtx.LiveResource.EnvironmentID, model.DDLRunnerModeBinlogVizFlashback)
+	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+	if !hasRunner {
+		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
+	}
+
+	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, rbCtx.ParentEnvironmentTier, rbCtx.TargetEnvironmentTier, req.TOTPCode)
+	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+	execItem, err := s.repo.BeginMySQLFlashbackRollbackWithAudit(ctx, actor, changeID, expectedSHA, reason, stepUpProof)
+	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+	return model.ChangeSQLExecutionRollbackResponse{
+		Execution: execItem,
+		Rollback: model.SQLExecRollbackTelemetry{
+			RollbackTable:       rbCtx.Plan.DatabaseName,
+			SourceType:          rbCtx.Execution.RecoveryCoords.FlashbackPlan.SourceType,
+			FlashbackPlanSHA256: expectedSHA,
+			RolledBackAtUTC:     s.clock.Now().UTC().Format(time.RFC3339Nano),
+		},
+	}, nil
+}
+
+func validateLiveRollbackTargetAndCred(rbCtx *SQLExecRollbackContext) error {
+	if !rbCtx.Credential.Enabled ||
+		rbCtx.LiveResource.Archived ||
+		rbCtx.LiveResource.ResourceType != "database_instance" ||
+		!strings.EqualFold(strings.TrimSpace(rbCtx.LiveResource.ProfileHost), strings.TrimSpace(rbCtx.Credential.BoundHost)) ||
+		rbCtx.LiveResource.ProfilePort != rbCtx.Credential.BoundPort ||
+		(rbCtx.Execution.ExecCredentialPolicyVersion > 0 && rbCtx.Credential.PolicyVersion != rbCtx.Execution.ExecCredentialPolicyVersion) ||
+		(rbCtx.LiveResource.EnvironmentTier != "" && rbCtx.Plan.TargetEnvironmentTier != "" && !strings.EqualFold(rbCtx.LiveResource.EnvironmentTier, rbCtx.Plan.TargetEnvironmentTier)) ||
+		(rbCtx.Credential.ResourceID > 0 && rbCtx.Plan.TargetResourceID > 0 && rbCtx.Credential.ResourceID != rbCtx.Plan.TargetResourceID) ||
+		(len(rbCtx.Credential.AllowedDatabases) > 0 && rbCtx.Plan.DatabaseName != "" && !containsFold(rbCtx.Credential.AllowedDatabases, rbCtx.Plan.DatabaseName)) ||
+		(len(rbCtx.Credential.AllowedModes) > 0 && rbCtx.Plan.ExecutionMode != "" && !containsFold(rbCtx.Credential.AllowedModes, rbCtx.Plan.ExecutionMode)) {
+		return ErrSQLExecPlanMismatch
+	}
+	return nil
 }
 
 func (s *SQLExecService) verifyStepUpIfRequired(

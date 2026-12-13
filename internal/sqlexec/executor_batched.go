@@ -194,6 +194,7 @@ func (e *Executor) executeMySQLBatched(
 		st.coords = captureMySQLPreExecCoords(ctx, conn, ident, step.DatabaseName, step.TableName)
 		reportBatchedProgress(ctx, cb, st, bounds, false, "")
 	}
+	gtidTracker := newMySQLSessionGTIDTracker(ctx, conn, ident)
 
 	lagProbe := func(pCtx context.Context) (ReplicaLagProbe, error) {
 		if cb.LagProbeOverride != nil {
@@ -234,6 +235,7 @@ func (e *Executor) executeMySQLBatched(
 		}
 
 		lockSQL := renderBatchedLockSQL(step, quoteMySQLIdent, st.hasCursor, st.lastCursorPK, fetchLimit)
+		gtidTracker.PrepareBeforeTx(ctx, conn)
 
 		batchCtx, batchCancel := context.WithTimeout(ctx, perBatchTimeout)
 		tx, err := conn.BeginTx(batchCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -318,6 +320,7 @@ func (e *Executor) executeMySQLBatched(
 		}
 		batchCancel()
 
+		gtidTracker.RecordCommittedTx(conn, st.coords, batchAffected)
 		st.batchNo++
 		st.totalMatched += uint64(len(pks))
 		st.totalAffected += batchAffected

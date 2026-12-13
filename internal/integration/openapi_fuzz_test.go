@@ -204,10 +204,12 @@ func TestOpenAPIFuzz(t *testing.T) {
 		WithRemediationRepo(dbDiagRepo).
 		WithSweepRepo(dbDiagRepo)
 	sqlExecCredRepo := mysql.NewDBExecCredentialRepository(db)
+	sqlExecRunnerRepo := mysql.NewDBDDLRunnerRepository(db)
 	sqlExecPlanRepo := mysql.NewSQLExecPlanRepository(db)
 	sqlExecRepo := mysql.NewSQLExecRepository(db)
 	sqlExecCfg := config.SQLExecConfig{IsProduction: true, AllowPrivate: false}
 	dbExecCredSvc := service.NewDBExecCredentialService(sqlExecCredRepo, credKeyring, sqlExecCfg, wallClock{})
+	dbDDLRunnerSvc := service.NewDBDDLRunnerService(sqlExecRunnerRepo, credKeyring, wallClock{})
 	sqlExecPlanSvc := service.NewSQLExecPlanService(sqlExecPlanRepo, sqlExecCredRepo, credKeyring, sqlExecCfg, nil, wallClock{})
 	sqlExecSvc := service.NewSQLExecService(sqlExecRepo, userMFAService, wallClock{}).WithRollbackSupport(credKeyring, sqlExecCfg)
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
@@ -255,6 +257,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		TeamSQLSnippetService:          teamSnippetSvc,
 		DBDiagnosticsService:           dbDiagnosticsSvc,
 		DBExecCredentialService:        dbExecCredSvc,
+		DBDDLRunnerService:             dbDDLRunnerSvc,
 		SQLExecPlanService:             sqlExecPlanSvc,
 		SQLExecService:                 sqlExecSvc,
 		PersonalQueryBudget:            personalBudget,

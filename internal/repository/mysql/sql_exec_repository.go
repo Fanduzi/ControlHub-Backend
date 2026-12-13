@@ -30,7 +30,7 @@ const sqlExecSelectCols = `
 	e.id, e.execution_key, e.change_request_id, e.plan_id, e.precheck_id,
 	e.target_resource_id, e.canonical_db_key, e.status,
 	e.exec_credential_id, e.exec_credential_policy_version, e.engine, e.execution_mode,
-	e.initiated_by_user_id, e.worker_id, e.attempt_epoch, e.progress_percent,
+	e.initiated_by_user_id, e.worker_id, e.runner_id, e.attempt_epoch, e.progress_percent,
 	e.rows_matched, e.rows_affected, e.current_batch, e.external_job_ref,
 	e.recovery_coords_json, e.throttle_state_json, e.control_signal, e.signal_seq, e.acked_signal_seq,
 	e.reconciled_by_user_id, e.reconciled_at, e.reconciliation_note,

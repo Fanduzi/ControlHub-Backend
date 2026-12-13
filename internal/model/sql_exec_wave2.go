@@ -49,10 +49,10 @@ func IsSQLExecDMLMode(mode string) bool {
 	return mode == SQLExecModeDMLSingleTX || mode == SQLExecModeDMLBatched
 }
 
-// IsSQLExecDDLMode reports whether mode is a native online DDL execution mode.
+// IsSQLExecDDLMode reports whether mode is an online DDL execution mode.
 func IsSQLExecDDLMode(mode string) bool {
 	switch mode {
-	case SQLExecModeMySQLInstant, SQLExecModeMySQLInplace, SQLExecModeTiDBNative, SQLExecModePGSafeDDL:
+	case SQLExecModeMySQLInstant, SQLExecModeMySQLInplace, SQLExecModeMySQLGhost, SQLExecModeTiDBNative, SQLExecModePGSafeDDL:
 		return true
 	default:
 		return false
@@ -93,10 +93,11 @@ func ValidateSQLExecControlAction(raw string) (string, error) {
 // Vault-sealed batch cursor persisted on change_sql_executions.control_params_json
 // (never serialized to public API responses).
 type SQLExecControlParams struct {
-	BatchSize    *uint32 `json:"batchSize,omitempty"`
-	SleepMs      *uint32 `json:"sleepMs,omitempty"`
-	MaxLagMs     *uint32 `json:"maxLagMs,omitempty"`
-	OpaqueCursor string  `json:"opaqueCursor,omitempty"`
+	BatchSize    *uint32                `json:"batchSize,omitempty"`
+	SleepMs      *uint32                `json:"sleepMs,omitempty"`
+	MaxLagMs     *uint32                `json:"maxLagMs,omitempty"`
+	OpaqueCursor string                 `json:"opaqueCursor,omitempty"`
+	RunnerJob    *SQLExecRunnerJobState `json:"runnerJob,omitempty"`
 }
 
 // SQLExecThrottleState holds sanitized batch/lag throttling telemetry stored in
@@ -124,17 +125,22 @@ type ChangeSQLExecutionControlRequest struct {
 
 // ChangeSQLExecutionRollbackRequest is the payload for POST /changes/{id}/execution/rollback.
 type ChangeSQLExecutionRollbackRequest struct {
-	Reason   string `json:"reason"`
-	TOTPCode string `json:"totpCode,omitempty"`
+	Reason                      string `json:"reason"`
+	TOTPCode                    string `json:"totpCode,omitempty"`
+	ExpectedFlashbackPlanSHA256 string `json:"expectedFlashbackPlanSha256,omitempty"`
 }
 
-// SQLExecRollbackTelemetry captures exact CAS drift-safe PostgreSQL rollback counts.
+// SQLExecRollbackTelemetry captures exact drift-safe rollback counts across
+// PostgreSQL target-local CAS rollback and MySQL binlogviz flashback rollback.
 type SQLExecRollbackTelemetry struct {
-	RestoredRows       uint64 `json:"restoredRows"`
-	SkippedDriftedRows uint64 `json:"skippedDriftedRows"`
-	FailedRows         uint64 `json:"failedRows"`
-	RollbackTable      string `json:"rollbackTable"`
-	RolledBackAtUTC    string `json:"rolledBackAtUtc"`
+	RestoredRows        uint64 `json:"restoredRows"`
+	SkippedDriftedRows  uint64 `json:"skippedDriftedRows"`
+	FailedRows          uint64 `json:"failedRows"`
+	RollbackTable       string `json:"rollbackTable"`
+	Verified            bool   `json:"verified,omitempty"`
+	SourceType          string `json:"sourceType,omitempty"`
+	FlashbackPlanSHA256 string `json:"flashbackPlanSha256,omitempty"`
+	RolledBackAtUTC     string `json:"rolledBackAtUtc"`
 }
 
 // ChangeSQLExecutionRollbackResponse wraps POST /changes/{id}/execution/rollback.

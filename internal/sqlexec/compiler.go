@@ -133,6 +133,8 @@ func ParseDDLTarget(engine, mode, databaseName, schemaName, rawSQL string) (Pars
 	switch mode {
 	case model.SQLExecModeMySQLInstant, model.SQLExecModeMySQLInplace:
 		return parseMySQLDDLTarget(databaseName, cleanSQL)
+	case model.SQLExecModeMySQLGhost:
+		return parseMySQLGhostDDLTarget(databaseName, cleanSQL)
 	case model.SQLExecModeTiDBNative:
 		return parseTiDBDDLTarget(databaseName, cleanSQL)
 	case model.SQLExecModePGSafeDDL:
@@ -142,7 +144,7 @@ func ParseDDLTarget(engine, mode, databaseName, schemaName, rawSQL string) (Pars
 	}
 }
 
-// CompilePlan dispatches closed-grammar plan compilation across all Wave 1 & Wave 2 modes.
+// CompilePlan dispatches closed-grammar plan compilation across all Wave 1, Wave 2 & Wave 3 modes.
 func CompilePlan(mode string, in CompileInput) ([]model.SQLExecPlanStep, error) {
 	switch mode {
 	case model.SQLExecModeDMLSingleTX:
@@ -151,6 +153,8 @@ func CompilePlan(mode string, in CompileInput) ([]model.SQLExecPlanStep, error) 
 		return CompileDMLBatched(in)
 	case model.SQLExecModeMySQLInstant, model.SQLExecModeMySQLInplace:
 		return CompileMySQLDDL(mode, in)
+	case model.SQLExecModeMySQLGhost:
+		return CompileMySQLGhostDDL(in)
 	case model.SQLExecModeTiDBNative:
 		return CompileTiDBDDL(in)
 	case model.SQLExecModePGSafeDDL:

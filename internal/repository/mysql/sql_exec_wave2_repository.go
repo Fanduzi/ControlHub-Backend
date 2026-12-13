@@ -76,6 +76,19 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 	hasUnackedStop := curExec.SignalSeq > curExec.AckedSignalSeq &&
 		(curExec.ControlSignal == model.SQLExecSignalCancel || curExec.ControlSignal == model.SQLExecSignalPause)
 
+	// P1 #7: Load existing control_params_json upfront so runnerJob metadata is
+	// always inspected and preserved across control updates.
+	var prevParamsRaw []byte
+	var existingParams model.SQLExecControlParams
+	if err := tx.QueryRowContext(ctx, `select control_params_json from change_sql_executions where id = ?`, curExec.ID).Scan(&prevParamsRaw); err == nil && len(prevParamsRaw) > 0 && string(prevParamsRaw) != "null" {
+		_ = json.Unmarshal(prevParamsRaw, &existingParams)
+	}
+	isRunnerFlashback := existingParams.RunnerJob != nil &&
+		(existingParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackPlan || existingParams.RunnerJob.JobKind == model.DDLRunnerJobKindFlashbackApply)
+	if isRunnerFlashback && (req.Action == model.SQLExecSignalPause || req.Action == model.SQLExecSignalResume || req.Action == model.SQLExecSignalThrottleUpdate) {
+		return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+	}
+
 	switch req.Action {
 	case model.SQLExecSignalPause:
 		if curExec.SignalSeq > curExec.AckedSignalSeq && curExec.ControlSignal == model.SQLExecSignalCancel {
@@ -95,7 +108,7 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 			`, nextSeq, nextSeq, dbNowStr, curExec.ID); err != nil {
 				return model.ChangeSQLExecution{}, err
 			}
-		case model.SQLExecStatusRunning:
+		case model.SQLExecStatusRunning, model.SQLExecStatusAwaitingCutover:
 			if _, err := tx.ExecContext(ctx, `
 				update change_sql_executions
 				set control_signal = 'pause',
@@ -150,23 +163,80 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 			}
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-			update change_sql_executions
-			set status = 'queued',
-			    control_signal = 'resume',
-			    signal_seq = ?,
-			    error_code = null,
-			    error_summary = null,
-			    version = version + 1,
-			    updated_at = ?
-			where id = ?
-		`, nextSeq, dbNowStr, curExec.ID); err != nil {
-			return model.ChangeSQLExecution{}, err
+		// P1 #5: If a pull-mode runner holds a lease on a paused execution, deliver
+		// resume in-place ONLY while the lease is still live; refuse expired runner
+		// leases with 409 so the sweeper settles them to unknown!
+		var leaseTokRaw, leaseExpRaw sql.NullString
+		_ = tx.QueryRowContext(ctx, `select lease_token, date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f') from change_sql_executions where id = ?`, curExec.ID).Scan(&leaseTokRaw, &leaseExpRaw)
+		activeRunnerLease := false
+		if curExec.RunnerID != nil && leaseTokRaw.Valid && leaseTokRaw.String != "" {
+			if !leaseExpRaw.Valid {
+				return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+			}
+			leaseExp, pErr := parseMySQLUTCString(leaseExpRaw.String)
+			if pErr != nil || !leaseExp.After(dbNow) {
+				return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+			}
+			activeRunnerLease = true
+		}
+		if activeRunnerLease {
+			if _, err := tx.ExecContext(ctx, `
+				update change_sql_executions
+				set control_signal = 'resume',
+				    signal_seq = ?,
+				    version = version + 1,
+				    updated_at = ?
+				where id = ?
+			`, nextSeq, dbNowStr, curExec.ID); err != nil {
+				return model.ChangeSQLExecution{}, err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				update change_sql_executions
+				set status = 'queued',
+				    control_signal = 'resume',
+				    signal_seq = ?,
+				    error_code = null,
+				    error_summary = null,
+				    version = version + 1,
+				    updated_at = ?
+				where id = ?
+			`, nextSeq, dbNowStr, curExec.ID); err != nil {
+				return model.ChangeSQLExecution{}, err
+			}
 		}
 
 	case model.SQLExecSignalCancel:
-		switch curExec.Status {
-		case model.SQLExecStatusQueued, model.SQLExecStatusPaused:
+		liveRunnerCancel := false
+		if curExec.Status == model.SQLExecStatusPaused && curExec.RunnerID != nil {
+			var leaseTokRaw, leaseExpRaw sql.NullString
+			_ = tx.QueryRowContext(ctx, `select lease_token, date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f') from change_sql_executions where id = ?`, curExec.ID).Scan(&leaseTokRaw, &leaseExpRaw)
+			if leaseTokRaw.Valid && leaseTokRaw.String != "" {
+				// P1 #5: Refuse local cancel on an expired runner-leased paused execution so
+				// it cannot silently release uk_cse_active_target_db before reconciliation!
+				if !leaseExpRaw.Valid {
+					return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+				}
+				leaseExp, pErr := parseMySQLUTCString(leaseExpRaw.String)
+				if pErr != nil || !leaseExp.After(dbNow) {
+					return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+				}
+				liveRunnerCancel = true
+			}
+		}
+		switch {
+		case liveRunnerCancel || curExec.Status == model.SQLExecStatusRunning || curExec.Status == model.SQLExecStatusAwaitingCutover:
+			if _, err := tx.ExecContext(ctx, `
+				update change_sql_executions
+				set control_signal = 'cancel',
+				    signal_seq = ?,
+				    version = version + 1,
+				    updated_at = ?
+				where id = ?
+			`, nextSeq, dbNowStr, curExec.ID); err != nil {
+				return model.ChangeSQLExecution{}, err
+			}
+		case curExec.Status == model.SQLExecStatusQueued || curExec.Status == model.SQLExecStatusPaused:
 			cancelSummary := fmt.Sprintf("Managed SQL execution %s cancelled by operator (%d rows affected prior to cancel)", curExec.ExecutionKey, curExec.RowsAffected)
 			if _, err := tx.ExecContext(ctx, `
 				update change_sql_executions
@@ -219,27 +289,15 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 			if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
 				return model.ChangeSQLExecution{}, err
 			}
-
-		case model.SQLExecStatusRunning:
-			if _, err := tx.ExecContext(ctx, `
-				update change_sql_executions
-				set control_signal = 'cancel',
-				    signal_seq = ?,
-				    version = version + 1,
-				    updated_at = ?
-				where id = ?
-			`, nextSeq, dbNowStr, curExec.ID); err != nil {
-				return model.ChangeSQLExecution{}, err
-			}
 		default:
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 		}
 
 	case model.SQLExecSignalThrottleUpdate:
-		if curExec.Status != model.SQLExecStatusQueued && curExec.Status != model.SQLExecStatusRunning && curExec.Status != model.SQLExecStatusPaused {
+		if curExec.Status != model.SQLExecStatusQueued && curExec.Status != model.SQLExecStatusRunning && curExec.Status != model.SQLExecStatusPaused && curExec.Status != model.SQLExecStatusAwaitingCutover {
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 		}
-		if curExec.ExecutionMode != model.SQLExecModeDMLBatched && curExec.ExecutionMode != model.SQLExecModeTiDBNative {
+		if curExec.ExecutionMode != model.SQLExecModeDMLBatched && curExec.ExecutionMode != model.SQLExecModeTiDBNative && curExec.ExecutionMode != model.SQLExecModeMySQLGhost {
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 		}
 		// Never overwrite a pending unacknowledged pause or cancel signal!
@@ -251,20 +309,13 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 			return model.ChangeSQLExecution{}, fmt.Errorf("%w: maxLagMs must be positive when plan lagCheckMode is required", service.ErrValidationFailed)
 		}
 
-		// Preserve any existing internal Vault-sealed opaqueCursor in control_params_json.
-		var prevParamsRaw []byte
-		var existingCursor string
-		if err := tx.QueryRowContext(ctx, `select control_params_json from change_sql_executions where id = ?`, curExec.ID).Scan(&prevParamsRaw); err == nil && len(prevParamsRaw) > 0 && string(prevParamsRaw) != "null" {
-			var prev model.SQLExecControlParams
-			if json.Unmarshal(prevParamsRaw, &prev) == nil {
-				existingCursor = prev.OpaqueCursor
-			}
-		}
+		// P1 #7: Preserve BOTH existing internal Vault-sealed opaqueCursor AND runnerJob.
 		params := model.SQLExecControlParams{
 			BatchSize:    req.BatchSize,
 			SleepMs:      req.SleepMs,
 			MaxLagMs:     req.MaxLagMs,
-			OpaqueCursor: existingCursor,
+			OpaqueCursor: existingParams.OpaqueCursor,
+			RunnerJob:    existingParams.RunnerJob,
 		}
 		paramsBytes, mErr := json.Marshal(params)
 		if mErr != nil {

@@ -66,6 +66,18 @@ jobs:
         # hypothesis-jsonschema 0.23.2 supports hypothesis >=6.170.10; exact
         # pins verified by the array-generation compatibility probe.
         run: python -m pip install "schemathesis==4.15.2" "hypothesis-jsonschema==0.23.2" "hypothesis==6.170.15"
+      - name: Install pinned binlogviz v0.48.1 for flashback integration gate
+        run: |
+          set -euo pipefail
+          archive="binlogviz_0.48.1_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/Fanduzi/BinlogVisualizer/releases/download/v0.48.1/${archive}" -o "/tmp/${archive}"
+          echo "d10eb39048b25a425d552144abb0e62631c7dca71a214b8ea16eeef8f72eee64  /tmp/${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/binlogviz-bin"
+          tar -xzf "/tmp/${archive}" -C "${RUNNER_TEMP}/binlogviz-bin" binlogviz
+          chmod 0755 "${RUNNER_TEMP}/binlogviz-bin/binlogviz"
+          rm -f "/tmp/${archive}"
+          echo "CONTROLHUB_TEST_BINLOGVIZ_BIN=${RUNNER_TEMP}/binlogviz-bin/binlogviz" >> "$GITHUB_ENV"
+          command -v mysql >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends mysql-client)
       - name: Run backend Docker release gates
         run: make release-docker-gates
       - name: Upload Schemathesis reports

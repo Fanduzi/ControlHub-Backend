@@ -11,10 +11,11 @@ import (
 )
 
 type sqlExecSubsystems struct {
-	credSvc *service.DBExecCredentialService
-	planSvc *service.SQLExecPlanService
-	execSvc *service.SQLExecService
-	worker  *service.SQLExecWorker
+	credSvc   *service.DBExecCredentialService
+	runnerSvc *service.DBDDLRunnerService
+	planSvc   *service.SQLExecPlanService
+	execSvc   *service.SQLExecService
+	worker    *service.SQLExecWorker
 }
 
 func buildSQLExecSubsystems(
@@ -28,6 +29,7 @@ func buildSQLExecSubsystems(
 		return sqlExecSubsystems{}
 	}
 	credRepo := mysql.NewDBExecCredentialRepository(db)
+	runnerRepo := mysql.NewDBDDLRunnerRepository(db)
 	planRepo := mysql.NewSQLExecPlanRepository(db)
 	execRepo := mysql.NewSQLExecRepository(db)
 
@@ -41,6 +43,8 @@ func buildSQLExecSubsystems(
 	})
 
 	credSvc := service.NewDBExecCredentialService(credRepo, keyring, cfg.SQLExec, RealClock{})
+	runnerSvc := service.NewDBDDLRunnerService(runnerRepo, keyring, RealClock{}).
+		WithBinlogServerAuth(cfg.DBDiagnostics.BinlogServerAuthToken, cfg.DBDiagnostics.BinlogServerAuthHeader)
 	planSvc := service.NewSQLExecPlanService(planRepo, credRepo, keyring, cfg.SQLExec, dsClient, RealClock{})
 	execSvc := service.NewSQLExecService(execRepo, stepUp, RealClock{}).WithRollbackSupport(keyring, cfg.SQLExec)
 
@@ -53,9 +57,10 @@ func buildSQLExecSubsystems(
 	}
 
 	return sqlExecSubsystems{
-		credSvc: credSvc,
-		planSvc: planSvc,
-		execSvc: execSvc,
-		worker:  worker,
+		credSvc:   credSvc,
+		runnerSvc: runnerSvc,
+		planSvc:   planSvc,
+		execSvc:   execSvc,
+		worker:    worker,
 	}
 }

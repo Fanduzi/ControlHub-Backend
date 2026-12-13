@@ -17273,6 +17273,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ChangeSQLExecutionRollbackResponse"
+        "202":
+          description: MySQL/Percona/MariaDB binlogviz flashback rollback queued for authorized pull-mode DDL runner
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecutionRollbackResponse"
         "400":
           description: Invalid rollback reason or payload
           content:
@@ -17384,8 +17390,665 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution/cut-over:
+    post:
+      summary: Authorize cut-over for an awaiting_cutover mysql_ghost execution
+      description: >
+        Fresh operator-session-only endpoint (Cache-Control: no-store; machine
+        credentials denied with 403 machine_scope_denied). Verifies live
+        AccessScope, live CMDB endpoint identity, pinned credential
+        policyVersion, live governance_windows freeze state, and single-use
+        Step-Up TOTP on production targets before issuing the approve_cutover
+        signal to the pull-mode DDL runner.
+      operationId: approveChangeSQLExecutionCutover
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSQLExecutionCutoverRequest"
+      responses:
+        "200":
+          description: Cut-over approval signal recorded on the awaiting_cutover execution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecution"
+        "400":
+          description: Invalid change ID or request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing/invalid operator Bearer token or invalid Step-Up TOTP code (invalid_mfa_code)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden by role, production MFA enrollment (mfa_enrollment_required), or missing Step-Up TOTP (sql_exec_step_up_required)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or execution record not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution not awaiting_cutover (sql_exec_invalid_state), active freeze blocks cut-over (change_freeze_active), or credential/endpoint drift (sql_exec_plan_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /changes/{id}/execution/flashback-plan:
+    post:
+      summary: Queue or inspect a zero-PII binlogviz flashback rollback plan preview
+      description: >
+        Fresh operator-session-only endpoint (Cache-Control: no-store; machine
+        credentials denied with 403 machine_scope_denied). Queues a read-only
+        binlogviz flashback --plan --conflict guard preview on an active
+        authorized pull-mode DDL runner for a completed MySQL/Percona/MariaDB
+        DML execution, pinning the sanitized plan_version=2 summary and
+        anti-TOCTOU flashbackPlanSha256 into recoveryCoords with zero raw row
+        or primary-key PII.
+      operationId: requestChangeSQLFlashbackPlan
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "202":
+          description: Flashback preview queued, in progress, or ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeSQLExecutionFlashbackPlanResponse"
+        "400":
+          description: Invalid change ID or payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden by role or production MFA policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Change request or execution record not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution ineligible, missing recovery coordinates, or no active DDL runner authorized for target (sql_exec_rollback_unavailable / sql_exec_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-ddl-runners:
+    get:
+      summary: List registered pull-mode DDL runners
+      description: >
+        Fresh global-admin operator-session-only endpoint (Cache-Control: no-store;
+        machine credentials denied with 403 machine_scope_denied). Returns runner
+        scope, allowed resources/modes, pinned image digest, heartbeat metadata,
+        and status. Never exposes token hashes or plaintext bearer tokens.
+      operationId: listDBDDLRunners
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Registered pull-mode DDL runners
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDDLRunnerListResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Register a pull-mode DDL runner and issue one-time chdr_ bearer token
+      description: >
+        Fresh global-admin operator-session-only endpoint (Cache-Control: no-store;
+        machine credentials denied with 403 machine_scope_denied). Registers a
+        pull-mode controlhub-ddl-runner bound to explicit active database_instance
+        resource IDs and allowed runner modes, returning the chdr_<64-hex> bearer
+        token strictly once.
+      operationId: createDBDDLRunner
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBDDLRunnerCreateRequest"
+      responses:
+        "201":
+          description: DDL runner created and one-time chdr_ bearer token issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDDLRunnerIssueResponse"
+        "400":
+          description: Invalid runner name, empty allowlists, invalid resource IDs, or invalid image digest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Runner name or key conflict (db_ddl_runner_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-ddl-runners/{id}:
+    put:
+      summary: Update pull-mode DDL runner status, allowlists, or pinned image digest
+      description: >
+        Fresh global-admin operator-session-only endpoint (Cache-Control: no-store;
+        machine credentials denied with 403 machine_scope_denied) enforcing
+        optimistic locking via expectedVersion.
+      operationId: updateDBDDLRunner
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBDDLRunnerUpdateRequest"
+      responses:
+        "200":
+          description: Updated DDL runner metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDDLRunner"
+        "400":
+          description: Invalid runner ID, status, allowlist, or image digest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: DDL runner not found (db_ddl_runner_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic version conflict (db_ddl_runner_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      summary: Delete an unreferenced pull-mode DDL runner
+      description: >
+        Fresh global-admin operator-session-only endpoint (Cache-Control: no-store;
+        machine credentials denied with 403 machine_scope_denied). Refuses with
+        409 db_ddl_runner_in_use if any historical change_sql_executions row
+        references the runner (ON DELETE RESTRICT).
+      operationId: deleteDBDDLRunner
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: DDL runner deleted
+        "400":
+          description: Invalid runner ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: DDL runner not found (db_ddl_runner_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Runner is referenced by SQL execution records (db_ddl_runner_in_use)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-ddl-runners/{id}/rotate-token:
+    post:
+      summary: Rotate pull-mode DDL runner chdr_ bearer token with bounded overlap
+      description: >
+        Fresh global-admin operator-session-only endpoint (Cache-Control: no-store;
+        machine credentials denied with 403 machine_scope_denied). Issues a new
+        one-time chdr_<64-hex> token while retaining the previous token hash for
+        a bounded graceMinutes overlap window (1..60 minutes, default 15, UTC).
+      operationId: rotateDBDDLRunnerToken
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBDDLRunnerRotateTokenRequest"
+      responses:
+        "200":
+          description: Replacement one-time chdr_ token issued with previousTokenExpiresAt grace timestamp
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDDLRunnerIssueResponse"
+        "400":
+          description: Invalid runner ID or graceMinutes outside 1..60
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global admin operator session required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: DDL runner not found (db_ddl_runner_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Runner is revoked (db_ddl_runner_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ddl-runner/heartbeat:
+    post:
+      summary: Report pull-mode DDL runner liveness and tool versions
+      description: >
+        Authenticated strictly by chdr_<64-hex> runner Bearer token and optional
+        X-ControlHub-Runner-Image-Digest pinning. Operator sessions and chmp_*
+        machine credentials are always rejected with 401 unauthorized.
+      operationId: ddlRunnerHeartbeat
+      security:
+        - ddlRunnerAuth: []
+      parameters:
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DDLRunnerHeartbeatRequest"
+      responses:
+        "200":
+          description: Runner heartbeat recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLRunnerHeartbeatResponse"
+        "400":
+          description: Malformed heartbeat payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, revoked, expired, or invalid chdr_ runner bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Presented X-ControlHub-Runner-Image-Digest does not match pinnedImageDigest (ddl_runner_digest_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ddl-runner/claim:
+    post:
+      summary: Claim one eligible queued mysql_ghost or binlogviz flashback job
+      description: >
+        Authenticated strictly by chdr_<64-hex> runner Bearer token (Cache-Control:
+        no-store). Claims at most one eligible job under FOR UPDATE SKIP LOCKED
+        matching the runner's active status, allowedResourceIds, scopeEnvironmentId,
+        allowedModes, live CMDB identity, credential policyVersion, and live
+        governance_windows freeze state, returning an ephemeral sealed execution
+        bundle.
+      operationId: ddlRunnerClaimJob
+      security:
+        - ddlRunnerAuth: []
+      parameters:
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
+      responses:
+        "200":
+          description: Claim result (claimed=false when no eligible job is queued)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLRunnerClaimedJob"
+        "400":
+          description: Malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, revoked, expired, or invalid chdr_ runner bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Presented X-ControlHub-Runner-Image-Digest does not match pinnedImageDigest (ddl_runner_digest_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ddl-runner/executions/{id}/lease:
+    post:
+      summary: Renew an active runner execution lease and poll pending control signals
+      description: >
+        Authenticated strictly by chdr_<64-hex> runner Bearer token and fenced on
+        (id, runner_id, lease_token, attempt_epoch, lease_expires_at > UTC_TIMESTAMP(6)).
+        Returns pending controlSignal, controlParams, and fail-closed freezeActive.
+      operationId: ddlRunnerRenewLease
+      security:
+        - ddlRunnerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DDLRunnerLeaseRequest"
+      responses:
+        "200":
+          description: Lease renewed with latest control signal and freeze status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLRunnerLeaseResponse"
+        "400":
+          description: Invalid execution ID or lease payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, revoked, expired, or invalid chdr_ runner bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Presented X-ControlHub-Runner-Image-Digest does not match pinnedImageDigest (ddl_runner_digest_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution lease expired, superseded, or invalid state (sql_exec_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /ddl-runner/executions/{id}/complete:
+    post:
+      summary: Settle terminal outcome for a claimed runner execution or flashback job
+      description: >
+        Authenticated strictly by chdr_<64-hex> runner Bearer token and fenced on
+        (id, runner_id, lease_token, attempt_epoch, lease_expires_at > UTC_TIMESTAMP(6)).
+        Updates change_requests and change_sql_executions in consistent lock order
+        with sanitized telemetry, flashback plan summary, or orphan table guidance.
+      operationId: ddlRunnerCompleteJob
+      security:
+        - ddlRunnerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - in: header
+          name: X-ControlHub-Runner-Image-Digest
+          required: false
+          description: Optional container image digest verified against pinnedImageDigest when configured on the runner.
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DDLRunnerCompleteRequest"
+      responses:
+        "200":
+          description: Runner job settled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DDLRunnerCompleteResponse"
+        "400":
+          description: Invalid execution ID or completion payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, revoked, expired, or invalid chdr_ runner bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Presented X-ControlHub-Runner-Image-Digest does not match pinnedImageDigest (ddl_runner_digest_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Execution lease expired, superseded, or invalid state (sql_exec_invalid_state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request payload too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
+    ddlRunnerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: >
+        Opaque chdr_<64-hex> bearer credential for a registered pull-mode
+        controlhub-ddl-runner. Accepted strictly on /ddl-runner/... endpoints
+        and rejected on all operator and machine APIs.
     machineCredential:
       type: http
       scheme: bearer
@@ -19977,6 +20640,9 @@ components:
             - collector_state_limit
             - compliance_export_too_large
             - conflict
+            - db_ddl_runner_conflict
+            - db_ddl_runner_in_use
+            - db_ddl_runner_not_found
             - db_diag_credential_conflict
             - db_diag_credential_in_use
             - db_diag_credential_not_found
@@ -19995,6 +20661,7 @@ components:
             - db_remediation_not_found
             - db_remediation_step_up_required
             - db_session_changed
+            - ddl_runner_digest_mismatch
             - disclosure_policy_conflict
             - disclosure_policy_not_found
             - dsn_binding_mismatch
@@ -30213,6 +30880,11 @@ components:
           maximum: 60000
         cutoverRequired:
           type: boolean
+        allowOnMaster:
+          type: boolean
+        criticalLoad:
+          type: string
+          maxLength: 128
         sleepMs:
           type: integer
           minimum: 0
@@ -30283,6 +30955,8 @@ components:
         algorithmClause:
           type: string
         lockClause:
+          type: string
+        ghostAlterClause:
           type: string
         lockSelectSql:
           type: string
@@ -30482,6 +31156,13 @@ components:
           type: integer
           minimum: 1
           maximum: 168
+        cutoverRequired:
+          type: boolean
+        allowOnMaster:
+          type: boolean
+        criticalLoad:
+          type: string
+          maxLength: 128
     ChangeSQLExecutionPlanListResponse:
       type: object
       additionalProperties: false
@@ -30506,6 +31187,10 @@ components:
           type: string
         mysqlGtidExecuted:
           type: string
+        committedGtids:
+          type: array
+          items:
+            type: string
         gtidScope:
           type: string
         gtidTruncated:
@@ -30553,6 +31238,13 @@ components:
         pgRollbackOp:
           type: string
           enum: [update, delete]
+        flashbackPlan:
+          $ref: "#/components/schemas/SQLExecFlashbackPlanSummary"
+        flashbackPlanSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        orphanGuidance:
+          $ref: "#/components/schemas/SQLExecOrphanTableGuidance"
         capturedAtUtc:
           type: string
     SQLExecThrottleState:
@@ -30696,6 +31388,12 @@ components:
         workerId:
           oneOf:
             - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        runnerId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         attemptEpoch:
           type: integer
@@ -30855,6 +31553,9 @@ components:
           minLength: 6
           maxLength: 8
           writeOnly: true
+        expectedFlashbackPlanSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
     SQLExecRollbackTelemetry:
       type: object
       additionalProperties: false
@@ -30874,6 +31575,14 @@ components:
           minimum: 0
         rollbackTable:
           type: string
+        verified:
+          type: boolean
+        sourceType:
+          type: string
+          enum: [live_binlog, binlog_server]
+        flashbackPlanSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
         rolledBackAtUtc:
           type: string
     ChangeSQLExecutionRollbackResponse:
@@ -30885,3 +31594,551 @@ components:
           $ref: "#/components/schemas/ChangeSQLExecution"
         rollback:
           $ref: "#/components/schemas/SQLExecRollbackTelemetry"
+    DDLRunnerStatus:
+      type: string
+      enum: [active, draining, revoked]
+    DDLRunnerMode:
+      type: string
+      enum: [mysql_ghost, binlogviz_flashback]
+    DBDDLRunnerToolVersions:
+      type: object
+      additionalProperties: false
+      properties:
+        runnerVersion:
+          type: string
+        ghOstVersion:
+          type: string
+        binlogvizVersion:
+          type: string
+        imageDigest:
+          type: string
+    DBDDLRunner:
+      type: object
+      additionalProperties: false
+      required: [id, name, runnerKey, scopeEnvironmentId, allowedResourceIds, allowedModes, pinnedImageDigest, lastHeartbeatAt, status, version, createdByUserId, updatedByUserId, createdAt, updatedAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+        runnerKey:
+          type: string
+        scopeEnvironmentId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        allowedResourceIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        allowedModes:
+          type: array
+          items:
+            $ref: "#/components/schemas/DDLRunnerMode"
+        pinnedImageDigest:
+          type: string
+        toolVersions:
+          $ref: "#/components/schemas/DBDDLRunnerToolVersions"
+        lastHeartbeatAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        previousTokenExpiresAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        status:
+          $ref: "#/components/schemas/DDLRunnerStatus"
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DBDDLRunnerListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDDLRunner"
+    DBDDLRunnerCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, allowedResourceIds, allowedModes]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        scopeEnvironmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        allowedResourceIds:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        allowedModes:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/DDLRunnerMode"
+        pinnedImageDigest:
+          type: string
+          maxLength: 128
+    DBDDLRunnerUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          $ref: "#/components/schemas/DDLRunnerStatus"
+        allowedResourceIds:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        allowedModes:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/DDLRunnerMode"
+        pinnedImageDigest:
+          type: string
+          maxLength: 128
+        expectedVersion:
+          type: integer
+          format: int64
+          minimum: 1
+    DBDDLRunnerRotateTokenRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        graceMinutes:
+          type: integer
+          minimum: 1
+          maximum: 60
+    DBDDLRunnerIssueResponse:
+      type: object
+      additionalProperties: false
+      required: [runner, token]
+      properties:
+        runner:
+          $ref: "#/components/schemas/DBDDLRunner"
+        token:
+          type: string
+          description: One-time chdr_<64-hex> bearer credential returned strictly on creation or rotation.
+        previousTokenExpiresAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    SQLExecFlashbackPlanTable:
+      type: object
+      additionalProperties: false
+      required: [table, insert, update, delete]
+      properties:
+        table:
+          type: string
+        insert:
+          type: integer
+          minimum: 0
+        update:
+          type: integer
+          minimum: 0
+        delete:
+          type: integer
+          minimum: 0
+    SQLExecFlashbackPlanDMLCounts:
+      type: object
+      additionalProperties: false
+      required: [insert, update, delete]
+      properties:
+        insert:
+          type: integer
+          minimum: 0
+        update:
+          type: integer
+          minimum: 0
+        delete:
+          type: integer
+          minimum: 0
+    SQLExecFlashbackPlanWarning:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+    SQLExecFlashbackPlanSummary:
+      type: object
+      additionalProperties: false
+      required: [planVersion, planSha256, transactions, estimatedRows, tables, dmlCounts, conflictMode, conflictCount, guardedStatements, wouldRefuse, warnings, sourceType]
+      properties:
+        planVersion:
+          type: integer
+          minimum: 2
+        planSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        artifactSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        databaseName:
+          type: string
+        tableName:
+          type: string
+        committedGtids:
+          type: array
+          items:
+            type: string
+        transactions:
+          type: integer
+          minimum: 0
+        estimatedRows:
+          type: integer
+          minimum: 0
+        tables:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLExecFlashbackPlanTable"
+        dmlCounts:
+          $ref: "#/components/schemas/SQLExecFlashbackPlanDMLCounts"
+        conflictMode:
+          type: string
+        conflictCount:
+          type: integer
+          minimum: 0
+        guardedStatements:
+          type: integer
+          minimum: 0
+        wouldRefuse:
+          type: boolean
+        refusalReason:
+          type: string
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/SQLExecFlashbackPlanWarning"
+        sourceType:
+          type: string
+          enum: [live_binlog, binlog_server]
+        generatedAtUtc:
+          type: string
+    SQLExecOrphanTableGuidance:
+      type: object
+      additionalProperties: false
+      required: [ghostTable, changelogTable, oldTable, inspectionHint]
+      properties:
+        ghostTable:
+          type: string
+        changelogTable:
+          type: string
+        oldTable:
+          type: string
+        inspectionHint:
+          type: string
+    ChangeSQLExecutionCutoverRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        totpCode:
+          type: string
+          minLength: 6
+          maxLength: 8
+          writeOnly: true
+    ChangeSQLExecutionFlashbackPlanResponse:
+      type: object
+      additionalProperties: false
+      required: [executionId, executionKey, status]
+      properties:
+        executionId:
+          type: integer
+          format: int64
+          minimum: 1
+        executionKey:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, ready, failed]
+        flashbackPlan:
+          $ref: "#/components/schemas/SQLExecFlashbackPlanSummary"
+        errorSummary:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DDLRunnerHeartbeatRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        runnerVersion:
+          type: string
+          maxLength: 64
+        ghOstVersion:
+          type: string
+          maxLength: 64
+        binlogvizVersion:
+          type: string
+          maxLength: 64
+        imageDigest:
+          type: string
+          maxLength: 128
+    DDLRunnerHeartbeatResponse:
+      type: object
+      additionalProperties: false
+      required: [runnerId, runnerKey, status, lastHeartbeatAt]
+      properties:
+        runnerId:
+          type: integer
+          format: int64
+          minimum: 1
+        runnerKey:
+          type: string
+        status:
+          $ref: "#/components/schemas/DDLRunnerStatus"
+        lastHeartbeatAt:
+          type: string
+          format: date-time
+    DDLRunnerBinlogServerBundle:
+      type: object
+      additionalProperties: false
+      required: [baseUrl]
+      properties:
+        baseUrl:
+          type: string
+        taskId:
+          type: string
+        lookupHost:
+          type: string
+        lookupPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        authHeader:
+          type: string
+        authToken:
+          type: string
+    DDLRunnerClaimedJob:
+      type: object
+      additionalProperties: false
+      required: [claimed]
+      properties:
+        claimed:
+          type: boolean
+        jobKind:
+          type: string
+          enum: [mysql_ghost, binlogviz_flashback_plan, binlogviz_flashback_apply]
+        executionId:
+          type: integer
+          format: int64
+          minimum: 1
+        executionKey:
+          type: string
+        changeRequestId:
+          type: integer
+          format: int64
+          minimum: 1
+        leaseToken:
+          type: string
+        attemptEpoch:
+          type: integer
+          format: int64
+          minimum: 1
+        leaseExpiresAt:
+          type: string
+          format: date-time
+        targetResourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetEnvironmentTier:
+          type: string
+        engine:
+          $ref: "#/components/schemas/DBExecEngine"
+        serverFlavor:
+          type: string
+        databaseName:
+          type: string
+        tableName:
+          type: string
+        targetHost:
+          type: string
+        targetPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        targetDsn:
+          type: string
+        step:
+          $ref: "#/components/schemas/SQLExecPlanStep"
+        bounds:
+          $ref: "#/components/schemas/SQLExecPlanBounds"
+        recoveryCoords:
+          $ref: "#/components/schemas/SQLExecRecoveryCoords"
+        expectedFlashbackPlanSha256:
+          type: string
+        binlogServer:
+          $ref: "#/components/schemas/DDLRunnerBinlogServerBundle"
+        signalSeq:
+          type: integer
+          format: int64
+          minimum: 0
+        controlSignal:
+          $ref: "#/components/schemas/SQLExecControlSignal"
+    DDLRunnerControlParams:
+      type: object
+      additionalProperties: false
+      properties:
+        batchSize:
+          type: integer
+          minimum: 1
+        sleepMs:
+          type: integer
+          minimum: 0
+        maxLagMs:
+          type: integer
+          minimum: 0
+    DDLRunnerLeaseRequest:
+      type: object
+      additionalProperties: false
+      required: [leaseToken, attemptEpoch]
+      properties:
+        leaseToken:
+          type: string
+          minLength: 1
+        attemptEpoch:
+          type: integer
+          format: int64
+          minimum: 1
+        status:
+          $ref: "#/components/schemas/SQLExecStatus"
+        progressPercent:
+          type: number
+          minimum: 0
+          maximum: 100
+        externalJobRef:
+          type: string
+          maxLength: 256
+        ackedSignalSeq:
+          type: integer
+          format: int64
+          minimum: 0
+        throttleState:
+          $ref: "#/components/schemas/SQLExecThrottleState"
+    DDLRunnerLeaseResponse:
+      type: object
+      additionalProperties: false
+      required: [renewed, leaseExpiresAt, signalSeq, controlSignal, freezeActive]
+      properties:
+        renewed:
+          type: boolean
+        leaseExpiresAt:
+          type: string
+          format: date-time
+        signalSeq:
+          type: integer
+          format: int64
+          minimum: 0
+        controlSignal:
+          $ref: "#/components/schemas/SQLExecControlSignal"
+        controlParams:
+          $ref: "#/components/schemas/DDLRunnerControlParams"
+        freezeActive:
+          type: boolean
+    DDLRunnerCompleteRequest:
+      type: object
+      additionalProperties: false
+      required: [leaseToken, attemptEpoch, outcome]
+      properties:
+        leaseToken:
+          type: string
+          minLength: 1
+        attemptEpoch:
+          type: integer
+          format: int64
+          minimum: 1
+        jobKind:
+          type: string
+          enum: [mysql_ghost, binlogviz_flashback_plan, binlogviz_flashback_apply]
+        outcome:
+          type: string
+          enum: [succeeded, failed, cancelled, unknown, rolled_back]
+        ackedSignalSeq:
+          type: integer
+          format: int64
+          minimum: 0
+        externalJobRef:
+          type: string
+          maxLength: 256
+        rowsMatched:
+          type: integer
+          format: int64
+          minimum: 0
+        rowsAffected:
+          type: integer
+          format: int64
+          minimum: 0
+        progressPercent:
+          type: number
+          minimum: 0
+          maximum: 100
+        throttleState:
+          $ref: "#/components/schemas/SQLExecThrottleState"
+        recoveryCoords:
+          $ref: "#/components/schemas/SQLExecRecoveryCoords"
+        flashbackPlan:
+          $ref: "#/components/schemas/SQLExecFlashbackPlanSummary"
+        rollbackTelemetry:
+          $ref: "#/components/schemas/SQLExecRollbackTelemetry"
+        orphanGuidance:
+          $ref: "#/components/schemas/SQLExecOrphanTableGuidance"
+        errorCode:
+          type: string
+          maxLength: 64
+        errorSummary:
+          type: string
+          maxLength: 512
+    DDLRunnerCompleteResponse:
+      type: object
+      additionalProperties: false
+      required: [executionId, status]
+      properties:
+        executionId:
+          type: integer
+          format: int64
+          minimum: 1
+        status:
+          $ref: "#/components/schemas/SQLExecStatus"
