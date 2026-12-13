@@ -78,6 +78,8 @@ type Parts struct {
 	DBDiagnosticsService *service.DBDiagnosticsService
 	// SQLExecService exposes the concrete managed SQL execution & rollback service.
 	SQLExecService *service.SQLExecService
+	// DBDDLRunnerService exposes the concrete pull-mode DDL runner management & protocol service.
+	DBDDLRunnerService *service.DBDDLRunnerService
 	// SQLExecWorker runs the background HA managed SQL change execution loop.
 	// Closed STRICTLY FIRST before ActiveQueryRegistry, OutboxWorker,
 	// WebhookDispatcher, AuditGroupCommitter, ControlPlaneStore, TargetPools,
@@ -489,6 +491,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			TeamSQLSnippetService:          phase3.teamSQLSnippetSvc,
 			DBDiagnosticsService:           dbDiagnosticsSvc,
 			DBExecCredentialService:        sqlExec.credSvc,
+			DBDDLRunnerService:             sqlExec.runnerSvc,
 			SQLExecPlanService:             sqlExec.planSvc,
 			SQLExecService:                 sqlExec.execSvc,
 			PersonalQueryBudget:            personalBudget,
@@ -545,6 +548,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			UserMFAService:        userMFASvc,
 			DBDiagnosticsService:  dbDiagnosticsSvc,
 			SQLExecService:        sqlExec.execSvc,
+			DBDDLRunnerService:    sqlExec.runnerSvc,
 			SQLExecWorker:         sqlExec.worker,
 			CHPreview:             preview,
 			VaultKeyring:          credKeyring,

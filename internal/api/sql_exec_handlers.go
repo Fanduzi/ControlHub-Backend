@@ -32,6 +32,8 @@ type sqlExecAPI interface {
 	ReconcileExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionReconcileRequest) (model.ChangeSQLExecution, error)
 	ControlExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error)
 	RollbackExecution(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionRollbackRequest) (model.ChangeSQLExecutionRollbackResponse, error)
+	ApproveCutover(ctx context.Context, actor service.AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionCutoverRequest) (model.ChangeSQLExecution, error)
+	RequestFlashbackPlan(ctx context.Context, actor service.AuthenticatedUser, changeID uint64) (model.ChangeSQLExecutionFlashbackPlanResponse, error)
 }
 
 func handleListDBExecCredentials(svc dbExecCredentialAPI) http.HandlerFunc {
@@ -334,7 +336,68 @@ func handleRollbackChangeSQLExecution(svc sqlExecAPI) http.HandlerFunc {
 		if resp.Execution.Steps == nil {
 			resp.Execution.Steps = []model.ChangeSQLExecutionStep{}
 		}
-		writeJSON(w, http.StatusOK, resp)
+		status := http.StatusOK
+		if resp.Execution.Status == model.SQLExecStatusQueued {
+			status = http.StatusAccepted
+		}
+		writeJSON(w, status, resp)
+	}
+}
+
+func handleApproveChangeSQLExecutionCutover(svc sqlExecAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		changeID, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var req model.ChangeSQLExecutionCutoverRequest
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, true, &req); !ok {
+			writeJSONError(w, status, code, msg)
+			return
+		}
+		execItem, err := svc.ApproveCutover(r.Context(), actor, changeID, req)
+		if err != nil {
+			writeSQLExecError(w, err)
+			return
+		}
+		if execItem.Steps == nil {
+			execItem.Steps = []model.ChangeSQLExecutionStep{}
+		}
+		writeJSON(w, http.StatusOK, execItem)
+	}
+}
+
+func handleRequestChangeSQLFlashbackPlan(svc sqlExecAPI) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		actor, ok := actorFromContext(r.Context())
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		changeID, err := parseUint64IDParam(chi.URLParam(r, "id"), "change id")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		var empty struct{}
+		if status, code, msg, ok := decodeGovernanceJSONBody(r, sqlExecMaxBodyBytes, true, &empty); !ok {
+			writeJSONError(w, status, code, msg)
+			return
+		}
+		resp, err := svc.RequestFlashbackPlan(r.Context(), actor, changeID)
+		if err != nil {
+			writeSQLExecError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, resp)
 	}
 }
 
@@ -350,10 +413,16 @@ func writeSQLExecError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusForbidden, "sql_exec_step_up_required", err.Error())
 	case errors.Is(err, service.ErrSelfApprovalForbidden):
 		writeJSONError(w, http.StatusForbidden, "self_approval_forbidden", err.Error())
+	case errors.Is(err, service.ErrDDLRunnerUnauthorized):
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+	case errors.Is(err, service.ErrDDLRunnerDigestMismatch):
+		writeJSONError(w, http.StatusForbidden, "ddl_runner_digest_mismatch", err.Error())
 	case errors.Is(err, service.ErrQueryCredentialForbidden), errors.Is(err, service.ErrChangeFreezeOverrideDenied):
 		writeJSONError(w, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, service.ErrDBExecCredentialNotFound):
 		writeJSONError(w, http.StatusNotFound, "db_exec_credential_not_found", err.Error())
+	case errors.Is(err, service.ErrDBDDLRunnerNotFound):
+		writeJSONError(w, http.StatusNotFound, "db_ddl_runner_not_found", err.Error())
 	case errors.Is(err, service.ErrResourceNotFound):
 		writeJSONError(w, http.StatusNotFound, "resource_not_found", err.Error())
 	case errors.Is(err, service.ErrChangeRequestNotFound):
@@ -368,6 +437,10 @@ func writeSQLExecError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "db_exec_credential_conflict", err.Error())
 	case errors.Is(err, service.ErrDBExecCredentialInUse):
 		writeJSONError(w, http.StatusConflict, "db_exec_credential_in_use", err.Error())
+	case errors.Is(err, service.ErrDBDDLRunnerConflict):
+		writeJSONError(w, http.StatusConflict, "db_ddl_runner_conflict", err.Error())
+	case errors.Is(err, service.ErrDBDDLRunnerInUse):
+		writeJSONError(w, http.StatusConflict, "db_ddl_runner_in_use", err.Error())
 	case errors.Is(err, service.ErrChangeManagedSQLUseExecutionAPI):
 		writeJSONError(w, http.StatusConflict, "change_managed_sql_use_execution_api", err.Error())
 	case errors.Is(err, service.ErrChangeInvalidTransition):

@@ -25,8 +25,13 @@ var (
 	ErrSQLExecStepUpRequired           = errors.New("fresh TOTP step-up verification is required for production SQL execution")
 	ErrSQLExecDDLAlgorithmUnsupported  = errors.New("requested online DDL algorithm is not supported by target server")
 	ErrSQLExecLagTimeout               = errors.New("replica lag hold timeout exceeded")
-	ErrSQLExecRollbackUnavailable      = errors.New("PostgreSQL local rollback is unavailable or expired")
+	ErrSQLExecRollbackUnavailable      = errors.New("SQL rollback is unavailable or expired")
 	ErrSQLExecCommitAmbiguous          = errors.New("SQL execution or rollback commit outcome is ambiguous and requires manual reconciliation")
+	ErrDBDDLRunnerNotFound             = errors.New("database DDL runner not found")
+	ErrDBDDLRunnerConflict             = errors.New("database DDL runner conflict")
+	ErrDBDDLRunnerInUse                = errors.New("database DDL runner is referenced by existing SQL executions")
+	ErrDDLRunnerUnauthorized           = errors.New("DDL runner authentication failed")
+	ErrDDLRunnerDigestMismatch         = errors.New("DDL runner image digest does not match pinned image digest")
 )
 
 // DBExecCredentialAAD returns the immutable Vault AES-256-GCM AAD binding for
@@ -290,6 +295,10 @@ type SQLExecRepository interface {
 	GetRollbackContext(ctx context.Context, changeID uint64) (*SQLExecRollbackContext, error)
 	BeginRollbackWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, reason, stepUpProofRef string, leaseTTL time.Duration) (*SQLExecRollbackLock, error)
 	FinalizeRollbackWithAudit(ctx context.Context, actor AuthenticatedUser, in SQLExecRollbackFinalizeInput) (model.ChangeSQLExecution, error)
+	ApproveCutoverWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, stepUpProofRef string) (model.ChangeSQLExecution, error)
+	EnqueueFlashbackPlanWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64) (model.ChangeSQLExecutionFlashbackPlanResponse, error)
+	HasActiveRunnerForTarget(ctx context.Context, resourceID, envID uint64, mode string) (bool, error)
+	BeginMySQLFlashbackRollbackWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, expectedPlanSHA, reason, stepUpProofRef string) (model.ChangeSQLExecution, error)
 
 	ClaimNextQueuedExecution(ctx context.Context, workerID string, leaseTTL time.Duration) (*SQLExecClaimedRun, error)
 	LoadDispatchContext(ctx context.Context, execID uint64) (*SQLExecDispatchContext, error)
@@ -299,4 +308,61 @@ type SQLExecRepository interface {
 	UpdateStepStatus(ctx context.Context, in SQLExecStepUpdateInput) error
 	FinalizeExecutionWithAudit(ctx context.Context, in SQLExecFinalizeInput) error
 	SweepExpiredRunningExecutions(ctx context.Context) (int, error)
+}
+
+// DBDDLRunnerUpdateInput carries validated update fields for UpdateRunnerWithAudit.
+type DBDDLRunnerUpdateInput struct {
+	Status             string
+	AllowedResourceIDs []uint64
+	AllowedModes       []string
+	PinnedImageDigest  string
+	LoadedVersion      uint64
+	ExpectedVersion    *uint64
+	Now                time.Time
+}
+
+// DDLRunnerClaimedRow carries control-plane facts claimed by an authorized pull-mode
+// runner BEFORE Vault DSN unsealing in DBDDLRunnerService.
+type DDLRunnerClaimedRow struct {
+	JobKind                     string
+	ExecutionID                 uint64
+	ExecutionKey                string
+	ChangeRequestID             uint64
+	LeaseToken                  string
+	AttemptEpoch                uint64
+	LeaseExpiresAt              time.Time
+	TargetResourceID            uint64
+	TargetEnvironmentTier       string
+	Engine                      string
+	ServerFlavor                string
+	DatabaseName                string
+	TableName                   string
+	TargetHost                  string
+	TargetPort                  int
+	CredentialSecretRef         string
+	CredentialDSNCiphertext     string
+	Step                        model.SQLExecPlanStep
+	Bounds                      model.SQLExecPlanBounds
+	RecoveryCoords              *model.SQLExecRecoveryCoords
+	ExpectedFlashbackPlanSHA256 string
+	BinlogServerConfigJSON      json.RawMessage
+	SignalSeq                   uint64
+	ControlSignal               string
+}
+
+// DBDDLRunnerRepository persists pull-based db_ddl_runners and lease-fenced runner protocol transitions.
+type DBDDLRunnerRepository interface {
+	ListRunners(ctx context.Context) ([]model.DBDDLRunner, error)
+	GetRunnerByID(ctx context.Context, id uint64) (*model.DBDDLRunnerRecord, error)
+	VerifyRunnerScopeAndResources(ctx context.Context, scopeEnvID *uint64, resourceIDs []uint64) error
+	CreateRunnerWithAudit(ctx context.Context, actorUserID uint64, rec model.DBDDLRunnerRecord, now time.Time) (model.DBDDLRunner, error)
+	UpdateRunnerWithAudit(ctx context.Context, actorUserID, id uint64, in DBDDLRunnerUpdateInput) (model.DBDDLRunner, error)
+	RotateRunnerTokenWithAudit(ctx context.Context, actorUserID, id uint64, newTokenHash string, graceMinutes int, now time.Time) (model.DBDDLRunner, *time.Time, error)
+	DeleteRunnerWithAudit(ctx context.Context, actorUserID, id uint64) error
+
+	AuthenticateRunnerTokenHash(ctx context.Context, tokenHash string) (*model.DBDDLRunnerRecord, error)
+	RecordRunnerHeartbeat(ctx context.Context, runnerID uint64, toolVersionsJSON json.RawMessage) (model.DDLRunnerHeartbeatResponse, error)
+	ClaimNextRunnerJob(ctx context.Context, runner model.DBDDLRunner, leaseTTL time.Duration) (*DDLRunnerClaimedRow, error)
+	RenewRunnerLeaseAndPoll(ctx context.Context, runnerID, execID uint64, req model.DDLRunnerLeaseRequest, leaseTTL time.Duration) (model.DDLRunnerLeaseResponse, error)
+	CompleteRunnerJobWithAudit(ctx context.Context, runnerID, execID uint64, req model.DDLRunnerCompleteRequest) (model.DDLRunnerCompleteResponse, error)
 }

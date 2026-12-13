@@ -316,6 +316,8 @@ type SQLExecPlanBounds struct {
 	BatchSize           uint32 `json:"batchSize"`
 	MaxLagMs            uint32 `json:"maxLagMs"`
 	CutoverRequired     bool   `json:"cutoverRequired"`
+	AllowOnMaster       bool   `json:"allowOnMaster,omitempty"`
+	CriticalLoad        string `json:"criticalLoad,omitempty"`
 	SleepMs             uint32 `json:"sleepMs,omitempty"`
 	LagCheckMode        string `json:"lagCheckMode,omitempty"`
 	LagHoldTimeoutSec   uint32 `json:"lagHoldTimeoutSec,omitempty"`
@@ -345,6 +347,7 @@ type SQLExecPlanStep struct {
 	SetClause           string            `json:"setClause,omitempty"`
 	AlgorithmClause     string            `json:"algorithmClause,omitempty"`
 	LockClause          string            `json:"lockClause,omitempty"`
+	GhostAlterClause    string            `json:"ghostAlterClause,omitempty"`
 	LockSelectSQL       string            `json:"lockSelectSql,omitempty"`
 	ApplySQLTemplate    string            `json:"applySqlTemplate,omitempty"`
 	RenderedSQL         string            `json:"renderedSql"`
@@ -425,6 +428,9 @@ type ChangeSQLExecutionPlanCreateRequest struct {
 	MaxLockRetries      *uint32 `json:"maxLockRetries,omitempty"`
 	EnableLocalRollback *bool   `json:"enableLocalRollback,omitempty"`
 	RollbackTTLHours    *uint32 `json:"rollbackTtlHours,omitempty"`
+	CutoverRequired     *bool   `json:"cutoverRequired,omitempty"`
+	AllowOnMaster       *bool   `json:"allowOnMaster,omitempty"`
+	CriticalLoad        string  `json:"criticalLoad,omitempty"`
 }
 
 // ChangeSQLExecutionPlanListResponse wraps GET /changes/{id}/execution-plans.
@@ -436,32 +442,35 @@ type ChangeSQLExecutionPlanListResponse struct {
 // SQLExecRecoveryCoords holds captured database recovery coordinates for audit/rollback.
 // Zero target row values or PII are ever stored here.
 type SQLExecRecoveryCoords struct {
-	Engine                string `json:"engine"`
-	ServerFlavor          string `json:"serverFlavor,omitempty"`
-	PreMySQLGTID          string `json:"preMysqlGtidExecuted,omitempty"`
-	MySQLGTID             string `json:"mysqlGtidExecuted,omitempty"`
-	GTIDScope             string `json:"gtidScope,omitempty"`
-	GTIDTruncated         bool   `json:"gtidTruncated,omitempty"`
-	PreBinlogFile         string `json:"preBinlogFile,omitempty"`
-	PreBinlogPos          uint64 `json:"preBinlogPosition,omitempty"`
-	BinlogFile            string `json:"binlogFile,omitempty"`
-	BinlogPos             uint64 `json:"binlogPosition,omitempty"`
-	BinlogFormat          string `json:"binlogFormat,omitempty"`
-	BinlogRowImage        string `json:"binlogRowImage,omitempty"`
-	PreSchemaDDL          string `json:"preSchemaDdl,omitempty"`
-	TiDBStartTSO          string `json:"tidbStartTso,omitempty"`
-	TiDBStartTimeUTC      string `json:"tidbStartTimeUtc,omitempty"`
-	TiDBGCLifeTime        string `json:"tidbGcLifeTime,omitempty"`
-	TiDBRecoveryHint      string `json:"tidbRecoveryHint,omitempty"`
-	CoordinatesIncomplete bool   `json:"coordinatesIncomplete,omitempty"`
-	PrePGWALLSN           string `json:"prePgWalLsn,omitempty"`
-	PGWALLSN              string `json:"pgWalLsn,omitempty"`
-	PGTxID                string `json:"pgTxId,omitempty"`
-	PGRollbackSchema      string `json:"pgRollbackSchema,omitempty"`
-	PGRollbackTable       string `json:"pgRollbackTable,omitempty"`
-	PGRollbackExpires     string `json:"pgRollbackExpiresAt,omitempty"`
-	PGRollbackOp          string `json:"pgRollbackOp,omitempty"`
-	CapturedAtUTC         string `json:"capturedAtUtc,omitempty"`
+	Engine                string                       `json:"engine"`
+	ServerFlavor          string                       `json:"serverFlavor,omitempty"`
+	PreMySQLGTID          string                       `json:"preMysqlGtidExecuted,omitempty"`
+	MySQLGTID             string                       `json:"mysqlGtidExecuted,omitempty"`
+	GTIDScope             string                       `json:"gtidScope,omitempty"`
+	GTIDTruncated         bool                         `json:"gtidTruncated,omitempty"`
+	PreBinlogFile         string                       `json:"preBinlogFile,omitempty"`
+	PreBinlogPos          uint64                       `json:"preBinlogPosition,omitempty"`
+	BinlogFile            string                       `json:"binlogFile,omitempty"`
+	BinlogPos             uint64                       `json:"binlogPosition,omitempty"`
+	BinlogFormat          string                       `json:"binlogFormat,omitempty"`
+	BinlogRowImage        string                       `json:"binlogRowImage,omitempty"`
+	PreSchemaDDL          string                       `json:"preSchemaDdl,omitempty"`
+	TiDBStartTSO          string                       `json:"tidbStartTso,omitempty"`
+	TiDBStartTimeUTC      string                       `json:"tidbStartTimeUtc,omitempty"`
+	TiDBGCLifeTime        string                       `json:"tidbGcLifeTime,omitempty"`
+	TiDBRecoveryHint      string                       `json:"tidbRecoveryHint,omitempty"`
+	CoordinatesIncomplete bool                         `json:"coordinatesIncomplete,omitempty"`
+	PrePGWALLSN           string                       `json:"prePgWalLsn,omitempty"`
+	PGWALLSN              string                       `json:"pgWalLsn,omitempty"`
+	PGTxID                string                       `json:"pgTxId,omitempty"`
+	PGRollbackSchema      string                       `json:"pgRollbackSchema,omitempty"`
+	PGRollbackTable       string                       `json:"pgRollbackTable,omitempty"`
+	PGRollbackExpires     string                       `json:"pgRollbackExpiresAt,omitempty"`
+	PGRollbackOp          string                       `json:"pgRollbackOp,omitempty"`
+	FlashbackPlan         *SQLExecFlashbackPlanSummary `json:"flashbackPlan,omitempty"`
+	FlashbackPlanSHA256   string                       `json:"flashbackPlanSha256,omitempty"`
+	OrphanGuidance        *SQLExecOrphanTableGuidance  `json:"orphanGuidance,omitempty"`
+	CapturedAtUTC         string                       `json:"capturedAtUtc,omitempty"`
 }
 
 // ChangeSQLExecutionStep represents one persisted step row of a managed execution.
@@ -500,6 +509,7 @@ type ChangeSQLExecution struct {
 	ExecutionMode               string                   `json:"executionMode"`
 	InitiatedByUserID           uint64                   `json:"initiatedByUserId"`
 	WorkerID                    *string                  `json:"workerId,omitempty"`
+	RunnerID                    *uint64                  `json:"runnerId,omitempty"`
 	AttemptEpoch                uint64                   `json:"attemptEpoch"`
 	ProgressPercent             float64                  `json:"progressPercent"`
 	RowsMatched                 uint64                   `json:"rowsMatched"`

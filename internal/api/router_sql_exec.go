@@ -31,6 +31,18 @@ func registerSQLExecRoutes(
 		})
 	}
 
+	if deps.DBDDLRunnerService != nil {
+		router.Group(func(r chi.Router) {
+			r.Use(fresh)
+			r.Use(requireAdminActor(emitter))
+			r.Get("/admin/db-ddl-runners", handleListDBDDLRunners(deps.DBDDLRunnerService))
+			r.Post("/admin/db-ddl-runners", handleCreateDBDDLRunner(deps.DBDDLRunnerService))
+			r.Put("/admin/db-ddl-runners/{id}", handleUpdateDBDDLRunner(deps.DBDDLRunnerService))
+			r.Post("/admin/db-ddl-runners/{id}/rotate-token", handleRotateDBDDLRunnerToken(deps.DBDDLRunnerService))
+			r.Delete("/admin/db-ddl-runners/{id}", handleDeleteDBDDLRunner(deps.DBDDLRunnerService))
+		})
+	}
+
 	if deps.SQLExecPlanService != nil {
 		router.With(requireUser).Get("/changes/{id}/execution-plans", handleListChangeSQLExecutionPlans(deps.SQLExecPlanService))
 		router.Group(func(r chi.Router) {
@@ -47,6 +59,8 @@ func registerSQLExecRoutes(
 			r.Use(requireNonViewerActor(emitter))
 			r.Post("/changes/{id}/execution", handleAdmitChangeSQLExecution(deps.SQLExecService))
 			r.Post("/changes/{id}/execution/control", handleControlChangeSQLExecution(deps.SQLExecService))
+			r.Post("/changes/{id}/execution/cut-over", handleApproveChangeSQLExecutionCutover(deps.SQLExecService))
+			r.Post("/changes/{id}/execution/flashback-plan", handleRequestChangeSQLFlashbackPlan(deps.SQLExecService))
 			r.Post("/changes/{id}/execution/rollback", handleRollbackChangeSQLExecution(deps.SQLExecService))
 		})
 		router.Group(func(r chi.Router) {

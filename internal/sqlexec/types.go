@@ -64,6 +64,14 @@ type ColumnMeta struct {
 	Name      string
 	DataType  string
 	Generated bool
+	Nullable  bool
+}
+
+// UniqueKeyMeta describes one PRIMARY or non-prefix UNIQUE index whose columns
+// are all strictly NOT NULL (required as a shared key by gh-ost).
+type UniqueKeyMeta struct {
+	Name    string
+	Columns []string
 }
 
 // TableSafetyMetadata holds live read-only table metadata verified before
@@ -81,12 +89,20 @@ type TableSafetyMetadata struct {
 	StorageEngine         string // e.g. "InnoDB" on MySQL/TiDB, "permanent" on PostgreSQL
 	PrimaryKeyColumns     []string
 	PrimaryKeyDataType    string // normalized: "int64" or "uint64"
+	NonNullUniqueKeys     []UniqueKeyMeta
 	Columns               map[string]ColumnMeta
 	TriggerCount          int
 	CascadeChildFKCount   int
+	InboundFKCount        int
+	OutboundFKCount       int
 	InheritanceCount      int
 	InnoDBTotalRowVers    *int64 // MySQL/Percona 8.0.29+ / 8.4+ TOTAL_ROW_VERSIONS
 	InnoDBTotalRowVersErr string // Non-empty when TOTAL_ROW_VERSIONS could not be read on >= 8.0.29
+	LogBin                bool
+	BinlogFormat          string
+	BinlogRowImage        string
+	WsrepOn               string
+	HasReplica            bool
 }
 
 // ParsedDDLTarget identifies the single target table (and optional object name)
@@ -110,7 +126,7 @@ type ParsedDMLTarget struct {
 	ReferencedCols  []string
 }
 
-// CompileInput supplies all parameters for closed-grammar dml_single_tx compilation.
+// CompileInput supplies all parameters for closed-grammar SQL plan compilation.
 type CompileInput struct {
 	Engine       string
 	DatabaseName string
@@ -118,6 +134,7 @@ type CompileInput struct {
 	SQL          string
 	Bounds       model.SQLExecPlanBounds
 	TableMeta    TableSafetyMetadata
+	IsProduction bool
 }
 
 // PlanHashInput carries every canonical field hashed into plan_sha256.

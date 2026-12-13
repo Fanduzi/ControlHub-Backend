@@ -56,6 +56,12 @@ func (e *errSQLExecAPI) ControlExecution(context.Context, service.AuthenticatedU
 func (e *errSQLExecAPI) RollbackExecution(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionRollbackRequest) (model.ChangeSQLExecutionRollbackResponse, error) {
 	return model.ChangeSQLExecutionRollbackResponse{}, e.err
 }
+func (e *errSQLExecAPI) ApproveCutover(context.Context, service.AuthenticatedUser, uint64, model.ChangeSQLExecutionCutoverRequest) (model.ChangeSQLExecution, error) {
+	return model.ChangeSQLExecution{}, e.err
+}
+func (e *errSQLExecAPI) RequestFlashbackPlan(context.Context, service.AuthenticatedUser, uint64) (model.ChangeSQLExecutionFlashbackPlanResponse, error) {
+	return model.ChangeSQLExecutionFlashbackPlanResponse{}, e.err
+}
 
 func TestSQLExecErrorMappingsAndHeaders(t *testing.T) {
 	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)

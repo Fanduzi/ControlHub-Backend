@@ -118,6 +118,16 @@ func (e *Executor) executeMySQLSingleTX(
 		_, _ = conn.ExecContext(ctx, fmt.Sprintf("SET SESSION innodb_lock_wait_timeout = %d", lockWaitSec))
 	}
 
+	// Capture pre-execution recovery coordinates (SHOW CREATE TABLE, pre-exec GTID,
+	// pre-exec binlog file/pos) BEFORE starting the transaction so binlogviz flashback
+	// can reverse dml_single_tx executions identically to dml_batched.
+	var preVer string
+	var preComment sql.NullString
+	_ = conn.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&preVer)
+	_ = conn.QueryRowContext(ctx, `SELECT @@version_comment`).Scan(&preComment)
+	preIdent := ParseServerIdentity(engine, preVer, preComment.String)
+	preCoords := captureMySQLPreExecCoords(ctx, conn, preIdent, step.DatabaseName, step.TableName)
+
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return ExecResult{
@@ -218,7 +228,10 @@ func (e *Executor) executeMySQLSingleTX(
 		}
 	}
 
-	coords := captureMySQLRecoveryCoords(ctx, tx, engine)
+	coords := preCoords
+	if coords == nil {
+		coords = captureMySQLRecoveryCoords(ctx, tx, engine)
+	}
 
 	// Optional deterministic test seam right before COMMIT.
 	if e != nil && e.BeforeCommit != nil {
@@ -271,10 +284,8 @@ func (e *Executor) executeMySQLSingleTX(
 	}
 	committed = true
 
-	// Best-effort post-commit GTID/binlog capture on the same connection.
-	if postCoords := captureMySQLPostCommitCoords(conn, engine); postCoords != nil {
-		coords = postCoords
-	}
+	// Best-effort post-commit GTID/binlog capture preserving pre-execution coords & SHOW CREATE TABLE.
+	coords = enrichMySQLPostExecCoords(conn, preIdent, coords)
 	return ExecResult{
 		Outcome:        ExecOutcomeSucceeded,
 		RowsMatched:    matched,
@@ -543,54 +554,6 @@ func captureMySQLRecoveryCoords(ctx context.Context, tx *sql.Tx, engine string) 
 		coords.MySQLGTID = val
 		coords.GTIDScope = "server_global"
 		coords.GTIDTruncated = trunc
-	}
-	return coords
-}
-
-func captureMySQLPostCommitCoords(conn *sql.Conn, engine string) *model.SQLExecRecoveryCoords {
-	if strings.EqualFold(engine, model.DBExecEngineTiDB) {
-		return nil
-	}
-	cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	coords := &model.SQLExecRecoveryCoords{
-		Engine:        strings.ToLower(strings.TrimSpace(engine)),
-		CapturedAtUTC: nowUTCISO(),
-	}
-	var gtid sql.NullString
-	if err := conn.QueryRowContext(cCtx, `SELECT @@gtid_executed`).Scan(&gtid); err == nil && gtid.Valid && strings.TrimSpace(gtid.String) != "" {
-		val, trunc := sanitizeBoundedASCIIWithFlag(gtid.String, maxMySQLGTIDBytes)
-		coords.MySQLGTID = val
-		coords.GTIDScope = "server_global"
-		coords.GTIDTruncated = trunc
-	}
-	// Try SHOW MASTER STATUS / SHOW BINARY LOG STATUS best-effort for binlog file+pos.
-	for _, stmt := range []string{`SHOW MASTER STATUS`, `SHOW BINARY LOG STATUS`} {
-		rows, err := conn.QueryContext(cCtx, stmt)
-		if err != nil {
-			continue
-		}
-		cols, cErr := rows.Columns()
-		if cErr == nil && len(cols) >= 2 && rows.Next() {
-			rawVals := make([]sql.RawBytes, len(cols))
-			scanArgs := make([]any, len(cols))
-			for i := range rawVals {
-				scanArgs[i] = &rawVals[i]
-			}
-			if rows.Scan(scanArgs...) == nil {
-				coords.BinlogFile = sanitizeBoundedASCII(string(rawVals[0]), 128)
-				if pos, pErr := strconv.ParseUint(strings.TrimSpace(string(rawVals[1])), 10, 64); pErr == nil {
-					coords.BinlogPos = pos
-				}
-			}
-		}
-		_ = rows.Close()
-		if coords.BinlogFile != "" {
-			break
-		}
-	}
-	if coords.MySQLGTID == "" && coords.BinlogFile == "" {
-		return nil
 	}
 	return coords
 }

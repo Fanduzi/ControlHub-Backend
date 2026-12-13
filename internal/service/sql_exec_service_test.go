@@ -330,6 +330,22 @@ func (r *stubSQLExecRepo) FinalizeRollbackWithAudit(ctx context.Context, _ Authe
 	return model.ChangeSQLExecution{ID: in.ExecutionID, ChangeRequestID: in.ChangeRequestID, Status: st}, nil
 }
 
+func (r *stubSQLExecRepo) ApproveCutoverWithAudit(_ context.Context, _ AuthenticatedUser, changeID uint64, _ string) (model.ChangeSQLExecution, error) {
+	return model.ChangeSQLExecution{ID: 1, ChangeRequestID: changeID, Status: model.SQLExecStatusAwaitingCutover, ControlSignal: model.SQLExecSignalApproveCutover, SignalSeq: 1}, nil
+}
+
+func (r *stubSQLExecRepo) EnqueueFlashbackPlanWithAudit(_ context.Context, _ AuthenticatedUser, _ uint64) (model.ChangeSQLExecutionFlashbackPlanResponse, error) {
+	return model.ChangeSQLExecutionFlashbackPlanResponse{ExecutionID: 1, ExecutionKey: "SQLEXEC-000001", Status: "queued"}, nil
+}
+
+func (r *stubSQLExecRepo) HasActiveRunnerForTarget(context.Context, uint64, uint64, string) (bool, error) {
+	return true, nil
+}
+
+func (r *stubSQLExecRepo) BeginMySQLFlashbackRollbackWithAudit(_ context.Context, _ AuthenticatedUser, changeID uint64, _, _, _ string) (model.ChangeSQLExecution, error) {
+	return model.ChangeSQLExecution{ID: 1, ChangeRequestID: changeID, Status: model.SQLExecStatusQueued, Engine: model.DBExecEngineMySQL}, nil
+}
+
 func (r *stubSQLExecRepo) PollExecutionControlAndFreeze(context.Context, uint64, string, uint64) (SQLExecControlPollResult, error) {
 	return r.pollResult, nil
 }

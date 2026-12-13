@@ -39,6 +39,7 @@ func (r *SQLExecRepository) ClaimNextQueuedExecution(
 		from change_sql_executions
 		where status = 'queued'
 		  and execution_mode in ('dml_single_tx','dml_batched','mysql_instant','mysql_inplace','tidb_native_ddl','pg_safe_ddl')
+		  and json_extract(coalesce(control_params_json, json_object()), '$.runnerJob.jobKind') is null
 		order by created_at asc, id asc
 		limit 1
 		for update skip locked
@@ -472,9 +473,9 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		select id, change_request_id, execution_key, target_resource_id, initiated_by_user_id
+		select id, change_request_id, execution_key, target_resource_id, initiated_by_user_id, status
 		from change_sql_executions
-		where status = 'running' and lease_expires_at is not null and lease_expires_at <= utc_timestamp(6)
+		where status in ('running', 'awaiting_cutover') and lease_expires_at is not null and lease_expires_at <= utc_timestamp(6)
 		order by id asc
 		limit 32
 		for update skip locked
@@ -484,12 +485,12 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	}
 	type expiredRow struct {
 		id, changeID, targetResID, initiatedBy uint64
-		execKey                                string
+		execKey, status                        string
 	}
 	var expired []expiredRow
 	for rows.Next() {
 		var er expiredRow
-		if scanErr := rows.Scan(&er.id, &er.changeID, &er.execKey, &er.targetResID, &er.initiatedBy); scanErr != nil {
+		if scanErr := rows.Scan(&er.id, &er.changeID, &er.execKey, &er.targetResID, &er.initiatedBy, &er.status); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
@@ -499,7 +500,24 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	// Also sweep any expired read-only runner flashback-plan preview leases cleanly to failed.
+	_, _ = tx.ExecContext(ctx, `
+		update change_sql_executions
+		set control_params_json = json_set(control_params_json, '$.runnerJob.status', 'failed', '$.runnerJob.errorSummary', 'runner lease expired during flashback plan preview'),
+		    lease_token = null,
+		    lease_expires_at = null,
+		    version = version + 1,
+		    updated_at = utc_timestamp(6)
+		where status in ('succeeded','cancelled','failed')
+		  and json_unquote(json_extract(coalesce(control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_plan'
+		  and json_unquote(json_extract(coalesce(control_params_json, json_object()), '$.runnerJob.status')) = 'running'
+		  and lease_expires_at is not null
+		  and lease_expires_at <= utc_timestamp(6)
+	`)
 	if len(expired) == 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
 		return 0, nil
 	}
 
@@ -514,7 +532,7 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 			    error_summary = ?,
 			    version = version + 1,
 			    updated_at = utc_timestamp(6)
-			where id = ? and status = 'running'
+			where id = ? and status in ('running', 'awaiting_cutover')
 		`, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
 			return 0, err
 		}
@@ -530,7 +548,7 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 			{Field: "change.id", Operation: model.AuditChangeUpdate, After: er.changeID},
 			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: er.id},
 			{Field: "execution.key", Operation: model.AuditChangeUpdate, After: er.execKey},
-			{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: model.SQLExecStatusRunning, After: model.SQLExecStatusUnknown},
+			{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: er.status, After: model.SQLExecStatusUnknown},
 			{Field: "execution.errorCode", Operation: model.AuditChangeAdd, After: model.SQLExecErrLeaseExpired},
 		}
 		if err := insertOperationalAuditTx(ctx, tx, er.initiatedBy, &resID, "change.sql_execution.unknown", changes); err != nil {
@@ -595,6 +613,7 @@ func scanSQLExec(s alertRowScanner) (model.ChangeSQLExecution, error) {
 	var (
 		e            model.ChangeSQLExecution
 		workerID     sql.NullString
+		runnerID     sql.Null[uint64]
 		extRef       sql.NullString
 		coordsRaw    []byte
 		throttleRaw  []byte
@@ -610,7 +629,7 @@ func scanSQLExec(s alertRowScanner) (model.ChangeSQLExecution, error) {
 		&e.ID, &e.ExecutionKey, &e.ChangeRequestID, &e.PlanID, &e.PrecheckID,
 		&e.TargetResourceID, &e.CanonicalDBKey, &e.Status,
 		&e.ExecCredentialID, &e.ExecCredentialPolicyVersion, &e.Engine, &e.ExecutionMode,
-		&e.InitiatedByUserID, &workerID, &e.AttemptEpoch, &e.ProgressPercent,
+		&e.InitiatedByUserID, &workerID, &runnerID, &e.AttemptEpoch, &e.ProgressPercent,
 		&e.RowsMatched, &e.RowsAffected, &e.CurrentBatch, &extRef,
 		&coordsRaw, &throttleRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
 		&reconciledBy, &reconciledAt, &recNote,
@@ -619,7 +638,7 @@ func scanSQLExec(s alertRowScanner) (model.ChangeSQLExecution, error) {
 	); err != nil {
 		return model.ChangeSQLExecution{}, err
 	}
-	populateSQLExec(&e, workerID, extRef, coordsRaw, throttleRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
+	populateSQLExec(&e, workerID, runnerID, extRef, coordsRaw, throttleRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
 	return e, nil
 }
 
@@ -627,6 +646,7 @@ func scanSQLExecWithTiers(s alertRowScanner) (model.ChangeSQLExecution, *string,
 	var (
 		e            model.ChangeSQLExecution
 		workerID     sql.NullString
+		runnerID     sql.Null[uint64]
 		extRef       sql.NullString
 		coordsRaw    []byte
 		throttleRaw  []byte
@@ -644,7 +664,7 @@ func scanSQLExecWithTiers(s alertRowScanner) (model.ChangeSQLExecution, *string,
 		&e.ID, &e.ExecutionKey, &e.ChangeRequestID, &e.PlanID, &e.PrecheckID,
 		&e.TargetResourceID, &e.CanonicalDBKey, &e.Status,
 		&e.ExecCredentialID, &e.ExecCredentialPolicyVersion, &e.Engine, &e.ExecutionMode,
-		&e.InitiatedByUserID, &workerID, &e.AttemptEpoch, &e.ProgressPercent,
+		&e.InitiatedByUserID, &workerID, &runnerID, &e.AttemptEpoch, &e.ProgressPercent,
 		&e.RowsMatched, &e.RowsAffected, &e.CurrentBatch, &extRef,
 		&coordsRaw, &throttleRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
 		&reconciledBy, &reconciledAt, &recNote,
@@ -654,13 +674,15 @@ func scanSQLExecWithTiers(s alertRowScanner) (model.ChangeSQLExecution, *string,
 	); err != nil {
 		return model.ChangeSQLExecution{}, nil, "", err
 	}
-	populateSQLExec(&e, workerID, extRef, coordsRaw, throttleRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
+	populateSQLExec(&e, workerID, runnerID, extRef, coordsRaw, throttleRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
 	return e, nullStringToPtr(parentTier), targetTier, nil
 }
 
 func populateSQLExec(
 	e *model.ChangeSQLExecution,
-	workerID, extRef sql.NullString,
+	workerID sql.NullString,
+	runnerID sql.Null[uint64],
+	extRef sql.NullString,
 	coordsRaw, throttleRaw []byte,
 	reconciledBy sql.Null[uint64],
 	reconciledAt sql.NullTime,
@@ -668,6 +690,7 @@ func populateSQLExec(
 	startedAt, finishedAt sql.NullTime,
 ) {
 	e.WorkerID = nullStringToPtr(workerID)
+	e.RunnerID = nullUint64ToPtr(runnerID)
 	e.ExternalJobRef = nullStringToPtr(extRef)
 	if len(coordsRaw) > 0 && string(coordsRaw) != "null" {
 		var rc model.SQLExecRecoveryCoords

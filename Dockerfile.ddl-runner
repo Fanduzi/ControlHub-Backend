@@ -1,0 +1,82 @@
+# syntax=docker/dockerfile:1
+
+ARG GO_VERSION=1.25.8
+ARG GHOST_VERSION=1.1.11
+ARG GHOST_AMD64_SHA256=d1b001f8468a74a7cca3006abb9b1d99af93de3978efe30ef3178c60bf6d2b4c
+ARG GHOST_ARM64_SHA256=f59995f57c43ad1bde44fa5b250cc0daf3004682fb58b44c588a090f73fb3ab6
+ARG BINLOGVIZ_VERSION=0.48.1
+
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ddl-runner ./cmd/ddl-runner
+COPY internal ./internal
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/controlhub-ddl-runner ./cmd/ddl-runner
+
+FROM debian:bookworm-slim AS tools
+
+ARG TARGETARCH=amd64
+ARG GHOST_VERSION
+ARG GHOST_AMD64_SHA256
+ARG GHOST_ARM64_SHA256
+ARG BINLOGVIZ_VERSION
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl tar && \
+    rm -rf /var/lib/apt/lists/*
+
+# Download and SHA-256 verify pinned gh-ost v1.1.11 binary.
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) expected="${GHOST_AMD64_SHA256}" ;; \
+      arm64) expected="${GHOST_ARM64_SHA256}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/github/gh-ost/releases/download/v${GHOST_VERSION}/gh-ost-linux-${TARGETARCH}.tar.gz" -o /tmp/gh-ost.tar.gz; \
+    echo "${expected}  /tmp/gh-ost.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/gh-ost.tar.gz -C /usr/local/bin gh-ost; \
+    chmod 0755 /usr/local/bin/gh-ost; \
+    rm -f /tmp/gh-ost.tar.gz
+
+# Download and checksum-verify pinned binlogviz release binary.
+RUN set -eu; \
+    archive="binlogviz_${BINLOGVIZ_VERSION}_linux_${TARGETARCH}.tar.gz"; \
+    base="https://github.com/Fanduzi/BinlogVisualizer/releases/download/v${BINLOGVIZ_VERSION}"; \
+    curl -fsSL "${base}/${archive}" -o "/tmp/${archive}"; \
+    curl -fsSL "${base}/binlogviz_${BINLOGVIZ_VERSION}_checksums.txt" -o /tmp/binlogviz_checksums.txt; \
+    (cd /tmp && grep " ${archive}\$" /tmp/binlogviz_checksums.txt | sha256sum -c -); \
+    tar -xzf "/tmp/${archive}" -C /usr/local/bin binlogviz; \
+    chmod 0755 /usr/local/bin/binlogviz; \
+    rm -f "/tmp/${archive}" /tmp/binlogviz_checksums.txt
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates default-mysql-client && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 65532 runner && \
+    useradd -u 65532 -g 65532 -d /var/lib/controlhub-ddl-runner -s /usr/sbin/nologin -m runner && \
+    chmod 0700 /var/lib/controlhub-ddl-runner
+
+COPY --from=builder /out/controlhub-ddl-runner /usr/local/bin/controlhub-ddl-runner
+COPY --from=tools /usr/local/bin/gh-ost /usr/local/bin/gh-ost
+COPY --from=tools /usr/local/bin/binlogviz /usr/local/bin/binlogviz
+
+USER 65532:65532
+WORKDIR /var/lib/controlhub-ddl-runner
+
+ENV CONTROLHUB_DDL_RUNNER_WORK_DIR=/var/lib/controlhub-ddl-runner/work \
+    CONTROLHUB_GHOST_BINARY=/usr/local/bin/gh-ost \
+    CONTROLHUB_BINLOGVIZ_BINARY=/usr/local/bin/binlogviz \
+    CONTROLHUB_MYSQL_BINARY=/usr/bin/mysql
+
+ENTRYPOINT ["/usr/local/bin/controlhub-ddl-runner"]

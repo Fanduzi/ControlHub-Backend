@@ -84,6 +84,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		TeamSQLSnippetService:        &boundaryTeamSnippetStub{},
 		DBDiagnosticsService:         &boundaryDBDiagnosticsStub{},
 		DBExecCredentialService:      &boundaryDBExecCredentialStub{},
+		DBDDLRunnerService:           &boundaryDBDDLRunnerStub{},
 		SQLExecPlanService:           &boundarySQLExecPlanStub{},
 		SQLExecService:               &boundarySQLExecStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
@@ -636,12 +637,22 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"boundary-orders-rw-v2"}`
 	case "POST /admin/db-execution-credentials/{id}/test":
 		return `{}`
+	case "POST /admin/db-ddl-runners":
+		return `{"name":"boundary-ghost-runner","allowedResourceIds":[22],"allowedModes":["mysql_ghost","binlogviz_flashback"]}`
+	case "PUT /admin/db-ddl-runners/{id}":
+		return `{"status":"draining"}`
+	case "POST /admin/db-ddl-runners/{id}/rotate-token":
+		return `{"graceMinutes":15}`
 	case "POST /changes/{id}/execution-plans":
 		return `{"sql":"UPDATE orders SET status='archived' WHERE id=1","execCredentialId":1,"databaseName":"appdb"}`
 	case "POST /changes/{id}/execution":
 		return `{"expectedPlanSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
 	case "POST /changes/{id}/execution/control":
 		return `{"action":"pause"}`
+	case "POST /changes/{id}/execution/cut-over":
+		return `{}`
+	case "POST /changes/{id}/execution/flashback-plan":
+		return `{}`
 	case "POST /changes/{id}/execution/rollback":
 		return `{"reason":"Revert unintended backfill update"}`
 	case "POST /changes/{id}/execution/reconcile":
@@ -1725,4 +1736,61 @@ func (*boundarySQLExecStub) RollbackExecution(_ context.Context, _ service.Authe
 		},
 		Rollback: model.SQLExecRollbackTelemetry{RestoredRows: 10, SkippedDriftedRows: 1, FailedRows: 0, RollbackTable: "rb_sqlexec_000001", RolledBackAtUTC: now.Format(time.RFC3339Nano)},
 	}, nil
+}
+func (*boundarySQLExecStub) ApproveCutover(_ context.Context, _ service.AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionCutoverRequest) (model.ChangeSQLExecution, error) {
+	now := time.Now().UTC()
+	return model.ChangeSQLExecution{
+		ID: 1, ExecutionKey: "SQE-2026-000001", ChangeRequestID: changeID, PlanID: 1, PrecheckID: 1,
+		TargetResourceID: 22, CanonicalDBKey: "appdb", Status: model.SQLExecStatusAwaitingCutover,
+		ExecCredentialID: 1, ExecCredentialPolicyVersion: 1, Engine: model.DBExecEngineMySQL, ExecutionMode: model.SQLExecModeMySQLGhost,
+		InitiatedByUserID: 7, ControlSignal: model.SQLExecSignalApproveCutover, SignalSeq: 1, Version: 2, CreatedAt: now, UpdatedAt: now, Steps: []model.ChangeSQLExecutionStep{},
+	}, nil
+}
+func (*boundarySQLExecStub) RequestFlashbackPlan(_ context.Context, _ service.AuthenticatedUser, _ uint64) (model.ChangeSQLExecutionFlashbackPlanResponse, error) {
+	return model.ChangeSQLExecutionFlashbackPlanResponse{ExecutionID: 1, ExecutionKey: "SQE-2026-000001", Status: "queued"}, nil
+}
+
+type boundaryDBDDLRunnerStub struct{}
+
+func (*boundaryDBDDLRunnerStub) ListRunners(context.Context, service.AuthenticatedUser) (model.DBDDLRunnerListResponse, error) {
+	return model.DBDDLRunnerListResponse{Items: []model.DBDDLRunner{}}, nil
+}
+func (*boundaryDBDDLRunnerStub) CreateRunner(_ context.Context, actor service.AuthenticatedUser, req model.DBDDLRunnerCreateRequest) (model.DBDDLRunnerIssueResponse, error) {
+	now := time.Now().UTC()
+	return model.DBDDLRunnerIssueResponse{
+		Runner: model.DBDDLRunner{ID: 1, Name: req.Name, RunnerKey: "DDLRUN-000001", AllowedResourceIDs: req.AllowedResourceIDs, AllowedModes: req.AllowedModes, Status: model.DDLRunnerStatusActive, Version: 1, CreatedByUserID: actor.ID, CreatedAt: now, UpdatedAt: now},
+		Token:  "chdr_" + strings.Repeat("a", 64),
+	}, nil
+}
+func (*boundaryDBDDLRunnerStub) UpdateRunner(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DBDDLRunnerUpdateRequest) (model.DBDDLRunner, error) {
+	now := time.Now().UTC()
+	u := actor.ID
+	return model.DBDDLRunner{ID: id, Name: "boundary-ghost-runner", RunnerKey: "DDLRUN-000001", AllowedResourceIDs: []uint64{22}, AllowedModes: []string{model.DDLRunnerModeMySQLGhost}, Status: model.DDLRunnerStatusDraining, Version: 2, CreatedByUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryDBDDLRunnerStub) RotateToken(_ context.Context, _ service.AuthenticatedUser, id uint64, _ model.DBDDLRunnerRotateTokenRequest) (model.DBDDLRunnerIssueResponse, error) {
+	now := time.Now().UTC()
+	exp := now.Add(15 * time.Minute)
+	return model.DBDDLRunnerIssueResponse{
+		Runner:                 model.DBDDLRunner{ID: id, Name: "boundary-ghost-runner", RunnerKey: "DDLRUN-000001", AllowedResourceIDs: []uint64{22}, AllowedModes: []string{model.DDLRunnerModeMySQLGhost}, Status: model.DDLRunnerStatusActive, Version: 2, CreatedByUserID: 1, CreatedAt: now, UpdatedAt: now},
+		Token:                  "chdr_" + strings.Repeat("b", 64),
+		PreviousTokenExpiresAt: &exp,
+	}, nil
+}
+func (*boundaryDBDDLRunnerStub) DeleteRunner(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*boundaryDBDDLRunnerStub) AuthenticateRunner(context.Context, string, string) (model.DBDDLRunner, error) {
+	return model.DBDDLRunner{}, service.ErrDDLRunnerUnauthorized
+}
+func (*boundaryDBDDLRunnerStub) RecordHeartbeat(_ context.Context, r model.DBDDLRunner, _ model.DDLRunnerHeartbeatRequest) (model.DDLRunnerHeartbeatResponse, error) {
+	return model.DDLRunnerHeartbeatResponse{RunnerID: r.ID, RunnerKey: r.RunnerKey, Status: r.Status, LastHeartbeatAt: time.Now().UTC()}, nil
+}
+func (*boundaryDBDDLRunnerStub) ClaimJob(context.Context, model.DBDDLRunner) (model.DDLRunnerClaimedJob, error) {
+	return model.DDLRunnerClaimedJob{Claimed: false}, nil
+}
+func (*boundaryDBDDLRunnerStub) RenewLease(context.Context, model.DBDDLRunner, uint64, model.DDLRunnerLeaseRequest) (model.DDLRunnerLeaseResponse, error) {
+	return model.DDLRunnerLeaseResponse{Renewed: true, LeaseExpiresAt: time.Now().UTC().Add(90 * time.Second), ControlSignal: model.SQLExecSignalNone}, nil
+}
+func (*boundaryDBDDLRunnerStub) CompleteJob(_ context.Context, _ model.DBDDLRunner, execID uint64, req model.DDLRunnerCompleteRequest) (model.DDLRunnerCompleteResponse, error) {
+	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: req.Outcome}, nil
 }
