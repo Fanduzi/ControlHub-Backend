@@ -448,6 +448,10 @@ type DDLRunnerCompleteRequest struct {
 
 // DDLRunnerCompleteResponse wraps POST /ddl-runner/executions/{id}/complete.
 type DDLRunnerCompleteResponse struct {
-	ExecutionID uint64 `json:"executionId"`
-	Status      string `json:"status"`
+	ExecutionID   uint64        `json:"executionId"`
+	Status        string        `json:"status"`
+	JobKind       string        `json:"-"`
+	Engine        string        `json:"-"`
+	ExecutionMode string        `json:"-"`
+	Duration      time.Duration `json:"-"`
 }

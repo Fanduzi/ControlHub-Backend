@@ -26,6 +26,7 @@ type DBDDLRunnerService struct {
 	leaseTTL               time.Duration
 	binlogServerAuthToken  string
 	binlogServerAuthHeader string
+	metrics                SQLExecMetricsObserver
 }
 
 // NewDBDDLRunnerService constructs a DBDDLRunnerService.
@@ -62,6 +63,14 @@ func (s *DBDDLRunnerService) WithBinlogServerAuth(token, header string) *DBDDLRu
 func (s *DBDDLRunnerService) WithLeaseTTL(d time.Duration) *DBDDLRunnerService {
 	if s != nil && d > 0 {
 		s.leaseTTL = d
+	}
+	return s
+}
+
+// WithMetricsObserver wires zero-DB-scrape DDL runner & execution metrics observation.
+func (s *DBDDLRunnerService) WithMetricsObserver(obs SQLExecMetricsObserver) *DBDDLRunnerService {
+	if s != nil {
+		s.metrics = obs
 	}
 	return s
 }
@@ -313,29 +322,58 @@ func (s *DBDDLRunnerService) RecordHeartbeat(
 	if err != nil {
 		return model.DDLRunnerHeartbeatResponse{}, err
 	}
-	return s.repo.RecordRunnerHeartbeat(ctx, runner.ID, raw)
+	resp, err := s.repo.RecordRunnerHeartbeat(ctx, runner.ID, raw)
+	if err != nil {
+		if s.metrics != nil {
+			if errors.Is(err, ErrDDLRunnerUnauthorized) || errors.Is(err, ErrDDLRunnerDigestMismatch) {
+				s.metrics.RecordDDLRunnerHeartbeat("rejected")
+			} else {
+				s.metrics.RecordDDLRunnerHeartbeat("error")
+			}
+		}
+		return model.DDLRunnerHeartbeatResponse{}, err
+	}
+	if s.metrics != nil {
+		s.metrics.RecordDDLRunnerHeartbeat("ok")
+	}
+	return resp, nil
 }
 
 // ClaimJob claims at most one eligible queued job for an active runner and
 // unseals the target execution DSN strictly in-memory for the response.
 func (s *DBDDLRunnerService) ClaimJob(ctx context.Context, runner model.DBDDLRunner) (model.DDLRunnerClaimedJob, error) {
 	if runner.Status != model.DDLRunnerStatusActive {
+		if s.metrics != nil {
+			s.metrics.RecordDDLRunnerClaim("none", "empty")
+		}
 		return model.DDLRunnerClaimedJob{Claimed: false}, nil
 	}
 	if s.keyring == nil {
+		if s.metrics != nil {
+			s.metrics.RecordDDLRunnerClaim("none", "rejected")
+		}
 		return model.DDLRunnerClaimedJob{}, errors.New("credential vault keyring is not configured")
 	}
 
 	claimed, err := s.repo.ClaimNextRunnerJob(ctx, runner, s.leaseTTL)
 	if err != nil {
+		if s.metrics != nil {
+			s.metrics.RecordDDLRunnerClaim("none", "rejected")
+		}
 		return model.DDLRunnerClaimedJob{}, err
 	}
 	if claimed == nil {
+		if s.metrics != nil {
+			s.metrics.RecordDDLRunnerClaim("none", "empty")
+		}
 		return model.DDLRunnerClaimedJob{Claimed: false}, nil
 	}
 
 	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(claimed.CredentialSecretRef), claimed.CredentialDSNCiphertext)
 	if err != nil {
+		if s.metrics != nil {
+			s.metrics.RecordDDLRunnerClaim(claimed.JobKind, "rejected")
+		}
 		return model.DDLRunnerClaimedJob{}, errors.New("failed to unseal target execution credential")
 	}
 
@@ -396,6 +434,9 @@ func (s *DBDDLRunnerService) ClaimJob(ctx context.Context, runner model.DBDDLRun
 			}
 		}
 	}
+	if s.metrics != nil {
+		s.metrics.RecordDDLRunnerClaim(claimed.JobKind, "claimed")
+	}
 	return out, nil
 }
 
@@ -452,7 +493,45 @@ func (s *DBDDLRunnerService) CompleteJob(
 		g := sanitizeOrphanGuidance(*req.OrphanGuidance)
 		req.OrphanGuidance = &g
 	}
-	return s.repo.CompleteRunnerJobWithAudit(ctx, runner.ID, execID, req)
+	resp, err := s.repo.CompleteRunnerJobWithAudit(ctx, runner.ID, execID, req)
+	if err != nil {
+		return model.DDLRunnerCompleteResponse{}, err
+	}
+	if s.metrics != nil {
+		jobKind := resp.JobKind
+		if jobKind == "" {
+			jobKind = req.JobKind
+		}
+		if jobKind == "" {
+			jobKind = model.DDLRunnerJobKindMySQLGhost
+		}
+		eng := resp.Engine
+		if eng == "" {
+			eng = model.DBExecEngineMySQL
+		}
+		mode := resp.ExecutionMode
+		if mode == "" && jobKind == model.DDLRunnerJobKindMySQLGhost {
+			mode = model.SQLExecModeMySQLGhost
+		}
+		switch jobKind {
+		case model.DDLRunnerJobKindFlashbackPlan:
+			// Read-only preview; does not complete an execution or rollback.
+		case model.DDLRunnerJobKindFlashbackApply:
+			switch resp.Status {
+			case model.SQLExecStatusRolledBack:
+				s.metrics.RecordSQLExecRollback(eng, "succeeded")
+			case model.SQLExecStatusUnknown:
+				s.metrics.RecordSQLExecRollback(eng, "unknown")
+			default:
+				s.metrics.RecordSQLExecRollback(eng, "failed")
+			}
+		default:
+			if mode != "" {
+				s.metrics.RecordSQLExecCompleted(eng, mode, resp.Status, resp.Duration)
+			}
+		}
+	}
+	return resp, nil
 }
 
 func generateDDLRunnerToken() (rawToken, tokenHash string, err error) {

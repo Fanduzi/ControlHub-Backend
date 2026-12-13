@@ -312,3 +312,61 @@ spec:
           annotations:
             summary: "Database remediation outcome uncertain or unfinalized on {{ $labels.engine }}"
             description: "One or more governed database session remediations experienced a transport/timeout error after signal dispatch or failed to finalize out of intent_committed; inspect GET /databases/{id}/remediations and verify target session state manually before taking further action."
+
+    - name: controlhub.sql_execution
+      interval: 30s
+      rules:
+        - alert: ControlHubSQLExecUnknownOutcome
+          expr: sum by (engine, execution_mode) (increase(controlhub_sql_exec_completed_total{outcome="unknown"}[15m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "SQL change execution ended in unknown state ({{ $labels.engine }} / {{ $labels.execution_mode }})"
+            description: "One or more managed SQL change executions on {{ $labels.engine }} ({{ $labels.execution_mode }}) reached outcome=unknown over the last 15 minutes (ambiguous commit or expired lease). The target database lock remains held until an administrator inspects live target state and reconciles via POST /changes/{id}/execution/reconcile."
+
+        - alert: ControlHubSQLExecRollbackUnknown
+          expr: sum by (engine) (increase(controlhub_sql_exec_rollback_total{outcome="unknown"}[15m])) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "SQL change rollback outcome unknown on {{ $labels.engine }}"
+            description: "One or more governed SQL change rollbacks on {{ $labels.engine }} ended with outcome=unknown over the last 15 minutes. Verify target table state manually and settle via POST /changes/{id}/execution/reconcile before admitting further changes."
+
+        - alert: ControlHubSQLExecHighFailureRate
+          expr: >
+            (
+              (
+                sum(rate(controlhub_sql_exec_completed_total{outcome=~"failed|unknown"}[15m]))
+                +
+                sum(rate(controlhub_sql_exec_rollback_total{outcome=~"failed|unknown"}[15m]))
+              )
+              /
+              clamp_min(
+                sum(rate(controlhub_sql_exec_completed_total{outcome=~"succeeded|failed|cancelled|unknown"}[15m]))
+                +
+                sum(rate(controlhub_sql_exec_rollback_total{outcome=~"succeeded|failed|unknown"}[15m])),
+                1e-9
+              )
+            ) > 0.25
+            and (
+              sum(rate(controlhub_sql_exec_completed_total{outcome=~"succeeded|failed|cancelled|unknown"}[15m]))
+              +
+              sum(rate(controlhub_sql_exec_rollback_total{outcome=~"succeeded|failed|unknown"}[15m]))
+            ) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Managed SQL execution or rollback failure rate exceeds 25%"
+            description: "More than 25% of completed forward SQL executions and rollbacks failed or reached unknown state over the last 15 minutes; inspect execution telemetry, target drift, replica lag, and DDL runner health."
+
+        - alert: ControlHubDDLRunnerHeartbeatAuthFailures
+          expr: sum(increase(controlhub_ddl_runner_heartbeats_total{outcome="rejected"}[15m])) >= 3
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "DDL runner heartbeat authentication, image-digest, or request rejections detected"
+            description: "At least 3 pull-mode controlhub-ddl-runner heartbeats were rejected (bad/revoked chdr_* token, X-ControlHub-Runner-Image-Digest mismatch, or malformed payload; excludes internal DB errors recorded under outcome=error) over the last 15 minutes."

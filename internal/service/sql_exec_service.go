@@ -42,6 +42,7 @@ type SQLExecService struct {
 	keyring    *credvault.Keyring
 	cfg        config.SQLExecConfig
 	rollbackFn pgLocalRollbackExecFunc
+	metrics    SQLExecMetricsObserver
 }
 
 // NewSQLExecService constructs a SQLExecService.
@@ -74,6 +75,20 @@ func (s *SQLExecService) WithPGRollbackExecutor(fn pgLocalRollbackExecFunc) *SQL
 		s.rollbackFn = fn
 	}
 	return s
+}
+
+// WithMetricsObserver wires zero-DB-scrape SQL execution metrics observation.
+func (s *SQLExecService) WithMetricsObserver(obs SQLExecMetricsObserver) *SQLExecService {
+	if s != nil {
+		s.metrics = obs
+	}
+	return s
+}
+
+func (s *SQLExecService) recordRollback(engine, outcome string) {
+	if s != nil && s.metrics != nil {
+		s.metrics.RecordSQLExecRollback(engine, outcome)
+	}
 }
 
 // GetExecution returns the 1:1 managed execution record and its steps for
@@ -163,7 +178,18 @@ func (s *SQLExecService) AdmitExecution(
 		return model.ChangeSQLExecution{}, err
 	}
 
-	return s.repo.AdmitExecutionWithAudit(ctx, actor, changeID, req, stepUpProof)
+	execItem, err := s.repo.AdmitExecutionWithAudit(ctx, actor, changeID, req, stepUpProof)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if s.metrics != nil {
+		tier := preflight.TargetEnvironmentTier
+		if tier == "" && preflight.ParentEnvironmentTier != nil {
+			tier = *preflight.ParentEnvironmentTier
+		}
+		s.metrics.RecordSQLExecAdmitted(execItem.Engine, execItem.ExecutionMode, tier)
+	}
+	return execItem, nil
 }
 
 // ReconcileExecution allows a fresh administrator (with Step-Up TOTP on
@@ -216,7 +242,14 @@ func (s *SQLExecService) ReconcileExecution(
 		return model.ChangeSQLExecution{}, err
 	}
 
-	return s.repo.ReconcileUnknownExecutionWithAudit(ctx, actor, changeID, finalOutcome, note, stepUpProof)
+	updated, err := s.repo.ReconcileUnknownExecutionWithAudit(ctx, actor, changeID, finalOutcome, note, stepUpProof)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if s.metrics != nil {
+		s.metrics.RecordSQLExecReconcile(finalOutcome)
+	}
+	return updated, nil
 }
 
 // ControlExecution issues pause, resume, cancel, or throttle_update control
@@ -258,7 +291,14 @@ func (s *SQLExecService) ControlExecution(
 		return model.ChangeSQLExecution{}, fmt.Errorf("%w: batchSize, sleepMs, and maxLagMs are only permitted for action=throttle_update", ErrValidationFailed)
 	}
 
-	return s.repo.ControlExecutionWithAudit(ctx, actor, changeID, req)
+	updated, err := s.repo.ControlExecutionWithAudit(ctx, actor, changeID, req)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if s.metrics != nil && req.Action == model.SQLExecSignalCancel && updated.Status == model.SQLExecStatusCancelled {
+		s.metrics.RecordSQLExecCompleted(updated.Engine, updated.ExecutionMode, model.SQLExecStatusCancelled, -1)
+	}
+	return updated, nil
 }
 
 // ApproveCutover authorizes a waiting mysql_ghost execution (status=awaiting_cutover)
@@ -269,7 +309,17 @@ func (s *SQLExecService) ApproveCutover(
 	actor AuthenticatedUser,
 	changeID uint64,
 	req model.ChangeSQLExecutionCutoverRequest,
-) (model.ChangeSQLExecution, error) {
+) (res model.ChangeSQLExecution, err error) {
+	defer func() {
+		if s.metrics == nil {
+			return
+		}
+		if err != nil {
+			s.metrics.RecordSQLExecCutover("rejected")
+		} else {
+			s.metrics.RecordSQLExecCutover("approved")
+		}
+	}()
 	if actor.ID == 0 || actor.Role == "viewer" {
 		return model.ChangeSQLExecution{}, ErrQueryCredentialForbidden
 	}
@@ -398,12 +448,15 @@ func (s *SQLExecService) RollbackExecution(
 	if err != nil {
 		return model.ChangeSQLExecutionRollbackResponse{}, err
 	}
+	eng := rbCtx.Execution.Engine
 	if err := RequireMFAForProductionTier(ctx, rbCtx.ParentEnvironmentTier); err != nil {
+		s.recordRollback(eng, "rejected")
 		return model.ChangeSQLExecutionRollbackResponse{}, err
 	}
 	if rbCtx.TargetEnvironmentTier != "" {
 		tTier := rbCtx.TargetEnvironmentTier
 		if err := RequireMFAForProductionTier(ctx, &tTier); err != nil {
+			s.recordRollback(eng, "rejected")
 			return model.ChangeSQLExecutionRollbackResponse{}, err
 		}
 	}
@@ -411,19 +464,23 @@ func (s *SQLExecService) RollbackExecution(
 	switch rbCtx.Execution.Status {
 	case model.SQLExecStatusSucceeded, model.SQLExecStatusCancelled, model.SQLExecStatusFailed:
 	default:
+		s.recordRollback(eng, "rejected")
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecInvalidState
 	}
 
 	if rbCtx.LiveResource.EnvironmentTier != "" {
 		liveTier := rbCtx.LiveResource.EnvironmentTier
 		if err := RequireMFAForProductionTier(ctx, &liveTier); err != nil {
+			s.recordRollback(eng, "rejected")
 			return model.ChangeSQLExecutionRollbackResponse{}, err
 		}
 	}
 	if err := validateLiveRollbackTargetAndCred(rbCtx); err != nil {
+		s.recordRollback(eng, "rejected")
 		return model.ChangeSQLExecutionRollbackResponse{}, err
 	}
 	if len(rbCtx.BlockingFreezes) > 0 {
+		s.recordRollback(eng, "rejected")
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrChangeFreezeActive
 	}
 
@@ -437,11 +494,13 @@ func (s *SQLExecService) RollbackExecution(
 		rbCtx.Execution.RecoveryCoords.PGRollbackSchema != model.PGRollbackSchemaName ||
 		!model.IsValidPGRollbackTableName(rbCtx.Execution.RecoveryCoords.PGRollbackTable) ||
 		len(rbCtx.Plan.RenderedSteps) == 0 {
+		s.recordRollback(eng, "rejected")
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
 	}
 
 	stepUpProof, err := s.verifyStepUpIfRequired(ctx, actor.ID, rbCtx.ParentEnvironmentTier, rbCtx.TargetEnvironmentTier, req.TOTPCode)
 	if err != nil {
+		s.recordRollback(eng, "rejected")
 		return model.ChangeSQLExecutionRollbackResponse{}, err
 	}
 
@@ -450,6 +509,7 @@ func (s *SQLExecService) RollbackExecution(
 	rollbackLeaseTTL := defaultSQLExecLeaseTTL
 	lock, err := s.repo.BeginRollbackWithAudit(ctx, actor, changeID, reason, stepUpProof, rollbackLeaseTTL)
 	if err != nil {
+		s.recordRollback(eng, "rejected")
 		return model.ChangeSQLExecutionRollbackResponse{}, err
 	}
 	lockAcquiredAt := s.clock.Now()
@@ -480,6 +540,7 @@ func (s *SQLExecService) RollbackExecution(
 	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(lock.Credential.SecretRef), lock.Credential.DSNCiphertext)
 	if err != nil {
 		_, _ = settleRollback(model.SQLExecStatusFailed, model.SQLExecRollbackTelemetry{RollbackTable: lock.RecoveryCoords.PGRollbackTable}, model.SQLExecErrTargetError, "failed to decrypt execution credential")
+		s.recordRollback(model.DBExecEnginePostgreSQL, "failed")
 		return model.ChangeSQLExecutionRollbackResponse{}, errors.New("failed to decrypt execution credential")
 	}
 
@@ -506,21 +567,25 @@ func (s *SQLExecService) RollbackExecution(
 
 	updatedExec, settleErr := settleRollback(string(res.Outcome), res.Telemetry, res.ErrorCode, res.ErrorSummary)
 	if settleErr != nil {
+		s.recordRollback(model.DBExecEnginePostgreSQL, "failed")
 		return model.ChangeSQLExecutionRollbackResponse{}, settleErr
 	}
 
 	switch res.Outcome {
 	case sqlexec.ExecOutcomeSucceeded:
+		s.recordRollback(model.DBExecEnginePostgreSQL, "succeeded")
 		return model.ChangeSQLExecutionRollbackResponse{
 			Execution: updatedExec,
 			Rollback:  res.Telemetry,
 		}, nil
 	case sqlexec.ExecOutcomeUnknown:
+		s.recordRollback(model.DBExecEnginePostgreSQL, "unknown")
 		return model.ChangeSQLExecutionRollbackResponse{
 			Execution: updatedExec,
 			Rollback:  res.Telemetry,
 		}, fmt.Errorf("%w: %s", ErrSQLExecCommitAmbiguous, res.ErrorSummary)
 	default:
+		s.recordRollback(model.DBExecEnginePostgreSQL, "failed")
 		if res.ErrorCode == model.SQLExecErrRollbackUnavailable {
 			return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrSQLExecRollbackUnavailable, res.ErrorSummary)
 		}
@@ -610,7 +675,12 @@ func (s *SQLExecService) rollbackMySQLFlashback(
 	reason string,
 	req model.ChangeSQLExecutionRollbackRequest,
 	rbCtx *SQLExecRollbackContext,
-) (model.ChangeSQLExecutionRollbackResponse, error) {
+) (resp model.ChangeSQLExecutionRollbackResponse, err error) {
+	defer func() {
+		if err != nil {
+			s.recordRollback(model.DBExecEngineMySQL, "rejected")
+		}
+	}()
 	if rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLSingleTX &&
 		rbCtx.Execution.ExecutionMode != model.SQLExecModeDMLBatched {
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable

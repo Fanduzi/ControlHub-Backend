@@ -34,6 +34,18 @@ var (
 	ErrDDLRunnerDigestMismatch         = errors.New("DDL runner image digest does not match pinned image digest")
 )
 
+// SQLExecMetricsObserver records zero-DB-scrape in-process Prometheus telemetry
+// for v1.9.0 Managed SQL Change Execution and pull-mode DDL runners.
+type SQLExecMetricsObserver interface {
+	RecordSQLExecAdmitted(engine, executionMode, environmentTier string)
+	RecordSQLExecCompleted(engine, executionMode, outcome string, duration time.Duration)
+	RecordSQLExecCutover(outcome string)
+	RecordSQLExecRollback(engine, outcome string)
+	RecordSQLExecReconcile(finalOutcome string)
+	RecordDDLRunnerHeartbeat(outcome string)
+	RecordDDLRunnerClaim(jobKind, outcome string)
+}
+
 // DBExecCredentialAAD returns the immutable Vault AES-256-GCM AAD binding for
 // db_execution_credentials.dsn_ciphertext (strictly isolated from query and diag AADs).
 func DBExecCredentialAAD(secretRef string) string {

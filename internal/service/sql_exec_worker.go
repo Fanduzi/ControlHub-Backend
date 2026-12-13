@@ -53,6 +53,7 @@ type SQLExecWorker struct {
 	leaseSafetyMargin time.Duration
 	sweepInterval     time.Duration
 	logger            *slog.Logger
+	metrics           SQLExecMetricsObserver
 
 	mu      sync.Mutex
 	started bool
@@ -113,6 +114,15 @@ func NewSQLExecWorker(
 		sweepInterval:     opts.SweepInterval,
 		logger:            opts.Logger,
 	}
+}
+
+// WithMetricsObserver wires zero-DB-scrape SQL execution metrics observation.
+// Must be called strictly before Start().
+func (w *SQLExecWorker) WithMetricsObserver(obs SQLExecMetricsObserver) *SQLExecWorker {
+	if w != nil {
+		w.metrics = obs
+	}
+	return w
 }
 
 // Executor returns the underlying DML executor so integration tests can attach
@@ -248,8 +258,13 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 			Outcome:      sqlexec.ExecOutcomeFailed,
 			ErrorCode:    model.SQLExecErrTargetError,
 			ErrorSummary: "failed to load execution dispatch context",
-		})
+		}, claimStartedAt)
 		return
+	}
+
+	startedAt := claimStartedAt
+	if dctx != nil && dctx.Execution.StartedAt != nil && !dctx.Execution.StartedAt.IsZero() {
+		startedAt = *dctx.Execution.StartedAt
 	}
 
 	// Re-verify ALL control-plane invariants strictly BEFORE opening target write DB.
@@ -258,7 +273,7 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 			Outcome:      sqlexec.ExecOutcomeFailed,
 			ErrorCode:    errCode,
 			ErrorSummary: errSummary,
-		})
+		}, startedAt)
 		return
 	}
 
@@ -267,7 +282,7 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 			Outcome:      sqlexec.ExecOutcomeFailed,
 			ErrorCode:    model.SQLExecErrTargetError,
 			ErrorSummary: "credential vault keyring is not configured",
-		})
+		}, startedAt)
 		return
 	}
 	rawDSN, err := w.keyring.DecryptContext(runCtx, DBExecCredentialAAD(dctx.Credential.SecretRef), dctx.Credential.DSNCiphertext)
@@ -276,7 +291,7 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 			Outcome:      sqlexec.ExecOutcomeFailed,
 			ErrorCode:    model.SQLExecErrTargetError,
 			ErrorSummary: "failed to decrypt execution credential",
-		})
+		}, startedAt)
 		return
 	}
 
@@ -296,7 +311,7 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 			Outcome:      sqlexec.ExecOutcomeFailed,
 			ErrorCode:    model.SQLExecErrLeaseExpired,
 			ErrorSummary: "execution lease lost or expired before target dispatch",
-		})
+		}, startedAt)
 		return
 	}
 
@@ -337,7 +352,7 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 			ErrorSummary: fmt.Sprintf("unsupported worker execution mode %q", dctx.Plan.ExecutionMode),
 		}
 	}
-	w.finalize(claimed, result)
+	w.finalize(claimed, result, startedAt)
 }
 
 func (w *SQLExecWorker) buildWorkerCallbacks(claimed SQLExecClaimedRun) sqlexec.BatchedExecCallbacks {
@@ -587,7 +602,7 @@ func (w *SQLExecWorker) renewLeaseLoop(
 	}
 }
 
-func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResult) {
+func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResult, startedAt time.Time) {
 	var coordsJSON, throttleJSON json.RawMessage
 	if res.RecoveryCoords != nil {
 		if b, err := json.Marshal(res.RecoveryCoords); err == nil {
@@ -646,6 +661,7 @@ func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResu
 		opaqueCursor = w.sealOpaqueCursor(claimed.ExecutionKey, res.LastCursorPK)
 	}
 
+	finishedAt := w.clock.Now().UTC().Truncate(time.Microsecond)
 	err := w.repo.FinalizeExecutionWithAudit(finCtx, SQLExecFinalizeInput{
 		ExecutionID:        claimed.ExecutionID,
 		ChangeRequestID:    claimed.ChangeRequestID,
@@ -664,10 +680,18 @@ func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResu
 		StepResults:        stepResults,
 		ErrorCode:          res.ErrorCode,
 		ErrorSummary:       res.ErrorSummary,
-		Now:                w.clock.Now().UTC().Truncate(time.Microsecond),
+		Now:                finishedAt,
 	})
 	if err != nil {
 		w.logger.Error("failed to finalize sql execution", "execution_id", claimed.ExecutionID, "outcome", outcome, "err", err)
+		return
+	}
+	if w.metrics != nil && outcome != model.SQLExecStatusPaused {
+		dur := finishedAt.Sub(startedAt)
+		if dur < 0 {
+			dur = 0
+		}
+		w.metrics.RecordSQLExecCompleted(claimed.Engine, claimed.ExecutionMode, outcome, dur)
 	}
 }
 

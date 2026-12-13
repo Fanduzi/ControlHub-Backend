@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fan/controlhub/internal/metrics"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/service"
 )
@@ -187,5 +188,66 @@ func TestDDLRunnerProtocolAuthBoundary(t *testing.T) {
 	}
 	if strings.Contains(recAdmin.Body.String(), "tokenHash") || strings.Contains(recAdmin.Body.String(), "chdr_") {
 		t.Fatalf("secret leaked in GET /admin/db-ddl-runners response: %s", recAdmin.Body.String())
+	}
+}
+
+func TestDDLRunnerProtocolAuthRejectionsIncrementMetricsWithZeroDBScrape(t *testing.T) {
+	validToken := "chdr_" + strings.Repeat("a", 64)
+	validDigest := "sha256:" + strings.Repeat("b", 64)
+
+	reg := metrics.NewRegistry("1.9.0")
+	stub := &stubDBDDLRunnerService{
+		expectedToken:  validToken,
+		expectedDigest: validDigest,
+		runner:         model.DBDDLRunner{ID: 9, Status: model.DDLRunnerStatusActive, PinnedImageDigest: validDigest},
+	}
+
+	server := NewTestServer()
+	deps := server.deps
+	deps.DBDDLRunnerService = stub
+	deps.MetricsRegistry = reg
+	deps.MetricsEnabled = true
+	router := NewRouter(deps)
+
+	// 1. Missing token on /ddl-runner/heartbeat -> 401 + heartbeat rejected counter.
+	rec1 := httptest.NewRecorder()
+	router.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/ddl-runner/heartbeat", bytes.NewReader([]byte(`{}`))))
+	if rec1.Code != http.StatusUnauthorized {
+		t.Fatalf("missing auth heartbeat status = %d, want 401", rec1.Code)
+	}
+
+	// 2. Mismatched image digest on /ddl-runner/heartbeat -> 403 + heartbeat rejected counter.
+	req2 := httptest.NewRequest(http.MethodPost, "/ddl-runner/heartbeat", bytes.NewReader([]byte(`{}`)))
+	req2.Header.Set("Authorization", "Bearer "+validToken)
+	req2.Header.Set(model.DDLRunnerImageDigestHeader, "sha256:"+strings.Repeat("0", 64))
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("bad digest heartbeat status = %d, want 403", rec2.Code)
+	}
+
+	// 3. Bad token on /ddl-runner/claim -> 401 + claim rejected counter.
+	req3 := httptest.NewRequest(http.MethodPost, "/ddl-runner/claim", bytes.NewReader([]byte(`{}`)))
+	req3.Header.Set("Authorization", "Bearer chdr_"+strings.Repeat("9", 64))
+	rec3 := httptest.NewRecorder()
+	router.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusUnauthorized {
+		t.Fatalf("bad token claim status = %d, want 401", rec3.Code)
+	}
+
+	// 4. Scrape GET /metrics (zero DB configured) and verify exact rejection counters.
+	recMetrics := httptest.NewRecorder()
+	router.ServeHTTP(recMetrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", recMetrics.Code)
+	}
+	body := recMetrics.Body.String()
+	for _, want := range []string{
+		`controlhub_ddl_runner_heartbeats_total{outcome="rejected"} 2`,
+		`controlhub_ddl_runner_claims_total{job_kind="none",outcome="rejected"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics output missing %q", want)
+		}
 	}
 }

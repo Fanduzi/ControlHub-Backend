@@ -121,6 +121,9 @@ migrationJob:
 #   CONTROLHUB_OIDC_CLIENT_SECRET
 #   CONTROLHUB_COLLECTOR_TOKEN
 #   CONTROLHUB_INVESTIGATION_PROMETHEUS_TOKEN
+# Do NOT place CONTROLHUB_DELTASCOPE_API_TOKEN or CONTROLHUB_DDL_RUNNER_TOKEN in
+# existingSecret (existingSecret is imported via envFrom into API and migration pods);
+# store them in their dedicated companion Secrets configured below.
 existingSecret: ""
 
 env:
@@ -236,6 +239,54 @@ dbDiagnostics:
   # Optional comma-separated CIDR allowlist restricting reachable DB targets
   # (still never overriding always-denied loopback/metadata/link-local ranges).
   allowCidrs: ""
+
+# Managed SQL change execution policy & optional DeltaScope Server HTTP audit integration.
+# Store CONTROLHUB_DELTASCOPE_API_TOKEN strictly in a dedicated Secret referenced by
+# apiTokenSecretName (NEVER in existingSecret, so disabling deltascope never injects
+# an orphaned token via envFrom into API or migration Job pods).
+sqlExecution:
+  workerEnabled: true
+  allowPrivate: true
+  allowCidrs: ""
+  deltascope:
+    enabled: false
+    baseUrl: ""
+    preset: "safety"
+    timeout: "3s"
+    # Dedicated Kubernetes Secret holding the optional DeltaScope API token.
+    apiTokenSecretName: "controlhub-deltascope-secret"
+    # Optional key inside apiTokenSecretName injected as CONTROLHUB_DELTASCOPE_API_TOKEN.
+    apiTokenSecretKey: "CONTROLHUB_DELTASCOPE_API_TOKEN"
+
+# Optional pull-mode companion Deployment (`controlhub-ddl-runner`) for governed
+# MySQL `gh-ost v1.1.11` online DDL and `binlogviz flashback` rollback jobs.
+# Disabled by default so base ControlHub remains a single-binary deployment.
+ddlRunner:
+  enabled: false
+  replicas: 1
+  image:
+    repository: ghcr.io/fanduzi/controlhub-ddl-runner
+    pullPolicy: IfNotPresent
+    # Overrides the image tag whose default is v<chart appVersion> (e.g. v1.9.0).
+    tag: ""
+  # Optional explicit ControlHub HTTPS URL; defaults to CONTROLHUB_BFF_CONSOLE_ORIGIN
+  # (or in-cluster HTTP Service URL ONLY when allowInsecureLocalDev=true).
+  controlhubUrl: ""
+  # Dedicated Kubernetes Secret holding CONTROLHUB_DDL_RUNNER_TOKEN (NEVER share existingSecret
+  # so runner tokens never enter API server or migration Job pods).
+  tokenSecretName: "controlhub-ddl-runner-secret"
+  tokenSecretKey: "CONTROLHUB_DDL_RUNNER_TOKEN"
+  # Optional pinned container digest presented via X-ControlHub-Runner-Image-Digest.
+  imageDigest: ""
+  # Allow plain http:// ControlHub URLs for local dev / in-cluster non-TLS evaluation ONLY.
+  allowInsecureLocalDev: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
 
 healthCollector:
   enabled: false

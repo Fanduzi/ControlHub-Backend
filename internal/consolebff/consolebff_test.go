@@ -1125,6 +1125,80 @@ func TestSinglePortRoutingAndPageGate(t *testing.T) {
 		}
 	})
 
+	t.Run("v1.9.0 /settings/db-execution and /changes/42 Console routes gate unauthenticated to 307 /login and authenticated to 200 HTML", func(t *testing.T) {
+		// 1. /settings/db-execution is a pure Console route: unauthenticated GET/HEAD
+		// across HTML, JSON, wildcard, or empty Accept -> 307 /login?from=...
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, accept := range []string{"text/html,application/xhtml+xml", "application/json", "*/*", ""} {
+				req := httptest.NewRequest(method, testLocalOrigin+"/settings/db-execution?tab=runners", nil)
+				if accept != "" {
+					req.Header.Set("Accept", accept)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusTemporaryRedirect {
+					t.Fatalf("%s /settings/db-execution (Accept=%q) = %d, want 307", method, accept, rec.Code)
+				}
+				assertSecurityHeaders(t, rec.Header())
+				loc, err := url.Parse(rec.Header().Get("Location"))
+				if err != nil || loc.Path != "/login" || loc.Query().Get("from") != "/settings/db-execution?tab=runners" {
+					t.Fatalf("%s /settings/db-execution Location = %q, want /login?from=...", method, rec.Header().Get("Location"))
+				}
+			}
+		}
+
+		// 2. Authenticated /settings/db-execution -> 200 text/html SPA index.html.
+		authSettingsReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/settings/db-execution", nil)
+		authSettingsReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+		authSettingsReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		authSettingsRec := httptest.NewRecorder()
+		h.ServeHTTP(authSettingsRec, authSettingsReq)
+		if authSettingsRec.Code != http.StatusOK || !strings.Contains(authSettingsRec.Header().Get("Content-Type"), "text/html") || !strings.Contains(authSettingsRec.Body.String(), "controlhub-spa") {
+			t.Fatalf("auth GET /settings/db-execution = %d ct=%q body=%q, want 200 text/html SPA",
+				authSettingsRec.Code, authSettingsRec.Header().Get("Content-Type"), authSettingsRec.Body.String())
+		}
+		assertSecurityHeaders(t, authSettingsRec.Header())
+
+		// 3. /changes/42 browser navigation: unauthenticated -> 307 /login?from=%2Fchanges%2F42, authenticated -> 200 text/html SPA.
+		unauthChangeReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/changes/42?tab=execution", nil)
+		unauthChangeReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+		unauthChangeRec := httptest.NewRecorder()
+		h.ServeHTTP(unauthChangeRec, unauthChangeReq)
+		if unauthChangeRec.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("unauth GET /changes/42 HTML = %d, want 307", unauthChangeRec.Code)
+		}
+		loc, err := url.Parse(unauthChangeRec.Header().Get("Location"))
+		if err != nil || loc.Path != "/login" || loc.Query().Get("from") != "/changes/42?tab=execution" {
+			t.Fatalf("unauth GET /changes/42 Location = %q", unauthChangeRec.Header().Get("Location"))
+		}
+
+		authChangeReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/changes/42", nil)
+		authChangeReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+		authChangeReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+		authChangeRec := httptest.NewRecorder()
+		h.ServeHTTP(authChangeRec, authChangeReq)
+		if authChangeRec.Code != http.StatusOK || !strings.Contains(authChangeRec.Header().Get("Content-Type"), "text/html") || !strings.Contains(authChangeRec.Body.String(), "controlhub-spa") {
+			t.Fatalf("auth GET /changes/42 HTML = %d ct=%q body=%q, want 200 text/html SPA",
+				authChangeRec.Code, authChangeRec.Header().Get("Content-Type"), authChangeRec.Body.String())
+		}
+
+		// 4. BFF proxy forwards v1.9.0 execution endpoints cleanly to upstream API.
+		for _, proxyPath := range []string{
+			"/api/proxy/admin/db-execution-credentials",
+			"/api/proxy/admin/db-ddl-runners",
+			"/api/proxy/changes/42/execution-plans",
+			"/api/proxy/changes/42/execution",
+		} {
+			pReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+proxyPath, nil)
+			pReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+			pRec := httptest.NewRecorder()
+			h.ServeHTTP(pRec, pReq)
+			if pRec.Code != http.StatusOK || pRec.Header().Get("X-Handler") != "api" {
+				t.Fatalf("proxy GET %s = %d handler=%q, want 200 api", proxyPath, pRec.Code, pRec.Header().Get("X-Handler"))
+			}
+		}
+	})
+
 	t.Run("invalid cookie on protected Console route redirects with reason=session-expired and clears cookie", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/overview", nil)
 		req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "bad-cookie"})

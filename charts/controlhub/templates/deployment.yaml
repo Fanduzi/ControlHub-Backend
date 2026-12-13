@@ -233,6 +233,36 @@ spec:
               value: {{ .Values.dbDiagnostics.allowCidrs | quote }}
             {{- end }}
             {{- end }}
+            {{- if .Values.sqlExecution }}
+            - name: CONTROLHUB_SQL_EXEC_WORKER
+              value: {{ ternary "on" "off" .Values.sqlExecution.workerEnabled | quote }}
+            - name: CONTROLHUB_SQL_EXEC_ALLOW_PRIVATE
+              value: {{ ternary "on" "off" .Values.sqlExecution.allowPrivate | quote }}
+            {{- if .Values.sqlExecution.allowCidrs }}
+            - name: CONTROLHUB_SQL_EXEC_ALLOW_CIDRS
+              value: {{ .Values.sqlExecution.allowCidrs | quote }}
+            {{- end }}
+            {{- if and .Values.sqlExecution.deltascope .Values.sqlExecution.deltascope.enabled }}
+            - name: CONTROLHUB_DELTASCOPE_BASE_URL
+              value: {{ required "sqlExecution.deltascope.baseUrl is required when sqlExecution.deltascope.enabled=true" .Values.sqlExecution.deltascope.baseUrl | quote }}
+            {{- if .Values.sqlExecution.deltascope.preset }}
+            - name: CONTROLHUB_DELTASCOPE_PRESET
+              value: {{ .Values.sqlExecution.deltascope.preset | quote }}
+            {{- end }}
+            {{- if .Values.sqlExecution.deltascope.timeout }}
+            - name: CONTROLHUB_DELTASCOPE_TIMEOUT
+              value: {{ .Values.sqlExecution.deltascope.timeout | quote }}
+            {{- end }}
+            {{- if and .Values.sqlExecution.deltascope.apiTokenSecretKey .Values.sqlExecution.deltascope.apiTokenSecretName }}
+            - name: CONTROLHUB_DELTASCOPE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sqlExecution.deltascope.apiTokenSecretName | quote }}
+                  key: {{ .Values.sqlExecution.deltascope.apiTokenSecretKey | quote }}
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

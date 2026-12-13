@@ -18,12 +18,28 @@ import (
 // leasing, lease renewal, lease-fenced finalization, expired-lease unknown
 // sweeping, and audited admin reconciliation for change_sql_executions.
 type SQLExecRepository struct {
-	db *sql.DB
+	db             *sql.DB
+	onSweptUnknown func(engine, executionMode string, isRollback bool)
 }
 
 // NewSQLExecRepository constructs a MySQL-backed SQLExecRepository.
 func NewSQLExecRepository(db *sql.DB) *SQLExecRepository {
 	return &SQLExecRepository{db: db}
+}
+
+// WithSweptUnknownObserver registers a zero-DB-scrape callback invoked when
+// SweepExpiredRunningExecutions reaps an expired lease strictly to 'unknown'.
+func (r *SQLExecRepository) WithSweptUnknownObserver(fn func(engine, executionMode string, isRollback bool)) *SQLExecRepository {
+	if r != nil {
+		r.onSweptUnknown = fn
+	}
+	return r
+}
+
+func (r *SQLExecRepository) notifySweptUnknown(engine, executionMode string, isRollback bool) {
+	if r != nil && r.onSweptUnknown != nil {
+		r.onSweptUnknown(engine, executionMode, isRollback)
+	}
 }
 
 const sqlExecSelectCols = `
@@ -688,6 +704,39 @@ func verifyScopedLiveTargetAndCredTx(
 		return service.DBExecLiveResourceInfo{}, model.DBExecCredentialRecord{}, service.ErrSQLExecPlanMismatch
 	}
 	return liveRes, cred, nil
+}
+
+func mergeBlockingFreezes(a, b []model.GovernanceWindow) []model.GovernanceWindow {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[uint64]struct{}, len(a)+len(b))
+	out := make([]model.GovernanceWindow, 0, len(a)+len(b))
+	for _, w := range a {
+		if _, dup := seen[w.ID]; !dup {
+			seen[w.ID] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	for _, w := range b {
+		if _, dup := seen[w.ID]; !dup {
+			seen[w.ID] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func stringSliceContainsFold(items []string, target string) bool {
+	for _, s := range items {
+		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
 }
 
 var _ service.SQLExecRepository = (*SQLExecRepository)(nil)

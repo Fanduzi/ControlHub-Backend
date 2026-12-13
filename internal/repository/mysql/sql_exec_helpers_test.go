@@ -1,9 +1,12 @@
 package mysql
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/DATA-DOG/go-sqlmock"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -50,5 +53,60 @@ func TestTruncateUTF8Runes_PreservesMultibyteValidity(t *testing.T) {
 	}
 	if empty := truncateUTF8Runes("abc", 0); empty != "" {
 		t.Fatalf("maxRunes=0 should return empty string, got %q", empty)
+	}
+}
+
+func TestSweepExpiredRunningExecutions_DistinguishesRollbackVsForwardUnknown(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectBegin()
+	rows := sqlmock.NewRows([]string{
+		"id", "change_request_id", "plan_id", "execution_key", "target_resource_id",
+		"initiated_by_user_id", "engine", "status", "execution_mode", "recovery_coords_json", "is_rollback",
+	}).
+		AddRow(10, 100, 1, "EX-000010", 5, 1, "mysql", "running", "dml_single_tx", nil, 0).
+		AddRow(11, 101, 2, "EX-000011", 6, 1, "postgresql", "running", "dml_batched", nil, 1)
+	mock.ExpectQuery(`select id, change_request_id.*binlogviz_flashback_apply.*pg_local_rollback`).WillReturnRows(rows)
+	mock.ExpectExec(`update change_sql_executions.*binlogviz_flashback_plan`).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	for range 2 {
+		mock.ExpectExec(`update change_sql_executions\s+set status = 'unknown'`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`update change_sql_execution_steps\s+set status = 'unknown'`).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`insert into audit_events`).WillReturnResult(sqlmock.NewResult(1, 1))
+	}
+	mock.ExpectCommit()
+
+	type sweptEvent struct {
+		engine     string
+		mode       string
+		isRollback bool
+	}
+	var events []sweptEvent
+	repo := NewSQLExecRepository(db).WithSweptUnknownObserver(func(engine, mode string, isRollback bool) {
+		events = append(events, sweptEvent{engine: engine, mode: mode, isRollback: isRollback})
+	})
+
+	count, err := repo.SweepExpiredRunningExecutions(context.Background())
+	if err != nil {
+		t.Fatalf("SweepExpiredRunningExecutions: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("swept count = %d, want 2", count)
+	}
+	if len(events) != 2 {
+		t.Fatalf("observer calls = %d, want 2", len(events))
+	}
+	if events[0] != (sweptEvent{engine: "mysql", mode: "dml_single_tx", isRollback: false}) {
+		t.Fatalf("events[0] = %+v, want forward mysql/dml_single_tx", events[0])
+	}
+	if events[1] != (sweptEvent{engine: "postgresql", mode: "dml_batched", isRollback: true}) {
+		t.Fatalf("events[1] = %+v, want rollback postgresql/dml_batched", events[1])
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations: %v", err)
 	}
 }

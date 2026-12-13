@@ -50,6 +50,9 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 
 	var (
 		curStatus      string
+		curEngine      string
+		curExecMode    string
+		curStartedRaw  sql.NullString
 		curRunnerID    sql.Null[uint64]
 		curLease       sql.NullString
 		curEpoch       uint64
@@ -61,7 +64,9 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		coordsRaw      []byte
 	)
 	if err := tx.QueryRowContext(ctx, `
-		select status, runner_id, lease_token, attempt_epoch,
+		select status, engine, execution_mode,
+		       date_format(started_at, '%Y-%m-%d %H:%i:%s.%f'),
+		       runner_id, lease_token, attempt_epoch,
 		       date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       initiated_by_user_id, target_resource_id, execution_key,
 		       control_params_json, recovery_coords_json
@@ -69,7 +74,8 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		where id = ? and change_request_id = ?
 		for update
 	`, execID, changeID).Scan(
-		&curStatus, &curRunnerID, &curLease, &curEpoch, &curLeaseExpRaw,
+		&curStatus, &curEngine, &curExecMode, &curStartedRaw,
+		&curRunnerID, &curLease, &curEpoch, &curLeaseExpRaw,
 		&initiatedBy, &targetResID, &execKey, &paramsRaw, &coordsRaw,
 	); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
@@ -102,14 +108,33 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		jobKind = ctrlParams.RunnerJob.JobKind
 	}
 
+	ghostDur := time.Duration(-1)
+	if curStartedRaw.Valid {
+		if st, pErr := parseMySQLUTCString(curStartedRaw.String); pErr == nil {
+			if d := dbNow.Sub(st); d >= 0 {
+				ghostDur = d
+			}
+		}
+	}
+
+	var resp model.DDLRunnerCompleteResponse
 	switch jobKind {
 	case model.DDLRunnerJobKindFlashbackPlan:
-		return completeFlashbackPlanTx(ctx, tx, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, existingCoords, hasExistingCoords, req)
+		resp, err = completeFlashbackPlanTx(ctx, tx, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, existingCoords, hasExistingCoords, req)
+		resp.Duration = -1
 	case model.DDLRunnerJobKindFlashbackApply:
-		return completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req)
+		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req)
 	default:
-		return completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req)
+		resp, err = completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req)
+		resp.Duration = ghostDur
 	}
+	if err != nil {
+		return model.DDLRunnerCompleteResponse{}, err
+	}
+	resp.JobKind = jobKind
+	resp.Engine = curEngine
+	resp.ExecutionMode = curExecMode
+	return resp, nil
 }
 
 func completeFlashbackPlanTx(
@@ -240,6 +265,21 @@ func completeFlashbackApplyTx(
 	}
 	job := ctrlParams.RunnerJob
 	stepOrd := job.StepOrdinal
+	applyDur := time.Duration(-1)
+	if stepOrd > 0 {
+		var stepStartRaw sql.NullString
+		if sErr := tx.QueryRowContext(ctx, `
+			select date_format(started_at, '%Y-%m-%d %H:%i:%s.%f')
+			from change_sql_execution_steps
+			where execution_id = ? and step_ordinal = ? and attempt_number = 1
+		`, execID, stepOrd).Scan(&stepStartRaw); sErr == nil && stepStartRaw.Valid {
+			if st, pErr := parseMySQLUTCString(stepStartRaw.String); pErr == nil {
+				if d := dbNow.Sub(st); d >= 0 {
+					applyDur = d
+				}
+			}
+		}
+	}
 	actorID := initiatedBy
 	if job.RequestedByUserID > 0 {
 		actorID = job.RequestedByUserID
@@ -409,7 +449,7 @@ func completeFlashbackApplyTx(
 	if err := tx.Commit(); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
 	}
-	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: nextExecStatus}, nil
+	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: nextExecStatus, Duration: applyDur}, nil
 }
 
 func completeMySQLGhostTx(

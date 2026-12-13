@@ -27,7 +27,7 @@ kubectl create secret generic controlhub-secrets \
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.8.0 \
+  --version 1.9.0 \
   --namespace controlhub --create-namespace \
   --set existingSecret=controlhub-secrets \
   --set env.CONTROLHUB_BFF_CONSOLE_ORIGIN=https://controlhub.example.com \
@@ -40,7 +40,7 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 Or install directly from a local checkout (`./charts/controlhub`). Verify OCI chart SLSA provenance before deploying:
 
 ```bash
-gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.8.0 \
+gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.9.0 \
   --repo Fanduzi/ControlHub-Backend
 ```
 
@@ -49,7 +49,7 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.8.0 \
 | Value | Default | Description |
 |-------|---------|-------------|
 | `image.repository` | `ghcr.io/fanduzi/controlhub` | Container image repository |
-| `image.tag` | `""` (chart `appVersion`) | Container image tag override |
+| `image.tag` | `""` (`v<appVersion>`) | Container image tag override (defaults to `v1.9.0` matching GHCR release tags) |
 | `replicaCount` | `2` | Static replica count when HPA is disabled |
 | `existingSecret` | `""` | Kubernetes Secret loaded via `envFrom` |
 | `extraVolumes` / `extraVolumeMounts` | `[]` | Optional custom volumes and container mounts (for example KMS CA bundles or mTLS client cert/key Secrets) |
@@ -87,6 +87,18 @@ gh attestation verify oci://ghcr.io/fanduzi/charts/controlhub:1.8.0 \
 | `k8sDiscoveryCollector.serviceAccount.automount` | `true` | Mount the dedicated discovery `ServiceAccount` token on the CronJob pod only (main API server `serviceAccount.automount` remains `false`) |
 | `k8sDiscoveryCollector.tokenSecretName` | `""` (`existingSecret`) | Secret holding the `chmp_` `inventory:ingest` Machine Credential bearer token |
 | `k8sDiscoveryCollector.tokenSecretKey` | `"CONTROLHUB_COLLECTOR_TOKEN"` | Secret key injected into `CONTROLHUB_COLLECTOR_TOKEN` |
+| `sqlExecution.workerEnabled` | `true` | Enable the built-in HA managed SQL change execution worker (`CONTROLHUB_SQL_EXEC_WORKER`) |
+| `sqlExecution.allowPrivate` / `allowCidrs` | `true` / `""` | SSRF policy for managed SQL target DBs and optional DeltaScope Server (`CONTROLHUB_SQL_EXEC_ALLOW_*`) |
+| `sqlExecution.deltascope.enabled` | `false` | Opt-in SSRF-guarded HTTP audit integration with DeltaScope Server (`POST /v1/audit`) |
+| `sqlExecution.deltascope.baseUrl` | `""` | DeltaScope Server base URL (`https://` required in production; injected as `CONTROLHUB_DELTASCOPE_BASE_URL`) |
+| `sqlExecution.deltascope.preset` / `timeout` | `"safety"` / `"3s"` | DeltaScope audit preset (`safety`, `standard`, `strict`) and bounded HTTP timeout (`100ms..5s`) |
+| `sqlExecution.deltascope.apiTokenSecretName` / `apiTokenSecretKey` | `"controlhub-deltascope-secret"` / `"CONTROLHUB_DELTASCOPE_API_TOKEN"` | Dedicated Secret and key injected into `CONTROLHUB_DELTASCOPE_API_TOKEN` when enabled (NEVER put in `existingSecret`) |
+| `ddlRunner.enabled` | `false` | Deploy optional pull-mode `controlhub-ddl-runner` `Deployment` for MySQL `gh-ost v1.1.11` and `binlogviz flashback` jobs |
+| `ddlRunner.replicas` | `1` | Replica count for the optional `controlhub-ddl-runner` `Deployment` (`0` cleanly scales to zero) |
+| `ddlRunner.image.repository` / `tag` | `ghcr.io/fanduzi/controlhub-ddl-runner` / `""` (`v<appVersion>`) | Container image for `controlhub-ddl-runner` (non-root `65532:65532`, read-only rootfs + `emptyDir` `/tmp`) |
+| `ddlRunner.tokenSecretName` / `tokenSecretKey` | `"controlhub-ddl-runner-secret"` / `"CONTROLHUB_DDL_RUNNER_TOKEN"` | Dedicated Secret and key holding the `chdr_<64-hex>` runner bearer token (NEVER put in `existingSecret`) |
+| `ddlRunner.imageDigest` | `""` | Optional pinned digest presented via `X-ControlHub-Runner-Image-Digest` |
+| `ddlRunner.allowInsecureLocalDev` | `false` | Allow plain `http://` ControlHub URLs for local dev / in-cluster non-TLS testing ONLY |
 
 ## Built-In Read-Only Health Collector CronJob
 
@@ -98,7 +110,7 @@ To schedule read-only TCP reachability probes for all active `database_instance`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.8.0 \
+  --version 1.9.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set healthCollector.enabled=true
@@ -114,7 +126,7 @@ To continuously reconcile Kubernetes nodes (`host`), Deployments/StatefulSets (`
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.8.0 \
+  --version 1.9.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set k8sDiscoveryCollector.enabled=true \
@@ -129,7 +141,7 @@ ControlHub supports envelope-encrypted data keys (`ev1.`) backed by HashiCorp Va
 
 ```bash
 helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
-  --version 1.8.0 \
+  --version 1.9.0 \
   --namespace controlhub \
   --set existingSecret=controlhub-secrets \
   --set kms.provider=vault_transit \
@@ -140,6 +152,35 @@ helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
 
 For Kubernetes Vault Agent Injector sidecars, set `kms.vault.tokenFile=/vault/secrets/token` and (if talking to `127.0.0.1`) `kms.allowLoopback=true`.
 
+## Optional SQL Execution Companions (DeltaScope Server & Pull-Mode `controlhub-ddl-runner`)
+
+Base ControlHub deploys as a single binary (`dml_single_tx`, `dml_batched`, `mysql_instant`, `mysql_inplace`, `pg_safe_ddl`, and `tidb_native_ddl` all run in-process with zero companions required). Optionally enable DeltaScope Server SQL auditing and/or the pull-mode `controlhub-ddl-runner` Deployment (`gh-ost v1.1.11` + `binlogviz flashback`).
+
+> **Isolate companion tokens in dedicated Secrets**: Do **not** place `CONTROLHUB_DELTASCOPE_API_TOKEN` or `CONTROLHUB_DDL_RUNNER_TOKEN` inside `existingSecret` (`envFrom` imports `existingSecret` into API server and migration Job pods). Create dedicated Secrets instead:
+
+```bash
+# Optional DeltaScope token Secret (only needed if DeltaScope requires API auth):
+kubectl create secret generic controlhub-deltascope-secret \
+  --namespace controlhub \
+  --from-literal=CONTROLHUB_DELTASCOPE_API_TOKEN='<deltascope-token>'
+
+# Dedicated DDL runner token Secret (issued once under Settings -> DB Execution -> DDL Runners):
+kubectl create secret generic controlhub-ddl-runner-secret \
+  --namespace controlhub \
+  --from-literal=CONTROLHUB_DDL_RUNNER_TOKEN='chdr_<64-hex>'
+
+helm upgrade --install controlhub oci://ghcr.io/fanduzi/charts/controlhub \
+  --version 1.9.0 \
+  --namespace controlhub \
+  --set existingSecret=controlhub-secrets \
+  --set sqlExecution.deltascope.enabled=true \
+  --set sqlExecution.deltascope.baseUrl=https://deltascope.internal:8090 \
+  --set ddlRunner.enabled=true \
+  --set ddlRunner.imageDigest=sha256:<64-hex-digest>
+```
+
+The `controlhub-ddl-runner` pod runs strictly non-root (`65532:65532`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, with distinct pod selector labels (isolated from the API `Service` and `PodDisruptionBudget`), an ephemeral `emptyDir` mounted at `/tmp` (`CONTROLHUB_DDL_RUNNER_WORK_DIR=/tmp/ddl-runner-work`), and `CONTROLHUB_DDL_RUNNER_TOKEN` injected strictly from `ddlRunner.tokenSecretName`.
+
 ## Observability Pack
 
-Pair this chart with the Prometheus alerting rules (7 groups / 23 rules) and Grafana dashboard (`version: 3`, 27 panels across 6 collapsible rows) in `deploy/observability/`.
+Pair this chart with the Prometheus alerting rules (10 groups / 32 rules) and Grafana dashboard (`version: 6`, 35 panels across 9 collapsible rows) in `deploy/observability/`.

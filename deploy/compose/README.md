@@ -1,13 +1,14 @@
 # ControlHub Zero-K8s Production Stack (Docker Compose)
 
-Turnkey, hardened single-host production deployment kit for ControlHub (`v1.8.0`) with **zero Kubernetes required**:
+Turnkey, hardened single-host production deployment kit for ControlHub (`v1.9.0`) with **zero Kubernetes required**:
 
 - **`mysql`** (`mysql:8.0`): `utf8mb4` + named volume, bound strictly to the internal Docker network (`controlhub_internal`, zero host ports exposed).
 - **`migrate`**: one-shot init service running `/controlhub migrate up` (`restart: "no"`). The API server never auto-migrates on startup.
-- **`controlhub`** (`ghcr.io/fanduzi/controlhub:v1.8.0`): non-root (`65532:65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, built-in `/controlhub healthcheck` probing `/readyz`, 35s graceful query drain, and authenticated zero-DB-scrape `/metrics`.
+- **`controlhub`** (`ghcr.io/fanduzi/controlhub:v1.9.0`): non-root (`65532:65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, built-in `/controlhub healthcheck` probing `/readyz`, 35s graceful query drain, and authenticated zero-DB-scrape `/metrics`.
 - **`caddy`** (`caddy:2.9-alpine`): automatic HTTPS reverse proxy (`Caddyfile`) with security headers and external `/metrics` denial.
-- **Optional `--profile observability`**: `prometheus:v3.2.1` (mounting all 28 ControlHub alert rules via `deploy/observability/prometheus-rules.yml`), `alertmanager:v0.28.1` (ready to route back to `/api/v1/alert-webhooks/{integrationKey}`), and `grafana:11.6.0` (auto-provisioning the Prometheus datasource and all 31 panels from `deploy/observability/grafana-dashboard.json` — zero manual JSON import).
+- **Optional `--profile observability`**: `prometheus:v3.2.1` (mounting all 32 ControlHub alert rules via `deploy/observability/prometheus-rules.yml`), `alertmanager:v0.28.1` (ready to route back to `/api/v1/alert-webhooks/{integrationKey}`), and `grafana:11.6.0` (auto-provisioning the Prometheus datasource and all 35 panels from `deploy/observability/grafana-dashboard.json` — zero manual JSON import).
 - **Optional `--profile vault`**: non-production HashiCorp Vault dev server demonstrating how to wire external Vault Transit envelope KMS (`ev1.`) without Kubernetes.
+- **Optional SQL Execution & Archive Companions (`--profile deltascope`, `--profile binlog-server`, `--profile ddl-runner`)**: independently opt-in companions for external DeltaScope Server SQL auditing, MySQL BinlogServer archiving, and pull-mode `controlhub-ddl-runner` (`gh-ost v1.1.11` + `binlogviz flashback`) while keeping the default `docker compose up -d` stack strictly single-binary.
 
 ---
 
@@ -23,7 +24,7 @@ controlhub init --mode compose --out . --console-origin https://controlhub.examp
 
 # Or via Docker (no local Go toolchain required):
 docker run --rm -u "$(id -u):$(id -g)" -v "$(pwd):/out" \
-  ghcr.io/fanduzi/controlhub:v1.8.0 \
+  ghcr.io/fanduzi/controlhub:v1.9.0 \
   init --mode compose --out /out --console-origin https://controlhub.example.com
 ```
 
@@ -52,7 +53,7 @@ docker compose --profile observability up -d
 
 Observability UIs bind strictly to host loopback (`127.0.0.1`):
 - Grafana: `http://127.0.0.1:3000` (auto-provisioned **ControlHub → ControlHub Operations, SRE & Compliance** dashboard)
-- Prometheus: `http://127.0.0.1:9090` (scraping `controlhub:8080/metrics` with 28 alert rules loaded)
+- Prometheus: `http://127.0.0.1:9090` (scraping `controlhub:8080/metrics` with 32 alert rules loaded)
 - Alertmanager: `http://127.0.0.1:9093`
 
 ---
@@ -114,7 +115,34 @@ For local **non-production** testing of `ev1.` external envelope KMS without Kub
 
 ---
 
-## 7. Upgrades & Backups
+## 7. Optional: SQL Execution & Binlog Companions (`--profile deltascope`, `--profile binlog-server`, `--profile ddl-runner`)
+
+Base `docker compose up -d` stays strictly single-binary (`dml_single_tx`, `dml_batched`, `mysql_instant`, `mysql_inplace`, `pg_safe_ddl`, and `tidb_native_ddl` run directly inside `controlhub`). Operators may opt into any combination of companion profiles:
+
+```bash
+# 1. External DeltaScope Server SQL audit only:
+docker compose --profile deltascope up -d
+
+# 2. MySQL BinlogServer archive only:
+#    Set CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN (or BINLOG_SERVER_API_AUTH_BEARER_TOKEN)
+#    in .env so BinlogServer starts with bearer auth enabled on :8080:
+docker compose --profile binlog-server up -d
+
+# 3. Pull-mode controlhub-ddl-runner (gh-ost v1.1.11 + binlogviz flashback):
+#    First register a runner under Settings -> DB Execution -> DDL Runners,
+#    set CONTROLHUB_DDL_RUNNER_URL and CONTROLHUB_DDL_RUNNER_TOKEN in .env:
+docker compose --profile ddl-runner up -d
+
+# 4. Combine any subset with observability:
+docker compose --profile observability --profile deltascope --profile binlog-server --profile ddl-runner up -d
+```
+
+- `deltascope` and `binlog-server` bind strictly to host loopback (`127.0.0.1`) and join `controlhub_internal`. In production, configure `CONTROLHUB_DELTASCOPE_BASE_URL` over HTTPS (for local non-production evaluation set `CONTROLHUB_ENVIRONMENT=nonproduction` and `CONTROLHUB_DELTASCOPE_BASE_URL=http://deltascope:8090`).
+- `ddl-runner` runs strictly non-root (`65532:65532`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, with a `tmpfs` `/tmp` workdir and zero exposed host ports.
+
+---
+
+## 8. Upgrades & Backups
 
 ### Consistent MySQL Backup
 
