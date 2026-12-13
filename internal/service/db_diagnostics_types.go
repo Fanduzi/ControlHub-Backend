@@ -80,6 +80,7 @@ type DBDiagOverviewSnapshotWrite struct {
 	MaxTrxAgeSec        *uint64
 	ReplicationLagMs    *int64
 	DeadlockTotal       *uint64
+	DeadlockMeasuredAt  *time.Time
 	PGXIDFreezeRatioPct *float64
 	PGInactiveSlotCount *uint64
 	SummaryJSON         string

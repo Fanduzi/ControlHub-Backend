@@ -686,43 +686,83 @@ func TestV180Wave1_MySQLLiveDiagnostics_BlockingTree_ZeroLeak_Drift_MFA_AndScope
 		t.Fatalf("stale gen-1 snapshot must be skipped cleanly, got %+v", staleWrite)
 	}
 
-	// 13. P1-12: Real MySQL serialized deadlock delta (10 -> 11/11 -> out-of-order -> reset).
+	// 13. P1-12: Real MySQL serialized deadlock delta ordered strictly by target
+	//     measurement timestamp (deadlockMeasuredAt) with matching measurable-row
+	//     predicate across both hasNewer and priorBaseline.
 	baseT := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
-	dl10, dl11, dl15, dl13, dl2 := uint64(10), uint64(11), uint64(15), uint64(13), uint64(2)
-	writeDL := func(ts time.Time, total uint64) service.DBDiagOverviewSnapshotWriteResult {
+	writeDL := func(capturedAt, measuredAt time.Time, total uint64) service.DBDiagOverviewSnapshotWriteResult {
 		t.Helper()
 		tot := total
+		mAt := measuredAt
 		res, wErr := diagRepo.RecordOverviewSnapshot(ctx, service.DBDiagOverviewSnapshotWrite{
 			ResourceID:         createdRes.ID,
 			ExpectedGeneration: 3,
 			Engine:             "mysql",
 			ServerFlavor:       model.DBDiagFlavorMySQL80,
-			CapturedAt:         ts,
+			CapturedAt:         capturedAt,
 			Status:             model.DBDiagStatusHealthy,
 			DeadlockTotal:      &tot,
-			SummaryJSON:        fmt.Sprintf(`{"status":"healthy","deadlockTotal":%d}`, tot),
+			DeadlockMeasuredAt: &mAt,
+			SummaryJSON: fmt.Sprintf(
+				`{"status":"healthy","deadlockTotal":%d,"deadlockMeasuredAt":"%s"}`,
+				tot, service.FormatDBDiagMeasuredAt(mAt),
+			),
 		})
 		if wErr != nil {
 			t.Fatalf("RecordOverviewSnapshot(total=%d): %v", total, wErr)
 		}
 		return res
 	}
-	if r := writeDL(baseT, dl10); !r.Persisted || r.DeadlockDelta != nil {
+	// Baseline: (t0, 10) -> delta=nil.
+	if r := writeDL(baseT, baseT, 10); !r.Persisted || r.DeadlockDelta != nil {
 		t.Fatalf("first gen-3 deadlock snapshot expected delta=nil, got %+v", r)
 	}
-	if r := writeDL(baseT.Add(5*time.Second), dl11); r.DeadlockDelta == nil || *r.DeadlockDelta != 1 {
-		t.Fatalf("first 11 reading expected delta=1, got %+v", r)
+	// Case A: Reversed request vs measurement order!
+	// A starts first (capturedAt=t+1s), measures LATER (t+200ms, total=11) and commits FIRST -> delta=1.
+	if r := writeDL(baseT.Add(1*time.Second), baseT.Add(200*time.Millisecond), 11); r.DeadlockDelta == nil || *r.DeadlockDelta != 1 {
+		t.Fatalf("Case A request A expected delta=1, got %+v", r)
 	}
-	if r := writeDL(baseT.Add(5*time.Second), dl11); r.DeadlockDelta == nil || *r.DeadlockDelta != 0 {
-		t.Fatalf("second simultaneous 11 reading expected delta=0, got %+v", r)
+	// B starts second (capturedAt=t+2s), measured EARLIER (t+100ms, total=10) and commits SECOND -> hasNewer sees A -> delta=nil.
+	if r := writeDL(baseT.Add(2*time.Second), baseT.Add(100*time.Millisecond), 10); r.DeadlockDelta != nil {
+		t.Fatalf("Case A request B (earlier measurement committing after A) expected delta=nil, got %+v", r)
 	}
-	if r := writeDL(baseT.Add(10*time.Second), dl15); r.DeadlockDelta == nil || *r.DeadlockDelta != 4 {
-		t.Fatalf("15 reading expected delta=4, got %+v", r)
+	// C measures at t+300ms with total=11 -> priorBaseline orders by deadlockMeasuredAt DESC -> picks A (11) -> delta=0!
+	if r := writeDL(baseT.Add(3*time.Second), baseT.Add(300*time.Millisecond), 11); r.DeadlockDelta == nil || *r.DeadlockDelta != 0 {
+		t.Fatalf("Case A request C expected delta=0 (no double warning!), got %+v", r)
 	}
-	if r := writeDL(baseT.Add(7*time.Second), dl13); r.DeadlockDelta != nil {
-		t.Fatalf("out-of-order late 13 reading must leave delta=nil, got %+v", r)
+	// Equal-timestamp tie at t+300ms with total=11 -> delta=0.
+	if r := writeDL(baseT.Add(3*time.Second), baseT.Add(300*time.Millisecond), 11); r.DeadlockDelta == nil || *r.DeadlockDelta != 0 {
+		t.Fatalf("equal-timestamp 11 reading expected delta=0, got %+v", r)
 	}
-	if r := writeDL(baseT.Add(15*time.Second), dl2); r.DeadlockDelta != nil {
-		t.Fatalf("counter reset (2 < 15) must leave delta=nil, got %+v", r)
+
+	// Case B: Newer unreachable snapshot (no deadlockTotal/deadlockMeasuredAt) commits BEFORE valid sample!
+	errUnreach := "db_diag_unreachable"
+	if r, wErr := diagRepo.RecordOverviewSnapshot(ctx, service.DBDiagOverviewSnapshotWrite{
+		ResourceID:         createdRes.ID,
+		ExpectedGeneration: 3,
+		Engine:             "mysql",
+		ServerFlavor:       model.DBDiagFlavorUnknown,
+		CapturedAt:         baseT.Add(10 * time.Second),
+		Status:             model.DBDiagStatusUnreachable,
+		SummaryJSON:        `{"status":"unreachable"}`,
+		ErrorCode:          &errUnreach,
+	}); wErr != nil || !r.Persisted {
+		t.Fatalf("Case B unreachable snapshot write: res=%+v err=%v", r, wErr)
+	}
+	// Valid sample measured at t+5s (earlier than unreachable row's t+10s) with total=21 MUST compute delta=10!
+	if r := writeDL(baseT.Add(5*time.Second), baseT.Add(5*time.Second), 21); r.DeadlockDelta == nil || *r.DeadlockDelta != 10 {
+		t.Fatalf("Case B sample after newer unreachable row must preserve delta=10, got %+v", r)
+	}
+	// Follow-up at t+12s with total=21 -> delta=0 (exactly one critical increase of 10).
+	if r := writeDL(baseT.Add(12*time.Second), baseT.Add(12*time.Second), 21); r.DeadlockDelta == nil || *r.DeadlockDelta != 0 {
+		t.Fatalf("Case B follow-up expected delta=0, got %+v", r)
+	}
+
+	// Real counter reset (2 < 21) -> delta=nil, then next reading (3 vs 2) -> delta=1!
+	if r := writeDL(baseT.Add(15*time.Second), baseT.Add(15*time.Second), 2); r.DeadlockDelta != nil {
+		t.Fatalf("counter reset (2 < 21) must leave delta=nil, got %+v", r)
+	}
+	if r := writeDL(baseT.Add(20*time.Second), baseT.Add(20*time.Second), 3); r.DeadlockDelta == nil || *r.DeadlockDelta != 1 {
+		t.Fatalf("reading after reset (3 vs 2) expected delta=1, got %+v", r)
 	}
 }

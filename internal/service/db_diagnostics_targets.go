@@ -6,10 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/fan/controlhub/internal/dbdiag"
 	"github.com/fan/controlhub/internal/model"
 )
+
+const dbDiagMeasuredAtLayout = "2006-01-02T15:04:05.000000Z"
+
+// FormatDBDiagMeasuredAt encodes a measurement timestamp in fixed-width
+// 27-character UTC microsecond RFC3339 format so lexicographical SQL and Go
+// ordering strictly match chronological order.
+func FormatDBDiagMeasuredAt(t time.Time) string {
+	return t.UTC().Truncate(time.Microsecond).Format(dbDiagMeasuredAtLayout)
+}
 
 // ListTargets returns all configured database diagnostic targets for global admins.
 func (s *DBDiagnosticsService) ListTargets(ctx context.Context, actor AuthenticatedUser) (model.DBDiagTargetListResponse, error) {
@@ -310,30 +320,53 @@ func (s *DBDiagnosticsService) validateReplicaResourceIDs(ctx context.Context, p
 }
 
 type safeSnapshotSummary struct {
-	Status           string                   `json:"status"`
-	ReplicationRole  string                   `json:"replicationRole"`
-	ChannelCount     int                      `json:"channelCount"`
-	RootBlockerCount *uint64                  `json:"rootBlockerCount,omitempty"`
-	DeadlockTotal    *uint64                  `json:"deadlockTotal,omitempty"`
-	GaleraActive     bool                     `json:"galeraActive"`
-	Capabilities     model.DBDiagCapabilities `json:"capabilities"`
+	Status             string                   `json:"status"`
+	ReplicationRole    string                   `json:"replicationRole"`
+	ChannelCount       int                      `json:"channelCount"`
+	RootBlockerCount   *uint64                  `json:"rootBlockerCount,omitempty"`
+	DeadlockTotal      *uint64                  `json:"deadlockTotal,omitempty"`
+	DeadlockMeasuredAt string                   `json:"deadlockMeasuredAt,omitempty"`
+	GaleraActive       bool                     `json:"galeraActive"`
+	Capabilities       model.DBDiagCapabilities `json:"capabilities"`
 }
 
 func buildSafeSnapshotSummaryJSON(ov dbdiag.OverviewResult) string {
+	var measuredAtStr string
+	if ov.Deadlocks.TotalCount != nil {
+		if ov.Deadlocks.MeasuredAt != nil && !ov.Deadlocks.MeasuredAt.IsZero() {
+			measuredAtStr = FormatDBDiagMeasuredAt(*ov.Deadlocks.MeasuredAt)
+		} else if !ov.CapturedAt.IsZero() {
+			measuredAtStr = FormatDBDiagMeasuredAt(ov.CapturedAt)
+		}
+	}
 	s := safeSnapshotSummary{
-		Status:           ov.Status,
-		ReplicationRole:  ov.Replication.Role,
-		ChannelCount:     len(ov.Replication.Channels),
-		RootBlockerCount: ov.Locks.RootBlockerCount,
-		DeadlockTotal:    ov.Deadlocks.TotalCount,
-		GaleraActive:     ov.Server.GaleraActive,
-		Capabilities:     ov.Capabilities,
+		Status:             ov.Status,
+		ReplicationRole:    ov.Replication.Role,
+		ChannelCount:       len(ov.Replication.Channels),
+		RootBlockerCount:   ov.Locks.RootBlockerCount,
+		DeadlockTotal:      ov.Deadlocks.TotalCount,
+		DeadlockMeasuredAt: measuredAtStr,
+		GaleraActive:       ov.Server.GaleraActive,
+		Capabilities:       ov.Capabilities,
 	}
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return `{"status":"unknown"}`
 	}
 	return string(raw)
+}
+
+// ExtractDeadlockMeasurementFromSummary parses the sanitized deadlockTotal and
+// fixed-width UTC deadlockMeasuredAt stored inside db_diagnostic_snapshots.summary_json.
+func ExtractDeadlockMeasurementFromSummary(raw json.RawMessage) (uint64, string, bool) {
+	if len(raw) == 0 {
+		return 0, "", false
+	}
+	var s safeSnapshotSummary
+	if err := json.Unmarshal(raw, &s); err != nil || s.DeadlockTotal == nil || s.DeadlockMeasuredAt == "" {
+		return 0, "", false
+	}
+	return *s.DeadlockTotal, s.DeadlockMeasuredAt, true
 }
 
 // ExtractDeadlockTotalFromSummary parses the sanitized deadlockTotal field

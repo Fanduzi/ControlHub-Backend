@@ -289,29 +289,40 @@ func (f *fakeDBDiagRepo) RecordOverviewSnapshot(_ context.Context, snap DBDiagOv
 
 	var delta *uint64
 	if snap.DeadlockTotal != nil {
+		measuredTime := snap.CapturedAt
+		if snap.DeadlockMeasuredAt != nil && !snap.DeadlockMeasuredAt.IsZero() {
+			measuredTime = *snap.DeadlockMeasuredAt
+		}
+		measuredAtStr := FormatDBDiagMeasuredAt(measuredTime)
 		hasNewer := false
-		var latestPrev *model.DBDiagSnapshotRecord
+		var latestPrevTotal uint64
+		var latestPrevMeasuredAt string
+		var latestPrevID uint64
+		hasPrev := false
 		for i := range f.snapshots {
 			s := f.snapshots[i]
 			if s.ResourceID != snap.ResourceID || s.TargetGeneration != currentTarget.TargetGeneration {
 				continue
 			}
-			if s.CapturedAt.After(snap.CapturedAt) {
+			prevTotal, prevMeasuredAt, ok := ExtractDeadlockMeasurementFromSummary(s.SummaryJSON)
+			if !ok {
+				// Exact same measurable-counter predicate for both hasNewer and priorBaseline.
+				continue
+			}
+			if prevMeasuredAt > measuredAtStr {
 				hasNewer = true
 				break
 			}
-			if _, ok := ExtractDeadlockTotalFromSummary(s.SummaryJSON); ok {
-				if latestPrev == nil || s.CapturedAt.After(latestPrev.CapturedAt) || (s.CapturedAt.Equal(latestPrev.CapturedAt) && s.ID > latestPrev.ID) {
-					cp := s
-					latestPrev = &cp
-				}
+			if !hasPrev || prevMeasuredAt > latestPrevMeasuredAt || (prevMeasuredAt == latestPrevMeasuredAt && s.ID > latestPrevID) {
+				hasPrev = true
+				latestPrevTotal = prevTotal
+				latestPrevMeasuredAt = prevMeasuredAt
+				latestPrevID = s.ID
 			}
 		}
-		if !hasNewer && latestPrev != nil {
-			if prevTotal, ok := ExtractDeadlockTotalFromSummary(latestPrev.SummaryJSON); ok && *snap.DeadlockTotal >= prevTotal {
-				d := *snap.DeadlockTotal - prevTotal
-				delta = &d
-			}
+		if !hasNewer && hasPrev && *snap.DeadlockTotal >= latestPrevTotal {
+			d := *snap.DeadlockTotal - latestPrevTotal
+			delta = &d
 		}
 	}
 
@@ -730,60 +741,220 @@ func TestDBDiagnosticsService_HardeningRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P1-12: serialized deadlock delta handles simultaneous 11/11, out-of-order late sample, and counter reset", func(t *testing.T) {
-		svc, _, col, _, _ := newFixture()
+	t.Run("P1-12: concurrent reversed measurement order, newer unreachable row, equal timestamps, and counter reset", func(t *testing.T) {
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-		t1 := t0.Add(5 * time.Second)
-		t2 := t0.Add(10 * time.Second)
 
-		// Baseline total = 10 -> first sample has Delta = nil.
-		dl10 := uint64(10)
-		col.overviewRes.CapturedAt = t0
-		col.overviewRes.Deadlocks.TotalCount = &dl10
-		ov0, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
-		if err != nil || ov0.Deadlocks.Delta != nil {
-			t.Fatalf("baseline overview: ov=%+v err=%v", ov0.Deadlocks, err)
-		}
+		t.Run("Case A: concurrent B measures 10 before A measures 11, A commits first -> exactly one warning", func(t *testing.T) {
+			svc, _, col, _, _ := newFixture()
+			// Baseline at t0: total 10.
+			dl10 := uint64(10)
+			m0 := t0
+			col.overviewRes.CapturedAt = t0
+			col.overviewRes.Deadlocks.TotalCount = &dl10
+			col.overviewRes.Deadlocks.MeasuredAt = &m0
+			ov0, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			if err != nil || ov0.Deadlocks.Delta != nil {
+				t.Fatalf("baseline overview: ov=%+v err=%v", ov0.Deadlocks, err)
+			}
 
-		// Two simultaneous readings at t1 both seeing total=11 -> deltas MUST be 1 and 0 (never 1 and 1!).
-		dl11 := uint64(11)
-		col.overviewRes.CapturedAt = t1
-		col.overviewRes.Deadlocks.TotalCount = &dl11
-		ov1a, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
-		if err != nil || ov1a.Deadlocks.Delta == nil || *ov1a.Deadlocks.Delta != 1 {
-			t.Fatalf("first 11 reading expected delta=1, got %+v err=%v", ov1a.Deadlocks, err)
-		}
-		ov1b, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
-		if err != nil || ov1b.Deadlocks.Delta == nil || *ov1b.Deadlocks.Delta != 0 {
-			t.Fatalf("second simultaneous 11 reading expected delta=0, got %+v err=%v", ov1b.Deadlocks, err)
-		}
+			// Controlled concurrent interleaving of Request A (starts first, measures later at t+200ms)
+			// and Request B (starts second, measures earlier at t+100ms, commits after A).
+			aStarted := make(chan struct{})
+			bMeasured := make(chan struct{})
+			aCommitted := make(chan struct{})
+			var callSeqMu sync.Mutex
+			callSeq := 0
+			col.overviewFn = func(context.Context, string, dbdiag.DSNPolicy, dbdiag.TargetPin, model.DBDiagThresholds) (dbdiag.OverviewResult, error) {
+				callSeqMu.Lock()
+				callSeq++
+				myCall := callSeq
+				callSeqMu.Unlock()
 
-		// Advance to t2 with total=15 (delta=4).
-		dl15 := uint64(15)
-		col.overviewRes.CapturedAt = t2
-		col.overviewRes.Deadlocks.TotalCount = &dl15
-		ov2, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
-		if err != nil || ov2.Deadlocks.Delta == nil || *ov2.Deadlocks.Delta != 4 {
-			t.Fatalf("t2 reading expected delta=4, got %+v err=%v", ov2.Deadlocks, err)
-		}
+				if myCall == 1 {
+					// Request A: starts first (capturedAt = t+1s), waits until B measures 10, then measures 11 at t+200ms.
+					close(aStarted)
+					<-bMeasured
+					dl11 := uint64(11)
+					mA := t0.Add(200 * time.Millisecond)
+					ov := col.overviewRes
+					ov.CapturedAt = t0.Add(1 * time.Second)
+					ov.Deadlocks.TotalCount = &dl11
+					ov.Deadlocks.MeasuredAt = &mA
+					return ov, nil
+				}
+				// Request B: starts second (capturedAt = t+2s), measures 10 earlier at t+100ms, stalls until A commits!
+				dlB := uint64(10)
+				mB := t0.Add(100 * time.Millisecond)
+				close(bMeasured)
+				<-aCommitted
+				ov := col.overviewRes
+				ov.CapturedAt = t0.Add(2 * time.Second)
+				ov.Deadlocks.TotalCount = &dlB
+				ov.Deadlocks.MeasuredAt = &mB
+				return ov, nil
+			}
 
-		// Out-of-order late sample at t1+2s with total=13 -> newer t2 already committed -> delta MUST be nil!
-		dl13 := uint64(13)
-		col.overviewRes.CapturedAt = t1.Add(2 * time.Second)
-		col.overviewRes.Deadlocks.TotalCount = &dl13
-		ovLate, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
-		if err != nil || ovLate.Deadlocks.Delta != nil {
-			t.Fatalf("out-of-order late sample must leave delta=nil, got %+v err=%v", ovLate.Deadlocks, err)
-		}
+			var ovA, ovB model.DBDiagOverviewResponse
+			var errA, errB error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				ovA, errA = svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+				close(aCommitted)
+			}()
+			<-aStarted
+			go func() {
+				defer wg.Done()
+				ovB, errB = svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			}()
+			wg.Wait()
 
-		// Counter reset at t2+5s with total=2 (< prior 15) -> delta MUST be nil!
-		dl2 := uint64(2)
-		col.overviewRes.CapturedAt = t2.Add(5 * time.Second)
-		col.overviewRes.Deadlocks.TotalCount = &dl2
-		ovReset, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
-		if err != nil || ovReset.Deadlocks.Delta != nil {
-			t.Fatalf("counter reset below prior total must leave delta=nil, got %+v err=%v", ovReset.Deadlocks, err)
-		}
+			if errA != nil || errB != nil {
+				t.Fatalf("concurrent overviews failed: errA=%v errB=%v", errA, errB)
+			}
+			if ovA.Deadlocks.Delta == nil || *ovA.Deadlocks.Delta != 1 || ovA.Status != model.DBDiagStatusWarning {
+				t.Fatalf("Request A expected delta=1 status=warning, got delta=%v status=%s", ovA.Deadlocks.Delta, ovA.Status)
+			}
+			if ovB.Deadlocks.Delta != nil || ovB.Status != model.DBDiagStatusHealthy {
+				t.Fatalf("Request B (older measurement committing after A) expected delta=nil status=healthy, got delta=%v status=%s", ovB.Deadlocks.Delta, ovB.Status)
+			}
+
+			// Request C measures 11 at t+300ms: MUST compare against A (t+200ms, 11) NOT B (t+100ms, 10) -> delta=0!
+			col.overviewFn = nil
+			dl11 := uint64(11)
+			mC := t0.Add(300 * time.Millisecond)
+			col.overviewRes.CapturedAt = t0.Add(3 * time.Second)
+			col.overviewRes.Deadlocks.TotalCount = &dl11
+			col.overviewRes.Deadlocks.MeasuredAt = &mC
+			ovC, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			if err != nil {
+				t.Fatalf("Request C failed: %v", err)
+			}
+			if ovC.Deadlocks.Delta == nil || *ovC.Deadlocks.Delta != 0 || ovC.Status != model.DBDiagStatusHealthy {
+				t.Fatalf("Request C expected delta=0 status=healthy (no double warning!), got delta=%v status=%s", ovC.Deadlocks.Delta, ovC.Status)
+			}
+		})
+
+		t.Run("Case B: newer unreachable snapshot commits before valid sample -> critical jump of 10 is preserved", func(t *testing.T) {
+			svc, _, col, _, _ := newFixture()
+			dl10 := uint64(10)
+			m0 := t0
+			col.overviewRes.CapturedAt = t0
+			col.overviewRes.Deadlocks.TotalCount = &dl10
+			col.overviewRes.Deadlocks.MeasuredAt = &m0
+			if _, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10); err != nil {
+				t.Fatalf("baseline overview: %v", err)
+			}
+
+			aMeasured := make(chan struct{})
+			uCommitted := make(chan struct{})
+			var seqMu sync.Mutex
+			seq := 0
+			col.overviewFn = func(context.Context, string, dbdiag.DSNPolicy, dbdiag.TargetPin, model.DBDiagThresholds) (dbdiag.OverviewResult, error) {
+				seqMu.Lock()
+				seq++
+				mySeq := seq
+				seqMu.Unlock()
+				if mySeq == 1 {
+					// Request A measures total=20 at t+100ms, waits for unreachable snapshot U to commit at t+200ms.
+					close(aMeasured)
+					<-uCommitted
+					dl20 := uint64(20)
+					mA := t0.Add(100 * time.Millisecond)
+					ov := col.overviewRes
+					ov.CapturedAt = t0.Add(100 * time.Millisecond)
+					ov.Deadlocks.TotalCount = &dl20
+					ov.Deadlocks.MeasuredAt = &mA
+					return ov, nil
+				}
+				// Request U fails unreachable at a later wall clock time.
+				return dbdiag.OverviewResult{}, dbdiag.ErrTargetUnreachable
+			}
+
+			var ovA model.DBDiagOverviewResponse
+			var errA, errU error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				ovA, errA = svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			}()
+			<-aMeasured
+			go func() {
+				defer wg.Done()
+				_, errU = svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+				close(uCommitted)
+			}()
+			wg.Wait()
+
+			if !errors.Is(errU, ErrDBDiagUnreachable) {
+				t.Fatalf("expected unreachable error from Request U, got %v", errU)
+			}
+			if errA != nil {
+				t.Fatalf("Request A failed: %v", errA)
+			}
+			if ovA.Deadlocks.Delta == nil || *ovA.Deadlocks.Delta != 10 || ovA.Status != model.DBDiagStatusCritical {
+				t.Fatalf("Request A must preserve critical jump delta=10 despite newer unreachable row, got delta=%v status=%s", ovA.Deadlocks.Delta, ovA.Status)
+			}
+
+			// Follow-up Request C measuring 20 at t+300ms computes delta=0 (exactly one critical jump of 10 total).
+			col.overviewFn = nil
+			dl20 := uint64(20)
+			mC := t0.Add(300 * time.Millisecond)
+			col.overviewRes.CapturedAt = t0.Add(300 * time.Millisecond)
+			col.overviewRes.Deadlocks.TotalCount = &dl20
+			col.overviewRes.Deadlocks.MeasuredAt = &mC
+			ovC, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			if err != nil || ovC.Deadlocks.Delta == nil || *ovC.Deadlocks.Delta != 0 || ovC.Status != model.DBDiagStatusHealthy {
+				t.Fatalf("Request C expected delta=0 status=healthy, got delta=%v status=%s err=%v", ovC.Deadlocks.Delta, ovC.Status, err)
+			}
+		})
+
+		t.Run("Equal measurement timestamp (11,11 -> 1,0) and real counter reset (11 -> 2 -> nil, then 3 -> 1)", func(t *testing.T) {
+			svc, _, col, _, _ := newFixture()
+			t1 := t0.Add(5 * time.Second)
+			t2 := t0.Add(10 * time.Second)
+			t3 := t0.Add(15 * time.Second)
+
+			dl10, dl11, dl2, dl3 := uint64(10), uint64(11), uint64(2), uint64(3)
+			col.overviewRes.CapturedAt = t0
+			col.overviewRes.Deadlocks.TotalCount = &dl10
+			col.overviewRes.Deadlocks.MeasuredAt = &t0
+			if _, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10); err != nil {
+				t.Fatalf("baseline: %v", err)
+			}
+
+			col.overviewRes.CapturedAt = t1
+			col.overviewRes.Deadlocks.TotalCount = &dl11
+			col.overviewRes.Deadlocks.MeasuredAt = &t1
+			ov1a, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			if err != nil || ov1a.Deadlocks.Delta == nil || *ov1a.Deadlocks.Delta != 1 {
+				t.Fatalf("first 11 reading expected delta=1, got %+v err=%v", ov1a.Deadlocks, err)
+			}
+			ov1b, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			if err != nil || ov1b.Deadlocks.Delta == nil || *ov1b.Deadlocks.Delta != 0 {
+				t.Fatalf("second equal-timestamp 11 reading expected delta=0, got %+v err=%v", ov1b.Deadlocks, err)
+			}
+
+			// Real counter reset (2 < 11) -> delta=nil.
+			col.overviewRes.CapturedAt = t2
+			col.overviewRes.Deadlocks.TotalCount = &dl2
+			col.overviewRes.Deadlocks.MeasuredAt = &t2
+			ovReset, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			if err != nil || ovReset.Deadlocks.Delta != nil {
+				t.Fatalf("counter reset (2 < 11) must leave delta=nil, got %+v err=%v", ovReset.Deadlocks, err)
+			}
+
+			// Next reading after reset (3 vs 2) -> delta=1.
+			col.overviewRes.CapturedAt = t3
+			col.overviewRes.Deadlocks.TotalCount = &dl3
+			col.overviewRes.Deadlocks.MeasuredAt = &t3
+			ovAfterReset, err := svc.GetOverview(mfaOKCtx, globalAdmin, 10)
+			if err != nil || ovAfterReset.Deadlocks.Delta == nil || *ovAfterReset.Deadlocks.Delta != 1 {
+				t.Fatalf("reading after reset (3 vs 2) expected delta=1, got %+v err=%v", ovAfterReset.Deadlocks, err)
+			}
+		})
 	})
 
 	t.Run("P1-13: thresholds reject partial/null objects and preserve explicit zero when all 10 fields provided", func(t *testing.T) {

@@ -124,4 +124,17 @@ func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
 	if !strings.Contains(rewrapOp.Summary, "8 Vault-sealed") || !strings.Contains(rewrapOp.Description, "db_diagnostic_credentials") {
 		t.Fatalf("/admin/security/vault/rewrap must document 8 Vault-sealed tables including db_diagnostic_credentials, got summary=%q desc=%q", rewrapOp.Summary, rewrapOp.Description)
 	}
+
+	// P2: POST /admin/db-diagnostic-credentials/{id}/test must document 409 db_diag_credential_conflict.
+	testCredOp := doc.Paths.Find("/admin/db-diagnostic-credentials/{id}/test").Post
+	resp409 := testCredOp.Responses.Value("409")
+	if resp409 == nil || resp409.Value == nil || resp409.Value.Description == nil ||
+		!strings.Contains(*resp409.Value.Description, "db_diag_credential_conflict") {
+		t.Fatalf("POST /admin/db-diagnostic-credentials/{id}/test must document 409 db_diag_credential_conflict, got %#v", resp409)
+	}
+	if resp409.Value.Content == nil || resp409.Value.Content.Get("application/json") == nil ||
+		resp409.Value.Content.Get("application/json").Schema == nil ||
+		resp409.Value.Content.Get("application/json").Schema.Ref != "#/components/schemas/ErrorResponse" {
+		t.Fatalf("POST /admin/db-diagnostic-credentials/{id}/test 409 must reference ErrorResponse")
+	}
 }

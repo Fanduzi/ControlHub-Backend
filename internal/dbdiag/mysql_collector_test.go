@@ -402,18 +402,19 @@ func TestCollectMySQLDeadlocks_MySQLAndMariaDB(t *testing.T) {
 		}
 		defer db.Close()
 
-		mock.ExpectQuery(`SELECT COUNT, STATUS\s+FROM information_schema\.INNODB_METRICS`).
-			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS"}).AddRow(0, "disabled"))
+		tMeasure := time.Date(2026, 12, 13, 12, 30, 45, 123456000, time.UTC)
+		mock.ExpectQuery(`SELECT COUNT, STATUS, UTC_TIMESTAMP\(6\)\s+FROM information_schema\.INNODB_METRICS`).
+			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS", "UTC_TIMESTAMP(6)"}).AddRow(0, "disabled", tMeasure))
 		res, terr := CollectMySQLDeadlocks(context.Background(), db, mysqlInfo)
-		if terr != nil || res.Status != model.DBDiagCapDisabled || res.MetricEnabled || res.TotalCount != nil {
+		if terr != nil || res.Status != model.DBDiagCapDisabled || res.MetricEnabled || res.TotalCount != nil || res.MeasuredAt != nil {
 			t.Fatalf("disabled deadlock metric = (%+v, %v)", res, terr)
 		}
 
-		mock.ExpectQuery(`SELECT COUNT, STATUS\s+FROM information_schema\.INNODB_METRICS`).
-			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS"}).AddRow(7, "enabled"))
+		mock.ExpectQuery(`SELECT COUNT, STATUS, UTC_TIMESTAMP\(6\)\s+FROM information_schema\.INNODB_METRICS`).
+			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS", "UTC_TIMESTAMP(6)"}).AddRow(7, "enabled", tMeasure))
 		res, terr = CollectMySQLDeadlocks(context.Background(), db, mysqlInfo)
-		if terr != nil || res.Status != model.DBDiagCapAvailable || !res.MetricEnabled || res.TotalCount == nil || *res.TotalCount != 7 {
-			t.Fatalf("enabled deadlock metric = (%+v, %v), want count=7", res, terr)
+		if terr != nil || res.Status != model.DBDiagCapAvailable || !res.MetricEnabled || res.TotalCount == nil || *res.TotalCount != 7 || res.MeasuredAt == nil || !res.MeasuredAt.Equal(tMeasure) {
+			t.Fatalf("enabled deadlock metric = (%+v, %v), want count=7 measuredAt=%v", res, terr, tMeasure)
 		}
 	})
 
@@ -424,24 +425,25 @@ func TestCollectMySQLDeadlocks_MySQLAndMariaDB(t *testing.T) {
 		}
 		defer db.Close()
 
-		mock.ExpectQuery(`SELECT COUNT, ENABLED\s+FROM information_schema\.INNODB_METRICS`).
-			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "ENABLED"}).AddRow(0, 0))
+		tMeasure := time.Date(2026, 12, 13, 12, 31, 0, 654321000, time.UTC)
+		mock.ExpectQuery(`SELECT COUNT, ENABLED, UTC_TIMESTAMP\(6\)\s+FROM information_schema\.INNODB_METRICS`).
+			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "ENABLED", "UTC_TIMESTAMP(6)"}).AddRow(0, 0, tMeasure))
 		res, terr := CollectMySQLDeadlocks(context.Background(), db, mariaInfo)
-		if terr != nil || res.Status != model.DBDiagCapDisabled || res.MetricEnabled || res.TotalCount != nil {
+		if terr != nil || res.Status != model.DBDiagCapDisabled || res.MetricEnabled || res.TotalCount != nil || res.MeasuredAt != nil {
 			t.Fatalf("MariaDB disabled = (%+v, %v)", res, terr)
 		}
 
-		mock.ExpectQuery(`SELECT COUNT, ENABLED\s+FROM information_schema\.INNODB_METRICS`).
-			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "ENABLED"}).AddRow(0, 1))
+		mock.ExpectQuery(`SELECT COUNT, ENABLED, UTC_TIMESTAMP\(6\)\s+FROM information_schema\.INNODB_METRICS`).
+			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "ENABLED", "UTC_TIMESTAMP(6)"}).AddRow(0, 1, tMeasure))
 		res, terr = CollectMySQLDeadlocks(context.Background(), db, mariaInfo)
-		if terr != nil || res.Status != model.DBDiagCapAvailable || !res.MetricEnabled || res.TotalCount == nil || *res.TotalCount != 0 {
+		if terr != nil || res.Status != model.DBDiagCapAvailable || !res.MetricEnabled || res.TotalCount == nil || *res.TotalCount != 0 || res.MeasuredAt == nil || !res.MeasuredAt.Equal(tMeasure) {
 			t.Fatalf("MariaDB enabled-zero = (%+v, %v)", res, terr)
 		}
 
-		mock.ExpectQuery(`SELECT COUNT, ENABLED\s+FROM information_schema\.INNODB_METRICS`).
-			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "ENABLED"}).AddRow(12, 1))
+		mock.ExpectQuery(`SELECT COUNT, ENABLED, UTC_TIMESTAMP\(6\)\s+FROM information_schema\.INNODB_METRICS`).
+			WillReturnRows(sqlmock.NewRows([]string{"COUNT", "ENABLED", "UTC_TIMESTAMP(6)"}).AddRow(12, 1, tMeasure))
 		res, terr = CollectMySQLDeadlocks(context.Background(), db, mariaInfo)
-		if terr != nil || res.Status != model.DBDiagCapAvailable || !res.MetricEnabled || res.TotalCount == nil || *res.TotalCount != 12 {
+		if terr != nil || res.Status != model.DBDiagCapAvailable || !res.MetricEnabled || res.TotalCount == nil || *res.TotalCount != 12 || res.MeasuredAt == nil || !res.MeasuredAt.Equal(tMeasure) {
 			t.Fatalf("MariaDB enabled-nonzero = (%+v, %v)", res, terr)
 		}
 	})
@@ -565,7 +567,7 @@ func TestMySQLCollector_PostVersionTimeoutIsUnreachable_DisabledOptionalPanelPre
 			WillReturnRows(sqlmock.NewRows([]string{"pid", "ot", "os", "on", "lt", "ld", "ls"}))
 		mock.ExpectQuery(`^SHOW REPLICA STATUS$`).WillReturnRows(sqlmock.NewRows([]string{"Channel_Name"}))
 		mock.ExpectQuery(`FROM performance_schema\.replication_group_members`).WillReturnRows(sqlmock.NewRows([]string{"h", "p", "r", "s", "q", "a"}))
-		mock.ExpectQuery(`FROM information_schema\.INNODB_METRICS`).WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS"}).AddRow(0, "disabled"))
+		mock.ExpectQuery(`FROM information_schema\.INNODB_METRICS`).WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS", "UTC_TIMESTAMP(6)"}).AddRow(0, "disabled", time.Now().UTC()))
 		mock.ExpectQuery(`SELECT @@performance_schema`).WillReturnRows(sqlmock.NewRows([]string{"ps"}).AddRow("1"))
 		mock.ExpectQuery(`FROM performance_schema\.events_statements_summary_by_digest`).WithArgs(maxSlowDigestRows).
 			WillReturnRows(sqlmock.NewRows([]string{"sn", "d", "dt", "cs", "sw", "aw", "mw", "re", "rs", "tmp", "fs"}))
@@ -604,7 +606,7 @@ func TestMySQLCollector_ProbeProductionOverprivilegedRejected(t *testing.T) {
 	mock.ExpectQuery(`SELECT trx_id FROM information_schema\.INNODB_TRX LIMIT 1`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectQuery(`SHOW REPLICA STATUS`).WillReturnRows(sqlmock.NewRows([]string{"Channel_Name"}))
 	mock.ExpectQuery(`FROM performance_schema\.replication_group_members`).WillReturnRows(sqlmock.NewRows([]string{"h", "p", "r", "s", "q", "a"}))
-	mock.ExpectQuery(`FROM information_schema\.INNODB_METRICS`).WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS"}).AddRow(0, "enabled"))
+	mock.ExpectQuery(`FROM information_schema\.INNODB_METRICS`).WillReturnRows(sqlmock.NewRows([]string{"COUNT", "STATUS", "UTC_TIMESTAMP(6)"}).AddRow(0, "enabled", time.Now().UTC()))
 	mock.ExpectQuery(`SELECT @@performance_schema`).WillReturnRows(sqlmock.NewRows([]string{"ps"}).AddRow("1"))
 	mock.ExpectQuery(`SELECT DIGEST FROM performance_schema\.events_statements_summary_by_digest LIMIT 1`).WillReturnRows(sqlmock.NewRows([]string{"DIGEST"}))
 

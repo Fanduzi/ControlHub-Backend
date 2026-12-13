@@ -549,8 +549,8 @@ func TestV180Wave1_MariaDB114_LiveTarget_LegacyLocks_And_NumericMetrics(t *testi
 	if ov.Server.Flavor != model.DBDiagFlavorMariaDB {
 		t.Fatalf("MariaDB flavor = %q, want mariadb", ov.Server.Flavor)
 	}
-	if ov.Deadlocks.Status != model.DBDiagCapAvailable || !ov.Deadlocks.MetricEnabled || ov.Deadlocks.TotalCount == nil {
-		t.Fatalf("MariaDB enabled lock_deadlocks must report available with non-nil count, got %+v", ov.Deadlocks)
+	if ov.Deadlocks.Status != model.DBDiagCapAvailable || !ov.Deadlocks.MetricEnabled || ov.Deadlocks.TotalCount == nil || ov.Deadlocks.MeasuredAt == nil {
+		t.Fatalf("MariaDB enabled lock_deadlocks must report available with non-nil count and target MeasuredAt, got %+v", ov.Deadlocks)
 	}
 	if ov.Replication.Status != model.DBDiagCapAvailable || ov.Replication.Role != model.DBDiagRoleStandalone {
 		t.Fatalf("MariaDB SHOW ALL REPLICAS STATUS unexpected: %+v", ov.Replication)
@@ -644,8 +644,8 @@ func TestV180Wave1_MySQL57_LiveTarget_LegacyLocks_And_SlaveStatus(t *testing.T) 
 	if ov.Replication.Status != model.DBDiagCapAvailable || ov.Replication.Role != model.DBDiagRoleStandalone {
 		t.Fatalf("MySQL 5.7 SHOW SLAVE STATUS unexpected: %+v", ov.Replication)
 	}
-	if ov.Deadlocks.Status != model.DBDiagCapAvailable || !ov.Deadlocks.MetricEnabled || ov.Deadlocks.TotalCount == nil {
-		t.Fatalf("MySQL 5.7 deadlocks unexpected: %+v", ov.Deadlocks)
+	if ov.Deadlocks.Status != model.DBDiagCapAvailable || !ov.Deadlocks.MetricEnabled || ov.Deadlocks.TotalCount == nil || ov.Deadlocks.MeasuredAt == nil {
+		t.Fatalf("MySQL 5.7 deadlocks must report available with non-nil count and target MeasuredAt, got %+v", ov.Deadlocks)
 	}
 	assertLockWaitEdgeAndAgeInBounds(t, "MySQL 5.7 (TZ=Asia/Shanghai)", ov, bID, wID)
 

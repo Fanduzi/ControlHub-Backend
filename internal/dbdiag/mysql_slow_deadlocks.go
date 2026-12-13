@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/fan/controlhub/internal/model"
 )
@@ -21,19 +22,22 @@ func CollectMySQLDeadlocks(ctx context.Context, db *sql.DB, info ServerInfo) (mo
 
 	var count sql.NullInt64
 	var stateCol sql.NullString
+	var measuredAt sql.NullTime
 	query := `
-		SELECT COUNT, STATUS
+		SELECT COUNT, STATUS, UTC_TIMESTAMP(6)
 		FROM information_schema.INNODB_METRICS
 		WHERE NAME = 'lock_deadlocks'
+		LIMIT 1
 	`
 	if info.Flavor == model.DBDiagFlavorMariaDB {
 		query = `
-			SELECT COUNT, ENABLED
+			SELECT COUNT, ENABLED, UTC_TIMESTAMP(6)
 			FROM information_schema.INNODB_METRICS
 			WHERE NAME = 'lock_deadlocks'
+			LIMIT 1
 		`
 	}
-	err := db.QueryRowContext(ctx, query).Scan(&count, &stateCol)
+	err := db.QueryRowContext(ctx, query).Scan(&count, &stateCol, &measuredAt)
 	if err != nil {
 		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
 			return out, err
@@ -61,6 +65,10 @@ func CollectMySQLDeadlocks(ctx context.Context, db *sql.DB, info ServerInfo) (mo
 	if count.Valid && count.Int64 >= 0 {
 		v := uint64(count.Int64)
 		out.TotalCount = &v
+		if measuredAt.Valid {
+			ts := measuredAt.Time.UTC().Truncate(time.Microsecond)
+			out.MeasuredAt = &ts
+		}
 	}
 	return out, nil
 }

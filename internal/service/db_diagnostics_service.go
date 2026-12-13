@@ -408,6 +408,21 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 		return model.DBDiagOverviewResponse{}, ErrDBDiagUnreachable
 	}
 
+	// Ensure every measurable deadlock observation carries a normalized UTC
+	// microsecond measurement timestamp (preferring the target server clock read
+	// in the same SELECT as INNODB_METRICS.COUNT).
+	var deadlockMeasuredAt *time.Time
+	if ov.Deadlocks.TotalCount != nil {
+		if ov.Deadlocks.MeasuredAt != nil && !ov.Deadlocks.MeasuredAt.IsZero() {
+			ts := ov.Deadlocks.MeasuredAt.UTC().Truncate(time.Microsecond)
+			deadlockMeasuredAt = &ts
+		} else {
+			ts := ov.CapturedAt.UTC().Truncate(time.Microsecond)
+			deadlockMeasuredAt = &ts
+		}
+		ov.Deadlocks.MeasuredAt = deadlockMeasuredAt
+	}
+
 	// Atomically serialize deadlock-delta baseline resolution and snapshot
 	// persistence under the target row lock (strictly outside remote I/O).
 	// If the binding was deleted or rebound while collection was in flight,
@@ -425,6 +440,7 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 		MaxTrxAgeSec:       ov.Locks.MaxTrxAgeSec,
 		ReplicationLagMs:   ov.Replication.MaxLagMs,
 		DeadlockTotal:      ov.Deadlocks.TotalCount,
+		DeadlockMeasuredAt: deadlockMeasuredAt,
 		SummaryJSON:        buildSafeSnapshotSummaryJSON(ov),
 		ErrorCode:          ov.ErrorCode,
 		FinalizeWithDelta: func(delta *uint64) (string, string) {

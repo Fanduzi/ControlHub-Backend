@@ -386,35 +386,52 @@ func (r *DBDiagnosticsRepository) RecordOverviewSnapshot(
 
 	var delta *uint64
 	if snap.DeadlockTotal != nil {
+		measuredTime := capturedAt
+		if snap.DeadlockMeasuredAt != nil && !snap.DeadlockMeasuredAt.IsZero() {
+			measuredTime = snap.DeadlockMeasuredAt.UTC().Truncate(time.Microsecond)
+		}
+		measuredAtStr := service.FormatDBDiagMeasuredAt(measuredTime)
+
+		const measurableDeadlockFilter = `
+			and json_type(json_extract(summary_json, '$.deadlockTotal')) in ('INTEGER', 'UNSIGNED INTEGER')
+			and json_type(json_extract(summary_json, '$.deadlockMeasuredAt')) = 'STRING'
+		`
+		const measuredAtExpr = `json_unquote(json_extract(summary_json, '$.deadlockMeasuredAt')) collate utf8mb4_0900_bin`
+
+		// Both hasNewer and priorBaseline apply the EXACT same measurable-row
+		// eligibility predicate and order strictly by target-server measurement
+		// time (summary_json.deadlockMeasuredAt) so non-measurable snapshots
+		// (unreachable/disabled) never suppress deltas and reversed request vs
+		// measurement interleavings never double-count or fabricate resets.
 		var hasNewer bool
 		if err := tx.QueryRowContext(ctx, `
 			select exists(
 				select 1
 				from db_diagnostic_snapshots
-				where resource_id = ? and target_generation = ? and captured_at > ?
+				where resource_id = ? and target_generation = ?
+				`+measurableDeadlockFilter+`
+				  and `+measuredAtExpr+` > ?
 				limit 1
 			)
-		`, snap.ResourceID, lockedGen, capturedAt).Scan(&hasNewer); err != nil {
-			return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("check newer db diagnostic snapshots: %w", err)
+		`, snap.ResourceID, lockedGen, measuredAtStr).Scan(&hasNewer); err != nil {
+			return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("check newer measurable db diagnostic snapshots: %w", err)
 		}
-		// Out-of-order late completions must not double-count deltas already
-		// accounted for by a newer committed snapshot.
 		if !hasNewer {
 			var prevSummaryRaw []byte
 			prevErr := tx.QueryRowContext(ctx, `
 				select summary_json
 				from db_diagnostic_snapshots
 				where resource_id = ? and target_generation = ?
-				  and captured_at <= ?
-				  and json_extract(summary_json, '$.deadlockTotal') is not null
-				order by captured_at desc, id desc
+				`+measurableDeadlockFilter+`
+				  and `+measuredAtExpr+` <= ?
+				order by `+measuredAtExpr+` desc, id desc
 				limit 1
-			`, snap.ResourceID, lockedGen, capturedAt).Scan(&prevSummaryRaw)
+			`, snap.ResourceID, lockedGen, measuredAtStr).Scan(&prevSummaryRaw)
 			if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
 				return service.DBDiagOverviewSnapshotWriteResult{}, fmt.Errorf("read prior deadlock baseline snapshot: %w", prevErr)
 			}
 			if prevErr == nil {
-				if prevTotal, ok := service.ExtractDeadlockTotalFromSummary(prevSummaryRaw); ok && *snap.DeadlockTotal >= prevTotal {
+				if prevTotal, _, ok := service.ExtractDeadlockMeasurementFromSummary(prevSummaryRaw); ok && *snap.DeadlockTotal >= prevTotal {
 					d := *snap.DeadlockTotal - prevTotal
 					delta = &d
 				}
