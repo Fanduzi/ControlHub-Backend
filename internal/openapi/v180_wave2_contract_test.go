@@ -2,6 +2,7 @@ package openapi_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -50,6 +51,30 @@ func TestOpenAPIV180Wave2RemediationAndMultiEngineContract(t *testing.T) {
 	totpProp := reqSchema.Properties["totpCode"]
 	if totpProp == nil || totpProp.Value == nil || !totpProp.Value.WriteOnly {
 		t.Fatal("DBRemediationCreateRequest.totpCode must be writeOnly")
+	}
+
+	// Verify scheduled job creation docs accurately reflect 5 kinds and 60s floor for db_diagnostics_sweep (P1-18).
+	schedPath := doc.Paths.Find("/ops/schedules")
+	if schedPath == nil || schedPath.Post == nil {
+		t.Fatal("missing POST /ops/schedules")
+	}
+	desc := schedPath.Post.Description
+	if !strings.Contains(desc, "five closed job kinds") || !strings.Contains(desc, "db_diagnostics_sweep") {
+		t.Fatalf("POST /admin/scheduled-jobs description out of sync: %q", desc)
+	}
+
+	// Verify idempotencyKey pattern matches Go ValidateDBRemediationIdempotencyKey (P1-18).
+	idemProp := reqSchema.Properties["idempotencyKey"]
+	if idemProp == nil || idemProp.Value == nil || idemProp.Value.Pattern != `^[A-Za-z0-9._:-]{1,64}$` {
+		t.Fatalf("DBRemediationCreateRequest.idempotencyKey pattern = %v, want ^[A-Za-z0-9._:-]{1,64}$", idemProp)
+	}
+
+	// Verify strict typed non-secret config schemas forbid unknown fields (P1-16).
+	for _, schemaName := range []string{"DBDiagTiCDCConfig", "DBDiagBinlogServerConfig"} {
+		ref := doc.Components.Schemas[schemaName]
+		if ref == nil || ref.Value == nil || ref.Value.AdditionalProperties.Has == nil || *ref.Value.AdditionalProperties.Has {
+			t.Fatalf("%s must define additionalProperties: false", schemaName)
+		}
 	}
 
 	// Verify DBRemediationAction never exposes raw observationHandle or totpCode.

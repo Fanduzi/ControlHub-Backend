@@ -66,11 +66,11 @@ func (s *DBDiagnosticsService) CreateTarget(ctx context.Context, actor Authentic
 	if err != nil {
 		return model.DBDiagTarget{}, err
 	}
-	ticdcCfg, err := model.ValidateNonSecretOptionalJSON("ticdcConfig", req.TiCDCConfig)
+	ticdcCfg, err := dbdiag.ValidateAndCanonicalizeTiCDCConfig(req.TiCDCConfig, s.dsnPolicy(dbDiagProdTimeout))
 	if err != nil {
 		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
-	binlogCfg, err := model.ValidateNonSecretOptionalJSON("binlogServerConfig", req.BinlogServerConfig)
+	binlogCfg, err := dbdiag.ValidateAndCanonicalizeBinlogServerConfig(req.BinlogServerConfig, s.dsnPolicy(dbDiagProdTimeout))
 	if err != nil {
 		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
 	}
@@ -175,14 +175,14 @@ func (s *DBDiagnosticsService) UpdateTarget(ctx context.Context, actor Authentic
 		next.MonitoredReplicaResourceIDs = replicas
 	}
 	if req.TiCDCConfigSet {
-		cfg, cErr := model.ValidateNonSecretOptionalJSON("ticdcConfig", req.TiCDCConfig)
+		cfg, cErr := dbdiag.ValidateAndCanonicalizeTiCDCConfig(req.TiCDCConfig, s.dsnPolicy(dbDiagProdTimeout))
 		if cErr != nil {
 			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, cErr)
 		}
 		next.TiCDCConfig = cfg
 	}
 	if req.BinlogServerConfigSet {
-		cfg, cErr := model.ValidateNonSecretOptionalJSON("binlogServerConfig", req.BinlogServerConfig)
+		cfg, cErr := dbdiag.ValidateAndCanonicalizeBinlogServerConfig(req.BinlogServerConfig, s.dsnPolicy(dbDiagProdTimeout))
 		if cErr != nil {
 			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, cErr)
 		}

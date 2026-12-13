@@ -3,35 +3,76 @@ package dbdiag
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/fan/controlhub/internal/model"
 )
 
-// DetectTiDBGlobalKill checks whether @@global.tidb_enable_global_kill is enabled
-// (default true in TiDB v6.1+, required for safe cross-node KILL TIDB).
-func DetectTiDBGlobalKill(ctx context.Context, db *sql.DB) (*bool, error) {
-	var raw sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT @@global.tidb_enable_global_kill`).Scan(&raw); err == nil {
-		v := parseMySQLBoolString(raw.String)
-		return &v, nil
-	} else if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
-		return nil, err
-	}
-
-	var name, val sql.NullString
-	if err := db.QueryRowContext(ctx, `SHOW VARIABLES LIKE 'tidb_enable_global_kill'`).Scan(&name, &val); err == nil {
-		v := parseMySQLBoolString(val.String)
-		return &v, nil
-	} else if err != sql.ErrNoRows && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(err)) {
-		return nil, err
-	}
-	return nil, nil
+type sqlQueryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func parseMySQLBoolString(s string) bool {
-	v := strings.ToLower(strings.TrimSpace(s))
-	return v == "1" || v == "on" || v == "true"
+// TiDBConfigInfo holds non-sensitive runtime settings parsed from TiDB's
+// read-only @@tidb_config JSON system variable (no SUPER required).
+type TiDBConfigInfo struct {
+	GlobalKill    *bool
+	LocalInstance string
+}
+
+// InspectTiDBConfig reads SELECT @@tidb_config (supported in TiDB v7.5 LTS and
+// v8.5+ without SUPER) and extracts enable-global-kill and the local node's
+// advertise-address:port identity.
+func InspectTiDBConfig(ctx context.Context, q sqlQueryRower) (TiDBConfigInfo, error) {
+	var raw sql.NullString
+	if err := q.QueryRowContext(ctx, `SELECT @@tidb_config`).Scan(&raw); err != nil {
+		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
+			return TiDBConfigInfo{}, err
+		}
+		return TiDBConfigInfo{}, nil
+	}
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return TiDBConfigInfo{}, nil
+	}
+	var parsed struct {
+		EnableGlobalKill *bool  `json:"enable-global-kill"`
+		AdvertiseAddress string `json:"advertise-address"`
+		Host             string `json:"host"`
+		Port             int    `json:"port"`
+	}
+	if err := json.Unmarshal([]byte(raw.String), &parsed); err != nil {
+		return TiDBConfigInfo{}, nil
+	}
+	info := TiDBConfigInfo{
+		GlobalKill: parsed.EnableGlobalKill,
+	}
+	addr := strings.TrimSpace(parsed.AdvertiseAddress)
+	if addr == "" || addr == "0.0.0.0" || addr == "::" {
+		host := strings.TrimSpace(parsed.Host)
+		if host != "" && host != "0.0.0.0" && host != "::" {
+			addr = host
+		}
+	}
+	if addr != "" && parsed.Port > 0 && parsed.Port <= 65535 {
+		if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
+			info.LocalInstance = fmt.Sprintf("[%s]:%d", addr, parsed.Port)
+		} else {
+			info.LocalInstance = fmt.Sprintf("%s:%d", addr, parsed.Port)
+		}
+	}
+	return info, nil
+}
+
+// DetectTiDBGlobalKill checks enable-global-kill from TiDB's read-only
+// @@tidb_config JSON system variable (default true in TiDB v6.1+, required for
+// safe cross-node KILL TIDB).
+func DetectTiDBGlobalKill(ctx context.Context, q sqlQueryRower) (*bool, error) {
+	info, err := InspectTiDBConfig(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	return info.GlobalKill, nil
 }
 
 // ProbeTiDBCapabilities inspects least-privilege grants (never requiring SUPER
@@ -131,7 +172,7 @@ func ProbeTiDBCapabilities(ctx context.Context, db *sql.DB, info ServerInfo, cre
 	caps.DDLJobs = ddlCap
 
 	if globalKill != nil && !*globalKill {
-		warnings = append(warnings, "tidb_enable_global_kill is OFF; cross-node TiDB kill actions will fail closed")
+		warnings = append(warnings, "TiDB enable-global-kill is false in @@tidb_config; cross-node TiDB kill actions will fail closed")
 	}
 	if warnings == nil {
 		warnings = []string{}

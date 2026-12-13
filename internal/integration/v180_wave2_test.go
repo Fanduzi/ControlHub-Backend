@@ -327,6 +327,9 @@ func TestV180Wave2_PostgreSQLLiveDiagnostics_And_ControlledRemediation(t *testin
 	if len(ov.Locks.BlockingWaits) == 0 {
 		t.Fatalf("expected non-empty PG blockingWaits edges: %+v", ov.Locks)
 	}
+	if ov.Locks.MaxLockWaitMs == nil || *ov.Locks.MaxLockWaitMs < 0 || *ov.Locks.MaxLockWaitMs > 30000 {
+		t.Fatalf("expected PG MaxLockWaitMs derived from pg_locks.waitstart in [0,30000], got %v", ov.Locks.MaxLockWaitMs)
+	}
 	if ov.Replication.PGInactiveSlotCount == nil || *ov.Replication.PGInactiveSlotCount < 1 || len(ov.Replication.PGSlots) == 0 {
 		t.Fatalf("expected ch_v180_inactive_slot in PGSlots, got count=%v slots=%+v", ov.Replication.PGInactiveSlotCount, ov.Replication.PGSlots)
 	}
@@ -454,10 +457,18 @@ func TestV180Wave2_PostgreSQLLiveDiagnostics_And_ControlledRemediation(t *testin
 	// Verify atomic audit_events & ops_event_outbox exist AND contain ZERO raw reason sentinel!
 	var auditCnt, outboxCnt int
 	var auditLeak, outboxLeak int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event_type = 'db.remediation.executed'`).Scan(&auditCnt)
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE aggregate_type = 'db_remediation' AND event_type = 'db.remediation.executed'`).Scan(&outboxCnt)
-	_ = db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE changes_json LIKE ?`, "%"+pgReasonSentinel+"%").Scan(&auditLeak)
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE payload_json LIKE ?`, "%"+pgReasonSentinel+"%").Scan(&outboxLeak)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE event_type = 'db.remediation.executed'`).Scan(&auditCnt); err != nil {
+		t.Fatalf("count audit_events: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE aggregate_type = 'db_remediation' AND event_type = 'db.remediation.executed'`).Scan(&outboxCnt); err != nil {
+		t.Fatalf("count ops_event_outbox: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_events WHERE CAST(changes AS CHAR) LIKE ?`, "%"+pgReasonSentinel+"%").Scan(&auditLeak); err != nil {
+		t.Fatalf("check audit_events reason leak: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ops_event_outbox WHERE CAST(payload_json AS CHAR) LIKE ?`, "%"+pgReasonSentinel+"%").Scan(&outboxLeak); err != nil {
+		t.Fatalf("check ops_event_outbox reason leak: %v", err)
+	}
 	if auditCnt < 1 || outboxCnt < 1 || auditLeak != 0 || outboxLeak != 0 {
 		t.Fatalf("audit/outbox check failed: auditCnt=%d outboxCnt=%d auditLeak=%d outboxLeak=%d", auditCnt, outboxCnt, auditLeak, outboxLeak)
 	}
@@ -509,6 +520,17 @@ func TestV180Wave2_PostgreSQLLiveDiagnostics_And_ControlledRemediation(t *testin
 	})
 	if staleRec.Code != http.StatusConflict || !strings.Contains(staleRec.Body.String(), `"error":"db_session_changed"`) {
 		t.Fatalf("stale session cancel = %d %s, want 409 db_session_changed", staleRec.Code, staleRec.Body.String())
+	}
+	// Replay of the exact same idempotencyKey + staleHandle MUST preserve HTTP 409 db_session_changed (P1-18)!
+	staleReplayRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/databases/%d/remediations", pgRes.ID), adminToken, map[string]any{
+		"actionKind":        "pg_cancel_backend",
+		"observationHandle": staleHandle,
+		"reason":            "stale session replay check",
+		"idempotencyKey":    "pg-cancel-stale-3",
+		"totpCode":          nextStepTOTPCode(t, totpSecret, clk),
+	})
+	if staleReplayRec.Code != http.StatusConflict || !strings.Contains(staleReplayRec.Body.String(), `"error":"db_session_changed"`) {
+		t.Fatalf("stale session idempotent replay = %d %s, want 409 db_session_changed", staleReplayRec.Code, staleReplayRec.Body.String())
 	}
 
 	// 4f. GET /databases/{id}/remediations lists both persisted actions (observed_ended + rejected_stale).
@@ -594,13 +616,13 @@ func TestV180Wave2_MySQLRemediation_SweepAutoIncident_Retention_And_BinlogServer
 		}
 		switch r.URL.Path {
 		case "/api/sources/lookup":
-			_, _ = w.Write([]byte(`{"taskId":"task-mysql-w2"}`))
+			_, _ = w.Write([]byte(`{"host":"127.0.0.1","port":3306,"exists":true,"count":1,"task_ids":["task-mysql-w2"]}`))
 		case "/api/tasks/task-mysql-w2/replication":
-			_, _ = w.Write([]byte(`{"state":"running","workerId":"worker-1","lagSeconds":2,"lastEventAt":"2026-12-13T10:00:00Z","uploadFailureCount":1,"lastError":"` + binlogErrLeak + `"}`))
+			_, _ = w.Write([]byte(`{"task_id":"task-mysql-w2","state":"RUNNING","status":"NORMAL","has_progress":true,"delay_seconds":2,"last_event_at":"2026-12-13T10:00:00Z","last_error":"` + binlogErrLeak + `"}`))
 		case "/api/tasks/task-mysql-w2/window":
-			_, _ = w.Write([]byte(`{"windowStartAt":"2026-12-01T00:00:00Z","windowEndAt":"2026-12-13T10:00:00Z"}`))
+			_, _ = w.Write([]byte(`{"continuous":true,"earliest":"2026-12-01T00:00:00Z","latest":"2026-12-13T10:00:00Z","breaks":[]}`))
 		case "/api/tasks/task-mysql-w2/findings":
-			_, _ = w.Write([]byte(`{"items":[{"severity":"warning","status":"open","message":"` + binlogErrLeak + `"}]}`))
+			_, _ = w.Write([]byte(`[{"task_id":"task-mysql-w2","kind":"UPLOAD_UNVERIFIED","subject":"bin.0001","severity":"WARNING","detail":"` + binlogErrLeak + `"}]`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -712,7 +734,10 @@ func TestV180Wave2_MySQLRemediation_SweepAutoIncident_Retention_And_BinlogServer
 		}
 		var o model.DBDiagOverviewResponse
 		_ = json.Unmarshal(rec.Body.Bytes(), &o)
-		if o.BinlogBackup == nil || o.BinlogBackup.Status != model.DBDiagExtStatusAvailable || o.BinlogBackup.TaskID != "task-mysql-w2" || o.BinlogBackup.OpenFindingsCount != 1 {
+		if o.BinlogBackup == nil || o.BinlogBackup.Status != model.DBDiagExtStatusAvailable ||
+			o.BinlogBackup.TaskID != "task-mysql-w2" || o.BinlogBackup.OpenFindingsCount != 1 ||
+			o.BinlogBackup.UploadFailureCount != 1 || o.BinlogBackup.LagSeconds == nil || *o.BinlogBackup.LagSeconds != 2 ||
+			o.BinlogBackup.WindowContinuous == nil || !*o.BinlogBackup.WindowContinuous {
 			t.Fatalf("unexpected BinlogBackup summary: %+v", o.BinlogBackup)
 		}
 		for _, s := range o.Locks.Sessions {
@@ -885,5 +910,192 @@ func TestV180Wave2_CrossVersionUpgrade61To62AndRollback(t *testing.T) {
 		if err != nil || ver != 62 {
 			t.Fatalf("round %d version after up = (%d, %v), want 62", round, ver, err)
 		}
+	}
+}
+
+func TestV180Wave2_ScopedRetentionAntiStarvationAndStaleRebindIncidentGuard(t *testing.T) {
+	ctx := context.Background()
+	db := setupIsolatedV160DB(t, "ch_v180_w2_scope_starve")
+	adminDB := setupTestDB(t)
+
+	const (
+		roUser = "v180_w2_scope_ro"
+		roPass = "w2-scope-ro-pass-123"
+	)
+	mustExec(t, adminDB, fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, roUser))
+	mustExec(t, adminDB, fmt.Sprintf(`CREATE USER '%s'@'%%' IDENTIFIED BY '%s'`, roUser, roPass))
+	t.Cleanup(func() { _, _ = adminDB.Exec(fmt.Sprintf(`DROP USER IF EXISTS '%s'@'%%'`, roUser)) })
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT PROCESS, REPLICATION CLIENT ON *.* TO '%s'@'%%'`, roUser))
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT ON performance_schema.* TO '%s'@'%%'`, roUser))
+
+	dsnCfg, err := mysqldriver.ParseDSN(globalEnv.dsn)
+	if err != nil {
+		t.Fatalf("parse global dsn: %v", err)
+	}
+	dsnHost, dsnPortStr, _ := net.SplitHostPort(dsnCfg.Addr)
+	dsnPort, _ := strconv.Atoi(dsnPortStr)
+	mkDSN := func(host string, port int) string {
+		c := *dsnCfg
+		c.User = roUser
+		c.Passwd = roPass
+		c.DBName = ""
+		c.Addr = net.JoinHostPort(host, strconv.Itoa(port))
+		c.MultiStatements = false
+		return c.FormatDSN()
+	}
+
+	// Ensure two distinct environments (envA, envB) so we can test disjoint AccessScopes.
+	var envA, envB, ownerID uint64
+	if err := db.QueryRow(`SELECT id FROM environments ORDER BY id ASC LIMIT 1`).Scan(&envA); err != nil {
+		t.Fatalf("select envA: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM environments WHERE id <> ? ORDER BY id ASC LIMIT 1`, envA).Scan(&envB); err != nil {
+		t.Fatalf("select envB: %v", err)
+	}
+	if err := db.QueryRow(`SELECT id FROM owners ORDER BY id ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("select owner: %v", err)
+	}
+
+	resRepo := mysql.NewResourceRepository(db)
+	resDrift, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "w2-drift-target-1", ResourceType: "database_instance",
+		EnvironmentID: envA, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateResource(resDrift): %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, resDrift.ID, "mysql", "8.4", dsnHost, dsnPort, "primary"); err != nil {
+		t.Fatalf("UpsertDatabaseInstanceProfile(resDrift): %v", err)
+	}
+	resHealthy, err := resRepo.CreateResource(ctx, model.ResourceCreateInput{
+		Name: "w2-healthy-target-2", ResourceType: "database_instance",
+		EnvironmentID: envB, OwnerID: ownerID, LifecycleStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateResource(resHealthy): %v", err)
+	}
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, resHealthy.ID, "mysql", "8.4", dsnHost, dsnPort, "primary"); err != nil {
+		t.Fatalf("UpsertDatabaseInstanceProfile(resHealthy): %v", err)
+	}
+
+	// Two independent HA replicas sharing the same ControlHub DB.
+	cfg := config.Config{
+		JWTSecret: authzIntegrationSecret,
+		DBDiagnostics: config.DBDiagnosticsConfig{
+			IsProduction:  false,
+			AllowPrivate:  true,
+			AllowLoopback: true,
+		},
+	}
+	depsA, partsA := serverboot.Build(db, cfg)
+	defer partsA.Close()
+	_, partsB := serverboot.Build(db, cfg)
+	defer partsB.Close()
+
+	adminEmail := "v180-w2-scope-admin@example.com"
+	_ = insertAuthzTestUser(t, db, adminEmail, "admin")
+	routerA := api.NewRouter(depsA)
+	adminToken := mustLogin(t, routerA, adminEmail, "secret123")
+
+	cRO := doWave2JSON(t, routerA, http.MethodPost, "/admin/db-diagnostic-credentials", adminToken, map[string]any{
+		"name": "w2-scope-ro", "engine": "mysql", "credentialKind": "diagnostic_ro", "dsn": mkDSN(dsnHost, dsnPort),
+	})
+	if cRO.Code != http.StatusCreated {
+		t.Fatalf("create ro cred = %d %s", cRO.Code, cRO.Body.String())
+	}
+	var roCred model.DBDiagCredential
+	_ = json.Unmarshal(cRO.Body.Bytes(), &roCred)
+
+	for _, resID := range []uint64{resDrift.ID, resHealthy.ID} {
+		bRec := doWave2JSON(t, routerA, http.MethodPost, "/admin/db-diagnostic-targets", adminToken, map[string]any{
+			"resourceId": resID, "engine": "mysql", "diagCredentialId": roCred.ID, "autoIncidentEnabled": true,
+		})
+		if bRec.Code != http.StatusCreated {
+			t.Fatalf("bind target %d = %d %s", resID, bRec.Code, bRec.Body.String())
+		}
+	}
+
+	// 1. P0-4: Scoped snapshot retention pruning MUST NEVER cross team/environment boundaries, and deny-all deletes 0!
+	for _, resID := range []uint64{resDrift.ID, resHealthy.ID} {
+		if _, err := db.Exec(`
+			INSERT INTO db_diagnostic_snapshots (
+				resource_id, target_generation, engine, server_flavor, captured_at, status, summary_json
+			) VALUES (?, 1, 'mysql', 'mysql_84', DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 DAY), 'healthy', JSON_OBJECT('status','healthy'))
+		`, resID); err != nil {
+			t.Fatalf("seed 10d snapshot for res %d: %v", resID, err)
+		}
+	}
+	diagRepo := mysql.NewDBDiagnosticsRepository(db)
+	cutoff1d := time.Now().UTC().Add(-24 * time.Hour)
+
+	denyAllCtx := model.WithAccessScope(ctx, model.ScopedAccessScope(nil))
+	if prunedDeny, err := diagRepo.PruneOldSnapshots(denyAllCtx, cutoff1d, 100); err != nil || prunedDeny != 0 {
+		t.Fatalf("deny-all prune = (%d, %v), want (0, nil)", prunedDeny, err)
+	}
+	envACtx := model.WithAccessScope(ctx, model.ScopedAccessScope([]model.AccessScopeRule{{EnvironmentID: &envA}}))
+	if prunedEnvA, err := diagRepo.PruneOldSnapshots(envACtx, cutoff1d, 100); err != nil || prunedEnvA != 1 {
+		t.Fatalf("envA scoped prune = (%d, %v), want (1, nil)", prunedEnvA, err)
+	}
+	var cntEnvA, cntEnvB int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE resource_id = ?`, resDrift.ID).Scan(&cntEnvA); err != nil {
+		t.Fatalf("count envA snapshots: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM db_diagnostic_snapshots WHERE resource_id = ?`, resHealthy.ID).Scan(&cntEnvB); err != nil {
+		t.Fatalf("count envB snapshots: %v", err)
+	}
+	if cntEnvA != 0 || cntEnvB != 1 {
+		t.Fatalf("scoped retention leaked across envs: envA=%d (want 0), envB=%d (want 1)", cntEnvA, cntEnvB)
+	}
+
+	// Clean envB's seeded snapshot so both targets start fresh for anti-starvation check.
+	if _, err := db.Exec(`DELETE FROM db_diagnostic_snapshots`); err != nil {
+		t.Fatalf("clear snapshots: %v", err)
+	}
+
+	// 2. P0-5: Drift resDrift's live CMDB port so Replica A permanently skips it, then verify Replica B reaches resHealthy!
+	if err := resRepo.UpsertDatabaseInstanceProfile(ctx, resDrift.ID, "mysql", "8.4", dsnHost, dsnPort+1000, "primary"); err != nil {
+		t.Fatalf("drift resDrift endpoint: %v", err)
+	}
+	globalCtx := model.WithAccessScope(ctx, model.UnrestrictedAccessScope())
+	sumA, err := partsA.DBDiagnosticsService.RunSweep(globalCtx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 30})
+	if err != nil {
+		t.Fatalf("Replica A RunSweep: %v", err)
+	}
+	if sumA.Selected != 1 || sumA.Skipped != 1 || sumA.Probed != 0 {
+		t.Fatalf("Replica A expected skip of drifting target 1, got %+v", sumA)
+	}
+	sumB, err := partsB.DBDiagnosticsService.RunSweep(globalCtx, model.DBDiagnosticsSweepJobConfig{MaxTargetsPerRun: 1, RetentionDays: 30})
+	if err != nil {
+		t.Fatalf("Replica B RunSweep: %v", err)
+	}
+	if sumB.Selected != 1 || sumB.Probed != 1 {
+		t.Fatalf("Replica B starved behind drifting target 1 instead of rotating to target 2: %+v", sumB)
+	}
+
+	// 3. P1-12: Stale generation/version incident guard under FOR SHARE prevents creating incident after concurrent rebind!
+	if _, err := db.Exec(`UPDATE db_diagnostic_targets SET target_generation = target_generation + 1, version = version + 1 WHERE resource_id = ?`, resHealthy.ID); err != nil {
+		t.Fatalf("simulate concurrent rebind: %v", err)
+	}
+	if incID, created, err := diagRepo.UpsertDBDiagAutoIncident(globalCtx, service.DBDiagIncidentSignal{
+		ResourceID:            resHealthy.ID,
+		Engine:                model.DBDiagEngineMySQL,
+		Category:              "lock_wait_storm",
+		Severity:              "p2",
+		Summary:               "stale generation sample should be ignored",
+		ExpectedGeneration:    1,
+		ExpectedTargetVersion: 1,
+	}, time.Now().UTC()); err != nil || created || incID != 0 {
+		t.Fatalf("stale generation incident guard failed: id=%d created=%v err=%v, want (0, false, nil)", incID, created, err)
+	}
+	if incID, created, err := diagRepo.UpsertDBDiagAutoIncident(globalCtx, service.DBDiagIncidentSignal{
+		ResourceID:            resHealthy.ID,
+		Engine:                model.DBDiagEngineMySQL,
+		Category:              "lock_wait_storm",
+		Severity:              "p2",
+		Summary:               "current generation sample creates incident",
+		ExpectedGeneration:    2,
+		ExpectedTargetVersion: 2,
+	}, time.Now().UTC()); err != nil || !created || incID == 0 {
+		t.Fatalf("current generation incident creation failed: id=%d created=%v err=%v, want (>0, true, nil)", incID, created, err)
 	}
 }

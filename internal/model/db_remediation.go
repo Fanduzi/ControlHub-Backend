@@ -64,32 +64,44 @@ type DBRemediationCreateRequest struct {
 
 // DBRemediationAction is one durable governed database remediation ledger record.
 type DBRemediationAction struct {
-	ID               uint64          `json:"id"`
-	ActionKey        string          `json:"actionKey"`
-	IdempotencyKey   string          `json:"idempotencyKey"`
-	ResourceID       uint64          `json:"resourceId"`
-	TargetGeneration uint64          `json:"targetGeneration"`
-	Engine           string          `json:"engine"`
-	ActionKind       string          `json:"actionKind"`
-	TargetSessionRef string          `json:"targetSessionRef"`
-	FingerprintJSON  json.RawMessage `json:"fingerprintJson"`
-	Reason           string          `json:"reason"`
-	ActorUserID      uint64          `json:"actorUserId"`
-	StepUpProofRef   string          `json:"stepUpProofRef"`
-	Status           string          `json:"status"`
-	OutcomeCode      *string         `json:"outcomeCode"`
-	OutcomeSummary   string          `json:"outcomeSummary"`
-	LinkedIncidentID *uint64         `json:"linkedIncidentId"`
-	CreatedAt        time.Time       `json:"createdAt"`
-	UpdatedAt        time.Time       `json:"updatedAt"`
+	ID                      uint64          `json:"id"`
+	ActionKey               string          `json:"actionKey"`
+	IdempotencyKey          string          `json:"idempotencyKey"`
+	ResourceID              uint64          `json:"resourceId"`
+	TargetGeneration        uint64          `json:"targetGeneration"`
+	Engine                  string          `json:"engine"`
+	ActionKind              string          `json:"actionKind"`
+	TargetSessionRef        string          `json:"targetSessionRef"`
+	ObservationHandleSHA256 string          `json:"-"`
+	FingerprintJSON         json.RawMessage `json:"fingerprintJson"`
+	Reason                  string          `json:"reason"`
+	ActorUserID             uint64          `json:"actorUserId"`
+	StepUpProofRef          string          `json:"stepUpProofRef"`
+	Status                  string          `json:"status"`
+	OutcomeCode             *string         `json:"outcomeCode"`
+	OutcomeSummary          string          `json:"outcomeSummary"`
+	LinkedIncidentID        *uint64         `json:"linkedIncidentId"`
+	CreatedAt               time.Time       `json:"createdAt"`
+	UpdatedAt               time.Time       `json:"updatedAt"`
+}
+
+// RedactRemediationActionForScopedViewer strips instance-wide session identity
+// details from a remediation ledger entry for scoped non-admin operators while
+// preserving governance metadata (actionKey, actionKind, status, outcomeCode,
+// actorUserId, timestamps).
+func RedactRemediationActionForScopedViewer(a DBRemediationAction) DBRemediationAction {
+	a.TargetSessionRef = ""
+	a.FingerprintJSON = json.RawMessage("{}")
+	return a
 }
 
 // DBRemediationListResponse is returned by GET /databases/{id}/remediations.
 type DBRemediationListResponse struct {
-	ResourceID       uint64                `json:"resourceId"`
-	TargetGeneration uint64                `json:"targetGeneration"`
-	Items            []DBRemediationAction `json:"items"`
-	PageInfo         PageInfo              `json:"pageInfo"`
+	ResourceID            uint64                `json:"resourceId"`
+	TargetGeneration      uint64                `json:"targetGeneration"`
+	DetailRedactedByScope bool                  `json:"detailRedactedByScope,omitempty"`
+	Items                 []DBRemediationAction `json:"items"`
+	PageInfo              PageInfo              `json:"pageInfo"`
 }
 
 // ValidateDBRemediationActionKind validates a closed remediation action kind.

@@ -47,7 +47,7 @@ func CollectPGReplication(
 	}
 
 	if !inRecovery {
-		replicas, maxLagMs, err := collectPGPrimaryReplication(ctx, conn)
+		replicas, totalReplicas, maxLagMs, err := collectPGPrimaryReplication(ctx, conn)
 		if err != nil {
 			if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 				return out, model.DBDiagCapUnknown, err
@@ -59,7 +59,7 @@ func CollectPGReplication(
 			out.Status = model.DBDiagCapAvailable
 			out.PGReplicas = replicas
 			out.MaxLagMs = maxLagMs
-			if len(replicas) > 0 {
+			if totalReplicas > 0 {
 				out.Role = model.DBDiagRolePrimary
 			} else {
 				out.Role = model.DBDiagRoleStandalone
@@ -82,19 +82,39 @@ func CollectPGReplication(
 		}
 	}
 
-	slots, inactiveCount, maxRetained, slotCap, slotErr := collectPGSlots(ctx, conn, inRecovery)
+	slots, inactiveCount, criticalInactiveCount, maxRetained, slotCap, slotErr := collectPGSlots(ctx, conn, inRecovery)
 	if slotErr != nil {
 		return out, slotCap, slotErr
 	}
 	if slotCap == model.DBDiagCapAvailable {
 		out.PGSlots = slots
 		out.PGInactiveSlotCount = &inactiveCount
+		out.PGCriticalInactiveSlotCount = &criticalInactiveCount
 		out.PGMaxSlotRetainedBytes = maxRetained
 	}
 	return out, slotCap, nil
 }
 
-func collectPGPrimaryReplication(ctx context.Context, conn *pgx.Conn) ([]model.DBDiagPGReplicaItem, *int64, error) {
+func collectPGPrimaryReplication(ctx context.Context, conn *pgx.Conn) ([]model.DBDiagPGReplicaItem, int64, *int64, error) {
+	// Compute full-fleet replica count and worst lag BEFORE truncating detail rows to 64.
+	var (
+		totalReplicas int64
+		aggMaxLag     sql.NullInt64
+	)
+	if err := conn.QueryRow(ctx, `
+		SELECT COUNT(*)::bigint,
+		       MAX(CASE
+		           WHEN replay_lag IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM replay_lag) * 1000)::bigint)
+		           WHEN LOWER(COALESCE(state, '')) = 'streaming'
+		                AND replay_lsn IS NOT NULL
+		                AND GREATEST(0, pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)::bigint) = 0 THEN 0
+		           ELSE NULL
+		       END)
+		FROM pg_catalog.pg_stat_replication
+	`).Scan(&totalReplicas, &aggMaxLag); err != nil {
+		return nil, 0, nil, err
+	}
+
 	rows, err := conn.Query(ctx, `
 		SELECT COALESCE(application_name, ''),
 		       COALESCE(state, ''),
@@ -117,16 +137,20 @@ func collectPGPrimaryReplication(ctx context.Context, conn *pgx.Conn) ([]model.D
 		           ELSE NULL
 		       END
 		FROM pg_catalog.pg_stat_replication
-		ORDER BY application_name ASC
+		ORDER BY replay_lag DESC NULLS LAST, application_name ASC
 		LIMIT 64
 	`)
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	defer rows.Close()
 
 	items := make([]model.DBDiagPGReplicaItem, 0)
 	var maxLag *int64
+	if aggMaxLag.Valid && aggMaxLag.Int64 >= 0 {
+		v := aggMaxLag.Int64
+		maxLag = &v
+	}
 	for rows.Next() {
 		var (
 			it                                              model.DBDiagPGReplicaItem
@@ -136,7 +160,7 @@ func collectPGPrimaryReplication(ctx context.Context, conn *pgx.Conn) ([]model.D
 			&it.ApplicationName, &it.State, &it.SyncState, &it.SyncPriority,
 			&replayBytes, &writeLagMs, &flushLagMs, &replayLagM,
 		); scanErr != nil {
-			return nil, nil, scanErr
+			return nil, 0, nil, scanErr
 		}
 		it.ApplicationName = sanitizeBoundedText(it.ApplicationName, maxSanitizedFieldLength)
 		it.State = sanitizeBoundedText(it.State, 32)
@@ -162,8 +186,8 @@ func collectPGPrimaryReplication(ctx context.Context, conn *pgx.Conn) ([]model.D
 		// and replay_lsn == pg_current_wal_lsn()) from lagging or disconnected standbys.
 		if strings.EqualFold(it.State, "streaming") && it.ReplayLagMs == nil && it.ReplayLagBytes != nil && *it.ReplayLagBytes == 0 {
 			it.CaughtUpIdle = true
-			zero := int64(0)
 			if maxLag == nil {
+				zero := int64(0)
 				maxLag = &zero
 			}
 		} else if it.ReplayLagMs != nil {
@@ -174,7 +198,10 @@ func collectPGPrimaryReplication(ctx context.Context, conn *pgx.Conn) ([]model.D
 		}
 		items = append(items, it)
 	}
-	return items, maxLag, rows.Err()
+	if int64(len(items)) > totalReplicas {
+		totalReplicas = int64(len(items))
+	}
+	return items, totalReplicas, maxLag, rows.Err()
 }
 
 func collectPGStandbyReplication(ctx context.Context, conn *pgx.Conn) (*model.DBDiagPGWalReceiver, *int64, error) {
@@ -222,11 +249,12 @@ func collectPGStandbyReplication(ctx context.Context, conn *pgx.Conn) (*model.DB
 		return nil, nil, lErr
 	}
 
+	// ReceiveLagBytes stays nil on a standby because the standby cannot locally
+	// know the primary's current WAL LSN. ReplayLagBytes is strictly the local
+	// receive-to-replay delta, and ReplayAgeMs is informational context only.
 	if replayBytes.Valid {
 		v := replayBytes.Int64
 		recv.ReplayLagBytes = &v
-		zero := int64(0)
-		recv.ReceiveLagBytes = &zero
 	}
 	if lastReplay.Valid {
 		ts := lastReplay.Time.UTC()
@@ -237,20 +265,51 @@ func collectPGStandbyReplication(ctx context.Context, conn *pgx.Conn) (*model.DB
 		recv.ReplayAgeMs = &v
 	}
 
-	// Idle caught-up standby: receive_lsn == replay_lsn and receiver is streaming.
+	// Local apply status: streaming and caught up to last received LSN.
+	// Never return ReplayAgeMs (or fabricated 0) as authoritative MaxLagMs on a
+	// standby, so quiet or briefly disconnected standbys never fabricate hours of
+	// lag or false replication_lag incidents.
 	if strings.EqualFold(recv.Status, "streaming") && recv.ReplayLagBytes != nil && *recv.ReplayLagBytes == 0 {
 		recv.CaughtUpIdle = true
-		zero := int64(0)
-		return recv, &zero, nil
 	}
-	return recv, recv.ReplayAgeMs, nil
+	return recv, nil, nil
 }
 
-func collectPGSlots(ctx context.Context, conn *pgx.Conn, inRecovery bool) ([]model.DBDiagPGSlotItem, uint64, *uint64, string, error) {
+func collectPGSlots(ctx context.Context, conn *pgx.Conn, inRecovery bool) ([]model.DBDiagPGSlotItem, uint64, uint64, *uint64, string, error) {
 	refLSNExpr := "pg_current_wal_lsn()"
 	if inRecovery {
 		refLSNExpr = "COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())"
 	}
+
+	// Compute exact inactive counts and MAX single-slot retained WAL bytes
+	// across ALL slots BEFORE truncating detail rows to 100.
+	var (
+		aggInactive, aggCriticalInactive uint64
+		aggMaxRetained                   sql.NullInt64
+	)
+	aggErr := conn.QueryRow(ctx, `
+		SELECT COALESCE(COUNT(*) FILTER (WHERE NOT COALESCE(active, false)), 0)::bigint,
+		       COALESCE(COUNT(*) FILTER (
+		           WHERE NOT COALESCE(active, false)
+		             AND LOWER(COALESCE(wal_status, '')) IN ('lost', 'unreserved')
+		       ), 0)::bigint,
+		       MAX(CASE
+		           WHEN restart_lsn IS NOT NULL AND `+refLSNExpr+` IS NOT NULL THEN
+		               GREATEST(0, pg_wal_lsn_diff(`+refLSNExpr+`, restart_lsn)::bigint)
+		           ELSE NULL
+		       END)
+		FROM pg_catalog.pg_replication_slots
+	`).Scan(&aggInactive, &aggCriticalInactive, &aggMaxRetained)
+	if aggErr != nil {
+		if ctx.Err() != nil || isPGTransportOrTimeoutError(aggErr) {
+			return nil, 0, 0, nil, model.DBDiagCapUnknown, aggErr
+		}
+		if isPGPermissionDenied(aggErr) {
+			return nil, 0, 0, nil, model.DBDiagCapDenied, nil
+		}
+		return nil, 0, 0, nil, model.DBDiagCapUnknown, nil
+	}
+
 	rows, err := conn.Query(ctx, `
 		SELECT COALESCE(slot_name, ''),
 		       COALESCE(slot_type, ''),
@@ -262,37 +321,39 @@ func collectPGSlots(ctx context.Context, conn *pgx.Conn, inRecovery bool) ([]mod
 		           ELSE NULL
 		       END
 		FROM pg_catalog.pg_replication_slots
-		ORDER BY active ASC, slot_name ASC
+		ORDER BY active ASC,
+		         (LOWER(COALESCE(wal_status, '')) IN ('lost', 'unreserved')) DESC,
+		         slot_name ASC
 		LIMIT 100
 	`)
 	if err != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
-			return nil, 0, nil, model.DBDiagCapUnknown, err
+			return nil, 0, 0, nil, model.DBDiagCapUnknown, err
 		}
 		if isPGPermissionDenied(err) {
-			return nil, 0, nil, model.DBDiagCapDenied, nil
+			return nil, 0, 0, nil, model.DBDiagCapDenied, nil
 		}
-		return nil, 0, nil, model.DBDiagCapUnknown, nil
+		return nil, 0, 0, nil, model.DBDiagCapUnknown, nil
 	}
 	defer rows.Close()
 
 	slots := make([]model.DBDiagPGSlotItem, 0)
-	var inactiveCount uint64
 	var maxRetained *uint64
+	if aggMaxRetained.Valid && aggMaxRetained.Int64 >= 0 {
+		v := uint64(aggMaxRetained.Int64)
+		maxRetained = &v
+	}
 	for rows.Next() {
 		var (
 			it       model.DBDiagPGSlotItem
 			retained sql.NullInt64
 		)
 		if scanErr := rows.Scan(&it.SlotName, &it.SlotType, &it.Active, &it.WalStatus, &retained); scanErr != nil {
-			return nil, 0, nil, model.DBDiagCapUnknown, scanErr
+			return nil, 0, 0, nil, model.DBDiagCapUnknown, scanErr
 		}
 		it.SlotName = sanitizeBoundedText(it.SlotName, maxSanitizedFieldLength)
 		it.SlotType = sanitizeBoundedText(it.SlotType, 32)
 		it.WalStatus = sanitizeBoundedText(it.WalStatus, 32)
-		if !it.Active {
-			inactiveCount++
-		}
 		if retained.Valid && retained.Int64 >= 0 {
 			v := uint64(retained.Int64)
 			it.RetainedWalBytes = &v
@@ -305,9 +366,9 @@ func collectPGSlots(ctx context.Context, conn *pgx.Conn, inRecovery bool) ([]mod
 		slots = append(slots, it)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, nil, model.DBDiagCapUnknown, err
+		return nil, 0, 0, nil, model.DBDiagCapUnknown, err
 	}
-	return slots, inactiveCount, maxRetained, model.DBDiagCapAvailable, nil
+	return slots, aggInactive, aggCriticalInactive, maxRetained, model.DBDiagCapAvailable, nil
 }
 
 // CollectPGDeadlocks reads cluster-wide pg_stat_database deadlock count,

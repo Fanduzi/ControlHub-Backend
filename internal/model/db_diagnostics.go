@@ -424,18 +424,19 @@ type DBDiagGaleraStatus struct {
 // DBDiagReplicationSummary aggregates replication channels, GR, Galera, PG
 // streaming/slot replication, and optional TiCDC changefeed lag.
 type DBDiagReplicationSummary struct {
-	Status                 string                         `json:"status"`
-	Role                   string                         `json:"role"`
-	MaxLagMs               *int64                         `json:"maxLagMs"`
-	Channels               []DBDiagReplicaChannel         `json:"channels"`
-	GroupMembers           []DBDiagGroupReplicationMember `json:"groupMembers"`
-	Galera                 *DBDiagGaleraStatus            `json:"galera"`
-	PGReplicas             []DBDiagPGReplicaItem          `json:"pgReplicas,omitempty"`
-	PGWalReceiver          *DBDiagPGWalReceiver           `json:"pgWalReceiver,omitempty"`
-	PGSlots                []DBDiagPGSlotItem             `json:"pgSlots,omitempty"`
-	PGInactiveSlotCount    *uint64                        `json:"pgInactiveSlotCount,omitempty"`
-	PGMaxSlotRetainedBytes *uint64                        `json:"pgMaxSlotRetainedBytes,omitempty"`
-	TiCDC                  *DBDiagTiCDCSummary            `json:"ticdc,omitempty"`
+	Status                      string                         `json:"status"`
+	Role                        string                         `json:"role"`
+	MaxLagMs                    *int64                         `json:"maxLagMs"`
+	Channels                    []DBDiagReplicaChannel         `json:"channels"`
+	GroupMembers                []DBDiagGroupReplicationMember `json:"groupMembers"`
+	Galera                      *DBDiagGaleraStatus            `json:"galera"`
+	PGReplicas                  []DBDiagPGReplicaItem          `json:"pgReplicas,omitempty"`
+	PGWalReceiver               *DBDiagPGWalReceiver           `json:"pgWalReceiver,omitempty"`
+	PGSlots                     []DBDiagPGSlotItem             `json:"pgSlots,omitempty"`
+	PGInactiveSlotCount         *uint64                        `json:"pgInactiveSlotCount,omitempty"`
+	PGCriticalInactiveSlotCount *uint64                        `json:"pgCriticalInactiveSlotCount,omitempty"`
+	PGMaxSlotRetainedBytes      *uint64                        `json:"pgMaxSlotRetainedBytes,omitempty"`
+	TiCDC                       *DBDiagTiCDCSummary            `json:"ticdc,omitempty"`
 }
 
 // DBDiagDeadlocksSummary reports InnoDB/PG deadlock counter evidence or TiDB
@@ -484,26 +485,27 @@ type DBDiagSlowDigestsSummary struct {
 
 // DBDiagOverviewResponse is returned by GET /databases/{id}/diagnostics/overview.
 type DBDiagOverviewResponse struct {
-	ResourceID            uint64                   `json:"resourceId"`
-	ResourceName          string                   `json:"resourceName"`
-	TargetGeneration      uint64                   `json:"targetGeneration"`
-	Engine                string                   `json:"engine"`
-	ServerFlavor          string                   `json:"serverFlavor"`
-	ServerVersion         string                   `json:"serverVersion"`
-	Status                string                   `json:"status"`
-	CapturedAt            time.Time                `json:"capturedAt"`
-	DetailRedactedByScope bool                     `json:"detailRedactedByScope"`
-	Capabilities          DBDiagCapabilities       `json:"capabilities"`
-	Locks                 DBDiagLockSummary        `json:"locks"`
-	Replication           DBDiagReplicationSummary `json:"replication"`
-	Deadlocks             DBDiagDeadlocksSummary   `json:"deadlocks"`
-	SlowDigests           DBDiagSlowDigestsSummary `json:"slowDigests"`
-	PGBloatAndXID         *DBDiagPGBloatXIDSummary `json:"pgBloatAndXid,omitempty"`
-	TiDBDDLJobs           *DBDiagTiDBDDLJobs       `json:"tidbDdlJobs,omitempty"`
-	BinlogBackup          *DBDiagBinlogBackup      `json:"binlogBackup,omitempty"`
-	RemediationAvailable  bool                     `json:"remediationAvailable"`
-	ErrorCode             *string                  `json:"errorCode"`
-	ErrorSummary          *string                  `json:"errorSummary"`
+	ResourceID                uint64                   `json:"resourceId"`
+	ResourceName              string                   `json:"resourceName"`
+	TargetGeneration          uint64                   `json:"targetGeneration"`
+	Engine                    string                   `json:"engine"`
+	ServerFlavor              string                   `json:"serverFlavor"`
+	ServerVersion             string                   `json:"serverVersion"`
+	Status                    string                   `json:"status"`
+	CapturedAt                time.Time                `json:"capturedAt"`
+	DetailRedactedByScope     bool                     `json:"detailRedactedByScope"`
+	Capabilities              DBDiagCapabilities       `json:"capabilities"`
+	Locks                     DBDiagLockSummary        `json:"locks"`
+	Replication               DBDiagReplicationSummary `json:"replication"`
+	Deadlocks                 DBDiagDeadlocksSummary   `json:"deadlocks"`
+	SlowDigests               DBDiagSlowDigestsSummary `json:"slowDigests"`
+	PGBloatAndXID             *DBDiagPGBloatXIDSummary `json:"pgBloatAndXid,omitempty"`
+	TiDBDDLJobs               *DBDiagTiDBDDLJobs       `json:"tidbDdlJobs,omitempty"`
+	BinlogBackup              *DBDiagBinlogBackup      `json:"binlogBackup,omitempty"`
+	RemediationAvailable      bool                     `json:"remediationAvailable"`
+	RemediationHandlesPartial bool                     `json:"remediationHandlesPartial,omitempty"`
+	ErrorCode                 *string                  `json:"errorCode"`
+	ErrorSummary              *string                  `json:"errorSummary"`
 }
 
 // DBDiagSnapshotRecord is one persisted time-series snapshot row.

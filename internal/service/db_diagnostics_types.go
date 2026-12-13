@@ -21,12 +21,13 @@ var (
 	ErrDBDiagTargetUnsupported        = errors.New("database diagnostic target is unsupported or disabled")
 	ErrDBDiagUnreachable              = errors.New("database diagnostic target is unreachable")
 
-	ErrDBRemediationStepUpRequired = errors.New("step-up two-factor authentication is required for database remediation")
-	ErrDBRemediationActionDisabled = errors.New("database connection termination is disabled by deployment policy")
-	ErrDBRemediationHandleInvalid  = errors.New("database remediation observation handle is invalid, expired, or already used")
-	ErrDBRemediationNotFound       = errors.New("target database session was not found")
-	ErrDBSessionChanged            = errors.New("target database session identity changed since observation")
-	ErrDBRemediationForbidden      = errors.New("operator is not permitted to perform this database remediation action")
+	ErrDBRemediationStepUpRequired   = errors.New("step-up two-factor authentication is required for database remediation")
+	ErrDBRemediationActionDisabled   = errors.New("database connection termination is disabled by deployment policy")
+	ErrDBRemediationHandleInvalid    = errors.New("database remediation observation handle is invalid, expired, or already used")
+	ErrDBRemediationNotFound         = errors.New("target database session was not found")
+	ErrDBSessionChanged              = errors.New("target database session identity changed since observation")
+	ErrDBRemediationForbidden        = errors.New("operator is not permitted to perform this database remediation action")
+	ErrDBRemediationAlreadyFinalized = errors.New("database remediation intent was already finalized")
 )
 
 // DBDiagCredentialAAD returns the immutable Vault AEAD associated data binding
@@ -132,6 +133,7 @@ type DBDiagStepUpVerifier interface {
 type DBDiagMetricsObserver interface {
 	RecordDBDiagPoll(engine, outcome string, duration time.Duration)
 	RecordDBRemediation(engine, actionKind, outcome string)
+	RecordDBRemediationFinalizationFailure(engine, phase string)
 }
 
 // DBRemediationCommitInput carries the Phase 1 intent ledger parameters.
@@ -174,7 +176,11 @@ type DBRemediationFinalizeInput struct {
 // governed database session remediation actions.
 type DBRemediationRepository interface {
 	GetRemediationByActorIdempotency(ctx context.Context, actorUserID uint64, idempotencyKey string) (*model.DBRemediationAction, error)
-	CommitRemediationIntent(ctx context.Context, in DBRemediationCommitInput) (model.DBRemediationAction, error)
+	// CommitRemediationIntent returns (action, created=true, nil) ONLY to the
+	// single caller that inserted the durable intent_committed row and owns
+	// Phase 2 dispatch. Duplicate (actor_user_id, idempotency_key) collisions
+	// return (existing, created=false, nil) without authorizing a second signal.
+	CommitRemediationIntent(ctx context.Context, in DBRemediationCommitInput) (model.DBRemediationAction, bool, error)
 	FinalizeRemediationWithAuditAndOutbox(ctx context.Context, in DBRemediationFinalizeInput) (model.DBRemediationAction, error)
 	ListRemediations(ctx context.Context, resourceID, targetGeneration uint64, page, pageSize int) ([]model.DBRemediationAction, int, error)
 }
@@ -191,16 +197,18 @@ type DBDiagSweepTarget struct {
 // DBDiagIncidentSignal represents one measured critical database diagnostic
 // threshold crossing eligible for deduplicated internal auto-incident creation.
 type DBDiagIncidentSignal struct {
-	ResourceID      uint64
-	ResourceName    string
-	Engine          string
-	Category        string
-	Severity        string
-	Summary         string
-	EnvironmentID   uint64
-	EnvironmentSlug string
-	OwnerID         *uint64
-	OwningTeamID    *uint64
+	ResourceID            uint64
+	ExpectedGeneration    uint64
+	ExpectedTargetVersion uint64
+	ResourceName          string
+	Engine                string
+	Category              string
+	Severity              string
+	Summary               string
+	EnvironmentID         uint64
+	EnvironmentSlug       string
+	OwnerID               *uint64
+	OwningTeamID          *uint64
 }
 
 // DBDiagSweepRepository defines fair target selection, bounded snapshot

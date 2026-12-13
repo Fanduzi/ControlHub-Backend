@@ -18,7 +18,7 @@ import (
 
 const dbRemSelectCols = `
 	id, action_key, idempotency_key, resource_id, target_generation,
-	engine, action_kind, target_session_ref, fingerprint_json, reason,
+	engine, action_kind, target_session_ref, observation_handle_sha256, fingerprint_json, reason,
 	actor_user_id, step_up_proof_ref, status, outcome_code, outcome_summary,
 	linked_incident_id, created_at, updated_at
 `
@@ -45,16 +45,21 @@ func (r *DBDiagnosticsRepository) GetRemediationByActorIdempotency(
 }
 
 // CommitRemediationIntent executes Phase 1 of controlled database remediation:
-// locks the target binding FOR UPDATE, verifies generation/version match and
-// single-use observation_handle_sha256, and commits an intent_committed row
-// with unique action_key (REM-000001) BEFORE touching the target database.
+// locks the target binding FOR UPDATE, verifies generation/version match,
+// checks idempotency ownership and single-use observation_handle_sha256, and
+// commits an intent_committed row with unique action_key (REM-000001) BEFORE
+// touching the target database.
+//
+// Returns (action, true, nil) ONLY to the single caller that inserted the row
+// and owns Phase 2 dispatch. Concurrent/duplicate (actor_user_id, idempotency_key)
+// requests receive (existing, false, nil) and MUST NOT dispatch a second signal.
 func (r *DBDiagnosticsRepository) CommitRemediationIntent(
 	ctx context.Context,
 	in service.DBRemediationCommitInput,
-) (model.DBRemediationAction, error) {
+) (model.DBRemediationAction, bool, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return model.DBRemediationAction{}, fmt.Errorf("begin commit db remediation intent tx: %w", err)
+		return model.DBRemediationAction{}, false, fmt.Errorf("begin commit db remediation intent tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -70,15 +75,31 @@ func (r *DBDiagnosticsRepository) CommitRemediationIntent(
 		for update
 	`, in.ResourceID).Scan(&lockedGen, &lockedVersion, &enabledInt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return model.DBRemediationAction{}, service.ErrDBDiagTargetNotFound
+			return model.DBRemediationAction{}, false, service.ErrDBDiagTargetNotFound
 		}
-		return model.DBRemediationAction{}, fmt.Errorf("lock db diagnostic target for remediation intent: %w", err)
+		return model.DBRemediationAction{}, false, fmt.Errorf("lock db diagnostic target for remediation intent: %w", err)
 	}
 	if enabledInt == 0 {
-		return model.DBRemediationAction{}, service.ErrDBDiagTargetUnsupported
+		return model.DBRemediationAction{}, false, service.ErrDBDiagTargetUnsupported
 	}
 	if lockedGen != in.ExpectedGeneration || lockedVersion != in.ExpectedTargetVersion {
-		return model.DBRemediationAction{}, service.ErrDBRemediationHandleInvalid
+		return model.DBRemediationAction{}, false, service.ErrDBRemediationHandleInvalid
+	}
+
+	// Check existing idempotency key under the target row lock first so two
+	// concurrent callers on the same target with different handles resolve
+	// deterministically with created=false for the loser.
+	existingTx, existErr := scanDBRemediationAction(tx.QueryRowContext(ctx, `
+		select `+dbRemSelectCols+`
+		from db_remediation_actions
+		where actor_user_id = ? and idempotency_key = ?
+		for update
+	`, in.ActorUserID, in.IdempotencyKey))
+	if existErr == nil {
+		return existingTx, false, nil
+	}
+	if !errors.Is(existErr, sql.ErrNoRows) {
+		return model.DBRemediationAction{}, false, fmt.Errorf("check db remediation idempotency inside tx: %w", existErr)
 	}
 
 	// Single-use observationHandle check under the target row lock.
@@ -91,10 +112,10 @@ func (r *DBDiagnosticsRepository) CommitRemediationIntent(
 			limit 1
 		)
 	`, in.ObservationHandleSHA256).Scan(&alreadyUsed); err != nil {
-		return model.DBRemediationAction{}, fmt.Errorf("check observation handle reuse: %w", err)
+		return model.DBRemediationAction{}, false, fmt.Errorf("check observation handle reuse: %w", err)
 	}
 	if alreadyUsed {
-		return model.DBRemediationAction{}, service.ErrDBRemediationHandleInvalid
+		return model.DBRemediationAction{}, false, service.ErrDBRemediationHandleInvalid
 	}
 
 	nowUTC := in.Now.UTC().Truncate(time.Microsecond)
@@ -124,22 +145,22 @@ func (r *DBDiagnosticsRepository) CommitRemediationIntent(
 				_ = tx.Rollback()
 				existing, rErr := r.GetRemediationByActorIdempotency(ctx, in.ActorUserID, in.IdempotencyKey)
 				if rErr != nil {
-					return model.DBRemediationAction{}, rErr
+					return model.DBRemediationAction{}, false, rErr
 				}
-				if existing != nil && existing.ResourceID == in.ResourceID && existing.ActionKind == in.ActionKind {
-					return *existing, nil
+				if existing != nil {
+					return *existing, false, nil
 				}
-				return model.DBRemediationAction{}, service.ErrConflict
+				return model.DBRemediationAction{}, false, service.ErrConflict
 			}
 			if me.Number == 1452 && strings.Contains(me.Message, "fk_db_rem_incident") {
-				return model.DBRemediationAction{}, fmt.Errorf("%w: linkedIncidentId does not reference an existing incident", service.ErrValidationFailed)
+				return model.DBRemediationAction{}, false, fmt.Errorf("%w: linkedIncidentId does not reference an existing incident", service.ErrValidationFailed)
 			}
 		}
-		return model.DBRemediationAction{}, fmt.Errorf("insert db remediation intent: %w", err)
+		return model.DBRemediationAction{}, false, fmt.Errorf("insert db remediation intent: %w", err)
 	}
 	id64, err := res.LastInsertId()
 	if err != nil {
-		return model.DBRemediationAction{}, err
+		return model.DBRemediationAction{}, false, err
 	}
 	actionID := uint64(id64)
 	actionKey := fmt.Sprintf("REM-%06d", actionID)
@@ -148,23 +169,23 @@ func (r *DBDiagnosticsRepository) CommitRemediationIntent(
 		set action_key = ?, updated_at = ?
 		where id = ?
 	`, actionKey, nowUTC, actionID); err != nil {
-		return model.DBRemediationAction{}, fmt.Errorf("assign db remediation action key: %w", err)
+		return model.DBRemediationAction{}, false, fmt.Errorf("assign db remediation action key: %w", err)
 	}
 
 	created, err := scanDBRemediationAction(tx.QueryRowContext(ctx, `select `+dbRemSelectCols+` from db_remediation_actions where id = ?`, actionID))
 	if err != nil {
-		return model.DBRemediationAction{}, err
+		return model.DBRemediationAction{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return model.DBRemediationAction{}, fmt.Errorf("commit db remediation intent tx: %w", err)
+		return model.DBRemediationAction{}, false, fmt.Errorf("commit db remediation intent tx: %w", err)
 	}
-	return created, nil
+	return created, true, nil
 }
 
-// FinalizeRemediationWithAuditAndOutbox executes Phase 3: durably updates the
-// remediation ledger status/outcome and atomically emits sanitized audit_events
-// and ops_event_outbox (db.remediation.executed) containing ONLY fixed enum
-// codes and IDs (never raw operator reason or SQL).
+// FinalizeRemediationWithAuditAndOutbox executes Phase 3: durably transitions
+// an intent_committed row to its single terminal status/outcome and atomically
+// emits sanitized audit_events and ops_event_outbox (db.remediation.executed)
+// containing ONLY fixed enum codes and IDs (never raw operator reason or SQL).
 func (r *DBDiagnosticsRepository) FinalizeRemediationWithAuditAndOutbox(
 	ctx context.Context,
 	in service.DBRemediationFinalizeInput,
@@ -184,6 +205,9 @@ func (r *DBDiagnosticsRepository) FinalizeRemediationWithAuditAndOutbox(
 	if err != nil {
 		return model.DBRemediationAction{}, fmt.Errorf("lock db remediation action for finalize: %w", err)
 	}
+	if cur.Status != model.DBRemStatusIntentCommitted {
+		return model.DBRemediationAction{}, service.ErrDBRemediationAlreadyFinalized
+	}
 
 	nowUTC := in.Now.UTC().Truncate(time.Microsecond)
 	if nowUTC.IsZero() {
@@ -196,12 +220,20 @@ func (r *DBDiagnosticsRepository) FinalizeRemediationWithAuditAndOutbox(
 	}
 	summary := model.CleanAlertText(in.OutcomeSummary, 500, false)
 
-	if _, err := tx.ExecContext(ctx, `
+	updRes, err := tx.ExecContext(ctx, `
 		update db_remediation_actions
 		set status = ?, outcome_code = ?, outcome_summary = ?, updated_at = ?
-		where id = ?
-	`, in.Status, outcomeCodeArg, summary, nowUTC, cur.ID); err != nil {
+		where id = ? and status = ?
+	`, in.Status, outcomeCodeArg, summary, nowUTC, cur.ID, model.DBRemStatusIntentCommitted)
+	if err != nil {
 		return model.DBRemediationAction{}, fmt.Errorf("update finalized db remediation action: %w", err)
+	}
+	affected, err := updRes.RowsAffected()
+	if err != nil {
+		return model.DBRemediationAction{}, fmt.Errorf("check finalized db remediation rows affected: %w", err)
+	}
+	if affected != 1 {
+		return model.DBRemediationAction{}, service.ErrDBRemediationAlreadyFinalized
 	}
 
 	// Atomic audit event: fixed enum codes & IDs ONLY — NEVER copy free-form reason!
@@ -303,7 +335,7 @@ func scanDBRemediationAction(s alertRowScanner) (model.DBRemediationAction, erro
 	var linkedInc sql.Null[uint64]
 	if err := s.Scan(
 		&act.ID, &act.ActionKey, &act.IdempotencyKey, &act.ResourceID, &act.TargetGeneration,
-		&act.Engine, &act.ActionKind, &act.TargetSessionRef, &fpRaw, &act.Reason,
+		&act.Engine, &act.ActionKind, &act.TargetSessionRef, &act.ObservationHandleSHA256, &fpRaw, &act.Reason,
 		&act.ActorUserID, &act.StepUpProofRef, &act.Status, &outcomeCode, &act.OutcomeSummary,
 		&linkedInc, &act.CreatedAt, &act.UpdatedAt,
 	); err != nil {

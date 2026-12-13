@@ -111,11 +111,23 @@ func sealObservationHandle(
 	if err != nil {
 		return "", err
 	}
-	ciphertext, _, err := keyring.EncryptContext(ctx, dbDiagObsHandleAAD, string(raw))
+	// Use local AES-256-GCM sealing (cv1.*) so high-fanout overviews never invoke
+	// external KMS GenerateDataKey RPCs per session while remaining seamlessly
+	// unsealable across all replicas sharing the local keyset.
+	ciphertext, _, err := keyring.EncryptLocal(dbDiagObsHandleAAD, string(raw))
 	if err != nil {
 		return "", err
 	}
 	return ciphertext, nil
+}
+
+func hashObservationHandle(rawHandle string) string {
+	trimmed := strings.TrimSpace(rawHandle)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
 }
 
 func unsealAndVerifyObservationHandle(

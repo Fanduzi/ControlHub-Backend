@@ -376,6 +376,34 @@ func (k *Keyring) EncryptContext(ctx context.Context, credentialRef, plaintext s
 	return envelope, k.primaryKeyID, nil
 }
 
+// EncryptLocal seals short-lived operational tokens (such as stateless
+// multi-replica remediation observation handles) strictly with the local
+// AES-256-GCM primary key (cv1.<keyId>.*), avoiding per-item external KMS
+// GenerateDataKey RPCs while remaining unsealable via DecryptContext across all
+// replicas sharing the local keyset.
+func (k *Keyring) EncryptLocal(credentialRef, plaintext string) (ciphertext string, keyID string, err error) {
+	if k == nil || k.primary == nil {
+		return "", "", ErrKeyringUninitialized
+	}
+	if err := validateRefForAAD(credentialRef); err != nil {
+		return "", "", err
+	}
+	if plaintext == "" {
+		return "", "", ErrEmptyPlaintext
+	}
+	start := time.Now()
+	nonce := make([]byte, k.primary.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		k.observe(ProviderNameEnv, "wrap", "error", start)
+		return "", "", fmt.Errorf("generate local envelope nonce: %w", err)
+	}
+	aad := buildAAD(k.primaryKeyID, credentialRef)
+	sealed := k.primary.Seal(nonce, nonce, []byte(plaintext), aad)
+	envelope := EnvelopeVersion + "." + k.primaryKeyID + "." + base64.RawURLEncoding.EncodeToString(sealed)
+	k.observe(ProviderNameEnv, "wrap", "ok", start)
+	return envelope, k.primaryKeyID, nil
+}
+
 // Decrypt unseals either a cv1. or ev1. ciphertext envelope with a bounded
 // timeout for external KMS unwrap RPCs.
 func (k *Keyring) Decrypt(credentialRef, ciphertext string) (string, error) {

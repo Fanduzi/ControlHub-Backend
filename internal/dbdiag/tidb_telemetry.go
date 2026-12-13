@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -50,14 +51,17 @@ func CollectTiDBDeadlocks(ctx context.Context, db *sql.DB) (model.DBDiagDeadlock
 	for rows.Next() {
 		var (
 			deadlockID                           uint64
-			occurTime                            time.Time
+			occurRaw                             any
 			tryTrx, holdTrx, sqlDigest, instance string
 		)
-		if scanErr := rows.Scan(&deadlockID, &occurTime, &tryTrx, &holdTrx, &sqlDigest, &instance); scanErr != nil {
+		if scanErr := rows.Scan(&deadlockID, &occurRaw, &tryTrx, &holdTrx, &sqlDigest, &instance); scanErr != nil {
 			return out, scanErr
 		}
 		inst := sanitizeBoundedText(instance, maxSanitizedFieldLength)
-		ts := occurTime.UTC()
+		ts, ok := parseTiDBUTCTimestamp(occurRaw)
+		if !ok {
+			ts = time.Time{}
+		}
 		k := groupKey{instance: inst, deadlockID: deadlockID, occurUnix: ts.UnixNano()}
 		if ev, ok := grouped[k]; ok {
 			ev.EdgeCount++
@@ -206,13 +210,13 @@ func CollectTiDBDDLJobs(ctx context.Context, db *sql.DB) (*model.DBDiagTiDBDDLJo
 
 	for rows.Next() {
 		var (
-			it                model.DBDiagTiDBDDLJobItem
-			rowCnt            int64
-			startTime, endTim sql.NullTime
+			it               model.DBDiagTiDBDDLJobItem
+			rowCnt           int64
+			startRaw, endRaw any
 		)
 		if scanErr := rows.Scan(
 			&it.JobID, &it.DBName, &it.TableName, &it.JobType,
-			&it.SchemaState, &it.State, &rowCnt, &startTime, &endTim,
+			&it.SchemaState, &it.State, &rowCnt, &startRaw, &endRaw,
 		); scanErr != nil {
 			return out, scanErr
 		}
@@ -224,12 +228,10 @@ func CollectTiDBDDLJobs(ctx context.Context, db *sql.DB) (*model.DBDiagTiDBDDLJo
 		if rowCnt > 0 {
 			it.RowCount = uint64(rowCnt)
 		}
-		if startTime.Valid {
-			ts := startTime.Time.UTC()
+		if ts, ok := parseTiDBUTCTimestamp(startRaw); ok {
 			it.StartTime = &ts
 		}
-		if endTim.Valid {
-			ts := endTim.Time.UTC()
+		if ts, ok := parseTiDBUTCTimestamp(endRaw); ok {
 			it.EndTime = &ts
 		}
 		out.Items = append(out.Items, it)
@@ -239,6 +241,48 @@ func CollectTiDBDDLJobs(ctx context.Context, db *sql.DB) (*model.DBDiagTiDBDDLJo
 	}
 	out.Status = model.DBDiagCapAvailable
 	return out, nil
+}
+
+// parseTiDBUTCTimestamp normalizes TIMESTAMP, DATETIME, or VARCHAR time values
+// returned on a session pinned to UTC ('+00:00') into UTC time.Time.
+func parseTiDBUTCTimestamp(raw any) (time.Time, bool) {
+	if raw == nil {
+		return time.Time{}, false
+	}
+	switch v := raw.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return time.Time{}, false
+		}
+		return v.UTC(), true
+	case []byte:
+		return parseTiDBUTCTimeString(string(v))
+	case string:
+		return parseTiDBUTCTimeString(v)
+	default:
+		return time.Time{}, false
+	}
+}
+
+func parseTiDBUTCTimeString(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "0000-00-00") {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999 -0700 MST",
+		"2006-01-02 15:04:05.999999 -0700",
+		"2006-01-02 15:04:05 -0700",
+		"2006-01-02 15:04:05.999999",
+		"2006-01-02 15:04:05",
+	} {
+		if ts, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			return ts.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func classifyMySQLPanelErr(err error) string {

@@ -50,6 +50,7 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		"controlhub_db_diagnostics_poll_duration_seconds_sum",
 		"controlhub_db_diagnostics_poll_duration_seconds_count",
 		"controlhub_db_remediations_total",
+		"controlhub_db_remediation_finalization_failures_total",
 	} {
 		if !strings.Contains(pre, family) {
 			t.Fatalf("pre-seeded WritePrometheus output missing %q", family)
@@ -110,6 +111,9 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 	reg.RecordDBRemediation("postgresql", "pg_cancel_backend", "observed_ended")
 	reg.RecordDBRemediation("mysql", "mysql_kill_query", "unknown")
 	reg.RecordDBRemediation("evil_db", "evil_kill", "evil_status")
+	reg.RecordDBRemediationFinalizationFailure("postgresql", "post_dispatch")
+	reg.RecordDBRemediationFinalizationFailure("mysql", "pre_dispatch")
+	reg.RecordDBRemediationFinalizationFailure("evil_db", "evil_phase")
 
 	var buf bytes.Buffer
 	reg.WritePrometheus(&buf)
@@ -177,6 +181,8 @@ func TestOpsMetrics_PreSeeded_ClosedEnum_And_KMSHistogram(t *testing.T) {
 		`controlhub_db_diagnostics_poll_duration_seconds_bucket{engine="postgresql",le="0.1"} 0`,
 		`controlhub_db_remediations_total{engine="postgresql",action_kind="pg_cancel_backend",outcome="observed_ended"} 1`,
 		`controlhub_db_remediations_total{engine="mysql",action_kind="mysql_kill_query",outcome="unknown"} 1`,
+		`controlhub_db_remediation_finalization_failures_total{engine="postgresql",phase="post_dispatch"} 1`,
+		`controlhub_db_remediation_finalization_failures_total{engine="mysql",phase="pre_dispatch"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("WritePrometheus missing %q", want)

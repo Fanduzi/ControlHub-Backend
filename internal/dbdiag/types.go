@@ -69,6 +69,7 @@ type ProbeResult struct {
 	Server         ServerInfo
 	Capabilities   model.DBDiagCapabilities
 	Overprivileged bool
+	Indeterminate  bool
 	Warnings       []string
 }
 

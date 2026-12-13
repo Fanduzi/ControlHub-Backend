@@ -15,20 +15,31 @@ import (
 // PGPrivilegeSummary captures read-only role flags and privilege probe outcomes
 // for a PostgreSQL diagnostic or remediation account.
 type PGPrivilegeSummary struct {
-	SessionUser             string
-	CurrentUser             string
-	RolSuper                bool
-	RolCreateRole           bool
-	RolCreateDB             bool
-	RolBypassRLS            bool
-	HasReadAllStats         bool
-	HasMonitor              bool
-	HasSignalBackend        bool
-	HasExecuteServerProgram bool
-	HasReadServerFiles      bool
-	HasWriteServerFiles     bool
-	HasNonCatalogTableWrite bool
-	HasNonCatalogSchemaAdd  bool
+	SessionUser                string
+	CurrentUser                string
+	RolSuper                   bool
+	RolCreateRole              bool
+	RolCreateDB                bool
+	RolBypassRLS               bool
+	HasReadAllStats            bool
+	HasMonitor                 bool
+	HasSignalBackend           bool
+	HasExecuteServerProgram    bool
+	HasReadServerFiles         bool
+	HasWriteServerFiles        bool
+	HasNonCatalogTableWrite    bool
+	HasNonCatalogSchemaAdd     bool
+	HasPG14DefaultPublicCreate bool
+	TableWriteCheckFailed      bool
+	SchemaCreateCheckFailed    bool
+}
+
+// PGPrivilegeAssessment distinguishes verified clean accounts, genuinely
+// overprivileged accounts, and indeterminate catalog inspections.
+type PGPrivilegeAssessment struct {
+	Overprivileged bool
+	Indeterminate  bool
+	Warnings       []string
 }
 
 // DetectPGServerInfo reads PostgreSQL server_version_num and version() without
@@ -105,6 +116,7 @@ func InspectPGPrivileges(ctx context.Context, conn *pgx.Conn) (PGPrivilegeSummar
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 			return p, err
 		}
+		p.TableWriteCheckFailed = true
 	}
 
 	if err := conn.QueryRow(ctx, `
@@ -115,22 +127,43 @@ func InspectPGPrivileges(ctx context.Context, conn *pgx.Conn) (PGPrivilegeSummar
 			  AND n.nspname NOT LIKE 'pg_toast%'
 			  AND n.nspname NOT LIKE 'pg_temp%'
 			  AND has_schema_privilege(current_user, n.oid, 'CREATE')
+			  AND NOT (
+				  n.nspname = 'public'
+				  AND current_setting('server_version_num')::int < 150000
+				  AND has_schema_privilege('public', n.oid, 'CREATE')
+				  AND NOT EXISTS (
+					  SELECT 1
+					  FROM unnest(COALESCE(n.nspacl, ARRAY[]::aclitem[])) AS acl
+					  WHERE split_part(acl::text, '=', 1) = current_user
+					    AND split_part(split_part(acl::text, '=', 2), '/', 1) LIKE '%C%'
+				  )
+			  )
+		),
+		EXISTS (
+			SELECT 1
+			FROM pg_catalog.pg_namespace n
+			WHERE n.nspname = 'public'
+			  AND current_setting('server_version_num')::int < 150000
+			  AND has_schema_privilege(current_user, n.oid, 'CREATE')
+			  AND has_schema_privilege('public', n.oid, 'CREATE')
 		)
-	`).Scan(&p.HasNonCatalogSchemaAdd); err != nil {
+	`).Scan(&p.HasNonCatalogSchemaAdd, &p.HasPG14DefaultPublicCreate); err != nil {
 		if ctx.Err() != nil || isPGTransportOrTimeoutError(err) {
 			return p, err
 		}
+		p.SchemaCreateCheckFailed = true
 	}
 
 	return p, nil
 }
 
-// EvaluatePGPrivileges determines whether a PostgreSQL diagnostic or
-// remediation account exceeds least-privilege policy and returns sanitized
-// warnings without echoing any credentials or host secrets.
-func EvaluatePGPrivileges(p PGPrivilegeSummary, credKind string) (bool, []string) {
+// EvaluatePGPrivilegeAssessment classifies a PostgreSQL account into
+// overprivileged, indeterminate (when mandatory catalog inspection failed),
+// and sanitized hardening warnings.
+func EvaluatePGPrivilegeAssessment(p PGPrivilegeSummary, credKind string) PGPrivilegeAssessment {
 	var warnings []string
 	overprivileged := false
+	indeterminate := false
 
 	if p.RolSuper {
 		overprivileged = true
@@ -160,6 +193,14 @@ func EvaluatePGPrivileges(p PGPrivilegeSummary, credKind string) (bool, []string
 		overprivileged = true
 		warnings = append(warnings, "role holds DML write privileges (INSERT/UPDATE/DELETE/TRUNCATE) on non-catalog tables")
 	}
+	if p.TableWriteCheckFailed {
+		indeterminate = true
+		warnings = append(warnings, "unable to verify non-catalog table write privileges; catalog inspection failed")
+	}
+	if p.SchemaCreateCheckFailed {
+		indeterminate = true
+		warnings = append(warnings, "unable to verify non-catalog schema CREATE privileges; catalog inspection failed")
+	}
 
 	if credKind == model.DBDiagCredKindDiagnosticRO {
 		if p.HasReadServerFiles {
@@ -169,8 +210,11 @@ func EvaluatePGPrivileges(p PGPrivilegeSummary, credKind string) (bool, []string
 		if p.HasNonCatalogSchemaAdd {
 			overprivileged = true
 			warnings = append(warnings, "diagnostic_ro role holds CREATE privilege on non-catalog schema")
+		} else if p.HasPG14DefaultPublicCreate {
+			warnings = append(warnings, "diagnostic_ro role inherits PostgreSQL 14 default PUBLIC CREATE on schema public; run REVOKE CREATE ON SCHEMA public FROM PUBLIC to harden")
 		}
 		if p.HasSignalBackend {
+			overprivileged = true
 			warnings = append(warnings, "diagnostic_ro role holds pg_signal_backend; reserve signaling for a separate remediation_kill role")
 		}
 		if !p.HasReadAllStats && !p.HasMonitor {
@@ -185,7 +229,19 @@ func EvaluatePGPrivileges(p PGPrivilegeSummary, credKind string) (bool, []string
 	if warnings == nil {
 		warnings = []string{}
 	}
-	return overprivileged, warnings
+	return PGPrivilegeAssessment{
+		Overprivileged: overprivileged,
+		Indeterminate:  indeterminate,
+		Warnings:       warnings,
+	}
+}
+
+// EvaluatePGPrivileges determines whether a PostgreSQL diagnostic or
+// remediation account exceeds least-privilege policy and returns sanitized
+// warnings without echoing any credentials or host secrets.
+func EvaluatePGPrivileges(p PGPrivilegeSummary, credKind string) (bool, []string) {
+	a := EvaluatePGPrivilegeAssessment(p, credKind)
+	return a.Overprivileged, a.Warnings
 }
 
 // ProbePGCapabilities checks PostgreSQL least-privilege roles and probes each
@@ -201,7 +257,9 @@ func ProbePGCapabilities(ctx context.Context, conn *pgx.Conn, info ServerInfo, c
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	overprivileged, warnings := EvaluatePGPrivileges(privs, credKind)
+	assessment := EvaluatePGPrivilegeAssessment(privs, credKind)
+	overprivileged := assessment.Overprivileged
+	warnings := assessment.Warnings
 	if info.Major > 0 && (info.Major < 14 || info.Major > 17) {
 		warnings = append(warnings, fmt.Sprintf("PostgreSQL major version %d is outside tested 14-17 range", info.Major))
 	}
@@ -266,6 +324,7 @@ func ProbePGCapabilities(ctx context.Context, conn *pgx.Conn, info ServerInfo, c
 		Server:         info,
 		Capabilities:   caps,
 		Overprivileged: overprivileged,
+		Indeterminate:  assessment.Indeterminate,
 		Warnings:       warnings,
 	}, nil
 }

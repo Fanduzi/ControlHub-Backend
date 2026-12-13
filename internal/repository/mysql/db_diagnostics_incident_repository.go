@@ -45,6 +45,7 @@ func (r *DBDiagnosticsRepository) UpsertDBDiagAutoIncident(
 
 	var (
 		enabledInt, autoIncInt int
+		targetGen, targetVer   uint64
 		archivedAt             sql.NullTime
 		resName                string
 		envID                  uint64
@@ -52,16 +53,22 @@ func (r *DBDiagnosticsRepository) UpsertDBDiagAutoIncident(
 		ownerID                sql.Null[uint64]
 		teamID                 sql.Null[uint64]
 	)
+	whereClause := "where t.resource_id = ?"
+	queryArgs := []any{sig.ResourceID}
+	if scopeSQL, scopeArgs, applied := accessScopePredicate(ctx, "r"); applied {
+		whereClause += " and (" + scopeSQL + ")"
+		queryArgs = append(queryArgs, scopeArgs...)
+	}
 	err = tx.QueryRowContext(ctx, `
-		select t.enabled, t.auto_incident_enabled, r.archived_at, r.name,
-		       r.environment_id, e.slug, r.owner_id,
+		select t.enabled, t.auto_incident_enabled, t.target_generation, t.version,
+		       r.archived_at, r.name, r.environment_id, e.slug, r.owner_id,
 		       (select tm.id from teams tm where tm.owner_id = r.owner_id and tm.archived_at is null order by tm.id asc limit 1)
 		from db_diagnostic_targets t
 		join resources r on r.id = t.resource_id
 		join environments e on e.id = r.environment_id
-		where t.resource_id = ?
+		`+whereClause+`
 		for share
-	`, sig.ResourceID).Scan(&enabledInt, &autoIncInt, &archivedAt, &resName, &envID, &envSlug, &ownerID, &teamID)
+	`, queryArgs...).Scan(&enabledInt, &autoIncInt, &targetGen, &targetVer, &archivedAt, &resName, &envID, &envSlug, &ownerID, &teamID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, false, nil
@@ -69,6 +76,12 @@ func (r *DBDiagnosticsRepository) UpsertDBDiagAutoIncident(
 		return 0, false, fmt.Errorf("lock db diagnostic target for auto incident: %w", err)
 	}
 	if enabledInt == 0 || autoIncInt == 0 || archivedAt.Valid {
+		return 0, false, nil
+	}
+	if sig.ExpectedGeneration > 0 && targetGen != sig.ExpectedGeneration {
+		return 0, false, nil
+	}
+	if sig.ExpectedTargetVersion > 0 && targetVer != sig.ExpectedTargetVersion {
 		return 0, false, nil
 	}
 

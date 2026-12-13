@@ -14587,11 +14587,13 @@ paths:
     post:
       summary: Create a built-in HA scheduled job
       description: >
-        Creates a scheduled job for one of the four closed job kinds
-        (active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run).
+        Creates a scheduled job for one of the five closed job kinds
+        (active_health_probe, tls_cert_scan, expiry_radar_sweep, runbook_dry_run,
+        db_diagnostics_sweep).
         Enforces strict 5-field POSIX cron syntax, IANA timezone validation (Local
-        forbidden), per-kind minimum cadence floors (60s for active_health_probe;
-        5m for others), workspace cap of 100 jobs, and atomic audit logging.
+        forbidden), per-kind minimum cadence floors (60s for active_health_probe
+        and db_diagnostics_sweep; 5m for others), workspace cap of 100 jobs, and
+        atomic audit logging.
         Global jobs, expiry_radar_sweep, and production-touching jobs require admin
         role plus production MFA when workspace policy requires it.
       operationId: createScheduledJob
@@ -16586,7 +16588,7 @@ paths:
               $ref: "#/components/schemas/DBRemediationCreateRequest"
       responses:
         "201":
-          description: Governed remediation ledger record (delivered, observed_ended, failed, or unknown)
+          description: Governed remediation ledger record (delivered, observed_ended, failed, or unknown; matching idempotent replays return the exact same status policy as the initial execution)
           content:
             application/json:
               schema:
@@ -16610,13 +16612,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Target unbound/out-of-scope (db_diag_target_not_found) or target session already exited (db_remediation_not_found)
+          description: Target unbound/out-of-scope (db_diag_target_not_found) or target session already exited (db_remediation_not_found, including idempotent replays of a not_found outcome)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Target endpoint drifted (db_diag_target_drift), live session identity changed before signal (db_session_changed), or idempotency conflict
+          description: Target endpoint drifted (db_diag_target_drift), live session identity changed before signal (db_session_changed, including idempotent replays of a rejected_stale outcome), idempotency parameter mismatch (conflict), or an identical intent is still in progress (intent_committed -> conflict)
           content:
             application/json:
               schema:
@@ -16628,13 +16630,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
-          description: Concurrency limit reached (query_rate_limited)
+          description: Concurrency limit reached (query_rate_limited, including idempotent replays of a pre-dispatch rate_limited outcome)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "502":
-          description: Target database unreachable before remediation dispatch (db_diag_unreachable)
+          description: Target database unreachable before remediation dispatch (db_diag_unreachable, including idempotent replays of an unreachable outcome)
           content:
             application/json:
               schema:
@@ -27515,7 +27517,7 @@ components:
       enum: [available, denied, unsupported, disabled, unknown]
     DBDiagExternalStatus:
       type: string
-      enum: [available, unconfigured, not_found, denied, unreachable, unsupported, disabled, unknown]
+      enum: [available, unconfigured, not_found, ambiguous, denied, unreachable, unsupported, disabled, unknown]
     DBDiagHealthStatus:
       type: string
       enum: [healthy, warning, critical, unreachable]
@@ -27851,11 +27853,9 @@ components:
             format: int64
             minimum: 1
         ticdcConfig:
-          type: object
-          additionalProperties: true
+          $ref: "#/components/schemas/DBDiagTiCDCConfig"
         binlogServerConfig:
-          type: object
-          additionalProperties: true
+          $ref: "#/components/schemas/DBDiagBinlogServerConfig"
         thresholds:
           $ref: "#/components/schemas/DBDiagThresholds"
         autoIncidentEnabled:
@@ -27918,11 +27918,9 @@ components:
             format: int64
             minimum: 1
         ticdcConfig:
-          type: object
-          additionalProperties: true
+          $ref: "#/components/schemas/DBDiagTiCDCConfig"
         binlogServerConfig:
-          type: object
-          additionalProperties: true
+          $ref: "#/components/schemas/DBDiagBinlogServerConfig"
         thresholds:
           $ref: "#/components/schemas/DBDiagThresholds"
         autoIncidentEnabled:
@@ -27952,13 +27950,11 @@ components:
             minimum: 1
         ticdcConfig:
           oneOf:
-            - type: object
-              additionalProperties: true
+            - $ref: "#/components/schemas/DBDiagTiCDCConfig"
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         binlogServerConfig:
           oneOf:
-            - type: object
-              additionalProperties: true
+            - $ref: "#/components/schemas/DBDiagBinlogServerConfig"
             - $ref: "#/components/schemas/QueryAccessNullableValue"
         thresholds:
           $ref: "#/components/schemas/DBDiagThresholds"
@@ -28384,6 +28380,10 @@ components:
           type: integer
           format: int64
           minimum: 0
+        pgCriticalInactiveSlotCount:
+          type: integer
+          format: int64
+          minimum: 0
         pgMaxSlotRetainedBytes:
           type: integer
           format: int64
@@ -28563,6 +28563,8 @@ components:
         binlogBackup:
           $ref: "#/components/schemas/DBDiagBinlogBackup"
         remediationAvailable:
+          type: boolean
+        remediationHandlesPartial:
           type: boolean
         errorCode:
           oneOf:
@@ -28914,10 +28916,44 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DBDiagTiDBDDLJobItem"
+    DBDiagTiCDCConfig:
+      type: object
+      additionalProperties: false
+      required: [baseUrl]
+      properties:
+        baseUrl:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        changefeedId:
+          type: string
+          maxLength: 128
+        namespace:
+          type: string
+          maxLength: 64
+    DBDiagBinlogServerConfig:
+      type: object
+      additionalProperties: false
+      required: [baseUrl]
+      properties:
+        baseUrl:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        lookupHost:
+          type: string
+          maxLength: 255
+        lookupPort:
+          type: integer
+          minimum: 0
+          maximum: 65535
+        taskId:
+          type: string
+          maxLength: 64
     DBDiagTiCDCChangefeed:
       type: object
       additionalProperties: false
-      required: [changefeedId, namespace, state, checkpointTso, checkpointPhysicalAt, lagMs, clockSkewDetected]
+      required: [changefeedId, namespace, state, checkpointPhysicalAt, lagMs, clockSkewDetected]
       properties:
         changefeedId:
           type: string
@@ -28928,12 +28964,16 @@ components:
         checkpointTso:
           type: string
         checkpointPhysicalAt:
-          type: string
-          format: date-time
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         lagMs:
-          type: integer
-          format: int64
-          minimum: 0
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
         clockSkewDetected:
           type: boolean
     DBDiagTiCDCSummary:
@@ -28949,6 +28989,20 @@ components:
               format: int64
               minimum: 0
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        totalChangefeeds:
+          type: integer
+          minimum: 0
+        failedOrStoppedCount:
+          type: integer
+          minimum: 0
+        warningCount:
+          type: integer
+          minimum: 0
+        clockSkewCount:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
         changefeeds:
           type: array
           items:
@@ -28966,6 +29020,9 @@ components:
           type: string
         workerId:
           type: string
+        matchedTaskCount:
+          type: integer
+          minimum: 0
         lagSeconds:
           oneOf:
             - type: integer
@@ -28986,6 +29043,11 @@ components:
             - type: string
               format: date-time
             - $ref: "#/components/schemas/QueryAccessNullableValue"
+        windowContinuous:
+          type: boolean
+        windowBreakCount:
+          type: integer
+          minimum: 0
         openFindingsCount:
           type: integer
           minimum: 0
@@ -29033,6 +29095,7 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+          pattern: "^[A-Za-z0-9._:-]{1,64}$"
         totpCode:
           type: string
           writeOnly: true
@@ -29131,6 +29194,8 @@ components:
           type: integer
           format: int64
           minimum: 1
+        detailRedactedByScope:
+          type: boolean
         items:
           type: array
           items:

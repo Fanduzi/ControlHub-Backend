@@ -20,15 +20,17 @@ var DefaultDBDiagPollDurationBuckets = []float64{
 // Controlled Remediation telemetry. Sorted lexicographically so Prometheus text
 // exposition stays 100% deterministic with zero DB queries during scrapes.
 var (
-	dbDiagEngines      = []string{"mysql", "postgresql", "tidb"}
-	dbDiagPollOutcomes = []string{"critical", "drift", "error", "healthy", "rejected", "unreachable", "unsupported", "warning"}
-	dbRemActionKinds   = []string{"mysql_kill_connection", "mysql_kill_query", "pg_cancel_backend", "pg_terminate_backend", "tidb_kill_connection", "tidb_kill_query"}
-	dbRemOutcomes      = []string{"delivered", "failed", "not_found", "observed_ended", "rejected_stale", "unknown"}
+	dbDiagEngines           = []string{"mysql", "postgresql", "tidb"}
+	dbDiagPollOutcomes      = []string{"critical", "drift", "error", "healthy", "rejected", "unreachable", "unsupported", "warning"}
+	dbRemActionKinds        = []string{"mysql_kill_connection", "mysql_kill_query", "pg_cancel_backend", "pg_terminate_backend", "tidb_kill_connection", "tidb_kill_query"}
+	dbRemOutcomes           = []string{"delivered", "failed", "not_found", "observed_ended", "rejected_stale", "unknown"}
+	dbRemFinalizationPhases = []string{"post_dispatch", "pre_dispatch"}
 )
 
 type dbdiagMetrics struct {
-	polls        map[pairKey]*atomic.Uint64
-	remediations map[tripleKey]*atomic.Uint64
+	polls                map[pairKey]*atomic.Uint64
+	remediations         map[tripleKey]*atomic.Uint64
+	finalizationFailures map[pairKey]*atomic.Uint64
 
 	pollBuckets []float64
 	pollHistMu  sync.RWMutex
@@ -37,10 +39,11 @@ type dbdiagMetrics struct {
 
 func newDBDiagMetrics() *dbdiagMetrics {
 	d := &dbdiagMetrics{
-		polls:        make(map[pairKey]*atomic.Uint64, len(dbDiagEngines)*len(dbDiagPollOutcomes)),
-		remediations: make(map[tripleKey]*atomic.Uint64, len(dbDiagEngines)*len(dbRemActionKinds)*len(dbRemOutcomes)),
-		pollBuckets:  slices.Clone(DefaultDBDiagPollDurationBuckets),
-		pollHist:     make(map[string]*histogramValue, len(dbDiagEngines)),
+		polls:                make(map[pairKey]*atomic.Uint64, len(dbDiagEngines)*len(dbDiagPollOutcomes)),
+		remediations:         make(map[tripleKey]*atomic.Uint64, len(dbDiagEngines)*len(dbRemActionKinds)*len(dbRemOutcomes)),
+		finalizationFailures: make(map[pairKey]*atomic.Uint64, len(dbDiagEngines)*len(dbRemFinalizationPhases)),
+		pollBuckets:          slices.Clone(DefaultDBDiagPollDurationBuckets),
+		pollHist:             make(map[string]*histogramValue, len(dbDiagEngines)),
 	}
 	for _, eng := range dbDiagEngines {
 		for _, out := range dbDiagPollOutcomes {
@@ -53,6 +56,9 @@ func newDBDiagMetrics() *dbdiagMetrics {
 			for _, out := range dbRemOutcomes {
 				d.remediations[tripleKey{eng, kind, out}] = &atomic.Uint64{}
 			}
+		}
+		for _, phase := range dbRemFinalizationPhases {
+			d.finalizationFailures[pairKey{eng, phase}] = &atomic.Uint64{}
 		}
 	}
 	return d
@@ -105,6 +111,23 @@ func (r *Registry) RecordDBRemediation(engine, actionKind, outcome string) {
 	}
 }
 
+// RecordDBRemediationFinalizationFailure increments
+// controlhub_db_remediation_finalization_failures_total{engine,phase} when a
+// committed remediation intent fails to transition durably out of intent_committed.
+func (r *Registry) RecordDBRemediationFinalizationFailure(engine, phase string) {
+	if r == nil || r.dbdiag == nil {
+		return
+	}
+	eng := normalizeClosedEnum(engine, dbDiagEngines, "")
+	ph := normalizeClosedEnum(phase, dbRemFinalizationPhases, "post_dispatch")
+	if eng == "" || ph == "" {
+		return
+	}
+	if c := r.dbdiag.finalizationFailures[pairKey{eng, ph}]; c != nil {
+		c.Add(1)
+	}
+}
+
 func (d *dbdiagMetrics) writePrometheus(b *strings.Builder) {
 	if d == nil {
 		return
@@ -142,6 +165,15 @@ func (d *dbdiagMetrics) writePrometheus(b *strings.Builder) {
 				fmt.Fprintf(b, "controlhub_db_remediations_total{engine=%q,action_kind=%q,outcome=%q} %d\n",
 					eng, kind, out, d.remediations[tripleKey{eng, kind, out}].Load())
 			}
+		}
+	}
+
+	fmt.Fprintf(b, "# HELP controlhub_db_remediation_finalization_failures_total Total database remediation ledger finalization failures leaving an intent unresolved.\n")
+	fmt.Fprintf(b, "# TYPE controlhub_db_remediation_finalization_failures_total counter\n")
+	for _, eng := range dbDiagEngines {
+		for _, phase := range dbRemFinalizationPhases {
+			fmt.Fprintf(b, "controlhub_db_remediation_finalization_failures_total{engine=%q,phase=%q} %d\n",
+				eng, phase, d.finalizationFailures[pairKey{eng, phase}].Load())
 		}
 	}
 }

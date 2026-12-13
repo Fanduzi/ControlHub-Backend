@@ -67,30 +67,55 @@ func CollectPGLocks(
 	}
 
 	// 1. Server-side aggregate counts (independent of detail row limit; zero timezone skew).
+	// Canonical waiter leaders (COALESCE(leader_pid, pid)) prevent parallel worker groups
+	// from multiplying blockedSessions, and lock wait duration comes strictly from
+	// ungranted pg_locks.waitstart (available in PostgreSQL 14-17), never state_change.
 	var (
 		aggActive, aggBlocked, aggRoots uint64
 		aggMaxTrx, aggMaxWait           sql.NullInt64
 	)
 	aggErr := conn.QueryRow(ctx, `
 		WITH act AS (
-			SELECT pid,
-			       backend_type,
-			       state,
-			       xact_start,
-			       COALESCE(state_change, query_start) AS wait_since,
-			       pg_blocking_pids(pid) AS blockers
-			FROM pg_catalog.pg_stat_activity
-			WHERE pid <> pg_backend_pid()
+			SELECT a.pid,
+			       COALESCE(a.leader_pid, a.pid) AS canonical_pid,
+			       a.backend_type,
+			       a.state,
+			       a.xact_start,
+			       pg_blocking_pids(a.pid) AS blockers
+			FROM pg_catalog.pg_stat_activity a
+			WHERE a.pid <> pg_backend_pid()
+		),
+		pid_map AS (
+			SELECT pid, canonical_pid FROM act
+		),
+		ungranted_waits AS (
+			SELECT COALESCE(pm.canonical_pid, l.pid) AS canonical_waiter,
+			       MIN(l.waitstart) AS wait_start
+			FROM pg_catalog.pg_locks l
+			LEFT JOIN pid_map pm ON pm.pid = l.pid
+			WHERE NOT l.granted AND l.pid IS NOT NULL AND l.waitstart IS NOT NULL
+			GROUP BY COALESCE(pm.canonical_pid, l.pid)
 		),
 		edges AS (
-			SELECT a.pid AS waiter_pid, b.blocker_pid
-			FROM act a, LATERAL unnest(a.blockers) AS b(blocker_pid)
+			SELECT DISTINCT
+			       a.canonical_pid AS waiter_pid,
+			       CASE
+			           WHEN b.blocker_pid = 0 THEN 0
+			           ELSE COALESCE(bpm.canonical_pid, b.blocker_pid)
+			       END AS blocker_pid
+			FROM act a,
+			     LATERAL unnest(a.blockers) AS b(blocker_pid)
+			LEFT JOIN pid_map bpm ON bpm.pid = b.blocker_pid
+			WHERE CASE
+			          WHEN b.blocker_pid = 0 THEN 0
+			          ELSE COALESCE(bpm.canonical_pid, b.blocker_pid)
+			      END <> a.canonical_pid
 		)
-		SELECT COALESCE(COUNT(*) FILTER (
+		SELECT COALESCE(COUNT(DISTINCT canonical_pid) FILTER (
 		           WHERE backend_type = 'client backend'
 		             AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)', 'fastpath function call')
 		       ), 0)::bigint,
-		       COALESCE(COUNT(*) FILTER (WHERE cardinality(blockers) > 0), 0)::bigint,
+		       COALESCE((SELECT COUNT(DISTINCT waiter_pid) FROM edges), 0)::bigint,
 		       COALESCE((
 		           SELECT COUNT(DISTINCT e.blocker_pid)
 		           FROM edges e
@@ -100,11 +125,11 @@ func CollectPGLocks(
 		           WHEN xact_start IS NULL THEN NULL
 		           ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - xact_start)))::bigint)
 		       END),
-		       MAX(CASE
-		           WHEN cardinality(blockers) > 0 AND wait_since IS NOT NULL THEN
-		               GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - wait_since)) * 1000)::bigint)
-		           ELSE NULL
-		       END)
+		       (
+		           SELECT MAX(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - uw.wait_start)) * 1000)::bigint))
+		           FROM ungranted_waits uw
+		           WHERE EXISTS (SELECT 1 FROM edges e WHERE e.waiter_pid = uw.canonical_waiter)
+		       )
 		FROM act
 	`).Scan(&aggActive, &aggBlocked, &aggRoots, &aggMaxTrx, &aggMaxWait)
 	if aggErr != nil {
@@ -170,6 +195,12 @@ func CollectPGLocks(
 
 func queryPGActivitySafe(ctx context.Context, conn *pgx.Conn) ([]pgActivityRow, bool, error) {
 	rows, err := conn.Query(ctx, `
+		WITH ungranted_waits AS (
+			SELECT l.pid, MIN(l.waitstart) AS wait_start
+			FROM pg_catalog.pg_locks l
+			WHERE NOT l.granted AND l.pid IS NOT NULL AND l.waitstart IS NOT NULL
+			GROUP BY l.pid
+		)
 		SELECT a.pid,
 		       COALESCE(a.datid, 0)::bigint,
 		       COALESCE(a.datname, ''),
@@ -190,12 +221,13 @@ func queryPGActivitySafe(ctx context.Context, conn *pgx.Conn) ([]pgActivityRow, 
 		           ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - a.xact_start)))::bigint)
 		       END,
 		       CASE
-		           WHEN cardinality(pg_blocking_pids(a.pid)) > 0 AND COALESCE(a.state_change, a.query_start) IS NOT NULL THEN
-		               GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - COALESCE(a.state_change, a.query_start))) * 1000)::bigint)
+		           WHEN uw.wait_start IS NOT NULL THEN
+		               GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - uw.wait_start)) * 1000)::bigint)
 		           ELSE NULL
 		       END,
 		       pg_blocking_pids(a.pid)
 		FROM pg_catalog.pg_stat_activity a
+		LEFT JOIN ungranted_waits uw ON uw.pid = a.pid
 		WHERE a.pid <> pg_backend_pid()
 		ORDER BY (cardinality(pg_blocking_pids(a.pid)) > 0) DESC,
 		         (COALESCE(a.state, '') = 'active') DESC,
@@ -285,7 +317,9 @@ func queryPGLocksSummarySafe(ctx context.Context, conn *pgx.Conn) ([]pgLockSumma
 		       COALESCE(n.nspname, ''),
 		       COALESCE(c.relname, '')
 		FROM pg_catalog.pg_locks l
-		LEFT JOIN pg_catalog.pg_class c ON c.oid = l.relation
+		LEFT JOIN pg_catalog.pg_class c
+		  ON c.oid = l.relation
+		 AND (l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) OR l.database = 0)
 		LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE NOT l.granted OR l.pid IS NULL
 		ORDER BY l.granted ASC, l.pid ASC NULLS FIRST
@@ -426,6 +460,14 @@ func BuildPGLockSummary(rows []pgActivityRow, lockRows []pgLockSummaryRow) model
 		if r.waitAgeMs != nil {
 			if prev, ok := waitAgeByPID[wPID]; !ok || *r.waitAgeMs > prev {
 				waitAgeByPID[wPID] = *r.waitAgeMs
+			}
+			if maxWaitMs == nil || *r.waitAgeMs > *maxWaitMs {
+				v := *r.waitAgeMs
+				maxWaitMs = &v
+			}
+			if item, ok := byPID[wPID]; ok && (item.WaitAgeMs == nil || *r.waitAgeMs > *item.WaitAgeMs) {
+				v := *r.waitAgeMs
+				item.WaitAgeMs = &v
 			}
 		}
 		for _, rawBlocker := range r.blockingPIDs {

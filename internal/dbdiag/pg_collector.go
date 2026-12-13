@@ -46,7 +46,7 @@ func (c *PGCollector) ProbeCredential(
 	if err != nil || ctx.Err() != nil {
 		return ProbeResult{}, ErrTargetUnreachable
 	}
-	if policy.IsProduction && res.Overprivileged {
+	if policy.IsProduction && (res.Overprivileged || res.Indeterminate) {
 		return res, ErrCredentialOverprivileged
 	}
 	return res, nil
@@ -76,6 +76,12 @@ func (c *PGCollector) CollectOverview(
 	privs, err := InspectPGPrivileges(ctx, conn)
 	if err != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
+	}
+	if policy.IsProduction {
+		assessment := EvaluatePGPrivilegeAssessment(privs, model.DBDiagCredKindDiagnosticRO)
+		if assessment.Overprivileged || assessment.Indeterminate {
+			return OverviewResult{}, ErrCredentialOverprivileged
+		}
 	}
 	hasStatsRole := privs.HasReadAllStats || privs.HasMonitor || privs.RolSuper
 

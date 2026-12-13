@@ -56,6 +56,19 @@ func ExecuteMySQLRemediation(
 }
 
 func executeMySQLRemediationOnDB(ctx context.Context, db *sql.DB, in RemediationInput) (RemediationOutcome, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return RemediationOutcome{
+			Status:         model.DBRemStatusFailed,
+			OutcomeCode:    "db_diag_unreachable",
+			OutcomeSummary: "target database connection unavailable before remediation verification",
+		}, ErrTargetUnreachable
+	}
+	defer func() { _ = conn.Close() }()
+	return executeMySQLRemediationOnConn(ctx, conn, in)
+}
+
+func executeMySQLRemediationOnConn(ctx context.Context, conn *sql.Conn, in RemediationInput) (RemediationOutcome, error) {
 	sessionID, err := strconv.ParseUint(strings.TrimSpace(in.TargetSessionRef), 10, 64)
 	if err != nil || sessionID == 0 {
 		return RemediationOutcome{
@@ -66,7 +79,7 @@ func executeMySQLRemediationOnDB(ctx context.Context, db *sql.DB, in Remediation
 	}
 
 	var selfID uint64
-	if err := db.QueryRowContext(ctx, `SELECT CONNECTION_ID()`).Scan(&selfID); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT CONNECTION_ID()`).Scan(&selfID); err != nil {
 		if ctx.Err() != nil || isMySQLTransportOrTimeoutError(err) {
 			return RemediationOutcome{
 				Status:         model.DBRemStatusFailed,
@@ -92,7 +105,7 @@ func executeMySQLRemediationOnDB(ctx context.Context, db *sql.DB, in Remediation
 		liveID                  uint64
 		liveUser, liveCmd, live string
 	)
-	err = db.QueryRowContext(ctx, `
+	err = conn.QueryRowContext(ctx, `
 		SELECT ID, COALESCE(USER, ''), COALESCE(COMMAND, ''), COALESCE(STATE, '')
 		FROM information_schema.PROCESSLIST
 		WHERE ID = ?
@@ -134,65 +147,110 @@ func executeMySQLRemediationOnDB(ctx context.Context, db *sql.DB, in Remediation
 		}, nil
 	}
 
-	residualRaceNote := ""
-	if in.ActionKind == model.DBRemActionMySQLKillQuery {
-		if in.Fingerprint.ThreadID != nil && in.Fingerprint.EventID != nil {
-			var matched int
-			psErr := db.QueryRowContext(ctx, `
-				SELECT 1
-				FROM performance_schema.threads t
-				JOIN performance_schema.events_statements_current esc
-				  ON esc.THREAD_ID = t.THREAD_ID
-				WHERE t.PROCESSLIST_ID = ?
-				  AND t.THREAD_ID = ?
-				  AND esc.EVENT_ID = ?
-				  AND esc.END_EVENT_ID IS NULL
-				LIMIT 1
-			`, sessionID, *in.Fingerprint.ThreadID, *in.Fingerprint.EventID).Scan(&matched)
-			if psErr != nil {
-				if errors.Is(psErr, sql.ErrNoRows) {
-					return RemediationOutcome{
-						Status:         model.DBRemStatusRejectedStale,
-						OutcomeCode:    "db_session_changed",
-						OutcomeSummary: "observed statement already completed or changed before KILL QUERY",
-					}, nil
-				}
-				if ctx.Err() != nil || isMySQLTransportOrTimeoutError(psErr) {
-					return RemediationOutcome{
-						Status:         model.DBRemStatusFailed,
-						OutcomeCode:    "db_diag_unreachable",
-						OutcomeSummary: "connection lost during statement-event verification",
-					}, ErrTargetUnreachable
-				}
-				// Fallback when performance_schema statement instrumentation is denied/unsupported.
-				if strings.EqualFold(strings.TrimSpace(liveCmd), "sleep") {
-					return RemediationOutcome{
-						Status:         model.DBRemStatusRejectedStale,
-						OutcomeCode:    "db_session_changed",
-						OutcomeSummary: "target session is idle (Sleep); refused KILL QUERY",
-					}, nil
-				}
-				residualRaceNote = " (verified without performance_schema statement event)"
-			}
-		} else {
-			if strings.EqualFold(strings.TrimSpace(liveCmd), "sleep") {
+	// Strict identity verification on the pinned connection with ZERO weak
+	// fallback: soft cancel requires an exact live (THREAD_ID, EVENT_ID,
+	// END_EVENT_ID IS NULL) match; hard terminate requires a live (PROCESSLIST_ID,
+	// THREAD_ID) match so recycled IDs or new statements are never signaled.
+	switch in.ActionKind {
+	case model.DBRemActionMySQLKillQuery:
+		if strings.EqualFold(strings.TrimSpace(liveCmd), "sleep") {
+			return RemediationOutcome{
+				Status:         model.DBRemStatusRejectedStale,
+				OutcomeCode:    "db_session_changed",
+				OutcomeSummary: "target session is idle (Sleep); refused KILL QUERY",
+			}, nil
+		}
+		if in.Fingerprint.ThreadID == nil || *in.Fingerprint.ThreadID == 0 || in.Fingerprint.EventID == nil || *in.Fingerprint.EventID == 0 {
+			return RemediationOutcome{
+				Status:         model.DBRemStatusRejectedStale,
+				OutcomeCode:    "db_session_changed",
+				OutcomeSummary: "observation handle lacks performance_schema statement-event identity; refused unverifiable KILL QUERY",
+			}, nil
+		}
+		var matched int
+		psErr := conn.QueryRowContext(ctx, `
+			SELECT 1
+			FROM performance_schema.threads t
+			JOIN performance_schema.events_statements_current esc
+			  ON esc.THREAD_ID = t.THREAD_ID
+			WHERE t.PROCESSLIST_ID = ?
+			  AND t.THREAD_ID = ?
+			  AND esc.EVENT_ID = ?
+			  AND esc.END_EVENT_ID IS NULL
+			LIMIT 1
+		`, sessionID, *in.Fingerprint.ThreadID, *in.Fingerprint.EventID).Scan(&matched)
+		if psErr != nil {
+			if errors.Is(psErr, sql.ErrNoRows) {
 				return RemediationOutcome{
 					Status:         model.DBRemStatusRejectedStale,
 					OutcomeCode:    "db_session_changed",
-					OutcomeSummary: "target session is idle (Sleep); refused KILL QUERY",
+					OutcomeSummary: "observed statement already completed or changed before KILL QUERY",
 				}, nil
 			}
-			residualRaceNote = " (verified via PROCESSLIST without statement-event instrumentation)"
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(psErr) {
+				return RemediationOutcome{
+					Status:         model.DBRemStatusFailed,
+					OutcomeCode:    "db_diag_unreachable",
+					OutcomeSummary: "connection lost during statement-event verification",
+				}, ErrTargetUnreachable
+			}
+			if isMySQLAccessDenied(psErr) {
+				return RemediationOutcome{
+					Status:         model.DBRemStatusFailed,
+					OutcomeCode:    "db_remediation_denied",
+					OutcomeSummary: "remediation credential lacks performance_schema read privilege to verify active statement",
+				}, nil
+			}
+			return RemediationOutcome{
+				Status:         model.DBRemStatusRejectedStale,
+				OutcomeCode:    "db_session_changed",
+				OutcomeSummary: "performance_schema statement-event verification unavailable; refused unverifiable KILL QUERY",
+			}, nil
 		}
-	}
-
-	// Execute strictly integer-validated KILL command (never raw string interpolation).
-	var killSQL string
-	switch in.ActionKind {
-	case model.DBRemActionMySQLKillQuery:
-		killSQL = fmt.Sprintf("KILL QUERY %d", sessionID)
 	case model.DBRemActionMySQLKillConnection:
-		killSQL = fmt.Sprintf("KILL %d", sessionID)
+		if in.Fingerprint.ThreadID == nil || *in.Fingerprint.ThreadID == 0 {
+			return RemediationOutcome{
+				Status:         model.DBRemStatusRejectedStale,
+				OutcomeCode:    "db_session_changed",
+				OutcomeSummary: "observation handle lacks performance_schema thread identity; refused unverifiable KILL",
+			}, nil
+		}
+		var matched int
+		psErr := conn.QueryRowContext(ctx, `
+			SELECT 1
+			FROM performance_schema.threads
+			WHERE PROCESSLIST_ID = ?
+			  AND THREAD_ID = ?
+			LIMIT 1
+		`, sessionID, *in.Fingerprint.ThreadID).Scan(&matched)
+		if psErr != nil {
+			if errors.Is(psErr, sql.ErrNoRows) {
+				return RemediationOutcome{
+					Status:         model.DBRemStatusRejectedStale,
+					OutcomeCode:    "db_session_changed",
+					OutcomeSummary: "observed MySQL connection thread changed or recycled before KILL",
+				}, nil
+			}
+			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(psErr) {
+				return RemediationOutcome{
+					Status:         model.DBRemStatusFailed,
+					OutcomeCode:    "db_diag_unreachable",
+					OutcomeSummary: "connection lost during thread identity verification",
+				}, ErrTargetUnreachable
+			}
+			if isMySQLAccessDenied(psErr) {
+				return RemediationOutcome{
+					Status:         model.DBRemStatusFailed,
+					OutcomeCode:    "db_remediation_denied",
+					OutcomeSummary: "remediation credential lacks performance_schema read privilege to verify connection thread",
+				}, nil
+			}
+			return RemediationOutcome{
+				Status:         model.DBRemStatusRejectedStale,
+				OutcomeCode:    "db_session_changed",
+				OutcomeSummary: "performance_schema thread verification unavailable; refused unverifiable KILL",
+			}, nil
+		}
 	default:
 		return RemediationOutcome{
 			Status:         model.DBRemStatusFailed,
@@ -201,7 +259,16 @@ func executeMySQLRemediationOnDB(ctx context.Context, db *sql.DB, in Remediation
 		}, nil
 	}
 
-	if _, execErr := db.ExecContext(ctx, killSQL); execErr != nil {
+	// Execute strictly integer-validated KILL command on the SAME pinned conn
+	// (sql.Conn never silently reconnects/retries on driver.ErrBadConn).
+	var killSQL string
+	if in.ActionKind == model.DBRemActionMySQLKillQuery {
+		killSQL = fmt.Sprintf("KILL QUERY %d", sessionID)
+	} else {
+		killSQL = fmt.Sprintf("KILL %d", sessionID)
+	}
+
+	if _, execErr := conn.ExecContext(ctx, killSQL); execErr != nil {
 		if isMySQLUnknownThreadError(execErr) {
 			return RemediationOutcome{
 				Status:         model.DBRemStatusNotFound,
@@ -231,27 +298,43 @@ func executeMySQLRemediationOnDB(ctx context.Context, db *sql.DB, in Remediation
 		}, nil
 	}
 
-	// Best-effort post-signal check to distinguish observed_ended vs delivered.
+	// Best-effort post-signal check on the SAME pinned conn to distinguish observed_ended vs delivered.
 	ended := false
-	var postCmd string
-	postErr := db.QueryRowContext(ctx, `SELECT COALESCE(COMMAND, '') FROM information_schema.PROCESSLIST WHERE ID = ?`, sessionID).Scan(&postCmd)
-	if errors.Is(postErr, sql.ErrNoRows) {
-		ended = true
-	} else if postErr == nil && in.ActionKind == model.DBRemActionMySQLKillQuery && strings.EqualFold(strings.TrimSpace(postCmd), "sleep") {
-		ended = true
+	if in.ActionKind == model.DBRemActionMySQLKillQuery {
+		var stillActive int
+		postErr := conn.QueryRowContext(ctx, `
+			SELECT 1
+			FROM performance_schema.threads t
+			JOIN performance_schema.events_statements_current esc
+			  ON esc.THREAD_ID = t.THREAD_ID
+			WHERE t.PROCESSLIST_ID = ?
+			  AND t.THREAD_ID = ?
+			  AND esc.EVENT_ID = ?
+			  AND esc.END_EVENT_ID IS NULL
+			LIMIT 1
+		`, sessionID, *in.Fingerprint.ThreadID, *in.Fingerprint.EventID).Scan(&stillActive)
+		if errors.Is(postErr, sql.ErrNoRows) {
+			ended = true
+		}
+	} else {
+		var postCmd string
+		postErr := conn.QueryRowContext(ctx, `SELECT COALESCE(COMMAND, '') FROM information_schema.PROCESSLIST WHERE ID = ?`, sessionID).Scan(&postCmd)
+		if errors.Is(postErr, sql.ErrNoRows) {
+			ended = true
+		}
 	}
 
 	if ended {
 		return RemediationOutcome{
 			Status:         model.DBRemStatusObservedEnded,
 			OutcomeCode:    "observed_ended",
-			OutcomeSummary: "remediation signal delivered and target session/statement observed ended" + residualRaceNote,
+			OutcomeSummary: "remediation signal delivered and target session/statement observed ended",
 		}, nil
 	}
 	return RemediationOutcome{
 		Status:         model.DBRemStatusDelivered,
 		OutcomeCode:    "delivered",
-		OutcomeSummary: "remediation signal delivered to target MySQL session" + residualRaceNote,
+		OutcomeSummary: "remediation signal delivered to target MySQL session",
 	}, nil
 }
 

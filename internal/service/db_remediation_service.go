@@ -53,6 +53,57 @@ func (s *DBDiagnosticsService) recordRemediationMetric(engine, actionKind, outco
 	}
 }
 
+func (s *DBDiagnosticsService) recordRemediationFinalizationFailure(engine, phase string) {
+	if s != nil && s.metrics != nil {
+		s.metrics.RecordDBRemediationFinalizationFailure(engine, phase)
+	}
+}
+
+func resolveIdempotentReplay(
+	existing model.DBRemediationAction,
+	resourceID uint64,
+	actionKind string,
+	handleSHA string,
+) (model.DBRemediationAction, error) {
+	if existing.ResourceID != resourceID ||
+		existing.ActionKind != actionKind ||
+		existing.ObservationHandleSHA256 == "" ||
+		handleSHA == "" ||
+		existing.ObservationHandleSHA256 != handleSHA {
+		return model.DBRemediationAction{}, fmt.Errorf("%w: idempotencyKey already used for a different target, action, or observation handle", ErrConflict)
+	}
+	return mapRemediationOutcomeResponse(existing, nil)
+}
+
+func mapRemediationOutcomeResponse(act model.DBRemediationAction, execErr error) (model.DBRemediationAction, error) {
+	switch act.Status {
+	case model.DBRemStatusIntentCommitted:
+		return act, fmt.Errorf("%w: remediation intent %s is currently in progress", ErrConflict, act.ActionKey)
+	case model.DBRemStatusRejectedStale:
+		return act, ErrDBSessionChanged
+	case model.DBRemStatusNotFound:
+		return act, ErrDBRemediationNotFound
+	case model.DBRemStatusFailed:
+		if act.OutcomeCode != nil {
+			switch strings.TrimSpace(*act.OutcomeCode) {
+			case "rate_limited":
+				return act, ErrQueryRateLimited
+			case "db_diag_unreachable":
+				return act, ErrDBDiagUnreachable
+			}
+		}
+	}
+	if execErr != nil {
+		if errors.Is(execErr, dbdiag.ErrDSNHostPortMismatch) {
+			return act, ErrDBDiagTargetDrift
+		}
+		if errors.Is(execErr, dbdiag.ErrTargetUnreachable) && act.Status == model.DBRemStatusFailed {
+			return act, ErrDBDiagUnreachable
+		}
+	}
+	return act, nil
+}
+
 // ExecuteRemediation performs a governed two-phase database session cancel or
 // termination:
 //   - Validates RBAC (soft cancel: admin + global editor; hard terminate:
@@ -111,14 +162,18 @@ func (s *DBDiagnosticsService) ExecuteRemediation(
 		}
 	}
 
-	// Idempotent replay lookup per (actor_user_id, idempotency_key).
+	handleSHA := hashObservationHandle(req.ObservationHandle)
+	if handleSHA == "" {
+		return model.DBRemediationAction{}, ErrDBRemediationHandleInvalid
+	}
+
+	// Idempotent replay lookup per (actor_user_id, idempotency_key) BEFORE
+	// consuming Step-Up TOTP. Both fresh requests and replays share the exact
+	// same response mapping policy (including 409/404/in-progress conflicts).
 	if existing, err := s.remRepo.GetRemediationByActorIdempotency(ctx, actor.ID, idempotencyKey); err != nil {
 		return model.DBRemediationAction{}, err
 	} else if existing != nil {
-		if existing.ResourceID != resourceID || existing.ActionKind != actionKind {
-			return model.DBRemediationAction{}, fmt.Errorf("%w: idempotencyKey already used for a different target or action", ErrConflict)
-		}
-		return *existing, nil
+		return resolveIdempotentReplay(*existing, resourceID, actionKind, handleSHA)
 	}
 
 	state, err := s.repo.GetTargetWithLiveStateByResourceID(ctx, resourceID)
@@ -218,7 +273,8 @@ func (s *DBDiagnosticsService) ExecuteRemediation(
 
 	// Phase 1 (Control-Plane TX): commit durable intent_committed row and mark
 	// observation_handle_sha256 consumed BEFORE opening target DB connection.
-	committed, err := s.remRepo.CommitRemediationIntent(ctx, DBRemediationCommitInput{
+	// ONLY the caller that receives created==true owns Phase 2 dispatch.
+	committed, created, err := s.remRepo.CommitRemediationIntent(ctx, DBRemediationCommitInput{
 		ActorUserID:             actor.ID,
 		IdempotencyKey:          idempotencyKey,
 		ResourceID:              state.Target.ResourceID,
@@ -240,12 +296,20 @@ func (s *DBDiagnosticsService) ExecuteRemediation(
 	if err != nil {
 		return model.DBRemediationAction{}, err
 	}
+	if !created {
+		return resolveIdempotentReplay(committed, resourceID, actionKind, handleSHA)
+	}
 
 	// Phase 2 (Target DB Direct Signal — strictly outside control-plane TX).
 	release, slotErr := s.acquireTargetSlot(resourceID)
 	if slotErr != nil {
-		_, _ = s.finalizeRemediationDurable(ctx, committed, state, model.DBRemStatusFailed, "rate_limited", "remediation concurrency limit exceeded")
-		return model.DBRemediationAction{}, slotErr
+		finalized, finErr := s.finalizeRemediationDurable(ctx, committed, state, model.DBRemStatusFailed, "rate_limited", "remediation concurrency limit exceeded")
+		if finErr != nil {
+			s.recordRemediationFinalizationFailure(state.Target.Engine, "pre_dispatch")
+			return committed, fmt.Errorf("remediation %s rate limited before dispatch and finalization failed: %w", committed.ActionKey, finErr)
+		}
+		s.recordRemediationMetric(state.Target.Engine, actionKind, finalized.Status)
+		return finalized, slotErr
 	}
 	timeout := dbDiagNonProdTimeout
 	if isProd {
@@ -278,25 +342,14 @@ func (s *DBDiagnosticsService) ExecuteRemediation(
 	// ops_event_outbox (db.remediation.executed).
 	finalized, finErr := s.finalizeRemediationDurable(ctx, committed, state, status, outcomeCode, outcomeSummary)
 	if finErr != nil {
-		return model.DBRemediationAction{}, finErr
+		// Never suppress outcome telemetry when Phase 2 already dispatched.
+		s.recordRemediationMetric(state.Target.Engine, actionKind, status)
+		s.recordRemediationFinalizationFailure(state.Target.Engine, "post_dispatch")
+		return committed, fmt.Errorf("remediation %s dispatched (outcome=%s) but ledger finalization failed: %w", committed.ActionKey, status, finErr)
 	}
 	s.recordRemediationMetric(state.Target.Engine, actionKind, finalized.Status)
 
-	switch finalized.Status {
-	case model.DBRemStatusRejectedStale:
-		return finalized, ErrDBSessionChanged
-	case model.DBRemStatusNotFound:
-		return finalized, ErrDBRemediationNotFound
-	}
-	if execErr != nil {
-		if errors.Is(execErr, dbdiag.ErrDSNHostPortMismatch) {
-			return finalized, ErrDBDiagTargetDrift
-		}
-		if errors.Is(execErr, dbdiag.ErrTargetUnreachable) && finalized.Status == model.DBRemStatusFailed {
-			return finalized, ErrDBDiagUnreachable
-		}
-	}
-	return finalized, nil
+	return mapRemediationOutcomeResponse(finalized, execErr)
 }
 
 func (s *DBDiagnosticsService) finalizeRemediationDurable(
@@ -365,11 +418,18 @@ func (s *DBDiagnosticsService) ListRemediations(
 	if items == nil {
 		items = []model.DBRemediationAction{}
 	}
+	redacted := !canViewWholeInstanceSessionDetail(actor)
+	if redacted {
+		for i := range items {
+			items[i] = model.RedactRemediationActionForScopedViewer(items[i])
+		}
+	}
 	return model.DBRemediationListResponse{
-		ResourceID:       state.Target.ResourceID,
-		TargetGeneration: state.Target.TargetGeneration,
-		Items:            items,
-		PageInfo:         model.NewPageInfo(page, pageSize, total),
+		ResourceID:            state.Target.ResourceID,
+		TargetGeneration:      state.Target.TargetGeneration,
+		DetailRedactedByScope: redacted,
+		Items:                 items,
+		PageInfo:              model.NewPageInfo(page, pageSize, total),
 	}, nil
 }
 

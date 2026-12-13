@@ -207,6 +207,7 @@ func TestObservabilityRegistry_V12ToV15FamiliesAndCardinalityGuard(t *testing.T)
 		"controlhub_db_diagnostics_poll_duration_seconds_sum":    {"engine"},
 		"controlhub_db_diagnostics_poll_duration_seconds_count":  {"engine"},
 		"controlhub_db_remediations_total":                       {"engine", "action_kind", "outcome"},
+		"controlhub_db_remediation_finalization_failures_total":  {"engine", "phase"},
 	}
 
 	for metricName, wantLabels := range requiredFamilies {

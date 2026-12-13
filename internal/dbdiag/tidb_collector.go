@@ -18,16 +18,18 @@ type TiDBCollector struct {
 	now    func() time.Time
 }
 
-// NewTiDBCollector constructs a hardened TiDB diagnostics collector.
+// NewTiDBCollector constructs a hardened TiDB diagnostics collector pinned to
+// UTC session time_zone ('+00:00').
 func NewTiDBCollector() *TiDBCollector {
 	return &TiDBCollector{
-		openDB: openHardenedMySQLDB,
+		openDB: openHardenedTiDB,
 		now:    time.Now,
 	}
 }
 
 // ProbeCredential opens one short-lived read-only TiDB connection and checks
-// grants and per-panel capabilities without requiring SUPER.
+// grants and per-panel capabilities without requiring SUPER. Non-TiDB servers
+// return ErrUnsupportedEngine instead of being mislabeled as TiDB.
 func (c *TiDBCollector) ProbeCredential(
 	ctx context.Context,
 	rawDSN, credKind string,
@@ -44,7 +46,7 @@ func (c *TiDBCollector) ProbeCredential(
 		return ProbeResult{}, ErrTargetUnreachable
 	}
 	if info.Flavor != model.DBDiagFlavorTiDB {
-		info.Flavor = model.DBDiagFlavorTiDB
+		return ProbeResult{}, ErrUnsupportedEngine
 	}
 	res, err := ProbeTiDBCapabilities(ctx, db, info, credKind)
 	if err != nil || ctx.Err() != nil {
@@ -79,12 +81,13 @@ func (c *TiDBCollector) CollectOverview(
 		return OverviewResult{}, ErrTargetUnreachable
 	}
 	if info.Flavor != model.DBDiagFlavorTiDB {
-		info.Flavor = model.DBDiagFlavorTiDB
+		return OverviewResult{}, ErrUnsupportedEngine
 	}
-	globalKill, gkErr := DetectTiDBGlobalKill(ctx, db)
+	cfgInfo, gkErr := InspectTiDBConfig(ctx, db)
 	if gkErr != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
 	}
+	globalKill := cfgInfo.GlobalKill
 	info.GlobalKill = globalKill
 
 	grantLines, grantsErr := fetchMySQLGrants(ctx, db)
@@ -93,7 +96,7 @@ func (c *TiDBCollector) CollectOverview(
 	}
 	hasProcess := grantsErr == nil && HasProcessPrivilege(grantLines)
 
-	locks, sessionsCap, err := CollectTiDBLocks(ctx, db, hasProcess, grantsErr)
+	locks, sessionsCap, err := CollectTiDBLocksWithConfig(ctx, db, hasProcess, grantsErr, cfgInfo)
 	if err != nil || ctx.Err() != nil {
 		return OverviewResult{}, ErrTargetUnreachable
 	}
@@ -187,6 +190,19 @@ func CollectTiDBLocks(
 	hasProcess bool,
 	grantsErr error,
 ) (model.DBDiagLockSummary, string, error) {
+	return CollectTiDBLocksWithConfig(ctx, db, hasProcess, grantsErr, TiDBConfigInfo{})
+}
+
+// CollectTiDBLocksWithConfig gathers TiDB cluster-wide sessions and blocking
+// edges preserving (INSTANCE, ID) identity even when enable-global-kill is OFF
+// and local connection IDs collide across nodes.
+func CollectTiDBLocksWithConfig(
+	ctx context.Context,
+	db *sql.DB,
+	hasProcess bool,
+	grantsErr error,
+	cfgInfo TiDBConfigInfo,
+) (model.DBDiagLockSummary, string, error) {
 	out := model.DBDiagLockSummary{
 		Status:            model.DBDiagCapUnknown,
 		Sessions:          []model.DBDiagSessionItem{},
@@ -212,7 +228,7 @@ func CollectTiDBLocks(
 		sessionsCap = model.DBDiagCapDenied
 	} else {
 		var pErr error
-		procs, procsTrunc, pErr = queryTiDBClusterProcesslistSafe(ctx, db)
+		procs, procsTrunc, pErr = queryTiDBClusterProcesslistSafe(ctx, db, cfgInfo)
 		if pErr != nil {
 			if ctx.Err() != nil || isMySQLTransportOrTimeoutError(pErr) {
 				return out, model.DBDiagCapUnknown, pErr
@@ -225,7 +241,7 @@ func CollectTiDBLocks(
 				sessionsCap = model.DBDiagCapUnknown
 			}
 		} else {
-			cnt, cErr := queryTiDBActiveSessionCountSafe(ctx, db)
+			cnt, cErr := queryTiDBActiveSessionCountSafe(ctx, db, cfgInfo)
 			if cErr != nil && (ctx.Err() != nil || isMySQLTransportOrTimeoutError(cErr)) {
 				return out, sessionsCap, cErr
 			}
@@ -296,16 +312,30 @@ func CollectTiDBLocks(
 	return out, sessionsCap, nil
 }
 
-func queryTiDBClusterProcesslistSafe(ctx context.Context, db *sql.DB) ([]tidbProcessRow, bool, error) {
+func tidbSelfFilterClause(cfgInfo TiDBConfigInfo) (string, []any) {
+	if cfgInfo.GlobalKill != nil && *cfgInfo.GlobalKill {
+		return "ID <> CONNECTION_ID()", nil
+	}
+	if strings.TrimSpace(cfgInfo.LocalInstance) != "" {
+		return "NOT (ID = CONNECTION_ID() AND COALESCE(INSTANCE, '') = ?)", []any{strings.TrimSpace(cfgInfo.LocalInstance)}
+	}
+	// When enable-global-kill is OFF/unknown and local instance is unknown,
+	// do not hide another node's colliding connection ID.
+	return "1 = 1", nil
+}
+
+func queryTiDBClusterProcesslistSafe(ctx context.Context, db *sql.DB, cfgInfo TiDBConfigInfo) ([]tidbProcessRow, bool, error) {
+	selfFilter, args := tidbSelfFilterClause(cfgInfo)
+	args = append(args, maxSessionRows+1)
 	rows, err := db.QueryContext(ctx, `
 		SELECT ID, COALESCE(USER, ''), COALESCE(HOST, ''), COALESCE(DB, ''),
 		       COALESCE(COMMAND, ''), COALESCE(TIME, 0), COALESCE(STATE, ''),
 		       COALESCE(INSTANCE, ''), COALESCE(TXNSTART, '')
 		FROM INFORMATION_SCHEMA.CLUSTER_PROCESSLIST
-		WHERE ID <> CONNECTION_ID()
-		ORDER BY (LOWER(COALESCE(COMMAND, '')) = 'sleep') ASC, TIME DESC, ID ASC
+		WHERE `+selfFilter+`
+		ORDER BY (LOWER(COALESCE(COMMAND, '')) = 'sleep') ASC, TIME DESC, INSTANCE ASC, ID ASC
 		LIMIT ?
-	`, maxSessionRows+1)
+	`, args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -344,14 +374,15 @@ func queryTiDBClusterProcesslistSafe(ctx context.Context, db *sql.DB) ([]tidbPro
 	return out, trunc, nil
 }
 
-func queryTiDBActiveSessionCountSafe(ctx context.Context, db *sql.DB) (uint64, error) {
+func queryTiDBActiveSessionCountSafe(ctx context.Context, db *sql.DB, cfgInfo TiDBConfigInfo) (uint64, error) {
+	selfFilter, args := tidbSelfFilterClause(cfgInfo)
 	var cnt uint64
 	err := db.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM INFORMATION_SCHEMA.CLUSTER_PROCESSLIST
-		WHERE ID <> CONNECTION_ID()
+		WHERE `+selfFilter+`
 		  AND LOWER(COALESCE(COMMAND, '')) NOT IN ('', 'sleep', 'daemon')
-	`).Scan(&cnt)
+	`, args...).Scan(&cnt)
 	return cnt, err
 }
 
@@ -466,19 +497,26 @@ func queryTiDBLockWaitAggSafe(ctx context.Context, db *sql.DB) (uint64, uint64, 
 	return blocked, roots, err
 }
 
+type tidbSessionKey struct {
+	instance  string
+	sessionID uint64
+}
+
 // BuildTiDBLockSummary assembles a cycle-safe TiDB blocking tree joining
-// DATA_LOCK_WAITS -> CLUSTER_TIDB_TRX -> CLUSTER_PROCESSLIST with 64-bit
-// unsigned decimal session IDs.
+// DATA_LOCK_WAITS -> CLUSTER_TIDB_TRX -> CLUSTER_PROCESSLIST keyed strictly by
+// (INSTANCE, ID) so node-local session IDs never collide across TiDB nodes.
 func BuildTiDBLockSummary(procs []tidbProcessRow, trxs []tidbTrxRow, waits []tidbLockWaitRow) model.DBDiagLockSummary {
-	bySession := make(map[uint64]*model.DBDiagSessionItem, len(procs))
+	bySession := make(map[tidbSessionKey]*model.DBDiagSessionItem, len(procs))
 	for _, p := range procs {
 		sid := strconv.FormatUint(p.sessionID, 10)
+		inst := strings.TrimSpace(p.instance)
 		var instPtr *string
-		if p.instance != "" {
-			v := p.instance
+		if inst != "" {
+			v := inst
 			instPtr = &v
 		}
-		bySession[p.sessionID] = &model.DBDiagSessionItem{
+		key := tidbSessionKey{instance: inst, sessionID: p.sessionID}
+		bySession[key] = &model.DBDiagSessionItem{
 			SessionID:  sid,
 			DBUser:     p.dbUser,
 			Host:       p.host,
@@ -487,16 +525,17 @@ func BuildTiDBLockSummary(procs []tidbProcessRow, trxs []tidbTrxRow, waits []tid
 			State:      p.state,
 			TimeSec:    p.timeSec,
 			Instance:   instPtr,
-			Actionable: isMySQLSessionActionable(p.sessionID, p.dbUser, p.command),
+			Actionable: isMySQLSessionActionable(p.sessionID, p.dbUser, p.command) && inst != "",
 			TxnStart:   p.txnStart,
 		}
 	}
 
-	trxToSession := make(map[uint64]uint64, len(trxs))
+	trxToSession := make(map[uint64]tidbSessionKey, len(trxs))
 	var maxTrxAge *uint64
 	for _, t := range trxs {
+		key := tidbSessionKey{instance: strings.TrimSpace(t.instance), sessionID: t.sessionID}
 		if t.sessionID > 0 {
-			trxToSession[t.trxID] = t.sessionID
+			trxToSession[t.trxID] = key
 		}
 		if t.trxAgeSec != nil {
 			if maxTrxAge == nil || *t.trxAgeSec > *maxTrxAge {
@@ -504,56 +543,56 @@ func BuildTiDBLockSummary(procs []tidbProcessRow, trxs []tidbTrxRow, waits []tid
 				maxTrxAge = &v
 			}
 		}
-		if item, ok := bySession[t.sessionID]; ok {
+		if item, ok := bySession[key]; ok {
 			tid := strconv.FormatUint(t.trxID, 10)
 			item.TrxID = &tid
 			if t.trxAgeSec != nil {
 				v := *t.trxAgeSec
 				item.TrxAgeSec = &v
 			}
-			if item.Instance == nil && t.instance != "" {
-				v := t.instance
+			if item.Instance == nil && key.instance != "" {
+				v := key.instance
 				item.Instance = &v
 			}
 		}
 	}
 
-	waiterToBlockers := make(map[uint64]map[uint64]struct{})
-	blockerToWaiters := make(map[uint64]map[uint64]struct{})
+	waiterToBlockers := make(map[tidbSessionKey]map[tidbSessionKey]struct{})
+	blockerToWaiters := make(map[tidbSessionKey]map[tidbSessionKey]struct{})
 	edges := make([]model.DBDiagLockWaitEdge, 0, len(waits))
 	partialTree := false
 
 	for _, w := range waits {
-		wSess, wOK := trxToSession[w.trxID]
-		bSess, bOK := trxToSession[w.holdingTrxID]
+		wKey, wOK := trxToSession[w.trxID]
+		bKey, bOK := trxToSession[w.holdingTrxID]
 		if !wOK || !bOK {
 			partialTree = true
 			continue
 		}
-		if _, ok := bySession[wSess]; !ok {
+		if _, ok := bySession[wKey]; !ok {
 			partialTree = true
 		}
-		if _, ok := bySession[bSess]; !ok {
+		if _, ok := bySession[bKey]; !ok {
 			partialTree = true
 		}
-		wStr := strconv.FormatUint(wSess, 10)
-		bStr := strconv.FormatUint(bSess, 10)
+		wStr := strconv.FormatUint(wKey.sessionID, 10)
+		bStr := strconv.FormatUint(bKey.sessionID, 10)
 		lockType := "ROW"
 		edges = append(edges, model.DBDiagLockWaitEdge{
 			WaiterSessionID:  wStr,
 			BlockerSessionID: bStr,
 			LockType:         &lockType,
 		})
-		if waiterToBlockers[wSess] == nil {
-			waiterToBlockers[wSess] = make(map[uint64]struct{})
+		if waiterToBlockers[wKey] == nil {
+			waiterToBlockers[wKey] = make(map[tidbSessionKey]struct{})
 		}
-		waiterToBlockers[wSess][bSess] = struct{}{}
-		if blockerToWaiters[bSess] == nil {
-			blockerToWaiters[bSess] = make(map[uint64]struct{})
+		waiterToBlockers[wKey][bKey] = struct{}{}
+		if blockerToWaiters[bKey] == nil {
+			blockerToWaiters[bKey] = make(map[tidbSessionKey]struct{})
 		}
-		blockerToWaiters[bSess][wSess] = struct{}{}
+		blockerToWaiters[bKey][wKey] = struct{}{}
 
-		if item, ok := bySession[wSess]; ok {
+		if item, ok := bySession[wKey]; ok {
 			if item.BlockingSessionID == nil {
 				bc := bStr
 				item.BlockingSessionID = &bc
@@ -561,23 +600,23 @@ func BuildTiDBLockSummary(procs []tidbProcessRow, trxs []tidbTrxRow, waits []tid
 		}
 	}
 
-	if hasBlockingCycle(waiterToBlockers) {
+	if hasBlockingCycleKey(waiterToBlockers) {
 		partialTree = true
 	}
 
 	blockedCount := uint64(len(waiterToBlockers))
 	var rootCount uint64
-	for bSess := range blockerToWaiters {
-		if len(waiterToBlockers[bSess]) == 0 {
+	for bKey := range blockerToWaiters {
+		if len(waiterToBlockers[bKey]) == 0 {
 			rootCount++
 		}
 	}
 
 	var activeCount uint64
 	sessions := make([]model.DBDiagSessionItem, 0, len(bySession))
-	for sid, item := range bySession {
-		item.BlockedCount = len(blockerToWaiters[sid])
-		isWaiting := len(waiterToBlockers[sid]) > 0
+	for key, item := range bySession {
+		item.BlockedCount = len(blockerToWaiters[key])
+		isWaiting := len(waiterToBlockers[key]) > 0
 		if item.BlockedCount > 0 && !isWaiting {
 			item.IsRootBlocker = true
 		}
@@ -598,6 +637,16 @@ func BuildTiDBLockSummary(procs []tidbProcessRow, trxs []tidbTrxRow, waits []tid
 		}
 		if sessions[i].TimeSec != sessions[j].TimeSec {
 			return sessions[i].TimeSec > sessions[j].TimeSec
+		}
+		iInst, jInst := "", ""
+		if sessions[i].Instance != nil {
+			iInst = *sessions[i].Instance
+		}
+		if sessions[j].Instance != nil {
+			jInst = *sessions[j].Instance
+		}
+		if iInst != jInst {
+			return iInst < jInst
 		}
 		return sessions[i].SessionID < sessions[j].SessionID
 	})

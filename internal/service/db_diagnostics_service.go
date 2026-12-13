@@ -329,6 +329,9 @@ func (s *DBDiagnosticsService) TestCredential(ctx context.Context, actor Authent
 			}
 			return model.DBDiagCredentialTestResult{}, ErrDBDiagCredentialOverprivileged
 		}
+		if errors.Is(probeErr, dbdiag.ErrUnsupportedEngine) {
+			return model.DBDiagCredentialTestResult{}, ErrDBDiagTargetUnsupported
+		}
 		if errors.Is(probeErr, dbdiag.ErrDSNInvalid) || errors.Is(probeErr, dbdiag.ErrDSNTargetBlocked) || errors.Is(probeErr, dbdiag.ErrDSNTLSRequired) {
 			return model.DBDiagCredentialTestResult{}, mapDSNValidationError(probeErr)
 		}
@@ -432,6 +435,10 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 		if errors.Is(collectErr, dbdiag.ErrUnsupportedEngine) {
 			s.recordPollMetric(state.Target.Engine, "unsupported", elapsed)
 			return model.DBDiagOverviewResponse{}, ErrDBDiagTargetUnsupported
+		}
+		if errors.Is(collectErr, dbdiag.ErrCredentialOverprivileged) {
+			s.recordPollMetric(state.Target.Engine, "rejected", elapsed)
+			return model.DBDiagOverviewResponse{}, ErrDBDiagCredentialOverprivileged
 		}
 		if errors.Is(collectErr, dbdiag.ErrDSNInvalid) || errors.Is(collectErr, dbdiag.ErrDSNTargetBlocked) || errors.Is(collectErr, dbdiag.ErrDSNTLSRequired) {
 			s.recordPollMetric(state.Target.Engine, "rejected", elapsed)
@@ -539,43 +546,125 @@ func (s *DBDiagnosticsService) GetOverview(ctx context.Context, actor Authentica
 		ErrorSummary:         ov.ErrorSummary,
 	}
 
-	// Whole-instance session detail protection (P0-1):
+	// Whole-instance session detail protection (P0-1 / P1-17):
 	// Scoped non-admin operators receive aggregate counts and instance health
-	// metrics with instance-wide session/blocker/digest rows redacted and zero
-	// observation handles issued.
+	// metrics with ALL instance-wide detail arrays and peer endpoints redacted
+	// and zero observation handles issued.
 	if !canViewWholeInstanceSessionDetail(actor) {
-		resp.DetailRedactedByScope = true
-		resp.RemediationAvailable = false
-		resp.Locks.Sessions = []model.DBDiagSessionItem{}
-		resp.Locks.BlockingWaits = []model.DBDiagLockWaitEdge{}
-		resp.Locks.MetadataLockWaits = []model.DBDiagMetadataLockItem{}
-		resp.SlowDigests.Items = []model.DBDiagSlowDigestItem{}
-		if resp.TiDBDDLJobs != nil {
-			cp := *resp.TiDBDDLJobs
-			cp.Items = []model.DBDiagTiDBDDLJobItem{}
-			resp.TiDBDDLJobs = &cp
-		}
+		redactOverviewForScopedViewer(&resp)
 		return resp, nil
 	}
 
-	// Issue short-lived sealed multi-replica observationHandle on actionable
-	// sessions only for operators authorized to remediate when a dedicated
-	// remediation_kill credential is bound to the target.
+	// Issue short-lived locally-sealed multi-replica observationHandle ONLY on
+	// verifiably actionable sessions for operators authorized to remediate when
+	// a dedicated remediation_kill credential is bound to the target.
 	if resp.RemediationAvailable && len(resp.Locks.Sessions) > 0 {
+		allowHardForActor := canExecuteHardRemediation(actor) && s.cfg.AllowHardTerminate
 		sessions := make([]model.DBDiagSessionItem, len(resp.Locks.Sessions))
 		copy(sessions, resp.Locks.Sessions)
+		attempted := 0
+		failed := 0
 		for i := range sessions {
-			if !sessions[i].Actionable {
+			if !isSessionEligibleForObservationHandle(state.Target.Engine, sessions[i], allowHardForActor) {
 				continue
 			}
-			if handle, hErr := sealObservationHandle(ctx, s.keyring, actor.ID, state.Target, ov.Server.Flavor, sessions[i], now); hErr == nil {
-				hCopy := handle
-				sessions[i].ObservationHandle = &hCopy
+			attempted++
+			handle, hErr := sealObservationHandle(ctx, s.keyring, actor.ID, state.Target, ov.Server.Flavor, sessions[i], now)
+			if hErr != nil {
+				failed++
+				continue
+			}
+			hCopy := handle
+			sessions[i].ObservationHandle = &hCopy
+		}
+		if failed > 0 {
+			resp.RemediationHandlesPartial = true
+			if failed == attempted {
+				resp.RemediationAvailable = false
 			}
 		}
 		resp.Locks.Sessions = sessions
 	}
 	return resp, nil
+}
+
+func redactOverviewForScopedViewer(resp *model.DBDiagOverviewResponse) {
+	resp.DetailRedactedByScope = true
+	resp.RemediationAvailable = false
+	resp.RemediationHandlesPartial = false
+	resp.Locks.Sessions = []model.DBDiagSessionItem{}
+	resp.Locks.BlockingWaits = []model.DBDiagLockWaitEdge{}
+	resp.Locks.MetadataLockWaits = []model.DBDiagMetadataLockItem{}
+	resp.SlowDigests.Items = []model.DBDiagSlowDigestItem{}
+	resp.Deadlocks.ObservedEvents = []model.DBDiagDeadlockEvent{}
+	resp.Replication.Channels = []model.DBDiagReplicaChannel{}
+	resp.Replication.GroupMembers = []model.DBDiagGroupReplicationMember{}
+	resp.Replication.PGReplicas = []model.DBDiagPGReplicaItem{}
+	resp.Replication.PGSlots = []model.DBDiagPGSlotItem{}
+	if resp.Replication.PGWalReceiver != nil {
+		cp := *resp.Replication.PGWalReceiver
+		cp.SenderHost = ""
+		cp.SenderPort = nil
+		resp.Replication.PGWalReceiver = &cp
+	}
+	if resp.Replication.TiCDC != nil {
+		cp := *resp.Replication.TiCDC
+		cp.Changefeeds = []model.DBDiagTiCDCChangefeed{}
+		resp.Replication.TiCDC = &cp
+	}
+	if resp.PGBloatAndXID != nil {
+		cp := *resp.PGBloatAndXID
+		cp.TopDeadTupleTables = []model.DBDiagPGTableBloatItem{}
+		cp.Databases = []model.DBDiagPGDatabaseXIDItem{}
+		resp.PGBloatAndXID = &cp
+	}
+	if resp.TiDBDDLJobs != nil {
+		cp := *resp.TiDBDDLJobs
+		cp.Items = []model.DBDiagTiDBDDLJobItem{}
+		resp.TiDBDDLJobs = &cp
+	}
+	if resp.BinlogBackup != nil {
+		cp := *resp.BinlogBackup
+		cp.TaskID = ""
+		cp.WorkerID = ""
+		resp.BinlogBackup = &cp
+	}
+}
+
+func isSessionEligibleForObservationHandle(engine string, sess model.DBDiagSessionItem, allowHardTerminate bool) bool {
+	if !sess.Actionable || strings.TrimSpace(sess.SessionID) == "" {
+		return false
+	}
+	switch engine {
+	case model.DBDiagEngineMySQL:
+		if sess.ThreadID == nil || *sess.ThreadID == 0 {
+			return false
+		}
+		isSleep := strings.EqualFold(strings.TrimSpace(sess.Command), "sleep")
+		if !isSleep && sess.EventID != nil && *sess.EventID > 0 {
+			return true
+		}
+		return allowHardTerminate
+	case model.DBDiagEnginePostgreSQL:
+		if sess.SessionID == "0" {
+			return false
+		}
+		if sess.BackendType != nil && !strings.EqualFold(strings.TrimSpace(*sess.BackendType), "client backend") {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(sess.State), "active") {
+			return true
+		}
+		return allowHardTerminate
+	case model.DBDiagEngineTiDB:
+		if sess.Instance == nil || strings.TrimSpace(*sess.Instance) == "" {
+			return false
+		}
+		isSleep := strings.EqualFold(strings.TrimSpace(sess.Command), "sleep")
+		return !isSleep || allowHardTerminate
+	default:
+		return false
+	}
 }
 
 // GetHistory returns paginated diagnostic snapshots strictly filtered by

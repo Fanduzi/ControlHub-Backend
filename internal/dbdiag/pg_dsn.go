@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -262,9 +263,12 @@ func isPGTransportOrTimeoutError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		// 57014 = query_canceled (e.g. statement_timeout)
+		// 57014 = query_canceled (e.g. statement_timeout), 08xxx = connection exception
 		return pgErr.Code == "57014" || strings.HasPrefix(pgErr.Code, "08")
 	}
 	var netErr net.Error
@@ -272,7 +276,15 @@ func isPGTransportOrTimeoutError(err error) bool {
 		return true
 	}
 	var connErr *pgconn.ConnectError
-	return errors.As(err, &connErr)
+	if errors.As(err, &connErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "unexpected eof") ||
+		strings.Contains(lower, "conn closed") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "failed to receive message")
 }
 
 func sanitizePGDriverError(err error) string {

@@ -299,10 +299,10 @@ groups:
           description: "P95 database diagnostic poll latency exceeded 4s on {{ $labels.engine }} for 5 minutes; check target database load or catalog query contention."
 
       - alert: ControlHubDBRemediationUnknownOutcome
-        expr: sum by (engine, action_kind) (increase(controlhub_db_remediations_total{outcome="unknown"}[15m])) > 0
+        expr: sum by (engine) (increase(controlhub_db_remediations_total{outcome="unknown"}[15m])) > 0 or sum by (engine) (increase(controlhub_db_remediation_finalization_failures_total{phase="post_dispatch"}[15m])) > 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "Database remediation outcome unknown for {{ $labels.action_kind }} on {{ $labels.engine }}"
-          description: "One or more governed database session remediations experienced a transport or timeout error after signal dispatch; verify target session state manually before taking further action."
+          summary: "Database remediation outcome uncertain or unfinalized on {{ $labels.engine }}"
+          description: "One or more governed database session remediations experienced a transport/timeout error after signal dispatch or failed to finalize out of intent_committed; inspect GET /databases/{id}/remediations and verify target session state manually before taking further action."

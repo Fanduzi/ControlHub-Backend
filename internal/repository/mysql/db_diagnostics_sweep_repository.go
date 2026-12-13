@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/service"
@@ -55,34 +56,91 @@ func (r *DBDiagnosticsRepository) ListSweepTargets(ctx context.Context, limit in
 }
 
 // PruneOldSnapshots deletes historical db_diagnostic_snapshots older than
-// cutoff in bounded batches using idx_db_diag_snap_captured so retention cleanup
-// never creates oversized transactions or lock stalls.
+// cutoff in bounded batches strictly restricted to resources inside the
+// caller's AccessScope (so scoped jobs can NEVER delete another team's
+// snapshots, and deny-all scopes delete 0 rows).
 func (r *DBDiagnosticsRepository) PruneOldSnapshots(ctx context.Context, cutoff time.Time, batchLimit int) (int64, error) {
 	if batchLimit <= 0 || batchLimit > 2000 {
 		batchLimit = 500
 	}
 	cutoffUTC := cutoff.UTC().Truncate(time.Microsecond)
 	const maxBatches = 20
+	scopeSQL, scopeArgs, scoped := accessScopePredicate(ctx, "r")
 	var totalDeleted int64
+
 	for range maxBatches {
 		if ctx.Err() != nil {
 			break
 		}
+		if !scoped {
+			res, err := r.db.ExecContext(ctx, `
+				delete from db_diagnostic_snapshots
+				where captured_at < ?
+				order by captured_at asc, id asc
+				limit ?
+			`, cutoffUTC, batchLimit)
+			if err != nil {
+				return totalDeleted, fmt.Errorf("prune old db diagnostic snapshots: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return totalDeleted, err
+			}
+			totalDeleted += n
+			if n < int64(batchLimit) {
+				break
+			}
+			continue
+		}
+
+		selArgs := make([]any, 0, 2+len(scopeArgs))
+		selArgs = append(selArgs, cutoffUTC)
+		selArgs = append(selArgs, scopeArgs...)
+		selArgs = append(selArgs, batchLimit)
+		rows, err := r.db.QueryContext(ctx, `
+			select s.id
+			from db_diagnostic_snapshots s
+			join resources r on r.id = s.resource_id
+			where s.captured_at < ? and (`+scopeSQL+`)
+			order by s.captured_at asc, s.id asc
+			limit ?
+		`, selArgs...)
+		if err != nil {
+			return totalDeleted, fmt.Errorf("select scoped db diagnostic snapshots to prune: %w", err)
+		}
+		ids := make([]any, 0, batchLimit)
+		placeholders := make([]string, 0, batchLimit)
+		for rows.Next() {
+			var id uint64
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				_ = rows.Close()
+				return totalDeleted, fmt.Errorf("scan scoped db diagnostic snapshot id: %w", scanErr)
+			}
+			ids = append(ids, id)
+			placeholders = append(placeholders, "?")
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return totalDeleted, rErr
+		}
+		_ = rows.Close()
+		if len(ids) == 0 {
+			break
+		}
+
 		res, err := r.db.ExecContext(ctx, `
 			delete from db_diagnostic_snapshots
-			where captured_at < ?
-			order by captured_at asc, id asc
-			limit ?
-		`, cutoffUTC, batchLimit)
+			where id in (`+strings.Join(placeholders, ",")+`)
+		`, ids...)
 		if err != nil {
-			return totalDeleted, fmt.Errorf("prune old db diagnostic snapshots: %w", err)
+			return totalDeleted, fmt.Errorf("delete scoped old db diagnostic snapshots: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
 			return totalDeleted, err
 		}
 		totalDeleted += n
-		if n < int64(batchLimit) {
+		if len(ids) < batchLimit {
 			break
 		}
 	}

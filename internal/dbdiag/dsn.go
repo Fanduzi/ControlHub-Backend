@@ -153,9 +153,26 @@ func ParseAndHardenMySQLDSN(rawDSN string, policy DSNPolicy, pin *TargetPin) (*m
 }
 
 func openHardenedMySQLDB(ctx context.Context, rawDSN string, policy DSNPolicy, pin *TargetPin) (*sql.DB, error) {
+	return openHardenedMySQLProtocolDB(ctx, rawDSN, policy, pin, "'SYSTEM'")
+}
+
+// openHardenedTiDB opens a hardened MySQL-protocol connection to TiDB pinned
+// to UTC ('+00:00') so CLUSTER_TIDB_TRX, CLUSTER_DEADLOCKS, and DDL_JOBS
+// timestamps decode consistently as UTC without non-UTC host wall-clock shifts.
+func openHardenedTiDB(ctx context.Context, rawDSN string, policy DSNPolicy, pin *TargetPin) (*sql.DB, error) {
+	return openHardenedMySQLProtocolDB(ctx, rawDSN, policy, pin, "'+00:00'")
+}
+
+func openHardenedMySQLProtocolDB(ctx context.Context, rawDSN string, policy DSNPolicy, pin *TargetPin, sessionTimeZone string) (*sql.DB, error) {
 	cfg, _, _, err := ParseAndHardenMySQLDSN(rawDSN, policy, pin)
 	if err != nil {
 		return nil, err
+	}
+	if sessionTimeZone != "" {
+		if cfg.Params == nil {
+			cfg.Params = make(map[string]string)
+		}
+		cfg.Params["time_zone"] = sessionTimeZone
 	}
 	connector, err := mysqldriver.NewConnector(cfg)
 	if err != nil {

@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,18 +20,66 @@ import (
 // here; authentication comes strictly from server-side environment config.
 type BinlogServerConfig struct {
 	BaseURL    string `json:"baseUrl"`
-	LookupHost string `json:"lookupHost"`
-	LookupPort int    `json:"lookupPort"`
-	TaskID     string `json:"taskId"`
+	LookupHost string `json:"lookupHost,omitempty"`
+	LookupPort int    `json:"lookupPort,omitempty"`
+	TaskID     string `json:"taskId,omitempty"`
+}
+
+// ValidateAndCanonicalizeBinlogServerConfig strictly decodes
+// binlog_server_config_json (rejecting unknown fields, embedded secrets,
+// invalid URL components, and SSRF/TLS violations) and returns canonical JSON.
+func ValidateAndCanonicalizeBinlogServerConfig(raw []byte, policy DSNPolicy) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if len(trimmed) > model.MaxDBDiagConfigJSONBytes {
+		return nil, fmt.Errorf("binlogServerConfig exceeds maximum size of %d bytes", model.MaxDBDiagConfigJSONBytes)
+	}
+	var cfg BinlogServerConfig
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, errors.New("binlogServerConfig must be a valid JSON object with only baseUrl, lookupHost, lookupPort, taskId")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("binlogServerConfig must contain a single JSON object")
+	}
+	baseURL, err := validateHardenedExtBaseURL(cfg.BaseURL, policy)
+	if err != nil {
+		return nil, fmt.Errorf("binlogServerConfig.baseUrl: %w", err)
+	}
+	cfg.BaseURL = baseURL
+	cfg.LookupHost = strings.TrimSpace(cfg.LookupHost)
+	if len(cfg.LookupHost) > 255 || hasControlChars(cfg.LookupHost) {
+		return nil, errors.New("binlogServerConfig.lookupHost is invalid")
+	}
+	if cfg.LookupPort < 0 || cfg.LookupPort > 65535 {
+		return nil, errors.New("binlogServerConfig.lookupPort must be between 1 and 65535")
+	}
+	cfg.TaskID = strings.TrimSpace(cfg.TaskID)
+	if len(cfg.TaskID) > 64 || hasControlChars(cfg.TaskID) || strings.ContainsAny(cfg.TaskID, "/\\?#") {
+		return nil, errors.New("binlogServerConfig.taskId is invalid")
+	}
+	canonical, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(canonical), nil
 }
 
 // CollectBinlogServerBackup queries an optional read-only BinlogServer instance
-// for MySQL/Percona/MariaDB backup status, strictly enforcing SSRF guards,
-// Proxy: nil, zero redirects, <= 5s timeout, TLS 1.2+ in production, <= 256 KiB
-// response caps, and server-side-only authentication.
+// for MySQL/Percona/MariaDB backup status using BinlogServer's documented HTTP
+// API shapes:
+//   - GET /api/sources/lookup?host=<host>&port=<port> -> { exists, count, task_ids }
+//   - GET /api/tasks/{id}/replication -> { task_id, state, status, delay_seconds, last_event_at }
+//   - GET /api/tasks/{id}/window -> { continuous, earliest, latest, breaks }
+//   - GET /api/tasks/{id}/findings -> [ { kind, severity, resolved_at } ]
 //
-// Only sanitized summary fields are projected; raw errors, paths, and tokens
-// are never returned.
+// Strictly enforces SSRF guards, Proxy: nil, zero redirects, <= 5s timeout,
+// TLS 1.2+ in production, <= 256 KiB response caps, server-side-only auth, and
+// sanitized field projection (zero raw errors, file paths, or tokens).
 func CollectBinlogServerBackup(
 	ctx context.Context,
 	rawConfig []byte,
@@ -75,12 +124,24 @@ func CollectBinlogServerBackup(
 			out.Status = status
 			return out
 		}
-		resolvedID := extractBinlogTaskID(body)
-		if resolvedID == "" {
+		resolvedID, matchCount, lookupErr := parseBinlogSourceLookup(body)
+		if lookupErr != nil {
+			out.Status = model.DBDiagExtStatusUnreachable
+			return out
+		}
+		if matchCount > 1 {
+			out.Status = model.DBDiagExtStatusAmbiguous
+			out.MatchedTaskCount = matchCount
+			return out
+		}
+		if matchCount == 0 || resolvedID == "" {
 			out.Status = model.DBDiagExtStatusNotFound
 			return out
 		}
+		out.MatchedTaskCount = 1
 		taskID = resolvedID
+	} else {
+		out.MatchedTaskCount = 1
 	}
 	taskID = sanitizeBoundedText(taskID, 64)
 	out.TaskID = taskID
@@ -93,23 +154,40 @@ func CollectBinlogServerBackup(
 		out.Status = repStatus
 		return out
 	}
-	parseBinlogReplication(repBody, out)
-
-	// 2. /api/tasks/{id}/window (optional; tolerate 404 without discarding replication)
-	winBody, winStatus := doBinlogServerGET(ctx, client, base+"/api/tasks/"+escapedID+"/window", policy, authToken, authHeader)
-	if winStatus == model.DBDiagExtStatusAvailable {
-		parseBinlogWindow(winBody, out)
-	} else if winStatus == model.DBDiagExtStatusDenied {
-		out.Status = model.DBDiagExtStatusDenied
+	if err := parseBinlogReplication(repBody, out); err != nil {
+		out.Status = model.DBDiagExtStatusUnreachable
 		return out
 	}
 
-	// 3. /api/tasks/{id}/findings (count open/critical findings ONLY; never copy raw messages!)
-	findBody, findStatus := doBinlogServerGET(ctx, client, base+"/api/tasks/"+escapedID+"/findings", policy, authToken, authHeader)
-	if findStatus == model.DBDiagExtStatusAvailable {
-		parseBinlogFindings(findBody, out)
-	} else if findStatus == model.DBDiagExtStatusDenied {
+	// 2. /api/tasks/{id}/window (optional 404 tolerated; malformed 200 fails closed)
+	winBody, winStatus := doBinlogServerGET(ctx, client, base+"/api/tasks/"+escapedID+"/window", policy, authToken, authHeader)
+	switch winStatus {
+	case model.DBDiagExtStatusAvailable:
+		if err := parseBinlogWindow(winBody, out); err != nil {
+			out.Status = model.DBDiagExtStatusUnreachable
+			return out
+		}
+	case model.DBDiagExtStatusDenied:
 		out.Status = model.DBDiagExtStatusDenied
+		return out
+	case model.DBDiagExtStatusUnreachable:
+		out.Status = model.DBDiagExtStatusUnreachable
+		return out
+	}
+
+	// 3. /api/tasks/{id}/findings (count open/critical/upload findings ONLY; never copy raw detail!)
+	findBody, findStatus := doBinlogServerGET(ctx, client, base+"/api/tasks/"+escapedID+"/findings", policy, authToken, authHeader)
+	switch findStatus {
+	case model.DBDiagExtStatusAvailable:
+		if err := parseBinlogFindings(findBody, out); err != nil {
+			out.Status = model.DBDiagExtStatusUnreachable
+			return out
+		}
+	case model.DBDiagExtStatusDenied:
+		out.Status = model.DBDiagExtStatusDenied
+		return out
+	case model.DBDiagExtStatusUnreachable:
+		out.Status = model.DBDiagExtStatusUnreachable
 		return out
 	}
 
@@ -163,149 +241,207 @@ func doBinlogServerGET(
 	return body, model.DBDiagExtStatusAvailable
 }
 
-func extractBinlogTaskID(body []byte) string {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return ""
-	}
-	if id := stringFromMap(m, "taskId", "task_id", "id"); id != "" {
-		return id
-	}
-	if taskObj, ok := m["task"].(map[string]any); ok {
-		return stringFromMap(taskObj, "taskId", "task_id", "id")
-	}
-	return ""
+type binlogSourceLookupPayload struct {
+	Exists  *bool    `json:"exists"`
+	Count   *int     `json:"count"`
+	TaskIDs []string `json:"task_ids"`
 }
 
-func parseBinlogReplication(body []byte, out *model.DBDiagBinlogBackup) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return
+func parseBinlogSourceLookup(body []byte) (taskID string, matchCount int, err error) {
+	var p binlogSourceLookupPayload
+	if err := decodeSingleJSON(body, &p); err != nil {
+		return "", 0, err
 	}
-	out.TaskState = normalizeBinlogTaskState(stringFromMap(m, "taskState", "task_state", "state", "status"))
-	out.WorkerID = sanitizeBoundedText(stringFromMap(m, "workerId", "worker_id", "ownerWorkerId", "owner_worker_id"), 64)
-	if lag, ok := int64FromMap(m, "lagSeconds", "lag_seconds"); ok && lag >= 0 {
-		out.LagSeconds = &lag
+	if p.Exists == nil && p.Count == nil && p.TaskIDs == nil {
+		return "", 0, errors.New("malformed binlog source lookup payload")
 	}
-	if ts, ok := timeFromMap(m, "lastEventAt", "last_event_at"); ok {
-		out.LastEventAt = &ts
-	}
-	if fails, ok := int64FromMap(m, "uploadFailureCount", "upload_failure_count", "uploadFailures", "upload_failures"); ok && fails >= 0 {
-		out.UploadFailureCount = int(fails)
-	}
-}
-
-func parseBinlogWindow(body []byte, out *model.DBDiagBinlogBackup) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return
-	}
-	if ts, ok := timeFromMap(m, "windowStartAt", "window_start_at", "startAt", "start_at", "earliestAt", "earliest_at"); ok {
-		out.WindowStartAt = &ts
-	}
-	if ts, ok := timeFromMap(m, "windowEndAt", "window_end_at", "endAt", "end_at", "latestAt", "latest_at"); ok {
-		out.WindowEndAt = &ts
-	}
-	if fails, ok := int64FromMap(m, "uploadFailureCount", "upload_failure_count", "uploadFailures", "upload_failures"); ok && fails >= 0 && out.UploadFailureCount == 0 {
-		out.UploadFailureCount = int(fails)
-	}
-}
-
-func parseBinlogFindings(body []byte, out *model.DBDiagBinlogBackup) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var raw any
-	if err := dec.Decode(&raw); err != nil {
-		return
-	}
-	var items []any
-	switch v := raw.(type) {
-	case []any:
-		items = v
-	case map[string]any:
-		if arr, ok := v["items"].([]any); ok {
-			items = arr
-		} else if arr, ok := v["findings"].([]any); ok {
-			items = arr
+	cleanIDs := make([]string, 0, len(p.TaskIDs))
+	for _, raw := range p.TaskIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			cleanIDs = append(cleanIDs, id)
 		}
+	}
+	count := len(cleanIDs)
+	if p.Count != nil && *p.Count > count {
+		count = *p.Count
+	}
+	if count == 0 || (p.Exists != nil && !*p.Exists) {
+		return "", 0, nil
+	}
+	if count > 1 {
+		return "", count, nil
+	}
+	if len(cleanIDs) == 0 {
+		return "", 0, errors.New("binlog source lookup reported exists without task_ids")
+	}
+	return cleanIDs[0], 1, nil
+}
+
+type binlogReplicationPayload struct {
+	TaskID        string  `json:"task_id"`
+	State         string  `json:"state"`
+	Status        string  `json:"status"`
+	HasProgress   *bool   `json:"has_progress"`
+	DelaySeconds  *int64  `json:"delay_seconds"`
+	LastEventAt   *string `json:"last_event_at"`
+	OwnerWorkerID string  `json:"owner_worker_id"`
+}
+
+func parseBinlogReplication(body []byte, out *model.DBDiagBinlogBackup) error {
+	var p binlogReplicationPayload
+	if err := decodeSingleJSON(body, &p); err != nil {
+		return err
+	}
+	if strings.TrimSpace(p.TaskID) == "" && strings.TrimSpace(p.State) == "" && strings.TrimSpace(p.Status) == "" {
+		return errors.New("malformed binlog replication payload")
+	}
+	out.TaskState = normalizeBinlogTaskState(p.State)
+	if out.TaskState == "unknown" && strings.TrimSpace(p.Status) != "" {
+		out.TaskState = normalizeBinlogTaskState(p.Status)
+	}
+	if p.OwnerWorkerID != "" {
+		out.WorkerID = sanitizeBoundedText(p.OwnerWorkerID, 64)
+	}
+	if p.DelaySeconds != nil && *p.DelaySeconds >= 0 {
+		v := *p.DelaySeconds
+		out.LagSeconds = &v
+	}
+	if p.LastEventAt != nil {
+		if ts, ok := parseRFC3339Time(*p.LastEventAt); ok {
+			out.LastEventAt = &ts
+		}
+	}
+	return nil
+}
+
+type binlogWindowPayload struct {
+	Continuous *bool             `json:"continuous"`
+	Earliest   *string           `json:"earliest"`
+	Latest     *string           `json:"latest"`
+	Breaks     []json.RawMessage `json:"breaks"`
+}
+
+func parseBinlogWindow(body []byte, out *model.DBDiagBinlogBackup) error {
+	var p binlogWindowPayload
+	if err := decodeSingleJSON(body, &p); err != nil {
+		return err
+	}
+	if p.Continuous == nil && p.Earliest == nil && p.Latest == nil && p.Breaks == nil {
+		return errors.New("malformed binlog window payload")
+	}
+	if p.Earliest != nil {
+		if ts, ok := parseRFC3339Time(*p.Earliest); ok {
+			out.WindowStartAt = &ts
+		}
+	}
+	if p.Latest != nil {
+		if ts, ok := parseRFC3339Time(*p.Latest); ok {
+			out.WindowEndAt = &ts
+		}
+	}
+	out.WindowBreakCount = len(p.Breaks)
+	if p.Continuous != nil {
+		v := *p.Continuous && len(p.Breaks) == 0
+		out.WindowContinuous = &v
+	} else if len(p.Breaks) > 0 {
+		f := false
+		out.WindowContinuous = &f
+	}
+	return nil
+}
+
+type binlogFindingPayload struct {
+	Kind       string  `json:"kind"`
+	Severity   string  `json:"severity"`
+	ResolvedAt *string `json:"resolved_at"`
+}
+
+func parseBinlogFindings(body []byte, out *model.DBDiagBinlogBackup) error {
+	var items []binlogFindingPayload
+	if err := decodeSingleJSON(body, &items); err != nil {
+		return err
 	}
 	openCnt := 0
 	critCnt := 0
-	for _, elem := range items {
-		fm, ok := elem.(map[string]any)
-		if !ok {
-			continue
-		}
-		st := strings.ToLower(strings.TrimSpace(stringFromMap(fm, "status", "state")))
-		if st == "resolved" || st == "closed" {
+	uploadFailCnt := 0
+	for _, f := range items {
+		if f.ResolvedAt != nil && strings.TrimSpace(*f.ResolvedAt) != "" {
 			continue
 		}
 		openCnt++
-		sev := strings.ToLower(strings.TrimSpace(stringFromMap(fm, "severity", "level")))
-		if sev == "critical" || sev == "error" || sev == "high" {
+		if strings.EqualFold(strings.TrimSpace(f.Severity), "CRITICAL") {
 			critCnt++
+		}
+		if isBinlogUploadFailureFindingKind(f.Kind) {
+			uploadFailCnt++
 		}
 	}
 	out.OpenFindingsCount = openCnt
 	out.CriticalFindingsCount = critCnt
+	out.UploadFailureCount = uploadFailCnt
+	return nil
+}
+
+// isBinlogUploadFailureFindingKind matches the documented upload-related
+// FindingKind constants in BinlogServer/internal/tasks/finding.go.
+func isBinlogUploadFailureFindingKind(kind string) bool {
+	switch strings.ToUpper(strings.TrimSpace(kind)) {
+	case "UPLOAD_UNVERIFIED", "UPLOAD_RECORD_FAILED", "RETRY_LOOP_FAILED":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeBinlogTaskState(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "running", "active", "streaming":
 		return "running"
-	case "starting", "reconnecting", "leased":
+	case "starting", "leased":
 		return "starting"
-	case "stopped", "paused", "idle":
+	case "retry_backoff", "reconnecting":
+		return "retry_backoff"
+	case "stopped", "stopping", "paused", "idle":
 		return "stopped"
-	case "failed", "error":
+	case "failed", "error", "abnormal":
 		return "failed"
 	default:
 		return "unknown"
 	}
 }
 
-func int64FromMap(m map[string]any, keys ...string) (int64, bool) {
-	for _, k := range keys {
-		v, ok := m[k]
-		if !ok || v == nil {
-			continue
-		}
-		switch n := v.(type) {
-		case json.Number:
-			if i, err := n.Int64(); err == nil {
-				return i, true
-			}
-			if f, err := n.Float64(); err == nil {
-				return int64(f), true
-			}
-		case string:
-			if i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
-				return i, true
-			}
-		}
+func decodeSingleJSON(body []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
 	}
-	return 0, false
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("trailing data after JSON payload")
+	}
+	return nil
 }
 
-func timeFromMap(m map[string]any, keys ...string) (time.Time, bool) {
-	for _, k := range keys {
-		raw := strings.TrimSpace(stringFromMap(m, k))
-		if raw == "" {
-			continue
-		}
-		if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			return ts.UTC(), true
-		}
-		if ts, err := time.Parse(time.RFC3339, raw); err == nil {
-			return ts.UTC(), true
-		}
+func parseRFC3339Time(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts.UTC(), true
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts.UTC(), true
 	}
 	return time.Time{}, false
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
 }

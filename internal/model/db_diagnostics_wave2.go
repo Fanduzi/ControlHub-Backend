@@ -8,6 +8,7 @@ const (
 	DBDiagExtStatusAvailable    = "available"
 	DBDiagExtStatusUnconfigured = "unconfigured"
 	DBDiagExtStatusNotFound     = "not_found"
+	DBDiagExtStatusAmbiguous    = "ambiguous"
 	DBDiagExtStatusDenied       = "denied"
 	DBDiagExtStatusUnreachable  = "unreachable"
 
@@ -116,22 +117,29 @@ type DBDiagTiDBDDLJobs struct {
 }
 
 // DBDiagTiCDCChangefeed summarizes one sanitized TiCDC changefeed lag reading.
-// Raw sink URIs and error messages are strictly omitted.
+// Raw sink URIs and error messages are strictly omitted. LagMs is nil when the
+// checkpoint is absent/zero or clock skew prevents a trustworthy measurement.
 type DBDiagTiCDCChangefeed struct {
-	ChangefeedID         string    `json:"changefeedId"`
-	Namespace            string    `json:"namespace"`
-	State                string    `json:"state"`
-	CheckpointTSO        string    `json:"checkpointTso"`
-	CheckpointPhysicalAt time.Time `json:"checkpointPhysicalAt"`
-	LagMs                int64     `json:"lagMs"`
-	ClockSkewDetected    bool      `json:"clockSkewDetected"`
+	ChangefeedID         string     `json:"changefeedId"`
+	Namespace            string     `json:"namespace"`
+	State                string     `json:"state"`
+	CheckpointTSO        string     `json:"checkpointTso,omitempty"`
+	CheckpointPhysicalAt *time.Time `json:"checkpointPhysicalAt"`
+	LagMs                *int64     `json:"lagMs"`
+	ClockSkewDetected    bool       `json:"clockSkewDetected"`
 }
 
-// DBDiagTiCDCSummary aggregates optional TiCDC HTTP API v2 lag readings.
+// DBDiagTiCDCSummary aggregates optional TiCDC HTTP API v2 lag readings across
+// all returned changefeeds before capping the display list.
 type DBDiagTiCDCSummary struct {
-	Status      string                  `json:"status"`
-	MaxLagMs    *int64                  `json:"maxLagMs"`
-	Changefeeds []DBDiagTiCDCChangefeed `json:"changefeeds"`
+	Status               string                  `json:"status"`
+	MaxLagMs             *int64                  `json:"maxLagMs"`
+	TotalChangefeeds     int                     `json:"totalChangefeeds,omitempty"`
+	FailedOrStoppedCount int                     `json:"failedOrStoppedCount,omitempty"`
+	WarningCount         int                     `json:"warningCount,omitempty"`
+	ClockSkewCount       int                     `json:"clockSkewCount,omitempty"`
+	Truncated            bool                    `json:"truncated,omitempty"`
+	Changefeeds          []DBDiagTiCDCChangefeed `json:"changefeeds"`
 }
 
 // DBDiagBinlogBackup summarizes optional read-only BinlogServer backup status
@@ -141,10 +149,13 @@ type DBDiagBinlogBackup struct {
 	TaskID                string     `json:"taskId,omitempty"`
 	TaskState             string     `json:"taskState,omitempty"`
 	WorkerID              string     `json:"workerId,omitempty"`
+	MatchedTaskCount      int        `json:"matchedTaskCount,omitempty"`
 	LagSeconds            *int64     `json:"lagSeconds"`
 	LastEventAt           *time.Time `json:"lastEventAt"`
 	WindowStartAt         *time.Time `json:"windowStartAt"`
 	WindowEndAt           *time.Time `json:"windowEndAt"`
+	WindowContinuous      *bool      `json:"windowContinuous,omitempty"`
+	WindowBreakCount      int        `json:"windowBreakCount,omitempty"`
 	OpenFindingsCount     int        `json:"openFindingsCount"`
 	CriticalFindingsCount int        `json:"criticalFindingsCount"`
 	UploadFailureCount    int        `json:"uploadFailureCount"`

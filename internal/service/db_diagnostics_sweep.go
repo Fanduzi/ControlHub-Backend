@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"github.com/fan/controlhub/internal/dbdiag"
 	"github.com/fan/controlhub/internal/model"
 )
+
+const sweepCleanupReserve = 5 * time.Second
 
 // DBDiagSweepSummary is the sanitized JSON summary persisted on each
 // db_diagnostics_sweep scheduled job run.
@@ -23,17 +26,24 @@ type DBDiagSweepSummary struct {
 	Skipped          int   `json:"skipped"`
 	IncidentsCreated int   `json:"incidentsCreated"`
 	PrunedSnapshots  int64 `json:"prunedSnapshots"`
+	PersistErrors    int   `json:"persistErrors,omitempty"`
+	IncidentErrors   int   `json:"incidentErrors,omitempty"`
+	BudgetExhausted  bool  `json:"budgetExhausted,omitempty"`
 }
 
 // RunSweep executes one bounded HA db_diagnostics_sweep job run inside the
 // caller's AccessScope context:
 //   - Selects up to cfg.MaxTargetsPerRun enabled targets ordered fairly by
-//     oldest/never-captured snapshot first.
-//   - Probes each target with a bounded timeout strictly outside DB TXs.
+//     oldest/never-captured snapshot first (including non-paging skip attempt
+//     markers so broken/drifting targets never starve tail targets across HA
+//     replicas).
+//   - Probes each target with a bounded timeout strictly outside DB TXs while
+//     reserving time for bounded scoped retention cleanup before ctx expires.
 //   - Persists snapshots and opens deduplicated internal auto-incidents ONLY
-//     for measured critical signals when auto_incident_enabled = 1 (NEVER on
-//     unknown, denied, missing, or unreachable samples).
-//   - Prunes db_diagnostic_snapshots older than cfg.RetentionDays in bounded batches.
+//     for measured critical signals (shared with Overview severity) when
+//     auto_incident_enabled = 1 and generation/version/scope still match.
+//   - Prunes expired db_diagnostic_snapshots strictly within the job's
+//     AccessScope in bounded batches.
 func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnosticsSweepJobConfig) (DBDiagSweepSummary, error) {
 	if s.keyring == nil {
 		return DBDiagSweepSummary{}, errors.New("credential vault keyring is not configured")
@@ -55,12 +65,28 @@ func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnos
 		return DBDiagSweepSummary{}, err
 	}
 
+	var probeDeadline time.Time
+	if dl, hasDeadline := ctx.Deadline(); hasDeadline {
+		rem := time.Until(dl)
+		if rem > sweepCleanupReserve+time.Second {
+			probeDeadline = dl.Add(-sweepCleanupReserve)
+		} else if rem > 2*time.Second {
+			probeDeadline = time.Now().Add(rem / 2)
+		} else {
+			probeDeadline = time.Now()
+		}
+	}
+
 	summary := DBDiagSweepSummary{Selected: len(targets)}
 	for _, target := range targets {
 		if ctx.Err() != nil {
 			return summary, ctx.Err()
 		}
-		s.sweepOneTarget(ctx, target.ResourceID, &summary)
+		if !probeDeadline.IsZero() && !time.Now().Before(probeDeadline) {
+			summary.BudgetExhausted = true
+			break
+		}
+		s.sweepOneTarget(ctx, target.ResourceID, probeDeadline, &summary)
 	}
 
 	if ctx.Err() == nil {
@@ -71,27 +97,73 @@ func (s *DBDiagnosticsService) RunSweep(ctx context.Context, cfg model.DBDiagnos
 		}
 		summary.PrunedSnapshots = pruned
 	}
+	if summary.PersistErrors > 0 || summary.IncidentErrors > 0 {
+		return summary, fmt.Errorf("db diagnostics sweep completed with persistence errors (persistErrors=%d incidentErrors=%d)", summary.PersistErrors, summary.IncidentErrors)
+	}
 	return summary, nil
 }
 
-func (s *DBDiagnosticsService) sweepOneTarget(ctx context.Context, resourceID uint64, summary *DBDiagSweepSummary) {
+func (s *DBDiagnosticsService) recordSweepAttemptMarker(
+	ctx context.Context,
+	state *DBDiagTargetWithLiveState,
+	errCode string,
+	now time.Time,
+	summary *DBDiagSweepSummary,
+) {
+	if state == nil || !state.Target.Enabled {
+		return
+	}
+	codeCopy := errCode
+	markerBody, _ := json.Marshal(map[string]any{
+		"status":       model.DBDiagStatusUnreachable,
+		"sweepSkipped": true,
+		"errorCode":    errCode,
+	})
+	if _, recErr := s.repo.RecordOverviewSnapshot(ctx, DBDiagOverviewSnapshotWrite{
+		ResourceID:         state.Target.ResourceID,
+		ExpectedGeneration: state.Target.TargetGeneration,
+		Engine:             state.Target.Engine,
+		ServerFlavor:       model.DBDiagFlavorUnknown,
+		CapturedAt:         now,
+		Status:             model.DBDiagStatusUnreachable,
+		SummaryJSON:        string(markerBody),
+		ErrorCode:          &codeCopy,
+	}); recErr != nil {
+		summary.PersistErrors++
+	}
+}
+
+func (s *DBDiagnosticsService) sweepOneTarget(
+	ctx context.Context,
+	resourceID uint64,
+	probeDeadline time.Time,
+	summary *DBDiagSweepSummary,
+) {
 	state, err := s.repo.GetTargetWithLiveStateByResourceID(ctx, resourceID)
-	if err != nil || state == nil || state.OutOfScope || !state.Target.Enabled {
+	if err != nil {
+		summary.PersistErrors++
 		summary.Skipped++
 		return
 	}
+	if state == nil || state.OutOfScope || !state.Target.Enabled {
+		summary.Skipped++
+		return
+	}
+	now := s.clock.Now().UTC()
 	if state.Live.Archived ||
 		state.Live.ResourceType != "database_instance" ||
 		strings.TrimSpace(state.Live.ProfileHost) == "" ||
 		state.Live.ProfilePort < 1 || state.Live.ProfilePort > 65535 ||
 		!strings.EqualFold(strings.TrimSpace(state.Live.ProfileHost), strings.TrimSpace(state.Target.BoundHost)) ||
 		state.Live.ProfilePort != state.Target.BoundPort {
+		s.recordSweepAttemptMarker(ctx, state, "db_diag_target_drift", now, summary)
 		summary.Skipped++
 		return
 	}
 
 	release, err := s.acquireTargetSlot(resourceID)
 	if err != nil {
+		s.recordSweepAttemptMarker(ctx, state, "query_rate_limited", now, summary)
 		summary.Skipped++
 		return
 	}
@@ -99,6 +171,7 @@ func (s *DBDiagnosticsService) sweepOneTarget(ctx context.Context, resourceID ui
 
 	dsn, err := s.keyring.DecryptContext(ctx, DBDiagCredentialAAD(state.DiagCred.CredentialKind, state.DiagCred.SecretRef), state.DiagCred.DSNCiphertext)
 	if err != nil {
+		s.recordSweepAttemptMarker(ctx, state, "db_diag_credential_decrypt_failed", now, summary)
 		summary.Skipped++
 		return
 	}
@@ -108,6 +181,16 @@ func (s *DBDiagnosticsService) sweepOneTarget(ctx context.Context, resourceID ui
 	if tier == "" || tier == model.EnvironmentTierProduction {
 		timeout = dbDiagProdTimeout
 	}
+	if !probeDeadline.IsZero() {
+		rem := time.Until(probeDeadline)
+		if rem <= 0 {
+			summary.BudgetExhausted = true
+			return
+		}
+		if rem < timeout {
+			timeout = rem
+		}
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -116,20 +199,35 @@ func (s *DBDiagnosticsService) sweepOneTarget(ctx context.Context, resourceID ui
 	start := time.Now()
 	ov, collectErr := s.collector.CollectOverview(probeCtx, state.Target.Engine, dsn, s.dsnPolicy(dbDiagProdTimeout), pin, state.Target.Thresholds, opts)
 	elapsed := time.Since(start)
-	now := s.clock.Now().UTC()
+	now = s.clock.Now().UTC()
 	if collectErr != nil {
-		if errors.Is(collectErr, dbdiag.ErrDSNHostPortMismatch) ||
-			errors.Is(collectErr, dbdiag.ErrUnsupportedEngine) ||
-			errors.Is(collectErr, dbdiag.ErrDSNInvalid) ||
-			errors.Is(collectErr, dbdiag.ErrDSNTargetBlocked) ||
-			errors.Is(collectErr, dbdiag.ErrDSNTLSRequired) {
+		switch {
+		case errors.Is(collectErr, dbdiag.ErrDSNHostPortMismatch):
+			s.recordPollMetric(state.Target.Engine, "drift", elapsed)
+			s.recordSweepAttemptMarker(ctx, state, "db_diag_target_drift", now, summary)
+			summary.Skipped++
+			return
+		case errors.Is(collectErr, dbdiag.ErrUnsupportedEngine):
+			s.recordPollMetric(state.Target.Engine, "unsupported", elapsed)
+			s.recordSweepAttemptMarker(ctx, state, "db_diag_target_unsupported", now, summary)
+			summary.Skipped++
+			return
+		case errors.Is(collectErr, dbdiag.ErrCredentialOverprivileged):
 			s.recordPollMetric(state.Target.Engine, "rejected", elapsed)
+			s.recordSweepAttemptMarker(ctx, state, "db_diag_credential_overprivileged", now, summary)
+			summary.Skipped++
+			return
+		case errors.Is(collectErr, dbdiag.ErrDSNInvalid),
+			errors.Is(collectErr, dbdiag.ErrDSNTargetBlocked),
+			errors.Is(collectErr, dbdiag.ErrDSNTLSRequired):
+			s.recordPollMetric(state.Target.Engine, "rejected", elapsed)
+			s.recordSweepAttemptMarker(ctx, state, "db_diag_dsn_rejected", now, summary)
 			summary.Skipped++
 			return
 		}
 		s.recordPollMetric(state.Target.Engine, "unreachable", elapsed)
 		errCode := "db_diag_unreachable"
-		_, _ = s.repo.RecordOverviewSnapshot(ctx, DBDiagOverviewSnapshotWrite{
+		if _, recErr := s.repo.RecordOverviewSnapshot(ctx, DBDiagOverviewSnapshotWrite{
 			ResourceID:         state.Target.ResourceID,
 			ExpectedGeneration: state.Target.TargetGeneration,
 			Engine:             state.Target.Engine,
@@ -138,7 +236,9 @@ func (s *DBDiagnosticsService) sweepOneTarget(ctx context.Context, resourceID ui
 			Status:             model.DBDiagStatusUnreachable,
 			SummaryJSON:        `{"status":"unreachable"}`,
 			ErrorCode:          &errCode,
-		})
+		}); recErr != nil {
+			summary.PersistErrors++
+		}
 		summary.Probed++
 		summary.Unreachable++
 		// NEVER open an auto-incident on unreachable/unknown samples.
@@ -190,6 +290,7 @@ func (s *DBDiagnosticsService) sweepOneTarget(ctx context.Context, resourceID ui
 	})
 	if recErr != nil {
 		s.recordPollMetric(state.Target.Engine, "error", elapsed)
+		summary.PersistErrors++
 		summary.Skipped++
 		return
 	}
@@ -214,7 +315,11 @@ func (s *DBDiagnosticsService) sweepOneTarget(ctx context.Context, resourceID ui
 	signals := evaluateCriticalIncidentSignals(state, ov, snapRes.DeadlockDelta)
 	for _, sig := range signals {
 		_, created, incErr := s.sweepRepo.UpsertDBDiagAutoIncident(ctx, sig, now)
-		if incErr == nil && created {
+		if incErr != nil {
+			summary.IncidentErrors++
+			continue
+		}
+		if created {
 			summary.IncidentsCreated++
 		}
 	}
@@ -225,79 +330,37 @@ func evaluateCriticalIncidentSignals(
 	ov dbdiag.OverviewResult,
 	deadlockDelta *uint64,
 ) []DBDiagIncidentSignal {
-	t := state.Target.Thresholds
+	dl := ov.Deadlocks
+	dl.Delta = deadlockDelta
+	_, breaches := dbdiag.EvaluateOverviewStatusAndBreaches(
+		ov.Locks,
+		ov.Replication,
+		dl,
+		ov.PGBloatAndXID,
+		ov.BinlogBackup,
+		state.Target.Thresholds,
+	)
+	if len(breaches) == 0 {
+		return nil
+	}
 	base := DBDiagIncidentSignal{
-		ResourceID:      state.Target.ResourceID,
-		ResourceName:    state.Live.ResourceName,
-		Engine:          state.Target.Engine,
-		Severity:        "p2",
-		EnvironmentID:   state.Live.EnvironmentID,
-		EnvironmentSlug: state.Live.EnvironmentSlug,
-		OwnerID:         state.Live.OwnerID,
-		OwningTeamID:    state.Live.OwningTeamID,
+		ResourceID:            state.Target.ResourceID,
+		ExpectedGeneration:    state.Target.TargetGeneration,
+		ExpectedTargetVersion: state.Target.Version,
+		ResourceName:          state.Live.ResourceName,
+		Engine:                state.Target.Engine,
+		Severity:              "p2",
+		EnvironmentID:         state.Live.EnvironmentID,
+		EnvironmentSlug:       state.Live.EnvironmentSlug,
+		OwnerID:               state.Live.OwnerID,
+		OwningTeamID:          state.Live.OwningTeamID,
 	}
-	var out []DBDiagIncidentSignal
-
-	// 1. Replication lag (measured only — never nil/unknown).
-	if ov.Replication.MaxLagMs != nil && *ov.Replication.MaxLagMs >= t.ReplicationLagCriticalMs {
+	out := make([]DBDiagIncidentSignal, 0, len(breaches))
+	for _, b := range breaches {
 		sig := base
-		sig.Category = "replication_lag"
-		sig.Summary = fmt.Sprintf("Measured replication lag %dms exceeded critical threshold %dms", *ov.Replication.MaxLagMs, t.ReplicationLagCriticalMs)
-		out = append(out, sig)
-	} else if ov.Replication.TiCDC != nil && ov.Replication.TiCDC.MaxLagMs != nil && *ov.Replication.TiCDC.MaxLagMs >= t.ReplicationLagCriticalMs {
-		sig := base
-		sig.Category = "replication_lag"
-		sig.Summary = fmt.Sprintf("Measured TiCDC lag %dms exceeded critical threshold %dms", *ov.Replication.TiCDC.MaxLagMs, t.ReplicationLagCriticalMs)
+		sig.Category = b.Category
+		sig.Summary = b.Summary
 		out = append(out, sig)
 	}
-
-	// 2. Lock wait storm (measured only).
-	if (ov.Locks.MaxLockWaitMs != nil && *ov.Locks.MaxLockWaitMs >= t.LockWaitCriticalMs) ||
-		(ov.Locks.BlockedSessions != nil && *ov.Locks.BlockedSessions >= t.BlockedSessionsCritical) ||
-		(ov.Locks.MaxTrxAgeSec != nil && *ov.Locks.MaxTrxAgeSec >= t.TrxAgeCriticalSec) {
-		sig := base
-		sig.Category = "lock_wait_storm"
-		sig.Summary = "Measured database lock wait or open transaction duration crossed critical threshold"
-		out = append(out, sig)
-	}
-
-	// 3. Deadlock spike (measured delta only — never nil/first-sample/reset).
-	if deadlockDelta != nil && *deadlockDelta >= t.DeadlockDeltaCritical {
-		sig := base
-		sig.Category = "deadlock_spike"
-		sig.Summary = fmt.Sprintf("Measured deadlock delta %d exceeded critical threshold %d", *deadlockDelta, t.DeadlockDeltaCritical)
-		out = append(out, sig)
-	}
-
-	// 4. PostgreSQL inactive replication slots (measured count > 0 only).
-	if ov.Replication.PGInactiveSlotCount != nil && *ov.Replication.PGInactiveSlotCount > 0 {
-		sig := base
-		sig.Category = "pg_slot_inactive"
-		sig.Summary = fmt.Sprintf("Detected %d inactive PostgreSQL replication slot(s) retaining WAL", *ov.Replication.PGInactiveSlotCount)
-		out = append(out, sig)
-	}
-
-	// 5. PostgreSQL XID wraparound headroom (measured freeze ratio >= 75% or wraparound >= 50%).
-	if ov.PGBloatAndXID != nil {
-		if (ov.PGBloatAndXID.MaxXIDFreezeRatioPct != nil && *ov.PGBloatAndXID.MaxXIDFreezeRatioPct >= 75.0) ||
-			(ov.PGBloatAndXID.MaxXIDWraparoundPct != nil && *ov.PGBloatAndXID.MaxXIDWraparoundPct >= 50.0) {
-			sig := base
-			sig.Category = "pg_xid_wraparound"
-			sig.Summary = "Measured PostgreSQL XID wraparound headroom crossed critical threshold"
-			out = append(out, sig)
-		}
-	}
-
-	// 6. BinlogServer backup failure (ONLY when BinlogServer responded available and reported failed/stopped/critical findings).
-	if ov.BinlogBackup != nil && ov.BinlogBackup.Status == model.DBDiagExtStatusAvailable {
-		st := strings.ToLower(strings.TrimSpace(ov.BinlogBackup.TaskState))
-		if st == "error" || st == "failed" || st == "stopped" || ov.BinlogBackup.CriticalFindingsCount > 0 {
-			sig := base
-			sig.Category = "binlog_backup_failed"
-			sig.Summary = fmt.Sprintf("BinlogServer backup task state=%s criticalFindings=%d", ov.BinlogBackup.TaskState, ov.BinlogBackup.CriticalFindingsCount)
-			out = append(out, sig)
-		}
-	}
-
 	return out
 }
