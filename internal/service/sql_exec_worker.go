@@ -19,19 +19,21 @@ import (
 )
 
 const (
-	defaultSQLExecPollInterval  = 500 * time.Millisecond
-	defaultSQLExecLeaseTTL      = 90 * time.Second
-	defaultSQLExecSweepInterval = 15 * time.Second
+	defaultSQLExecPollInterval      = 500 * time.Millisecond
+	defaultSQLExecLeaseTTL          = 90 * time.Second
+	defaultSQLExecLeaseSafetyMargin = 15 * time.Second
+	defaultSQLExecSweepInterval     = 15 * time.Second
 )
 
 // SQLExecWorkerOptions tunes background HA worker intervals and test seams.
 type SQLExecWorkerOptions struct {
-	WorkerID      string
-	PollInterval  time.Duration
-	LeaseTTL      time.Duration
-	SweepInterval time.Duration
-	Executor      *sqlexec.Executor
-	Logger        *slog.Logger
+	WorkerID          string
+	PollInterval      time.Duration
+	LeaseTTL          time.Duration
+	LeaseSafetyMargin time.Duration
+	SweepInterval     time.Duration
+	Executor          *sqlexec.Executor
+	Logger            *slog.Logger
 }
 
 // SQLExecWorker claims queued managed SQL executions using FOR UPDATE SKIP
@@ -40,16 +42,17 @@ type SQLExecWorkerOptions struct {
 // records lease-fenced finalization, and sweeps expired running leases to
 // 'unknown' (never replaying!).
 type SQLExecWorker struct {
-	repo          SQLExecRepository
-	keyring       *credvault.Keyring
-	cfg           config.SQLExecConfig
-	clock         Clock
-	executor      *sqlexec.Executor
-	workerID      string
-	pollInterval  time.Duration
-	leaseTTL      time.Duration
-	sweepInterval time.Duration
-	logger        *slog.Logger
+	repo              SQLExecRepository
+	keyring           *credvault.Keyring
+	cfg               config.SQLExecConfig
+	clock             Clock
+	executor          *sqlexec.Executor
+	workerID          string
+	pollInterval      time.Duration
+	leaseTTL          time.Duration
+	leaseSafetyMargin time.Duration
+	sweepInterval     time.Duration
+	logger            *slog.Logger
 
 	mu      sync.Mutex
 	started bool
@@ -75,6 +78,15 @@ func NewSQLExecWorker(
 	if opts.LeaseTTL <= 0 {
 		opts.LeaseTTL = defaultSQLExecLeaseTTL
 	}
+	safetyMargin := opts.LeaseSafetyMargin
+	if safetyMargin <= 0 {
+		safetyMargin = defaultSQLExecLeaseSafetyMargin
+		if safetyMargin >= opts.LeaseTTL/2 {
+			safetyMargin = opts.LeaseTTL / 4
+		}
+	} else if safetyMargin >= opts.LeaseTTL {
+		safetyMargin = opts.LeaseTTL / 4
+	}
 	if opts.SweepInterval <= 0 {
 		opts.SweepInterval = defaultSQLExecSweepInterval
 	}
@@ -89,16 +101,17 @@ func NewSQLExecWorker(
 		workerID = defaultSQLExecWorkerID()
 	}
 	return &SQLExecWorker{
-		repo:          repo,
-		keyring:       keyring,
-		cfg:           cfg,
-		clock:         clock,
-		executor:      opts.Executor,
-		workerID:      workerID,
-		pollInterval:  opts.PollInterval,
-		leaseTTL:      opts.LeaseTTL,
-		sweepInterval: opts.SweepInterval,
-		logger:        opts.Logger,
+		repo:              repo,
+		keyring:           keyring,
+		cfg:               cfg,
+		clock:             clock,
+		executor:          opts.Executor,
+		workerID:          workerID,
+		pollInterval:      opts.PollInterval,
+		leaseTTL:          opts.LeaseTTL,
+		leaseSafetyMargin: safetyMargin,
+		sweepInterval:     opts.SweepInterval,
+		logger:            opts.Logger,
 	}
 }
 
@@ -203,6 +216,7 @@ func (w *SQLExecWorker) RunOnce(ctx context.Context) (bool, error) {
 	if w == nil || w.repo == nil {
 		return false, nil
 	}
+	claimStartedAt := w.clock.Now()
 	claimed, err := w.repo.ClaimNextQueuedExecution(ctx, w.workerID, w.leaseTTL)
 	if err != nil {
 		return false, err
@@ -210,17 +224,19 @@ func (w *SQLExecWorker) RunOnce(ctx context.Context) (bool, error) {
 	if claimed == nil {
 		return false, nil
 	}
-	w.executeClaimedRun(ctx, *claimed)
+	w.executeClaimedRun(ctx, *claimed, claimStartedAt)
 	return true, nil
 }
 
-func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQLExecClaimedRun) {
+func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQLExecClaimedRun, claimStartedAt time.Time) {
 	runCtx, cancelRun := context.WithCancel(parentCtx)
 	defer cancelRun()
 
-	// Renew lease periodically until execution finishes.
+	// Renew lease periodically and proactively cancel runCtx before the
+	// confirmed lease expires (minus safety margin) to prevent split-brain writes.
+	confirmedExpiresAt := claimStartedAt.Add(w.leaseTTL)
 	renewDone := make(chan struct{})
-	go w.renewLeaseLoop(runCtx, claimed, cancelRun, renewDone)
+	go w.renewLeaseLoop(runCtx, claimed, confirmedExpiresAt, cancelRun, renewDone)
 	defer func() {
 		cancelRun()
 		<-renewDone
@@ -276,6 +292,15 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 	}
 	step := dctx.Plan.RenderedSteps[0]
 
+	if runCtx.Err() != nil {
+		w.finalize(claimed, sqlexec.ExecResult{
+			Outcome:      sqlexec.ExecOutcomeFailed,
+			ErrorCode:    model.SQLExecErrLeaseExpired,
+			ErrorSummary: "execution lease lost or expired before target dispatch",
+		})
+		return
+	}
+
 	result := w.executor.ExecuteDMLSingleTX(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, step, dctx.Plan.Bounds)
 	w.finalize(claimed, result)
 }
@@ -310,19 +335,46 @@ func validateDispatchContext(claimed SQLExecClaimedRun, dctx *SQLExecDispatchCon
 	if !strings.EqualFold(liveTier, strings.TrimSpace(dctx.Plan.TargetEnvironmentTier)) {
 		return model.SQLExecErrPlanMismatch, "target environment tier drifted from compiled execution plan", false
 	}
-	if len(dctx.BlockingFreezes) > 0 && !dctx.Change.FreezeOverride {
-		return model.SQLExecErrFreezeActive, "active change freeze or blocking maintenance window prevented execution dispatch", false
+	for _, bw := range dctx.BlockingFreezes {
+		if !dctx.Change.FreezeOverride ||
+			dctx.Change.FreezeOverrideWindowID == nil ||
+			bw.ID != *dctx.Change.FreezeOverrideWindowID ||
+			!bw.AllowEmergencyOverride {
+			return model.SQLExecErrFreezeActive, "active change freeze or blocking maintenance window prevented execution dispatch", false
+		}
 	}
 	return "", "", true
 }
 
-func (w *SQLExecWorker) renewLeaseLoop(ctx context.Context, claimed SQLExecClaimedRun, cancelRun context.CancelFunc, done chan struct{}) {
+func (w *SQLExecWorker) renewLeaseLoop(
+	ctx context.Context,
+	claimed SQLExecClaimedRun,
+	confirmedExpiresAt time.Time,
+	cancelRun context.CancelFunc,
+	done chan struct{},
+) {
 	defer close(done)
 
+	usableWindow := w.leaseTTL - w.leaseSafetyMargin
 	interval := w.leaseTTL / 3
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
+	if usableWindow > 0 && interval > usableWindow/2 {
+		interval = usableWindow / 2
 	}
+	if interval < 20*time.Millisecond {
+		interval = 20 * time.Millisecond
+	}
+
+	safetyDeadline := confirmedExpiresAt.Add(-w.leaseSafetyMargin)
+	remaining := safetyDeadline.Sub(w.clock.Now())
+	if remaining <= 0 {
+		w.logger.Warn("sql execution lease safety margin already reached at claim; cancelling local execution", "execution_id", claimed.ExecutionID)
+		cancelRun()
+		return
+	}
+
+	safetyTimer := time.NewTimer(remaining)
+	defer safetyTimer.Stop()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -330,12 +382,35 @@ func (w *SQLExecWorker) renewLeaseLoop(ctx context.Context, claimed SQLExecClaim
 		select {
 		case <-ctx.Done():
 			return
+		case <-safetyTimer.C:
+			w.logger.Warn("sql execution confirmed lease safety margin reached without renewal; cancelling local execution", "execution_id", claimed.ExecutionID)
+			cancelRun()
+			return
 		case <-ticker.C:
-			renewCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			attemptStart := w.clock.Now()
+			untilSafety := safetyDeadline.Sub(attemptStart)
+			if untilSafety <= 0 {
+				w.logger.Warn("sql execution confirmed lease safety margin reached before renewal attempt; cancelling local execution", "execution_id", claimed.ExecutionID)
+				cancelRun()
+				return
+			}
+			rpcTimeout := 5 * time.Second
+			if untilSafety < rpcTimeout {
+				rpcTimeout = untilSafety
+			}
+			renewCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
 			ok, err := w.repo.RenewExecutionLease(renewCtx, claimed.ExecutionID, claimed.LeaseToken, claimed.AttemptEpoch, w.leaseTTL)
 			cancel()
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				w.logger.Warn("failed to renew sql execution lease", "execution_id", claimed.ExecutionID, "err", err)
+				if !w.clock.Now().Before(safetyDeadline) {
+					w.logger.Warn("sql execution lease renewal failed past safety deadline; cancelling local execution", "execution_id", claimed.ExecutionID)
+					cancelRun()
+					return
+				}
 				continue
 			}
 			if !ok {
@@ -343,6 +418,21 @@ func (w *SQLExecWorker) renewLeaseLoop(ctx context.Context, claimed SQLExecClaim
 				cancelRun()
 				return
 			}
+			confirmedExpiresAt = attemptStart.Add(w.leaseTTL)
+			safetyDeadline = confirmedExpiresAt.Add(-w.leaseSafetyMargin)
+			nextRemaining := safetyDeadline.Sub(w.clock.Now())
+			if nextRemaining <= 0 {
+				w.logger.Warn("sql execution lease renewal exceeded safety window; cancelling local execution", "execution_id", claimed.ExecutionID)
+				cancelRun()
+				return
+			}
+			if !safetyTimer.Stop() {
+				select {
+				case <-safetyTimer.C:
+				default:
+				}
+			}
+			safetyTimer.Reset(nextRemaining)
 		}
 	}
 }

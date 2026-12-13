@@ -401,13 +401,13 @@ func (r *DBExecCredentialRepository) RewrapCredentialSecretsWithAudit(
 		if actorUserID > 0 {
 			execRes, err = r.db.ExecContext(ctx, `
 				update db_execution_credentials
-				set dsn_ciphertext = ?, key_id = ?, updated_by_user_id = ?, updated_at = now(6)
+				set dsn_ciphertext = ?, key_id = ?, updated_by_user_id = ?, updated_at = utc_timestamp(6)
 				where id = ? and dsn_ciphertext collate utf8mb4_0900_bin = ?
 			`, newCT, newKeyID, actorUserID, it.ID, it.DSNCiphertext)
 		} else {
 			execRes, err = r.db.ExecContext(ctx, `
 				update db_execution_credentials
-				set dsn_ciphertext = ?, key_id = ?, updated_at = now(6)
+				set dsn_ciphertext = ?, key_id = ?, updated_at = utc_timestamp(6)
 				where id = ? and dsn_ciphertext collate utf8mb4_0900_bin = ?
 			`, newCT, newKeyID, it.ID, it.DSNCiphertext)
 		}

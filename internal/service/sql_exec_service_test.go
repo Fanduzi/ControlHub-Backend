@@ -145,6 +145,8 @@ func (r *stubSQLExecPlanRepo) SaveExecutionPlanWithAudit(_ context.Context, acto
 		ChangeSpecSHA256:            in.ExpectedChangeSpecSHA256,
 		OriginalSQLSHA256:           in.OriginalSQLSHA256,
 		PhysicalEngine:              in.PhysicalEngine,
+		ServerFlavor:                in.ServerFlavor,
+		EngineVersionMajorMinor:     sqlexec.ExtractEngineVersionMajorMinor(in.EngineVersion),
 		TargetResourceID:            in.TargetResourceID,
 		TargetEnvironmentTier:       in.TargetEnvironmentTier,
 		DatabaseName:                in.DatabaseName,
@@ -219,6 +221,8 @@ type stubSQLExecRepo struct {
 	reconcileProof string
 	claimed        *SQLExecClaimedRun
 	dispatchCtx    *SQLExecDispatchContext
+	loadDispatchFn func(context.Context, uint64) (*SQLExecDispatchContext, error)
+	renewFn        func(context.Context, uint64, string, uint64, time.Duration) (bool, error)
 	finalized      *SQLExecFinalizeInput
 	sweptCount     int
 }
@@ -247,11 +251,17 @@ func (r *stubSQLExecRepo) ClaimNextQueuedExecution(context.Context, string, time
 	return c, nil
 }
 
-func (r *stubSQLExecRepo) LoadDispatchContext(context.Context, uint64) (*SQLExecDispatchContext, error) {
+func (r *stubSQLExecRepo) LoadDispatchContext(ctx context.Context, execID uint64) (*SQLExecDispatchContext, error) {
+	if r.loadDispatchFn != nil {
+		return r.loadDispatchFn(ctx, execID)
+	}
 	return r.dispatchCtx, nil
 }
 
-func (r *stubSQLExecRepo) RenewExecutionLease(context.Context, uint64, string, uint64, time.Duration) (bool, error) {
+func (r *stubSQLExecRepo) RenewExecutionLease(ctx context.Context, execID uint64, token string, epoch uint64, ttl time.Duration) (bool, error) {
+	if r.renewFn != nil {
+		return r.renewFn(ctx, execID, token, epoch, ttl)
+	}
 	return true, nil
 }
 
@@ -625,5 +635,183 @@ func TestSQLExecWorkerPreDispatchDriftAndSweep(t *testing.T) {
 	swept, err := worker.SweepOnce(context.Background())
 	if err != nil || swept != 2 {
 		t.Fatalf("expected swept=2, got %d err=%v", swept, err)
+	}
+}
+
+func TestSQLExecWorkerCancelsOnFailedLeaseRenewal(t *testing.T) {
+	kr := newTestExecKeyring(t)
+
+	for _, tc := range []struct {
+		name    string
+		renewFn func(context.Context, uint64, string, uint64, time.Duration) (bool, error)
+	}{
+		{
+			name: "renewal DB error triggers safety-margin proactive cancel",
+			renewFn: func(context.Context, uint64, string, uint64, time.Duration) (bool, error) {
+				return false, errors.New("control-plane mysql unreachable")
+			},
+		},
+		{
+			name: "renewal returns false cancels immediately",
+			renewFn: func(context.Context, uint64, string, uint64, time.Duration) (bool, error) {
+				return false, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctxCanceled bool
+			repo := &stubSQLExecRepo{
+				claimed: &SQLExecClaimedRun{
+					ExecutionID:                 21,
+					ExecutionKey:                "SQLEXEC-000021",
+					ChangeRequestID:             77,
+					PlanID:                      10,
+					TargetResourceID:            7,
+					ExecCredentialID:            1,
+					ExecCredentialPolicyVersion: 1,
+					Engine:                      "mysql",
+					ExecutionMode:               model.SQLExecModeDMLSingleTX,
+					LeaseToken:                  "0123456789abcdef0123456789abcdef",
+					AttemptEpoch:                1,
+				},
+				renewFn: tc.renewFn,
+				loadDispatchFn: func(ctx context.Context, _ uint64) (*SQLExecDispatchContext, error) {
+					select {
+					case <-ctx.Done():
+						ctxCanceled = true
+						return nil, ctx.Err()
+					case <-time.After(2 * time.Second):
+						return nil, errors.New("runCtx was NOT canceled before lease expiry")
+					}
+				},
+			}
+
+			worker := NewSQLExecWorker(repo, kr, config.SQLExecConfig{}, nil, SQLExecWorkerOptions{
+				WorkerID:          "w-lease-test",
+				LeaseTTL:          240 * time.Millisecond,
+				LeaseSafetyMargin: 80 * time.Millisecond,
+			})
+			start := time.Now()
+			claimed, err := worker.RunOnce(context.Background())
+			elapsed := time.Since(start)
+			if err != nil || !claimed {
+				t.Fatalf("expected claimed=true err=nil, got claimed=%v err=%v", claimed, err)
+			}
+			if !ctxCanceled {
+				t.Fatalf("expected runCtx to be canceled proactively before lease expiry (elapsed=%v)", elapsed)
+			}
+			if elapsed >= 500*time.Millisecond {
+				t.Fatalf("expected proactive cancellation well before timeout, took %v", elapsed)
+			}
+		})
+	}
+}
+
+func TestSQLExecWorkerFreezeOverrideScope(t *testing.T) {
+	win10 := uint64(10)
+	baseClaim := SQLExecClaimedRun{
+		ExecutionID:                 11,
+		ChangeRequestID:             42,
+		PlanID:                      10,
+		TargetResourceID:            7,
+		ExecCredentialID:            1,
+		ExecCredentialPolicyVersion: 2,
+		Engine:                      "mysql",
+		ExecutionMode:               model.SQLExecModeDMLSingleTX,
+	}
+	baseDispatch := func(override bool, overrideWinID *uint64, freezes []model.GovernanceWindow) *SQLExecDispatchContext {
+		return &SQLExecDispatchContext{
+			Change: model.ChangeRequest{
+				ID:                     42,
+				Status:                 model.ChangeStatusExecuting,
+				FreezeOverride:         override,
+				FreezeOverrideWindowID: overrideWinID,
+			},
+			ChangeSpecValid: true,
+			Plan: model.ChangeSQLExecutionPlan{
+				ID:                    10,
+				ExecutionMode:         model.SQLExecModeDMLSingleTX,
+				TargetEnvironmentTier: model.EnvironmentTierStaging,
+				RenderedSteps:         []model.SQLExecPlanStep{{Ordinal: 1, Kind: model.SQLExecModeDMLSingleTX}},
+			},
+			Credential: model.DBExecCredentialRecord{
+				DBExecCredential: model.DBExecCredential{
+					ID: 1, ResourceID: 7, Engine: "mysql", BoundHost: "10.10.0.5", BoundPort: 3306, Enabled: true, PolicyVersion: 2,
+				},
+			},
+			LiveResource: DBExecLiveResourceInfo{
+				ResourceID: 7, ResourceType: "database_instance", EnvironmentTier: model.EnvironmentTierStaging, ProfileHost: "10.10.0.5", ProfilePort: 3306,
+			},
+			BlockingFreezes: freezes,
+		}
+	}
+
+	// Exact overridden emergency-overridable window passes.
+	if code, _, ok := validateDispatchContext(baseClaim, baseDispatch(true, &win10, []model.GovernanceWindow{
+		{ID: 10, AllowEmergencyOverride: true},
+	})); !ok || code != "" {
+		t.Fatalf("expected overridden window 10 to pass, got ok=%v code=%q", ok, code)
+	}
+
+	// Non-overridable window fails even if ID matches.
+	if code, _, ok := validateDispatchContext(baseClaim, baseDispatch(true, &win10, []model.GovernanceWindow{
+		{ID: 10, AllowEmergencyOverride: false},
+	})); ok || code != model.SQLExecErrFreezeActive {
+		t.Fatalf("expected non-overridable window to block, got ok=%v code=%q", ok, code)
+	}
+
+	// Newly active window 11 appearing between admission and dispatch MUST block!
+	if code, _, ok := validateDispatchContext(baseClaim, baseDispatch(true, &win10, []model.GovernanceWindow{
+		{ID: 10, AllowEmergencyOverride: true},
+		{ID: 11, AllowEmergencyOverride: true},
+	})); ok || code != model.SQLExecErrFreezeActive {
+		t.Fatalf("expected newly active freeze window 11 to block dispatch, got ok=%v code=%q", ok, code)
+	}
+
+	// Override without recorded window ID MUST block!
+	if code, _, ok := validateDispatchContext(baseClaim, baseDispatch(true, nil, []model.GovernanceWindow{
+		{ID: 10, AllowEmergencyOverride: true},
+	})); ok || code != model.SQLExecErrFreezeActive {
+		t.Fatalf("expected override without window ID to block, got ok=%v code=%q", ok, code)
+	}
+}
+
+type stubPrecheckRepoForManagedSQL struct {
+	parent ChangePrecheckParent
+}
+
+func (r *stubPrecheckRepoForManagedSQL) GetChangeRequestPrecheckParent(context.Context, uint64) (ChangePrecheckParent, error) {
+	return r.parent, nil
+}
+func (r *stubPrecheckRepoForManagedSQL) ValidatePrecheckTargetBinding(context.Context, ChangePrecheckParent, uint64) error {
+	return nil
+}
+func (r *stubPrecheckRepoForManagedSQL) ListChangeSQLPrechecks(context.Context, uint64, int, int) ([]model.ChangeSQLPrecheck, int, error) {
+	return nil, 0, nil
+}
+func (r *stubPrecheckRepoForManagedSQL) GetChangeSQLPrecheckByID(context.Context, uint64, uint64) (model.ChangeSQLPrecheck, *string, error) {
+	return model.ChangeSQLPrecheck{}, nil, nil
+}
+func (r *stubPrecheckRepoForManagedSQL) AttachChangeSQLPrecheckWithAudit(context.Context, AuthenticatedUser, uint64, AttachSQLPrecheckInput) (model.ChangeSQLPrecheck, error) {
+	return model.ChangeSQLPrecheck{}, nil
+}
+
+func TestSQLPrecheckServiceRejectsNonDraftManagedSQL(t *testing.T) {
+	tier := model.EnvironmentTierStaging
+	svc := NewSQLPrecheckService(&stubPrecheckRepoForManagedSQL{
+		parent: ChangePrecheckParent{
+			ID:              42,
+			Status:          model.ChangeStatusPendingApproval,
+			ExecutionKind:   model.ChangeExecutionKindManagedSQL,
+			EnvironmentTier: &tier,
+		},
+	}, nil, nil)
+
+	_, err := svc.Attach(context.Background(), AuthenticatedUser{ID: 5, Role: "editor"}, 42, model.ChangeSQLPrecheckCreateRequest{
+		Engine: "mysql",
+		SQL:    "UPDATE orders SET status = 'archived' WHERE id = 1",
+	})
+	if !errors.Is(err, ErrChangeInvalidTransition) {
+		t.Fatalf("expected ErrChangeInvalidTransition when rechecking pending_approval managed_sql, got %v", err)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
@@ -267,7 +268,8 @@ func TestV190Wave1_MySQL80_ManagedSQL_FullLifecycle_And_SafetyGates(t *testing.T
 		(11, 'pending', 'cap2'),
 		(12, 'pending', 'cap3'),
 		(20, 'pending', 'unk1'),
-		(21, 'pending', 'next1')
+		(21, 'pending', 'next1'),
+		(22, 'pending', 'drift1')
 	`, targetSchema))
 	mustExec(t, adminDB, fmt.Sprintf(`
 		CREATE TABLE %s.orders_with_trigger (
@@ -501,6 +503,15 @@ func TestV190Wave1_MySQL80_ManagedSQL_FullLifecycle_And_SafetyGates(t *testing.T
 		t.Fatalf("submit ch1 = %d %s", rec.Code, rec.Body.String())
 	}
 
+	// P1 #6: Rechecking a non-draft managed_sql change MUST be rejected (409 change_invalid_transition).
+	recheckRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/sql-prechecks", ch1.ID), editorToken, map[string]any{
+		"engine": "mysql",
+		"sql":    "UPDATE orders SET status = 'archived' WHERE id IN (1, 2)",
+	})
+	if recheckRec.Code != http.StatusConflict || !strings.Contains(recheckRec.Body.String(), `"change_invalid_transition"`) {
+		t.Fatalf("expected 409 change_invalid_transition on pending_approval managed_sql recheck, got %d %s", recheckRec.Code, recheckRec.Body.String())
+	}
+
 	// Approval without expectedPlanSha256 MUST fail with 409 sql_exec_plan_mismatch.
 	badAppRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", ch1.ID), adminToken, map[string]any{})
 	if badAppRec.Code != http.StatusConflict || !strings.Contains(badAppRec.Body.String(), `"sql_exec_plan_mismatch"`) {
@@ -674,14 +685,35 @@ func TestV190Wave1_MySQL80_ManagedSQL_FullLifecycle_And_SafetyGates(t *testing.T
 		t.Fatalf("expected 403 sql_exec_step_up_required on prod reconcile without TOTP, got %d %s", recNoTOTP.Code, recNoTOTP.Body.String())
 	}
 
-	// Admin reconciles ch3 with Step-Up TOTP -> settles ch3 & releases uk_cse_active_target_db!
+	// Admin reconciles ch3 as failed with a 497-rune multi-byte UTF-8 note (P1 #9 & #10)
+	// -> clears committed row counts to 0, stores valid UTF-8 summary, & releases lock!
+	cnReconcileNote := "已核实主库事务未提交，数据零变更。" + strings.Repeat("核", 480)
 	recOK := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/reconcile", ch3.ID), adminToken, map[string]any{
 		"finalOutcome": "failed",
-		"note":         "Verified transaction rolled back before commit on primary MySQL",
+		"note":         cnReconcileNote,
 		"totpCode":     nextStepTOTPCode(t, adminTOTPSecret, clk),
 	})
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("reconcile ch3 = %d %s", recOK.Code, recOK.Body.String())
+	}
+	var recExec model.ChangeSQLExecution
+	if err := json.Unmarshal(recOK.Body.Bytes(), &recExec); err != nil {
+		t.Fatalf("decode reconcile ch3: %v", err)
+	}
+	if recExec.Status != model.SQLExecStatusFailed || recExec.RowsAffected != 0 {
+		t.Fatalf("expected reconciled failed execution rowsAffected=0, got status=%q rowsAffected=%d", recExec.Status, recExec.RowsAffected)
+	}
+	if len(recExec.Steps) != 1 || recExec.Steps[0].RowsAffected != 0 {
+		t.Fatalf("expected reconciled failed step rowsAffected=0, got %+v", recExec.Steps)
+	}
+	if recExec.ReconciliationNote == nil || !utf8.ValidString(*recExec.ReconciliationNote) {
+		t.Fatalf("expected valid UTF-8 reconciliation note, got %+v", recExec.ReconciliationNote)
+	}
+	ch3DoneRec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/changes/%d", ch3.ID), adminToken)
+	var ch3Done model.ChangeRequest
+	_ = json.Unmarshal(ch3DoneRec.Body.Bytes(), &ch3Done)
+	if ch3Done.Status != model.ChangeStatusFailed || ch3Done.OutcomeSummary == nil || !utf8.ValidString(*ch3Done.OutcomeSummary) || utf8.RuneCountInString(*ch3Done.OutcomeSummary) > model.MaxChangeOutcomeSummaryRunes {
+		t.Fatalf("expected valid UTF-8 truncated parent outcomeSummary, got status=%q summary=%+v", ch3Done.Status, ch3Done.OutcomeSummary)
 	}
 
 	// Clear BeforeCommit hook -> ch4 can now acquire lock and execute cleanly!
@@ -699,6 +731,30 @@ func TestV190Wave1_MySQL80_ManagedSQL_FullLifecycle_And_SafetyGates(t *testing.T
 	var s21 string
 	if err := adminDB.QueryRow(fmt.Sprintf(`SELECT status FROM %s.orders WHERE id = 21`, targetSchema)).Scan(&s21); err != nil || s21 != "after_reconcile" {
 		t.Fatalf("expected row 21 updated to after_reconcile, got %q err=%v", s21, err)
+	}
+
+	// --- Scenario 4 (P0 #3): Pre-mutation table drift check aborts cleanly with ZERO writes ---
+	ch5 := createDraft("Pre-mutation table drift check")
+	plan5 := compileAndApprove(ch5.ID, "UPDATE orders SET status = 'drifted' WHERE id = 22")
+	mustExec(t, adminDB, fmt.Sprintf(`
+		CREATE TRIGGER %s.trg_orders_drift BEFORE UPDATE ON %s.orders
+		FOR EACH ROW SET NEW.status = NEW.status
+	`, targetSchema, targetSchema))
+	t.Cleanup(func() {
+		_, _ = adminDB.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s.trg_orders_drift`, targetSchema))
+	})
+	if rec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution", ch5.ID), editorToken, map[string]any{
+		"expectedPlanSha256": plan5.PlanSHA256, "totpCode": nextStepTOTPCode(t, editorTOTPSecret, clk),
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("admit ch5 = %d %s", rec.Code, rec.Body.String())
+	}
+	ex5 := waitForExecutionStatus(ch5.ID, model.SQLExecStatusFailed)
+	if ex5.ErrorCode == nil || *ex5.ErrorCode != model.SQLExecErrPlanMismatch || ex5.RowsAffected != 0 {
+		t.Fatalf("expected sql_exec_plan_mismatch zero writes on table drift, got %+v", ex5)
+	}
+	var s22 string
+	if err := adminDB.QueryRow(fmt.Sprintf(`SELECT status FROM %s.orders WHERE id = 22`, targetSchema)).Scan(&s22); err != nil || s22 != "pending" {
+		t.Fatalf("expected row 22 untouched ('pending') on table drift, got %q err=%v", s22, err)
 	}
 }
 
@@ -745,6 +801,13 @@ func TestV190Wave1_PostgreSQL16_ManagedSQL_And_IMApprovalBlocked(t *testing.T) {
 	for _, stmt := range []string{
 		`CREATE TABLE public.pg_orders (id BIGINT PRIMARY KEY, status TEXT NOT NULL)`,
 		`INSERT INTO public.pg_orders (id, status) VALUES (1, 'open'), (2, 'open'), (3, 'open')`,
+		`CREATE SCHEMA s2`,
+		`CREATE TABLE s2.pg_orders (id BIGINT PRIMARY KEY, status TEXT NOT NULL)`,
+		`INSERT INTO s2.pg_orders (id, status) VALUES (10, 'open')`,
+		`CREATE TABLE public.parent_orders (id BIGINT PRIMARY KEY, status TEXT NOT NULL)`,
+		`CREATE TABLE public.child_orders () INHERITS (public.parent_orders)`,
+		`INSERT INTO public.parent_orders (id, status) VALUES (1, 'open')`,
+		`INSERT INTO public.child_orders (id, status) VALUES (2, 'open')`,
 	} {
 		if _, err := pgConn.Exec(ctx, stmt); err != nil {
 			t.Fatalf("pg setup %q: %v", stmt, err)
@@ -890,6 +953,128 @@ func TestV190Wave1_PostgreSQL16_ManagedSQL_And_IMApprovalBlocked(t *testing.T) {
 	}
 	if p1 != "shipped" || p2 != "shipped" || p3 != "open" {
 		t.Fatalf("unexpected live PG16 rows: id1=%q id2=%q id3=%q", p1, p2, p3)
+	}
+
+	// --- P0 #5: PostgreSQL ONLY & table inheritance MUST be rejected at plan compilation ---
+	createPGDraft := func(title string) model.ChangeRequest {
+		t.Helper()
+		rec := doWave2JSON(t, router, http.MethodPost, "/changes", editorToken, map[string]any{
+			"title": title, "description": "PG wave 1 regression test",
+			"changeType": "database_dml", "riskLevel": "low",
+			"resourceId": pgCI.ID, "scopeEnvironmentId": stagingEnvID,
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create PG draft %q = %d %s", title, rec.Code, rec.Body.String())
+		}
+		var cr model.ChangeRequest
+		_ = json.Unmarshal(rec.Body.Bytes(), &cr)
+		return cr
+	}
+
+	chReject := createPGDraft("PG ONLY and inheritance rejections")
+	for _, badSQL := range []string{
+		"UPDATE ONLY public.pg_orders SET status = 'x' WHERE id = 3",
+		"UPDATE public.parent_orders SET status = 'x' WHERE id = 1",
+		"UPDATE public.child_orders SET status = 'x' WHERE id = 2",
+	} {
+		rec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution-plans", chReject.ID), editorToken, map[string]any{
+			"sql": badSQL, "execCredentialId": cred.ID, "databaseName": "execpg", "schemaName": "public", "maxAffectedRows": 10,
+		})
+		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"sql_exec_plan_rejected"`) {
+			t.Fatalf("expected 422 sql_exec_plan_rejected for %q, got %d %s", badSQL, rec.Code, rec.Body.String())
+		}
+	}
+
+	// --- P0 #4: Database-wide lock across DIFFERENT schemas (public vs s2) in SAME PG database ---
+	compileApprovePG := func(chID uint64, schema, sqlStr string) model.ChangeSQLExecutionPlan {
+		t.Helper()
+		pRec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution-plans", chID), editorToken, map[string]any{
+			"sql": sqlStr, "execCredentialId": cred.ID, "databaseName": "execpg", "schemaName": schema, "maxAffectedRows": 10,
+		})
+		if pRec.Code != http.StatusCreated {
+			t.Fatalf("compile PG plan ch%d = %d %s", chID, pRec.Code, pRec.Body.String())
+		}
+		var pl model.ChangeSQLExecutionPlan
+		_ = json.Unmarshal(pRec.Body.Bytes(), &pl)
+		if rec := doBearerBody(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", chID), "", editorToken); rec.Code != http.StatusOK {
+			t.Fatalf("submit PG ch%d = %d %s", chID, rec.Code, rec.Body.String())
+		}
+		if rec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", chID), adminToken, map[string]any{
+			"expectedPrecheckId": pl.PrecheckID, "expectedPlanSha256": pl.PlanSHA256,
+		}); rec.Code != http.StatusOK {
+			t.Fatalf("approve PG ch%d = %d %s", chID, rec.Code, rec.Body.String())
+		}
+		return pl
+	}
+
+	chPub := createPGDraft("PG public schema holds DB lock")
+	chS2 := createPGDraft("PG s2 schema contends on same DB")
+	planPub := compileApprovePG(chPub.ID, "public", "UPDATE public.pg_orders SET status = 'pub_unk' WHERE id = 3")
+	planS2 := compileApprovePG(chS2.ID, "s2", "UPDATE s2.pg_orders SET status = 's2_done' WHERE id = 10")
+
+	parts.SQLExecWorker.Executor().BeforeCommit = func(context.Context, string, string) error {
+		return sqlexec.ErrCommitAmbiguous
+	}
+	if rec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution", chPub.ID), editorToken, map[string]any{
+		"expectedPlanSha256": planPub.PlanSHA256,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("admit chPub = %d %s", rec.Code, rec.Body.String())
+	}
+
+	waitPGStatus := func(changeID uint64, want string) model.ChangeSQLExecution {
+		t.Helper()
+		dl := time.Now().Add(15 * time.Second)
+		var out model.ChangeSQLExecution
+		for time.Now().Before(dl) {
+			rec := doBearer(t, router, http.MethodGet, fmt.Sprintf("/changes/%d/execution", changeID), adminToken)
+			if rec.Code == http.StatusOK {
+				_ = json.Unmarshal(rec.Body.Bytes(), &out)
+				if out.Status == want {
+					return out
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for PG change %d status %q; last=%+v", changeID, want, out)
+		return out
+	}
+	_ = waitPGStatus(chPub.ID, model.SQLExecStatusUnknown)
+
+	// Competing change targeting DIFFERENT schema 's2' in SAME database 'execpg' MUST contend (409 sql_exec_target_busy)!
+	busyS2 := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution", chS2.ID), editorToken, map[string]any{
+		"expectedPlanSha256": planS2.PlanSHA256,
+	})
+	if busyS2.Code != http.StatusConflict || !strings.Contains(busyS2.Body.String(), `"sql_exec_target_busy"`) {
+		t.Fatalf("expected 409 sql_exec_target_busy across PG schemas public vs s2, got %d %s", busyS2.Code, busyS2.Body.String())
+	}
+
+	// Reconcile chPub as failed -> clears committed rows to 0 and unlocks 'execpg' for s2!
+	recPub := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/reconcile", chPub.ID), adminToken, map[string]any{
+		"finalOutcome": "failed",
+		"note":         "Verified PG transaction rolled back before commit",
+	})
+	if recPub.Code != http.StatusOK {
+		t.Fatalf("reconcile chPub = %d %s", recPub.Code, recPub.Body.String())
+	}
+	var recPubExec model.ChangeSQLExecution
+	_ = json.Unmarshal(recPub.Body.Bytes(), &recPubExec)
+	if recPubExec.RowsAffected != 0 || len(recPubExec.Steps) != 1 || recPubExec.Steps[0].RowsAffected != 0 {
+		t.Fatalf("expected PG reconciled failed execution rowsAffected=0, got %+v", recPubExec)
+	}
+
+	parts.SQLExecWorker.Executor().BeforeCommit = nil
+	if rec := doWave2JSON(t, router, http.MethodPost, fmt.Sprintf("/changes/%d/execution", chS2.ID), editorToken, map[string]any{
+		"expectedPlanSha256": planS2.PlanSHA256,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("admit chS2 after reconcile = %d %s", rec.Code, rec.Body.String())
+	}
+	exS2 := waitPGStatus(chS2.ID, model.SQLExecStatusSucceeded)
+	if exS2.RowsAffected != 1 {
+		t.Fatalf("expected chS2 rowsAffected=1, got %+v", exS2)
+	}
+	var s2Status string
+	if err := pgConn.QueryRow(ctx, `SELECT status FROM s2.pg_orders WHERE id = 10`).Scan(&s2Status); err != nil || s2Status != "s2_done" {
+		t.Fatalf("expected s2.pg_orders id=10 status='s2_done', got %q err=%v", s2Status, err)
 	}
 }
 

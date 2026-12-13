@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -392,35 +391,61 @@ func clampDuration(cur, max time.Duration) time.Duration {
 	return cur
 }
 
-func isTransportOrTimeoutError(err error) bool {
+// classifyCommitError fails closed on ANY uncertain tx.Commit() error:
+// once COMMIT has been sent, every non-nil error (including MySQL ErrPktSync,
+// EOF, network reset, timeout, context canceled, PG 40003, or unknown driver
+// errors) MUST default to ExecOutcomeUnknown so the target DB lock stays held
+// and the execution is NEVER auto-replayed. Only an explicit server-returned
+// SQL error proving rollback returns ExecOutcomeFailed.
+func classifyCommitError(err error) ExecOutcome {
 	if err == nil {
+		return ExecOutcomeSucceeded
+	}
+	if isProvenServerRollbackError(err) {
+		return ExecOutcomeFailed
+	}
+	return ExecOutcomeUnknown
+}
+
+// isProvenServerRollbackError reports whether err is an explicit server-returned
+// SQL error proving the transaction was rolled back and NOT committed.
+func isProvenServerRollbackError(err error) bool {
+	if err == nil || errors.Is(err, ErrCommitAmbiguous) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, mysqldriver.ErrInvalidConn) || errors.Is(err, sql.ErrConnDone) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
+	var me *mysqldriver.MySQLError
+	if errors.As(err, &me) {
+		switch me.Number {
+		case 1048, 1062, 1205, 1206, 1213, 1264, 1290, 1292,
+			1317, 1406, 1412, 1451, 1452, 1690, 1792, 1836,
+			3024, 3100, 3101, 3102, 3572, 3819,
+			8028, 9007: // TiDB schema-changed / write-conflict rollback codes
+			return true
+		default:
+			return false
+		}
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		return pgErr.Code == "57014" || strings.HasPrefix(pgErr.Code, "08")
+		code := pgErr.Code
+		// 40003 is statement_completion_unknown — NEVER proven rolled back!
+		if code == "40003" {
+			return false
+		}
+		if strings.HasPrefix(code, "22") ||
+			strings.HasPrefix(code, "23") ||
+			code == "25P02" ||
+			code == "25006" ||
+			code == "40000" ||
+			code == "40001" ||
+			code == "40002" ||
+			code == "40P01" ||
+			code == "55P03" {
+			return true
+		}
+		return false
 	}
-	var connErr *pgconn.ConnectError
-	if errors.As(err, &connErr) {
-		return true
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "unexpected eof") ||
-		strings.Contains(lower, "bad connection") ||
-		strings.Contains(lower, "conn closed") ||
-		strings.Contains(lower, "connection reset") ||
-		strings.Contains(lower, "broken pipe") ||
-		strings.Contains(lower, "i/o timeout") ||
-		strings.Contains(lower, "failed to receive message")
+	return false
 }
 
 func sanitizeDriverError(err error) string {

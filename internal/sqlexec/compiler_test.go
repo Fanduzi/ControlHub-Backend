@@ -206,7 +206,8 @@ func TestCompileDMLSingleTX_PostgreSQL_ValidAndRejected(t *testing.T) {
 		t.Fatalf("PG CompileDMLSingleTX failed: %v", err)
 	}
 	if len(steps) != 1 || !strings.Contains(steps[0].LockSelectSQL, `LIMIT 51 FOR UPDATE`) ||
-		!strings.Contains(steps[0].ApplySQLTemplate, `UPDATE "public"."order_items" SET "status" = 'done', "amount" = -5 WHERE "id" IN ({{LOCKED_PK_LIST}})`) {
+		!strings.Contains(steps[0].ApplySQLTemplate, `UPDATE "public"."order_items" SET "status" = 'done', "amount" = -5 WHERE "id" IN ({{LOCKED_PK_LIST}})`) ||
+		steps[0].StorageEngine != "permanent" || len(steps[0].ModifiedColumns) != 2 {
 		t.Fatalf("unexpected PG compiled step: %+v", steps)
 	}
 
@@ -219,6 +220,8 @@ func TestCompileDMLSingleTX_PostgreSQL_ValidAndRejected(t *testing.T) {
 		"UPDATE order_items SET status = $$hello$$ WHERE id = 1",
 		"UPDATE other_schema.order_items SET status = 'x' WHERE id = 1",
 		"UPDATE order_items SET status = 'x' WHERE id = 1; DELETE FROM order_items WHERE id = 2",
+		"UPDATE ONLY public.order_items SET status = 'x' WHERE id = 1",
+		"DELETE FROM ONLY order_items WHERE id = 1",
 	} {
 		if _, err := CompileDMLSingleTX(CompileInput{
 			Engine:       model.DBExecEnginePostgreSQL,
@@ -231,4 +234,19 @@ func TestCompileDMLSingleTX_PostgreSQL_ValidAndRejected(t *testing.T) {
 			t.Fatalf("expected PG ErrPlanRejected for %q, got %v", bad, err)
 		}
 	}
+
+	t.Run("reject PG inherited or partitioned table", func(t *testing.T) {
+		m := samplePGTableMeta()
+		m.InheritanceCount = 1
+		if _, err := CompileDMLSingleTX(CompileInput{
+			Engine:       model.DBExecEnginePostgreSQL,
+			DatabaseName: "orders",
+			SchemaName:   "public",
+			SQL:          "UPDATE public.order_items SET status = 'x' WHERE id = 1",
+			Bounds:       bounds,
+			TableMeta:    m,
+		}); !errors.Is(err, ErrPlanRejected) {
+			t.Fatalf("expected PG ErrPlanRejected for inherited table, got %v", err)
+		}
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 
@@ -55,9 +56,9 @@ func (r *SQLExecRepository) ClaimNextQueuedExecution(
 	if err != nil {
 		return nil, err
 	}
-	leaseSec := int64(leaseTTL / time.Second)
-	if leaseSec < 1 {
-		leaseSec = 1
+	leaseMicros := leaseTTL.Microseconds()
+	if leaseMicros < 100_000 {
+		leaseMicros = 100_000
 	}
 	nextEpoch := run.AttemptEpoch + 1
 	if _, err := tx.ExecContext(ctx, `
@@ -65,18 +66,18 @@ func (r *SQLExecRepository) ClaimNextQueuedExecution(
 		set status = 'running',
 		    worker_id = ?,
 		    lease_token = ?,
-		    lease_expires_at = date_add(now(6), interval ? second),
+		    lease_expires_at = date_add(utc_timestamp(6), interval ? microsecond),
 		    attempt_epoch = ?,
-		    started_at = coalesce(started_at, now(6)),
+		    started_at = coalesce(started_at, utc_timestamp(6)),
 		    version = version + 1,
-		    updated_at = now(6)
+		    updated_at = utc_timestamp(6)
 		where id = ? and status = 'queued'
-	`, workerID, leaseToken, leaseSec, nextEpoch, run.ExecutionID); err != nil {
+	`, workerID, leaseToken, leaseMicros, nextEpoch, run.ExecutionID); err != nil {
 		return nil, fmt.Errorf("lease queued sql execution %d: %w", run.ExecutionID, err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		update change_sql_execution_steps
-		set status = 'running', started_at = coalesce(started_at, now(6)), updated_at = now(6)
+		set status = 'running', started_at = coalesce(started_at, utc_timestamp(6)), updated_at = utc_timestamp(6)
 		where execution_id = ? and step_ordinal = 1 and attempt_number = 1
 	`, run.ExecutionID); err != nil {
 		return nil, fmt.Errorf("mark step running for execution %d: %w", run.ExecutionID, err)
@@ -126,8 +127,12 @@ func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint
 		return nil, service.ErrResourceNotFound
 	}
 
+	dbNow, err := queryDBUTCNowTx(ctx, r.db)
+	if err != nil {
+		return nil, err
+	}
 	govRepo := NewGovernanceWindowRepository(r.db)
-	activeFreezes, err := govRepo.ListActiveChangeFreezesAt(ctx, time.Now().UTC())
+	activeFreezes, err := govRepo.ListActiveChangeFreezesAt(ctx, dbNow)
 	if err != nil {
 		return nil, err
 	}
@@ -161,15 +166,20 @@ func (r *SQLExecRepository) RenewExecutionLease(
 	attemptEpoch uint64,
 	leaseTTL time.Duration,
 ) (bool, error) {
-	leaseSec := int64(leaseTTL / time.Second)
-	if leaseSec < 1 {
-		leaseSec = 1
+	leaseMicros := leaseTTL.Microseconds()
+	if leaseMicros < 100_000 {
+		leaseMicros = 100_000
 	}
 	res, err := r.db.ExecContext(ctx, `
 		update change_sql_executions
-		set lease_expires_at = date_add(now(6), interval ? second), updated_at = now(6)
-		where id = ? and status = 'running' and lease_token = ? and attempt_epoch = ?
-	`, leaseSec, execID, leaseToken, attemptEpoch)
+		set lease_expires_at = date_add(utc_timestamp(6), interval ? microsecond), updated_at = utc_timestamp(6)
+		where id = ?
+		  and status = 'running'
+		  and lease_token = ?
+		  and attempt_epoch = ?
+		  and lease_expires_at is not null
+		  and lease_expires_at > utc_timestamp(6)
+	`, leaseMicros, execID, leaseToken, attemptEpoch)
 	if err != nil {
 		return false, err
 	}
@@ -196,23 +206,33 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	dbNowStr := formatMySQLUTC(dbNow)
 
 	var (
-		curStatus   string
-		curLease    sql.NullString
-		curEpoch    uint64
-		initiatedBy uint64
-		targetResID uint64
-		execKey     string
+		curStatus      string
+		curLease       sql.NullString
+		curEpoch       uint64
+		curLeaseExpRaw sql.NullString
+		initiatedBy    uint64
+		targetResID    uint64
+		execKey        string
 	)
 	if err := tx.QueryRowContext(ctx, `
-		select status, lease_token, attempt_epoch, initiated_by_user_id, target_resource_id, execution_key
+		select status, lease_token, attempt_epoch,
+		       date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f'),
+		       initiated_by_user_id, target_resource_id, execution_key
 		from change_sql_executions
 		where id = ?
 		for update
-	`, in.ExecutionID).Scan(&curStatus, &curLease, &curEpoch, &initiatedBy, &targetResID, &execKey); err != nil {
+	`, in.ExecutionID).Scan(&curStatus, &curLease, &curEpoch, &curLeaseExpRaw, &initiatedBy, &targetResID, &execKey); err != nil {
 		return err
 	}
-	if curStatus != model.SQLExecStatusRunning || !curLease.Valid || curLease.String != in.LeaseToken || curEpoch != in.AttemptEpoch {
-		return nil
+	if curStatus != model.SQLExecStatusRunning || !curLease.Valid || curLease.String != in.LeaseToken || curEpoch != in.AttemptEpoch || !curLeaseExpRaw.Valid {
+		return service.ErrSQLExecInvalidState
+	}
+	curLeaseExpUTC, err := parseMySQLUTCString(curLeaseExpRaw.String)
+	if err != nil {
+		return err
+	}
+	if !curLeaseExpUTC.After(dbNow) {
+		return service.ErrSQLExecInvalidState
 	}
 
 	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
@@ -231,7 +251,7 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		errCodeArg = in.ErrorCode
 	}
 	if in.ErrorSummary != "" {
-		errSummaryArg = in.ErrorSummary
+		errSummaryArg = truncateUTF8Runes(in.ErrorSummary, 1000)
 	}
 	progress := 0.0
 	if in.Outcome == model.SQLExecStatusSucceeded {
@@ -241,7 +261,7 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		finishedAtArg = dbNowStr
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	finRes, err := tx.ExecContext(ctx, `
 		update change_sql_executions
 		set status = ?,
 		    progress_percent = ?,
@@ -257,15 +277,24 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		    version = version + 1,
 		    updated_at = ?
 		where id = ?
+		  and status = 'running'
+		  and lease_token = ?
+		  and attempt_epoch = ?
+		  and lease_expires_at is not null
+		  and lease_expires_at > utc_timestamp(6)
 	`, in.Outcome, progress, in.RowsMatched, in.RowsAffected, in.BatchCount,
-		coordsArg, errCodeArg, errSummaryArg, finishedAtArg, dbNowStr, in.ExecutionID); err != nil {
+		coordsArg, errCodeArg, errSummaryArg, finishedAtArg, dbNowStr,
+		in.ExecutionID, in.LeaseToken, in.AttemptEpoch)
+	if err != nil {
 		return fmt.Errorf("finalize change_sql_executions: %w", err)
 	}
-
-	stepErrSummary := in.ErrorSummary
-	if len(stepErrSummary) > 500 {
-		stepErrSummary = stepErrSummary[:500]
+	if affected, aErr := finRes.RowsAffected(); aErr != nil {
+		return fmt.Errorf("finalize change_sql_executions rows affected: %w", aErr)
+	} else if affected != 1 {
+		return service.ErrSQLExecInvalidState
 	}
+
+	stepErrSummary := truncateUTF8Runes(in.ErrorSummary, 500)
 	var stepErrArg any
 	if stepErrSummary != "" {
 		stepErrArg = stepErrSummary
@@ -303,10 +332,10 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	outcomeSummary := fmt.Sprintf("Managed SQL execution %s succeeded (%d rows affected)", execKey, in.RowsAffected)
 	if in.Outcome == model.SQLExecStatusFailed {
 		parentOutcome = model.ChangeStatusFailed
-		outcomeSummary = fmt.Sprintf("Managed SQL execution %s failed (%s): %s", execKey, in.ErrorCode, in.ErrorSummary)
-		if len(outcomeSummary) > model.MaxChangeOutcomeSummaryRunes {
-			outcomeSummary = outcomeSummary[:model.MaxChangeOutcomeSummaryRunes]
-		}
+		outcomeSummary = truncateUTF8Runes(
+			fmt.Sprintf("Managed SQL execution %s failed (%s): %s", execKey, in.ErrorCode, in.ErrorSummary),
+			model.MaxChangeOutcomeSummaryRunes,
+		)
 	}
 	nextChangeVer := curChange.Version + 1
 	if _, err := tx.ExecContext(ctx, `
@@ -363,7 +392,7 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	rows, err := tx.QueryContext(ctx, `
 		select id, change_request_id, execution_key, target_resource_id, initiated_by_user_id
 		from change_sql_executions
-		where status = 'running' and lease_expires_at is not null and lease_expires_at < now(6)
+		where status = 'running' and lease_expires_at is not null and lease_expires_at <= utc_timestamp(6)
 		order by id asc
 		limit 32
 		for update skip locked
@@ -402,14 +431,14 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 			    error_code = ?,
 			    error_summary = ?,
 			    version = version + 1,
-			    updated_at = now(6)
+			    updated_at = utc_timestamp(6)
 			where id = ? and status = 'running'
 		`, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
 			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `
 			update change_sql_execution_steps
-			set status = 'unknown', error_code = ?, error_summary = ?, updated_at = now(6)
+			set status = 'unknown', error_code = ?, error_summary = ?, updated_at = utc_timestamp(6)
 			where execution_id = ? and status = 'running'
 		`, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
 			return 0, err
@@ -629,4 +658,16 @@ func generateHex32() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// truncateUTF8Runes caps s to at most maxRunes Unicode code points without ever
+// slicing mid-rune (preserving valid utf8mb4 strings for MySQL storage).
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	return string([]rune(s)[:maxRunes])
 }

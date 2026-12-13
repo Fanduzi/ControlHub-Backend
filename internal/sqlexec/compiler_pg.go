@@ -127,6 +127,9 @@ func extractPGRangeVar(rv *pg.RangeVar, approvedDB, defaultSchema string) (strin
 	if rv.GetAlias() != nil {
 		return "", "", fmt.Errorf("%w: table aliases are forbidden in dml_single_tx", ErrPlanRejected)
 	}
+	if !rv.GetInh() {
+		return "", "", fmt.Errorf("%w: ONLY table modifier is forbidden in dml_single_tx; inherited and partitioned tables are unsupported", ErrPlanRejected)
+	}
 	if cat := strings.TrimSpace(rv.GetCatalogname()); cat != "" && cat != approvedDB {
 		return "", "", fmt.Errorf("%w: cross-database reference %q does not match approved database %q", ErrPlanRejected, cat, approvedDB)
 	}
@@ -211,8 +214,10 @@ func compilePGSingleTX(in CompileInput, cleanSQL, pkCol, pkType string) (model.S
 		DatabaseName:     in.DatabaseName,
 		SchemaName:       schemaName,
 		TableName:        in.TableMeta.TableName,
+		StorageEngine:    in.TableMeta.StorageEngine,
 		PKColumn:         pkCol,
 		PKType:           pkType,
+		ModifiedColumns:  append([]string(nil), parsed.modifiedCols...),
 		LockSelectSQL:    lockSelectSQL,
 		ApplySQLTemplate: applyTemplate,
 		RenderedSQL:      renderedPreview,

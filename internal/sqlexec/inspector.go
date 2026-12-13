@@ -7,8 +7,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/fan/controlhub/internal/model"
 )
+
+type mysqlSafetyQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+type pgSafetyQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
 
 // TestCredential verifies live connectivity to the CMDB-pinned target database
 // using a dedicated single-use connection and returns sanitized server identity.
@@ -91,6 +103,14 @@ func inspectMySQLTableSafety(
 	}
 	defer db.Close()
 
+	return inspectMySQLTableSafetyOn(ctx, db, engine, databaseName, tableName)
+}
+
+func inspectMySQLTableSafetyOn(
+	ctx context.Context,
+	q mysqlSafetyQuerier,
+	engine, databaseName, tableName string,
+) (TableSafetyMetadata, error) {
 	meta := TableSafetyMetadata{
 		Engine:       strings.ToLower(strings.TrimSpace(engine)),
 		DatabaseName: databaseName,
@@ -99,7 +119,7 @@ func inspectMySQLTableSafety(
 	}
 
 	var ver string
-	if err := db.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&ver); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&ver); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	meta.ServerFlavor = detectMySQLFlavor(ver, engine)
@@ -109,7 +129,7 @@ func inspectMySQLTableSafety(
 	var tblType sql.NullString
 	var storageEng sql.NullString
 	var exactName string
-	err = db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT TABLE_NAME, TABLE_TYPE, ENGINE
 		FROM information_schema.TABLES
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
@@ -126,7 +146,7 @@ func inspectMySQLTableSafety(
 	meta.StorageEngine = storageEng.String
 
 	// 2. Columns & generated-column flags.
-	colRows, err := db.QueryContext(ctx, `
+	colRows, err := q.QueryContext(ctx, `
 		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, EXTRA, COALESCE(GENERATION_EXPRESSION, '')
 		FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
@@ -156,7 +176,7 @@ func inspectMySQLTableSafety(
 	}
 
 	// 3. Primary key columns.
-	pkRows, err := db.QueryContext(ctx, `
+	pkRows, err := q.QueryContext(ctx, `
 		SELECT COLUMN_NAME
 		FROM information_schema.KEY_COLUMN_USAGE
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY'
@@ -189,7 +209,7 @@ func inspectMySQLTableSafety(
 	}
 
 	// 4. Triggers on table.
-	if err := db.QueryRowContext(ctx, `
+	if err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM information_schema.TRIGGERS
 		WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ?
@@ -198,7 +218,7 @@ func inspectMySQLTableSafety(
 	}
 
 	// 5. Inbound FK ON DELETE / ON UPDATE CASCADE children.
-	if err := db.QueryRowContext(ctx, `
+	if err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM information_schema.REFERENTIAL_CONSTRAINTS
 		WHERE UNIQUE_CONSTRAINT_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
@@ -225,6 +245,17 @@ func inspectPGTableSafety(
 	}
 	defer conn.Close(context.Background())
 
+	return inspectPGTableSafetyOn(ctx, conn, databaseName, schemaName, tableName)
+}
+
+func inspectPGTableSafetyOn(
+	ctx context.Context,
+	q pgSafetyQuerier,
+	databaseName, schemaName, tableName string,
+) (TableSafetyMetadata, error) {
+	if strings.TrimSpace(schemaName) == "" {
+		schemaName = "public"
+	}
 	meta := TableSafetyMetadata{
 		Engine:       model.DBExecEnginePostgreSQL,
 		ServerFlavor: "postgresql",
@@ -235,7 +266,7 @@ func inspectPGTableSafety(
 	}
 
 	var ver string
-	if err := conn.QueryRow(ctx, `SHOW server_version`).Scan(&ver); err != nil {
+	if err := q.QueryRow(ctx, `SHOW server_version`).Scan(&ver); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 	meta.EngineVersion = sanitizeBoundedText(ver, 128)
@@ -247,7 +278,7 @@ func inspectPGTableSafety(
 		relPersist string
 		exactRel   string
 	)
-	err = conn.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT c.oid, c.relname, c.relkind::text, c.relpersistence::text
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -269,7 +300,7 @@ func inspectPGTableSafety(
 	}
 
 	// 2. Columns & generated flags.
-	colRows, err := conn.Query(ctx, `
+	colRows, err := q.Query(ctx, `
 		SELECT a.attname, t.typname, a.attgenerated::text, a.atttypid
 		FROM pg_catalog.pg_attribute a
 		JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
@@ -300,7 +331,7 @@ func inspectPGTableSafety(
 	}
 
 	// 3. Primary key columns.
-	pkRows, err := conn.Query(ctx, `
+	pkRows, err := q.Query(ctx, `
 		SELECT a.attname
 		FROM pg_catalog.pg_index i
 		JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
@@ -332,7 +363,7 @@ func inspectPGTableSafety(
 	}
 
 	// 4. User-defined triggers (exclude internal FK constraint triggers).
-	if err := conn.QueryRow(ctx, `
+	if err := q.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM pg_catalog.pg_trigger
 		WHERE tgrelid = $1 AND NOT tgisinternal
@@ -341,7 +372,7 @@ func inspectPGTableSafety(
 	}
 
 	// 5. Inbound FK ON DELETE / ON UPDATE CASCADE children.
-	if err := conn.QueryRow(ctx, `
+	if err := q.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM pg_catalog.pg_constraint
 		WHERE confrelid = $1 AND contype = 'f' AND (confdeltype = 'c' OR confupdtype = 'c')
@@ -349,7 +380,59 @@ func inspectPGTableSafety(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
+	// 6. Table inheritance / partitioning participation (parent or child).
+	if err := q.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM pg_catalog.pg_inherits
+		WHERE inhparent = $1 OR inhrelid = $1
+	`, relOID).Scan(&meta.InheritanceCount); err != nil {
+		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
+	}
+
 	return meta, nil
+}
+
+// verifyPreMutationTableDrift re-validates live physical table safety metadata
+// inside the execution transaction right before locking/mutating any row.
+func verifyPreMutationTableDrift(engine string, step model.SQLExecPlanStep, meta TableSafetyMetadata) error {
+	if err := verifyTableSafety(engine, meta); err != nil {
+		return err
+	}
+	if step.StorageEngine != "" && !strings.EqualFold(step.StorageEngine, meta.StorageEngine) {
+		return fmt.Errorf("target table storage engine drifted from %q to %q", step.StorageEngine, meta.StorageEngine)
+	}
+	foldCols := !strings.EqualFold(engine, model.DBExecEnginePostgreSQL)
+	if len(meta.PrimaryKeyColumns) != 1 ||
+		(foldCols && !strings.EqualFold(meta.PrimaryKeyColumns[0], step.PKColumn)) ||
+		(!foldCols && meta.PrimaryKeyColumns[0] != step.PKColumn) ||
+		meta.PrimaryKeyDataType != step.PKType {
+		return fmt.Errorf("target table primary key drifted from %s(%s)", step.PKColumn, step.PKType)
+	}
+	for _, col := range step.ModifiedColumns {
+		cm, ok := lookupColumnMeta(meta.Columns, col, foldCols)
+		if !ok {
+			return fmt.Errorf("modified column %q no longer exists", col)
+		}
+		if cm.Generated {
+			return fmt.Errorf("modified column %q is now a generated column", col)
+		}
+	}
+	return nil
+}
+
+func lookupColumnMeta(cols map[string]ColumnMeta, name string, fold bool) (ColumnMeta, bool) {
+	if cm, ok := cols[name]; ok {
+		return cm, true
+	}
+	if !fold {
+		return ColumnMeta{}, false
+	}
+	for k, cm := range cols {
+		if strings.EqualFold(k, name) {
+			return cm, true
+		}
+	}
+	return ColumnMeta{}, false
 }
 
 func isMySQLIntegerType(dataType string) bool {

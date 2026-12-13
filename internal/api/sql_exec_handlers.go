@@ -286,10 +286,14 @@ func writeSQLExecError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusForbidden, "mfa_enrollment_required", err.Error())
 	case errors.Is(err, service.ErrSQLExecStepUpRequired):
 		writeJSONError(w, http.StatusForbidden, "sql_exec_step_up_required", err.Error())
+	case errors.Is(err, service.ErrSelfApprovalForbidden):
+		writeJSONError(w, http.StatusForbidden, "self_approval_forbidden", err.Error())
 	case errors.Is(err, service.ErrQueryCredentialForbidden), errors.Is(err, service.ErrChangeFreezeOverrideDenied):
 		writeJSONError(w, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, service.ErrDBExecCredentialNotFound):
 		writeJSONError(w, http.StatusNotFound, "db_exec_credential_not_found", err.Error())
+	case errors.Is(err, service.ErrResourceNotFound):
+		writeJSONError(w, http.StatusNotFound, "resource_not_found", err.Error())
 	case errors.Is(err, service.ErrChangeRequestNotFound):
 		writeJSONError(w, http.StatusNotFound, "change_not_found", err.Error())
 	case errors.Is(err, service.ErrSQLPrecheckNotFound):

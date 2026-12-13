@@ -74,7 +74,7 @@ func (r *GovernanceWindowRepository) ListActiveMaintenanceWindowsAt(ctx context.
 // windows (change_freeze and maintenance_window with block_changes=1) for
 // read-only dry-run previews; mutating checks use listActiveChangeFreezesForShareTx.
 func (r *GovernanceWindowRepository) ListActiveChangeFreezesAt(ctx context.Context, now time.Time) ([]model.GovernanceWindow, error) {
-	nowUTC := now.UTC().Truncate(time.Microsecond)
+	nowUTCStr := formatMySQLUTC(now.UTC().Truncate(time.Microsecond))
 	rows, err := r.db.QueryContext(ctx, `
 		select id, window_kind, name, reason, suppress_alerts, block_changes, allow_emergency_override,
 		       scope_environment_id, scope_owner_id, team_id, resource_id,
@@ -87,7 +87,7 @@ func (r *GovernanceWindowRepository) ListActiveChangeFreezesAt(ctx context.Conte
 		  and starts_at <= ?
 		  and ends_at > ?
 		order by id asc
-	`, nowUTC, nowUTC)
+	`, nowUTCStr, nowUTCStr)
 	if err != nil {
 		return nil, fmt.Errorf("list active change freezes: %w", err)
 	}

@@ -304,6 +304,10 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		overrideAt = &ts
 	}
 
+	var overrideAtArg any
+	if overrideAt != nil {
+		overrideAtArg = formatMySQLUTC(*overrideAt)
+	}
 	nextVersion := cur.Version + 1
 	dbNowStr := formatMySQLUTC(dbNow)
 	if _, err := tx.ExecContext(ctx, `
@@ -319,7 +323,7 @@ func (r *SQLExecRepository) AdmitExecutionWithAudit(
 		    updated_at = ?
 		where id = ?
 	`, boolToTinyInt(usedOverride), nullableUint64Ptr(overrideWinID), nullableUint64Ptr(overrideByID),
-		nullableStringPtr(overrideReason), nullableTimePtr(overrideAt), dbNowStr, nextVersion, dbNowStr, cur.ID); err != nil {
+		nullableStringPtr(overrideReason), overrideAtArg, dbNowStr, nextVersion, dbNowStr, cur.ID); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("transition change request to executing: %w", err)
 	}
 
@@ -498,16 +502,19 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		return model.ChangeSQLExecution{}, service.ErrSQLExecStepUpRequired
 	}
 
-	progress := curExec.ProgressPercent
+	progress := 0.0
+	rowsAffected := uint64(0)
 	parentStatus := model.ChangeStatusFailed
 	if finalOutcome == model.SQLExecStatusSucceeded {
 		progress = 100.0
+		rowsAffected = curExec.RowsAffected
 		parentStatus = model.ChangeStatusCompleted
 	}
 	if _, err := tx.ExecContext(ctx, `
 		update change_sql_executions
 		set status = ?,
 		    progress_percent = ?,
+		    rows_affected = ?,
 		    reconciled_by_user_id = ?,
 		    reconciled_at = ?,
 		    reconciliation_note = ?,
@@ -515,22 +522,32 @@ func (r *SQLExecRepository) ReconcileUnknownExecutionWithAudit(
 		    version = version + 1,
 		    updated_at = ?
 		where id = ?
-	`, finalOutcome, progress, actor.ID, dbNowStr, note, dbNowStr, dbNowStr, curExec.ID); err != nil {
+	`, finalOutcome, progress, rowsAffected, actor.ID, dbNowStr, note, dbNowStr, dbNowStr, curExec.ID); err != nil {
 		return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_executions: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `
-		update change_sql_execution_steps
-		set status = ?, finished_at = ?, updated_at = ?
-		where execution_id = ? and status = 'unknown'
-	`, finalOutcome, dbNowStr, dbNowStr, curExec.ID); err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_execution_steps: %w", err)
+	if finalOutcome == model.SQLExecStatusFailed {
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_execution_steps
+			set status = ?, rows_affected = 0, finished_at = ?, updated_at = ?
+			where execution_id = ? and status = 'unknown'
+		`, finalOutcome, dbNowStr, dbNowStr, curExec.ID); err != nil {
+			return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_execution_steps: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_execution_steps
+			set status = ?, finished_at = ?, updated_at = ?
+			where execution_id = ? and status = 'unknown'
+		`, finalOutcome, dbNowStr, dbNowStr, curExec.ID); err != nil {
+			return model.ChangeSQLExecution{}, fmt.Errorf("reconcile change_sql_execution_steps: %w", err)
+		}
 	}
 
 	nextChangeVer := curChange.Version + 1
-	outcomeSummary := fmt.Sprintf("Reconciled unknown execution %s as %s: %s", curExec.ExecutionKey, finalOutcome, note)
-	if len(outcomeSummary) > model.MaxChangeOutcomeSummaryRunes {
-		outcomeSummary = outcomeSummary[:model.MaxChangeOutcomeSummaryRunes]
-	}
+	outcomeSummary := truncateUTF8Runes(
+		fmt.Sprintf("Reconciled unknown execution %s as %s: %s", curExec.ExecutionKey, finalOutcome, note),
+		model.MaxChangeOutcomeSummaryRunes,
+	)
 	if _, err := tx.ExecContext(ctx, `
 		update change_requests
 		set status = ?, outcome_summary = ?, completed_at = ?, version = ?, updated_at = ?

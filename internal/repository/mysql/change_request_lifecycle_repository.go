@@ -120,10 +120,10 @@ func (r *ChangeRequestRepository) ApproveChangeRequestWithAudit(
 		    approved_sql_precheck_id = ?,
 		    approved_sql_execution_plan_id = ?,
 		    approved_by_user_id = ?,
-		    approved_at = now(6),
-		    approval_expires_at = date_add(now(6), interval ? second),
+		    approved_at = utc_timestamp(6),
+		    approval_expires_at = date_add(utc_timestamp(6), interval ? second),
 		    version = ?,
-		    updated_at = now(6)
+		    updated_at = utc_timestamp(6)
 		where id = ?
 	`, nullableUint64Ptr(approvedPrecheckID), nullableUint64Ptr(approvedPlanID), actor.ID, ttlSeconds, nextVersion, cur.ID); err != nil {
 		return model.ChangeRequest{}, fmt.Errorf("approve change request: %w", err)
@@ -257,7 +257,7 @@ func (r *ChangeRequestRepository) RejectChangeRequestWithAudit(
 
 // StartChangeRequestWithAudit verifies approval freshness, anti-TOCTOU spec
 // digest, live production MFA, and FOR SHARE change_freeze evaluation using
-// DB NOW(6) ([W1-P0-4], [W1-P0-5], [W1-P0-6]).
+// DB UTC_TIMESTAMP(6) ([W1-P0-4], [W1-P0-5], [W1-P0-6]).
 func (r *ChangeRequestRepository) StartChangeRequestWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
@@ -270,11 +270,10 @@ func (r *ChangeRequestRepository) StartChangeRequestWithAudit(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var dbNow time.Time
-	if err := tx.QueryRowContext(ctx, `select now(6)`).Scan(&dbNow); err != nil {
-		return model.ChangeRequest{}, fmt.Errorf("read db now(6): %w", err)
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return model.ChangeRequest{}, err
 	}
-	dbNow = dbNow.UTC()
 
 	cur, storedHash, err := lockScopedChangeRequestTx(ctx, tx, id)
 	if err != nil {

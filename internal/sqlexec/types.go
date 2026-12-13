@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/fan/controlhub/internal/model"
@@ -74,6 +76,7 @@ type TableSafetyMetadata struct {
 	Columns             map[string]ColumnMeta
 	TriggerCount        int
 	CascadeChildFKCount int
+	InheritanceCount    int
 }
 
 // ParsedDMLTarget identifies the single base table extracted from the AST
@@ -104,6 +107,8 @@ type PlanHashInput struct {
 	ChangeSpecSHA256            string                  `json:"changeSpecSha256"`
 	OriginalSQLSHA256           string                  `json:"originalSqlSha256"`
 	PhysicalEngine              string                  `json:"physicalEngine"`
+	ServerFlavor                string                  `json:"serverFlavor,omitempty"`
+	EngineVersionMajorMinor     string                  `json:"engineVersionMajorMinor,omitempty"`
 	TargetResourceID            uint64                  `json:"targetResourceId"`
 	TargetEnvironmentTier       string                  `json:"targetEnvironmentTier"`
 	DatabaseName                string                  `json:"databaseName"`
@@ -120,6 +125,15 @@ func ComputePlanSHA256(in PlanHashInput) string {
 	raw, _ := json.Marshal(in)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+var majorMinorRE = regexp.MustCompile(`(\d+\.\d+|\d+)`)
+
+// ExtractEngineVersionMajorMinor extracts the canonical major.minor (or major)
+// version prefix from a live server version string for deterministic plan pinning.
+func ExtractEngineVersionMajorMinor(raw string) string {
+	m := majorMinorRE.FindString(strings.TrimSpace(raw))
+	return m
 }
 
 // CredentialProbeResult reports sanitized server identity from TestCredential.

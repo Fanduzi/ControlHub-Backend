@@ -147,9 +147,9 @@ func resolveAndValidateGovernanceScopeTx(
 
 // listActiveChangeFreezesForShareTx locks active change-blocking governance
 // windows (change_freeze and maintenance_window with block_changes=1) under
-// FOR SHARE using DB NOW(6) inside a READ COMMITTED transaction so concurrent
-// freeze creation/cancellation cannot race past change starts or runbook
-// dispatches ([W1-P0-4], [BLOCK-P0-5]).
+// FOR SHARE using DB UTC_TIMESTAMP(6) inside a READ COMMITTED transaction so
+// concurrent freeze creation/cancellation cannot race past change starts or
+// runbook dispatches ([W1-P0-4], [BLOCK-P0-5]).
 func listActiveChangeFreezesForShareTx(ctx context.Context, tx *sql.Tx) ([]model.GovernanceWindow, error) {
 	rows, err := tx.QueryContext(ctx, `
 		select id, window_kind, name, reason, suppress_alerts, block_changes, allow_emergency_override,
@@ -160,8 +160,8 @@ func listActiveChangeFreezesForShareTx(ctx context.Context, tx *sql.Tx) ([]model
 		where window_kind in ('change_freeze', 'maintenance_window')
 		  and block_changes = 1
 		  and cancelled_at is null
-		  and starts_at <= now(6)
-		  and ends_at > now(6)
+		  and starts_at <= utc_timestamp(6)
+		  and ends_at > utc_timestamp(6)
 		order by id asc
 		for share
 	`)

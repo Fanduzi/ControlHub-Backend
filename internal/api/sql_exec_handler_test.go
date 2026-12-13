@@ -74,6 +74,8 @@ func TestSQLExecErrorMappingsAndHeaders(t *testing.T) {
 		{"plan mismatch", http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"` + strings.Repeat("a", 64) + `"}`, editorToken, service.ErrSQLExecPlanMismatch, http.StatusConflict, "sql_exec_plan_mismatch"},
 		{"step up required", http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"` + strings.Repeat("a", 64) + `"}`, editorToken, service.ErrSQLExecStepUpRequired, http.StatusForbidden, "sql_exec_step_up_required"},
 		{"target busy", http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"` + strings.Repeat("a", 64) + `"}`, editorToken, service.ErrSQLExecTargetBusy, http.StatusConflict, "sql_exec_target_busy"},
+		{"self approval forbidden", http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"` + strings.Repeat("a", 64) + `"}`, adminToken, service.ErrSelfApprovalForbidden, http.StatusForbidden, "self_approval_forbidden"},
+		{"resource not found", http.MethodPost, "/changes/1/execution", `{"expectedPlanSha256":"` + strings.Repeat("a", 64) + `"}`, editorToken, service.ErrResourceNotFound, http.StatusNotFound, "resource_not_found"},
 		{"exec not found", http.MethodGet, "/changes/1/execution", "", editorToken, service.ErrSQLExecNotFound, http.StatusNotFound, "sql_exec_not_found"},
 		{"exec invalid state", http.MethodPost, "/changes/1/execution/reconcile", `{"finalOutcome":"succeeded","note":"Verified committed on primary"}`, adminToken, service.ErrSQLExecInvalidState, http.StatusConflict, "sql_exec_invalid_state"},
 	}

@@ -281,6 +281,8 @@ func (r *SQLExecPlanRepository) SaveExecutionPlanWithAudit(
 		ChangeSpecSHA256:            cur.SpecSHA256,
 		OriginalSQLSHA256:           in.OriginalSQLSHA256,
 		PhysicalEngine:              in.PhysicalEngine,
+		ServerFlavor:                in.ServerFlavor,
+		EngineVersionMajorMinor:     sqlexec.ExtractEngineVersionMajorMinor(in.EngineVersion),
 		TargetResourceID:            in.TargetResourceID,
 		TargetEnvironmentTier:       in.TargetEnvironmentTier,
 		DatabaseName:                in.DatabaseName,

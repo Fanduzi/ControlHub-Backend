@@ -142,7 +142,7 @@ CREATE TABLE IF NOT EXISTS change_sql_executions (
     plan_id BIGINT UNSIGNED NOT NULL COMMENT 'Pinned immutable change_sql_execution_plans.id being executed',
     precheck_id BIGINT UNSIGNED NOT NULL COMMENT 'Pinned immutable change_sql_prechecks.id verified at admission',
     target_resource_id BIGINT UNSIGNED NOT NULL COMMENT 'Target database_instance CI resources.id',
-    canonical_db_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT 'Non-empty normalized target database/schema mutual-exclusion reservation key',
+    canonical_db_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL COMMENT 'Non-empty normalized database-wide mutual-exclusion reservation key across all engines',
     status VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'queued' COMMENT 'Managed SQL execution lifecycle status',
     active_lock_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin GENERATED ALWAYS AS (CASE WHEN status IN ('succeeded','failed','cancelled','rolled_back') THEN NULL ELSE canonical_db_key END) STORED COMMENT 'Derived lock key holding DB-level mutual exclusion across active and unknown states while releasing on proven terminal states',
     exec_credential_id BIGINT UNSIGNED NOT NULL COMMENT 'Pinned db_execution_credentials.id used for execution',

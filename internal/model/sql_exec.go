@@ -207,18 +207,12 @@ func ValidateSQLExecReconcileOutcome(raw string) (string, error) {
 	}
 }
 
-// CanonicalDBLockKey returns the deterministic non-empty mutual-exclusion key
-// stored on change_sql_executions.canonical_db_key.
-func CanonicalDBLockKey(engine, databaseName, schemaName string) string {
-	db := strings.ToLower(strings.TrimSpace(databaseName))
-	if engine == DBExecEnginePostgreSQL {
-		sc := strings.ToLower(strings.TrimSpace(schemaName))
-		if sc == "" {
-			sc = "public"
-		}
-		return db + "." + sc
-	}
-	return db
+// CanonicalDBLockKey returns the deterministic non-empty database-wide
+// mutual-exclusion key stored on change_sql_executions.canonical_db_key.
+// Keys strictly on target database across all engines (including PostgreSQL)
+// so two schemas in the same database contend on uk_cse_active_target_db.
+func CanonicalDBLockKey(_, databaseName, _ string) string {
+	return strings.ToLower(strings.TrimSpace(databaseName))
 }
 
 // IsValidLowerHex64 reports whether s is exactly 64 lowercase hexadecimal chars.
@@ -322,17 +316,19 @@ type SQLExecPlanBounds struct {
 // SQLExecPlanStep carries one immutable compiled execution step shown to the
 // reviewer and executed verbatim by the worker without re-parsing user SQL.
 type SQLExecPlanStep struct {
-	Ordinal          int    `json:"ordinal"`
-	Kind             string `json:"kind"`
-	DMLKind          string `json:"dmlKind,omitempty"`
-	DatabaseName     string `json:"databaseName"`
-	SchemaName       string `json:"schemaName,omitempty"`
-	TableName        string `json:"tableName"`
-	PKColumn         string `json:"pkColumn"`
-	PKType           string `json:"pkType"`
-	LockSelectSQL    string `json:"lockSelectSql"`
-	ApplySQLTemplate string `json:"applySqlTemplate"`
-	RenderedSQL      string `json:"renderedSql"`
+	Ordinal          int      `json:"ordinal"`
+	Kind             string   `json:"kind"`
+	DMLKind          string   `json:"dmlKind,omitempty"`
+	DatabaseName     string   `json:"databaseName"`
+	SchemaName       string   `json:"schemaName,omitempty"`
+	TableName        string   `json:"tableName"`
+	StorageEngine    string   `json:"storageEngine,omitempty"`
+	PKColumn         string   `json:"pkColumn"`
+	PKType           string   `json:"pkType"`
+	ModifiedColumns  []string `json:"modifiedColumns,omitempty"`
+	LockSelectSQL    string   `json:"lockSelectSql"`
+	ApplySQLTemplate string   `json:"applySqlTemplate"`
+	RenderedSQL      string   `json:"renderedSql"`
 }
 
 // SQLExecExternalAuditSummary holds high-level DeltaScope Server counts.

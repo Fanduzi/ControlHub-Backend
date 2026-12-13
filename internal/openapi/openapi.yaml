@@ -30081,11 +30081,17 @@ components:
           type: string
         tableName:
           type: string
+        storageEngine:
+          type: string
         pkColumn:
           type: string
         pkType:
           type: string
           enum: [int64, uint64]
+        modifiedColumns:
+          type: array
+          items:
+            type: string
         lockSelectSql:
           type: string
         applySqlTemplate:

@@ -94,6 +94,9 @@ func verifyTableSafety(engine string, meta TableSafetyMetadata) error {
 	if meta.CascadeChildFKCount > 0 {
 		return fmt.Errorf("%w: target table %q has %d child foreign key(s) with ON DELETE/UPDATE CASCADE", ErrPlanRejected, meta.TableName, meta.CascadeChildFKCount)
 	}
+	if meta.InheritanceCount > 0 {
+		return fmt.Errorf("%w: target table %q participates in table inheritance or partitioning (%d link(s)); unsupported in dml_single_tx", ErrPlanRejected, meta.TableName, meta.InheritanceCount)
+	}
 	return nil
 }
 

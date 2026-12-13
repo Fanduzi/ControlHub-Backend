@@ -3,7 +3,6 @@ package sqlexec
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -132,6 +131,24 @@ func (e *Executor) executeMySQLSingleTX(
 		}
 	}()
 
+	// Step 0: Re-verify live physical table metadata inside the transaction
+	// right before locking or mutating any row (P0 #3 pre-mutation drift check).
+	liveMeta, metaErr := inspectMySQLTableSafetyOn(ctx, tx, engine, step.DatabaseName, step.TableName)
+	if metaErr != nil {
+		return ExecResult{
+			Outcome:      ExecOutcomeFailed,
+			ErrorCode:    model.SQLExecErrTargetError,
+			ErrorSummary: sanitizeDriverError(metaErr),
+		}
+	}
+	if driftErr := verifyPreMutationTableDrift(engine, step, liveMeta); driftErr != nil {
+		return ExecResult{
+			Outcome:      ExecOutcomeFailed,
+			ErrorCode:    model.SQLExecErrPlanMismatch,
+			ErrorSummary: "target table metadata drifted after plan compilation: " + sanitizeBoundedText(driftErr.Error(), 300),
+		}
+	}
+
 	// Step 1: Lock matching PKs ascending with LIMIT (maxAffectedRows + 1) FOR UPDATE.
 	pks, err := scanLockedMySQLPKs(ctx, tx, step.LockSelectSQL, step.PKType)
 	if err != nil {
@@ -206,7 +223,7 @@ func (e *Executor) executeMySQLSingleTX(
 		if hookErr := e.BeforeCommit(ctx, engine, step.TableName); hookErr != nil {
 			_ = tx.Rollback()
 			committed = true
-			if errors.Is(hookErr, ErrCommitAmbiguous) || isTransportOrTimeoutError(hookErr) {
+			if classifyCommitError(hookErr) == ExecOutcomeUnknown {
 				// Simulate lost commit reply after server commit or network drop:
 				// do NOT auto-retry, surface ambiguous unknown state!
 				return ExecResult{
@@ -216,7 +233,7 @@ func (e *Executor) executeMySQLSingleTX(
 					BatchCount:     batches,
 					RecoveryCoords: coords,
 					ErrorCode:      model.SQLExecErrCommitAmbiguous,
-					ErrorSummary:   "commit reply lost or timed out; execution outcome is unknown and requires manual reconciliation",
+					ErrorSummary:   fmt.Sprintf("commit reply lost or timed out (%d rows attempted before commit); execution outcome is unknown and requires manual reconciliation", totalAffected),
 				}
 			}
 			return ExecResult{
@@ -230,8 +247,8 @@ func (e *Executor) executeMySQLSingleTX(
 	}
 
 	if err := tx.Commit(); err != nil {
-		if isTransportOrTimeoutError(err) {
-			committed = true
+		committed = true
+		if classifyCommitError(err) == ExecOutcomeUnknown {
 			return ExecResult{
 				Outcome:        ExecOutcomeUnknown,
 				RowsMatched:    matched,
@@ -239,7 +256,7 @@ func (e *Executor) executeMySQLSingleTX(
 				BatchCount:     batches,
 				RecoveryCoords: coords,
 				ErrorCode:      model.SQLExecErrCommitAmbiguous,
-				ErrorSummary:   "commit reply lost or timed out; execution outcome is unknown and requires manual reconciliation",
+				ErrorSummary:   fmt.Sprintf("commit outcome uncertain (%s; %d rows attempted before commit); execution requires manual reconciliation", sanitizeDriverError(err), totalAffected),
 			}
 		}
 		return ExecResult{
@@ -319,6 +336,24 @@ func (e *Executor) executePGSingleTX(
 		return ExecResult{Outcome: ExecOutcomeFailed, ErrorCode: model.SQLExecErrTargetError, ErrorSummary: sanitizeDriverError(err)}
 	}
 
+	// Step 0: Re-verify live physical table metadata inside the transaction
+	// right before locking or mutating any row (P0 #3 pre-mutation drift check).
+	liveMeta, metaErr := inspectPGTableSafetyOn(ctx, tx, step.DatabaseName, step.SchemaName, step.TableName)
+	if metaErr != nil {
+		return ExecResult{
+			Outcome:      ExecOutcomeFailed,
+			ErrorCode:    model.SQLExecErrTargetError,
+			ErrorSummary: sanitizeDriverError(metaErr),
+		}
+	}
+	if driftErr := verifyPreMutationTableDrift(model.DBExecEnginePostgreSQL, step, liveMeta); driftErr != nil {
+		return ExecResult{
+			Outcome:      ExecOutcomeFailed,
+			ErrorCode:    model.SQLExecErrPlanMismatch,
+			ErrorSummary: "target table metadata drifted after plan compilation: " + sanitizeBoundedText(driftErr.Error(), 300),
+		}
+	}
+
 	// Step 1: Lock matching PKs ascending with LIMIT (maxAffectedRows + 1) FOR UPDATE.
 	pks, err := scanLockedPGPKs(ctx, tx, step.LockSelectSQL)
 	if err != nil {
@@ -382,7 +417,7 @@ func (e *Executor) executePGSingleTX(
 		if hookErr := e.BeforeCommit(ctx, model.DBExecEnginePostgreSQL, step.TableName); hookErr != nil {
 			_ = tx.Rollback(context.Background())
 			committed = true
-			if errors.Is(hookErr, ErrCommitAmbiguous) || isTransportOrTimeoutError(hookErr) {
+			if classifyCommitError(hookErr) == ExecOutcomeUnknown {
 				return ExecResult{
 					Outcome:        ExecOutcomeUnknown,
 					RowsMatched:    matched,
@@ -390,7 +425,7 @@ func (e *Executor) executePGSingleTX(
 					BatchCount:     batches,
 					RecoveryCoords: coords,
 					ErrorCode:      model.SQLExecErrCommitAmbiguous,
-					ErrorSummary:   "commit reply lost or timed out; execution outcome is unknown and requires manual reconciliation",
+					ErrorSummary:   fmt.Sprintf("commit reply lost or timed out (%d rows attempted before commit); execution outcome is unknown and requires manual reconciliation", totalAffected),
 				}
 			}
 			return ExecResult{
@@ -404,8 +439,8 @@ func (e *Executor) executePGSingleTX(
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		if isTransportOrTimeoutError(err) {
-			committed = true
+		committed = true
+		if classifyCommitError(err) == ExecOutcomeUnknown {
 			return ExecResult{
 				Outcome:        ExecOutcomeUnknown,
 				RowsMatched:    matched,
@@ -413,7 +448,7 @@ func (e *Executor) executePGSingleTX(
 				BatchCount:     batches,
 				RecoveryCoords: coords,
 				ErrorCode:      model.SQLExecErrCommitAmbiguous,
-				ErrorSummary:   "commit reply lost or timed out; execution outcome is unknown and requires manual reconciliation",
+				ErrorSummary:   fmt.Sprintf("commit outcome uncertain (%s; %d rows attempted before commit); execution requires manual reconciliation", sanitizeDriverError(err), totalAffected),
 			}
 		}
 		return ExecResult{
