@@ -56,6 +56,10 @@ Data access layer implementing service-layer repository interfaces with raw SQL 
 | audit_group_committer.go | Synchronous execution+audit batch committer (`AuditGroupCommitter`): coalesces concurrent keyless `InsertExecutionWithAudit` calls (200 µs window, max batch 32) into one MySQL transaction (`auto_increment_increment == 1` multi-row INSERT + single `COMMIT` fsync), isolates per-row failures via individual retry, preserves Issue #34 fail-closed counters, and drains cleanly on `Close()` |
 | audit_group_committer_test.go | sqlmock `-race` unit tests for synchronous group commit coalescing, exact ID assignment, poisoned-row failure isolation, and fail-closed counter accounting |
 | webhook_rewrap_repository.go | Transactional `FOR UPDATE` governance webhook vault rotation and legacy pre-`00052` plaintext URL backfill (`RewrapWebhooksWithAudit`), emitting counts-only `governance_webhook.vault_rewrapped` audit events without ever logging URLs or secrets |
+| db_diagnostics_repository.go | Raw `database/sql` persistence for Vault-sealed `db_diagnostic_credentials` (secret table #8) and audit helper writes |
+| db_diagnostics_targets_repository.go | Raw `database/sql` persistence for CMDB host/port-pinned `db_diagnostic_targets`, durable monotonic `db_diagnostic_target_generations`, live `database_instance` binding/tier lookups, and serialized generation-guarded `db_diagnostic_snapshots` |
+| vault_inventory_repository.go | Server-side prefix inventory across all 8 Vault-sealed secret tables (with `ignoreMissingTables` for pre-`00062` `doctor` checks) |
+| vault_security_repository.go | Unified 8-table lock-free CAS Vault rewrap and KMS self-test audit coordination |
 
 ## Exports
 - `NewResourceRepository(db)`, `NewRelationRepository(db)`, `NewAuditRepository(db)`, `NewUserRepository(db)`, `NewDictionaryRepository(db)`, `NewAuthAuditEmitter(db)`, `NewLoginRateLimitRepository(db)`, `NewUserMFARepository(db)` — constructor functions

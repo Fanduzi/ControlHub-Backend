@@ -48,6 +48,7 @@ type Config struct {
 	CredentialEncryptionLegacyKeys  map[string][]byte
 	KMS                             KMSConfig
 	Scheduler                       SchedulerConfig
+	DBDiagnostics                   DBDiagnosticsConfig
 	OIDCGroupsClaim                 string
 	OIDCAdminGroups                 []string
 	OIDCEditorGroups                []string
@@ -213,6 +214,10 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	dbDiagCfg, err := ParseDBDiagnosticsConfig(getenv)
+	if err != nil {
+		return Config{}, err
+	}
 	oidcGroupsClaim, oidcAdminGroups, oidcEditorGroups, oidcViewerGroups, oidcTeamGroupsMap, err := parseOIDCGroupRoleConfig(
 		getenv("CONTROLHUB_OIDC_GROUPS_CLAIM"),
 		getenv("CONTROLHUB_OIDC_ADMIN_GROUPS"),
@@ -237,6 +242,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		CredentialEncryptionLegacyKeys:  credLegacyKeys,
 		KMS:                             kmsCfg,
 		Scheduler:                       schedulerCfg,
+		DBDiagnostics:                   dbDiagCfg,
 		OIDCGroupsClaim:                 oidcGroupsClaim,
 		OIDCAdminGroups:                 oidcAdminGroups,
 		OIDCEditorGroups:                oidcEditorGroups,

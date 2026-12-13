@@ -136,7 +136,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 		mock.ExpectPing()
 		mock.ExpectQuery(`select coalesce\(max\(version_id\), 0\) from goose_db_version where is_applied = 1`).
 			WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow(latestVersion))
-		expectSevenVaultTables(mock, 0, 0)
+		expectEightVaultTables(mock, 0, 0)
 		mock.ExpectQuery(`select count\(\*\)\s+from information_schema\.tables`).
 			WithArgs("active_query_leases").
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))
@@ -205,7 +205,7 @@ func TestDoctor_ParseSQLMockStatusesAndZeroSecretLeakage(t *testing.T) {
 		mock.ExpectPing()
 		mock.ExpectQuery(`select coalesce\(max\(version_id\), 0\) from goose_db_version where is_applied = 1`).
 			WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow(latestVersion))
-		expectSevenVaultTables(mock, 3, 0)
+		expectEightVaultTables(mock, 3, 0)
 		mock.ExpectQuery(`select count\(\*\)\s+from information_schema\.tables`).
 			WithArgs("active_query_leases").
 			WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(1))

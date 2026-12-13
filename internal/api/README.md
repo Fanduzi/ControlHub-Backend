@@ -144,6 +144,9 @@ remain `query_not_allowed`.
 | GET | /query-targets/{id}/executions/{executionId}/statement | Read one fresh User's exact owned successful statement |
 | GET | /query-executions/active | List live in-flight governed queries visible to the fresh operator session (admin sees all; non-admin sees own and own personal MCP runs; never raw SQL) |
 | POST | /query-executions/active/{activeId}/kill | Request cancellation of an accessible in-flight query with optional bounded `reason`, audited as `query_execution.killed` |
+| GET/POST/PUT/DELETE/POST | /admin/db-diagnostic-credentials, /{id}, /{id}/test | Fresh global-admin operator-session-only Vault-sealed diagnostic credential lifecycle and least-privilege capability probe (`Cache-Control: no-store`, zero `dsn`/`secretRef` exposure) |
+| GET/POST/PUT/DELETE | /admin/db-diagnostic-targets, /{id} | Fresh global-admin operator-session-only CMDB host/port-pinned diagnostic target bindings with monotonic `targetGeneration` |
+| GET | /databases/{id}/diagnostics/overview, /history | Fresh operator-session-only live MySQL/Percona/MariaDB diagnostics overview and generation-isolated snapshot history (live `AccessScope`, production MFA, endpoint drift refusal, whole-instance detail redaction for scoped roles) |
 
 ## Exports
 - `Dependencies` struct — all service dependencies

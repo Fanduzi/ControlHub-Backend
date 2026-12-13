@@ -128,6 +128,12 @@ func TestSchemaUsesBigintPrimaryKeysWithoutForeignKeys(t *testing.T) {
 	assertUnsignedBigintColumn(t, db, "resource_tls_certificates", "resource_id")
 	assertPrimaryKeyColumns(t, db, "resource_tls_certificates", "resource_id")
 
+	// db_diagnostic_target_generations is keyed by resource_id (bigint unsigned).
+	for _, columnName := range []string{"resource_id", "last_generation"} {
+		assertUnsignedBigintColumn(t, db, "db_diagnostic_target_generations", columnName)
+	}
+	assertPrimaryKeyColumns(t, db, "db_diagnostic_target_generations", "resource_id")
+
 	for _, tableName := range []string{
 		"roles",
 		"users",
@@ -214,8 +220,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("query max version: %v", err)
 	}
-	if maxVersion != 61 {
-		t.Fatalf("migration version = %d, want 61", maxVersion)
+	if maxVersion != 62 {
+		t.Fatalf("migration version = %d, want 62", maxVersion)
 	}
 	for _, idx := range []struct{ table, name string }{
 		{"audit_events", "idx_audit_created"},
@@ -242,6 +248,13 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		{"change_requests", "idx_cr_approved_sql_precheck"},
 		{"team_sql_snippets", "uk_team_snippets_scope_name"},
 		{"team_sql_snippets", "idx_team_snippets_scope"},
+		{"db_diagnostic_credentials", "uk_db_diag_creds_name"},
+		{"db_diagnostic_credentials", "uk_db_diag_creds_secret_ref"},
+		{"db_diagnostic_targets", "uk_db_diag_targets_resource"},
+		{"db_diagnostic_targets", "idx_db_diag_targets_enabled"},
+		{"db_diagnostic_snapshots", "idx_db_diag_snap_res_gen_time"},
+		{"db_remediation_actions", "uk_db_rem_action_key"},
+		{"db_remediation_actions", "uk_db_rem_actor_idem"},
 	} {
 		if !indexExists(t, db, idx.table, idx.name) {
 			t.Fatalf("expected index %s.%s after migration chain", idx.table, idx.name)
@@ -302,6 +315,8 @@ func assertSchemaChainBaseline(t *testing.T, db *sql.DB) {
 		"ops_scheduled_jobs", "ops_scheduled_job_runs", "resource_tls_certificates",
 		"expiry_alert_dispatches", "status_page_components", "incident_status_updates",
 		"change_sql_prechecks", "team_sql_snippets",
+		"db_diagnostic_credentials", "db_diagnostic_targets",
+		"db_diagnostic_snapshots", "db_remediation_actions",
 	}
 	for _, table := range expectedTables {
 		if !tableExists(t, db, table) {

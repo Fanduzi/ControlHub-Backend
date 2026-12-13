@@ -113,6 +113,8 @@ var complianceSensitiveValueMarkers = []string{
 	"rediss://",
 	"mongodb://",
 	"mongodb+srv://",
+	"@tcp(",
+	"@unix(",
 }
 
 func scrubComplianceString(key, val string) string {

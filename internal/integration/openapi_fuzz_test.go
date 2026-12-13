@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/fan/controlhub/internal/api"
+	"github.com/fan/controlhub/internal/config"
 	"github.com/fan/controlhub/internal/credvault"
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/repository/mysql"
@@ -192,6 +193,13 @@ func TestOpenAPIFuzz(t *testing.T) {
 	)
 	sqlPrecheckSvc := service.NewSQLPrecheckService(mysql.NewSQLPrecheckRepository(db), sqlPrecheckInspector, wallClock{})
 	teamSnippetSvc := service.NewTeamSQLSnippetService(mysql.NewTeamSQLSnippetRepository(db), phase3Guard)
+	dbDiagnosticsSvc := service.NewDBDiagnosticsService(
+		mysql.NewDBDiagnosticsRepository(db),
+		credKeyring,
+		nil,
+		config.DBDiagnosticsConfig{IsProduction: true, AllowPrivate: false},
+		wallClock{},
+	)
 	personalBudget := mysql.NewPersonalQueryBudget(db, 30, 1000)
 	alertIntakeSvc.WithMaintenanceWindowReader(govWindowRepo)
 	incidentSvc.WithRunbookSuggester(runbookRepo)
@@ -235,6 +243,7 @@ func TestOpenAPIFuzz(t *testing.T) {
 		StatusPageService:              statusPageSvc,
 		SQLPrecheckService:             sqlPrecheckSvc,
 		TeamSQLSnippetService:          teamSnippetSvc,
+		DBDiagnosticsService:           dbDiagnosticsSvc,
 		PersonalQueryBudget:            personalBudget,
 		ReadinessChecker:               readinessChecker,
 		ProfileService:                 profileSvc,
@@ -432,6 +441,17 @@ func TestOpenAPIFuzz(t *testing.T) {
 		{http.MethodGet, "/query/team-snippets/1"},
 		{http.MethodPatch, "/query/team-snippets/1"},
 		{http.MethodDelete, "/query/team-snippets/1"},
+		{http.MethodGet, "/admin/db-diagnostic-credentials"},
+		{http.MethodPost, "/admin/db-diagnostic-credentials"},
+		{http.MethodPut, "/admin/db-diagnostic-credentials/1"},
+		{http.MethodDelete, "/admin/db-diagnostic-credentials/1"},
+		{http.MethodPost, "/admin/db-diagnostic-credentials/1/test"},
+		{http.MethodGet, "/admin/db-diagnostic-targets"},
+		{http.MethodPost, "/admin/db-diagnostic-targets"},
+		{http.MethodPut, "/admin/db-diagnostic-targets/1"},
+		{http.MethodDelete, "/admin/db-diagnostic-targets/1"},
+		{http.MethodGet, "/databases/1/diagnostics/overview"},
+		{http.MethodGet, "/databases/1/diagnostics/history"},
 	} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

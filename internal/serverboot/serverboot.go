@@ -405,6 +405,16 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 		db, cfg, queryGuard, accessResolver, targetPools,
 		queryExecutionSvc.ActiveQueryRegistry(), metricsRegistry,
 	)
+	var dbDiagnosticsSvc *service.DBDiagnosticsService
+	if credKeyring != nil {
+		dbDiagnosticsSvc = service.NewDBDiagnosticsService(
+			mysql.NewDBDiagnosticsRepository(db),
+			credKeyring,
+			nil,
+			cfg.DBDiagnostics,
+			RealClock{},
+		)
+	}
 
 	expectedSchemaVersion, _ := migrations.LatestVersion()
 	readinessChecker := mysql.NewReadinessChecker(db, expectedSchemaVersion)
@@ -454,6 +464,7 @@ func Build(db *sql.DB, cfg config.Config) (api.Dependencies, Parts) {
 			StatusPageService:              ops.statusPageSvc,
 			SQLPrecheckService:             phase3.sqlPrecheckSvc,
 			TeamSQLSnippetService:          phase3.teamSQLSnippetSvc,
+			DBDiagnosticsService:           dbDiagnosticsSvc,
 			PersonalQueryBudget:            personalBudget,
 			ReadinessChecker:               readinessChecker,
 			MetricsRegistry:                metricsRegistry,

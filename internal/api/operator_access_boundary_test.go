@@ -79,6 +79,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -331,6 +332,7 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 	deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 	deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 	deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+	deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 	deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 	deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 	deps.QueryExecutionService = &stubQueryExec{}
@@ -399,6 +401,8 @@ func TestViewerReadOnlyBoundary(t *testing.T) {
 		{http.MethodGet, "/changes/1/sql-prechecks/1", ""},
 		{http.MethodGet, "/query/team-snippets", ""},
 		{http.MethodGet, "/query/team-snippets/1", ""},
+		{http.MethodGet, "/databases/22/diagnostics/overview", ""},
+		{http.MethodGet, "/databases/22/diagnostics/history", ""},
 		{http.MethodPost, "/query-targets/22/execute", `{"statement":"select 1 as value","maxRows":100}`},
 		{http.MethodPost, "/query-access-requests", `{"kind":"target_access","targetResourceId":22,"reason":"viewer read access","requestedDurationMinutes":60}`},
 	}
@@ -735,6 +739,16 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Boundary Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`
 	case "PATCH /query/team-snippets/{id}":
 		return `{"expectedVersion":1,"name":"Boundary Snippet v2"}`
+	case "POST /admin/db-diagnostic-credentials":
+		return `{"name":"boundary-mysql-ro","engine":"mysql","credentialKind":"diagnostic_ro","dsn":"diag_ro:pw@tcp(10.0.0.10:3306)/?tls=true"}`
+	case "PUT /admin/db-diagnostic-credentials/{id}":
+		return `{"name":"boundary-mysql-ro-v2"}`
+	case "POST /admin/db-diagnostic-credentials/{id}/test":
+		return `{}`
+	case "POST /admin/db-diagnostic-targets":
+		return `{"resourceId":22,"engine":"mysql","diagCredentialId":1}`
+	case "PUT /admin/db-diagnostic-targets/{id}":
+		return `{"enabled":true}`
 	default:
 		return ""
 	}
@@ -1680,4 +1694,55 @@ func (*stubTeamSnippetBoundaryAPI) Update(_ context.Context, actor service.Authe
 }
 func (*stubTeamSnippetBoundaryAPI) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
+}
+
+type stubDBDiagnosticsBoundaryAPI struct{}
+
+func (*stubDBDiagnosticsBoundaryAPI) ListCredentials(context.Context, service.AuthenticatedUser) (model.DBDiagCredentialListResponse, error) {
+	return model.DBDiagCredentialListResponse{Items: []model.DBDiagCredential{}}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) CreateCredential(_ context.Context, actor service.AuthenticatedUser, req model.DBDiagCredentialCreateRequest) (model.DBDiagCredential, error) {
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	return model.DBDiagCredential{ID: 1, Name: req.Name, Engine: req.Engine, CredentialKind: req.CredentialKind, KeyID: "k1", Version: 1, CreatedByUserID: actor.ID, RotatedAt: now, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) UpdateCredential(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DBDiagCredentialUpdateRequest) (model.DBDiagCredential, error) {
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	u := actor.ID
+	return model.DBDiagCredential{ID: id, Name: "boundary-mysql-ro-v2", Engine: model.DBDiagEngineMySQL, CredentialKind: model.DBDiagCredKindDiagnosticRO, KeyID: "k1", Version: 2, CreatedByUserID: 1, UpdatedByUserID: &u, RotatedAt: now, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) DeleteCredential(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) TestCredential(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.DBDiagCredentialTestResult, error) {
+	return model.DBDiagCredentialTestResult{CredentialID: id, Reachable: true, Flavor: model.DBDiagFlavorMySQL80, Version: "8.0.40", Capabilities: model.UnknownDBDiagCapabilities(), Warnings: []string{}, TestedAt: time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) ListTargets(context.Context, service.AuthenticatedUser) (model.DBDiagTargetListResponse, error) {
+	return model.DBDiagTargetListResponse{Items: []model.DBDiagTarget{}}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) CreateTarget(_ context.Context, actor service.AuthenticatedUser, req model.DBDiagTargetCreateRequest) (model.DBDiagTarget, error) {
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	return model.DBDiagTarget{ID: 1, ResourceID: req.ResourceID, ResourceName: "orders-mysql", EnvironmentID: 1, EnvironmentName: "prod", EnvironmentTier: model.EnvironmentTierProduction, TargetGeneration: 1, Engine: req.Engine, BoundHost: "10.0.0.10", BoundPort: 3306, DiagCredentialID: req.DiagCredentialID, DiagCredentialName: "boundary-mysql-ro", MonitoredReplicaResourceIDs: []uint64{}, Thresholds: model.DefaultDBDiagThresholds(), Enabled: true, Version: 1, CreatedByUserID: actor.ID, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) UpdateTarget(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DBDiagTargetUpdateRequest) (model.DBDiagTarget, error) {
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	u := actor.ID
+	return model.DBDiagTarget{ID: id, ResourceID: 22, ResourceName: "orders-mysql", EnvironmentID: 1, EnvironmentName: "prod", EnvironmentTier: model.EnvironmentTierProduction, TargetGeneration: 1, Engine: model.DBDiagEngineMySQL, BoundHost: "10.0.0.10", BoundPort: 3306, DiagCredentialID: 1, DiagCredentialName: "boundary-mysql-ro", MonitoredReplicaResourceIDs: []uint64{}, Thresholds: model.DefaultDBDiagThresholds(), Enabled: true, Version: 2, CreatedByUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) DeleteTarget(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) GetOverview(_ context.Context, _ service.AuthenticatedUser, resourceID uint64) (model.DBDiagOverviewResponse, error) {
+	return model.DBDiagOverviewResponse{
+		ResourceID: resourceID, ResourceName: "orders-mysql", TargetGeneration: 1, Engine: model.DBDiagEngineMySQL,
+		ServerFlavor: model.DBDiagFlavorMySQL80, ServerVersion: "8.0.40", Status: model.DBDiagStatusHealthy,
+		CapturedAt: time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC), Capabilities: model.UnknownDBDiagCapabilities(),
+		Locks:       model.DBDiagLockSummary{Status: model.DBDiagCapAvailable, Sessions: []model.DBDiagSessionItem{}, BlockingWaits: []model.DBDiagLockWaitEdge{}, MetadataLockWaits: []model.DBDiagMetadataLockItem{}},
+		Replication: model.DBDiagReplicationSummary{Status: model.DBDiagCapAvailable, Role: model.DBDiagRoleStandalone, Channels: []model.DBDiagReplicaChannel{}, GroupMembers: []model.DBDiagGroupReplicationMember{}},
+		Deadlocks:   model.DBDiagDeadlocksSummary{Status: model.DBDiagCapAvailable},
+		SlowDigests: model.DBDiagSlowDigestsSummary{Status: model.DBDiagCapAvailable, Items: []model.DBDiagSlowDigestItem{}},
+	}, nil
+}
+func (*stubDBDiagnosticsBoundaryAPI) GetHistory(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error) {
+	p, ps := model.NormalizePagination(page, pageSize)
+	return model.DBDiagHistoryResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBDiagSnapshotRecord{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
 }

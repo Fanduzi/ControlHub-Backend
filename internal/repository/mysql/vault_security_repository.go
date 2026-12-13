@@ -15,7 +15,7 @@ import (
 
 const kmsSelfTestAuditEvent = "security.kms.self_test"
 
-// VaultSecurityRepository coordinates 7-table secret inventory inspection,
+// VaultSecurityRepository coordinates 8-table secret inventory inspection,
 // lock-free CAS vault rewrap, and KMS self-test auditing in MySQL.
 type VaultSecurityRepository struct {
 	db *sql.DB
@@ -67,9 +67,10 @@ func (r *VaultSecurityRepository) RecordKMSSelfTestAudit(
 	return nil
 }
 
-// RewrapAllVaultTables executes lock-free CAS rewrap across ALL 7 Vault-sealed
+// RewrapAllVaultTables executes lock-free CAS rewrap across ALL 8 Vault-sealed
 // secret tables (query_credential_secrets, governance_webhooks, user_mfa_totp,
-// alert_integrations, runbook_targets, im_callback_configs, ci_integrations).
+// alert_integrations, runbook_targets, im_callback_configs, ci_integrations,
+// db_diagnostic_credentials).
 func (r *VaultSecurityRepository) RewrapAllVaultTables(
 	ctx context.Context,
 	keyring *credvault.Keyring,
@@ -84,7 +85,7 @@ func (r *VaultSecurityRepository) RewrapAllVaultTables(
 		Provider:              keyring.ProviderName(),
 		ActiveEnvelopeVersion: keyring.ActiveEnvelopeVersion(),
 		PrimaryKeyID:          primaryKeyID,
-		Tables:                make([]model.VaultTableRewrapResult, 0, 7),
+		Tables:                make([]model.VaultTableRewrapResult, 0, 8),
 	}
 	appendTable := func(name string, sub model.QueryCredentialSecretRewrapResult) {
 		agg.TotalCount += sub.TotalCount
@@ -211,6 +212,23 @@ func (r *VaultSecurityRepository) RewrapAllVaultTables(
 		return model.UnifiedVaultRewrapResult{}, err
 	}
 	appendTable("ci_integrations", ciRes)
+
+	// 8. db_diagnostic_credentials
+	dbDiagRepo := NewDBDiagnosticsRepository(r.db)
+	dbDiagRes, err := dbDiagRepo.RewrapCredentialSecretsWithAudit(ctx, primaryKeyID, actorUserID, func(row service.DBDiagCredentialRewrapRow) (string, string, bool, error) {
+		newCT, rewrapped, rErr := keyring.RewrapContext(ctx, service.DBDiagCredentialAAD(row.CredentialKind, row.SecretRef), row.DSNCiphertext)
+		if rErr != nil {
+			return "", "", false, fmt.Errorf("rewrap db_diagnostic_credentials %d secret: failed to decrypt or re-encrypt", row.ID)
+		}
+		if !rewrapped && row.KeyID == primaryKeyID {
+			return row.DSNCiphertext, primaryKeyID, false, nil
+		}
+		return newCT, primaryKeyID, true, nil
+	})
+	if err != nil {
+		return model.UnifiedVaultRewrapResult{}, err
+	}
+	appendTable("db_diagnostic_credentials", dbDiagRes)
 
 	return agg, nil
 }

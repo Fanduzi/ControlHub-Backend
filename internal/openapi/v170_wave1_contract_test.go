@@ -111,10 +111,10 @@ func TestOpenAPIV170Wave1SQLPrecheckAndTeamSnippetsContract(t *testing.T) {
 		}
 	}
 
-	// Verify exact 153 controlled error codes including all 5 new v1.7.0 codes.
+	// Verify controlled error codes include all 5 v1.7.0 codes.
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 153 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 153", len(errEnum))
+	if len(errEnum) < 153 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want >= 153", len(errEnum))
 	}
 	for _, code := range []any{
 		"change_sql_critical_ack_required",

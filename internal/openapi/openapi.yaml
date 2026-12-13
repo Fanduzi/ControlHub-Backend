@@ -14275,16 +14275,16 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/security/kms-status:
     get:
-      summary: Inspect active KMS provider status and 7-table vault key hygiene
+      summary: Inspect active KMS provider status and 8-table vault key hygiene
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
         reporting active envelope KMS metadata, non-mutating provider health, and
-        per-table primary vs legacy secret counts across all 7 Vault-sealed tables.
+        per-table primary vs legacy secret counts across all 8 Vault-sealed tables.
         Never exposes tokens, keys, ciphertexts, or raw URLs.
       operationId: getAdminSecurityKMSStatus
       responses:
         "200":
-          description: Active KMS provider status and 7-table secret inventory
+          description: Active KMS provider status and 8-table secret inventory
           content:
             application/json:
               schema:
@@ -14342,13 +14342,13 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
   /admin/security/vault/rewrap:
     post:
-      summary: Rewrap all 7 Vault-sealed secret tables onto the active KMS primary key
+      summary: Rewrap all 8 Vault-sealed secret tables onto the active KMS primary key
       description: >
         Fresh global admin operator-session-only endpoint (Cache-Control: no-store)
-        performing lock-free optimistic CAS re-encryption across all 7 Vault-sealed
+        performing lock-free optimistic CAS re-encryption across all 8 Vault-sealed
         secret tables (query_credential_secrets, governance_webhooks, user_mfa_totp,
-        alert_integrations, runbook_targets, im_callback_configs, ci_integrations)
-        and recording counts-only vault rewrap audit events.
+        alert_integrations, runbook_targets, im_callback_configs, ci_integrations,
+        db_diagnostic_credentials) and recording counts-only vault rewrap audit events.
       operationId: postAdminSecurityVaultRewrap
       responses:
         "200":
@@ -15896,6 +15896,592 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Team SQL snippet not found or outside scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-diagnostic-credentials:
+    get:
+      operationId: listDBDiagnosticCredentials
+      summary: List Vault-sealed database diagnostic credentials (metadata only)
+      description: >
+        Fresh global-admin operator-session-only listing of isolated database
+        diagnostic and remediation credentials. Never exposes DSN bytes,
+        passwords, ciphertexts, or Vault secret references.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Diagnostic credential metadata list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagCredentialListResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      operationId: createDBDiagnosticCredential
+      summary: Create a Vault-sealed database diagnostic credential
+      description: >
+        Fresh global-admin operator-session-only creation of an isolated
+        least-privilege database diagnostic or remediation credential sealed in
+        the Credential Vault under AAD db-diag-cred:<credentialKind>:<secretRef>.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBDiagCredentialCreateRequest"
+      responses:
+        "201":
+          description: Created diagnostic credential metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagCredential"
+        "400":
+          description: Invalid payload, DSN safety check failure, or SSRF/TLS policy refusal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate credential name (db_diag_credential_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-diagnostic-credentials/{id}:
+    put:
+      operationId: updateDBDiagnosticCredential
+      summary: Update or rotate a Vault-sealed database diagnostic credential
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBDiagCredentialUpdateRequest"
+      responses:
+        "200":
+          description: Updated diagnostic credential metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagCredential"
+        "400":
+          description: Invalid id, payload, DSN safety check failure, or SSRF/TLS policy refusal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Credential not found (db_diag_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Name or optimistic version conflict (db_diag_credential_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: deleteDBDiagnosticCredential
+      summary: Delete an unreferenced database diagnostic credential
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Diagnostic credential deleted
+        "400":
+          description: Invalid credential id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Credential not found (db_diag_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Credential is still referenced by one or more targets (db_diag_credential_in_use)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-diagnostic-credentials/{id}/test:
+    post:
+      operationId: testDBDiagnosticCredential
+      summary: Probe database flavor, least-privilege grants, and per-panel capabilities
+      description: >
+        Fresh global-admin operator-session-only read-only connection and
+        capability probe. Rejects overprivileged diagnostic_ro credentials in
+        production with 422 db_diag_credential_overprivileged.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Sanitized connection and per-panel capability probe result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagCredentialTestResult"
+        "400":
+          description: Invalid credential id, unsupported engine (db_diag_target_unsupported), or DSN policy refusal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Credential not found (db_diag_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Credential was rotated or modified concurrently during probe (db_diag_credential_conflict)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Credential exceeds least-privilege policy in production (db_diag_credential_overprivileged)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database unreachable (db_diag_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-diagnostic-targets:
+    get:
+      operationId: listDBDiagnosticTargets
+      summary: List configured database diagnostic targets
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Database diagnostic target list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagTargetListResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      operationId: createDBDiagnosticTarget
+      summary: Bind an active database_instance CI to diagnostic credentials
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBDiagTargetCreateRequest"
+      responses:
+        "201":
+          description: Created diagnostic target binding
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagTarget"
+        "400":
+          description: Validation failed or unsupported resource/engine (db_diag_target_unsupported)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Resource or credential not found (resource_not_found or db_diag_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target conflict, archived CI, or credential host/port mismatch (db_diag_target_conflict, resource_archived, db_diag_target_drift)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /admin/db-diagnostic-targets/{id}:
+    put:
+      operationId: updateDBDiagnosticTarget
+      summary: Update or rebind a database diagnostic target
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DBDiagTargetUpdateRequest"
+      responses:
+        "200":
+          description: Updated diagnostic target binding
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagTarget"
+        "400":
+          description: Invalid id, payload, or unsupported target
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target or credential not found (db_diag_target_not_found or db_diag_credential_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic version conflict, archived CI, or endpoint drift (db_diag_target_conflict, db_diag_target_drift, resource_archived)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: deleteDBDiagnosticTarget
+      summary: Unbind a database diagnostic target
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Diagnostic target deleted
+        "400":
+          description: Invalid target id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Global administrator role required or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target not found (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/diagnostics/overview:
+    get:
+      operationId: getDatabaseDiagnosticsOverview
+      summary: Collect live safe-by-construction database diagnostics overview
+      description: >
+        Fresh operator-session-only live diagnostics overview (machine
+        credentials rejected with 403 machine_scope_denied). Enforces live
+        AccessScope (404 out-of-scope), live CMDB host/port binding verification
+        (409 db_diag_target_drift), fail-closed production MFA enforcement
+        (403 mfa_enrollment_required), bounded concurrency, and whole-instance
+        session/blocker/digest detail redaction for scoped non-admin operators.
+        Never selects or returns raw SQL statements or InnoDB LOCK_DATA values.
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Live sanitized database diagnostics overview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagOverviewResponse"
+        "400":
+          description: Invalid database id or unsupported/disabled target (db_diag_target_unsupported)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound or outside caller live AccessScope (db_diag_target_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Live CMDB endpoint drifted or CI archived (db_diag_target_drift)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Concurrent diagnostics semaphore saturated (query_rate_limited)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Target database unreachable (db_diag_unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /databases/{id}/diagnostics/history:
+    get:
+      operationId: getDatabaseDiagnosticsHistory
+      summary: List generation-isolated database diagnostic metric snapshots
+      description: >
+        Fresh operator-session-only paginated diagnostic snapshots filtered
+        strictly by (resource_id, current targetGeneration). Enforces live
+        AccessScope (404 out-of-scope) and fail-closed production MFA
+        (403 mfa_enrollment_required).
+      tags: [Database Diagnostics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: pageSize
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated generation-isolated diagnostic snapshots
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DBDiagHistoryResponse"
+        "400":
+          description: Invalid database id or pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, expired, or invalid operator Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Production MFA enrollment required (mfa_enrollment_required) or machine credential denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target unbound or outside caller live AccessScope (db_diag_target_not_found)
           content:
             application/json:
               schema:
@@ -18492,6 +19078,15 @@ components:
             - collector_state_limit
             - compliance_export_too_large
             - conflict
+            - db_diag_credential_conflict
+            - db_diag_credential_in_use
+            - db_diag_credential_not_found
+            - db_diag_credential_overprivileged
+            - db_diag_target_conflict
+            - db_diag_target_drift
+            - db_diag_target_not_found
+            - db_diag_target_unsupported
+            - db_diag_unreachable
             - disclosure_policy_conflict
             - disclosure_policy_not_found
             - dsn_binding_mismatch
@@ -26748,5 +27343,1079 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/TeamSQLSnippet"
+        pageInfo:
+          $ref: "#/components/schemas/PageInfo"
+    DBDiagEngine:
+      type: string
+      enum: [mysql, tidb, postgresql]
+    DBDiagCredentialKind:
+      type: string
+      enum: [diagnostic_ro, remediation_kill]
+    DBDiagCapabilityStatus:
+      type: string
+      enum: [available, denied, unsupported, disabled, unknown]
+    DBDiagHealthStatus:
+      type: string
+      enum: [healthy, warning, critical, unreachable]
+    DBDiagCapabilities:
+      type: object
+      additionalProperties: false
+      required: [sessions, locks, replication, deadlocks, slowDigests, galera]
+      properties:
+        sessions:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        locks:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        replication:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        deadlocks:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        slowDigests:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        galera:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+    DBDiagCredential:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - engine
+        - credentialKind
+        - keyId
+        - lastTestedAt
+        - lastTestFlavor
+        - lastTestVersion
+        - lastCapabilities
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - rotatedAt
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        credentialKind:
+          $ref: "#/components/schemas/DBDiagCredentialKind"
+        keyId:
+          type: string
+        lastTestedAt:
+          oneOf:
+            - type: string
+              format: date-time
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastTestFlavor:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastTestVersion:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastCapabilities:
+          oneOf:
+            - $ref: "#/components/schemas/DBDiagCapabilities"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        rotatedAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DBDiagCredentialListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagCredential"
+    DBDiagCredentialCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, engine, credentialKind, dsn]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        credentialKind:
+          $ref: "#/components/schemas/DBDiagCredentialKind"
+        dsn:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 4096
+          description: Write-only least-privilege diagnostic DSN sealed immediately in Credential Vault (never returned or logged).
+    DBDiagCredentialUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        dsn:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 4096
+          description: Optional write-only rotated DSN sealed immediately in Credential Vault.
+        expectedVersion:
+          type: integer
+          format: int64
+          minimum: 1
+    DBDiagCredentialTestResult:
+      type: object
+      additionalProperties: false
+      required:
+        - credentialId
+        - reachable
+        - flavor
+        - version
+        - galeraActive
+        - capabilities
+        - overprivileged
+        - warnings
+        - testedAt
+        - errorCode
+        - errorSummary
+      properties:
+        credentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        reachable:
+          type: boolean
+        flavor:
+          type: string
+        version:
+          type: string
+        galeraActive:
+          type: boolean
+        capabilities:
+          $ref: "#/components/schemas/DBDiagCapabilities"
+        overprivileged:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+        testedAt:
+          type: string
+          format: date-time
+        errorCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorSummary:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagThresholds:
+      type: object
+      additionalProperties: false
+      required:
+        - lockWaitWarningMs
+        - lockWaitCriticalMs
+        - trxAgeWarningSec
+        - trxAgeCriticalSec
+        - replicationLagWarningMs
+        - replicationLagCriticalMs
+        - blockedSessionsWarning
+        - blockedSessionsCritical
+        - deadlockDeltaWarning
+        - deadlockDeltaCritical
+      properties:
+        lockWaitWarningMs:
+          type: integer
+          format: int64
+          minimum: 0
+        lockWaitCriticalMs:
+          type: integer
+          format: int64
+          minimum: 0
+        trxAgeWarningSec:
+          type: integer
+          format: int64
+          minimum: 0
+        trxAgeCriticalSec:
+          type: integer
+          format: int64
+          minimum: 0
+        replicationLagWarningMs:
+          type: integer
+          format: int64
+          minimum: 0
+        replicationLagCriticalMs:
+          type: integer
+          format: int64
+          minimum: 0
+        blockedSessionsWarning:
+          type: integer
+          format: int64
+          minimum: 0
+        blockedSessionsCritical:
+          type: integer
+          format: int64
+          minimum: 0
+        deadlockDeltaWarning:
+          type: integer
+          format: int64
+          minimum: 0
+        deadlockDeltaCritical:
+          type: integer
+          format: int64
+          minimum: 0
+    DBDiagTarget:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - resourceId
+        - resourceName
+        - environmentId
+        - environmentName
+        - environmentTier
+        - targetGeneration
+        - engine
+        - boundHost
+        - boundPort
+        - diagCredentialId
+        - diagCredentialName
+        - remediationCredentialId
+        - remediationCredentialName
+        - monitoredReplicaResourceIds
+        - thresholds
+        - autoIncidentEnabled
+        - enabled
+        - version
+        - createdByUserId
+        - updatedByUserId
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        environmentId:
+          type: integer
+          format: int64
+          minimum: 1
+        environmentName:
+          type: string
+        environmentTier:
+          type: string
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        boundHost:
+          type: string
+        boundPort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        diagCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        diagCredentialName:
+          type: string
+        remediationCredentialId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        remediationCredentialName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        monitoredReplicaResourceIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        ticdcConfig:
+          type: object
+          additionalProperties: true
+        binlogServerConfig:
+          type: object
+          additionalProperties: true
+        thresholds:
+          $ref: "#/components/schemas/DBDiagThresholds"
+        autoIncidentEnabled:
+          type: boolean
+        enabled:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        createdByUserId:
+          type: integer
+          format: int64
+          minimum: 1
+        updatedByUserId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 1
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DBDiagTargetListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagTarget"
+    DBDiagTargetCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [resourceId, engine, diagCredentialId]
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        diagCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        remediationCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        monitoredReplicaResourceIds:
+          type: array
+          maxItems: 32
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        ticdcConfig:
+          type: object
+          additionalProperties: true
+        binlogServerConfig:
+          type: object
+          additionalProperties: true
+        thresholds:
+          $ref: "#/components/schemas/DBDiagThresholds"
+        autoIncidentEnabled:
+          type: boolean
+        enabled:
+          type: boolean
+    DBDiagTargetUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        diagCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        remediationCredentialId:
+          type: integer
+          format: int64
+          minimum: 1
+        clearRemediationCredential:
+          type: boolean
+        monitoredReplicaResourceIds:
+          type: array
+          maxItems: 32
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        ticdcConfig:
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        binlogServerConfig:
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        thresholds:
+          $ref: "#/components/schemas/DBDiagThresholds"
+        autoIncidentEnabled:
+          type: boolean
+        enabled:
+          type: boolean
+        rebindEndpoint:
+          type: boolean
+        expectedVersion:
+          type: integer
+          format: int64
+          minimum: 1
+    DBDiagSessionItem:
+      type: object
+      additionalProperties: false
+      required:
+        - sessionId
+        - threadId
+        - dbUser
+        - host
+        - dbName
+        - command
+        - state
+        - timeSec
+        - trxId
+        - trxAgeSec
+        - rowsLocked
+        - rowsModified
+        - lockType
+        - lockMode
+        - lockStatus
+        - objectSchema
+        - objectName
+        - indexName
+        - blockingSessionId
+        - isRootBlocker
+        - blockedCount
+        - waitAgeMs
+      properties:
+        sessionId:
+          type: string
+        threadId:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        dbUser:
+          type: string
+        host:
+          type: string
+        dbName:
+          type: string
+        command:
+          type: string
+        state:
+          type: string
+        timeSec:
+          type: integer
+          format: int64
+          minimum: 0
+        trxId:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        trxAgeSec:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        rowsLocked:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        rowsModified:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lockType:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lockMode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lockStatus:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        objectSchema:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        objectName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        indexName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        blockingSessionId:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        isRootBlocker:
+          type: boolean
+        blockedCount:
+          type: integer
+          minimum: 0
+        waitAgeMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagLockWaitEdge:
+      type: object
+      additionalProperties: false
+      required:
+        - waiterSessionId
+        - blockerSessionId
+        - lockType
+        - lockMode
+        - objectSchema
+        - objectName
+        - indexName
+        - waitAgeMs
+      properties:
+        waiterSessionId:
+          type: string
+        blockerSessionId:
+          type: string
+        lockType:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lockMode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        objectSchema:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        objectName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        indexName:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        waitAgeMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagMetadataLockItem:
+      type: object
+      additionalProperties: false
+      required: [sessionId, objectType, objectSchema, objectName, lockType, lockDuration, lockStatus]
+      properties:
+        sessionId:
+          type: string
+        objectType:
+          type: string
+        objectSchema:
+          type: string
+        objectName:
+          type: string
+        lockType:
+          type: string
+        lockDuration:
+          type: string
+        lockStatus:
+          type: string
+    DBDiagLockSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - activeSessions
+        - blockedSessions
+        - rootBlockerCount
+        - maxLockWaitMs
+        - maxTrxAgeSec
+        - partialTree
+        - sessions
+        - blockingWaits
+        - metadataLockWaits
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        activeSessions:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        blockedSessions:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        rootBlockerCount:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxLockWaitMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxTrxAgeSec:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        partialTree:
+          type: boolean
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagSessionItem"
+        blockingWaits:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagLockWaitEdge"
+        metadataLockWaits:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagMetadataLockItem"
+    DBDiagReplicaChannel:
+      type: object
+      additionalProperties: false
+      required:
+        - channelName
+        - sourceHost
+        - sourcePort
+        - ioRunning
+        - sqlRunning
+        - lagMs
+        - lastIoErrno
+        - lastSqlErrno
+        - state
+      properties:
+        channelName:
+          type: string
+        sourceHost:
+          type: string
+        sourcePort:
+          oneOf:
+            - type: integer
+              minimum: 1
+              maximum: 65535
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        ioRunning:
+          type: string
+          enum: ["yes", "no", "connecting", "unknown"]
+        sqlRunning:
+          type: string
+          enum: ["yes", "no", "unknown"]
+        lagMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        lastIoErrno:
+          type: integer
+        lastSqlErrno:
+          type: integer
+        state:
+          type: string
+          enum: [healthy, lagging, stopped, error, unknown]
+    DBDiagGroupReplicationMember:
+      type: object
+      additionalProperties: false
+      required: [memberHost, memberPort, memberRole, memberState, txInQueue, txRemoteApplied]
+      properties:
+        memberHost:
+          type: string
+        memberPort:
+          type: integer
+        memberRole:
+          type: string
+        memberState:
+          type: string
+        txInQueue:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        txRemoteApplied:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagGaleraStatus:
+      type: object
+      additionalProperties: false
+      required: [active, clusterSize, localStateComment, flowControlPaused, localRecvQueue, localSendQueue]
+      properties:
+        active:
+          type: boolean
+        clusterSize:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        localStateComment:
+          type: string
+        flowControlPaused:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        localRecvQueue:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        localSendQueue:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagReplicationSummary:
+      type: object
+      additionalProperties: false
+      required: [status, role, maxLagMs, channels, groupMembers, galera]
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        role:
+          type: string
+          enum: [standalone, replica, group_replication, galera, unknown]
+        maxLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        channels:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagReplicaChannel"
+        groupMembers:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagGroupReplicationMember"
+        galera:
+          oneOf:
+            - $ref: "#/components/schemas/DBDiagGaleraStatus"
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagDeadlocksSummary:
+      type: object
+      additionalProperties: false
+      required: [status, totalCount, delta, metricEnabled]
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        totalCount:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        delta:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        metricEnabled:
+          type: boolean
+    DBDiagSlowDigestItem:
+      type: object
+      additionalProperties: false
+      required:
+        - schemaName
+        - digest
+        - digestText
+        - textUnavailable
+        - countStar
+        - totalLatencyMs
+        - avgLatencyMs
+        - maxLatencyMs
+        - rowsExamined
+        - rowsSent
+        - createdTmpDiskTables
+        - fullScanCount
+      properties:
+        schemaName:
+          type: string
+        digest:
+          type: string
+        digestText:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        textUnavailable:
+          type: boolean
+        countStar:
+          type: integer
+          format: int64
+          minimum: 0
+        totalLatencyMs:
+          type: number
+        avgLatencyMs:
+          type: number
+        maxLatencyMs:
+          type: number
+        rowsExamined:
+          type: integer
+          format: int64
+          minimum: 0
+        rowsSent:
+          type: integer
+          format: int64
+          minimum: 0
+        createdTmpDiskTables:
+          type: integer
+          format: int64
+          minimum: 0
+        fullScanCount:
+          type: integer
+          format: int64
+          minimum: 0
+    DBDiagSlowDigestsSummary:
+      type: object
+      additionalProperties: false
+      required: [status, items]
+      properties:
+        status:
+          $ref: "#/components/schemas/DBDiagCapabilityStatus"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagSlowDigestItem"
+    DBDiagOverviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - resourceId
+        - resourceName
+        - targetGeneration
+        - engine
+        - serverFlavor
+        - serverVersion
+        - status
+        - capturedAt
+        - detailRedactedByScope
+        - capabilities
+        - locks
+        - replication
+        - deadlocks
+        - slowDigests
+        - errorCode
+        - errorSummary
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceName:
+          type: string
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        serverFlavor:
+          type: string
+        serverVersion:
+          type: string
+        status:
+          $ref: "#/components/schemas/DBDiagHealthStatus"
+        capturedAt:
+          type: string
+          format: date-time
+        detailRedactedByScope:
+          type: boolean
+        capabilities:
+          $ref: "#/components/schemas/DBDiagCapabilities"
+        locks:
+          $ref: "#/components/schemas/DBDiagLockSummary"
+        replication:
+          $ref: "#/components/schemas/DBDiagReplicationSummary"
+        deadlocks:
+          $ref: "#/components/schemas/DBDiagDeadlocksSummary"
+        slowDigests:
+          $ref: "#/components/schemas/DBDiagSlowDigestsSummary"
+        errorCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        errorSummary:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagSnapshotRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - resourceId
+        - targetGeneration
+        - engine
+        - serverFlavor
+        - capturedAt
+        - status
+        - activeSessions
+        - blockedSessions
+        - maxLockWaitMs
+        - maxTrxAgeSec
+        - replicationLagMs
+        - deadlockDelta
+        - pgXidFreezeRatioPct
+        - pgInactiveSlotCount
+        - summaryJson
+        - errorCode
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        engine:
+          $ref: "#/components/schemas/DBDiagEngine"
+        serverFlavor:
+          type: string
+        capturedAt:
+          type: string
+          format: date-time
+        status:
+          $ref: "#/components/schemas/DBDiagHealthStatus"
+        activeSessions:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        blockedSessions:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxLockWaitMs:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        maxTrxAgeSec:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        replicationLagMs:
+          oneOf:
+            - type: integer
+              format: int64
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        deadlockDelta:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        pgXidFreezeRatioPct:
+          oneOf:
+            - type: number
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        pgInactiveSlotCount:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+        summaryJson:
+          type: object
+          additionalProperties: true
+        errorCode:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryAccessNullableValue"
+    DBDiagHistoryResponse:
+      type: object
+      additionalProperties: false
+      required: [resourceId, targetGeneration, items, pageInfo]
+      properties:
+        resourceId:
+          type: integer
+          format: int64
+          minimum: 1
+        targetGeneration:
+          type: integer
+          format: int64
+          minimum: 1
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DBDiagSnapshotRecord"
         pageInfo:
           $ref: "#/components/schemas/PageInfo"
