@@ -30,7 +30,7 @@ All `v1.9.0` execution and pull-mode DDL runner metrics are pre-seeded in-proces
 | `controlhub_sql_exec_cutover_total` | Counter | `outcome` | `gh-ost` cut-over gate approvals (`approved`, `rejected`) |
 | `controlhub_sql_exec_rollback_total` | Counter | `engine`, `outcome` | Governed PG CAS and MySQL `binlogviz flashback` rollback outcomes (`succeeded`, `failed`, `unknown`, `rejected`) |
 | `controlhub_sql_exec_reconcile_total` | Counter | `final_outcome` | Audited admin reconciliations settling `unknown` runs (`succeeded`, `failed`, `rolled_back`) |
-| `controlhub_ddl_runner_heartbeats_total` | Counter | `outcome` | Pull-mode `controlhub-ddl-runner` heartbeats (`ok`, `rejected`) |
+| `controlhub_ddl_runner_heartbeats_total` | Counter | `outcome` | Pull-mode `controlhub-ddl-runner` heartbeats (`ok`, `rejected`, `error`) |
 | `controlhub_ddl_runner_claims_total` | Counter | `job_kind`, `outcome` | Pull-mode runner claim outcomes (`claimed`, `empty`, `rejected`) |
 
 ## Cardinality & Scrape Safety

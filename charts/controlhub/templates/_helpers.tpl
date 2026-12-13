@@ -72,8 +72,46 @@ main ControlHub API server Deployment never holds Kubernetes API read RBAC.
 {{- end }}
 
 {{/*
-Resolve image tag defaulting to Chart.AppVersion
+Distinct labels and selectors for the optional pull-mode controlhub-ddl-runner
+Deployment so runner pods never match the main API Service or PodDisruptionBudget.
+*/}}
+{{- define "controlhub.ddlRunnerSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "controlhub.name" . }}-ddl-runner
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: ddl-runner
+{{- end }}
+
+{{- define "controlhub.ddlRunnerLabels" -}}
+helm.sh/chart: {{ include "controlhub.chart" . }}
+{{ include "controlhub.ddlRunnerSelectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/*
+Resolve image tag defaulting to v<Chart.AppVersion> (matching GHCR release tags).
 */}}
 {{- define "controlhub.imageTag" -}}
-{{- default .Chart.AppVersion .Values.image.tag }}
+{{- if .Values.image.tag -}}
+{{- .Values.image.tag -}}
+{{- else if hasPrefix "v" .Chart.AppVersion -}}
+{{- .Chart.AppVersion -}}
+{{- else -}}
+{{- printf "v%s" .Chart.AppVersion -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Resolve ddl-runner image tag defaulting to v<Chart.AppVersion> (matching GHCR release tags).
+*/}}
+{{- define "controlhub.ddlRunnerImageTag" -}}
+{{- if and (kindIs "map" .Values.ddlRunner.image) .Values.ddlRunner.image.tag -}}
+{{- .Values.ddlRunner.image.tag -}}
+{{- else if hasPrefix "v" .Chart.AppVersion -}}
+{{- .Chart.AppVersion -}}
+{{- else -}}
+{{- printf "v%s" .Chart.AppVersion -}}
+{{- end -}}
 {{- end }}

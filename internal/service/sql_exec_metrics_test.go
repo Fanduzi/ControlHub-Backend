@@ -17,8 +17,11 @@ import (
 
 type metricsSQLExecRepo struct {
 	stubSQLExecRepo
-	admitEngine string
-	admitMode   string
+	admitEngine   string
+	admitMode     string
+	controlStatus string
+	controlEngine string
+	controlMode   string
 }
 
 func (r *metricsSQLExecRepo) AdmitExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionAdmitRequest, proof string) (model.ChangeSQLExecution, error) {
@@ -28,6 +31,19 @@ func (r *metricsSQLExecRepo) AdmitExecutionWithAudit(ctx context.Context, actor 
 	}
 	item.Engine = r.admitEngine
 	item.ExecutionMode = r.admitMode
+	return item, nil
+}
+
+func (r *metricsSQLExecRepo) ControlExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error) {
+	item, err := r.stubSQLExecRepo.ControlExecutionWithAudit(ctx, actor, changeID, req)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if r.controlStatus != "" {
+		item.Status = r.controlStatus
+	}
+	item.Engine = r.controlEngine
+	item.ExecutionMode = r.controlMode
 	return item, nil
 }
 
@@ -239,7 +255,24 @@ func TestSQLExecAndDDLRunnerServices_MetricsWiring(t *testing.T) {
 		t.Fatalf("expected ErrSQLExecInvalidState, got %v", err)
 	}
 
-	// 5. ReconcileExecution increments reconcile_total.
+	// 5. ControlExecution immediate cancel of queued/paused execution records cancelled once (skipping duration histogram),
+	// whereas signaling a running execution does NOT double-count before worker finalization.
+	repo.controlEngine = model.DBExecEngineMySQL
+	repo.controlMode = model.SQLExecModeDMLBatched
+	repo.controlStatus = model.SQLExecStatusRunning
+	if _, err := svc.ControlExecution(context.Background(), admin, 1, model.ChangeSQLExecutionControlRequest{
+		Action: model.SQLExecSignalCancel,
+	}); err != nil {
+		t.Fatalf("ControlExecution signal cancel running: %v", err)
+	}
+	repo.controlStatus = model.SQLExecStatusCancelled
+	if _, err := svc.ControlExecution(context.Background(), admin, 1, model.ChangeSQLExecutionControlRequest{
+		Action: model.SQLExecSignalCancel,
+	}); err != nil {
+		t.Fatalf("ControlExecution immediate cancel queued: %v", err)
+	}
+
+	// 6. ReconcileExecution increments reconcile_total.
 	repo.preflight.ExecutionStatus = model.SQLExecStatusUnknown
 	if _, err := svc.ReconcileExecution(context.Background(), admin, 1, model.ChangeSQLExecutionReconcileRequest{
 		FinalOutcome: model.SQLExecStatusSucceeded,
@@ -248,7 +281,7 @@ func TestSQLExecAndDDLRunnerServices_MetricsWiring(t *testing.T) {
 		t.Fatalf("ReconcileExecution: %v", err)
 	}
 
-	// 6. DBDDLRunnerService heartbeats, claims, and completions (gh-ost + flashback apply + flashback plan).
+	// 7. DBDDLRunnerService heartbeats (ok, error on DB outage, rejected on auth), claims, and completions.
 	runnerRepo := &metricsDDLRunnerRepo{}
 	runnerSvc := NewDBDDLRunnerService(runnerRepo, kr, nil).WithMetricsObserver(reg)
 	runner := model.DBDDLRunner{ID: 7, Status: model.DDLRunnerStatusActive}
@@ -259,6 +292,10 @@ func TestSQLExecAndDDLRunnerServices_MetricsWiring(t *testing.T) {
 	runnerRepo.heartbeatErr = errors.New("db unavailable")
 	if _, err := runnerSvc.RecordHeartbeat(context.Background(), runner, model.DDLRunnerHeartbeatRequest{}); err == nil {
 		t.Fatal("expected heartbeat error")
+	}
+	runnerRepo.heartbeatErr = ErrDDLRunnerUnauthorized
+	if _, err := runnerSvc.RecordHeartbeat(context.Background(), runner, model.DDLRunnerHeartbeatRequest{}); err == nil {
+		t.Fatal("expected heartbeat unauthorized")
 	}
 	runnerRepo.heartbeatErr = nil
 
@@ -282,7 +319,7 @@ func TestSQLExecAndDDLRunnerServices_MetricsWiring(t *testing.T) {
 		t.Fatalf("ClaimJob claimed: %v", err)
 	}
 
-	// CompleteJob: mysql_ghost succeeded, flashback_plan (ignored), flashback_apply rolled_back & unknown.
+	// CompleteJob: mysql_ghost succeeded + cancelled with unknown duration (-1), flashback_plan (ignored), flashback_apply rolled_back & unknown.
 	runnerRepo.completeResp = model.DDLRunnerCompleteResponse{
 		ExecutionID: 60, Status: model.SQLExecStatusSucceeded,
 		JobKind: model.DDLRunnerJobKindMySQLGhost, Engine: model.DBExecEngineMySQL,
@@ -292,6 +329,16 @@ func TestSQLExecAndDDLRunnerServices_MetricsWiring(t *testing.T) {
 		LeaseToken: "lt", AttemptEpoch: 1, Outcome: model.SQLExecStatusSucceeded,
 	}); err != nil {
 		t.Fatalf("CompleteJob ghost: %v", err)
+	}
+	runnerRepo.completeResp = model.DDLRunnerCompleteResponse{
+		ExecutionID: 64, Status: model.SQLExecStatusCancelled,
+		JobKind: model.DDLRunnerJobKindMySQLGhost, Engine: model.DBExecEngineMySQL,
+		ExecutionMode: model.SQLExecModeMySQLGhost, Duration: -1,
+	}
+	if _, err := runnerSvc.CompleteJob(context.Background(), runner, 64, model.DDLRunnerCompleteRequest{
+		LeaseToken: "lt", AttemptEpoch: 1, Outcome: model.SQLExecStatusCancelled,
+	}); err != nil {
+		t.Fatalf("CompleteJob ghost cancelled unknown dur: %v", err)
 	}
 	runnerRepo.completeResp = model.DDLRunnerCompleteResponse{
 		ExecutionID: 61, Status: model.SQLExecStatusSucceeded,
@@ -332,27 +379,34 @@ func TestSQLExecAndDDLRunnerServices_MetricsWiring(t *testing.T) {
 		`controlhub_sql_exec_admitted_total{engine="mysql",execution_mode="dml_single_tx",environment_tier="staging"} 1`,
 		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="dml_single_tx",outcome="failed"} 1`,
 		`controlhub_sql_exec_duration_seconds_count{engine="mysql",execution_mode="dml_single_tx",outcome="failed"} 1`,
+		// Immediate cancel of queued/paused execution increments completed_total{outcome="cancelled"} once without skewing duration histogram.
+		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="dml_batched",outcome="cancelled"} 1`,
+		`controlhub_sql_exec_duration_seconds_count{engine="mysql",execution_mode="dml_batched",outcome="cancelled"} 0`,
 		`controlhub_sql_exec_cutover_total{outcome="approved"} 1`,
 		`controlhub_sql_exec_cutover_total{outcome="rejected"} 1`,
+		// Rollbacks record strictly in controlhub_sql_exec_rollback_total (ZERO double-counting in completed_total!).
 		`controlhub_sql_exec_rollback_total{engine="postgresql",outcome="succeeded"} 1`,
 		`controlhub_sql_exec_rollback_total{engine="postgresql",outcome="unknown"} 1`,
 		`controlhub_sql_exec_rollback_total{engine="postgresql",outcome="rejected"} 1`,
-		`controlhub_sql_exec_completed_total{engine="postgresql",execution_mode="dml_batched",outcome="rolled_back"} 1`,
-		`controlhub_sql_exec_completed_total{engine="postgresql",execution_mode="dml_batched",outcome="unknown"} 1`,
+		`controlhub_sql_exec_completed_total{engine="postgresql",execution_mode="dml_batched",outcome="rolled_back"} 0`,
+		`controlhub_sql_exec_completed_total{engine="postgresql",execution_mode="dml_batched",outcome="unknown"} 0`,
 		`controlhub_sql_exec_reconcile_total{final_outcome="succeeded"} 1`,
 		`controlhub_ddl_runner_heartbeats_total{outcome="ok"} 1`,
+		`controlhub_ddl_runner_heartbeats_total{outcome="error"} 1`,
 		`controlhub_ddl_runner_heartbeats_total{outcome="rejected"} 1`,
 		`controlhub_ddl_runner_claims_total{job_kind="none",outcome="empty"} 1`,
 		`controlhub_ddl_runner_claims_total{job_kind="none",outcome="rejected"} 1`,
 		`controlhub_ddl_runner_claims_total{job_kind="mysql_ghost",outcome="claimed"} 1`,
 		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="mysql_ghost",outcome="succeeded"} 1`,
 		`controlhub_sql_exec_duration_seconds_count{engine="mysql",execution_mode="mysql_ghost",outcome="succeeded"} 1`,
-		// flashback_plan must NOT increment mysql dml_batched succeeded counter!
+		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="mysql_ghost",outcome="cancelled"} 1`,
+		`controlhub_sql_exec_duration_seconds_count{engine="mysql",execution_mode="mysql_ghost",outcome="cancelled"} 0`,
+		// flashback_plan and flashback_apply must NOT increment mysql dml_batched completed_total!
 		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="dml_batched",outcome="succeeded"} 0`,
+		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="dml_batched",outcome="rolled_back"} 0`,
+		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="dml_batched",outcome="unknown"} 0`,
 		`controlhub_sql_exec_rollback_total{engine="mysql",outcome="succeeded"} 1`,
 		`controlhub_sql_exec_rollback_total{engine="mysql",outcome="unknown"} 1`,
-		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="dml_batched",outcome="rolled_back"} 1`,
-		`controlhub_sql_exec_completed_total{engine="mysql",execution_mode="dml_batched",outcome="unknown"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("Prometheus output missing expected line %q", want)

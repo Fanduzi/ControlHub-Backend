@@ -65,7 +65,7 @@ func TestSQLExecMetrics_PreSeeded_ZeroDBScrape_ClosedCardinality_And_Histogram(t
 		"controlhub_sql_exec_cutover_total":           2,
 		"controlhub_sql_exec_rollback_total":          12, // 3 engines * 4 outcomes
 		"controlhub_sql_exec_reconcile_total":         3,
-		"controlhub_ddl_runner_heartbeats_total":      2,
+		"controlhub_ddl_runner_heartbeats_total":      3,  // error, ok, rejected
 		"controlhub_ddl_runner_claims_total":          12, // 4 job_kinds * 3 outcomes
 	}
 	lineRe := regexp.MustCompile(`^(controlhub_(?:sql_exec|ddl_runner)_[a-z0-9_]+)\{([^}]*)\}\s+`)
@@ -129,6 +129,7 @@ func TestSQLExecMetrics_PreSeeded_ZeroDBScrape_ClosedCardinality_And_Histogram(t
 
 	reg.RecordDDLRunnerHeartbeat("ok")
 	reg.RecordDDLRunnerHeartbeat("rejected")
+	reg.RecordDDLRunnerHeartbeat("error")
 	reg.RecordDDLRunnerHeartbeat("runner_key_secret")
 
 	reg.RecordDDLRunnerClaim("mysql_ghost", "claimed")
@@ -169,6 +170,7 @@ func TestSQLExecMetrics_PreSeeded_ZeroDBScrape_ClosedCardinality_And_Histogram(t
 		`controlhub_sql_exec_reconcile_total{final_outcome="rolled_back"} 1`,
 		`controlhub_ddl_runner_heartbeats_total{outcome="ok"} 1`,
 		`controlhub_ddl_runner_heartbeats_total{outcome="rejected"} 1`,
+		`controlhub_ddl_runner_heartbeats_total{outcome="error"} 1`,
 		`controlhub_ddl_runner_claims_total{job_kind="mysql_ghost",outcome="claimed"} 1`,
 		`controlhub_ddl_runner_claims_total{job_kind="binlogviz_flashback_plan",outcome="claimed"} 1`,
 		`controlhub_ddl_runner_claims_total{job_kind="binlogviz_flashback_apply",outcome="claimed"} 1`,
@@ -261,5 +263,58 @@ func TestSQLExecMetrics_ConcurrentRecordAndScrape(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("concurrent final WritePrometheus missing %q", want)
 		}
+	}
+}
+
+func TestSQLExecHighFailureRate_DisjointRatioVerification(t *testing.T) {
+	computeHighFailureRate := func(reg *Registry) float64 {
+		var forwardFail, forwardTotal, rbFail, rbTotal uint64
+		for _, eng := range sqlExecEngines {
+			for _, mode := range sqlExecModesByEngine[eng] {
+				for _, out := range []string{"succeeded", "failed", "cancelled", "unknown"} {
+					v := reg.sqlexec.completed[tripleKey{eng, mode, out}].Load()
+					forwardTotal += v
+					if out == "failed" || out == "unknown" {
+						forwardFail += v
+					}
+				}
+			}
+			for _, out := range []string{"succeeded", "failed", "unknown"} {
+				v := reg.sqlexec.rollback[pairKey{eng, out}].Load()
+				rbTotal += v
+				if out == "failed" || out == "unknown" {
+					rbFail += v
+				}
+			}
+		}
+		denom := forwardTotal + rbTotal
+		if denom == 0 {
+			return 0
+		}
+		return float64(forwardFail+rbFail) / float64(denom)
+	}
+
+	// Scenario A: 3 forward successes + 1 unknown rollback = 1/4 (25.0%) -> MUST NOT exceed 0.25 threshold.
+	regA := NewRegistry("1.9.0")
+	for i := 0; i < 3; i++ {
+		regA.RecordSQLExecCompleted("mysql", "dml_single_tx", "succeeded", time.Second)
+	}
+	regA.RecordSQLExecRollback("mysql", "unknown")
+	if ratio := computeHighFailureRate(regA); ratio != 0.25 || ratio > 0.25 {
+		t.Fatalf("Scenario A ratio = %.4f, want exact 0.2500 (not > 0.25)", ratio)
+	}
+
+	// Scenario B: 3 forward successes + 2 forward failures + 2 successful rollbacks = 2/7 (~28.57%) -> MUST fire (> 0.25).
+	regB := NewRegistry("1.9.0")
+	for i := 0; i < 3; i++ {
+		regB.RecordSQLExecCompleted("postgresql", "dml_batched", "succeeded", time.Second)
+	}
+	for i := 0; i < 2; i++ {
+		regB.RecordSQLExecCompleted("postgresql", "dml_batched", "failed", time.Second)
+		regB.RecordSQLExecRollback("postgresql", "succeeded")
+	}
+	ratioB := computeHighFailureRate(regB)
+	if ratioB <= 0.25 || ratioB < 0.285 || ratioB > 0.286 {
+		t.Fatalf("Scenario B ratio = %.4f, want ~0.2857 (> 0.25)", ratioB)
 	}
 }

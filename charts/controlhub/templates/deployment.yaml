@@ -253,12 +253,11 @@ spec:
             - name: CONTROLHUB_DELTASCOPE_TIMEOUT
               value: {{ .Values.sqlExecution.deltascope.timeout | quote }}
             {{- end }}
-            {{- $dsSecretName := default .Values.existingSecret .Values.sqlExecution.deltascope.apiTokenSecretName }}
-            {{- if and .Values.sqlExecution.deltascope.apiTokenSecretKey $dsSecretName }}
+            {{- if and .Values.sqlExecution.deltascope.apiTokenSecretKey .Values.sqlExecution.deltascope.apiTokenSecretName }}
             - name: CONTROLHUB_DELTASCOPE_API_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ $dsSecretName | quote }}
+                  name: {{ .Values.sqlExecution.deltascope.apiTokenSecretName | quote }}
                   key: {{ .Values.sqlExecution.deltascope.apiTokenSecretKey | quote }}
                   optional: true
             {{- end }}

@@ -288,7 +288,9 @@ services:
 
   # Optional BinlogServer companion (`--profile binlog-server`) providing MySQL
   # continuous binlog archiving for DB Diagnostics backup health & purged-binlog
-  # flashback rollback fallback.
+  # flashback rollback fallback. Enables bearer API auth by default so non-loopback
+  # container bind `:8080` starts cleanly (set BINLOG_SERVER_API_AUTH_BEARER_TOKEN
+  # or CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN in `.env`).
   binlog-server:
     image: "${BINLOG_SERVER_IMAGE:-ghcr.io/fanduzi/binlogserver:v1.0.1}"
     profiles: ["binlog-server"]
@@ -299,8 +301,18 @@ services:
       - no-new-privileges:true
     ports:
       - "127.0.0.1:${BINLOG_SERVER_PORT:-8081}:8080"
+    environment:
+      PRODUCTION: "${BINLOG_SERVER_PRODUCTION:-false}"
+      BINLOG_SERVER_MODE: standalone
+      BINLOG_SERVER_LISTEN_ADDR: ":8080"
+      BINLOG_SERVER_DATA_DIR: /var/lib/binlog-server
+      BINLOG_SERVER_API_AUTH_ENABLED: "true"
+      BINLOG_SERVER_API_AUTH_MODE: bearer
+      BINLOG_SERVER_API_AUTH_BEARER_TOKEN: "${BINLOG_SERVER_API_AUTH_BEARER_TOKEN:-${CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN:-}}"
+      BINLOG_SERVER_API_AUTH_PROTECT_API: "true"
+      BINLOG_SERVER_API_AUTH_PROTECT_METRICS: "true"
     volumes:
-      - controlhub_binlog_server_data:/app/data
+      - controlhub_binlog_server_data:/var/lib/binlog-server
     networks:
       - controlhub_internal
 

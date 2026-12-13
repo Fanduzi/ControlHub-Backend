@@ -1,7 +1,7 @@
 {{- if .Values.ddlRunner.enabled }}
-{{- $tokenSecretName := default .Values.existingSecret .Values.ddlRunner.tokenSecretName }}
+{{- $tokenSecretName := .Values.ddlRunner.tokenSecretName }}
 {{- if not $tokenSecretName }}
-{{- fail "ddlRunner.enabled=true requires ddlRunner.tokenSecretName or existingSecret" }}
+{{- fail "ddlRunner.enabled=true requires ddlRunner.tokenSecretName (dedicated Secret isolated from existingSecret)" }}
 {{- end }}
 {{- $controlhubUrl := .Values.ddlRunner.controlhubUrl }}
 {{- if not $controlhubUrl }}
@@ -16,14 +16,12 @@ kind: Deployment
 metadata:
   name: {{ include "controlhub.fullname" . }}-ddl-runner
   labels:
-    {{- include "controlhub.labels" . | nindent 4 }}
-    app.kubernetes.io/component: ddl-runner
+    {{- include "controlhub.ddlRunnerLabels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.ddlRunner.replicas | default 1 }}
+  replicas: {{ .Values.ddlRunner.replicas }}
   selector:
     matchLabels:
-      {{- include "controlhub.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: ddl-runner
+      {{- include "controlhub.ddlRunnerSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       {{- with .Values.podAnnotations }}
@@ -31,8 +29,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- include "controlhub.labels" . | nindent 8 }}
-        app.kubernetes.io/component: ddl-runner
+        {{- include "controlhub.ddlRunnerLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -63,7 +60,7 @@ spec:
           image: {{ .Values.ddlRunner.image | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- else }}
-          image: "{{ .Values.ddlRunner.image.repository }}:{{ default .Chart.AppVersion .Values.ddlRunner.image.tag }}"
+          image: "{{ .Values.ddlRunner.image.repository }}:{{ include "controlhub.ddlRunnerImageTag" . }}"
           imagePullPolicy: {{ .Values.ddlRunner.image.pullPolicy | default .Values.image.pullPolicy }}
           {{- end }}
           {{- if .Values.ddlRunner.allowInsecureLocalDev }}

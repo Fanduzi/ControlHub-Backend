@@ -303,12 +303,14 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		values.SQLExecution.DeltaScope.BaseURL != "" ||
 		values.SQLExecution.DeltaScope.Preset != "safety" ||
 		values.SQLExecution.DeltaScope.Timeout != "3s" ||
+		values.SQLExecution.DeltaScope.APITokenSecretName != "controlhub-deltascope-secret" ||
 		values.SQLExecution.DeltaScope.APITokenSecretKey != "CONTROLHUB_DELTASCOPE_API_TOKEN" {
 		t.Fatalf("unexpected sqlExecution defaults in values.yaml: %+v", values.SQLExecution)
 	}
 	if values.DDLRunner.Enabled == nil || *values.DDLRunner.Enabled ||
 		values.DDLRunner.Replicas != 1 ||
 		values.DDLRunner.Image.Repository != "ghcr.io/fanduzi/controlhub-ddl-runner" ||
+		values.DDLRunner.TokenSecretName != "controlhub-ddl-runner-secret" ||
 		values.DDLRunner.TokenSecretKey != "CONTROLHUB_DDL_RUNNER_TOKEN" ||
 		values.DDLRunner.ImageDigest != "" ||
 		values.DDLRunner.AllowInsecureLocalDev == nil || *values.DDLRunner.AllowInsecureLocalDev {
@@ -425,6 +427,7 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		}
 	}
 	// ADR-9: deployment.yaml must NEVER render KMS secret tokens or insecure-HTTP bypass from Helm values.
+	// ADR-9: deployment.yaml must NEVER render KMS secret tokens or insecure-HTTP bypass from Helm values.
 	for _, forbiddenEnv := range []string{
 		"CONTROLHUB_KMS_VAULT_TOKEN\"",
 		"CONTROLHUB_KMS_VAULT_TOKEN\n",
@@ -437,6 +440,14 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		if strings.Contains(deployText, forbiddenEnv) {
 			t.Fatalf("deployment.yaml must NEVER render forbidden KMS secret/insecure env %q from values.yaml", forbiddenEnv)
 		}
+	}
+	// Dedicated companion secret isolation: API Deployment must never reference CONTROLHUB_DDL_RUNNER_TOKEN
+	// or fall back to existingSecret for DeltaScope token.
+	if strings.Contains(deployText, "CONTROLHUB_DDL_RUNNER_TOKEN") {
+		t.Fatal("deployment.yaml must NEVER inject CONTROLHUB_DDL_RUNNER_TOKEN into API pods")
+	}
+	if strings.Contains(deployText, "default .Values.existingSecret .Values.sqlExecution.deltascope.apiTokenSecretName") {
+		t.Fatal("deployment.yaml must use dedicated sqlExecution.deltascope.apiTokenSecretName, never falling back to existingSecret")
 	}
 
 	migBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "migration-job.yaml"))
@@ -507,6 +518,10 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 	for _, want := range []string{
 		"apiVersion: apps/v1",
 		"kind: Deployment",
+		`include "controlhub.ddlRunnerLabels"`,
+		`include "controlhub.ddlRunnerSelectorLabels"`,
+		`include "controlhub.ddlRunnerImageTag"`,
+		"replicas: {{ .Values.ddlRunner.replicas }}",
 		"runAsUser: 65532",
 		"runAsGroup: 65532",
 		"readOnlyRootFilesystem: true",
@@ -522,6 +537,26 @@ func TestHelmChartArtifactsValidAndSecure(t *testing.T) {
 		if !strings.Contains(ddlText, want) {
 			t.Fatalf("ddl-runner-deployment.yaml missing required clause %q", want)
 		}
+	}
+	// Runner Deployment MUST use distinct selector labels so runner pods never match API Service or PDB,
+	// MUST isolate its token Secret from existingSecret, and MUST allow scaling to replicas=0.
+	for _, forbidden := range []string{
+		`include "controlhub.selectorLabels"`,
+		`include "controlhub.labels"`,
+		".Values.existingSecret",
+		".Values.ddlRunner.replicas | default 1",
+	} {
+		if strings.Contains(ddlText, forbidden) {
+			t.Fatalf("ddl-runner-deployment.yaml must NEVER contain %q", forbidden)
+		}
+	}
+	pdbBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "pdb.yaml"))
+	svcBytes, _ := os.ReadFile(filepath.Join(chartDir, "templates", "service.yaml"))
+	if !strings.Contains(string(pdbBytes), `include "controlhub.selectorLabels"`) || !strings.Contains(string(svcBytes), `include "controlhub.selectorLabels"`) {
+		t.Fatal("pdb.yaml and service.yaml must preserve controlhub.selectorLabels")
+	}
+	if !strings.Contains(string(helpersBytes), `define "controlhub.ddlRunnerSelectorLabels"`) || !strings.Contains(string(helpersBytes), `define "controlhub.ddlRunnerImageTag"`) {
+		t.Fatal("_helpers.tpl must define controlhub.ddlRunnerSelectorLabels and controlhub.ddlRunnerImageTag")
 	}
 }
 
@@ -656,6 +691,7 @@ func TestReleaseWorkflowSupplyChainValid(t *testing.T) {
 		hasHelmChecksums    bool
 		hasBinaryTgzAttest  bool
 		hasDockerPushID     bool
+		hasDDLRunnerPushID  bool
 		attestCount         int
 		registryAttestCount int
 		hasCosignInstall    bool
@@ -679,6 +715,9 @@ func TestReleaseWorkflowSupplyChainValid(t *testing.T) {
 		}
 		if step.Uses == "docker/build-push-action@v7" && step.ID == "docker_push" {
 			hasDockerPushID = true
+		}
+		if step.Uses == "docker/build-push-action@v7" && step.ID == "ddl_runner_docker_push" && step.With["file"] == "Dockerfile.ddl-runner" {
+			hasDDLRunnerPushID = true
 		}
 		if step.Uses == "actions/attest@v4" {
 			attestCount++
@@ -720,6 +759,9 @@ func TestReleaseWorkflowSupplyChainValid(t *testing.T) {
 	}
 	if !hasDockerPushID {
 		t.Fatal("release.yml docker/build-push-action@v7 step missing id: docker_push")
+	}
+	if !hasDDLRunnerPushID {
+		t.Fatal("release.yml docker/build-push-action@v7 step missing id: ddl_runner_docker_push for Dockerfile.ddl-runner")
 	}
 	if attestCount < 5 {
 		t.Fatalf("release.yml expected >= 5 actions/attest@v4 steps (binary/tgz provenance + binary SBOM + image provenance + image SBOM + OCI Helm chart provenance), got %d", attestCount)

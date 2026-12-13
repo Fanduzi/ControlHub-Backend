@@ -291,7 +291,14 @@ func (s *SQLExecService) ControlExecution(
 		return model.ChangeSQLExecution{}, fmt.Errorf("%w: batchSize, sleepMs, and maxLagMs are only permitted for action=throttle_update", ErrValidationFailed)
 	}
 
-	return s.repo.ControlExecutionWithAudit(ctx, actor, changeID, req)
+	updated, err := s.repo.ControlExecutionWithAudit(ctx, actor, changeID, req)
+	if err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	if s.metrics != nil && req.Action == model.SQLExecSignalCancel && updated.Status == model.SQLExecStatusCancelled {
+		s.metrics.RecordSQLExecCompleted(updated.Engine, updated.ExecutionMode, model.SQLExecStatusCancelled, -1)
+	}
+	return updated, nil
 }
 
 // ApproveCutover authorizes a waiting mysql_ghost execution (status=awaiting_cutover)
@@ -564,25 +571,15 @@ func (s *SQLExecService) RollbackExecution(
 		return model.ChangeSQLExecutionRollbackResponse{}, settleErr
 	}
 
-	dur := s.clock.Now().Sub(lockAcquiredAt)
-	if dur < 0 {
-		dur = 0
-	}
 	switch res.Outcome {
 	case sqlexec.ExecOutcomeSucceeded:
 		s.recordRollback(model.DBExecEnginePostgreSQL, "succeeded")
-		if s.metrics != nil {
-			s.metrics.RecordSQLExecCompleted(model.DBExecEnginePostgreSQL, lock.Plan.ExecutionMode, model.SQLExecStatusRolledBack, dur)
-		}
 		return model.ChangeSQLExecutionRollbackResponse{
 			Execution: updatedExec,
 			Rollback:  res.Telemetry,
 		}, nil
 	case sqlexec.ExecOutcomeUnknown:
 		s.recordRollback(model.DBExecEnginePostgreSQL, "unknown")
-		if s.metrics != nil {
-			s.metrics.RecordSQLExecCompleted(model.DBExecEnginePostgreSQL, lock.Plan.ExecutionMode, model.SQLExecStatusUnknown, dur)
-		}
 		return model.ChangeSQLExecutionRollbackResponse{
 			Execution: updatedExec,
 			Rollback:  res.Telemetry,

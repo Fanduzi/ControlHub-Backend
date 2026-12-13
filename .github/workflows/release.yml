@@ -66,7 +66,8 @@ jobs:
           echo "frontend_ref=${frontend_ref}" >> "$GITHUB_OUTPUT"
           echo "publish=${publish}" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${owner_lc}/controlhub" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=${tag} owner_lc=${owner_lc} backend_ref=${backend_ref} frontend_ref=${frontend_ref} publish=${publish} image=ghcr.io/${owner_lc}/controlhub"
+          echo "ddl_runner_image=ghcr.io/${owner_lc}/controlhub-ddl-runner" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${tag} owner_lc=${owner_lc} backend_ref=${backend_ref} frontend_ref=${frontend_ref} publish=${publish} image=ghcr.io/${owner_lc}/controlhub ddl_runner_image=ghcr.io/${owner_lc}/controlhub-ddl-runner"
 
       - name: Checkout Backend
         uses: actions/checkout@v7
@@ -193,6 +194,7 @@ jobs:
           fi
           helm lint charts/controlhub
           helm lint charts/controlhub --set healthCollector.enabled=true --set existingSecret=controlhub-secrets
+          helm lint charts/controlhub --set ddlRunner.enabled=true --set healthCollector.enabled=true --set existingSecret=controlhub-secrets
           mkdir -p dist-release
           helm package charts/controlhub --version "${chart_version}" --app-version "${chart_version}" -d dist-release
           ls -lh "dist-release/controlhub-${chart_version}.tgz"
@@ -250,6 +252,24 @@ jobs:
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
             ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.revision=${{ steps.pin.outputs.backend_sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build and push multi-arch controlhub-ddl-runner GHCR image
+        id: ddl_runner_docker_push
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.ddl-runner
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.ddl_runner_image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.ddl_runner_image }}:latest
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
@@ -595,27 +615,44 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
+      - name: Attest ddl-runner GHCR image build provenance
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.meta.outputs.ddl_runner_image }}
+          subject-digest: ${{ steps.ddl_runner_docker_push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
       - name: Install Cosign
         if: steps.meta.outputs.publish == 'true'
         uses: sigstore/cosign-installer@v4.1.4
 
-      - name: Sign GHCR image with keyless Cosign
+      - name: Sign GHCR images with keyless Cosign
         if: steps.meta.outputs.publish == 'true'
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           DIGEST: ${{ steps.docker_push.outputs.digest }}
+          DDL_RUNNER_IMAGE: ${{ steps.meta.outputs.ddl_runner_image }}
+          DDL_RUNNER_DIGEST: ${{ steps.ddl_runner_docker_push.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6; do
-            if cosign sign --yes "${IMAGE}@${DIGEST}"; then
-              exit 0
+          for ref in "${IMAGE}@${DIGEST}" "${DDL_RUNNER_IMAGE}@${DDL_RUNNER_DIGEST}"; do
+            signed=false
+            for attempt in 1 2 3 4 5 6; do
+              if cosign sign --yes "${ref}"; then
+                signed=true
+                break
+              fi
+              echo "cosign sign ${ref} attempt ${attempt} failed; retrying in 5s..."
+              sleep 5
+            done
+            if [ "${signed}" != "true" ]; then
+              echo "::error::cosign sign ${ref} failed after 6 attempts"
+              exit 1
             fi
-            echo "cosign sign attempt ${attempt} failed; retrying in 5s..."
-            sleep 5
           done
-          echo "::error::cosign sign failed after 6 attempts"
-          exit 1
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v7

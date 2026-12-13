@@ -325,7 +325,11 @@ func (s *DBDDLRunnerService) RecordHeartbeat(
 	resp, err := s.repo.RecordRunnerHeartbeat(ctx, runner.ID, raw)
 	if err != nil {
 		if s.metrics != nil {
-			s.metrics.RecordDDLRunnerHeartbeat("rejected")
+			if errors.Is(err, ErrDDLRunnerUnauthorized) || errors.Is(err, ErrDDLRunnerDigestMismatch) {
+				s.metrics.RecordDDLRunnerHeartbeat("rejected")
+			} else {
+				s.metrics.RecordDDLRunnerHeartbeat("error")
+			}
 		}
 		return model.DDLRunnerHeartbeatResponse{}, err
 	}
@@ -509,10 +513,6 @@ func (s *DBDDLRunnerService) CompleteJob(
 		if mode == "" && jobKind == model.DDLRunnerJobKindMySQLGhost {
 			mode = model.SQLExecModeMySQLGhost
 		}
-		dur := resp.Duration
-		if dur < 0 {
-			dur = 0
-		}
 		switch jobKind {
 		case model.DDLRunnerJobKindFlashbackPlan:
 			// Read-only preview; does not complete an execution or rollback.
@@ -520,20 +520,14 @@ func (s *DBDDLRunnerService) CompleteJob(
 			switch resp.Status {
 			case model.SQLExecStatusRolledBack:
 				s.metrics.RecordSQLExecRollback(eng, "succeeded")
-				if mode != "" {
-					s.metrics.RecordSQLExecCompleted(eng, mode, model.SQLExecStatusRolledBack, dur)
-				}
 			case model.SQLExecStatusUnknown:
 				s.metrics.RecordSQLExecRollback(eng, "unknown")
-				if mode != "" {
-					s.metrics.RecordSQLExecCompleted(eng, mode, model.SQLExecStatusUnknown, dur)
-				}
 			default:
 				s.metrics.RecordSQLExecRollback(eng, "failed")
 			}
 		default:
 			if mode != "" {
-				s.metrics.RecordSQLExecCompleted(eng, mode, resp.Status, dur)
+				s.metrics.RecordSQLExecCompleted(eng, mode, resp.Status, resp.Duration)
 			}
 		}
 	}

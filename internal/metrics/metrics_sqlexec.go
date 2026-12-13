@@ -31,7 +31,7 @@ var (
 	sqlExecCutoverOutcomes   = []string{"approved", "rejected"}
 	sqlExecRollbackOutcomes  = []string{"failed", "rejected", "succeeded", "unknown"}
 	sqlExecReconcileOutcomes = []string{"failed", "rolled_back", "succeeded"}
-	ddlRunnerHeartbeatStates = []string{"ok", "rejected"}
+	ddlRunnerHeartbeatStates = []string{"error", "ok", "rejected"}
 	ddlRunnerClaimJobKinds   = []string{"binlogviz_flashback_apply", "binlogviz_flashback_plan", "mysql_ghost", "none"}
 	ddlRunnerClaimOutcomes   = []string{"claimed", "empty", "rejected"}
 )

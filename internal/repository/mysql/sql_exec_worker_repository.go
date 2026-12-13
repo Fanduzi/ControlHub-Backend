@@ -473,7 +473,16 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		select id, change_request_id, plan_id, execution_key, target_resource_id, initiated_by_user_id, engine, status, execution_mode, recovery_coords_json
+		select id, change_request_id, plan_id, execution_key, target_resource_id, initiated_by_user_id, engine, status, execution_mode, recovery_coords_json,
+		       (
+		           json_unquote(json_extract(coalesce(control_params_json, json_object()), '$.runnerJob.jobKind')) = 'binlogviz_flashback_apply'
+		           or exists (
+		               select 1 from change_sql_execution_steps s
+		               where s.execution_id = change_sql_executions.id
+		                 and s.step_kind = 'pg_local_rollback'
+		                 and s.status = 'running'
+		           )
+		       )
 		from change_sql_executions
 		where (
 		    status in ('running', 'awaiting_cutover')
@@ -493,11 +502,12 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 		id, changeID, planID, targetResID, initiatedBy uint64
 		execKey, engine, status, execMode              string
 		coordsRaw                                      []byte
+		isRollback                                     int
 	}
 	var expired []expiredRow
 	for rows.Next() {
 		var er expiredRow
-		if scanErr := rows.Scan(&er.id, &er.changeID, &er.planID, &er.execKey, &er.targetResID, &er.initiatedBy, &er.engine, &er.status, &er.execMode, &er.coordsRaw); scanErr != nil {
+		if scanErr := rows.Scan(&er.id, &er.changeID, &er.planID, &er.execKey, &er.targetResID, &er.initiatedBy, &er.engine, &er.status, &er.execMode, &er.coordsRaw, &er.isRollback); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
@@ -568,7 +578,7 @@ func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (
 		return 0, err
 	}
 	for _, er := range expired {
-		r.notifySweptUnknown(er.engine, er.execMode)
+		r.notifySweptUnknown(er.engine, er.execMode, er.isRollback != 0)
 	}
 	return len(expired), nil
 }
@@ -742,39 +752,6 @@ func classifySQLExecInsertError(err error) error {
 		}
 	}
 	return nil
-}
-
-func mergeBlockingFreezes(a, b []model.GovernanceWindow) []model.GovernanceWindow {
-	if len(a) == 0 {
-		return b
-	}
-	if len(b) == 0 {
-		return a
-	}
-	seen := make(map[uint64]struct{}, len(a)+len(b))
-	out := make([]model.GovernanceWindow, 0, len(a)+len(b))
-	for _, w := range a {
-		if _, dup := seen[w.ID]; !dup {
-			seen[w.ID] = struct{}{}
-			out = append(out, w)
-		}
-	}
-	for _, w := range b {
-		if _, dup := seen[w.ID]; !dup {
-			seen[w.ID] = struct{}{}
-			out = append(out, w)
-		}
-	}
-	return out
-}
-
-func stringSliceContainsFold(items []string, target string) bool {
-	for _, s := range items {
-		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(target)) {
-			return true
-		}
-	}
-	return false
 }
 
 func generateHex32() (string, error) {

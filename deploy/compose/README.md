@@ -124,6 +124,8 @@ Base `docker compose up -d` stays strictly single-binary (`dml_single_tx`, `dml_
 docker compose --profile deltascope up -d
 
 # 2. MySQL BinlogServer archive only:
+#    Set CONTROLHUB_BINLOG_SERVER_AUTH_TOKEN (or BINLOG_SERVER_API_AUTH_BEARER_TOKEN)
+#    in .env so BinlogServer starts with bearer auth enabled on :8080:
 docker compose --profile binlog-server up -d
 
 # 3. Pull-mode controlhub-ddl-runner (gh-ost v1.1.11 + binlogviz flashback):

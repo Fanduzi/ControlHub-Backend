@@ -255,6 +255,15 @@ func TestComposeAndSystemdDeploymentArtifacts(t *testing.T) {
 	if !slices.Contains(bsSvc.CapDrop, "ALL") || !slices.Contains(bsSvc.SecurityOpt, "no-new-privileges:true") {
 		t.Fatalf("binlog-server missing cap_drop/no-new-privileges hardening")
 	}
+	if bsSvc.Environment["BINLOG_SERVER_API_AUTH_ENABLED"] != "true" ||
+		bsSvc.Environment["BINLOG_SERVER_API_AUTH_MODE"] != "bearer" ||
+		bsSvc.Environment["BINLOG_SERVER_API_AUTH_PROTECT_API"] != "true" ||
+		!strings.HasPrefix(bsSvc.Environment["BINLOG_SERVER_API_AUTH_BEARER_TOKEN"], "${") {
+		t.Fatalf("binlog-server must enable authenticated bearer mode via env interpolation, got env=%+v", bsSvc.Environment)
+	}
+	if !slices.Contains(bsSvc.Volumes, "controlhub_binlog_server_data:/var/lib/binlog-server") {
+		t.Fatalf("binlog-server must mount data volume at /var/lib/binlog-server, got %v", bsSvc.Volumes)
+	}
 	for _, p := range bsSvc.Ports {
 		if !strings.HasPrefix(p, "127.0.0.1:") {
 			t.Fatalf("binlog-server port %q must bind strictly to loopback 127.0.0.1", p)

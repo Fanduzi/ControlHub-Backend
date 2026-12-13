@@ -108,11 +108,11 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 		jobKind = ctrlParams.RunnerJob.JobKind
 	}
 
-	var dur time.Duration
+	ghostDur := time.Duration(-1)
 	if curStartedRaw.Valid {
 		if st, pErr := parseMySQLUTCString(curStartedRaw.String); pErr == nil {
 			if d := dbNow.Sub(st); d >= 0 {
-				dur = d
+				ghostDur = d
 			}
 		}
 	}
@@ -121,10 +121,12 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 	switch jobKind {
 	case model.DDLRunnerJobKindFlashbackPlan:
 		resp, err = completeFlashbackPlanTx(ctx, tx, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, existingCoords, hasExistingCoords, req)
+		resp.Duration = -1
 	case model.DDLRunnerJobKindFlashbackApply:
 		resp, err = completeFlashbackApplyTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, &ctrlParams, req)
 	default:
 		resp, err = completeMySQLGhostTx(ctx, tx, dbNow, dbNowStr, curChange, execID, execKey, curStatus, initiatedBy, targetResID, runnerID, existingCoords, hasExistingCoords, req)
+		resp.Duration = ghostDur
 	}
 	if err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
@@ -132,7 +134,6 @@ func (r *DBDDLRunnerRepository) CompleteRunnerJobWithAudit(
 	resp.JobKind = jobKind
 	resp.Engine = curEngine
 	resp.ExecutionMode = curExecMode
-	resp.Duration = dur
 	return resp, nil
 }
 
@@ -264,6 +265,21 @@ func completeFlashbackApplyTx(
 	}
 	job := ctrlParams.RunnerJob
 	stepOrd := job.StepOrdinal
+	applyDur := time.Duration(-1)
+	if stepOrd > 0 {
+		var stepStartRaw sql.NullString
+		if sErr := tx.QueryRowContext(ctx, `
+			select date_format(started_at, '%Y-%m-%d %H:%i:%s.%f')
+			from change_sql_execution_steps
+			where execution_id = ? and step_ordinal = ? and attempt_number = 1
+		`, execID, stepOrd).Scan(&stepStartRaw); sErr == nil && stepStartRaw.Valid {
+			if st, pErr := parseMySQLUTCString(stepStartRaw.String); pErr == nil {
+				if d := dbNow.Sub(st); d >= 0 {
+					applyDur = d
+				}
+			}
+		}
+	}
 	actorID := initiatedBy
 	if job.RequestedByUserID > 0 {
 		actorID = job.RequestedByUserID
@@ -433,7 +449,7 @@ func completeFlashbackApplyTx(
 	if err := tx.Commit(); err != nil {
 		return model.DDLRunnerCompleteResponse{}, err
 	}
-	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: nextExecStatus}, nil
+	return model.DDLRunnerCompleteResponse{ExecutionID: execID, Status: nextExecStatus, Duration: applyDur}, nil
 }
 
 func completeMySQLGhostTx(

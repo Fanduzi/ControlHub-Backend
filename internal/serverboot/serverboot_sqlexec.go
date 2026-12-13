@@ -36,7 +36,11 @@ func buildSQLExecSubsystems(
 	planRepo := mysql.NewSQLExecPlanRepository(db)
 	execRepo := mysql.NewSQLExecRepository(db)
 	if metricsRegistry != nil {
-		execRepo.WithSweptUnknownObserver(func(engine, executionMode string) {
+		execRepo.WithSweptUnknownObserver(func(engine, executionMode string, isRollback bool) {
+			if isRollback {
+				metricsRegistry.RecordSQLExecRollback(engine, model.SQLExecStatusUnknown)
+				return
+			}
 			metricsRegistry.RecordSQLExecCompleted(engine, executionMode, model.SQLExecStatusUnknown, -1)
 		})
 	}
