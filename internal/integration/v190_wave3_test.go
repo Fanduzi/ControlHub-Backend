@@ -232,16 +232,34 @@ func buildRealBinlogvizBinary(t *testing.T) string {
 	if explicit := strings.TrimSpace(os.Getenv("CONTROLHUB_TEST_BINLOGVIZ_BIN")); explicit != "" {
 		return explicit
 	}
-	srcDir := "/Users/fan/GolangProjects/BinlogVisualizer"
-	if _, err := os.Stat(filepath.Join(srcDir, "go.mod")); err != nil {
-		t.Fatalf("BinlogVisualizer v0.48.1+ source not found at %s (set CONTROLHUB_TEST_BINLOGVIZ_BIN): %v", srcDir, err)
+	if p, err := exec.LookPath("binlogviz"); err == nil {
+		if err := exec.Command(p, "flashback", "--help").Run(); err == nil {
+			return p
+		}
 	}
-	outBin := filepath.Join(t.TempDir(), "binlogviz")
-	cmd := exec.Command("go", "build", "-C", srcDir, "-o", outBin, ".")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build real binlogviz binary from %s: %v\n%s", srcDir, err, string(out))
+	candidates := []string{}
+	if srcEnv := strings.TrimSpace(os.Getenv("CONTROLHUB_TEST_BINLOGVIZ_SRC")); srcEnv != "" {
+		candidates = append(candidates, srcEnv)
 	}
-	return outBin
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Clean(filepath.Join(wd, "..", "..", "..", "BinlogVisualizer")))
+	}
+	for _, srcDir := range candidates {
+		if _, err := os.Stat(filepath.Join(srcDir, "go.mod")); err != nil {
+			continue
+		}
+		outBin := filepath.Join(t.TempDir(), "binlogviz")
+		cmd := exec.Command("go", "build", "-C", srcDir, "-o", outBin, ".")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build real binlogviz binary from %s: %v\n%s", srcDir, err, string(out))
+		}
+		return outBin
+	}
+	if os.Getenv("CI") != "" {
+		t.Fatal("binlogviz v0.48.1+ binary is required in CI (set CONTROLHUB_TEST_BINLOGVIZ_BIN)")
+	}
+	t.Skip("binlogviz v0.48.1+ with flashback support not found on PATH or sibling BinlogVisualizer checkout (set CONTROLHUB_TEST_BINLOGVIZ_BIN)")
+	return ""
 }
 
 func locateRealMySQLClient(t *testing.T) string {
