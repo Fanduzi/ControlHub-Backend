@@ -419,10 +419,33 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 		"name": "V150 DB Diag RO", "engine": "mysql", "credentialKind": "diagnostic_ro", "dsn": dbDiagDSN,
 	})
 	if dbDiagRec.Code != http.StatusCreated {
-		t.Fatalf("8/8 seed db_diagnostic_credentials: %d %s", dbDiagRec.Code, dbDiagRec.Body.String())
+		t.Fatalf("8/9 seed db_diagnostic_credentials: %d %s", dbDiagRec.Code, dbDiagRec.Body.String())
 	}
 	var dbDiagCreated model.DBDiagCredential
 	_ = json.Unmarshal(dbDiagRec.Body.Bytes(), &dbDiagCreated)
+
+	// 9. db_execution_credentials (v1.9.0 secret table #9)
+	execCIRes := doWave2JSON(t, routerV1, http.MethodPost, "/resources", adminTokenV1, map[string]any{
+		"resourceType": "database_instance", "resourceSubtype": "mysql",
+		"name": "v190-vault-exec-db", "displayName": "V190 Vault Exec DB",
+		"environmentId": stgEnvID, "ownerId": 1, "lifecycleStatus": "running", "healthStatus": "healthy", "source": "manual",
+		"profile": map[string]any{"engine": "mysql", "host": "93.184.216.34", "port": 3306},
+	})
+	if execCIRes.Code != http.StatusCreated {
+		t.Fatalf("9/9 seed db_execution_credentials CI: %d %s", execCIRes.Code, execCIRes.Body.String())
+	}
+	var execCI model.Resource
+	_ = json.Unmarshal(execCIRes.Body.Bytes(), &execCI)
+	const dbExecDSN = "exec_rw:v190-vault-secret@tcp(93.184.216.34:3306)/appdb?tls=true"
+	dbExecRec := doWave2JSON(t, routerV1, http.MethodPost, "/admin/db-execution-credentials", adminTokenV1, map[string]any{
+		"name": "V190 DB Exec RW", "resourceId": execCI.ID, "engine": "mysql",
+		"allowedDatabases": []string{"appdb"}, "allowedModes": []string{"dml_single_tx"}, "dsn": dbExecDSN,
+	})
+	if dbExecRec.Code != http.StatusCreated {
+		t.Fatalf("9/9 seed db_execution_credentials: %d %s", dbExecRec.Code, dbExecRec.Body.String())
+	}
+	var dbExecCreated model.DBExecCredential
+	_ = json.Unmarshal(dbExecRec.Body.Bytes(), &dbExecCreated)
 
 	// Verify baseline KMS status & self-test under env (cv1.k1).
 	stV1Rec := doBearer(t, routerV1, http.MethodGet, "/admin/security/kms-status", adminTokenV1)
@@ -433,7 +456,7 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 	if err := json.Unmarshal(stV1Rec.Body.Bytes(), &stV1); err != nil {
 		t.Fatalf("decode kms-status v1: %v", err)
 	}
-	if stV1.Provider != "env" || stV1.ActiveEnvelopeVersion != "cv1" || stV1.PrimaryKeyID != "k1" || stV1.TotalSecrets != 8 || stV1.TotalLegacySecrets != 0 || len(stV1.Tables) != 8 {
+	if stV1.Provider != "env" || stV1.ActiveEnvelopeVersion != "cv1" || stV1.PrimaryKeyID != "k1" || stV1.TotalSecrets != 9 || stV1.TotalLegacySecrets != 0 || len(stV1.Tables) != 9 {
 		t.Fatalf("unexpected env kms-status: %+v", stV1)
 	}
 
@@ -488,8 +511,8 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 	}
 	var stPre model.KMSStatusResponse
 	_ = json.Unmarshal(stPreRec.Body.Bytes(), &stPre)
-	if stPre.Provider != "vault_transit" || stPre.ActiveEnvelopeVersion != "ev1" || stPre.PrimaryKeyID != logicalKeyID || !stPre.Healthy || stPre.TotalSecrets != 8 || stPre.TotalLegacySecrets != 8 {
-		t.Fatalf("expected 8 legacy secrets before Vault rewrap, got %+v", stPre)
+	if stPre.Provider != "vault_transit" || stPre.ActiveEnvelopeVersion != "ev1" || stPre.PrimaryKeyID != logicalKeyID || !stPre.Healthy || stPre.TotalSecrets != 9 || stPre.TotalLegacySecrets != 9 {
+		t.Fatalf("expected 9 legacy secrets before Vault rewrap, got %+v", stPre)
 	}
 	if strings.Contains(stPreRec.Body.String(), vaultToken) {
 		t.Fatal("GET /admin/security/kms-status leaked Vault token!")
@@ -515,8 +538,8 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rewrapRec.Body.Bytes(), &rewrapRes); err != nil {
 		t.Fatalf("decode unified rewrap result: %v", err)
 	}
-	if rewrapRes.Provider != "vault_transit" || rewrapRes.ActiveEnvelopeVersion != "ev1" || rewrapRes.PrimaryKeyID != logicalKeyID || rewrapRes.RewrappedCount != 8 || rewrapRes.SkippedCount != 0 || len(rewrapRes.Tables) != 8 {
-		t.Fatalf("expected all 8 tables rewrapped (1 each), got %+v", rewrapRes)
+	if rewrapRes.Provider != "vault_transit" || rewrapRes.ActiveEnvelopeVersion != "ev1" || rewrapRes.PrimaryKeyID != logicalKeyID || rewrapRes.RewrappedCount != 9 || rewrapRes.SkippedCount != 0 || len(rewrapRes.Tables) != 9 {
+		t.Fatalf("expected all 9 tables rewrapped (1 each), got %+v", rewrapRes)
 	}
 	for _, tbl := range rewrapRes.Tables {
 		if tbl.RewrappedCount != 1 {
@@ -555,12 +578,21 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 	if err := db.QueryRow(`SELECT secret_ref FROM db_diagnostic_credentials WHERE id = ?`, dbDiagCreated.ID).Scan(&dbDiagSecretRef); err != nil {
 		t.Fatalf("query db_diagnostic_credentials secret_ref: %v", err)
 	}
+	dbExecCT := assertCiphertextPrefix("db_execution_credentials", `SELECT dsn_ciphertext FROM db_execution_credentials WHERE id = ?`, dbExecCreated.ID)
+	var dbExecSecretRef string
+	var dbExecPolicyVerAfterVault uint64
+	if err := db.QueryRow(`SELECT secret_ref, policy_version FROM db_execution_credentials WHERE id = ?`, dbExecCreated.ID).Scan(&dbExecSecretRef, &dbExecPolicyVerAfterVault); err != nil {
+		t.Fatalf("query db_execution_credentials secret_ref/policy_version: %v", err)
+	}
+	if dbExecPolicyVerAfterVault != dbExecCreated.PolicyVersion {
+		t.Fatalf("Vault rewrap must preserve db_execution_credentials.policy_version=%d, got %d", dbExecCreated.PolicyVersion, dbExecPolicyVerAfterVault)
+	}
 
 	// Re-check kms-status: totalLegacySecrets MUST be 0!
 	stPostRec := doBearer(t, routerVault, http.MethodGet, "/admin/security/kms-status", adminTokenVault)
 	var stPost model.KMSStatusResponse
 	_ = json.Unmarshal(stPostRec.Body.Bytes(), &stPost)
-	if stPost.TotalSecrets != 8 || stPost.TotalLegacySecrets != 0 {
+	if stPost.TotalSecrets != 9 || stPost.TotalLegacySecrets != 0 {
 		t.Fatalf("expected 0 legacy secrets after Vault rewrap, got %+v", stPost)
 	}
 
@@ -629,6 +661,9 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 	if got, err := partsVaultOnly.VaultKeyring.Decrypt(service.DBDiagCredentialAAD(dbDiagCreated.CredentialKind, dbDiagSecretRef), dbDiagCT); err != nil || got != dbDiagDSN {
 		t.Fatalf("decrypt db_diagnostic_credentials under ev1: got=%q err=%v", got, err)
 	}
+	if got, err := partsVaultOnly.VaultKeyring.Decrypt(service.DBExecCredentialAAD(dbExecSecretRef), dbExecCT); err != nil || got != dbExecDSN {
+		t.Fatalf("decrypt db_execution_credentials under ev1: got=%q err=%v", got, err)
+	}
 
 	// Step C: Rollback ev1 -> env (cv1.k2) via CLI opscli.RunVaultRewrapWithLegacyWebhookSecret using LegacyProvider=vault_transit!
 	rollbackCfg := config.Config{
@@ -658,8 +693,15 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CLI rollback ev1 -> env(cv1.k2): %v", err)
 	}
-	if cliRollbackRes.PrimaryKeyID != "k2" || cliRollbackRes.RewrappedCount != 8 {
-		t.Fatalf("expected CLI rollback to rewrap all 8 tables to k2, got %+v", cliRollbackRes)
+	if cliRollbackRes.PrimaryKeyID != "k2" || cliRollbackRes.RewrappedCount != 9 {
+		t.Fatalf("expected CLI rollback to rewrap all 9 tables to k2, got %+v", cliRollbackRes)
+	}
+	var dbExecPolicyVerAfterRollback uint64
+	if err := db.QueryRow(`SELECT policy_version FROM db_execution_credentials WHERE id = ?`, dbExecCreated.ID).Scan(&dbExecPolicyVerAfterRollback); err != nil {
+		t.Fatalf("query db_execution_credentials policy_version after rollback: %v", err)
+	}
+	if dbExecPolicyVerAfterRollback != dbExecCreated.PolicyVersion {
+		t.Fatalf("Vault->env rollback rewrap must preserve db_execution_credentials.policy_version=%d, got %d", dbExecCreated.PolicyVersion, dbExecPolicyVerAfterRollback)
 	}
 
 	// Shut down the mock Vault server completely!
@@ -682,7 +724,7 @@ func TestV150Wave1_All7Tables_EnvToMockKMS_And_Rollback_EndToEnd(t *testing.T) {
 	stRollbackRec := doBearer(t, routerRollbackEnv, http.MethodGet, "/admin/security/kms-status", adminTokenRollback)
 	var stRollback model.KMSStatusResponse
 	_ = json.Unmarshal(stRollbackRec.Body.Bytes(), &stRollback)
-	if stRollback.Provider != "env" || stRollback.PrimaryKeyID != "k2" || stRollback.TotalSecrets != 8 || stRollback.TotalLegacySecrets != 0 {
+	if stRollback.Provider != "env" || stRollback.PrimaryKeyID != "k2" || stRollback.TotalSecrets != 9 || stRollback.TotalLegacySecrets != 0 {
 		t.Fatalf("expected 0 legacy secrets under pure env k2 after rollback, got %+v", stRollback)
 	}
 

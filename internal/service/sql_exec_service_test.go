@@ -1,0 +1,629 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/sqlexec"
+)
+
+func newTestExecKeyring(t *testing.T) *credvault.Keyring {
+	t.Helper()
+	var key [credvault.KeySizeBytes]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		t.Fatalf("rand key: %v", err)
+	}
+	kr, err := credvault.NewKeyring("k1", key[:], nil)
+	if err != nil {
+		t.Fatalf("new keyring: %v", err)
+	}
+	return kr
+}
+
+type stubDBExecCredRepo struct {
+	creds          map[uint64]model.DBExecCredentialRecord
+	liveRes        map[uint64]DBExecLiveResourceInfo
+	nextID         uint64
+	lastUpdateIn   DBExecCredentialUpdateInput
+	lastTestAudit  bool
+	testAuditCount int
+}
+
+func (r *stubDBExecCredRepo) ListCredentials(context.Context) ([]model.DBExecCredential, error) {
+	out := make([]model.DBExecCredential, 0, len(r.creds))
+	for _, c := range r.creds {
+		out = append(out, c.DBExecCredential)
+	}
+	return out, nil
+}
+
+func (r *stubDBExecCredRepo) GetCredentialByID(_ context.Context, id uint64) (*model.DBExecCredentialRecord, error) {
+	c, ok := r.creds[id]
+	if !ok {
+		return nil, ErrDBExecCredentialNotFound
+	}
+	cp := c
+	return &cp, nil
+}
+
+func (r *stubDBExecCredRepo) GetLiveResourceInfo(_ context.Context, resourceID uint64) (*DBExecLiveResourceInfo, error) {
+	info, ok := r.liveRes[resourceID]
+	if !ok {
+		return nil, nil
+	}
+	cp := info
+	return &cp, nil
+}
+
+func (r *stubDBExecCredRepo) CreateCredentialWithAudit(_ context.Context, _ uint64, rec model.DBExecCredentialRecord, now time.Time) (model.DBExecCredential, error) {
+	r.nextID++
+	rec.ID = r.nextID
+	rec.Version = 1
+	rec.PolicyVersion = 1
+	rec.RotatedAt = now
+	rec.CreatedAt = now
+	rec.UpdatedAt = now
+	r.creds[rec.ID] = rec
+	return rec.DBExecCredential, nil
+}
+
+func (r *stubDBExecCredRepo) UpdateCredentialWithAudit(_ context.Context, actorID, id uint64, in DBExecCredentialUpdateInput) (model.DBExecCredential, error) {
+	r.lastUpdateIn = in
+	cur, ok := r.creds[id]
+	if !ok {
+		return model.DBExecCredential{}, ErrDBExecCredentialNotFound
+	}
+	cur.Name = in.Name
+	cur.BoundHost = in.BoundHost
+	cur.BoundPort = in.BoundPort
+	cur.AllowedDatabases = in.AllowedDatabases
+	cur.AllowedModes = in.AllowedModes
+	cur.MaxDMLRowsPerChange = in.MaxDMLRowsPerChange
+	cur.Enabled = in.Enabled
+	cur.Version++
+	if in.PolicyChanged {
+		cur.PolicyVersion++
+	}
+	if in.NewCiphertext != nil {
+		cur.DSNCiphertext = *in.NewCiphertext
+		cur.KeyID = *in.NewKeyID
+	}
+	cur.UpdatedByUserID = &actorID
+	cur.UpdatedAt = in.Now
+	r.creds[id] = cur
+	return cur.DBExecCredential, nil
+}
+
+func (r *stubDBExecCredRepo) DeleteCredentialWithAudit(_ context.Context, _ uint64, id uint64) error {
+	delete(r.creds, id)
+	return nil
+}
+
+func (r *stubDBExecCredRepo) RecordCredentialTestAudit(_ context.Context, _, _, _ uint64, _, _ string, reachable bool) error {
+	r.lastTestAudit = reachable
+	r.testAuditCount++
+	return nil
+}
+
+type stubSQLExecPlanRepo struct {
+	parent    SQLExecPlanCompileParent
+	savedIn   *SQLExecPlanSaveInput
+	savedPlan model.ChangeSQLExecutionPlan
+}
+
+func (r *stubSQLExecPlanRepo) GetPlanCompileParent(context.Context, uint64, *uint64) (SQLExecPlanCompileParent, error) {
+	return r.parent, nil
+}
+
+func (r *stubSQLExecPlanRepo) ValidatePlanTargetBinding(context.Context, SQLExecPlanCompileParent, uint64) error {
+	return nil
+}
+
+func (r *stubSQLExecPlanRepo) ListExecutionPlans(context.Context, uint64, int, int) ([]model.ChangeSQLExecutionPlan, int, *string, error) {
+	if r.savedPlan.ID == 0 {
+		return []model.ChangeSQLExecutionPlan{}, 0, r.parent.EnvironmentTier, nil
+	}
+	return []model.ChangeSQLExecutionPlan{r.savedPlan}, 1, r.parent.EnvironmentTier, nil
+}
+
+func (r *stubSQLExecPlanRepo) SaveExecutionPlanWithAudit(_ context.Context, actor AuthenticatedUser, changeID uint64, in SQLExecPlanSaveInput) (model.ChangeSQLExecutionPlan, error) {
+	cp := in
+	r.savedIn = &cp
+	preID := in.PrecheckID
+	if preID == 0 {
+		preID = 99
+	}
+	sha := sqlexec.ComputePlanSHA256(sqlexec.PlanHashInput{
+		ChangeRequestID:             changeID,
+		PrecheckID:                  preID,
+		ChangeSpecSHA256:            in.ExpectedChangeSpecSHA256,
+		OriginalSQLSHA256:           in.OriginalSQLSHA256,
+		PhysicalEngine:              in.PhysicalEngine,
+		TargetResourceID:            in.TargetResourceID,
+		TargetEnvironmentTier:       in.TargetEnvironmentTier,
+		DatabaseName:                in.DatabaseName,
+		SchemaName:                  in.SchemaName,
+		ExecCredentialID:            in.ExecCredentialID,
+		ExecCredentialPolicyVersion: in.ExecCredentialPolicyVersion,
+		ExecutionMode:               in.ExecutionMode,
+		RenderedSteps:               in.RenderedSteps,
+		Bounds:                      in.Bounds,
+	})
+	plan := model.ChangeSQLExecutionPlan{
+		ID:                          10,
+		ChangeRequestID:             changeID,
+		PrecheckID:                  preID,
+		ChangeSpecSHA256:            in.ExpectedChangeSpecSHA256,
+		OriginalSQLSHA256:           in.OriginalSQLSHA256,
+		PlanSHA256:                  sha,
+		PhysicalEngine:              in.PhysicalEngine,
+		ServerFlavor:                in.ServerFlavor,
+		EngineVersion:               in.EngineVersion,
+		TargetResourceID:            in.TargetResourceID,
+		TargetEnvironmentTier:       in.TargetEnvironmentTier,
+		DatabaseName:                in.DatabaseName,
+		SchemaName:                  in.SchemaName,
+		ExecCredentialID:            in.ExecCredentialID,
+		ExecCredentialPolicyVersion: in.ExecCredentialPolicyVersion,
+		ExecutionMode:               in.ExecutionMode,
+		RenderedSteps:               in.RenderedSteps,
+		Bounds:                      in.Bounds,
+		ExternalAudit:               in.ExternalAudit,
+		CreatedByUserID:             actor.ID,
+		CreatedAt:                   in.Now,
+	}
+	r.savedPlan = plan
+	return plan, nil
+}
+
+type stubDeltaScopeAuditor struct {
+	resp *model.SQLExecExternalAudit
+}
+
+func (a *stubDeltaScopeAuditor) Audit(context.Context, string, string, string, string) *model.SQLExecExternalAudit {
+	return a.resp
+}
+
+type stubStepUpVerifier struct {
+	proof    string
+	err      error
+	called   int
+	lastCode string
+}
+
+func (v *stubStepUpVerifier) VerifyStepUpTOTP(_ context.Context, _ uint64, code string) (string, error) {
+	v.called++
+	v.lastCode = code
+	if v.err != nil {
+		return "", v.err
+	}
+	if code == "" {
+		return "", ErrDBRemediationStepUpRequired
+	}
+	return v.proof, nil
+}
+
+func (v *stubStepUpVerifier) IsUserMFAEnabled(context.Context, uint64) (bool, error) {
+	return true, nil
+}
+
+type stubSQLExecRepo struct {
+	preflight      SQLExecAdmitPreflight
+	admitProof     string
+	reconcileProof string
+	claimed        *SQLExecClaimedRun
+	dispatchCtx    *SQLExecDispatchContext
+	finalized      *SQLExecFinalizeInput
+	sweptCount     int
+}
+
+func (r *stubSQLExecRepo) GetAdmitPreflight(context.Context, uint64) (SQLExecAdmitPreflight, error) {
+	return r.preflight, nil
+}
+
+func (r *stubSQLExecRepo) GetExecutionByChangeID(context.Context, uint64) (model.ChangeSQLExecution, *string, string, error) {
+	return model.ChangeSQLExecution{ID: 1, Status: model.SQLExecStatusQueued}, r.preflight.ParentEnvironmentTier, r.preflight.TargetEnvironmentTier, nil
+}
+
+func (r *stubSQLExecRepo) AdmitExecutionWithAudit(_ context.Context, _ AuthenticatedUser, changeID uint64, _ model.ChangeSQLExecutionAdmitRequest, proof string) (model.ChangeSQLExecution, error) {
+	r.admitProof = proof
+	return model.ChangeSQLExecution{ID: 1, ChangeRequestID: changeID, Status: model.SQLExecStatusQueued}, nil
+}
+
+func (r *stubSQLExecRepo) ReconcileUnknownExecutionWithAudit(_ context.Context, _ AuthenticatedUser, changeID uint64, finalOutcome, note, proof string) (model.ChangeSQLExecution, error) {
+	r.reconcileProof = proof
+	return model.ChangeSQLExecution{ID: 1, ChangeRequestID: changeID, Status: finalOutcome, ReconciliationNote: &note}, nil
+}
+
+func (r *stubSQLExecRepo) ClaimNextQueuedExecution(context.Context, string, time.Duration) (*SQLExecClaimedRun, error) {
+	c := r.claimed
+	r.claimed = nil
+	return c, nil
+}
+
+func (r *stubSQLExecRepo) LoadDispatchContext(context.Context, uint64) (*SQLExecDispatchContext, error) {
+	return r.dispatchCtx, nil
+}
+
+func (r *stubSQLExecRepo) RenewExecutionLease(context.Context, uint64, string, uint64, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (r *stubSQLExecRepo) FinalizeExecutionWithAudit(_ context.Context, in SQLExecFinalizeInput) error {
+	cp := in
+	r.finalized = &cp
+	return nil
+}
+
+func (r *stubSQLExecRepo) SweepExpiredRunningExecutions(context.Context) (int, error) {
+	return r.sweptCount, nil
+}
+
+func TestDBExecCredentialServiceLifecycleAndPolicyVersion(t *testing.T) {
+	kr := newTestExecKeyring(t)
+	repo := &stubDBExecCredRepo{
+		creds: make(map[uint64]model.DBExecCredentialRecord),
+		liveRes: map[uint64]DBExecLiveResourceInfo{
+			7: {
+				ResourceID:      7,
+				ResourceName:    "orders-db",
+				ResourceType:    "database_instance",
+				EnvironmentID:   1,
+				EnvironmentTier: model.EnvironmentTierStaging,
+				ProfileEngine:   "mysql",
+				ProfileHost:     "10.10.0.5",
+				ProfilePort:     3306,
+			},
+		},
+	}
+	cfg := config.SQLExecConfig{IsProduction: false, AllowPrivate: true}
+	svc := NewDBExecCredentialService(repo, kr, cfg, nil).WithProbeFunc(func(context.Context, string, string, string, sqlexec.DSNPolicy, sqlexec.TargetPin) (sqlexec.CredentialProbeResult, error) {
+		return sqlexec.CredentialProbeResult{Engine: "mysql", ServerFlavor: "mysql", EngineVersion: "8.0.40"}, nil
+	})
+
+	admin := AuthenticatedUser{
+		ID:          1,
+		Role:        "admin",
+		AccessMode:  model.AccessModeGlobal,
+		AccessScope: model.AccessScope{Unrestricted: true},
+	}
+	scopedAdmin := AuthenticatedUser{
+		ID:         2,
+		Role:       "admin",
+		AccessMode: model.AccessModeScoped,
+	}
+
+	if _, err := svc.ListCredentials(context.Background(), scopedAdmin); !errors.Is(err, ErrQueryCredentialForbidden) {
+		t.Fatalf("scoped admin should be forbidden, got %v", err)
+	}
+
+	// Reject system DB in allowlist.
+	if _, err := svc.CreateCredential(context.Background(), admin, model.DBExecCredentialCreateRequest{
+		Name:             "bad-sys",
+		ResourceID:       7,
+		Engine:           "mysql",
+		AllowedDatabases: []string{"mysql"},
+		AllowedModes:     []string{model.SQLExecModeDMLSingleTX},
+		DSN:              "app:pw@tcp(10.10.0.5:3306)/appdb",
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("expected ErrValidationFailed for system db, got %v", err)
+	}
+
+	// Create valid credential.
+	created, err := svc.CreateCredential(context.Background(), admin, model.DBExecCredentialCreateRequest{
+		Name:             "orders-writer",
+		ResourceID:       7,
+		Engine:           "mysql",
+		AllowedDatabases: []string{"appdb"},
+		AllowedModes:     []string{model.SQLExecModeDMLSingleTX},
+		DSN:              "app:pw@tcp(10.10.0.5:3306)/appdb",
+	})
+	if err != nil {
+		t.Fatalf("create credential: %v", err)
+	}
+	if created.PolicyVersion != 1 || created.BoundHost != "10.10.0.5" || created.BoundPort != 3306 {
+		t.Fatalf("unexpected created credential: %+v", created)
+	}
+
+	// Name-only edit does NOT bump policy_version.
+	renamed := "orders-writer-v2"
+	u1, err := svc.UpdateCredential(context.Background(), admin, created.ID, model.DBExecCredentialUpdateRequest{Name: &renamed})
+	if err != nil {
+		t.Fatalf("rename update: %v", err)
+	}
+	if u1.PolicyVersion != 1 || u1.Version != 2 {
+		t.Fatalf("expected version=2 policy_version=1 on rename, got v=%d pv=%d", u1.Version, u1.PolicyVersion)
+	}
+
+	// Database allowlist edit DOES bump policy_version.
+	newDBs := []string{"appdb", "billing"}
+	u2, err := svc.UpdateCredential(context.Background(), admin, created.ID, model.DBExecCredentialUpdateRequest{AllowedDatabases: &newDBs})
+	if err != nil {
+		t.Fatalf("policy update: %v", err)
+	}
+	if u2.PolicyVersion != 2 || u2.Version != 3 {
+		t.Fatalf("expected version=3 policy_version=2 on allowlist change, got v=%d pv=%d", u2.Version, u2.PolicyVersion)
+	}
+
+	// Test credential connectivity.
+	res, err := svc.TestCredential(context.Background(), admin, created.ID)
+	if err != nil || !res.Reachable || res.EngineVersion != "8.0.40" || repo.testAuditCount != 1 {
+		t.Fatalf("unexpected test result: %+v err=%v audits=%d", res, err, repo.testAuditCount)
+	}
+}
+
+func TestSQLExecPlanServiceCompileAndDeltaScopeGate(t *testing.T) {
+	kr := newTestExecKeyring(t)
+	secretRef := "0123456789abcdef0123456789abcdef"
+	ct, kid, err := kr.EncryptContext(context.Background(), DBExecCredentialAAD(secretRef), "app:pw@tcp(10.10.0.5:3306)/appdb")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+
+	credRepo := &stubDBExecCredRepo{
+		creds: map[uint64]model.DBExecCredentialRecord{
+			1: {
+				DBExecCredential: model.DBExecCredential{
+					ID:                  1,
+					Name:                "orders-writer",
+					ResourceID:          7,
+					Engine:              "mysql",
+					BoundHost:           "10.10.0.5",
+					BoundPort:           3306,
+					AllowedDatabases:    []string{"appdb"},
+					AllowedModes:        []string{model.SQLExecModeDMLSingleTX},
+					MaxDMLRowsPerChange: 500,
+					KeyID:               kid,
+					Enabled:             true,
+					PolicyVersion:       2,
+				},
+				SecretRef:     secretRef,
+				DSNCiphertext: ct,
+			},
+		},
+		liveRes: map[uint64]DBExecLiveResourceInfo{
+			7: {
+				ResourceID:      7,
+				ResourceType:    "database_instance",
+				EnvironmentTier: model.EnvironmentTierStaging,
+				ProfileEngine:   "mysql",
+				ProfileHost:     "10.10.0.5",
+				ProfilePort:     3306,
+			},
+		},
+	}
+	tier := model.EnvironmentTierStaging
+	planRepo := &stubSQLExecPlanRepo{
+		parent: SQLExecPlanCompileParent{
+			ChangeID:         42,
+			ChangeStatus:     model.ChangeStatusDraft,
+			ChangeSpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			EnvironmentTier:  &tier,
+		},
+	}
+
+	fakeMeta := sqlexec.TableSafetyMetadata{
+		Engine:             "mysql",
+		ServerFlavor:       "mysql",
+		EngineVersion:      "8.0.40",
+		DatabaseName:       "appdb",
+		TableName:          "orders",
+		Exists:             true,
+		IsBaseTable:        true,
+		StorageEngine:      "InnoDB",
+		PrimaryKeyColumns:  []string{"id"},
+		PrimaryKeyDataType: "int64",
+		Columns: map[string]sqlexec.ColumnMeta{
+			"id":     {Name: "id", DataType: "bigint"},
+			"status": {Name: "status", DataType: "varchar"},
+		},
+	}
+
+	actor := AuthenticatedUser{ID: 5, Role: "editor"}
+	cfg := config.SQLExecConfig{IsProduction: false, AllowPrivate: true}
+
+	// DeltaScope reject blocks plan compilation.
+	rejectAud := &stubDeltaScopeAuditor{resp: &model.SQLExecExternalAudit{
+		Provider: "deltascope",
+		Status:   "audited",
+		Verdict:  "reject",
+		Summary:  &model.SQLExecExternalAuditSummary{Statements: 1, Blockers: 1},
+	}}
+	svcReject := NewSQLExecPlanService(planRepo, credRepo, kr, cfg, rejectAud, nil).WithTableInspector(
+		func(context.Context, string, string, string, string, string, sqlexec.DSNPolicy, sqlexec.TargetPin) (sqlexec.TableSafetyMetadata, error) {
+			return fakeMeta, nil
+		},
+	)
+	if _, err := svcReject.CompileAndAttach(context.Background(), actor, 42, model.ChangeSQLExecutionPlanCreateRequest{
+		SQL:              "UPDATE orders SET status = 'archived' WHERE id IN (1, 2)",
+		ExecCredentialID: 1,
+		DatabaseName:     "appdb",
+	}); !errors.Is(err, ErrSQLExecPlanRejected) {
+		t.Fatalf("expected ErrSQLExecPlanRejected on DeltaScope reject, got %v", err)
+	}
+
+	// DeltaScope pass attaches externalAudit and produces deterministic plan_sha256.
+	passAud := &stubDeltaScopeAuditor{resp: &model.SQLExecExternalAudit{
+		Provider: "deltascope",
+		Status:   "audited",
+		Verdict:  "pass",
+		Summary:  &model.SQLExecExternalAuditSummary{Statements: 1},
+	}}
+	svcPass := NewSQLExecPlanService(planRepo, credRepo, kr, cfg, passAud, nil).WithTableInspector(
+		func(context.Context, string, string, string, string, string, sqlexec.DSNPolicy, sqlexec.TargetPin) (sqlexec.TableSafetyMetadata, error) {
+			return fakeMeta, nil
+		},
+	)
+	plan, err := svcPass.CompileAndAttach(context.Background(), actor, 42, model.ChangeSQLExecutionPlanCreateRequest{
+		SQL:              "UPDATE orders SET status = 'archived' WHERE id IN (1, 2)",
+		ExecCredentialID: 1,
+		DatabaseName:     "appdb",
+	})
+	if err != nil {
+		t.Fatalf("compile plan: %v", err)
+	}
+	if plan.ExternalAudit == nil || plan.ExternalAudit.Verdict != "pass" || len(plan.RenderedSteps) != 1 || !model.IsValidLowerHex64(plan.PlanSHA256) {
+		t.Fatalf("unexpected compiled plan: %+v", plan)
+	}
+	if planRepo.savedIn == nil || planRepo.savedIn.AutoPrecheck == nil {
+		t.Fatalf("expected AutoPrecheck to be populated for inline SQL")
+	}
+
+	// Cap above credential limit is rejected.
+	tooHigh := uint32(501)
+	if _, err := svcPass.CompileAndAttach(context.Background(), actor, 42, model.ChangeSQLExecutionPlanCreateRequest{
+		SQL:              "UPDATE orders SET status = 'archived' WHERE id = 1",
+		ExecCredentialID: 1,
+		DatabaseName:     "appdb",
+		MaxAffectedRows:  &tooHigh,
+	}); !errors.Is(err, ErrSQLExecPlanRejected) {
+		t.Fatalf("expected ErrSQLExecPlanRejected for cap > cred limit, got %v", err)
+	}
+}
+
+func TestSQLExecServiceStepUpAndReconcile(t *testing.T) {
+	prodTier := model.EnvironmentTierProduction
+	planID := uint64(10)
+	planSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	repo := &stubSQLExecRepo{
+		preflight: SQLExecAdmitPreflight{
+			ChangeID:              42,
+			ChangeStatus:          model.ChangeStatusApproved,
+			ExecutionKind:         model.ChangeExecutionKindManagedSQL,
+			ParentEnvironmentTier: &prodTier,
+			ApprovedPlanID:        &planID,
+			ApprovedPlanSHA256:    planSHA,
+			TargetEnvironmentTier: prodTier,
+		},
+	}
+	stepUp := &stubStepUpVerifier{proof: "totp:12345:0123456789abcdef"}
+	svc := NewSQLExecService(repo, stepUp, nil)
+
+	ctx := WithActorMFAState(context.Background(), true, true)
+	editor := AuthenticatedUser{ID: 5, Role: "editor"}
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+
+	// Stale plan hash rejected BEFORE consuming Step-Up TOTP.
+	if _, err := svc.AdmitExecution(ctx, editor, 42, model.ChangeSQLExecutionAdmitRequest{
+		ExpectedPlanSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		TOTPCode:           "123456",
+	}); !errors.Is(err, ErrSQLExecPlanMismatch) {
+		t.Fatalf("expected ErrSQLExecPlanMismatch, got %v", err)
+	}
+	if stepUp.called != 0 {
+		t.Fatalf("expected Step-Up TOTP not to be consumed on stale plan hash, called=%d", stepUp.called)
+	}
+
+	// Production admission without TOTP fails closed with ErrSQLExecStepUpRequired.
+	if _, err := svc.AdmitExecution(ctx, editor, 42, model.ChangeSQLExecutionAdmitRequest{
+		ExpectedPlanSHA256: planSHA,
+	}); !errors.Is(err, ErrSQLExecStepUpRequired) {
+		t.Fatalf("expected ErrSQLExecStepUpRequired, got %v", err)
+	}
+
+	// Production admission with TOTP succeeds and passes proof ref.
+	if _, err := svc.AdmitExecution(ctx, editor, 42, model.ChangeSQLExecutionAdmitRequest{
+		ExpectedPlanSHA256: planSHA,
+		TOTPCode:           "654321",
+	}); err != nil {
+		t.Fatalf("expected prod admission with TOTP to succeed, got %v", err)
+	}
+	if repo.admitProof != stepUp.proof {
+		t.Fatalf("expected proof %q, got %q", stepUp.proof, repo.admitProof)
+	}
+
+	// Reconcile requires admin and unknown status + valid note + prod TOTP.
+	repo.preflight.ExecutionStatus = model.SQLExecStatusUnknown
+	if _, err := svc.ReconcileExecution(ctx, editor, 42, model.ChangeSQLExecutionReconcileRequest{
+		FinalOutcome: model.SQLExecStatusSucceeded,
+		Note:         "Verified committed via binlog inspection",
+		TOTPCode:     "654321",
+	}); !errors.Is(err, ErrQueryCredentialForbidden) {
+		t.Fatalf("expected non-admin reconcile forbidden, got %v", err)
+	}
+	if _, err := svc.ReconcileExecution(ctx, admin, 42, model.ChangeSQLExecutionReconcileRequest{
+		FinalOutcome: model.SQLExecStatusSucceeded,
+		Note:         "short",
+		TOTPCode:     "654321",
+	}); !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("expected short note validation error, got %v", err)
+	}
+	if _, err := svc.ReconcileExecution(ctx, admin, 42, model.ChangeSQLExecutionReconcileRequest{
+		FinalOutcome: model.SQLExecStatusSucceeded,
+		Note:         "Verified committed via binlog inspection",
+		TOTPCode:     "654321",
+	}); err != nil {
+		t.Fatalf("expected admin reconcile to succeed, got %v", err)
+	}
+	if repo.reconcileProof != stepUp.proof {
+		t.Fatalf("expected reconcile proof %q, got %q", stepUp.proof, repo.reconcileProof)
+	}
+}
+
+func TestSQLExecWorkerPreDispatchDriftAndSweep(t *testing.T) {
+	kr := newTestExecKeyring(t)
+	repo := &stubSQLExecRepo{
+		claimed: &SQLExecClaimedRun{
+			ExecutionID:                 11,
+			ExecutionKey:                "SQE-2026-000011",
+			ChangeRequestID:             42,
+			PlanID:                      10,
+			TargetResourceID:            7,
+			ExecCredentialID:            1,
+			ExecCredentialPolicyVersion: 2,
+			Engine:                      "mysql",
+			ExecutionMode:               model.SQLExecModeDMLSingleTX,
+			LeaseToken:                  "0123456789abcdef0123456789abcdef",
+			AttemptEpoch:                1,
+		},
+		dispatchCtx: &SQLExecDispatchContext{
+			Change:          model.ChangeRequest{ID: 42, Status: model.ChangeStatusExecuting},
+			ChangeSpecValid: true,
+			Plan: model.ChangeSQLExecutionPlan{
+				ID:                    10,
+				ExecutionMode:         model.SQLExecModeDMLSingleTX,
+				TargetEnvironmentTier: model.EnvironmentTierStaging,
+				RenderedSteps:         []model.SQLExecPlanStep{{Ordinal: 1, Kind: model.SQLExecModeDMLSingleTX}},
+			},
+			Credential: model.DBExecCredentialRecord{
+				DBExecCredential: model.DBExecCredential{
+					ID:            1,
+					ResourceID:    7,
+					Engine:        "mysql",
+					BoundHost:     "10.10.0.5",
+					BoundPort:     3306,
+					Enabled:       true,
+					PolicyVersion: 3, // drifted from 2!
+				},
+			},
+			LiveResource: DBExecLiveResourceInfo{
+				ResourceID:      7,
+				ResourceType:    "database_instance",
+				EnvironmentTier: model.EnvironmentTierStaging,
+				ProfileHost:     "10.10.0.5",
+				ProfilePort:     3306,
+			},
+		},
+		sweptCount: 2,
+	}
+
+	worker := NewSQLExecWorker(repo, kr, config.SQLExecConfig{}, nil, SQLExecWorkerOptions{WorkerID: "w-test"})
+	claimed, err := worker.RunOnce(context.Background())
+	if err != nil || !claimed {
+		t.Fatalf("expected claimed=true err=nil, got claimed=%v err=%v", claimed, err)
+	}
+	if repo.finalized == nil || repo.finalized.Outcome != model.SQLExecStatusFailed || repo.finalized.ErrorCode != model.SQLExecErrPlanMismatch {
+		t.Fatalf("expected pre-dispatch drift failure, got %+v", repo.finalized)
+	}
+
+	swept, err := worker.SweepOnce(context.Background())
+	if err != nil || swept != 2 {
+		t.Fatalf("expected swept=2, got %d err=%v", swept, err)
+	}
+}

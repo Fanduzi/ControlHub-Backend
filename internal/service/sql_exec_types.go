@@ -1,0 +1,200 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+)
+
+// Controlled service error sentinels for v1.9.0 Wave 1 Managed SQL Execution Engine.
+var (
+	ErrDBExecCredentialNotFound        = errors.New("database execution credential not found")
+	ErrDBExecCredentialConflict        = errors.New("database execution credential conflict")
+	ErrDBExecCredentialInUse           = errors.New("database execution credential is referenced by existing execution plans or executions")
+	ErrDBExecCredentialUnreachable     = errors.New("database execution credential target is unreachable")
+	ErrChangeManagedSQLUseExecutionAPI = errors.New("managed SQL changes must be started and completed via the SQL execution API")
+	ErrSQLExecPlanNotFound             = errors.New("SQL execution plan not found")
+	ErrSQLExecPlanRejected             = errors.New("SQL execution plan rejected by safety policy")
+	ErrSQLExecPlanMismatch             = errors.New("SQL execution plan, precheck, credential policy, or target endpoint no longer matches")
+	ErrSQLExecNotFound                 = errors.New("SQL execution not found")
+	ErrSQLExecInvalidState             = errors.New("SQL execution is not in a valid state for this operation")
+	ErrSQLExecTargetBusy               = errors.New("another active or unreconciled SQL execution holds the target database lock")
+	ErrSQLExecStepUpRequired           = errors.New("fresh TOTP step-up verification is required for production SQL execution")
+)
+
+// DBExecCredentialAAD returns the immutable Vault AES-256-GCM AAD binding for
+// db_execution_credentials.dsn_ciphertext (strictly isolated from query and diag AADs).
+func DBExecCredentialAAD(secretRef string) string {
+	return "db-exec-cred:" + secretRef
+}
+
+// DBExecCredentialRewrapRow carries the minimal fields needed for lock-free
+// optimistic CAS Vault rewrap of db_execution_credentials (secret table #9).
+type DBExecCredentialRewrapRow struct {
+	ID            uint64
+	SecretRef     string
+	DSNCiphertext string
+	KeyID         string
+}
+
+// DBExecLiveResourceInfo holds live CMDB metadata for a bound database_instance CI.
+type DBExecLiveResourceInfo struct {
+	ResourceID      uint64
+	ResourceName    string
+	ResourceType    string
+	Archived        bool
+	EnvironmentID   uint64
+	EnvironmentName string
+	EnvironmentTier string
+	OwnerID         *uint64
+	OwningTeamID    *uint64
+	ProfileEngine   string
+	ProfileHost     string
+	ProfilePort     int
+}
+
+// DBExecCredentialRepository persists Vault-sealed db_execution_credentials.
+type DBExecCredentialRepository interface {
+	ListCredentials(ctx context.Context) ([]model.DBExecCredential, error)
+	GetCredentialByID(ctx context.Context, id uint64) (*model.DBExecCredentialRecord, error)
+	GetLiveResourceInfo(ctx context.Context, resourceID uint64) (*DBExecLiveResourceInfo, error)
+	CreateCredentialWithAudit(ctx context.Context, actorUserID uint64, rec model.DBExecCredentialRecord, now time.Time) (model.DBExecCredential, error)
+	UpdateCredentialWithAudit(ctx context.Context, actorUserID, id uint64, update DBExecCredentialUpdateInput) (model.DBExecCredential, error)
+	DeleteCredentialWithAudit(ctx context.Context, actorUserID, id uint64) error
+	RecordCredentialTestAudit(ctx context.Context, actorUserID, credID, resourceID uint64, flavor, version string, reachable bool) error
+}
+
+// DBExecCredentialUpdateInput carries validated update fields for UpdateCredentialWithAudit.
+type DBExecCredentialUpdateInput struct {
+	Name                string
+	BoundHost           string
+	BoundPort           int
+	AllowedDatabases    []string
+	AllowedModes        []string
+	MaxDMLRowsPerChange uint32
+	Enabled             bool
+	NewCiphertext       *string
+	NewKeyID            *string
+	PolicyChanged       bool
+	LoadedVersion       uint64
+	ExpectedVersion     *uint64
+	Now                 time.Time
+}
+
+// SQLExecPlanCompileParent carries scoped parent change + source precheck state
+// loaded read-only prior to live target table inspection and DeltaScope HTTP audit.
+type SQLExecPlanCompileParent struct {
+	ChangeID           uint64
+	ChangeStatus       string
+	ChangeSpecSHA256   string
+	ChangeResourceID   *uint64
+	ScopeEnvironmentID *uint64
+	ScopeOwnerID       *uint64
+	EnvironmentTier    *string
+	Precheck           *model.ChangeSQLPrecheck
+}
+
+// SQLExecPlanSaveInput holds immutable compiled plan fields persisted atomically.
+type SQLExecPlanSaveInput struct {
+	ExpectedChangeSpecSHA256    string
+	PrecheckID                  uint64 // 0 when AutoPrecheck != nil
+	AutoPrecheck                *AttachSQLPrecheckInput
+	OriginalSQLSHA256           string
+	PhysicalEngine              string
+	ServerFlavor                string
+	EngineVersion               string
+	TargetResourceID            uint64
+	TargetEnvironmentTier       string
+	DatabaseName                string
+	SchemaName                  string
+	ExecCredentialID            uint64
+	ExecCredentialPolicyVersion uint64
+	ExecutionMode               string
+	RenderedSteps               []model.SQLExecPlanStep
+	Bounds                      model.SQLExecPlanBounds
+	ExternalAudit               *model.SQLExecExternalAudit
+	Now                         time.Time
+}
+
+// SQLExecPlanRepository persists immutable change_sql_execution_plans rows.
+type SQLExecPlanRepository interface {
+	GetPlanCompileParent(ctx context.Context, changeID uint64, explicitPrecheckID *uint64) (SQLExecPlanCompileParent, error)
+	ValidatePlanTargetBinding(ctx context.Context, parent SQLExecPlanCompileParent, targetResourceID uint64) error
+	ListExecutionPlans(ctx context.Context, changeID uint64, page, pageSize int) ([]model.ChangeSQLExecutionPlan, int, *string, error)
+	SaveExecutionPlanWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, in SQLExecPlanSaveInput) (model.ChangeSQLExecutionPlan, error)
+}
+
+// SQLExecAdmitPreflight carries scoped non-locking admission metadata so the
+// service can evaluate production Step-Up TOTP requirements before burning a
+// single-use TOTP step on malformed or out-of-scope requests.
+type SQLExecAdmitPreflight struct {
+	ChangeID              uint64
+	ChangeStatus          string
+	ExecutionKind         string
+	ParentEnvironmentTier *string
+	ApprovedPlanID        *uint64
+	ApprovedPlanSHA256    string
+	TargetEnvironmentTier string
+	ExecutionStatus       string
+}
+
+// SQLExecClaimedRun describes one execution row atomically leased by a worker.
+type SQLExecClaimedRun struct {
+	ExecutionID                 uint64
+	ExecutionKey                string
+	ChangeRequestID             uint64
+	PlanID                      uint64
+	TargetResourceID            uint64
+	ExecCredentialID            uint64
+	ExecCredentialPolicyVersion uint64
+	Engine                      string
+	ExecutionMode               string
+	LeaseToken                  string
+	AttemptEpoch                uint64
+}
+
+// SQLExecDispatchContext holds all live control-plane facts loaded by the
+// worker immediately prior to opening the isolated target write connection.
+type SQLExecDispatchContext struct {
+	Change          model.ChangeRequest
+	ChangeSpecValid bool
+	Plan            model.ChangeSQLExecutionPlan
+	Credential      model.DBExecCredentialRecord
+	LiveResource    DBExecLiveResourceInfo
+	BlockingFreezes []model.GovernanceWindow
+}
+
+// SQLExecFinalizeInput carries the worker's lease-fenced outcome update.
+type SQLExecFinalizeInput struct {
+	ExecutionID        uint64
+	ChangeRequestID    uint64
+	LeaseToken         string
+	AttemptEpoch       uint64
+	Outcome            string // succeeded, failed, unknown
+	RowsMatched        uint64
+	RowsAffected       uint64
+	BatchCount         uint32
+	RecoveryCoordsJSON json.RawMessage
+	TelemetryJSON      json.RawMessage
+	ErrorCode          string
+	ErrorSummary       string
+	Now                time.Time
+}
+
+// SQLExecRepository persists managed SQL execution admission, HA worker leasing,
+// finalization, expired-lease unknown sweeps, and admin reconciliation.
+type SQLExecRepository interface {
+	GetAdmitPreflight(ctx context.Context, changeID uint64) (SQLExecAdmitPreflight, error)
+	GetExecutionByChangeID(ctx context.Context, changeID uint64) (model.ChangeSQLExecution, *string, string, error)
+	AdmitExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionAdmitRequest, stepUpProofRef string) (model.ChangeSQLExecution, error)
+	ReconcileUnknownExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, finalOutcome, note, stepUpProofRef string) (model.ChangeSQLExecution, error)
+
+	ClaimNextQueuedExecution(ctx context.Context, workerID string, leaseTTL time.Duration) (*SQLExecClaimedRun, error)
+	LoadDispatchContext(ctx context.Context, execID uint64) (*SQLExecDispatchContext, error)
+	RenewExecutionLease(ctx context.Context, execID uint64, leaseToken string, attemptEpoch uint64, leaseTTL time.Duration) (bool, error)
+	FinalizeExecutionWithAudit(ctx context.Context, in SQLExecFinalizeInput) error
+	SweepExpiredRunningExecutions(ctx context.Context) (int, error)
+}

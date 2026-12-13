@@ -1,0 +1,423 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/fan/controlhub/internal/config"
+	"github.com/fan/controlhub/internal/credvault"
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/sqlexec"
+	"github.com/fan/controlhub/internal/sqllint"
+)
+
+type sqlExecTableInspectorFunc func(
+	ctx context.Context,
+	engine, rawDSN, databaseName, schemaName, tableName string,
+	policy sqlexec.DSNPolicy,
+	pin sqlexec.TargetPin,
+) (sqlexec.TableSafetyMetadata, error)
+
+// SQLExecDeltaScopeAuditor is the optional HTTP audit adapter calling
+// DeltaScope Server POST /v1/audit.
+type SQLExecDeltaScopeAuditor interface {
+	Audit(ctx context.Context, sqlText, dialect, schemaName, engineVersion string) *model.SQLExecExternalAudit
+}
+
+// SQLExecPlanService compiles immutable SQL execution plans from draft change
+// requests, verifies live read-only table safety metadata via the bound
+// execution credential, optionally runs DeltaScope Server HTTP audit, and
+// atomically attaches the compiled plan to the change request.
+type SQLExecPlanService struct {
+	planRepo   SQLExecPlanRepository
+	credRepo   DBExecCredentialRepository
+	keyring    *credvault.Keyring
+	cfg        config.SQLExecConfig
+	deltaScope SQLExecDeltaScopeAuditor
+	clock      Clock
+	inspectFn  sqlExecTableInspectorFunc
+}
+
+// NewSQLExecPlanService constructs a SQLExecPlanService.
+func NewSQLExecPlanService(
+	planRepo SQLExecPlanRepository,
+	credRepo DBExecCredentialRepository,
+	keyring *credvault.Keyring,
+	cfg config.SQLExecConfig,
+	deltaScope SQLExecDeltaScopeAuditor,
+	clock Clock,
+) *SQLExecPlanService {
+	if clock == nil {
+		clock = realSystemClock{}
+	}
+	return &SQLExecPlanService{
+		planRepo:   planRepo,
+		credRepo:   credRepo,
+		keyring:    keyring,
+		cfg:        cfg,
+		deltaScope: deltaScope,
+		clock:      clock,
+		inspectFn:  sqlexec.InspectTableSafety,
+	}
+}
+
+// WithTableInspector overrides live read-only table metadata probing for tests.
+func (s *SQLExecPlanService) WithTableInspector(fn sqlExecTableInspectorFunc) *SQLExecPlanService {
+	if s != nil && fn != nil {
+		s.inspectFn = fn
+	}
+	return s
+}
+
+func (s *SQLExecPlanService) dsnPolicy() sqlexec.DSNPolicy {
+	return sqlexec.DSNPolicy{
+		IsProduction:    s.cfg.IsProduction,
+		SSRF:            s.cfg.SSRFPolicy(),
+		AllowUnixSocket: s.cfg.AllowUnixSocket,
+		ConnectTimeout:  5 * time.Second,
+	}
+}
+
+// List returns paginated immutable execution plans for changeID newest-first.
+func (s *SQLExecPlanService) List(
+	ctx context.Context,
+	changeID uint64,
+	page, pageSize int,
+) (model.ChangeSQLExecutionPlanListResponse, error) {
+	if changeID == 0 {
+		return model.ChangeSQLExecutionPlanListResponse{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	if pageSize > model.MaxSQLExecPlanListPageSize {
+		pageSize = model.MaxSQLExecPlanListPageSize
+	}
+	page, pageSize = model.NormalizePagination(page, pageSize)
+
+	items, total, parentTier, err := s.planRepo.ListExecutionPlans(ctx, changeID, page, pageSize)
+	if err != nil {
+		return model.ChangeSQLExecutionPlanListResponse{}, err
+	}
+	if err := RequireMFAForProductionTier(ctx, parentTier); err != nil {
+		return model.ChangeSQLExecutionPlanListResponse{}, err
+	}
+	for _, item := range items {
+		tier := item.TargetEnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &tier); err != nil {
+			return model.ChangeSQLExecutionPlanListResponse{}, err
+		}
+	}
+	if items == nil {
+		items = []model.ChangeSQLExecutionPlan{}
+	}
+	return model.ChangeSQLExecutionPlanListResponse{
+		Items:    items,
+		PageInfo: model.NewPageInfo(page, pageSize, total),
+	}, nil
+}
+
+// CompileAndAttach compiles one deterministic immutable execution plan from a
+// draft change request's SQL (either explicit precheckId, latest precheck, or
+// inline SQL auto-linted into a new change_sql_prechecks row), verifies live
+// table safety and optional DeltaScope Server audit, and marks the change as
+// execution_kind='managed_sql'.
+func (s *SQLExecPlanService) CompileAndAttach(
+	ctx context.Context,
+	actor AuthenticatedUser,
+	changeID uint64,
+	req model.ChangeSQLExecutionPlanCreateRequest,
+) (model.ChangeSQLExecutionPlan, error) {
+	if actor.ID == 0 || actor.Role == "viewer" {
+		return model.ChangeSQLExecutionPlan{}, ErrQueryCredentialForbidden
+	}
+	if s.keyring == nil {
+		return model.ChangeSQLExecutionPlan{}, errors.New("credential vault keyring is not configured")
+	}
+	if changeID == 0 {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: change id must be positive", ErrValidationFailed)
+	}
+	if req.ExecCredentialID == 0 {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execCredentialId must be positive", ErrValidationFailed)
+	}
+	if req.PrecheckID != nil && *req.PrecheckID == 0 {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: precheckId must be positive", ErrValidationFailed)
+	}
+	if req.PrecheckID != nil && strings.TrimSpace(req.SQL) != "" {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: specify either precheckId or sql, not both", ErrValidationFailed)
+	}
+
+	dbName, err := model.ValidatePlainTextInput("databaseName", req.DatabaseName, 1, model.MaxSQLExecDatabaseNameLen, false)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	var schemaName string
+	if strings.TrimSpace(req.SchemaName) != "" {
+		schemaName, err = model.ValidatePlainTextInput("schemaName", req.SchemaName, 1, model.MaxSQLExecDatabaseNameLen, false)
+		if err != nil {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.ExecutionMode))
+	if mode == "" {
+		mode = model.SQLExecModeDMLSingleTX
+	}
+	if !model.IsValidSQLExecMode(mode) {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: unsupported executionMode %q", ErrValidationFailed, req.ExecutionMode)
+	}
+	if mode != model.SQLExecModeDMLSingleTX {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution mode %q is not enabled in Wave 1 (only dml_single_tx is supported)", ErrSQLExecPlanRejected, mode)
+	}
+
+	parent, err := s.planRepo.GetPlanCompileParent(ctx, changeID, req.PrecheckID)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, err
+	}
+	if parent.ChangeStatus != model.ChangeStatusDraft {
+		return model.ChangeSQLExecutionPlan{}, ErrChangeInvalidTransition
+	}
+	if err := RequireMFAForProductionTier(ctx, parent.EnvironmentTier); err != nil {
+		return model.ChangeSQLExecutionPlan{}, err
+	}
+
+	cred, err := s.credRepo.GetCredentialByID(ctx, req.ExecCredentialID)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, err
+	}
+	if !cred.Enabled {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: execution credential is disabled", ErrSQLExecPlanRejected)
+	}
+
+	matchedDB, ok := findAllowedDatabase(cred.AllowedDatabases, dbName)
+	if !ok {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: database %q is not in execution credential allowlist", ErrSQLExecPlanRejected, dbName)
+	}
+	dbName = matchedDB
+
+	if !containsFold(cred.AllowedModes, mode) {
+		return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: mode %q is not permitted by execution credential", ErrSQLExecPlanRejected, mode)
+	}
+
+	live, err := s.credRepo.GetLiveResourceInfo(ctx, cred.ResourceID)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, err
+	}
+	if live == nil || live.Archived || live.ResourceType != "database_instance" ||
+		!strings.EqualFold(strings.TrimSpace(live.ProfileHost), strings.TrimSpace(cred.BoundHost)) ||
+		live.ProfilePort != cred.BoundPort {
+		return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+	}
+	targetTier := strings.TrimSpace(live.EnvironmentTier)
+	if targetTier == "" {
+		targetTier = model.EnvironmentTierProduction
+	}
+	if err := RequireMFAForProductionTier(ctx, &targetTier); err != nil {
+		return model.ChangeSQLExecutionPlan{}, err
+	}
+	if err := s.planRepo.ValidatePlanTargetBinding(ctx, parent, cred.ResourceID); err != nil {
+		return model.ChangeSQLExecutionPlan{}, err
+	}
+
+	if cred.Engine == model.DBExecEnginePostgreSQL && schemaName == "" {
+		schemaName = "public"
+	} else if cred.Engine != model.DBExecEnginePostgreSQL {
+		schemaName = ""
+	}
+
+	// Resolve source SQL + precheck provenance.
+	var (
+		sqlText        string
+		originalSQLSHA string
+		precheckID     uint64
+		autoPrecheck   *AttachSQLPrecheckInput
+	)
+	if strings.TrimSpace(req.SQL) != "" {
+		lintRes, lErr := sqllint.Lint(cred.Engine, req.SQL)
+		if lErr != nil {
+			if errors.Is(lErr, sqllint.ErrInvalidInput) {
+				return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: %v", ErrValidationFailed, lErr)
+			}
+			return model.ChangeSQLExecutionPlan{}, lErr
+		}
+		findingsBytes, mErr := json.Marshal(toModelFindings(lintRes.Findings))
+		if mErr != nil {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("marshal auto precheck findings: %w", mErr)
+		}
+		resID := cred.ResourceID
+		tierCopy := targetTier
+		autoPrecheck = &AttachSQLPrecheckInput{
+			Engine:                lintRes.Engine,
+			TargetResourceID:      &resID,
+			TargetEnvironmentTier: &tierCopy,
+			DatabaseName:          dbName,
+			SchemaName:            schemaName,
+			SQLText:               req.SQL,
+			SQLSHA256:             lintRes.SQLSHA256,
+			StatementCount:        lintRes.StatementCount,
+			RiskLevel:             lintRes.RiskLevel,
+			HasCriticalFindings:   lintRes.HasCriticalFindings,
+			FindingsTruncated:     lintRes.FindingsTruncated,
+			FindingsJSON:          findingsBytes,
+			LiveCheckStatus:       model.LiveCheckStatusNotRequested,
+		}
+		sqlText = req.SQL
+		originalSQLSHA = lintRes.SQLSHA256
+	} else {
+		if parent.Precheck == nil {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: sql or an attached precheckId is required", ErrValidationFailed)
+		}
+		if parent.Precheck.ChangeSpecSHA256 != parent.ChangeSpecSHA256 {
+			return model.ChangeSQLExecutionPlan{}, ErrChangeSpecChanged
+		}
+		if !strings.EqualFold(parent.Precheck.Engine, cred.Engine) {
+			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+		}
+		if parent.Precheck.TargetResourceID != nil && *parent.Precheck.TargetResourceID != cred.ResourceID {
+			return model.ChangeSQLExecutionPlan{}, ErrSQLExecPlanMismatch
+		}
+		sqlText = parent.Precheck.SQLText
+		originalSQLSHA = parent.Precheck.SQLSHA256
+		precheckID = parent.Precheck.ID
+	}
+
+	// Resolve bounded execution caps strictly within credential ceiling.
+	maxRows := uint32(1000)
+	if cred.MaxDMLRowsPerChange < maxRows {
+		maxRows = cred.MaxDMLRowsPerChange
+	}
+	if req.MaxAffectedRows != nil {
+		if *req.MaxAffectedRows == 0 {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: maxAffectedRows must be positive", ErrValidationFailed)
+		}
+		if *req.MaxAffectedRows > cred.MaxDMLRowsPerChange {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: maxAffectedRows (%d) exceeds execution credential limit (%d)", ErrSQLExecPlanRejected, *req.MaxAffectedRows, cred.MaxDMLRowsPerChange)
+		}
+		maxRows = *req.MaxAffectedRows
+	}
+	stmtTimeout := uint32(model.DefaultSQLExecStmtTimeoutSec)
+	if req.StatementTimeoutSec != nil {
+		if *req.StatementTimeoutSec < 1 || *req.StatementTimeoutSec > model.MaxSQLExecStmtTimeoutSec {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: statementTimeoutSec must be between 1 and %d", ErrValidationFailed, model.MaxSQLExecStmtTimeoutSec)
+		}
+		stmtTimeout = *req.StatementTimeoutSec
+	}
+	bounds := model.SQLExecPlanBounds{
+		MaxAffectedRows:     maxRows,
+		StatementTimeoutSec: stmtTimeout,
+	}
+
+	// Closed-grammar AST parsing BEFORE touching the target database.
+	parsed, err := sqlexec.ParseDMLTarget(cred.Engine, dbName, schemaName, sqlText)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+	}
+	if cred.Engine == model.DBExecEnginePostgreSQL && parsed.SchemaName != "" {
+		schemaName = parsed.SchemaName
+		if autoPrecheck != nil {
+			autoPrecheck.SchemaName = schemaName
+		}
+	}
+
+	// Live read-only table safety inspection strictly outside control-plane TX.
+	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(cred.SecretRef), cred.DSNCiphertext)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, errors.New("failed to decrypt execution credential")
+	}
+	pin := sqlexec.TargetPin{Host: cred.BoundHost, Port: cred.BoundPort}
+	meta, err := s.inspectFn(ctx, cred.Engine, rawDSN, dbName, schemaName, parsed.TableName, s.dsnPolicy(), pin)
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, mapSQLExecInspectError(err)
+	}
+
+	steps, err := sqlexec.CompileDMLSingleTX(sqlexec.CompileInput{
+		Engine:       cred.Engine,
+		DatabaseName: dbName,
+		SchemaName:   schemaName,
+		SQL:          sqlText,
+		Bounds:       bounds,
+		TableMeta:    meta,
+	})
+	if err != nil {
+		return model.ChangeSQLExecutionPlan{}, mapSQLExecCompileError(err)
+	}
+
+	// Optional DeltaScope Server HTTP audit on the compiled rendered statement.
+	var extAudit *model.SQLExecExternalAudit
+	if s.deltaScope != nil {
+		extAudit = s.deltaScope.Audit(ctx, steps[0].RenderedSQL, cred.Engine, schemaName, meta.EngineVersion)
+		if extAudit != nil && extAudit.Verdict == "reject" {
+			return model.ChangeSQLExecutionPlan{}, fmt.Errorf("%w: rejected by DeltaScope audit policy (%d blocker(s))", ErrSQLExecPlanRejected, auditBlockerCount(extAudit))
+		}
+	}
+
+	return s.planRepo.SaveExecutionPlanWithAudit(ctx, actor, changeID, SQLExecPlanSaveInput{
+		ExpectedChangeSpecSHA256:    parent.ChangeSpecSHA256,
+		PrecheckID:                  precheckID,
+		AutoPrecheck:                autoPrecheck,
+		OriginalSQLSHA256:           originalSQLSHA,
+		PhysicalEngine:              cred.Engine,
+		ServerFlavor:                meta.ServerFlavor,
+		EngineVersion:               meta.EngineVersion,
+		TargetResourceID:            cred.ResourceID,
+		TargetEnvironmentTier:       targetTier,
+		DatabaseName:                dbName,
+		SchemaName:                  schemaName,
+		ExecCredentialID:            cred.ID,
+		ExecCredentialPolicyVersion: cred.PolicyVersion,
+		ExecutionMode:               mode,
+		RenderedSteps:               steps,
+		Bounds:                      bounds,
+		ExternalAudit:               extAudit,
+		Now:                         s.clock.Now().UTC().Truncate(time.Microsecond),
+	})
+}
+
+func findAllowedDatabase(allowlist []string, target string) (string, bool) {
+	for _, entry := range allowlist {
+		if strings.EqualFold(strings.TrimSpace(entry), strings.TrimSpace(target)) {
+			return entry, true
+		}
+	}
+	return "", false
+}
+
+func containsFold(items []string, target string) bool {
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func auditBlockerCount(a *model.SQLExecExternalAudit) int {
+	if a == nil || a.Summary == nil {
+		return 0
+	}
+	return a.Summary.Blockers
+}
+
+func mapSQLExecCompileError(err error) error {
+	if errors.Is(err, sqlexec.ErrPlanRejected) {
+		return fmt.Errorf("%w: %v", ErrSQLExecPlanRejected, err)
+	}
+	return err
+}
+
+func mapSQLExecInspectError(err error) error {
+	switch {
+	case errors.Is(err, sqlexec.ErrTargetUnreachable):
+		return fmt.Errorf("%w: %v", ErrDBExecCredentialUnreachable, err)
+	case errors.Is(err, sqlexec.ErrDSNHostPortMismatch):
+		return ErrSQLExecPlanMismatch
+	case errors.Is(err, sqlexec.ErrDSNInvalid),
+		errors.Is(err, sqlexec.ErrDSNTLSRequired),
+		errors.Is(err, sqlexec.ErrDSNTargetBlocked),
+		errors.Is(err, sqlexec.ErrUnsupportedEngine):
+		return mapSQLExecDSNError(err)
+	default:
+		return err
+	}
+}

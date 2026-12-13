@@ -52,7 +52,7 @@ type VaultTableRewrapResult struct {
 }
 
 // UnifiedVaultRewrapResult reports aggregate and per-table counts across all
-// 8 Vault-sealed secret tables for POST /admin/security/vault/rewrap and CLI.
+// 9 Vault-sealed secret tables for POST /admin/security/vault/rewrap and CLI.
 type UnifiedVaultRewrapResult struct {
 	Provider              string                   `json:"provider"`
 	ActiveEnvelopeVersion string                   `json:"activeEnvelopeVersion"`

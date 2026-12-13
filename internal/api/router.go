@@ -52,6 +52,9 @@ type Dependencies struct {
 	SQLPrecheckService      sqlPrecheckAPI
 	TeamSQLSnippetService   teamSnippetAPI
 	DBDiagnosticsService    dbDiagnosticsAPI
+	DBExecCredentialService dbExecCredentialAPI
+	SQLExecPlanService      sqlExecPlanAPI
+	SQLExecService          sqlExecAPI
 	PersonalQueryBudget     service.PersonalQueryBudget
 	ReadinessChecker        readinessChecker
 	MetricsRegistry         *metrics.Registry
@@ -530,6 +533,7 @@ func NewRouter(deps Dependencies) *chi.Mux {
 	registerPhase2Routes(router, deps, requireUser, emitter)
 	registerPhase3Routes(router, deps, requireUser, emitter)
 	registerDBDiagnosticsRoutes(router, deps, emitter)
+	registerSQLExecRoutes(router, deps, requireUser, emitter)
 	registerComplianceAndKMSSecurityRoutes(router, deps, emitter)
 	if deps.QueryCredentialSecretService != nil {
 		router.Group(func(r chi.Router) {

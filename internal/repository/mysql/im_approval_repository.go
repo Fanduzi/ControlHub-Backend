@@ -72,6 +72,16 @@ func (r *IMApprovalRepository) ProcessIMChangeDecision(
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	switch action {
 	case model.IMCallbackActionApprove:
+		// v1.9.0: Managed SQL execution changes unconditionally require Web Console
+		// plan review & (expectedPrecheckId, expectedPlanSha256) approval.
+		if cur.ExecutionKind == model.ChangeExecutionKindManagedSQL {
+			return "", fmt.Errorf("%w: managed SQL execution changes cannot be approved via IM callback", service.ErrIMCallbackProductionForbidden)
+		}
+		if latestPlan, pErr := loadLatestSQLExecPlanForShareTx(ctx, tx, cur.ID); pErr != nil {
+			return "", pErr
+		} else if latestPlan != nil {
+			return "", fmt.Errorf("%w: managed SQL execution changes cannot be approved via IM callback", service.ErrIMCallbackProductionForbidden)
+		}
 		if !verifyChangeSpecHash(cur, storedHash) {
 			return "", service.ErrChangeSpecChanged
 		}

@@ -243,6 +243,14 @@ func writeGovernanceError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "change_freeze_active", err.Error())
 	case errors.Is(err, service.ErrChangeSQLCriticalAckRequired):
 		writeJSONError(w, http.StatusConflict, "change_sql_critical_ack_required", err.Error())
+	case errors.Is(err, service.ErrChangeManagedSQLUseExecutionAPI):
+		writeJSONError(w, http.StatusConflict, "change_managed_sql_use_execution_api", err.Error())
+	case errors.Is(err, service.ErrSQLExecPlanNotFound):
+		writeJSONError(w, http.StatusNotFound, "sql_exec_plan_not_found", err.Error())
+	case errors.Is(err, service.ErrSQLExecPlanMismatch):
+		writeJSONError(w, http.StatusConflict, "sql_exec_plan_mismatch", err.Error())
+	case errors.Is(err, service.ErrSQLExecPlanRejected):
+		writeJSONError(w, http.StatusUnprocessableEntity, "sql_exec_plan_rejected", err.Error())
 	case errors.Is(err, service.ErrSQLPrecheckNotFound):
 		writeJSONError(w, http.StatusNotFound, "sql_precheck_not_found", err.Error())
 	case errors.Is(err, service.ErrSQLPrecheckTargetUnsupported):

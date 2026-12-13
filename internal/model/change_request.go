@@ -13,9 +13,16 @@ const (
 	ChangeTypeDeployment     = "deployment"
 	ChangeTypeConfig         = "config"
 	ChangeTypeDatabaseDDL    = "database_ddl"
+	ChangeTypeDatabaseDML    = "database_dml"
 	ChangeTypeInfrastructure = "infrastructure"
 	ChangeTypeRunbook        = "runbook"
 	ChangeTypeOther          = "other"
+)
+
+// Closed change_requests.execution_kind allowlist.
+const (
+	ChangeExecutionKindManual     = "manual"
+	ChangeExecutionKindManagedSQL = "managed_sql"
 )
 
 // Closed change_requests.risk_level allowlist.
@@ -60,6 +67,8 @@ func ValidateChangeType(raw string) (string, error) {
 		return ChangeTypeConfig, nil
 	case ChangeTypeDatabaseDDL:
 		return ChangeTypeDatabaseDDL, nil
+	case ChangeTypeDatabaseDML:
+		return ChangeTypeDatabaseDML, nil
 	case ChangeTypeInfrastructure:
 		return ChangeTypeInfrastructure, nil
 	case ChangeTypeRunbook:
@@ -67,7 +76,7 @@ func ValidateChangeType(raw string) (string, error) {
 	case ChangeTypeOther:
 		return ChangeTypeOther, nil
 	default:
-		return "", fmt.Errorf("changeType must be one of deployment, config, database_ddl, infrastructure, runbook, other")
+		return "", fmt.Errorf("changeType must be one of deployment, config, database_ddl, database_dml, infrastructure, runbook, other")
 	}
 }
 
@@ -162,45 +171,47 @@ func ComputeChangeSpecSHA256(in ChangeSpecHashInput) [32]byte {
 
 // ChangeRequest is the API representation of one governed operational change.
 type ChangeRequest struct {
-	ID                     uint64                    `json:"id"`
-	ChangeKey              string                    `json:"changeKey"`
-	Title                  string                    `json:"title"`
-	Description            string                    `json:"description"`
-	ChangeType             string                    `json:"changeType"`
-	RiskLevel              string                    `json:"riskLevel"`
-	Status                 string                    `json:"status"`
-	ResourceID             *uint64                   `json:"resourceId"`
-	ScopeEnvironmentID     *uint64                   `json:"scopeEnvironmentId"`
-	ScopeOwnerID           *uint64                   `json:"scopeOwnerId"`
-	OwningTeamID           *uint64                   `json:"owningTeamId"`
-	PlannedStartAt         *time.Time                `json:"plannedStartAt"`
-	PlannedEndAt           *time.Time                `json:"plannedEndAt"`
-	RollbackPlan           *string                   `json:"rollbackPlan"`
-	SpecSHA256             string                    `json:"specSha256"`
-	ApprovedSQLPrecheckID  *uint64                   `json:"approvedSqlPrecheckId,omitempty"`
-	LatestSQLPrecheck      *ChangeSQLPrecheckSummary `json:"latestSqlPrecheck,omitempty"`
-	RequesterUserID        uint64                    `json:"requesterUserId"`
-	ApprovedByUserID       *uint64                   `json:"approvedByUserId"`
-	ApprovedAt             *time.Time                `json:"approvedAt"`
-	ApprovalExpiresAt      *time.Time                `json:"approvalExpiresAt"`
-	RejectedByUserID       *uint64                   `json:"rejectedByUserId"`
-	RejectionReason        *string                   `json:"rejectionReason"`
-	FreezeOverride         bool                      `json:"freezeOverride"`
-	FreezeOverrideWindowID *uint64                   `json:"freezeOverrideWindowId"`
-	FreezeOverrideByUserID *uint64                   `json:"freezeOverrideByUserId"`
-	FreezeOverrideReason   *string                   `json:"freezeOverrideReason"`
-	FreezeOverrideAt       *time.Time                `json:"freezeOverrideAt"`
-	LinkedIncidentID       *uint64                   `json:"linkedIncidentId"`
-	StartedAt              *time.Time                `json:"startedAt"`
-	CompletedAt            *time.Time                `json:"completedAt"`
-	OutcomeSummary         *string                   `json:"outcomeSummary"`
-	Version                uint64                    `json:"version"`
-	CreatedAt              time.Time                 `json:"createdAt"`
-	UpdatedAt              time.Time                 `json:"updatedAt"`
-	EnvironmentName        *string                   `json:"environmentName,omitempty"`
-	EnvironmentTier        *string                   `json:"environmentTier,omitempty"`
-	OwningTeamSlug         *string                   `json:"owningTeamSlug,omitempty"`
-	OwningTeamName         *string                   `json:"owningTeamName,omitempty"`
+	ID                         uint64                    `json:"id"`
+	ChangeKey                  string                    `json:"changeKey"`
+	Title                      string                    `json:"title"`
+	Description                string                    `json:"description"`
+	ChangeType                 string                    `json:"changeType"`
+	ExecutionKind              string                    `json:"executionKind,omitempty"`
+	RiskLevel                  string                    `json:"riskLevel"`
+	Status                     string                    `json:"status"`
+	ResourceID                 *uint64                   `json:"resourceId"`
+	ScopeEnvironmentID         *uint64                   `json:"scopeEnvironmentId"`
+	ScopeOwnerID               *uint64                   `json:"scopeOwnerId"`
+	OwningTeamID               *uint64                   `json:"owningTeamId"`
+	PlannedStartAt             *time.Time                `json:"plannedStartAt"`
+	PlannedEndAt               *time.Time                `json:"plannedEndAt"`
+	RollbackPlan               *string                   `json:"rollbackPlan"`
+	SpecSHA256                 string                    `json:"specSha256"`
+	ApprovedSQLPrecheckID      *uint64                   `json:"approvedSqlPrecheckId,omitempty"`
+	ApprovedSQLExecutionPlanID *uint64                   `json:"approvedSqlExecutionPlanId,omitempty"`
+	LatestSQLPrecheck          *ChangeSQLPrecheckSummary `json:"latestSqlPrecheck,omitempty"`
+	RequesterUserID            uint64                    `json:"requesterUserId"`
+	ApprovedByUserID           *uint64                   `json:"approvedByUserId"`
+	ApprovedAt                 *time.Time                `json:"approvedAt"`
+	ApprovalExpiresAt          *time.Time                `json:"approvalExpiresAt"`
+	RejectedByUserID           *uint64                   `json:"rejectedByUserId"`
+	RejectionReason            *string                   `json:"rejectionReason"`
+	FreezeOverride             bool                      `json:"freezeOverride"`
+	FreezeOverrideWindowID     *uint64                   `json:"freezeOverrideWindowId"`
+	FreezeOverrideByUserID     *uint64                   `json:"freezeOverrideByUserId"`
+	FreezeOverrideReason       *string                   `json:"freezeOverrideReason"`
+	FreezeOverrideAt           *time.Time                `json:"freezeOverrideAt"`
+	LinkedIncidentID           *uint64                   `json:"linkedIncidentId"`
+	StartedAt                  *time.Time                `json:"startedAt"`
+	CompletedAt                *time.Time                `json:"completedAt"`
+	OutcomeSummary             *string                   `json:"outcomeSummary"`
+	Version                    uint64                    `json:"version"`
+	CreatedAt                  time.Time                 `json:"createdAt"`
+	UpdatedAt                  time.Time                 `json:"updatedAt"`
+	EnvironmentName            *string                   `json:"environmentName,omitempty"`
+	EnvironmentTier            *string                   `json:"environmentTier,omitempty"`
+	OwningTeamSlug             *string                   `json:"owningTeamSlug,omitempty"`
+	OwningTeamName             *string                   `json:"owningTeamName,omitempty"`
 }
 
 // Scope returns the change request's ScopeTuple for freeze matching.
@@ -265,6 +276,8 @@ type ChangeRequestApproveRequest struct {
 	ApprovalTTLHours       *int    `json:"approvalTtlHours,omitempty"`
 	AcknowledgeCriticalSQL bool    `json:"acknowledgeCriticalSql,omitempty"`
 	CriticalPrecheckID     *uint64 `json:"criticalPrecheckId,omitempty"`
+	ExpectedPrecheckID     *uint64 `json:"expectedPrecheckId,omitempty"`
+	ExpectedPlanSHA256     string  `json:"expectedPlanSha256,omitempty"`
 }
 
 // ChangeRequestRejectRequest is the payload for POST /changes/{id}/reject.

@@ -1,0 +1,632 @@
+package mysql
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/outbox"
+	"github.com/fan/controlhub/internal/service"
+)
+
+// ClaimNextQueuedExecution atomically leases one queued execution using
+// FOR UPDATE SKIP LOCKED with a fresh 32-hex lease_token and attempt_epoch + 1.
+func (r *SQLExecRepository) ClaimNextQueuedExecution(
+	ctx context.Context,
+	workerID string,
+	leaseTTL time.Duration,
+) (*service.SQLExecClaimedRun, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("begin claim sql execution tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var run service.SQLExecClaimedRun
+	err = tx.QueryRowContext(ctx, `
+		select id, execution_key, change_request_id, plan_id, target_resource_id,
+		       exec_credential_id, exec_credential_policy_version, engine, execution_mode, attempt_epoch
+		from change_sql_executions
+		where status = 'queued' and execution_mode = 'dml_single_tx'
+		order by created_at asc, id asc
+		limit 1
+		for update skip locked
+	`).Scan(
+		&run.ExecutionID, &run.ExecutionKey, &run.ChangeRequestID, &run.PlanID, &run.TargetResourceID,
+		&run.ExecCredentialID, &run.ExecCredentialPolicyVersion, &run.Engine, &run.ExecutionMode, &run.AttemptEpoch,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("claim queued sql execution: %w", err)
+	}
+
+	leaseToken, err := generateHex32()
+	if err != nil {
+		return nil, err
+	}
+	leaseSec := int64(leaseTTL / time.Second)
+	if leaseSec < 1 {
+		leaseSec = 1
+	}
+	nextEpoch := run.AttemptEpoch + 1
+	if _, err := tx.ExecContext(ctx, `
+		update change_sql_executions
+		set status = 'running',
+		    worker_id = ?,
+		    lease_token = ?,
+		    lease_expires_at = date_add(now(6), interval ? second),
+		    attempt_epoch = ?,
+		    started_at = coalesce(started_at, now(6)),
+		    version = version + 1,
+		    updated_at = now(6)
+		where id = ? and status = 'queued'
+	`, workerID, leaseToken, leaseSec, nextEpoch, run.ExecutionID); err != nil {
+		return nil, fmt.Errorf("lease queued sql execution %d: %w", run.ExecutionID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		update change_sql_execution_steps
+		set status = 'running', started_at = coalesce(started_at, now(6)), updated_at = now(6)
+		where execution_id = ? and step_ordinal = 1 and attempt_number = 1
+	`, run.ExecutionID); err != nil {
+		return nil, fmt.Errorf("mark step running for execution %d: %w", run.ExecutionID, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit claim sql execution tx: %w", err)
+	}
+	run.LeaseToken = leaseToken
+	run.AttemptEpoch = nextEpoch
+	return &run, nil
+}
+
+// LoadDispatchContext reads live parent change, pinned plan, execution
+// credential, live CMDB resource/profile, and active change freezes strictly
+// BEFORE the worker opens the isolated target write connection.
+func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint64) (*service.SQLExecDispatchContext, error) {
+	var changeID, planID, credID, targetResID uint64
+	if err := r.db.QueryRowContext(ctx, `
+		select change_request_id, plan_id, exec_credential_id, target_resource_id
+		from change_sql_executions
+		where id = ?
+	`, execID).Scan(&changeID, &planID, &credID, &targetResID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, service.ErrSQLExecNotFound
+		}
+		return nil, err
+	}
+
+	changeItem, storedHash, err := scanChangeRequest(r.db.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ?`, changeID))
+	if err != nil {
+		return nil, err
+	}
+	plan, err := scanSQLExecPlan(r.db.QueryRowContext(ctx, `select `+sqlExecPlanSelectCols+` from change_sql_execution_plans p where p.id = ?`, planID))
+	if err != nil {
+		return nil, err
+	}
+	cred, err := scanDBExecCredRecord(r.db.QueryRowContext(ctx, `select `+dbExecCredSelectCols+dbExecCredFrom+` where c.id = ?`, credID))
+	if err != nil {
+		return nil, err
+	}
+	liveRes, err := queryLiveDBExecResourceInfo(ctx, r.db, targetResID, false)
+	if err != nil {
+		return nil, err
+	}
+	if liveRes == nil {
+		return nil, service.ErrResourceNotFound
+	}
+
+	govRepo := NewGovernanceWindowRepository(r.db)
+	activeFreezes, err := govRepo.ListActiveChangeFreezesAt(ctx, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	targetEnvID := liveRes.EnvironmentID
+	tResID := liveRes.ResourceID
+	targetScope := model.ScopeTuple{
+		EnvironmentID: &targetEnvID,
+		OwnerID:       liveRes.OwnerID,
+		TeamID:        liveRes.OwningTeamID,
+		ResourceID:    &tResID,
+	}
+	blocking := mergeBlockingFreezes(
+		findBlockingChangeFreezes(activeFreezes, changeItem.Scope()),
+		findBlockingChangeFreezes(activeFreezes, targetScope),
+	)
+
+	return &service.SQLExecDispatchContext{
+		Change:          changeItem,
+		ChangeSpecValid: verifyChangeSpecHash(changeItem, storedHash),
+		Plan:            plan,
+		Credential:      cred,
+		LiveResource:    *liveRes,
+		BlockingFreezes: blocking,
+	}, nil
+}
+
+func (r *SQLExecRepository) RenewExecutionLease(
+	ctx context.Context,
+	execID uint64,
+	leaseToken string,
+	attemptEpoch uint64,
+	leaseTTL time.Duration,
+) (bool, error) {
+	leaseSec := int64(leaseTTL / time.Second)
+	if leaseSec < 1 {
+		leaseSec = 1
+	}
+	res, err := r.db.ExecContext(ctx, `
+		update change_sql_executions
+		set lease_expires_at = date_add(now(6), interval ? second), updated_at = now(6)
+		where id = ? and status = 'running' and lease_token = ? and attempt_epoch = ?
+	`, leaseSec, execID, leaseToken, attemptEpoch)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// FinalizeExecutionWithAudit atomically settles a leased execution and its
+// parent change_requests row in ONE READ COMMITTED TX.
+//   - succeeded -> execution=succeeded, parent=completed, DB lock released
+//   - failed    -> execution=failed,    parent=failed,    DB lock released
+//   - unknown   -> execution=unknown,   parent STAYS executing, DB lock HELD!
+func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in service.SQLExecFinalizeInput) error {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return fmt.Errorf("begin finalize sql execution tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	dbNow, err := queryDBUTCNowTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	dbNowStr := formatMySQLUTC(dbNow)
+
+	var (
+		curStatus   string
+		curLease    sql.NullString
+		curEpoch    uint64
+		initiatedBy uint64
+		targetResID uint64
+		execKey     string
+	)
+	if err := tx.QueryRowContext(ctx, `
+		select status, lease_token, attempt_epoch, initiated_by_user_id, target_resource_id, execution_key
+		from change_sql_executions
+		where id = ?
+		for update
+	`, in.ExecutionID).Scan(&curStatus, &curLease, &curEpoch, &initiatedBy, &targetResID, &execKey); err != nil {
+		return err
+	}
+	if curStatus != model.SQLExecStatusRunning || !curLease.Valid || curLease.String != in.LeaseToken || curEpoch != in.AttemptEpoch {
+		return nil
+	}
+
+	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
+	if err != nil {
+		return err
+	}
+
+	var coordsArg, telemetryArg, errCodeArg, errSummaryArg, finishedAtArg any
+	if len(in.RecoveryCoordsJSON) > 0 {
+		coordsArg = string(in.RecoveryCoordsJSON)
+	}
+	if len(in.TelemetryJSON) > 0 {
+		telemetryArg = string(in.TelemetryJSON)
+	}
+	if in.ErrorCode != "" {
+		errCodeArg = in.ErrorCode
+	}
+	if in.ErrorSummary != "" {
+		errSummaryArg = in.ErrorSummary
+	}
+	progress := 0.0
+	if in.Outcome == model.SQLExecStatusSucceeded {
+		progress = 100.0
+		finishedAtArg = dbNowStr
+	} else if in.Outcome == model.SQLExecStatusFailed {
+		finishedAtArg = dbNowStr
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		update change_sql_executions
+		set status = ?,
+		    progress_percent = ?,
+		    rows_matched = ?,
+		    rows_affected = ?,
+		    current_batch = ?,
+		    recovery_coords_json = coalesce(?, recovery_coords_json),
+		    error_code = ?,
+		    error_summary = ?,
+		    lease_token = null,
+		    lease_expires_at = null,
+		    finished_at = ?,
+		    version = version + 1,
+		    updated_at = ?
+		where id = ?
+	`, in.Outcome, progress, in.RowsMatched, in.RowsAffected, in.BatchCount,
+		coordsArg, errCodeArg, errSummaryArg, finishedAtArg, dbNowStr, in.ExecutionID); err != nil {
+		return fmt.Errorf("finalize change_sql_executions: %w", err)
+	}
+
+	stepErrSummary := in.ErrorSummary
+	if len(stepErrSummary) > 500 {
+		stepErrSummary = stepErrSummary[:500]
+	}
+	var stepErrArg any
+	if stepErrSummary != "" {
+		stepErrArg = stepErrSummary
+	}
+	if _, err := tx.ExecContext(ctx, `
+		update change_sql_execution_steps
+		set status = ?,
+		    rows_matched = ?,
+		    rows_affected = ?,
+		    telemetry_json = coalesce(?, telemetry_json),
+		    error_code = ?,
+		    error_summary = ?,
+		    finished_at = ?,
+		    updated_at = ?
+		where execution_id = ? and step_ordinal = 1 and attempt_number = 1
+	`, in.Outcome, in.RowsMatched, in.RowsAffected, telemetryArg, errCodeArg, stepErrArg, finishedAtArg, dbNowStr, in.ExecutionID); err != nil {
+		return fmt.Errorf("finalize change_sql_execution_steps: %w", err)
+	}
+
+	if in.Outcome == model.SQLExecStatusUnknown {
+		changes := []model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: curChange.ID},
+			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: in.ExecutionID},
+			{Field: "execution.key", Operation: model.AuditChangeUpdate, After: execKey},
+			{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: curStatus, After: model.SQLExecStatusUnknown},
+			{Field: "execution.errorCode", Operation: model.AuditChangeAdd, After: in.ErrorCode},
+		}
+		if err := insertOperationalAuditTx(ctx, tx, initiatedBy, &targetResID, "change.sql_execution.unknown", changes); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	parentOutcome := model.ChangeStatusCompleted
+	outcomeSummary := fmt.Sprintf("Managed SQL execution %s succeeded (%d rows affected)", execKey, in.RowsAffected)
+	if in.Outcome == model.SQLExecStatusFailed {
+		parentOutcome = model.ChangeStatusFailed
+		outcomeSummary = fmt.Sprintf("Managed SQL execution %s failed (%s): %s", execKey, in.ErrorCode, in.ErrorSummary)
+		if len(outcomeSummary) > model.MaxChangeOutcomeSummaryRunes {
+			outcomeSummary = outcomeSummary[:model.MaxChangeOutcomeSummaryRunes]
+		}
+	}
+	nextChangeVer := curChange.Version + 1
+	if _, err := tx.ExecContext(ctx, `
+		update change_requests
+		set status = ?, outcome_summary = ?, completed_at = ?, version = ?, updated_at = ?
+		where id = ?
+	`, parentOutcome, outcomeSummary, dbNowStr, nextChangeVer, dbNowStr, curChange.ID); err != nil {
+		return fmt.Errorf("finalize parent change_requests: %w", err)
+	}
+
+	changes := []model.AuditChange{
+		{Field: "change.id", Operation: model.AuditChangeUpdate, After: curChange.ID},
+		{Field: "change.status", Operation: model.AuditChangeUpdate, Before: curChange.Status, After: parentOutcome},
+		{Field: "execution.id", Operation: model.AuditChangeUpdate, After: in.ExecutionID},
+		{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: curStatus, After: in.Outcome},
+		{Field: "execution.rowsAffected", Operation: model.AuditChangeUpdate, After: in.RowsAffected},
+	}
+	if err := insertOperationalAuditTx(ctx, tx, initiatedBy, &targetResID, "change.completed", changes); err != nil {
+		return err
+	}
+	actorID := initiatedBy
+	payloadJSON, err := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
+		EventType:        model.WebhookEventChangeCompleted,
+		OccurredAt:       dbNow,
+		ActorUserID:      &actorID,
+		TargetResourceID: &targetResID,
+		EntityType:       "change_request",
+		EntityID:         curChange.ID,
+		EntityKey:        curChange.ChangeKey,
+		Title:            curChange.Title,
+		Status:           parentOutcome,
+		RiskLevel:        curChange.RiskLevel,
+		ConsolePath:      fmt.Sprintf("/changes/%d", curChange.ID),
+	})
+	if err != nil {
+		return err
+	}
+	if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:completed:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SweepExpiredRunningExecutions moves any running execution whose lease has
+// expired strictly to 'unknown' (NEVER replaying!), preserving parent
+// change_requests.status='executing' and holding uk_cse_active_target_db.
+func (r *SQLExecRepository) SweepExpiredRunningExecutions(ctx context.Context) (int, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		select id, change_request_id, execution_key, target_resource_id, initiated_by_user_id
+		from change_sql_executions
+		where status = 'running' and lease_expires_at is not null and lease_expires_at < now(6)
+		order by id asc
+		limit 32
+		for update skip locked
+	`)
+	if err != nil {
+		return 0, err
+	}
+	type expiredRow struct {
+		id, changeID, targetResID, initiatedBy uint64
+		execKey                                string
+	}
+	var expired []expiredRow
+	for rows.Next() {
+		var er expiredRow
+		if scanErr := rows.Scan(&er.id, &er.changeID, &er.execKey, &er.targetResID, &er.initiatedBy); scanErr != nil {
+			_ = rows.Close()
+			return 0, scanErr
+		}
+		expired = append(expired, er)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(expired) == 0 {
+		return 0, nil
+	}
+
+	const msg = "worker lease expired after dispatch; manual reconciliation required"
+	for _, er := range expired {
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_executions
+			set status = 'unknown',
+			    lease_token = null,
+			    lease_expires_at = null,
+			    error_code = ?,
+			    error_summary = ?,
+			    version = version + 1,
+			    updated_at = now(6)
+			where id = ? and status = 'running'
+		`, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update change_sql_execution_steps
+			set status = 'unknown', error_code = ?, error_summary = ?, updated_at = now(6)
+			where execution_id = ? and status = 'running'
+		`, model.SQLExecErrLeaseExpired, msg, er.id); err != nil {
+			return 0, err
+		}
+		resID := er.targetResID
+		changes := []model.AuditChange{
+			{Field: "change.id", Operation: model.AuditChangeUpdate, After: er.changeID},
+			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: er.id},
+			{Field: "execution.key", Operation: model.AuditChangeUpdate, After: er.execKey},
+			{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: model.SQLExecStatusRunning, After: model.SQLExecStatusUnknown},
+			{Field: "execution.errorCode", Operation: model.AuditChangeAdd, After: model.SQLExecErrLeaseExpired},
+		}
+		if err := insertOperationalAuditTx(ctx, tx, er.initiatedBy, &resID, "change.sql_execution.unknown", changes); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(expired), nil
+}
+
+func loadSQLExecSteps(ctx context.Context, q sqlQuerier, execID uint64) ([]model.ChangeSQLExecutionStep, error) {
+	rows, err := q.QueryContext(ctx, `
+		select id, execution_id, step_ordinal, attempt_number, step_kind, status,
+		       rows_matched, rows_affected, telemetry_json, error_code, error_summary,
+		       started_at, finished_at, created_at, updated_at
+		from change_sql_execution_steps
+		where execution_id = ?
+		order by step_ordinal asc, attempt_number asc
+	`, execID)
+	if err != nil {
+		return nil, fmt.Errorf("load sql execution steps: %w", err)
+	}
+	defer rows.Close()
+
+	steps := make([]model.ChangeSQLExecutionStep, 0)
+	for rows.Next() {
+		var (
+			st        model.ChangeSQLExecutionStep
+			telRaw    []byte
+			errCode   sql.NullString
+			errSum    sql.NullString
+			startedAt sql.NullTime
+			finAt     sql.NullTime
+		)
+		if err := rows.Scan(
+			&st.ID, &st.ExecutionID, &st.StepOrdinal, &st.AttemptNumber, &st.StepKind, &st.Status,
+			&st.RowsMatched, &st.RowsAffected, &telRaw, &errCode, &errSum,
+			&startedAt, &finAt, &st.CreatedAt, &st.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if len(telRaw) > 0 && string(telRaw) != "null" {
+			var m map[string]any
+			if json.Unmarshal(telRaw, &m) == nil {
+				st.Telemetry = m
+			}
+		}
+		st.ErrorCode = nullStringToPtr(errCode)
+		st.ErrorSummary = nullStringToPtr(errSum)
+		st.StartedAt = nullTimeToPtr(startedAt)
+		st.FinishedAt = nullTimeToPtr(finAt)
+		st.CreatedAt = st.CreatedAt.UTC()
+		st.UpdatedAt = st.UpdatedAt.UTC()
+		steps = append(steps, st)
+	}
+	return steps, rows.Err()
+}
+
+func scanSQLExec(s alertRowScanner) (model.ChangeSQLExecution, error) {
+	var (
+		e            model.ChangeSQLExecution
+		workerID     sql.NullString
+		extRef       sql.NullString
+		coordsRaw    []byte
+		reconciledBy sql.Null[uint64]
+		reconciledAt sql.NullTime
+		recNote      sql.NullString
+		errCode      sql.NullString
+		errSum       sql.NullString
+		startedAt    sql.NullTime
+		finishedAt   sql.NullTime
+	)
+	if err := s.Scan(
+		&e.ID, &e.ExecutionKey, &e.ChangeRequestID, &e.PlanID, &e.PrecheckID,
+		&e.TargetResourceID, &e.CanonicalDBKey, &e.Status,
+		&e.ExecCredentialID, &e.ExecCredentialPolicyVersion, &e.Engine, &e.ExecutionMode,
+		&e.InitiatedByUserID, &workerID, &e.AttemptEpoch, &e.ProgressPercent,
+		&e.RowsMatched, &e.RowsAffected, &e.CurrentBatch, &extRef,
+		&coordsRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
+		&reconciledBy, &reconciledAt, &recNote,
+		&errCode, &errSum, &startedAt, &finishedAt,
+		&e.Version, &e.CreatedAt, &e.UpdatedAt,
+	); err != nil {
+		return model.ChangeSQLExecution{}, err
+	}
+	populateSQLExec(&e, workerID, extRef, coordsRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
+	return e, nil
+}
+
+func scanSQLExecWithTiers(s alertRowScanner) (model.ChangeSQLExecution, *string, string, error) {
+	var (
+		e            model.ChangeSQLExecution
+		workerID     sql.NullString
+		extRef       sql.NullString
+		coordsRaw    []byte
+		reconciledBy sql.Null[uint64]
+		reconciledAt sql.NullTime
+		recNote      sql.NullString
+		errCode      sql.NullString
+		errSum       sql.NullString
+		startedAt    sql.NullTime
+		finishedAt   sql.NullTime
+		parentTier   sql.NullString
+		targetTier   string
+	)
+	if err := s.Scan(
+		&e.ID, &e.ExecutionKey, &e.ChangeRequestID, &e.PlanID, &e.PrecheckID,
+		&e.TargetResourceID, &e.CanonicalDBKey, &e.Status,
+		&e.ExecCredentialID, &e.ExecCredentialPolicyVersion, &e.Engine, &e.ExecutionMode,
+		&e.InitiatedByUserID, &workerID, &e.AttemptEpoch, &e.ProgressPercent,
+		&e.RowsMatched, &e.RowsAffected, &e.CurrentBatch, &extRef,
+		&coordsRaw, &e.ControlSignal, &e.SignalSeq, &e.AckedSignalSeq,
+		&reconciledBy, &reconciledAt, &recNote,
+		&errCode, &errSum, &startedAt, &finishedAt,
+		&e.Version, &e.CreatedAt, &e.UpdatedAt,
+		&parentTier, &targetTier,
+	); err != nil {
+		return model.ChangeSQLExecution{}, nil, "", err
+	}
+	populateSQLExec(&e, workerID, extRef, coordsRaw, reconciledBy, reconciledAt, recNote, errCode, errSum, startedAt, finishedAt)
+	return e, nullStringToPtr(parentTier), targetTier, nil
+}
+
+func populateSQLExec(
+	e *model.ChangeSQLExecution,
+	workerID, extRef sql.NullString,
+	coordsRaw []byte,
+	reconciledBy sql.Null[uint64],
+	reconciledAt sql.NullTime,
+	recNote, errCode, errSum sql.NullString,
+	startedAt, finishedAt sql.NullTime,
+) {
+	e.WorkerID = nullStringToPtr(workerID)
+	e.ExternalJobRef = nullStringToPtr(extRef)
+	if len(coordsRaw) > 0 && string(coordsRaw) != "null" {
+		var rc model.SQLExecRecoveryCoords
+		if json.Unmarshal(coordsRaw, &rc) == nil {
+			e.RecoveryCoords = &rc
+		}
+	}
+	e.ReconciledByUserID = nullUint64ToPtr(reconciledBy)
+	e.ReconciledAt = nullTimeToPtr(reconciledAt)
+	e.ReconciliationNote = nullStringToPtr(recNote)
+	e.ErrorCode = nullStringToPtr(errCode)
+	e.ErrorSummary = nullStringToPtr(errSum)
+	e.StartedAt = nullTimeToPtr(startedAt)
+	e.FinishedAt = nullTimeToPtr(finishedAt)
+	e.CreatedAt = e.CreatedAt.UTC()
+	e.UpdatedAt = e.UpdatedAt.UTC()
+	e.Steps = []model.ChangeSQLExecutionStep{}
+}
+
+func classifySQLExecInsertError(err error) error {
+	var me *mysqldriver.MySQLError
+	if !errors.As(err, &me) {
+		return nil
+	}
+	if me.Number == 1062 {
+		switch {
+		case strings.Contains(me.Message, "uk_cse_active_target_db"):
+			return service.ErrSQLExecTargetBusy
+		case strings.Contains(me.Message, "uk_cse_change_request"):
+			return service.ErrSQLExecInvalidState
+		}
+	}
+	return nil
+}
+
+func mergeBlockingFreezes(a, b []model.GovernanceWindow) []model.GovernanceWindow {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[uint64]struct{}, len(a)+len(b))
+	out := make([]model.GovernanceWindow, 0, len(a)+len(b))
+	for _, w := range a {
+		if _, dup := seen[w.ID]; !dup {
+			seen[w.ID] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	for _, w := range b {
+		if _, dup := seen[w.ID]; !dup {
+			seen[w.ID] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func stringSliceContainsFold(items []string, target string) bool {
+	for _, s := range items {
+		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func generateHex32() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}

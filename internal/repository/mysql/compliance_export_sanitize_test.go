@@ -20,6 +20,7 @@ func TestScrubComplianceString_RedactsTrimmedAndEmbeddedSecrets(t *testing.T) {
 		{"embedded chai token", "note", "invalid alert integration secret chai_live_secret_777"},
 		{"embedded chmp token", "note", "invalid machine credential chmp_live_secret_999"},
 		{"embedded chci token", "note", "bad ci receipt token chci_secret_abc123"},
+		{"embedded chdr token", "note", "ddl runner bearer chdr_live_runner_token_42"},
 		{"embedded mysql dsn", "note", "connect mysql://root:s3cr3t@10.0.0.5:3306/app"},
 		{"embedded go mysql dsn", "note", "diag_ro:s3cr3t@tcp(10.0.0.5:3306)/?tls=true"},
 		{"embedded go mysql unix dsn", "note", "diag_ro:s3cr3t@unix(/var/run/mysqld/mysqld.sock)/"},
