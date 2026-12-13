@@ -224,26 +224,36 @@ func inspectMySQLTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
-	// 5. Inbound FK ON DELETE / ON UPDATE CASCADE children.
+	// 5. Inbound FK children with mutating referential actions (CASCADE, SET NULL, SET DEFAULT).
 	if err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM information_schema.REFERENTIAL_CONSTRAINTS
 		WHERE UNIQUE_CONSTRAINT_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
-		  AND (UPPER(DELETE_RULE) = 'CASCADE' OR UPPER(UPDATE_RULE) = 'CASCADE')
+		  AND (
+		      UPPER(DELETE_RULE) IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+		      OR UPPER(UPDATE_RULE) IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+		  )
 	`, databaseName, meta.TableName).Scan(&meta.CascadeChildFKCount); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
 	// 6. MySQL/Percona 8.0.29+ / 8.4+ InnoDB INSTANT row version counter.
 	// Strictly gated off MariaDB, TiDB, and MySQL 5.7 where this column does not exist.
+	// If unreadable or NULL on >= 8.0.29, leave InnoDBTotalRowVers nil and record
+	// InnoDBTotalRowVersErr so mysql_instant fails closed while non-INSTANT modes remain unaffected.
 	if ident.SupportsInnoDBRowVersionCounter() && strings.EqualFold(meta.StorageEngine, "InnoDB") {
 		var totalRowVers sql.NullInt64
 		innodbName := databaseName + "/" + meta.TableName
-		if rvErr := q.QueryRowContext(ctx, `
+		rvErr := q.QueryRowContext(ctx, `
 			SELECT TOTAL_ROW_VERSIONS
 			FROM information_schema.INNODB_TABLES
 			WHERE NAME = ?
-		`, innodbName).Scan(&totalRowVers); rvErr == nil && totalRowVers.Valid {
+		`, innodbName).Scan(&totalRowVers)
+		if rvErr != nil {
+			meta.InnoDBTotalRowVersErr = sanitizeDriverError(rvErr)
+		} else if !totalRowVers.Valid {
+			meta.InnoDBTotalRowVersErr = "TOTAL_ROW_VERSIONS returned NULL"
+		} else {
 			v := totalRowVers.Int64
 			meta.InnoDBTotalRowVers = &v
 		}
@@ -399,11 +409,12 @@ func inspectPGTableSafetyOn(
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
 
-	// 5. Inbound FK ON DELETE / ON UPDATE CASCADE children.
+	// 5. Inbound FK children with mutating referential actions (CASCADE='c', SET NULL='n', SET DEFAULT='d').
 	if err := q.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM pg_catalog.pg_constraint
-		WHERE confrelid = $1 AND contype = 'f' AND (confdeltype = 'c' OR confupdtype = 'c')
+		WHERE confrelid = $1 AND contype = 'f'
+		  AND (confdeltype IN ('c', 'n', 'd') OR confupdtype IN ('c', 'n', 'd'))
 	`, relOID).Scan(&meta.CascadeChildFKCount); err != nil {
 		return TableSafetyMetadata{}, fmt.Errorf("%w: %s", ErrTargetUnreachable, sanitizeDriverError(err))
 	}
@@ -443,6 +454,9 @@ func verifyPreMutationTableDrift(engine string, step model.SQLExecPlanStep, meta
 		}
 		if cm.Generated {
 			return fmt.Errorf("modified column %q is now a generated column", col)
+		}
+		if expectedType, hasType := step.ModifiedColumnTypes[col]; hasType && expectedType != "" && !strings.EqualFold(cm.DataType, expectedType) {
+			return fmt.Errorf("modified column %q type drifted from %q to %q", col, expectedType, cm.DataType)
 		}
 	}
 	return nil

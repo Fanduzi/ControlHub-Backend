@@ -1,6 +1,7 @@
 package sqlexec
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -199,6 +200,25 @@ func TestCompileMySQLDDL_InstantInplaceAndRowVersionCap(t *testing.T) {
 		t.Fatalf("expected ErrPlanRejected when TOTAL_ROW_VERSIONS=64, got %v", err)
 	}
 
+	// 4b. MySQL 8.0.29+ unreadable TOTAL_ROW_VERSIONS (nil) MUST fail closed!
+	meta80Nil := meta80
+	meta80Nil.InnoDBTotalRowVers = nil
+	meta80Nil.InnoDBTotalRowVersErr = "access denied"
+	if _, err := CompileMySQLDDL(model.SQLExecModeMySQLInstant, CompileInput{
+		Engine: "mysql", DatabaseName: "appdb", SQL: "ALTER TABLE orders ADD COLUMN tag VARCHAR(32) NULL", TableMeta: meta80Nil,
+	}); !errors.Is(err, ErrPlanRejected) {
+		t.Fatalf("expected ErrPlanRejected when TOTAL_ROW_VERSIONS is unreadable on MySQL 8.0.46, got %v", err)
+	}
+	// MySQL 8.0.28 (< 8.0.29) does not expose TOTAL_ROW_VERSIONS and must remain unaffected.
+	meta8028 := meta80
+	meta8028.EngineVersion = "8.0.28"
+	meta8028.InnoDBTotalRowVers = nil
+	if _, err := CompileMySQLDDL(model.SQLExecModeMySQLInstant, CompileInput{
+		Engine: "mysql", DatabaseName: "appdb", SQL: "ALTER TABLE orders ADD COLUMN tag VARCHAR(32) NULL", TableMeta: meta8028,
+	}); err != nil {
+		t.Fatalf("MySQL 8.0.28 (< 8.0.29) should not require TOTAL_ROW_VERSIONS, got %v", err)
+	}
+
 	// 5. MariaDB 11.4: mysql_instant renders ALGORITHM=INSTANT (no LOCK); mysql_inplace renders ALGORITHM=NOCOPY, LOCK=NONE.
 	metaMaria := baseMeta
 	metaMaria.EngineVersion = "11.4.4-MariaDB"
@@ -296,6 +316,7 @@ func TestCompilePGDDL_ConcurrentIndexTwoPhaseConstraintAndFastAlter(t *testing.T
 	// 5. Reject unsafe PG DDL!
 	for _, badSQL := range []string{
 		"CREATE INDEX idx_non_concurrent ON orders (status)",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ifne ON orders (status)",
 		"CREATE INDEX CONCURRENTLY ON orders (status)", // unnamed!
 		"DROP INDEX idx_non_concurrent",
 		"DROP INDEX CONCURRENTLY idx_orders_status CASCADE",
@@ -318,5 +339,92 @@ func TestCompilePGDDL_ConcurrentIndexTwoPhaseConstraintAndFastAlter(t *testing.T
 		}); !errors.Is(err, ErrPlanRejected) {
 			t.Errorf("expected ErrPlanRejected for %q, got %v", badSQL, err)
 		}
+	}
+}
+
+func TestWave2ReviewHardening_UnitGuards(t *testing.T) {
+	// P0 #7: 4-gate PG INVALID index ownership verification.
+	pre := map[uint32]struct{}{1001: {}}
+	if pgIndexEligibleForInvalidCleanup(pgIndexInfo{oid: 1001, indrelid: 50, relname: "idx_a", indisvalid: false}, 50, "idx_a", pre) {
+		t.Fatal("pre-existing OID must NOT be eligible for cleanup")
+	}
+	if pgIndexEligibleForInvalidCleanup(pgIndexInfo{oid: 1002, indrelid: 99, relname: "idx_a", indisvalid: false}, 50, "idx_a", pre) {
+		t.Fatal("index on different table OID must NOT be eligible for cleanup")
+	}
+	if pgIndexEligibleForInvalidCleanup(pgIndexInfo{oid: 1002, indrelid: 50, relname: "idx_other", indisvalid: false}, 50, "idx_a", pre) {
+		t.Fatal("index with different name must NOT be eligible for cleanup")
+	}
+	if pgIndexEligibleForInvalidCleanup(pgIndexInfo{oid: 1002, indrelid: 50, relname: "idx_a", indisvalid: true}, 50, "idx_a", pre) {
+		t.Fatal("valid index must NOT be eligible for cleanup")
+	}
+	if !pgIndexEligibleForInvalidCleanup(pgIndexInfo{oid: 1002, indrelid: 50, relname: "idx_a", indisvalid: false}, 50, "idx_a", pre) {
+		t.Fatal("newly created invalid index matching table+name must be eligible for cleanup")
+	}
+
+	// P1 #4: PG NOT VALID constraint resume definition verification.
+	step1Chk := `ALTER TABLE public.orders ADD CONSTRAINT chk_amt CHECK (amount >= 0) NOT VALID`
+	if err := VerifyPGConstraintResumeMatch(step1Chk, "chk_amt", "c", "CHECK ((amount >= 0)) NOT VALID"); err != nil {
+		t.Fatalf("expected normalized CHECK match, got %v", err)
+	}
+	if err := VerifyPGConstraintResumeMatch(step1Chk, "chk_amt", "c", "CHECK ((amount > 100)) NOT VALID"); err == nil {
+		t.Fatal("expected drifted CHECK expression to fail verification")
+	}
+	if err := VerifyPGConstraintResumeMatch(step1Chk, "chk_amt", "f", "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID"); err == nil {
+		t.Fatal("expected mismatched contype to fail verification")
+	}
+	step1FK := `ALTER TABLE public.orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id) NOT VALID`
+	if err := VerifyPGConstraintResumeMatch(step1FK, "fk_user", "f", "FOREIGN KEY (user_id) REFERENCES public.users(id) NOT VALID"); err != nil {
+		t.Fatalf("expected normalized FK match, got %v", err)
+	}
+	if err := VerifyPGConstraintResumeMatch(step1FK, "fk_user", "f", "FOREIGN KEY (user_id) REFERENCES other_users(id) NOT VALID"); err == nil {
+		t.Fatal("expected drifted FK target to fail verification")
+	}
+
+	// P0 #6: checkControlAndFreeze MUST fail closed (pause) on persistent PollControl errors.
+	st := &batchedRuntimeState{batchNo: 2, totalMatched: 200, totalAffected: 200, hasCursor: true, lastCursorPK: "200", curBatchSize: 100}
+	cbErr := BatchedExecCallbacks{
+		PollControl: func(context.Context) (BatchedControlSnapshot, error) {
+			return BatchedControlSnapshot{}, errors.New("control-plane db timeout")
+		},
+	}
+	res, stop := checkControlAndFreeze(context.Background(), cbErr, st, model.SQLExecPlanBounds{MaxAffectedRows: 1000})
+	if !stop || res.Outcome != ExecOutcomePaused || res.ThrottleState == nil || res.ThrottleState.ThrottleReason != "control_plane_poll_failed" {
+		t.Fatalf("PollControl error must fail closed to paused, got stop=%v res=%+v", stop, res)
+	}
+
+	// P1 #1: batchedUnknown MUST keep RowsAffected == committed totalAffected (NOT + attempted).
+	unk := batchedUnknown(st, 75, "commit lost on batch 3")
+	if unk.Outcome != ExecOutcomeUnknown || unk.RowsAffected != 200 {
+		t.Fatalf("batchedUnknown must preserve committed rows only (200), got %+v", unk)
+	}
+	if unk.Telemetry["uncertainBatchAttemptedRows"] != uint64(75) {
+		t.Fatalf("expected uncertainBatchAttemptedRows=75 in telemetry, got %+v", unk.Telemetry)
+	}
+
+	// P1 #2: lagCheckMode=required MUST hold and time out on unmeasured connected replica!
+	lagBounds := model.SQLExecPlanBounds{MaxAffectedRows: 1000, MaxLagMs: 1000, LagCheckMode: model.SQLExecLagCheckRequired, LagHoldTimeoutSec: 1}
+	lagRes, lagStopped := waitBatchedLagGate(context.Background(), func(context.Context) (ReplicaLagProbe, error) {
+		return ReplicaLagProbe{HasReplica: true, Measured: false, LagMs: 0}, nil
+	}, BatchedExecCallbacks{}, st, lagBounds)
+	if !lagStopped || lagRes.ErrorCode != model.SQLExecErrLagTimeout {
+		t.Fatalf("lagCheckMode=required must hold/timeout when Measured=false, got stopped=%v res=%+v", lagStopped, lagRes)
+	}
+
+	// P1 #7: GTID 16 KiB cap + truncation flag & TiDB positive TSO parsing.
+	longGTID := strings.Repeat("a", maxMySQLGTIDBytes+10)
+	gotGTID, trunc := sanitizeBoundedASCIIWithFlag(longGTID, maxMySQLGTIDBytes)
+	if !trunc || len(gotGTID) != maxMySQLGTIDBytes {
+		t.Fatalf("expected truncated=true at %d bytes, got len=%d trunc=%v", maxMySQLGTIDBytes, len(gotGTID), trunc)
+	}
+	shortGTID := strings.Repeat("b", 1024)
+	gotShort, truncShort := sanitizeBoundedASCIIWithFlag(shortGTID, maxMySQLGTIDBytes)
+	if truncShort || len(gotShort) != 1024 {
+		t.Fatalf("expected 1024-byte GTID untruncated, got len=%d trunc=%v", len(gotShort), truncShort)
+	}
+	if _, ok := parsePositiveTiDBTSO("0"); ok {
+		t.Fatal("TiDB TSO=0 must be rejected as incomplete")
+	}
+	if v, ok := parsePositiveTiDBTSO("450000000000000001"); !ok || v != 450000000000000001 {
+		t.Fatalf("expected valid positive TiDB TSO, got %d ok=%v", v, ok)
 	}
 }

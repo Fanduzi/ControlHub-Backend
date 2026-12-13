@@ -80,10 +80,10 @@ func TestOpenAPIV180Wave1DatabaseDiagnosticsContract(t *testing.T) {
 		}
 	}
 
-	// Verify exact 182 controlled error codes (167 from v1.8.0 + 12 v1.9.0 Wave 1 + 3 v1.9.0 Wave 2 execution codes).
+	// Verify exact 183 controlled error codes (167 from v1.8.0 + 12 v1.9.0 Wave 1 + 4 v1.9.0 Wave 2 execution codes).
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 182 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 182", len(errEnum))
+	if len(errEnum) != 183 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 183", len(errEnum))
 	}
 	for _, code := range []any{
 		"db_diag_credential_conflict",

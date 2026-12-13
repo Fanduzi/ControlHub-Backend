@@ -313,11 +313,22 @@ func (s *SQLExecService) RollbackExecution(
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecRollbackUnavailable
 	}
 
+	if rbCtx.LiveResource.EnvironmentTier != "" {
+		liveTier := rbCtx.LiveResource.EnvironmentTier
+		if err := RequireMFAForProductionTier(ctx, &liveTier); err != nil {
+			return model.ChangeSQLExecutionRollbackResponse{}, err
+		}
+	}
 	if !rbCtx.Credential.Enabled ||
 		rbCtx.LiveResource.Archived ||
 		rbCtx.LiveResource.ResourceType != "database_instance" ||
 		!strings.EqualFold(strings.TrimSpace(rbCtx.LiveResource.ProfileHost), strings.TrimSpace(rbCtx.Credential.BoundHost)) ||
-		rbCtx.LiveResource.ProfilePort != rbCtx.Credential.BoundPort {
+		rbCtx.LiveResource.ProfilePort != rbCtx.Credential.BoundPort ||
+		(rbCtx.Execution.ExecCredentialPolicyVersion > 0 && rbCtx.Credential.PolicyVersion != rbCtx.Execution.ExecCredentialPolicyVersion) ||
+		(rbCtx.LiveResource.EnvironmentTier != "" && rbCtx.Plan.TargetEnvironmentTier != "" && !strings.EqualFold(rbCtx.LiveResource.EnvironmentTier, rbCtx.Plan.TargetEnvironmentTier)) ||
+		(rbCtx.Credential.ResourceID > 0 && rbCtx.Plan.TargetResourceID > 0 && rbCtx.Credential.ResourceID != rbCtx.Plan.TargetResourceID) ||
+		(len(rbCtx.Credential.AllowedDatabases) > 0 && rbCtx.Plan.DatabaseName != "" && !containsFold(rbCtx.Credential.AllowedDatabases, rbCtx.Plan.DatabaseName)) ||
+		(len(rbCtx.Credential.AllowedModes) > 0 && rbCtx.Plan.ExecutionMode != "" && !containsFold(rbCtx.Credential.AllowedModes, rbCtx.Plan.ExecutionMode)) {
 		return model.ChangeSQLExecutionRollbackResponse{}, ErrSQLExecPlanMismatch
 	}
 	if len(rbCtx.BlockingFreezes) > 0 {
@@ -329,8 +340,41 @@ func (s *SQLExecService) RollbackExecution(
 		return model.ChangeSQLExecutionRollbackResponse{}, err
 	}
 
-	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(rbCtx.Credential.SecretRef), rbCtx.Credential.DSNCiphertext)
+	// Atomically acquire the lock-holding rollback lease (status='running',
+	// uk_cse_active_target_db held) strictly BEFORE opening PostgreSQL!
+	rollbackLeaseTTL := defaultSQLExecLeaseTTL
+	lock, err := s.repo.BeginRollbackWithAudit(ctx, actor, changeID, reason, stepUpProof, rollbackLeaseTTL)
 	if err != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, err
+	}
+	lockAcquiredAt := s.clock.Now()
+
+	// Always settle using a bounded detached context.Background() (15s) fenced on
+	// (id, lease_token, attempt_epoch) so an HTTP client disconnect after PG commit
+	// never loses settlement!
+	settleRollback := func(outcome string, tel model.SQLExecRollbackTelemetry, errCode, errSummary string) (model.ChangeSQLExecution, error) {
+		settleCtx, settleCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer settleCancel()
+		return s.repo.FinalizeRollbackWithAudit(settleCtx, actor, SQLExecRollbackFinalizeInput{
+			ExecutionID:     lock.ExecutionID,
+			ChangeRequestID: lock.ChangeRequestID,
+			LeaseToken:      lock.LeaseToken,
+			AttemptEpoch:    lock.AttemptEpoch,
+			StepOrdinal:     lock.StepOrdinal,
+			PreviousStatus:  lock.PreviousStatus,
+			Outcome:         outcome,
+			Telemetry:       tel,
+			ErrorCode:       errCode,
+			ErrorSummary:    errSummary,
+			Reason:          reason,
+			StepUpProofRef:  stepUpProof,
+			Now:             s.clock.Now().UTC().Truncate(time.Microsecond),
+		})
+	}
+
+	rawDSN, err := s.keyring.DecryptContext(ctx, DBExecCredentialAAD(lock.Credential.SecretRef), lock.Credential.DSNCiphertext)
+	if err != nil {
+		_, _ = settleRollback(model.SQLExecStatusFailed, model.SQLExecRollbackTelemetry{RollbackTable: lock.RecoveryCoords.PGRollbackTable}, model.SQLExecErrTargetError, "failed to decrypt execution credential")
 		return model.ChangeSQLExecutionRollbackResponse{}, errors.New("failed to decrypt execution credential")
 	}
 
@@ -341,36 +385,117 @@ func (s *SQLExecService) RollbackExecution(
 		ConnectTimeout:  5 * time.Second,
 	}
 	pin := sqlexec.TargetPin{
-		Host: strings.TrimSpace(rbCtx.Credential.BoundHost),
-		Port: rbCtx.Credential.BoundPort,
+		Host: strings.TrimSpace(lock.Credential.BoundHost),
+		Port: lock.Credential.BoundPort,
 	}
 
-	res := s.rollbackFn(ctx, rawDSN, policy, pin, rbCtx.Plan.RenderedSteps[0], *rbCtx.Execution.RecoveryCoords, rbCtx.Plan.Bounds)
-	if res.ErrorCode == model.SQLExecErrRollbackUnavailable {
-		return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrSQLExecRollbackUnavailable, res.ErrorSummary)
+	// Renew rollback lease while PostgreSQL CAS rollback runs so long rollbacks
+	// stay leased and lost leases cancel cleanly before opening the next batch.
+	rbRunCtx, cancelRB := context.WithCancel(ctx)
+	renewDone := make(chan struct{})
+	go s.renewRollbackLeaseLoop(rbRunCtx, lock, lockAcquiredAt.Add(rollbackLeaseTTL), rollbackLeaseTTL, cancelRB, renewDone)
+
+	res := s.rollbackFn(rbRunCtx, rawDSN, policy, pin, lock.Plan.RenderedSteps[0], lock.RecoveryCoords, lock.Plan.Bounds)
+	cancelRB()
+	<-renewDone
+
+	updatedExec, settleErr := settleRollback(string(res.Outcome), res.Telemetry, res.ErrorCode, res.ErrorSummary)
+	if settleErr != nil {
+		return model.ChangeSQLExecutionRollbackResponse{}, settleErr
 	}
 
-	updatedExec, err := s.repo.FinalizeRollbackWithAudit(ctx, actor, SQLExecRollbackFinalizeInput{
-		ExecutionID:     rbCtx.Execution.ID,
-		ChangeRequestID: rbCtx.Change.ID,
-		Outcome:         string(res.Outcome),
-		Telemetry:       res.Telemetry,
-		ErrorCode:       res.ErrorCode,
-		ErrorSummary:    res.ErrorSummary,
-		Reason:          reason,
-		StepUpProofRef:  stepUpProof,
-		Now:             s.clock.Now().UTC().Truncate(time.Microsecond),
-	})
-	if err != nil {
-		return model.ChangeSQLExecutionRollbackResponse{}, err
-	}
-	if res.Outcome == sqlexec.ExecOutcomeFailed {
+	switch res.Outcome {
+	case sqlexec.ExecOutcomeSucceeded:
+		return model.ChangeSQLExecutionRollbackResponse{
+			Execution: updatedExec,
+			Rollback:  res.Telemetry,
+		}, nil
+	case sqlexec.ExecOutcomeUnknown:
+		return model.ChangeSQLExecutionRollbackResponse{
+			Execution: updatedExec,
+			Rollback:  res.Telemetry,
+		}, fmt.Errorf("%w: %s", ErrSQLExecCommitAmbiguous, res.ErrorSummary)
+	default:
+		if res.ErrorCode == model.SQLExecErrRollbackUnavailable {
+			return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrSQLExecRollbackUnavailable, res.ErrorSummary)
+		}
+		if res.ErrorCode == model.SQLExecErrPlanMismatch {
+			return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrSQLExecPlanMismatch, res.ErrorSummary)
+		}
 		return model.ChangeSQLExecutionRollbackResponse{}, fmt.Errorf("%w: %s", ErrDBExecCredentialUnreachable, res.ErrorSummary)
 	}
-	return model.ChangeSQLExecutionRollbackResponse{
-		Execution: updatedExec,
-		Rollback:  res.Telemetry,
-	}, nil
+}
+
+func (s *SQLExecService) renewRollbackLeaseLoop(
+	ctx context.Context,
+	lock *SQLExecRollbackLock,
+	confirmedExpiresAt time.Time,
+	leaseTTL time.Duration,
+	cancelRun context.CancelFunc,
+	done chan struct{},
+) {
+	defer close(done)
+	safetyMargin := defaultSQLExecLeaseSafetyMargin
+	if safetyMargin >= leaseTTL/2 {
+		safetyMargin = leaseTTL / 4
+	}
+	interval := leaseTTL / 3
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	safetyDeadline := confirmedExpiresAt.Add(-safetyMargin)
+	rem := safetyDeadline.Sub(s.clock.Now())
+	if rem <= 0 {
+		cancelRun()
+		return
+	}
+	safetyTimer := time.NewTimer(rem)
+	defer safetyTimer.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-safetyTimer.C:
+			cancelRun()
+			return
+		case <-ticker.C:
+			attemptStart := s.clock.Now()
+			renewCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ok, err := s.repo.RenewExecutionLease(renewCtx, lock.ExecutionID, lock.LeaseToken, lock.AttemptEpoch, leaseTTL)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if !s.clock.Now().Before(safetyDeadline) {
+					cancelRun()
+					return
+				}
+				continue
+			}
+			if !ok {
+				cancelRun()
+				return
+			}
+			confirmedExpiresAt = attemptStart.Add(leaseTTL)
+			safetyDeadline = confirmedExpiresAt.Add(-safetyMargin)
+			nextRem := safetyDeadline.Sub(s.clock.Now())
+			if nextRem <= 0 {
+				cancelRun()
+				return
+			}
+			if !safetyTimer.Stop() {
+				select {
+				case <-safetyTimer.C:
+				default:
+				}
+			}
+			safetyTimer.Reset(nextRem)
+		}
+	}
 }
 
 func (s *SQLExecService) verifyStepUpIfRequired(

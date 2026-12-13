@@ -56,16 +56,21 @@ func TestSQLExecPlanService_Wave2ModesAndBounds(t *testing.T) {
 			se := "InnoDB"
 			ver := "8.0.46"
 			flavor := "mysql_80"
+			var rv *int64
 			if engine == model.DBExecEnginePostgreSQL {
 				se = "permanent"
 				ver = "16.4"
 				flavor = "postgresql"
+			} else {
+				v := int64(0)
+				rv = &v
 			}
 			return sqlexec.TableSafetyMetadata{
 				Engine: engine, ServerFlavor: flavor, EngineVersion: ver,
 				DatabaseName: dbName, SchemaName: schemaName, TableName: tbl,
 				Exists: true, IsBaseTable: true, StorageEngine: se,
 				PrimaryKeyColumns: []string{"id"}, PrimaryKeyDataType: "int64",
+				InnoDBTotalRowVers: rv,
 				Columns: map[string]sqlexec.ColumnMeta{
 					"id":     {Name: "id", DataType: "bigint"},
 					"status": {Name: "status", DataType: "varchar"},
@@ -220,5 +225,82 @@ func TestSQLExecService_ControlAndRollbackGovernance(t *testing.T) {
 	}
 	if resp.Execution.Status != model.SQLExecStatusRolledBack || resp.Rollback.RestoredRows != 19 || resp.Rollback.SkippedDriftedRows != 1 {
 		t.Fatalf("unexpected rollback response: %+v", resp)
+	}
+	if repo.rollbackBeginCnt != 1 || repo.rollbackFin == nil || repo.rollbackFin.LeaseToken == "" {
+		t.Fatalf("expected lease-fenced rollback begin+finalize, got beginCnt=%d fin=%+v", repo.rollbackBeginCnt, repo.rollbackFin)
+	}
+
+	// P0 #1: Competing admission / active target DB lock blocks BeginRollbackWithAudit -> ErrSQLExecTargetBusy.
+	repo.rollbackBeginErr = ErrSQLExecTargetBusy
+	if _, err := svc.RollbackExecution(context.Background(), editor, 1, model.ChangeSQLExecutionRollbackRequest{Reason: "competing lock"}); !errors.Is(err, ErrSQLExecTargetBusy) {
+		t.Fatalf("expected ErrSQLExecTargetBusy when lock busy, got %v", err)
+	}
+	repo.rollbackBeginErr = nil
+
+	// P0 #1: Detached settlement survives HTTP client disconnect AFTER PG commit!
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	svc.WithPGRollbackExecutor(func(context.Context, string, sqlexec.DSNPolicy, sqlexec.TargetPin, model.SQLExecPlanStep, model.SQLExecRecoveryCoords, model.SQLExecPlanBounds) sqlexec.PGRollbackResult {
+		// Simulate client disconnecting right after PG commits!
+		cancelReq()
+		return sqlexec.PGRollbackResult{
+			Outcome: sqlexec.ExecOutcomeSucceeded,
+			Telemetry: model.SQLExecRollbackTelemetry{
+				RestoredRows:    5,
+				RollbackTable:   "rb_sqlexec_000010",
+				RolledBackAtUTC: time.Now().UTC().Format(time.RFC3339Nano),
+			},
+		}
+	})
+	respDetached, err := svc.RollbackExecution(reqCtx, editor, 1, model.ChangeSQLExecutionRollbackRequest{Reason: "client disconnect after commit"})
+	if err != nil || respDetached.Execution.Status != model.SQLExecStatusRolledBack {
+		t.Fatalf("detached settlement after client disconnect failed: err=%v resp=%+v", err, respDetached)
+	}
+	if repo.rollbackFinCtxErr != nil {
+		t.Fatalf("expected FinalizeRollbackWithAudit to receive non-cancelled detached context, got err=%v", repo.rollbackFinCtxErr)
+	}
+
+	// P0 #2: Policy version drift and tier drift block rollback!
+	driftedPol := baseRB(&stgTier)
+	driftedPol.Execution.ExecCredentialPolicyVersion = 2
+	driftedPol.Credential.PolicyVersion = 3
+	repo.rollbackCtx = driftedPol
+	if _, err := svc.RollbackExecution(context.Background(), editor, 1, model.ChangeSQLExecutionRollbackRequest{Reason: "policy drift"}); !errors.Is(err, ErrSQLExecPlanMismatch) {
+		t.Fatalf("policy_version drift must block rollback with ErrSQLExecPlanMismatch, got %v", err)
+	}
+	driftedTier := baseRB(&stgTier)
+	driftedTier.Plan.TargetEnvironmentTier = model.EnvironmentTierStaging
+	driftedTier.LiveResource.EnvironmentTier = model.EnvironmentTierProduction
+	repo.rollbackCtx = driftedTier
+	if _, err := svc.RollbackExecution(WithActorMFAState(context.Background(), true, true), editor, 1, model.ChangeSQLExecutionRollbackRequest{Reason: "tier drift"}); !errors.Is(err, ErrSQLExecPlanMismatch) {
+		t.Fatalf("environment tier drift must block rollback with ErrSQLExecPlanMismatch, got %v", err)
+	}
+
+	// P1 #1: Uncertain PG rollback commit settles execution to unknown and returns ErrSQLExecCommitAmbiguous!
+	repo.rollbackCtx = baseRB(&stgTier)
+	svc.WithPGRollbackExecutor(func(context.Context, string, sqlexec.DSNPolicy, sqlexec.TargetPin, model.SQLExecPlanStep, model.SQLExecRecoveryCoords, model.SQLExecPlanBounds) sqlexec.PGRollbackResult {
+		return sqlexec.PGRollbackResult{
+			Outcome:      sqlexec.ExecOutcomeUnknown,
+			ErrorCode:    model.SQLExecErrCommitAmbiguous,
+			ErrorSummary: "rollback commit lost",
+			Telemetry:    model.SQLExecRollbackTelemetry{RollbackTable: "rb_sqlexec_000010"},
+		}
+	})
+	unkResp, unkErr := svc.RollbackExecution(context.Background(), editor, 1, model.ChangeSQLExecutionRollbackRequest{Reason: "ambiguous commit"})
+	if !errors.Is(unkErr, ErrSQLExecCommitAmbiguous) || unkResp.Execution.Status != model.SQLExecStatusUnknown {
+		t.Fatalf("expected ErrSQLExecCommitAmbiguous + status=unknown, got err=%v resp=%+v", unkErr, unkResp)
+	}
+
+	// P1 #1: ReconcileExecution accepts finalOutcome="rolled_back"!
+	admin := AuthenticatedUser{ID: 1, Role: "admin"}
+	repo.preflight = SQLExecAdmitPreflight{
+		ChangeID: 1, ChangeStatus: model.ChangeStatusCompleted, ExecutionKind: model.ChangeExecutionKindManagedSQL,
+		ParentEnvironmentTier: &stgTier, TargetEnvironmentTier: model.EnvironmentTierStaging,
+		ExecutionStatus: model.SQLExecStatusUnknown,
+	}
+	if _, err := svc.ReconcileExecution(context.Background(), admin, 1, model.ChangeSQLExecutionReconcileRequest{
+		FinalOutcome: model.SQLExecStatusRolledBack,
+		Note:         "Verified target PostgreSQL rows were restored cleanly.",
+	}); err != nil {
+		t.Fatalf("reconcile finalOutcome=rolled_back failed: %v", err)
 	}
 }

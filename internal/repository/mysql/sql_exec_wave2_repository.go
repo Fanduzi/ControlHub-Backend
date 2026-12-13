@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
 
 	"github.com/fan/controlhub/internal/model"
 	"github.com/fan/controlhub/internal/outbox"
@@ -16,8 +14,8 @@ import (
 
 // ControlExecutionWithAudit atomically applies pause, resume, cancel, or
 // throttle_update operator control signals on an active or paused execution.
-// Resume re-verifies active freezes, credential policy_version, and live CMDB
-// endpoint drift before transitioning paused -> queued.
+// Resume re-verifies live scoped target CI, credential policy_version, and
+// active freezes identically to admission before transitioning paused -> queued.
 func (r *SQLExecRepository) ControlExecutionWithAudit(
 	ctx context.Context,
 	actor service.AuthenticatedUser,
@@ -36,6 +34,8 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 	}
 	dbNowStr := formatMySQLUTC(dbNow)
 
+	// Consistent lock order across all SQL execution TXs:
+	// change_requests FIRST, then change_sql_executions SECOND.
 	curChange, storedHash, err := lockScopedChangeRequestTx(ctx, tx, changeID)
 	if err != nil {
 		return model.ChangeSQLExecution{}, err
@@ -73,9 +73,14 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 
 	nextSeq := curExec.SignalSeq + 1
 	targetResID := curExec.TargetResourceID
+	hasUnackedStop := curExec.SignalSeq > curExec.AckedSignalSeq &&
+		(curExec.ControlSignal == model.SQLExecSignalCancel || curExec.ControlSignal == model.SQLExecSignalPause)
 
 	switch req.Action {
 	case model.SQLExecSignalPause:
+		if curExec.SignalSeq > curExec.AckedSignalSeq && curExec.ControlSignal == model.SQLExecSignalCancel {
+			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+		}
 		switch curExec.Status {
 		case model.SQLExecStatusQueued:
 			if _, err := tx.ExecContext(ctx, `
@@ -112,30 +117,13 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 		if !verifyChangeSpecHash(curChange, storedHash) {
 			return model.ChangeSQLExecution{}, service.ErrChangeSpecChanged
 		}
-		// Re-verify live CMDB resource + credential policy_version + active freezes before resume!
-		liveRes, lErr := queryLiveDBExecResourceInfo(ctx, tx, plan.TargetResourceID, true)
-		if lErr != nil {
-			return model.ChangeSQLExecution{}, lErr
+		// Reuse admission's exact live scoped target CI + pinned credential checks.
+		liveRes, _, vErr := verifyScopedLiveTargetAndCredTx(ctx, tx, plan, curExec.ExecCredentialPolicyVersion, true)
+		if vErr != nil {
+			return model.ChangeSQLExecution{}, vErr
 		}
-		if liveRes == nil || liveRes.Archived || liveRes.ResourceType != "database_instance" ||
-			liveRes.EnvironmentTier != plan.TargetEnvironmentTier {
-			return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
-		}
-		cred, cErr := scanDBExecCredRecord(tx.QueryRowContext(ctx, `select `+dbExecCredSelectCols+dbExecCredFrom+` where c.id = ? for share of c`, plan.ExecCredentialID))
-		if cErr != nil {
-			if errors.Is(cErr, sql.ErrNoRows) {
-				return model.ChangeSQLExecution{}, service.ErrDBExecCredentialNotFound
-			}
-			return model.ChangeSQLExecution{}, cErr
-		}
-		if !cred.Enabled ||
-			cred.ResourceID != plan.TargetResourceID ||
-			cred.PolicyVersion != curExec.ExecCredentialPolicyVersion ||
-			!strings.EqualFold(cred.BoundHost, strings.TrimSpace(liveRes.ProfileHost)) ||
-			cred.BoundPort != liveRes.ProfilePort ||
-			!stringSliceContainsFold(cred.AllowedDatabases, plan.DatabaseName) ||
-			!slices.Contains(cred.AllowedModes, plan.ExecutionMode) {
-			return model.ChangeSQLExecution{}, service.ErrSQLExecPlanMismatch
+		if err := service.RequireMFAForProductionTier(ctx, &liveRes.EnvironmentTier); err != nil {
+			return model.ChangeSQLExecution{}, err
 		}
 
 		freezes, fErr := listActiveChangeFreezesForShareTx(ctx, tx)
@@ -254,21 +242,43 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 		if curExec.ExecutionMode != model.SQLExecModeDMLBatched && curExec.ExecutionMode != model.SQLExecModeTiDBNative {
 			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
 		}
+		// Never overwrite a pending unacknowledged pause or cancel signal!
+		if hasUnackedStop {
+			return model.ChangeSQLExecution{}, service.ErrSQLExecInvalidState
+		}
+		// Preserve runtime invariant: lagCheckMode=required forbids maxLagMs=0!
+		if plan.Bounds.LagCheckMode == model.SQLExecLagCheckRequired && req.MaxLagMs != nil && *req.MaxLagMs == 0 {
+			return model.ChangeSQLExecution{}, fmt.Errorf("%w: maxLagMs must be positive when plan lagCheckMode is required", service.ErrValidationFailed)
+		}
+
+		// Preserve any existing internal Vault-sealed opaqueCursor in control_params_json.
+		var prevParamsRaw []byte
+		var existingCursor string
+		if err := tx.QueryRowContext(ctx, `select control_params_json from change_sql_executions where id = ?`, curExec.ID).Scan(&prevParamsRaw); err == nil && len(prevParamsRaw) > 0 && string(prevParamsRaw) != "null" {
+			var prev model.SQLExecControlParams
+			if json.Unmarshal(prevParamsRaw, &prev) == nil {
+				existingCursor = prev.OpaqueCursor
+			}
+		}
 		params := model.SQLExecControlParams{
-			BatchSize: req.BatchSize,
-			SleepMs:   req.SleepMs,
-			MaxLagMs:  req.MaxLagMs,
+			BatchSize:    req.BatchSize,
+			SleepMs:      req.SleepMs,
+			MaxLagMs:     req.MaxLagMs,
+			OpaqueCursor: existingCursor,
 		}
 		paramsBytes, mErr := json.Marshal(params)
 		if mErr != nil {
 			return model.ChangeSQLExecution{}, mErr
 		}
+
 		var throttleArg any
 		if curExec.Status != model.SQLExecStatusRunning {
 			ts := model.SQLExecThrottleState{
-				BatchSize: plan.Bounds.BatchSize,
-				SleepMs:   plan.Bounds.SleepMs,
-				MaxLagMs:  plan.Bounds.MaxLagMs,
+				BatchNo:       curExec.CurrentBatch,
+				RowsProcessed: curExec.RowsAffected,
+				BatchSize:     plan.Bounds.BatchSize,
+				SleepMs:       plan.Bounds.SleepMs,
+				MaxLagMs:      plan.Bounds.MaxLagMs,
 			}
 			if curExec.ThrottleState != nil {
 				ts = *curExec.ThrottleState
@@ -332,6 +342,8 @@ func (r *SQLExecRepository) ControlExecutionWithAudit(
 
 // PollExecutionControlAndFreeze checks lease validity, pending operator control
 // signals, and any newly active governance_windows freezes between batches.
+// Fails closed on ANY control-plane read error (never returning FreezeActive=false
+// when governance_windows, change, or target resource queries fail).
 func (r *SQLExecRepository) PollExecutionControlAndFreeze(
 	ctx context.Context,
 	execID uint64,
@@ -387,42 +399,52 @@ func (r *SQLExecRepository) PollExecutionControlAndFreeze(
 		return out, nil
 	}
 
-	// Check for newly active change freezes covering either change scope or target CI scope.
+	// Fail closed on governance_windows, change_requests, or target resource read errors.
 	govRepo := NewGovernanceWindowRepository(r.db)
 	activeFreezes, fErr := govRepo.ListActiveChangeFreezesAt(ctx, dbNow)
-	if fErr == nil && len(activeFreezes) > 0 {
+	if fErr != nil {
+		return out, fmt.Errorf("poll active change freezes: %w", fErr)
+	}
+	if len(activeFreezes) > 0 {
 		changeItem, _, cErr := scanChangeRequest(r.db.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ?`, changeID))
+		if cErr != nil {
+			return out, fmt.Errorf("poll change scope for freeze check: %w", cErr)
+		}
 		liveRes, lErr := queryLiveDBExecResourceInfo(ctx, r.db, targetResID, false)
-		if cErr == nil && liveRes != nil && lErr == nil {
-			tEnvID := liveRes.EnvironmentID
-			tResID := liveRes.ResourceID
-			blocking := mergeBlockingFreezes(
-				findBlockingChangeFreezes(activeFreezes, changeItem.Scope()),
-				findBlockingChangeFreezes(activeFreezes, model.ScopeTuple{
-					EnvironmentID: &tEnvID,
-					OwnerID:       liveRes.OwnerID,
-					TeamID:        liveRes.OwningTeamID,
-					ResourceID:    &tResID,
-				}),
-			)
-			for _, bw := range blocking {
-				if !changeItem.FreezeOverride ||
-					changeItem.FreezeOverrideWindowID == nil ||
-					bw.ID != *changeItem.FreezeOverrideWindowID ||
-					!bw.AllowEmergencyOverride {
-					out.FreezeActive = true
-					break
-				}
+		if lErr != nil {
+			return out, fmt.Errorf("poll target resource for freeze check: %w", lErr)
+		}
+		if liveRes == nil {
+			return out, service.ErrResourceNotFound
+		}
+		tEnvID := liveRes.EnvironmentID
+		tResID := liveRes.ResourceID
+		blocking := mergeBlockingFreezes(
+			findBlockingChangeFreezes(activeFreezes, changeItem.Scope()),
+			findBlockingChangeFreezes(activeFreezes, model.ScopeTuple{
+				EnvironmentID: &tEnvID,
+				OwnerID:       liveRes.OwnerID,
+				TeamID:        liveRes.OwningTeamID,
+				ResourceID:    &tResID,
+			}),
+		)
+		for _, bw := range blocking {
+			if !changeItem.FreezeOverride ||
+				changeItem.FreezeOverrideWindowID == nil ||
+				bw.ID != *changeItem.FreezeOverrideWindowID ||
+				!bw.AllowEmergencyOverride {
+				out.FreezeActive = true
+				break
 			}
 		}
 	}
 	return out, nil
 }
 
-// UpdateExecutionProgress writes lease-fenced batch progress, throttle state,
-// external job reference, and recovery coordinates while running.
+// UpdateExecutionProgress writes lease-fenced batch progress, sanitized throttle
+// telemetry, internal Vault-sealed cursor, external job ref, and recovery coords.
 func (r *SQLExecRepository) UpdateExecutionProgress(ctx context.Context, in service.SQLExecProgressInput) error {
-	var throttleArg, coordsArg, extRefArg any
+	var throttleArg, coordsArg, extRefArg, cursorArg any
 	if len(in.ThrottleStateJSON) > 0 {
 		throttleArg = string(in.ThrottleStateJSON)
 	}
@@ -431,6 +453,9 @@ func (r *SQLExecRepository) UpdateExecutionProgress(ctx context.Context, in serv
 	}
 	if in.ExternalJobRef != "" {
 		extRefArg = in.ExternalJobRef
+	}
+	if in.OpaqueCursor != "" {
+		cursorArg = in.OpaqueCursor
 	}
 	pct := in.ProgressPercent
 	if pct < 0 {
@@ -447,6 +472,7 @@ func (r *SQLExecRepository) UpdateExecutionProgress(ctx context.Context, in serv
 		    progress_percent = greatest(progress_percent, ?),
 		    acked_signal_seq = greatest(acked_signal_seq, ?),
 		    external_job_ref = coalesce(?, external_job_ref),
+		    control_params_json = case when ? is not null then json_set(coalesce(control_params_json, json_object()), '$.opaqueCursor', ?) else control_params_json end,
 		    throttle_state_json = coalesce(?, throttle_state_json),
 		    recovery_coords_json = coalesce(?, recovery_coords_json),
 		    updated_at = utc_timestamp(6)
@@ -455,7 +481,7 @@ func (r *SQLExecRepository) UpdateExecutionProgress(ctx context.Context, in serv
 		  and lease_token = ?
 		  and attempt_epoch = ?
 	`, in.CurrentBatch, in.RowsMatched, in.RowsAffected, pct, in.AckedSignalSeq,
-		extRefArg, throttleArg, coordsArg, in.ExecutionID, in.LeaseToken, in.AttemptEpoch)
+		extRefArg, cursorArg, cursorArg, throttleArg, coordsArg, in.ExecutionID, in.LeaseToken, in.AttemptEpoch)
 	return err
 }
 
@@ -504,234 +530,4 @@ func (r *SQLExecRepository) UpdateStepStatus(ctx context.Context, in service.SQL
 		where execution_id = ? and step_ordinal = ? and attempt_number = 1
 	`, in.Status, in.RowsMatched, in.RowsAffected, telArg, codeArg, sumArg, in.ExecutionID, in.StepOrdinal)
 	return err
-}
-
-// GetRollbackContext loads scoped live execution, plan, credential, CMDB
-// endpoint, and active freeze facts needed for PostgreSQL local CAS rollback.
-func (r *SQLExecRepository) GetRollbackContext(ctx context.Context, changeID uint64) (*service.SQLExecRollbackContext, error) {
-	execItem, parentTier, targetTier, err := r.GetExecutionByChangeID(ctx, changeID)
-	if err != nil {
-		return nil, err
-	}
-	changeItem, _, err := scanChangeRequest(r.db.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ?`, changeID))
-	if err != nil {
-		return nil, err
-	}
-	plan, err := scanSQLExecPlan(r.db.QueryRowContext(ctx, `select `+sqlExecPlanSelectCols+` from change_sql_execution_plans p where p.id = ?`, execItem.PlanID))
-	if err != nil {
-		return nil, err
-	}
-	cred, err := scanDBExecCredRecord(r.db.QueryRowContext(ctx, `select `+dbExecCredSelectCols+dbExecCredFrom+` where c.id = ?`, execItem.ExecCredentialID))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, service.ErrDBExecCredentialNotFound
-		}
-		return nil, err
-	}
-	liveRes, err := queryLiveDBExecResourceInfo(ctx, r.db, execItem.TargetResourceID, false)
-	if err != nil {
-		return nil, err
-	}
-	if liveRes == nil {
-		return nil, service.ErrResourceNotFound
-	}
-
-	dbNow, err := queryDBUTCNowTx(ctx, r.db)
-	if err != nil {
-		return nil, err
-	}
-	govRepo := NewGovernanceWindowRepository(r.db)
-	activeFreezes, err := govRepo.ListActiveChangeFreezesAt(ctx, dbNow)
-	if err != nil {
-		return nil, err
-	}
-	tEnvID := liveRes.EnvironmentID
-	tResID := liveRes.ResourceID
-	blocking := mergeBlockingFreezes(
-		findBlockingChangeFreezes(activeFreezes, changeItem.Scope()),
-		findBlockingChangeFreezes(activeFreezes, model.ScopeTuple{
-			EnvironmentID: &tEnvID,
-			OwnerID:       liveRes.OwnerID,
-			TeamID:        liveRes.OwningTeamID,
-			ResourceID:    &tResID,
-		}),
-	)
-
-	return &service.SQLExecRollbackContext{
-		Change:                changeItem,
-		Execution:             execItem,
-		Plan:                  plan,
-		Credential:            cred,
-		LiveResource:          *liveRes,
-		ParentEnvironmentTier: parentTier,
-		TargetEnvironmentTier: targetTier,
-		BlockingFreezes:       blocking,
-	}, nil
-}
-
-// FinalizeRollbackWithAudit atomically settles a PostgreSQL target-local CAS
-// rollback outcome on change_sql_executions, change_sql_execution_steps,
-// change_requests, audit_events, and outbox.
-func (r *SQLExecRepository) FinalizeRollbackWithAudit(
-	ctx context.Context,
-	actor service.AuthenticatedUser,
-	in service.SQLExecRollbackFinalizeInput,
-) (model.ChangeSQLExecution, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("begin finalize rollback tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	dbNow, err := queryDBUTCNowTx(ctx, tx)
-	if err != nil {
-		return model.ChangeSQLExecution{}, err
-	}
-	dbNowStr := formatMySQLUTC(dbNow)
-
-	curChange, _, err := lockScopedChangeRequestTx(ctx, tx, in.ChangeRequestID)
-	if err != nil {
-		return model.ChangeSQLExecution{}, err
-	}
-	curExec, err := scanSQLExec(tx.QueryRowContext(ctx, `
-		select `+sqlExecSelectCols+`
-		from change_sql_executions e
-		where e.id = ?
-		for update of e
-	`, in.ExecutionID))
-	if err != nil {
-		return model.ChangeSQLExecution{}, err
-	}
-
-	var maxOrd int
-	_ = tx.QueryRowContext(ctx, `select coalesce(max(step_ordinal), 0) from change_sql_execution_steps where execution_id = ?`, curExec.ID).Scan(&maxOrd)
-	rbOrd := maxOrd + 1
-
-	telBytes, _ := json.Marshal(in.Telemetry)
-	var errCodeArg, errSumArg any
-	if in.ErrorCode != "" {
-		errCodeArg = in.ErrorCode
-	}
-	if in.ErrorSummary != "" {
-		errSumArg = truncateUTF8Runes(in.ErrorSummary, 500)
-	}
-
-	stepStatus := model.SQLExecStepSucceeded
-	if in.Outcome == model.SQLExecStatusUnknown {
-		stepStatus = model.SQLExecStepUnknown
-	} else if in.Outcome != model.SQLExecStatusSucceeded {
-		stepStatus = model.SQLExecStepFailed
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		insert into change_sql_execution_steps (
-			execution_id, step_ordinal, attempt_number, step_kind, status,
-			rows_matched, rows_affected, telemetry_json, error_code, error_summary,
-			started_at, finished_at, created_at, updated_at
-		) values (?, ?, 1, 'pg_local_rollback', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, curExec.ID, rbOrd, stepStatus,
-		in.Telemetry.RestoredRows+in.Telemetry.SkippedDriftedRows,
-		in.Telemetry.RestoredRows,
-		string(telBytes), errCodeArg, errSumArg,
-		dbNowStr, dbNowStr, dbNowStr, dbNowStr); err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("insert rollback execution step: %w", err)
-	}
-
-	targetResID := curExec.TargetResourceID
-	switch in.Outcome {
-	case model.SQLExecStatusSucceeded:
-		if _, err := tx.ExecContext(ctx, `
-			update change_sql_executions
-			set status = 'rolled_back',
-			    version = version + 1,
-			    updated_at = ?
-			where id = ?
-		`, dbNowStr, curExec.ID); err != nil {
-			return model.ChangeSQLExecution{}, err
-		}
-		nextChangeVer := curChange.Version + 1
-		summary := truncateUTF8Runes(fmt.Sprintf(
-			"Rolled back PostgreSQL execution %s (restored=%d, skippedDrifted=%d, failed=%d): %s",
-			curExec.ExecutionKey, in.Telemetry.RestoredRows, in.Telemetry.SkippedDriftedRows, in.Telemetry.FailedRows, in.Reason,
-		), model.MaxChangeOutcomeSummaryRunes)
-		if _, err := tx.ExecContext(ctx, `
-			update change_requests
-			set status = 'rolled_back', outcome_summary = ?, version = ?, updated_at = ?
-			where id = ?
-		`, summary, nextChangeVer, dbNowStr, curChange.ID); err != nil {
-			return model.ChangeSQLExecution{}, err
-		}
-		changes := []model.AuditChange{
-			{Field: "change.id", Operation: model.AuditChangeUpdate, After: curChange.ID},
-			{Field: "change.status", Operation: model.AuditChangeUpdate, Before: curChange.Status, After: model.ChangeStatusRolledBack},
-			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: curExec.ID},
-			{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: curExec.Status, After: model.SQLExecStatusRolledBack},
-			{Field: "rollback.restoredRows", Operation: model.AuditChangeAdd, After: in.Telemetry.RestoredRows},
-			{Field: "rollback.skippedDriftedRows", Operation: model.AuditChangeAdd, After: in.Telemetry.SkippedDriftedRows},
-			{Field: "rollback.reason", Operation: model.AuditChangeAdd, After: in.Reason},
-		}
-		if err := insertOperationalAuditTx(ctx, tx, actor.ID, &targetResID, "change.sql_execution.rolled_back", changes); err != nil {
-			return model.ChangeSQLExecution{}, err
-		}
-		actorID := actor.ID
-		payloadJSON, pErr := outbox.MarshalSanitizedGovernancePayload(outbox.GovernancePayloadInput{
-			EventType:        model.WebhookEventChangeCompleted,
-			OccurredAt:       dbNow,
-			ActorUserID:      &actorID,
-			TargetResourceID: &targetResID,
-			EntityType:       "change_request",
-			EntityID:         curChange.ID,
-			EntityKey:        curChange.ChangeKey,
-			Title:            curChange.Title,
-			Status:           model.ChangeStatusRolledBack,
-			RiskLevel:        curChange.RiskLevel,
-			ConsolePath:      fmt.Sprintf("/changes/%d", curChange.ID),
-		})
-		if pErr != nil {
-			return model.ChangeSQLExecution{}, pErr
-		}
-		if err := insertOutboxEventWithTypeTx(ctx, tx, "change_request", model.WebhookEventChangeCompleted, curChange.ID, nextChangeVer, fmt.Sprintf("change:%d:rolled_back:v%d", curChange.ID, nextChangeVer), curChange.OwningTeamID, payloadJSON); err != nil {
-			return model.ChangeSQLExecution{}, err
-		}
-
-	case model.SQLExecStatusUnknown:
-		if _, err := tx.ExecContext(ctx, `
-			update change_sql_executions
-			set status = 'unknown',
-			    error_code = ?,
-			    error_summary = ?,
-			    version = version + 1,
-			    updated_at = ?
-			where id = ?
-		`, errCodeArg, errSumArg, dbNowStr, curExec.ID); err != nil {
-			if mapped := classifySQLExecInsertError(err); mapped != nil {
-				return model.ChangeSQLExecution{}, mapped
-			}
-			return model.ChangeSQLExecution{}, err
-		}
-		changes := []model.AuditChange{
-			{Field: "change.id", Operation: model.AuditChangeUpdate, After: curChange.ID},
-			{Field: "execution.id", Operation: model.AuditChangeUpdate, After: curExec.ID},
-			{Field: "execution.status", Operation: model.AuditChangeUpdate, Before: curExec.Status, After: model.SQLExecStatusUnknown},
-			{Field: "execution.errorCode", Operation: model.AuditChangeAdd, After: in.ErrorCode},
-		}
-		if err := insertOperationalAuditTx(ctx, tx, actor.ID, &targetResID, "change.sql_execution.unknown", changes); err != nil {
-			return model.ChangeSQLExecution{}, err
-		}
-	}
-
-	updated, err := scanSQLExec(tx.QueryRowContext(ctx, `select `+sqlExecSelectCols+` from change_sql_executions e where e.id = ?`, curExec.ID))
-	if err != nil {
-		return model.ChangeSQLExecution{}, err
-	}
-	steps, err := loadSQLExecSteps(ctx, tx, curExec.ID)
-	if err != nil {
-		return model.ChangeSQLExecution{}, err
-	}
-	updated.Steps = steps
-
-	if err := tx.Commit(); err != nil {
-		return model.ChangeSQLExecution{}, fmt.Errorf("commit finalize rollback tx: %w", err)
-	}
-	return updated, nil
 }

@@ -89,25 +89,28 @@ func ValidateSQLExecControlAction(raw string) (string, error) {
 	}
 }
 
-// SQLExecControlParams stores bounded dynamic throttle parameters persisted on
-// change_sql_executions.control_params_json.
+// SQLExecControlParams stores bounded dynamic throttle parameters and internal
+// Vault-sealed batch cursor persisted on change_sql_executions.control_params_json
+// (never serialized to public API responses).
 type SQLExecControlParams struct {
-	BatchSize *uint32 `json:"batchSize,omitempty"`
-	SleepMs   *uint32 `json:"sleepMs,omitempty"`
-	MaxLagMs  *uint32 `json:"maxLagMs,omitempty"`
+	BatchSize    *uint32 `json:"batchSize,omitempty"`
+	SleepMs      *uint32 `json:"sleepMs,omitempty"`
+	MaxLagMs     *uint32 `json:"maxLagMs,omitempty"`
+	OpaqueCursor string  `json:"opaqueCursor,omitempty"`
 }
 
-// SQLExecThrottleState holds observed batch/lag throttling telemetry and
-// durable integer PK cursor position stored in change_sql_executions.throttle_state_json.
+// SQLExecThrottleState holds sanitized batch/lag throttling telemetry stored in
+// change_sql_executions.throttle_state_json. Zero raw business PK values are
+// ever stored or returned here.
 type SQLExecThrottleState struct {
+	BatchNo        uint32 `json:"batchNo"`
+	RowsProcessed  uint64 `json:"rowsProcessed"`
 	BatchSize      uint32 `json:"batchSize"`
 	SleepMs        uint32 `json:"sleepMs"`
 	MaxLagMs       uint32 `json:"maxLagMs"`
 	ObservedLagMs  *int64 `json:"observedLagMs,omitempty"`
 	Throttled      bool   `json:"throttled"`
 	ThrottleReason string `json:"throttleReason,omitempty"`
-	LastCursorPK   string `json:"lastCursorPk,omitempty"`
-	HasCursor      bool   `json:"hasCursor,omitempty"`
 	UpdatedAtUTC   string `json:"updatedAtUtc,omitempty"`
 }
 

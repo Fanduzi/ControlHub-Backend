@@ -150,6 +150,16 @@ func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint
 		findBlockingChangeFreezes(activeFreezes, targetScope),
 	)
 
+	var ctrlParamsRaw []byte
+	_ = r.db.QueryRowContext(ctx, `select control_params_json from change_sql_executions where id = ?`, execID).Scan(&ctrlParamsRaw)
+	var opaqueCursor string
+	if len(ctrlParamsRaw) > 0 && string(ctrlParamsRaw) != "null" {
+		var p model.SQLExecControlParams
+		if json.Unmarshal(ctrlParamsRaw, &p) == nil {
+			opaqueCursor = p.OpaqueCursor
+		}
+	}
+
 	return &service.SQLExecDispatchContext{
 		Execution:       execItem,
 		Change:          changeItem,
@@ -158,6 +168,7 @@ func (r *SQLExecRepository) LoadDispatchContext(ctx context.Context, execID uint
 		Credential:      cred,
 		LiveResource:    *liveRes,
 		BlockingFreezes: blocking,
+		OpaqueCursor:    opaqueCursor,
 	}, nil
 }
 
@@ -207,6 +218,13 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	}
 	dbNowStr := formatMySQLUTC(dbNow)
 
+	// Enforce consistent InnoDB lock order across all SQL execution TXs:
+	// ALWAYS lock change_requests FIRST, then change_sql_executions SECOND.
+	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
+	if err != nil {
+		return err
+	}
+
 	var (
 		curStatus      string
 		curLease       sql.NullString
@@ -221,9 +239,9 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		       date_format(lease_expires_at, '%Y-%m-%d %H:%i:%s.%f'),
 		       initiated_by_user_id, target_resource_id, execution_key
 		from change_sql_executions
-		where id = ?
+		where id = ? and change_request_id = ?
 		for update
-	`, in.ExecutionID).Scan(&curStatus, &curLease, &curEpoch, &curLeaseExpRaw, &initiatedBy, &targetResID, &execKey); err != nil {
+	`, in.ExecutionID, in.ChangeRequestID).Scan(&curStatus, &curLease, &curEpoch, &curLeaseExpRaw, &initiatedBy, &targetResID, &execKey); err != nil {
 		return err
 	}
 	if curStatus != model.SQLExecStatusRunning || !curLease.Valid || curLease.String != in.LeaseToken || curEpoch != in.AttemptEpoch || !curLeaseExpRaw.Valid {
@@ -237,12 +255,7 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		return service.ErrSQLExecInvalidState
 	}
 
-	curChange, _, err := scanChangeRequest(tx.QueryRowContext(ctx, `select `+changeRequestSelectCols+changeRequestBaseFrom+` where c.id = ? for update of c`, in.ChangeRequestID))
-	if err != nil {
-		return err
-	}
-
-	var coordsArg, throttleArg, telemetryArg, errCodeArg, errSummaryArg, finishedAtArg, extRefArg any
+	var coordsArg, throttleArg, telemetryArg, errCodeArg, errSummaryArg, finishedAtArg, extRefArg, cursorArg any
 	if len(in.RecoveryCoordsJSON) > 0 {
 		coordsArg = string(in.RecoveryCoordsJSON)
 	}
@@ -254,6 +267,9 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 	}
 	if in.ExternalJobRef != "" {
 		extRefArg = in.ExternalJobRef
+	}
+	if in.OpaqueCursor != "" {
+		cursorArg = in.OpaqueCursor
 	}
 	if in.ErrorCode != "" {
 		errCodeArg = in.ErrorCode
@@ -279,6 +295,7 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		    current_batch = greatest(current_batch, ?),
 		    acked_signal_seq = greatest(acked_signal_seq, ?),
 		    external_job_ref = coalesce(?, external_job_ref),
+		    control_params_json = case when ? is not null then json_set(coalesce(control_params_json, json_object()), '$.opaqueCursor', ?) else control_params_json end,
 		    recovery_coords_json = coalesce(?, recovery_coords_json),
 		    throttle_state_json = coalesce(?, throttle_state_json),
 		    error_code = ?,
@@ -295,7 +312,7 @@ func (r *SQLExecRepository) FinalizeExecutionWithAudit(ctx context.Context, in s
 		  and lease_expires_at is not null
 		  and lease_expires_at > utc_timestamp(6)
 	`, in.Outcome, in.Outcome, in.RowsMatched, in.RowsAffected, in.BatchCount,
-		in.AckedSignalSeq, extRefArg, coordsArg, throttleArg, errCodeArg, errSummaryArg, finishedAtArg, dbNowStr,
+		in.AckedSignalSeq, extRefArg, cursorArg, cursorArg, coordsArg, throttleArg, errCodeArg, errSummaryArg, finishedAtArg, dbNowStr,
 		in.ExecutionID, in.LeaseToken, in.AttemptEpoch)
 	if err != nil {
 		return fmt.Errorf("finalize change_sql_executions: %w", err)

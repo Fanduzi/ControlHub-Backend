@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -398,6 +400,51 @@ func TestV190Wave2_MySQL80_InstantRowVersions_InplaceNoCopy_And_BatchedControls(
 		t.Fatalf("expected 422 sql_exec_plan_rejected at TOTAL_ROW_VERSIONS=64, got %d %s", code, body)
 	}
 
+	// 2b. Live TOTAL_ROW_VERSIONS 63 -> 64 drift between compile and dispatch MUST fail closed!
+	mustExec(t, adminDB, fmt.Sprintf(`CREATE TABLE %s.rowver_drift (id BIGINT NOT NULL PRIMARY KEY, v0 INT NULL) ENGINE=InnoDB`, targetDB))
+	for i := 1; i <= 63; i++ {
+		mustExec(t, adminDB, fmt.Sprintf(`ALTER TABLE %s.rowver_drift ADD COLUMN c%d INT NULL, ALGORITHM=INSTANT`, targetDB, i))
+	}
+	chDrift := env.createChange(ci.ID, model.ChangeTypeDatabaseDDL, "MySQL 8.0 row versions 63->64 drift")
+	code, body, planDrift := env.compilePlanRaw(chDrift.ID, map[string]any{
+		"sql": "ALTER TABLE rowver_drift ADD COLUMN c65 INT NULL", "execCredentialId": cred.ID,
+		"databaseName": targetDB, "executionMode": model.SQLExecModeMySQLInstant,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("compile MySQL 8.0 instant at 63 row versions failed: %d %s", code, body)
+	}
+	mustExec(t, adminDB, fmt.Sprintf(`ALTER TABLE %s.rowver_drift ADD COLUMN c64 INT NULL, ALGORITHM=INSTANT`, targetDB))
+	env.submitApproveAndAdmit(chDrift.ID, planDrift)
+	exDrift := env.waitStatus(chDrift.ID, model.SQLExecStatusFailed, 20*time.Second)
+	if exDrift.ErrorCode == nil || *exDrift.ErrorCode != model.SQLExecErrDDLAlgoUnsupported {
+		t.Fatalf("expected sql_exec_ddl_algorithm_unsupported on 63->64 live drift, got %+v", exDrift)
+	}
+
+	// 2c. Unreadable TOTAL_ROW_VERSIONS (user lacking PROCESS privilege on MySQL 8.0.29+) MUST fail closed!
+	mustExec(t, adminDB, `DROP USER IF EXISTS 'v190_w2_noprocess'@'%'`)
+	mustExec(t, adminDB, `CREATE USER 'v190_w2_noprocess'@'%' IDENTIFIED BY 'w2-noproc-pass'`)
+	t.Cleanup(func() { _, _ = adminDB.Exec(`DROP USER IF EXISTS 'v190_w2_noprocess'@'%'`) })
+	mustExec(t, adminDB, fmt.Sprintf(`GRANT SELECT, INSERT, UPDATE, DELETE, ALTER, INDEX, TRIGGER ON %s.* TO 'v190_w2_noprocess'@'%%'`, targetDB))
+	noProcDSN := fmt.Sprintf("v190_w2_noprocess:w2-noproc-pass@tcp(%s:%d)/%s", host, portNum, targetDB)
+	noProcRec := doWave2JSON(t, env.router, http.MethodPost, "/admin/db-execution-credentials", env.adminToken, map[string]any{
+		"name": "m80-noprocess-cred", "resourceId": ci.ID, "engine": "mysql",
+		"allowedDatabases": []string{targetDB}, "allowedModes": []string{model.SQLExecModeMySQLInstant},
+		"maxDmlRowsPerChange": 10000, "dsn": noProcDSN,
+	})
+	if noProcRec.Code != http.StatusCreated {
+		t.Fatalf("create no-process cred = %d %s", noProcRec.Code, noProcRec.Body.String())
+	}
+	var noProcCred model.DBExecCredential
+	_ = json.Unmarshal(noProcRec.Body.Bytes(), &noProcCred)
+	chNoProc := env.createChange(ci.ID, model.ChangeTypeDatabaseDDL, "MySQL 8.0 unreadable TOTAL_ROW_VERSIONS rejected")
+	code, body, _ = env.compilePlanRaw(chNoProc.ID, map[string]any{
+		"sql": "ALTER TABLE orders ADD COLUMN tag_np VARCHAR(32) NULL", "execCredentialId": noProcCred.ID,
+		"databaseName": targetDB, "executionMode": model.SQLExecModeMySQLInstant,
+	})
+	if code != http.StatusUnprocessableEntity || !strings.Contains(body, `"sql_exec_plan_rejected"`) {
+		t.Fatalf("expected 422 sql_exec_plan_rejected when TOTAL_ROW_VERSIONS unreadable, got %d %s", code, body)
+	}
+
 	// 3. mysql_inplace refuses silent fallback to COPY (INT -> BIGINT raises Error 1845/1846 -> sql_exec_ddl_algorithm_unsupported)!
 	chNoCopy := env.createChange(ci.ID, model.ChangeTypeDatabaseDDL, "MySQL 8.0 inplace refuses COPY")
 	code, body, planNoCopy := env.compilePlanRaw(chNoCopy.ID, map[string]any{
@@ -441,8 +488,30 @@ func TestV190Wave2_MySQL80_InstantRowVersions_InplaceNoCopy_And_BatchedControls(
 	if exPaused.RowsAffected != 200 && exPaused.RowsAffected != 100 {
 		t.Fatalf("expected paused after batch 1 or 2, got rows=%d batch=%d", exPaused.RowsAffected, exPaused.CurrentBatch)
 	}
-	if exPaused.ThrottleState == nil || !exPaused.ThrottleState.HasCursor || exPaused.ThrottleState.LastCursorPK == "" {
-		t.Fatalf("expected durable PK cursor in throttleState when paused, got %+v", exPaused.ThrottleState)
+	if exPaused.ThrottleState == nil || exPaused.ThrottleState.BatchNo == 0 || exPaused.ThrottleState.RowsProcessed != exPaused.RowsAffected {
+		t.Fatalf("expected sanitized batchNo/rowsProcessed in throttleState when paused, got %+v", exPaused.ThrottleState)
+	}
+	// P0 #3: Verify throttle_state_json in ControlHub DB contains ZERO raw business PK cursor fields!
+	var rawThrottleJSON string
+	if err := env.db.QueryRow(`SELECT COALESCE(CAST(throttle_state_json AS CHAR), '') FROM change_sql_executions WHERE id = ?`, exPaused.ID).Scan(&rawThrottleJSON); err != nil {
+		t.Fatalf("query throttle_state_json: %v", err)
+	}
+	if strings.Contains(rawThrottleJSON, "lastCursorPk") || strings.Contains(rawThrottleJSON, "hasCursor") {
+		t.Fatalf("throttle_state_json must NEVER expose raw business PK cursor, got %s", rawThrottleJSON)
+	}
+
+	// P1 #3: throttle_update must NOT overwrite a pending unacknowledged pause signal (verified via queued/paused synthetic check below),
+	// and P0 #2: credential policy_version drift MUST block resume (409 sql_exec_plan_mismatch)!
+	if _, err := env.db.Exec(`UPDATE db_execution_credentials SET policy_version = policy_version + 1 WHERE id = ?`, cred.ID); err != nil {
+		t.Fatalf("bump cred policy_version: %v", err)
+	}
+	if drRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chPause.ID), env.editorToken, map[string]any{
+		"action": "resume",
+	}); drRec.Code != http.StatusConflict || !strings.Contains(drRec.Body.String(), `"sql_exec_plan_mismatch"`) {
+		t.Fatalf("expected 409 sql_exec_plan_mismatch when resuming after policy_version drift, got %d %s", drRec.Code, drRec.Body.String())
+	}
+	if _, err := env.db.Exec(`UPDATE db_execution_credentials SET policy_version = policy_version - 1 WHERE id = ?`, cred.ID); err != nil {
+		t.Fatalf("restore cred policy_version: %v", err)
 	}
 
 	// Clear BeforeBatch hook, verify active change_freeze blocks resume (409 change_freeze_active), then lift freeze, apply throttle_update (batchSize=150, sleepMs=0), and resume!
@@ -497,6 +566,9 @@ func TestV190Wave2_MySQL80_InstantRowVersions_InplaceNoCopy_And_BatchedControls(
 	if code != http.StatusCreated {
 		t.Fatalf("compile batched cancel failed: %d %s", code, body)
 	}
+	// P1 #3: throttle_update MUST NOT overwrite an unacknowledged cancel signal!
+	var cancelChecked atomic.Bool
+	var throttleErrCode atomic.Int32
 	var cancelIssued atomic.Bool
 	env.parts.SQLExecWorker.Executor().BeforeBatch = func(_ context.Context, batchNo uint32) error {
 		if batchNo == 2 && cancelIssued.CompareAndSwap(false, true) {
@@ -506,17 +578,26 @@ func TestV190Wave2_MySQL80_InstantRowVersions_InplaceNoCopy_And_BatchedControls(
 			if rec.Code != http.StatusOK {
 				t.Errorf("cancel signal = %d %s", rec.Code, rec.Body.String())
 			}
+			// Immediately try throttle_update before worker acknowledges cancel -> MUST be rejected with 409!
+			tRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chCancel.ID), env.editorToken, map[string]any{
+				"action": "throttle_update", "batchSize": 200,
+			})
+			throttleErrCode.Store(int32(tRec.Code))
+			cancelChecked.Store(true)
 		}
 		return nil
 	}
 	env.submitApproveAndAdmit(chCancel.ID, planCancel)
 	exCancelled := env.waitStatus(chCancel.ID, model.SQLExecStatusCancelled, 20*time.Second)
 	env.parts.SQLExecWorker.Executor().BeforeBatch = nil
+	if !cancelChecked.Load() || throttleErrCode.Load() != http.StatusConflict {
+		t.Fatalf("expected throttle_update over unacked cancel to return 409, got checked=%v code=%d", cancelChecked.Load(), throttleErrCode.Load())
+	}
 	if exCancelled.RowsAffected >= 350 {
 		t.Fatalf("expected cancel to stop before all 350 rows, got %d", exCancelled.RowsAffected)
 	}
 
-	// 6. Lag-gated throttling hold timeout (sql_exec_lag_timeout)!
+	// 6. Lag-gated throttling hold timeout (sql_exec_lag_timeout) on unmeasured connected replica + reject maxLagMs=0 under lagCheckMode=required!
 	chLag := env.createChange(ci.ID, model.ChangeTypeDatabaseDML, "MySQL 8.0 lag timeout")
 	code, body, planLag := env.compilePlanRaw(chLag.ID, map[string]any{
 		"sql": "UPDATE orders SET status = 'final' WHERE status = 'archived'", "execCredentialId": cred.ID,
@@ -527,14 +608,101 @@ func TestV190Wave2_MySQL80_InstantRowVersions_InplaceNoCopy_And_BatchedControls(
 	if code != http.StatusCreated {
 		t.Fatalf("compile lag test failed: %d %s", code, body)
 	}
-	env.parts.SQLExecWorker.Executor().LagProbeOverride = func(context.Context) (int64, bool, error) {
-		return 500, true, nil
+	// P1 #2: Connected replica with Measured=false MUST hold and time out under lagCheckMode=required!
+	var lagRejectCode atomic.Int32
+	var lagChecked atomic.Bool
+	env.parts.SQLExecWorker.Executor().LagProbeOverride = func(context.Context) (sqlexec.ReplicaLagProbe, error) {
+		if lagChecked.CompareAndSwap(false, true) {
+			rec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/control", chLag.ID), env.editorToken, map[string]any{
+				"action": "throttle_update", "maxLagMs": 0,
+			})
+			lagRejectCode.Store(int32(rec.Code))
+		}
+		return sqlexec.ReplicaLagProbe{HasReplica: true, Measured: false, LagMs: 0}, nil
 	}
 	t.Cleanup(func() { env.parts.SQLExecWorker.Executor().LagProbeOverride = nil })
 	env.submitApproveAndAdmit(chLag.ID, planLag)
 	exLag := env.waitStatus(chLag.ID, model.SQLExecStatusFailed, 20*time.Second)
+	env.parts.SQLExecWorker.Executor().LagProbeOverride = nil
 	if exLag.ErrorCode == nil || *exLag.ErrorCode != model.SQLExecErrLagTimeout {
 		t.Fatalf("expected sql_exec_lag_timeout, got %+v", exLag)
+	}
+	if !lagChecked.Load() || lagRejectCode.Load() != http.StatusBadRequest {
+		t.Fatalf("expected runtime throttle_update maxLagMs=0 on lagCheckMode=required to return 400, got checked=%v code=%d", lagChecked.Load(), lagRejectCode.Load())
+	}
+
+	// 7. P1 #1 + P1 #7: Batched DML ambiguous commit on batch 2 preserves committed batch 1 rows (100, NOT 200) across unknown AND reconcile -> failed!
+	chUnk := env.createChange(ci.ID, model.ChangeTypeDatabaseDML, "MySQL 8.0 batched unknown committed row preservation")
+	code, body, planUnk := env.compilePlanRaw(chUnk.ID, map[string]any{
+		"sql": "UPDATE orders SET status = 'unk_test' WHERE status IN ('done', 'archived')", "execCredentialId": cred.ID,
+		"databaseName": targetDB, "executionMode": model.SQLExecModeDMLBatched,
+		"maxAffectedRows": 1000, "batchSize": 100, "sleepMs": 0, "maxLagMs": 0,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("compile batched unknown test failed: %d %s", code, body)
+	}
+	var commitCount atomic.Int32
+	env.parts.SQLExecWorker.Executor().BeforeCommit = func(context.Context, string, string) error {
+		if commitCount.Add(1) == 2 {
+			return io.EOF
+		}
+		return nil
+	}
+	t.Cleanup(func() { env.parts.SQLExecWorker.Executor().BeforeCommit = nil })
+	env.submitApproveAndAdmit(chUnk.ID, planUnk)
+	exUnk := env.waitStatus(chUnk.ID, model.SQLExecStatusUnknown, 20*time.Second)
+	env.parts.SQLExecWorker.Executor().BeforeCommit = nil
+	if exUnk.RowsAffected != 100 {
+		t.Fatalf("expected unknown batched DML to keep committed rows only (100), got %d", exUnk.RowsAffected)
+	}
+	if exUnk.RecoveryCoords == nil || (exUnk.RecoveryCoords.PreMySQLGTID != "" && exUnk.RecoveryCoords.GTIDScope != "server_global") {
+		t.Fatalf("expected gtidScope=server_global when GTID present, got %+v", exUnk.RecoveryCoords)
+	}
+	recFail := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/reconcile", chUnk.ID), env.adminToken, map[string]any{
+		"finalOutcome": "failed",
+		"note":         "Batch 2 rolled back cleanly; batch 1 committed 100 rows remain.",
+	})
+	if recFail.Code != http.StatusOK {
+		t.Fatalf("reconcile batched unknown -> failed = %d %s", recFail.Code, recFail.Body.String())
+	}
+	var exRecFail model.ChangeSQLExecution
+	_ = json.Unmarshal(recFail.Body.Bytes(), &exRecFail)
+	if exRecFail.RowsAffected != 100 {
+		t.Fatalf("reconciling batched DML unknown->failed MUST preserve committed earlier batches (100), got %d", exRecFail.RowsAffected)
+	}
+
+	// 8. P0 #5: Reject child FK with ON DELETE SET NULL at BOTH compile and pre-mutation recheck!
+	chFKDrift := env.createChange(ci.ID, model.ChangeTypeDatabaseDML, "MySQL 8.0 ON DELETE SET NULL drift rejection")
+	code, body, planFKDrift := env.compilePlanRaw(chFKDrift.ID, map[string]any{
+		"sql": "DELETE FROM orders WHERE id = 1", "execCredentialId": cred.ID,
+		"databaseName": targetDB, "executionMode": model.SQLExecModeDMLBatched,
+		"maxAffectedRows": 100, "batchSize": 100, "sleepMs": 0, "maxLagMs": 0,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("compile pre-FK delete failed: %d %s", code, body)
+	}
+	mustExec(t, adminDB, fmt.Sprintf(`
+		CREATE TABLE %s.order_children (
+			id BIGINT NOT NULL PRIMARY KEY,
+			order_id BIGINT NULL,
+			CONSTRAINT fk_child_setnull FOREIGN KEY (order_id) REFERENCES %s.orders(id) ON DELETE SET NULL
+		) ENGINE=InnoDB
+	`, targetDB, targetDB))
+	// Pre-mutation drift check rejects!
+	env.submitApproveAndAdmit(chFKDrift.ID, planFKDrift)
+	exFKDrift := env.waitStatus(chFKDrift.ID, model.SQLExecStatusFailed, 20*time.Second)
+	if exFKDrift.ErrorCode == nil || *exFKDrift.ErrorCode != model.SQLExecErrPlanMismatch {
+		t.Fatalf("expected sql_exec_plan_mismatch when ON DELETE SET NULL FK added after compile, got %+v", exFKDrift)
+	}
+	// Compile-time check also rejects!
+	chFKCompile := env.createChange(ci.ID, model.ChangeTypeDatabaseDML, "MySQL 8.0 ON DELETE SET NULL compile rejection")
+	code, body, _ = env.compilePlanRaw(chFKCompile.ID, map[string]any{
+		"sql": "DELETE FROM orders WHERE id = 1", "execCredentialId": cred.ID,
+		"databaseName": targetDB, "executionMode": model.SQLExecModeDMLBatched,
+		"maxAffectedRows": 100, "batchSize": 100, "sleepMs": 0, "maxLagMs": 0,
+	})
+	if code != http.StatusUnprocessableEntity || !strings.Contains(body, `"sql_exec_plan_rejected"`) {
+		t.Fatalf("expected 422 sql_exec_plan_rejected for ON DELETE SET NULL child FK, got %d %s", code, body)
 	}
 }
 
@@ -681,7 +849,7 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 
 	const piiSentinel = "pg-secret-bob-pii@corp.internal"
 	for _, stmt := range []string{
-		`CREATE TABLE public.pg_orders (id BIGINT PRIMARY KEY, status TEXT NOT NULL, code TEXT NOT NULL, customer_email TEXT NOT NULL)`,
+		`CREATE TABLE public.pg_orders (id BIGINT PRIMARY KEY, status TEXT NOT NULL, code TEXT NOT NULL, customer_email TEXT NOT NULL, extra_note TEXT NOT NULL DEFAULT 'init', tags INT[] NOT NULL DEFAULT '[2:3]={10,20}'::int[])`,
 		`CREATE INDEX idx_preexisting_status ON public.pg_orders (status)`,
 	} {
 		if _, err := pgConn.Exec(ctx, stmt); err != nil {
@@ -729,15 +897,73 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 		t.Fatalf("expected 250 rows in target PG rollback table, got %d err=%v", rbRowCnt, err)
 	}
 
-	// Simulate external write drift on row id=42 BEFORE rollback!
+	// Simulate external write drift on modified column of row id=42 AND external
+	// update to UNMODIFIED column extra_note on row id=10 BEFORE rollback (P0 #4)!
 	if _, err := pgConn.Exec(ctx, `UPDATE public.pg_orders SET status = 'externally_modified' WHERE id = 42`); err != nil {
 		t.Fatalf("simulate external drift: %v", err)
 	}
+	if _, err := pgConn.Exec(ctx, `UPDATE public.pg_orders SET extra_note = 'touched_unmodified' WHERE id = 10`); err != nil {
+		t.Fatalf("update unmodified column on id=10: %v", err)
+	}
 
-	// Trigger governed CAS drift-safe rollback via HTTP API!
-	rbRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/rollback", chRB.ID), env.editorToken, map[string]any{
-		"reason": "Revert unintended status archival while preserving newer external writes",
+	// P0 #1: Prepare a competing change request to prove competing admission returns
+	// 409 sql_exec_target_busy WHILE rollback holds uk_cse_active_target_db!
+	chCompete := env.createChange(ci.ID, model.ChangeTypeDatabaseDML, "PG16 competing admission during rollback")
+	code, body, planCompete := env.compilePlanRaw(chCompete.ID, map[string]any{
+		"sql": "UPDATE pg_orders SET extra_note = 'competing' WHERE id = 1", "execCredentialId": cred.ID,
+		"databaseName": "execpgw2", "schemaName": "public", "executionMode": model.SQLExecModeDMLBatched,
+		"maxAffectedRows": 10, "batchSize": 100, "sleepMs": 0, "maxLagMs": 0,
 	})
+	if code != http.StatusCreated {
+		t.Fatalf("compile competing change failed: %d %s", code, body)
+	}
+	if rec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/submit", chCompete.ID), env.editorToken, map[string]any{}); rec.Code != http.StatusOK {
+		t.Fatalf("submit competing change: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/approve", chCompete.ID), env.adminToken, map[string]any{
+		"expectedPrecheckId": planCompete.PrecheckID, "expectedPlanSha256": planCompete.PlanSHA256,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("approve competing change: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Hold a brief PostgreSQL row lock on id=1 so rollback blocks in PG while holding ControlHub uk_cse_active_target_db!
+	rbHoldConn, err := pgx.Connect(ctx, pgDSN)
+	if err != nil {
+		t.Fatalf("connect rbHoldConn: %v", err)
+	}
+	defer func() { _ = rbHoldConn.Close(ctx) }()
+	rbHoldTx, err := rbHoldConn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin rbHoldTx: %v", err)
+	}
+	if _, err := rbHoldTx.Exec(ctx, `SELECT id FROM public.pg_orders WHERE id = 1 FOR UPDATE`); err != nil {
+		t.Fatalf("lock row 1: %v", err)
+	}
+	rbDoneCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rbDoneCh <- doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/rollback", chRB.ID), env.editorToken, map[string]any{
+			"reason": "Revert unintended status archival while preserving newer external writes",
+		})
+	}()
+	// Wait until rollback transitions change_sql_executions -> 'running' (holding uk_cse_active_target_db)!
+	lockHeldDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(lockHeldDeadline) {
+		var st string
+		_ = env.db.QueryRow(`SELECT status FROM change_sql_executions WHERE id = ?`, exRB.ID).Scan(&st)
+		if st == model.SQLExecStatusRunning {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Competing admission MUST be rejected with 409 sql_exec_target_busy!
+	compRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution", chCompete.ID), env.editorToken, map[string]any{
+		"expectedPlanSha256": planCompete.PlanSHA256,
+	})
+	_ = rbHoldTx.Commit(ctx)
+	rbRec := <-rbDoneCh
+	if compRec.Code != http.StatusConflict || !strings.Contains(compRec.Body.String(), `"sql_exec_target_busy"`) {
+		t.Fatalf("expected 409 sql_exec_target_busy for competing admission during rollback, got %d %s", compRec.Code, compRec.Body.String())
+	}
 	if rbRec.Code != http.StatusOK {
 		t.Fatalf("POST /changes/%d/execution/rollback = %d %s", chRB.ID, rbRec.Code, rbRec.Body.String())
 	}
@@ -751,12 +977,17 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 		rbResp.Rollback.FailedRows != 0 {
 		t.Fatalf("expected CAS rollback restored=249 skippedDrifted=1 failed=0, got %+v", rbResp)
 	}
-	var row42Status string
+	var row42Status, row10Status, row10Note string
+	var row10ArrLower int
 	var openCount int64
 	_ = pgConn.QueryRow(ctx, `SELECT status FROM public.pg_orders WHERE id = 42`).Scan(&row42Status)
+	_ = pgConn.QueryRow(ctx, `SELECT status, extra_note, array_lower(tags, 1) FROM public.pg_orders WHERE id = 10`).Scan(&row10Status, &row10Note, &row10ArrLower)
 	_ = pgConn.QueryRow(ctx, `SELECT COUNT(*) FROM public.pg_orders WHERE status = 'open'`).Scan(&openCount)
 	if row42Status != "externally_modified" || openCount != 249 {
 		t.Fatalf("CAS drift safety failed: row42=%q openCount=%d", row42Status, openCount)
+	}
+	if row10Status != "open" || row10Note != "touched_unmodified" || row10ArrLower != 2 {
+		t.Fatalf("P0 #4 unmodified columns must remain untouched (status=open, extra_note=touched_unmodified, array_lower=2), got status=%q note=%q arrLower=%d", row10Status, row10Note, row10ArrLower)
 	}
 
 	// Verify DELETE CAS local rollback (ON CONFLICT DO NOTHING skips externally re-inserted PK!).
@@ -791,23 +1022,90 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 		t.Fatalf("expected DELETE CAS rollback restored=9 skippedDrifted=1, got %+v", delRBResp.Rollback)
 	}
 
-	// Verify CleanupExpiredPGRollbackTables drops an expired rb_* table while preserving unexpired ones!
-	if _, err := pgConn.Exec(ctx, `
-		CREATE TABLE "_controlhub_rollback"."rb_expired_cleanup_test" (
-			id BIGSERIAL PRIMARY KEY, batch_no INTEGER NOT NULL, pk_val BIGINT NOT NULL,
-			op TEXT NOT NULL, before_row_jsonb JSONB NOT NULL, after_row_jsonb JSONB NULL,
-			captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expires_at TIMESTAMPTZ NOT NULL
-		);
-		INSERT INTO "_controlhub_rollback"."rb_expired_cleanup_test" (batch_no, pk_val, op, before_row_jsonb, expires_at)
-		VALUES (1, 1, 'update', '{}'::jsonb, NOW() - INTERVAL '2 hours');
-	`); err != nil {
-		t.Fatalf("create expired rollback test table: %v", err)
+	// P1 #1: Verify ambiguous PG rollback commit returns 502 sql_exec_commit_ambiguous,
+	// settles execution to 'unknown' holding uk_cse_active_target_db, and reconciles cleanly with finalOutcome='rolled_back'!
+	chUnkRB := env.createChange(ci.ID, model.ChangeTypeDatabaseDML, "PG16 rollback uncertain commit + reconcile rolled_back")
+	code, body, planUnkRB := env.compilePlanRaw(chUnkRB.ID, map[string]any{
+		"sql": "UPDATE pg_orders SET status = 'tmp_unk' WHERE id = 1", "execCredentialId": cred.ID,
+		"databaseName": "execpgw2", "schemaName": "public", "executionMode": model.SQLExecModeDMLBatched,
+		"maxAffectedRows": 10, "batchSize": 100, "sleepMs": 0, "maxLagMs": 0,
+		"enableLocalRollback": true, "rollbackTtlHours": 24,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("compile PG unk rollback failed: %d %s", code, body)
+	}
+	env.submitApproveAndAdmit(chUnkRB.ID, planUnkRB)
+	env.waitStatus(chUnkRB.ID, model.SQLExecStatusSucceeded, 20*time.Second)
+
+	unkRBExec := sqlexec.NewExecutor()
+	unkRBExec.BeforeCommit = func(context.Context, string, string) error { return io.EOF }
+	env.parts.SQLExecService.WithPGRollbackExecutor(unkRBExec.ExecutePGLocalRollback)
+	unkRBRec := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/rollback", chUnkRB.ID), env.editorToken, map[string]any{
+		"reason": "Trigger ambiguous commit during PG rollback",
+	})
+	env.parts.SQLExecService.WithPGRollbackExecutor(sqlexec.NewExecutor().ExecutePGLocalRollback)
+	if unkRBRec.Code != http.StatusBadGateway || !strings.Contains(unkRBRec.Body.String(), `"sql_exec_commit_ambiguous"`) {
+		t.Fatalf("expected 502 sql_exec_commit_ambiguous on uncertain PG rollback commit, got %d %s", unkRBRec.Code, unkRBRec.Body.String())
+	}
+	exUnkRB := env.waitStatus(chUnkRB.ID, model.SQLExecStatusUnknown, 5*time.Second)
+	if exUnkRB.Status != model.SQLExecStatusUnknown {
+		t.Fatalf("expected execution settled to unknown, got %+v", exUnkRB)
+	}
+	recRB := doWave2JSON(t, env.router, http.MethodPost, fmt.Sprintf("/changes/%d/execution/reconcile", chUnkRB.ID), env.adminToken, map[string]any{
+		"finalOutcome": "rolled_back",
+		"note":         "Confirmed target PG row 1 was rolled back cleanly.",
+	})
+	if recRB.Code != http.StatusOK {
+		t.Fatalf("reconcile finalOutcome=rolled_back = %d %s", recRB.Code, recRB.Body.String())
+	}
+	var exRecRB model.ChangeSQLExecution
+	_ = json.Unmarshal(recRB.Body.Bytes(), &exRecRB)
+	if exRecRB.Status != model.SQLExecStatusRolledBack {
+		t.Fatalf("expected reconciled status=rolled_back, got %+v", exRecRB)
+	}
+
+	// P1 #8: Non-starving PG rollback TTL cleanup: 12 unexpired empty tables MUST NOT starve 2 expired populated + 2 stale empty tables!
+	futureTTL := time.Now().UTC().Add(12 * time.Hour).Format(time.RFC3339Nano)
+	pastTTL := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	for i := 1; i <= 12; i++ {
+		tbl := fmt.Sprintf("rb_00_empty_unexpired_%02d", i)
+		if _, err := pgConn.Exec(ctx, fmt.Sprintf(`
+			CREATE TABLE "_controlhub_rollback"."%s" (
+				id BIGSERIAL PRIMARY KEY, batch_no INTEGER NOT NULL, pk_val BIGINT NOT NULL,
+				op TEXT NOT NULL, before_row_jsonb JSONB NOT NULL, after_row_jsonb JSONB NULL,
+				captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expires_at TIMESTAMPTZ NOT NULL
+			);
+			COMMENT ON TABLE "_controlhub_rollback"."%s" IS '%s';
+		`, tbl, tbl, futureTTL)); err != nil {
+			t.Fatalf("create unexpired empty rb table %d: %v", i, err)
+		}
+	}
+	for i := 1; i <= 2; i++ {
+		popTbl := fmt.Sprintf("rb_99_expired_pop_%02d", i)
+		emptyExpTbl := fmt.Sprintf("rb_99_expired_empty_%02d", i)
+		if _, err := pgConn.Exec(ctx, fmt.Sprintf(`
+			CREATE TABLE "_controlhub_rollback"."%s" (
+				id BIGSERIAL PRIMARY KEY, batch_no INTEGER NOT NULL, pk_val BIGINT NOT NULL,
+				op TEXT NOT NULL, before_row_jsonb JSONB NOT NULL, after_row_jsonb JSONB NULL,
+				captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expires_at TIMESTAMPTZ NOT NULL
+			);
+			INSERT INTO "_controlhub_rollback"."%s" (batch_no, pk_val, op, before_row_jsonb, expires_at)
+			VALUES (1, 1, 'update', '{}'::jsonb, NOW() - INTERVAL '2 hours');
+			CREATE TABLE "_controlhub_rollback"."%s" (
+				id BIGSERIAL PRIMARY KEY, batch_no INTEGER NOT NULL, pk_val BIGINT NOT NULL,
+				op TEXT NOT NULL, before_row_jsonb JSONB NOT NULL, after_row_jsonb JSONB NULL,
+				captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expires_at TIMESTAMPTZ NOT NULL
+			);
+			COMMENT ON TABLE "_controlhub_rollback"."%s" IS '%s';
+		`, popTbl, popTbl, emptyExpTbl, emptyExpTbl, pastTTL)); err != nil {
+			t.Fatalf("create expired cleanup tables %d: %v", i, err)
+		}
 	}
 	dropped, err := sqlexec.CleanupExpiredPGRollbackTables(ctx, pgDSN, "execpgw2", sqlexec.DSNPolicy{
 		SSRF: netprobe.SSRFPolicy{AllowPrivate: true, AllowLoopbackForTests: true},
-	}, sqlexec.TargetPin{Host: pgHost, Port: pgPort}, 20)
-	if err != nil || dropped != 1 {
-		t.Fatalf("expected CleanupExpiredPGRollbackTables dropped=1, got %d err=%v", dropped, err)
+	}, sqlexec.TargetPin{Host: pgHost, Port: pgPort}, 10)
+	if err != nil || dropped != 4 {
+		t.Fatalf("expected CleanupExpiredPGRollbackTables dropped=4 (2 expired populated + 2 expired empty, unstarved by 12 unexpired empty), got %d err=%v", dropped, err)
 	}
 
 	// --- Scenario 2: pg_safe_ddl SET LOCAL lock_timeout retry on 55P03 with real concurrent blocker ---
@@ -871,7 +1169,7 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 		t.Fatalf("expected 0 invalid indexes and pre-existing index untouched, got invalid=%d preexisting=%d", invalidRemaining, preExistingCount)
 	}
 
-	// Valid CREATE INDEX CONCURRENTLY succeeds outside any TX block.
+	// Valid CREATE INDEX CONCURRENTLY succeeds outside any TX block and verifies indisvalid=true.
 	chGoodIdx := env.createChange(ci.ID, model.ChangeTypeDatabaseDDL, "PG16 valid concurrent index")
 	code, body, planGoodIdx := env.compilePlanRaw(chGoodIdx.ID, map[string]any{
 		"sql": "CREATE INDEX CONCURRENTLY idx_pg_orders_note ON pg_orders (note)", "execCredentialId": cred.ID,
@@ -881,7 +1179,20 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 		t.Fatalf("compile valid concurrent index failed: %d %s", code, body)
 	}
 	env.submitApproveAndAdmit(chGoodIdx.ID, planGoodIdx)
-	env.waitStatus(chGoodIdx.ID, model.SQLExecStatusSucceeded, 25*time.Second)
+	exGoodIdx := env.waitStatus(chGoodIdx.ID, model.SQLExecStatusSucceeded, 25*time.Second)
+	if len(exGoodIdx.Steps) != 1 || exGoodIdx.Steps[0].Telemetry["indexValid"] != true {
+		t.Fatalf("expected verified indexValid=true in CREATE INDEX CONCURRENTLY telemetry, got %+v", exGoodIdx.Steps)
+	}
+
+	// P0 #7: Reject CREATE INDEX CONCURRENTLY IF NOT EXISTS at compile time.
+	chIFNE := env.createChange(ci.ID, model.ChangeTypeDatabaseDDL, "PG16 reject IF NOT EXISTS concurrent index")
+	code, body, _ = env.compilePlanRaw(chIFNE.ID, map[string]any{
+		"sql": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ifne_bad ON pg_orders (note)", "execCredentialId": cred.ID,
+		"databaseName": "execpgw2", "schemaName": "public", "executionMode": model.SQLExecModePGSafeDDL,
+	})
+	if code != http.StatusUnprocessableEntity || !strings.Contains(body, `"sql_exec_plan_rejected"`) {
+		t.Fatalf("expected 422 sql_exec_plan_rejected for CREATE INDEX CONCURRENTLY IF NOT EXISTS, got %d %s", code, body)
+	}
 
 	// --- Scenario 4: Two-phase ADD CONSTRAINT ... NOT VALID -> VALIDATE CONSTRAINT + partial-state resume ---
 	chCon := env.createChange(ci.ID, model.ChangeTypeDatabaseDDL, "PG16 two-phase CHECK constraint")
@@ -921,5 +1232,37 @@ func TestV190Wave2_PostgreSQL16_LocalCASRollback_And_SafeDDL(t *testing.T) {
 	}
 	if err := pgConn.QueryRow(ctx, `SELECT convalidated FROM pg_catalog.pg_constraint WHERE conname = 'chk_pg_orders_id_pos'`).Scan(&conValid); err != nil || !conValid {
 		t.Fatalf("expected chk_pg_orders_id_pos convalidated=true after resume, got %v err=%v", conValid, err)
+	}
+
+	// P1 #4: Partial-state resume with DRIFTED NOT VALID constraint definition MUST be rejected with sql_exec_plan_mismatch!
+	if _, err := pgConn.Exec(ctx, `ALTER TABLE public.pg_orders ADD CONSTRAINT chk_pg_orders_drift CHECK (id > 999) NOT VALID`); err != nil {
+		t.Fatalf("pre-create drifted NOT VALID constraint: %v", err)
+	}
+	chConDrift := env.createChange(ci.ID, model.ChangeTypeDatabaseDDL, "PG16 two-phase drifted constraint rejected")
+	code, body, planConDrift := env.compilePlanRaw(chConDrift.ID, map[string]any{
+		"sql": "ALTER TABLE pg_orders ADD CONSTRAINT chk_pg_orders_drift CHECK (id > 0)", "execCredentialId": cred.ID,
+		"databaseName": "execpgw2", "schemaName": "public", "executionMode": model.SQLExecModePGSafeDDL,
+	})
+	if code != http.StatusCreated || len(planConDrift.RenderedSteps) != 2 {
+		t.Fatalf("compile drifted constraint test failed: %d %s", code, body)
+	}
+	env.submitApproveAndAdmit(chConDrift.ID, planConDrift)
+	exConDrift := env.waitStatus(chConDrift.ID, model.SQLExecStatusFailed, 25*time.Second)
+	if exConDrift.ErrorCode == nil || *exConDrift.ErrorCode != model.SQLExecErrPlanMismatch {
+		t.Fatalf("expected sql_exec_plan_mismatch when existing NOT VALID constraint definition drifted, got %+v", exConDrift)
+	}
+
+	// P0 #5: PG child FK with ON DELETE SET NULL rejected at compile time!
+	if _, err := pgConn.Exec(ctx, `CREATE TABLE public.pg_order_children (id BIGINT PRIMARY KEY, order_id BIGINT REFERENCES public.pg_orders(id) ON DELETE SET NULL)`); err != nil {
+		t.Fatalf("create PG SET NULL child table: %v", err)
+	}
+	chPGFK := env.createChange(ci.ID, model.ChangeTypeDatabaseDML, "PG16 reject ON DELETE SET NULL FK")
+	code, body, _ = env.compilePlanRaw(chPGFK.ID, map[string]any{
+		"sql": "DELETE FROM pg_orders WHERE id = 1", "execCredentialId": cred.ID,
+		"databaseName": "execpgw2", "schemaName": "public", "executionMode": model.SQLExecModeDMLBatched,
+		"maxAffectedRows": 10, "batchSize": 100, "sleepMs": 0, "maxLagMs": 0,
+	})
+	if code != http.StatusUnprocessableEntity || !strings.Contains(body, `"sql_exec_plan_rejected"`) {
+		t.Fatalf("expected 422 sql_exec_plan_rejected for PG ON DELETE SET NULL child FK, got %d %s", code, body)
 	}
 }

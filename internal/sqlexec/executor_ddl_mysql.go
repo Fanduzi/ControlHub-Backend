@@ -94,11 +94,24 @@ func (e *Executor) ExecuteMySQLDDL(
 				ErrorSummary: fmt.Sprintf("mysql_instant is unsupported on %s (%s)", ident.Flavor, ident.RawVersion),
 			}
 		}
-		if ident.SupportsInnoDBRowVersionCounter() && liveMeta.InnoDBTotalRowVers != nil && *liveMeta.InnoDBTotalRowVers >= maxInnoDBInstantRowVers {
-			return ExecResult{
-				Outcome:      ExecOutcomeFailed,
-				ErrorCode:    model.SQLExecErrDDLAlgoUnsupported,
-				ErrorSummary: fmt.Sprintf("InnoDB TOTAL_ROW_VERSIONS (%d) reached ceiling (%d) before dispatch; refusing INSTANT DDL", *liveMeta.InnoDBTotalRowVers, maxInnoDBInstantRowVers),
+		if ident.SupportsInnoDBRowVersionCounter() {
+			if liveMeta.InnoDBTotalRowVers == nil {
+				detail := ""
+				if liveMeta.InnoDBTotalRowVersErr != "" {
+					detail = " (" + liveMeta.InnoDBTotalRowVersErr + ")"
+				}
+				return ExecResult{
+					Outcome:      ExecOutcomeFailed,
+					ErrorCode:    model.SQLExecErrDDLAlgoUnsupported,
+					ErrorSummary: fmt.Sprintf("unable to verify InnoDB TOTAL_ROW_VERSIONS on %s (%s) before dispatch%s; failing closed for INSTANT DDL", ident.Flavor, ident.RawVersion, detail),
+				}
+			}
+			if *liveMeta.InnoDBTotalRowVers >= maxInnoDBInstantRowVers {
+				return ExecResult{
+					Outcome:      ExecOutcomeFailed,
+					ErrorCode:    model.SQLExecErrDDLAlgoUnsupported,
+					ErrorSummary: fmt.Sprintf("InnoDB TOTAL_ROW_VERSIONS (%d) reached ceiling (%d) before dispatch; refusing INSTANT DDL", *liveMeta.InnoDBTotalRowVers, maxInnoDBInstantRowVers),
+				}
 			}
 		}
 	}

@@ -205,8 +205,10 @@ func ValidateSQLExecReconcileOutcome(raw string) (string, error) {
 		return SQLExecStatusSucceeded, nil
 	case SQLExecStatusFailed:
 		return SQLExecStatusFailed, nil
+	case SQLExecStatusRolledBack:
+		return SQLExecStatusRolledBack, nil
 	default:
-		return "", fmt.Errorf("finalOutcome must be one of succeeded, failed")
+		return "", fmt.Errorf("finalOutcome must be one of succeeded, failed, rolled_back")
 	}
 }
 
@@ -326,25 +328,26 @@ type SQLExecPlanBounds struct {
 // SQLExecPlanStep carries one immutable compiled execution step shown to the
 // reviewer and executed verbatim by the worker without re-parsing user SQL.
 type SQLExecPlanStep struct {
-	Ordinal          int      `json:"ordinal"`
-	Kind             string   `json:"kind"`
-	DMLKind          string   `json:"dmlKind,omitempty"`
-	DDLSubKind       string   `json:"ddlSubKind,omitempty"`
-	DatabaseName     string   `json:"databaseName"`
-	SchemaName       string   `json:"schemaName,omitempty"`
-	TableName        string   `json:"tableName"`
-	ObjectName       string   `json:"objectName,omitempty"`
-	StorageEngine    string   `json:"storageEngine,omitempty"`
-	PKColumn         string   `json:"pkColumn,omitempty"`
-	PKType           string   `json:"pkType,omitempty"`
-	ModifiedColumns  []string `json:"modifiedColumns,omitempty"`
-	WherePredicate   string   `json:"wherePredicate,omitempty"`
-	SetClause        string   `json:"setClause,omitempty"`
-	AlgorithmClause  string   `json:"algorithmClause,omitempty"`
-	LockClause       string   `json:"lockClause,omitempty"`
-	LockSelectSQL    string   `json:"lockSelectSql,omitempty"`
-	ApplySQLTemplate string   `json:"applySqlTemplate,omitempty"`
-	RenderedSQL      string   `json:"renderedSql"`
+	Ordinal             int               `json:"ordinal"`
+	Kind                string            `json:"kind"`
+	DMLKind             string            `json:"dmlKind,omitempty"`
+	DDLSubKind          string            `json:"ddlSubKind,omitempty"`
+	DatabaseName        string            `json:"databaseName"`
+	SchemaName          string            `json:"schemaName,omitempty"`
+	TableName           string            `json:"tableName"`
+	ObjectName          string            `json:"objectName,omitempty"`
+	StorageEngine       string            `json:"storageEngine,omitempty"`
+	PKColumn            string            `json:"pkColumn,omitempty"`
+	PKType              string            `json:"pkType,omitempty"`
+	ModifiedColumns     []string          `json:"modifiedColumns,omitempty"`
+	ModifiedColumnTypes map[string]string `json:"modifiedColumnTypes,omitempty"`
+	WherePredicate      string            `json:"wherePredicate,omitempty"`
+	SetClause           string            `json:"setClause,omitempty"`
+	AlgorithmClause     string            `json:"algorithmClause,omitempty"`
+	LockClause          string            `json:"lockClause,omitempty"`
+	LockSelectSQL       string            `json:"lockSelectSql,omitempty"`
+	ApplySQLTemplate    string            `json:"applySqlTemplate,omitempty"`
+	RenderedSQL         string            `json:"renderedSql"`
 }
 
 // SQLExecExternalAuditSummary holds high-level DeltaScope Server counts.
@@ -433,29 +436,32 @@ type ChangeSQLExecutionPlanListResponse struct {
 // SQLExecRecoveryCoords holds captured database recovery coordinates for audit/rollback.
 // Zero target row values or PII are ever stored here.
 type SQLExecRecoveryCoords struct {
-	Engine            string `json:"engine"`
-	ServerFlavor      string `json:"serverFlavor,omitempty"`
-	PreMySQLGTID      string `json:"preMysqlGtidExecuted,omitempty"`
-	MySQLGTID         string `json:"mysqlGtidExecuted,omitempty"`
-	PreBinlogFile     string `json:"preBinlogFile,omitempty"`
-	PreBinlogPos      uint64 `json:"preBinlogPosition,omitempty"`
-	BinlogFile        string `json:"binlogFile,omitempty"`
-	BinlogPos         uint64 `json:"binlogPosition,omitempty"`
-	BinlogFormat      string `json:"binlogFormat,omitempty"`
-	BinlogRowImage    string `json:"binlogRowImage,omitempty"`
-	PreSchemaDDL      string `json:"preSchemaDdl,omitempty"`
-	TiDBStartTSO      string `json:"tidbStartTso,omitempty"`
-	TiDBStartTimeUTC  string `json:"tidbStartTimeUtc,omitempty"`
-	TiDBGCLifeTime    string `json:"tidbGcLifeTime,omitempty"`
-	TiDBRecoveryHint  string `json:"tidbRecoveryHint,omitempty"`
-	PrePGWALLSN       string `json:"prePgWalLsn,omitempty"`
-	PGWALLSN          string `json:"pgWalLsn,omitempty"`
-	PGTxID            string `json:"pgTxId,omitempty"`
-	PGRollbackSchema  string `json:"pgRollbackSchema,omitempty"`
-	PGRollbackTable   string `json:"pgRollbackTable,omitempty"`
-	PGRollbackExpires string `json:"pgRollbackExpiresAt,omitempty"`
-	PGRollbackOp      string `json:"pgRollbackOp,omitempty"`
-	CapturedAtUTC     string `json:"capturedAtUtc,omitempty"`
+	Engine                string `json:"engine"`
+	ServerFlavor          string `json:"serverFlavor,omitempty"`
+	PreMySQLGTID          string `json:"preMysqlGtidExecuted,omitempty"`
+	MySQLGTID             string `json:"mysqlGtidExecuted,omitempty"`
+	GTIDScope             string `json:"gtidScope,omitempty"`
+	GTIDTruncated         bool   `json:"gtidTruncated,omitempty"`
+	PreBinlogFile         string `json:"preBinlogFile,omitempty"`
+	PreBinlogPos          uint64 `json:"preBinlogPosition,omitempty"`
+	BinlogFile            string `json:"binlogFile,omitempty"`
+	BinlogPos             uint64 `json:"binlogPosition,omitempty"`
+	BinlogFormat          string `json:"binlogFormat,omitempty"`
+	BinlogRowImage        string `json:"binlogRowImage,omitempty"`
+	PreSchemaDDL          string `json:"preSchemaDdl,omitempty"`
+	TiDBStartTSO          string `json:"tidbStartTso,omitempty"`
+	TiDBStartTimeUTC      string `json:"tidbStartTimeUtc,omitempty"`
+	TiDBGCLifeTime        string `json:"tidbGcLifeTime,omitempty"`
+	TiDBRecoveryHint      string `json:"tidbRecoveryHint,omitempty"`
+	CoordinatesIncomplete bool   `json:"coordinatesIncomplete,omitempty"`
+	PrePGWALLSN           string `json:"prePgWalLsn,omitempty"`
+	PGWALLSN              string `json:"pgWalLsn,omitempty"`
+	PGTxID                string `json:"pgTxId,omitempty"`
+	PGRollbackSchema      string `json:"pgRollbackSchema,omitempty"`
+	PGRollbackTable       string `json:"pgRollbackTable,omitempty"`
+	PGRollbackExpires     string `json:"pgRollbackExpiresAt,omitempty"`
+	PGRollbackOp          string `json:"pgRollbackOp,omitempty"`
+	CapturedAtUTC         string `json:"capturedAtUtc,omitempty"`
 }
 
 // ChangeSQLExecutionStep represents one persisted step row of a managed execution.

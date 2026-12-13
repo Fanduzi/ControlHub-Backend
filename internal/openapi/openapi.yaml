@@ -17298,7 +17298,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Execution state invalid (sql_exec_invalid_state), local rollback unavailable or expired (sql_exec_rollback_unavailable), active freeze (change_freeze_active), or credential/endpoint drift (sql_exec_plan_mismatch)
+          description: Execution state invalid (sql_exec_invalid_state), target DB locked by active/unknown execution (sql_exec_target_busy), local rollback unavailable or expired (sql_exec_rollback_unavailable), active freeze (change_freeze_active), or credential/endpoint drift (sql_exec_plan_mismatch)
           content:
             application/json:
               schema:
@@ -17310,7 +17310,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "502":
-          description: Target PostgreSQL database unreachable or rollback execution error (db_exec_credential_unreachable)
+          description: Target PostgreSQL database unreachable (db_exec_credential_unreachable) or rollback commit outcome uncertain and settled to unknown requiring reconciliation (sql_exec_commit_ambiguous)
           content:
             application/json:
               schema:
@@ -20104,6 +20104,7 @@ components:
             - service_unavailable
             - slo_conflict
             - slo_not_found
+            - sql_exec_commit_ambiguous
             - sql_exec_ddl_algorithm_unsupported
             - sql_exec_invalid_state
             - sql_exec_lag_timeout
@@ -30271,6 +30272,10 @@ components:
           type: array
           items:
             type: string
+        modifiedColumnTypes:
+          type: object
+          additionalProperties:
+            type: string
         wherePredicate:
           type: string
         setClause:
@@ -30501,6 +30506,10 @@ components:
           type: string
         mysqlGtidExecuted:
           type: string
+        gtidScope:
+          type: string
+        gtidTruncated:
+          type: boolean
         preBinlogFile:
           type: string
         preBinlogPosition:
@@ -30527,6 +30536,8 @@ components:
           type: string
         tidbRecoveryHint:
           type: string
+        coordinatesIncomplete:
+          type: boolean
         prePgWalLsn:
           type: string
         pgWalLsn:
@@ -30547,8 +30558,15 @@ components:
     SQLExecThrottleState:
       type: object
       additionalProperties: false
-      required: [batchSize, sleepMs, maxLagMs, throttled]
+      required: [batchNo, rowsProcessed, batchSize, sleepMs, maxLagMs, throttled]
       properties:
+        batchNo:
+          type: integer
+          minimum: 0
+        rowsProcessed:
+          type: integer
+          format: int64
+          minimum: 0
         batchSize:
           type: integer
           minimum: 0
@@ -30568,10 +30586,6 @@ components:
           type: boolean
         throttleReason:
           type: string
-        lastCursorPk:
-          type: string
-        hasCursor:
-          type: boolean
         updatedAtUtc:
           type: string
     ChangeSQLExecutionStep:
@@ -30797,7 +30811,7 @@ components:
       properties:
         finalOutcome:
           type: string
-          enum: [succeeded, failed]
+          enum: [succeeded, failed, rolled_back]
         note:
           type: string
           minLength: 10

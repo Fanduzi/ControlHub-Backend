@@ -68,12 +68,33 @@ func TestOpenAPIV190Wave2BatchedDMLAndNativeDDLContract(t *testing.T) {
 		}
 	}
 
-	// Verify exact 182 controlled error codes including all 3 Wave 2 codes.
+	// Reconcile finalOutcome enum must accept succeeded, failed, rolled_back.
+	recReq := doc.Components.Schemas["ChangeSQLExecutionReconcileRequest"].Value
+	wantReconcile := []any{"succeeded", "failed", "rolled_back"}
+	if !slices.Equal(recReq.Properties["finalOutcome"].Value.Enum, wantReconcile) {
+		t.Fatalf("reconcile finalOutcome enum = %v, want %v", recReq.Properties["finalOutcome"].Value.Enum, wantReconcile)
+	}
+
+	// ThrottleState must NEVER expose raw business PK cursor fields.
+	tsSchema := doc.Components.Schemas["SQLExecThrottleState"].Value
+	for _, forbidden := range []string{"lastCursorPk", "hasCursor", "cursor", "pk"} {
+		if tsSchema.Properties[forbidden] != nil {
+			t.Fatalf("SQLExecThrottleState must NEVER expose %q", forbidden)
+		}
+	}
+	for _, requiredField := range []string{"batchNo", "rowsProcessed", "batchSize", "sleepMs", "maxLagMs", "throttled"} {
+		if tsSchema.Properties[requiredField] == nil || !slices.Contains(tsSchema.Required, requiredField) {
+			t.Fatalf("SQLExecThrottleState.%s must be required", requiredField)
+		}
+	}
+
+	// Verify exact 183 controlled error codes including all 4 Wave 2 codes.
 	errEnum := doc.Components.Schemas["ErrorResponse"].Value.Properties["error"].Value.Enum
-	if len(errEnum) != 182 {
-		t.Fatalf("ErrorResponse.error enum count = %d, want 182", len(errEnum))
+	if len(errEnum) != 183 {
+		t.Fatalf("ErrorResponse.error enum count = %d, want 183", len(errEnum))
 	}
 	for _, code := range []any{
+		"sql_exec_commit_ambiguous",
 		"sql_exec_ddl_algorithm_unsupported",
 		"sql_exec_lag_timeout",
 		"sql_exec_rollback_unavailable",
@@ -90,7 +111,7 @@ func TestOpenAPIV190Wave2BatchedDMLAndNativeDDLContract(t *testing.T) {
 			t.Fatalf("SQLExecRecoveryCoords must NEVER expose %q", forbidden)
 		}
 	}
-	for _, requiredField := range []string{"preSchemaDdl", "preMysqlGtidExecuted", "tidbStartTso", "pgRollbackTable"} {
+	for _, requiredField := range []string{"preSchemaDdl", "preMysqlGtidExecuted", "gtidScope", "gtidTruncated", "tidbStartTso", "coordinatesIncomplete", "pgRollbackTable"} {
 		if rc.Properties[requiredField] == nil {
 			t.Fatalf("SQLExecRecoveryCoords missing Wave 2 field %q", requiredField)
 		}

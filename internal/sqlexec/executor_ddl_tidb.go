@@ -14,134 +14,80 @@ import (
 	"github.com/fan/controlhub/internal/model"
 )
 
-// TiDBDDLJob represents one row read from information_schema.DDL_JOBS.
-type TiDBDDLJob struct {
-	JobID     int64
-	DBName    string
-	TableName string
-	JobType   string
-	State     string
-	RowCount  int64
-	StartTime time.Time
-	Query     string
+type tidbDDLSession interface {
+	ExecDDL(ctx context.Context, markedSQL string) error
+	QueryActiveJobs(ctx context.Context, databaseName, tableName string) ([]TiDBDDLJob, error)
+	QueryJobByID(ctx context.Context, jobID int64) (*TiDBDDLJob, error)
+	QueryGrants(ctx context.Context) ([]string, error)
+	ExecAdmin(ctx context.Context, adminSQL string) error
+	PollInterval() time.Duration
 }
 
-// TiDBJobCorrelation holds the strict correlation result for matching a live
-// TiDB DDL job to the current execution.
-type TiDBJobCorrelation struct {
-	Unambiguous bool
-	Ambiguous   bool
-	JobID       int64
-	State       string
-	RowCount    int64
-	MatchCount  int
-	Reason      string
+type realTiDBDDLSession struct {
+	ddlConn *sql.Conn
+	obsDB   *sql.DB
 }
 
-// CorrelateTiDBDDLJob strictly correlates a single information_schema.DDL_JOBS
-// row to the current execution by (DBName, TableName, normalized Query, and
-// start_time window). Zero or >1 matching rows fail closed as non-unambiguous
-// so ADMIN PAUSE/RESUME/CANCEL/ALTER DDL JOBS is NEVER issued against the wrong job.
-func CorrelateTiDBDDLJob(
-	jobs []TiDBDDLJob,
-	databaseName, tableName, renderedSQL string,
-	windowStart, windowEnd time.Time,
-) TiDBJobCorrelation {
-	wantSQL := normalizeSQLForCorrelation(renderedSQL)
-	var matches []TiDBDDLJob
-	for _, j := range jobs {
-		if j.JobID <= 0 {
-			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(j.DBName), strings.TrimSpace(databaseName)) {
-			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(j.TableName), strings.TrimSpace(tableName)) {
-			continue
-		}
-		if !j.StartTime.IsZero() {
-			if j.StartTime.Before(windowStart.Add(-5*time.Second)) || j.StartTime.After(windowEnd.Add(5*time.Second)) {
-				continue
-			}
-		}
-		jobSQL := normalizeSQLForCorrelation(j.Query)
-		if wantSQL != "" && jobSQL != "" && !strings.Contains(jobSQL, wantSQL) && !strings.Contains(wantSQL, jobSQL) {
-			continue
-		}
-		matches = append(matches, j)
-	}
-	if len(matches) == 0 {
-		return TiDBJobCorrelation{MatchCount: 0, Reason: "no matching TiDB DDL job found in information_schema.DDL_JOBS"}
-	}
-	if len(matches) > 1 {
-		return TiDBJobCorrelation{
-			Ambiguous:  true,
-			MatchCount: len(matches),
-			Reason:     fmt.Sprintf("ambiguous TiDB DDL_JOBS correlation (%d concurrent matches on %s.%s)", len(matches), databaseName, tableName),
-		}
-	}
-	m := matches[0]
-	return TiDBJobCorrelation{
-		Unambiguous: true,
-		JobID:       m.JobID,
-		State:       m.State,
-		RowCount:    m.RowCount,
-		MatchCount:  1,
-	}
+func (s *realTiDBDDLSession) ExecDDL(ctx context.Context, markedSQL string) error {
+	_, err := s.ddlConn.ExecContext(ctx, markedSQL)
+	return err
 }
 
-// CheckTiDBAdminDDLGate enforces ALL 3 mandatory gates before issuing any
-// TiDB ADMIN PAUSE/RESUME/CANCEL/ALTER DDL JOBS statement:
-//
-//	(a) Live TiDB version gate:
-//	    - pause / resume / cancel: TiDB >= 7.5.0
-//	    - throttle_update (ADMIN ALTER DDL JOBS): TiDB >= 8.5.0 (or >= 8.5.5 for DXF ADD INDEX)
-//	(b) Verified credential privilege (SUPER / DDL_ADMIN / RESTRICTED_DDL_ADMIN / ALL PRIVILEGES)
-//	(c) Exact unambiguous JOB_ID correlation from information_schema.DDL_JOBS.
-func CheckTiDBAdminDDLGate(
-	ident ServerIdentity,
-	action string,
-	isDXFAddIndex bool,
-	hasAdminPrivilege bool,
-	corr TiDBJobCorrelation,
-) (allowed bool, refusalReason string) {
-	if !ident.IsTiDB {
-		return false, "target server is not TiDB"
+func (s *realTiDBDDLSession) QueryActiveJobs(ctx context.Context, databaseName, tableName string) ([]TiDBDDLJob, error) {
+	if s.obsDB == nil {
+		return nil, errors.New("observer connection unavailable")
 	}
-	switch strings.ToLower(strings.TrimSpace(action)) {
-	case model.SQLExecSignalPause, model.SQLExecSignalResume, model.SQLExecSignalCancel:
-		if !ident.AtLeast(7, 5, 0) {
-			return false, fmt.Sprintf("TiDB %d.%d.%d does not support ADMIN %s DDL JOBS (requires >= 7.5.0)", ident.Major, ident.Minor, ident.Patch, strings.ToUpper(action))
-		}
-	case model.SQLExecSignalThrottleUpdate:
-		if isDXFAddIndex {
-			if !ident.AtLeast(8, 5, 5) {
-				return false, fmt.Sprintf("TiDB %d.%d.%d does not support ADMIN ALTER DDL JOBS on DXF ADD INDEX (requires >= 8.5.5)", ident.Major, ident.Minor, ident.Patch)
-			}
-		} else if !ident.AtLeast(8, 5, 0) {
-			return false, fmt.Sprintf("TiDB %d.%d.%d does not support ADMIN ALTER DDL JOBS (requires >= 8.5.0)", ident.Major, ident.Minor, ident.Patch)
-		}
-	default:
-		return false, fmt.Sprintf("unsupported TiDB ADMIN DDL action %q", action)
-	}
-
-	if !hasAdminPrivilege {
-		return false, "execution credential lacks verified TiDB DDL admin privilege"
-	}
-	if !corr.Unambiguous || corr.Ambiguous || corr.JobID <= 0 {
-		if corr.Reason != "" {
-			return false, corr.Reason
-		}
-		return false, "TiDB DDL JOB_ID correlation is not unambiguous"
-	}
-	return true, ""
+	return queryTiDBActiveDDLJobs(ctx, s.obsDB, databaseName, tableName)
 }
 
-// ExecuteTiDBDDL submits a compiled tidb_native_ddl statement on a dedicated
-// pinned connection, observes progress read-only via information_schema.DDL_JOBS
-// when privileges permit (gracefully degrading when absent), applies strictly
-// 3-gate-protected ADMIN PAUSE/RESUME/CANCEL/ALTER DDL JOBS when signaled, and
-// fails closed to ExecOutcomeUnknown on mid-DDL transport disconnect.
+func (s *realTiDBDDLSession) QueryJobByID(ctx context.Context, jobID int64) (*TiDBDDLJob, error) {
+	if s.obsDB == nil {
+		return nil, errors.New("observer connection unavailable")
+	}
+	return queryTiDBDDLJobByID(ctx, s.obsDB, jobID)
+}
+
+func (s *realTiDBDDLSession) QueryGrants(ctx context.Context) ([]string, error) {
+	if s.obsDB == nil {
+		return nil, errors.New("observer connection unavailable")
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rows, err := s.obsDB.QueryContext(qCtx, `SHOW GRANTS FOR CURRENT_USER()`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var grants []string
+	for rows.Next() {
+		var g string
+		if sErr := rows.Scan(&g); sErr == nil {
+			grants = append(grants, g)
+		}
+	}
+	return grants, rows.Err()
+}
+
+func (s *realTiDBDDLSession) ExecAdmin(ctx context.Context, adminSQL string) error {
+	if s.obsDB == nil {
+		return errors.New("observer connection unavailable")
+	}
+	aCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.obsDB.ExecContext(aCtx, adminSQL)
+	return err
+}
+
+func (s *realTiDBDDLSession) PollInterval() time.Duration {
+	return time.Second
+}
+
+// ExecuteTiDBDDL submits a marker-tagged compiled tidb_native_ddl statement on
+// a dedicated pinned connection (or resumes an already-paused pinned JOB_ID via
+// ADMIN RESUME DDL JOBS without resubmitting the original ALTER TABLE), observes
+// active jobs read-only via information_schema.DDL_JOBS, enforces strict 3-gate
+// ADMIN DDL controls with full error checking, and fails closed to unknown on
+// mid-DDL disconnect.
 func (e *Executor) ExecuteTiDBDDL(
 	ctx context.Context,
 	rawDSN string,
@@ -149,6 +95,7 @@ func (e *Executor) ExecuteTiDBDDL(
 	pin TargetPin,
 	step model.SQLExecPlanStep,
 	bounds model.SQLExecPlanBounds,
+	resume TiDBDDLResumeState,
 	cb BatchedExecCallbacks,
 ) ExecResult {
 	if step.Kind != model.SQLExecModeTiDBNative || strings.TrimSpace(step.RenderedSQL) == "" {
@@ -156,6 +103,13 @@ func (e *Executor) ExecuteTiDBDDL(
 			Outcome:      ExecOutcomeFailed,
 			ErrorCode:    model.SQLExecErrPlanMismatch,
 			ErrorSummary: "compiled TiDB DDL execution step is malformed",
+		}
+	}
+	if _, _, err := BuildTiDBMarkedDDL(step.RenderedSQL, resume.ExecutionKey); err != nil {
+		return ExecResult{
+			Outcome:      ExecOutcomeFailed,
+			ErrorCode:    model.SQLExecErrPlanMismatch,
+			ErrorSummary: err.Error(),
 		}
 	}
 
@@ -229,30 +183,67 @@ func (e *Executor) ExecuteTiDBDDL(
 		}
 	}
 
-	// Best-effort secondary observer loop for information_schema.DDL_JOBS and
-	// 3-gate-protected ADMIN DDL control signals (gracefully degrades if privileges absent).
+	obsDB, _ := openDedicatedMySQLDB(execCtx, rawDSN, step.DatabaseName, policy, &pin, 5*time.Second)
+	if obsDB != nil {
+		defer obsDB.Close()
+	}
+
+	sess := &realTiDBDDLSession{ddlConn: conn, obsDB: obsDB}
+	return runTiDBDDLOnSession(execCtx, sess, ident, step, coords, resume, cb)
+}
+
+func runTiDBDDLOnSession(
+	execCtx context.Context,
+	sess tidbDDLSession,
+	ident ServerIdentity,
+	step model.SQLExecPlanStep,
+	coords *model.SQLExecRecoveryCoords,
+	resume TiDBDDLResumeState,
+	cb BatchedExecCallbacks,
+) ExecResult {
+	// If resuming a previously paused TiDB DDL job with a pinned JOB_ID in
+	// external_job_ref, NEVER resubmit the original ALTER TABLE — issue
+	// ADMIN RESUME DDL JOBS <jobID> and observe to completion!
+	if pinnedJobID, ok := ParseTiDBExternalJobRef(resume.ExternalJobRef); ok {
+		return resumePinnedTiDBDDLJob(execCtx, sess, ident, step, coords, resume, pinnedJobID, cb)
+	}
+
+	markedSQL, _, err := BuildTiDBMarkedDDL(step.RenderedSQL, resume.ExecutionKey)
+	if err != nil {
+		return ExecResult{
+			Outcome:        ExecOutcomeFailed,
+			RecoveryCoords: coords,
+			ErrorCode:      model.SQLExecErrPlanMismatch,
+			ErrorSummary:   err.Error(),
+		}
+	}
+
+	ddlCtx, ddlCancel := context.WithCancel(execCtx)
+	defer ddlCancel()
 	obsCtx, obsCancel := context.WithCancel(execCtx)
-	ddlStartUTC := time.Now().UTC()
+	defer obsCancel()
+
 	var (
 		obsMu           sync.Mutex
 		observedJobRef  string
 		ddlJobsReadable = false
 		adminRefusals   []string
-		ackedSeq        uint64
+		ackedSeq        = resume.AckedSignalSeq
+		lastRefusedSeq  uint64
+		pausedByAdmin   bool
 		obsWg           sync.WaitGroup
 	)
 	obsWg.Add(1)
 	go func() {
 		defer obsWg.Done()
-		obsDB, oErr := openDedicatedMySQLDB(obsCtx, rawDSN, step.DatabaseName, policy, &pin, 5*time.Second)
-		if oErr != nil {
-			return
-		}
-		defer obsDB.Close()
-
-		hasAdminPriv := checkTiDBAdminDDLPrivilege(obsCtx, obsDB)
+		grants, gErr := sess.QueryGrants(obsCtx)
+		hasAdminPriv := gErr == nil && HasTiDBAdminDDLPrivilege(grants)
 		isDXFAddIdx := step.DDLSubKind == TiDBDDLSubAddIndex
-		ticker := time.NewTicker(1 * time.Second)
+		interval := sess.PollInterval()
+		if interval <= 0 {
+			interval = time.Second
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
 		for {
@@ -260,13 +251,13 @@ func (e *Executor) ExecuteTiDBDDL(
 			case <-obsCtx.Done():
 				return
 			case <-ticker.C:
-				jobs, qErr := queryTiDBDDLJobs(obsCtx, obsDB, step.DatabaseName, step.TableName)
+				jobs, qErr := sess.QueryActiveJobs(obsCtx, step.DatabaseName, step.TableName)
 				var corr TiDBJobCorrelation
 				if qErr == nil {
 					obsMu.Lock()
 					ddlJobsReadable = true
 					obsMu.Unlock()
-					corr = CorrelateTiDBDDLJob(jobs, step.DatabaseName, step.TableName, step.RenderedSQL, ddlStartUTC, time.Now().UTC())
+					corr = CorrelateTiDBDDLJob(jobs, step.DatabaseName, step.TableName, resume.ExecutionKey)
 					if corr.Unambiguous {
 						ref := fmt.Sprintf("tidb:ddl_job:%d", corr.JobID)
 						obsMu.Lock()
@@ -281,30 +272,62 @@ func (e *Executor) ExecuteTiDBDDL(
 					}
 				}
 
-				if cb.PollControl != nil {
-					snap, pErr := cb.PollControl(obsCtx)
-					if pErr == nil && snap.SignalSeq > ackedSeq && snap.ControlSignal != model.SQLExecSignalNone {
-						allowed, reason := CheckTiDBAdminDDLGate(ident, snap.ControlSignal, isDXFAddIdx, hasAdminPriv, corr)
-						if allowed {
-							if stmt := buildTiDBAdminDDLCommand(snap.ControlSignal, corr.JobID, snap.BatchSize); stmt != "" {
-								_, _ = obsDB.ExecContext(obsCtx, stmt)
-							}
-						} else {
-							obsMu.Lock()
-							if len(adminRefusals) < 8 {
-								adminRefusals = append(adminRefusals, reason)
-							}
-							obsMu.Unlock()
-						}
-						ackedSeq = snap.SignalSeq
+				if cb.PollControl == nil {
+					continue
+				}
+				snap, pErr := cb.PollControl(obsCtx)
+				if pErr != nil || snap.SignalSeq <= ackedSeq || snap.ControlSignal == model.SQLExecSignalNone {
+					continue
+				}
+				allowed, reason := CheckTiDBAdminDDLGate(ident, snap.ControlSignal, isDXFAddIdx, hasAdminPriv, corr)
+				if !allowed {
+					obsMu.Lock()
+					if snap.SignalSeq != lastRefusedSeq && len(adminRefusals) < 8 {
+						adminRefusals = append(adminRefusals, reason)
+						lastRefusedSeq = snap.SignalSeq
 					}
+					obsMu.Unlock()
+					continue
+				}
+				stmt := buildTiDBAdminDDLCommand(snap.ControlSignal, corr.JobID, snap.BatchSize)
+				if stmt == "" {
+					continue
+				}
+				if aErr := sess.ExecAdmin(obsCtx, stmt); aErr != nil {
+					obsMu.Lock()
+					if snap.SignalSeq != lastRefusedSeq && len(adminRefusals) < 8 {
+						adminRefusals = append(adminRefusals, fmt.Sprintf("ADMIN %s DDL JOBS failed: %s", strings.ToUpper(snap.ControlSignal), sanitizeDriverError(aErr)))
+						lastRefusedSeq = snap.SignalSeq
+					}
+					obsMu.Unlock()
+					// NEVER ack a failed ADMIN signal!
+					continue
+				}
+				obsMu.Lock()
+				ackedSeq = snap.SignalSeq
+				if snap.ControlSignal == model.SQLExecSignalPause {
+					observedJobRef = fmt.Sprintf("tidb:ddl_job:%d", corr.JobID)
+					pausedByAdmin = true
+				}
+				obsMu.Unlock()
+				if snap.ControlSignal == model.SQLExecSignalPause {
+					if cb.ReportProgress != nil {
+						_ = cb.ReportProgress(obsCtx, BatchedProgressUpdate{
+							AckedSignalSeq: snap.SignalSeq,
+							ExternalJobRef: fmt.Sprintf("tidb:ddl_job:%d", corr.JobID),
+							RecoveryCoords: coords,
+						})
+					}
+					// Cancel local session wait cleanly; TiDB keeps the paused DDL job intact.
+					ddlCancel()
+					return
 				}
 			}
 		}
 	}()
 
 	started := time.Now()
-	_, execErr := conn.ExecContext(execCtx, step.RenderedSQL)
+	execErr := sess.ExecDDL(ddlCtx, markedSQL)
 	elapsedMs := time.Since(started).Milliseconds()
 	obsCancel()
 	obsWg.Wait()
@@ -314,6 +337,7 @@ func (e *Executor) ExecuteTiDBDDL(
 	readable := ddlJobsReadable
 	refusals := append([]string(nil), adminRefusals...)
 	finalAck := ackedSeq
+	wasPaused := pausedByAdmin
 	obsMu.Unlock()
 
 	tel := map[string]any{
@@ -329,6 +353,15 @@ func (e *Executor) ExecuteTiDBDDL(
 		tel["adminGateRefusals"] = refusals
 	}
 
+	if wasPaused && jobRef != "" {
+		return ExecResult{
+			Outcome:        ExecOutcomePaused,
+			AckedSignalSeq: finalAck,
+			ExternalJobRef: jobRef,
+			RecoveryCoords: coords,
+			Telemetry:      tel,
+		}
+	}
 	if execErr != nil {
 		return classifyTiDBDDLError(execErr, coords, step, jobRef, finalAck, tel)
 	}
@@ -344,6 +377,234 @@ func (e *Executor) ExecuteTiDBDDL(
 			Status:      model.SQLExecStepSucceeded,
 			Telemetry:   tel,
 		}},
+	}
+}
+
+func resumePinnedTiDBDDLJob(
+	execCtx context.Context,
+	sess tidbDDLSession,
+	ident ServerIdentity,
+	step model.SQLExecPlanStep,
+	coords *model.SQLExecRecoveryCoords,
+	resume TiDBDDLResumeState,
+	jobID int64,
+	cb BatchedExecCallbacks,
+) ExecResult {
+	jobRef := fmt.Sprintf("tidb:ddl_job:%d", jobID)
+	started := time.Now()
+	ackedSeq := resume.AckedSignalSeq
+	marker := "ch_exec:" + strings.TrimSpace(resume.ExecutionKey)
+	isDXFAddIdx := step.DDLSubKind == TiDBDDLSubAddIndex
+
+	tel := map[string]any{
+		"serverFlavor":      ident.Flavor,
+		"tidbVersion":       fmt.Sprintf("%d.%d.%d", ident.Major, ident.Minor, ident.Patch),
+		"externalJobRef":    jobRef,
+		"resumedPinnedJob":  true,
+		"ddlJobsObservable": true,
+	}
+
+	job, qErr := sess.QueryJobByID(execCtx, jobID)
+	if qErr != nil || job == nil {
+		return ExecResult{
+			Outcome:        ExecOutcomeUnknown,
+			AckedSignalSeq: ackedSeq,
+			ExternalJobRef: jobRef,
+			RecoveryCoords: coords,
+			Telemetry:      tel,
+			ErrorCode:      model.SQLExecErrCommitAmbiguous,
+			ErrorSummary:   fmt.Sprintf("unable to inspect pinned TiDB DDL job %d on resume; manual reconciliation required", jobID),
+		}
+	}
+	if !strings.EqualFold(strings.TrimSpace(job.DBName), strings.TrimSpace(step.DatabaseName)) ||
+		!strings.EqualFold(strings.TrimSpace(job.TableName), strings.TrimSpace(step.TableName)) ||
+		!strings.Contains(job.Query, marker) {
+		return ExecResult{
+			Outcome:        ExecOutcomeFailed,
+			AckedSignalSeq: ackedSeq,
+			ExternalJobRef: jobRef,
+			RecoveryCoords: coords,
+			Telemetry:      tel,
+			ErrorCode:      model.SQLExecErrPlanMismatch,
+			ErrorSummary:   fmt.Sprintf("pinned TiDB DDL job %d does not match execution marker or target table", jobID),
+		}
+	}
+
+	grants, gErr := sess.QueryGrants(execCtx)
+	hasAdminPriv := gErr == nil && HasTiDBAdminDDLPrivilege(grants)
+	pinnedCorr := TiDBJobCorrelation{
+		Unambiguous: true,
+		JobID:       jobID,
+		State:       job.State,
+		RowCount:    job.RowCount,
+		MatchCount:  1,
+	}
+
+	if isTiDBTerminalDoneState(job.State) {
+		tel["durationMs"] = time.Since(started).Milliseconds()
+		return ExecResult{
+			Outcome:        ExecOutcomeSucceeded,
+			AckedSignalSeq: ackedSeq,
+			ExternalJobRef: jobRef,
+			RecoveryCoords: coords,
+			Telemetry:      tel,
+			StepResults:    []StepExecResult{{StepOrdinal: step.Ordinal, Status: model.SQLExecStepSucceeded, Telemetry: tel}},
+		}
+	}
+	if isTiDBTerminalCancelledState(job.State) {
+		tel["durationMs"] = time.Since(started).Milliseconds()
+		return ExecResult{
+			Outcome:        ExecOutcomeCancelled,
+			AckedSignalSeq: ackedSeq,
+			ExternalJobRef: jobRef,
+			RecoveryCoords: coords,
+			Telemetry:      tel,
+			StepResults:    []StepExecResult{{StepOrdinal: step.Ordinal, Status: model.SQLExecStepCancelled, Telemetry: tel}},
+			ErrorSummary:   "pinned TiDB DDL job was cancelled",
+		}
+	}
+
+	// Issue ADMIN RESUME DDL JOBS <jobID> if the pinned job is currently paused.
+	if strings.EqualFold(strings.TrimSpace(job.State), "paused") || strings.EqualFold(strings.TrimSpace(job.State), "pausing") {
+		allowed, reason := CheckTiDBAdminDDLGate(ident, model.SQLExecSignalResume, isDXFAddIdx, hasAdminPriv, pinnedCorr)
+		if !allowed {
+			return ExecResult{
+				Outcome:        ExecOutcomePaused,
+				AckedSignalSeq: ackedSeq,
+				ExternalJobRef: jobRef,
+				RecoveryCoords: coords,
+				Telemetry:      tel,
+				ErrorCode:      model.SQLExecErrTargetError,
+				ErrorSummary:   reason,
+			}
+		}
+		if rErr := sess.ExecAdmin(execCtx, buildTiDBAdminDDLCommand(model.SQLExecSignalResume, jobID, nil)); rErr != nil {
+			return ExecResult{
+				Outcome:        ExecOutcomePaused,
+				AckedSignalSeq: ackedSeq,
+				ExternalJobRef: jobRef,
+				RecoveryCoords: coords,
+				Telemetry:      tel,
+				ErrorCode:      model.SQLExecErrTargetError,
+				ErrorSummary:   "ADMIN RESUME DDL JOBS failed: " + sanitizeDriverError(rErr),
+			}
+		}
+		// Ack the pending resume signal now that ADMIN RESUME succeeded.
+		if cb.PollControl != nil {
+			if snap, pErr := cb.PollControl(execCtx); pErr == nil && snap.ControlSignal == model.SQLExecSignalResume && snap.SignalSeq > ackedSeq {
+				ackedSeq = snap.SignalSeq
+			}
+		}
+	}
+
+	// Observe the resumed pinned DDL job until terminal state, re-pause, or disconnect.
+	interval := sess.PollInterval()
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var adminRefusals []string
+	var lastRefusedSeq uint64
+	for {
+		select {
+		case <-execCtx.Done():
+			tel["durationMs"] = time.Since(started).Milliseconds()
+			return ExecResult{
+				Outcome:        ExecOutcomeUnknown,
+				AckedSignalSeq: ackedSeq,
+				ExternalJobRef: jobRef,
+				RecoveryCoords: coords,
+				Telemetry:      tel,
+				ErrorCode:      model.SQLExecErrCommitAmbiguous,
+				ErrorSummary:   fmt.Sprintf("observation of resumed TiDB DDL job %d interrupted; manual reconciliation required", jobID),
+			}
+		case <-ticker.C:
+			cur, err := sess.QueryJobByID(execCtx, jobID)
+			if err != nil || cur == nil {
+				tel["durationMs"] = time.Since(started).Milliseconds()
+				return ExecResult{
+					Outcome:        ExecOutcomeUnknown,
+					AckedSignalSeq: ackedSeq,
+					ExternalJobRef: jobRef,
+					RecoveryCoords: coords,
+					Telemetry:      tel,
+					ErrorCode:      model.SQLExecErrCommitAmbiguous,
+					ErrorSummary:   fmt.Sprintf("lost visibility of resumed TiDB DDL job %d; manual reconciliation required", jobID),
+				}
+			}
+			pinnedCorr.State = cur.State
+			pinnedCorr.RowCount = cur.RowCount
+
+			if isTiDBTerminalDoneState(cur.State) {
+				tel["durationMs"] = time.Since(started).Milliseconds()
+				if len(adminRefusals) > 0 {
+					tel["adminGateRefusals"] = adminRefusals
+				}
+				return ExecResult{
+					Outcome:        ExecOutcomeSucceeded,
+					AckedSignalSeq: ackedSeq,
+					ExternalJobRef: jobRef,
+					RecoveryCoords: coords,
+					Telemetry:      tel,
+					StepResults:    []StepExecResult{{StepOrdinal: step.Ordinal, Status: model.SQLExecStepSucceeded, Telemetry: tel}},
+				}
+			}
+			if isTiDBTerminalCancelledState(cur.State) {
+				tel["durationMs"] = time.Since(started).Milliseconds()
+				return ExecResult{
+					Outcome:        ExecOutcomeCancelled,
+					AckedSignalSeq: ackedSeq,
+					ExternalJobRef: jobRef,
+					RecoveryCoords: coords,
+					Telemetry:      tel,
+					StepResults:    []StepExecResult{{StepOrdinal: step.Ordinal, Status: model.SQLExecStepCancelled, Telemetry: tel}},
+					ErrorSummary:   "resumed TiDB DDL job was cancelled",
+				}
+			}
+			if cb.PollControl == nil {
+				continue
+			}
+			snap, pErr := cb.PollControl(execCtx)
+			if pErr != nil || snap.SignalSeq <= ackedSeq || snap.ControlSignal == model.SQLExecSignalNone {
+				continue
+			}
+			if snap.ControlSignal == model.SQLExecSignalResume {
+				ackedSeq = snap.SignalSeq
+				continue
+			}
+			allowed, reason := CheckTiDBAdminDDLGate(ident, snap.ControlSignal, isDXFAddIdx, hasAdminPriv, pinnedCorr)
+			if !allowed {
+				if snap.SignalSeq != lastRefusedSeq && len(adminRefusals) < 8 {
+					adminRefusals = append(adminRefusals, reason)
+					lastRefusedSeq = snap.SignalSeq
+				}
+				continue
+			}
+			stmt := buildTiDBAdminDDLCommand(snap.ControlSignal, jobID, snap.BatchSize)
+			if stmt == "" {
+				continue
+			}
+			if aErr := sess.ExecAdmin(execCtx, stmt); aErr != nil {
+				if snap.SignalSeq != lastRefusedSeq && len(adminRefusals) < 8 {
+					adminRefusals = append(adminRefusals, fmt.Sprintf("ADMIN %s DDL JOBS failed: %s", strings.ToUpper(snap.ControlSignal), sanitizeDriverError(aErr)))
+					lastRefusedSeq = snap.SignalSeq
+				}
+				continue
+			}
+			ackedSeq = snap.SignalSeq
+			if snap.ControlSignal == model.SQLExecSignalPause {
+				tel["durationMs"] = time.Since(started).Milliseconds()
+				return ExecResult{
+					Outcome:        ExecOutcomePaused,
+					AckedSignalSeq: ackedSeq,
+					ExternalJobRef: jobRef,
+					RecoveryCoords: coords,
+					Telemetry:      tel,
+				}
+			}
+		}
 	}
 }
 
@@ -395,8 +656,6 @@ func classifyTiDBDDLError(
 		}
 	}
 
-	// Disconnect / timeout mid-DDL on TiDB -> server continues running DDL asynchronously;
-	// MUST fail closed to unknown requiring admin reconcile!
 	summary := fmt.Sprintf("TiDB DDL connection interrupted mid-execution (%s); DDL may still be running on TiDB and requires manual reconciliation", sanitizeDriverError(err))
 	return ExecResult{
 		Outcome:        ExecOutcomeUnknown,
@@ -414,89 +673,4 @@ func classifyTiDBDDLError(
 		ErrorCode:    model.SQLExecErrCommitAmbiguous,
 		ErrorSummary: summary,
 	}
-}
-
-func checkTiDBAdminDDLPrivilege(ctx context.Context, db *sql.DB) bool {
-	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	rows, err := db.QueryContext(qCtx, `SHOW GRANTS FOR CURRENT_USER()`)
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var grant string
-		if err := rows.Scan(&grant); err != nil {
-			continue
-		}
-		upper := strings.ToUpper(grant)
-		if strings.Contains(upper, "ALL PRIVILEGES ON *.*") ||
-			strings.Contains(upper, "SUPER") ||
-			strings.Contains(upper, "RESTRICTED_DDL_ADMIN") ||
-			strings.Contains(upper, "DDL_ADMIN") {
-			return true
-		}
-	}
-	return false
-}
-
-func queryTiDBDDLJobs(ctx context.Context, db *sql.DB, databaseName, tableName string) ([]TiDBDDLJob, error) {
-	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	rows, err := db.QueryContext(qCtx, `
-		SELECT JOB_ID, DB_NAME, TABLE_NAME, JOB_TYPE, STATE, ROW_COUNT, START_TIME, QUERY
-		FROM information_schema.DDL_JOBS
-		WHERE LOWER(DB_NAME) = LOWER(?) AND LOWER(TABLE_NAME) = LOWER(?)
-		  AND STATE IN ('queueing','running','synced','done','paused','pausing','cancelling')
-		ORDER BY JOB_ID DESC
-		LIMIT 10
-	`, databaseName, tableName)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []TiDBDDLJob
-	for rows.Next() {
-		var (
-			j         TiDBDDLJob
-			startTime sql.NullTime
-			queryStr  sql.NullString
-		)
-		if err := rows.Scan(&j.JobID, &j.DBName, &j.TableName, &j.JobType, &j.State, &j.RowCount, &startTime, &queryStr); err != nil {
-			return nil, err
-		}
-		if startTime.Valid {
-			j.StartTime = startTime.Time.UTC()
-		}
-		j.Query = queryStr.String
-		out = append(out, j)
-	}
-	return out, rows.Err()
-}
-
-func buildTiDBAdminDDLCommand(action string, jobID int64, batchSize *uint32) string {
-	if jobID <= 0 {
-		return ""
-	}
-	switch action {
-	case model.SQLExecSignalPause:
-		return fmt.Sprintf("ADMIN PAUSE DDL JOBS %d", jobID)
-	case model.SQLExecSignalResume:
-		return fmt.Sprintf("ADMIN RESUME DDL JOBS %d", jobID)
-	case model.SQLExecSignalCancel:
-		return fmt.Sprintf("ADMIN CANCEL DDL JOBS %d", jobID)
-	case model.SQLExecSignalThrottleUpdate:
-		if batchSize != nil && *batchSize >= model.MinSQLExecBatchSize && *batchSize <= model.MaxSQLExecBatchSize {
-			return fmt.Sprintf("ADMIN ALTER DDL JOBS %d BATCH_SIZE = %d", jobID, *batchSize)
-		}
-		return ""
-	default:
-		return ""
-	}
-}
-
-func normalizeSQLForCorrelation(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = strings.ReplaceAll(s, "`", "")
-	return strings.Join(strings.Fields(s), " ")
 }

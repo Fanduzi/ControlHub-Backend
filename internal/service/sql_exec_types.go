@@ -26,6 +26,7 @@ var (
 	ErrSQLExecDDLAlgorithmUnsupported  = errors.New("requested online DDL algorithm is not supported by target server")
 	ErrSQLExecLagTimeout               = errors.New("replica lag hold timeout exceeded")
 	ErrSQLExecRollbackUnavailable      = errors.New("PostgreSQL local rollback is unavailable or expired")
+	ErrSQLExecCommitAmbiguous          = errors.New("SQL execution or rollback commit outcome is ambiguous and requires manual reconciliation")
 )
 
 // DBExecCredentialAAD returns the immutable Vault AES-256-GCM AAD binding for
@@ -169,6 +170,7 @@ type SQLExecDispatchContext struct {
 	Credential      model.DBExecCredentialRecord
 	LiveResource    DBExecLiveResourceInfo
 	BlockingFreezes []model.GovernanceWindow
+	OpaqueCursor    string
 }
 
 // SQLExecControlPollResult holds live operator control signal, freeze posture,
@@ -192,6 +194,7 @@ type SQLExecProgressInput struct {
 	ProgressPercent    float64
 	AckedSignalSeq     uint64
 	ExternalJobRef     string
+	OpaqueCursor       string
 	ThrottleStateJSON  json.RawMessage
 	RecoveryCoordsJSON json.RawMessage
 }
@@ -221,10 +224,29 @@ type SQLExecRollbackContext struct {
 	BlockingFreezes       []model.GovernanceWindow
 }
 
-// SQLExecRollbackFinalizeInput settles a PostgreSQL local rollback outcome atomically.
+// SQLExecRollbackLock holds the acquired lock-holding rollback lease and live
+// verified execution/plan/credential metadata before touching PostgreSQL.
+type SQLExecRollbackLock struct {
+	ExecutionID     uint64
+	ChangeRequestID uint64
+	ExecutionKey    string
+	PreviousStatus  string
+	LeaseToken      string
+	AttemptEpoch    uint64
+	StepOrdinal     int
+	Plan            model.ChangeSQLExecutionPlan
+	Credential      model.DBExecCredentialRecord
+	RecoveryCoords  model.SQLExecRecoveryCoords
+}
+
+// SQLExecRollbackFinalizeInput settles a lease-fenced PostgreSQL local rollback outcome atomically.
 type SQLExecRollbackFinalizeInput struct {
 	ExecutionID     uint64
 	ChangeRequestID uint64
+	LeaseToken      string
+	AttemptEpoch    uint64
+	StepOrdinal     int
+	PreviousStatus  string
 	Outcome         string // succeeded, failed, unknown
 	Telemetry       model.SQLExecRollbackTelemetry
 	ErrorCode       string
@@ -246,6 +268,7 @@ type SQLExecFinalizeInput struct {
 	BatchCount         uint32
 	AckedSignalSeq     uint64
 	ExternalJobRef     string
+	OpaqueCursor       string
 	RecoveryCoordsJSON json.RawMessage
 	ThrottleStateJSON  json.RawMessage
 	TelemetryJSON      json.RawMessage
@@ -265,6 +288,7 @@ type SQLExecRepository interface {
 	ReconcileUnknownExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, finalOutcome, note, stepUpProofRef string) (model.ChangeSQLExecution, error)
 	ControlExecutionWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, req model.ChangeSQLExecutionControlRequest) (model.ChangeSQLExecution, error)
 	GetRollbackContext(ctx context.Context, changeID uint64) (*SQLExecRollbackContext, error)
+	BeginRollbackWithAudit(ctx context.Context, actor AuthenticatedUser, changeID uint64, reason, stepUpProofRef string, leaseTTL time.Duration) (*SQLExecRollbackLock, error)
 	FinalizeRollbackWithAudit(ctx context.Context, actor AuthenticatedUser, in SQLExecRollbackFinalizeInput) (model.ChangeSQLExecution, error)
 
 	ClaimNextQueuedExecution(ctx context.Context, workerID string, leaseTTL time.Duration) (*SQLExecClaimedRun, error)

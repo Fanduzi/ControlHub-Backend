@@ -208,19 +208,20 @@ func compilePGSingleTX(in CompileInput, cleanSQL, pkCol, pkType string) (model.S
 	}
 
 	return model.SQLExecPlanStep{
-		Ordinal:          1,
-		Kind:             model.SQLExecModeDMLSingleTX,
-		DMLKind:          parsed.dmlKind,
-		DatabaseName:     in.DatabaseName,
-		SchemaName:       schemaName,
-		TableName:        in.TableMeta.TableName,
-		StorageEngine:    in.TableMeta.StorageEngine,
-		PKColumn:         pkCol,
-		PKType:           pkType,
-		ModifiedColumns:  append([]string(nil), parsed.modifiedCols...),
-		LockSelectSQL:    lockSelectSQL,
-		ApplySQLTemplate: applyTemplate,
-		RenderedSQL:      renderedPreview,
+		Ordinal:             1,
+		Kind:                model.SQLExecModeDMLSingleTX,
+		DMLKind:             parsed.dmlKind,
+		DatabaseName:        in.DatabaseName,
+		SchemaName:          schemaName,
+		TableName:           in.TableMeta.TableName,
+		StorageEngine:       in.TableMeta.StorageEngine,
+		PKColumn:            pkCol,
+		PKType:              pkType,
+		ModifiedColumns:     append([]string(nil), parsed.modifiedCols...),
+		ModifiedColumnTypes: buildModifiedColumnTypes(in.TableMeta, parsed.modifiedCols, false),
+		LockSelectSQL:       lockSelectSQL,
+		ApplySQLTemplate:    applyTemplate,
+		RenderedSQL:         renderedPreview,
 	}, nil
 }
 
@@ -270,21 +271,22 @@ func compilePGBatched(in CompileInput, cleanSQL, pkCol, pkType string) (model.SQ
 	}
 
 	return model.SQLExecPlanStep{
-		Ordinal:          1,
-		Kind:             model.SQLExecModeDMLBatched,
-		DMLKind:          parsed.dmlKind,
-		DatabaseName:     in.DatabaseName,
-		SchemaName:       schemaName,
-		TableName:        in.TableMeta.TableName,
-		StorageEngine:    in.TableMeta.StorageEngine,
-		PKColumn:         pkCol,
-		PKType:           pkType,
-		ModifiedColumns:  append([]string(nil), parsed.modifiedCols...),
-		WherePredicate:   whereSQL,
-		SetClause:        setClause,
-		LockSelectSQL:    lockSelectSQL,
-		ApplySQLTemplate: applyTemplate,
-		RenderedSQL:      renderedPreview,
+		Ordinal:             1,
+		Kind:                model.SQLExecModeDMLBatched,
+		DMLKind:             parsed.dmlKind,
+		DatabaseName:        in.DatabaseName,
+		SchemaName:          schemaName,
+		TableName:           in.TableMeta.TableName,
+		StorageEngine:       in.TableMeta.StorageEngine,
+		PKColumn:            pkCol,
+		PKType:              pkType,
+		ModifiedColumns:     append([]string(nil), parsed.modifiedCols...),
+		ModifiedColumnTypes: buildModifiedColumnTypes(in.TableMeta, parsed.modifiedCols, false),
+		WherePredicate:      whereSQL,
+		SetClause:           setClause,
+		LockSelectSQL:       lockSelectSQL,
+		ApplySQLTemplate:    applyTemplate,
+		RenderedSQL:         renderedPreview,
 	}, nil
 }
 

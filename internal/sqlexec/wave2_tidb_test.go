@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +23,6 @@ func TestTiDBDDLCompilerAnd3GateAdminControl(t *testing.T) {
 	meta.DatabaseName = "appdb"
 	meta.TableName = "orders"
 
-	// Accepts ALTER TABLE, CREATE INDEX, DROP INDEX; distinguishes ADD INDEX.
 	stAlter, err := CompileTiDBDDL(CompileInput{
 		Engine: "tidb", DatabaseName: "appdb", SQL: "ALTER TABLE orders ADD COLUMN tag VARCHAR(32)", TableMeta: meta,
 	})
@@ -40,7 +42,6 @@ func TestTiDBDDLCompilerAnd3GateAdminControl(t *testing.T) {
 		t.Fatalf("CompileTiDBDDL DROP INDEX unexpected: err=%v st=%+v", err, stDropIdx)
 	}
 
-	// Rejects destructive statements and cross-DB refs.
 	for _, bad := range []string{
 		"DROP TABLE orders",
 		"TRUNCATE TABLE orders",
@@ -52,6 +53,29 @@ func TestTiDBDDLCompilerAnd3GateAdminControl(t *testing.T) {
 			Engine: "tidb", DatabaseName: "appdb", SQL: bad, TableMeta: meta,
 		}); !errors.Is(err, ErrPlanRejected) {
 			t.Errorf("expected ErrPlanRejected for %q, got %v", bad, err)
+		}
+	}
+
+	// Marker embedding & structural SHOW GRANTS parser (P0 #8).
+	marked, marker, err := BuildTiDBMarkedDDL(stAlter[0].RenderedSQL, "SQLEXEC-000042")
+	if err != nil || marker != "ch_exec:SQLEXEC-000042" || !strings.HasPrefix(marked, "/* ch_exec:SQLEXEC-000042 */ ") {
+		t.Fatalf("unexpected marked TiDB DDL: marked=%q marker=%q err=%v", marked, marker, err)
+	}
+	if HasTiDBAdminDDLPrivilege([]string{
+		"GRANT SELECT ON `super_db`.* TO 'ddl_admin'@'%'",
+		"GRANT SELECT ON *.* TO 'ddl_admin'@'%'",
+		"GRANT ALL PRIVILEGES ON `appdb`.* TO 'ops'@'%'",
+	}) {
+		t.Fatal("non-global or username/dbname substring grants must NOT satisfy global TiDB admin privilege")
+	}
+	for _, validGrant := range []string{
+		"GRANT SUPER ON *.* TO 'ops'@'%'",
+		"GRANT RESTRICTED_DDL_ADMIN ON *.* TO 'ops'@'%'",
+		"GRANT SELECT, DDL_ADMIN ON *.* TO 'ops'@'%'",
+		"GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION",
+	} {
+		if !HasTiDBAdminDDLPrivilege([]string{validGrant}) {
+			t.Errorf("expected valid global admin grant %q to be accepted", validGrant)
 		}
 	}
 
@@ -98,22 +122,30 @@ func TestTiDBDDLCompilerAnd3GateAdminControl(t *testing.T) {
 func TestTiDBJobCorrelationAndDisconnectUnknown(t *testing.T) {
 	now := time.Now().UTC()
 	jobs := []TiDBDDLJob{
-		{JobID: 101, DBName: "appdb", TableName: "orders", State: "running", StartTime: now, Query: "ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)"},
-		{JobID: 102, DBName: "appdb", TableName: "other", State: "running", StartTime: now, Query: "ALTER TABLE `appdb`.`other` ADD COLUMN `tag` VARCHAR(32)"},
+		{JobID: 100, DBName: "appdb", TableName: "orders", State: "done", StartTime: now, Query: "/* ch_exec:SQLEXEC-000042 */ ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)"},
+		{JobID: 101, DBName: "appdb", TableName: "orders", State: "running", StartTime: now, Query: "/* ch_exec:SQLEXEC-000042 */ ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)"},
+		{JobID: 102, DBName: "appdb", TableName: "orders", State: "running", StartTime: now, Query: "ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)"}, // untagged!
 	}
 
-	corr := CorrelateTiDBDDLJob(jobs, "appdb", "orders", "ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)", now.Add(-time.Second), now.Add(time.Second))
+	// Strictly ignores 'done' row 100 and untagged running row 102 -> matches ONLY active marker row 101!
+	corr := CorrelateTiDBDDLJob(jobs, "appdb", "orders", "SQLEXEC-000042")
 	if !corr.Unambiguous || corr.JobID != 101 {
-		t.Fatalf("expected unambiguous job 101, got %+v", corr)
+		t.Fatalf("expected unambiguous active marker job 101, got %+v", corr)
 	}
 
-	// Duplicate concurrent matching jobs -> AMBIGUOUS refusal!
+	// No marker match -> refused (zero fallback to untagged job 102!).
+	corrNone := CorrelateTiDBDDLJob(jobs, "appdb", "orders", "SQLEXEC-999999")
+	if corrNone.Unambiguous || corrNone.MatchCount != 0 {
+		t.Fatalf("expected 0 matches for unmatched execution key, got %+v", corrNone)
+	}
+
+	// Duplicate active matching marker jobs -> AMBIGUOUS refusal!
 	jobsDup := append(jobs, TiDBDDLJob{
-		JobID: 103, DBName: "appdb", TableName: "orders", State: "queueing", StartTime: now, Query: "ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)",
+		JobID: 103, DBName: "appdb", TableName: "orders", State: "queueing", StartTime: now, Query: "/* ch_exec:SQLEXEC-000042 */ ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)",
 	})
-	corrDup := CorrelateTiDBDDLJob(jobsDup, "appdb", "orders", "ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)", now.Add(-time.Second), now.Add(time.Second))
+	corrDup := CorrelateTiDBDDLJob(jobsDup, "appdb", "orders", "SQLEXEC-000042")
 	if corrDup.Unambiguous || !corrDup.Ambiguous || corrDup.MatchCount != 2 {
-		t.Fatalf("expected ambiguous correlation on 2 concurrent matches, got %+v", corrDup)
+		t.Fatalf("expected ambiguous correlation on 2 active marker matches, got %+v", corrDup)
 	}
 
 	// Mid-DDL disconnect -> ExecOutcomeUnknown (requires manual reconciliation)!
@@ -150,5 +182,161 @@ func TestTiDBJobCorrelationAndDisconnectUnknown(t *testing.T) {
 		if model.IsValidPGRollbackTableName(badIdent) {
 			t.Errorf("expected invalid rollback table identifier %q", badIdent)
 		}
+	}
+}
+
+type mockTiDBSession struct {
+	mu          sync.Mutex
+	ddlCalls    int32
+	lastMarked  string
+	grants      []string
+	job         TiDBDDLJob
+	adminCmds   []string
+	adminErr    error
+	ddlBlock    chan struct{}
+	pollsOnRes  int
+	resumeToEnd bool
+}
+
+func (m *mockTiDBSession) ExecDDL(ctx context.Context, markedSQL string) error {
+	atomic.AddInt32(&m.ddlCalls, 1)
+	m.mu.Lock()
+	m.lastMarked = markedSQL
+	m.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.ddlBlock:
+		return nil
+	}
+}
+
+func (m *mockTiDBSession) QueryActiveJobs(context.Context, string, string) ([]TiDBDDLJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return []TiDBDDLJob{m.job}, nil
+}
+
+func (m *mockTiDBSession) QueryJobByID(_ context.Context, jobID int64) (*TiDBDDLJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.job.JobID != jobID {
+		return nil, nil
+	}
+	if m.resumeToEnd && m.job.State == "running" {
+		m.pollsOnRes++
+		if m.pollsOnRes >= 2 {
+			m.job.State = "done"
+		}
+	}
+	cp := m.job
+	return &cp, nil
+}
+
+func (m *mockTiDBSession) QueryGrants(context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.grants...), nil
+}
+
+func (m *mockTiDBSession) ExecAdmin(_ context.Context, adminSQL string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.adminCmds = append(m.adminCmds, adminSQL)
+	if m.adminErr != nil {
+		return m.adminErr
+	}
+	if strings.HasPrefix(adminSQL, "ADMIN PAUSE DDL JOBS ") {
+		m.job.State = "paused"
+	} else if strings.HasPrefix(adminSQL, "ADMIN RESUME DDL JOBS ") {
+		m.job.State = "running"
+	}
+	return nil
+}
+
+func (m *mockTiDBSession) PollInterval() time.Duration { return 10 * time.Millisecond }
+
+func TestTiDBDDL_PauseAdminErrorNoAckAndResumeWithoutResubmission(t *testing.T) {
+	ident := ParseServerIdentity("tidb", "8.0.11-TiDB-v8.5.5", "")
+	step := model.SQLExecPlanStep{
+		Ordinal:      1,
+		Kind:         model.SQLExecModeTiDBNative,
+		DDLSubKind:   TiDBDDLSubNative,
+		DatabaseName: "appdb",
+		TableName:    "orders",
+		RenderedSQL:  "ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)",
+	}
+	coords := &model.SQLExecRecoveryCoords{Engine: "tidb", TiDBStartTSO: "450000000000000001"}
+
+	// 1. Failed ADMIN PAUSE DDL JOBS MUST NOT ack the signal!
+	failBlock := make(chan struct{})
+	failSess := &mockTiDBSession{
+		grants:   []string{"GRANT RESTRICTED_DDL_ADMIN ON *.* TO 'ops'@'%'"},
+		job:      TiDBDDLJob{JobID: 4201, DBName: "appdb", TableName: "orders", State: "running", Query: "/* ch_exec:SQLEXEC-000077 */ ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)"},
+		adminErr: errors.New("tidb admin busy"),
+		ddlBlock: failBlock,
+	}
+	go func() {
+		time.Sleep(45 * time.Millisecond)
+		close(failBlock)
+	}()
+	resFailAdmin := runTiDBDDLOnSession(context.Background(), failSess, ident, step, coords, TiDBDDLResumeState{
+		ExecutionKey: "SQLEXEC-000077",
+	}, BatchedExecCallbacks{
+		PollControl: func(context.Context) (BatchedControlSnapshot, error) {
+			return BatchedControlSnapshot{SignalSeq: 5, ControlSignal: model.SQLExecSignalPause}, nil
+		},
+	})
+	if resFailAdmin.Outcome != ExecOutcomeSucceeded || resFailAdmin.AckedSignalSeq != 0 {
+		t.Fatalf("failed ADMIN PAUSE must NOT ack signal seq 5, got outcome=%s acked=%d", resFailAdmin.Outcome, resFailAdmin.AckedSignalSeq)
+	}
+	if !strings.HasPrefix(failSess.lastMarked, "/* ch_exec:SQLEXEC-000077 */ ") {
+		t.Fatalf("expected marker comment on submitted TiDB DDL, got %q", failSess.lastMarked)
+	}
+
+	// 2. Confirmed ADMIN PAUSE DDL JOBS -> ExecOutcomePaused with pinned external_job_ref!
+	pauseSess := &mockTiDBSession{
+		grants:   []string{"GRANT RESTRICTED_DDL_ADMIN ON *.* TO 'ops'@'%'"},
+		job:      TiDBDDLJob{JobID: 4201, DBName: "appdb", TableName: "orders", State: "running", Query: "/* ch_exec:SQLEXEC-000077 */ ALTER TABLE `appdb`.`orders` ADD COLUMN `tag` VARCHAR(32)"},
+		ddlBlock: make(chan struct{}),
+	}
+	resPaused := runTiDBDDLOnSession(context.Background(), pauseSess, ident, step, coords, TiDBDDLResumeState{
+		ExecutionKey: "SQLEXEC-000077",
+	}, BatchedExecCallbacks{
+		PollControl: func(context.Context) (BatchedControlSnapshot, error) {
+			return BatchedControlSnapshot{SignalSeq: 2, ControlSignal: model.SQLExecSignalPause}, nil
+		},
+	})
+	if resPaused.Outcome != ExecOutcomePaused || resPaused.ExternalJobRef != "tidb:ddl_job:4201" || resPaused.AckedSignalSeq != 2 {
+		t.Fatalf("expected paused with external_job_ref=tidb:ddl_job:4201 acked=2, got %+v", resPaused)
+	}
+
+	// 3. Resume with pinned external_job_ref MUST execute ADMIN RESUME DDL JOBS 4201
+	//    and observe to completion WITHOUT EVER resubmitting the original ALTER TABLE!
+	pauseSess.ddlCalls = 0
+	pauseSess.resumeToEnd = true
+	resResumed := runTiDBDDLOnSession(context.Background(), pauseSess, ident, step, coords, TiDBDDLResumeState{
+		ExecutionKey:   "SQLEXEC-000077",
+		ExternalJobRef: resPaused.ExternalJobRef,
+		AckedSignalSeq: resPaused.AckedSignalSeq,
+	}, BatchedExecCallbacks{
+		PollControl: func(context.Context) (BatchedControlSnapshot, error) {
+			return BatchedControlSnapshot{SignalSeq: 3, ControlSignal: model.SQLExecSignalResume}, nil
+		},
+	})
+	if resResumed.Outcome != ExecOutcomeSucceeded || resResumed.AckedSignalSeq != 3 || resResumed.ExternalJobRef != "tidb:ddl_job:4201" {
+		t.Fatalf("expected resumed pinned TiDB DDL job to succeed, got %+v", resResumed)
+	}
+	if atomic.LoadInt32(&pauseSess.ddlCalls) != 0 {
+		t.Fatalf("resume MUST NEVER resubmit original ALTER TABLE, got ddlCalls=%d", pauseSess.ddlCalls)
+	}
+	foundResumeCmd := false
+	for _, cmd := range pauseSess.adminCmds {
+		if cmd == "ADMIN RESUME DDL JOBS 4201" {
+			foundResumeCmd = true
+		}
+	}
+	if !foundResumeCmd {
+		t.Fatalf("expected ADMIN RESUME DDL JOBS 4201, got %v", pauseSess.adminCmds)
 	}
 }

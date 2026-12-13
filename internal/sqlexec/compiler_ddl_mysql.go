@@ -67,8 +67,17 @@ func CompileMySQLDDL(mode string, in CompileInput) ([]model.SQLExecPlanStep, err
 		if !ident.SupportsMySQLInstantDDL() {
 			return nil, fmt.Errorf("%w: mysql_instant is not supported on %s (%s); MySQL/Percona 5.7 does not support ALGORITHM=INSTANT", ErrPlanRejected, ident.Flavor, ident.RawVersion)
 		}
-		if ident.SupportsInnoDBRowVersionCounter() && in.TableMeta.InnoDBTotalRowVers != nil && *in.TableMeta.InnoDBTotalRowVers >= maxInnoDBInstantRowVers {
-			return nil, fmt.Errorf("%w: table %q InnoDB TOTAL_ROW_VERSIONS (%d) reached the 64-version INSTANT ceiling; rebuild or use mysql_inplace/gh-ost", ErrPlanRejected, in.TableMeta.TableName, *in.TableMeta.InnoDBTotalRowVers)
+		if ident.SupportsInnoDBRowVersionCounter() {
+			if in.TableMeta.InnoDBTotalRowVers == nil {
+				detail := ""
+				if in.TableMeta.InnoDBTotalRowVersErr != "" {
+					detail = " (" + in.TableMeta.InnoDBTotalRowVersErr + ")"
+				}
+				return nil, fmt.Errorf("%w: unable to read InnoDB TOTAL_ROW_VERSIONS for table %q on %s (%s)%s; failing closed for mysql_instant", ErrPlanRejected, in.TableMeta.TableName, ident.Flavor, ident.RawVersion, detail)
+			}
+			if *in.TableMeta.InnoDBTotalRowVers >= maxInnoDBInstantRowVers {
+				return nil, fmt.Errorf("%w: table %q InnoDB TOTAL_ROW_VERSIONS (%d) reached the 64-version INSTANT ceiling; rebuild or use mysql_inplace/gh-ost", ErrPlanRejected, in.TableMeta.TableName, *in.TableMeta.InnoDBTotalRowVers)
+			}
 		}
 		algoClause = "INSTANT"
 		// STRICTLY omit LOCK=... on mysql_instant (MySQL 8 raises Error 1846 if LOCK=NONE is combined with ALGORITHM=INSTANT).

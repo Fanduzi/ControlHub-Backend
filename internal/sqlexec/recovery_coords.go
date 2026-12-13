@@ -33,10 +33,7 @@ func captureMySQLPreExecCoords(
 	}
 
 	if ident.IsTiDB {
-		var tso sql.NullString
-		if err := conn.QueryRowContext(ctx, `SELECT @@tidb_current_ts`).Scan(&tso); err == nil && tso.Valid {
-			coords.TiDBStartTSO = sanitizeBoundedASCII(tso.String, 64)
-		}
+		tsoVal := queryTiDBStartTSO(ctx, conn)
 		coords.TiDBStartTimeUTC = coords.CapturedAtUTC
 		var gcLife sql.NullString
 		if err := conn.QueryRowContext(ctx, `SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME = 'tikv_gc_life_time'`).Scan(&gcLife); err == nil && gcLife.Valid {
@@ -44,11 +41,14 @@ func captureMySQLPreExecCoords(
 		} else if err := conn.QueryRowContext(ctx, `SELECT @@global.tidb_gc_life_time`).Scan(&gcLife); err == nil && gcLife.Valid {
 			coords.TiDBGCLifeTime = sanitizeBoundedASCII(gcLife.String, 64)
 		}
-		if coords.TiDBStartTSO != "" {
+		if tsoVal > 0 {
+			coords.TiDBStartTSO = strconv.FormatUint(tsoVal, 10)
 			coords.TiDBRecoveryHint = sanitizeBoundedText(
 				fmt.Sprintf("SET @@tidb_snapshot = '%s'; -- AS OF TIMESTAMP '%s' on %s.%s", coords.TiDBStartTSO, coords.TiDBStartTimeUTC, databaseName, tableName),
 				512,
 			)
+		} else {
+			coords.CoordinatesIncomplete = true
 		}
 		return coords
 	}
@@ -72,8 +72,14 @@ func captureMySQLPreExecCoords(
 		}
 	}
 
-	// Capture flavor-aware pre-execution GTID.
-	coords.PreMySQLGTID = queryMySQLGTID(ctx, conn, ident)
+	// Capture flavor-aware pre-execution GTID (up to 16 KiB, explicitly marking truncation & scope).
+	if preGTID, trunc := queryMySQLGTID(ctx, conn, ident); preGTID != "" {
+		coords.PreMySQLGTID = preGTID
+		coords.GTIDScope = "server_global"
+		if trunc {
+			coords.GTIDTruncated = true
+		}
+	}
 	// Capture flavor-aware pre-execution binlog file & position.
 	coords.PreBinlogFile, coords.PreBinlogPos = queryMySQLBinlogPos(ctx, conn, ident)
 
@@ -102,8 +108,12 @@ func enrichMySQLPostExecCoords(
 	cCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	if gtid := queryMySQLGTID(cCtx, conn, ident); gtid != "" {
+	if gtid, trunc := queryMySQLGTID(cCtx, conn, ident); gtid != "" {
 		out.MySQLGTID = gtid
+		out.GTIDScope = "server_global"
+		if trunc {
+			out.GTIDTruncated = true
+		}
 	}
 	if file, pos := queryMySQLBinlogPos(cCtx, conn, ident); file != "" {
 		out.BinlogFile = file
@@ -112,7 +122,7 @@ func enrichMySQLPostExecCoords(
 	return out
 }
 
-func queryMySQLGTID(ctx context.Context, conn *sql.Conn, ident ServerIdentity) string {
+func queryMySQLGTID(ctx context.Context, conn *sql.Conn, ident ServerIdentity) (string, bool) {
 	var queries []string
 	if ident.IsMariaDB {
 		queries = []string{`SELECT @@global.gtid_current_pos`, `SELECT @@global.gtid_binlog_pos`}
@@ -122,10 +132,58 @@ func queryMySQLGTID(ctx context.Context, conn *sql.Conn, ident ServerIdentity) s
 	for _, q := range queries {
 		var val sql.NullString
 		if err := conn.QueryRowContext(ctx, q).Scan(&val); err == nil && val.Valid && strings.TrimSpace(val.String) != "" {
-			return sanitizeBoundedASCII(val.String, 512)
+			return sanitizeBoundedASCIIWithFlag(val.String, maxMySQLGTIDBytes)
 		}
 	}
-	return ""
+	return "", false
+}
+
+func queryTiDBStartTSO(ctx context.Context, conn *sql.Conn) uint64 {
+	var tso sql.NullString
+	if err := conn.QueryRowContext(ctx, `SELECT @@tidb_current_ts`).Scan(&tso); err == nil && tso.Valid {
+		if v, ok := parsePositiveTiDBTSO(tso.String); ok {
+			return v
+		}
+	}
+	// Outside an explicit transaction, TiDB may return 0 for @@tidb_current_ts;
+	// probe inside a short read-only transaction to capture a real positive TSO.
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = tx.Rollback() }()
+	var txTSO sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT @@tidb_current_ts`).Scan(&txTSO); err == nil && txTSO.Valid {
+		if v, ok := parsePositiveTiDBTSO(txTSO.String); ok {
+			return v
+		}
+	}
+	return 0
+}
+
+func parsePositiveTiDBTSO(raw string) (uint64, bool) {
+	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil || v == 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func sanitizeBoundedASCIIWithFlag(raw string, maxLen int) (string, bool) {
+	var b strings.Builder
+	truncated := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c > 0x7e {
+			continue
+		}
+		if b.Len() >= maxLen {
+			truncated = true
+			break
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String()), truncated
 }
 
 func queryMySQLBinlogPos(ctx context.Context, conn *sql.Conn, ident ServerIdentity) (string, uint64) {
@@ -224,27 +282,26 @@ func enrichPGPostExecCoords(conn *pgx.Conn, prev *model.SQLExecRecoveryCoords) *
 	return out
 }
 
-// probeMySQLReplicaLag inspects best-effort replication / MGR lag on MySQL,
-// Percona, MariaDB, or TiDB. Standalone primaries with zero replicas report
-// (0, false, nil) so lagCheckMode="auto" proceeds immediately while
-// lagCheckMode="required" holds/fails closed.
-func probeMySQLReplicaLag(ctx context.Context, conn *sql.Conn, ident ServerIdentity) (lagMs int64, hasReplica bool, err error) {
+// probeMySQLReplicaLag inspects replication lag on MySQL, Percona, MariaDB, or
+// TiDB without ever fabricating lag=0 for NULL/unmeasured replicas or synthetic
+// MGR queue heuristics. When replicas exist but exact millisecond lag cannot be
+// measured, it returns HasReplica=true, Measured=false so lagCheckMode="required"
+// holds until measurable or lagHoldTimeoutSec expires.
+func probeMySQLReplicaLag(ctx context.Context, conn *sql.Conn, ident ServerIdentity) (ReplicaLagProbe, error) {
 	if ident.IsTiDB {
-		return 0, false, nil
+		return ReplicaLagProbe{HasReplica: false, Measured: false}, nil
 	}
 	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	// 1. Check MySQL Group Replication (MGR) applier queue / lag if active.
+	// 1. Check MySQL Group Replication (MGR): never fabricate queue*10ms lag!
 	if !ident.IsMariaDB {
 		var memberCount int
-		var maxQueue int64
 		if qErr := conn.QueryRowContext(pCtx, `
-			SELECT COUNT(*), COALESCE(MAX(COUNT_TRANSACTIONS_IN_QUEUE), 0)
+			SELECT COUNT(*)
 			FROM performance_schema.replication_group_member_stats
-		`).Scan(&memberCount, &maxQueue); qErr == nil && memberCount > 1 {
-			// Approximate ms heuristic when MGR queue is non-zero; 0 queue = 0ms lag.
-			return maxQueue * 10, true, nil
+		`).Scan(&memberCount); qErr == nil && memberCount > 1 {
+			return ReplicaLagProbe{HasReplica: true, Measured: false}, nil
 		}
 	}
 
@@ -269,17 +326,22 @@ func probeMySQLReplicaLag(ctx context.Context, conn *sql.Conn, ident ServerIdent
 						if s != "" {
 							if sec, pErr := strconv.ParseInt(s, 10, 64); pErr == nil && sec >= 0 {
 								_ = rows.Close()
-								return sec * 1000, true, nil
+								return ReplicaLagProbe{HasReplica: true, Measured: true, LagMs: sec * 1000}, nil
 							}
 						}
+						_ = rows.Close()
+						return ReplicaLagProbe{HasReplica: true, Measured: false}, nil
 					}
 				}
 			}
+			_ = rows.Close()
+			return ReplicaLagProbe{HasReplica: true, Measured: false}, nil
 		}
 		_ = rows.Close()
 	}
 
 	// 3. Check connected downstream replicas on primary via SHOW REPLICAS / SHOW SLAVE HOSTS.
+	// Never invent lag=0 when exact replica lag is not observable on the primary!
 	for _, stmt := range []string{`SHOW REPLICAS`, `SHOW SLAVE HOSTS`} {
 		rows, qErr := conn.QueryContext(pCtx, stmt)
 		if qErr != nil {
@@ -291,36 +353,39 @@ func probeMySQLReplicaLag(ctx context.Context, conn *sql.Conn, ident ServerIdent
 		}
 		_ = rows.Close()
 		if count > 0 {
-			// Connected replicas exist; if semi-sync or heartbeat lag isn't directly
-			// visible on primary, report 0ms observable lag with hasReplica=true.
-			return 0, true, nil
+			return ReplicaLagProbe{HasReplica: true, Measured: false}, nil
 		}
 		break
 	}
 
-	return 0, false, nil
+	return ReplicaLagProbe{HasReplica: false, Measured: false}, nil
 }
 
 // probePGReplicaLag inspects streaming standby replay lag from pg_stat_replication.
-func probePGReplicaLag(ctx context.Context, conn *pgx.Conn) (lagMs int64, hasReplica bool, err error) {
+// If any connected streaming standby reports NULL replay/write/flush lag, returns
+// HasReplica=true, Measured=false (never inventing 0ms lag!).
+func probePGReplicaLag(ctx context.Context, conn *pgx.Conn) (ReplicaLagProbe, error) {
 	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	var count int64
-	var maxLagMs int64
-	err = conn.QueryRow(pCtx, `
+	var count, measuredCount, maxLagMs int64
+	err := conn.QueryRow(pCtx, `
 		SELECT COUNT(*),
-		       COALESCE(MAX(EXTRACT(EPOCH FROM COALESCE(replay_lag, write_lag, flush_lag, INTERVAL '0')) * 1000)::bigint, 0)
+		       COUNT(*) FILTER (WHERE COALESCE(replay_lag, write_lag, flush_lag) IS NOT NULL),
+		       COALESCE(MAX(EXTRACT(EPOCH FROM COALESCE(replay_lag, write_lag, flush_lag)) * 1000)::bigint, 0)
 		FROM pg_catalog.pg_stat_replication
 		WHERE state = 'streaming'
-	`).Scan(&count, &maxLagMs)
+	`).Scan(&count, &measuredCount, &maxLagMs)
 	if err != nil {
-		return 0, false, err
+		return ReplicaLagProbe{}, err
 	}
 	if count == 0 {
-		return 0, false, nil
+		return ReplicaLagProbe{HasReplica: false, Measured: false}, nil
+	}
+	if measuredCount < count {
+		return ReplicaLagProbe{HasReplica: true, Measured: false}, nil
 	}
 	if maxLagMs < 0 {
 		maxLagMs = 0
 	}
-	return maxLagMs, true, nil
+	return ReplicaLagProbe{HasReplica: true, Measured: true, LagMs: maxLagMs}, nil
 }

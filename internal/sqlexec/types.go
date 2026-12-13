@@ -25,6 +25,7 @@ const (
 	cursorPredicatePlaceholder = "{{CURSOR_PREDICATE}}"
 	batchSizePlaceholder       = "{{BATCH_SIZE}}"
 	maxPreSchemaDDLBytes       = 16 * 1024
+	maxMySQLGTIDBytes          = 16 * 1024
 	maxInnoDBInstantRowVers    = 64
 )
 
@@ -68,23 +69,24 @@ type ColumnMeta struct {
 // TableSafetyMetadata holds live read-only table metadata verified before
 // emitting an immutable execution plan.
 type TableSafetyMetadata struct {
-	Engine              string
-	ServerFlavor        string
-	EngineVersion       string
-	VersionComment      string
-	DatabaseName        string
-	SchemaName          string
-	TableName           string
-	Exists              bool
-	IsBaseTable         bool
-	StorageEngine       string // e.g. "InnoDB" on MySQL/TiDB, "permanent" on PostgreSQL
-	PrimaryKeyColumns   []string
-	PrimaryKeyDataType  string // normalized: "int64" or "uint64"
-	Columns             map[string]ColumnMeta
-	TriggerCount        int
-	CascadeChildFKCount int
-	InheritanceCount    int
-	InnoDBTotalRowVers  *int64 // MySQL/Percona 8.0.29+ / 8.4+ TOTAL_ROW_VERSIONS
+	Engine                string
+	ServerFlavor          string
+	EngineVersion         string
+	VersionComment        string
+	DatabaseName          string
+	SchemaName            string
+	TableName             string
+	Exists                bool
+	IsBaseTable           bool
+	StorageEngine         string // e.g. "InnoDB" on MySQL/TiDB, "permanent" on PostgreSQL
+	PrimaryKeyColumns     []string
+	PrimaryKeyDataType    string // normalized: "int64" or "uint64"
+	Columns               map[string]ColumnMeta
+	TriggerCount          int
+	CascadeChildFKCount   int
+	InheritanceCount      int
+	InnoDBTotalRowVers    *int64 // MySQL/Percona 8.0.29+ / 8.4+ TOTAL_ROW_VERSIONS
+	InnoDBTotalRowVersErr string // Non-empty when TOTAL_ROW_VERSIONS could not be read on >= 8.0.29
 }
 
 // ParsedDDLTarget identifies the single target table (and optional object name)
@@ -183,6 +185,16 @@ type StepExecResult struct {
 	ErrorSummary string
 }
 
+// ReplicaLagProbe reports live replication lag observation semantics.
+// Measured=false with HasReplica=true indicates replicas exist but exact lag
+// could not be measured (e.g. NULL Seconds_Behind_Source, NULL PG replay_lag,
+// or MGR without direct ms measurement) so lagCheckMode=required holds cleanly.
+type ReplicaLagProbe struct {
+	HasReplica bool
+	Measured   bool
+	LagMs      int64
+}
+
 // ExecResult reports the structured outcome of a target DB execution.
 type ExecResult struct {
 	Outcome        ExecOutcome
@@ -191,6 +203,8 @@ type ExecResult struct {
 	BatchCount     uint32
 	AckedSignalSeq uint64
 	ExternalJobRef string
+	HasCursor      bool
+	LastCursorPK   string
 	RecoveryCoords *model.SQLExecRecoveryCoords
 	ThrottleState  *model.SQLExecThrottleState
 	Telemetry      map[string]any
@@ -212,6 +226,8 @@ type BatchedControlSnapshot struct {
 }
 
 // BatchedProgressUpdate reports live batch/DDL progress back to ControlHub.
+// HasCursor and LastCursorPK are strictly internal to the worker (encrypted
+// before control-plane persistence) and never serialized into throttle_state_json.
 type BatchedProgressUpdate struct {
 	CurrentBatch   uint32
 	RowsMatched    uint64
@@ -219,6 +235,8 @@ type BatchedProgressUpdate struct {
 	ProgressPct    float64
 	AckedSignalSeq uint64
 	ExternalJobRef string
+	HasCursor      bool
+	LastCursorPK   string
 	ThrottleState  *model.SQLExecThrottleState
 	RecoveryCoords *model.SQLExecRecoveryCoords
 }
@@ -240,21 +258,30 @@ type BatchedExecCallbacks struct {
 	ReportProgress   func(ctx context.Context, upd BatchedProgressUpdate) error
 	UpdateStep       func(ctx context.Context, upd StepStatusUpdate) error
 	BeforeBatch      func(ctx context.Context, batchNo uint32) error
-	LagProbeOverride func(ctx context.Context) (lagMs int64, hasReplica bool, err error)
+	LagProbeOverride func(ctx context.Context) (ReplicaLagProbe, error)
+}
+
+// TiDBDDLResumeState restores correlation and paused external job identity when
+// launching or resuming a tidb_native_ddl execution.
+type TiDBDDLResumeState struct {
+	ExecutionKey   string
+	ExternalJobRef string
+	AckedSignalSeq uint64
 }
 
 // BatchedExecResumeState restores persisted progress when resuming a paused run.
 type BatchedExecResumeState struct {
-	ExecutionKey   string
-	HasCursor      bool
-	LastCursorPK   string
-	StartBatch     uint32
-	RowsMatched    uint64
-	RowsAffected   uint64
-	BatchSize      uint32
-	SleepMs        uint32
-	MaxLagMs       uint32
-	RecoveryCoords *model.SQLExecRecoveryCoords
+	ExecutionKey     string
+	HasCursor        bool
+	LastCursorPK     string
+	HasThrottleState bool
+	StartBatch       uint32
+	RowsMatched      uint64
+	RowsAffected     uint64
+	BatchSize        uint32
+	SleepMs          uint32
+	MaxLagMs         uint32
+	RecoveryCoords   *model.SQLExecRecoveryCoords
 }
 
 // PGRollbackResult reports the outcome of CAS drift-safe PostgreSQL rollback.

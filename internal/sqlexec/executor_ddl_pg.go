@@ -2,11 +2,8 @@ package sqlexec
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,10 +16,10 @@ import (
 //   - CREATE/DROP INDEX CONCURRENTLY: runs outside any transaction block on a
 //     single pinned *pgx.Conn sending SET lock_timeout and the CONCURRENTLY DDL
 //     as separate autocommit protocol messages, with 55P03 exponential backoff
-//     retry and OID-verified INVALID index cleanup on failure.
+//     retry, strict 4-gate INVALID index verification/cleanup, and post-create
+//     indisvalid=true verification.
 //   - Two-phase ADD CONSTRAINT ... NOT VALID -> VALIDATE CONSTRAINT: executes
-//     2 durable steps with partial-state resume (skips Step 1 if the NOT VALID
-//     constraint already exists in pg_constraint with convalidated=false).
+//     2 durable steps with definition-verified partial-state resume.
 //   - Metadata-only / fast ALTER TABLE: short TX with SET LOCAL lock_timeout
 //     and bounded 55P03 retry loop with exponential backoff + jitter.
 func (e *Executor) ExecutePGDDL(
@@ -92,33 +89,47 @@ func (e *Executor) ExecutePGDDL(
 			}
 		}
 		if cb.PollControl != nil {
-			if snap, pErr := cb.PollControl(ctx); pErr == nil {
-				if snap.LeaseLost {
-					return ExecResult{
-						Outcome:        ExecOutcomeFailed,
-						RecoveryCoords: enrichPGPostExecCoords(conn, coords),
-						StepResults:    stepResults,
-						ErrorCode:      model.SQLExecErrLeaseExpired,
-						ErrorSummary:   "execution lease lost before PostgreSQL DDL step",
-					}
+			snap, pErr := pollControlWithBoundedRetry(ctx, cb.PollControl)
+			if pErr != nil {
+				errCode := model.SQLExecErrTargetError
+				summary := "control-plane freeze/signal verification failed before PostgreSQL DDL step"
+				if ctx.Err() != nil {
+					errCode = model.SQLExecErrLeaseExpired
+					summary = "execution lease expired while verifying control state before PostgreSQL DDL step"
 				}
-				if snap.ControlSignal == model.SQLExecSignalCancel {
-					return ExecResult{
-						Outcome:        ExecOutcomeCancelled,
-						AckedSignalSeq: snap.SignalSeq,
-						RecoveryCoords: enrichPGPostExecCoords(conn, coords),
-						StepResults:    stepResults,
-						ErrorSummary:   "cancelled by operator before PostgreSQL DDL step",
-					}
+				return ExecResult{
+					Outcome:        ExecOutcomeFailed,
+					RecoveryCoords: enrichPGPostExecCoords(conn, coords),
+					StepResults:    stepResults,
+					ErrorCode:      errCode,
+					ErrorSummary:   summary,
 				}
-				if snap.FreezeActive {
-					return ExecResult{
-						Outcome:        ExecOutcomeFailed,
-						RecoveryCoords: enrichPGPostExecCoords(conn, coords),
-						StepResults:    stepResults,
-						ErrorCode:      model.SQLExecErrFreezeActive,
-						ErrorSummary:   "active change freeze prevented PostgreSQL DDL step",
-					}
+			}
+			if snap.LeaseLost {
+				return ExecResult{
+					Outcome:        ExecOutcomeFailed,
+					RecoveryCoords: enrichPGPostExecCoords(conn, coords),
+					StepResults:    stepResults,
+					ErrorCode:      model.SQLExecErrLeaseExpired,
+					ErrorSummary:   "execution lease lost before PostgreSQL DDL step",
+				}
+			}
+			if snap.ControlSignal == model.SQLExecSignalCancel {
+				return ExecResult{
+					Outcome:        ExecOutcomeCancelled,
+					AckedSignalSeq: snap.SignalSeq,
+					RecoveryCoords: enrichPGPostExecCoords(conn, coords),
+					StepResults:    stepResults,
+					ErrorSummary:   "cancelled by operator before PostgreSQL DDL step",
+				}
+			}
+			if snap.FreezeActive {
+				return ExecResult{
+					Outcome:        ExecOutcomeFailed,
+					RecoveryCoords: enrichPGPostExecCoords(conn, coords),
+					StepResults:    stepResults,
+					ErrorCode:      model.SQLExecErrFreezeActive,
+					ErrorSummary:   "active change freeze prevented PostgreSQL DDL step",
 				}
 			}
 		}
@@ -154,7 +165,6 @@ func (e *Executor) ExecutePGDDL(
 		})
 
 		if stepOutcome != ExecOutcomeSucceeded {
-			// Mark remaining unstarted steps as skipped/cancelled appropriately.
 			for _, rem := range steps[idx+1:] {
 				remStatus := model.SQLExecStepSkipped
 				if stepOutcome == ExecOutcomeCancelled {
@@ -195,21 +205,58 @@ func (e *Executor) executePGConcurrentIndexStep(
 	maxRetries int,
 	cb BatchedExecCallbacks,
 ) (ExecOutcome, StepExecResult) {
-	// Snapshot pre-existing index OIDs matching (schema, objectName) BEFORE running
-	// CREATE INDEX CONCURRENTLY so INVALID index cleanup NEVER touches pre-existing indexes!
+	isCreate := step.DDLSubKind == PGDDLSubCreateIndexConcurrent
+	var targetTableOID uint32
 	preExistingOIDs := make(map[uint32]struct{})
-	if step.DDLSubKind == PGDDLSubCreateIndexConcurrent && step.ObjectName != "" {
-		oids, err := listPGIndexOIDs(ctx, conn, step.SchemaName, step.ObjectName)
+
+	if isCreate {
+		if step.ObjectName == "" || step.TableName == "" {
+			return ExecOutcomeFailed, StepExecResult{
+				StepOrdinal:  step.Ordinal,
+				Status:       model.SQLExecStepFailed,
+				ErrorCode:    model.SQLExecErrPlanMismatch,
+				ErrorSummary: "CREATE INDEX CONCURRENTLY step missing target table or index name",
+			}
+		}
+		tblOID, err := lookupPGTableOID(ctx, conn, step.SchemaName, step.TableName)
 		if err != nil {
 			return ExecOutcomeFailed, StepExecResult{
 				StepOrdinal:  step.Ordinal,
 				Status:       model.SQLExecStepFailed,
 				ErrorCode:    model.SQLExecErrTargetError,
-				ErrorSummary: "failed to snapshot pre-existing PostgreSQL index OIDs: " + sanitizeDriverError(err),
+				ErrorSummary: "failed to resolve target PostgreSQL table OID: " + sanitizeDriverError(err),
 			}
 		}
-		for _, oid := range oids {
-			preExistingOIDs[oid] = struct{}{}
+		if tblOID == 0 {
+			return ExecOutcomeFailed, StepExecResult{
+				StepOrdinal:  step.Ordinal,
+				Status:       model.SQLExecStepFailed,
+				ErrorCode:    model.SQLExecErrPlanMismatch,
+				ErrorSummary: fmt.Sprintf("target table %s.%s no longer exists", step.SchemaName, step.TableName),
+			}
+		}
+		targetTableOID = tblOID
+
+		existing, err := inspectPGIndexesByName(ctx, conn, step.SchemaName, step.ObjectName)
+		if err != nil {
+			return ExecOutcomeFailed, StepExecResult{
+				StepOrdinal:  step.Ordinal,
+				Status:       model.SQLExecStepFailed,
+				ErrorCode:    model.SQLExecErrTargetError,
+				ErrorSummary: "failed to snapshot pre-existing PostgreSQL indexes: " + sanitizeDriverError(err),
+			}
+		}
+		for _, idx := range existing {
+			preExistingOIDs[idx.oid] = struct{}{}
+		}
+		if len(existing) > 0 {
+			return ExecOutcomeFailed, StepExecResult{
+				StepOrdinal:  step.Ordinal,
+				Status:       model.SQLExecStepFailed,
+				Telemetry:    map[string]any{"preExistingIndexOid": existing[0].oid, "preExistingIndexValid": existing[0].indisvalid},
+				ErrorCode:    model.SQLExecErrTargetError,
+				ErrorSummary: fmt.Sprintf("index %q already exists in schema %q (oid=%d, valid=%t); refusing to overwrite or drop pre-existing index", step.ObjectName, step.SchemaName, existing[0].oid, existing[0].indisvalid),
+			}
 		}
 	}
 
@@ -223,7 +270,15 @@ func (e *Executor) executePGConcurrentIndexStep(
 					Status:       model.SQLExecStepFailed,
 					Telemetry:    map[string]any{"lockRetries": lockRetries},
 					ErrorCode:    model.SQLExecErrLeaseExpired,
-					ErrorSummary: "cancelled while waiting to retry PostgreSQL CONCURRENTLY DDL after lock_timeout",
+					ErrorSummary: "cancelled or control poll failed while waiting to retry PostgreSQL CONCURRENTLY DDL after lock_timeout",
+				}
+			}
+			// Before every 55P03 retry on CREATE INDEX CONCURRENTLY, inspect pg_index
+			// so an INVALID remnant left by the failed phase is verified (all 4 gates)
+			// and dropped before retrying, or escalated to unknown if ownership is uncertain.
+			if isCreate {
+				if outcome, sr, stop := reconcilePGIndexRemnantBeforeRetry(ctx, conn, step, targetTableOID, preExistingOIDs, lockTimeoutMs, lockRetries, started); stop {
+					return outcome, sr
 				}
 			}
 		}
@@ -258,6 +313,9 @@ func (e *Executor) executePGConcurrentIndexStep(
 				"lockRetries":   lockRetries,
 				"durationMs":    time.Since(started).Milliseconds(),
 			}
+			if isCreate {
+				return verifyPGCreatedIndexSuccess(ctx, conn, step, targetTableOID, preExistingOIDs, lockTimeoutMs, tel)
+			}
 			return ExecOutcomeSucceeded, StepExecResult{
 				StepOrdinal: step.Ordinal,
 				Status:      model.SQLExecStepSucceeded,
@@ -271,7 +329,6 @@ func (e *Executor) executePGConcurrentIndexStep(
 			continue
 		}
 
-		// Failure handling: check for newly created INVALID index on CREATE INDEX CONCURRENTLY!
 		tel := map[string]any{
 			"ddlSubKind":    step.DDLSubKind,
 			"objectName":    step.ObjectName,
@@ -280,18 +337,53 @@ func (e *Executor) executePGConcurrentIndexStep(
 			"durationMs":    time.Since(started).Milliseconds(),
 		}
 
-		if step.DDLSubKind == PGDDLSubCreateIndexConcurrent && step.ObjectName != "" {
-			invalidOID, found := findNewPGInvalidIndexOID(conn, step.SchemaName, step.ObjectName, preExistingOIDs)
-			if found {
-				tel["invalidIndexOid"] = invalidOID
-				tel["invalidIndexName"] = step.ObjectName
-				cleaned := dropPGInvalidIndexByName(conn, step.SchemaName, step.ObjectName, lockTimeoutMs)
+		var pgErr *pgconn.PgError
+		isPgErr := errors.As(execErr, &pgErr)
+
+		if isCreate {
+			if !isPgErr {
+				// Transport disconnect / client timeout: do NOT drop an uncertain index; fail closed to unknown.
+				return ExecOutcomeUnknown, StepExecResult{
+					StepOrdinal:  step.Ordinal,
+					Status:       model.SQLExecStepUnknown,
+					Telemetry:    tel,
+					ErrorCode:    model.SQLExecErrCommitAmbiguous,
+					ErrorSummary: fmt.Sprintf("PostgreSQL CONCURRENTLY DDL outcome ambiguous (%s); manual reconciliation required", sanitizeDriverError(execErr)),
+				}
+			}
+			qCtx, qCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			foundIdxs, qErr := inspectPGIndexesByName(qCtx, conn, step.SchemaName, step.ObjectName)
+			qCancel()
+			if qErr != nil {
+				return ExecOutcomeUnknown, StepExecResult{
+					StepOrdinal:  step.Ordinal,
+					Status:       model.SQLExecStepUnknown,
+					Telemetry:    tel,
+					ErrorCode:    model.SQLExecErrCommitAmbiguous,
+					ErrorSummary: "failed to verify PostgreSQL index state after CONCURRENTLY DDL failure; manual reconciliation required",
+				}
+			}
+			if len(foundIdxs) > 0 {
+				if len(foundIdxs) != 1 || !pgIndexEligibleForInvalidCleanup(foundIdxs[0], targetTableOID, step.ObjectName, preExistingOIDs) {
+					tel["uncertainIndexOid"] = foundIdxs[0].oid
+					tel["uncertainIndexValid"] = foundIdxs[0].indisvalid
+					return ExecOutcomeUnknown, StepExecResult{
+						StepOrdinal:  step.Ordinal,
+						Status:       model.SQLExecStepUnknown,
+						Telemetry:    tel,
+						ErrorCode:    model.SQLExecErrCommitAmbiguous,
+						ErrorSummary: fmt.Sprintf("index %q (oid=%d, valid=%t) failed ownership/invalid verification after failure; refused automatic drop and escalated to unknown", step.ObjectName, foundIdxs[0].oid, foundIdxs[0].indisvalid),
+					}
+				}
+				rem := foundIdxs[0]
+				tel["invalidIndexOid"] = rem.oid
+				tel["invalidIndexName"] = rem.relname
+				cleaned := dropPGInvalidIndexByName(conn, step.SchemaName, rem.relname, lockTimeoutMs)
 				tel["invalidIndexCleanedUp"] = cleaned
 			}
 		}
 
-		var pgErr *pgconn.PgError
-		if errors.As(execErr, &pgErr) {
+		if isPgErr {
 			tel["pgSqlState"] = pgErr.Code
 			summary := sanitizePGDDLError(pgErr)
 			if oid, ok := tel["invalidIndexOid"]; ok {
@@ -310,7 +402,6 @@ func (e *Executor) executePGConcurrentIndexStep(
 			}
 		}
 
-		// Uncertain network/timeout error -> unknown!
 		return ExecOutcomeUnknown, StepExecResult{
 			StepOrdinal:  step.Ordinal,
 			Status:       model.SQLExecStepUnknown,
@@ -338,8 +429,8 @@ func (e *Executor) executePGAddConstraintNotValidStep(
 	maxRetries int,
 	cb BatchedExecCallbacks,
 ) (ExecOutcome, StepExecResult) {
-	// Partial-state resume inspection: check pg_constraint.convalidated!
-	exists, validated, err := inspectPGConstraintState(ctx, conn, step.SchemaName, step.TableName, step.ObjectName)
+	// Partial-state resume inspection: check pg_constraint.convalidated, contype, and definition!
+	exists, validated, contype, conDef, err := inspectPGConstraintState(ctx, conn, step.SchemaName, step.TableName, step.ObjectName)
 	if err != nil {
 		return ExecOutcomeFailed, StepExecResult{
 			StepOrdinal:  step.Ordinal,
@@ -350,13 +441,22 @@ func (e *Executor) executePGAddConstraintNotValidStep(
 	}
 	if exists {
 		if !validated {
-			// Step 1 already applied NOT VALID previously; skip cleanly so Step 2 validates!
+			if matchErr := VerifyPGConstraintResumeMatch(step.RenderedSQL, step.ObjectName, contype, conDef); matchErr != nil {
+				return ExecOutcomeFailed, StepExecResult{
+					StepOrdinal:  step.Ordinal,
+					Status:       model.SQLExecStepFailed,
+					ErrorCode:    model.SQLExecErrPlanMismatch,
+					ErrorSummary: sanitizeBoundedText(matchErr.Error(), 300),
+				}
+			}
+			// Step 1 already applied the exact matching NOT VALID constraint previously; skip cleanly so Step 2 validates!
 			return ExecOutcomeSucceeded, StepExecResult{
 				StepOrdinal: step.Ordinal,
 				Status:      model.SQLExecStepSkipped,
 				Telemetry: map[string]any{
 					"ddlSubKind":            step.DDLSubKind,
 					"constraintName":        step.ObjectName,
+					"constraintType":        contype,
 					"alreadyExistsNotValid": true,
 				},
 			}
@@ -391,7 +491,7 @@ func (e *Executor) executePGLockedTXDDLStep(
 					Status:       model.SQLExecStepFailed,
 					Telemetry:    map[string]any{"lockRetries": lockRetries},
 					ErrorCode:    model.SQLExecErrLeaseExpired,
-					ErrorSummary: "cancelled while waiting to retry PostgreSQL DDL after lock_timeout",
+					ErrorSummary: "cancelled or control poll failed while waiting to retry PostgreSQL DDL after lock_timeout",
 				}
 			}
 		}
@@ -526,136 +626,4 @@ func (e *Executor) executePGLockedTXDDLStep(
 		ErrorCode:    model.SQLExecErrTargetError,
 		ErrorSummary: "PostgreSQL DDL exhausted lock_timeout retries",
 	}
-}
-
-func isPGLockTimeoutError(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
-}
-
-func waitPGLockRetryBackoff(ctx context.Context, attempt int, cb BatchedExecCallbacks) bool {
-	// Exponential backoff: 200ms, 400ms, 800ms, 1600ms, capped at 3000ms + jitter.
-	baseMs := int64(200) << min(attempt-1, 4)
-	if baseMs > 3000 {
-		baseMs = 3000
-	}
-	var b [2]byte
-	_, _ = rand.Read(b[:])
-	jitterMs := int64(binary.LittleEndian.Uint16(b[:]) % 150)
-	if !sleepInterruptible(ctx, time.Duration(baseMs+jitterMs)*time.Millisecond) {
-		return false
-	}
-	if cb.PollControl != nil {
-		if snap, err := cb.PollControl(ctx); err == nil {
-			if snap.LeaseLost || snap.ControlSignal == model.SQLExecSignalCancel || snap.FreezeActive {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func listPGIndexOIDs(ctx context.Context, conn *pgx.Conn, schemaName, indexName string) ([]uint32, error) {
-	rows, err := conn.Query(ctx, `
-		SELECT c.oid
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('i', 'I')
-	`, schemaName, indexName)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var oids []uint32
-	for rows.Next() {
-		var oid uint32
-		if err := rows.Scan(&oid); err != nil {
-			return nil, err
-		}
-		oids = append(oids, oid)
-	}
-	return oids, rows.Err()
-}
-
-func findNewPGInvalidIndexOID(conn *pgx.Conn, schemaName, indexName string, preExisting map[uint32]struct{}) (uint32, bool) {
-	qCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	rows, err := conn.Query(qCtx, `
-		SELECT c.oid
-		FROM pg_catalog.pg_class c
-		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-		JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
-		WHERE n.nspname = $1 AND c.relname = $2 AND NOT i.indisvalid
-	`, schemaName, indexName)
-	if err != nil {
-		return 0, false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var oid uint32
-		if err := rows.Scan(&oid); err == nil {
-			if _, existed := preExisting[oid]; !existed {
-				return oid, true
-			}
-		}
-	}
-	return 0, false
-}
-
-func dropPGInvalidIndexByName(conn *pgx.Conn, schemaName, indexName string, lockTimeoutMs int64) bool {
-	dCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_, _ = conn.Exec(dCtx, fmt.Sprintf("SET lock_timeout = '%dms'", lockTimeoutMs))
-	_, _ = conn.Exec(dCtx, `SET statement_timeout = '15000ms'`)
-	dropSQL := fmt.Sprintf("DROP INDEX CONCURRENTLY IF EXISTS %s.%s", quotePGIdent(schemaName), quotePGIdent(indexName))
-	_, err := conn.Exec(dCtx, dropSQL)
-	return err == nil
-}
-
-func inspectPGConstraintState(ctx context.Context, conn *pgx.Conn, schemaName, tableName, constraintName string) (exists bool, validated bool, err error) {
-	err = conn.QueryRow(ctx, `
-		SELECT con.convalidated
-		FROM pg_catalog.pg_constraint con
-		JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
-		JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
-		WHERE nsp.nspname = $1 AND rel.relname = $2 AND con.conname = $3
-		LIMIT 1
-	`, schemaName, tableName, constraintName).Scan(&validated)
-	if err != nil {
-		if strings.Contains(err.Error(), "no rows in result set") {
-			return false, false, nil
-		}
-		return false, false, err
-	}
-	return true, validated, nil
-}
-
-func sanitizePGDDLError(pgErr *pgconn.PgError) string {
-	switch pgErr.Code {
-	case "55P03":
-		return "PostgreSQL lock_timeout exceeded (55P03)"
-	case "23505":
-		return "unique constraint or index violation (23505)"
-	case "23514":
-		return "check constraint violation (23514)"
-	case "23503":
-		return "foreign key constraint violation (23503)"
-	case "42P07":
-		return "relation or index already exists (42P07)"
-	case "42701":
-		return "duplicate column (42701)"
-	case "42710":
-		return "constraint or object already exists (42710)"
-	case "57014":
-		return "PostgreSQL DDL statement timed out (57014)"
-	default:
-		return fmt.Sprintf("PostgreSQL DDL error (%s)", pgErr.Code)
-	}
-}
-
-func notifyStep(ctx context.Context, cb BatchedExecCallbacks, upd StepStatusUpdate) {
-	if cb.UpdateStep == nil {
-		return
-	}
-	_ = cb.UpdateStep(ctx, upd)
 }

@@ -41,6 +41,9 @@ func parsePGDDLTarget(databaseName, defaultSchema, cleanSQL string) (ParsedDDLTa
 		if !idx.GetConcurrent() {
 			return ParsedDDLTarget{}, fmt.Errorf("%w: pg_safe_ddl requires CREATE INDEX CONCURRENTLY", ErrPlanRejected)
 		}
+		if idx.GetIfNotExists() {
+			return ParsedDDLTarget{}, fmt.Errorf("%w: CREATE INDEX CONCURRENTLY IF NOT EXISTS is forbidden in pg_safe_ddl (an INVALID remnant could mask failures)", ErrPlanRejected)
+		}
 		if strings.TrimSpace(idx.GetIdxname()) == "" {
 			return ParsedDDLTarget{}, fmt.Errorf("%w: CREATE INDEX CONCURRENTLY must specify an explicit index name for safe invalid-index tracking", ErrPlanRejected)
 		}
@@ -483,4 +486,115 @@ func validatePGNonVolatileDefault(expr *pg.Node) error {
 		}
 	}
 	return fmt.Errorf("%w: DEFAULT expression must be a non-volatile constant literal (volatile expressions trigger full table rewrite)", ErrPlanRejected)
+}
+
+// VerifyPGConstraintResumeMatch verifies that an existing NOT VALID constraint
+// observed in pg_constraint matches both the compiled constraint type ('c'/'f')
+// and the AST-normalized constraint definition from the compiled Step 1 SQL.
+func VerifyPGConstraintResumeMatch(plannedStep1SQL, constraintName, liveContype, liveConstraintDef string) error {
+	if err := pgsql.EnsureInitialized(); err != nil {
+		return fmt.Errorf("postgresql parser initialization failed")
+	}
+	plannedTree, err := pgquery.Parse(plannedStep1SQL)
+	if err != nil || plannedTree == nil || len(plannedTree.Stmts) != 1 {
+		return fmt.Errorf("failed to parse compiled constraint step SQL")
+	}
+	plannedAT := plannedTree.Stmts[0].GetStmt().GetAlterTableStmt()
+	if plannedAT == nil || len(plannedAT.GetCmds()) != 1 {
+		return fmt.Errorf("compiled constraint step SQL is not a single ADD CONSTRAINT")
+	}
+	plannedCon := plannedAT.GetCmds()[0].GetAlterTableCmd().GetDef().GetConstraint()
+	if plannedCon == nil {
+		return fmt.Errorf("compiled constraint step SQL missing constraint definition")
+	}
+
+	wantContype := ""
+	switch plannedCon.GetContype() {
+	case pg.ConstrType_CONSTR_CHECK:
+		wantContype = "c"
+	case pg.ConstrType_CONSTR_FOREIGN:
+		wantContype = "f"
+	default:
+		return fmt.Errorf("unsupported compiled constraint type %v", plannedCon.GetContype())
+	}
+	if strings.ToLower(strings.TrimSpace(liveContype)) != wantContype {
+		return fmt.Errorf("existing constraint %q has contype %q, expected %q", constraintName, liveContype, wantContype)
+	}
+
+	liveDefTrim := strings.TrimSpace(liveConstraintDef)
+	if liveDefTrim == "" {
+		return fmt.Errorf("existing constraint %q definition is empty", constraintName)
+	}
+	liveWrapSQL := fmt.Sprintf("ALTER TABLE _ch_rel ADD CONSTRAINT %s %s", quotePGIdent(constraintName), liveDefTrim)
+	liveTree, err := pgquery.Parse(liveWrapSQL)
+	if err != nil || liveTree == nil || len(liveTree.Stmts) != 1 {
+		return fmt.Errorf("failed to parse live pg_get_constraintdef for %q", constraintName)
+	}
+	liveAT := liveTree.Stmts[0].GetStmt().GetAlterTableStmt()
+	if liveAT == nil || len(liveAT.GetCmds()) != 1 {
+		return fmt.Errorf("unexpected live constraint AST for %q", constraintName)
+	}
+	liveCon := liveAT.GetCmds()[0].GetAlterTableCmd().GetDef().GetConstraint()
+	if liveCon == nil || liveCon.GetContype() != plannedCon.GetContype() {
+		return fmt.Errorf("existing constraint %q type drifted from compiled plan", constraintName)
+	}
+
+	plannedNorm, err := normalizePGConstraintDefForMatch(plannedCon)
+	if err != nil {
+		return fmt.Errorf("normalize compiled constraint %q: %w", constraintName, err)
+	}
+	liveNorm, err := normalizePGConstraintDefForMatch(liveCon)
+	if err != nil {
+		return fmt.Errorf("normalize live constraint %q: %w", constraintName, err)
+	}
+	if plannedNorm != liveNorm {
+		return fmt.Errorf("existing constraint %q definition drifted from compiled plan", constraintName)
+	}
+	return nil
+}
+
+func normalizePGConstraintDefForMatch(con *pg.Constraint) (string, error) {
+	cloneTree := &pg.ParseResult{
+		Stmts: []*pg.RawStmt{{
+			Stmt: &pg.Node{
+				Node: &pg.Node_AlterTableStmt{
+					AlterTableStmt: &pg.AlterTableStmt{
+						Relation: &pg.RangeVar{Relname: "_ch_rel", Inh: true},
+						Objtype:  pg.ObjectType_OBJECT_TABLE,
+						Cmds: []*pg.Node{{
+							Node: &pg.Node_AlterTableCmd{
+								AlterTableCmd: &pg.AlterTableCmd{
+									Subtype: pg.AlterTableType_AT_AddConstraint,
+									Def:     &pg.Node{Node: &pg.Node_Constraint{Constraint: con}},
+								},
+							},
+						}},
+					},
+				},
+			},
+		}},
+	}
+	con.Conname = "_ch_con"
+	con.SkipValidation = false
+	con.InitiallyValid = true
+	con.Location = 0
+	if con.GetContype() == pg.ConstrType_CONSTR_FOREIGN {
+		if con.Pktable != nil && con.Pktable.Schemaname == "public" {
+			con.Pktable.Schemaname = ""
+		}
+		if con.FkMatchtype == "" {
+			con.FkMatchtype = "s"
+		}
+		if con.FkUpdAction == "" {
+			con.FkUpdAction = "a"
+		}
+		if con.FkDelAction == "" {
+			con.FkDelAction = "a"
+		}
+	}
+	deparsed, err := pgquery.Deparse(cloneTree)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(deparsed))), " "), nil
 }

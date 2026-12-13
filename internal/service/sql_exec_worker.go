@@ -306,14 +306,30 @@ func (w *SQLExecWorker) executeClaimedRun(parentCtx context.Context, claimed SQL
 	case model.SQLExecModeDMLSingleTX:
 		result = w.executor.ExecuteDMLSingleTX(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds)
 	case model.SQLExecModeDMLBatched:
-		resume := buildBatchedResumeState(dctx)
-		result = w.executor.ExecuteDMLBatched(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds, resume, cb)
+		resume, rErr := w.buildBatchedResumeState(runCtx, dctx)
+		if rErr != nil {
+			result = sqlexec.ExecResult{
+				Outcome:      sqlexec.ExecOutcomeFailed,
+				ErrorCode:    model.SQLExecErrPlanMismatch,
+				ErrorSummary: "failed to decrypt persisted opaque batch cursor",
+			}
+		} else {
+			result = w.executor.ExecuteDMLBatched(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds, resume, cb)
+		}
 	case model.SQLExecModeMySQLInstant, model.SQLExecModeMySQLInplace:
 		result = w.executor.ExecuteMySQLDDL(runCtx, dctx.Credential.Engine, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds)
 	case model.SQLExecModePGSafeDDL:
 		result = w.executor.ExecutePGDDL(runCtx, rawDSN, policy, pin, dctx.Plan.RenderedSteps, dctx.Plan.Bounds, cb)
 	case model.SQLExecModeTiDBNative:
-		result = w.executor.ExecuteTiDBDDL(runCtx, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds, cb)
+		var extRef string
+		if dctx.Execution.ExternalJobRef != nil {
+			extRef = *dctx.Execution.ExternalJobRef
+		}
+		result = w.executor.ExecuteTiDBDDL(runCtx, rawDSN, policy, pin, dctx.Plan.RenderedSteps[0], dctx.Plan.Bounds, sqlexec.TiDBDDLResumeState{
+			ExecutionKey:   dctx.Execution.ExecutionKey,
+			ExternalJobRef: extRef,
+			AckedSignalSeq: dctx.Execution.AckedSignalSeq,
+		}, cb)
 	default:
 		result = sqlexec.ExecResult{
 			Outcome:      sqlexec.ExecOutcomeFailed,
@@ -356,6 +372,10 @@ func (w *SQLExecWorker) buildWorkerCallbacks(claimed SQLExecClaimedRun) sqlexec.
 					coordsRaw = b
 				}
 			}
+			var opaqueCursor string
+			if upd.HasCursor && upd.LastCursorPK != "" {
+				opaqueCursor = w.sealOpaqueCursor(claimed.ExecutionKey, upd.LastCursorPK)
+			}
 			return w.repo.UpdateExecutionProgress(ctx, SQLExecProgressInput{
 				ExecutionID:        claimed.ExecutionID,
 				LeaseToken:         claimed.LeaseToken,
@@ -366,6 +386,7 @@ func (w *SQLExecWorker) buildWorkerCallbacks(claimed SQLExecClaimedRun) sqlexec.
 				ProgressPercent:    upd.ProgressPct,
 				AckedSignalSeq:     upd.AckedSignalSeq,
 				ExternalJobRef:     upd.ExternalJobRef,
+				OpaqueCursor:       opaqueCursor,
 				ThrottleStateJSON:  throttleRaw,
 				RecoveryCoordsJSON: coordsRaw,
 			})
@@ -391,7 +412,22 @@ func (w *SQLExecWorker) buildWorkerCallbacks(claimed SQLExecClaimedRun) sqlexec.
 	}
 }
 
-func buildBatchedResumeState(dctx *SQLExecDispatchContext) sqlexec.BatchedExecResumeState {
+func sqlExecCursorAAD(executionKey string) string {
+	return "sqlexec-cursor:" + strings.TrimSpace(executionKey)
+}
+
+func (w *SQLExecWorker) sealOpaqueCursor(executionKey, rawPK string) string {
+	if w == nil || w.keyring == nil || strings.TrimSpace(rawPK) == "" || strings.TrimSpace(executionKey) == "" {
+		return ""
+	}
+	ct, _, err := w.keyring.EncryptContext(context.Background(), sqlExecCursorAAD(executionKey), strings.TrimSpace(rawPK))
+	if err != nil {
+		return ""
+	}
+	return ct
+}
+
+func (w *SQLExecWorker) buildBatchedResumeState(ctx context.Context, dctx *SQLExecDispatchContext) (sqlexec.BatchedExecResumeState, error) {
 	st := sqlexec.BatchedExecResumeState{
 		ExecutionKey:   dctx.Execution.ExecutionKey,
 		StartBatch:     dctx.Execution.CurrentBatch,
@@ -400,13 +436,23 @@ func buildBatchedResumeState(dctx *SQLExecDispatchContext) sqlexec.BatchedExecRe
 		RecoveryCoords: dctx.Execution.RecoveryCoords,
 	}
 	if ts := dctx.Execution.ThrottleState; ts != nil {
-		st.HasCursor = ts.HasCursor
-		st.LastCursorPK = ts.LastCursorPK
+		st.HasThrottleState = true
 		st.BatchSize = ts.BatchSize
 		st.SleepMs = ts.SleepMs
 		st.MaxLagMs = ts.MaxLagMs
 	}
-	return st
+	if strings.TrimSpace(dctx.OpaqueCursor) != "" {
+		if w == nil || w.keyring == nil {
+			return sqlexec.BatchedExecResumeState{}, fmt.Errorf("vault keyring unavailable for opaque batch cursor")
+		}
+		plainPK, err := w.keyring.DecryptContext(ctx, sqlExecCursorAAD(dctx.Execution.ExecutionKey), dctx.OpaqueCursor)
+		if err != nil {
+			return sqlexec.BatchedExecResumeState{}, err
+		}
+		st.HasCursor = true
+		st.LastCursorPK = strings.TrimSpace(plainPK)
+	}
+	return st, nil
 }
 
 func validateDispatchContext(claimed SQLExecClaimedRun, dctx *SQLExecDispatchContext) (string, string, bool) {
@@ -595,6 +641,11 @@ func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResu
 	finCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	var opaqueCursor string
+	if res.HasCursor && res.LastCursorPK != "" {
+		opaqueCursor = w.sealOpaqueCursor(claimed.ExecutionKey, res.LastCursorPK)
+	}
+
 	err := w.repo.FinalizeExecutionWithAudit(finCtx, SQLExecFinalizeInput{
 		ExecutionID:        claimed.ExecutionID,
 		ChangeRequestID:    claimed.ChangeRequestID,
@@ -606,6 +657,7 @@ func (w *SQLExecWorker) finalize(claimed SQLExecClaimedRun, res sqlexec.ExecResu
 		BatchCount:         res.BatchCount,
 		AckedSignalSeq:     res.AckedSignalSeq,
 		ExternalJobRef:     res.ExternalJobRef,
+		OpaqueCursor:       opaqueCursor,
 		RecoveryCoordsJSON: coordsJSON,
 		ThrottleStateJSON:  throttleJSON,
 		TelemetryJSON:      telemetry,

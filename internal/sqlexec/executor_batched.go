@@ -40,11 +40,15 @@ func newBatchedRuntimeState(bounds model.SQLExecPlanBounds, resume BatchedExecRe
 	if resume.BatchSize >= model.MinSQLExecBatchSize && resume.BatchSize <= model.MaxSQLExecBatchSize {
 		st.curBatchSize = resume.BatchSize
 	}
-	if resume.SleepMs <= model.MaxSQLExecSleepMs && resume.HasCursor {
-		st.curSleepMs = resume.SleepMs
-	}
-	if resume.MaxLagMs <= model.MaxSQLExecMaxLagMs && resume.HasCursor {
-		st.curMaxLagMs = resume.MaxLagMs
+	if resume.HasThrottleState {
+		if resume.SleepMs <= model.MaxSQLExecSleepMs {
+			st.curSleepMs = resume.SleepMs
+		}
+		if resume.MaxLagMs <= model.MaxSQLExecMaxLagMs {
+			if bounds.LagCheckMode != model.SQLExecLagCheckRequired || resume.MaxLagMs > 0 {
+				st.curMaxLagMs = resume.MaxLagMs
+			}
+		}
 	}
 	if st.curBatchSize < model.MinSQLExecBatchSize {
 		st.curBatchSize = model.DefaultSQLExecBatchSize
@@ -54,14 +58,14 @@ func newBatchedRuntimeState(bounds model.SQLExecPlanBounds, resume BatchedExecRe
 
 func (st *batchedRuntimeState) throttleSnapshot(throttled bool, reason string) *model.SQLExecThrottleState {
 	return &model.SQLExecThrottleState{
+		BatchNo:        st.batchNo,
+		RowsProcessed:  st.totalAffected,
 		BatchSize:      st.curBatchSize,
 		SleepMs:        st.curSleepMs,
 		MaxLagMs:       st.curMaxLagMs,
 		ObservedLagMs:  st.observedLagMs,
 		Throttled:      throttled,
 		ThrottleReason: reason,
-		LastCursorPK:   st.lastCursorPK,
-		HasCursor:      st.hasCursor,
 		UpdatedAtUTC:   nowUTCISO(),
 	}
 }
@@ -191,7 +195,7 @@ func (e *Executor) executeMySQLBatched(
 		reportBatchedProgress(ctx, cb, st, bounds, false, "")
 	}
 
-	lagProbe := func(pCtx context.Context) (int64, bool, error) {
+	lagProbe := func(pCtx context.Context) (ReplicaLagProbe, error) {
 		if cb.LagProbeOverride != nil {
 			return cb.LagProbeOverride(pCtx)
 		}
@@ -340,9 +344,29 @@ func (e *Executor) executeMySQLBatched(
 		RowsAffected:   st.totalAffected,
 		BatchCount:     st.batchNo,
 		AckedSignalSeq: st.ackedSignalSeq,
+		HasCursor:      st.hasCursor,
+		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
 		ThrottleState:  st.throttleSnapshot(false, ""),
 	}
+}
+
+func pollControlWithBoundedRetry(ctx context.Context, pollFn func(context.Context) (BatchedControlSnapshot, error)) (BatchedControlSnapshot, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			return BatchedControlSnapshot{}, ctx.Err()
+		}
+		snap, err := pollFn(ctx)
+		if err == nil {
+			return snap, nil
+		}
+		lastErr = err
+		if attempt < 2 && !sleepInterruptible(ctx, 200*time.Millisecond) {
+			return BatchedControlSnapshot{}, ctx.Err()
+		}
+	}
+	return BatchedControlSnapshot{}, lastErr
 }
 
 func checkControlAndFreeze(
@@ -357,12 +381,25 @@ func checkControlAndFreeze(
 	if cb.PollControl == nil {
 		return ExecResult{}, false
 	}
-	snap, err := cb.PollControl(ctx)
+	snap, err := pollControlWithBoundedRetry(ctx, cb.PollControl)
 	if err != nil {
 		if ctx.Err() != nil {
 			return batchedFailure(st, model.SQLExecErrLeaseExpired, "execution lease lost while polling control signals"), true
 		}
-		return ExecResult{}, false
+		// Fail closed: NEVER execute an unverified batch when control-plane freeze/signal state cannot be verified.
+		return ExecResult{
+			Outcome:        ExecOutcomePaused,
+			RowsMatched:    st.totalMatched,
+			RowsAffected:   st.totalAffected,
+			BatchCount:     st.batchNo,
+			AckedSignalSeq: st.ackedSignalSeq,
+			HasCursor:      st.hasCursor,
+			LastCursorPK:   st.lastCursorPK,
+			RecoveryCoords: st.coords,
+			ThrottleState:  st.throttleSnapshot(true, "control_plane_poll_failed"),
+			ErrorCode:      model.SQLExecErrTargetError,
+			ErrorSummary:   fmt.Sprintf("paused before batch %d because control-plane freeze/signal verification failed after %d committed rows", st.batchNo+1, st.totalAffected),
+		}, true
 	}
 	if snap.LeaseLost {
 		return batchedFailure(st, model.SQLExecErrLeaseExpired, "execution lease lost between batches"), true
@@ -377,7 +414,9 @@ func checkControlAndFreeze(
 				st.curSleepMs = *snap.SleepMs
 			}
 			if snap.MaxLagMs != nil && *snap.MaxLagMs <= model.MaxSQLExecMaxLagMs {
-				st.curMaxLagMs = *snap.MaxLagMs
+				if bounds.LagCheckMode != model.SQLExecLagCheckRequired || *snap.MaxLagMs > 0 {
+					st.curMaxLagMs = *snap.MaxLagMs
+				}
 			}
 			st.ackedSignalSeq = snap.SignalSeq
 			reportBatchedProgress(ctx, cb, st, bounds, false, "")
@@ -389,6 +428,8 @@ func checkControlAndFreeze(
 				RowsAffected:   st.totalAffected,
 				BatchCount:     st.batchNo,
 				AckedSignalSeq: st.ackedSignalSeq,
+				HasCursor:      st.hasCursor,
+				LastCursorPK:   st.lastCursorPK,
 				RecoveryCoords: st.coords,
 				ThrottleState:  st.throttleSnapshot(false, "cancelled_by_operator"),
 				ErrorSummary:   fmt.Sprintf("cancelled by operator after %d committed rows across %d batch(es)", st.totalAffected, st.batchNo),
@@ -401,6 +442,8 @@ func checkControlAndFreeze(
 				RowsAffected:   st.totalAffected,
 				BatchCount:     st.batchNo,
 				AckedSignalSeq: st.ackedSignalSeq,
+				HasCursor:      st.hasCursor,
+				LastCursorPK:   st.lastCursorPK,
 				RecoveryCoords: st.coords,
 				ThrottleState:  st.throttleSnapshot(false, "paused_by_operator"),
 			}, true
@@ -415,6 +458,8 @@ func checkControlAndFreeze(
 			RowsAffected:   st.totalAffected,
 			BatchCount:     st.batchNo,
 			AckedSignalSeq: st.ackedSignalSeq,
+			HasCursor:      st.hasCursor,
+			LastCursorPK:   st.lastCursorPK,
 			RecoveryCoords: st.coords,
 			ThrottleState:  st.throttleSnapshot(true, model.SQLExecErrFreezeActive),
 			ErrorCode:      model.SQLExecErrFreezeActive,
@@ -426,7 +471,7 @@ func checkControlAndFreeze(
 
 func waitBatchedLagGate(
 	ctx context.Context,
-	probeFn func(context.Context) (int64, bool, error),
+	probeFn func(context.Context) (ReplicaLagProbe, error),
 	cb BatchedExecCallbacks,
 	st *batchedRuntimeState,
 	bounds model.SQLExecPlanBounds,
@@ -446,26 +491,35 @@ func waitBatchedLagGate(
 	holdDeadline := time.Now().Add(time.Duration(holdSec) * time.Second)
 
 	for {
-		lagMs, hasReplica, probeErr := probeFn(ctx)
-		if probeErr == nil {
-			if !hasReplica {
-				if mode == model.SQLExecLagCheckAuto {
-					st.observedLagMs = nil
-					return ExecResult{}, false
-				}
-			} else {
-				v := lagMs
-				st.observedLagMs = &v
-				if st.curMaxLagMs == 0 || lagMs <= int64(st.curMaxLagMs) {
-					return ExecResult{}, false
-				}
+		probe, probeErr := probeFn(ctx)
+		reason := ""
+		if probeErr != nil {
+			st.observedLagMs = nil
+			reason = "replica_lag_unavailable"
+		} else if !probe.HasReplica {
+			st.observedLagMs = nil
+			if mode == model.SQLExecLagCheckAuto {
+				return ExecResult{}, false
 			}
+			reason = "replica_lag_unavailable"
+		} else if !probe.Measured {
+			st.observedLagMs = nil
+			if mode == model.SQLExecLagCheckAuto {
+				return ExecResult{}, false
+			}
+			reason = "replica_lag_unmeasured"
+		} else {
+			v := probe.LagMs
+			st.observedLagMs = &v
+			if st.curMaxLagMs > 0 && probe.LagMs <= int64(st.curMaxLagMs) {
+				return ExecResult{}, false
+			}
+			if mode == model.SQLExecLagCheckAuto && st.curMaxLagMs == 0 {
+				return ExecResult{}, false
+			}
+			reason = "replica_lag_exceeded"
 		}
 
-		reason := "replica_lag_exceeded"
-		if probeErr != nil || !hasReplica {
-			reason = "replica_lag_unavailable"
-		}
 		reportBatchedProgress(ctx, cb, st, bounds, true, reason)
 
 		if !time.Now().Before(holdDeadline) {
@@ -506,6 +560,8 @@ func reportBatchedProgress(
 		RowsAffected:   st.totalAffected,
 		ProgressPct:    st.progressPercent(bounds.MaxAffectedRows),
 		AckedSignalSeq: st.ackedSignalSeq,
+		HasCursor:      st.hasCursor,
+		LastCursorPK:   st.lastCursorPK,
 		ThrottleState:  st.throttleSnapshot(throttled, reason),
 		RecoveryCoords: st.coords,
 	})
@@ -571,6 +627,8 @@ func batchedFailure(st *batchedRuntimeState, errCode, summary string) ExecResult
 		RowsAffected:   st.totalAffected,
 		BatchCount:     st.batchNo,
 		AckedSignalSeq: st.ackedSignalSeq,
+		HasCursor:      st.hasCursor,
+		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
 		ThrottleState:  st.throttleSnapshot(false, errCode),
 		ErrorCode:      errCode,
@@ -582,12 +640,18 @@ func batchedUnknown(st *batchedRuntimeState, attempted uint64, summary string) E
 	return ExecResult{
 		Outcome:        ExecOutcomeUnknown,
 		RowsMatched:    st.totalMatched,
-		RowsAffected:   st.totalAffected + attempted,
+		RowsAffected:   st.totalAffected,
 		BatchCount:     st.batchNo,
 		AckedSignalSeq: st.ackedSignalSeq,
+		HasCursor:      st.hasCursor,
+		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
 		ThrottleState:  st.throttleSnapshot(false, model.SQLExecErrCommitAmbiguous),
-		ErrorCode:      model.SQLExecErrCommitAmbiguous,
-		ErrorSummary:   summary,
+		Telemetry: map[string]any{
+			"uncertainBatch":              st.batchNo + 1,
+			"uncertainBatchAttemptedRows": attempted,
+		},
+		ErrorCode:    model.SQLExecErrCommitAmbiguous,
+		ErrorSummary: summary,
 	}
 }

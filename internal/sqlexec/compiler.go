@@ -187,7 +187,7 @@ func verifyTableSafety(engine string, meta TableSafetyMetadata) error {
 		return fmt.Errorf("%w: target table %q has %d trigger(s); triggers are forbidden for managed DML", ErrPlanRejected, meta.TableName, meta.TriggerCount)
 	}
 	if meta.CascadeChildFKCount > 0 {
-		return fmt.Errorf("%w: target table %q has %d child foreign key(s) with ON DELETE/UPDATE CASCADE", ErrPlanRejected, meta.TableName, meta.CascadeChildFKCount)
+		return fmt.Errorf("%w: target table %q has %d child foreign key(s) with mutating referential actions (CASCADE, SET NULL, or SET DEFAULT)", ErrPlanRejected, meta.TableName, meta.CascadeChildFKCount)
 	}
 	if meta.InheritanceCount > 0 {
 		return fmt.Errorf("%w: target table %q participates in table inheritance or partitioning (%d link(s)); unsupported in dml_single_tx", ErrPlanRejected, meta.TableName, meta.InheritanceCount)
@@ -386,4 +386,20 @@ func validateTargetColumns(meta TableSafetyMetadata, modified, referenced []stri
 		}
 	}
 	return nil
+}
+
+func buildModifiedColumnTypes(meta TableSafetyMetadata, modified []string, caseInsensitive bool) map[string]string {
+	if len(modified) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(modified))
+	for _, col := range modified {
+		if cm, ok := lookupColumnMeta(meta.Columns, col, caseInsensitive); ok && cm.DataType != "" {
+			out[col] = cm.DataType
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

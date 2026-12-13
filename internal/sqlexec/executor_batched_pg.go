@@ -45,11 +45,23 @@ func (e *Executor) executePGBatched(
 	var rollbackTable string
 	var rollbackExpiresAt time.Time
 	if bounds.EnableLocalRollback {
+		ttlHours := bounds.RollbackTTLHours
+		if ttlHours < 1 {
+			ttlHours = model.DefaultSQLExecRollbackTTLHours
+		}
 		if st.coords.PGRollbackTable != "" && model.IsValidPGRollbackTableName(st.coords.PGRollbackTable) {
 			rollbackTable = st.coords.PGRollbackTable
 			if parsedExp, pErr := time.Parse(time.RFC3339Nano, st.coords.PGRollbackExpires); pErr == nil {
 				rollbackExpiresAt = parsedExp
 			}
+			// On resume, verify rollback table still exists and has NOT expired past TTL;
+			// extend expires_at cleanly before capturing resumed batches.
+			extendedExp, expCode, expErr := verifyAndExtendPGRollbackTableOnResume(ctx, conn, rollbackTable, rollbackExpiresAt, ttlHours)
+			if expErr != nil {
+				return batchedFailure(st, expCode, expErr.Error())
+			}
+			rollbackExpiresAt = extendedExp
+			st.coords.PGRollbackExpires = rollbackExpiresAt.Format(time.RFC3339Nano)
 		}
 		if rollbackTable == "" {
 			rbTbl, rErr := BuildPGRollbackTableName(executionKey)
@@ -57,14 +69,10 @@ func (e *Executor) executePGBatched(
 				return batchedFailure(st, model.SQLExecErrPlanMismatch, "cannot derive PostgreSQL rollback table name")
 			}
 			rollbackTable = rbTbl
-			ttlHours := bounds.RollbackTTLHours
-			if ttlHours < 1 {
-				ttlHours = model.DefaultSQLExecRollbackTTLHours
-			}
 			rollbackExpiresAt = time.Now().UTC().Add(time.Duration(ttlHours) * time.Hour)
 			// Best-effort opportunistic cleanup of expired rollback tables BEFORE creating ours.
 			_, _ = cleanupExpiredPGRollbackTablesOnConn(ctx, conn, 10, rollbackTable)
-			if err := ensurePGRollbackTable(ctx, conn, rollbackTable); err != nil {
+			if err := ensurePGRollbackTable(ctx, conn, rollbackTable, rollbackExpiresAt); err != nil {
 				return batchedFailure(st, model.SQLExecErrTargetError, "failed to prepare target PostgreSQL rollback table: "+sanitizeDriverError(err))
 			}
 			st.coords.PGRollbackSchema = model.PGRollbackSchemaName
@@ -72,17 +80,10 @@ func (e *Executor) executePGBatched(
 			st.coords.PGRollbackExpires = rollbackExpiresAt.Format(time.RFC3339Nano)
 			st.coords.PGRollbackOp = step.DMLKind
 		}
-		if rollbackExpiresAt.IsZero() {
-			ttlHours := bounds.RollbackTTLHours
-			if ttlHours < 1 {
-				ttlHours = model.DefaultSQLExecRollbackTTLHours
-			}
-			rollbackExpiresAt = time.Now().UTC().Add(time.Duration(ttlHours) * time.Hour)
-		}
 	}
 	reportBatchedProgress(ctx, cb, st, bounds, false, "")
 
-	lagProbe := func(pCtx context.Context) (int64, bool, error) {
+	lagProbe := func(pCtx context.Context) (ReplicaLagProbe, error) {
 		if cb.LagProbeOverride != nil {
 			return cb.LagProbeOverride(pCtx)
 		}
@@ -273,9 +274,62 @@ func (e *Executor) executePGBatched(
 		RowsAffected:   st.totalAffected,
 		BatchCount:     st.batchNo,
 		AckedSignalSeq: st.ackedSignalSeq,
+		HasCursor:      st.hasCursor,
+		LastCursorPK:   st.lastCursorPK,
 		RecoveryCoords: st.coords,
 		ThrottleState:  st.throttleSnapshot(false, ""),
 	}
+}
+
+func verifyAndExtendPGRollbackTableOnResume(
+	ctx context.Context,
+	conn *pgx.Conn,
+	rollbackTable string,
+	recordedExpiresAt time.Time,
+	ttlHours uint32,
+) (time.Time, string, error) {
+	var exists bool
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_tables
+			WHERE schemaname = $1 AND tablename = $2
+		)
+	`, model.PGRollbackSchemaName, rollbackTable).Scan(&exists); err != nil {
+		return time.Time{}, model.SQLExecErrTargetError, fmt.Errorf("failed to inspect PostgreSQL rollback table on resume: %s", sanitizeDriverError(err))
+	}
+	if !exists {
+		return time.Time{}, model.SQLExecErrRollbackUnavailable, fmt.Errorf("target PostgreSQL local rollback table %s no longer exists on resume", rollbackTable)
+	}
+
+	qRB := quotePGIdent(model.PGRollbackSchemaName) + "." + quotePGIdent(rollbackTable)
+	var totalRows, unexpiredRows int64
+	if err := conn.QueryRow(ctx, fmt.Sprintf(`
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE expires_at > NOW())
+		FROM %s
+	`, qRB)).Scan(&totalRows, &unexpiredRows); err != nil {
+		return time.Time{}, model.SQLExecErrTargetError, fmt.Errorf("failed to verify PostgreSQL rollback table expiry on resume: %s", sanitizeDriverError(err))
+	}
+	now := time.Now().UTC()
+	if totalRows > 0 && unexpiredRows < totalRows {
+		return time.Time{}, model.SQLExecErrRollbackUnavailable, fmt.Errorf("target PostgreSQL local rollback table %s has expired rows on resume", rollbackTable)
+	}
+	if totalRows == 0 && !recordedExpiresAt.IsZero() && !recordedExpiresAt.After(now) {
+		return time.Time{}, model.SQLExecErrRollbackUnavailable, fmt.Errorf("target PostgreSQL local rollback table %s TTL expired before resume", rollbackTable)
+	}
+
+	extended := now.Add(time.Duration(ttlHours) * time.Hour)
+	if recordedExpiresAt.After(extended) {
+		extended = recordedExpiresAt
+	}
+	if totalRows > 0 {
+		if _, err := conn.Exec(ctx, fmt.Sprintf(`UPDATE %s SET expires_at = $1 WHERE expires_at < $1`, qRB), extended); err != nil {
+			return time.Time{}, model.SQLExecErrTargetError, fmt.Errorf("failed to extend PostgreSQL rollback table TTL on resume: %s", sanitizeDriverError(err))
+		}
+	}
+	if err := setPGRollbackTableTTLComment(ctx, conn, rollbackTable, extended); err != nil {
+		return time.Time{}, model.SQLExecErrTargetError, fmt.Errorf("failed to update PostgreSQL rollback table TTL comment on resume: %s", sanitizeDriverError(err))
+	}
+	return extended, "", nil
 }
 
 func rollbackPGTx(tx pgx.Tx) {

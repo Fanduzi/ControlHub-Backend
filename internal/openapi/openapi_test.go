@@ -788,6 +788,7 @@ func TestOpenAPIErrorResponseErrorIsClosedControlledErrorCodeEnum(t *testing.T) 
 		"service_unavailable",
 		"slo_conflict",
 		"slo_not_found",
+		"sql_exec_commit_ambiguous",
 		"sql_exec_ddl_algorithm_unsupported",
 		"sql_exec_invalid_state",
 		"sql_exec_lag_timeout",

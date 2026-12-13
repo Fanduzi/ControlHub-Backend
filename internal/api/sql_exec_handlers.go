@@ -396,6 +396,8 @@ func writeSQLExecError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusUnprocessableEntity, "sql_exec_plan_rejected", err.Error())
 	case errors.Is(err, service.ErrSQLExecLagTimeout):
 		writeJSONError(w, http.StatusGatewayTimeout, "sql_exec_lag_timeout", err.Error())
+	case errors.Is(err, service.ErrSQLExecCommitAmbiguous):
+		writeJSONError(w, http.StatusBadGateway, "sql_exec_commit_ambiguous", err.Error())
 	case errors.Is(err, service.ErrDBExecCredentialUnreachable):
 		writeJSONError(w, http.StatusBadGateway, "db_exec_credential_unreachable", err.Error())
 	default:

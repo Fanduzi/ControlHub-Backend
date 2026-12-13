@@ -233,18 +233,19 @@ func compileMySQLSingleTX(in CompileInput, cleanSQL, pkCol, pkType string) (mode
 	}
 
 	return model.SQLExecPlanStep{
-		Ordinal:          1,
-		Kind:             model.SQLExecModeDMLSingleTX,
-		DMLKind:          parsed.dmlKind,
-		DatabaseName:     in.DatabaseName,
-		TableName:        in.TableMeta.TableName,
-		StorageEngine:    in.TableMeta.StorageEngine,
-		PKColumn:         pkCol,
-		PKType:           pkType,
-		ModifiedColumns:  append([]string(nil), parsed.modifiedCols...),
-		LockSelectSQL:    lockSelectSQL,
-		ApplySQLTemplate: applyTemplate,
-		RenderedSQL:      renderedPreview,
+		Ordinal:             1,
+		Kind:                model.SQLExecModeDMLSingleTX,
+		DMLKind:             parsed.dmlKind,
+		DatabaseName:        in.DatabaseName,
+		TableName:           in.TableMeta.TableName,
+		StorageEngine:       in.TableMeta.StorageEngine,
+		PKColumn:            pkCol,
+		PKType:              pkType,
+		ModifiedColumns:     append([]string(nil), parsed.modifiedCols...),
+		ModifiedColumnTypes: buildModifiedColumnTypes(in.TableMeta, parsed.modifiedCols, true),
+		LockSelectSQL:       lockSelectSQL,
+		ApplySQLTemplate:    applyTemplate,
+		RenderedSQL:         renderedPreview,
 	}, nil
 }
 
@@ -287,20 +288,21 @@ func compileMySQLBatched(in CompileInput, cleanSQL, pkCol, pkType string) (model
 	}
 
 	return model.SQLExecPlanStep{
-		Ordinal:          1,
-		Kind:             model.SQLExecModeDMLBatched,
-		DMLKind:          parsed.dmlKind,
-		DatabaseName:     in.DatabaseName,
-		TableName:        in.TableMeta.TableName,
-		StorageEngine:    in.TableMeta.StorageEngine,
-		PKColumn:         pkCol,
-		PKType:           pkType,
-		ModifiedColumns:  append([]string(nil), parsed.modifiedCols...),
-		WherePredicate:   whereSQL,
-		SetClause:        setClause,
-		LockSelectSQL:    lockSelectSQL,
-		ApplySQLTemplate: applyTemplate,
-		RenderedSQL:      renderedPreview,
+		Ordinal:             1,
+		Kind:                model.SQLExecModeDMLBatched,
+		DMLKind:             parsed.dmlKind,
+		DatabaseName:        in.DatabaseName,
+		TableName:           in.TableMeta.TableName,
+		StorageEngine:       in.TableMeta.StorageEngine,
+		PKColumn:            pkCol,
+		PKType:              pkType,
+		ModifiedColumns:     append([]string(nil), parsed.modifiedCols...),
+		ModifiedColumnTypes: buildModifiedColumnTypes(in.TableMeta, parsed.modifiedCols, true),
+		WherePredicate:      whereSQL,
+		SetClause:           setClause,
+		LockSelectSQL:       lockSelectSQL,
+		ApplySQLTemplate:    applyTemplate,
+		RenderedSQL:         renderedPreview,
 	}, nil
 }
 
