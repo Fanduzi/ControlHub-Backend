@@ -323,6 +323,17 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 		{"team sql snippet detail stays operator session only", http.MethodGet, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippet update stays operator session only", http.MethodPatch, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
 		{"team sql snippet delete stays operator session only", http.MethodDelete, "/query/team-snippets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag credentials list stays operator session only", http.MethodGet, "/admin/db-diagnostic-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag credentials create stays operator session only", http.MethodPost, "/admin/db-diagnostic-credentials", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag credential update stays operator session only", http.MethodPut, "/admin/db-diagnostic-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag credential delete stays operator session only", http.MethodDelete, "/admin/db-diagnostic-credentials/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag credential test stays operator session only", http.MethodPost, "/admin/db-diagnostic-credentials/1/test", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag targets list stays operator session only", http.MethodGet, "/admin/db-diagnostic-targets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag targets create stays operator session only", http.MethodPost, "/admin/db-diagnostic-targets", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag target update stays operator session only", http.MethodPut, "/admin/db-diagnostic-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag target delete stays operator session only", http.MethodDelete, "/admin/db-diagnostic-targets/1", model.MachineScopeInventoryRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag overview stays operator session only", http.MethodGet, "/databases/22/diagnostics/overview", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
+		{"db diag history stays operator session only", http.MethodGet, "/databases/22/diagnostics/history", model.MachineScopeOpsRead, http.StatusForbidden, "machine_scope_denied", false},
 	}
 
 	for _, tc := range tests {
@@ -366,6 +377,7 @@ func TestMachineRouteScopeMatrix(t *testing.T) {
 			server.deps.StatusPageService = &stubStatusPageBoundaryAPI{}
 			server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 			server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+		server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 			server.deps.QueryCredentialSecretService = &stubQueryCredentialSecretBoundaryAPI{}
 			server.deps.WorkbookEngineConfigService = &stubWorkbookEngineConfigBoundaryAPI{}
 			req := httptest.NewRequest(tc.method, tc.path, nil)
@@ -527,6 +539,7 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		server.deps.ServiceSLOService = &stubServiceSLOBoundaryAPI{}
 		server.deps.SQLPrecheckService = &stubSQLPrecheckBoundaryAPI{}
 		server.deps.TeamSQLSnippetService = &stubTeamSnippetBoundaryAPI{}
+		server.deps.DBDiagnosticsService = &stubDBDiagnosticsBoundaryAPI{}
 		return NewRouter(server.deps)
 	}
 
@@ -629,6 +642,17 @@ func TestPersonalSRERouteScopeBudgetAndMFAMatrix(t *testing.T) {
 		{http.MethodGet, "/query/team-snippets/1", model.MachineScopeOpsRead},
 		{http.MethodPatch, "/query/team-snippets/1", model.MachineScopeOpsRead},
 		{http.MethodDelete, "/query/team-snippets/1", model.MachineScopeOpsRead},
+		{http.MethodGet, "/admin/db-diagnostic-credentials", model.MachineScopeOpsRead},
+		{http.MethodPost, "/admin/db-diagnostic-credentials", model.MachineScopeOpsRead},
+		{http.MethodPut, "/admin/db-diagnostic-credentials/1", model.MachineScopeOpsRead},
+		{http.MethodDelete, "/admin/db-diagnostic-credentials/1", model.MachineScopeOpsRead},
+		{http.MethodPost, "/admin/db-diagnostic-credentials/1/test", model.MachineScopeOpsRead},
+		{http.MethodGet, "/admin/db-diagnostic-targets", model.MachineScopeOpsRead},
+		{http.MethodPost, "/admin/db-diagnostic-targets", model.MachineScopeOpsRead},
+		{http.MethodPut, "/admin/db-diagnostic-targets/1", model.MachineScopeOpsRead},
+		{http.MethodDelete, "/admin/db-diagnostic-targets/1", model.MachineScopeOpsRead},
+		{http.MethodGet, "/databases/22/diagnostics/overview", model.MachineScopeOpsRead},
+		{http.MethodGet, "/databases/22/diagnostics/history", model.MachineScopeOpsRead},
 	}
 	for _, tc := range forbiddenCases {
 		t.Run("forbidden/"+tc.method+"_"+tc.path+"_"+string(tc.scope), func(t *testing.T) {

@@ -31,6 +31,32 @@ func isDirectAPIRoute(p string) bool {
 	return strings.HasPrefix(p, "/docs/") || strings.HasPrefix(p, "/e2e/")
 }
 
+// isDatabaseDiagnosticsConsoleRoute matches ONLY the 3-segment SPA page path
+// /databases/<positive-int>/diagnostics (never a blanket /databases/ prefix,
+// leaving JSON API leaves such as /databases/{id}/diagnostics/overview and
+// /databases/{id}/diagnostics/history untouched).
+func isDatabaseDiagnosticsConsoleRoute(p string) bool {
+	if !strings.HasPrefix(p, "/databases/") || !strings.HasSuffix(p, "/diagnostics") {
+		return false
+	}
+	trimmed := strings.TrimPrefix(p, "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 3 || parts[0] != "databases" || parts[2] != "diagnostics" {
+		return false
+	}
+	idSeg := parts[1]
+	if len(idSeg) == 0 || idSeg[0] < '1' || idSeg[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(idSeg); i++ {
+		if idSeg[i] < '0' || idSeg[i] > '9' {
+			return false
+		}
+	}
+	id, err := strconv.ParseUint(idSeg, 10, 64)
+	return err == nil && id > 0
+}
+
 // isPureConsoleRoute names SPA page paths that have zero overlap with ControlHub
 // REST API routes and therefore always enter the Console page gate on
 // unauthenticated GET/HEAD requests regardless of Accept header.
@@ -40,7 +66,7 @@ func isPureConsoleRoute(p string) bool {
 		"/status", "/schedules", "/expiry-radar":
 		return true
 	}
-	return strings.HasPrefix(p, "/settings/")
+	return strings.HasPrefix(p, "/settings/") || isDatabaseDiagnosticsConsoleRoute(p)
 }
 
 // acceptsHTML returns true only when the Accept header explicitly lists

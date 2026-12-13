@@ -12,7 +12,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
-func expectSevenVaultTables(mock sqlmock.Sqlmock, firstTableTotal, firstTablePrimary int64) {
+func expectEightVaultTables(mock sqlmock.Sqlmock, firstTableTotal, firstTablePrimary int64) {
 	tables := []string{
 		"query_credential_secrets",
 		"governance_webhooks",
@@ -21,6 +21,7 @@ func expectSevenVaultTables(mock sqlmock.Sqlmock, firstTableTotal, firstTablePri
 		"runbook_targets",
 		"im_callback_configs",
 		"ci_integrations",
+		"db_diagnostic_credentials",
 	}
 	for i, tbl := range tables {
 		total, primary := int64(0), int64(0)

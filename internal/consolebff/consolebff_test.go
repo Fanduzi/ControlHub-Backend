@@ -1018,6 +1018,98 @@ func TestSinglePortRoutingAndPageGate(t *testing.T) {
 		}
 	})
 
+	t.Run("v1.8.0 /databases/<positive-int>/diagnostics pure Console route isolates JSON API leaves and invalid paths", func(t *testing.T) {
+		// Direct helper matrix.
+		for _, valid := range []string{"/databases/1/diagnostics", "/databases/42/diagnostics", "/databases/999999/diagnostics"} {
+			if !isDatabaseDiagnosticsConsoleRoute(valid) {
+				t.Fatalf("isDatabaseDiagnosticsConsoleRoute(%q) = false, want true", valid)
+			}
+		}
+		for _, invalid := range []string{
+			"/databases/0/diagnostics",
+			"/databases/01/diagnostics",
+			"/databases/abc/diagnostics",
+			"/databases/-5/diagnostics",
+			"/databases/1/diagnostics/overview",
+			"/databases/1/diagnostics/history",
+			"/databases/1",
+			"/databases/1/diagnostics/",
+		} {
+			if isDatabaseDiagnosticsConsoleRoute(invalid) {
+				t.Fatalf("isDatabaseDiagnosticsConsoleRoute(%q) = true, want false", invalid)
+			}
+		}
+
+		// 1. Anonymous GET and HEAD on /databases/42/diagnostics with HTML, JSON, wildcard, or empty Accept -> 307 /login?from=...
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, accept := range []string{"text/html,application/xhtml+xml", "application/json", "*/*", ""} {
+				req := httptest.NewRequest(method, testLocalOrigin+"/databases/42/diagnostics?tab=locks", nil)
+				if accept != "" {
+					req.Header.Set("Accept", accept)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusTemporaryRedirect {
+					t.Fatalf("%s /databases/42/diagnostics (Accept=%q) = %d, want 307", method, accept, rec.Code)
+				}
+				assertSecurityHeaders(t, rec.Header())
+				loc, err := url.Parse(rec.Header().Get("Location"))
+				if err != nil || loc.Path != "/login" || loc.Query().Get("from") != "/databases/42/diagnostics?tab=locks" {
+					t.Fatalf("%s /databases/42/diagnostics Location = %q, want /login?from=...", method, rec.Header().Get("Location"))
+				}
+			}
+		}
+
+		// 2. Valid session cookie on /databases/42/diagnostics -> 200 SPA index.html
+		for _, accept := range []string{"text/html,application/xhtml+xml", "*/*", ""} {
+			authReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/databases/42/diagnostics", nil)
+			if accept != "" {
+				authReq.Header.Set("Accept", accept)
+			}
+			authReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+			authRec := httptest.NewRecorder()
+			h.ServeHTTP(authRec, authReq)
+			if authRec.Code != http.StatusOK || !strings.Contains(authRec.Header().Get("Content-Type"), "text/html") || !strings.Contains(authRec.Body.String(), "controlhub-spa") {
+				t.Fatalf("cookie GET /databases/42/diagnostics (Accept=%q) = %d ct=%q body=%q", accept, authRec.Code, authRec.Header().Get("Content-Type"), authRec.Body.String())
+			}
+		}
+
+		// 3. Bearer auth on /databases/42/diagnostics -> reaches API router directly
+		bearerReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/databases/42/diagnostics", nil)
+		bearerReq.Header.Set("Authorization", "Bearer backend-jwt-token")
+		bearerRec := httptest.NewRecorder()
+		h.ServeHTTP(bearerRec, bearerReq)
+		if bearerRec.Code != http.StatusOK || bearerRec.Header().Get("X-Handler") != "api" {
+			t.Fatalf("Bearer GET /databases/42/diagnostics = %d handler=%q, want 200 api", bearerRec.Code, bearerRec.Header().Get("X-Handler"))
+		}
+
+		// 4. BFF proxy forwards JSON API leaves cleanly
+		for _, proxyPath := range []string{"/api/proxy/databases/42/diagnostics/overview", "/api/proxy/databases/42/diagnostics/history"} {
+			pReq := httptest.NewRequest(http.MethodGet, testLocalOrigin+proxyPath, nil)
+			pReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sealed})
+			pRec := httptest.NewRecorder()
+			h.ServeHTTP(pRec, pReq)
+			if pRec.Code != http.StatusOK || pRec.Header().Get("X-Handler") != "api" {
+				t.Fatalf("proxy GET %s = %d handler=%q, want 200 api", proxyPath, pRec.Code, pRec.Header().Get("X-Handler"))
+			}
+		}
+
+		// 5. Invalid paths and JSON API leaves are NOT intercepted as pure Console routes on JSON/wildcard/empty Accept
+		for _, apiLeaf := range []string{"/databases/0/diagnostics", "/databases/abc/diagnostics", "/databases/1/diagnostics/overview", "/databases/1/diagnostics/history"} {
+			for _, accept := range []string{"application/json", "*/*", ""} {
+				req := httptest.NewRequest(http.MethodGet, testLocalOrigin+apiLeaf, nil)
+				if accept != "" {
+					req.Header.Set("Accept", accept)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK || rec.Header().Get("X-Handler") != "api" {
+					t.Fatalf("GET %s (Accept=%q) must hit API router, got status=%d handler=%q", apiLeaf, accept, rec.Code, rec.Header().Get("X-Handler"))
+				}
+			}
+		}
+	})
+
 	t.Run("invalid cookie on protected Console route redirects with reason=session-expired and clears cookie", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, testLocalOrigin+"/overview", nil)
 		req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "bad-cookie"})

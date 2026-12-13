@@ -1,0 +1,338 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/fan/controlhub/internal/dbdiag"
+	"github.com/fan/controlhub/internal/model"
+)
+
+// ListTargets returns all configured database diagnostic targets for global admins.
+func (s *DBDiagnosticsService) ListTargets(ctx context.Context, actor AuthenticatedUser) (model.DBDiagTargetListResponse, error) {
+	if !isGlobalAdminUser(actor) {
+		return model.DBDiagTargetListResponse{}, ErrQueryCredentialForbidden
+	}
+	items, err := s.repo.ListTargets(ctx)
+	if err != nil {
+		return model.DBDiagTargetListResponse{}, err
+	}
+	if items == nil {
+		items = []model.DBDiagTarget{}
+	}
+	return model.DBDiagTargetListResponse{Items: items}, nil
+}
+
+// CreateTarget binds an active CMDB database_instance CI to an isolated
+// diagnostic credential, pinning its live profile (host, port) and verifying
+// exact DSN host/port equality before committing.
+func (s *DBDiagnosticsService) CreateTarget(ctx context.Context, actor AuthenticatedUser, req model.DBDiagTargetCreateRequest) (model.DBDiagTarget, error) {
+	if !isGlobalAdminUser(actor) {
+		return model.DBDiagTarget{}, ErrQueryCredentialForbidden
+	}
+	if s.keyring == nil {
+		return model.DBDiagTarget{}, errors.New("credential vault keyring is not configured")
+	}
+	if req.ResourceID == 0 || req.DiagCredentialID == 0 {
+		return model.DBDiagTarget{}, fmt.Errorf("%w: resourceId and diagCredentialId are required", ErrValidationFailed)
+	}
+	engine, err := model.ValidateDBDiagEngine(req.Engine)
+	if err != nil {
+		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+
+	live, err := s.validateActiveDBResource(ctx, req.ResourceID)
+	if err != nil {
+		return model.DBDiagTarget{}, err
+	}
+	if err := s.verifyTargetCredentials(ctx, engine, req.DiagCredentialID, req.RemediationCredentialID, live.ProfileHost, live.ProfilePort); err != nil {
+		return model.DBDiagTarget{}, err
+	}
+
+	replicas, err := s.validateReplicaResourceIDs(ctx, req.ResourceID, req.MonitoredReplicaResourceIDs)
+	if err != nil {
+		return model.DBDiagTarget{}, err
+	}
+	ticdcCfg, err := model.ValidateNonSecretOptionalJSON("ticdcConfig", req.TiCDCConfig)
+	if err != nil {
+		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	binlogCfg, err := model.ValidateNonSecretOptionalJSON("binlogServerConfig", req.BinlogServerConfig)
+	if err != nil {
+		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+	thresholds := model.DefaultDBDiagThresholds()
+	if req.Thresholds != nil {
+		thresholds = *req.Thresholds
+	}
+	if err := model.ValidateDBDiagThresholds(thresholds); err != nil {
+		return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	rec := model.DBDiagTarget{
+		ResourceID:                  req.ResourceID,
+		TargetGeneration:            1,
+		Engine:                      engine,
+		BoundHost:                   live.ProfileHost,
+		BoundPort:                   live.ProfilePort,
+		DiagCredentialID:            req.DiagCredentialID,
+		RemediationCredentialID:     req.RemediationCredentialID,
+		MonitoredReplicaResourceIDs: replicas,
+		TiCDCConfig:                 ticdcCfg,
+		BinlogServerConfig:          binlogCfg,
+		Thresholds:                  thresholds,
+		AutoIncidentEnabled:         req.AutoIncidentEnabled,
+		Enabled:                     enabled,
+		CreatedByUserID:             actor.ID,
+	}
+	return s.repo.CreateTargetWithAudit(ctx, actor.ID, rec, s.clock.Now().UTC())
+}
+
+// UpdateTarget mutates a diagnostic target binding, incrementing
+// targetGeneration whenever endpoint pinning or diagnostic credential identity
+// changes so historical snapshots stay isolated across rebinds.
+func (s *DBDiagnosticsService) UpdateTarget(ctx context.Context, actor AuthenticatedUser, id uint64, req model.DBDiagTargetUpdateRequest) (model.DBDiagTarget, error) {
+	if !isGlobalAdminUser(actor) {
+		return model.DBDiagTarget{}, ErrQueryCredentialForbidden
+	}
+	if s.keyring == nil {
+		return model.DBDiagTarget{}, errors.New("credential vault keyring is not configured")
+	}
+	if id == 0 {
+		return model.DBDiagTarget{}, fmt.Errorf("%w: target id must be positive", ErrValidationFailed)
+	}
+	cur, err := s.repo.GetTargetByID(ctx, id)
+	if err != nil {
+		return model.DBDiagTarget{}, err
+	}
+	live, err := s.validateActiveDBResource(ctx, cur.ResourceID)
+	if err != nil {
+		return model.DBDiagTarget{}, err
+	}
+
+	next := *cur
+	endpointDrifted := !strings.EqualFold(live.ProfileHost, cur.BoundHost) || live.ProfilePort != cur.BoundPort
+	if endpointDrifted && !req.RebindEndpoint {
+		return model.DBDiagTarget{}, ErrDBDiagTargetDrift
+	}
+	bumpGeneration := false
+	if req.RebindEndpoint && endpointDrifted {
+		next.BoundHost = live.ProfileHost
+		next.BoundPort = live.ProfilePort
+		bumpGeneration = true
+	}
+	if req.DiagCredentialID != nil {
+		if *req.DiagCredentialID == 0 {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: diagCredentialId must be positive", ErrValidationFailed)
+		}
+		if *req.DiagCredentialID != cur.DiagCredentialID {
+			next.DiagCredentialID = *req.DiagCredentialID
+			bumpGeneration = true
+		}
+	}
+	if req.ClearRemediationCredential {
+		next.RemediationCredentialID = nil
+	} else if req.RemediationCredentialID != nil {
+		if *req.RemediationCredentialID == 0 {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: remediationCredentialId must be positive", ErrValidationFailed)
+		}
+		v := *req.RemediationCredentialID
+		next.RemediationCredentialID = &v
+	}
+
+	if err := s.verifyTargetCredentials(ctx, next.Engine, next.DiagCredentialID, next.RemediationCredentialID, next.BoundHost, next.BoundPort); err != nil {
+		return model.DBDiagTarget{}, err
+	}
+
+	if req.MonitoredReplicaResourceIDsSet {
+		replicas, rErr := s.validateReplicaResourceIDs(ctx, next.ResourceID, req.MonitoredReplicaResourceIDs)
+		if rErr != nil {
+			return model.DBDiagTarget{}, rErr
+		}
+		next.MonitoredReplicaResourceIDs = replicas
+	}
+	if req.TiCDCConfigSet {
+		cfg, cErr := model.ValidateNonSecretOptionalJSON("ticdcConfig", req.TiCDCConfig)
+		if cErr != nil {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, cErr)
+		}
+		next.TiCDCConfig = cfg
+	}
+	if req.BinlogServerConfigSet {
+		cfg, cErr := model.ValidateNonSecretOptionalJSON("binlogServerConfig", req.BinlogServerConfig)
+		if cErr != nil {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, cErr)
+		}
+		next.BinlogServerConfig = cfg
+	}
+	if req.Thresholds != nil {
+		if err := model.ValidateDBDiagThresholds(*req.Thresholds); err != nil {
+			return model.DBDiagTarget{}, fmt.Errorf("%w: %v", ErrValidationFailed, err)
+		}
+		next.Thresholds = *req.Thresholds
+	}
+	if req.AutoIncidentEnabled != nil {
+		next.AutoIncidentEnabled = *req.AutoIncidentEnabled
+	}
+	if req.Enabled != nil {
+		next.Enabled = *req.Enabled
+	}
+
+	return s.repo.UpdateTargetWithAudit(ctx, actor.ID, next, bumpGeneration, req.ExpectedVersion, s.clock.Now().UTC())
+}
+
+// DeleteTarget removes a diagnostic target binding with audit.
+func (s *DBDiagnosticsService) DeleteTarget(ctx context.Context, actor AuthenticatedUser, id uint64) error {
+	if !isGlobalAdminUser(actor) {
+		return ErrQueryCredentialForbidden
+	}
+	if id == 0 {
+		return fmt.Errorf("%w: target id must be positive", ErrValidationFailed)
+	}
+	return s.repo.DeleteTargetWithAudit(ctx, actor.ID, id)
+}
+
+func (s *DBDiagnosticsService) validateActiveDBResource(ctx context.Context, resourceID uint64) (*DBDiagLiveResourceInfo, error) {
+	live, err := s.repo.GetLiveResourceInfo(ctx, resourceID)
+	if err != nil {
+		return nil, err
+	}
+	if live == nil {
+		return nil, ErrResourceNotFound
+	}
+	if live.Archived {
+		return nil, ErrResourceArchived
+	}
+	if live.ResourceType != "database_instance" {
+		return nil, fmt.Errorf("%w: resource must have type database_instance", ErrDBDiagTargetUnsupported)
+	}
+	if strings.TrimSpace(live.ProfileHost) == "" || live.ProfilePort < 1 || live.ProfilePort > 65535 {
+		return nil, fmt.Errorf("%w: database_instance profile requires valid host and port", ErrValidationFailed)
+	}
+	return live, nil
+}
+
+func (s *DBDiagnosticsService) verifyTargetCredentials(
+	ctx context.Context,
+	engine string,
+	diagCredID uint64,
+	remCredID *uint64,
+	host string,
+	port int,
+) error {
+	diagCred, err := s.repo.GetCredentialByID(ctx, diagCredID)
+	if err != nil {
+		return err
+	}
+	if diagCred.Engine != engine {
+		return fmt.Errorf("%w: diagCredentialId engine does not match target engine", ErrValidationFailed)
+	}
+	if diagCred.CredentialKind != model.DBDiagCredKindDiagnosticRO {
+		return fmt.Errorf("%w: diagCredentialId must have credentialKind diagnostic_ro", ErrValidationFailed)
+	}
+	diagDSN, err := s.keyring.DecryptContext(ctx, DBDiagCredentialAAD(diagCred.CredentialKind, diagCred.SecretRef), diagCred.DSNCiphertext)
+	if err != nil {
+		return errors.New("failed to decrypt diagnostic credential")
+	}
+	pin := &dbdiag.TargetPin{Host: host, Port: port}
+	if err := dbdiag.ValidateDiagnosticDSN(engine, diagDSN, s.dsnPolicy(dbDiagProdTimeout), pin); err != nil {
+		if errors.Is(err, dbdiag.ErrDSNHostPortMismatch) {
+			return ErrDBDiagTargetDrift
+		}
+		return mapDSNValidationError(err)
+	}
+
+	if remCredID != nil {
+		remCred, err := s.repo.GetCredentialByID(ctx, *remCredID)
+		if err != nil {
+			return err
+		}
+		if remCred.Engine != engine {
+			return fmt.Errorf("%w: remediationCredentialId engine does not match target engine", ErrValidationFailed)
+		}
+		if remCred.CredentialKind != model.DBDiagCredKindRemediationKill {
+			return fmt.Errorf("%w: remediationCredentialId must have credentialKind remediation_kill", ErrValidationFailed)
+		}
+		remDSN, err := s.keyring.DecryptContext(ctx, DBDiagCredentialAAD(remCred.CredentialKind, remCred.SecretRef), remCred.DSNCiphertext)
+		if err != nil {
+			return errors.New("failed to decrypt remediation credential")
+		}
+		if err := dbdiag.ValidateDiagnosticDSN(engine, remDSN, s.dsnPolicy(dbDiagProdTimeout), pin); err != nil {
+			if errors.Is(err, dbdiag.ErrDSNHostPortMismatch) {
+				return ErrDBDiagTargetDrift
+			}
+			return mapDSNValidationError(err)
+		}
+	}
+	return nil
+}
+
+func (s *DBDiagnosticsService) validateReplicaResourceIDs(ctx context.Context, primaryID uint64, ids []uint64) ([]uint64, error) {
+	if len(ids) == 0 {
+		return []uint64{}, nil
+	}
+	if len(ids) > model.MaxDBDiagReplicaIDs {
+		return nil, fmt.Errorf("%w: monitoredReplicaResourceIds exceeds max %d", ErrValidationFailed, model.MaxDBDiagReplicaIDs)
+	}
+	seen := make(map[uint64]struct{}, len(ids))
+	out := make([]uint64, 0, len(ids))
+	for _, rid := range ids {
+		if rid == 0 || rid == primaryID {
+			return nil, fmt.Errorf("%w: monitoredReplicaResourceIds must contain distinct positive database_instance IDs different from resourceId", ErrValidationFailed)
+		}
+		if _, dup := seen[rid]; dup {
+			continue
+		}
+		seen[rid] = struct{}{}
+		if _, err := s.validateActiveDBResource(ctx, rid); err != nil {
+			return nil, err
+		}
+		out = append(out, rid)
+	}
+	return out, nil
+}
+
+type safeSnapshotSummary struct {
+	Status           string                   `json:"status"`
+	ReplicationRole  string                   `json:"replicationRole"`
+	ChannelCount     int                      `json:"channelCount"`
+	RootBlockerCount *uint64                  `json:"rootBlockerCount,omitempty"`
+	DeadlockTotal    *uint64                  `json:"deadlockTotal,omitempty"`
+	GaleraActive     bool                     `json:"galeraActive"`
+	Capabilities     model.DBDiagCapabilities `json:"capabilities"`
+}
+
+func buildSafeSnapshotSummaryJSON(ov dbdiag.OverviewResult) string {
+	s := safeSnapshotSummary{
+		Status:           ov.Status,
+		ReplicationRole:  ov.Replication.Role,
+		ChannelCount:     len(ov.Replication.Channels),
+		RootBlockerCount: ov.Locks.RootBlockerCount,
+		DeadlockTotal:    ov.Deadlocks.TotalCount,
+		GaleraActive:     ov.Server.GaleraActive,
+		Capabilities:     ov.Capabilities,
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return `{"status":"unknown"}`
+	}
+	return string(raw)
+}
+
+func extractDeadlockTotalFromSummary(raw json.RawMessage) (uint64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var s safeSnapshotSummary
+	if err := json.Unmarshal(raw, &s); err != nil || s.DeadlockTotal == nil {
+		return 0, false
+	}
+	return *s.DeadlockTotal, true
+}

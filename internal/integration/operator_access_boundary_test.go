@@ -82,6 +82,7 @@ func TestOperatorAccessBoundary(t *testing.T) {
 		StatusPageService:            &boundaryStatusPageStub{},
 		SQLPrecheckService:           &boundarySQLPrecheckStub{},
 		TeamSQLSnippetService:        &boundaryTeamSnippetStub{},
+		DBDiagnosticsService:         &boundaryDBDiagnosticsStub{},
 		QueryCredentialSecretService: &boundaryQueryCredentialSecretStub{},
 		WorkbookEngineConfigService:  &boundaryWorkbookEngineConfigStub{},
 		EnvironmentService:           service.NewEnvironmentService(dictRepo),
@@ -614,6 +615,16 @@ func boundaryBody(op operatoraccess.Operation) string {
 		return `{"name":"Boundary Snippet","engineType":"mysql","statement":"SELECT 1","owningTeamId":1}`
 	case "PATCH /query/team-snippets/{id}":
 		return `{"expectedVersion":1,"name":"Boundary Snippet v2"}`
+	case "POST /admin/db-diagnostic-credentials":
+		return `{"name":"boundary-mysql-ro","engine":"mysql","credentialKind":"diagnostic_ro","dsn":"diag_ro:pw@tcp(10.0.0.10:3306)/?tls=true"}`
+	case "PUT /admin/db-diagnostic-credentials/{id}":
+		return `{"name":"boundary-mysql-ro-v2"}`
+	case "POST /admin/db-diagnostic-credentials/{id}/test":
+		return `{}`
+	case "POST /admin/db-diagnostic-targets":
+		return `{"resourceId":22,"engine":"mysql","diagCredentialId":1}`
+	case "PUT /admin/db-diagnostic-targets/{id}":
+		return `{"enabled":true}`
 	default:
 		return ""
 	}
@@ -1532,4 +1543,55 @@ func (*boundaryTeamSnippetStub) Update(_ context.Context, actor service.Authenti
 }
 func (*boundaryTeamSnippetStub) Delete(context.Context, service.AuthenticatedUser, uint64) error {
 	return nil
+}
+
+type boundaryDBDiagnosticsStub struct{}
+
+func (*boundaryDBDiagnosticsStub) ListCredentials(context.Context, service.AuthenticatedUser) (model.DBDiagCredentialListResponse, error) {
+	return model.DBDiagCredentialListResponse{Items: []model.DBDiagCredential{}}, nil
+}
+func (*boundaryDBDiagnosticsStub) CreateCredential(_ context.Context, actor service.AuthenticatedUser, req model.DBDiagCredentialCreateRequest) (model.DBDiagCredential, error) {
+	now := time.Now().UTC()
+	return model.DBDiagCredential{ID: 1, Name: req.Name, Engine: req.Engine, CredentialKind: req.CredentialKind, KeyID: "k1", Version: 1, CreatedByUserID: actor.ID, RotatedAt: now, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryDBDiagnosticsStub) UpdateCredential(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DBDiagCredentialUpdateRequest) (model.DBDiagCredential, error) {
+	now := time.Now().UTC()
+	u := actor.ID
+	return model.DBDiagCredential{ID: id, Name: "boundary-mysql-ro-v2", Engine: model.DBDiagEngineMySQL, CredentialKind: model.DBDiagCredKindDiagnosticRO, KeyID: "k1", Version: 2, CreatedByUserID: 1, UpdatedByUserID: &u, RotatedAt: now, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryDBDiagnosticsStub) DeleteCredential(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*boundaryDBDiagnosticsStub) TestCredential(_ context.Context, _ service.AuthenticatedUser, id uint64) (model.DBDiagCredentialTestResult, error) {
+	return model.DBDiagCredentialTestResult{CredentialID: id, Reachable: true, Flavor: model.DBDiagFlavorMySQL80, Version: "8.0.40", Capabilities: model.UnknownDBDiagCapabilities(), Warnings: []string{}, TestedAt: time.Now().UTC()}, nil
+}
+func (*boundaryDBDiagnosticsStub) ListTargets(context.Context, service.AuthenticatedUser) (model.DBDiagTargetListResponse, error) {
+	return model.DBDiagTargetListResponse{Items: []model.DBDiagTarget{}}, nil
+}
+func (*boundaryDBDiagnosticsStub) CreateTarget(_ context.Context, actor service.AuthenticatedUser, req model.DBDiagTargetCreateRequest) (model.DBDiagTarget, error) {
+	now := time.Now().UTC()
+	return model.DBDiagTarget{ID: 1, ResourceID: req.ResourceID, ResourceName: "orders-mysql", EnvironmentID: 1, EnvironmentName: "prod", EnvironmentTier: model.EnvironmentTierProduction, TargetGeneration: 1, Engine: req.Engine, BoundHost: "10.0.0.10", BoundPort: 3306, DiagCredentialID: req.DiagCredentialID, DiagCredentialName: "boundary-mysql-ro", MonitoredReplicaResourceIDs: []uint64{}, Thresholds: model.DefaultDBDiagThresholds(), Enabled: true, Version: 1, CreatedByUserID: actor.ID, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryDBDiagnosticsStub) UpdateTarget(_ context.Context, actor service.AuthenticatedUser, id uint64, _ model.DBDiagTargetUpdateRequest) (model.DBDiagTarget, error) {
+	now := time.Now().UTC()
+	u := actor.ID
+	return model.DBDiagTarget{ID: id, ResourceID: 22, ResourceName: "orders-mysql", EnvironmentID: 1, EnvironmentName: "prod", EnvironmentTier: model.EnvironmentTierProduction, TargetGeneration: 1, Engine: model.DBDiagEngineMySQL, BoundHost: "10.0.0.10", BoundPort: 3306, DiagCredentialID: 1, DiagCredentialName: "boundary-mysql-ro", MonitoredReplicaResourceIDs: []uint64{}, Thresholds: model.DefaultDBDiagThresholds(), Enabled: true, Version: 2, CreatedByUserID: 1, UpdatedByUserID: &u, CreatedAt: now, UpdatedAt: now}, nil
+}
+func (*boundaryDBDiagnosticsStub) DeleteTarget(context.Context, service.AuthenticatedUser, uint64) error {
+	return nil
+}
+func (*boundaryDBDiagnosticsStub) GetOverview(_ context.Context, _ service.AuthenticatedUser, resourceID uint64) (model.DBDiagOverviewResponse, error) {
+	return model.DBDiagOverviewResponse{
+		ResourceID: resourceID, ResourceName: "orders-mysql", TargetGeneration: 1, Engine: model.DBDiagEngineMySQL,
+		ServerFlavor: model.DBDiagFlavorMySQL80, ServerVersion: "8.0.40", Status: model.DBDiagStatusHealthy,
+		CapturedAt: time.Now().UTC(), Capabilities: model.UnknownDBDiagCapabilities(),
+		Locks:       model.DBDiagLockSummary{Status: model.DBDiagCapAvailable, Sessions: []model.DBDiagSessionItem{}, BlockingWaits: []model.DBDiagLockWaitEdge{}, MetadataLockWaits: []model.DBDiagMetadataLockItem{}},
+		Replication: model.DBDiagReplicationSummary{Status: model.DBDiagCapAvailable, Role: model.DBDiagRoleStandalone, Channels: []model.DBDiagReplicaChannel{}, GroupMembers: []model.DBDiagGroupReplicationMember{}},
+		Deadlocks:   model.DBDiagDeadlocksSummary{Status: model.DBDiagCapAvailable},
+		SlowDigests: model.DBDiagSlowDigestsSummary{Status: model.DBDiagCapAvailable, Items: []model.DBDiagSlowDigestItem{}},
+	}, nil
+}
+func (*boundaryDBDiagnosticsStub) GetHistory(_ context.Context, _ service.AuthenticatedUser, resourceID uint64, page, pageSize int) (model.DBDiagHistoryResponse, error) {
+	p, ps := model.NormalizePagination(page, pageSize)
+	return model.DBDiagHistoryResponse{ResourceID: resourceID, TargetGeneration: 1, Items: []model.DBDiagSnapshotRecord{}, PageInfo: model.NewPageInfo(p, ps, 0)}, nil
 }

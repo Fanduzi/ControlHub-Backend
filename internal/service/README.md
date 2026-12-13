@@ -154,6 +154,10 @@ Business logic layer with interface-based repository dependencies. Each service 
 | mongo_worksheet.go | MongoDB worksheet service: one-target approval file validation, `mongodb://` credential URL binding, optional pooled `*mongo.Client` reuse via `TargetPoolCache` (with per-attempt fallback when unwired), explain index gate, singleBatch find with server-side per-field byte caps, and controlled error mapping onto the shared evidence pair |
 | mongo_worksheet_query.go | Strict `db.<collection>.find(...)` grammar (token-streaming JSON, duplicate-key and trailing-content rejection, whitelisted comparison operators, EJSON scalar wrappers), inclusion projection and column resolution, `$bsonSize` capped projection, winningPlan index classifier, and BSON-to-cell value conversion |
 | mongo_worksheet_test.go | Grammar accept/reject matrix, disclosure and column ordering, capped projection, index-gate fixtures captured from MongoDB 8.0.38 and 9.0.8, cell value conversion, field-name validation, and credential URL binding tests |
+| db_diagnostics_types.go | Repository/collector interfaces, Vault AAD helper (`DBDiagCredentialAAD`), and controlled error sentinels for DB Diagnostics |
+| db_diagnostics_service.go | `DBDiagnosticsService` credential CRUD/Vault sealing/connection test, live overview collection with CMDB drift check, fail-closed production MFA enforcement, whole-instance scope redaction, concurrency semaphores, and generation-scoped history reads (zero access to query credential stores) |
+| db_diagnostics_targets.go | `DBDiagnosticsService` target CRUD, CMDB `database_instance` endpoint validation, credential kind/engine checks, and monotonic `target_generation` handling |
+| db_diagnostics_service_test.go | Unit tests for credential sealing, overprivileged rejection, target drift detection, production MFA enforcement, whole-instance scope redaction, and generation-scoped history isolation |
 
 ## Exports
 

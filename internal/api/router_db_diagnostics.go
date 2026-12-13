@@ -1,0 +1,45 @@
+package api
+
+import (
+	"github.com/go-chi/chi/v5"
+
+	"github.com/fan/controlhub/internal/service"
+)
+
+// registerDBDiagnosticsRoutes mounts v1.8.0 Wave 1 Database Diagnostics routes
+// strictly behind fresh Operator Session authentication (zero machine
+// credential admission; chmp_* returns 403 machine_scope_denied).
+func registerDBDiagnosticsRoutes(
+	router *chi.Mux,
+	deps Dependencies,
+	emitter service.AuthAuditEmitter,
+) {
+	if deps.DBDiagnosticsService == nil {
+		return
+	}
+	fresh := requireFreshQueryActor(deps.AuthService, deps.QueryExecutionAuth, emitter)
+
+	// Global-admin-only diagnostic credential & target management routes.
+	router.Group(func(r chi.Router) {
+		r.Use(fresh)
+		r.Use(requireAdminActor(emitter))
+		r.Get("/admin/db-diagnostic-credentials", handleListDBDiagCredentials(deps.DBDiagnosticsService))
+		r.Post("/admin/db-diagnostic-credentials", handleCreateDBDiagCredential(deps.DBDiagnosticsService))
+		r.Put("/admin/db-diagnostic-credentials/{id}", handleUpdateDBDiagCredential(deps.DBDiagnosticsService))
+		r.Delete("/admin/db-diagnostic-credentials/{id}", handleDeleteDBDiagCredential(deps.DBDiagnosticsService))
+		r.Post("/admin/db-diagnostic-credentials/{id}/test", handleTestDBDiagCredential(deps.DBDiagnosticsService))
+
+		r.Get("/admin/db-diagnostic-targets", handleListDBDiagTargets(deps.DBDiagnosticsService))
+		r.Post("/admin/db-diagnostic-targets", handleCreateDBDiagTarget(deps.DBDiagnosticsService))
+		r.Put("/admin/db-diagnostic-targets/{id}", handleUpdateDBDiagTarget(deps.DBDiagnosticsService))
+		r.Delete("/admin/db-diagnostic-targets/{id}", handleDeleteDBDiagTarget(deps.DBDiagnosticsService))
+	})
+
+	// Operator-session-only live diagnostics reads (scoped live AccessScope,
+	// fail-closed production MFA, whole-instance detail redaction for scoped roles).
+	router.Group(func(r chi.Router) {
+		r.Use(fresh)
+		r.Get("/databases/{id}/diagnostics/overview", handleGetDatabaseDiagnosticsOverview(deps.DBDiagnosticsService))
+		r.Get("/databases/{id}/diagnostics/history", handleGetDatabaseDiagnosticsHistory(deps.DBDiagnosticsService))
+	})
+}

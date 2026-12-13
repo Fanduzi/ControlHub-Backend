@@ -13,7 +13,7 @@ type VaultTableSecretInventory struct {
 
 // KMSStatusResponse is the fresh global admin response for GET /admin/security/kms-status.
 // It exposes provider configuration metadata, non-mutating health status, and
-// all 7 secret tables' key-rotation inventory without leaking tokens or raw URLs.
+// all 8 secret tables' key-rotation inventory without leaking tokens or raw URLs.
 type KMSStatusResponse struct {
 	Provider              string                      `json:"provider"`
 	LegacyProvider        string                      `json:"legacyProvider,omitempty"`
@@ -43,7 +43,7 @@ type KMSSelfTestResponse struct {
 	TestedAt  time.Time `json:"testedAt"`
 }
 
-// VaultTableRewrapResult reports per-table counts from a unified 7-table vault rewrap.
+// VaultTableRewrapResult reports per-table counts from a unified 8-table vault rewrap.
 type VaultTableRewrapResult struct {
 	Table          string `json:"table"`
 	TotalCount     int    `json:"totalCount"`
@@ -52,7 +52,7 @@ type VaultTableRewrapResult struct {
 }
 
 // UnifiedVaultRewrapResult reports aggregate and per-table counts across all
-// 7 Vault-sealed secret tables for POST /admin/security/vault/rewrap and CLI.
+// 8 Vault-sealed secret tables for POST /admin/security/vault/rewrap and CLI.
 type UnifiedVaultRewrapResult struct {
 	Provider              string                   `json:"provider"`
 	ActiveEnvelopeVersion string                   `json:"activeEnvelopeVersion"`

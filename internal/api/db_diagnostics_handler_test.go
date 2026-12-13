@@ -1,0 +1,92 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fan/controlhub/internal/model"
+	"github.com/fan/controlhub/internal/service"
+)
+
+type fakeDBDiagErrorAPI struct {
+	stubDBDiagnosticsBoundaryAPI
+	err error
+}
+
+func (f *fakeDBDiagErrorAPI) TestCredential(context.Context, service.AuthenticatedUser, uint64) (model.DBDiagCredentialTestResult, error) {
+	return model.DBDiagCredentialTestResult{}, f.err
+}
+func (f *fakeDBDiagErrorAPI) DeleteCredential(context.Context, service.AuthenticatedUser, uint64) error {
+	return f.err
+}
+func (f *fakeDBDiagErrorAPI) CreateTarget(context.Context, service.AuthenticatedUser, model.DBDiagTargetCreateRequest) (model.DBDiagTarget, error) {
+	return model.DBDiagTarget{}, f.err
+}
+func (f *fakeDBDiagErrorAPI) GetOverview(context.Context, service.AuthenticatedUser, uint64) (model.DBDiagOverviewResponse, error) {
+	return model.DBDiagOverviewResponse{}, f.err
+}
+
+func TestDBDiagnosticsHandlers_ErrorMappingAndStrictDecoding(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	server := NewTestServer()
+	errSvc := &fakeDBDiagErrorAPI{}
+	server.deps.DBDiagnosticsService = errSvc
+	server.deps.QueryExecutionAuth = QueryExecutionAuthConfig{Clock: func() time.Time { return now }}
+	router := NewRouter(server.deps)
+	token := mintToken(t, "test-secret", 1, "admin", now)
+
+	// Strict JSON decoding rejects unknown fields.
+	req := httptest.NewRequest(http.MethodPost, "/admin/db-diagnostic-credentials", strings.NewReader(`{"name":"a","engine":"mysql","credentialKind":"diagnostic_ro","dsn":"u:p@tcp(10.0.0.1:3306)/?tls=true","extraField":1}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unknown field create = %d cc=%q body=%s, want 400 no-store", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+
+	// Verify all 9 controlled db_diag_* error codes + MFA 403 + rate-limit 429.
+	cases := []struct {
+		name     string
+		method   string
+		path     string
+		body     string
+		svcErr   error
+		wantCode int
+		wantErr  string
+	}{
+		{"cred not found", http.MethodPost, "/admin/db-diagnostic-credentials/1/test", `{}`, service.ErrDBDiagCredentialNotFound, http.StatusNotFound, "db_diag_credential_not_found"},
+		{"cred conflict", http.MethodPost, "/admin/db-diagnostic-credentials/1/test", `{}`, service.ErrDBDiagCredentialConflict, http.StatusConflict, "db_diag_credential_conflict"},
+		{"cred in use", http.MethodDelete, "/admin/db-diagnostic-credentials/1", "", service.ErrDBDiagCredentialInUse, http.StatusConflict, "db_diag_credential_in_use"},
+		{"cred overprivileged", http.MethodPost, "/admin/db-diagnostic-credentials/1/test", `{}`, service.ErrDBDiagCredentialOverprivileged, http.StatusUnprocessableEntity, "db_diag_credential_overprivileged"},
+		{"target not found", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrDBDiagTargetNotFound, http.StatusNotFound, "db_diag_target_not_found"},
+		{"target conflict", http.MethodPost, "/admin/db-diagnostic-targets", `{"resourceId":22,"engine":"mysql","diagCredentialId":1}`, service.ErrDBDiagTargetConflict, http.StatusConflict, "db_diag_target_conflict"},
+		{"target drift", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrDBDiagTargetDrift, http.StatusConflict, "db_diag_target_drift"},
+		{"target unsupported", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrDBDiagTargetUnsupported, http.StatusBadRequest, "db_diag_target_unsupported"},
+		{"unreachable", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrDBDiagUnreachable, http.StatusBadGateway, "db_diag_unreachable"},
+		{"mfa required", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrMFAEnrollmentRequired, http.StatusForbidden, "mfa_enrollment_required"},
+		{"rate limited", http.MethodGet, "/databases/22/diagnostics/overview", "", service.ErrQueryRateLimited, http.StatusTooManyRequests, "query_rate_limited"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errSvc.err = tc.svcErr
+			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			r.Header.Set("Authorization", "Bearer "+token)
+			if tc.body != "" {
+				r.Header.Set("Content-Type", "application/json")
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != tc.wantCode || !strings.Contains(w.Body.String(), `"error":"`+tc.wantErr+`"`) {
+				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), tc.wantCode, tc.wantErr)
+			}
+			if w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("missing Cache-Control: no-store, got %q", w.Header().Get("Cache-Control"))
+			}
+		})
+	}
+}
