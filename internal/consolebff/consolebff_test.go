@@ -794,6 +794,10 @@ func TestProxyBoundary(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"error":"query_result_disclosure_blocked","message":"blocked by policy"}`))
+			case "/databases/1/remediations":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid_mfa_code","message":"invalid or already used two-factor authentication code; secret=detail"}`))
 			}
 		})
 		h := NewHandler(api, testConsoleFS(), &cfg, WithNow(func() time.Time { return now }))
@@ -803,6 +807,17 @@ func TestProxyBoundary(t *testing.T) {
 		if rec401.Code != http.StatusUnauthorized || strings.Contains(rec401.Body.String(), "revoked") ||
 			findCookie(rec401.Result().Cookies(), SessionCookieName) == nil {
 			t.Fatalf("upstream 401 handling failed: code=%d body=%s cookie=%v", rec401.Code, rec401.Body.String(), rec401.Header().Get("Set-Cookie"))
+		}
+
+		recStepUp := httptest.NewRecorder()
+		h.ServeHTTP(recStepUp, makeReq(http.MethodPost, "/api/proxy/databases/1/remediations", strings.NewReader(`{"totpCode":"000000"}`), testLocalOrigin))
+		stepUpMap := decodeJSONMap(t, recStepUp.Body.Bytes())
+		if recStepUp.Code != http.StatusUnauthorized ||
+			stepUpMap["error"] != "invalid_mfa_code" ||
+			stepUpMap["message"] != "invalid-mfa-code" ||
+			strings.Contains(recStepUp.Body.String(), "secret=detail") ||
+			findCookie(recStepUp.Result().Cookies(), SessionCookieName) != nil {
+			t.Fatalf("upstream 401 invalid_mfa_code handling failed: code=%d body=%s cookie=%v", recStepUp.Code, recStepUp.Body.String(), recStepUp.Header().Get("Set-Cookie"))
 		}
 
 		rec403 := httptest.NewRecorder()

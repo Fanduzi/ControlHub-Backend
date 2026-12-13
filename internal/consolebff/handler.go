@@ -545,6 +545,17 @@ func (h *handler) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if status == http.StatusUnauthorized {
+		if !rec.overflow && !isBlockedUpstreamContentType(rec.Header().Get("Content-Type")) {
+			var backendErr struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(rec.body.Bytes(), &backendErr) == nil && backendErr.Error == "invalid_mfa_code" {
+				// Step-up TOTP verification failed on an otherwise valid operator session;
+				// preserve the session cookie so the console can prompt for retry inline.
+				writeBFFJSON(w, http.StatusUnauthorized, "invalid-mfa-code")
+				return
+			}
+		}
 		clearSessionCookie(w, cfg.SecureCookies)
 		writeBFFJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
